@@ -6310,6 +6310,11 @@ pub struct ModelProcessPool {
     /// of what a caller does with a worker's refusal, with no worker.
     #[cfg(test)]
     pub(crate) test_refuse_next_generate: std::sync::Mutex<Option<SwarmError>>,
+    /// The pieces the next [`Self::generate`] streams to its token sender,
+    /// then a `stop` finish, without running — a test of what a surface does
+    /// with a streamed reply, with no worker (#626).
+    #[cfg(test)]
+    pub(crate) test_stream_next_generate: std::sync::Mutex<Option<Vec<String>>>,
 }
 
 /// Command into the batch scheduler task.
@@ -6544,6 +6549,8 @@ impl ModelProcessPool {
             test_card_in_play: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             test_refuse_next_generate: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            test_stream_next_generate: std::sync::Mutex::new(None),
         }
     }
 
@@ -16264,6 +16271,45 @@ impl ModelProcessPool {
             .take()
         {
             return Err(refused);
+        }
+        // Taken out first: in edition 2021 an `if let` keeps its scrutinee's
+        // guard to the block's end, across the sends below — and this future
+        // is no longer `Send`.
+        #[cfg(test)]
+        let scripted = self
+            .test_stream_next_generate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        #[cfg(test)]
+        if let Some(pieces) = scripted {
+            let events = pieces
+                .iter()
+                .map(|text| (text.clone(), None))
+                .chain(std::iter::once((String::new(), Some("stop".to_string()))));
+            if let Some(tx) = &token_tx {
+                for (text, finish_reason) in events {
+                    let _ = tx
+                        .send(crate::inference::router::StreamingTokenEvent {
+                            text,
+                            finish_reason,
+                            matched_stop_sequence: None,
+                        })
+                        .await;
+                }
+            }
+            return Ok(crate::inference::router::InferenceOutput {
+                request_id,
+                content: pieces.concat(),
+                reasoning: None,
+                prompt_tokens: 1,
+                completion_tokens: pieces.len() as u32,
+                finish_reason: "stop".into(),
+                session_id,
+                token_logprobs: Vec::new(),
+                matched_stop_sequence: None,
+                trace: None,
+            });
         }
         // Track whether any token has been streamed to the caller, so a retry
         // can never duplicate output the client already saw.

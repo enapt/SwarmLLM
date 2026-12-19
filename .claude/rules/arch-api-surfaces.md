@@ -89,19 +89,19 @@ No default system prompt, ever — HF's `apply_chat_template`, llama.cpp, vLLM a
 
 **`tool_parse::content_prefix_len`** is the single answer to how much of a reply is certainly content; **`tool_parse::StreamingToolText`** is the buffer all four API paths share.
 
-→ `docs/invariants/api-surfaces.md` § "A tool-carrying reply streams the part that cannot be a tool call"
+→ `docs/invariants/api-surfaces.md` § "A tool-carrying reply streams the part that cannot be…"
 
 ## A reply ends alike, streamed or not (2026-12-04, #542)
 
-**`inference::ReplyEnded`** (only via `ReplyEnded::of(matched stop)`) is REQUIRED by `finalize_reply_text` and by the flush helpers, which call `StreamingToolText::reply_ended`: the start of a stop is dropped only where that stop ended generation. The stream holds that start back meanwhile (`inference::partial_stop_len` over the caller's stops + `chat_template::every_stop_a_template_adds`). Only the first finalise over raw text passes the generator's ending; every later pass `Otherwise`. A finish event carries the stop its generator matched.
+**`inference::ReplyEnded`** (only via `ReplyEnded::of(matched stop)`) is REQUIRED by `finalize_reply_text` and by the flush helpers, which call `StreamingToolText::reply_ended`: the start of a stop is dropped only where that stop ended generation. The stream holds that start back meanwhile (`inference::partial_stop_len` over the caller's stops + `chat_template::every_stop_a_template_adds`). Only the first finalise over raw text passes the generator's ending; every later pass `Otherwise`. A finish event carries the stop its generator matched. Control markers alike (#623): each piece is scrubbed on entry (`StreamingToolText::scrubbed`, `inference::control_marker_start_len`).
 
-→ `docs/invariants/api-surfaces.md` § "A reply ends alike, streamed or not"
+→ `docs/invariants/api-surfaces.md` § "A reply ends alike, streamed or not", § "A streamed reply is scrubbed of control markers"
 
 ## A ticker merged into a response stream is a termination condition
 
 `api::sse::progress_ticker` is the ONE keep-alive ticker for both SSE encoders (`watch` finish signal, comments from `api::sse::keep_alive_lines`). A surface passes a REQUIRED `Option<api::sse::IdleKeepAlive>`: a comment keeps a chunk-counting client alive for nothing. A status is DERIVED from `RequestTrace::live_status`, never cycled on a timer. A hand-off's line shows only what the far side REPORTED: its read (`prompt_progress::note_report`) and a waited-on peer's own word that it has none of the model loaded (`scheduler::peer_says_none_of_it_is_loaded`, `remote_generate::LoadingShown`), never the warm guess (#549).
 
-→ `docs/invariants/api-surfaces.md` § "A ticker merged into a response stream is a termination condition", § "A hand-off's line says what the far side reported"
+→ `docs/invariants/api-surfaces.md` § "A ticker merged into a response stream…", § "A hand-off's line says…"
 
 ## Active-Pipeline Guard on Manual Mutations
 
@@ -155,7 +155,7 @@ Every failure is `{"error": {"message", "type", "param", "code"}}`: take bodies 
 
 **`inference::executor::without_starving_the_runtime`** wraps every in-process `executor.generate*`; **`api::sse_send_live_blocking`** is what a generation callback sends with — `try_send(..).is_ok()` reads a FULL channel as a departed client.
 
-→ `docs/invariants/api-surfaces.md` § "A generation loop that blocks its thread must be told to, and a full buffer is not a departed client"
+→ `docs/invariants/api-surfaces.md` § "A generation loop that blocks its thread…"
 
 ## A streaming path must announce that it finished
 
@@ -179,7 +179,7 @@ A failure is `StreamEvent::Error` typed through `classify_error` with no finish 
 
 `StreamReassembler::truncated()` is the single answer to "did tokens the peer SENT fail to arrive?" — NOT `usage.completion_tokens > emitted()`.
 
-→ `docs/invariants/api-surfaces.md` § "Two counters both called "tokens" — write down which event each one counts"
+→ `docs/invariants/api-surfaces.md` § "Two counters both called "tokens"…"
 
 ## `PipelineError` is the route planner's signal to ITSELF
 

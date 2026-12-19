@@ -286,6 +286,42 @@ seven replies through both halves, in both `detect_tools` modes, against the
 finaliser itself; `the_start_of_a_stop_is_not_sent_before_the_reply_ends` pins
 the hold-back while it streams.
 
+## A streamed reply is scrubbed of control markers as the unstreamed one is (2026-12-19, FUTURE_WORK #623)
+
+**The rule.** `tool_parse::StreamingToolText::scrubbed` runs every piece through
+`inference::strip_control_token_artifacts` as it enters the buffer — after the
+harmony rewrite, before the reasoning, tool and stop readers — exactly where
+`finalize_reply_text` scrubs an unstreamed reply. A marker can arrive in pieces,
+so the entry keeps back the tail `inference::control_marker_start_len` names and
+scrubs it at the reply's end (`end_of_reply`). One name list
+(`CONTROL_TOKEN_NAMES`), one walk.
+
+**What it replaced.** A stream ends at its template's stops and the worker's
+end-of-turn ids, and held back only a stop's leading pieces, so a marker a
+model file's template does not name — `<|im_end|>` from a model whose template
+is not ChatML, the case the scrubber was written for — streamed as text while
+the same reply unstreamed came back clean. The Phi-4-mini field report
+(2026-12-18, v0.3.341: `"OK\n|im_end|>\n"`) did not reproduce on a live
+holder, so the stream was shown to leak with a worker fixture that streams
+scripted pieces (`ModelProcessPool::test_stream_next_generate`):
+`a_streamed_reply_is_scrubbed_of_a_marker_its_stops_do_not_name` through the
+split stream, and new cases in `streamed_and_unstreamed_replies_strip_the_same_scratchpad`,
+both red before the change.
+
+**Why the hold walks as the scrubber does.** A hold chosen by pattern alone can
+cut inside a span the scrubber consumes: in `<|end|>|user|>` the first marker's
+terminator run takes the second's opening `|`, and the scrubber leaves `user|>`.
+`control_marker_start_len` follows the scrubber's own steps and splits only where
+it starts afresh; `a_reply_scrubbed_in_pieces_is_the_reply_scrubbed_whole` checks
+every pair of split points.
+
+**The cost.** A piece ending on `<`, a lone `|`, or the start of a known name
+after `<|` or `|` waits one piece — the same wait the stop hold already gave a
+tail of `<` (#542).
+
+**Prior art.** None found: llama.cpp, vLLM and Ollama print what the model wrote.
+The scrubber is ours, so the stream follows its rules exactly.
+
 ## A reply budget the caller did not choose is a ceiling, not a demand
 
 **`inference::model_worker::resolve_max_new_tokens` is the single answer to "how

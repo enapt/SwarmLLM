@@ -1601,6 +1601,12 @@ pub(super) async fn split_stream_response(
         );
         // The stop the generator ended at, off its finish event (#542).
         let mut ended_at: Option<String> = None;
+        // Set where a failure frame goes out: the reply ends on it, with no
+        // finish chunk after (#626) — the router path's shape (#595), and
+        // § "A stream that fails must say so". Never read off
+        // `finish == "error"`: a worker's own "error" finish sends no frame,
+        // and keeps its chunk.
+        let mut said_it_failed = false;
         loop {
             let event = tokio::select! {
                 biased;
@@ -1672,7 +1678,10 @@ pub(super) async fn split_stream_response(
                 crate::api::tool_parse::Flushed::Text => {}
                 // Its failure frame went out: the reply ended in error (#595),
                 // as a stream that failed here always has.
-                crate::api::tool_parse::Flushed::Refused => finish = "error".to_string(),
+                crate::api::tool_parse::Flushed::Refused => {
+                    finish = "error".to_string();
+                    said_it_failed = true;
+                }
             }
         }
 
@@ -1701,6 +1710,7 @@ pub(super) async fn split_stream_response(
                 )
                 .await;
                 finish = "error".to_string();
+                said_it_failed = true;
             }
         }
 
@@ -1747,15 +1757,17 @@ pub(super) async fn split_stream_response(
         state.shared_state.publish_request_trace(&stream_trace);
 
         // Send finish (guarded so a stalled consumer can't hang this task after
-        // the worker has already finished).
-        if !crate::api::sse_send_live(
-            &tx,
-            StreamEvent::Finish {
-                reason: finish,
-                route: Some(stream_trace.snapshot().route_summary()),
-            },
-        )
-        .await
+        // the worker has already finished) — unless a failure frame ended the
+        // reply (#626).
+        if !said_it_failed
+            && !crate::api::sse_send_live(
+                &tx,
+                StreamEvent::Finish {
+                    reason: finish,
+                    route: Some(stream_trace.snapshot().route_summary()),
+                },
+            )
+            .await
         {
             tracing::debug!(token_count, "DIAG: split stream finish delta send failed");
         }
@@ -2688,6 +2700,130 @@ mod route_in_body_tests {
             failed |= matches!(event, StreamEvent::Error { .. });
         }
         assert!(failed, "no failure frame");
+    }
+
+    /// **A split stream that refuses a call after streamed prose ends on its
+    /// failure frame** (#626): no finish chunk follows it, as on the router
+    /// path (#595) — § "A stream that fails must say so". Past the first
+    /// word `hold_the_head` has let the stream go, so this frame is what the
+    /// client reads.
+    #[tokio::test]
+    async fn a_split_stream_that_refuses_a_call_after_its_prose_sends_no_finish_after_the_failure()
+    {
+        let app = test_app();
+        hold_whole_here(&app, &ModelId("m".into()));
+        *app.state
+            .shared_state
+            .model_process_pool
+            .test_stream_next_generate
+            .lock()
+            .unwrap() = Some(vec![
+            "Let me check the weather for you. ".into(),
+            "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Trento\"}}\n</tool_call>"
+                .into(),
+        ]);
+        let tools = crate::api::tool_parse::OfferedTools {
+            definitions: Some(vec![
+                serde_json::json!({"type": "function", "function": {"name": "calculator"}}),
+            ]),
+            most_calls: None,
+            must_call: true,
+        };
+        let response = split_stream_response(
+            app.state.clone(),
+            "swarm-refused-call".into(),
+            0,
+            "m".into(),
+            hi(),
+            SamplingParams::default(),
+            ModelId("m".into()),
+            tools,
+            None,
+            false,
+            crate::types::KeepAsked::Unasked,
+            crate::types::RequestedBy::Owner,
+            None,
+        )
+        .await
+        .into_response();
+        let frames: Vec<serde_json::Value> = sse_payloads(response)
+            .await
+            .into_iter()
+            .filter(|p| p != "[DONE]")
+            .map(|p| serde_json::from_str(&p).unwrap())
+            .collect();
+        let failed_at = frames
+            .iter()
+            .position(|f| f.get("error").is_some())
+            .unwrap_or_else(|| panic!("no failure frame: {frames:?}"));
+        let prose: String = frames[..failed_at]
+            .iter()
+            .filter_map(|f| f["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert!(
+            prose.contains("Let me check"),
+            "the prose went out before the failure: {frames:?}"
+        );
+        assert!(
+            frames[failed_at + 1..]
+                .iter()
+                .all(|f| f["choices"][0]["finish_reason"].is_null()),
+            "a finish chunk followed the failure frame: {frames:?}"
+        );
+    }
+
+    /// **A streamed reply is scrubbed of another family's control marker as
+    /// the unstreamed one is** (#623): Phi-4-mini's `|im_end|>` that lost its
+    /// `<` (field report 2026-12-18), split the way a byte-level decode hands
+    /// it out, from a model whose stops do not name it.
+    #[tokio::test]
+    async fn a_streamed_reply_is_scrubbed_of_a_marker_its_stops_do_not_name() {
+        let app = test_app();
+        hold_whole_here(&app, &ModelId("m".into()));
+        let pieces = ["OK", "\n|im", "_end|", ">\n"];
+        *app.state
+            .shared_state
+            .model_process_pool
+            .test_stream_next_generate
+            .lock()
+            .unwrap() = Some(pieces.iter().map(|p| p.to_string()).collect());
+        let response = split_stream_response(
+            app.state.clone(),
+            "swarm-stray-marker".into(),
+            0,
+            "m".into(),
+            hi(),
+            SamplingParams::default(),
+            ModelId("m".into()),
+            Default::default(),
+            None,
+            false,
+            crate::types::KeepAsked::Unasked,
+            crate::types::RequestedBy::Owner,
+            None,
+        )
+        .await
+        .into_response();
+        let text: String = sse_payloads(response)
+            .await
+            .into_iter()
+            .filter(|p| p != "[DONE]")
+            .map(|p| serde_json::from_str::<serde_json::Value>(&p).unwrap())
+            .filter_map(|f| {
+                f["choices"][0]["delta"]["content"]
+                    .as_str()
+                    .map(str::to_string)
+            })
+            .collect();
+        let mut unstreamed = pieces.concat();
+        let _ = crate::inference::finalize_reply_text(
+            &mut unstreamed,
+            &[],
+            crate::inference::PromptOpened::Nothing,
+            crate::inference::ReplyEnded::Otherwise,
+        );
+        assert_eq!(text, unstreamed, "streamed and unstreamed disagree");
+        assert!(!text.contains("im_end"), "the marker streamed: {text:?}");
     }
 
     #[tokio::test]

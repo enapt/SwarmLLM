@@ -1079,6 +1079,12 @@ pub struct StreamingToolText {
     /// ([`StreamingToolText::reply_ended`]) and released at any other end.
     /// Emptied once the reply has ended.
     stops: Vec<String>,
+    /// The end of the reply so far that could still become, or extend, a
+    /// control marker (`inference::control_marker_start_len`, #623): kept
+    /// back at the entry until the next piece says, so every piece is
+    /// scrubbed as the unstreamed reply is. Joins the text, scrubbed, at the
+    /// reply's end.
+    marker_tail: String,
 }
 
 /// Whether a streamed reply is read through [`harmony::Reply`].
@@ -1188,7 +1194,26 @@ impl StreamingToolText {
             prompt_opened: Some(prompt_opened),
             harmony: HarmonyRead::Undecided,
             stops,
+            marker_tail: String::new(),
         }
+    }
+
+    /// A piece as the buffer keeps it (#623): scrubbed of other families'
+    /// control markers as `finalize_reply_text` scrubs an unstreamed reply —
+    /// after the harmony rewrite, before anything here reads it — less a tail
+    /// that could still become one, kept back for the next piece. A stream
+    /// ends at its template's stops, so a marker they do not name (a model
+    /// file whose template disagrees with its weights) streamed as text.
+    fn scrubbed(&mut self, piece: &str) -> String {
+        if self.marker_tail.is_empty() && !piece.contains(['<', '|']) {
+            return piece.to_string();
+        }
+        let mut text = std::mem::take(&mut self.marker_tail);
+        text.push_str(piece);
+        let held = crate::inference::control_marker_start_len(&text);
+        self.marker_tail = text.split_off(text.len() - held);
+        crate::inference::strip_control_token_artifacts(&mut text);
+        text
     }
 
     /// A piece of the reply as everything here reads it: through the harmony
@@ -1213,19 +1238,22 @@ impl StreamingToolText {
         }
     }
 
-    /// The reply has ended: what the harmony rewriter still held (a call's
-    /// closing, a closed scratchpad's `</think>`) joins the text, and nothing
-    /// more is held back for a stop — reached without [`Self::reply_ended`],
+    /// The reply has ended: what the entry still held — a tail that could
+    /// have become a control marker (#623), and what the harmony rewriter
+    /// kept (a call's closing, a closed scratchpad's `</think>`) — joins the
+    /// text, scrubbed, and nothing more is held back for a stop — reached without [`Self::reply_ended`],
     /// that is the release `ReplyEnded::Otherwise` makes. Every end-of-stream
     /// method calls it first, so no surface can forget it; a second call adds
     /// nothing.
     fn end_of_reply(&mut self) {
+        let mut rest = std::mem::take(&mut self.marker_tail);
         if let HarmonyRead::On(reply) = &mut self.harmony {
-            let rest = reply.finish();
-            if !rest.is_empty() {
-                self.text.push_str(&rest);
-                self.withholding_reasoning();
-            }
+            rest.push_str(&reply.finish());
+        }
+        crate::inference::strip_control_token_artifacts(&mut rest);
+        if !rest.is_empty() {
+            self.text.push_str(&rest);
+            self.withholding_reasoning();
         }
         self.stops.clear();
     }
@@ -1422,6 +1450,7 @@ impl StreamingToolText {
     /// Append a token and return whatever has just become safe to emit.
     pub fn push(&mut self, token: &str) -> Option<String> {
         let piece = self.read_piece(token);
+        let piece = self.scrubbed(&piece);
         self.text.push_str(&piece);
         if self.withholding_reasoning() {
             return None;
@@ -1599,7 +1628,7 @@ impl StreamingToolText {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.text.is_empty()
+        self.text.is_empty() && self.marker_tail.is_empty()
     }
 }
 
@@ -4304,6 +4333,26 @@ mod streaming_reasoning_tests {
             &[" ", " ", "Two spaces first"],
             &["\n", " Mixed opening"],
             &[" ", "\n"],
+            // Another family's control markers, split the way a byte-level
+            // decode hands them out (#623): scrubbed alike, streamed or not.
+            // Phi-4-mini's `|im_end|>` that lost its `<` (field report
+            // 2026-12-18), the transposed terminator seen on a Llama 3.2
+            // (2026-07-25), a run of `>`, and a marker cut off at the end.
+            &["OK", "\n|im", "_end|", ">\n"],
+            &["The ocean", "<|im_end", ">|", " is vast."],
+            &["Hi", "<|", "eot_id|>", " there"],
+            &["Hi<|im_end|", ">>", ">", " there"],
+            &["<|im_start|>", "assistant\n", "Hello"],
+            &["Cut off <|end"],
+            &["Cut off <|im_e"],
+            &["A |", "user|>", "B |user", "s| C"],
+            // Pipes and angle brackets that are no marker stay.
+            &["a |", "| b", " and x <", " y"],
+            &["| col |", " other |\n", "|---|"],
+            &["<|custom", "_marker|> kept"],
+            // The scrubber's terminator run takes the `|` that opens the next
+            // marker: the stream must split only where it starts afresh.
+            &["<|end|>", "|user|>", "Hi"],
         ];
         // Qwen 3.5's template ends its prompt `<think>\n`: the reply starts
         // mid-thought (#392).

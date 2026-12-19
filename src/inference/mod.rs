@@ -858,6 +858,87 @@ pub(crate) fn strip_control_token_artifacts(text: &mut String) {
     *text = out;
 }
 
+/// How many bytes at the end of `text` [`strip_control_token_artifacts`]
+/// could still decide differently on once more text arrives: a control marker
+/// in the making, or one whose terminator run may go on. A streamed reply
+/// holds them back at its entry (`tool_parse::StreamingToolText`, #623), so
+/// its pieces are scrubbed as the whole reply would be.
+///
+/// It walks the text as the scrubber does — the same names, the same two
+/// spellings — so it splits only where the scrubber starts afresh. A split
+/// chosen by pattern alone could cut inside a terminator run the scrubber
+/// consumes: in `<|end|>|user|>` the run takes the second marker's opening
+/// `|`, and the scrubber leaves `user|>`.
+pub(crate) fn control_marker_start_len(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let name_end = |from: usize| {
+        let mut j = from;
+        while j < n && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+            j += 1;
+        }
+        j
+    };
+    let may_become_a_name = |name: &str| {
+        CONTROL_TOKEN_NAMES
+            .iter()
+            .any(|known| known.starts_with(name))
+    };
+    let mut i = 0usize;
+    while i < n {
+        if bytes[i] == b'<' {
+            if i + 1 == n {
+                return 1;
+            }
+            if bytes[i + 1] == b'|' {
+                let j = name_end(i + 2);
+                let name = &text[i + 2..j];
+                if j == n {
+                    if may_become_a_name(name) {
+                        return n - i;
+                    }
+                } else if CONTROL_TOKEN_NAMES.contains(&name) {
+                    let mut k = j;
+                    while k < n && (bytes[k] == b'|' || bytes[k] == b'>') {
+                        k += 1;
+                    }
+                    if k == n {
+                        return n - i;
+                    }
+                    i = k;
+                    continue;
+                }
+            }
+        }
+        if bytes[i] == b'|' && (i == 0 || bytes[i - 1] != b'<') {
+            let j = name_end(i + 1);
+            let name = &text[i + 1..j];
+            if j == n {
+                if may_become_a_name(name) {
+                    return n - i;
+                }
+            } else if j > i + 1 && CONTROL_TOKEN_NAMES.contains(&name) {
+                if j + 1 == n && bytes[j] == b'|' {
+                    return n - i;
+                }
+                if text[j..].starts_with("|>") {
+                    let mut k = j + 2;
+                    while k < n && bytes[k] == b'>' {
+                        k += 1;
+                    }
+                    if k == n {
+                        return n - i;
+                    }
+                    i = k;
+                    continue;
+                }
+            }
+        }
+        i += utf8_char_len(bytes[i]);
+    }
+    0
+}
+
 /// Length in bytes of the UTF-8 character starting with `b`.
 fn utf8_char_len(b: u8) -> usize {
     match b {
@@ -1280,7 +1361,54 @@ mod stop_trim_tests {
 
 #[cfg(test)]
 mod control_token_strip_tests {
-    use super::strip_control_token_artifacts;
+    use super::{control_marker_start_len, strip_control_token_artifacts};
+
+    /// **A reply scrubbed in pieces, each holding back what
+    /// `control_marker_start_len` names, comes out as the reply scrubbed
+    /// whole** (#623) — at every pair of split points, so no boundary a
+    /// stream hands out can cut a marker the scrubber removes whole, nor
+    /// make one of text it keeps.
+    #[test]
+    fn a_reply_scrubbed_in_pieces_is_the_reply_scrubbed_whole() {
+        let replies = [
+            "OK\n|im_end|>\n",
+            "The ocean<|im_end>| is vast.",
+            "<|end|>|user|>Hi",
+            "a || b |assistant|> c |users| d",
+            "x <|eot_id|>>> y <|custom|> z <|endoftext",
+            "|user|>|end|>",
+            "<|im_start|>assistant\nHello<|im_end|>",
+            "table | a | b |\n|---|",
+            "ends <|im_e",
+            "é<|end|>ü|user|>ß <",
+        ];
+        let char_ends = |r: &str| {
+            (0..=r.len())
+                .filter(|&i| r.is_char_boundary(i))
+                .collect::<Vec<_>>()
+        };
+        for reply in replies {
+            let mut whole = reply.to_string();
+            strip_control_token_artifacts(&mut whole);
+            for &a in &char_ends(reply) {
+                for &b in char_ends(reply).iter().filter(|&&b| b >= a) {
+                    let mut out = String::new();
+                    let mut tail = String::new();
+                    for piece in [&reply[..a], &reply[a..b], &reply[b..]] {
+                        tail.push_str(piece);
+                        let held = control_marker_start_len(&tail);
+                        let kept = tail.split_off(tail.len() - held);
+                        strip_control_token_artifacts(&mut tail);
+                        out.push_str(&tail);
+                        tail = kept;
+                    }
+                    strip_control_token_artifacts(&mut tail);
+                    out.push_str(&tail);
+                    assert_eq!(out, whole, "{reply:?} split at {a} and {b}");
+                }
+            }
+        }
+    }
 
     /// The reported spellings, including the transposed one that no
     /// prefix-based trim can catch because `<|im_end>` differs from

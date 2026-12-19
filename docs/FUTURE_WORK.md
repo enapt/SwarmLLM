@@ -10719,31 +10719,6 @@ image-encode refusal stays silent.
 
 ### API surface
 
-#### #623 — A streamed reply is not scrubbed of a control marker its template's stops do not name
-`P3` · inference/api · open — 2026-12-18 · found fixing a field report's Phi-4-mini `|im_end|>` (#621, item 18)
-
-`inference::strip_control_token_artifacts` cleans an UNSTREAMED reply of a known marker in any spelling (now also one
-that lost its `<`). A streamed reply never ran it: a stream ends at the template's stops and the worker's end-of-turn
-ids, and holds back only a stop's leading pieces (`partial_stop_len`), so a marker the template does not name —
-`<|im_end|>` from a model whose template is not ChatML, the case the scrubber was written for — streams as text. Not
-built now because the report's leak does not reproduce on v0.3.351 (the only holder in reach answers clean), so a
-streamed fix could not be shown to fire. Scope when it is: hold back a span from `<|` (or a lone `|` followed by a
-known name) until it is known not to be a marker, in `StreamingToolText`, the buffer all four paths share; the same
-names and spellings as the unstreamed scrubber, one list. Prior art: none scrubs (llama.cpp, vLLM, Ollama print what
-the model wrote); the scrubber is ours, for model files whose template disagrees with their weights.
-
-#### #626 — The split stream sends a finish chunk after its error frame
-`P4` · api · open — 2026-12-18 · from the v0.3.352 pre-release review (pre-existing shape, newly reached by #595)
-
-`split_stream_response` (`api/openai/streaming.rs`) sets `finish = "error"` when its flush refuses a call outside the
-`tool_choice` (`Flushed::Refused`, #595) or a failure is recorded before any token, then still sends
-`StreamEvent::Finish { reason: "error" }` and `Done` after the error frame; the router path ends on the frame (#595,
-`break`), as § "A stream that fails must say so" asks. Before the first word `hold_the_head` answers the failure as
-HTTP, so only a refusal AFTER streamed prose reaches a client as frame + `finish_reason: "error"`. Fix: a
-`said_it_failed` flag set where the frame goes out, skipping the finish (a worker's own `"error"` finish sends no frame,
-so it must keep its chunk — never key it on `finish == "error"`). Built and reverted 12-18 for want of a test that
-streams prose then a refused call on this path (needs a worker fixture that streams); write that test first.
-
 #### #624 — Concurrent requests to one remote holder wait end to end
 `P4` · scheduling · **built 2026-12-19**, residual: the across-computer measurement · from a field report's measurements (2026-12-12, v0.3.341)
 
@@ -12148,7 +12123,27 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-19** (#625, #627, #628, #630)
+**Closed 2026-12-19** (#623, #625, #626, #627, #628, #630)
+- #623 — `P3` · inference/api — **A streamed reply was not scrubbed of a control marker its template's stops do not
+  name — CLOSED 2026-12-19.** `strip_control_token_artifacts` cleaned only the unstreamed reply; a stream ends at its
+  template's stops, so another family's marker (`<|im_end|>` from a model whose template is not ChatML; Phi-4-mini's
+  `|im_end|>`, field report 2026-12-18) streamed as text. Now `StreamingToolText::scrubbed` — the buffer all four
+  paths share — runs every piece through the same scrubber as it enters, after the harmony rewrite, keeping back the
+  tail `inference::control_marker_start_len` names (a walk that follows the scrubber's own steps, so it splits only
+  where the scrubber starts afresh: in `<|end|>|user|>` its terminator run takes the second marker's `|`). Shown on
+  a worker fixture that streams scripted pieces (`ModelProcessPool::test_stream_next_generate`), the field leak not
+  reproducing on a live holder: `a_streamed_reply_is_scrubbed_of_a_marker_its_stops_do_not_name` (split stream) and
+  new cases in `streamed_and_unstreamed_replies_strip_the_same_scratchpad`, both red before;
+  `a_reply_scrubbed_in_pieces_is_the_reply_scrubbed_whole` checks every pair of split points. Cost: a piece ending on
+  `<`, a lone `|` or a known name's start waits one piece. Prior art: none scrubs (llama.cpp, vLLM, Ollama).
+  → `docs/invariants/api-surfaces.md` § "A streamed reply is scrubbed of control markers".
+- #626 — `P4` · api — **The split stream sent a finish chunk after its failure frame — CLOSED 2026-12-19.**
+  `split_stream_response` set `finish = "error"` where its flush refused a call outside the `tool_choice` (#595) or a
+  failure was recorded before any token, then still sent `finish_reason: "error"` after the frame. Now a
+  `said_it_failed` flag, set only where the frame goes out, skips the finish — the router path's shape, and vLLM's
+  (`data: {"error": …}`, then `[DONE]`); a worker's own `"error"` finish, which sends no frame, keeps its chunk.
+  Test `a_split_stream_that_refuses_a_call_after_its_prose_sends_no_finish_after_the_failure` (red before), on the
+  same streaming fixture.
 - #625 — `P2` · placement — **A holder's restart made its peers fetch its parts, and give them back when it returned —
   CLOSED 2026-12-19 (field-checked).** Built 2026-12-18: a holder that left within `HOLDER_MAY_RETURN_WITHIN` (10 min,
   Ceph's `mon_osd_down_out_interval`, HDFS's dead-node interval) still counts as a copy in the download pass's
@@ -12263,7 +12258,7 @@ grep `^| N |`).
   v0.3.341: a marker that lost its `<`, which the scrubber passed (it acted only on `<|`). It now removes a known
   name's whole `|name|>` (`strip_control_token_artifacts`). Where the `<` went is UNDETERMINED: the same request on
   v0.3.351, served by the only holder in reach, answers `OK` with and without the system prompt, and the model's own
-  template renders the turn cleanly. A streamed reply is not scrubbed at all — #623. (20) A call cut short by
+  template renders the turn cleanly. A streamed reply was not scrubbed at all — #623, closed 2026-12-19. (20) A call cut short by
   `max_tokens` came back as the reply's text (`<tool_call>\n{"name": "f",`, `{"tool_calls": [{"name"`) with
   `finish_reason: "length"`: the content now ends where a recognisable call began — a framed marker, or a JSON object
   whose first key is a call's (`tool_parse::cut_call_starts_at`; `CutShort` REQUIRED by both stream flushes, the
