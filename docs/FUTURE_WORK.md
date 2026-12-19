@@ -1428,29 +1428,6 @@ cluster's makeup needs `CARRIER_PATIENCE`-like patience); near hops are still pr
 (consecutive ranges), CRUSH (placement by failure domain: here a cluster is the domain cover is counted
 in). Debate run `wf_290ccf2b-07c` (journal in the session's workflow transcripts).
 
-#### #640 — A card-range fetch test failed once in the full suite: prune shed a run's part below urgent pressure
-`P3` · placement / tests · **OPEN (residual: the product question below)** — 2026-12-19
-
-**The test FIXED 2026-12-19**: it reads the run after the extra holders join and draws again where the part left it.
-
-`coverage::card_ranges::manager_tests::a_run_part_is_fetched_only_a_band_below_where_prune_lets_it_go` failed once
-in the release counts run on `01fce49fd` (`~/swarmllm-gate/v0.3.355-alpha-counts.log`, `cargo dev-test`, the whole
-lib in parallel) at its FIXTURE assertion `!would_shed_copy(&part, &holders, 0.94, &[])` — "prune keeps the run's
-part below urgent pressure". The same code passed the whole lib three other times that night, 60 of 60 runs of the
-test alone and 20 of 20 runs of `model::auto_manage` in parallel. The fixture draws this node's identity at random
-(`fleet`, rendezvous ranks; it already redraws where no id ranks above, gotcha #1103), and the run is planned again
-after two more holders join (`forget_card_ranges`). So either an identity exists for which the re-planned run no
-longer holds the part, a fixture fault, or prune really gives back a card's run part below 0.95 for some ids, which
-would be #620's churn again on a real computer. Not caused by the night's changes (none touches `auto_manage`).
-**Reproduced the same night (an uncommitted in-process loop of the test's steps): 3 of 3,000 fixtures failed**, all
-one shape: this node's run was `[3, 4, 5]` before the two extra holders of part 3 joined and `[0, 1, 2]` after
-(three identities, two whole holders), so the part was off the run and prune shed the copy ranked last of four, as
-designed. The FIXTURE is at fault: it takes the run before the holders join and never registers this node as
-holding its run, so no incumbency applies and the window may move to layers on fewer holders (gotchas #1103/#1120's
-random-identity family). Fix: take the run after the holders join and redraw where the part left it. Open product
-question, to check with the fix: does a node that HOLDS its run keep it when processors pick up one of its parts?
-**Prior art**: none needed; a reproduction.
-
 #### #639 — A new conversation sharing a long opening re-reads it on a Qwen 3.5 split; each turn copies the whole prompt again
 `P2` · prompt cache / agents · **OPEN (residual)** — 2026-12-19
 
@@ -12354,7 +12331,17 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-19** (#623, #625, #626, #627, #628, #630, #631, #632, #634, #635, #636)
+**Closed 2026-12-19** (#623, #625, #626, #627, #628, #630, #631, #632, #634, #635, #636, #640)
+- #640 — `P3` · placement / tests — **A card-range fetch test failed once in the full suite: a test setup
+  fault, fixed (2026-12-19).** `a_run_part_is_fetched_only_a_band_below_where_prune_lets_it_go` failed its own
+  setup check (`!would_shed_copy(.., 0.94, ..)`) once in the release counts run on `01fce49fd`; an in-process loop
+  of its steps failed 3 of 3,000, each time this node's run moving `[3, 4, 5]` → `[0, 1, 2]` once two more
+  holders of part 3 joined — the fixture never registers this node as holding its run, so it is planned as a
+  card holding nothing, which takes the weakest window. Fixed in `86eb9e941`: the test reads the run after they
+  join and draws again (gotchas #1103/#1120's random-identity family). The product question it raised is
+  answered NO-CHURN from the code: a card holding at least half its width is SETTLED (`plan_card_ranges`,
+  `settled = 2 * longest_held_run >= width`) and stays where it holds most before any shortfall term, and other
+  machines' holdings never enter its own `has`, so processors fetching one of its parts do not move it.
 - #636 — `P2` · split speed — **A tree of the split guess head's guesses on prose: built, measured level,
   dropped (2026-12-19).** Qwen3.8-27B TH `[0,21)` → AU `[21,62)` → TH `[62,64)` guesses with the split guess
   head alone (~1.6 words a ~340-430 ms round on prose). The head's chain became a tree's trunk and each
