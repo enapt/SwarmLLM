@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #630**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #631**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -4432,6 +4432,24 @@ connection outlives 62 min (`circuit_lives.py`). Prior art: go-libp2p's AutoRela
 identify-push, which is how they reach the DHT; libp2p relay v2 reservations last 1 h by default.
 
 ### Speed on one computer
+
+#### #630 — A carrier elected for a model the use rule has cooled says it is fetching parts it never asks for
+`P4` · storage, diagnosability · **OPEN** — 2026-12-19 · related: #231, #572, #452, #533
+
+**Seen on v0.3.353** (Proxmox, 12-19 02:47-02:55Z, disk pressure 0.95): `DIAG: the computers holding this model
+cannot run it — fetching parts of it to carry it (#231) model=gpt-oss-20b-q4-k-m parts=1` every minute for 8 minutes,
+with no `requesting shard download`, no room line and no "storage is full" line after it; it stopped when a new holder
+came online. **Why** (read in the code, not reproduced at debug): carrying was wanted for the model's popularity
+outside the swarm (`coverage::carrying_wanted`, #572), while prune's use rule had COOLED it ("nobody ran it lately",
+`unused::Verdict::Cooled`). `copy_kept_because` answers a cooled model before any carry rule
+(`cooled_copy_kept_because` keeps only a copy HELD here; `popular_models_last_copy_kept_because` only a part nobody
+else holds), so `fetch_passes_over` is true and both `first_part_wanting_room` and `select_within_budget` skip the part
+at `debug!`. The two rules agree in effect — the use rule's "a model the swarm tried and nobody ran is not fetched"
+wins — so nothing is lost but the line, which reads as a fetch that never happens.
+**Next**: say it once where it is decided — log the carry DIAG only for parts `fetch_passes_over` lets through, or name
+the use verdict beside it ("elected to carry, but nobody here ran it lately"). Check first whether coverage should stop
+electing a carrier for a cooled model at all (the election is rendezvous over every computer; the verdict reads this
+owner's use, #389 (a), so it cannot join the election as it stands).
 
 #### #629 — A sampled reply checks one guess a place, where a check of several costs the same
 `P2` · perf-local, model-independent · **OPEN** — 2026-12-19 · related: #628 (coupled noise), #134 (draft trees)
