@@ -3596,6 +3596,25 @@ holder-set) counter of the first class only, with hysteresis — never a continu
 
 ### Network and transport
 
+#### #631 — A computer gave back a model's parts as unused, and a new placement fetched them back minutes later
+`P3` · auto-manage / placement · open — 2026-12-19 · from #625's field check on v0.3.353 (Proxmox, 04:40-06:00Z) · related: #620, #625, #537, #532
+
+Proxmox (96842635) gave back four parts of `qwen-qwen3.6-35b-a3b-q4-k-m` at 04:50:55Z — 35, 37, 38, 39, `Giving back a
+part of a model nobody runs (#389, #452)`, `holders=4`, `copies_stay=true` (the cooled rule: two copies stay
+elsewhere) — and from 04:56:24Z fetched parts 33-39 for a card-range placement (`asks_room=Some(Placed)`,
+`holders=3`, the last at 05:03:46 `holders=2`): four of the seven were the parts just given back, ~0.5 GB each. The
+35B's card-range plan moved between its 04:38:27 line and its 04:56:24 one: Proxmox `12-13(processor)` →
+`33-40(processor)`, 9594e1ff (IT) `33-40(processor)` → `15-19(processor)`; AU's `13-33` and 99aafc41's `0-14` stayed.
+Prune shed 33-40's parts while Proxmox was planned for 12-13, then the plan handed it 33-40. Not #625: this computer
+(225e6fe7) is in no 35B plan and holds only its manifest, and the plan held through its 17 restarts in the window.
+**Cause UNDETERMINED**: the window held the README campaign's 27B requests (04:47-04:55Z), which loaded 27B layers on
+9594e1ff (`ranges [[62, 64], [21, 30]]`) — a request's load moving a peer's planned run is the hypothesis to test
+(`carry_layers` counts a machine by max(loaded layers, PUBLISHED room); what lowered 9594e1ff's share is not in
+Proxmox's log). Next: read 9594e1ff's advertised room / loaded layers over 04:38-04:56 (the registry's capability
+gossip), and whether prune's cooled give-back asked whether the PLAN might hand the part back (#537's `RoomTaken`).
+Prior art to read first: Ceph's balancer moves PGs only past a deviation threshold (`upmap_max_deviation`), HDFS's
+balancer only past `threshold` percent — a placement that follows every transient change moves data for nothing.
+
 #### #620 — Every holder over the target gave its copy back at once, and the part was fetched again
 `P2` · auto-manage / storage · **BUILT on main 2026-12-17** — field check: a day of Proxmox's log on the release shows
 no `Pruning over-replicated shard` followed by a fetch of the same part · related: #452, #286, gotcha #795
@@ -10725,37 +10744,6 @@ HTTP, so only a refusal AFTER streamed prose reaches a client as frame + `finish
 so it must keep its chunk — never key it on `finish == "error"`). Built and reverted 12-18 for want of a test that
 streams prose then a refused call on this path (needs a worker fixture that streams); write that test first.
 
-#### #625 — A holder's restart makes its peers fetch its parts, and give them back when it returns
-`P2` · placement · **BUILT 2026-12-18** (download pass; field check after the next release's auto-update) · from the .351 field check (Proxmox, #620's residual)
-
-A computer's parts leave every peer's holder count the moment it disconnects (`remove_peer_from_all_shards`,
-`network/manager/connections.rs`), so a restart of a few minutes reads as a part short of copies: Proxmox, on .351 with
-both #620 fixes on, fetched the 27B's parts 6 and 7 at `holders=1 … asks_room=Some(Scarce)` 25 s after this node
-(225e6fe7) disconnected, and gave them back at `holders=3`/`4` within a minute of its return — three cycles on
-2026-12-18 (01:14-01:59, 03:34-03:38, 03:48-03:53 out; fetches 01:18, 03:34-03:36, 03:48-03:49; prunes 02:00, 03:39,
-03:54), ~350 MB a part each time, and none while it stayed connected (02:25-03:34, 03:54-07:57: blips of ≤ 8 s
-cycled nothing). The outages were this node's own gate, deploy and rig restarts — and every release's auto-update
-restarts every node within minutes, so the shape is fleet-wide once a release lands. Not #620's rank rule failing: one
-of three holders sheds, as designed. Prior art: HDFS declares a datanode dead (and re-replicates its blocks) only after
-~10.5 min without heartbeats (`2 × dfs.namenode.heartbeat.recheck-interval + 10 × dfs.heartbeat.interval`); Ceph marks
-a down OSD "out" — and rebalances — only after `mon_osd_down_out_interval` (600 s). Both keep a restart from moving data.
-Scope: a departed holder still counts toward a part's copies for a grace (~10 min) in the download pass's
-replication questions only (scarce, below the target, the ring) — never in routing, which must not send work to it;
-a HOLE (no holder left) waits too, as Ceph's degraded state does, unless nobody else holds the part anywhere it was
-ever seen. Measure: the same field check after the next release's auto-update — fetches at `holders=1` of parts the
-restarting node holds, before and after. Found by a root-cause pass that named the flapping peer by address; it was us.
-**Built 2026-12-18**: the registry remembers WHICH holder left each part (`holders_left`, was only when) and answers
-`ModelRegistry::holders_away_within(part, window)` — left within the window and holding it again by no record since (a
-reconnected peer holds nothing until its next parts list, gotcha #731). The download pass (`scoring::gather_candidates`)
-adds them to `holder_count` for `HOLDER_MAY_RETURN_WITHIN` (10 min, the window the registry already used to word a gap,
-Ceph's figure) — only beside a LIVE holder or fetch, so scarce / below-target read a restarting holder as a copy while
-a part with no live source stays a hole fetched from the origin (`holder_count` 0 is what sends a fetch there; a review
-caught the first cut sending it to ask peers nobody could answer). Routing and prune still count live holders only
-(prune counting it would shed the last LIVE copy). Tests `a_holder_that_left_is_away_until_it_holds_the_part_again`
-(registry), `a_holder_that_just_disconnected_still_counts_as_a_copy` (download pass). A/B `SWARMLLM_HOLDERS_AWAY=0`.
-Not covered: carrying, near chains and card runs re-plan from the machines in scope, and a departed machine leaves
-scope at once — a 10-min grace there is the residual, if the field check shows those fetching on a restart.
-
 #### #624 — Concurrent requests to one remote holder wait end to end
 `P4` · scheduling · **built 2026-12-19**, residual: the across-computer measurement · from a field report's measurements (2026-12-12, v0.3.341)
 
@@ -12160,7 +12148,16 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-19** (#627, #628, #630)
+**Closed 2026-12-19** (#625, #627, #628, #630)
+- #625 — `P2` · placement — **A holder's restart made its peers fetch its parts, and give them back when it returned —
+  CLOSED 2026-12-19 (field-checked).** Built 2026-12-18: a holder that left within `HOLDER_MAY_RETURN_WITHIN` (10 min,
+  Ceph's `mon_osd_down_out_interval`, HDFS's dead-node interval) still counts as a copy in the download pass's
+  replication questions (`ModelRegistry::holders_away_within`, `scoring::gather_candidates`), never in routing or
+  prune. **Field check on v0.3.353** (Proxmox's journal 04:40-06:00Z, this computer restarted 17 times by the README
+  campaign): no fetch at `holders=1`, no `Scarce`; on .351 the same restarts drew `holders=1 … asks_room=Some(Scarce)`
+  fetches 25 s after each disconnect, given back within a minute of the return (three cycles, ~350 MB a part). The
+  residual it named — carrying, near chains and card runs re-planning from the machines in scope — did not show: the
+  window's only fetches were a card-range plan moving for another reason (#631). A/B `SWARMLLM_HOLDERS_AWAY=0`.
 - #630 — `P4` · storage, diagnosability — **A carrier elected for a model the use rule has cooled said it was fetching
   parts it never asked for — CLOSED 2026-12-19.** Seen on v0.3.353 (Proxmox, 02:47-02:55Z): the carry line (#231) for
   gpt-oss-20b every minute for 8 minutes with no fetch after it. Carrying was wanted for the model's popularity outside
