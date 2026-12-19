@@ -1,5 +1,52 @@
 # Changelog
 
+## [0.3.353-alpha] — 2026-12-19
+
+**Mixture-of-experts models read prompts about 3.7 times faster on a graphics card.** Qwen3-30B-A3B, split between
+an 8 GB laptop card and its processor, read the release check's 1,790-token prompt at about 280 tokens a second. It
+now reads it at about 1,050, and the first word of the reply comes after 1.7 s instead of 6.8 s. A 7,863-token
+prompt reads about 4 times faster (31.2 s → 7.8 s of prompt forwards). A prompt's experts now go to llama.cpp's
+int8 tensor-core kernel (MMQ), grouped by expert on the card the way llama.cpp runs such a layer, where before they
+were sorted and cut into 512-token pieces of a slower kernel. A processor-held layer's experts cross to the card
+while the card is still busy with the projection before them. Writing speed is unchanged, and replies stay
+llama.cpp's: teacher-forced through llama.cpp, 159 and 160 of 160 tokens rank first.
+`SWARMLLM_MOE_CARD_PROMPT=wmma` restores the old kernel. (`b858c8757`, #138)
+
+**A reply that copies text writes up to 1.6 times faster on a graphics card.** A model on this computer's card
+checks its guesses in one forward. It then copied each checked position's scores back from the card one position at
+a time: 1.6 ms a position, so a 33-position check took 130 ms. Each check is now answered at once. A greedy reply's
+choices are made on the card, and a sampled reply's top 40 are ranked there and drawn on the processor, the same
+draw, seed included. With checks this cheap, a copied run is checked as far back as its match goes, up to 32
+positions. Qwen2.5-Coder-7B on an RTX 3070 laptop card copying a file back: 3.43-3.50 s before, 2.07-2.17 s now
+(204 → 338 tokens a second), the same reply. `SWARMLLM_LOCAL_CHECK_ROWS=each` and `SWARMLLM_LOCAL_COPY_LEAD=0`
+restore the old behaviour. (`cb9f5437c`, #627)
+
+**Replies at a temperature write up to 19% faster on one computer.** A chat client asks for sampled replies:
+0.7 by default on the OpenAI surface, 1.0 on the Anthropic one that Claude Code uses. Before, a local guesser
+guessed its single likeliest word while the check drew the reply's word at random. The guess was then kept only as
+often as the model happened to draw that word. The check and the guessers now share one source of random numbers,
+keyed by each word's place in the reply. A guesser close to the model then draws the same word, and the guess is
+kept. Each side still draws an exact sample of its own distribution, so a reply is drawn from exactly the same
+chances as before. This is how a split across computers has drawn since September (Daliri et al., arXiv 2408.07978). Measured on an RTX
+3070 laptop card at temperature 1.0:
+- Qwen2.5-Coder-7B with its 0.5B helper: a story 82.2 against 72.8 tokens a second, a code review 88.6 against
+  73.6; 61.6% of the helper's guesses kept against 54.0%. At 0.7, 6-12% faster. Asked through `/v1/messages` with
+  Claude Code's own defaults (temperature 1.0, top p 0.9, top k 40): an explanation 90.6 against 76.0 tokens a
+  second, a story 82.8 against 74.1.
+- Qwen2.5-14B split between the card and the processor: the card's stand-in kept 63.3% against 52.4%.
+- Qwen3.5-4B's own guess head: 60.6% kept against 53.8%, about 4% faster.
+- On a computer with no graphics card, Qwen2.5-3B with its 0.5B helper: 62.1% kept against 52.1%, 19.8 against
+  18.9 tokens a second.
+A request with a `seed` or a JSON grammar draws as before. `SWARMLLM_LOCAL_COUPLING=0` restores the old behaviour.
+(`6fc086577`, `7d28aa361`, #628)
+
+**A long prompt on a model split between the card and the processor no longer runs the card out of memory.** A
+long prompt is read in chunks as wide as the card has room for, but the first chunk also allocates the request's
+whole reservation, which the chunk's size left out. An 8K-token prompt read after a short one was cut 2,304 tokens
+wide beside 768 MB of cache, the card ran past its memory into the system's, and one forward took 12.4 s instead of
+~0.9. Each chunk is now sized beside what its forward really allocates: Qwen3-30B-A3B's 8K-token reply in 14.0-14.5 s
+against 15.3-15.9, the same reply. `SWARMLLM_PROMPT_CHUNK_CACHE=kept` restores the old sizing. (`7a2ded719`)
+
 ## [0.3.352-alpha] — 2026-12-18
 
 **A computer chosen to fetch the missing parts of a model can now make the room it was chosen for.** When the
