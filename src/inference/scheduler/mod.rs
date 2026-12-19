@@ -3503,20 +3503,50 @@ fn local_can_hold_every_layer(
 /// its offer alone calls for the cut: the fresh worker fills the card to its
 /// budget whatever the room, so a plan using it left the drafter none there
 /// (#275 (4)). A node with no card is offered no such split.
+///
+/// Beside a drafter already LIVE ([`GuestIs::Live`],
+/// `ModelProcessPool::max_hostable_layers_beside_live_guest`) a `room` of 0 is
+/// a cut too — "keep the layers held, add none" — where beside one still to
+/// load it means the drafter does not fit at all and nothing is cut.
 fn leaving_room_here(
     candidates: &[NodeCandidate],
     local: usize,
     room: u32,
+    guest: GuestIs,
 ) -> Option<Vec<NodeCandidate>> {
     let now = candidates[local].max_hostable_layers;
     let fresh_run = candidates[local].fresh_run_layers;
-    if room == 0 || (now.is_some_and(|k| k <= room) && fresh_run.is_none()) {
+    if (room == 0 && guest == GuestIs::ToLoad)
+        || (now.is_some_and(|k| k <= room) && fresh_run.is_none())
+    {
         return None;
     }
     let mut cut = candidates.to_vec();
     cut[local].max_hostable_layers = Some(now.map_or(room, |k| k.min(room)));
     cut[local].fresh_run_layers = None;
     Some(cut)
+}
+
+/// Whether the drafter a cut leaves room for is still to load or already live
+/// beside this node's layers ([`leaving_room_here`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GuestIs {
+    /// Loads after this plan's layers: its room is what it will find free.
+    ToLoad,
+    /// Already serving in the memory the layers are planned in: its room is
+    /// the memory it holds, and the target adds only what fits beside it.
+    Live,
+}
+
+/// `SWARMLLM_LIVE_DRAFTER_ROOM=0` makes no cut beside a drafter already live
+/// (`ModelProcessPool::max_hostable_layers_beside_live_guest`) — the rule
+/// before 2026-12-19, where a live drafter's memory counted as the target's
+/// room — for an A/B inside one binary. Read once.
+fn live_drafter_room() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SWARMLLM_LIVE_DRAFTER_ROOM").map_or(true, |v| v.trim() != "0")
+    })
 }
 
 /// Does the planner first try a plan that leaves this node's drafter room
@@ -8096,7 +8126,7 @@ impl PipelineScheduler {
                 .shared_state
                 .model_process_pool
                 .max_hostable_layers_beside_bytes(model_id, requester, mb)?;
-            let cut = leaving_room_here(candidates, local, room)?;
+            let cut = leaving_room_here(candidates, local, room, GuestIs::ToLoad)?;
             tracing::debug!(
                 model = %model_id,
                 block_drafter_mb = mb,
@@ -8106,6 +8136,34 @@ impl PipelineScheduler {
             );
             return Some(cut);
         };
+        // A drafter already live where this node's layers are planned keeps
+        // its memory: the room beside it, no reclaim, and a zero is a cut
+        // (`max_hostable_layers_beside_live_guest`). Without it no cut was made
+        // ("its memory is charged") while the target's own bound counted the
+        // idle drafter as room, so a plain plan took the drafter's card at the
+        // drafter's yield (gotcha #1340).
+        if live_drafter_room() {
+            if let Some(room) = self
+                .shared_state
+                .model_process_pool
+                .max_hostable_layers_beside_live_guest(
+                    model_id,
+                    requester,
+                    &drafter.model_id,
+                    drafter.layer_range,
+                )
+            {
+                let cut = leaving_room_here(candidates, local, room, GuestIs::Live)?;
+                tracing::debug!(
+                    model = %model_id,
+                    drafter = %drafter.model_id,
+                    room_for = ?cut[local].max_hostable_layers,
+                    room_without_it = ?candidates[local].max_hostable_layers,
+                    "Leaving the live drafter its memory beside this node's layers"
+                );
+                return Some(cut);
+            }
+        }
         // Room for THIS request's drafter cache, as its spawn will be charged
         // (#275): the prompt and a whole reply quantum — the reply's budget is
         // not known here, so never less than the spawn takes. A plan with no
@@ -8140,7 +8198,7 @@ impl PipelineScheduler {
                 Some(block_room) => room.min(block_room),
                 None => room,
             };
-        let cut = leaving_room_here(candidates, local, room)?;
+        let cut = leaving_room_here(candidates, local, room, GuestIs::ToLoad)?;
         tracing::debug!(
             model = %model_id,
             drafter = %drafter.model_id,

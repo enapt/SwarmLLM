@@ -9906,7 +9906,9 @@ fn the_drafters_room_is_only_taken_from_what_the_peers_offer() {
         let mut peer = simple_candidate(2, vec![(0, 48)]);
         peer.max_hostable_layers = Some(offered);
         let uncut = [here.clone(), peer];
-        let cut = cut_room.map(|room| super::leaving_room_here(&uncut, 0, room).expect("a cut"));
+        let cut = cut_room.map(|room| {
+            super::leaving_room_here(&uncut, 0, room, super::GuestIs::ToLoad).expect("a cut")
+        });
         scheduler
             .greedy_assign_beside(
                 cut.as_deref(),
@@ -9956,7 +9958,7 @@ fn a_fresh_card_split_gives_way_to_the_drafters_room() {
         vec![here, peer]
     };
     let cut_to = |c: &[NodeCandidate], room: u32| {
-        super::leaving_room_here(c, 0, room).map(|cut| {
+        super::leaving_room_here(c, 0, room, super::GuestIs::ToLoad).map(|cut| {
             assert_eq!(
                 (cut[1].max_hostable_layers, cut[1].fresh_run_layers),
                 (Some(40), Some(48)),
@@ -10044,7 +10046,7 @@ fn a_plain_plan_leaving_the_drafter_no_room_is_priced_at_its_own_guessers_yield(
         let mut far = guessing(simple_candidate(4, vec![(26, 48)]), flow_only, without);
         far.latency_ms = 130;
         let uncut = vec![here, third, far];
-        let cut = super::leaving_room_here(&uncut, 0, 25).expect("a cut");
+        let cut = super::leaving_room_here(&uncut, 0, 25, super::GuestIs::ToLoad).expect("a cut");
         super::the_plan_beside_the_drafter(
             room_plan.clone(),
             Some(plain_plan.clone()),
@@ -10114,7 +10116,7 @@ fn a_plan_leaving_the_drafter_room_runs_only_where_it_is_the_cheaper() {
     let plain_plan = vec![segment(1, (0, 26)), segment(4, (26, 48))];
     let choose = |third_ms: u32, far_from: u32, plain: &[PipelineSegment]| {
         let uncut = fleet(third_ms, far_from);
-        let cut = super::leaving_room_here(&uncut, 0, 25).expect("a cut");
+        let cut = super::leaving_room_here(&uncut, 0, 25, super::GuestIs::ToLoad).expect("a cut");
         super::the_plan_beside_the_drafter(
             room_plan.clone(),
             Some(plain.to_vec()),
@@ -10219,7 +10221,7 @@ fn a_room_choice_hands_on_the_candidates_that_priced_its_plan() {
     };
     for third_ms in [263, 1] {
         let uncut = fleet(third_ms);
-        let cut = super::leaving_room_here(&uncut, 0, 25).expect("a cut");
+        let cut = super::leaving_room_here(&uncut, 0, 25, super::GuestIs::ToLoad).expect("a cut");
         let chosen = super::the_plan_beside_the_drafter(
             room_plan.clone(),
             Some(plain_plan.clone()),
@@ -10295,7 +10297,7 @@ fn a_flow_yield_is_credited_only_to_a_plan_whose_every_segment_runs_on_its_card(
     let choose = |far_card: Option<u32>, only_in_a_flow: bool| {
         let uncut = fleet(far_card, only_in_a_flow);
         // Room for the drafter beside 10 layers here, as on 12-16.
-        let cut = super::leaving_room_here(&uncut, 0, 10).expect("a cut");
+        let cut = super::leaving_room_here(&uncut, 0, 10, super::GuestIs::ToLoad).expect("a cut");
         super::the_plan_beside_the_drafter(
             room_plan.clone(),
             Some(plain_plan.clone()),
@@ -11905,6 +11907,80 @@ fn a_route_preview_moves_no_exploration_of_the_arm_without_the_drafter() {
         YieldPrior::None,
         "a model that leaves no drafter room is not asked"
     );
+}
+
+/// Beside a drafter already LIVE on this node's card, a room of zero is a
+/// cut — "keep the layers held" — and the plain plan that grows past it is
+/// priced at the yield measured without the drafter, so the room's plan keeps
+/// the drafter's card. 2026-12-19 on the real link (`real_link_ab354f`, Qwen2.5
+/// 14B beside its 1.5B drafter): no cut was made while the drafter was live,
+/// this node's bound counted the idle drafter's card as room (25 layers), and
+/// an explored request grew `[0,8)` to `[0,26)` at the DRAFTER's yield — the
+/// drafter's card went with it and no later reply flowed. Beside a drafter
+/// still to load, zero still means "it does not fit" and nothing is cut.
+/// Fails with the `GuestIs::Live` arm taken out of `leaving_room_here` (no
+/// cut, so no room choice at all).
+#[test]
+fn a_live_drafter_keeps_its_room_and_a_plain_plan_past_it_is_priced_without_it() {
+    use super::{BesideTheDrafter, GuestIs, YieldsWithoutTheDrafter};
+    let local = NodeId([1; 32]);
+    let guessing = |mut c: NodeCandidate| {
+        c.has_gpu = true;
+        c.est_tokens_per_sec = 56.0;
+        c.processor_tokens_per_sec = 20.0;
+        c.split_tokens_per_round = Some(2.19);
+        c.split_tokens_per_round_far_tail = Some(3.9);
+        c.split_tokens_per_round_far_head = c.split_tokens_per_round;
+        c.split_tokens_per_round_far_head_far_tail = c.split_tokens_per_round_far_tail;
+        c.yields_without_the_drafter = YieldsWithoutTheDrafter::default();
+        c
+    };
+    let mut here = guessing(simple_candidate(1, vec![(0, 26)]));
+    here.latency_ms = 0;
+    here.held_ranges = vec![crate::inference::process_pool::HeldRange {
+        range: (0, 8),
+        releasable_layers: 8,
+        serves_slices: false,
+    }];
+    // The bound as gathered: the idle drafter's card counted as room.
+    here.max_hostable_layers = Some(25);
+    here.fresh_run_layers = Some(48);
+    let mut far = guessing(simple_candidate(4, vec![(8, 48)]));
+    far.est_tokens_per_sec = 45.0;
+    far.latency_ms = 300;
+    let uncut = vec![here, far];
+
+    assert!(
+        super::leaving_room_here(&uncut, 0, 0, GuestIs::ToLoad).is_none(),
+        "beside a drafter still to load, no room means it does not fit: no cut"
+    );
+    let cut = super::leaving_room_here(&uncut, 0, 0, GuestIs::Live).expect("a cut");
+    assert_eq!(cut[0].max_hostable_layers, Some(0), "keep what is held");
+    assert_eq!(
+        cut[0].fresh_run_layers, None,
+        "a fresh run would fill the card"
+    );
+
+    let room_plan = vec![segment(1, (0, 8)), segment(4, (8, 48))];
+    let plain_plan = vec![segment(1, (0, 26)), segment(4, (26, 48))];
+    match super::the_plan_beside_the_drafter(
+        room_plan,
+        Some(plain_plan),
+        &cut,
+        &uncut,
+        &local,
+        48,
+        Some(64),
+    ) {
+        BesideTheDrafter::Room {
+            plain_leaves_room, ..
+        } => assert_eq!(
+            plain_leaves_room,
+            Some(false),
+            "the plain plan's 18 new layers take the live drafter's room"
+        ),
+        other => panic!("the plain plan took the live drafter's card: {other:?}"),
+    }
 }
 
 /// The plain plan is tried only for a drafter that guesses ONLY in a flow:

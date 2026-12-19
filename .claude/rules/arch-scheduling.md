@@ -27,7 +27,7 @@ Plan with **`ModelProcessPool::max_hostable_layers_for_planning`** (+ `held_laye
 
 ## A split leaves room for the model that guesses for it (#275)
 
-Plan with the bound cut to leave the drafter room (**`PipelineScheduler::candidates_leaving_room_for_the_drafter`**), only where every peer is held to what it offers; choose the drafter through the one `engine_drafter::chosen`. A plain plan leaving it no room: the yield without it (`SplitGuesser`, A/B `SWARMLLM_YIELD_BY_GUESSER=0`), tried only for a flow-only drafter (`plain_plan_is_tried`; A/B `SWARMLLM_PLAIN_TRIAL=all`).
+Plan with the bound cut to leave the drafter room (**`PipelineScheduler::candidates_leaving_room_for_the_drafter`**), only where every peer is held to what it offers; choose the drafter through the one `engine_drafter::chosen`. A plain plan leaving it no room: the yield without it (`SplitGuesser`, A/B `SWARMLLM_YIELD_BY_GUESSER=0`), tried only for a flow-only drafter (`plain_plan_is_tried`; A/B `SWARMLLM_PLAIN_TRIAL=all`). A LIVE drafter keeps its memory (`max_hostable_layers_beside_live_guest`, `GuestIs::Live`; A/B `SWARMLLM_LIVE_DRAFTER_ROOM=0`).
 
 → `docs/invariants/scheduling.md` § "A split leaves room for the model that guesses for it"
 
@@ -157,7 +157,7 @@ Price a peer's whole-model vertex with no delegated figure by **`NodeCandidate::
 
 → `docs/invariants/scheduling.md` § "A reply is priced for no more passes than it may take"
 
-## A split is priced for the rounds it takes (2026-10-19, #3 (d))
+## A split is priced for the rounds it takes (#3 (d))
 
 **`NodeCandidate::rounds_entered` is the single answer to "how many rounds are a split segment's per-token costs charged for"**; only `PipelineExecutor::execute` counts rounds. A peer's `latency_ms`: once a pass (→ § "An unmeasured peer is charged one round trip a pass"). Bump `counted_as` where what a round counts changes. Figures are kept per tail AND head (#573): priced only via `parallax::priced_for_head`, recorded only via `SplitRounds::record_finished`, one switch `SplitHead::kept_apart` (A/B `SWARMLLM_YIELD_BY_HEAD=0`). A flow's yield (`yields_are_a_flows`) needs every segment all on its card (`runs_all_on_card`; A/B `SWARMLLM_YIELD_BY_PLACEMENT=0`). A peer's range short of the whole model is entered where this node's held range ends (`held_here_ends`; A/B `SWARMLLM_CUT_AT_HELD_HERE=0`).
 
@@ -345,7 +345,7 @@ A block drafter's tree needs `features::BLOCK_TREES` (bit 46) of every peer.
 
 → `docs/invariants/inference.md` § "A recurrent layer reads a tree from each row's parent's state" (**The coordinator half**)
 
-## A tree flows where trees are checked from the start (2026-10-22, #134 (b))
+## A tree flows where trees are checked from the start (#134 (b))
 
 **`pipeline::dsd_flow::flow_possible`** is the one answer to "may this reply's tree flow" (every peer advertises `features::DRAFT_TREE_FLOW`, bit 31). A far computer's own time: only `dsd_flow::believed_served_ms`. A recurrent target guesses only in a flow (`dsd_flow::flows_with_the_walk`); a flow of one that FAILED holds its run (`dsd_flow::run_key`) off the flow for 10 min (`note_recurrent_flow_failed`, read by `why_a_recurrent_flow_may_not_start`; A/B `SWARMLLM_FAILED_FLOW_HOLD=0`, #529). A refusal for ROOM halves the run's live rows first (`dsd_flow::note_flow_refused_for_room`, read off `error::refused_room_to_continue`; the hold only at `LIVE_LEAST`). A/B `SWARMLLM_FLOW_ROOM_CUT=0`, #530. A recurrent run keeps whichever of the flow and the n-gram loop WROTE faster on it (`dsd_flow::note_recurrent_pace` from both paths, `the_loop_takes_this_reply` asked LAST); a losing flow is re-tried after `flow_retried_after`; A/B `SWARMLLM_FLOW_BY_PACE=0`.
 
@@ -363,7 +363,7 @@ A block drafter's tree needs `features::BLOCK_TREES` (bit 46) of every peer.
 
 → `docs/invariants/scheduling.md` § "A chunk is as wide as it pays"
 
-## A chain its head will lead is priced as its head leading it (2026-10-18, #3 (a))
+## A chain its head will lead is priced as its head leading it (#3 (a))
 
 **`parallax::chain_is_led_by_its_head` is the single answer to "is this chain priced as led by its head"**; `chain_cost_terms` prices the same way.
 

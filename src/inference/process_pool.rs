@@ -9784,6 +9784,52 @@ impl ModelProcessPool {
         self.local_layers_leaving(model_id, false, requester, Some(guest_mb))
     }
 
+    /// [`Self::max_hostable_layers_beside_guest`] where the guest is already
+    /// LIVE, serving `guest_range` in the memory `model_id`'s layers are planned
+    /// in (the card, or system memory): the layers the target could add while
+    /// the guest keeps its memory — no reclaim counted, as a guest's own room
+    /// never counts one — and zero a real answer, "keep what is held". `None`
+    /// where the guest is not live there (that is the question
+    /// `max_hostable_layers_beside_guest` answers) or a figure cannot be read.
+    ///
+    /// Why: the target's own bound counts an IDLE guest's memory as room
+    /// ([`Self::idle_vram_reclaimable_mb`], [`Self::idle_ram_reclaimable_mb`]),
+    /// and a live guest got no cut ("its memory is charged"). So between two
+    /// replies a plain plan could take its own drafter's card and still be
+    /// priced at that drafter's yield; the growth's first rung then reclaims it
+    /// (`free_vram_for_admission`, as a plain plan intends — the split rung
+    /// alone keeps a drafter, `split_reclaim_eligible`). On the real link
+    /// (~300 ms, 2026-12-19, `real_link_ab354f`, Qwen2.5 14B beside its 1.5B
+    /// drafter) the fourth request, its load waived by the tails' exploration,
+    /// grew this node's share `[0,8)` → `[0,26)` against a bound of 25, the
+    /// drafter's card went to it, and every later reply lost its flowing tree
+    /// (gotcha #1340). Asked here, the room plan keeps the drafter's memory,
+    /// and a plain plan that takes it is priced at the yield measured without
+    /// the drafter (`scheduler::the_plan_beside_the_drafter`).
+    ///
+    /// Prior art: llama.cpp's server loads its draft model once beside the
+    /// target (`server-context.cpp`, `common_speculative_init_from_params`)
+    /// with its own placement (`-ngld`), and never trades it for the target's
+    /// layers while it serves; SpecExec (arXiv 2406.02532) gives the drafter
+    /// the card first. Taken: a live drafter keeps its memory unless the plan
+    /// that gives it up is priced as running without it.
+    pub fn max_hostable_layers_beside_live_guest(
+        &self,
+        model_id: &ModelId,
+        requester: Requester,
+        guest: &ModelId,
+        guest_range: (u32, u32),
+    ) -> Option<u32> {
+        let guest_worker = self
+            .live_worker(guest)
+            .filter(|h| h.serves_segment(guest_range, RunShape::Plain))?;
+        let on_gpu = self.planning_on_card(model_id, requester);
+        if guest_worker.holds_gpu_memory() != on_gpu {
+            return None;
+        }
+        self.local_layers_leaving(model_id, on_gpu, requester, Some(0))
+    }
+
     /// [`Self::max_hostable_layers_beside_guest`] for a guest that is not a
     /// model of its own but a file loaded INTO the worker of `model_id` — a
     /// block drafter beside a split's first segment (#481 (3)), `guest_mb` its
@@ -21083,6 +21129,46 @@ mod tests {
                 KvCharge::Typical,
             ),
             None
+        );
+    }
+
+    /// A drafter already live beside its target's worker keeps its memory in
+    /// the room beside it: the target's own bound counts the idle drafter as
+    /// room to reclaim, the room beside the live drafter does not (gotcha
+    /// #1340: a plain plan grew a 14B's share into its drafter's card, priced
+    /// at the drafter's yield). `None` where the drafter is not live, or not
+    /// in the memory the target is planned in.
+    #[tokio::test]
+    async fn a_live_drafter_keeps_its_memory_in_the_room_beside_it() {
+        let target = ModelId("qwen3-30b-a3b".into());
+        let drafter = ModelId("qwen3-1.7b-q8-0".into());
+        let range = (0, 28);
+        let p = ModelProcessPool::new(std::path::PathBuf::from("/tmp/swarmllm-beside-live-guest"));
+        p.set_ram_budget_mb(7_995);
+        p.test_cost_curve.insert(target.clone(), (300, 249));
+        p.test_footprint_inputs
+            .insert(drafter.clone(), qwen3_1_7b());
+        assert_eq!(
+            p.max_hostable_layers_beside_live_guest(
+                &target,
+                Requester::Swarm(None),
+                &drafter,
+                range
+            ),
+            None,
+            "no drafter live: the question is max_hostable_layers_beside_guest's"
+        );
+        cpu_worker_holding(&p, &target, (0, 8), 300 + 249 * 8).await;
+        cpu_worker_holding(&p, &drafter, range, 2_900).await;
+        let bound = p
+            .max_hostable_layers_for_planning(&target, Requester::Swarm(None))
+            .expect("a bound");
+        let beside = p
+            .max_hostable_layers_beside_live_guest(&target, Requester::Swarm(None), &drafter, range)
+            .expect("room beside the live drafter");
+        assert!(
+            beside + 2_900 / 249 <= bound,
+            "{beside} layers beside the live drafter, {bound} counting its idle memory as room"
         );
     }
 

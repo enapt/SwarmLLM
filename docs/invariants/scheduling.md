@@ -613,10 +613,39 @@ n-gram loop and the block drafter) and measured faster.
 The lock-in under it is still open: a held range is never given back for a drafter's room,
 and a guest live on the processor is never re-asked for the card. It is FUTURE_WORK #633.
 
+**A drafter already live keeps its memory (2026-12-19, gotcha #1340,
+`ModelProcessPool::max_hostable_layers_beside_live_guest`, `GuestIs::Live`; A/B
+`SWARMLLM_LIVE_DRAFTER_ROOM=0`).** Narrowing the trial did not hold the 14B on the real link
+(`real_link_ab354f`, arm 1 on `12be01ab1`):
+- three replies ran `[0,8)` with the drafter on the card;
+- the fourth request, explored by the split's own tails (`prior_for_request`, 8.0 a round,
+  its load waived), grew `[0,8)` → `[0,26)` and reclaimed the drafter.
+
+Two things combined there:
+- `max_hostable_layers_beside_guest` answered `None` for a live guest ("its memory is
+  charged"), so no cut was made and the room plan was never priced against the plain one;
+- this node's own bound counted the idle drafter's card as room to reclaim (25 layers), and
+  the plain search priced the bigger share at the DRAFTER's yield.
+
+Now a drafter live where the layers are planned gets the cut too: the room beside it with no
+reclaim, and a zero is a cut, "keep what is held". `the_plan_beside_the_drafter` then prices
+a plain plan that takes its memory at the yield measured without it.
+
+Kept: the split rung never takes a drafter (`split_reclaim_eligible`); the growth's first rung
+does (`free_vram_for_admission`), which is what a plain plan the planner CHOSE needs.
+
+Prior art: llama.cpp's server loads its draft model once beside the target, with its own
+`-ngld` placement, and never trades it for the target's layers while it serves.
+
 Prior art: bandits with switching costs (Dekel et al., STOC 2014) and conservative bandits
 (Wu et al., ICML 2016) — a pull that changes the state the other arm needs is not a free
 sample.
 
+- `a_live_drafter_keeps_its_room_and_a_plain_plan_past_it_is_priced_without_it` — beside a
+  live drafter a room of 0 is a cut, and the plain plan growing `[0,8)` to `[0,26)` loses to
+  the room's plan; beside one still to load, 0 is no cut. Red with the `GuestIs::Live` arm
+  taken out. `a_live_drafter_keeps_its_memory_in_the_room_beside_it` (`process_pool`) — the
+  room beside a live drafter leaves out the memory the target's bound counts as reclaimable.
 - `the_plain_plan_is_tried_only_for_a_drafter_that_guesses_only_in_a_flow` — twelve real
   requests of a model whose drafter also checks streams are priced measured only; a
   flow-only drafter's third is explored. Red with the `using` check taken out (request 3

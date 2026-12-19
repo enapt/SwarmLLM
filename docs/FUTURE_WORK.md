@@ -1392,7 +1392,7 @@ it and loads afresh. It never refuses the request. Measure (a) with `x70_1211`-s
 release.
 
 #### #633 — A split whose share here grew past its drafter's room never gives the card back to the drafter
-`P2` · split speed / drafter room · **TRIGGER NARROWED 2026-12-19 (`plain_plan_is_tried`); the lock-in itself open** — 2026-12-19
+`P2` · split speed / drafter room · **TWO TRIGGERS FIXED 2026-12-19 (`plain_plan_is_tried`, a live drafter's room); the lock-in itself open** — 2026-12-19
 
 Once this node's share of a split grows past the room the plan left its drafter, nothing brings the drafter back to the
 card for the rest of the worker's life. Two pieces hold it there:
@@ -1411,6 +1411,12 @@ two before it flowed at 11.9 and 13.1, and v0.3.343 kept the drafter on the card
 (`scheduler::plain_plan_is_tried`; A/B `SWARMLLM_PLAIN_TRIAL=all`). A drafter that also checks streams still guesses
 in a plain plan, so its trial measured a processor drafter, not the arm. Test
 `the_plain_plan_is_tried_only_for_a_drafter_that_guesses_only_in_a_flow`.
+
+**A second trigger fixed (2026-12-19)**: with the trial narrowed, the split's own tail exploration (load waived) still
+grew `[0,8)` → `[0,26)` on the fourth request (`real_link_ab354f` arm 1). No room cut was made while the drafter was
+live, and this node's bound counted the idle drafter's card as room. A drafter live where the layers are planned now
+keeps its memory (`ModelProcessPool::max_hostable_layers_beside_live_guest`, `scheduler::GuestIs::Live`; A/B
+`SWARMLLM_LIVE_DRAFTER_ROOM=0`; test `a_live_drafter_keeps_its_room_and_a_plain_plan_past_it_is_priced_without_it`).
 
 **What still reaches the lock-in**:
 - a plain plan that runs for any other reason, such as the room plan failing to route once;
