@@ -1,5 +1,57 @@
 # Changelog
 
+## [0.3.354-alpha] — 2026-12-19
+
+**A split keeps its guessing model on the graphics card.** A computer that split a model such as Qwen2.5 14B with a
+peer counted its idle guessing model's card memory as room for more of the model between replies. A request whose plan
+put more layers on this computer took that memory, still priced as if the guessing model would run. Since v0.3.350, a
+trial on the third request did so every time. The guessing model came back on the processor, where each guess took
+46 ms instead of 1, and from then on the plan that leaves it room was never weighed again. A guessing model already
+on the card now keeps its memory. A plan that takes that memory is priced at what such splits wrote without the
+guessing model, so it wins only where that was measured faster. The trial now runs only for a model whose guessing
+model guesses only in a flowing tree, such as the Qwen 3.5-style 27B it was built for. On the real link to Australia
+(~300 ms), four alternating runs of 13 replies each:
+- with the fix, the guessing model stayed on the card for all 26 replies, which wrote code at 25.9-34.0 tokens a
+  second and prose at 9.7-15.1;
+- without it, the fourth request grew this computer's share of the 14B from 8 layers to 26 in both runs, and later
+  replies wrote 11.6-11.7 (code) and 5.4-6.2 (prose).
+
+`SWARMLLM_LIVE_DRAFTER_ROOM=0` and `SWARMLLM_PLAIN_TRIAL=all` restore the old rules. (`12be01ab1`, `9adf3f94e`,
+FUTURE_WORK #633)
+
+**A second request to the same model no longer waits for the first reply to finish.** A reply that guesses ahead
+alone owned its model's process until it ended, so a second request waited for the whole first reply before its
+prompt was even read: a field report's eight clients on one holder saw their first words 8 times later. The reply now
+joins the shared batch at the end of a guessing round when a request queues behind it, and guesses alone again once
+it is the only one. On one computer (Qwen2.5-0.5B on the processor, a question sent 1 s into a 400-token copy reply)
+the question's first word came after 0.19-0.40 s instead of 6.4-8.0, and the copy reply took 10.8-12.2 s instead of
+9.7-10.0. A computer that has just served overlapping requests also no longer keeps later replies out of the guessing
+loop for two minutes: three copy-heavy replies after an overlap took 12.3-13.2 s each instead of 16.2-16.9. Every
+reply was identical in every arm. `SWARMLLM_GUESSING_YIELDS=0`, `SWARMLLM_OVERLAP_MEMORY=1` and
+`SWARMLLM_BATCH_SLOTS_GUESS_ALONE=0` restore the old behaviour. (`d005c013e`, `e05a3d4d5`, #624)
+
+**A reply being written no longer stalls behind a long prompt read on the processor.** A computer reading a long
+prompt while it writes another reply reads the prompt in small pieces, so the reply keeps moving. A check meant for
+graphics cards could switch that off for good on a computer without one, and from then on the reply paused for over a
+second at each piece. The check now applies only where a card reads the prompt. A short reply written beside a
+284-token prompt finished in 2.95-3.25 s instead of 3.66-3.70. `SWARMLLM_PREFILL_LATCH=pair` restores the old rule.
+(`3237bb41d`, #632)
+
+**Streamed replies are cleaned of stray control markers.** Some model files write another family's control markers,
+such as `<|im_end|>`, as text. An unstreamed reply already removed them; a streamed one showed them. Every streamed
+piece now goes through the same cleaner, on all four streaming surfaces. A streamed reply that called a tool its
+request did not allow now ends on its error, as streams served by other computers already did. (`be9c8f5d1`, #623,
+#626)
+
+**Computers stop giving back model parts they will fetch again minutes later.** Two causes, both seen on a test node:
+- whether a model was "used lately" was judged only from the computers connected at that moment. When the one
+  computer that had served it dropped for seven minutes, another computer gave six parts back and fetched four of
+  them again when it returned. A computer's last word that it served a model now outlives its disconnect, toward
+  "used" only (`SWARMLLM_EARLIER_WORD=0` restores the old rule; `50e667810`, #631);
+- a nearly full computer fetched a part at exactly the fullness where it would give one back, so two parts of the same
+  model took turns. A fetch now stops two points of fullness short of that line (`SWARMLLM_FETCH_HEADROOM=0`;
+  `e6cc2ad39`, #620).
+
 ## [0.3.353-alpha] — 2026-12-19
 
 **Mixture-of-experts models read prompts about 3.7 times faster on a graphics card.** Qwen3-30B-A3B, split between

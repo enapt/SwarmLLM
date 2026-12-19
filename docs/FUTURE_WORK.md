@@ -1422,6 +1422,13 @@ keeps its memory (`ModelProcessPool::max_hostable_layers_beside_live_guest`, `sc
 - with the switch off: `[0,26)` from request 4 in both arms and 20 of 26 replies streamed, code 11.6-11.7 and prose
   5.4-6.2 after the switch.
 
+Review residuals (2026-12-19), not blocking:
+- On the card, the live cut still subtracts the to-load guest's margin (`room_a_guest_leaves_mb`, and its per-layer
+  term in `local_layers_leaving`), so it can come out a layer or two under what fits beside the live drafter. This is
+  conservative; a plain plan adding those layers is priced without the drafter.
+- No unit test covers the card arm of `max_hostable_layers_beside_live_guest`, or the wiring in
+  `candidates_leaving_room_for_the_drafter`. The real-link A/B fired it 24 times on the card.
+
 **What still reaches the lock-in**:
 - a plain plan that runs for any other reason, such as the room plan failing to route once;
 - a flow-only drafter's trial, where the plain arm measured faster on the 27B, so staying there costs nothing yet.
