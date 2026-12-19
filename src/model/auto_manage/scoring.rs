@@ -328,12 +328,36 @@ impl AutoShardManager {
             // not whether any of them can run — and nothing else.
             let carry_parts = self.parts_this_node_carries(&manifest);
             if !carry_parts.is_empty() {
-                tracing::info!(
-                    model = %manifest.id,
-                    parts = carry_parts.len(),
-                    "DIAG: the computers holding this model cannot run it — fetching \
-                     parts of it to carry it (#231)"
-                );
+                // The use rule wins where nobody here ran it lately: prune would
+                // give a fetched part back, so the fetch passes it over
+                // (`fetch_passes_over`, at debug). Said here, where the carry is
+                // decided, so the line never reads as a fetch that never comes:
+                // Proxmox logged it a minute for 8 minutes with nothing after
+                // it (#630). The election cannot ask instead — it runs over every
+                // computer, and the verdict reads this owner's use (#389 (a)).
+                // Short of the parts it needs to use the swarm, it fetches anyway.
+                let verdict = self.unused_verdict(&manifest.id, self.disk_pressure());
+                if short_of_the_swarm == 0
+                    && matches!(
+                        verdict,
+                        super::unused::Verdict::Cooled | super::unused::Verdict::Unused
+                    )
+                {
+                    tracing::debug!(
+                        model = %manifest.id,
+                        parts = carry_parts.len(),
+                        use_verdict = verdict.describe(),
+                        "DIAG: chosen to carry this model, but nobody here ran it lately — its \
+                         parts are not fetched (#231, #630)"
+                    );
+                } else {
+                    tracing::info!(
+                        model = %manifest.id,
+                        parts = carry_parts.len(),
+                        "DIAG: the computers holding this model cannot run it — fetching \
+                         parts of it to carry it (#231)"
+                    );
+                }
             }
             // The parts that complete a model this node holds all but a few of
             // (`coverage::parts_completing_model_here`): they skip the replica

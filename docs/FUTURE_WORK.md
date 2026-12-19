@@ -4433,24 +4433,6 @@ identify-push, which is how they reach the DHT; libp2p relay v2 reservations las
 
 ### Speed on one computer
 
-#### #630 — A carrier elected for a model the use rule has cooled says it is fetching parts it never asks for
-`P4` · storage, diagnosability · **OPEN** — 2026-12-19 · related: #231, #572, #452, #533
-
-**Seen on v0.3.353** (Proxmox, 12-19 02:47-02:55Z, disk pressure 0.95): `DIAG: the computers holding this model
-cannot run it — fetching parts of it to carry it (#231) model=gpt-oss-20b-q4-k-m parts=1` every minute for 8 minutes,
-with no `requesting shard download`, no room line and no "storage is full" line after it; it stopped when a new holder
-came online. **Why** (read in the code, not reproduced at debug): carrying was wanted for the model's popularity
-outside the swarm (`coverage::carrying_wanted`, #572), while prune's use rule had COOLED it ("nobody ran it lately",
-`unused::Verdict::Cooled`). `copy_kept_because` answers a cooled model before any carry rule
-(`cooled_copy_kept_because` keeps only a copy HELD here; `popular_models_last_copy_kept_because` only a part nobody
-else holds), so `fetch_passes_over` is true and both `first_part_wanting_room` and `select_within_budget` skip the part
-at `debug!`. The two rules agree in effect — the use rule's "a model the swarm tried and nobody ran is not fetched"
-wins — so nothing is lost but the line, which reads as a fetch that never happens.
-**Next**: say it once where it is decided — log the carry DIAG only for parts `fetch_passes_over` lets through, or name
-the use verdict beside it ("elected to carry, but nobody here ran it lately"). Check first whether coverage should stop
-electing a carrier for a cooled model at all (the election is rendezvous over every computer; the verdict reads this
-owner's use, #389 (a), so it cannot join the election as it stands).
-
 #### #629 — A sampled reply checks one guess a place, where a check of several costs the same
 `P4` · perf-local, model-independent · **OPEN, demoted 2026-12-19 (premise checked)** — 2026-12-19 · related: #628 (coupled noise), #134 (draft trees)
 
@@ -12178,7 +12160,16 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-19** (#627, #628)
+**Closed 2026-12-19** (#627, #628, #630)
+- #630 — `P4` · storage, diagnosability — **A carrier elected for a model the use rule has cooled said it was fetching
+  parts it never asked for — CLOSED 2026-12-19.** Seen on v0.3.353 (Proxmox, 02:47-02:55Z): the carry line (#231) for
+  gpt-oss-20b every minute for 8 minutes with no fetch after it. Carrying was wanted for the model's popularity outside
+  the swarm (#572), while prune's use rule had cooled it, so `fetch_passes_over` skipped the part at debug. Now the
+  download pass names the verdict where it decides the carry: a model whose verdict is Cooled or Unused, on a computer
+  not short of the parts it needs to use the swarm, logs `chosen to carry this model, but nobody here ran it lately —
+  its parts are not fetched (#231, #630)` at debug, with the verdict; every other carry keeps the info line. The
+  election itself cannot ask the verdict: it is rendezvous over every computer, and the verdict reads this owner's use
+  (#389 (a)). Log-only; no test (no fetch decision changed).
 - #628 — `P2` · Speed on one computer — **A sampled reply's local guesses were drawn apart from its checks — CLOSED
   2026-12-19.** The sibling drafter guessed its argmax, and a check sampled each row on its own noise, so a guess
   was kept only with its probability. The 7B's sibling had 52-54% of its guesses kept when sampling, against 58-60%
