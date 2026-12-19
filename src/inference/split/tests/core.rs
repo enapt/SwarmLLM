@@ -2286,6 +2286,62 @@ fn a_reserved_prompts_first_chunk_is_sized_beside_its_whole_reservation() {
     );
 }
 
+/// **`SplitModel::prompt_reader_for` itself, on a card** (7a2ded719): the
+/// arithmetic above is pinned without one; this drives the method — the
+/// request's reservation read off the store by its id, the positions a first
+/// forward claims, their bytes in the card's home, and the card's free memory
+/// read after a synchronize. A reservation larger than any card leaves the
+/// reserved request's first chunk no room (0: read at the floor's width),
+/// while another request on the same model keeps room, as `prompt_reader`
+/// (which prices what each token keeps) gives both. Needs a card; returns
+/// without one.
+#[test]
+fn a_reserved_requests_first_chunk_on_a_card_is_sized_beside_its_reservation() {
+    use crate::inference::layers::let_processor_layers_read_prompts_on;
+    use crate::inference::prefill_pacer::PromptReader;
+    use crate::inference::split::kv_budget::KvGrowth;
+    use crate::inference::split::model::MeasuredPrompt;
+    let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+    let Ok(card) = Device::new_cuda(0) else {
+        eprintln!("SKIPPED: no card");
+        return;
+    };
+    let mut model = make_test_split_model_with_window(3, 128, 1024);
+    // A card/processor split: the first layer and the caches on the card,
+    // the rest on the processor, reading prompts on the card.
+    model.device = card.clone();
+    model.layer_devices = vec![card.clone(), Device::Cpu, Device::Cpu];
+    let_processor_layers_read_prompts_on(&mut model.layers[1..], &card, true, true);
+    // 64 KiB a position over a million positions: ~64 GiB, past any card.
+    model.max_seq_len = 1 << 20;
+    model.kv_growth = KvGrowth::flat(64 << 10);
+    model.prompt_room.last = Some(MeasuredPrompt {
+        tokens: 64,
+        index_pos: 0,
+        took_bytes: 64 << 10,
+    });
+    let room = |reader: PromptReader| match reader {
+        PromptReader::CardCopyingWeights { room_tokens } => room_tokens,
+        other => panic!("a card/processor split copies its weights, not {other:?}"),
+    };
+    let store = KvCacheStore::new(std::time::Duration::from_secs(600));
+    store.set_reserved_positions("reserved", 1 << 20);
+    let per_token = room(model.prompt_reader(0));
+    assert!(
+        per_token > 0,
+        "a measured forward on a card that says: room"
+    );
+    assert!(
+        room(model.prompt_reader_for(0, &store, "unreserved")) > 0,
+        "a request with no reservation keeps room for its first chunk"
+    );
+    assert_eq!(
+        room(model.prompt_reader_for(0, &store, "reserved")),
+        0,
+        "the reserved request's first chunk is priced with its whole reservation"
+    );
+}
+
 /// #209 step 2: a copied feed-forward's blocks share one copy of its weights,
 /// so they are cut small and hold its wide rows for at most a block's tokens.
 /// A chunk is priced the same way: past the block a token costs only its
