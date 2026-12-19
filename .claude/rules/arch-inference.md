@@ -97,7 +97,7 @@ A prompt pass with no chunk of its own goes through **`SplitModel::forward_promp
 
 `inference::cuda_graph` + `SplitModel::forward_decode_as_graph`; `SWARMLLM_CUDA_GRAPH=0` off. Inside a capture: no pageable host→device copy (`executor::Prepared` makes it before), no memset, no driver call, no memory a group ALLOCATES read by a LATER group. Capture only where `KvCacheStore::every_cache_holds`. A group keeps a graph per topology, for every shape (`cuda::GroupGraphs`; A/B `…_GRAPH_TOPOLOGIES=1`, `…_GRAPH_EXECS=per-shape`). A memory refusal sheds (`after_running_out`; A/B `…_CUDA_GRAPH_SHED=0`).
 
-→ `docs/invariants/inference.md` § "A decode step can go to the card as one CUDA graph", "A graph pays only when it is updated" and the next, "A layer group keeps a graph per topology", "Qwen 3.5's decode steps are captured too", "A mixture-of-experts layer stacked on the card is captured too"
+→ `docs/invariants/inference.md` § "A decode step can go to the card as one CUDA graph", "A graph pays only…" and the next, "A layer group keeps a graph…", "Qwen 3.5's decode steps…", "A mixture-of-experts layer stacked…"
 
 ## A head width reaches the card only after the flash kernel is checked at it
 
@@ -127,13 +127,13 @@ A forward of up to `cuda_graph::MAX_POSITIONS` positions is captured when no cau
 
 **`SplitModel::with_draft_tree`** is the one way a tree reaches a forward; **`draft_tree::RowVisibility`** is the one statement of what a row sees. A sampled row is never read back whole (`sampling::coupled_draw_reads_only_top_k`); a flowing level is captured only with all outside a kernel made before it. A/B `…_TREE_ATTN=standard`. → `docs/plans/recurrent_flow.md`
 
-→ `docs/invariants/scheduling.md` § "A split checks a tree of guesses"; `docs/invariants/inference.md` § "A tree level on a card: one tree kernel, captured as a graph" and the two after it, § "A tree level's rows are ranked on the card in two launches"
+→ `docs/invariants/scheduling.md` § "A split checks a tree of guesses"; `docs/invariants/inference.md` § "A tree level on a card…" and the two after it, § "A tree level's rows are ranked…"
 
 ## Attention kernel choice and the query-length cliff
 
 Never re-derive a decision from `q_len == 1`; ask **`layers::flash_handles_offset_causal`**, **`layers::cuda_decode_prefers_standard`**, **`layers::grouping_applies`**, **`cpu_pools::DECODE_SHAPED_MAX_TOKENS`**. A GQA call too big for one pass is blocked over query positions, never `repeat_kv`. A plain 2-16 row card check reads the tree kernel through **`layers::chain_visibility_on`** (A/B `SWARMLLM_CHAIN_ATTN=flash`).
 
-→ `docs/invariants/inference.md` § "Attention kernel choice and the query-length cliff", § "A plain check of 2-8 rows reads its attention on the tree kernel"
+→ `docs/invariants/inference.md` § "Attention kernel choice and the query-length cliff", § "A plain check of 2-8 rows…"
 
 ## A row's attention on the processor is ONE arithmetic, whatever forward carries it (#179)
 
@@ -149,9 +149,9 @@ On ARM `gemm` multiplies one row and several differently: make every matmul it r
 
 ## Local speculative decoding — `inference::model_worker::ngram_spec_eligible`
 
-The single answer to "may this request be speculated?" (admission AND the loop); a solo request guesses via `diverts_to_guess`; check rows read once: `CheckRows`.
+The single answer to "may this request be speculated?" (admission AND the loop); a solo request guesses via `diverts_to_guess`; check rows read once: `CheckRows`. A request queued behind a guessing reply moves it into the batch at a round's end (`ReplyEnd::JoinedTheBatch`, admitted at dispatch); alone, it guesses again (`lone_guessing_steps`). A/B `SWARMLLM_GUESSING_YIELDS=0`.
 
-→ `docs/invariants/inference.md`
+→ `docs/invariants/inference.md` § "A guessing reply joins the batch"
 
 ## A prompt's length in tokens is a POSITION, not a statistic
 
@@ -169,7 +169,7 @@ The single answer to "may this request be speculated?" (admission AND the loop);
 
 **`layers::rope_over_heads`** is the one partial RoPE, its result contiguous; never a second copy (A/B `SWARMLLM_PARTIAL_ROPE=compose`). On a card Q/K/V's bias, head norm, RoPE and cache write are one launch (`heads_first::on_the_card`; A/B `SWARMLLM_HEADS_FIRST_NORM=compose`, `SWARMLLM_Q_WITH_KV=apart`).
 
-→ `docs/invariants/inference.md` § "`inference::layers::rope_over_heads` — partial RoPE has one implementation, and it answers with a tensor the KV cache can write", § "Q, K and V reach attention heads-first in one launch"
+→ `docs/invariants/inference.md` § "`inference::layers::rope_over_heads`", § "Q, K and V reach attention heads-first in one launch"
 
 ## A GGUF tensor the loader ignores is a feature silently missing
 
@@ -265,7 +265,7 @@ Every surface writes **`vision::MEDIA_MARKER`**; **`vision::splice_image_rows`**
 
 **`split::loader::load_moe_ffn`** is the one MoE loader, experts QUANTIZED; **`moe_card::kernel_type`** the types the card kernels read (guard `every_type_the_card_moe_kernels_are_handed_is_launched`). A feed-forward runs via **`FfnVariant::forward`**, never a `match`; a selection bias is a REQUIRED router argument: it chooses, never weighs. Too big for the card it is placed BY USE: **`split::bank_shape`** says if a layer keeps a bank, for pool (`split_geometry`, `ExpertsKeptBy` REQUIRED) and loader; A/B `SWARMLLM_EXPERT_BANK=0`. A card picks, weighs, gates and sums in vendored kernels, the same bits (`moe_card::top_k_ids` … `sum_over_picks`; A/B `SWARMLLM_MOE_ROUTE_KERNELS=0`).
 
-→ `docs/invariants/inference.md` § "A mixture-of-experts layer keeps its experts quantized" and its subsections, § "Placed by use: expert banks", the Gemma 4 26B-A4B, GLM-4.5, gpt-oss sections
+→ `docs/invariants/inference.md` § "A mixture-of-experts layer keeps its experts…" and its subsections, § "Placed by use: expert banks", the Gemma 4 26B-A4B, GLM-4.5, gpt-oss sections
 
 ## A card/processor split multiplies a prompt on the card (#138 (1)/(1b)/(1c))
 

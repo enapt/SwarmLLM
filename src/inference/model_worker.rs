@@ -486,6 +486,13 @@ pub async fn run_worker(
                         }
                         continue;
                     }
+                    // Counted as it is queued, so a guessing reply that owns
+                    // the main loop sees a request waiting behind it and
+                    // joins the batch at its next round (`a_reply_waits`,
+                    // #624).
+                    if matches!(msg, DaemonMsg::Generate(_)) {
+                        note_a_reply_queued();
+                    }
                     if ipc_tx.send((msg, payload)).await.is_err() {
                         break;
                     }
@@ -5078,6 +5085,65 @@ fn diverts_to_guess(
 /// than a nightly script's alone-time between runs.
 const OVERLAP_REMEMBERED: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// Replies the daemon has asked of this worker that its main loop has not
+/// taken yet: counted by the reader task as each `Generate` is queued
+/// ([`note_a_reply_queued`]), taken back where the main loop handles one
+/// ([`note_a_reply_taken`]).
+///
+/// **A guessing reply that owns the main loop joins the batch when one waits**
+/// (#624, [`a_reply_waits`]). A lone request diverted to guess
+/// ([`diverts_to_guess`]) holds the loop for its whole reply, and nothing
+/// drains the queue meanwhile: the first of a burst made every request behind
+/// it wait out its reply (a field report's 8 clients through one holder: first
+/// words 2.05 → 16.5 s). Now, at the first round boundary after a request is
+/// queued, the reply hands its state to a decode slot
+/// (`JoinTheBatch::into_slot`) and the loop admits the newcomer beside it —
+/// the reply goes on, batched and no longer guessing, the newcomer starts at
+/// the next tick. Prior art: vLLM turns speculation off by how many requests
+/// run (`speculative_disable_by_batch_size`), deciding each step, since its
+/// scheduler sees every request at every step; this is that decision made
+/// where our loop can make it, at a round's end. A/B
+/// `SWARMLLM_GUESSING_YIELDS=0` keeps the worker to the reply's end, as before.
+static REPLIES_QUEUED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The reader task queued a `Generate` for the main loop ([`REPLIES_QUEUED`]).
+fn note_a_reply_queued() {
+    REPLIES_QUEUED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The main loop took a `Generate` off its queue ([`REPLIES_QUEUED`]) — never
+/// below zero, so a message handed in without the reader (a test's direct
+/// dispatch) changes nothing.
+fn note_a_reply_taken() {
+    // A loop of its own: `fetch_update` is deprecated on the newest compiler
+    // and its replacement `try_update` is newer than this crate's minimum.
+    let mut n = REPLIES_QUEUED.load(std::sync::atomic::Ordering::Relaxed);
+    while let Some(less) = n.checked_sub(1) {
+        match REPLIES_QUEUED.compare_exchange_weak(
+            n,
+            less,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(_) => return,
+            Err(now) => n = now,
+        }
+    }
+}
+
+/// Does a request wait behind the reply that owns the main loop
+/// ([`REPLIES_QUEUED`])? Read between a guessing reply's rounds.
+fn a_reply_waits() -> bool {
+    REPLIES_QUEUED.load(std::sync::atomic::Ordering::Relaxed) > 0
+}
+
+/// `SWARMLLM_GUESSING_YIELDS=0`: a guessing reply keeps the worker to its end
+/// whoever waits ([`REPLIES_QUEUED`]) — for A/B inside one binary. Read once.
+fn guessing_reply_yields() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_GUESSING_YIELDS").as_deref() != Ok("0"))
+}
+
 /// When a request last arrived here while another was in flight — ms past
 /// [`worker_clock`] plus one, 0 for never.
 static LAST_OVERLAP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -8832,6 +8898,31 @@ impl Probing {
 }
 
 impl LocalSpec {
+    /// Has the last round's every verified token been handed out — so the
+    /// token [`Self::next`] last returned is drawn and NOT in the cache, the
+    /// state a plain step leaves? Where a guessing reply may become a decode
+    /// slot (#624, `JoinTheBatch`): a token still pending is in the cache
+    /// already, and a slot would read it there a second time.
+    fn at_a_rounds_end(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// A guesser for a reply already under way ([`LoneGuesses`]): `sent` is
+    /// what the reply has sent BEFORE the token [`Self::next`] is handed
+    /// first, so the context is the prompt then those, and the prompt stays
+    /// the prompt — `copied_run` searches it first, then the reply's tail.
+    fn continuing(
+        cfg: crate::inference::ngram_lookup::NgramLookupConfig,
+        prompt_ids: &[u32],
+        sent: &[u32],
+        model: &crate::inference::split::SplitModel,
+        fixed: bool,
+    ) -> Self {
+        let mut spec = Self::new(cfg, prompt_ids, model, fixed);
+        spec.ctx.extend_from_slice(sent);
+        spec
+    }
+
     /// `fixed`: check every guess found, as before 2026-10-25 — the loop
     /// passes [`local_guess_gamma_fixed`], the test runs both.
     fn new(
@@ -12643,7 +12734,113 @@ mod prompt_progress_out_tests {
     }
 }
 
+/// How [`handle_generate`] left its reply.
+#[must_use = "a reply that joined the batch has no driver until its slot is admitted"]
+enum ReplyEnd {
+    /// Finished here: its last frame is sent, its caches released.
+    Done,
+    /// Still going, as a decode slot the caller admits to the table — a
+    /// request waited behind it (#624, [`REPLIES_QUEUED`]).
+    JoinedTheBatch(Box<Slot>),
+}
+
+/// A guessing reply's state at a round boundary — nothing a round verified is
+/// left unsent — handed to a decode slot when a request waits behind it
+/// ([`REPLIES_QUEUED`], #624).
+struct JoinTheBatch {
+    /// Drawn, not sent yet: the slot sends it at its next tick, then reads it.
+    next_token: u32,
+    token_logprob: Option<f32>,
+    /// Where `next_token` goes in the cache: every position before it holds
+    /// the prompt and the tokens sent.
+    index_pos: usize,
+    /// The tokens sent.
+    generated: Vec<u32>,
+    accumulated_text: String,
+    utf8_carry: Vec<u8>,
+}
+
+impl JoinTheBatch {
+    /// The slot's decode state and history, as `Slot::promote_to_decoding`
+    /// and `step_decode_pool` keep them: `last_token` is drawn and not sent,
+    /// `generated_count` counts the tokens sent, and the history holds every
+    /// token drawn — the unsent one too, which the next draw's penalties read
+    /// as the guessing loop's would have.
+    fn decoding(&self) -> (crate::inference::slot_table::SlotState, Vec<u32>) {
+        let mut history = Vec::with_capacity(self.generated.len() + 1);
+        history.extend_from_slice(&self.generated);
+        history.push(self.next_token);
+        (
+            crate::inference::slot_table::SlotState::Decoding {
+                last_token: self.next_token,
+                last_token_logprob: self.token_logprob,
+                generated_count: self.generated.len(),
+                index_pos: self.index_pos,
+            },
+            history,
+        )
+    }
+}
+
+/// What lets a reply that guessed alone and then joined the batch (#624,
+/// [`JoinTheBatch`]) guess again while it is the batch's only reply — vLLM's
+/// `speculative_disable_by_batch_size`, on again as the batch shrinks. Without
+/// it the reply stepped plainly to its end after any newcomer, however short:
+/// a copied 232-token reply beside a one-sentence question ended 3.4 s later
+/// (11.2 → 14.7 s, `~/swarmllm-gate/n1219/yield`).
+///
+/// A guesser lives only while the reply is alone ([`lone_guessing_steps`]):
+/// built afresh from the prompt and the tokens sent ([`LocalSpec::continuing`]
+/// — the n-gram, the owner's earlier replies and the card's guesses; not the
+/// prompt pass's stand-in rows, head rows or sibling cache, which the batch's
+/// plain steps have left behind), and let go at a round's end once another
+/// reply runs or waits. Its rounds steer the next admission as the lone
+/// loop's do ([`record_spec_payoff`]), whenever it is let go.
+pub(crate) struct LoneGuesses {
+    cfg: crate::inference::ngram_lookup::NgramLookupConfig,
+    spec: Option<Box<LocalSpec>>,
+}
+
+impl LoneGuesses {
+    fn new(cfg: crate::inference::ngram_lookup::NgramLookupConfig) -> Self {
+        Self { cfg, spec: None }
+    }
+
+    /// Is a round open — tokens it produced still to hand out, in the cache
+    /// already, so no other step may read the reply?
+    fn mid_round(&self) -> bool {
+        self.spec.as_ref().is_some_and(|s| !s.at_a_rounds_end())
+    }
+
+    /// The guesser goes; what its rounds paid is recorded.
+    fn let_go(&mut self) {
+        if let Some(spec) = self.spec.take().filter(|s| s.rounds > 0) {
+            if let Some(sample) = payoff_sample(spec.rounds, spec.produced, spec.settling_rounds) {
+                record_spec_payoff(sample);
+            }
+            tracing::debug!(
+                rounds = spec.rounds,
+                drafted = spec.produced,
+                accepted = spec.accepted,
+                "DIAG: a reply's guessing in the batch ended"
+            );
+        }
+    }
+}
+
+impl Drop for LoneGuesses {
+    /// A slot that finishes, fails or is cancelled while guessing still
+    /// records what its rounds paid, as the lone loop's every ending does.
+    fn drop(&mut self) {
+        self.let_go();
+    }
+}
+
 /// Handle a Generate IPC message — run a full tokenize+decode loop.
+///
+/// `may_join_the_batch`: the batch would take this request, which came here
+/// only to guess alone ([`diverts_to_guess`]) — so where a request waits behind
+/// it, the reply goes on as a decode slot ([`ReplyEnd::JoinedTheBatch`], #624).
 #[allow(clippy::too_many_arguments)]
 async fn handle_generate(
     writer: &mut IpcWriter,
@@ -12661,7 +12858,8 @@ async fn handle_generate(
     cancelled: &CancelledSet,
     prompt_progress: &PromptProgressOut,
     prefill_chunk_tokens: usize,
-) -> Result<(), SwarmError> {
+    may_join_the_batch: bool,
+) -> Result<ReplyEnd, SwarmError> {
     let _ = max_seq_len_override; // applied at worker startup (process-global)
     let request_id = gen.request_id;
     let model_id = gen.model_id.clone();
@@ -12961,7 +13159,7 @@ async fn handle_generate(
             )
             .await
             .map_err(|e| SwarmError::Internal(format!("send GenerateDone: {e}")))?;
-            return Ok(());
+            return Ok(ReplyEnd::Done);
         }
         Err(e) => return Err(e),
     };
@@ -13007,6 +13205,8 @@ async fn handle_generate(
     let mut how_guessed: Option<crate::types::HowGuessed> = None;
     // The reply's tokens, for the save at its end ([`opening_after_the_reply`]).
     let mut reply_ids: Vec<u32> = Vec::new();
+    // Where the reply goes on as a decode slot instead (#624).
+    let mut joined: Option<JoinTheBatch> = None;
     let replied: Result<(), SwarmError> = async {
         let use_logprobs = gen.sampling.logprobs;
         let (mut next_token, mut token_logprob) =
@@ -13113,6 +13313,31 @@ async fn handle_generate(
                         "model-worker: generation cancelled by daemon"
                     );
                     finish_reason = "cancelled".to_string();
+                    break;
+                }
+                // A request waits behind this reply, which the batch would
+                // take: it goes on as a decode slot from here, the newcomer
+                // beside it (#624, [`REPLIES_QUEUED`]). Only at a round's end,
+                // where `next_token` is drawn and not yet in the cache.
+                if may_join_the_batch
+                    && spec.as_ref().is_some_and(LocalSpec::at_a_rounds_end)
+                    && a_reply_waits()
+                    && guessing_reply_yields()
+                {
+                    tracing::info!(
+                        %request_id,
+                        generated = generated.len(),
+                        rounds = spec.as_ref().map_or(0, |s| s.rounds),
+                        "DIAG: a guessing reply joined the batch — a request was waiting behind it (#624)"
+                    );
+                    joined = Some(JoinTheBatch {
+                        next_token,
+                        token_logprob,
+                        index_pos,
+                        generated: std::mem::take(&mut generated),
+                        accumulated_text: std::mem::take(&mut accumulated_text),
+                        utf8_carry: std::mem::take(&mut utf8_carry),
+                    });
                     break;
                 }
                 if eos.contains(&next_token) {
@@ -13235,6 +13460,10 @@ async fn handle_generate(
                 },
             });
             finished_stand_in = spec.and_then(|s| s.card).and_then(|c| c.stand_in);
+            // Joined the batch: its slot sends the rest, and its last frame.
+            if joined.is_some() {
+                return Ok(());
+            }
 
             // The loop samples one token ahead: when it exits on `length`,
             // `next_token` holds a candidate that was never sent.
@@ -13308,6 +13537,45 @@ async fn handle_generate(
     }
     .await;
 
+    // Going on as a decode slot (#624): its caches stay with it, and its
+    // slot's end copies the prompt's snapshot (`save_when_done`) and sends the
+    // last frame, carrying how this part was guessed.
+    if let Some(state) = joined.take() {
+        replied?;
+        if let Some(stand_in) = finished_stand_in {
+            absorb_the_reply(model, stand_in);
+        }
+        let (decoding, generated_ids) = state.decoding();
+        return Ok(ReplyEnd::JoinedTheBatch(Box::new(Slot {
+            request_id,
+            req_id_str,
+            model_key: model_key_string,
+            model_id: model_id.clone(),
+            layer_range: (layer_start, layer_end),
+            state: decoding,
+            max_tokens: gen.sampling.max_tokens,
+            use_logprobs: gen.sampling.logprobs,
+            eos: model.eos_tokens().to_vec(),
+            stop_sequences: gen.sampling.stop.clone(),
+            accumulated_text: state.accumulated_text,
+            utf8_carry: state.utf8_carry,
+            sampling: gen.sampling.clone(),
+            prompt_tokens,
+            prompt_read_from: index_pos_start,
+            prompt_ids,
+            generated_ids,
+            finish_reason: None,
+            error_message: None,
+            matched_stop_sequence: None,
+            keep_here: gen.keep_here,
+            save_at,
+            save_when_done,
+            held,
+            earlier,
+            guesses_when_alone: Some(LoneGuesses::new(*ngram_cfg)),
+        })));
+    }
+
     // The prompt's snapshot, copied now that the reply is out — or has ended
     // any way this worker survives ([`prompt_outlives`]). Its first
     // `prompt_tokens` positions are the prompt pass's: decode only appends
@@ -13347,7 +13615,7 @@ async fn handle_generate(
         absorb_the_reply(model, stand_in);
     }
 
-    Ok(())
+    Ok(ReplyEnd::Done)
 }
 
 /// Guess `gamma` tokens with this model for a bigger one's request
@@ -14294,16 +14562,11 @@ enum SlotAdmitError {
     Fatal(SwarmError),
 }
 
-/// Cheap admission gate. Mirrors the carve-outs in `handle_generate`: SWIFT
-/// gets its own decode loop, so SWIFT-eligible requests always go sequential.
-/// Anything that doesn't fit inside one batched `forward_batch` per tick also
-/// goes sequential.
-fn slot_admission_eligible(
-    gen: &IpcGenerate,
-    swift_cfg: &SwiftConfig,
-    ngram_cfg: &crate::inference::ngram_lookup::NgramLookupConfig,
-    slot_table: &SlotTable,
-) -> bool {
+/// Could the batch take `gen` at all — whether or not a lone request would
+/// rather guess ([`slot_admission_eligible`]'s first half)? Also what lets a
+/// guessing reply join the batch later (`handle_generate`'s
+/// `may_join_the_batch`, #624).
+fn batch_could_take(gen: &IpcGenerate, swift_cfg: &SwiftConfig, slot_table: &SlotTable) -> bool {
     if gen.sampling.max_tokens == 0 {
         tracing::debug!(request_id = %gen.request_id, "slot admission refused: max_tokens=0");
         return false;
@@ -14324,6 +14587,22 @@ fn slot_admission_eligible(
     // reply whose draws are held never runs it (#336, #587), so it may batch.
     if swift_cfg.enabled && gen.sampling.temperature == 0.0 && !gen.sampling.holds_the_draw() {
         tracing::debug!(request_id = %gen.request_id, "slot admission refused: SWIFT-eligible");
+        return false;
+    }
+    true
+}
+
+/// Cheap admission gate. Mirrors the carve-outs in `handle_generate`: SWIFT
+/// gets its own decode loop, so SWIFT-eligible requests always go sequential.
+/// Anything that doesn't fit inside one batched `forward_batch` per tick also
+/// goes sequential.
+fn slot_admission_eligible(
+    gen: &IpcGenerate,
+    swift_cfg: &SwiftConfig,
+    ngram_cfg: &crate::inference::ngram_lookup::NgramLookupConfig,
+    slot_table: &SlotTable,
+) -> bool {
+    if !batch_could_take(gen, swift_cfg, slot_table) {
         return false;
     }
     // A request that is ALONE and can be speculated takes the sequential loop
@@ -14615,6 +14894,7 @@ async fn try_register_generate_slot(
             &model_id.0,
             gen.reads_owner_replies,
         ),
+        guesses_when_alone: None,
     };
     let prompt_len = slot.prompt_tokens;
     let remaining_after_prefix = prompt_len.saturating_sub(prefix_len);
@@ -15034,6 +15314,22 @@ async fn step_decode_pool(
     if still_active_indices.is_empty() {
         return Ok(());
     }
+    // A reply that guessed alone before it joined takes a guessing round in
+    // place of the batch's step while it is alone again (#624).
+    let guessed = lone_guessing_steps(
+        model,
+        kv_store,
+        active,
+        &still_active_indices,
+        force_standard_attn,
+    );
+    let still_active_indices: Vec<usize> = still_active_indices
+        .into_iter()
+        .filter(|i| !guessed.contains(i))
+        .collect();
+    if still_active_indices.is_empty() {
+        return Ok(());
+    }
 
     let mut input_tensors: Vec<candle_core::Tensor> =
         Vec::with_capacity(still_active_indices.len());
@@ -15149,6 +15445,94 @@ async fn step_decode_pool(
     Ok(())
 }
 
+/// The decoding slots that take a guessing round this tick in place of the
+/// batch's step ([`LoneGuesses`], #624), stepped here; the batch steps the
+/// rest. One inside a round always goes on — its tokens are in the cache
+/// already, and the batch would read them a second time. Otherwise a reply
+/// guesses only as the batch's only one, nothing waiting behind it
+/// ([`a_reply_waits`]); elsewhere its guesser is let go at the round's end.
+/// The token it hands over was sent this tick (Phase B's emit, above), so the
+/// history it reads ends with it, as the lone loop's does.
+fn lone_guessing_steps(
+    model: &mut SplitModel,
+    kv_store: &KvCacheStore,
+    active: &mut [crate::inference::slot_table::Slot],
+    decoding: &[usize],
+    force_attn: bool,
+) -> Vec<usize> {
+    let alone = active.len() == 1 && decoding.len() == 1 && !a_reply_waits();
+    let mut stepped = Vec::new();
+    for &i in decoding {
+        let slot = &mut active[i];
+        let Some(lone) = slot.guesses_when_alone.as_mut() else {
+            continue;
+        };
+        if !lone.mid_round() && !alone {
+            lone.let_go();
+            continue;
+        }
+        let crate::inference::slot_table::SlotState::Decoding {
+            last_token,
+            last_token_logprob,
+            generated_count,
+            index_pos,
+        } = &mut slot.state
+        else {
+            continue;
+        };
+        let spec = lone.spec.get_or_insert_with(|| {
+            let sent = &slot.generated_ids[..slot.generated_ids.len().saturating_sub(1)];
+            tracing::info!(
+                request_id = %slot.request_id,
+                sent = sent.len(),
+                "DIAG: a reply alone in the batch guesses again (#624)"
+            );
+            Box::new(
+                LocalSpec::continuing(
+                    lone.cfg,
+                    &slot.prompt_ids,
+                    sent,
+                    model,
+                    local_guess_gamma_fixed(),
+                )
+                .with_remembered_step(model, kv_store.serves_the_owner(&slot.req_id_str))
+                .with_earlier(slot.earlier.clone())
+                .with_coupling(&slot.sampling),
+            )
+        });
+        stepped.push(i);
+        let drawn = spec.next(
+            model,
+            kv_store,
+            &slot.model_key,
+            &slot.req_id_str,
+            index_pos,
+            *last_token,
+            &slot.generated_ids,
+            &slot.sampling,
+            force_attn,
+            slot.held.as_mut(),
+        );
+        match drawn {
+            Ok(next) => {
+                *last_token = next;
+                *last_token_logprob = None;
+                let reached = *generated_count >= slot.max_tokens as usize;
+                slot.generated_ids.push(next);
+                // As the batch's step: `next` past the limit is never sent.
+                if reached {
+                    slot.finish_length();
+                }
+            }
+            Err(e) => {
+                tracing::warn!(request_id = %slot.request_id, error = %e, "DIAG: a guessing round in the batch failed — slot errored");
+                slot.finish_error(format!("guessing round: {e}"));
+            }
+        }
+    }
+    stepped
+}
+
 /// Copy the prompt snapshot a slot's pass left for when its reply is done
 /// (`Slot::save_when_done`, `prompt_saved_when_done`) and announce its blocks
 /// — for a finished slot and an abandoned one alike, before its caches are
@@ -15249,9 +15633,10 @@ async fn finalize_slot(
             completion_tokens: generated_count,
             finish_reason: finish_label,
             matched_stop_sequence: slot.matched_stop_sequence.clone(),
-            // The batched loop guesses nothing. Told as plain, never as
-            // batched: that would say another request shared the worker
-            // (`GuessPath::Plain`, #389 (a)).
+            // Told as plain, never as batched: that would say another request
+            // shared the worker (`GuessPath::Plain`, #389 (a)). So is a reply
+            // that guessed alone, joined the batch and maybe guessed again
+            // (#624): its counts, short of its length, would say the same.
             how_guessed: Some(crate::types::HowGuessed {
                 path: crate::types::GuessPath::Plain,
                 block_drafter: model.map(|m| m.block_drafter_state()).unwrap_or_default(),
@@ -15312,6 +15697,14 @@ async fn handle_daemon_msg(
     // A cancel can overtake the request it cancels — the reader task
     // short-circuits cancels while requests queue behind `ipc_rx`. Drop the
     // work before starting it rather than computing a reply nobody reads.
+    // Off the queue, whatever becomes of it — a request cancelled while it
+    // waited included, which returns just below: counted there, the count
+    // stuck above zero and every guessing reply after it joined the batch at
+    // once and never guessed again (#624, found in review). Every message
+    // the reader queues reaches the worker here, from both receive paths.
+    if matches!(msg, DaemonMsg::Generate(_)) {
+        note_a_reply_taken();
+    }
     if let Some(request_id) = cancelled_request_id(&msg) {
         if cancelled.remove(&request_id).is_some() {
             tracing::debug!(%request_id, "model-worker: skipping already-cancelled request");
@@ -15467,7 +15860,11 @@ async fn handle_daemon_msg(
                 }
             }
             if let Some(g) = pending {
-                if let Err(e) = handle_generate(
+                // Here only to guess alone: the batch may take it over
+                // mid-reply when another request comes (#624).
+                let may_join_the_batch =
+                    batch_generate && batch_could_take(&g, swift_cfg, slot_table);
+                match handle_generate(
                     writer,
                     models,
                     kv_store,
@@ -15483,10 +15880,35 @@ async fn handle_daemon_msg(
                     cancelled,
                     prompt_progress,
                     options.prefill_chunk_tokens as usize,
+                    may_join_the_batch,
                 )
                 .await
                 {
-                    send_worker_error(writer, request_id, e, models, kv_store).await;
+                    Ok(ReplyEnd::Done) => {}
+                    // Nothing else ran while the reply held the loop, so the
+                    // table that could take it at dispatch still can; the
+                    // check stays, as a reply with no driver would never end.
+                    Ok(ReplyEnd::JoinedTheBatch(slot))
+                        if slot_table.can_admit(slot.layer_range) =>
+                    {
+                        slot_table.admit(*slot);
+                    }
+                    Ok(ReplyEnd::JoinedTheBatch(slot)) => {
+                        kv_store.clear_request(&slot.model_key, &slot.req_id_str);
+                        send_worker_error(
+                            writer,
+                            request_id,
+                            SwarmError::Internal(
+                                "a reply joining the batch found it would not take it".into(),
+                            ),
+                            models,
+                            kv_store,
+                        )
+                        .await;
+                    }
+                    Err(e) => {
+                        send_worker_error(writer, request_id, e, models, kv_store).await;
+                    }
                 }
             }
         }
@@ -18201,6 +18623,125 @@ mod local_speculation_tests {
     }
 
     /// [`guessed_reply`], its guesses also looking in `earlier` (#337).
+    /// A reply that steps plainly (as in the batch) and then, alone again,
+    /// guesses from where it stands through the batch's own step
+    /// ([`lone_guessing_steps`], #624) is the reply read one token at a time,
+    /// and its guesser guesses. Phase B's emit is played by the loop: it sends
+    /// `last_token` and counts it, then the step draws the next. Red if the
+    /// step hands the guesser the wrong token (checked: the one before it
+    /// fails the ids) or position, or never takes a round (no guess accepted).
+    /// Greedy, so a wrong penalty history would pass.
+    ///
+    /// Needs a real file, as `a_guessed_reply_is_the_reply_read_one_token_at_a_time`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a GGUF in SWARMLLM_GUESS_TEST_GGUF"]
+    async fn a_reply_alone_in_the_batch_guesses_and_is_the_reply_read_one_token_at_a_time() {
+        let Some(mut model) = guess_test_model() else {
+            return;
+        };
+        let prompt = model.encode_ids(GUESS_TEST_CODE);
+        let kv = crate::inference::split::KvCacheStore::new(std::time::Duration::from_secs(600));
+        let (plain, _, _) = guessed_reply(&mut model, &kv, &prompt, "plain", None, None);
+        let sampling = greedy();
+        let request = uuid::Uuid::new_v4();
+        let req_id_str = request.to_string();
+        let pick = |logits: &candle_core::Tensor, history: &[u32]| {
+            crate::inference::tensor_util::sample_token_with_logprob_history(
+                logits, &sampling, history, None,
+            )
+            .unwrap()
+            .0
+        };
+        // The first tokens stepped plainly, as the batch steps a reply.
+        const PLAIN_FIRST: usize = 12;
+        let input = model.tensor_from_ids(&prompt).unwrap();
+        let mut next = pick(&model.forward(&input, 0, &kv, &req_id_str).unwrap(), &[]);
+        let mut sent: Vec<u32> = Vec::new();
+        let mut pos = prompt.len();
+        for _ in 0..PLAIN_FIRST {
+            sent.push(next);
+            let input = model.token_tensor(next).unwrap();
+            let logits = model.forward(&input, pos, &kv, &req_id_str).unwrap();
+            pos += 1;
+            next = pick(&logits, &sent);
+        }
+        let mut generated_ids = sent.clone();
+        generated_ids.push(next);
+        let mut slot = crate::inference::slot_table::Slot {
+            request_id: request,
+            req_id_str: req_id_str.clone(),
+            model_key: model.kv_model_key().to_string(),
+            model_id: crate::types::ModelId("guess-test".into()),
+            layer_range: (0, model.total_layers),
+            state: crate::inference::slot_table::SlotState::Decoding {
+                last_token: next,
+                last_token_logprob: None,
+                generated_count: sent.len(),
+                index_pos: pos,
+            },
+            max_tokens: plain.len() as u32,
+            use_logprobs: false,
+            eos: Vec::new(),
+            stop_sequences: Vec::new(),
+            accumulated_text: String::new(),
+            utf8_carry: Vec::new(),
+            sampling: sampling.clone(),
+            prompt_tokens: prompt.len(),
+            prompt_read_from: 0,
+            prompt_ids: prompt.clone(),
+            generated_ids,
+            finish_reason: None,
+            error_message: None,
+            matched_stop_sequence: None,
+            keep_here: false,
+            save_at: usize::MAX,
+            save_when_done: false,
+            held: None,
+            earlier: None,
+            guesses_when_alone: Some(LoneGuesses::new(NgramLookupConfig::default())),
+        };
+        let mut rounds = 0;
+        while !slot.is_finished() {
+            let crate::inference::slot_table::SlotState::Decoding {
+                last_token,
+                generated_count,
+                ..
+            } = &mut slot.state
+            else {
+                unreachable!("decoding until it finishes")
+            };
+            sent.push(*last_token);
+            *generated_count += 1;
+            let stepped = lone_guessing_steps(
+                &mut model,
+                &kv,
+                std::slice::from_mut(&mut slot),
+                &[0],
+                false,
+            );
+            assert_eq!(stepped, vec![0], "alone, it takes the step itself");
+            rounds += 1;
+        }
+        assert_eq!(slot.finish_reason, Some("length"));
+        assert_eq!(sent, plain, "the reply read one token at a time");
+        let spec = slot
+            .guesses_when_alone
+            .as_ref()
+            .and_then(|lone| lone.spec.as_ref())
+            .expect("a guesser was built");
+        assert!(
+            spec.accepted > 0,
+            "it guessed: {rounds} steps, {} rounds",
+            spec.rounds
+        );
+        eprintln!(
+            "{} tokens after {PLAIN_FIRST} plain: {} guessing rounds, {} accepted",
+            plain.len() - PLAIN_FIRST,
+            spec.rounds,
+            spec.accepted
+        );
+    }
+
     fn guessed_reply_reading(
         model: &mut SplitModel,
         kv: &crate::inference::split::KvCacheStore,
@@ -18859,6 +19400,64 @@ mod spec_payoff_tests {
             "overlapped lately"
         );
         assert_eq!(asked.get(), 3);
+    }
+
+    /// A request queued behind a guessing reply is seen until the main loop
+    /// takes it, and a take with none queued (a test's direct dispatch) leaves
+    /// none waiting rather than wrapping (#624). The only test that moves the
+    /// count: no test sends a `Generate` through the reader task.
+    #[test]
+    fn a_request_waits_from_its_queueing_until_the_loop_takes_it() {
+        note_a_reply_taken();
+        note_a_reply_taken();
+        assert!(!a_reply_waits(), "none queued");
+        note_a_reply_queued();
+        note_a_reply_queued();
+        assert!(a_reply_waits(), "two queued");
+        note_a_reply_taken();
+        assert!(a_reply_waits(), "one still queued");
+        note_a_reply_taken();
+        assert!(!a_reply_waits(), "both taken");
+        note_a_reply_taken();
+        assert!(!a_reply_waits(), "a take with none queued does not wrap");
+    }
+
+    /// A guessing reply joins the batch in the state a decode tick expects
+    /// (#624): its drawn, unsent token is the slot's `last_token`, sent at the
+    /// next tick and read at `index_pos`; `generated_count` counts what was
+    /// sent, so the slot stops at `max_tokens` where the loop would; and the
+    /// history the next draw's penalties read holds the unsent token, as
+    /// `promote_to_decoding` keeps a slot's first. Red if the unsent token is
+    /// counted as sent (one token short of the limit) or left out of the
+    /// history (a penalty reads one token fewer than the guessing loop did).
+    #[test]
+    fn a_reply_joins_the_batch_in_the_state_a_decode_tick_expects() {
+        let joined = JoinTheBatch {
+            next_token: 7,
+            token_logprob: Some(-0.25),
+            index_pos: 30,
+            generated: vec![4, 5, 6],
+            accumulated_text: "abc".into(),
+            utf8_carry: Vec::new(),
+        };
+        let (state, history) = joined.decoding();
+        match state {
+            crate::inference::slot_table::SlotState::Decoding {
+                last_token,
+                last_token_logprob,
+                generated_count,
+                index_pos,
+            } => {
+                assert_eq!(last_token, 7);
+                assert_eq!(last_token_logprob, Some(-0.25));
+                assert_eq!(generated_count, 3, "only what was sent");
+                assert_eq!(index_pos, 30);
+            }
+            crate::inference::slot_table::SlotState::Prefilling { .. } => {
+                panic!("a joined reply is decoding")
+            }
+        }
+        assert_eq!(history, vec![4, 5, 6, 7]);
     }
 
     /// The first generation after start has nothing to go on and must be allowed

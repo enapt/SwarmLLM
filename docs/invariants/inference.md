@@ -185,7 +185,8 @@ Three things a change here must keep:
   `diverts_to_guess` diverts a lone request always, asking the payoff (and so
   drifting it) only otherwise. vLLM turns speculation off by the same
   quantity, the batch size (`speculative_disable_by_batch_size`) — per step,
-  which our diverted loop cannot do mid-reply; hence the memory. Reported from
+  which our diverted loop could not do mid-reply; hence the memory. Since
+  2026-12-19 it does it at a round's end (#624, the section below). Reported from
   the field: Qwen3.5-9B's nightly code replies at 55 tok/s against 141 on
   .283/.284, its block drafter attached — consistent with a prose reply's payoff
   keeping the solo code requests after it in the batch, which the rigs here did
@@ -330,6 +331,62 @@ Measured at temperature 1.0, no seed, arms alternating (`out/cp14_*`, `cpm5_*`,
 13.6 against 12.6 tok/s, processor-bound and noisy); Qwen3.5-4B's head alone
 60.6% against 53.8% (about +4%); on the processor (`gpu_layers = 0`, a 3B with
 its 0.5B sibling) the sibling 62.1% against 52.1%, 19.8 against 18.9 tok/s.
+
+## A guessing reply joins the batch when a request waits behind it (#624, 2026-12-19)
+
+A reply diverted to guess alone (`diverts_to_guess`) owns the worker's main
+loop: nothing reads `ipc_rx` until it ends, so every request behind it waited
+out the whole reply. A field report's eight clients on one holder got 1.4x one
+client's tokens a second while each one's first token came 8x later (2.05 →
+16.5 s). Now the worker's reader task counts each `Generate` it queues
+(`REPLIES_QUEUED`, `note_a_reply_queued`; `handle_daemon_msg` takes it off
+FIRST, `note_a_reply_taken`, never below zero — before its early return for a
+request cancelled while it waited, or the count stuck above zero and every
+guessing reply after it joined the batch at once and never guessed again:
+`~/swarmllm-gate/n1219/yield2`, a request dropped while queued behind a long
+prompt pass, before the fix A 74.5-74.7 s and a later lone reply joined with
+nobody waiting, fixed 67.3-68.4 s and it guessed alone), and the guessing loop checks it at a
+round's end (`LocalSpec::at_a_rounds_end`: every pending token handed out, so
+the token drawn is NOT in the cache — the state a decode slot expects). If a
+request waits and the batch could take this reply (`batch_could_take`, the
+first half of `slot_admission_eligible`, read at dispatch as
+`may_join_the_batch`), the reply's state becomes a `Slot`
+(`JoinTheBatch::decoding`: `last_token` drawn and unsent, `generated_count` the
+tokens sent, the history holding both) and `handle_generate` returns
+`ReplyEnd::JoinedTheBatch` — `#[must_use]`, as a reply that is not admitted has
+no driver. The dispatch admits it; the newcomer is dispatched next and decodes
+beside it. The slot keeps its caches, prompt save (`save_when_done`), the
+owner's earlier replies and held draws.
+
+**Alone again, it guesses again** (`LoneGuesses`, `lone_guessing_steps`): while
+it is the batch's only reply and nothing waits, Phase B gives its step to a
+guessing round in place of `forward_batch`. Without this a copied 232-token
+reply beside a one-sentence question ran plain to its end, 11.2 → 14.7 s. The
+guesser is built afresh each time the reply is alone (`LocalSpec::continuing`:
+the prompt as prompt, the sent tokens as the reply's tail — `copied_run`
+searches them apart), with the n-gram, the owner's earlier replies and the
+card's guesses but not the prompt pass's stand-in rows, head rows or sibling
+cache, which the batch's plain steps left behind. A guesser inside a round
+always goes on (its tokens are in the cache; the batch would read them twice);
+otherwise it is let go at the round's end and its payoff recorded, as the lone
+loop's every ending records it (`Drop for LoneGuesses`).
+
+**The last frame says Plain** for any reply that joined: counts short of its
+length would tell the requester another request shared the worker (#389 (a),
+the reason the batch never says "batched").
+
+Measured (`~/swarmllm-gate/n1219/yield`, dev build, Qwen2.5-0.5B on the
+processor, a 400-token greedy copy reply A and a short question B sent 1 s after
+A's first word; ONE binary, `SWARMLLM_GUESSING_YIELDS=0` the old arm, order old
+new new old): B's first word 6.4-8.0 s → 0.19-0.40 s; A 9.7-10.0 s → 10.8-12.2 s
+with the resume (14.6-14.7 s without it). Every reply identical across all
+eight arms; the mechanism's lines (`joined the batch`, `guesses again`) once
+per new arm, never in an old one. Test
+`a_reply_alone_in_the_batch_guesses_and_is_the_reply_read_one_token_at_a_time`
+(real file; Qwen2.5-Coder-0.5B and the recurrent Qwen3.5-0.8B; red when the
+step hands the guesser the token before). Prior art: vLLM's
+`speculative_disable_by_batch_size`, which turns speculation off and on by the
+batch's size per step.
 
 ## A prompt's length in tokens is a POSITION, not a statistic
 

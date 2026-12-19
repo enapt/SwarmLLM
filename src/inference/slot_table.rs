@@ -126,6 +126,11 @@ pub struct Slot {
     /// The owner's earlier replies, this reply kept in them when it finishes
     /// (#337, `OwnerReplies::in_this_process`); `None` for anyone else's.
     pub earlier: Option<crate::inference::owner_replies::EarlierReplies>,
+    /// A reply that guessed alone and joined the batch when a request waited
+    /// behind it (#624) guesses again while it is the batch's only reply
+    /// (`model_worker::lone_guessing_steps`). `None` for a reply the batch
+    /// read from its prompt.
+    pub(crate) guesses_when_alone: Option<crate::inference::model_worker::LoneGuesses>,
 }
 
 impl Slot {
@@ -422,6 +427,7 @@ mod tests {
             save_when_done: false,
             held: None,
             earlier: None,
+            guesses_when_alone: None,
         }
     }
 
@@ -474,6 +480,7 @@ mod tests {
             save_when_done: false,
             held: None,
             earlier: None,
+            guesses_when_alone: None,
         }
     }
 

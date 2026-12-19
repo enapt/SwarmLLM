@@ -953,6 +953,19 @@ loaded, and with `SWARMLLM_FLOW_COPY_STORE=0`.
 `SWARMLLM_LOCAL_GUESS_GAMMA=fixed` checks every guess, the rule before. A request
 that is not alone on the worker joins the batch instead and logs nothing.
 
+A guessing reply that a request came to wait behind joins the batch at a round's end and
+says so at info, then guesses again whenever it is the batch's only reply (#624):
+
+```bash
+grep -a "joined the batch\|guesses again\|guessing in the batch ended" node.log
+# DIAG: a guessing reply joined the batch — a request was waiting behind it (#624) generated=23 rounds=13
+# DIAG: a reply alone in the batch guesses again (#624) sent=35
+# DIAG: a reply's guessing in the batch ended rounds=23 drafted=197 accepted=174      (debug)
+```
+
+No `joined the batch` while requests queue behind a guessing reply: `SWARMLLM_GUESSING_YIELDS=0`
+is set, or the batch could not take the reply (another layer range, SWIFT, a full table).
+
 ### How did the far computer guess? (a whole model handed over, 2026-11-14)
 
 A reply handed whole to a peer is guessed THERE, and that line lands in the peer's log, not

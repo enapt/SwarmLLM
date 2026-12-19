@@ -10775,7 +10775,7 @@ Not covered: carrying, near chains and card runs re-plan from the machines in sc
 scope at once — a 10-min grace there is the residual, if the field check shows those fetching on a restart.
 
 #### #624 — Concurrent requests to one remote holder wait end to end
-`P3` · scheduling · open — 2026-12-18 · from a field report's measurements (2026-12-12, v0.3.341)
+`P4` · scheduling · **built 2026-12-19**, residual: the across-computer measurement · from a field report's measurements (2026-12-12, v0.3.341)
 
 Eight clients asking a 0.5B through one peer that held it got 1.4× one client's tokens a second between them
 (21.5 → 30.9) while each one's first token came 8× later (2.05 → 16.5 s): the prompt reads queued at the holder.
@@ -10800,6 +10800,30 @@ measurement above should count diverted replies (`taking the n-gram path`, debug
 a diverted reply that yields — at a verify-round boundary, when a `Generate` is waiting, hand its state to a slot and
 carry on in the batch (vLLM's `speculative_disable_by_batch_size`, applied mid-reply). (`dispatch/remote_generate.rs`'s
 comment saying a generate holds the worker's socket lock for its whole decode was stale; corrected the same day.)
+
+**Built 2026-12-19:** a diverted reply yields. The worker's reader task counts each queued `Generate`
+(`REPLIES_QUEUED`); at a round's end (`LocalSpec::at_a_rounds_end`) the guessing loop hands its state to a decode
+slot when one waits and the batch could take it (`JoinTheBatch`, `ReplyEnd::JoinedTheBatch`, admitted by the
+dispatch), and the newcomer decodes beside it. Alone again, the slot guesses again (`LoneGuesses`,
+`lone_guessing_steps`, a fresh n-gram guesser over the prompt and the sent tokens). Its last frame says Plain (#389
+(a)). Measured on one computer (dev build, Qwen2.5-0.5B on the processor, a 400-token copy reply and a question sent
+1 s into it, ONE binary, A/B `SWARMLLM_GUESSING_YIELDS=0`, old new new old): the question's first word 6.4-8.0 s →
+0.19-0.40 s; the copy reply 9.7-10.0 s → 10.8-12.2 s (14.6-14.7 s before the resume was added); every reply
+identical across eight arms. Tests `a_request_waits_from_its_queueing_until_the_loop_takes_it`,
+`a_reply_joins_the_batch_in_the_state_a_decode_tick_expects`,
+`a_reply_alone_in_the_batch_guesses_and_is_the_reply_read_one_token_at_a_time` (real file, red when handed the token
+before). `docs/invariants/inference.md` § "A guessing reply joins the batch when a request waits behind it".
+**Residual:** (a) the measurement this entry asked for — two of our own computers, 1/2/4 concurrent requests through
+one, counting `joined the batch` on the holder — to confirm the field report's 8x first-token wait is gone across the
+wire; (b) now that a guessing reply yields, `diverts_to_guess`'s "overlapped lately" clause, which keeps a lone request
+in the batch for a burst that may be coming, may cost more than it saves — measure a burst both ways before changing
+it; (c) a reply the batch took from its prompt never guesses when it is left alone; only one that guessed first does;
+(d) the reply joins for ANY queued request, and one the batch can never take (SWIFT-eligible, another layer range,
+`max_tokens` 0) then runs sequentially while the joined reply waits out its whole reply — the stall any slot already
+met behind such a request, now reachable from a guessing reply; rare (SWIFT is off by default). A review before the push also
+found the queued count stuck above zero after a request cancelled while it waited; fixed
+before the push (counted off first in `handle_daemon_msg`, rig `~/swarmllm-gate/n1219/yield2`: on the build before the fix the
+long reply never guessed again and a later lone reply joined with nobody waiting; fixed, both guessed).
 
 #### #545 — A surface drops a stop's leading pieces by the stop's NAME, so text before a stop that begins like it goes too
 `P3` · inference/api · **PARTIAL** — 2026-12-04 (half (a) closed the same day) · found fixing #544
