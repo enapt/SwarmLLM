@@ -4351,8 +4351,14 @@ admission after the split's reclaim): the second run the same evening (`~/swarml
 the card freer, `[0,21)` admitted WHOLE (6,351 of a 6,511 MB budget, 160 left) and the same refusal — the case the first
 fix had listed as not covered. A whole admission that would leave less than the room is refused, nothing charged, and the
 spawn splits to leave it; the room is weighed, never charged (the growth charges its own share). Test
-`a_first_range_that_fits_the_card_whole_still_leaves_the_plans_other_ranges_room`. **Not covered**: a worker already
-resident for the first range (no spawn to size).
+`a_first_range_that_fits_the_card_whole_still_leaves_the_plans_other_ranges_room`. **A load ahead notes them too**
+(2026-12-19): the route warmed while the owner types (#516), the owner's load and a peer's load ahead all reach the
+spawn through `load_ranges_ahead`, which notes two ranges or more as the plan's before the first spawn (one range
+notes nothing and clears nothing). The warm-up had loaded the ranges one at a time, noting nothing, so a warmed first
+range filled the card and the tail was refused at the question — the shape the search now plans on purpose
+(`parallax::ends_here_together`). Test `a_load_ahead_notes_the_plans_ranges_for_its_spawn`. **Not covered**: a worker
+already resident for the first range (no spawn to size) — the search therefore offers the two ends only to a node
+holding no range of the model.
 
 **A re-plan is not in its own way.** The same run's re-plan asked Australia for `[21,64)` and was refused "beside the
 copy this node is running for a conversation now" — the conversation was the SAME request's first attempt (a re-plan

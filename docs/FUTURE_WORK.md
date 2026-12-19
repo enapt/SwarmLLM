@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #635**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #636**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -8735,6 +8735,21 @@ prompt pass goes through `forward_through_segments`. What is left:
   stand-in (the router continues the reply instead, #236); a model with a recurrent state (Qwen
   3.5) stores nothing; images, pre-embedded input and tensor-parallel groups run whole; the
   beliefs live in one process and start empty after a restart.
+- **A range INSIDE the one stored — built and DROPPED unmeasured (2026-12-19).** A peer's conversation
+  through a split moved this node's run (3,21) → (2,21) → (19,21) → (5,7) over 12-15 and every turn
+  re-read 4-10K tokens. A worker keeps a stored prompt layer by layer (`SnapshotSegment::layers`), so a
+  narrower run could take its layers of a wider entry; written in full (worker slice in
+  `lookup_chain`, coordinator `resume_at` and planner credit by containment, `features` bit 61) and
+  dropped before measuring: a pass resumes only where EVERY segment holds the opening, and the
+  layers a node gives up go to a machine that never computed their caches — so it pays only where
+  they go back to a machine that held them in an earlier turn, for one of the last three feature
+  bits. Patch kept at `~/swarmllm-gate/n1219/inside_range_dropped.patch`. A moved layer's caches
+  are re-read or migrated (PipeLive / DynaPipe migrate them; over a WAN link a 27B's five layers of
+  a 10K prompt are ~200 MB, against seconds of re-reading on a card). What would help: not moving
+  the cut — a conversation's next turn is credited per vertex, so a plan keeping one segment's
+  range and moving another's is priced as if it resumed; and a range sized for the conversation's
+  growth would not have to shrink each turn. Prior art: SGLang's router, llm-d, Dynamo and Mooncake
+  credit a cached prefix by length with a load override; Petals pins a session's chain.
 
 #### #171 — The prompt pass through a split runs one stage at a time
 `P2` · perf-split · **PARTIAL** — 2026-08-24, released in v0.3.234 for the splits this node leads · absorbs archive § "Speeding up inference BETWEEN nodes" idea 2 (prefill microbatching); history: archive § "The pipeline is idle (N-1)/N of the time during the phase that dominates a long request"
@@ -12175,7 +12190,20 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-19** (#623, #625, #626, #627, #628, #630, #631, #632, #634)
+**Closed 2026-12-19** (#623, #625, #626, #627, #628, #630, #631, #632, #634, #635)
+- #635 — `P2` · split speed — **A split of a model this node starts sent its last layers across a third
+  long link, because a fresh worker here was held to one stretch of the model (2026-12-19).** Qwen3.8-27B
+  from the live node (8 GB card): TH `[0,21)` → AU `[21,62)` → an Italian processor for the last two
+  layers and the head, at 2.7 tok/s code. A fresh worker here already loads two runs where the plan
+  names them (#481 (5)), but the search held any chain of two to the card's room. Now a chain that
+  STARTS the model here may also END it here when both runs fit what a fresh worker would load
+  (`parallax::local_fits`, `ends_here_together`; only where no worker of the model lives here), the
+  later run is priced on the card the earlier left, and a load ahead notes the plan's ranges for its
+  spawn (`load_ranges_ahead` → `PlannedHere`). Live ABBA, no route forced: TH → AU → TH at code 7.0 /
+  2.99 tok/s, prose 4.77 / 2.45, against TH → AU → IT at 2.4 / 1.54 and 0.39 / 0.92. A/B
+  `SWARMLLM_ENDS_HERE_TOGETHER=0`. Prior art: a Petals server holds one contiguous span; llama.cpp gives
+  each device one span; none found for one machine holding a chain's two ends.
+  → `docs/invariants/scheduling.md` § "Or the model's two ENDS".
 - #634 — `P3` · split speed — **A tree drawn here ("Start and finish on this computer") switched on at 300 ms without a
   comparison there — CLOSED 2026-12-19, the day it was filed.** One binary, ABBA at a least answer of 296-307 ms (Qwen2.5-14B,
   TH ↔ AU, `field354/sft354b.sh`): the chain stream ahead on all five prompts, 13% on average (code 19.4 against 15.2 tok/s,

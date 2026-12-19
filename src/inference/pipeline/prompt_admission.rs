@@ -162,12 +162,10 @@ pub(crate) fn warm_the_route_ahead(
         let model_id = model_id.clone();
         let ranges = here.clone();
         tokio::spawn(async move {
-            for range in ranges {
-                shared
-                    .model_process_pool
-                    .load_ahead_for_the_owner(&model_id, range)
-                    .await;
-            }
+            shared
+                .model_process_pool
+                .load_ahead_for_the_owner(&model_id, &ranges)
+                .await;
         });
     }
     let peers_asked = ask_peers_to_warm(

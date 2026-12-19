@@ -12280,7 +12280,10 @@ impl ModelProcessPool {
     /// further range grows that worker on the card alone
     /// ([`Self::max_local_hostable_layers`]), so this is an allowance for a plan
     /// giving this node ONE run of layers, weighed by its width — a spawn loads
-    /// all of it. It needs a spawn to be possible: no live worker for the model,
+    /// all of it. Or the model's two ENDS where no worker of it lives here: the
+    /// spawn of the first leaves the card the room the second will be grown
+    /// into (#481 (5)), and the search holds the two, weighed as they load, to
+    /// this width together (`parallax::ends_here_together`). It needs a spawn to be possible: no live worker for the model,
     /// or one nothing is using, which `grow_worker` retires so the range is
     /// placed afresh. A worker in use keeps its refusal (#93), and one charged
     /// to system memory is never retired for growth at all, so then there is no
@@ -13151,8 +13154,8 @@ impl ModelProcessPool {
     /// owner's memory cap — the cap `generate` weighs the question by — so it
     /// loads nothing the question would not, and is refused where the
     /// question would be. The idle unload still applies to what it loads.
-    pub(crate) async fn load_ahead_for_the_owner(&self, model_id: &ModelId, range: (u32, u32)) {
-        self.load_ranges_ahead(model_id, &[range], Requester::Owner)
+    pub(crate) async fn load_ahead_for_the_owner(&self, model_id: &ModelId, ranges: &[(u32, u32)]) {
+        self.load_ranges_ahead(model_id, ranges, Requester::Owner)
             .await;
     }
 
@@ -13191,12 +13194,27 @@ impl ModelProcessPool {
     /// The one loader behind both: through `get_or_spawn` as the work it
     /// precedes would go, then `DaemonMsg::LoadRange` so the worker reads the
     /// weights now (a spawn alone loads nothing).
+    ///
+    /// Two ranges or more are noted as the plan's (`PlannedHere`, as
+    /// `admit_prompt` notes them), so the spawn of the first leaves the card
+    /// the room the others will be grown into (#481 (5)). Loaded ahead one at
+    /// a time and noted by nobody, the route warmed while the owner typed
+    /// spawned a model's first range across the whole card, and its tail —
+    /// planned here beside it since the search gives a fresh worker the
+    /// model's two ends (`parallax::ends_here_together`) — was refused at the
+    /// question (the 27B's `[62,64)` at 14:31Z 2026-12-19, "does not fit the
+    /// card's budget at this moment"). One range notes nothing: a load ahead
+    /// never clears a plan a question noted.
     async fn load_ranges_ahead(
         &self,
         model_id: &ModelId,
         ranges: &[(u32, u32)],
         requester: Requester,
     ) {
+        if ranges.len() >= 2 {
+            self.planned_here
+                .note(model_id, ranges, std::time::Instant::now());
+        }
         for &range in ranges {
             if self.holds_range(model_id, range) {
                 continue;
@@ -22161,6 +22179,35 @@ mod tests {
             .expect("a tenant grows the worker");
         assert!(Arc::ptr_eq(&grown, &h));
         assert!(pool.holds_segment(&m, (0, 24)));
+    }
+
+    /// **A load ahead notes the plan's ranges for its spawn** (#481 (5),
+    /// 2026-12-19): the route warmed while the owner types names this node's
+    /// ranges together, so the spawn of the first leaves the card room for the
+    /// others — and one range loaded ahead neither notes nor clears a plan.
+    #[tokio::test]
+    async fn a_load_ahead_notes_the_plans_ranges_for_its_spawn() {
+        let pool =
+            ModelProcessPool::new(std::path::PathBuf::from("/tmp/swarmllm-load-ahead-notes"));
+        pool.set_gpu_layers(-1);
+        pool.set_vram_budget_mb(6000);
+        let m = ModelId("ends-0.5b".into());
+        pool.test_cost_curve.insert(m.clone(), (300, 50));
+        let h = admit_and_insert_gpu_worker(&pool, &m, 350, std::time::Duration::ZERO).await;
+        let (first, last) = ((0, 20), (62, 64));
+        // Both held: the load ahead spawns and loads nothing.
+        h.record_charged_segment(first, 0);
+        h.record_charged_segment(last, 0);
+        pool.load_ahead_for_the_owner(&m, &[first, last]).await;
+        let now = std::time::Instant::now();
+        assert_eq!(pool.planned_here.beside(&m, first, now), vec![last]);
+        pool.load_ahead_for_the_owner(&m, &[first]).await;
+        assert_eq!(
+            pool.planned_here
+                .beside(&m, first, std::time::Instant::now()),
+            vec![last],
+            "one range loaded ahead leaves the plan noted"
+        );
     }
 
     /// **An idle worker that cannot grow on the card is replaced, not refused.**

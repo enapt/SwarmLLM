@@ -380,7 +380,7 @@ pub(crate) fn load_ahead_for_the_owner(
     tokio::spawn(async move {
         shared
             .model_process_pool
-            .load_ahead_for_the_owner(&model_id, range)
+            .load_ahead_for_the_owner(&model_id, &[range])
             .await;
     });
     LoadAhead::Loading

@@ -956,12 +956,25 @@ fn prompt_speedup_over(c: &NodeCandidate, range: (u32, u32), ahead: u32) -> f32 
 /// bound as the merged range. Priced each as if it began the run, three
 /// segments of this node's 14B — its card holds 23 of 48 layers — were priced
 /// as 48 on the card, 17.5 s against 29.5 s for the same run priced whole, and
-/// that all-local chain undercut every split (2026-10-29). A run that starts
-/// after another machine's segment begins afresh, as the loader prices it
-/// (a later run grows the worker on the card, `route_over`'s `local_fits`).
-pub(super) fn layers_ahead_in_run(same_machine_as_previous: bool, run_before: u32) -> u32 {
+/// that all-local chain undercut every split (2026-10-29). A peer's run that
+/// starts after another machine's segment begins afresh, as the loader prices
+/// it. THIS node's later run does not: one worker holds every run the chain
+/// gives it, so the card it finds is what its earlier runs left
+/// (`earlier_runs_here`, their widths; 0 for a peer's segment). Begun afresh,
+/// a second run here was priced on a card the first had filled, and with the
+/// model's two ends on one worker ([`ends_here_together`]) the search moved a
+/// peer's card layers onto this node's processor
+/// (`a_card_short_of_the_whole_model_shares_the_rest_with_a_peers_card`).
+/// `SWARMLLM_ENDS_HERE_TOGETHER=0` prices it afresh, as before.
+pub(super) fn layers_ahead_in_run(
+    same_machine_as_previous: bool,
+    run_before: u32,
+    earlier_runs_here: u32,
+) -> u32 {
     if same_machine_as_previous {
         run_before
+    } else if ends_here_together() {
+        earlier_runs_here
     } else {
         0
     }
@@ -1072,14 +1085,19 @@ pub(super) fn chain_cost_terms(
     // Each segment priced as the search priced it: what the same machine's
     // run had before it, back to back, takes the card first.
     let mut run_before = 0u32;
+    let mut here_before = 0u32;
     let mut terms = segments
         .iter()
         .enumerate()
         .filter_map(|(i, seg)| {
             let same = i > 0 && segments[i - 1].node_id == seg.node_id;
-            let ahead = layers_ahead_in_run(same, run_before);
+            let here = &seg.node_id == local_node_id;
             let width = seg.layer_range.1.saturating_sub(seg.layer_range.0);
+            let ahead = layers_ahead_in_run(same, run_before, if here { here_before } else { 0 });
             run_before = ahead + width;
+            if here {
+                here_before += width;
+            }
             find(&seg.node_id).map(|c| {
                 vertex_cost_as(
                     c,
@@ -1899,6 +1917,33 @@ fn capped_peer_once() -> bool {
     *ONCE.get_or_init(|| std::env::var("SWARMLLM_CAPPED_PEER_ONCE").is_ok_and(|v| v == "1"))
 }
 
+/// May a chain give this node the model's two ENDS — one run starting the
+/// model, one ending it — within the width a fresh worker would split across
+/// card and processor (`NodeCandidate::fresh_run_layers`), where no worker of
+/// the model lives here? `SWARMLLM_ENDS_HERE_TOGETHER=0` (read once) holds
+/// every chain of two runs to the card's room, as before.
+///
+/// Since #481 (5) a spawn leaves the card the room the plan's other ranges here
+/// will be grown into (`room_for_the_plans_other_ranges`, noted by
+/// `admit_prompt`), so a fresh worker loads both ends: the 27B planned `[0,21)`
+/// here, `[21,62)` in Australia and `[62,64)` + its head here (the other holders
+/// excluded) spawned `[0,21)` with 17 layers on the 8 GB card and 4 on the
+/// processor, left 1,620 MB, grew the tail onto the card, and wrote code at
+/// 7.12 tok/s and prose at 4.53 — where the search, holding a chain of two runs
+/// to the card's 3 layers of room, sent the tail to an Italian processor and
+/// every round crossed three long links: 2.69-2.79 and 1.53-3.38 (2026-12-19,
+/// `field354/r27b4`). Only the ends: two stretches inside the model on one
+/// worker are what failed every request on 2026-10-08
+/// (`the_split_a_fresh_worker_would_make_covers_one_local_run`), and a worker
+/// already resident is grown on its card alone (`a_second_local_run_ending_the_model_is_weighed_with_its_output_head`).
+/// Prior art: a Petals server holds one contiguous span of blocks
+/// (`block_selection.py`); none found for one machine holding a chain's two
+/// ends.
+fn ends_here_together() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_ENDS_HERE_TOGETHER").as_deref() != Ok("0"))
+}
+
 /// What a chain has charged a peer held to `cap` once it is handed one more
 /// range charged `charge` (`NodeCandidate::capacity_charge`), or `None` where
 /// it may not be: past its figure counted over EVERY range the chain gives it,
@@ -1981,15 +2026,25 @@ fn priced_for_head(
 /// asked from nothing (pre-release review 2026-12-17), each of two 20-layer
 /// segments read as all on a 30-layer card. Always true for another model, or
 /// with `SWARMLLM_YIELD_BY_PLACEMENT=0`.
-fn flow_yield_holds_for(candidates: &[NodeCandidate], segments: &[PipelineSegment]) -> bool {
+fn flow_yield_holds_for(
+    candidates: &[NodeCandidate],
+    segments: &[PipelineSegment],
+    local_node_id: &NodeId,
+) -> bool {
     if !super::yield_by_placement() || !candidates.iter().any(|c| c.guesses_only_in_a_flow) {
         return true;
     }
     let mut run_before = 0u32;
+    let mut here_before = 0u32;
     segments.iter().enumerate().all(|(i, s)| {
         let same = i > 0 && segments[i - 1].node_id == s.node_id;
-        let ahead = layers_ahead_in_run(same, run_before);
-        run_before = ahead + s.layer_range.1.saturating_sub(s.layer_range.0);
+        let here = &s.node_id == local_node_id;
+        let width = s.layer_range.1.saturating_sub(s.layer_range.0);
+        let ahead = layers_ahead_in_run(same, run_before, if here { here_before } else { 0 });
+        run_before = ahead + width;
+        if here {
+            here_before += width;
+        }
         candidates
             .iter()
             .find(|c| c.node_id == s.node_id)
@@ -2011,7 +2066,7 @@ fn priced_for_split<'a>(
     else {
         return std::borrow::Cow::Borrowed(candidates);
     };
-    if !flow_yield_holds_for(candidates, segments) {
+    if !flow_yield_holds_for(candidates, segments, local_node_id) {
         return std::borrow::Cow::Owned(
             candidates
                 .iter()
@@ -2752,10 +2807,12 @@ fn route_over(
     // This node's other allowance (`NodeCandidate::fresh_run_layers`): a chain
     // giving it exactly ONE run may take that run's WIDTH up to this, whatever
     // the run adds — a fresh worker loads all of it, part on the card and part
-    // on the processor. A second run grows that worker on the card alone, so a
-    // chain with two or more is held to `local_cap` in layers added, the split
-    // included. Offering the split to every chain is what had a 12 GB card
-    // handed two more ranges of a 30B it could not grow into (2026-10-07).
+    // on the processor. A second run grows that worker on the card, so a chain
+    // with two or more is held to `local_cap` in layers added, the split
+    // included — except the model's two ends on a fresh worker, whose spawn
+    // leaves the card room for the second (#481 (5), [`ends_here_together`]).
+    // Offering the split to every chain is what had a 12 GB card handed two
+    // more ranges of a 30B it could not grow into (2026-10-07).
     let local_fresh_run: Option<u32> = if capacity.binds_local() {
         candidates
             .iter()
@@ -2764,10 +2821,27 @@ fn route_over(
     } else {
         None
     };
+    // And the one shape of TWO runs a fresh worker loads: the model's two ENDS
+    // ([`ends_here_together`]) — the first run starting it, the second ending
+    // it, weighed as they load, together within that width.
+    let local_ends_together: Option<u32> = local_fresh_run.filter(|_| {
+        ends_here_together()
+            && candidates
+                .iter()
+                .find(|c| &c.node_id == local_node_id)
+                .is_some_and(|c| c.held_ranges.is_empty())
+    });
     // Does a chain's share for this node fit? `runs` counts its local runs (2
     // meaning two or more), `closed_width` is the width of its one run once
-    // that run has closed.
-    let local_fits = |base: u32, run: Option<u32>, end: u32, runs: u8, closed_width: u32| -> bool {
+    // that run has closed, `starts_here` whether the chain's first run is this
+    // node's from layer 0.
+    let local_fits = |base: u32,
+                      run: Option<u32>,
+                      end: u32,
+                      runs: u8,
+                      closed_width: u32,
+                      starts_here: bool|
+     -> bool {
         if local_cap.is_none_or(|cap| local_total(base, run, end) <= cap) {
             return true;
         }
@@ -2777,6 +2851,12 @@ fn route_over(
         match (runs, run) {
             (1, Some(start)) => end - start <= width,
             (1, None) => closed_width <= width,
+            // The second run is still open — it may yet end the model, which
+            // only the sink can tell; one closed by a peer after it is not
+            // the ends' shape.
+            (_, Some(_)) => {
+                starts_here && local_ends_together.is_some_and(|w| local_total(base, run, end) <= w)
+            }
             _ => false,
         }
     };
@@ -2848,6 +2928,13 @@ fn route_over(
         // width of its one run once closed — see `local_fits`.
         let mut local_runs = vec![0u8; n];
         let mut closed_width = vec![0u32; n];
+        // Whether the path's first vertex is this node's (its run starts the
+        // model) — the first half of the ends' shape (`local_ends_together`).
+        let mut starts_here = vec![false; n];
+        // How many of this node's layers the path holds so far, in every run:
+        // what a later run here finds ahead of it on the card
+        // ([`layers_ahead_in_run`]).
+        let mut here_width = vec![0u32; n];
         // The width of the run of one machine's vertices the path ends in —
         // what a next vertex of the same machine has ahead of it.
         let mut run_width = vec![0u32; n];
@@ -2864,7 +2951,7 @@ fn route_over(
                 };
                 let run = is_local_vertex(i).then_some(vertices[i].range.0);
                 let runs = u8::from(run.is_some());
-                if !local_fits(0, run, vertices[i].range.1, runs, 0) {
+                if !local_fits(0, run, vertices[i].range.1, runs, 0, run == Some(0)) {
                     continue;
                 }
                 let Some(at_source) = charged_after(None, None, i, once) else {
@@ -2876,7 +2963,9 @@ fn route_over(
                 local_run[i] = run;
                 local_runs[i] = runs;
                 closed_width[i] = 0;
+                starts_here[i] = run == Some(0);
                 run_width[i] = vertices[i].range.1 - vertices[i].range.0;
+                here_width[i] = if run.is_some() { run_width[i] } else { 0 };
             }
         }
 
@@ -2957,7 +3046,14 @@ fn route_over(
                     ),
                     (false, None) => (local_base[v_idx], None, runs_before, width_before),
                 };
-                if !local_fits(base, run, vertices[w_idx].range.1, runs, width) {
+                if !local_fits(
+                    base,
+                    run,
+                    vertices[w_idx].range.1,
+                    runs,
+                    width,
+                    starts_here[v_idx],
+                ) {
                     // Extending here would give this node more layers, across all
                     // its segments, than its own loader will take.
                     continue;
@@ -2965,9 +3061,15 @@ fn route_over(
                 // Entering `w`: its own cost, or in a led chain its cost there
                 // plus the hop into it from `v`'s machine — as part of the
                 // run it continues where `v` is the same machine's.
+                let w_width = vertices[w_idx].range.1 - vertices[w_idx].range.0;
                 let ahead = layers_ahead_in_run(
                     vertices[w_idx].cand_idx == vertices[v_idx].cand_idx,
                     run_width[v_idx],
+                    if is_local_vertex(w_idx) {
+                        here_width[v_idx]
+                    } else {
+                        0
+                    },
                 );
                 let step = match led_by {
                     None => cost_in_run(w_idx, ahead, false),
@@ -2990,6 +3092,9 @@ fn route_over(
                     local_run[w_idx] = run;
                     local_runs[w_idx] = runs;
                     closed_width[w_idx] = width;
+                    starts_here[w_idx] = starts_here[v_idx];
+                    here_width[w_idx] =
+                        here_width[v_idx] + if is_local_vertex(w_idx) { w_width } else { 0 };
                     run_width[w_idx] = ahead + (vertices[w_idx].range.1 - vertices[w_idx].range.0);
                 }
             }
@@ -3009,10 +3114,17 @@ fn route_over(
                 .map(|closing| best_cost[i] + closing),
             }
         };
+        // At an equal price, the chain giving this node fewer runs: a second
+        // run here is grown into the room its spawn left (#481 (5)), a
+        // refusal the one run cannot meet.
         let best_sink = (0..n)
             .filter(|&i| is_sink(&vertices[i]))
             .filter_map(|i| sink_cost(i).map(|cost| (i, cost)))
-            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+            .min_by(|a, b| {
+                a.1.partial_cmp(&b.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(local_runs[a.0].cmp(&local_runs[b.0]))
+            });
 
         match best_sink {
             Some((i, cost)) if cost.is_finite() => Some((parent, i, cost)),
@@ -3138,12 +3250,16 @@ fn route_over(
                     _ => local_runs.push(s.layer_range),
                 }
             }
-            // One run a fresh worker would split is the other way to fit.
+            // One run a fresh worker would split is the other way to fit — or
+            // the model's two ends on one, weighed as they load.
+            let ours: u32 = local_runs.iter().copied().map(local_added).sum();
             let one_fresh_run = match local_runs.as_slice() {
                 [(start, end)] => local_fresh_run.is_some_and(|width| end - start <= width),
+                [(0, _), (_, end)] if *end >= num_layers => {
+                    local_ends_together.is_some_and(|width| ours <= width)
+                }
                 _ => false,
             };
-            let ours: u32 = local_runs.into_iter().map(local_added).sum();
             if ours > cap.max(1) && !one_fresh_run {
                 return Err(SwarmError::PipelineError(format!(
                     "parallax: this node would take {ours} layers across its segments, \
@@ -3294,23 +3410,37 @@ mod tests {
             c
         };
         let candidates = vec![on_a_card(2, 30), on_a_card(3, 64)];
+        let local = NodeId([1u8; 32]);
         assert!(
-            flow_yield_holds_for(&candidates, &[seg(2, (0, 20)), seg(3, (20, 64))]),
+            flow_yield_holds_for(&candidates, &[seg(2, (0, 20)), seg(3, (20, 64))], &local),
             "fixture: one 20-layer segment fits a 30-layer card"
         );
         assert!(
             !flow_yield_holds_for(
                 &candidates,
-                &[seg(2, (0, 20)), seg(2, (20, 40)), seg(3, (40, 64))]
+                &[seg(2, (0, 20)), seg(2, (20, 40)), seg(3, (40, 64))],
+                &local
             ),
             "back to back, the second segment has 10 card layers left for 20"
         );
         assert!(
             flow_yield_holds_for(
                 &candidates,
-                &[seg(2, (0, 20)), seg(3, (20, 40)), seg(2, (40, 60))]
+                &[seg(2, (0, 20)), seg(3, (20, 40)), seg(2, (40, 60))],
+                &local
             ),
-            "control: a run after another machine's segment begins afresh"
+            "control: a peer's run after another machine's segment begins afresh"
+        );
+        // This node's does not: one worker holds both its runs, and the
+        // second finds the card the first left.
+        assert!(
+            !ends_here_together()
+                || !flow_yield_holds_for(
+                    &candidates,
+                    &[seg(2, (0, 20)), seg(3, (20, 40)), seg(2, (40, 60))],
+                    &NodeId([2u8; 32])
+                ),
+            "this node's second run has 10 card layers left for 20"
         );
     }
 
@@ -6114,13 +6244,16 @@ mod tests {
     /// both stretches; the second had to GROW the worker the first had spawned,
     /// on a card that split had filled, and every request was refused.
     ///
-    /// Here this node holds [0..20) and [30..40) and is ten times cheaper per
+    /// Here this node holds [0..20) and [25..35) and is ten times cheaper per
     /// layer than the peer holding everything; its card can add 4 layers to a
-    /// running worker, a fresh one would split all 40.
+    /// running worker, a fresh one would split all 40. (The second stretch
+    /// stops short of the model's end: the two ENDS on a fresh worker are the
+    /// one two-run shape a spawn leaves room for, #481 (5) —
+    /// `a_fresh_worker_takes_the_models_two_ends`.)
     #[test]
     fn the_split_a_fresh_worker_would_make_covers_one_local_run() {
         let local = NodeId([1u8; 32]);
-        let mut me = cand(1, vec![(0, 20), (30, 40)], 0, 0.0, true, true, 40.0);
+        let mut me = cand(1, vec![(0, 20), (25, 35)], 0, 0.0, true, true, 40.0);
         me.node_id = local.clone();
         let peer = cand(2, vec![(0, 40)], 30, 0.0, true, true, 4.0);
         let route = |me: &NodeCandidate| {
@@ -6164,6 +6297,66 @@ mod tests {
         card_only.max_hostable_layers = Some(4);
         let (_, layers) = runs_and_layers(&route(&card_only), &local);
         assert!(layers <= 4, "{layers} layers against a card that adds 4");
+    }
+
+    /// **A fresh worker takes the model's two ENDS** (2026-12-19). Qwen3.8-27B:
+    /// this node held `[0,21)` and the tail, Australia `[21,62)`, and only an
+    /// Italian processor the tail beside us. Held to the card's 3 layers of
+    /// room for a second run, the tail went to Italy and each round crossed
+    /// three long links (code 2.69-2.79 tok/s); planned here, the spawn left
+    /// the card room for it (#481 (5)) and the same split wrote 7.12.
+    #[test]
+    fn a_fresh_worker_takes_the_models_two_ends() {
+        let local = NodeId([1u8; 32]);
+        let mut me = cand(1, vec![(0, 20), (78, 80)], 0, 0.0, true, true, 50.0);
+        me.node_id = local.clone();
+        me.max_hostable_layers = Some(2);
+        me.max_hostable_layers_at_face_value = Some(2);
+        me.fresh_run_layers = Some(60);
+        me.range_weights = Some(seventy_b_range_weights());
+        let mut mid = cand(2, vec![(20, 78)], 130, 0.0, false, false, 50.0);
+        mid.max_hostable_layers = Some(58);
+        mid.max_hostable_layers_at_face_value = Some(58);
+        mid.max_hostable_layers_at_ceiling = Some(58);
+        let mut far = cand(3, vec![(60, 80)], 300, 0.0, false, true, 3.0);
+        far.max_hostable_layers = Some(20);
+        far.max_hostable_layers_at_face_value = Some(20);
+        far.max_hostable_layers_at_ceiling = Some(20);
+        let plan = |me: &NodeCandidate| {
+            route_shortest_path(
+                80,
+                &[me.clone(), mid.clone(), far.clone()],
+                &local,
+                false,
+                true,
+                CapacityBound::Everyone,
+                None,
+            )
+            .expect("the far processor covers the tail")
+        };
+        let tail_here = |segs: &[PipelineSegment]| {
+            segs.iter()
+                .any(|s| s.node_id == local && s.layer_range.1 == 80)
+        };
+
+        let segs = plan(&me);
+        assert_eq!(runs_and_layers(&segs, &local), (2, 22), "{segs:?}");
+        assert!(tail_here(&segs), "{segs:?}");
+        assert!(segs.iter().all(|s| s.node_id != far.node_id), "{segs:?}");
+
+        // A worker already resident grows on its card alone: the tail stays
+        // off this node.
+        let mut resident = me.clone();
+        resident.held_ranges = vec![held((0, 20), 0)];
+        let segs = plan(&resident);
+        assert!(!tail_here(&segs), "{segs:?}");
+
+        // Weighed as they load — the tail with its output head — both ends
+        // must fit the fresh worker's width together.
+        let mut narrow = me.clone();
+        narrow.fresh_run_layers = Some(21);
+        let segs = plan(&narrow);
+        assert!(!tail_here(&segs), "{segs:?}");
     }
 
     /// The other half of the same allowance: a model too big for the card that

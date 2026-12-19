@@ -152,6 +152,46 @@ figure — hands the node both stretches; red with the one-run limit off),
 `a_worker_in_use_withdraws_the_fresh_worker_split`, and the pool's
 `a_model_the_loader_would_split_is_one_this_node_can_hold`.
 
+**Or the model's two ENDS, where no worker of it lives here (2026-12-19).** Since #481 (5) the spawn
+of a plan's first range here leaves the card the room its other ranges will be grown into
+(`room_for_the_plans_other_ranges`, noted by `admit_prompt` and now by every load ahead), so a fresh
+worker DOES load two runs — but the search still held any chain of two to the card's room, which a
+running worker's split had filled. Qwen3.8-27B on the live node (8 GB card, `card_layers` 24,
+`fresh_run_layers` 52, `max_hostable_layers` 3): the plan gave this node `[0,21)`, Australia `[21,62)`
+and an Italian processor the last two layers and the head, and each round crossed three long links —
+code 2.69-2.79 tok/s, prose 1.53-3.38. With the other holders of the tail excluded
+(`field354/r27b4`, 15:31Z) the same spawn placed 17 layers on the card and 4 on the processor, left
+1,620 MB, grew `[62,64)` onto the card ("Charging an additional segment … on_gpu=true"), and the chain
+TH → AU → TH wrote code at **7.12 tok/s** and prose at **4.53**. Now `route_over`'s `local_fits` also
+lets a chain whose FIRST run starts the model here keep its second run open while both, weighed as
+they load (the tail with its output head), fit `fresh_run_layers` — only where the local candidate
+holds no range (`held_ranges` empty; a resident worker grows on its card alone, #806) — and the final
+summed check accepts exactly that shape: `[(0, _), (_, num_layers)]`. Any other pair of runs, and a
+second run a peer closes, keeps the card-only rule: two stretches inside the model on one worker are
+what failed every request on 2026-10-08. Two consequences, both under the same switch: this node's
+later run is priced on the card its earlier runs left (`layers_ahead_in_run`'s `earlier_runs_here`,
+below) — priced afresh, the ends moved a peer card's layers onto this node's processor
+(`a_card_short_of_the_whole_model_shares_the_rest_with_a_peers_card` went red) — and at an equal price
+the sink with fewer local runs wins, since the second run is a growth the first need not meet. A/B
+`SWARMLLM_ENDS_HERE_TOGETHER=0`. Tests `a_fresh_worker_takes_the_models_two_ends` (red with the switch
+off; its resident and too-narrow halves stay off this node),
+`the_split_a_fresh_worker_would_make_covers_one_local_run` (an inner second stretch, unchanged), and
+the pool's `a_load_ahead_notes_the_plans_ranges_for_its_spawn`. Prior art: a Petals server holds one
+contiguous span (`block_selection.py`); llama.cpp's layer split gives each device one span; none found
+for one machine holding a chain's two ends.
+
+Measured on the live node, no route forced (`~/swarmllm-gate/n1219/ends/`, ABBA, a restart and 150 s
+settle per arm, 2026-12-19 16:04-16:33Z, the same 160-token code and prose prompts). With the switch
+on, both arms planned TH `[0,21)` → AU `[21,62)` → TH `[62,64)`: code **7.0** and **2.99** tok/s, prose
+**4.77** and **2.45**. With it off (`=0`), the tail went to an Italian processor
+(TH → AU → IT): code 2.4 and 1.54, prose 0.39 (that plan went TH → IT → TH processor → IT) and 0.92.
+Each A arm beat both B arms on both prompts. The two A arms ran the same route, and a2 decoded
+160 tokens in 53 s against a1's 23 s: the link to Australia and that card's load vary on a live
+network, which is why each arm is compared with the one beside it (a1/b1 2.9x code, b2/a2 1.9x). The
+previews of the 14B, the 35B-A3B and Gemma 4 31B were the same in both arms; the 70B's differed only in
+who ran layer 14 and layers 54-57 (a nearby processor and this node, or an Italian one), and planned
+six stretches here in BOTH arms: holes in what this node holds, closed by others, not this change.
+
 **The run's width is a split point too (2026-10-27, #354 (b)).** The vertex filter
 admitted a range up to `fresh_run_layers` for this node, but `route_over` proposed
 split points only at `max_hostable_layers` and the rung's `vertex_cap` — so a run
@@ -4793,8 +4833,12 @@ merged range (`local_fits`), but priced it per piece. Now **`parallax::layers_ah
 the width of the same machine's run before a segment — is passed to `vertex_cost_as` (`ahead`,
 REQUIRED) and on to `layers_by_device`, by the search's DP (`run_width`, re-pricing only a vertex
 that continues a run on a machine with `card_layers`) and by `chain_cost_terms` alike, so a chain is
-chosen at the price it is logged at. A run after another machine's segment starts afresh: a later
-run grows the worker on the card (`local_fits`), so this is not a per-machine total. Greedy never
+chosen at the price it is logged at. A PEER's run after another machine's segment starts afresh: a
+later run grows the worker on the card (`local_fits`), so this is not a per-machine total. THIS node's
+does not since 2026-12-19: one worker holds every run a chain gives it, so its later run is priced on
+the card its earlier runs left (`earlier_runs_here`, their widths, in the DP's `here_width`, in
+`chain_cost_terms` and in `flow_yield_holds_for`) — the model's two ends on one fresh worker
+(`ends_here_together`, § above) made a second run here common. A/B `SWARMLLM_ENDS_HERE_TOGETHER=0`. Greedy never
 gives one machine two consecutive segments (its bound or its range ends the step) and passes 0.
 Research: llama.cpp's `--tensor-split` and Petals' block choice place a contiguous span per
 device or server and never price a span twice; nothing to borrow beyond "price what is loaded".
