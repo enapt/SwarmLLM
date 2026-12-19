@@ -113,9 +113,21 @@ pub(super) fn trees_wanted(
 /// prose prompts and a code one (2026-11-06, `real_link_dsdw275ab`, 127-133 ms;
 /// code 26.0 against 13.8 tok/s): this node's last layers read every row of
 /// every answer beside the drafter on one card, and the far computer's queue
-/// cut the flow back 8-16 times a reply. It keeps the tree rounds' line, where
-/// the flow takes the rounds' place and beat them 1.2x (420 ms, 2026-10-29).
+/// cut the flow back 8-16 times a reply. It has its own line,
+/// [`DRAWN_HERE_LEAST_ROUND_TRIP_MS`].
 pub(super) const FLOW_LEAST_ROUND_TRIP_MS: u32 = 110;
+
+/// The shortest round trip at which a tree drawn by this node's own last
+/// layers ("Start and finish on this computer") is the default. It lost to
+/// the chain stream at 127-133 ms (above) and again at 296-307 ms: one binary,
+/// ABBA, the 14B over Thailand ↔ Australia, the stream ahead on all five
+/// prompts — code 19.4 against 15.2 tok/s, prose 6.6 against 5.7 — the flow
+/// keeping 6-19% of the rows it sent (2026-12-19, FUTURE_WORK #634,
+/// `field354/sft354b.sh`). The lowest link it was measured ahead on is 420 ms,
+/// where it beat the tree rounds 1.2x (2026-10-29), which beat the stream from
+/// 385 ms. Prior art: as for [`FLOW_LEAST_ROUND_TRIP_MS`], none gives a
+/// crossover by round trip.
+pub(super) const DRAWN_HERE_LEAST_ROUND_TRIP_MS: u32 = 420;
 
 /// Who draws a flowing tree's rows — what decides the link it pays over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,24 +136,27 @@ pub(super) enum FlowDraws {
     /// shape, the flow's own line.
     AtTheFarEnd,
     /// This node's layers after the run (`dsd_flow::FlowRun::finish_here`):
-    /// the tree rounds' line.
+    /// its own line, [`DRAWN_HERE_LEAST_ROUND_TRIP_MS`].
     Here,
 }
 
 /// The line a reply's trees are the default from: the flow's where the far end
-/// draws its flowing tree, the tree rounds' otherwise — a tree drawn here, and
-/// a peer without the flow's feature bit (which gets the rounds, losing to the
-/// stream under 300 ms).
+/// draws its flowing tree, its own where this node draws it, the tree rounds'
+/// for a peer without the flow's feature bit (which gets the rounds, losing to
+/// the stream under 300 ms).
 pub(super) fn least_round_trip_ms(flows: Option<FlowDraws>) -> u32 {
     match flows {
         Some(FlowDraws::AtTheFarEnd) => FLOW_LEAST_ROUND_TRIP_MS,
-        Some(FlowDraws::Here) | None => TREES_LEAST_ROUND_TRIP_MS,
+        Some(FlowDraws::Here) => DRAWN_HERE_LEAST_ROUND_TRIP_MS,
+        None => TREES_LEAST_ROUND_TRIP_MS,
     }
 }
 
 // The flow's line is the shorter one: a flow pays the round trip alone, tree
-// rounds pay it plus a regrow per check.
+// rounds pay it plus a regrow per check. A tree drawn here reads every row of
+// every answer on this node's card beside the drafter, so it pays latest.
 const _: () = assert!(FLOW_LEAST_ROUND_TRIP_MS < TREES_LEAST_ROUND_TRIP_MS);
+const _: () = assert!(TREES_LEAST_ROUND_TRIP_MS < DRAWN_HERE_LEAST_ROUND_TRIP_MS);
 
 /// The shortest round trip to the farthest peer segment at which tree ROUNDS
 /// are the default (a tree that flows has its own, shorter line:
@@ -840,29 +855,36 @@ mod tests {
     /// A tree drawn HERE ("Start and finish on this computer") lost to the
     /// chain stream 1.45-1.9x on the real link at 127-133 ms, the stream
     /// winning every alternating block (2026-11-06) — under the far end's
-    /// line it flowed there, and halved that setting's speed. It keeps the
-    /// tree rounds' line, where it takes the rounds' place.
+    /// line it flowed there, and halved that setting's speed — and again at
+    /// 296-307 ms, under the tree rounds' line it then kept (2026-12-19,
+    /// #634). It waits for the 420 ms it was measured ahead on.
     #[test]
-    fn a_tree_drawn_here_keeps_the_tree_rounds_line() {
+    fn a_tree_drawn_here_waits_for_the_link_it_was_measured_ahead_on() {
         let here = Some(FlowDraws::Here);
-        assert!(
-            !trees_wanted_given(None, true, true, Some(131), here),
-            "the link it lost on streams"
-        );
+        for lost_on in [131, 300, 307] {
+            assert!(
+                !trees_wanted_given(None, true, true, Some(lost_on), here),
+                "the links it lost on stream ({lost_on} ms)"
+            );
+        }
         assert!(!trees_wanted_given(
             None,
             true,
             true,
-            Some(TREES_LEAST_ROUND_TRIP_MS - 1),
+            Some(DRAWN_HERE_LEAST_ROUND_TRIP_MS - 1),
             here
         ));
         assert!(trees_wanted_given(
             None,
             true,
             true,
-            Some(TREES_LEAST_ROUND_TRIP_MS),
+            Some(DRAWN_HERE_LEAST_ROUND_TRIP_MS),
             here
         ));
+        assert!(
+            trees_wanted_given(None, true, true, Some(TREES_LEAST_ROUND_TRIP_MS), None),
+            "a peer without the flow keeps the tree rounds' line"
+        );
         assert!(
             trees_wanted_given(Some("1"), true, true, Some(131), here),
             "the switch still forces it"

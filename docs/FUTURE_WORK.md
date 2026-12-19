@@ -1391,31 +1391,6 @@ it and loads afresh. It never refuses the request. Measure (a) with `x70_1211`-s
 `SWARMLLM_REPLACEMENT_KEEPS_CARD=0` as the bound. It needs the far holder on the new build, so it waits for a
 release.
 
-#### #634 — A tree drawn here ("Start and finish on this computer") switches on at 300 ms without a comparison there
-
-`P3` · split speed · **OPEN, filed 2026-12-19**
-
-**What a user sees**: on the link to Australia, now ~300 ms there and back, "Start and finish on this computer" wrote
-the 14B's code at 14.1-16.0 tokens a second where the morning's runs had written 19.1-19.3.
-
-**What happened**: the morning's replies read the far round trip at 290-291 ms and used the chain stream. The
-afternoon's read 301-304 ms, so `dsd_tree::trees_wanted_given` took a tree drawn here and the replies flowed.
-`least_round_trip_ms(FlowDraws::Here)` gives that shape the tree rounds' 300 ms line. It was compared with the stream
-only at 127-133 ms, where the stream won 1.45-1.9x (2026-11-06, `real_link_dsdw275ab`); between 133 and 300 ms the
-evidence says "never compared" (`docs/invariants/scheduling.md` § "Only where the far end draws").
-
-**Caveats**: the two figures come from different sittings, and Chrome was open on the laptop throughout. A same-sitting
-check of the binaries (`sf354`) found the published v0.3.353 and v0.3.354 alike (code 14.8 / 14.5), so the release
-did not cause the drop.
-
-**Wanted**: one binary, alternating, at the link's ~300 ms: the default against `SWARMLLM_DRAFT_TREES=0`
-(`~/swarmllm-gate/field354/sft354.sh`, written). If the stream wins there, the drawn-here line moves up to the lowest
-link where the flow was measured ahead. Better still, it becomes a pace choice, as `dsd_flow::note_recurrent_pace`
-already makes for a recurrent run.
-
-Prior art: FlowSpec (arXiv 2507.02620) and Speculation at a Distance (arXiv 2606.25091) give no tree-against-chain
-crossover by round trip (already cited at `FLOW_LEAST_ROUND_TRIP_MS`). The pace choice is this repo's own (#529).
-
 #### #633 — A split whose share here grew past its drafter's room never gives the card back to the drafter
 `P2` · split speed / drafter room · **TWO TRIGGERS FIXED 2026-12-19 (`plain_plan_is_tried`, a live drafter's room); the lock-in itself open** — 2026-12-19
 
@@ -5814,11 +5789,11 @@ and code (`real_link_dsdw275ab/`, every flow arm 4 of 4 replies flowed, every st
 answer beside the drafter on one card, and the far's queue cut the flow back 8-16 times a reply.
 So the line is per shape (`dsd_tree::FlowDraws`): 120 ms where the far end draws, the tree rounds'
 300 where this node does — there the flow replaces the rounds, which it beat 1.2x at 420 ms
-(`faster_than_local.md` § 9); pinned by `a_tree_drawn_here_keeps_the_tree_rounds_line`. On the link
+(`faster_than_local.md` § 9); pinned by `a_tree_drawn_here_waits_for_the_link_it_was_measured_ahead_on` (its own 420 ms line since #634). On the link
 with the fixed build (`real_link_readme275b/`, 127-130 ms, three default arms): every check streamed
 (3 of 3 replies an arm, none flowed), 27.1-31.5 code / 12.0-12.8 prose. (c) **where
-a tree drawn here starts to pay between 133 and 300 ms** is unmeasured (it flowed from 150 ms in
-v0.3.259-.274, never compared with the stream there).
+a tree drawn here starts to pay** — it lost at 127-133 ms and again at 296-307 ms (2026-12-19, #634); its
+line is now 420 ms, where it was measured ahead; 307-420 ms is unmeasured.
 
 **Narrowed again 2026-11-15: the line moved from 120 to 110 ms.** By v0.3.291 the flow led on code too, and
 both modes ran FLAT across the link's whole band, so neither is bound by the round trip there. Same 14B split,
@@ -12200,7 +12175,15 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-19** (#623, #625, #626, #627, #628, #630, #631, #632)
+**Closed 2026-12-19** (#623, #625, #626, #627, #628, #630, #631, #632, #634)
+- #634 — `P3` · split speed — **A tree drawn here ("Start and finish on this computer") switched on at 300 ms without a
+  comparison there — CLOSED 2026-12-19, the day it was filed.** One binary, ABBA at a least answer of 296-307 ms (Qwen2.5-14B,
+  TH ↔ AU, `field354/sft354b.sh`): the chain stream ahead on all five prompts, 13% on average (code 19.4 against 15.2 tok/s,
+  prose 6.6 against 5.7). A tree drawn here now has its own line, `dsd_tree::DRAWN_HERE_LEAST_ROUND_TRIP_MS` = 420 ms, the
+  lowest link it was measured ahead on (1.2x the tree rounds, 2026-10-29); the tree rounds keep 300, a flow the far end draws
+  110. Test `a_tree_drawn_here_waits_for_the_link_it_was_measured_ahead_on`; evidence `docs/invariants/scheduling.md`
+  § "Only where the far end draws". Not done: the pace choice (measure both on the run, as `dsd_flow::note_recurrent_pace`
+  does for a recurrent run) — 307-420 ms is unmeasured, and a pace choice would answer it per link.
 - #631 — `P3` · auto-manage / placement — **A computer gave back a model's parts as unused, and a new placement fetched
   them back minutes later — CLOSED 2026-12-19, the day it was filed.** Proxmox gave back six parts of Qwen3.6 35B-A3B at
   04:50:55Z (`copies_stay=true`, the cooled rule) and fetched four of them again 04:56-05:03 for the model's card plan.

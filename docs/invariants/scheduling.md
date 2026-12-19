@@ -2753,7 +2753,7 @@ figures are measured only. Tests: `a_split_with_a_drafter_starts_from_the_prior_
 **Each tail of a split is its own arm** (2026-11-14, FUTURE_WORK #3 (j5)). Which computer runs a
 split's LAST layers decides how its guesses travel: a tail on a card far away draws the flowing tree
 there (`dsd_tree::FlowDraws::AtTheFarEnd`, the flow's 120 ms line, `stream_shape`'s `far_walks`), a
-tail here keeps the stream (the tree rounds' 300 ms line, under which the far link streams). Measured
+tail here keeps the stream (its own 420 ms line since 2026-12-19, under which the far link streams). Measured
 on the real link (`real_link.sh` `TAG=j7`, 2026-11-13 17:29-17:41Z, Qwen2.5-14B Q4_K_M, this laptop's
 3070 ↔ AU's 3060, 125-134 ms, 0.5B drafter on the card in every split), decode tok/s prose / code:
 
@@ -7989,9 +7989,15 @@ on prose2 (12.09 against 7.42 tok/s, medians), 1.45x on prose3 (10.87 against 7.
 (26.00 against 13.76), every block. This node's last layers read every row of every answer beside
 the drafter on its one card, and the far's queue cut the flow back 8-16 times a reply. So
 **`dsd_tree::FlowDraws`** says who draws, and `least_round_trip_ms` gives a tree drawn here the tree
-rounds' 300 ms — where it takes the rounds' place (1.2x them at 420 ms, 2026-10-29). Between 133 and
-300 ms a drawn-here tree has never been compared with the stream (it flowed from 150 in
-v0.3.259-.274). Test: `a_tree_drawn_here_keeps_the_tree_rounds_line`.
+rounds' 300 ms — where it takes the rounds' place (1.2x them at 420 ms, 2026-10-29). **At 300 ms it
+lost again (2026-12-19, #634)**: one binary, ABBA (`~/swarmllm-gate/field354/sft354b.sh`,
+`SWARMLLM_DRAFT_TREES=1` against `=0`), Qwen2.5-14B over TH ↔ AU at a least answer of 296-307 ms, 0.5B
+drafter, 160 tokens; decode tok/s, trees / stream: code 15.2 / 19.4, code2 12.8 / 14.5, code3 14.8 /
+16.2, prose 5.7 / 6.6, prose2 8.7 / 9.0 — the stream ahead on all five, 13% on average, the flow
+keeping 6-19% of the rows it sent (accepted 131-155 of 802-2,107). So a tree drawn here has its own
+line, **`DRAWN_HERE_LEAST_ROUND_TRIP_MS` = 420**, the lowest link it was measured ahead on; between
+307 and 420 ms it has never been compared. Test:
+`a_tree_drawn_here_waits_for_the_link_it_was_measured_ahead_on`.
 
 **What a change must keep.** The draw at a row must not depend on the forward that carried it
 (noise by position, the row's own ancestors in its mask); the three trees change only by the
