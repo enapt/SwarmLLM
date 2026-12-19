@@ -1495,6 +1495,11 @@ pub(crate) fn recurrent_flow_on() -> bool {
 /// measures it — such a reply guesses with the n-gram loop, one check a round
 /// trip (a 27B split at 2-3 tok/s, 2026-11-27). The user, 2026-11-30: "we
 /// should be using gpu where possible and falling back to cpu if necessary".
+/// Measured on the real link 2026-12-19 (FUTURE_WORK #574, falsify (3)): the
+/// 27B with both ends here and its middle in Australia flowed only with the
+/// tree line forced too, kept 44 of 557 guesses with a 2B drafting on the
+/// processor, and this card refused the flowing rows' caches after 17 s — the
+/// loop wrote faster (4.5-4.7 tok/s prose against 3.14). It stays off.
 /// Prior art: llama.cpp's `--device-draft` / `-ngld 0` runs the draft model on
 /// the processor beside a target on the card; across a link the draft's cost
 /// is weighed against the round trip, not a card step (Leviathan et al. 2023).

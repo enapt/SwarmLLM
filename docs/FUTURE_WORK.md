@@ -1399,8 +1399,15 @@ Measured on 12-19: the 35B-A3B's plan from here ran US `[0,15)` → IT `[15,19)`
 `[21,39)`, IT `[15,19)` and `[32,40)`; recent replies ~0.4 tok/s). The 70B's went IT → AU → IT → AU after
 this node's stretches (0.6-2.5 tok/s; 9- and 11-part plans cancelled). The 27B crossed a third link until
 #635. #506 plans ONE run per card, but counts "the layers on fewest cards" over the WHOLE swarm, so a card
-whose window would lift nothing below the replica target swarm-wide is never planned (the AU card is not
-planned into a 35B run that IT and the US already hold twice).
+whose window would lift nothing below the replica target swarm-wide is never planned (the judge's reading:
+the AU card left out of a 35B run that IT and the US already hold twice). **Checked the same night, that
+reading is wrong for the 35B**: this node's planner gave AU's card the run `[16,36)` all evening
+(`DIAG: card ranges planned`, 14:57-15:32Z: `aa3d1e66:16-36`, the three Italian and Thai processors
+`0-16`, `15-19`, `32-39`), and AU advertised its disk FULL (`storage`: 145,133 of 146,360 MB held, limited
+by free disk: 21 models, two builds of Qwen3-30B-A3B and the 70B among them, none of the 35B). The planned run waits on AU's room ask (`prune::not_spare_for_room`, #534) against the
+models already there, not on the plan. So the first step is AU's room: which models its disk holds, and
+whether the 35B's run outranks them. The cluster count below still answers a swarm where the far copies
+are cards.
 **Chosen design (merged)**: inside `card_ranges::plan_card_ranges`, count cover (`on_cards`, `shortfall`)
 over the card's own CLUSTER — machines near it by the gossiped network coordinates, with a dead band — and
 merge a cluster with its nearest until the cluster can cover the model on cards; copies in other clusters
@@ -1675,6 +1682,16 @@ against 21.9 and 18.7. The short prompts never priced a fresh slice (same plan, 
 code 2.97/3.24 vs 2.27/3.51 tok/s). Hypothesis, NOT verified: six more layers here cost more than two layers off
 AU's processor saved — the offer may price AU's gain and not what the head takes on (check `fresh_ask` pricing first). Next only if a plan's own cost of the moved cut is
 priced (the head's layers at this node's measured rate); nothing to flip.
+**Falsify (3) on the 27B's two ends here — DEAD, 2026-12-19 18:18-18:25Z** (main `040804da1`'s CUDA build as
+the live node, `~/swarmllm-gate/n1219/offcard/`): TH `[0,21)` → AU `[21,62)` → TH `[62,64)` (#635), no card here
+with room for a drafter, so `SWARMLLM_FLOW_DRAFTER_OFF_CARD=1`. Alone it never flowed: the tree line refused
+first (`dsd_tree::trees_wanted` needs every segment on a card; this node runs 7 of its layers on its processor),
+so its arm ran the n-gram loop, the same as the other (prose 4.63, code 7.37 tok/s). With `SWARMLLM_DRAFT_TREES=1`
+as well it flowed, Qwen3.5-2B Q8_0 drafting on the processor at 15 ms a step: one reply's flow kept 44 of 557
+guesses over its 17 s, then THIS card refused the flowing rows' caches (`budget_mb=351`, `in_use_mb=300`,
+81 MB asked) and the run went to the loop for 10 minutes; that reply wrote 3.14 tok/s against the loop's
+4.5-4.7. Dead on both counts, room and pace; the switch stays off. Stopped after the first arm (the hold makes
+the rest the loop).
 
 
 #### #616 — The first plans after a restart price a peer by ONE raw ping, and one sample can read 3-7x its link
