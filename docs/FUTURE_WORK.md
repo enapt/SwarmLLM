@@ -1440,8 +1440,14 @@ test alone and 20 of 20 runs of `model::auto_manage` in parallel. The fixture dr
 after two more holders join (`forget_card_ranges`). So either an identity exists for which the re-planned run no
 longer holds the part, a fixture fault, or prune really gives back a card's run part below 0.95 for some ids, which
 would be #620's churn again on a real computer. Not caused by the night's changes (none touches `auto_manage`).
-Next: loop the fixture in-process a few thousand times, record the identity and the run before and after the
-holders join on a failure, then decide fixture or product. **Prior art**: none needed yet; this is a reproduction.
+**Reproduced the same night (an uncommitted in-process loop of the test's steps): 3 of 3,000 fixtures failed**, all
+one shape: this node's run was `[3, 4, 5]` before the two extra holders of part 3 joined and `[0, 1, 2]` after
+(three identities, two whole holders), so the part was off the run and prune shed the copy ranked last of four, as
+designed. The FIXTURE is at fault: it takes the run before the holders join and never registers this node as
+holding its run, so no incumbency applies and the window may move to layers on fewer holders (gotchas #1103/#1120's
+random-identity family). Fix: take the run after the holders join and redraw where the part left it. Open product
+question, to check with the fix: does a node that HOLDS its run keep it when processors pick up one of its parts?
+**Prior art**: none needed; a reproduction.
 
 #### #639 — A new conversation sharing a long opening re-reads it on a Qwen 3.5 split; each turn copies the whole prompt again
 `P2` · prompt cache / agents · **OPEN (residual)** — 2026-12-19
