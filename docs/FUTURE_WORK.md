@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #639**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #640**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -1427,6 +1427,34 @@ cluster's makeup needs `CARRIER_PATIENCE`-like patience); near hops are still pr
 (#560). Prior art: Petals `block_selection.py` (one contiguous span per server, incumbency), Parallax
 (consecutive ranges), CRUSH (placement by failure domain: here a cluster is the domain cover is counted
 in). Debate run `wf_290ccf2b-07c` (journal in the session's workflow transcripts).
+
+#### #639 — A new conversation sharing a long opening re-reads it on a Qwen 3.5 model, here and across a split
+`P1` · prompt cache / agents · **OPEN** — 2026-12-19
+
+A model whose layers keep a recurrent state (Qwen 3.5: 27B, 35B-A3B, 9B, 4B — the most-used family) restores a saved
+prompt only at the exact position it was saved (#228 (8)), and both paths save at ONE point, `RECURRENT_SAVE_BEFORE_END`
+short of the prompt's end (the local path, `PrefixCache::save_point`; a split since 2026-12-19, #10's
+`model_worker::split_save_point`). A conversation's next turn resumes there; a NEW conversation sharing only the
+opening — an agent's system prompt and tool list, ~15K tokens for a Claude Code-style client, sent again with every
+new session and every subagent — matches no saved state and reads it all again: on a processor or Mac node
+~75-150 s a time, through the field 27B split (first turns link-bound at ~0.9 MB/s, #10's 2026-12-19 note)
+minutes. An attention-only model already serves such an opening (a token prefix narrows).
+**Prior art**: llama.cpp's server (`tools/server/server-context.cpp`, read at `4b1a27fa`) breaks a prompt pass at
+user-message starts — `common_chat_msg_spans::is_user_start`, always at the LAST user message
+(`last_user_message_pos`), at earlier ones only `checkpoint_min_step` past the previous checkpoint — besides its
+`checkpoint_offsets` {4 + n_ubatch, 4} before the end (PR #20288). The user-start delimiter comes from a
+differential analysis of the chat template (`autoparser.user_start`, `common/chat.cpp`), tokenized and searched
+for in the prompt's tokens (`common_chat_msg_delimiters::split`). For turn one of a conversation the last user
+message starts right after the system prompt and tools: the checkpoint every new conversation can reuse.
+**Design to test**: a second save point at the last whole block at or before the last user message's start,
+on both paths. Where that start is: from the rendered conversation, the one place a prompt is rendered (the
+chat-template module), carried to a split's segments in `PromptCacheHint` as an optional field (additive; an
+older segment ignores it and saves only near the end, so `ChainMatch::Whole` resumes at the near-end chain or
+0 — never wrong). The local path's slot (`Slot::save_at`) and sequential path stop at both points. Cost: a
+second snapshot a conversation — on a recurrent model a save copies its caches whole (`Segmenting::for_model`),
+so the opening's copy should be the BASE the near-end save extends (#367 (e)'s runs), not a second copy.
+Measure: two new conversations with one 8K opening on Qwen3.5-2B (processor) and through `split_rig.sh
+splitcache` — the second's first token against today's.
 
 #### #638 — A cooled model keeps its two copies by hash, so the card's run is the one given back
 `P2` · placement · **OPEN** — 2026-12-19
