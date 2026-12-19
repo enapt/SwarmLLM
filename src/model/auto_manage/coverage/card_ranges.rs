@@ -1729,6 +1729,64 @@ mod manager_tests {
         })
     }
 
+    /// #620's residual, seen on v0.3.353 (Proxmox, 2026-12-19): prune keeps a
+    /// card's run only below urgent pressure (0.95), and the download pass
+    /// fetched a part of it wherever it would land just under that line — so a
+    /// computer sitting at it took turns: one part fetched put it over, prune
+    /// gave a sibling back as over-replicated, and that came back next. A part
+    /// is now fetched only where it lands a band below the line
+    /// (`prune::FETCH_HEADROOM`); prune still keeps it up to the line.
+    #[test]
+    fn a_run_part_is_fetched_only_a_band_below_where_prune_lets_it_go() {
+        use super::super::super::manager::{RoomFor, ShardCandidate};
+        let (f, index, above) = loop {
+            let f = fleet();
+            let index = f.run().expect("this card is weighed")[0];
+            if let Some(above) = ids_ranked_above(&f.local(), &[f.part(index)], 2) {
+                break (f, index, above);
+            }
+        };
+        // Two more computers hold the part, both ranked above this one, as the
+        // whole holder is: four copies, this one ranked last.
+        for id in &above {
+            peer_with_id(&f.state, id.clone(), None, 100_000);
+            holds(&f.state, &f.mid, id, &[index]);
+        }
+        let mut holders = vec![f.local(), f.whole.clone()];
+        holders.extend(above.iter().cloned());
+        let part = f.part(index);
+        f.manager.forget_card_ranges();
+        assert!(
+            !f.manager.would_shed_copy(&part, &holders, 0.94, &[]),
+            "fixture: prune keeps the run's part below urgent pressure"
+        );
+        f.manager.forget_card_ranges();
+        assert!(
+            f.manager.would_shed_copy(&part, &holders, 0.96, &[]),
+            "fixture: past the line the count decides, and this copy is ranked last"
+        );
+        let candidate = ShardCandidate {
+            model_id: f.mid.clone(),
+            model_name: f.mid.0.clone(),
+            shard_index: index,
+            shard_size_bytes: 500 * MIB,
+            holder_count: 3,
+            score: 1.0,
+            asks_room: Some(RoomFor::Placed),
+            to_use_the_swarm: false,
+        };
+        f.manager.forget_card_ranges();
+        assert!(
+            !f.manager.fetch_passes_over(&candidate, 0.92, &[], 0),
+            "landing at 0.92: fetched"
+        );
+        f.manager.forget_card_ranges();
+        assert!(
+            f.manager.fetch_passes_over(&candidate, 0.94, &[], 0),
+            "landing at 0.94, within the band below the line: not fetched"
+        );
+    }
+
     /// #506: this node's card is planned ONE run of three whole parts, where
     /// the whole copy's run is not, and the download pass offers exactly that
     /// run — where before it offered nothing (every part's one holder met the

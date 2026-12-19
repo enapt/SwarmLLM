@@ -45,6 +45,41 @@ const PRESSURE_RELAXED: f64 = 0.5;
 pub(super) const PRESSURE_NORMAL: f64 = 0.8;
 pub(super) const PRESSURE_URGENT: f64 = 0.95;
 
+/// How far below each of prune's pressure lines a fetch must land
+/// ([`AutoShardManager::fetch_passes_over`]): the download pass asks prune's
+/// keep question at the pressure after the fetch PLUS this, so a part is
+/// fetched only where prune would still keep it once storage grows two points
+/// more. Without it a computer filled to just under a line and the next small
+/// growth tipped it over: Proxmox (v0.3.353, 2026-12-19) sat at 0.95, where
+/// prune stops keeping a card's planned run, and parts 30 and 31 of the
+/// Qwen3.8 27B's run took turns — part 30 fetched at 05:20 put it over, part 31
+/// went as over-replicated at 05:51 (0.93), came back at 06:03, and part 30
+/// went at 06:08 (FUTURE_WORK #620). Two points is ~1 GB of a 44-60 GB budget:
+/// past the half-percent a reading moves between the passes, and a part larger
+/// than the band still lands below the line by the band. A/B
+/// `SWARMLLM_FETCH_HEADROOM=0` asks at the landing pressure, as before.
+///
+/// Prior art: the kubelet's image garbage collection starts at
+/// `imageGCHighThresholdPercent` (85%) and frees down to
+/// `imageGCLowThresholdPercent` (80%), never filling and freeing at one line;
+/// Linux's kswapd wakes below the `low` watermark and sleeps above `high`.
+pub(super) const FETCH_HEADROOM: f64 = 0.02;
+
+/// [`FETCH_HEADROOM`], or none for the A/B (`SWARMLLM_FETCH_HEADROOM=0`).
+fn fetch_headroom() -> f64 {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let off = *OFF.get_or_init(|| {
+        std::env::var("SWARMLLM_FETCH_HEADROOM")
+            .map(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+            .unwrap_or(false)
+    });
+    if off {
+        0.0
+    } else {
+        FETCH_HEADROOM
+    }
+}
+
 /// Saturation factor for `contribution_auto`. When `holder_count >=
 /// SATURATION_FACTOR_AUTO * target_replicas`, the shard is over-replicated
 /// enough that auto-mode bypasses the RELAXED-state +1 nudge and uses the
@@ -3108,7 +3143,10 @@ impl AutoShardManager {
     /// Does the download pass pass `candidate` over — prune would shed it again
     /// once it landed at `pressure_after` ([`Self::would_shed_once_fetched`]),
     /// and this computer is not taking it toward the parts it needs to use the
-    /// swarm (`short_of_the_swarm` above 0 below urgent pressure, #518)? The ONE
+    /// swarm (`short_of_the_swarm` above 0 below urgent pressure, #518)? Prune's
+    /// question is asked [`FETCH_HEADROOM`] above `pressure_after`: a part that
+    /// would land within it of a line where prune lets it go is not fetched
+    /// (#620). The ONE
     /// keep check of the download pass: selection (`select_within_budget`), the
     /// pending fetches (`manager`'s repair pass) and the room a part asks prune
     /// for (`scoring::first_part_wanting_room`) all ask it. When the room ask
@@ -3128,7 +3166,12 @@ impl AutoShardManager {
         short_of_the_swarm: usize,
     ) -> bool {
         let for_the_swarm = short_of_the_swarm > 0 && pressure_after <= PRESSURE_URGENT;
-        !for_the_swarm && self.would_shed_once_fetched(candidate, pressure_after, shard_pins)
+        !for_the_swarm
+            && self.would_shed_once_fetched(
+                candidate,
+                (pressure_after + fetch_headroom()).min(1.0),
+                shard_pins,
+            )
     }
 
     /// Check if we can re-acquire this shard if needed later.

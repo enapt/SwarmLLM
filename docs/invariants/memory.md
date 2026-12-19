@@ -1464,6 +1464,25 @@ parts, each with a 0 % at the first ask. Tests: `a_part_fetched_from_a_peer_is_a
 A/B: `SWARMLLM_ANNOUNCE_PEER_FETCH=0`. Two computers deciding in the same second still both fetch.
 Rank the fetch too only if the field check shows that.
 
+### A fetch lands a band below the line where prune lets the copy go (2026-12-19, FUTURE_WORK #620)
+
+The download pass asks prune's keep question (`fetch_passes_over` → `would_shed_once_fetched`) at the
+pressure the fetch lands at PLUS `prune::FETCH_HEADROOM` (2 points). Prune's keep rules draw lines in
+pressure — a card's run, a near chain, a drafter below `PRESSURE_URGENT` (0.95); a spare copy and the
+quiet window at `PRESSURE_NORMAL` (0.8) — and asked at the landing pressure, the pass filled a computer
+to just under a line, where any small growth tipped it over and prune gave back what it had just
+fetched. Field, v0.3.353 (Proxmox, 12-19, pressure 0.95 all morning): parts 30 and 31 of the Qwen3.8
+27B's planned run took turns — 30 fetched at 05:20 (`pressure_urgent` true from that pass on, the
+fetch in flight counted), 31 given back over-replicated at 05:51 (0.93), fetched at 06:03, 30 given
+back at 06:08. Prune is unchanged: it keeps the run up to the line; only the fetch stops short of it.
+Two points is ~1 GB of a 44-60 GB budget, past the half-percent a reading moves between passes; a
+part bigger than the band still lands the band below the line. Prior art: the kubelet's image GC frees
+from `imageGCHighThresholdPercent` (85%) down to `imageGCLowThresholdPercent` (80%); Linux's kswapd
+wakes below the `low` watermark and sleeps above `high` — never filling and freeing at one line.
+What a change must keep: no fetch is judged at the exact pressure prune judges by. Test:
+`card_ranges::manager_tests::a_run_part_is_fetched_only_a_band_below_where_prune_lets_it_go` (red with
+`SWARMLLM_FETCH_HEADROOM=0`, the A/B).
+
 ### A model nobody chose that has its safety training removed is not hosted automatically (2026-10-15)
 
 > **Hosting part lifted 2026-11-01 (#389 (c))** — the owner's words: "dont filter out uncensored -

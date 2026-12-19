@@ -3597,8 +3597,9 @@ holder-set) counter of the first class only, with hysteresis — never a continu
 ### Network and transport
 
 #### #620 — Every holder over the target gave its copy back at once, and the part was fetched again
-`P2` · auto-manage / storage · **BUILT on main 2026-12-17** — field check: a day of Proxmox's log on the release shows
-no `Pruning over-replicated shard` followed by a fetch of the same part · related: #452, #286, gotcha #795
+`P2` · auto-manage / storage · **BUILT on main 2026-12-17; its v0.3.353 field check found a second loop, fixed
+2026-12-19** — field check: a day of Proxmox's log on the next release shows no `Pruning over-replicated shard` followed
+by a fetch of the same part · related: #452, #286, gotcha #795, #1338
 
 **Seen 2026-12-17** (Proxmox, main's build of v0.3.350, disk pressure 0.97-1.00): the Qwen 27B's 988 MB part 0 was
 fetched four times in 3.5 h (12:22, 13:35, 15:35Z, each `requesting shard download … holders=1 asks_room=Some(Scarce)`)
@@ -3621,6 +3622,18 @@ still both fetch. If the field check still shows three or four computers fetchin
 scarce-room fetch the same way. Reviewed with #619 (no defect at ≥ 80 %). Below the bar: gossip's message id is its content and source, so a
 transfer restarted inside gossipsub's duplicate window sends a "0 %" receivers drop as a repeat. That part falls
 back to the old, unannounced behaviour.
+
+**Field check on v0.3.353 (Proxmox, 02:45-08:40Z 12-19): a second loop, at a pressure line.** No part was given back
+by every holder at once, but parts 30 and 31 of the Qwen3.8 27B took turns: 30 given back over-replicated at 02:56
+(`holders=4 target=3`), fetched for the card plan at 05:20 (`asks_room=Some(Placed)`), 31 given back at 05:51, fetched
+at 06:03, 30 given back again at 06:08. Proxmox sat at disk pressure 0.95 — `PRESSURE_URGENT`, below which prune keeps
+a card's run (`KEPT_IN_CARD_RUN`) and above which the count decides. The download pass asked prune's question at the
+pressure the fetch lands at, so it filled to just under the line, and the next small growth (the fetch in flight is
+counted at once: `pressure_urgent=true` from 05:20:28) put it over. **Built**: `fetch_passes_over` asks it
+`prune::FETCH_HEADROOM` (2 points) above the landing pressure — a band under every line prune draws, 0.95 and the quiet
+window's 0.8 alike. Test `a_run_part_is_fetched_only_a_band_below_where_prune_lets_it_go` (red with
+`SWARMLLM_FETCH_HEADROOM=0`, the A/B). Prior art: the kubelet's image GC (frees from 85% down to 80%), kswapd's low/high
+watermarks.
 
 #### #619 — A downloaded part's chunk is written to disk on the network loop
 `P3` · network / latency · **BUILT on main 2026-12-17** (the write moved to the blocking pool), **log-write residual BUILT 2026-12-18** — field check: no `reply:ShardData` stall line, and no off-processor no-fault stall on an arm that opens no file, on Proxmox or this node over the first week of the release that carries both; `DIAG: a log line waited` lines in their place · related: #314, gotcha #11, #1329

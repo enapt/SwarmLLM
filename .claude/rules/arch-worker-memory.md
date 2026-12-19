@@ -101,25 +101,25 @@ Idle time starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHa
 
 → `docs/invariants/memory.md` § "A worker serves any run inside a range it loaded"
 
-## A far end that skips rows holds only those it ran (2026-11-28, #510)
+## A far end that skips rows holds only those it ran (#510)
 
 **`KvCacheStore::local_position`** is the ONE translation of a requester's position into a cache skipping dead rows (`draft_tree::LiveRows`); a position already the cache's own is cut with `truncate_request_to_local`, never translated twice. **`ServeRows::local_walk`** translates its walk row for recurrent layers (#535): computed AND sound, never past a skipped row. `NOT_DRAWN` is never a word at the requester. A/B `SWARMLLM_FLOW_LIVE_ROWS=0`.
 
 → `docs/invariants/memory.md` § "A far end that skips rows holds only those it ran"
 
-## A split's stored prompt lives in the worker's prefix cache (2026-10-09, #10)
+## A split's stored prompt lives in the worker's prefix cache (#10)
 
 Chain-keyed entries in the worker's `PrefixCache`, never a second store (#440). In `handle_forward`: look up BEFORE admission, hydrate AFTER; copy only once the answer is SENT (`plan_chain_insert`, `finish_chain_insert`). A/B `SWARMLLM_SPLIT_PROMPT_SAVE=before-answer`.
 
 → `docs/invariants/memory.md` § "A split's stored prompt lives in the worker's prefix cache"
 
-## A prompt pass read in pieces is admitted once, for its whole span (2026-10-10, #171)
+## A prompt pass read in pieces is admitted once, for its whole span (#171)
 
 In `handle_forward` only the FIRST piece of a `prompt_span` is admitted, for the whole span; a later piece is admitted nothing and continues where the cache ends.
 
 → `docs/invariants/memory.md` § "A prompt pass read in pieces is admitted once"
 
-## A split's local segments are admitted together, before the first forward (2026-10-13, #263)
+## A split's local segments are admitted together, before the first forward (#263)
 
 **`ModelProcessPool::admit_prompt`**, admits the prompt over every range the plan gives this node; up front nothing is evicted. Its peers only WEIGH (`Admitting::OnlyWeigh`, REQUIRED) — never let a peer's question write worker state.
 
@@ -149,7 +149,7 @@ In `handle_forward` only the FIRST piece of a `prompt_span` is admitted, for the
 
 → `docs/invariants/memory.md` § "A card's free memory is read after a synchronize"
 
-## A cache is charged to the memory it lives in (2026-10-13, #262)
+## A cache is charged to the memory it lives in (#262)
 
 **`KvOccupancy::allocated_in(home)`** is the only figure a budget is weighed against; `allocated_bytes` counts every device — report it, never compare it. A saved prompt is charged the same way: `PrefixCache::bytes_on(home)` (#1105), never `bytes_in(SnapshotHome::BesideLive)`.
 
@@ -173,13 +173,13 @@ The loader records the card's KV budget with or without `inference.max_seq_len_o
 
 → `docs/invariants/memory.md` § "The daemon holds no CUDA context (2026-10-05)"
 
-## The card is read through ONE NVML session, bounded (2026-11-21, #490)
+## The card is read through ONE NVML session, bounded (#490)
 
 **`model::auto_manage::nvml`** is the only reading of the card, on ONE thread; a caller waits ≤ `READING_TIMEOUT`. No `nvidia-smi` in `src/` (guard `the_card_is_read_through_one_nvml_session`); a wait never holds a runtime worker (`executor::without_starving_the_runtime`).
 
 → `docs/invariants/memory.md` § "The card is read through one NVML session, bounded"
 
-## A card full of our own model is not pressure (2026-10-12, #035)
+## A card full of our own model is not pressure (#035)
 
 Prune's soft-unload narrows only the largest model NOT in use, priced by its own charge, and only when our CHARGED memory exceeds `compute_vram_budget` — never a fraction of the card's total.
 
@@ -197,7 +197,7 @@ Prune's soft-unload narrows only the largest model NOT in use, priced by its own
 
 → `docs/invariants/memory.md` § "A card that stalls is given less work (2026-09-28)"
 
-## A hot computer's own work is slowed, never refused (2026-11-11, #440 step 4)
+## A hot computer's own work is slowed, never refused (#440 step 4)
 
 **`inference::pace::Step`** is the one place a worker's work is paced, opened at the top of each forward entry point; only the OUTERMOST on a thread pauses. A new entry point opens a `Step`; a timer judging a step reads `pace::Stopwatch::worked()`. Never fewer threads.
 
@@ -249,7 +249,7 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 
 ## The download pass fetches only what prune would keep
 
-**`AutoShardManager::would_shed_copy` is the one answer to "would prune shed this copy?"** — prune of what it holds, EVERY automatic fetch first (**`fetch_passes_over`**: selection, pending, room asks, #533). Files follow DISK pressure, never graphics memory. Guards: `fetch_what_prune_keeps::*`, `coverage::tests::*`.
+**`AutoShardManager::would_shed_copy` is the one answer to "would prune shed this copy?"** — prune of what it holds, EVERY automatic fetch first (**`fetch_passes_over`**: selection, pending, room asks, #533), asked `prune::FETCH_HEADROOM` above the landing pressure (#620; A/B `SWARMLLM_FETCH_HEADROOM=0`). Files follow DISK pressure, never graphics memory. Guards: `fetch_what_prune_keeps::*`, `coverage::tests::*`.
 
 - Which copies matter: `coverage.rs`, asked by both passes; prune sheds a HELD copy over `shed_target_replicas` by rank (`kept_over_the_target_by_rank`); fetches announce (`announce_part_progress`).
 - A room ask takes a copy only through **`prune::not_spare_for_room`** (`copy_floor`, `model_value`, rank); a PLACED copy only for a placed part worth MORE (#534), else steps aside 30 min (`note_placed_room_unmet`); a CARRIER's takes all the advertised room counts (`spare_in_the_advertisement`, #550).
