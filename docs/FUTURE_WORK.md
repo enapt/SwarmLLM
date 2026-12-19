@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #631**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #633**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -3595,54 +3595,6 @@ the field, plus a failure class that separates "unreachable / no worker"
 holder-set) counter of the first class only, with hysteresis — never a continuous multiplier.
 
 ### Network and transport
-
-#### #631 — A computer gave back a model's parts as unused, and a new placement fetched them back minutes later
-`P3` · auto-manage / placement · open — 2026-12-19 · from #625's field check on v0.3.353 (Proxmox, 04:40-06:00Z) · related: #620, #625, #537, #532
-
-Proxmox (96842635) gave back four parts of `qwen-qwen3.6-35b-a3b-q4-k-m` at 04:50:55Z — 35, 37, 38, 39, `Giving back a
-part of a model nobody runs (#389, #452)`, `holders=4`, `copies_stay=true` (the cooled rule: two copies stay
-elsewhere) — and from 04:56:24Z fetched parts 33-39 for a card-range placement (`asks_room=Some(Placed)`,
-`holders=3`, the last at 05:03:46 `holders=2`): four of the seven were the parts just given back, ~0.5 GB each. The
-35B's card-range plan moved between its 04:38:27 line and its 04:56:24 one: Proxmox `12-13(processor)` →
-`33-40(processor)`, 9594e1ff (IT) `33-40(processor)` → `15-19(processor)`; AU's `13-33` and 99aafc41's `0-14` stayed.
-Prune shed 33-40's parts while Proxmox was planned for 12-13, then the plan handed it 33-40. Not #625: this computer
-(225e6fe7) is in no 35B plan and holds only its manifest, and the plan held through its 17 restarts in the window.
-**Cause UNDETERMINED**: the window held the README campaign's 27B requests (04:47-04:55Z), which loaded 27B layers on
-9594e1ff (`ranges [[62, 64], [21, 30]]`) — a request's load moving a peer's planned run is the hypothesis to test
-(`carry_layers` counts a machine by max(loaded layers, PUBLISHED room); what lowered 9594e1ff's share is not in
-Proxmox's log). The plan moves often, not once: this computer's own view of the 35B's plan (the same rendezvous,
-`card ranges planned`) changed five times 03:10-04:04Z — `225e6fe7:11-13` at 03:10:33, `9684263580c6660f:11-13` at
-03:11:39, neither at 03:51:05, `6871fc97:0-1` joining at 04:04:41 — as the machines weighed went 4 ↔ 5. What 9594e1ff reported during the 27B requests (this computer's `candidate's own word` lines, ~20 s
-old): `ram_model_budget_mb` 4,270 (04:47:47) → 3,500 (04:48:00, the 27B's layers 62-64 loaded) → 1,735 (04:50:54,
-layers 21-30 added) → 1,647 (04:54:09); its near-chain `disk_mb` 51,484 → 36,890 between 04:50:55 and 04:53:10. The
-35B plan that moved it to `15-19` came 2 min later. **Correlated, not yet shown causal**: a request on ANOTHER model
-loading layers on a peer drops that peer's published room, and the next plan for every model it carries moves. Read
-of the planner (`compute_card_ranges`): a processor machine's width is `carry_layers(.., RoomLately)` — room that has
-STOOD through 30-min runs within 6 h (`StatedRoom::room_stood_mb`, `NodeCapability::ram_room_stood_mb`), so minutes of
-a falling budget cannot move it; but `Card::disk_bytes` is `room_to_fetch_bytes` NOW, undamped, and 9594e1ff's disk
-fell 14.6 GB at 04:50-04:53 as the 27B's parts arrived (`a_card_is_planned_only_where_its_disk_takes_the_run`). Leading
-hypothesis: ANOTHER model's fetch narrowed the 35B's run to the disk left, and the rest went to Proxmox. Next: a
-`card_ranges` unit test with 9594e1ff's disk before and after; if it moves, the fix is the damping the planner already
-gives memory (room stood), applied to disk — never a local bias.
-**Sharper, same day**: 9594e1ff ALSO gave back 35B parts — 04:51:20 (12 → 11 held), 05:04:50 (→ 10), 05:10:20 (→ 9),
-Proxmox's journal — the first 25 s after Proxmox's own give-back. Both were the cooled rule (`copies_stay=true`):
-ranked (`CooledCopy::Extra` goes "once the holders ranked above this one still hold it"), so with `holders=4` and two
-copies kept, the 3rd- and 4th-ranked holders both shed in one pass, as designed. But the card-range plan for the same
-model asks `copies=3`: prune keeps 2 copies of an unused model's parts outside the plan's runs, the plan wants 3 on
-runs, and when a planned machine's holdings shrink its run is re-placed and the download pass fetches the part back —
-**two rules with two targets for one part** (`architecture.md` § "One invariant, N paths"). Leading cause now;
-disk the secondary one. Check: does `compute_card_ranges` size `copies` for a model the cooled verdict covers, and
-does the cooled rule's floor ever reach below what `card_range_copy` places? A test that runs prune's cooled pass and
-the plan over one holder set, then the plan again after the shed, would show the flap.
-Prior art (researched 2026-12-19): the failure is "flapping" (Ceph, HPA) / "churn" (Karpenter); systems damp the
-REACTION, not the plan — Ceph's balancer acts only past `upmap_max_deviation` (5 PGs) and refuses while
-`target_max_misplaced_ratio` (5%) is in flight; Karpenter's `consolidateAfter` restarts on any change, so a node is
-given back only after a full stable window; the HPA scales down to the lowest count of a 300 s window; Kafka's sticky
-assignor lets balance override stickiness (stickiness as tiebreak, never veto, or a bad plan sticks forever).
-Rendezvous/straw2 move only the changed machine's data, but only while every node sees the same inputs. Design to
-take: keep the plan a pure function of SHARED, damped inputs (a machine counts once seen N minutes; advertised room
-quantized), and put the hold in the pruner — a part leaves only after being unplanned for a hold longer than the
-flicker, in bounded batches. Not local "I hold it" bias in the planner: nodes would then disagree on the plan.
 
 #### #620 — Every holder over the target gave its copy back at once, and the part was fetched again
 `P2` · auto-manage / storage · **BUILT on main 2026-12-17** — field check: a day of Proxmox's log on the release shows
@@ -12157,7 +12109,21 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-19** (#623, #625, #626, #627, #628, #630, #632)
+**Closed 2026-12-19** (#623, #625, #626, #627, #628, #630, #631, #632)
+- #631 — `P3` · auto-manage / placement — **A computer gave back a model's parts as unused, and a new placement fetched
+  them back minutes later — CLOSED 2026-12-19, the day it was filed.** Proxmox gave back six parts of Qwen3.6 35B-A3B at
+  04:50:55Z (`copies_stay=true`, the cooled rule) and fetched four of them again 04:56-05:03 for the model's card plan.
+  The cause was neither of the two filed that morning — another model's load moving the plan, then "the cooled rule keeps
+  two copies where the card plan asks three": part 12 was inside Proxmox's own planned run, and the cooled verdict turns
+  `wanted_on_cards` off, so no plan stood when it gave back. The use rule's verdict flipped: it read the swarm's word only
+  from CONNECTED computers, and the Australian card was the one saying it served the 35B within Proxmox's one-day window
+  (pressed storage). It dropped 04:48:50-04:55:31; Proxmox's verdict went served → cooled two minutes later, and the plan
+  came back 53 s after it reconnected. Now `unused::ServedHeard` keeps each computer's last serve past its dropping
+  (`Word::Earlier`, toward served only; bounded by the use window, 64 computers a model; a word said now replaces it).
+  Test `a_computer_away_for_minutes_never_cools_what_it_said_it_served` (fails with `SWARMLLM_EARLIER_WORD=0`, the A/B).
+  Checked, not seen: the quiet window's 0.8 pressure threshold (1 day ↔ 2 days) could flip a verdict the same way on a
+  computer near it; Proxmox sat at 0.97-1.00. Prior art: Carbonite (NSDI '06) masks a transient absence, Ceph's
+  `mon_osd_down_out_interval`, the HPA's missing-metrics rule.
 - #632 — `P2` · worker / batch — **A prompt read beside a decoding reply stopped being paced after a one-token drift,
   and the reply stalled a full chunk a step — CLOSED 2026-12-19, found and fixed the same day.** `PrefillPacer::observe`
   switched pacing off for the worker's life when a chunk smaller than the last tick's did not make the step 10% faster

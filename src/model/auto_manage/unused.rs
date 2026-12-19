@@ -12,7 +12,8 @@
 //!   (`SharedState::note_request_served_for_a_peer`) and advertises it by the
 //!   day ([`models_served`] → `NodeCapability::models_served`). A copy watched
 //!   here for the quiet window and run here by nobody in it, the model served
-//!   in it by no connected holder either ([`SwarmUse`]), COOLS
+//!   in it by no connected holder either — nor by one that said so before it
+//!   dropped ([`ServedHeard`], #631) — ([`SwarmUse`]), COOLS
 //!   ([`Verdict::Cooled`]): two copies of each part stay on the swarm, the
 //!   rest go, and those two go for the room a part somebody wants needs, least
 //!   recently used first; past [`USE_WINDOW_SECS`] every copy goes
@@ -337,7 +338,8 @@ pub(crate) enum SwarmUse {
     /// offline, or every peer is an older build), or one holding the model
     /// does not (an older build, or one not heard from yet).
     Unknown,
-    /// No connected holder served it within the window. `tried`: one that
+    /// No connected holder served it within the window, nor said earlier that
+    /// it had ([`Word::Earlier`]). `tried`: one that
     /// holds a part held it that long unserved, or [`GAVE_BACK_WITNESSES`]
     /// gave it back for that within [`GAVE_BACK_FOR_SECS`].
     Quiet { tried: bool },
@@ -358,6 +360,109 @@ pub(crate) enum Word {
         entry: Option<ModelServed>,
         holds: bool,
     },
+    /// It says nothing of the model now — it dropped, or has not been heard
+    /// since it came back — but said earlier, while it did, that it served it
+    /// for another computer on the day `served` ([`ServedHeard`], #631).
+    /// Weighed only toward [`SwarmUse::Served`]: a word not said now never
+    /// completes the swarm's verdict, nor makes a model tried.
+    Earlier { served: i64 },
+}
+
+/// What each computer last said it SERVED of a model, kept past the moment it
+/// stops saying it — it drops, or is not heard yet after it comes back (#631).
+/// The swarm's word is a day stamp: "served it for another computer on 12-18"
+/// is as true after that computer drops as before, so minutes of absence must
+/// not turn the verdict. Field, 2026-12-19 (v0.3.353): the Australian card was
+/// the only computer saying it served Qwen3.6 35B-A3B within the Proxmox box's
+/// one-day window; it dropped 04:48:50-04:55:31, Proxmox's verdict went from
+/// served to cooled and it gave six parts back at 04:50:55, then the model's
+/// card plan came back at 04:56:24 and fetched four of them again.
+///
+/// Only the word that KEEPS is remembered: a give-back or a held-unserved
+/// stamp counts only from a computer saying it now (security review
+/// 2026-11-14). Bounded: a stamp older than [`USE_WINDOW_SECS`] answers no
+/// window and is dropped, one dated past tomorrow is never kept, and a model
+/// keeps at most [`Self::MOST_A_MODEL`] computers' words, the newest. A
+/// computer's word now always replaces its earlier one. A/B
+/// `SWARMLLM_EARLIER_WORD=0` forgets a computer's word once it stops saying it,
+/// as before.
+///
+/// Prior art: Carbonite (Chun et al., NSDI '06) counts the replicas on a node
+/// only briefly unreachable, so a transient absence triggers no repair; Ceph
+/// keeps a down OSD "in" for `mon_osd_down_out_interval` (600 s), so its data
+/// is not moved for a short outage; the HPA reads a pod's missing metrics as
+/// fully used when it scales down. A missing word is never a reason to give
+/// back.
+#[derive(Default)]
+pub(crate) struct ServedHeard {
+    by_model: dashmap::DashMap<ModelId, Vec<(NodeId, i64)>>,
+}
+
+impl ServedHeard {
+    /// The most computers whose earlier word one model keeps.
+    const MOST_A_MODEL: usize = 64;
+
+    /// `node` says now that it last served `model` for another computer on
+    /// the day `served` (`0`: never, or it lists no entry for it).
+    fn note(&self, model: &ModelId, node: &NodeId, served: i64, now: i64) {
+        let latest = ModelServed::day_of(now).saturating_add(86_400);
+        if served <= 0 || served > latest {
+            if let Some(mut words) = self.by_model.get_mut(model) {
+                words.retain(|(n, _)| n != node);
+            }
+            return;
+        }
+        let mut words = self.by_model.entry(model.clone()).or_default();
+        if let Some(word) = words.iter_mut().find(|(n, _)| n == node) {
+            word.1 = served;
+            return;
+        }
+        words.push((node.clone(), served));
+        if words.len() > Self::MOST_A_MODEL {
+            if let Some(oldest) = words
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, s))| *s)
+                .map(|(i, _)| i)
+            {
+                words.swap_remove(oldest);
+            }
+        }
+    }
+
+    /// The earlier words on `model` of every computer not `speaking` of it
+    /// now; a stamp past [`USE_WINDOW_SECS`] is dropped.
+    fn earlier(
+        &self,
+        model: &ModelId,
+        speaking: &std::collections::HashSet<NodeId>,
+        now: i64,
+    ) -> Vec<Word> {
+        if !remembers_earlier_words() {
+            return Vec::new();
+        }
+        let Some(mut words) = self.by_model.get_mut(model) else {
+            return Vec::new();
+        };
+        let from = ModelServed::day_of(now.saturating_sub(USE_WINDOW_SECS));
+        words.retain(|&(_, served)| served >= from);
+        words
+            .iter()
+            .filter(|(node, _)| !speaking.contains(node))
+            .map(|&(_, served)| Word::Earlier { served })
+            .collect()
+    }
+}
+
+/// Is a computer's earlier word kept ([`ServedHeard`])? Off for an A/B
+/// (`SWARMLLM_EARLIER_WORD=0`).
+fn remembers_earlier_words() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SWARMLLM_EARLIER_WORD")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    })
 }
 
 /// The swarm's verdict on a model from each connected computer's word, over
@@ -399,6 +504,11 @@ pub(crate) fn swarm_use_of(
                 }
                 held_unserved |= holds && m.held_since > 0 && m.held_since <= window_from;
                 gave_back_by += usize::from(within(m.gave_back_unused, gave_back_from));
+            }
+            Word::Earlier { served } => {
+                if within(served, window_from) {
+                    return SwarmUse::Served;
+                }
             }
         }
     }
@@ -821,7 +931,10 @@ impl AutoShardManager {
     /// none). A
     /// connected computer sends its list beside its capability on every
     /// connection (#359). A computer saying it held the model unserved is
-    /// weighed only while it holds a part ([`Word::Says`]).
+    /// weighed only while it holds a part ([`Word::Says`]). A computer not
+    /// saying it now — dropped, or not heard since it came back — is weighed
+    /// by the serve it said earlier ([`ServedHeard`], #631), and only toward
+    /// served.
     pub(super) fn swarm_use(&self, model_id: &ModelId, now: i64, window: i64) -> SwarmUse {
         /// What one connected computer's capability says, read under its
         /// registry guard: its entry, or that its list is full without one, or
@@ -843,6 +956,9 @@ impl AutoShardManager {
             .filter(|n| *n != me)
             .collect();
         let mut words = Vec::with_capacity(connected.len());
+        // The computers whose word on the model is heard now: the rest are
+        // weighed by what they said earlier (`ServedHeard`, #631).
+        let mut speaking = std::collections::HashSet::new();
         for node in connected {
             let heard = state
                 .peer_registry
@@ -861,6 +977,15 @@ impl AutoShardManager {
                     })
                 })
                 .unwrap_or(Heard::Nothing);
+            if let Heard::Lists(entry) = &heard {
+                self.served_heard.note(
+                    model_id,
+                    &node,
+                    entry.as_ref().map_or(0, |m| m.served),
+                    now,
+                );
+                speaking.insert(node.clone());
+            }
             // The registry is read with no peer guard held.
             let holds = state.model_registry.holds_part_of(&node, model_id);
             words.push(match heard {
@@ -871,6 +996,7 @@ impl AutoShardManager {
                 Heard::ListsNoMore | Heard::Silent | Heard::Nothing => Word::Silent { holds },
             });
         }
+        words.extend(self.served_heard.earlier(model_id, &speaking, now));
         swarm_use_of(words, now, window)
     }
 
@@ -1673,6 +1799,127 @@ mod tests {
             SwarmUse::Quiet { tried: false },
             "one of them past two windows"
         );
+    }
+
+    /// A computer's earlier word (#631, [`Word::Earlier`]) counts only toward
+    /// served: within the window it is a serve, outside it — or dated past
+    /// tomorrow — it says nothing, and it never completes a verdict that the
+    /// computers saying something now leave unknown.
+    #[test]
+    fn an_earlier_word_counts_only_toward_served() {
+        let now = 100 * DAY;
+        let window = PRESSED_QUIET_WINDOW_SECS;
+        let earlier = |served: i64| Word::Earlier {
+            served: ModelServed::day_of(served),
+        };
+        assert_eq!(
+            swarm_use_of([earlier(now - DAY)], now, window),
+            SwarmUse::Served,
+            "it said it served the model yesterday"
+        );
+        assert_eq!(
+            swarm_use_of([earlier(now - 3 * DAY)], now, window),
+            SwarmUse::Unknown,
+            "outside the window it says nothing: no verdict from it alone"
+        );
+        assert_eq!(
+            swarm_use_of([earlier(now + 5 * DAY)], now, window),
+            SwarmUse::Unknown,
+            "a serve dated in the future is no serve"
+        );
+        let quiet_holder = Word::Says {
+            entry: Some(entry(now - 40 * DAY, now - 4 * DAY, 0)),
+            holds: true,
+        };
+        assert_eq!(
+            swarm_use_of([quiet_holder.clone(), earlier(now - 3 * DAY)], now, window),
+            SwarmUse::Quiet { tried: true },
+            "the holder heard now decides"
+        );
+        assert_eq!(
+            swarm_use_of([quiet_holder, earlier(now - DAY)], now, window),
+            SwarmUse::Served,
+            "...unless another said it served the model within the window"
+        );
+    }
+
+    /// #631, as seen on v0.3.353 (2026-12-19): the Australian card was the one
+    /// computer saying it served Qwen3.6 35B-A3B within the Proxmox box's
+    /// one-day window. It dropped for seven minutes; Proxmox's verdict went
+    /// from served to cooled and it gave six parts back, then the card plan
+    /// came back with it and fetched four of them again. The word it said
+    /// stands while it is away — for the use rule (`unused_verdict`, prune's
+    /// side) and the card plan (`wanted_on_cards`) alike — and what it says
+    /// when it is heard again replaces it.
+    #[test]
+    fn a_computer_away_for_minutes_never_cools_what_it_said_it_served() {
+        use super::super::test_support::{
+            holds, make_test_manager, peer_with_disk, peer_with_id, register_manifest_with_shards,
+        };
+        let (state, manager) = make_test_manager();
+        state.region_demand.clear();
+        let mid = register_manifest_with_shards(&state, "test-631-moe", 8, &[(0, 4), (4, 8)]);
+        let manifest = state.model_registry.get_manifest(&mid).unwrap();
+        assert!(!manager.asked_for(&mid), "fixture: nobody asks for it now");
+        let now = chrono::Utc::now().timestamp();
+        // Held here a month, last run here four days ago: quiet for either
+        // window, within the week.
+        state
+            .models
+            .model_use
+            .insert(mid.clone(), watched(now - 30 * DAY, now - 4 * DAY));
+        let says = |node: &NodeId, served: i64| {
+            state
+                .peer_registry
+                .get_mut(node)
+                .unwrap()
+                .capability
+                .as_mut()
+                .unwrap()
+                .models_served = Some(vec![ModelServed {
+                model_id: mid.0.clone(),
+                held_since: ModelServed::day_of(now - 30 * DAY),
+                served: ModelServed::day_of(served),
+                gave_back_unused: 0,
+                served_since: 0,
+            }]);
+        };
+        let far = peer_with_disk(&state, 0xA1, None, 50_000);
+        let quiet = peer_with_disk(&state, 0xB2, None, 50_000);
+        holds(&state, &mid, &far, &[1]);
+        holds(&state, &mid, &quiet, &[0, 1]);
+        says(&far, now - DAY);
+        says(&quiet, now - 4 * DAY);
+        let pressed = 0.9;
+        assert_eq!(
+            manager.unused_verdict(&mid, pressed),
+            Verdict::Served,
+            "control: the far card served it yesterday"
+        );
+        assert!(
+            manager.wanted_on_cards(&manifest),
+            "control: the cards split it"
+        );
+
+        // It drops (`Peer disconnected`), and its registry entry goes with it.
+        state.connected_node_ids.remove(&far);
+        state.peer_registry.remove(&far);
+        assert_eq!(
+            manager.unused_verdict(&mid, pressed),
+            Verdict::Served,
+            "its word stands while it is away: nothing is given back"
+        );
+        assert!(
+            manager.wanted_on_cards(&manifest),
+            "...and the card plan stands with it"
+        );
+
+        // Heard again, it says it has not served the model: that replaces
+        // what it said before.
+        peer_with_id(&state, far.clone(), None, 50_000);
+        says(&far, 0);
+        assert_eq!(manager.unused_verdict(&mid, pressed), Verdict::Cooled);
+        assert!(!manager.wanted_on_cards(&manifest));
     }
 
     /// A stamp is only a computer's word (security review 2026-11-14): "held

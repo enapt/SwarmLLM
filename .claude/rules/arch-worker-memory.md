@@ -35,13 +35,13 @@ A resource taken before an `.await` is returned by a guard that releases on DROP
 
 → `docs/invariants/memory.md` § "A budget is charged by whatever owns the resource"
 
-## The contribution level caps the SWARM's work, not the owner's prompt or memory (2026-09-26, #266)
+## The contribution level caps the SWARM's work, not the owner's prompt or memory (#266)
 
 **`process_pool::Requester`** is REQUIRED by `ModelProcessPool::generate` and `forward_for_request`, as are `ram_budget_now(requester)` and `WorkerHandle::idle_secs_for(asking)`. An `Asker` is only the authenticated sender (`Requester::from_peer`); the card's idle floor yields to a sole recent user (`used_lately_only_by`, #553). The owner's model budget: `vram::owners_model_budget_mb`, never `node_model_budget_mb`; a drafter's: `process_pool::drafter_requester`.
 
 → `docs/invariants/memory.md` § "The contribution level caps the swarm's work, not the owner's prompt (2026-09-26)"
 
-## A worker's stream has ONE writer at a time (2026-11-12, #430)
+## A worker's stream has ONE writer at a time (#430)
 
 The worker's IPC writer is the main loop's; **`IpcWriter::second_handle`** exists for ONE use, `model_worker::PromptProgressOut::open`. A forward reports through `KvCacheStore::note_prompt_progress`.
 
@@ -65,13 +65,13 @@ Idle time starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHa
 
 → `docs/invariants/memory.md` § "A worker that cannot grow gets the spawn's ladder (2026-09-27)"
 
-## A model process holds ONE copy of the output head (2026-11-16, #458)
+## A model process holds ONE copy of the output head (#458)
 
 **`split::OutputHeadLent::of`** lends the head to the next load, taken only through `split::lent_output_head`; a borrowing load runs on the LENDER's device (`split::device_of_the_lent_head`). The daemon charges it once (`charge_what_its_guessers_hold`). A/B `SWARMLLM_SHARE_OUTPUT_HEAD=0`.
 
 → `docs/invariants/memory.md` § "A model process holds one copy of the output head", § "The tail's growth is priced at the mean layer"
 
-## A long prompt asks for the room back (2026-11-15, #454)
+## A long prompt asks for the room back (#454)
 
 **`ModelProcessPool::make_room_for_a_longer_prompt`** reloads a fitted whole placement that refused a prompt as too long (`Shortfall::TooLong`), only where that keeps MORE and no other request uses it, under the spawn lock. A/B `SWARMLLM_LONG_PROMPT_RELOAD=0`.
 
@@ -89,13 +89,13 @@ Idle time starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHa
 
 → `docs/invariants/memory.md` § "A flow's step the card had no room for is refused for room"
 
-## A flow's rollback copy is taken after the walk (2026-12-03, #530)
+## A flow's rollback copy is taken after the walk (#530)
 
 **`SsmState::advance_walk`** is the one first advance of a flowing forward: the copy let go, the old pair freed as the new is made (`Freeing::AsItGoes`), the copy taken again — never inside a capture. The claim reads the walk (`WalkAt` REQUIRED, `FlowRows::bytes_the_walk_adds`). A/B `SWARMLLM_FLOW_ROLLBACK=before-walk`.
 
 → `docs/invariants/memory.md` § "A flow's rollback copy is taken after the walk"
 
-## A worker serves any run inside a range it loaded (2026-11-13, #449)
+## A worker serves any run inside a range it loaded (#449)
 
 **`WorkerHandle::serves_segment(segment, RunShape)`** is the ONE answer at every charge, load and residency site (`RunShape` REQUIRED); views via `split::view::view_of`, never of a view; nothing uncharged is loaded (`IpcForward::served_from`); a `fresh_slice` ask (#574): **`ModelProcessPool::give_way_to_a_fresh_slice`** only. A/B `SWARMLLM_ELASTIC_SPANS=0`, `…_FRESH_SLICE=0`.
 
@@ -255,7 +255,7 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 - A room ask takes a copy only through **`prune::not_spare_for_room`** (`copy_floor`, `model_value`, rank); a PLACED copy only for a placed part worth MORE (#534), else steps aside 30 min (`note_placed_room_unmet`); a CARRIER's takes all the advertised room counts (`spare_in_the_advertisement`, #550).
 - **The limit is a ceiling** (`copies_past_the_ceiling`): all but the owner's choices and work in hand go, least used first (`ceiling_order`); a part's last copy (`keeps_the_parts_last_copy`) last, never if no origin or for the reserve.
 - `room_to_fetch_bytes` is the ONE disk reading a part is planned by (never `disk_available_mb`); `NodeCapability::storage` is built ONLY by `auto_manage::storage_room`.
-- An unused model: `AutoShardManager::unused_verdict` (`unused::models_served`); one nobody holds answers `ModelIncompleteInSwarm`. Never leave a HOLE in a popular model (`popular_models_last_copy_kept_because`); a hole (`nobody_else_holds_or_fetches`) fills free room ≤ `HOLE_REPAIR_BYTES_A_DAY` (#491). The completer completes only what **`someone_runs`** (A/B `SWARMLLM_COMPLETE_ONLY_RUN=0`).
+- An unused model: `AutoShardManager::unused_verdict` (`unused::models_served`; a peer's served word outlives its drop, `ServedHeard`, #631, A/B `…_EARLIER_WORD=0`); one nobody holds answers `ModelIncompleteInSwarm`. Never leave a HOLE in a popular model (`popular_models_last_copy_kept_because`); a hole fills free room ≤ `HOLE_REPAIR_BYTES_A_DAY` (#491). The completer completes only what **`someone_runs`** (A/B `SWARMLLM_COMPLETE_ONLY_RUN=0`).
 - The owner's choice holds a copy only through **`AutoShardManager::owner_choice_holds`** ("Keep on this computer" always; a download until a week unused under pressure, `OWNER_FETCH_LAPSES_SECS`) — the use rule and prune's per-part pin alike; the advertised room reads `owner_chose` whole (#389 (a), #531).
 - Holes first: `scoring::fills_a_hole`, never a multiplier; room by `manager::RoomFor`; an away holder counts (`holders_away_within`, #625).
 - Short of `PARTS_TO_USE_THE_SWARM` parts, a computer fetches them; prune never takes it under (`SharedState::parts_short_of_using_the_swarm`, #518).

@@ -324,6 +324,9 @@ pub struct AutoShardManager {
     /// What the card ranges remember between passes (`coverage::card_ranges`,
     /// #506): each model's plan and the planned machines' leases.
     pub(super) card_range_book: super::coverage::CardRangeBook,
+    /// What each computer last said it served of each model, kept past its
+    /// dropping (`unused::ServedHeard`, #631).
+    pub(super) served_heard: super::unused::ServedHeard,
     /// Which drafter each split lacking one should fetch (`coverage::drafter`,
     /// FUTURE_WORK #134), kept a minute.
     pub(super) drafter_book: super::coverage::DrafterBook,
@@ -625,6 +628,7 @@ impl AutoShardManager {
             carriers_passed_over: dashmap::DashMap::new(),
             near_chain_book: Default::default(),
             card_range_book: Default::default(),
+            served_heard: Default::default(),
             drafter_book: Default::default(),
             targets_seen,
             room_wanted: std::sync::Mutex::new(None),

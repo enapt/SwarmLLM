@@ -1597,6 +1597,22 @@ to be leaning much harder towards usable/popular/recent models".
   holder that cannot say** — `models_served` absent and a part held by its capability's
   `hosted_shards`, or no capability yet and the registry names it a holder — **or no computer
   advertising at all** (offline) is `SwarmUse::Unknown`, and nothing is given back.
+  **A computer's serve outlives its dropping** (#631, 2026-12-19): `unused::ServedHeard` keeps what
+  each computer last said it served of each model, and a computer not saying it now — dropped, or not
+  heard since it came back — is weighed by that serve (`Word::Earlier`), toward `SwarmUse::Served`
+  only. Field, v0.3.353: the Australian card was the one computer saying it served Qwen3.6 35B-A3B
+  within the Proxmox box's one-day window (stamp 12-18; the others' 12-16/12-17). It dropped
+  04:48:50-04:55:31; Proxmox's verdict went served → cooled and it gave six parts back at 04:50:55
+  (`copies_stay=true`, part 12 inside its own planned run among them: the cooled verdict turns
+  `wanted_on_cards` off, so no plan stood), the 35B's card plan came back at 04:56:24 and fetched
+  four of them again by 05:03. Only the word that KEEPS is remembered — a give-back or a held-unserved
+  stamp counts only from a computer saying it now (the 11-14 security review's witnesses); a stamp
+  past `USE_WINDOW_SECS` is dropped, one past tomorrow never kept, ≤ 64 computers a model, and a word
+  said now replaces the earlier one. Prior art: Carbonite (NSDI '06) counts the replicas on a node
+  only briefly unreachable, so a transient absence triggers no repair; Ceph keeps a down OSD "in" for
+  `mon_osd_down_out_interval` (600 s). What a change must keep: a computer leaving is never itself a
+  reason to give back. Test: `unused::tests::a_computer_away_for_minutes_never_cools_what_it_said_it_served`
+  (fails with `SWARMLLM_EARLIER_WORD=0`, the A/B).
 - **This computer's use — keeps THIS copy.** `ModelUse::last_used` (the owner's and peers' use
   here) keeps the copy here and is never advertised (#389 (a)): a model the owner runs keeps the
   owner's copy, and other computers' unused copies go.
