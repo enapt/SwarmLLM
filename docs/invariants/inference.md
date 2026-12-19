@@ -9487,7 +9487,13 @@ A segment of recurrent layers only (Qwen 3.5's first three layers, say) counts i
 KV store does (`HeldCache::positions_of` → `kv_cache::positions_without_attention`, gotcha #1161; the first
 rig, with A holding layer 0 alone, stored on B only and resumed at 0 until it did). Measured 2026-12-19
 (`split_rig.sh splitcache`, Qwen3.5-2B, release build, processor): turn 2 resumed at 2,240 on both segments,
-2.07 s against 21.5 s read from 0; turn 1 unchanged (22.8 vs 22.7 s); replies identical.
+2.07 s against 21.5 s read from 0; turn 1 unchanged (22.8 vs 22.7 s); replies identical. On the card
+(`GPU_A/B=-1`, `n1219/rsave/card*`): both save homes (host RAM under WSL2, and `SWARMLLM_PREFIX_CACHE_HOME=card`
+as on a native-Linux card) resumed at 2,240 on both segments, turn 2 0.38-0.43 s against 0.90 s; turn 1 level
+(a slow first piece followed the arms' ORDER, re-run reversed: 872 ms control-first, 347 ms on-second). Turn 2's
+greedy reply parted from the card control's at "change it" + `,`/`.`: llama.cpp MASTER's logits there are
+25.755 / 25.725, a 0.031 tie, and the processor's read-from-0 pass (no cache at all) wrote the resumed card's
+text — a card's arithmetic is not invariant to forward width, the restore is not in it.
 A/B `SWARMLLM_SPLIT_RECURRENT_SAVE=0` (stores nothing, as before). Not done: a reply kept after the
 pass (#433) for such a model; the save inside a pass read in pieces whose last piece starts past the
 save point (none is stored).
