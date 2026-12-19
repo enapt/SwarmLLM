@@ -3595,16 +3595,76 @@ pub(super) fn yields_are_a_flows(
 /// spent the explorations a real request would have run and measured
 /// (pre-release review 2026-12-17). The split's own tails are explored only
 /// from the router (`pipeline::split_yield_prior`), never from a preview.
+///
+/// And only for a drafter that guesses ONLY in a flow (`using`, REQUIRED —
+/// [`plain_plan_is_tried`]): the arm is explored where its trial measures what
+/// it is named for and the room plan can be had back.
 pub(super) fn without_the_drafter_prior(
     purpose: Purpose,
     asked: bool,
+    using: Option<crate::inference::pipeline::DrafterUse>,
     ask: impl FnOnce() -> crate::daemon::state::split_rounds::YieldPrior,
 ) -> crate::daemon::state::split_rounds::YieldPrior {
-    if asked && purpose == Purpose::Route {
+    if asked && purpose == Purpose::Route && plain_plan_is_tried(using, plain_trial_every_drafter())
+    {
         ask()
     } else {
         crate::daemon::state::split_rounds::YieldPrior::None
     }
+}
+
+/// Is the plain plan leaving `using`'s drafter no room ever priced
+/// OPTIMISTICALLY so it runs once and is measured
+/// (`SplitRounds::without_the_drafter_prior_for_request`)? Only for a drafter
+/// that guesses only in a flow ([`DrafterUse::OnlyInAFlow`](crate::inference::pipeline::DrafterUse::OnlyInAFlow), a recurrent
+/// target's) — the 27B the trial was built for (gotcha #1323), where a plain
+/// plan runs the n-gram loop and the block drafter, truly without the drafter.
+/// Measured only for any other (`every_drafter`: `SWARMLLM_PLAIN_TRIAL=all`,
+/// the rule of 2026-12-17, for an A/B inside one binary).
+///
+/// Why: a drafter that also checks streams (`DrafterUse::Anywhere`) still
+/// guesses in a plain plan — from the processor, where the trial's growth left
+/// it — so the trial measured a processor drafter, not the arm, and it could
+/// not be undone. The plain plan's load is waived while explored
+/// ([`exploring_waives_the_load`]), so the trial grew this node's share of
+/// Qwen2.5 14B from `[0,8)` to `[0,26)` and took the idle 1.5B drafter's card
+/// memory (`Freeing graphics memory from an idle model`); the drafter came back
+/// on the processor (46 ms a guess against 1), and a drafter LIVE there answers
+/// the room question with `None` (`max_hostable_layers_beside_guest`), so the
+/// plan leaving it room was never priced again and no tree could flow for the
+/// rest of the worker's life: on the real link (300 ms, 2026-12-19
+/// `real_link_readme353f`, v0.3.353) the first two replies flowed at 11.9 and
+/// 13.1 tok/s, the third and every later one streamed at 4.1-5.5 prose and
+/// 9.1-11.0 code, both arms alike. The v0.3.343 run on the same rig (12-13,
+/// before the trial) kept `[0,8)`-`[0,10)` and the drafter on the card for
+/// every reply. A held range is never given back for a drafter's room
+/// (FUTURE_WORK #633), so a trial that grows one is a switch, not a pull.
+///
+/// Prior art: bandits with switching costs (Dekel et al., "Bandits with
+/// Switching Costs: T^{2/3} Regret", STOC 2014) and conservative bandits (Wu
+/// et al., ICML 2016) — a pull that changes the state the other arm needs is
+/// not a free sample, and exploration is held to where the baseline is kept;
+/// vLLM loads its drafter beside the target once and never trades it for the
+/// target's layers mid-run (`GPUModelRunner.load_model`).
+fn plain_plan_is_tried(
+    using: Option<crate::inference::pipeline::DrafterUse>,
+    every_drafter: bool,
+) -> bool {
+    match using {
+        Some(crate::inference::pipeline::DrafterUse::OnlyInAFlow) => true,
+        Some(crate::inference::pipeline::DrafterUse::Anywhere) => every_drafter,
+        None => false,
+    }
+}
+
+/// `SWARMLLM_PLAIN_TRIAL=all` explores the plain plan for every drafter
+/// ([`plain_plan_is_tried`]) — the rule of 2026-12-17, for an A/B inside one
+/// binary. Read once.
+fn plain_trial_every_drafter() -> bool {
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALL.get_or_init(|| {
+        std::env::var("SWARMLLM_PLAIN_TRIAL").is_ok_and(|v| v.trim().eq_ignore_ascii_case("all"))
+    })
 }
 
 /// Is a candidate's cold load waived for this request — it explores a yield:
@@ -6216,17 +6276,24 @@ impl PipelineScheduler {
             far_head_yield(crate::daemon::state::split_rounds::SplitTail::Far);
         // And the same four guessed without the drafter this model has
         // (gotcha #1323): what a plain plan leaving it no room is priced at —
-        // measured, or now and then explored while the arm is untried, and
-        // only for a model the planner leaves a drafter room for (the arm's
-        // own question, `engine_drafter_room_for`).
+        // measured, or now and then explored while the arm is untried — only
+        // for a model the planner leaves a drafter room for (the arm's own
+        // question, `engine_drafter_room_for`) whose drafter guesses only in a
+        // flow (`plain_plan_is_tried`).
         let drafter_room = engine_drafter_room_for(&self.shared_state, &manifest.id).is_some();
-        let without_prior =
-            without_the_drafter_prior(purpose, prompt.may_guess_ahead && drafter_room, || {
+        let drafter_use =
+            crate::inference::pipeline::DrafterUse::for_target(&self.shared_state, &manifest.id);
+        let without_prior = without_the_drafter_prior(
+            purpose,
+            prompt.may_guess_ahead && drafter_room,
+            drafter_use,
+            || {
                 self.shared_state
                     .metrics
                     .split_rounds
                     .without_the_drafter_prior_for_request(&manifest.id.0, request_id)
-            });
+            },
+        );
         if without_prior == crate::daemon::state::split_rounds::YieldPrior::Explore {
             route_info!(purpose,
                 model = %manifest.id,
@@ -6263,10 +6330,7 @@ impl PipelineScheduler {
             }
         };
         // Whether those yields are a flow's (`NodeCandidate::guesses_only_in_a_flow`).
-        let guesses_only_in_a_flow = yields_are_a_flows(
-            crate::inference::pipeline::DrafterUse::for_target(&self.shared_state, &manifest.id),
-            drafter_room,
-        );
+        let guesses_only_in_a_flow = yields_are_a_flows(drafter_use, drafter_room);
         // And for a chain its head leads (#492): measured only, timed on this
         // node's clock — no prior, no exploration. For any request a head may
         // lead (`PromptPlan::head_may_lead`), not only one THIS node could

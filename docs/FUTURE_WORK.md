@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #633**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #634**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -1390,6 +1390,42 @@ options differ from the request's), it logs "reloading model", lets the runner's
 it and loads afresh. It never refuses the request. Measure (a) with `x70_1211`-style arms after a 27B ask, against
 `SWARMLLM_REPLACEMENT_KEEPS_CARD=0` as the bound. It needs the far holder on the new build, so it waits for a
 release.
+
+#### #633 — A split whose share here grew past its drafter's room never gives the card back to the drafter
+`P2` · split speed / drafter room · **TRIGGER NARROWED 2026-12-19 (`plain_plan_is_tried`); the lock-in itself open** — 2026-12-19
+
+Once this node's share of a split grows past the room the plan left its drafter, nothing brings the drafter back to the
+card for the rest of the worker's life. Two pieces hold it there:
+- a held range is never given back for a drafter's room: the room question counts only the layers a plan would ADD
+  (`local_layers_leaving`, #95's rule), so a worker holding `[0,26)` leaves no cut to express "hold `[0,8)`";
+- a guest live on the processor answers `max_hostable_layers_beside_guest` with `None`, read as "its memory is
+  charged", and a guest is never promoted (`Tenancy::Guest`), so a processor drafter never goes back to the card.
+
+Seen 2026-12-19 on the real link (~300 ms, `~/swarmllm-gate/deep/fr/real_link_readme353f`, v0.3.353, Qwen2.5 14B with
+the 1.5B drafter). The 12-17 trial of the plain plan (`13f75fb50`, load waived) grew the share `[0,8)` → `[0,26)` on the
+third request and reclaimed the idle drafter's card memory. The drafter came back on the processor (46 ms a guess), the
+room plan was never priced again, and every later reply streamed at 4.1-5.5 tok/s of prose and 9.1-11.0 of code. The
+two before it flowed at 11.9 and 13.1, and v0.3.343 kept the drafter on the card for all twelve on 12-13.
+
+**The trigger is narrowed (2026-12-19)**: the plain plan is tried only for a drafter that guesses ONLY in a flow
+(`scheduler::plain_plan_is_tried`; A/B `SWARMLLM_PLAIN_TRIAL=all`). A drafter that also checks streams still guesses
+in a plain plan, so its trial measured a processor drafter, not the arm. Test
+`the_plain_plan_is_tried_only_for_a_drafter_that_guesses_only_in_a_flow`.
+
+**What still reaches the lock-in**:
+- a plain plan that runs for any other reason, such as the room plan failing to route once;
+- a flow-only drafter's trial, where the plain arm measured faster on the 27B, so staying there costs nothing yet.
+
+**The fix wanted**: where the room plan wins on price and this node's worker holds card layers past the cut while its
+drafter is off the card, the room question counts the held excess as room. The plan's own admission then replaces the
+worker with the plan's range, as growth already does ("this node's worker will be replaced to load the plan's
+layers"), and the processor guest is retired so it respawns on the card. The plain arm a stream-checking drafter
+records must also be priced with the processor's draft time, or it reads as cheap: 3.4-3.75 tokens a round, each
+round paying 46 ms a guess.
+
+Prior art: bandits with switching costs (Dekel et al., STOC 2014) price a switch as part of a pull; Linux's working-set
+refault detection (`mm/workingset.c`) promotes a page evicted and needed again within its refault distance, instead of
+leaving it on the inactive list.
 
 #### #574 — A peer serving a slice of a copy it holds keeps that copy's card share, so a split pays its processor
 `P1` · split speed / cards across computers · **STEP 1 BUILT 2026-12-18 (reload the slice fresh, both halves); its field A/B left** — 2026-12-10

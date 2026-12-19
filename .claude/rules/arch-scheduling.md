@@ -25,13 +25,13 @@ Plan with **`ModelProcessPool::max_hostable_layers_for_planning`** (+ `held_laye
 
 → `docs/invariants/scheduling.md` § "The component that will refuse must be asked while the plan can still change"
 
-## A split leaves room for the model that guesses for it (2026-10-14, #275)
+## A split leaves room for the model that guesses for it (#275)
 
-Plan with the bound cut to leave the drafter room (**`PipelineScheduler::candidates_leaving_room_for_the_drafter`**), only where every peer is held to what it offers; choose the drafter through the one `engine_drafter::chosen`. A plain plan leaving it no room: the yield without it (`SplitGuesser`, A/B `SWARMLLM_YIELD_BY_GUESSER=0`).
+Plan with the bound cut to leave the drafter room (**`PipelineScheduler::candidates_leaving_room_for_the_drafter`**), only where every peer is held to what it offers; choose the drafter through the one `engine_drafter::chosen`. A plain plan leaving it no room: the yield without it (`SplitGuesser`, A/B `SWARMLLM_YIELD_BY_GUESSER=0`), tried only for a flow-only drafter (`plain_plan_is_tried`; A/B `SWARMLLM_PLAIN_TRIAL=all`).
 
 → `docs/invariants/scheduling.md` § "A split leaves room for the model that guesses for it"
 
-## A layer is priced as the model it belongs to (2026-10-12, #250)
+## A layer is priced as the model it belongs to (#250)
 
 **`NodeCandidate::prior_ms_per_layer`** is the one prior from a stated speed; a measured figure is kept per (peer, model) (`peer_speed::ModelSpeed`); a peer's own timing is a floor, never a discount.
 
@@ -85,7 +85,7 @@ The whole-model hand-off is taken only on `ProcessorRouteVerdict::NoComparison` 
 
 → `docs/invariants/scheduling.md` § "A peer that will read the plaintext prompt clears a trust bar, on every path that can assign it"
 
-## Prompt privacy embeds with the first segment's own loader, or refuses (2026-10-20, #316)
+## Prompt privacy embeds with the first segment's own loader, or refuses (#316)
 
 Under `SharedState::local_embedding_privacy`, **`PipelineExecutor::prompt_embedder`** embeds only where `segment_zero_may_leave_this_node`, else refuses with `EmbeddingPrivacyUnavailable`.
 
@@ -115,7 +115,7 @@ Under `SharedState::local_embedding_privacy`, **`PipelineExecutor::prompt_embedd
 
 → `docs/invariants/scheduling.md` § "A re-plan is warranted by a changed fact, never by a failed attempt"
 
-## A holder's refusal is reported as what it was (2026-10-04, #218)
+## A holder's refusal is reported as what it was (#218)
 
 **`router::report_after_a_replan`** reports `SwarmShortOfMemory` or `HoldersDeclined`; ask `a_refusal_the_caller_should_hear`, never re-derive. A peer's refusal reaches the caller in our words (`PeerRefusal::in_our_words`).
 
@@ -145,13 +145,13 @@ Under `SharedState::local_embedding_privacy`, **`PipelineExecutor::prompt_embedd
 
 → `docs/invariants/scheduling.md` § "What a peer costs per VISIT is not what it costs per layer"
 
-## A whole hand-off is priced off our link, not by a split's round trips (2026-11-19)
+## A whole hand-off is priced off our link, not by a split's round trips
 
 Price a peer's whole-model vertex with no delegated figure by **`NodeCandidate::decode_figure_off_our_link`**, never by its split figure.
 
 → `docs/invariants/scheduling.md` § "A whole hand-off is priced off our link, not by a split's round trips"
 
-## A reply is priced for no more passes than it may take (2026-10-18, #3)
+## A reply is priced for no more passes than it may take (#3)
 
 **`NodeCandidate::forward_passes` is the single answer to "how many passes are the per-token costs charged for"**; never the bare `ASSUMED_FORWARD_PASSES`.
 
@@ -169,7 +169,7 @@ Price a peer's whole-model vertex with no delegated figure by **`NodeCandidate::
 
 → `docs/invariants/scheduling.md` § "A forward the peer could not open goes to it again, once the link is re-keyed"
 
-## A reply whose machine failed mid-stream is CONTINUED from what its reader received (2026-10-08)
+## A reply whose machine failed mid-stream is CONTINUED from what its reader received
 
 **`router::continuation_after` is the single answer** to "may a reply that already reached its reader go on after a failure"; the continued prompt is built only in `PipelineExecutor::build_prompt_with_header`.
 
@@ -181,13 +181,13 @@ Price a peer's whole-model vertex with no delegated figure by **`NodeCandidate::
 
 → `docs/invariants/scheduling.md` § "A reply under way is never moved to a machine that cannot continue it"
 
-## State that belongs to an ATTEMPT is keyed by the attempt, never by the request id (2026-09-28)
+## State that belongs to an ATTEMPT is keyed by the attempt, never by the request id
 
 State scoped to one attempt (e.g. `engine_drafter::draft_key`) is keyed by the attempt, not the request id (#749).
 
 → `docs/invariants/scheduling.md` § "State that belongs to an attempt is keyed by the attempt, never by the request id (2026-09-28)"
 
-## Speculation that does not pay steps aside — γ = 0 is an answer (2026-09-29)
+## Speculation that does not pay steps aside — γ = 0 is an answer
 
 **`dsd_controller::best_gamma_for_check` may choose zero guesses**; a new speculating path needs a way to stop guessing, and every check cost goes through `CheckCost::record`. A/B `SWARMLLM_LOCAL_GUESS_GAMMA=fixed`.
 
@@ -265,7 +265,7 @@ Never read `standbys.len()` as an answer: ask `scheduler::standby_covers` (the o
 
 → `docs/invariants/scheduling.md` § "A candidate that must first load the model is charged for it"
 
-## A question's route is warmed while its owner types (2026-11-29, #516)
+## A question's route is warmed while its owner types (#516)
 
 **`pipeline::prompt_admission::warm_the_route_ahead`** is the one warm-up beyond a model run whole here: the route preview's plan, this node's segments as the owner's, every planned peer through the existing 1-token `PromptAdmissionAsk`. A/B `SWARMLLM_ROUTE_PRELOAD=0`.
 
@@ -301,13 +301,13 @@ Never read `standbys.len()` as an answer: ask `scheduler::standby_covers` (the o
 
 → `docs/invariants/scheduling.md` § "A reply a PEER generated is finalised here, not taken as it arrives"
 
-## Every generator ends at a stop as it writes it, where the stop begins (2026-12-04, #544, #545)
+## Every generator ends at a stop as it writes it, where the stop begins (#544, #545)
 
 **`inference::stop_reached`** is the one answer, asked as each piece is appended, by every generator; the completing token gives out its text before the stop. The guessing coordinators ask it in **`pipeline::PartialReply::take_tokens`** (both emit helpers, `stops` REQUIRED), which cuts the round after that token; `emit_streaming_batch` extends `generated` itself; a coordinator finishes through `emit_finish`, which names the stop; a spent budget never overwrites it (`pipeline::note_budget_spent`).
 
 → `docs/invariants/scheduling.md` § "A guessing coordinator ends at a stop as it writes it", § "Every generator ends at a stop where the stop begins"
 
-## A prompt longer than ONE peer serves is that peer's limit, not the request's (2026-09-25)
+## A prompt longer than ONE peer serves is that peer's limit, not the request's
 
 **`error::longer_than_served` writes the refusal and `error::served_context_refusal` reads it**; the coordinator bars that peer and fails over (`SwarmError::LongerThanPeerServes`). Served: **`SharedState::peer_served_context`** (less once refused, 10 min, #598) via `scheduler::served_context` only (`/v1/models`; a COUNTED prompt is refused at once where no holder of a part serves it, planned off a short one, #590).
 
@@ -319,13 +319,13 @@ One place per decision (`.claude/rules/architecture.md` § "One invariant, N pat
 
 → `docs/invariants/scheduling.md` § "Single-source-of-truth helpers — Scheduling, routing and failover"
 
-## A peer that fails a model on every request is ejected from its plans (2026-10-02)
+## A peer that fails a model on every request is ejected from its plans
 
 **`daemon::state::peer_outliers`**: two failures in a row (fed only by `record_peer_delivery`) eject a peer per model for a while; refusals are not failures.
 
 → `docs/invariants/scheduling.md` § "A peer that fails a model on every request is left out of its plans for a while (2026-10-02)"
 
-## A split none of which is ours is LED by its head (2026-10-02)
+## A split none of which is ours is LED by its head
 
 **`remote_generate::delegation_eligible` is the single answer**; local work uses `pipeline::worker_requester`, never a hardcoded `Requester::Owner`. A head's decline is a fact about the head (`SharedState::peer_may_lead`).
 
@@ -335,7 +335,7 @@ A requester guesses only where **`SharedState::head_takes_requester_guesses`** s
 
 → `docs/invariants/scheduling.md` § "A requester guesses for the split its head leads"
 
-## A split can check a TREE of guesses, and each row is checked only while it pays (2026-10-20, #134)
+## A split can check a TREE of guesses, and each row is checked only while it pays (#134)
 
 **`pipeline::tree_check_possible` is the one answer to "may this check carry a tree"**: every peer segment advertises `features::DRAFT_TREES` (bit 29, in `ALL`) and the tail walks; rows are chosen by cost (`draft_tree::worth_checking`), never a fixed size.
 
@@ -351,13 +351,13 @@ A block drafter's tree needs `features::BLOCK_TREES` (bit 46) of every peer.
 
 → `docs/invariants/scheduling.md` § "A tree that flows" (On the REAL link: the knob sweep and the drafter table)
 
-## A flowing split is cut where its flows balanced (2026-11-27, #504)
+## A flowing split is cut where its flows balanced (#504)
 
 **`parallax::cut_for_the_flow`** applies `daemon::state::flow_balance::FlowBalances` after `route_each_tail` chose; the cap never decides the tail. A/B `SWARMLLM_FLOW_BALANCE=0`.
 
 → `docs/invariants/scheduling.md` § "A flowing split is cut where its flows balanced"
 
-## A stream's chunk is as wide as it pays (2026-10-30, #374, #375)
+## A stream's chunk is as wide as it pays (#374, #375)
 
 **`dsd_stream::StreamWidth` chooses each chunk's width**, at most two (a new shape costs a card a capture). A/B `SWARMLLM_STREAM_WIDTH=fixed`.
 

@@ -11874,9 +11874,12 @@ fn a_route_preview_moves_no_exploration_of_the_arm_without_the_drafter() {
     use super::Purpose::{Preview, Route};
     let rounds = crate::daemon::state::split_rounds::SplitRounds::default();
     let plan = |purpose| {
-        super::without_the_drafter_prior(purpose, true, || {
-            rounds.without_the_drafter_prior_for_request("m", uuid::Uuid::new_v4())
-        })
+        super::without_the_drafter_prior(
+            purpose,
+            true,
+            Some(crate::inference::pipeline::DrafterUse::OnlyInAFlow),
+            || rounds.without_the_drafter_prior_for_request("m", uuid::Uuid::new_v4()),
+        )
     };
     for _ in 0..3 {
         assert_eq!(
@@ -11893,10 +11896,69 @@ fn a_route_preview_moves_no_exploration_of_the_arm_without_the_drafter() {
         "the third real request explores, however many previews came first"
     );
     assert_eq!(
-        super::without_the_drafter_prior(Route, false, || panic!("not asked")),
+        super::without_the_drafter_prior(
+            Route,
+            false,
+            Some(crate::inference::pipeline::DrafterUse::OnlyInAFlow),
+            || panic!("not asked")
+        ),
         YieldPrior::None,
         "a model that leaves no drafter room is not asked"
     );
+}
+
+/// The plain plan is tried only for a drafter that guesses ONLY in a flow:
+/// a drafter that also checks streams still guesses in a plain plan, from the
+/// processor where the trial's growth left it, and the room plan was never
+/// priced again (2026-12-19, Qwen2.5 14B on the real link: two flowing replies,
+/// then every later one streamed at a third to half the speed). A real request
+/// of such a model is priced measured only, its third included; one whose
+/// drafter guesses only in a flow is explored there. Fails with the `using`
+/// check taken out of `without_the_drafter_prior` (the third request of the
+/// stream-checking drafter's model explores).
+#[test]
+fn the_plain_plan_is_tried_only_for_a_drafter_that_guesses_only_in_a_flow() {
+    use crate::inference::pipeline::DrafterUse;
+    let rounds = crate::daemon::state::split_rounds::SplitRounds::default();
+    let plan = |model: &str, using| {
+        super::without_the_drafter_prior(super::Purpose::Route, true, using, || {
+            rounds.without_the_drafter_prior_for_request(model, uuid::Uuid::new_v4())
+        })
+    };
+    for nth in 1..=12 {
+        assert_eq!(
+            plan("streams", Some(DrafterUse::Anywhere)),
+            YieldPrior::None,
+            "request {nth} of a model whose drafter also checks streams is priced measured only"
+        );
+    }
+    assert_eq!(
+        plan("flows", Some(DrafterUse::OnlyInAFlow)),
+        YieldPrior::None
+    );
+    assert_eq!(
+        plan("flows", Some(DrafterUse::OnlyInAFlow)),
+        YieldPrior::None
+    );
+    assert_eq!(
+        plan("flows", Some(DrafterUse::OnlyInAFlow)),
+        YieldPrior::Explore,
+        "a flow-only drafter's model is tried on its third request"
+    );
+    assert_eq!(
+        plan("none", None),
+        YieldPrior::None,
+        "no drafter guesses: nothing to try"
+    );
+    assert!(
+        super::plain_plan_is_tried(Some(DrafterUse::Anywhere), true),
+        "the A/B switch"
+    );
+    assert!(!super::plain_plan_is_tried(
+        Some(DrafterUse::Anywhere),
+        false
+    ));
+    assert!(!super::plain_plan_is_tried(None, true));
 }
 
 /// Exploring the arm without the drafter waives the cold load as exploring a

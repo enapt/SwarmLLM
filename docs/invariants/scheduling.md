@@ -589,6 +589,38 @@ on another computer), asked in `gather_candidates` only where `engine_drafter_ro
 the drafter room, with a `DIAG: a plain plan leaving this model's drafter no room is priced
 OPTIMISTICALLY` line.
 
+**The trial is a pull only for a drafter that guesses ONLY in a flow (2026-12-19,
+`scheduler::plain_plan_is_tried`, `using` REQUIRED by `without_the_drafter_prior`; A/B
+`SWARMLLM_PLAIN_TRIAL=all`).** A drafter that also checks streams (`DrafterUse::Anywhere`)
+still guesses in a plain plan, from the processor, so the trial measured a processor
+drafter rather than the arm, and it could not be undone. On the real link at ~300 ms
+(`~/swarmllm-gate/deep/fr/real_link_readme353f`, v0.3.353, Qwen2.5 14B with the 1.5B
+drafter, two arms of twelve replies):
+- the third request was explored, with the plain plan's load waived;
+- this node's share grew `[0,8)` → `[0,26)`, and the idle drafter's card memory was
+  reclaimed for it (`Freeing graphics memory from an idle model`);
+- the drafter came back on the processor (`draft_ms_each` 46 against 1.0), and a guest
+  live there answers `max_hostable_layers_beside_guest` with `None`, so the room plan was
+  never priced again;
+- every later reply streamed at 4.1-5.5 tok/s of prose and 9.1-11.0 of code. The two before
+  the trial flowed at 11.9 and 13.1.
+
+The v0.3.343 run of the same rig (12-13, before the trial existed) kept `[0,8)`-`[0,10)`
+and the drafter on the card for all twelve replies. The trial stays for a flow-only
+drafter, the 27B it was built for, where a plain plan truly runs without the drafter (the
+n-gram loop and the block drafter) and measured faster.
+
+The lock-in under it is still open: a held range is never given back for a drafter's room,
+and a guest live on the processor is never re-asked for the card. It is FUTURE_WORK #633.
+
+Prior art: bandits with switching costs (Dekel et al., STOC 2014) and conservative bandits
+(Wu et al., ICML 2016) — a pull that changes the state the other arm needs is not a free
+sample.
+
+- `the_plain_plan_is_tried_only_for_a_drafter_that_guesses_only_in_a_flow` — twelve real
+  requests of a model whose drafter also checks streams are priced measured only; a
+  flow-only drafter's third is explored. Red with the `using` check taken out (request 3
+  explores).
 - `a_split_guessed_without_the_drafter_is_kept_apart_from_the_drafters_figure`
   (`split_rounds`) — the 27B's 282 and 52 rounds: the drafter's figure keeps its own (1.0
   floored), the arm without it reads 3.08; one record is not trusted; it moves no
