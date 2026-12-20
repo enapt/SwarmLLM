@@ -7234,6 +7234,39 @@ length, never the reply's.
   answered `stored=Some(0)` on the one pass that asked for a block drafter's rows past the save point, a save main keeps
   (`Capture::joined`).
 
+- **A first conversation's opening is saved by every segment too** (2026-12-20, FUTURE_WORK #639 (1)). A model whose
+  chains meet only whole restores at a position some pass SAVED, and a split's segments saved only near the prompt's
+  end (`split_save_point`): a NEW conversation repeating an agent's instructions shares a chain with the first one's
+  save only up to the user message, where no state is — so it read its whole opening again on every machine (the 27B
+  field split's first turns are link-bound, #10's 12-19 note). The coordinator now names, on a first conversation's
+  prompt pass of such a model, the whole blocks before its one user message (`PrefixCache::opening_save_point` read
+  with its own tokenizer, `split_prompt_cache::opening_blocks`: at least `MIN_BLOCKS`, past `resume_at`, short of the
+  save near the end), as `PromptCacheHint::opening_blocks` — the `0x18` trailer, AAD-bound, written by the one
+  function the plaintext frame, the encrypted frame and the AAD call, and only where EVERY segment advertises
+  `features::SPLIT_OPENING_SAVE` (decided in `split_prompt_to_keep`, stripped again at the sender gate,
+  `stripped_unless_read`). Each segment's piece that reaches the point stops its pass there, saves, and goes on
+  (`model_worker::split_opening_point` holds the peer's number to the hint's keys and its own piece, `checked_mul`);
+  the entry is marked an opening (`PrefixCache::mark_chain_opening`) and no later save of the conversation replaces
+  it (`Entry::replaced_by_chain`), eviction still applies. The coordinator believes it beside the chain
+  (`note_opening_stored`, `OPENINGS_PER_SEGMENT` = 4 a segment), so `resume_at` finds it for any conversation whose
+  chain repeats it. A save a segment could not make is believed anyway and costs one `PromptCacheMiss` re-read,
+  never a wrong reply. Prior art: llama.cpp's server stops a pass at the last user message's start
+  (`common_chat_msg_spans::is_user_start`, `server-context.cpp`, read at `4b1a27fa`); vLLM's pipeline parallelism
+  shares one block table across stages, so a prefix hit is the same on every stage — here each segment keeps its own,
+  hence the every-segment gate. A/B `SWARMLLM_SPLIT_OPENING_SAVE=0` (read by both ends).
+  **Security review (2026-12-20, with #652)**: nothing above Low. It raised a peer replaying another coordinator's
+  chain keys to plant a state that, marked an opening, no honest save would displace — already closed: dispatch binds
+  every peer's keys to the computer the connection proves before the worker sees them (`bind_keys_to_sender`, #433
+  (4)), so a replayed key names a different entry. Left: bytes after the last trailer are ignored rather than refused,
+  as for every trailer; the AAD binds what was parsed, so nothing they carry takes effect.
+  **Measured 2026-12-20** (CUDA build of the change, `split_rig.sh splitcache NEW_CONVERSATION=1`, Qwen3.5-2B, A shard 0
+  → B the rest, both on the processor, in a network namespace at 10 Mbit/s and 200 ms; ABBA in ONE binary against
+  `SWARMLLM_SPLIT_OPENING_SAVE=0`; `~/swarmllm-gate/n1220/open639/`): the first conversation (system prompt ~2,240 tokens
+  plus a ~250-token task) named `opening_blocks=35` and both machines saved it; a NEW conversation with the same system
+  prompt and another task then resumed at 2,240 positions (B restored its part) and answered in 8.47 / 8.53 s against
+  30.03 / 30.15 s read from 0 — 3.5× sooner; the first conversation took 32.48 / 32.58 s against 32.41 / 32.56, so the
+  extra stop costs nothing measurable. Every reply was byte-identical across the four arms.
+
 ## A split reads its prompt in pieces, every machine at once (2026-10-10, FUTURE_WORK #171)
 
 `pipeline::prompt_chunks` is the coordinator's half; the plan is

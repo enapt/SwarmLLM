@@ -42,6 +42,11 @@ const CHAINS_PER_SEGMENT: usize = 8;
 /// the table is cleared — beliefs are only an optimisation.
 const MAX_BELIEFS: usize = 4096;
 
+/// First conversations' openings remembered per (segment, model) (#639): each
+/// is shared by every new conversation of one agent's instructions, so a few
+/// cover the agents a split serves.
+const OPENINGS_PER_SEGMENT: usize = 4;
+
 /// `SWARMLLM_SPLIT_PROMPT_CACHE=0` sends every prompt pass whole, as before —
 /// the A/B arm. Read once.
 pub(super) fn switched_on() -> bool {
@@ -121,6 +126,26 @@ fn beliefs() -> &'static DashMap<BeliefKey, Vec<Vec<[u8; 32]>>> {
     B.get_or_init(DashMap::new)
 }
 
+/// The first conversations' openings each segment was asked to save, beside
+/// its chains (#639). Apart, because a later chain extending an opening
+/// replaces it in [`beliefs`] (a growing conversation keeps one), where an
+/// opening serves every NEW conversation and stays — as the worker keeps it
+/// (`prefix_cache::Entry::opening`).
+fn openings() -> &'static DashMap<BeliefKey, Vec<Vec<[u8; 32]>>> {
+    static O: OnceLock<DashMap<BeliefKey, Vec<Vec<[u8; 32]>>>> = OnceLock::new();
+    O.get_or_init(DashMap::new)
+}
+
+/// Every chain the segment `key` names is believed to hold: its chains, then
+/// its openings.
+fn chains_of(key: &BeliefKey) -> Vec<Vec<[u8; 32]>> {
+    let mut chains = beliefs().get(key).map(|c| c.clone()).unwrap_or_default();
+    if let Some(o) = openings().get(key) {
+        chains.extend(o.iter().cloned());
+    }
+    chains
+}
+
 fn belief_key(segment: &PipelineSegment) -> BeliefKey {
     (
         segment.node_id.clone(),
@@ -163,19 +188,17 @@ fn believed_blocks(
     limit: usize,
     matching: ChainMatch,
 ) -> usize {
-    beliefs().get(key).map_or(0, |chains| {
-        chains
-            .iter()
-            .filter_map(|c| {
-                let shared = c.iter().zip(keys).take_while(|(a, b)| a == b).count();
-                match matching {
-                    ChainMatch::Prefix => Some(shared.min(limit)),
-                    ChainMatch::Whole => (shared == c.len() && c.len() <= limit).then_some(c.len()),
-                }
-            })
-            .max()
-            .unwrap_or(0)
-    })
+    chains_of(key)
+        .iter()
+        .filter_map(|c| {
+            let shared = c.iter().zip(keys).take_while(|(a, b)| a == b).count();
+            match matching {
+                ChainMatch::Prefix => Some(shared.min(limit)),
+                ChainMatch::Whole => (shared == c.len() && c.len() <= limit).then_some(c.len()),
+            }
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 /// The opening the segment `key` names is believed to hold, in tokens: whole
@@ -274,13 +297,11 @@ fn believed_by_segment(
 /// The lengths, in blocks, of the chains the segment `key` names is believed
 /// to hold that `keys` repeats WHOLE, none past `limit`.
 fn whole_chains_met(key: &BeliefKey, keys: &[[u8; 32]], limit: usize) -> Vec<usize> {
-    beliefs().get(key).map_or(Vec::new(), |chains| {
-        chains
-            .iter()
-            .filter(|c| c.len() <= limit && keys.starts_with(c))
-            .map(Vec::len)
-            .collect()
-    })
+    chains_of(key)
+        .iter()
+        .filter(|c| c.len() <= limit && keys.starts_with(c))
+        .map(Vec::len)
+        .collect()
 }
 
 /// A peer (or this node) believed to hold the opening of a prompt as one
@@ -365,10 +386,68 @@ fn note_stored_keys(segment: &PipelineSegment, keys: &[[u8; 32]], blocks: u32) {
     }
 }
 
+/// What a segment saved of a first conversation's opening (#639): the first
+/// `blocks` of `keys`, kept beside its chains until it refuses one.
+fn note_opening_stored(segment: &PipelineSegment, keys: &[[u8; 32]], blocks: u32) {
+    let blocks = blocks as usize;
+    if blocks == 0 || blocks > keys.len() {
+        return;
+    }
+    let key = belief_key(segment);
+    let map = openings();
+    if map.len() >= MAX_BELIEFS && !map.contains_key(&key) {
+        map.clear();
+    }
+    let chain = keys[..blocks].to_vec();
+    let mut entry = map.entry(key).or_default();
+    entry.retain(|c| *c != chain);
+    entry.push(chain);
+    if entry.len() > OPENINGS_PER_SEGMENT {
+        let over = entry.len() - OPENINGS_PER_SEGMENT;
+        entry.drain(..over);
+    }
+}
+
+/// Where a FIRST conversation's opening ends, in whole blocks, for a split of
+/// a model whose layers keep a recurrent state (#639): `opening` (the
+/// position its one user message starts, `PrefixCache::opening_save_point`)
+/// cut to its last whole block — at least [`MIN_BLOCKS`], past what the pass
+/// restores (`resume`), and short of where every segment saves near the end
+/// (`PrefixCache::split_save_position`): a later save point is the one the
+/// pass makes anyway. 0 = no opening to save.
+///
+/// Prior art: llama.cpp's server stops a pass at the last user message's
+/// start (`common_chat_msg_spans::is_user_start`) so a new conversation
+/// resumes there; vLLM's pipeline-parallel stages all follow the one block
+/// table their scheduler keeps, so every stage holds the same prefix blocks —
+/// here the coordinator names the opening's block and every segment saves at
+/// it, a state restoring only at its own position (vLLM's hybrid caching
+/// resumes only at a block every cache group hits).
+pub(super) fn opening_blocks(opening: usize, prompt_len: usize, resume: u32) -> u32 {
+    let bt = BLOCK_TOKENS as usize;
+    let blocks = opening / bt;
+    let at = blocks * bt;
+    let before_the_end =
+        crate::inference::split::PrefixCache::split_save_position(prompt_len, BLOCK_TOKENS)
+            .is_some_and(|end| at < end);
+    if !split_opening_save_on() || blocks < MIN_BLOCKS || at <= resume as usize || !before_the_end {
+        return 0;
+    }
+    blocks as u32
+}
+
+/// `SWARMLLM_SPLIT_OPENING_SAVE=0` names no opening, so a split saves only near
+/// its prompt's end, as before (#639) — the A/B arm. Read once.
+fn split_opening_save_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_SPLIT_OPENING_SAVE").as_deref() != Ok("0"))
+}
+
 /// A segment refused to restore what it was believed to hold: believe nothing
 /// of it for this model and range until it says otherwise.
 pub(super) fn forget(segment: &PipelineSegment) {
     beliefs().remove(&belief_key(segment));
+    openings().remove(&belief_key(segment));
 }
 
 /// The ids, packed as a first segment reads a multi-position input (i64 LE).
@@ -626,14 +705,15 @@ impl super::PipelineExecutor {
     /// group — of two or more segments, every one of them this node's or a
     /// peer advertising `features::SPLIT_PROMPT_CACHE`, a tokenizer here, and
     /// a prompt of at least [`MIN_BLOCKS`] blocks. `None` runs the pass as
-    /// before.
+    /// before. With them, where a first conversation's opening ends for a
+    /// model restored only whole (#639, `PrefixCache::opening_save_point`).
     pub(super) fn split_prompt_to_keep(
         &self,
         sequence_num: u32,
         prompt_bytes: &[u8],
         vision: bool,
         pre_embedded: bool,
-    ) -> Option<Vec<u32>> {
+    ) -> Option<PromptToKeep> {
         let segments = &self.assignment.segments;
         if !switched_on()
             || !may_keep_the_prompt(
@@ -658,7 +738,39 @@ impl super::PipelineExecutor {
             return None;
         }
         let ids = self.tokenize_prompt(prompt_bytes)?;
-        (ids.len() >= MIN_BLOCKS * BLOCK_TOKENS as usize).then_some(ids)
+        if ids.len() < MIN_BLOCKS * BLOCK_TOKENS as usize {
+            return None;
+        }
+        // An opening only where every segment saves one: a new conversation
+        // resumes where ALL hold it, so one that cannot would make the others'
+        // saves memory no reply reads.
+        let every_segment_saves_openings = segments.iter().all(|s| {
+            s.node_id == *me
+                || self.shared_state.peer_advertises_feature(
+                    &s.node_id,
+                    swarmllm_types::node::features::SPLIT_OPENING_SAVE,
+                )
+        });
+        let opening = (every_segment_saves_openings
+            && ChainMatch::for_model(&self.shared_state, &self.request.model_id)
+                == ChainMatch::Whole)
+            .then(|| self.first_conversations_opening(prompt_bytes, &ids))
+            .flatten();
+        Some(PromptToKeep { ids, opening })
+    }
+
+    /// Where a first conversation's one user message starts in `ids`, read as
+    /// a worker reads it (`PrefixCache::opening_save_point`, #639) with this
+    /// node's tokenizer for the model. `None` for a later turn, a template
+    /// that writes no user turn, or no tokenizer here.
+    fn first_conversations_opening(&self, prompt_bytes: &[u8], ids: &[u32]) -> Option<usize> {
+        let tokenizer = self
+            .shared_state
+            .standalone_tokenizer(&self.assignment.segments.first()?.shard_id.model_id)?;
+        let text = std::str::from_utf8(prompt_bytes).ok()?;
+        crate::inference::split::PrefixCache::opening_save_point(text, ids, |t| {
+            tokenizer.encode(t).into_iter().map(|t| t as u32).collect()
+        })
     }
 
     /// Run a prompt pass that resumes from what every segment is believed to
@@ -669,7 +781,7 @@ impl super::PipelineExecutor {
     pub(super) async fn prompt_pass_keeping_the_prompt(
         &mut self,
         request_id: uuid::Uuid,
-        ids: Vec<u32>,
+        PromptToKeep { ids, opening }: PromptToKeep,
         generated_ids: &[u32],
     ) -> Result<crate::types::LayerResult, crate::error::SwarmError> {
         let keys = chain_keys(&ids, BLOCK_TOKENS);
@@ -681,7 +793,14 @@ impl super::PipelineExecutor {
             ChainMatch::for_model(&self.shared_state, &self.request.model_id),
         );
         let first = self
-            .kept_prompt_pass(request_id, &ids, keys.clone(), resume, generated_ids)
+            .kept_prompt_pass(
+                request_id,
+                &ids,
+                keys.clone(),
+                resume,
+                opening,
+                generated_ids,
+            )
             .await;
         let passed = match first {
             Err(e) if resume > 0 && is_cache_miss(&e) => {
@@ -700,7 +819,7 @@ impl super::PipelineExecutor {
                 // request, and it stays so: a request's retained history is
                 // released in one place (`per_request_state_is_released_in_one_place`).
                 // A failure mid-reply is continued by the router (#236) instead.
-                self.kept_prompt_pass(request_id, &ids, keys, 0, generated_ids)
+                self.kept_prompt_pass(request_id, &ids, keys, 0, opening, generated_ids)
                     .await
             }
             other => other,
@@ -716,6 +835,7 @@ impl super::PipelineExecutor {
         ids: &[u32],
         keys: Vec<[u8; 32]>,
         resume: u32,
+        opening: Option<usize>,
         generated_ids: &[u32],
     ) -> Result<crate::types::LayerResult, crate::error::SwarmError> {
         if resume > 0 {
@@ -735,11 +855,13 @@ impl super::PipelineExecutor {
             BLOCK_TOKENS,
             ChainMatch::for_model(&self.shared_state, &self.request.model_id),
         );
+        let opening_blocks = opening.map_or(0, |at| opening_blocks(at, ids.len(), resume));
         tracing::info!(
             %request_id,
             prompt_tokens = ids.len(),
             resumed_from = resume,
             blocks = keys.len(),
+            opening_blocks,
             ?held,
             "DIAG: a split prompt pass keeping its prompt"
         );
@@ -747,6 +869,7 @@ impl super::PipelineExecutor {
             block_tokens: BLOCK_TOKENS,
             keys,
             resume_at: resume,
+            opening_blocks,
         });
         // In pieces where the plan reads them (FUTURE_WORK #171): each piece
         // carries the hint, the first restores, the final stores. A miss is the
@@ -824,9 +947,26 @@ impl super::PipelineExecutor {
                 stored = ?result.prompt_blocks_stored,
                 "DIAG: a split segment answered what it stored of the prompt"
             );
-            note_stored(segment, hint, result.prompt_blocks_stored.unwrap_or(0));
+            let stored = result.prompt_blocks_stored.unwrap_or(0);
+            note_stored(segment, hint, stored);
+            // A hint names an opening only where every segment saves one
+            // (`split_prompt_to_keep`), which stopped its pass there too
+            // (#639): its answer counts the save near the end, which the same
+            // pass made after it. A save it could not make is a miss next
+            // time, answered by a read from 0 — never a wrong reply.
+            if stored > 0 {
+                note_opening_stored(segment, &hint.keys, hint.opening_blocks);
+            }
         }
     }
+}
+
+/// A prompt pass that keeps its prompt between turns: its ids, and where a
+/// first conversation's opening ends in them (#639) — `None` for a later turn
+/// or a model restored from any shared opening.
+pub(super) struct PromptToKeep {
+    pub(super) ids: Vec<u32>,
+    pub(super) opening: Option<usize>,
 }
 
 #[cfg(test)]
@@ -940,6 +1080,7 @@ mod tests {
             block_tokens: 64,
             keys: keys1.clone(),
             resume_at: 0,
+            opening_blocks: 0,
         };
         // Both stopped at block 15 (position 960), turn 1's save point.
         note_stored(&a, &hint, 15);
@@ -971,6 +1112,68 @@ mod tests {
         );
     }
 
+    /// #639: a first conversation's opening — where its one user message
+    /// starts, cut to whole blocks — is believed beside the chain its pass
+    /// saved near the end, and stays when that conversation's later chains
+    /// extend it: a NEW conversation repeating the opening resumes there. None
+    /// is named past what a pass restores, at or past the save near the end,
+    /// or below two blocks; a miss forgets it with the rest.
+    #[test]
+    fn a_new_conversation_resumes_at_the_opening_a_first_one_saved() {
+        let opening: Vec<u32> = (0..700).map(|i| i * 7).collect();
+        let first: Vec<u32> = opening.iter().copied().chain(9000..9300).collect();
+        let keys1 = chain_keys(&first, 64);
+        let (a, b) = (seg(61, (0, 21)), seg(62, (21, 64)));
+        let plan = vec![a.clone(), b.clone()];
+        // 700 tokens are 10 whole blocks, short of the save near the end
+        // (1,000 - 16 = 984, block 15 at 960).
+        assert_eq!(opening_blocks(700, first.len(), 0), 10);
+        let hint = PromptCacheHint {
+            block_tokens: 64,
+            keys: keys1.clone(),
+            resume_at: 0,
+            opening_blocks: 10,
+        };
+        for s in [&a, &b] {
+            note_stored(s, &hint, 15);
+            note_opening_stored(s, &keys1, hint.opening_blocks);
+        }
+        // The conversation's next turn extends both and saves further on.
+        let turn2: Vec<u32> = first[..990].iter().copied().chain(5000..5300).collect();
+        let keys2 = chain_keys(&turn2, 64);
+        assert_eq!(
+            resume_at(&plan, &keys2, turn2.len(), 64, ChainMatch::Whole),
+            15 * 64
+        );
+        let hint2 = PromptCacheHint {
+            keys: keys2.clone(),
+            resume_at: 15 * 64,
+            opening_blocks: 0,
+            ..hint.clone()
+        };
+        for s in [&a, &b] {
+            note_stored(s, &hint2, 19);
+        }
+        // A new conversation with the same instructions resumes at them.
+        let other: Vec<u32> = opening.iter().copied().chain(7000..7400).collect();
+        let keys_o = chain_keys(&other, 64);
+        assert_eq!(
+            resume_at(&plan, &keys_o, other.len(), 64, ChainMatch::Whole),
+            10 * 64
+        );
+        // Which it restores, so names no opening; nor a short one, nor one at
+        // the save near the end.
+        assert_eq!(opening_blocks(700, other.len(), 10 * 64), 0);
+        assert_eq!(opening_blocks(100, first.len(), 0), 0);
+        assert_eq!(opening_blocks(990, 1000, 0), 0);
+        // Without the opening believed, it would have read from 0.
+        forget(&a);
+        assert_eq!(
+            resume_at(&plan, &keys_o, other.len(), 64, ChainMatch::Whole),
+            0
+        );
+    }
+
     /// The resume point is what EVERY segment holds, in whole blocks, and
     /// leaves the last position to compute; a refusal forgets that segment.
     #[test]
@@ -988,6 +1191,7 @@ mod tests {
             block_tokens: 64,
             keys: keys.clone(),
             resume_at: 0,
+            opening_blocks: 0,
         };
         note_stored(&a, &hint, 15);
         note_stored(&b, &hint, 9);
@@ -1049,6 +1253,7 @@ mod tests {
             block_tokens: 64,
             keys: chain_keys(&prompt, 64),
             resume_at: 0,
+            opening_blocks: 0,
         };
         note_stored(&a, &hint, 4);
         note_stored(&b, &hint, 4);
@@ -1108,6 +1313,7 @@ mod tests {
             block_tokens: 64,
             keys: chain_keys(&prompt, 64),
             resume_at: 0,
+            opening_blocks: 0,
         };
         let keys = reply_keep_keys(&prompt, &reply, 64).expect("blocks past the prompt");
         // What each segment answers a keep: 0 where it holds a recurrent layer.
@@ -1179,6 +1385,7 @@ mod tests {
                 block_tokens: 64,
                 keys: k1,
                 resume_at: 0,
+                opening_blocks: 0,
             },
             10,
         );
@@ -1223,6 +1430,7 @@ mod tests {
             block_tokens: 64,
             keys: chain_keys(&turn1, 64),
             resume_at: 0,
+            opening_blocks: 0,
         };
         note_stored(&at(41, (0, 12)), &hint, 10);
         note_stored(&at(42, (12, 28)), &hint, 9);

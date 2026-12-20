@@ -1062,7 +1062,8 @@ pub(crate) fn rotated_rows_bits() -> Option<u8> {
 }
 
 /// [`as_this_peer_reads_it`]'s trailers: the fresh-slice ask set or dropped,
-/// sampling extras made neutral for a peer that cannot read them.
+/// sampling extras made neutral and a first conversation's opening (#639)
+/// dropped for a peer that cannot read them.
 fn trailers_as_this_peer_reads_them(
     forward: &LayerForward,
     node: Option<crate::types::NodeId>,
@@ -1085,7 +1086,11 @@ fn trailers_as_this_peer_reads_them(
         .sampling
         .as_ref()
         .is_some_and(|s| s.carries_extras());
-    if !carries_extras && !forward.fresh_slice {
+    let carries_opening = forward
+        .prompt_cache
+        .as_ref()
+        .is_some_and(|h| h.opening_blocks > 0);
+    if !carries_extras && !forward.fresh_slice && !carries_opening {
         return None;
     }
     let reads = |bit| {
@@ -1096,6 +1101,7 @@ fn trailers_as_this_peer_reads_them(
     let peer_reads = PeerReads {
         sampling_extras: reads(features::SAMPLING_EXTRAS),
         fresh_slice: reads(features::FRESH_SLICE),
+        split_opening: reads(features::SPLIT_OPENING_SAVE),
     };
     if set && peer_reads.fresh_slice {
         if let Some(node) = node.as_ref() {
@@ -1116,6 +1122,7 @@ fn trailers_as_this_peer_reads_them(
         peer = %node.as_ref().map(|n| n.to_string()).unwrap_or_default(),
         extras_dropped = carries_extras && !peer_reads.sampling_extras,
         fresh_slice_dropped = forward.fresh_slice && !peer_reads.fresh_slice,
+        opening_dropped = carries_opening && !peer_reads.split_opening,
         "this peer cannot read part of a forward — it is sent without it"
     );
     Some(stripped)
@@ -1126,6 +1133,7 @@ fn trailers_as_this_peer_reads_them(
 struct PeerReads {
     sampling_extras: bool,
     fresh_slice: bool,
+    split_opening: bool,
 }
 
 /// [`as_this_peer_reads_it`]'s answer once the peer's bits are known.
@@ -1135,10 +1143,20 @@ fn stripped_unless_read(forward: &LayerForward, reads: PeerReads) -> Option<Laye
         .as_ref()
         .filter(|s| s.carries_extras() && !reads.sampling_extras);
     let fresh_slice = forward.fresh_slice && !reads.fresh_slice;
-    if extras.is_none() && !fresh_slice {
+    let opening = !reads.split_opening
+        && forward
+            .prompt_cache
+            .as_ref()
+            .is_some_and(|h| h.opening_blocks > 0);
+    if extras.is_none() && !fresh_slice && !opening {
         return None;
     }
     let mut stripped = forward.clone();
+    if opening {
+        if let Some(hint) = stripped.prompt_cache.as_mut() {
+            hint.opening_blocks = 0;
+        }
+    }
     if let Some(sampling) = extras {
         stripped.sampling = Some(sampling.without_extras());
     }
@@ -1521,10 +1539,12 @@ mod tests {
         let reads_all = PeerReads {
             sampling_extras: true,
             fresh_slice: true,
+            split_opening: true,
         };
         let reads_none = PeerReads {
             sampling_extras: false,
             fresh_slice: false,
+            split_opening: false,
         };
         assert!(stripped_unless_read(&forward, reads_all).is_none());
         // And a forward with nothing extra is never copied at all.
@@ -1563,6 +1583,7 @@ mod tests {
         let reads = |sampling_extras, fresh_slice| PeerReads {
             sampling_extras,
             fresh_slice,
+            split_opening: false,
         };
         assert!(stripped_unless_read(&forward, reads(false, true)).is_none());
         let stripped = stripped_unless_read(&forward, reads(true, false)).unwrap();
@@ -1575,6 +1596,47 @@ mod tests {
         let stripped = stripped_unless_read(&forward, reads(true, false)).unwrap();
         assert!(!stripped.fresh_slice);
         assert!(stripped.sampling.unwrap().carries_extras());
+    }
+
+    /// A peer that does not advertise `features::SPLIT_OPENING_SAVE` is sent a
+    /// split's prompt-cache hint with no opening (#639): an older peer would
+    /// not read the `0x18` trailer and, rebuilding the seal's AAD from what it
+    /// parsed, would refuse the pass. One that reads it is sent the hint whole.
+    #[test]
+    fn a_peer_that_saves_no_opening_is_never_sent_one() {
+        let mut config = crate::config::Config::default();
+        config.network.enable_encryption = false;
+        let (state, _, _) = SharedState::new(
+            config,
+            crate::identity::Identity::generate(),
+            crate::storage::db::Database::open(tempfile::tempdir().unwrap().path()).unwrap(),
+            Arc::new(Mutex::new(crate::inference::executor::ModelExecutor::new())),
+            None,
+        );
+        let peer = crate::identity::Identity::generate();
+        let peer_id = crate::network::transport::node_id_to_peer_id(peer.node_id()).unwrap();
+        let mut forward = base_layer_forward(vec![5u8; 32]);
+        forward.prompt_cache = Some(crate::types::PromptCacheHint {
+            block_tokens: 64,
+            keys: vec![[1u8; 32], [2u8; 32], [3u8; 32]],
+            resume_at: 0,
+            opening_blocks: 2,
+        });
+        let sent = encode_forward_for_wire(&forward, &peer_id, &state).unwrap();
+        let got = protocol::decode_layer_forward(&sent)
+            .unwrap()
+            .prompt_cache
+            .unwrap();
+        assert_eq!(got.opening_blocks, 0, "no 0x18 for a peer without the bit");
+        assert_eq!(got.keys.len(), 3, "the hint itself still goes");
+        let reads = |split_opening| PeerReads {
+            sampling_extras: true,
+            fresh_slice: true,
+            split_opening,
+        };
+        assert!(stripped_unless_read(&forward, reads(true)).is_none());
+        let stripped = stripped_unless_read(&forward, reads(false)).unwrap();
+        assert_eq!(stripped.prompt_cache.unwrap().opening_blocks, 0);
     }
 
     /// A serving node's answer and onward hop carry a check's rows narrowed

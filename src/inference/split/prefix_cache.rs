@@ -989,9 +989,11 @@ impl Entry {
 
     /// Does a save of `chain`, answering from `serves`, replace this split
     /// entry — the one of this split that ours extends, unless it is shorter
-    /// than where ours answers from?
+    /// than where ours answers from? Never a first conversation's opening
+    /// (#639): it serves every new conversation, not the one extending it.
     fn replaced_by_chain(&self, chain: &[[u8; 32]], block_tokens: u32, serves: usize) -> bool {
         !self.chain.is_empty()
+            && !self.opening
             && self.chain_block == block_tokens
             && chain.starts_with(&self.chain)
             && self.snapshot.token_count >= serves
@@ -1797,6 +1799,27 @@ impl PrefixCache {
             "prefix-cache: prefix already covered — skipping snapshot"
         );
         Some(enumerate_manifest_locked(bucket, self.block_tokens))
+    }
+
+    /// A split's save of a first conversation's opening (#639,
+    /// `model_worker::split_opening_point`): the entry of exactly `chain` —
+    /// stored now, or found already held — is the opening, kept from every
+    /// later save that extends it (`Entry::replaced_by_chain`).
+    pub fn mark_chain_opening(&self, model_key: &str, block_tokens: u32, chain: &[[u8; 32]]) {
+        if chain.is_empty() {
+            return;
+        }
+        let Ok(mut inner) = self.inner.write() else {
+            return;
+        };
+        if let Some(bucket) = inner.per_model.get_mut(model_key) {
+            for e in bucket
+                .iter_mut()
+                .filter(|e| e.chain_block == block_tokens && e.chain == chain)
+            {
+                e.opening = true;
+            }
+        }
     }
 
     /// An opening's save found an entry of exactly its tokens (#639): that
@@ -4332,6 +4355,53 @@ mod tests {
             ),
             0
         );
+    }
+
+    /// #639: a split's save of a first conversation's opening is kept when the
+    /// same conversation's later saves extend it — every new conversation
+    /// with those instructions resumes there — where an unmarked save is
+    /// replaced by the one extending it.
+    #[test]
+    fn a_split_s_opening_outlives_the_saves_that_extend_it() {
+        let keys: Vec<[u8; 32]> = (0..6u8).map(|i| [i; 32]).collect();
+        for marked in [true, false] {
+            let pc = PrefixCache::new(true, 8, 0, 4, 0, 0);
+            let kv_store = KvCacheStore::new(std::time::Duration::from_secs(600));
+            make_fake_kv(&kv_store, "seg", "opening", 2, 24);
+            let stored = pc.insert_chain_from_kv(
+                "seg",
+                "opening",
+                &kv_store,
+                8,
+                &keys,
+                ANYWHERE,
+                Segmenting::Whole,
+            );
+            assert_eq!(stored, 3);
+            if marked {
+                pc.mark_chain_opening("seg", 8, &keys[..stored as usize]);
+            }
+            // Another block size or chain marks nothing.
+            pc.mark_chain_opening("seg", 16, &keys[..3]);
+            make_fake_kv(&kv_store, "seg", "later", 2, 40);
+            assert_eq!(
+                pc.insert_chain_from_kv(
+                    "seg",
+                    "later",
+                    &kv_store,
+                    8,
+                    &keys,
+                    ANYWHERE,
+                    Segmenting::Whole
+                ),
+                5
+            );
+            assert_eq!(
+                pc.entry_count("seg"),
+                if marked { 2 } else { 1 },
+                "marked: {marked}"
+            );
+        }
     }
 
     /// A split prompt's store is decided before the forward answers and

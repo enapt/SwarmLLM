@@ -184,6 +184,9 @@ pub fn build_layer_forward_aad(forward: &LayerForward) -> Vec<u8> {
     // The fresh-slice ask (0x17, #574): which copy of the layers serves the
     // forward is the sender's to ask, so it is bound like the rest.
     super::layer_forward::append_fresh_slice_trailer(&mut aad, forward);
+    // The opening trailer (0x18, #639): where a segment saves a first
+    // conversation's opening for every new one — the sender's to name.
+    super::layer_forward::append_prompt_opening_trailer(&mut aad, forward);
 
     aad
 }
@@ -306,6 +309,7 @@ pub fn encode_layer_forward_encrypted(
     super::layer_forward::append_flow_walk_trailer(&mut buf, forward);
     super::layer_forward::append_sampling_extras_trailer(&mut buf, forward);
     super::layer_forward::append_fresh_slice_trailer(&mut buf, forward);
+    super::layer_forward::append_prompt_opening_trailer(&mut buf, forward);
 
     Ok(buf)
 }
@@ -532,7 +536,7 @@ pub fn decode_layer_forward_encrypted(
     let mut sampling = super::layer_forward::read_sampling_trailer(data, &mut cursor);
     let coupling_seed = super::layer_forward::read_coupling_trailer(data, &mut cursor);
     let stream_seq = super::layer_forward::read_stream_trailer(data, &mut cursor);
-    let prompt_cache = super::layer_forward::read_prompt_cache_trailer(data, &mut cursor);
+    let mut prompt_cache = super::layer_forward::read_prompt_cache_trailer(data, &mut cursor);
     let prompt_span = super::layer_forward::read_prompt_span_trailer(data, &mut cursor);
     let image_spans = super::layer_forward::read_image_spans_trailer(data, &mut cursor);
     let draft_parents = super::layer_forward::read_draft_tree_trailer(data, &mut cursor)?;
@@ -550,6 +554,7 @@ pub fn decode_layer_forward_encrypted(
     // RAW too, onto the sampling it extends, until the AAD is rebuilt.
     super::layer_forward::read_sampling_extras_trailer(data, &mut cursor, sampling.as_mut())?;
     let fresh_slice = super::layer_forward::read_fresh_slice_trailer(data, &mut cursor);
+    super::layer_forward::read_prompt_opening_trailer(data, &mut cursor, prompt_cache.as_mut())?;
     let _ = cursor;
 
     let mut forward = LayerForward {
@@ -846,6 +851,7 @@ mod tests {
             block_tokens: 64,
             keys: vec![[9u8; 32], [8u8; 32]],
             resume_at: 64,
+            opening_blocks: 0,
         });
         let bytes = encode_layer_forward_encrypted(&orig, vec![0u8; 32]).unwrap();
         let (decoded, _sealed, aad) = decode_layer_forward_encrypted(&bytes).unwrap();
@@ -864,6 +870,17 @@ mod tests {
         assert_ne!(build_layer_forward_aad(&other), aad, "nor swap a key");
         other.prompt_cache = None;
         assert_ne!(build_layer_forward_aad(&other), aad);
+        // #639: a first conversation's opening rides sealed too.
+        let mut opening = orig.clone();
+        opening.prompt_cache.as_mut().unwrap().opening_blocks = 1;
+        let bytes = encode_layer_forward_encrypted(&opening, vec![0u8; 32]).unwrap();
+        let (decoded, _sealed, with_opening) = decode_layer_forward_encrypted(&bytes).unwrap();
+        assert_eq!(decoded.prompt_cache, opening.prompt_cache);
+        assert_eq!(with_opening, build_layer_forward_aad(&opening));
+        assert_ne!(
+            with_opening, aad,
+            "a relay must not add or move the opening"
+        );
     }
 
     /// A piece of a prompt pass (#171): the span survives the encrypted frame
@@ -877,6 +894,7 @@ mod tests {
             block_tokens: 64,
             keys: vec![[9u8; 32]],
             resume_at: 0,
+            opening_blocks: 0,
         });
         orig.prompt_span = Some(crate::types::PromptSpan {
             start: 0,

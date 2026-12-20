@@ -132,6 +132,7 @@ pub fn encode_layer_forward(forward: &LayerForward) -> Result<Vec<u8>, SwarmErro
     append_flow_walk_trailer(&mut buf, forward);
     append_sampling_extras_trailer(&mut buf, forward);
     append_fresh_slice_trailer(&mut buf, forward);
+    append_prompt_opening_trailer(&mut buf, forward);
 
     Ok(buf)
 }
@@ -336,6 +337,8 @@ pub(crate) fn read_prompt_cache_trailer(
         block_tokens,
         keys,
         resume_at,
+        // Set by the `0x18` trailer after it, where one was sent (#639).
+        opening_blocks: 0,
     })
 }
 
@@ -819,6 +822,58 @@ pub(crate) fn read_fresh_slice_trailer(data: &[u8], cursor: &mut usize) -> bool 
     true
 }
 
+/// Write the opening trailer: `0x18 | opening_blocks u32 LE` — 5 bytes, the
+/// blocks of a first conversation's opening a segment saves at besides the
+/// prompt's end (`PromptCacheHint::opening_blocks`, FUTURE_WORK #639). Last,
+/// after `0x17`, by the ONE function the plaintext frame, the encrypted frame
+/// and the AAD all call; written only beside the prompt-cache trailer and only
+/// for an opening. Gated at the SENDER on `features::SPLIT_OPENING_SAVE` in
+/// ONE place, `pipeline_stream::encode_forward_for_wire`, which every forward
+/// to a peer is encoded through: a peer without the bit is sent the hint with
+/// no opening, so this writes nothing for it.
+pub(crate) fn append_prompt_opening_trailer(buf: &mut Vec<u8>, forward: &LayerForward) {
+    let Some(blocks) = forward
+        .prompt_cache
+        .as_ref()
+        .map(|h| h.opening_blocks)
+        .filter(|&b| b > 0)
+    else {
+        return;
+    };
+    buf.push(0x18);
+    buf.extend_from_slice(&blocks.to_le_bytes());
+}
+
+/// Length of the opening trailer, marker included.
+const PROMPT_OPENING_TRAILER_LEN: usize = 5;
+
+/// Read the opening trailer (`0x18`) at `cursor` onto the prompt-cache hint it
+/// extends. REFUSED — never read as absent — when truncated, or with no hint
+/// beside it: an opening names blocks of that hint's chain and nothing else.
+/// Its value is the sender's: the worker saves there only where the pass
+/// reaches it, short of the prompt's end save (`model_worker::opening_save_at`).
+pub(crate) fn read_prompt_opening_trailer(
+    data: &[u8],
+    cursor: &mut usize,
+    prompt_cache: Option<&mut crate::types::PromptCacheHint>,
+) -> Result<(), SwarmError> {
+    if data.len() <= *cursor || data[*cursor] != 0x18 {
+        return Ok(());
+    }
+    if data.len() < *cursor + PROMPT_OPENING_TRAILER_LEN {
+        return Err(SwarmError::Network("opening trailer truncated".into()));
+    }
+    let Some(hint) = prompt_cache else {
+        return Err(SwarmError::Network(
+            "opening trailer with no prompt-cache trailer beside it refused".into(),
+        ));
+    };
+    let at = *cursor + 1;
+    hint.opening_blocks = u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
+    *cursor += PROMPT_OPENING_TRAILER_LEN;
+    Ok(())
+}
+
 /// Write the decoded-so-far trailer: `0x08 | n(2 LE) | n × id(4 LE)`.
 ///
 /// **The field this carries never reached the wire at all until 2026-09-21.**
@@ -1270,7 +1325,7 @@ pub fn decode_layer_forward(data: &[u8]) -> Result<LayerForward, SwarmError> {
     let mut sampling = read_sampling_trailer(data, &mut cursor);
     let coupling_seed = read_coupling_trailer(data, &mut cursor);
     let stream_seq = read_stream_trailer(data, &mut cursor);
-    let prompt_cache = read_prompt_cache_trailer(data, &mut cursor);
+    let mut prompt_cache = read_prompt_cache_trailer(data, &mut cursor);
     let prompt_span = read_prompt_span_trailer(data, &mut cursor);
     let image_spans = read_image_spans_trailer(data, &mut cursor);
     let draft_parents = read_draft_tree_trailer(data, &mut cursor)?;
@@ -1282,6 +1337,7 @@ pub fn decode_layer_forward(data: &[u8]) -> Result<LayerForward, SwarmError> {
     let flow_walk = read_flow_walk_trailer(data, &mut cursor, draft_tree_from.is_some())?;
     read_sampling_extras_trailer(data, &mut cursor, sampling.as_mut())?;
     let fresh_slice = read_fresh_slice_trailer(data, &mut cursor);
+    read_prompt_opening_trailer(data, &mut cursor, prompt_cache.as_mut())?;
     if let Some(s) = sampling.as_mut() {
         crate::api::clamp_peer_sampling(s);
     }
@@ -1706,6 +1762,7 @@ mod tests {
             block_tokens: 64,
             keys: vec![[1u8; 32], [2u8; 32], [3u8; 32]],
             resume_at: 128,
+            opening_blocks: 0,
         };
         let mut f = base_forward();
         f.stream_seq = Some(5);
@@ -1749,6 +1806,46 @@ mod tests {
         assert_eq!(read_prompt_cache_trailer(&over, &mut cursor), None);
     }
 
+    /// #639: a first conversation's opening rides last, in five bytes, onto
+    /// the hint it extends; none is written for a hint without one, and one
+    /// cut short or with no hint beside it is refused, never read as absent.
+    #[test]
+    fn a_prompt_opening_survives_the_wire_and_a_lone_or_short_one_is_refused() {
+        let hint = crate::types::PromptCacheHint {
+            block_tokens: 64,
+            keys: vec![[1u8; 32], [2u8; 32], [3u8; 32], [4u8; 32]],
+            resume_at: 0,
+            opening_blocks: 2,
+        };
+        let mut f = base_forward();
+        f.prompt_cache = Some(hint.clone());
+        f.fresh_slice = true;
+        let bytes = encode_layer_forward(&f).unwrap();
+        assert_eq!(&bytes[bytes.len() - 6..], &[0x17, 0x18, 2, 0, 0, 0]);
+        let back = decode_layer_forward(&bytes).unwrap();
+        assert_eq!(back.prompt_cache, Some(hint.clone()));
+        assert!(back.fresh_slice, "the trailer before it still reads");
+        let none = crate::types::PromptCacheHint {
+            opening_blocks: 0,
+            ..hint.clone()
+        };
+        f.prompt_cache = Some(none.clone());
+        let without = encode_layer_forward(&f).unwrap();
+        assert_eq!(without.len(), bytes.len() - 5, "no opening, no trailer");
+        assert_eq!(
+            decode_layer_forward(&without).unwrap().prompt_cache,
+            Some(none)
+        );
+        assert!(
+            decode_layer_forward(&bytes[..bytes.len() - 2]).is_err(),
+            "cut short"
+        );
+        f.prompt_cache = None;
+        let mut lone = encode_layer_forward(&f).unwrap();
+        lone.extend_from_slice(&[0x18, 2, 0, 0, 0]);
+        assert!(decode_layer_forward(&lone).is_err(), "no hint beside it");
+    }
+
     /// A piece of a prompt pass (#171): the span travels after the
     /// prompt-cache trailer and reads back beside it; a frame without one is
     /// byte-identical to before, and one cut short inside it carries none.
@@ -1764,6 +1861,7 @@ mod tests {
             block_tokens: 64,
             keys: vec![[1u8; 32], [2u8; 32]],
             resume_at: 128,
+            opening_blocks: 0,
         });
         f.prompt_span = Some(span);
         let bytes = encode_layer_forward(&f).unwrap();

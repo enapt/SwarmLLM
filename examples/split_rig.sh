@@ -258,6 +258,12 @@
 #          to resume, so the plan must pick the peer holding it.
 #          SHARDS_C=… adds C holding those parts instead (set SHARDS_B too): a
 #          three-machine split, A → B → C. B's and C's hits both count.
+#          NEW_CONVERSATION=1 (#639 (1)): turn 2 is a NEW conversation with
+#          the same system prompt, each first question long enough that the
+#          save near the prompt's end falls past the opening — PASS = turn 2
+#          resumed at the opening turn 1 saved (MODEL=qwen3.5-2b-q8-0, a model
+#          restored only whole); SWARMLLM_SPLIT_OPENING_SAVE=0 is the control
+#          (turn 2 from 0).
 #          TURNS=<n> (#433): an n-turn conversation instead; PASS = every turn
 #          past the first resumed from ALL the whole blocks the turn before
 #          held (a turn adding under a block resumes where the last one did),
@@ -2456,6 +2462,14 @@ system = "You are a careful coding agent working in a user's repository. " + " "
 turn1 = [{"role": "system", "content": system}, {"role": "user", "content": "Say hello in one sentence."}]
 turn2 = turn1 + [{"role": "assistant", "content": "Hello! I am ready to help with your repository."},
                  {"role": "user", "content": "Name two of the rules above, one sentence each."}]
+if os.environ.get("NEW_CONVERSATION"):
+    # #639 (1): two first turns of two conversations sharing the instructions,
+    # each question longer than the few positions the end save stops short by.
+    ask = lambda topic: (f"Here is the task. Read the module that handles {topic}, list each function it defines "
+                         f"with one line on what it does, then say which of the rules above matters most for "
+                         f"changing it safely and why. " * 6)
+    turn1 = [{"role": "system", "content": system}, {"role": "user", "content": ask("user sessions")}]
+    turn2 = [{"role": "system", "content": system}, {"role": "user", "content": ask("file uploads")}]
 turns = [turn1, turn2]
 # TURNS=<n> (#433): the conversation goes on, each turn adding a reply and a question.
 for k in range(3, int(sys.argv[3]) + 1):
@@ -2593,7 +2607,7 @@ PY
   FROM_A=$(wc -l < "$BASE/A/node.log"); FROM_B=$(wc -l < "$BASE/B/node.log")
   ask_turn turn2
   sleep 3
-  python3 - "$BASE/A/node.log" "$BASE/B/node.log" "$OUT" "$FROM_A" "$FROM_B" "${MISS:-}" "${SWARMLLM_SPLIT_PROMPT_CACHE:-}" "$BASE/C/node.log" <<'PY'
+  python3 - "$BASE/A/node.log" "$BASE/B/node.log" "$OUT" "$FROM_A" "$FROM_B" "${MISS:-}" "${SWARMLLM_SPLIT_PROMPT_CACHE:-}" "$BASE/C/node.log" "${NEW_CONVERSATION:-}" "${SWARMLLM_SPLIT_OPENING_SAVE:-}" <<'PY'
 import json, os, re, sys
 a = open(sys.argv[1], errors="replace").read().splitlines()
 b = open(sys.argv[2], errors="replace").read().splitlines()
@@ -2616,12 +2630,21 @@ print(f"splitcache: turn 1 resumed_from={t1}  turn 2 resumed_from={t2}  B hits o
       f"{f' (of them on C: {c_hits})' if c else ''}  "
       f"B stores={b_stored}  miss logged={missed}  replies 200={both_200}  "
       f"seconds {[t['seconds'] for t in turns]}")
+new_conversation, opening_off = sys.argv[9] == "1", sys.argv[10] in ("0", "off", "false")
+if new_conversation:
+    named = [int(m.group(1)) for l in a[:from_a] if "a split prompt pass keeping its prompt" in l
+             for m in [re.search(r"opening_blocks=(\d+)", l)] if m]
+    saved = [sum("saved a first conversation's opening" in l for l in x) for x in (a, b)]
+    print(f"splitcache: turn 1 named opening_blocks={named}  openings saved A={saved[0]} B={saved[1]}")
 if off:
     ok = both_200 and not t1 and not t2
     arm = "off (SWARMLLM_SPLIT_PROMPT_CACHE=0)"
 elif miss:
     ok = both_200 and missed and 0 in t2
     arm = "miss (B restarted between the turns)"
+elif new_conversation and opening_off:
+    ok = both_200 and bool(t2) and not any(t2)
+    arm = "new conversation, opening save off (SWARMLLM_SPLIT_OPENING_SAVE=0)"
 else:
     # Every pass before turn 2 started from 0: turn 1's, and with WARM_SPARE the
     # other conversation's too when its peer hands the lead to A (a plan

@@ -102,43 +102,43 @@ Streaming rr sends MUST set `SendDirectMessage.delivery_request_id` for the `RR_
 
 **`forget_denied_connection`** drops it; per-connection state also cleans up on `ListenFailure` / `DialFailure`.
 
-→ `docs/invariants/network.md` § "A connection the swarm DENIED is forgotten by request-response"
+→ `docs/invariants/network.md` § "A connection the swarm DENIED is forgotten by…"
 
 ## A request failure closes a connection only when it means silence (#290)
 
 **`connections::failure_counts_as_silence`** (in `note_rr_failure`): only `Timeout` and `UnsupportedProtocols` count.
 
-→ `docs/invariants/network.md` § "A connection that just died is not a peer that stopped answering"
+→ `docs/invariants/network.md` § "A connection that just died is not a peer…"
 
 ## A split keeps its conversation's prompt between turns (#10; reply: #433 (3))
 
-**`pipeline::split_prompt_cache`** decides, only if EVERY segment advertises `features::SPLIT_PROMPT_CACHE`; trailers `0x0D` (AAD-bound), `0x09`. A reply's end sends `KeepReply` for the cancel (`KEEPS_REPLY`, owner-checked), not for a recurrent model (#643). A/B `…_SPLIT_PROMPT_CACHE=0`, `…_KEEP_REPLY=0|always`.
+**`pipeline::split_prompt_cache`** decides, only if EVERY segment advertises `features::SPLIT_PROMPT_CACHE`; trailers `0x0D` (AAD-bound), `0x09`. A reply's end sends `KeepReply` for the cancel (`KEEPS_REPLY`, owner-checked), not for a recurrent model (#643). A/B `…_SPLIT_PROMPT_CACHE=0`, `…_KEEP_REPLY=0|always`. A recurrent first conversation saves its opening too (#639): `0x18`, only if EVERY segment advertises `features::SPLIT_OPENING_SAVE`; `model_worker::split_opening_point` bounds it, `PrefixCache::mark_chain_opening` keeps it. A/B `…_SPLIT_OPENING_SAVE=0`.
 
 → `docs/invariants/network.md` § "A split keeps its conversation's prompt between turns"
 
 ## A split reads its prompt in pieces, every machine at once (#171)
 
-`pipeline::prompt_chunks`; trailer `0x0E` (AAD-bound) gated at the SENDER on `features::PROMPT_CHUNKS`. A/B `SWARMLLM_PROMPT_CHUNKS=0`.
+`pipeline::prompt_chunks`; trailer `0x0E` (AAD-bound) gated at the SENDER on `features::PROMPT_CHUNKS`. A/B `…_PROMPT_CHUNKS=0`.
 
 → `docs/invariants/network.md` § "A split reads its prompt in pieces"
 
 ## A prompt pass's rows cross rotated to a peer that reads them (#647)
 
-**`pipeline_stream::rotated_rows_for`** is the one answer, forward and served result; dtype tag 2, `features::ROTATED_ROWS`; never a decode step's rows; the coordinator narrows off-thread (`rows_as_read_by_off_thread`). A/B `SWARMLLM_ROTATED_ROWS=0`.
+**`pipeline_stream::rotated_rows_for`** is the one answer, forward and served result; dtype tag 2, `features::ROTATED_ROWS`; the coordinator narrows off-thread (`rows_as_read_by_off_thread`). A/B `…_ROTATED_ROWS=0`. Checks too where no stand-in learns (#652): `SharedState::narrowing_checks`; a serving node narrows where a check ARRIVED narrowed (`HiddenRows::served`). A/B `…_ROTATED_CHECK_ROWS=0`.
 
-→ `docs/invariants/network.md` § "A prompt pass's rows cross rotated to a peer that reads them"
+→ `docs/invariants/network.md` § "A prompt pass's rows cross rotated to a peer…" and the § after it
 
 ## A tensor forward is acknowledged on receipt; a result is always its own request
 
 Ack a `LayerForward` at decode (`features::FORWARD_ACK`); `LayerResult` trailers `0x0A` (`features::SERVED_TIME`), `0x0C` (`features::HOW_SERVED`).
 
-→ `docs/invariants/network.md` § "A tensor forward is acknowledged on receipt; a result is always its own request"
+→ `docs/invariants/network.md` § "A tensor forward is acknowledged on receipt;…"
 
 ## A conversation served here is ended only by the computer that owns it (#512)
 
 A `CancelInference` acts only from the owner (`dispatch::cancel_is_the_owners`); never act on a request id alone.
 
-→ `docs/invariants/network.md` § "A conversation served here is ended only by the computer that owns it"
+→ `docs/invariants/network.md` § "A conversation served here is ended only by…"
 
 ## A chain hop tells its coordinator its own time, once, straight (#427)
 

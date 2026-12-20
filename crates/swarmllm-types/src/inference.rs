@@ -1360,6 +1360,14 @@ pub struct PromptCacheHint {
     /// Positions the receiver restores instead of being sent — a whole
     /// number of blocks, short of the prompt; 0 = compute it all.
     pub resume_at: u32,
+    /// The blocks of a FIRST conversation's opening — up to where its one
+    /// user message starts — for a model whose layers keep a recurrent state
+    /// (FUTURE_WORK #639): the segment saves there too, so a new conversation
+    /// repeating the opening resumes from it. 0 = none. Its own trailer
+    /// (`0x18`), sent only to a peer advertising
+    /// `features::SPLIT_OPENING_SAVE`.
+    #[serde(default)]
+    pub opening_blocks: u32,
 }
 
 impl PromptCacheHint {

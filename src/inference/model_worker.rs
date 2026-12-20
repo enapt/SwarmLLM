@@ -3909,19 +3909,18 @@ async fn handle_forward(
     // of the split computes alike, `RECURRENT_SAVE_BEFORE_END` short of the
     // prompt's end — the next turn's prompt does not repeat this one's end —
     // in its final piece, a plain prompt pass of tokens or hidden states.
+    let saves_inside_the_pass = fwd.sequence_num == 0
+        && model.arch.is_hybrid_ssm()
+        && split_recurrent_save_on()
+        && tp_meta.is_none()
+        && !pre_embedded
+        && vision_tensor.is_none()
+        && draft_tree.is_none()
+        && !want_spec_output
+        && live_rows.is_none();
     let recurrent_save_at = prompt_cache
         .as_ref()
-        .filter(|_| {
-            fwd.sequence_num == 0
-                && model.arch.is_hybrid_ssm()
-                && split_recurrent_save_on()
-                && tp_meta.is_none()
-                && !pre_embedded
-                && vision_tensor.is_none()
-                && draft_tree.is_none()
-                && !want_spec_output
-                && live_rows.is_none()
-        })
+        .filter(|_| saves_inside_the_pass)
         .and_then(|hint| {
             split_save_point(
                 prompt_span.map_or(index_pos + input_positions, |s| s.end as usize),
@@ -3930,6 +3929,13 @@ async fn handle_forward(
                 hint.block_tokens,
             )
         });
+    // And where a FIRST conversation's opening ends, where the coordinator
+    // named it (#639): in whichever piece reaches it, before the save near
+    // the end, so a new conversation repeating the opening resumes there.
+    let opening_save_at = prompt_cache
+        .as_ref()
+        .filter(|_| saves_inside_the_pass)
+        .and_then(|hint| split_opening_point(hint, index_pos, input_positions, recurrent_save_at));
     let saved_mid_pass: std::cell::Cell<Option<u32>> = Default::default();
     // Run forward pass — CPU-bound, use block_in_place. A tree of guesses
     // shapes every forward the pass makes (`SplitModel::with_draft_tree`).
@@ -4227,64 +4233,101 @@ async fn handle_forward(
                         Some(vis_emb),
                     )
                     .map_err(|e| format!("Forward multimodal: {e}"))?
-            } else if let (Some(at), Some(hint)) = (recurrent_save_at, prompt_cache.as_ref()) {
-                // Up to the save point, saved there whole (the states are at
-                // its position only now), then the rest — the same rows a
-                // pass in one piece makes, joined as its chunks are. A
-                // guesser's rows are kept from both and joined
-                // (`Capture::joined`): fewer than it asks for follow the save
-                // point on most turns.
-                let head_len = at - index_pos;
+            } else if let Some(hint) = prompt_cache
+                .as_ref()
+                .filter(|_| recurrent_save_at.is_some() || opening_save_at.is_some())
+            {
+                // Up to each save point — a first conversation's opening
+                // (#639), then the block near the prompt's end — saved there
+                // whole (the states are at its position only then), then the
+                // rest: the same rows a pass in one piece makes, joined as its
+                // chunks are. A guesser's rows are kept from every part and
+                // joined (`Capture::joined`): fewer than it asks for follow the
+                // save point on most turns.
                 let cut = |from: usize, len: usize| {
                     input_tensor
                         .narrow(1, from, len)
                         .and_then(|t| t.contiguous())
                         .map_err(|e| format!("Forward: {e}"))
                 };
-                let (head_out, head_caught) = model
-                    .forward_prompt_in_chunks_keeping(
-                        &cut(0, head_len)?,
-                        index_pos,
+                let end = index_pos + input_positions;
+                let stops = [
+                    opening_save_at.map(|at| (at, true)),
+                    recurrent_save_at.map(|at| (at, false)),
+                ];
+                let mut outs = Vec::with_capacity(3);
+                let mut caught_so_far: Option<HashMap<usize, candle_core::Tensor>> = None;
+                let mut from = index_pos;
+                // Each stop saves after its part; the rest, where any is left
+                // past the last stop, saves nothing.
+                for (to, save) in stops
+                    .into_iter()
+                    .flatten()
+                    .map(|(at, opening)| (at, Some(opening)))
+                    .chain(std::iter::once((end, None)))
+                {
+                    if to <= from {
+                        continue;
+                    }
+                    let (out, caught) = model
+                        .forward_prompt_in_chunks_keeping(
+                            &cut(from - index_pos, to - from)?,
+                            from,
+                            kv_store,
+                            &req_id_str,
+                            lora_adapter.as_deref(),
+                            false,
+                            prefill_chunk_tokens,
+                            rows_capture,
+                        )
+                        .map_err(|e| format!("Forward: {e}"))?;
+                    caught_so_far = Some(match (caught_so_far, rows_capture) {
+                        (Some(before), Some(capture)) => capture
+                            .joined(before, caught, model.device())
+                            .map_err(|e| format!("Forward: {e}"))?,
+                        _ => caught,
+                    });
+                    outs.push(out);
+                    let Some(opening) = save else {
+                        break;
+                    };
+                    let blocks = save_split_prompt_at_its_position(
+                        model,
                         kv_store,
+                        prefix_cache,
+                        &model_key,
                         &req_id_str,
-                        lora_adapter.as_deref(),
-                        false,
-                        prefill_chunk_tokens,
-                        rows_capture,
-                    )
-                    .map_err(|e| format!("Forward: {e}"))?;
-                saved_mid_pass.set(Some(save_split_prompt_at_its_position(
-                    model,
-                    kv_store,
-                    prefix_cache,
-                    &model_key,
-                    &req_id_str,
-                    hint,
-                )));
-                let rest_out = model
-                    .forward_prompt_in_chunks_keeping(
-                        &cut(head_len, input_positions - head_len)?,
-                        at,
-                        kv_store,
-                        &req_id_str,
-                        lora_adapter.as_deref(),
-                        false,
-                        prefill_chunk_tokens,
-                        rows_capture,
-                    )
-                    .and_then(|(out, caught)| {
-                        let caught = match rows_capture {
-                            Some(capture) => capture.joined(head_caught, caught, model.device())?,
-                            None => caught,
-                        };
-                        Ok(keep_rows(caught, out))
-                    })
-                    .map_err(|e| format!("Forward: {e}"))?;
-                if is_last {
-                    rest_out
+                        hint,
+                    );
+                    if opening && blocks > 0 {
+                        // Kept for every new conversation: no later save of
+                        // this one replaces it (`Entry::opening`).
+                        prefix_cache.mark_chain_opening(
+                            &model_key,
+                            hint.block_tokens,
+                            &hint.keys[..(blocks as usize).min(hint.keys.len())],
+                        );
+                        tracing::info!(
+                            target: "swarmllm::inference::model_worker",
+                            model_key = %model_key,
+                            at = to,
+                            blocks,
+                            "DIAG: a split pass saved a first conversation's opening"
+                        );
+                    } else if !opening {
+                        saved_mid_pass.set(Some(blocks));
+                    }
+                    from = to;
+                }
+                let last = outs
+                    .pop()
+                    .ok_or_else(|| "Forward: a pass saved with no positions".to_string())?;
+                let last = keep_rows(caught_so_far.unwrap_or_default(), last);
+                if is_last || outs.is_empty() {
+                    last
                 } else {
-                    candle_core::Tensor::cat(&[head_out, rest_out], 1)
-                        .map_err(|e| format!("Forward: {e}"))?
+                    outs.push(last);
+                    candle_core::Tensor::cat(&outs, 1).map_err(|e| format!("Forward: {e}"))?
                 }
             } else {
                 // In chunks when the prompt is longer than one, so a cancelled
@@ -11215,6 +11258,30 @@ fn split_held_answer_on() -> bool {
 /// and saved: `PrefixCache::split_save_position` (the coordinator's block
 /// grid, so every segment saves at the same position), where it falls inside
 /// this forward's positions and the forward ends the prompt. `None`: no save.
+/// Where this piece of a split's prompt pass saves a first conversation's
+/// opening (FUTURE_WORK #639): the coordinator's `opening_blocks` of the
+/// hint's chain, held to what that chain names, inside this piece — after its
+/// first position, up to and including its last — and short of the save near
+/// the prompt's end (`end_save`), which a pass makes anyway. The number is a
+/// peer's: a block count past the keys, or a product past `usize`, saves
+/// nothing. `None` also for `SWARMLLM_SPLIT_OPENING_SAVE=0` (the A/B arm).
+fn split_opening_point(
+    hint: &swarmllm_types::PromptCacheHint,
+    from: usize,
+    positions: usize,
+    end_save: Option<usize>,
+) -> Option<usize> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("SWARMLLM_SPLIT_OPENING_SAVE").as_deref() != Ok("0"));
+    let blocks = hint.opening_blocks as usize;
+    if !on || blocks == 0 || hint.block_tokens == 0 || blocks > hint.keys.len() {
+        return None;
+    }
+    let at = blocks.checked_mul(hint.block_tokens as usize)?;
+    (from < at && at <= from.checked_add(positions)? && end_save.is_none_or(|end| at < end))
+        .then_some(at)
+}
+
 fn split_save_point(
     prompt_end: usize,
     from: usize,
@@ -20665,7 +20732,7 @@ mod up_front_admission_tests {
 
 #[cfg(test)]
 mod split_save_point_tests {
-    use super::split_save_point;
+    use super::{split_opening_point, split_save_point};
 
     /// FUTURE_WORK #10: a split's prompt pass of a model with recurrent layers
     /// is saved on the coordinator's block grid, at least
@@ -20683,6 +20750,53 @@ mod split_save_point_tests {
         assert_eq!(split_save_point(2038, 0, 1500, 64), None);
         assert_eq!(split_save_point(70, 0, 70, 64), None);
         assert_eq!(split_save_point(2038, 0, 2038, 0), None);
+    }
+
+    /// FUTURE_WORK #639: a first conversation's opening is saved by the piece
+    /// that reaches it — its end included — short of the save near the
+    /// prompt's end, and never where the coordinator's number names more than
+    /// the hint's chain or overflows.
+    #[test]
+    fn a_split_saves_the_opening_the_coordinator_named_inside_the_piece_reaching_it() {
+        let hint = |opening_blocks: u32, keys: usize| swarmllm_types::PromptCacheHint {
+            block_tokens: 64,
+            keys: vec![[0u8; 32]; keys],
+            resume_at: 0,
+            opening_blocks,
+        };
+        // A 2,038-token pass in one piece, the opening's 10 blocks at 640.
+        assert_eq!(
+            split_opening_point(&hint(10, 31), 0, 2038, Some(1984)),
+            Some(640)
+        );
+        // In pieces of 512: the second reaches it, at its very end too.
+        assert_eq!(split_opening_point(&hint(10, 31), 0, 512, None), None);
+        assert_eq!(
+            split_opening_point(&hint(10, 31), 512, 512, None),
+            Some(640)
+        );
+        assert_eq!(split_opening_point(&hint(8, 31), 0, 512, None), Some(512));
+        assert_eq!(
+            split_opening_point(&hint(8, 31), 512, 512, None),
+            None,
+            "already passed"
+        );
+        // At or past the save near the end: that save serves it.
+        assert_eq!(
+            split_opening_point(&hint(31, 31), 0, 2038, Some(1984)),
+            None
+        );
+        // None named, more blocks than keys, a block of nothing, a piece
+        // whose end overflows.
+        assert_eq!(split_opening_point(&hint(0, 31), 0, 2038, Some(1984)), None);
+        assert_eq!(split_opening_point(&hint(32, 31), 0, 4096, None), None);
+        let mut empty = hint(10, 31);
+        empty.block_tokens = 0;
+        assert_eq!(split_opening_point(&empty, 0, 2038, None), None);
+        assert_eq!(
+            split_opening_point(&hint(10, 31), 1, usize::MAX, None),
+            None
+        );
     }
 }
 

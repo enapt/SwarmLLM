@@ -1462,13 +1462,21 @@ Evidence: `docs/invariants/memory.md` § "A save copies only what the entry it r
 art**: llama.cpp keeps only the partial (recurrent/SWA) state in a checkpoint
 (`LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY`, `create_checkpoint`), the attention rows staying in the slot.
 
-**Residual.** (1) **A split.** Its segments save only `split_save_point`, near the end, on the
-coordinator's 64-token grid; a new conversation through the field 27B split (first turns link-bound at
-~0.9 MB/s, #10's 2026-12-19 note) still reads its opening again. Segment 0 holds the text but the others
-do not: the coordinator would carry the opening's last whole block in `PromptCacheHint` as an optional
-field (additive; an older segment ignores it and saves near the end only, so `ChainMatch::Whole` resumes
-there or at 0 — never wrong), and every segment stops its pass there too; a split's saves stay
-`ChainMatch`-whole and copy the whole segment each turn. (2) **The first turn's end copies the opening
+**DONE 2026-12-20, its residual (1): a split saves the opening too.** On a first conversation's prompt pass
+of a model restored only whole, the coordinator names the whole blocks before its one user message
+(`PromptCacheHint::opening_blocks`, trailer `0x18`, AAD-bound, only where EVERY segment advertises
+`features::SPLIT_OPENING_SAVE`, bit 62); each segment stops its pass there as well, saves, and marks the entry
+an opening no later save replaces (`model_worker::split_opening_point`, `PrefixCache::mark_chain_opening`); the
+coordinator believes it beside the chain (`note_opening_stored`), so a NEW conversation repeating the opening
+resumes there on every machine. A/B `SWARMLLM_SPLIT_OPENING_SAVE=0`. Rig (Qwen3.5-2B, two machines at 10 Mbit/s and
+200 ms, ABBA, one binary): a new conversation sharing a ~2,240-token system prompt answered in 8.5 s against 30.1 s,
+resuming at 2,240 positions; the first conversation's cost unchanged (32.5 s both); replies byte-identical. Evidence:
+`docs/invariants/network.md` § "A split keeps its conversation's prompt between turns" (**A first conversation's
+opening is saved by every segment too**). **Prior art**: llama.cpp's `is_user_start` stop (above); vLLM's
+pipeline stages share one block table, so a prefix hit is every stage's — here each segment keeps its own, hence
+the every-segment gate.
+
+**Residual.** (2) **The first turn's end copies the opening
 again.** The opening is never a base (it is kept for other conversations), so each conversation's first
 end save is one whole copy beside it; sharing its runs needs the byte accounting to count a run two live
 entries share once (memory `issue367e_plan_1129.md` § 2).

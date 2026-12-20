@@ -636,6 +636,16 @@ pub mod features {
     /// older one is sent Q8_0 as before.
     pub const ROTATED_ROWS: u64 = 1 << 61;
 
+    /// Saves a split's prompt also where a first conversation's opening ends
+    /// (`PromptCacheHint::opening_blocks`, the `0x18` trailer; FUTURE_WORK
+    /// #639): a model whose layers keep a recurrent state restores only at a
+    /// position it saved, so a new conversation sharing the opening (an
+    /// agent's instructions) otherwise reads it again on every machine. A
+    /// coordinator names the opening only to a peer advertising this; the
+    /// sender gate strips it for any other, which saves near the prompt's end
+    /// as before.
+    pub const SPLIT_OPENING_SAVE: u64 = 1 << 62;
+
     /// The full feature set THIS build implements. Advertised by every node,
     /// with [`KV_HALF_ON_CARD`], [`KV_WINDOW_SLIDES`], [`REQUESTER_GUESSES`],
     /// [`SERVES_SLICES`], [`PROCESSOR_RUN_FIRST`], [`CARD_RANGES`],
@@ -691,7 +701,8 @@ pub mod features {
         | HELD_DRAW
         | SERVES_MODEL_HEADER
         | KEEPS_REPLY
-        | ROTATED_ROWS;
+        | ROTATED_ROWS
+        | SPLIT_OPENING_SAVE;
 
     /// Does `advertised` include every bit in `needed`?
     pub fn supports(advertised: u64, needed: u64) -> bool {
@@ -701,7 +712,7 @@ pub mod features {
     /// Every bit by its name, lowest first — what the diagnostics report and
     /// the peers list print, so a peer that lacks one is read without this
     /// file. A new bit is named here too (`every_feature_bit_is_named`).
-    pub const NAMED: [(u64, &str); 62] = [
+    pub const NAMED: [(u64, &str); 63] = [
         (RELAY, "RELAY"),
         (TENSOR_RELAY, "TENSOR_RELAY"),
         (PIPELINE_CHAIN, "PIPELINE_CHAIN"),
@@ -764,6 +775,7 @@ pub mod features {
         (KEEPS_REPLY, "KEEPS_REPLY"),
         (FRESH_SLICE, "FRESH_SLICE"),
         (ROTATED_ROWS, "ROTATED_ROWS"),
+        (SPLIT_OPENING_SAVE, "SPLIT_OPENING_SAVE"),
     ];
 
     /// The names of the bits set in `bits`, lowest first.

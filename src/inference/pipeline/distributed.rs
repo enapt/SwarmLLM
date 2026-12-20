@@ -861,14 +861,14 @@ impl PipelineExecutor {
         // A split's prompt pass that keeps its prompt between turns
         // (`split_prompt_cache`, FUTURE_WORK #10) — every caller's prompt pass
         // comes through here, the plain loop's and the guess-checking ones'.
-        if let Some(ids) = self.split_prompt_to_keep(
+        if let Some(keep) = self.split_prompt_to_keep(
             sequence_num,
             &initial_activations,
             precomputed_vision.is_some(),
             pre_embedded,
         ) {
             return self
-                .prompt_pass_keeping_the_prompt(request_id, ids, generated_ids)
+                .prompt_pass_keeping_the_prompt(request_id, keep, generated_ids)
                 .await;
         }
         // Read in pieces, every segment at once, where the plan reads them
