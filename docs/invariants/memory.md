@@ -7680,6 +7680,23 @@ against 23.01 s. Mechanism, read on the logs: A `DIAG: warming the route …` th
 `loading the layers a peer's split will send here`, both before the question, ONE spawn per node, and the hand-off
 ran on the worker loaded `[0..22)` ahead (no growth). Every reply 200; the control arms logged none of it.
 
+**The question is asked beside the pass, and only a send waits for it (2026-12-20, FUTURE_WORK #649).** The pass
+used to start after every answer: one round trip on every prompt pass of a split (138-140 ms to Australia from here,
+~241 ms mean over 1,190 field asks), though nothing of the pass reaches a peer before its first send.
+`pipeline::prompt_admission::PeersRoomAnswer` asks in a task of its own; this node's admission is still awaited
+first (its own segments run next), and every send of a prompt pass to a peer awaits the answer — `send_piece` and
+`forward_through_segments_inner`'s remote branch, which a chained run takes too. A refusal ends the pass with
+nothing sent and `PiecesFailed::may_read_whole` false: a whole pass would meet the same refusal after this node's
+segment ran again. Where this node's own segment refuses, the peers' verdicts are awaited before the error returns,
+so the re-plan sees both as before. Measured (`split_rig.sh split`, network namespace, 200 ms round trip, 10 Mbit/s,
+Llama-3.2-1B A → B → A, 1,880-token prompts, ONE release binary, ABBA, A/B `SWARMLLM_ROOM_ASK_BESIDE=0`;
+`~/swarmllm-gate/n1220/room/ab1`): the first send waited 0 ms in 10 of 10 passes beside the question, against
+138-235 ms before the pass in the control arms (question 202-235 ms). End to end the 8 prompts an arm took 15.63 s
+against 15.42 s, inside the rig's ±0.6 s spread: the gain is the wait the logs show, too small for this rig's
+clock. Prior art: HTTP's `Expect: 100-continue` (RFC 9110 § 10.1.1) — the body is made during the wait; TLS 1.3
+0-RTT. Test `a_pass_sends_to_no_peer_before_the_room_answer_and_ends_on_a_refusal` (red with the gate removed: a
+piece reached the peer at 0 ns, the answer at 250 ms).
+
 `SwarmMessage::PromptAdmissionAsk` / `PromptAdmissionAnswer`, gated at the SENDER on `features::PROMPT_ADMISSION` (bit 25). The coordinator's wait is keyed `(ask_id, NodeId)` — a fresh id per QUESTION (`pending_prompt_admissions`) — and dispatch resolves only the AUTHENTICATED sender's key (`resolve_connected_peer_id_bytes`). The asked node drops a malformed ask (`ask_is_well_formed`), answers a metered hold with `Refused`, rations weighing (`AskBudget`: 12/min per peer, 60/min in all) and weighs under a FRESH correlation id (`weigh_peer_prompt`): anything keyed or held by a request id is a peer's lever on a live request; the question may NAME it only to leave its own caches out (`IpcAdmitPrompt::weighs_for`, #448). A refusal is ONE class (`ServiceUnavailable`), told the caller in OUR words (`PeerRefusal::in_our_words`, #483 (b) E) — the peer's own (`peer_words`) only to the log; a missing answer is "go ahead". `Refused::counted` (`#[serde(default)]`) says what `layers_that_fit` counts; a NEW `LayersCounted` variant needs a feature bit. Worker side: `arch-worker-memory.md`.
 
 ## A cache is charged to the memory it lives in (2026-10-13, FUTURE_WORK #262)

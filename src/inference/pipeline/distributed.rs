@@ -888,7 +888,7 @@ impl PipelineExecutor {
                 Ok(result) => return Ok(result),
                 // A piece that may still be live at its peer must not meet the
                 // whole pass there: the router re-plans, the silent peer barred.
-                Err(failed) if self.request.is_cancelled() || !failed.every_piece_answered => {
+                Err(failed) if self.request.is_cancelled() || !failed.may_read_whole => {
                     return Err(failed.error)
                 }
                 Err(failed) => tracing::warn!(
@@ -913,7 +913,8 @@ impl PipelineExecutor {
     /// Admit this prompt's conversation memory on every machine of the plan,
     /// before any segment runs: THIS node's segments at once (FUTURE_WORK
     /// #263), and each peer whose segment runs after other work, asked at the
-    /// same moment (#252 (b), `prompt_admission`).
+    /// same moment (#252 (b), `prompt_admission`) — its answer awaited only
+    /// before the pass first sends to a peer (`Self::peers_room`, #649).
     ///
     /// Each segment used to be admitted as its forward arrived. A plan with a
     /// segment AFTER a peer's therefore found out it had no room only once the
@@ -933,10 +934,12 @@ impl PipelineExecutor {
     ///
     /// [`ModelProcessPool::admit_prompt`]: crate::inference::process_pool::ModelProcessPool::admit_prompt
     async fn admit_segments_up_front(
-        &self,
+        &mut self,
         request_id: uuid::Uuid,
         prompt_bytes: &[u8],
     ) -> Result<(), SwarmError> {
+        // A pass not asked about (a whole plan of ours, a picture) sends at once.
+        self.peers_room = super::prompt_admission::PeersRoomAnswer::default();
         let local = self.shared_state.identity.node_id().clone();
         let segments = &self.assignment.segments;
         let layer_ranges: Vec<(u32, u32)> = segments
@@ -956,13 +959,23 @@ impl PipelineExecutor {
         };
         let prompt_tokens = u32::try_from(ids.len()).unwrap_or(u32::MAX);
         let model_id = segments[0].shard_id.model_id.clone();
-        let ours = async {
-            if layer_ranges.is_empty() {
-                return Ok(());
-            }
+        if !peers.is_empty() {
+            self.peers_room = super::prompt_admission::PeersRoomAnswer::ask(
+                self.shared_state.clone(),
+                self.network_tx.clone(),
+                request_id,
+                model_id.clone(),
+                peers,
+                prompt_tokens,
+                self.request.cancel.clone(),
+            );
+        }
+        let ours = if layer_ranges.is_empty() {
+            Ok(())
+        } else {
             let admit = crate::inference::worker_ipc::IpcAdmitPrompt {
                 request_id,
-                model_id: model_id.clone(),
+                model_id,
                 layer_ranges,
                 prompt_tokens,
                 only_weigh: false,
@@ -977,50 +990,16 @@ impl PipelineExecutor {
                 )
                 .await
         };
-        let theirs = super::prompt_admission::ask_peers(
-            &self.shared_state,
-            &self.network_tx,
-            request_id,
-            &model_id,
-            peers,
-            prompt_tokens,
-            self.request.cancel.as_ref(),
-        );
-        let (ours, refusals) = tokio::join!(ours, theirs);
-        // Every peer's verdict is kept for the re-plan, whichever refusal is
-        // reported.
-        for refusal in &refusals {
-            self.shared_state.note_peer_prompt_refusal(
-                request_id,
-                &refusal.node_id,
-                crate::daemon::state::PeerPromptFit {
-                    from: refusal.from,
-                    layers: refusal.layers_that_fit,
-                    counted: refusal.counted,
-                },
-            );
+        if let Err(ours) = ours {
+            // The peers' verdicts are noted for the re-plan this refusal
+            // starts, as when both were awaited together.
+            let _ = self.peers_room.before_a_send().await;
+            return Err(ours);
         }
-        ours?;
-        let Some(refusal) = refusals.into_iter().next() else {
+        if super::prompt_admission::asked_beside_the_pass() {
             return Ok(());
-        };
-        tracing::info!(
-            %request_id,
-            peer = %refusal.node_id,
-            layers_that_fit = refusal.layers_that_fit,
-            counted_from = refusal.from,
-            counted = ?refusal.counted,
-            asked_layers = refusal.asked_layers,
-            peer_said = %refusal.message,
-            "DIAG: KV admission up front — a peer refused the prompt before the pass; re-planning"
-        );
-        // One class whatever the peer wrote: "this holder cannot serve", which
-        // the router re-plans (`remote_peer_could_not_serve`) holding the peer
-        // to what it said fits. The peer's text never picks the class — a
-        // forged "Validation error:" would otherwise end the request with a
-        // 400 and no re-plan — nor reaches the caller: its figures, in our
-        // words, do (#483 (b) E).
-        Err(SwarmError::ServiceUnavailable(refusal.in_our_words()))
+        }
+        self.peers_room.before_a_send().await
     }
 
     /// The forward as it always ran, with the peer-error check — what
@@ -1386,6 +1365,12 @@ impl PipelineExecutor {
                 // Use hidden-state activations for the next segment
                 activations = result.activations;
             } else {
+                // Nothing of a prompt pass reaches a peer before the peers'
+                // answer to its room question (#649): this node's own segment
+                // ran while it was out.
+                if sequence_num == 0 {
+                    self.peers_room.before_a_send().await?;
+                }
                 // A prompt this peer has already told us it would refuse is
                 // not sent to it: uploading the hidden states and waiting for
                 // its cold load buys nothing but the refusal. Decided on what

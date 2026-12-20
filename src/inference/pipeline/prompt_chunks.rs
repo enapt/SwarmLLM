@@ -25,9 +25,10 @@
 //! **A failure is the old pass, once — if every piece was answered** — the
 //! caller's decision: any piece failing stops new pieces and the ones already
 //! out are waited for; only when every piece was ANSWERED by its machine
-//! (`PiecesFailed::every_piece_answered`) may the caller run the prompt pass
+//! (`PiecesFailed::may_read_whole`) may the caller run the prompt pass
 //! whole, from its first position, with its failover. A piece whose wait timed
-//! out may still be live at its peer; that error goes to the router.
+//! out may still be live at its peer, and a peer that refused the prompt up
+//! front would refuse it whole (#649); those errors go to the router.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -78,14 +79,17 @@ const PEER_WINDOW: usize = 2;
 #[derive(Debug)]
 pub(super) struct PiecesFailed {
     pub(super) error: SwarmError,
-    /// Every piece sent was ANSWERED by the machine it went to. Only then is
-    /// nothing of this pass still running or queued anywhere, so a whole pass
+    /// May the caller read the pass whole now? Only where every piece sent
+    /// was ANSWERED by the machine it went to: only then is nothing of this
+    /// pass still running or queued anywhere, so a whole pass
     /// cannot meet a piece at a worker — which routes replies by request id and
     /// would cross them (gotcha #180). A piece whose wait timed out, was
     /// dropped or answered by this node's own machinery may still be live at
     /// its peer: the error goes to the router instead, whose re-plan bars a
-    /// peer that went silent (review of #171, 2026-10-10).
-    pub(super) every_piece_answered: bool,
+    /// peer that went silent (review of #171, 2026-10-10). Never where a peer
+    /// refused the prompt up front (`PeersRoomAnswer::refused`, #649): the whole
+    /// pass would meet the same refusal once this node's segment had run again.
+    pub(super) may_read_whole: bool,
 }
 
 /// `SWARMLLM_PROMPT_CHUNKS=0` reads every prompt pass whole, as before — the
@@ -336,7 +340,7 @@ impl PipelineExecutor {
         // Nothing has been sent yet on these two: reading the pass whole is safe.
         let before_sending = |error| PiecesFailed {
             error,
-            every_piece_answered: true,
+            may_read_whole: true,
         };
         let end = u32::try_from(ids.len()).map_err(|_| {
             before_sending(SwarmError::Validation("a prompt past u32 positions".into()))
@@ -455,7 +459,7 @@ impl PipelineExecutor {
         if let Some(error) = first_error {
             return Err(PiecesFailed {
                 error,
-                every_piece_answered: !unanswered.load(Ordering::Acquire),
+                may_read_whole: !unanswered.load(Ordering::Acquire) && !self.peers_room.refused(),
             });
         }
         let result = answer.ok_or_else(|| {
@@ -837,6 +841,9 @@ impl PipelineExecutor {
         queued_bytes: usize,
     ) -> Result<PieceWait<'a>, SwarmError> {
         use swarmllm_types::node::features::{FORWARD_GENERATED_IDS, FORWARD_SAMPLING};
+        // No piece reaches a peer before the peers' answer to the pass's room
+        // question, asked beside this node's first piece (#649).
+        self.peers_room.before_a_send().await?;
         let turn = u32::try_from(k).unwrap_or(u32::MAX);
         let seq = stream_seq::compose(attempt, turn).ok_or_else(|| {
             SwarmError::Internal("a prompt pass ran past its pieces' numbering".into())

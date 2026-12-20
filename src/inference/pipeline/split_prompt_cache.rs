@@ -765,7 +765,7 @@ impl super::PipelineExecutor {
                 }
                 Err(failed)
                     if self.request.is_cancelled()
-                        || !failed.every_piece_answered
+                        || !failed.may_read_whole
                         || is_cache_miss(&failed.error) =>
                 {
                     self.prompt_cache_hint = None;

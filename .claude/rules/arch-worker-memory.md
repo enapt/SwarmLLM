@@ -39,7 +39,7 @@ A resource taken before an `.await` is returned by a guard that releases on DROP
 
 **`process_pool::Requester`** is REQUIRED by `ModelProcessPool::generate` and `forward_for_request`, as are `ram_budget_now(requester)` and `WorkerHandle::idle_secs_for(asking)`. An `Asker` is only the authenticated sender (`Requester::from_peer`); the card's idle floor yields to a sole recent user (`used_lately_only_by`, #553). The owner's model budget: `vram::owners_model_budget_mb`, never `node_model_budget_mb`; a drafter's: `process_pool::drafter_requester`.
 
-→ `docs/invariants/memory.md` § "The contribution level caps the swarm's work, not the owner's prompt (2026-09-26)"
+→ `docs/invariants/memory.md` § "The contribution level caps the swarm's work, not the owner's prompt"
 
 ## A worker's stream has ONE writer at a time (#430)
 
@@ -63,7 +63,7 @@ Idle time starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHa
 
 **`ModelProcessPool::grow_worker` is the one place a live worker takes on a new range**: reclaim idle models' card memory, then the range on card and processor, then (never while `WorkerHandle::in_use`, #93) retire it for `get_or_spawn`. `WorkerHandle::step_aside_for` alone skips the split rung; `replacement_keeps_the_card` only by the up-front weighing, never at the forward. A range loads where it was charged (`DaemonMsg::PlaceRange`), never `--gpu-layers` alone.
 
-→ `docs/invariants/memory.md` § "A worker that cannot grow gets the spawn's ladder (2026-09-27)"
+→ `docs/invariants/memory.md` § "A worker that cannot grow gets the spawn's ladder"
 
 ## A model process holds ONE copy of the output head (#458)
 
@@ -121,7 +121,7 @@ In `handle_forward` only the FIRST piece of a `prompt_span` is admitted, for the
 
 ## A split's local segments are admitted together, before the first forward (#263)
 
-**`ModelProcessPool::admit_prompt`**, admits the prompt over every range the plan gives this node; up front nothing is evicted. Its peers only WEIGH (`Admitting::OnlyWeigh`, REQUIRED) — never let a peer's question write worker state.
+**`ModelProcessPool::admit_prompt`** admits the prompt over every range the plan gives this node, evicting nothing up front. Peers only WEIGH (`Admitting::OnlyWeigh`, REQUIRED), never writing worker state; their answer is awaited only before the pass first SENDS to a peer (`prompt_admission::PeersRoomAnswer`, #649; A/B `SWARMLLM_ROOM_ASK_BESIDE=0`).
 
 → `docs/invariants/memory.md` § "A split's local segments are admitted together", § "A split's peers are asked about room before the pass too"
 
@@ -129,7 +129,7 @@ In `handle_forward` only the FIRST piece of a `prompt_span` is admitted, for the
 
 **`process_pool::Tenancy` is a REQUIRED argument of `get_or_spawn`.** A `Guest` (the drafter) takes only memory that stands free: no reclaim, split, promotion, growth or notice. Whether it would load is asked without loading, through `ModelProcessPool::guest_fit`; `guest_fits_the_card` is the ONE card check. A/B `SWARMLLM_DRAFTER_ROOM_FIRST=average`.
 
-→ `docs/invariants/memory.md` § "A model loaded for another model's request is a guest (2026-09-28)"
+→ `docs/invariants/memory.md` § "A model loaded for another model's request is a guest"
 
 ## A fan-out to every worker is bounded, and the two waits mean different things
 
@@ -171,7 +171,7 @@ The loader records the card's KV budget with or without `inference.max_seq_len_o
 
 **`gpu_support::describe_local_gpu`** (driver API) is how the daemon learns its card. Never llama.cpp's device list or `Device::cuda_if_available` there.
 
-→ `docs/invariants/memory.md` § "The daemon holds no CUDA context (2026-10-05)"
+→ `docs/invariants/memory.md` § "The daemon holds no CUDA context"
 
 ## The card is read through ONE NVML session, bounded (#490)
 
@@ -195,7 +195,7 @@ Prune's soft-unload narrows only the largest model NOT in use, priced by its own
 
 **`inference::card_pace::CardPace` is the one answer to "may this worker start another generation on its card now"**; the gate sits in the `Generate` arm BEFORE the batched/sequential choice. A/B `SWARMLLM_CARD_PACE=0`.
 
-→ `docs/invariants/memory.md` § "A card that stalls is given less work (2026-09-28)"
+→ `docs/invariants/memory.md` § "A card that stalls is given less work"
 
 ## A hot computer's own work is slowed, never refused (#440 step 4)
 
@@ -215,7 +215,7 @@ Prune's soft-unload narrows only the largest model NOT in use, priced by its own
 
 A buffer outliving its forward (weights, caches, saves) comes from vendored `long_lived::allocating_long_lived` (a second pool). Packing (at idle; between turns where saves stay on the card, `model_worker::pack_between_turns`) runs past `cuda_pool::worth_packing`, yields to a request, brings back only `Entry::parked` (#367 (d); A/B `SWARMLLM_CUDA_CACHE_POOL=0`, `…_COMPACT=0|always`, `…_PACK_GAP=0`).
 
-→ `docs/invariants/memory.md` § "A card's memory pool keeps what the worker frees (2026-09-28)", § "A buffer that outlives its forward has a pool of its own"
+→ `docs/invariants/memory.md` § "A card's memory pool keeps what the worker frees", § "A buffer that outlives its forward has a pool of its own"
 
 ## The owner's saved prompts outlive their worker, on disk (#605)
 
@@ -239,13 +239,13 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 
 **`cuda_pool::probe_once`** times fresh allocations once per worker at `load_device`, never per request. `pace::Step::begin`'s `CardStep` is REQUIRED at every forward entry point; a step that waits on other computers is `NotJudged`. To watch it fire: `SWARMLLM_CARD_STALL_MS=0` (every judged step a stall).
 
-→ `docs/invariants/memory.md` § "The owner is told when the card has become slow to hand out memory (2026-10-01)", § "… and when its short steps stall (2026-11-21, #146 (4))"
+→ `docs/invariants/memory.md` § "The owner is told when the card has become slow to hand out memory", § "… and when its short steps stall (#146 (4))"
 
 ## A lone decode stream is never held for a batch
 
 **`process_pool::collection_target`** waits for a batch only when ANOTHER request is decoding on the same model (`ActiveStreams`).
 
-→ `docs/invariants/memory.md` § "A lone decode stream is never held for a batch (2026-09-29)"
+→ `docs/invariants/memory.md` § "A lone decode stream is never held for a batch"
 
 ## The download pass fetches only what prune would keep
 
@@ -271,7 +271,7 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 
 **`ModelProcessPool::vram_budget_now`** is what `admit_to_gpu` and promotion (`promotion_weighed`) weigh, read live. Promotion: `segment` REQUIRED in `worker_should_return_to_gpu`, a processor-only slice moves for any range (#571); no idle gap. A plan reads the card through `card_budget_for_planning`; never cache a live condition. A/B `SWARMLLM_SPLIT_PROMOTION=whole`, `SWARMLLM_PROMOTION_FLOOR=swarm`.
 
-→ `docs/invariants/memory.md` § "A model is admitted against the card as it stands NOW (2026-09-29)"
+→ `docs/invariants/memory.md` § "A model is admitted against the card as it stands NOW"
 
 ## Single-source-of-truth helpers — Worker memory: graphics, RAM and the KV cache
 

@@ -12445,7 +12445,16 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-20** (#641, #643, #644, #645, #647, #648)
+**Closed 2026-12-20** (#641, #643, #644, #645, #647, #648, #649)
+- #649 — `P2` · split speed — **Every prompt pass of a split waited one round trip for its peers' room answer
+  before any segment ran — now asked beside this node's own first segment — CLOSED 2026-12-20, the day it was
+  filed.** Field: 138-140 ms to Australia a turn (~241 ms mean over 1,190 asks), on every turn of a split, not only
+  the first. **Fixed**: `prompt_admission::PeersRoomAnswer` asks in its own task; only a SEND to a peer waits for it
+  (`send_piece`, the whole pass's remote branch); a refusal ends the pass with nothing sent and is never read whole
+  after (`PiecesFailed::may_read_whole`, renamed from `every_piece_answered`). Rig ABBA (200 ms, Llama-3.2-1B
+  A → B → A, A/B `SWARMLLM_ROOM_ASK_BESIDE=0`): first send waited 0 ms in 10 of 10 passes, against 138-235 ms in
+  the control arms; end to end inside the rig's noise. Evidence: `docs/invariants/memory.md` § "A split's peers are
+  asked about room before the pass too". Prior art: HTTP `Expect: 100-continue`, TLS 1.3 0-RTT.
 - #647 — `P1` · split speed / network — **A far split's first word waited on its hidden states crossing at 8 bits: a
   prompt pass's rows now cross at 5 bits, 22% faster on a link-bound split — CLOSED 2026-12-20, the day it was filed.**
   The 27B's 2,072-token prompt (TH → AU → TH) crossed 2,785,300 bytes each way a 512-row piece as Q8_0 and took

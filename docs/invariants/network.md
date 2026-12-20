@@ -7270,7 +7270,7 @@ final stores (turn 2 still resumed from 2,240 with a hit on B, every arm).
 **A failure is the old pass, once — if every piece was answered.** A piece failing (but the
 request cancelled, or #10's cache miss, which keeps its own retry) stops new pieces and the
 pieces already out are waited for. Only if every piece sent was ANSWERED by its machine
-(`PiecesFailed::every_piece_answered`) does the caller read the pass whole from its first
+(`PiecesFailed::may_read_whole`) does the caller read the pass whole from its first
 position, which starts each segment over and keeps its failover. A wait that timed out or was
 ended by this node's own machinery leaves that piece — or the next, queued behind it — possibly
 live at its peer, and a whole pass to the same worker would share the request's cache with it
@@ -7300,7 +7300,7 @@ machine), a kept pass relayed between B and C: 76.8 / 70.1 s whole, 46.5 / 47.0 
 
 From the rules file (moved 2026-11-29):
 
-`pipeline::prompt_chunks` runs a prompt pass of ≥ 2 pieces with one driver per segment, concurrently; a piece carries `LayerForward::prompt_span` (`0x0E`, AAD-bound, gated at the SENDER on `features::PROMPT_CHUNKS`). Never a PEER twice (this node's own segments take turns, `local_turn`); this node on EVERY boundary unless the pass keeps its prompt (#10). A failure reads the pass whole once, ONLY if every piece was answered (`PiecesFailed::every_piece_answered`). One piece to a peer until it answers one; a piece waits `PIECE_TURN_WAIT` (600 s). Each piece is timed for its segment's prompt PRICE (`PassTimed::add`, `note_prompt_timed`). A/B `SWARMLLM_PROMPT_CHUNKS=0`; rig `split_rig.sh splitcache` with `CPUS_A/B`.
+`pipeline::prompt_chunks` runs a prompt pass of ≥ 2 pieces with one driver per segment, concurrently; a piece carries `LayerForward::prompt_span` (`0x0E`, AAD-bound, gated at the SENDER on `features::PROMPT_CHUNKS`). Never a PEER twice (this node's own segments take turns, `local_turn`); this node on EVERY boundary unless the pass keeps its prompt (#10). A failure reads the pass whole once, ONLY if every piece was answered and no peer refused up front (`PiecesFailed::may_read_whole`). One piece to a peer until it answers one; a piece waits `PIECE_TURN_WAIT` (600 s). Each piece is timed for its segment's prompt PRICE (`PassTimed::add`, `note_prompt_timed`). A/B `SWARMLLM_PROMPT_CHUNKS=0`; rig `split_rig.sh splitcache` with `CPUS_A/B`.
 
 ## A prompt pass's rows cross rotated to a peer that reads them (2026-12-20, #647)
 

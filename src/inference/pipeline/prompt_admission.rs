@@ -6,8 +6,10 @@
 //! peer from the re-plan altogether, though most of its layers might fit (the
 //! peerkv rig's tight case: a 503 after up to 712 s). Each peer whose segment
 //! runs after other work is now asked first (`types::PromptAdmissionAsk`), at
-//! the same moment this node's worker is, and the request waits for the
-//! answers — one round trip, bounded.
+//! the same moment this node's worker is — one round trip, bounded — and the
+//! pass begins beside it: this node computes its own segment while the
+//! question is out, and only a SEND to a peer waits for the answers
+//! ([`PeersRoomAnswer`], #649).
 //!
 //! Precedent: vLLM's scheduler asks its block manager `can_allocate` for a whole
 //! sequence group before the prefill, never per layer during it — and the
@@ -482,6 +484,138 @@ pub(super) async fn ask_peers(
         "DIAG: KV admission up front — asked this split's peers"
     );
     refusals
+}
+
+/// The answer to a prompt pass's up-front question to its peers, asked BESIDE
+/// this node's own first segment rather than before it (#649).
+///
+/// The question cost every first turn of a split one round trip before any
+/// segment ran (~241 ms mean over 1,190 field asks, 2026-12-20), though only a
+/// SEND to a peer needs its answer: nothing of the pass reaches another
+/// computer before it, so a refusal still costs no peer any prefill. This
+/// node's first segment computes while the question is out. Every send of a
+/// prompt pass to a peer awaits [`Self::before_a_send`]: the piece path
+/// (`send_piece`) and the whole one (`forward_through_segments_inner`'s remote
+/// branch, which a chained run goes through too).
+///
+/// Prior art: HTTP's `Expect: 100-continue` (RFC 9110 § 10.1.1) waits a round
+/// trip for the server's word before the body, and clients make the body during
+/// that wait; TLS 1.3 0-RTT and TCP Fast Open start work beside the handshake.
+/// A/B `SWARMLLM_ROOM_ASK_BESIDE=0`: the pass waits for the answers first.
+#[derive(Clone, Default)]
+pub(crate) struct PeersRoomAnswer(
+    Option<futures::future::Shared<futures::future::BoxFuture<'static, Option<String>>>>,
+);
+
+impl PeersRoomAnswer {
+    /// Ask `asks` in a task of its own, noting each refusal for the re-plan
+    /// (`SharedState::note_peer_prompt_refusal`) as the answers arrive. The
+    /// answer is the first refusal in our words, or `None`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ask(
+        shared_state: Arc<SharedState>,
+        network_tx: mpsc::Sender<NetworkCommand>,
+        request_id: uuid::Uuid,
+        model_id: ModelId,
+        asks: Vec<(NodeId, Vec<(u32, u32)>)>,
+        prompt_tokens: u32,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Self {
+        use futures::FutureExt;
+        let task = tokio::spawn(async move {
+            let refusals = ask_peers(
+                &shared_state,
+                &network_tx,
+                request_id,
+                &model_id,
+                asks,
+                prompt_tokens,
+                cancel.as_ref(),
+            )
+            .await;
+            // Every peer's verdict is kept for the re-plan, whichever refusal
+            // is reported.
+            for refusal in &refusals {
+                shared_state.note_peer_prompt_refusal(
+                    request_id,
+                    &refusal.node_id,
+                    crate::daemon::state::PeerPromptFit {
+                        from: refusal.from,
+                        layers: refusal.layers_that_fit,
+                        counted: refusal.counted,
+                    },
+                );
+            }
+            let refusal = refusals.into_iter().next()?;
+            tracing::info!(
+                %request_id,
+                peer = %refusal.node_id,
+                layers_that_fit = refusal.layers_that_fit,
+                counted_from = refusal.from,
+                counted = ?refusal.counted,
+                asked_layers = refusal.asked_layers,
+                peer_said = %refusal.message,
+                "DIAG: KV admission up front — a peer refused the prompt before the pass; re-planning"
+            );
+            // One class whatever the peer wrote, chosen by the waiter: "this
+            // holder cannot serve", which the router re-plans holding the peer
+            // to what it said fits. The peer's text never picks the class — a
+            // forged "Validation error:" would otherwise end the request with
+            // a 400 and no re-plan — nor reaches the caller: its figures, in
+            // our words, do (#483 (b) E).
+            Some(refusal.in_our_words())
+        });
+        // A task that panicked answered nothing: the forward's own admission
+        // at the peer still decides, as for a peer that did not answer.
+        Self(Some(
+            async move { task.await.ok().flatten() }.boxed().shared(),
+        ))
+    }
+
+    /// Wait for the answer before a prompt pass sends to a peer: a refusal is
+    /// `ServiceUnavailable`, the class the router re-plans. At once where
+    /// nothing was asked or the answer is in.
+    pub(super) async fn before_a_send(&self) -> Result<(), crate::error::SwarmError> {
+        let Some(answer) = &self.0 else {
+            return Ok(());
+        };
+        let outcome = match answer.peek() {
+            Some(outcome) => outcome.clone(),
+            None => {
+                // The question outlived this node's own work: what the pass
+                // still waits is the part of the round trip nothing hid.
+                let waiting = std::time::Instant::now();
+                let outcome = answer.clone().await;
+                tracing::info!(
+                    waited_ms = waiting.elapsed().as_millis() as u64,
+                    refused = outcome.is_some(),
+                    "DIAG: a prompt pass's first send waited for its peers' room answer"
+                );
+                outcome
+            }
+        };
+        match outcome {
+            None => Ok(()),
+            Some(refusal) => Err(crate::error::SwarmError::ServiceUnavailable(refusal)),
+        }
+    }
+
+    /// Has a peer refused this pass? Then nothing of it may be read again: a
+    /// whole pass would meet the same refusal after this node's own segment
+    /// had run again for nothing.
+    pub(super) fn refused(&self) -> bool {
+        self.0
+            .as_ref()
+            .and_then(|answer| answer.peek())
+            .is_some_and(Option::is_some)
+    }
+}
+
+/// `SWARMLLM_ROOM_ASK_BESIDE=0` waits for the peers' answers before the pass,
+/// as before #649 — the A/B arm. Read once.
+pub(super) fn asked_beside_the_pass() -> bool {
+    static BESIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BESIDE.get_or_init(|| std::env::var("SWARMLLM_ROOM_ASK_BESIDE").as_deref() != Ok("0"))
 }
 
 #[cfg(test)]
