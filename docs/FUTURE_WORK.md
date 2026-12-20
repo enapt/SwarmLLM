@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #655**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #656**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -7131,6 +7131,21 @@ the measurement that can kill it), `docs/plans/split_speculation.md` (guess-and-
 (placement by distance, #192), `docs/plans/faster_than_local.md` (the ranked list),
 `docs/plans/standing_ring.md` (#492: one reply faster than local on a short ring of cards — a concept with its
 kill ladder).
+
+#### #655 — A peer's room refusal that arrives after its request ended leaves one small entry behind
+`P3` · state hygiene · **OPEN** — 2026-12-21 · seen: the pre-release review of v0.3.355..main (#649's code)
+
+`prompt_admission::PeersRoomAnswer::ask` asks the plan's peers about room in a task of its own (#649), and that task
+notes each refusal (`SharedState::note_peer_prompt_refusal`) when the answer arrives. If the request ends before the
+pass's first send to a peer, the task is not awaited. That happens when this node's own first segment failed, the
+error was not a cancel, and no re-plan took the request on. A refusal arriving after `release_request_state` then
+leaves one `peer_prompt_refusals` entry that nothing removes. It is about 100 bytes, and only where a peer refused
+within the same round trip as a local failure. Nothing reads it again, since request ids are never reused.
+**Fix:** note a refusal only while the request is live. That needs every coordinator path that asks (the owner's
+request, a split led for a peer) to register the request before it asks. Read `active_traces` under its guard while
+noting, which `release_request_state` removes first, so a note either lands before the release or is skipped. Verify
+each path first: a path that never registers would lose every refusal its re-plan needs. Not done the night before a
+cut for that reason. Prior art: none needed — the release pattern every other per-request map follows.
 
 #### #497 — A flowing chain's middle hops tell the coordinator nothing about their own time
 `P3` · network · **OPEN** — 2026-11-23 · seen: reading the 27B all-card chain's plan (here + AU + BE + US) before its next run
