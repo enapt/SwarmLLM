@@ -1506,6 +1506,18 @@ impl PipelineExecutor {
                         segment.node_id
                     )));
                 }
+                // A prompt pass's rows as this peer reads them, narrowed on a
+                // blocking thread: every send below, and the network loop's own
+                // gate, then finds them done (#647's security review).
+                if sequence_num == 0 {
+                    activations = crate::network::pipeline_stream::rows_as_read_by_off_thread(
+                        std::mem::take(&mut activations),
+                        (pre_embedded && idx == 0) || segment.layer_range.0 > 0,
+                        &segment.node_id,
+                        &self.shared_state,
+                    )
+                    .await?;
+                }
                 let hint_for_wire = self.prompt_cache_hint.clone().filter(|_| sequence_num == 0);
                 let spans_for_wire = self.image_spans_from(index_pos);
                 // A closure so the SAME forward can be built again if the peer

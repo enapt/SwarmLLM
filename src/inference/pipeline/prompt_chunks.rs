@@ -844,6 +844,15 @@ impl PipelineExecutor {
         // No piece reaches a peer before the peers' answer to the pass's room
         // question, asked beside this node's first piece (#649).
         self.peers_room.before_a_send().await?;
+        // Narrowed for this peer on a blocking thread (#647's security
+        // review); a first segment's piece is token ids and goes as it is.
+        let activations = crate::network::pipeline_stream::rows_as_read_by_off_thread(
+            activations,
+            segment.layer_range.0 > 0,
+            &segment.node_id,
+            &self.shared_state,
+        )
+        .await?;
         let turn = u32::try_from(k).unwrap_or(u32::MAX);
         let seq = stream_seq::compose(attempt, turn).ok_or_else(|| {
             SwarmError::Internal("a prompt pass ran past its pieces' numbering".into())

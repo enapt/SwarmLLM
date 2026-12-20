@@ -853,20 +853,54 @@ pub(crate) fn rows_as_read_by(
     peer: Option<&crate::types::NodeId>,
     shared_state: &SharedState,
 ) -> Option<Vec<u8>> {
-    rotated_rows_for(
+    activations_as_read_by(
         &forward.activations,
         forward.sequence_num == 0 && (forward.pre_embedded || forward.layer_range.0 > 0),
         peer,
         shared_state,
     )
-    .or_else(|| {
+}
+
+/// [`rows_as_read_by`] over the rows alone; `prompt_rows` as in
+/// [`rotated_rows_for`].
+fn activations_as_read_by(
+    activations: &[u8],
+    prompt_rows: bool,
+    peer: Option<&crate::types::NodeId>,
+    shared_state: &SharedState,
+) -> Option<Vec<u8>> {
+    rotated_rows_for(activations, prompt_rows, peer, shared_state).or_else(|| {
         let reads = peer.is_some_and(|n| {
             shared_state.peer_advertises_feature(n, swarmllm_types::node::features::ROTATED_ROWS)
         });
         (!reads)
-            .then(|| crate::inference::tensor_util::q8_0_unless_read_rotated(&forward.activations))
+            .then(|| crate::inference::tensor_util::q8_0_unless_read_rotated(activations))
             .flatten()
     })
+}
+
+/// A prompt pass's rows the coordinator sends to `peer`, as it reads them
+/// ([`rows_as_read_by`]), made on a blocking thread. Narrowing a piece is
+/// ~12-36 ms of arithmetic on a few MB, which neither the network loop (the
+/// relay and plaintext paths of `handle_send_tensor` run the gate inline) nor
+/// a request's task may spend (security review 2026-12-20, #647): the loop's
+/// own call then finds the rows already as `peer` reads them. Rows that are
+/// not a prompt pass's come back untouched, at once.
+pub(crate) async fn rows_as_read_by_off_thread(
+    activations: Vec<u8>,
+    prompt_rows: bool,
+    peer: &crate::types::NodeId,
+    shared_state: &Arc<SharedState>,
+) -> Result<Vec<u8>, SwarmError> {
+    if !prompt_rows {
+        return Ok(activations);
+    }
+    let (state, peer) = (shared_state.clone(), peer.clone());
+    tokio::task::spawn_blocking(move || {
+        activations_as_read_by(&activations, true, Some(&peer), &state).unwrap_or(activations)
+    })
+    .await
+    .map_err(|e| SwarmError::Internal(format!("narrowing a prompt pass's rows failed: {e}")))
 }
 
 /// A prompt pass's hidden-state rows ROTATED and narrowed for `peer`
@@ -1485,10 +1519,10 @@ mod tests {
                     goodput_samples: 0,
                 },
             );
-            peer_id
+            (peer_id, node)
         };
-        let reads = insert(swarmllm_types::node::features::ROTATED_ROWS);
-        let older = insert(
+        let (reads, reads_node) = insert(swarmllm_types::node::features::ROTATED_ROWS);
+        let (older, _) = insert(
             swarmllm_types::node::features::ALL & !swarmllm_types::node::features::ROTATED_ROWS,
         );
         let values: Vec<f32> = (0..24 * 128)
@@ -1564,6 +1598,39 @@ mod tests {
             sent(&handed_on, &reads),
             narrow,
             "a peer that reads them takes them as they are"
+        );
+
+        // The coordinator narrows a prompt pass's rows off its async thread
+        // (security review 2026-12-20) to the same bytes the gate makes, and
+        // the gate then finds nothing left to do.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let off_thread = runtime
+            .block_on(rows_as_read_by_off_thread(
+                q8.clone(),
+                true,
+                &reads_node,
+                &state,
+            ))
+            .unwrap();
+        assert_eq!(off_thread, narrow);
+        let ready = LayerForward {
+            activations: off_thread,
+            ..forward.clone()
+        };
+        assert_eq!(sent(&ready, &reads), narrow);
+        let not_rows = runtime
+            .block_on(rows_as_read_by_off_thread(
+                q8.clone(),
+                false,
+                &reads_node,
+                &state,
+            ))
+            .unwrap();
+        assert_eq!(
+            not_rows, q8,
+            "rows that are not a prompt pass's go as they came"
         );
     }
 

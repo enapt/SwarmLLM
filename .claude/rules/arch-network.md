@@ -124,7 +124,7 @@ Streaming rr sends MUST set `SendDirectMessage.delivery_request_id` for the `RR_
 
 ## A prompt pass's rows cross rotated to a peer that reads them (#647)
 
-**`pipeline_stream::rotated_rows_for`** is the one answer, forward and served result; dtype tag 2, `features::ROTATED_ROWS`; never a decode step's rows. A/B `SWARMLLM_ROTATED_ROWS=0`.
+**`pipeline_stream::rotated_rows_for`** is the one answer, forward and served result; dtype tag 2, `features::ROTATED_ROWS`; never a decode step's rows; the coordinator narrows off-thread (`rows_as_read_by_off_thread`). A/B `SWARMLLM_ROTATED_ROWS=0`.
 
 → `docs/invariants/network.md` § "A prompt pass's rows cross rotated to a peer that reads them"
 

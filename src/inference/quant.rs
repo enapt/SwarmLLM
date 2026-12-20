@@ -157,20 +157,22 @@ pub mod rotated {
     }
 
     fn largest(row: &[f32]) -> f32 {
-        row.iter()
-            .filter(|v| v.is_finite())
-            .fold(0f32, |m, v| m.max(v.abs()))
+        row.iter().fold(0f32, |m, v| m.max(v.abs()))
     }
 
     /// `values` as rows of `row_len`, encoded — `None` where the shape does
     /// not fit the encoding (a row not whole blocks, no rows, a width outside
-    /// [`BITS`]) and the caller sends Q8_0.
+    /// [`BITS`]) and the caller sends Q8_0, and where a value is not finite:
+    /// rows that arrived from a peer then go on as they came, and the next
+    /// segment's reader refuses them as before, rather than meeting
+    /// well-formed zeros (security review 2026-12-20; gotcha #98).
     pub fn encode(values: &[f32], row_len: usize, bits: u8) -> Option<Vec<u8>> {
         if row_len == 0
             || !row_len.is_multiple_of(GROUP_SIZE)
             || values.is_empty()
             || !values.len().is_multiple_of(row_len)
             || !BITS.contains(&bits)
+            || !values.iter().all(|v| v.is_finite())
         {
             return None;
         }
@@ -196,9 +198,7 @@ pub mod rotated {
             }
             for chunk in row.as_chunks::<GROUP_SIZE>().0 {
                 let mut block = [0f32; GROUP_SIZE];
-                for (b, v) in block.iter_mut().zip(chunk) {
-                    *b = if v.is_finite() { *v } else { 0.0 };
-                }
+                block.copy_from_slice(chunk);
                 rotate(&mut block);
                 let amax = block.iter().fold(0f32, |m, v| m.max(v.abs()));
                 let scale = f16::from_f32(amax / levels);
@@ -544,6 +544,13 @@ mod tests {
             rotated::encode(&huge, width, 5).is_none(),
             "a scale past f16 is Q8_0's"
         );
+        // A peer's NaN is never laundered into well-formed zeros: the rows go
+        // on as they came, for the next reader to refuse.
+        for bad in [f32::NAN, f32::INFINITY] {
+            let mut rows_with_it = prompt_rows(rows, width);
+            rows_with_it[3 * width + 7] = bad;
+            assert!(rotated::encode(&rows_with_it, width, 5).is_none(), "{bad}");
+        }
     }
 
     #[test]

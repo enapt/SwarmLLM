@@ -7338,6 +7338,19 @@ Llama-3.2-1B on the processor planned A → B → A so rows cross both ways, 1,8
 five that differed between the encodings was a near-tie: llama.cpp ranks the 5-bit reply first at every token, the
 Q8_0 one's second token second at a 0.134 gap.
 
+**Security review (2026-12-20, the day it shipped to main).** No panic, out-of-payload allocation, unbounded loop,
+accepted non-finite tensor or reader disagreement survived: `payload_len` is the one measure for every reader, the
+bits byte is held to 4-8 before any shift, every product is checked, and the dtype tag and row map sit inside the
+sealed bytes. Two low findings, both fixed: (1) re-encoding a PEER's rows (a coordinator handing an older peer's
+answer to a reader) zeroed its NaN or infinite values, so the next segment met well-formed zeros instead of refusing
+them — `rotated::encode` now refuses non-finite input and the rows go on as they came (gotcha #98's rule); (2) the
+relay and plaintext send paths run the gate on the network loop, ~12-36 ms of arithmetic a piece — the
+coordinator now narrows a prompt pass's rows on a blocking thread before it sends
+(`pipeline_stream::rows_as_read_by_off_thread`, at `send_piece` and the whole pass's remote branch), and the loop's
+own call finds them done (a header check). Noted, not changed: at 4 bits a payload decodes to 7.1× its bytes against
+Q8_0's 3.8×, still bounded by the bytes present; and rows that arrived as Q8_0 are quantized a second time, which is
+what the probe measured (it rotated Q8_0-decoded rows).
+
 **Prior art**: Petals and SWARM send 8-bit blockwise hidden states and give no inference figure below it; 3-4 bits
 appear for training (AQ-SGD 2206.01299 sends deltas; direct quantization did not converge) and tensor parallelism
 (Dong et al. 2411.07942: Int4 with the largest features kept in BF16). A rotation inside 32-value blocks helps INT4 at
