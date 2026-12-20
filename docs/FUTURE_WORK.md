@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #641**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #642**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -12380,6 +12380,19 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
+
+**Closed 2026-12-20** (#641)
+- #641 — `P2` · split speed — **A split that starts here sent its last layer to a far processor once a peer's range grew past
+  where this node's tail begins — CLOSED 2026-12-20, the day it was filed.** Qwen3.8-27B from the live node: the Australian card's
+  loaded range grew from `[21,62)` to `[21,63)`, so this node's `[62,64)`, offered whole (partial ranges off), met nobody, and the
+  last layer went to a processor in Italy or another far one, whose whole copy is over its room and so is cut anywhere: three long
+  links a round, ~600 ms steps (#635's boomerang undone by one layer). Now one of THIS node's ranges is entered where a peer's range
+  stops, loaded or on disk, the remainder only (`parallax::enter_here_where_a_peer_stops`). One CUDA binary, ABBA on the live node,
+  identical replies: TH → AU → TH wrote the second turn at 5.5 tok/s (first word 2.13 s) against 2.2-2.3 tok/s (3.36-4.03 s) with
+  the far tail. The first version read only LOADED ranges and missed in the arm where Australia had let its worker go (gotcha
+  #1319's trap); disk ranges cut too. A/B `SWARMLLM_ENTER_HERE_AT_PEER_END=0`. Prior art: Petals' `sequence_manager.py` enters a
+  server's span part-way and runs it to its end. → `docs/invariants/scheduling.md` § "And this node's range is entered where a
+  PEER's range stops".
 
 **Closed 2026-12-19** (#623, #625, #626, #627, #628, #630, #631, #632, #634, #635, #636, #640)
 - #640 — `P3` · placement / tests — **A card-range fetch test failed once in the full suite: a test setup

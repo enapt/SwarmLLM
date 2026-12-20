@@ -1890,6 +1890,35 @@ fn cut_at_what_this_node_holds() -> CutHere {
     )
 }
 
+/// May a chain enter one of THIS node's ranges where a peer's range stops,
+/// loaded or on disk, on every pass? On unless
+/// `SWARMLLM_ENTER_HERE_AT_PEER_END=0` (FUTURE_WORK #641).
+///
+/// The mirror of [`cut_at_what_this_node_holds`], at a split's far end. With
+/// partial ranges off, this node's ranges were offered whole, so they met a
+/// peer only where the two happened to share a boundary. Field, Qwen3.8-27B
+/// (2026-12-20): this node holds [0,21) and [62,64), and the Australian card
+/// that had [21,62) loaded grew it to [21,63). Then this node's [62,64) met
+/// nobody, and the model's last layer went to a far processor, the kind of
+/// machine cut anywhere because its whole copy is over its room. Every round
+/// crossed three long links. Entered at 63, this node runs the remainder of
+/// what it holds, and the peer runs exactly what it has loaded, or the range
+/// it would load whole. One binary, ABBA, the same replies: 5.5 tok/s on the
+/// second turn against 2.2-2.3 with the far tail. A peer's range on DISK cuts
+/// too: in the first arm Australia had let its worker go, the loaded-only cut
+/// had nothing to meet, and the tail went far again (gotcha #1319, the same
+/// lesson as #617 (a)'s for the head cut). The price still decides between
+/// this tail and any other. Only this node's ranges: a cut costs this node
+/// layers it would not load, while a peer's worker may key its range exactly
+/// (its `serves_slices` false) and load a slice again.
+/// Prior art: Petals' router enters a server's span part-way and runs it to
+/// the span's end before switching (`sequence_manager.py`), the remainder
+/// only, which is the shape taken here.
+fn enter_here_where_a_peer_stops() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_ENTER_HERE_AT_PEER_END").as_deref() != Ok("0"))
+}
+
 /// How often a chain may enter a peer held to its memory figure (#614).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PeerVisits {
@@ -2215,6 +2244,26 @@ fn route_over(
         .collect();
     held_here_ends.sort_unstable();
     held_here_ends.dedup();
+    // And the mirror: where a PEER's range stops, loaded or on disk — where
+    // every pass lets a chain enter one of THIS node's ranges
+    // (`enter_here_where_a_peer_stops`).
+    let mut held_there_ends: Vec<u32> = if enter_here_where_a_peer_stops() {
+        candidates
+            .iter()
+            .filter(|c| &c.node_id != local_node_id)
+            .flat_map(|c| {
+                c.held_ranges
+                    .iter()
+                    .map(|h| h.range.1)
+                    .chain(c.available_ranges.iter().map(|r| r.1))
+            })
+            .filter(|&p| p > 0 && p < num_layers)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    held_there_ends.sort_unstable();
+    held_there_ends.dedup();
 
     // Usable (clamped, non-empty) ranges, paired with the split points falling
     // inside each.
@@ -2515,6 +2564,14 @@ fn route_over(
             // against 4.39 here, 2026-12-10) — #180's A/B, not this.
             if &c.node_id != local_node_id && (lo > 0 || hi < num_layers) {
                 for &p in held_here_ends.iter().filter(|&&p| lo < p && p < hi) {
+                    push((p, hi));
+                }
+            }
+            // One of THIS node's ranges entered where a peer's range stops,
+            // on every pass — the mirror of the cut above, at a split's far
+            // end (`enter_here_where_a_peer_stops`).
+            if &c.node_id == local_node_id {
+                for &p in held_there_ends.iter().filter(|&&p| lo < p && p < hi) {
                     push((p, hi));
                 }
             }
@@ -4169,6 +4226,62 @@ mod tests {
             let whole = shape(&with(loaded_here, 64, 10.0));
             assert!(!whole.contains(&(2, (21, 64))), "{whole:?}");
         }
+    }
+
+    /// The mirror of the cut above, at the far end (2026-12-20, the field
+    /// Qwen3.8-27B): this node holds [0,21) and [62,64) on disk, a peer's card
+    /// has [21,63) loaded and keys it exactly, and a processor far away holds
+    /// the whole model but has room for only 22 layers of it. This node's
+    /// [62,64) offered whole met nobody, so the last layer went to that
+    /// processor and every round crossed three long links. Entered where the
+    /// peer's range stops, the split ends here, and the peer runs what it has
+    /// loaded. The same where the peer has let its worker go and holds the
+    /// range on disk only (the A/B's first arm, gotcha #1319's shape). Red
+    /// under `SWARMLLM_ENTER_HERE_AT_PEER_END=0`.
+    #[test]
+    fn a_range_this_node_holds_is_entered_where_a_peers_range_stops() {
+        let local = NodeId([1; 32]);
+        let plan_with = |peer_loaded: bool| -> Vec<(u8, (u32, u32))> {
+            let mut me = cand(1, vec![(0, 21), (62, 64)], 0, 0.0, true, true, 56.0);
+            me.max_hostable_layers = Some(23);
+            me.max_hostable_layers_at_face_value = Some(23);
+            me.fresh_run_layers = Some(37);
+            me.cold_load_ms_per_layer = 10.0;
+            let mut card = cand(2, vec![(21, 63)], 126, 0.0, false, false, 45.0);
+            if peer_loaded {
+                card.held_ranges = vec![crate::inference::process_pool::HeldRange {
+                    range: (21, 63),
+                    releasable_layers: 0,
+                    serves_slices: false,
+                }];
+            }
+            card.cold_load_ms_per_layer = 10.0;
+            let mut far = cand(3, vec![(0, 64)], 307, 0.0, false, true, 19.0);
+            far.max_hostable_layers = Some(22);
+            far.max_hostable_layers_at_face_value = Some(22);
+            let mut cands = vec![me, card, far];
+            for c in &mut cands {
+                c.split_tokens_per_round = Some(2.1);
+                c.split_tokens_per_round_far_tail = Some(1.4);
+                c.split_tokens_per_round_far_head = Some(1.14);
+            }
+            route_shortest_path(
+                64,
+                &cands,
+                &local,
+                false,
+                false,
+                CapacityBound::Everyone,
+                Some(59),
+            )
+            .expect("routable")
+            .iter()
+            .map(|s| (s.node_id.0[0], s.layer_range))
+            .collect()
+        };
+        let ends_here = vec![(1, (0, 21)), (2, (21, 63)), (1, (63, 64))];
+        assert_eq!(plan_with(true), ends_here, "past what the peer has loaded");
+        assert_eq!(plan_with(false), ends_here, "past what it holds on disk");
     }
 
     /// FUTURE_WORK #504: a flowing split is re-cut to the leading layers its
