@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #642**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #643**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -3770,6 +3770,36 @@ the field, plus a failure class that separates "unreachable / no worker"
 holder-set) counter of the first class only, with hysteresis — never a continuous multiplier.
 
 ### Network and transport
+
+#### #642 — A far split's decode round waits 200-670 ms extra on some rounds: tail loss or queueing, unmeasured
+`P1` · split speed / transport · **OPEN** — 2026-12-20
+
+A decode round's network time (`DIAG: segment result received`, `link_ms` = elapsed less the peer's `served_ms`) is
+bimodal. To the Australian card (ping ~135 ms) most rounds take ~150 ms, but on 2026-12-20's 27B run 8 of 25 rounds took
+350-820 ms (mean 277 ms against a 38 ms compute — the round's largest term). Across this node's log (Australia,
+2026-11-14 → 12-20): 0-3% of rounds spike (> median + 150 ms) on most days, costing 1-12% of the mean link time;
+on bad days (11-18, 11-23, 12-18, 12-20) 9-14% spike and they are 28-42% of it. A decode message is 5-27 KB, 4-19
+packets, one in flight: a lost LAST packet has no later packet to trigger packet- or time-threshold detection and
+waits for QUIC's probe timeout (`srtt + max(4·rttvar, 1 ms) + max_ack_delay`, doubling — RFC 9002 § 6.2), which fits
++200-670 ms. The competing cause is queueing behind this node's own uploads (parts served to peers) on the same
+uplink. Separately, the Italian processors' rounds run ~140 ms over their ping on the MEDIAN (482 vs 342, 378 vs 233),
+not in spikes: `served_ms` starts at the decode, so a network loop late to read the forward on a computer whose
+processor runs every core counts as link (`network::manager::served_time`).
+
+**Plan.** (1) Measure: the vendored `libp2p-quic` muxer publishes its quinn `Connection::stats()` (`PathStats`:
+`lost_packets`, `rtt`, `cwnd`, `congestion_events`) from its own poll into a map keyed by remote address, removed on
+drop — values, never a handle (quinn 0.11.11 has no weak handle; a held clone would keep a dropped connection open);
+a spiking round logs the loss delta beside its `link_ms`. Rising `lost_packets` with the spikes = loss; rising `rtt`
+without loss during uploads = queueing. Ships in a release so peers log their own direction. (2) If loss: send the
+tail of a decode message again at ~1.1-1.5 RTT (QUIC drops duplicate STREAM data, so no second compute), or mark the
+burst's last packet `IMMEDIATE_ACK` (ack-frequency draft) with an earlier probe when nothing else is in flight — both
+a vendored `quinn-proto` patch, both ends ours. (3) If queueing: pause or pace this node's part uploads while a
+decode round is out (`UploadPacer` is already the one upload timeline). Not `time_threshold` tuning (no later packet
+to measure against) nor a LEDBAT controller first (quinn's `ControllerFactory::build` gets no peer identity).
+**Prior art**: RFC 8985 (RACK-TLP: probe at ~2·SRTT, not the RTO), RFC 9002 § 6.2 (PTO), draft-ietf-quic-ack-frequency
+(`IMMEDIATE_ACK` on the last packet before an idle period), Dean & Barroso, "The Tail at Scale" (hedged requests at
+~p95), RFC 6817 (LEDBAT, ≤ 100 ms added queueing for bulk); quinn `paths.rs` / `connection/mod.rs` (PTO as the RFC,
+no multiplier knob), `PathStats` (docs.rs quinn-proto 0.11).
 
 #### #620 — Every holder over the target gave its copy back at once, and the part was fetched again
 `P2` · auto-manage / storage · **BUILT on main 2026-12-17; its v0.3.353 field check found a second loop, fixed
