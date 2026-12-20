@@ -1407,7 +1407,15 @@ reading is wrong for the 35B**: this node's planner gave AU's card the run `[16,
 `0-16`, `15-19`, `32-39`), and AU advertised its disk FULL (`storage`: 145,133 of 146,360 MB held, limited
 by free disk: 21 models, two builds of Qwen3-30B-A3B and the 70B among them, none of the 35B). The planned run waits on AU's room ask (`prune::not_spare_for_room`, #534) against the
 models already there, not on the plan. So the first step is AU's room: which models its disk holds, and
-whether the 35B's run outranks them. The cluster count below still answers a swarm where the far copies
+whether the 35B's run outranks them. **Read 2026-12-20 ~03:20Z** (this node's `/api/admin/peers` and `/api/admin/models`): AU holds 21 models
+(the 70B, two builds of Qwen3-30B-A3B, Gemma 4 26B, the 27B's `[21,63)`, both 14Bs and a dozen small whole ones —
+Phi-4 mini never served there), advertises `spare_mb` 10,105 against `limit_mb` 146,720; this node's plan now
+gives AU's card only `10-12` of the 35B (`DIAG: card ranges planned`, `least=0` = layers on no CARD), where a
+20-layer run is ~10.5 GB. The 35B itself is complete (every part on 2-3 holders, `6871fc97` whole), so it runs;
+the question is only where its copies sit, and the swarm holds four 35B uploads under four ids
+(`qwen-qwen3.6-35b-a3b-q4-k-m`, `qwen3.6-35b-a3b-q4-k-m`, `qwen3.6-35b-a3b-ud-q4-k-m`, `ornith-1.5-35b-q4-k-m`),
+each a separate claim on the same disks. This node last asked the 35B on 12-17: by the use rule its run is
+not owed room yet. The cluster count below still answers a swarm where the far copies
 are cards.
 **Chosen design (merged)**: inside `card_ranges::plan_card_ranges`, count cover (`on_cards`, `shortfall`)
 over the card's own CLUSTER — machines near it by the gossiped network coordinates, with a dead band — and
