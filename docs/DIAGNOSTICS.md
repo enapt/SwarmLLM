@@ -3392,6 +3392,21 @@ previous request still counting as active.
 ⚠ **Streamed deltas count tokens only when each delta is one token** — speculation emits
 several per delta; pair it with `completion_tokens`.
 
+### This node's share of a split round, on the live node (2026-12-20)
+
+For a round longer than the far computer's time (`served_ms`) plus the link (`link_ms`) in `segment result received`.
+Swap a build of main onto the live node with `SWARMLLM_LOGGING_LEVEL=swarmllm=info,swarmllm::inference::model_worker=debug,swarmllm::inference::pipeline=debug,swarmllm::inference::split=debug`
+(filter directives, not `-v`: the network stays at INFO and the log stays readable; workers inherit it), ask a
+reply, and pair per request: the first segment's `worker forward received` → `answered` (`received_to_computed_ms`),
+the far round, the tail's, and the GAP from the tail's `answered` to the next first-segment `received`, which nothing
+logs inside. On the 27B (TH `[0,21)` → AU `[21,63)` → TH `[63,64)`, two 300-token replies): first segment 75-100 ms
+(16 card + 5 processor layers, ~8 ms a row more on the processor), Australia 39-42 ms, link 165-230 ms, tail
+11-17 ms, and the gap 9-81 ms median — the guess head drafting FRESH on the processor (`on_card=false` on its load
+line, `guess_ms` ~11-12 a step in `split guess head complete`) wherever its chain drafted ahead was not served
+(`served_ahead` of `rounds`: 32/67 and 15/48). What the round's bytes cost is the slope of `link_ms` over
+`activations_bytes` within one request: 0.55 ms a KB in one reply, 2.7 in the one before it on the same connection
+— on the slow one ~100 ms of every round was bytes (#650).
+
 ### Current baseline — 2026-08-29, v0.3.132-alpha
 
 (Dated 2026-08-29 and not re-taken since for the CPU rows. The GPU row predates CUDA-graph decode, on by

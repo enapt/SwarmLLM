@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #649**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #652**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -7124,6 +7124,25 @@ the measurement that can kill it), `docs/plans/split_speculation.md` (guess-and-
 `docs/plans/standing_ring.md` (#492: one reply faster than local on a short ring of cards — a concept with its
 kill ladder).
 
+#### #651 — A far run could return what it ADDED to the rows, not the rows: narrow decode rows without costing a learner
+`P2` · split speed / network · **OPEN** — 2026-12-20 · seen: #650's rig (5-bit decode rows cost the far-run stand-in 5% of its kept guesses)
+
+A far split's decode round carries ~5 KB a row each way at Q8_0; on the 27B (TH `[0,21)` → AU `[21,63)` → TH) the
+link's slope over a round's bytes was 0.55-2.7 ms a KB (2026-12-20 field profile, `docs/DIAGNOSTICS.md` § "This
+node's share of a split round"), ~25-100 ms of a ~400 ms round. #650 crossed decode rows at #647's 5 bits and measured
+why that alone does not pay: wherever a drafter LEARNS from the rows that crossed (`split::RunStandIn` fits Δ = the far
+run's output − its input over the kept positions), 5-bit noise is large next to Δ — which is small next to the rows —
+and enters twice: through the result, and through the forward carried along the far run's residual stream.
+**The idea**: a run whose answer goes back to the computer that sent its input returns Δ (`out − in` as it read it),
+rotated at 5 bits; the sender adds it to the rows it KEPT, exact. The error then scales with Δ, not with the stream,
+the forward's noise never reaches the residual, and a learner reads Δ near as sent. Stateless (unlike #205's
+token-to-token deltas): the sender already holds what it sent until the answer. Needs: a dtype tag or result trailer
+for "rows added", a feature bit gated at the SENDER, the coordinator keeping a pass's sent rows until its answer, and
+`activation_width_probe` grown to three segments (forward codec, return codec, Δ return) with Δ's own error measured
+beside the logits' KL — the kill criterion before anything is built. Prior art: none found for a run returning its own
+residual; CompactFusion (arXiv 2507.17511) sends step-to-step residuals in diffusion serving, Echo (arXiv 2610.14277)
+argues a hidden state has no temporal redundancy — both about time, not layers.
+
 #### #646 — A split with no guesser beside its first segment checks every copied run whole, whatever it keeps
 `P2` · split speed · **OPEN** — 2026-12-20 · seen: #645's A/B (copies kept ~0.1 a round on a prompt that repeats itself)
 
@@ -12445,7 +12464,20 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-20** (#641, #643, #644, #645, #647, #648, #649)
+**Closed 2026-12-20** (#641, #643, #644, #645, #647, #648, #649, #650)
+- #650 — `P2` · split speed / network — **Decode and check rows crossing at 5 bits like a prompt pass's: built,
+  measured, NOT shipped — CLOSED 2026-12-20, the day it was filed.** The 27B's field profile (TH → AU → TH,
+  `docs/DIAGNOSTICS.md` § "This node's share of a split round") put ~25-100 ms of a ~400 ms decode round on the bytes
+  (~38 KB each way at Q8_0). Built as #647's gate told what the bytes are (a decode step's rows narrowed both ways,
+  position cuts widening to Q8_0); rig ABBA in ONE binary (`split_rig.sh split`, network namespace, 200 ms round
+  trip, 4 Mbit/s, Llama-3.2-1B on the processor A → B → A, 200-token replies, A/B
+  `SWARMLLM_ROTATED_DECODE_ROWS=0`; 280 decode results narrowed per rotated arm, none in the control). Identical
+  replies where the stand-in kept as many guesses: 3.4-3.8% faster (a round 239 against 245 ms). A story: the far-run
+  stand-in kept 86-87 of ~240 guesses against 91, 113-114 rounds against 107, **3% slower** — it learns the far run's
+  Δ from the rows that crossed, and 5-bit noise is large next to Δ. #647's prompt rows do NOT do this (same rig, 1,880-
+  token prompts, decode Q8_0 in both arms, A/B `SWARMLLM_ROTATED_ROWS=0`: replies identical, kept 121 against 118-120,
+  decode 1-3% faster): thousands of prompt rows average the noise a handful of decode rows a round do not. Reverted;
+  the design that would remove the trade is #651.
 - #649 — `P2` · split speed — **Every prompt pass of a split waited one round trip for its peers' room answer
   before any segment ran — now asked beside this node's own first segment — CLOSED 2026-12-20, the day it was
   filed.** Field: 138-140 ms to Australia a turn (~241 ms mean over 1,190 asks), on every turn of a split, not only
