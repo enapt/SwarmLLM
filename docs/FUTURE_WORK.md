@@ -8941,6 +8941,21 @@ tokens, `~/swarmllm-gate/n1220/ends/ab1`): 4 pieces, first word **16.9 / 17.4 s 
 whole (−19%), replies word for word the same. What is left on this route is this node's processor share and
 the link, read in turn inside each piece.
 
+**More pieces out to a far peer — built and DROPPED after measuring (2026-12-20).** With two out, the 27B's
+AU answered its first piece in 2.4 s of which it worked 0.63 s, so a window sized as that round trip over the
+peer's work (a bandwidth-delay product counted in pieces, between 2 and 6) looked like it would keep the link
+busy. Measured (`~/swarmllm-gate/n1220/ends/ab2`, one CUDA build, `SWARMLLM_PROMPT_PIECE_WINDOW=2` the
+control, ABBA; the plan that hour was TH→AU→IT): first word **20.4 / 19.2 s against 17.2 / 16.9 s** with two
+out, the pass 17.3 / 18.2 s against 16.2 / 15.9 s. The round trip was SENDING time, not distance: a 2.8 MB
+piece at ~3 MB/s against a 125 ms ping, so the link's bandwidth-delay product is a sixth of a piece and two
+already cover it. More pieces out only shared this node's uplink between them, and the piece the next segment
+waits for arrived later. Prior art read: TCP's window, llama.cpp's `LLAMA_SCHED_MAX_COPIES` (4, one machine's
+cards). What binds a link-bound pass is the BYTES through this node's link: a kept pass is relayed here at
+every boundary (33 MB for 2,061 tokens on TH→AU→IT where a chain would cross this link with 11). Fewer bytes
+without loss is ~9% at most (`faster_than_local.md` § 7.4), and a forward sealed for its peer (encryption is
+on by default) is sealed BEFORE the codec's zstd, which cannot shrink ciphertext — the answers, not sealed
+there, keep theirs: ~1 MB of the 22 MB such a pass moves, not worth a wire change on its own.
+
 During the prompt pass — 94% of a long request's cost — only one machine of N works at a
 time, so the ceiling is ~2-2.8× on long prompts. *(The original design — compute each chunk
 on arrival instead of reassembling the whole forward, behind a feature bit — is what shipped in
