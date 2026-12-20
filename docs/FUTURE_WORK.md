@@ -7151,22 +7151,6 @@ beside the logits' KL — the kill criterion before anything is built. Prior art
 residual; CompactFusion (arXiv 2507.17511) sends step-to-step residuals in diffusion serving, Echo (arXiv 2610.14277)
 argues a hidden state has no temporal redundancy — both about time, not layers.
 
-#### #646 — A split with no guesser beside its first segment checks every copied run whole, whatever it keeps
-`P2` · split speed · **OPEN** — 2026-12-20 · seen: #645's A/B (copies kept ~0.1 a round on a prompt that repeats itself)
-
-#645 weighs a split's copied runs only where a block drafter or a guess head sits beside the first segment
-(`SplitBlockDrafter::weigh_copies`, which owns the step and the checks' line). Every other split — any model without a
-guess head in its file, or whose drafter was refused — still checks each run of up to `ngram_num_pred_tokens` (10)
-copies, found on a two-token match, however few the reply keeps. Where a check of 11 positions costs about one (cards,
-a short link) that loses little; where a segment checks on a PROCESSOR or a recurrent layer rolls back the rows it
-refused, each wide check of copies that miss costs several plain steps. Next: time the plain step and the checks in the
-n-gram loop itself (as `SplitBlockDrafter` does) so `CopiedRuns`' acceptance prices the copies' count with
-`dsd_controller::rated_beside_a_step_per_guess` in every split, none an answer; measure first on a split with a
-processor segment and no head (an 8B across this node and a peer's processor), ABBA in one binary.
-Prior art: SmartSpec's γ = 0 (`docs/invariants/scheduling.md` § "Speculation that does not pay steps aside"); a copy's
-acceptance read from its match's length (SuffixDecoding's α·p, already `ngram_lookup::copied_lead`) is the next
-refinement if one α per source is not enough.
-
 #### #497 — A flowing chain's middle hops tell the coordinator nothing about their own time
 `P3` · network · **OPEN** — 2026-11-23 · seen: reading the 27B all-card chain's plan (here + AU + BE + US) before its next run
 
@@ -12472,7 +12456,21 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-20** (#641, #643, #644, #645, #647, #648, #649, #650, #652, #653)
+**Closed 2026-12-20** (#641, #643, #644, #645, #646, #647, #648, #649, #650, #652, #653)
+- #646 — `P2` · split speed — **A split with no guesser beside its first segment checks a copied run only as far as
+  it pays — CLOSED 2026-12-20, the day it was filed.** #645 weighed a split's copies only where a block drafter or a
+  guess head sat beside the first segment; every other split (a model with no head in its file, a drafter refused)
+  still checked each run of up to 10 copies whole, found on a two-token match, however few the reply kept. Now the
+  n-gram loop times every split's one-token round and records every check on its line, and
+  `block_draft::copies_alone` checks as many copies as write fastest beside that step (the one price,
+  `block_draft::copies_priced`, shared with `SplitBlockDrafter::weigh_copies`), none an answer — a run set aside is
+  judged by the reply (`CopiedRuns`), so the copies come back when the reply turns to quoting. Untimed, the run goes
+  whole. Rig (processor nodes, 4 Mbit/s, 200 ms, ABBA, one binary): Llama-3.1-8B decode 1.2% and 3.0% faster on two
+  replies over a 1,550-token document; Llama-3.2-1B with far-run guesses 4.2% faster on a list copying its own lines;
+  level on the 1B's prose, where a check of 11 costs ~1.3 steps and the rule keeps checking. A/B
+  `SWARMLLM_SPLIT_COPIES=first`. Prior art: vLLM's n-gram proposer and llama.cpp's prompt lookup check a fixed count
+  on every match; SmartSpec (arXiv 2406.14066) prices the count by goodput, zero included. Evidence:
+  `docs/invariants/scheduling.md` § "Speculation that does not pay steps aside" (the bullet after #645's).
 - #652 — `P2` · split speed / network — **A reply's checks cross at 5 bits where no far-run stand-in learns from
   them — CLOSED 2026-12-20, the day it was filed.** #650 had dropped 5-bit decode rows everywhere because
   `ngram_only_spec::FarRunGuesses` fits the far run's small change to the rows and loses guesses to the noise; it

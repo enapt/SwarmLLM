@@ -8826,6 +8826,18 @@ From the rules file (moved 2026-11-29):
   11.7/11.5 against 12.8/12.4 — copies still took 22-34 rounds there. Before, a two-token match was found in nearly every
   round of a prompt that repeats itself: 172-203 rounds checked copies and kept ~0.1 a round, the head (4.2 tokens a
   round) asked in 2. `copies_set_aside`, `copies_judged`, `copies_judged_kept` on `ngram-only: complete` show it firing.
+- **With no guesser beside its first segment, a split's copied run is priced against its own one-token round**
+  (`block_draft::copies_alone`, FUTURE_WORK #646, 2026-12-20): the loop times every split's plain step
+  (`plain_step_ms`) and records every check on its line, where it used to only with a guesser; the one price of copies
+  (`block_draft::copies_priced`) is shared with `weigh_copies`, none an answer, a run set aside judged by the reply.
+  Untimed, the run goes whole, as before. Rig (`~/swarmllm-gate/n1220/cop646/`, processor nodes, 4 Mbit/s, 200 ms,
+  A → B → A, ABBA vs `SWARMLLM_SPLIT_COPIES=first`, one binary, decode ms per reply): Llama-3.1-8B (line 317 ms + 21 a
+  position, step 338 — a check of 11 ≈ 1.6 steps) a story over a 1,550-token document 68.2/68.2 s against 69.0/69.0
+  (5-10 runs set aside), an explanation 65.4/65.5 against 67.4/67.4 (the same 52 copy rounds, fewer refused copies
+  read); Llama-3.2-1B with far-run guesses on, a list copying its own lines 45.3/45.3 s against 47.3/47.3; on the 1B
+  with far-run guesses off (an 11-row check ≈ 1.3 steps) the prose replies were level within noise and copies were
+  set aside in one reply of four — where a check costs about a step, it checks. Logged: `plain_step_ms`, `check_fit`,
+  `copies_set_aside`, `copies_weighed` (now every split).
 - **A split's guess head may guess up to 8 a round** (`block_draft::SPLIT_HEAD_MOST_GUESSES`, FUTURE_WORK #648,
   2026-12-20); one computer's loop keeps 4 (`HEAD_MOST_GUESSES`), where a round is priced by one α that cannot see the
   deeper guesses kept less often. The split's head is priced by each depth's own survival (`DepthAcceptance`) and its

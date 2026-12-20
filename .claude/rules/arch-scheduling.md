@@ -189,9 +189,9 @@ State scoped to one attempt (e.g. `engine_drafter::draft_key`) is keyed by the a
 
 ## Speculation that does not pay steps aside — γ = 0 is an answer
 
-**`dsd_controller::best_gamma_for_check` may choose zero guesses**; a new speculating path needs a way to stop guessing, and every check cost goes through `CheckCost::record`. A/B `SWARMLLM_LOCAL_GUESS_GAMMA=fixed`. A split's copies go first only while faster than its guessers (`SplitBlockDrafter::weigh_copies`; A/B `SWARMLLM_SPLIT_COPIES=first`).
+**`dsd_controller::best_gamma_for_check` may choose zero guesses**; a new speculating path needs a way to stop guessing, and every check cost goes through `CheckCost::record`. A/B `…_LOCAL_GUESS_GAMMA=fixed`. A split's copies are checked as far as they beat its guessers, or its step with none (`block_draft::copies_priced`, #646; A/B `…_SPLIT_COPIES=first`).
 
-→ `docs/invariants/scheduling.md` § "Speculation that does not pay steps aside — γ = 0 is an answer (2026-09-29)"
+→ `docs/invariants/scheduling.md` § "Speculation that does not pay steps aside…"
 
 ## A failed request hands back the work it had already done
 

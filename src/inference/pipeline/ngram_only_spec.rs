@@ -884,6 +884,10 @@ impl PipelineExecutor {
         // and judged by the reply on the rounds they are set aside
         // (`block_draft::CopiedRuns`).
         let mut copied = super::block_draft::CopiedRuns::new();
+        // This reply's one-token rounds, timed in every split: what a check
+        // of copies is weighed against where no guesser sits beside the first
+        // segment (`block_draft::copies_alone`, #646).
+        let mut plain_step_ms = crate::inference::dsd_controller::RecentMedian::default();
 
         while finish_reason.is_empty() && (generated.len() as u32) < max_tokens {
             if self.request.is_cancelled() {
@@ -951,28 +955,37 @@ impl PipelineExecutor {
                 }
             }
             // A copied run goes first only while it writes faster than the
-            // guessers beside the first segment, and only as many of it as
-            // pay (`SplitBlockDrafter::weigh_copies`); one set aside is judged
+            // guessers beside the first segment (`SplitBlockDrafter::weigh_copies`)
+            // or, with none, than a one-token round (`block_draft::copies_alone`,
+            // #646) — and only as many of it as pay; one set aside is judged
             // by the reply.
-            let looked_up = match block.as_ref() {
-                Some(b)
-                    if guessed.is_empty()
-                        && !looked_up.is_empty()
-                        && super::block_draft::copies_weighed() =>
-                {
-                    match b.weigh_copies(copied.alpha(looked_up_from), looked_up.len() as u32) {
-                        super::block_draft::Copies::Check(count) => {
-                            let mut run = looked_up;
-                            run.truncate(count as usize);
-                            run
-                        }
-                        super::block_draft::Copies::SetAside => {
-                            copied.set_aside(generated.len(), &looked_up, looked_up_from);
-                            Vec::new()
-                        }
+            let looked_up = if guessed.is_empty()
+                && !looked_up.is_empty()
+                && super::block_draft::copies_weighed()
+            {
+                let (alpha, run) = (copied.alpha(looked_up_from), looked_up.len() as u32);
+                let copies = match block.as_ref() {
+                    Some(b) => b.weigh_copies(alpha, run),
+                    None => super::block_draft::copies_alone(
+                        alpha,
+                        run,
+                        plain_step_ms.median(),
+                        &check_cost,
+                    ),
+                };
+                match copies {
+                    super::block_draft::Copies::Check(count) => {
+                        let mut run = looked_up;
+                        run.truncate(count as usize);
+                        run
+                    }
+                    super::block_draft::Copies::SetAside => {
+                        copied.set_aside(generated.len(), &looked_up, looked_up_from);
+                        Vec::new()
                     }
                 }
-                _ => looked_up,
+            } else {
+                looked_up
             };
             let from_earlier = !looked_up.is_empty()
                 && looked_up_from == crate::inference::ngram_lookup::NgramHitSource::EarlierReply;
@@ -1138,11 +1151,11 @@ impl PipelineExecutor {
                 if let Some(b) = block.as_mut() {
                     b.record_step(step_ms);
                 }
-                if guess_slot.is_some() || far_run.is_some() || block.is_some() {
-                    check_cost.record(1, step_ms);
-                    guess_gamma =
-                        choose_guess_gamma(&guess_acceptance, &check_cost, guess_gamma, cfg);
-                }
+                // Every split's checks are timed: copies are priced by them
+                // with no guesser too (#646).
+                plain_step_ms.record(step_ms);
+                check_cost.record(1, step_ms);
+                guess_gamma = choose_guess_gamma(&guess_acceptance, &check_cost, guess_gamma, cfg);
                 if let Some(g) = far_run.as_mut() {
                     g.choose_gamma(&check_cost, cfg);
                 }
@@ -1373,10 +1386,8 @@ impl PipelineExecutor {
             if let Some(b) = block.as_mut() {
                 b.record_check(verify_tokens.len() as u32, check_ms);
             }
-            if guess_slot.is_some() || far_run.is_some() || block.is_some() {
-                check_cost.record(verify_tokens.len() as u32, check_ms);
-                guess_gamma = choose_guess_gamma(&guess_acceptance, &check_cost, guess_gamma, cfg);
-            }
+            check_cost.record(verify_tokens.len() as u32, check_ms);
+            guess_gamma = choose_guess_gamma(&guess_acceptance, &check_cost, guess_gamma, cfg);
             if let Some(g) = far_run.as_mut() {
                 g.choose_gamma(&check_cost, cfg);
             }
@@ -1516,7 +1527,8 @@ impl PipelineExecutor {
             block_judged_kept = block.as_ref().map_or(0, |b| b.shadow_kept),
             block_set_aside_at = ?block.as_ref().and_then(|b| b.set_aside_at),
             split_head = head_planned,
-            copies_weighed = (block_planned || head_planned) && super::block_draft::copies_weighed(),
+            copies_weighed = super::block_draft::copies_weighed(),
+            plain_step_ms = ?plain_step_ms.median().map(f64::round),
             copies_set_aside = copied.rounds_set_aside,
             copies_judged = copied.judged,
             copies_judged_kept = copied.judged_kept,

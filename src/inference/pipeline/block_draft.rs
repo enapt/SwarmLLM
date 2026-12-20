@@ -526,6 +526,18 @@ pub(super) enum Copies {
     SetAside,
 }
 
+impl Copies {
+    /// The count [`copies_priced`] chose for a run of `run`: none sets it
+    /// aside; unpriced, it goes whole.
+    fn as_priced(priced: Option<(u32, f64)>, run: u32) -> Self {
+        match priced.map(|(count, _)| count) {
+            Some(0) => Self::SetAside,
+            Some(count) => Self::Check(count),
+            None => Self::Check(run),
+        }
+    }
+}
+
 /// What copied guesses keep in this reply, by where they were copied from,
 /// and the run set aside last, judged by the reply's next tokens. A copy
 /// costs nothing to draft, so the reply says what a check would have kept: a
@@ -614,6 +626,53 @@ impl CopiedRuns {
             self.shadow = None;
         }
     }
+}
+
+/// How many of a copied run of `run` guesses, from a source keeping
+/// `copies_alpha` of them, write fastest beside a one-token round of `step`
+/// ms over the checks' route and the line `check` fitted, and that rate — a
+/// copy costs nothing to draft, and none is an answer
+/// (`dsd_controller::rated_beside_a_step_per_guess`). `None` until a step and
+/// a check are timed. The one price of copies, with a guesser beside the
+/// first segment ([`SplitBlockDrafter::weigh_copies`]) or none
+/// ([`copies_alone`]).
+fn copies_priced(
+    copies_alpha: f64,
+    run: u32,
+    step: Option<f64>,
+    check: &crate::inference::dsd_controller::CheckCost,
+) -> Option<(u32, f64)> {
+    use crate::inference::dsd_controller::{
+        expected_tokens_per_round, rated_beside_a_step_per_guess, Step,
+    };
+    rated_beside_a_step_per_guess(
+        |g| expected_tokens_per_round(copies_alpha, g),
+        Some(Step::OverTheChecksRoute(step?)),
+        check,
+        run,
+        0.0,
+    )
+}
+
+/// What a round of a split with no guesser beside its first segment does with
+/// a copied run (#646): as many checked as write fastest beside the reply's
+/// own one-token round, none an answer — then the run is set aside and judged
+/// by the reply ([`CopiedRuns::set_aside`]), so the copies come back once the
+/// reply turns to copying. Until a step and a check are timed, the run goes
+/// whole, as every split's did before 2026-12-20.
+///
+/// Prior art: vLLM's n-gram proposer and llama.cpp's prompt lookup check a
+/// fixed count on every match (`num_speculative_tokens`, `--draft-max`);
+/// SuffixDecoding (arXiv 2411.04975) sizes a run by how often its match
+/// recurs; SmartSpec (arXiv 2406.14066) prices the count by goodput, zero
+/// included — taken here, as a split with a guesser already does (#645).
+pub(super) fn copies_alone(
+    copies_alpha: f64,
+    run: u32,
+    step: Option<f64>,
+    check: &crate::inference::dsd_controller::CheckCost,
+) -> Copies {
+    Copies::as_priced(copies_priced(copies_alpha, run, step, check), run)
 }
 
 /// Which guesser beside the split's first segment a round asks.
@@ -1340,20 +1399,9 @@ impl SplitBlockDrafter {
     /// copies and kept ~0.1 a round, while the file's guess head, asked only
     /// where nothing was copied, kept 2.8 of 3.4 (FUTURE_WORK #645).
     pub(super) fn weigh_copies(&self, copies_alpha: f64, run: u32) -> Copies {
-        use crate::inference::dsd_controller::{
-            expected_tokens_per_round, rated_beside_a_step_per_guess, Step,
-        };
         let guessers = || self.block.iter().chain(self.head.iter());
         let step = self.step_ms.median();
-        let copies = step.and_then(|step| {
-            rated_beside_a_step_per_guess(
-                |g| expected_tokens_per_round(copies_alpha, g),
-                Some(Step::OverTheChecksRoute(step)),
-                &self.check,
-                run,
-                0.0,
-            )
-        });
+        let copies = copies_priced(copies_alpha, run, step, &self.check);
         let fastest_guesser = step.and_then(|step| {
             guessers()
                 .filter_map(|g| g.priced(g.most, step, &self.check))
@@ -1364,11 +1412,10 @@ impl SplitBlockDrafter {
             (Some((_, copies_rate)), Some(rate)) => rate > copies_rate,
             _ => guessers().any(|g| g.acceptance.alpha() > copies_alpha),
         };
-        match copies.map(|(count, _)| count) {
-            _ if guesser_faster => Copies::SetAside,
-            Some(0) => Copies::SetAside,
-            Some(count) => Copies::Check(count),
-            None => Copies::Check(run),
+        if guesser_faster {
+            Copies::SetAside
+        } else {
+            Copies::as_priced(copies, run)
         }
     }
 
@@ -2106,6 +2153,46 @@ mod tests {
         assert_eq!(b.weigh_copies(copied.alpha(prompt), 10), Copies::Check(10));
         copied.record(prompt, 0, 10);
         assert_eq!(b.weigh_copies(copied.alpha(prompt), 10), Copies::SetAside);
+    }
+
+    /// With no guesser beside the first segment (#646), copies are priced
+    /// against the reply's own one-token round: where a check of eleven reads
+    /// as several steps (a processor segment) copies kept seldom are set
+    /// aside and copies kept nearly always still go; where a check costs about
+    /// a step (a card past a round trip) copies kept a third of the time go;
+    /// untimed, the run goes whole.
+    #[test]
+    fn with_no_guesser_copies_are_checked_only_as_far_as_they_pay() {
+        use crate::inference::dsd_controller::CheckCost;
+        let line = |step: f64, per_position: f64| {
+            let mut check = CheckCost::for_a_plan(CheckReach::Peer {
+                round_trip_ms: Some(130),
+            });
+            check.record(1, step);
+            for rows in [11u32, 6, 11, 4, 11] {
+                check.record(rows, step + per_position * f64::from(rows - 1));
+            }
+            check
+        };
+        let processor = line(300.0, 120.0);
+        assert_eq!(
+            copies_alone(0.7, 10, None, &processor),
+            Copies::Check(10),
+            "untimed"
+        );
+        assert_eq!(
+            copies_alone(0.07, 10, Some(300.0), &processor),
+            Copies::SetAside
+        );
+        assert!(matches!(
+            copies_alone(0.97, 10, Some(300.0), &processor),
+            Copies::Check(n) if n >= 1
+        ));
+        let card = line(260.0, 1.0);
+        assert!(matches!(
+            copies_alone(0.3, 10, Some(260.0), &card),
+            Copies::Check(n) if n >= 1
+        ));
     }
 
     /// A run set aside is judged once the reply wrote all of it or left it,
