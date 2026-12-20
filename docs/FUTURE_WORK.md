@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #643**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #645**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -3771,6 +3771,19 @@ holder-set) counter of the first class only, with hysteresis — never a continu
 
 ### Network and transport
 
+#### #644 — A split's FIRST conversation after this node starts resumes its second turn from 0
+`P2` · split speed / prompt cache · **OPEN** — 2026-12-20
+
+In #643's A/B (27B TH `[0,21)` → AU `[21,63)` → TH `[63,64)`, fresh node an arm), the second conversation's second turn
+resumed at 2,048 (first word 3.4 s), but the FIRST conversation's resumed at 0 (11.4-13.2 s) in both arms that kept no reply,
+though both of this node's segments logged storing 2,048 positions and restored them on the second conversation. Only the
+first conversation after a start tried the block drafter and met its refusal (`a guesser beside the first segment stopped for
+this reply`), and only it shows `fallback_rounds=1` — in every arm. Nothing at `info` says which segment's belief was 0:
+a coordinator believes nothing of a segment whose prompt-pass answer is 0 (`note_stored_keys`), and Australia's answer is
+not logged. In one arm Australia also reloaded its range between the turns (`layers_from="disk_first"`), in the other not.
+**Next**: log each segment's answered `prompt_blocks_stored` with the pass (a DIAG beside `a split prompt pass keeping its
+prompt`), run one fresh-node pair, then fix where it points. A node restarts rarely in use, but every update restarts it.
+
 #### #642 — A far split's decode round waits 200-670 ms extra on some rounds: tail loss or queueing, unmeasured
 `P1` · split speed / transport · **OPEN** — 2026-12-20
 
@@ -3786,7 +3799,7 @@ uplink. Separately, the Italian processors' rounds run ~140 ms over their ping o
 not in spikes: `served_ms` starts at the decode, so a network loop late to read the forward on a computer whose
 processor runs every core counts as link (`network::manager::served_time`).
 
-**Plan.** (1) **BUILT 2026-12-20** (`network::quic_loss`, `libp2p::quic::path_snapshots`; field reading pending) — measure: the vendored `libp2p-quic` muxer publishes its quinn `Connection::stats()` (`PathStats`:
+**Plan.** (1) **BUILT 2026-12-20** (`network::quic_loss`, `libp2p::quic::path_snapshots`; first field reading below) — measure: the vendored `libp2p-quic` muxer publishes its quinn `Connection::stats()` (`PathStats`:
 `lost_packets`, `rtt`, `cwnd`, `congestion_events`) from its own poll into a map keyed by remote address, removed on
 drop — values, never a handle (quinn 0.11.11 has no weak handle; a held clone would keep a dropped connection open);
 as built, each connection that lost packets in a 10 s window logs `DIAG: a QUIC connection lost packets in the last
@@ -3801,6 +3814,17 @@ to measure against) nor a LEDBAT controller first (quinn's `ControllerFactory::b
 (`IMMEDIATE_ACK` on the last packet before an idle period), Dean & Barroso, "The Tail at Scale" (hedged requests at
 ~p95), RFC 6817 (LEDBAT, ≤ 100 ms added queueing for bulk); quinn `paths.rs` / `connection/mod.rs` (PTO as the RFC,
 no multiplier knob), `PathStats` (docs.rs quinn-proto 0.11).
+
+**First field reading (2026-12-20 04:34-04:42Z, CUDA build of `216bafd86` on the live node, 27B TH `[0,21)` → AU `[21,63)` →
+TH `[63,64)`, three conversations of two turns, 300-token replies; `~/swarmllm-gate/n1220/loss/`).** 769 decode rounds to
+Australia, link median 151 ms, NO spike (none over median + 150 ms): the spikes did not come back that hour. This node's
+direction lost packets only during the six prompt passes — nine 10 s windows, 40,453 of 130,884 packets lost (31%; 10-56% a
+window), rtt 133-162 ms, BBR's window 7-28 MB — and none in decode time. So (a) a decode spike needs a reading on a bad hour,
+and Australia's direction only once it runs a release with the log; (b) a new question: a prompt pass's pieces (2.8 MB, 1.8-3 s
+each) are sent at a rate the path drops a third of — quinn's `bbr` is quiche's `bbr_sender.cc`, BBR v1, whose
+`on_congestion_event` only adds up the lost bytes (BBRv2/v3 added a loss bound), so a
+policed or shallow-buffered uplink is overdriven and every lost packet is sent twice. Whether that costs the pass time is
+the next A/B: `SWARMLLM_QUIC_CC=cubic` against BBR, a 27B first turn's `pipeline_ms`, one binary.
 
 #### #620 — Every holder over the target gave its copy back at once, and the part was fetched again
 `P2` · auto-manage / storage · **BUILT on main 2026-12-17; its v0.3.353 field check found a second loop, fixed
@@ -12412,7 +12436,17 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-20** (#641)
+**Closed 2026-12-20** (#641, #643)
+- #643 — `P1` · split speed / prompt cache — **A split of a recurrent model (Qwen 3.5/3.8) read its whole prompt again on the
+  second turn after any reply past a block — CLOSED 2026-12-20, the day it was filed.** The finished reply was kept on the
+  segments (#433 (3)); a segment holding a recurrent layer keeps nothing short of its pass's save point, while this node's one-layer
+  attention tail `[63,64)` (#641) kept it all and its chain then stood in place of the prompt's, so the second turn found no chain
+  every segment held whole and resumed at 0. Now a reply is kept only where chains meet by any opening
+  (`split_prompt_cache::keeps_the_reply`). One CUDA binary, ABBA on the live node, 27B TH → AU → TH: the second turn's first word
+  in 3.3-3.4 s and the turn in 7.1 s (resumed at 2,048) against 11.2-11.6 s and 15-16 s with the keep (`SWARMLLM_KEEP_REPLY=always`,
+  resumed at 0). Prior art: vLLM's hybrid KV cache manager — a request's cached prefix is the intersection of every cache group's
+  hit. → `docs/invariants/network.md` § "A split keeps its conversation's prompt between turns" (**Not for a model whose chains
+  meet only whole**).
 - #641 — `P2` · split speed — **A split that starts here sent its last layer to a far processor once a peer's range grew past
   where this node's tail begins — CLOSED 2026-12-20, the day it was filed.** Qwen3.8-27B from the live node: the Australian card's
   loaded range grew from `[21,62)` to `[21,63)`, so this node's `[62,64)`, offered whole (partial ranges off), met nobody, and the

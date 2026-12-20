@@ -112,7 +112,7 @@ Streaming rr sends MUST set `SendDirectMessage.delivery_request_id` for the `RR_
 
 ## A split keeps its conversation's prompt between turns (2026-10-09, #10; reply: #433 (3))
 
-**`pipeline::split_prompt_cache`** decides, only if EVERY segment advertises `features::SPLIT_PROMPT_CACHE`; trailers `0x0D` (AAD-bound), `0x09`. A reply's end sends `KeepReply` for the cancel (`KEEPS_REPLY`, owner-checked; cut at `known_conversation`). A/B `…_SPLIT_PROMPT_CACHE=0`, `SWARMLLM_KEEP_REPLY=0`.
+**`pipeline::split_prompt_cache`** decides, only if EVERY segment advertises `features::SPLIT_PROMPT_CACHE`; trailers `0x0D` (AAD-bound), `0x09`. A reply's end sends `KeepReply` for the cancel (`KEEPS_REPLY`, owner-checked), not for a recurrent model (#643). A/B `…_SPLIT_PROMPT_CACHE=0`, `…_KEEP_REPLY=0|always`.
 
 → `docs/invariants/network.md` § "A split keeps its conversation's prompt between turns"
 
@@ -354,7 +354,7 @@ Read `SharedState::metered_hold_now`; relaying: **`relay_forwarding_enabled`** (
 
 ## A part is asked of the holder with the most upload to spare for it (2026-11-29, #517)
 
-**`SharedState::select_best_allowed_peer`** ranks by upload to spare (`part_upload_mbps` ≤ `part_source_share_kbps`, shared among what each sends us), then nearness; mid-part `faster_part_source` moves (#517 C); a newcomer takes the origin below 50 Mbit/s (`origin_before_peers`). A/B `SWARMLLM_SPREAD_PART_SOURCES=0`, `…_NEWCOMER_ORIGIN_FIRST=0`, `…_PART_RATE_SWITCH=0`.
+**`SharedState::select_best_allowed_peer`** ranks by upload to spare (`part_upload_mbps` ≤ `part_source_share_kbps`, shared by its sends to us), then nearness; mid-part `faster_part_source` moves (#517 C); a newcomer takes the origin below 50 Mbit/s (`origin_before_peers`). A/B `SWARMLLM_SPREAD_PART_SOURCES=0`, `…_NEWCOMER_ORIGIN_FIRST=0`, `…_PART_RATE_SWITCH=0`.
 
 → `docs/invariants/network.md` § "A part is asked of the holder with the most upload to spare for it"
 

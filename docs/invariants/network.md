@@ -7215,6 +7215,22 @@ length, never the reply's.
   128 positions past the prompt the turn before held (`SWARMLLM_KEEP_REPLY=0`: 0), A and B each kept 4 replies (turn 1's
   short reply added no whole block), turns 2-5 took 6.4 / 6.9 / 7.2 / 7.3 s against 6.5 / 7.8 / 9.1 / 9.2 s — the gap
   grows with the conversation — and all five replies were identical between the arms.
+- **Not for a model whose chains meet only whole** (#643, 2026-12-20; `split_prompt_cache::keeps_the_reply`). A
+  segment holding a recurrent layer stores a chain only at its pass's save point (`PrefixCache::plan_chain_insert`
+  answers 0 for a state short of its own position), so it keeps nothing of a reply, and the next turn resumes only at a
+  chain EVERY segment holds whole (`ChainMatch::Whole`, `resume_at`). A segment of attention layers alone — the one-layer
+  tail `[63,64)` #641 made common — kept the reply, and its belief (and its entry) then held the reply's chain in place of
+  the prompt's: no common chain, the second turn read its whole prompt again (Qwen3.8-27B TH → AU → TH, 300-token
+  replies: `resumed_from=0` on all three second turns, 10-11 s to the first word; the 12-20 #641 A/B's 40-token replies
+  added no block, so it resumed at 1,984). vLLM's hybrid KV cache manager states the rule: a request's cached prefix is
+  the intersection of every cache group's hit. A/B `SWARMLLM_KEEP_REPLY=always` (the keep as before); `0` keeps no reply
+  on any model.
+  **Measured 2026-12-20** (CUDA build of the fix, live node, ABBA, fresh node an arm, plan TH `[0,21)` → AU `[21,63)` → TH
+  `[63,64)` in every arm, two conversations an arm of a 300-token reply then a one-sentence question; `~/swarmllm-gate/n1220/keep/`):
+  with the keep (`always`) all four second turns resumed at 0 — first word 11.2-11.6 s, the turn 15.1-16.4 s, the tail kept 36
+  blocks and `[0,21)` 0 each time; without it the second conversation's second turn resumed at 2,048 (both local segments
+  restored 2,048 positions) — first word 3.43 / 3.34 s, the turn 7.15 / 7.11 s. The FIRST conversation after each start resumed at
+  0 in both arms without the keep too: a second contributor, open as FUTURE_WORK #644.
 
 ## A split reads its prompt in pieces, every machine at once (2026-10-10, FUTURE_WORK #171)
 

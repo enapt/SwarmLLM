@@ -375,12 +375,47 @@ pub(super) fn may_keep_the_prompt(
     sequence_num == 0 && !vision && !pre_embedded && segments >= 2 && !tensor_parallel
 }
 
-/// `SWARMLLM_KEEP_REPLY=0` releases a split's segments at a reply's end as
-/// before, keeping only the prompt (the A/B arm of FUTURE_WORK #433 (3)); the
-/// same switch the single-computer path reads. Read once.
-fn reply_keeping_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SWARMLLM_KEEP_REPLY").as_deref() != Ok("0"))
+/// What `SWARMLLM_KEEP_REPLY` says of a split's finished reply: `0` releases
+/// the segments at its end as before, keeping only the prompt (the A/B arm of
+/// FUTURE_WORK #433 (3)), the same switch the single-computer path reads;
+/// `always` keeps it on a model whose chains meet only whole too, as before
+/// #643 (the A/B arm of [`keeps_the_reply`]). Read once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplyKeeping {
+    Off,
+    WhereItCanBeResumed,
+    Always,
+}
+
+fn reply_keeping() -> ReplyKeeping {
+    static SETTING: OnceLock<ReplyKeeping> = OnceLock::new();
+    *SETTING.get_or_init(|| match std::env::var("SWARMLLM_KEEP_REPLY").as_deref() {
+        Ok("0") => ReplyKeeping::Off,
+        Ok("always") => ReplyKeeping::Always,
+        _ => ReplyKeeping::WhereItCanBeResumed,
+    })
+}
+
+/// Is a finished reply's conversation kept on the segments of a split whose
+/// stored chains are met as `matching` says? Not where they are met only
+/// WHOLE (#643): a segment holding a recurrent layer stores a chain only at
+/// its pass's save point (`PrefixCache::plan_chain_insert` keeps no state
+/// short of its own position), so it keeps nothing of a reply and no kept
+/// reply is ever a chain every segment holds — while a segment of attention
+/// layers alone keeps it, and the reply's chain then stands in place of the
+/// prompt's, the one chain all of them held ([`note_stored_keys`] keeps the
+/// newest of a growing conversation). The next turn found no common chain and
+/// read its whole prompt again: a 27B split ending in this node's one-layer
+/// tail (#641) took 11 s to a second turn's first token where 2 s would do.
+/// vLLM's hybrid KV cache manager has the same rule: a request's cached
+/// prefix is the intersection of every cache group's hit, and a recurrent
+/// layer's ends where its state was saved.
+fn keeps_the_reply(setting: ReplyKeeping, matching: ChainMatch) -> bool {
+    match setting {
+        ReplyKeeping::Off => false,
+        ReplyKeeping::Always => true,
+        ReplyKeeping::WhereItCanBeResumed => matching == ChainMatch::Prefix,
+    }
 }
 
 /// A finished reply's conversation to keep on the segments of the plan as it
@@ -531,7 +566,12 @@ impl super::PipelineExecutor {
         let Some(prompt) = self.kept_prompt_ids.take() else {
             return;
         };
-        if !switched_on() || !reply_keeping_on() {
+        if !switched_on()
+            || !keeps_the_reply(
+                reply_keeping(),
+                ChainMatch::for_model(&self.shared_state, &self.request.model_id),
+            )
+        {
             return;
         }
         let reply = self
@@ -1004,6 +1044,67 @@ mod tests {
             6 * 64,
             "the next turn resumes past the reply, at what every segment kept"
         );
+    }
+
+    /// A split of a model whose chains meet only whole (#643): the segments
+    /// holding recurrent layers keep nothing of a finished reply, the
+    /// one-layer tail of attention keeps it all — and were that believed, the
+    /// tail's newest chain would be the reply's and the next turn would find no
+    /// chain every segment holds. So the reply is not kept, and the next turn
+    /// resumes at the prompt; where chains meet by any opening it is kept.
+    #[test]
+    fn a_reply_is_not_kept_where_the_chains_meet_only_whole() {
+        let prompt: Vec<u32> = (0..256).map(|i| i + 31).collect();
+        let reply: Vec<u32> = (0..200).map(|i| i + 7000).collect();
+        let mut next = prompt.clone();
+        next.extend(&reply);
+        next.extend(6000..6100);
+        let next_keys = chain_keys(&next, 64);
+        let hint = PromptCacheHint {
+            block_tokens: 64,
+            keys: chain_keys(&prompt, 64),
+            resume_at: 0,
+        };
+        let keys = reply_keep_keys(&prompt, &reply, 64).expect("blocks past the prompt");
+        // What each segment answers a keep: 0 where it holds a recurrent layer.
+        let run = |head: u8, far: u8, setting: ReplyKeeping| {
+            let plan = vec![seg(head, (0, 21)), seg(far, (21, 63)), seg(head, (63, 64))];
+            for s in &plan {
+                note_stored(s, &hint, 4);
+            }
+            if keeps_the_reply(setting, ChainMatch::Whole) {
+                let rid = uuid::Uuid::new_v4();
+                hold_keep(
+                    registered_keeps(),
+                    rid,
+                    ReplyKeep {
+                        keys: keys.clone(),
+                        segments: plan.clone(),
+                        at: std::time::Instant::now(),
+                    },
+                );
+                assert!(take_reply_keep(rid).is_some());
+                for (s, kept) in plan.iter().zip([0, 0, keys.len() as u32]) {
+                    note_reply_kept(&s.node_id, rid, s.layer_range, kept);
+                }
+            }
+            resume_at(&plan, &next_keys, next.len(), 64, ChainMatch::Whole)
+        };
+        assert_eq!(
+            run(51, 52, ReplyKeeping::WhereItCanBeResumed),
+            4 * 64,
+            "the next turn resumes at the prompt every segment holds"
+        );
+        assert_eq!(
+            run(53, 54, ReplyKeeping::Always),
+            0,
+            "the arm before #643: the tail's kept reply leaves no common chain"
+        );
+        assert!(keeps_the_reply(
+            ReplyKeeping::WhereItCanBeResumed,
+            ChainMatch::Prefix
+        ));
+        assert!(!keeps_the_reply(ReplyKeeping::Off, ChainMatch::Prefix));
     }
 
     /// The next turn's prompt shares the opening: it resumes from it, and a
