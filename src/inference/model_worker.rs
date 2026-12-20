@@ -529,7 +529,8 @@ pub async fn run_worker(
         std::env::var_os(crate::inference::worker_ipc::DAEMON_READS_CARD_BESIDE).as_deref(),
     );
     // The `WorkerMsg::CardBeside` figures last sent (`None` = never sent).
-    let mut card_beside_sent: Option<(u64, u64, u64, u64)> = None;
+    let mut card_beside_sent: Option<(u64, u64, u64, u64, swarmllm_types::BlockDrafterState)> =
+        None;
     // The `WorkerMsg::ContextFits` figure last sent (`None` = never sent), the
     // loaded ranges it was read for, and when.
     let mut context_fits_sent: Option<Option<u32>> = None;
@@ -856,6 +857,7 @@ pub async fn run_worker(
                         lends_head_bytes: beside.1,
                         machine_guessers_bytes: beside.2,
                         sibling_room_bytes: beside.3,
+                        block_drafter: beside.4,
                     };
                     match send_worker(&mut writer, &msg, &[]).await {
                         Ok(()) => card_beside_sent = Some(beside),
@@ -1047,13 +1049,16 @@ fn give_back_what_the_load_freed(device: &candle_core::Device) {
     }
 }
 
-/// `WorkerMsg::CardBeside`'s two figures, in bytes: what the held models'
+/// `WorkerMsg::CardBeside`'s figures, in bytes: what the held models'
 /// guessers keep on the card that no charge of their ranges counts
 /// (`SplitModel::guessers_card_bytes`, summed), and the card-held output head
 /// a later range ending the model would borrow — the one
 /// `split::OutputHeadLent::of` lends, held by a single-rank range
-/// (`SplitModel::output_head_card_bytes`).
-fn card_beside(models: &HashMap<(usize, usize, usize, usize), SplitModel>) -> (u64, u64, u64, u64) {
+/// (`SplitModel::output_head_card_bytes`); then the block drafter's word for
+/// the range from layer 0 ([`first_range_block_drafter`]).
+fn card_beside(
+    models: &HashMap<(usize, usize, usize, usize), SplitModel>,
+) -> (u64, u64, u64, u64, swarmllm_types::BlockDrafterState) {
     let guessers = models
         .values()
         .map(SplitModel::guessers_card_bytes)
@@ -1073,7 +1078,37 @@ fn card_beside(models: &HashMap<(usize, usize, usize, usize), SplitModel>) -> (u
         .map(SplitModel::sibling_room)
         .max()
         .unwrap_or(0);
-    (guessers, lends, machine, sibling_room)
+    (
+        guessers,
+        lends,
+        machine,
+        sibling_room,
+        first_range_block_drafter(models),
+    )
+}
+
+/// Whether a block drafter sits beside a single-rank range this worker holds
+/// from layer 0 — the range a split's block draft is asked of
+/// (`handle_block_draft` keys it `(0, end, 0, 1)`): attached where any such
+/// range has one, else the word one gave for having none, `Unknown` where
+/// the worker holds no such range.
+fn first_range_block_drafter(
+    models: &HashMap<(usize, usize, usize, usize), SplitModel>,
+) -> swarmllm_types::BlockDrafterState {
+    use swarmllm_types::BlockDrafterState;
+    let words = models
+        .iter()
+        .filter(|((start, _, rank, ranks), _)| *start == 0 && *rank == 0 && *ranks == 1)
+        .map(|(_, m)| m.block_drafter_state());
+    let mut said = BlockDrafterState::Unknown;
+    for word in words {
+        match word {
+            BlockDrafterState::Attached | BlockDrafterState::AttachedInSystemMemory => return word,
+            BlockDrafterState::Unknown => {}
+            other => said = other,
+        }
+    }
+    said
 }
 
 /// Hand the card memory this worker's pools keep unused back to the driver,

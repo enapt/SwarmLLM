@@ -160,7 +160,7 @@ A `CancelInference` acts only from the owner (`dispatch::cancel_is_the_owners`);
 
 ## A block drafter's rows come back with the answer, asked for and bounded (#428 stage 3)
 
-`block_rows_wanted` (`0x14`) gated at the SENDER on `features::SENDS_BLOCK_ROWS`; `LayerResult::block_rows` (`0x0B`) bounded on read.
+`block_rows_wanted` (`0x14`) gated at the SENDER on `features::SENDS_BLOCK_ROWS`; `LayerResult::block_rows` (`0x0B`) bounded on read. A drafter its worker refused (at load or a draft) is asked no rows: `block_draft::block_refused`, read by `BlockRowsAsk::wanted` (A/B `SWARMLLM_BLOCK_REFUSED_AT_LOAD=0`).
 
 → `docs/invariants/network.md` § "A block drafter's rows come back with the answer"
 

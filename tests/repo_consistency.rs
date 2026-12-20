@@ -10083,6 +10083,7 @@ const WORKER_MAP_READERS_THAT_SEND_NO_WORK: &[&str] = &[
     "room_a_fetched_sibling_must_fit",
     "sibling_sits_on_the_processor",
     "charge_what_its_guessers_hold",
+    "block_drafter_of_live_worker",
 ];
 
 /// How far below the read a hand-out's stamp may sit: `live_worker` reaches it

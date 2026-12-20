@@ -9708,6 +9708,24 @@ pass's chain condition and the check's own `may_chain`). The n-gram loop's check
 return here anyway; the prompt pass gives up chaining for one round trip a
 segment.
 
+**A drafter its worker refused is asked no rows** (2026-12-20, FUTURE_WORK #653). The worker
+decides at a range's LOAD whether a block drafter sits beside it (`try_attach_block_drafter`:
+`NoRoom`, `HeadWritesFaster`, …), but the coordinator learned it only at the reply's first draft
+— after the prompt pass had asked every peer for the drafter's layers (64 rows each, ~10 KB a row
+a layer at the 27B's 5,120) and a v0.3.355 peer asked for rows had skipped its recurrent prompt
+save — and the block's slot went while its layers stayed in every later forward's ask to the
+reply's end. On 2026-12-19 the 27B's drafter was refused so (2,270 MB against 1,851) on every
+spawn. Now the worker's `WorkerMsg::CardBeside` carries the first range's `BlockDrafterState`
+(sent at the load, beside its guessers' bytes), the pool keeps it on the live handle
+(`ModelProcessPool::block_drafter_of_live_worker`), and `block_draft::block_refused` — a refusal
+at a draft, or the live worker's word at load — decides both `SplitBlockDrafter::for_plan` and
+each forward's ask (`BlockRowsAsk::wanted`, which takes the `SharedState` as a REQUIRED argument
+and drops the block-only layers, `None` when nothing is left). Prior art: vLLM's model runner has
+the target emit the EAGLE-3 drafter's auxiliary hidden states only once that drafter is loaded
+(`set_aux_hidden_state_layers` in `load_model`). A/B `SWARMLLM_BLOCK_REFUSED_AT_LOAD=0` reads only
+the refusal at a draft. Tests `a_block_drafter_its_worker_refused_at_load_is_asked_no_rows`,
+`a_refusal_at_the_first_draft_narrows_the_replys_later_asks`.
+
 **Tests.** `a_block_drafters_ask_survives_the_wire_and_a_malformed_one_is_refused`,
 `a_block_drafters_ask_is_sealed_and_survives_the_encrypted_frame`,
 `a_block_drafters_rows_ride_after_the_served_time`, and the worker's

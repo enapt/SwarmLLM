@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #653**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #654**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -12485,7 +12485,20 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-20** (#641, #643, #644, #645, #647, #648, #649, #650)
+**Closed 2026-12-20** (#641, #643, #644, #645, #647, #648, #649, #650, #653)
+- #653 — `P2` · split speed / network — **A block drafter its first segment's worker refused is asked no rows —
+  CLOSED 2026-12-20, the day it was filed.** A worker decides at a range's load whether its block drafter sits
+  beside it; the coordinator learned it only at the reply's first draft. So after each spawn the prompt pass asked
+  every peer for the drafter's layers (64 rows each, ~10 KB a row a layer on the 27B), a v0.3.355 peer asked for rows
+  skipped its recurrent prompt save (the next turn read its whole prompt again, ~14 s against ~2 s to the first
+  word), and a refusal at the first draft dropped the block's slot but kept its layers in every later forward's ask
+  to the reply's end — on the 27B (refused for room, 2,270 MB against 1,851, 12-19) each check carried them back
+  across the AU link. Now the worker reports the first range's `BlockDrafterState` in `WorkerMsg::CardBeside` at the
+  load, and `block_draft::block_refused` (a refusal at a draft, or the live worker's word) decides the plan's guessers
+  and each forward's ask (`BlockRowsAsk::wanted`, `SharedState` REQUIRED). A/B `SWARMLLM_BLOCK_REFUSED_AT_LOAD=0`.
+  Prior art: vLLM's model runner wires the target's auxiliary hidden states for EAGLE-3 only once the drafter is
+  loaded (`set_aux_hidden_state_layers`). Evidence: `docs/invariants/network.md` § "A block drafter's rows come back
+  with the answer" (**A drafter its worker refused is asked no rows**).
 - #650 — `P2` · split speed / network — **Decode and check rows crossing at 5 bits like a prompt pass's: built,
   measured, NOT shipped — CLOSED 2026-12-20, the day it was filed.** The 27B's field profile (TH → AU → TH,
   `docs/DIAGNOSTICS.md` § "This node's share of a split round") put ~25-100 ms of a ~400 ms decode round on the bytes

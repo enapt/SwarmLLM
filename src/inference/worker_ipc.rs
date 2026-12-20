@@ -457,6 +457,16 @@ pub enum WorkerMsg {
     /// Prior art: llama.cpp's `--fit` counts the draft model against the
     /// target's own devices before it sizes anything (`common/fit.cpp`,
     /// `common_fit_extra_model`: "the extra model competes for the same memory").
+    ///
+    /// `block_drafter`: whether a block drafter sits beside the range the
+    /// worker holds from layer 0 (`SplitModel::block_drafter_state`), and if
+    /// not why — `Unknown` where it holds no such range. It is decided at that
+    /// range's load, so a coordinator reads it before the reply's first
+    /// forward and asks no peer for rows a refused drafter would never read
+    /// (`pipeline::block_draft::block_refused`). Prior art: vLLM has the target
+    /// emit the EAGLE-3 drafter's auxiliary hidden states only once that
+    /// drafter is loaded (`set_aux_hidden_state_layers`, called from the model
+    /// runner's `load_model`).
     CardBeside {
         guessers_bytes: u64,
         lends_head_bytes: u64,
@@ -464,6 +474,8 @@ pub enum WorkerMsg {
         machine_guessers_bytes: u64,
         #[serde(default)]
         sibling_room_bytes: u64,
+        #[serde(default)]
+        block_drafter: swarmllm_types::BlockDrafterState,
     },
     /// Error for a specific request.
     ///
@@ -1821,6 +1833,7 @@ mod tests {
                 lends_head_bytes: 994 << 20,
                 machine_guessers_bytes: 644 << 20,
                 sibling_room_bytes: 512 << 20,
+                block_drafter: swarmllm_types::BlockDrafterState::NoRoom,
             },
             WorkerMsg::Drafted {
                 request_id: Uuid::nil(),

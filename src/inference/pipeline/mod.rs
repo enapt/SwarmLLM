@@ -682,7 +682,7 @@ pub(super) async fn forward_verify_through_segments(
                             swarmllm_types::node::features::SENDS_BLOCK_ROWS,
                         )
                 })
-                .map(|ask| ask.wanted(verify_tokens.len() as u32));
+                .and_then(|ask| ask.wanted(verify_tokens.len() as u32, shared_state));
             if !chain.is_empty() {
                 forward.chain = chain.clone();
                 // The reply-to the tail answers (the `0x07` trailer), as on a

@@ -2372,11 +2372,13 @@ async fn reader_actor(
                     lends_head_bytes,
                     machine_guessers_bytes,
                     sibling_room_bytes,
+                    block_drafter,
                 } = msg
                 {
                     card_beside.note_report(guessers_bytes, lends_head_bytes);
                     card_beside.note_machine(machine_guessers_bytes);
                     card_beside.note_sibling_room(sibling_room_bytes);
+                    card_beside.note_block_drafter(block_drafter);
                     tracing::debug!(
                         model = %model_id,
                         guessers_mb = guessers_bytes >> 20,
@@ -4329,9 +4331,27 @@ pub(crate) struct CardBeside {
     /// (i)) — read by the download pass through
     /// [`ModelProcessPool::card_room_for_a_sibling`]; never charged.
     sibling_room_mb: AtomicU64,
+    /// Whether a block drafter sits beside the range the worker holds from
+    /// layer 0, as reported — read by a split's coordinator through
+    /// [`ModelProcessPool::block_drafter_of_live_worker`] before it asks a
+    /// peer for the drafter's rows.
+    block_drafter: std::sync::Mutex<swarmllm_types::BlockDrafterState>,
 }
 
 impl CardBeside {
+    fn note_block_drafter(&self, said: swarmllm_types::BlockDrafterState) {
+        if let Ok(mut word) = self.block_drafter.lock() {
+            *word = said;
+        }
+    }
+
+    fn block_drafter(&self) -> swarmllm_types::BlockDrafterState {
+        self.block_drafter
+            .lock()
+            .map(|word| *word)
+            .unwrap_or_default()
+    }
+
     fn note_report(&self, guessers_bytes: u64, lends_head_bytes: u64) {
         const MIB: u64 = 1024 * 1024;
         self.reported_mb
@@ -13179,6 +13199,21 @@ impl ModelProcessPool {
             .map(|h| h.spawned_at)
     }
 
+    /// Whether a block drafter sits beside the range `model_id`'s live worker
+    /// holds from layer 0, as the worker last reported it
+    /// (`WorkerMsg::CardBeside`): `Unknown` with no live worker, or none that
+    /// has said.
+    pub(crate) fn block_drafter_of_live_worker(
+        &self,
+        model_id: &ModelId,
+    ) -> swarmllm_types::BlockDrafterState {
+        self.workers
+            .get(model_id)
+            .filter(|h| !h.dead.load(Ordering::Acquire))
+            .map(|h| h.card_beside.block_drafter())
+            .unwrap_or_default()
+    }
+
     /// A worker of `model_id` that answers nothing, spawned at `spawned_at`,
     /// put in the pool for a test outside this module.
     #[cfg(test)]
@@ -13189,6 +13224,20 @@ impl ModelProcessPool {
     ) {
         let handle = tests::fake_worker_handle_spawned(false, None, false, spawned_at).await;
         self.workers.insert(model_id.clone(), handle);
+    }
+
+    /// `model_id`'s live worker reports `said` of the block drafter beside its
+    /// first range, as its `WorkerMsg::CardBeside` would — for a test outside
+    /// this module.
+    #[cfg(test)]
+    pub(crate) fn with_the_live_worker_saying_of_its_drafter(
+        &self,
+        model_id: &ModelId,
+        said: swarmllm_types::BlockDrafterState,
+    ) {
+        if let Some(handle) = self.workers.get(model_id) {
+            handle.card_beside.note_block_drafter(said);
+        }
     }
 
     /// The one loader behind both: through `get_or_spawn` as the work it
@@ -26185,6 +26234,7 @@ mod tests {
                 lends_head_bytes: (994 << 20) + 5,
                 machine_guessers_bytes: 0,
                 sibling_room_bytes: 0,
+                block_drafter: swarmllm_types::BlockDrafterState::NoRoom,
             },
             &[],
         )
@@ -26198,6 +26248,12 @@ mod tests {
         }
         assert_eq!(card_beside.reported_mb.load(Ordering::Acquire), 994);
         assert_eq!(card_beside.lends_head_mb(), 994);
+        // The block drafter's word rides the same report: a coordinator asks
+        // no peer for rows the drafter refused at load would read.
+        assert_eq!(
+            card_beside.block_drafter(),
+            swarmllm_types::BlockDrafterState::NoRoom
+        );
         reader.abort();
         let _ = std::fs::remove_file(&name);
     }
@@ -26310,6 +26366,7 @@ mod tests {
             lends_head_bytes: 0,
             machine_guessers_bytes: 0,
             sibling_room_bytes: 0,
+            block_drafter: swarmllm_types::BlockDrafterState::Unknown,
         };
         send_worker(&mut worker_end, &marker, &[])
             .await

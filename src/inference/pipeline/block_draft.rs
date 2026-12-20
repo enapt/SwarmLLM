@@ -61,6 +61,12 @@ fn block_trees_setting() -> Option<bool> {
 /// sent that the drafter has not yet taken in.
 pub(crate) struct BlockRowsAsk {
     layers: Vec<u32>,
+    /// Of `layers`, those only the block drafter reads — the guess head
+    /// reads none of them. Left out of every forward while the block stands
+    /// refused ([`block_refused`]).
+    block_only: Vec<u32>,
+    /// The model the reply runs, whose refusal [`Self::wanted`] reads.
+    model: crate::types::ModelId,
     /// A row's width per layer: the model's hidden size.
     hidden: usize,
     got: std::sync::Mutex<Vec<BlockRows>>,
@@ -70,9 +76,19 @@ impl BlockRowsAsk {
     fn new(layers: Vec<u32>, hidden: usize) -> Self {
         Self {
             layers,
+            block_only: Vec::new(),
+            model: crate::types::ModelId(String::new()),
             hidden,
             got: Default::default(),
         }
+    }
+
+    /// The same ask for a reply of `model`, where `block_only` of its layers
+    /// are read by the block drafter alone.
+    fn with_block_only(mut self, block_only: Vec<u32>, model: crate::types::ModelId) -> Self {
+        self.block_only = block_only;
+        self.model = model;
+        self
     }
 
     /// Ask only `layers` from now on — the head's, once the block is set
@@ -82,12 +98,31 @@ impl BlockRowsAsk {
         self.layers = layers;
     }
 
-    /// The ask a forward carries: at most `most_rows` of its last rows.
-    pub(super) fn wanted(&self, most_rows: u32) -> BlockRowsWanted {
-        BlockRowsWanted {
-            layers: self.layers.clone(),
-            most_rows,
-        }
+    /// The ask a forward of the reply carries: at most `most_rows` of
+    /// its last rows, of every layer a guesser still reads — none of the
+    /// block drafter's alone while it stands refused ([`block_refused`]),
+    /// which the worker may say only after the reply planned its ask: at the
+    /// load its first segment ran (the reply's first forward), or at its
+    /// first draft. `None` where nothing is left to ask.
+    ///
+    /// Asked anyway, a far peer runs those layers' rows back across the link
+    /// on every forward — 64 rows a layer on a prompt pass, ~10 KB a row a
+    /// layer at 5,120 wide — and a v0.3.355 peer asked for rows skips its
+    /// recurrent prompt save, so the conversation's next turn reads its whole
+    /// prompt again (FUTURE_WORK #10).
+    pub(super) fn wanted(
+        &self,
+        most_rows: u32,
+        state: &crate::daemon::state::SharedState,
+    ) -> Option<BlockRowsWanted> {
+        let drop_block = !self.block_only.is_empty() && block_refused(state, &self.model);
+        let layers: Vec<u32> = self
+            .layers
+            .iter()
+            .copied()
+            .filter(|l| !(drop_block && self.block_only.contains(l)))
+            .collect();
+        (!layers.is_empty()).then_some(BlockRowsWanted { layers, most_rows })
     }
 
     /// Keep the rows a segment running `runs` answered with, to an ask for at
@@ -234,7 +269,8 @@ impl PipelineExecutor {
             || self
                 .shared_state
                 .peer_advertises_feature(node, swarmllm_types::node::features::SENDS_BLOCK_ROWS))
-        .then(|| ask.wanted(most_rows))
+        .then(|| ask.wanted(most_rows, &self.shared_state))
+        .flatten()
     }
 
     /// After a round's tokens are committed: where the reply's block drafter
@@ -335,6 +371,43 @@ fn refused(
     )
 }
 
+/// Whether `model`'s block drafter stands refused by the worker now serving
+/// its first segment: refused at a draft lately ([`refused`]), or reported
+/// at that worker's load as not attached
+/// (`ModelProcessPool::block_drafter_of_live_worker`) — a word the worker
+/// gives before the reply's first draft, and holds for its life, since it
+/// attaches a drafter only at a load. The 27B's drafter refused for room
+/// (2,270 MB against 1,851) was still asked its rows on the reply after each
+/// spawn. A/B `SWARMLLM_BLOCK_REFUSED_AT_LOAD=0` reads only the refusal at a
+/// draft.
+pub(crate) fn block_refused(
+    state: &crate::daemon::state::SharedState,
+    model: &crate::types::ModelId,
+) -> bool {
+    refused(state, model, &Guesser::refusal_key(By::Block, &model.0))
+        || (refused_at_load_is_read()
+            && worker_drafts_no_block(state.model_process_pool.block_drafter_of_live_worker(model)))
+}
+
+/// A worker's word that it has no block drafter beside its first range — any
+/// word but attached, or none given.
+fn worker_drafts_no_block(said: swarmllm_types::BlockDrafterState) -> bool {
+    use swarmllm_types::BlockDrafterState;
+    !matches!(
+        said,
+        BlockDrafterState::Attached
+            | BlockDrafterState::AttachedInSystemMemory
+            | BlockDrafterState::Unknown
+    )
+}
+
+/// [`block_refused`] reads the worker's word at its load, unless
+/// `SWARMLLM_BLOCK_REFUSED_AT_LOAD=0` (A/B in one binary).
+fn refused_at_load_is_read() -> bool {
+    static READ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *READ.get_or_init(|| std::env::var("SWARMLLM_BLOCK_REFUSED_AT_LOAD").as_deref() != Ok("0"))
+}
+
 /// A refusal given at `refused_at` still stands at `now`: within
 /// [`REFUSAL_HOLDS`], and the worker that gave it still the one serving the
 /// model — spawned no later than the refusal. What a worker holds beside its
@@ -366,7 +439,7 @@ pub(crate) fn a_guesser_may_answer(
 ) -> bool {
     let model = model_id.0.as_str();
     !refused(state, model_id, &Guesser::refusal_key(By::Head, model))
-        || (!refused(state, model_id, &Guesser::refusal_key(By::Block, model))
+        || (!block_refused(state, model_id)
             && crate::inference::split::block_drafter_plan_in(&state.model_dir(model)).is_some())
 }
 
@@ -851,16 +924,12 @@ impl SplitBlockDrafter {
         }
         let model = exec.request.model_id.0.as_str();
         let meta = exec.shared_state.gguf_meta_for(&exec.request.model_id)?;
-        let block = (!refused(
-            &exec.shared_state,
-            &exec.request.model_id,
-            &Guesser::refusal_key(By::Block, model),
-        ))
-        .then(|| {
-            crate::inference::split::block_drafter_plan_in(&exec.shared_state.model_dir(model))
-        })
-        .flatten()
-        .filter(|plan| every_peer_sends_rows(exec, &plan.target_layers));
+        let block = (!block_refused(&exec.shared_state, &exec.request.model_id))
+            .then(|| {
+                crate::inference::split::block_drafter_plan_in(&exec.shared_state.model_dir(model))
+            })
+            .flatten()
+            .filter(|plan| every_peer_sends_rows(exec, &plan.target_layers));
         let head_layer = (!refused(
             &exec.shared_state,
             &exec.request.model_id,
@@ -879,6 +948,11 @@ impl SplitBlockDrafter {
             .collect();
         layers.sort_unstable();
         layers.dedup();
+        let block_only: Vec<u32> = layers
+            .iter()
+            .copied()
+            .filter(|&l| block.is_some() && head_layer.map(|h| h as u32) != Some(l))
+            .collect();
         Some((
             Self::new(
                 first.layer_range,
@@ -889,7 +963,8 @@ impl SplitBlockDrafter {
                 super::check_reach(&exec.shared_state, segments),
                 judged_by_the_reply(),
             ),
-            BlockRowsAsk::new(layers, meta.embedding_length),
+            BlockRowsAsk::new(layers, meta.embedding_length)
+                .with_block_only(block_only, exec.request.model_id.clone()),
         ))
     }
 
@@ -1458,6 +1533,98 @@ mod tests {
             !refusal_stands(earlier, Some(earlier), earlier + REFUSAL_HOLDS),
             "the same worker, past the hold"
         );
+    }
+
+    /// **A block drafter its worker refused at load is asked no rows** — of
+    /// no segment, from the reply's first forward after that load. The 27B
+    /// (TH `[0,21)` → AU `[21,63)` → TH) loaded its first segment with no room
+    /// for its 2,270 MB drafter, and the reply after each spawn still asked AU
+    /// for the drafter's layers: 64 rows of each on the prompt pass, every
+    /// check's rows after — and a v0.3.355 peer asked for rows skips its
+    /// recurrent prompt save. The guess head's layer is still asked; an ask
+    /// left with nothing is no ask. Red with `block_refused` reading only the
+    /// refusal at a draft (`SWARMLLM_BLOCK_REFUSED_AT_LOAD=0`'s arm).
+    #[tokio::test]
+    async fn a_block_drafter_its_worker_refused_at_load_is_asked_no_rows() {
+        use swarmllm_types::BlockDrafterState;
+        if std::env::var("SWARMLLM_BLOCK_REFUSED_AT_LOAD").is_ok() {
+            return; // the A/B switch decides
+        }
+        let state = crate::inference::pipeline::tests::make_test_state();
+        // Its own id: refusals at a draft are one map for the process.
+        let mid = crate::types::ModelId("block-drafter-refused-at-load".into());
+        let ask = BlockRowsAsk::new(vec![15, 31, 47, 63], 8)
+            .with_block_only(vec![15, 31, 47], mid.clone());
+        let block_alone =
+            BlockRowsAsk::new(vec![15, 31], 8).with_block_only(vec![15, 31], mid.clone());
+        let layers = |ask: &BlockRowsAsk| ask.wanted(4, &state).map(|w| w.layers);
+        assert_eq!(layers(&ask), Some(vec![15, 31, 47, 63]), "no worker yet");
+
+        state
+            .model_process_pool
+            .with_a_fake_worker_spawned(&mid, std::time::Instant::now())
+            .await;
+        assert_eq!(
+            layers(&ask),
+            Some(vec![15, 31, 47, 63]),
+            "a worker that has said nothing of its drafter"
+        );
+        for refused in [
+            BlockDrafterState::NoRoom,
+            BlockDrafterState::FailedToLoad,
+            BlockDrafterState::HeadWritesFaster,
+            BlockDrafterState::NotThisSegment,
+            BlockDrafterState::NotHeld,
+            BlockDrafterState::Off,
+        ] {
+            state
+                .model_process_pool
+                .with_the_live_worker_saying_of_its_drafter(&mid, refused);
+            assert_eq!(
+                layers(&ask),
+                Some(vec![63]),
+                "{refused:?}: the head's alone"
+            );
+            assert_eq!(
+                layers(&block_alone),
+                None,
+                "{refused:?}: nothing left to ask"
+            );
+            assert!(block_refused(&state, &mid), "{refused:?}");
+        }
+        for attached in [
+            BlockDrafterState::Attached,
+            BlockDrafterState::AttachedInSystemMemory,
+        ] {
+            state
+                .model_process_pool
+                .with_the_live_worker_saying_of_its_drafter(&mid, attached);
+            assert_eq!(layers(&ask), Some(vec![15, 31, 47, 63]), "{attached:?}");
+            assert!(!block_refused(&state, &mid), "{attached:?}");
+        }
+    }
+
+    /// A refusal at a reply's first draft narrows the rest of that reply's
+    /// asks too: before, the block's slot went but its layers were asked of
+    /// every forward to the reply's end.
+    #[tokio::test]
+    async fn a_refusal_at_the_first_draft_narrows_the_replys_later_asks() {
+        let state = crate::inference::pipeline::tests::make_test_state();
+        let mid = crate::types::ModelId("block-drafter-refused-at-a-draft".into());
+        let before = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .expect("a second back");
+        state
+            .model_process_pool
+            .with_a_fake_worker_spawned(&mid, before)
+            .await;
+        let ask = BlockRowsAsk::new(vec![15, 31, 63], 8).with_block_only(vec![15, 31], mid.clone());
+        assert_eq!(
+            ask.wanted(2, &state).map(|w| w.layers),
+            Some(vec![15, 31, 63])
+        );
+        note_refusal(By::Block, &mid.0);
+        assert_eq!(ask.wanted(2, &state).map(|w| w.layers), Some(vec![63]));
     }
 
     /// By default a tree goes only for a reply read as prose (#437 (2)): the
