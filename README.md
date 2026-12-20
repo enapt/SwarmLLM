@@ -237,7 +237,7 @@ For the technically curious — the details are in the
 
 ## How fast is it?
 
-<!-- speeds:begin, reviewed for 0.3.354-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
+<!-- speeds:begin, reviewed for 0.3.355-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
 Speed is in **tokens a second**: a token is a word or part of one, and most
 people read about 5 a second. The figures are from the project's test laptop,
 with an 8 GB NVIDIA RTX 3070 graphics card and an 8-core AMD Ryzen 7 5800H
@@ -255,6 +255,7 @@ tokens about it.
 | Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 31–33 | 1,060–1,070 |
 | Llama 3.2 3B | the processor only | 20.2–22.8 | 130–140 |
 <!-- release-check:end -->
+<!-- release-check:skipped v0.3.354 — Chrome shared the card through the check's speed step (card 74-88 tokens a second across its own repeats) -->
 
 **Across computers.** The same laptop, in Thailand, asking a volunteer's
 computer in Australia with a 12 GB RTX 3060 card, about 300 ms there and back.
@@ -265,9 +266,9 @@ several words.
 | Model, and how it is shared | Writing code | Writing prose |
 |---|---|---|
 | Qwen2.5 14B, about a sixth on this laptop and the rest in Australia | 25.9–34.0 | 9.7–15.1 |
-| Qwen2.5 14B, half on each, set to "Start and finish on this computer" | 14.1–16.0 | 5.3–6.5 |
+| Qwen2.5 14B, half on each, set to "Start and finish on this computer" | 18.7–20.1 | 6.5–6.7 |
 | Qwen3.5 9B, about half on this laptop and half in Australia, a smaller Qwen 3.5 guessing on this laptop's card | 13.7–15.9 | 10.6 |
-<!-- measured on: every across-computer row main 9adf3f94e's CUDA build on this laptop (the scheduler code v0.3.354 ships; what follows it is docs and the version bump) against the far computer aa3d1e66 in Australia on the published v0.3.353, 12-19 10:02-11:22Z, 296-314 ms minimum round trip as each arm measured it (ICMP ping 293-299 ms), Chrome open on this laptop throughout (since 12-18 11:44Z, as for the published v0.3.353's own figures that morning), ~/swarmllm-gate/deep/fr/real_link.sh (real_link9b.sh for the 9B), 160-token greedy replies after a warm-up, the client's decode_tok_s on the rig's "code" and "prose" prompts: the 14B sixth-and-rest row TAG=ab354g arms 1 and 4 (~/swarmllm-gate/field354/ab354g.sh, 10:02-10:36Z, the owner's reply store off, the 1.5B helper on this card for all 26 replies, every reply flowed: code 25.90 / 29.76 / 30.28 / 33.96 / 32.83 / 29.71, prose 9.70 / 10.71 / 12.27 / 10.96 / 11.11 / 11.56 and prose2/prose3 to 15.07); the laptop-alone 14B figures TAG=readme354 arms locald 1, 3 and 5 (~/swarmllm-gate/field354/readme354.sh, 10:54-11:06Z: code 14.95 / 14.55 / 14.44, prose 11.92 / 11.98 / 12.09), interleaved with the "start and finish" row's arms dsdwfit 2 and 4 (this laptop [0, 12) and the end, the far computer [12, 38) on its card, the 0.5B helper on this card: code 15.99 / 14.06, prose 5.25 / 6.53) and TAG=sf354_1A (11:17-11:22Z, code 14.52, prose 6.24; the published v0.3.353 in the same sitting, sf354_2B: code 14.82, prose 6.09 — this morning's 19.1-19.3 / 6.1-6.9 on v0.3.353 was the link and the far computer, not the code); its processor-helper figures TAG=readme354h arms 1-2 (11:06-11:12Z, SWARMLLM_PROCESSOR_MODELS=qwen2.5-0.5b-instruct-q8-0, drafter_on_card=false in every reply: code 12.67 / 12.77, prose 5.30 / 5.28); the Qwen3.5 9B row TAG=readme354_9b arms flowc 1-2 (11:12-11:16Z; parts 0-4 [0, 17) here with Qwen3.5-2B Q8_0 guessing on this card, 5-9 and the head on the far computer's card: code 15.86 / 13.69, prose 10.57 / 10.62). The Qwen3.8 27B row left: the far computer now holds only its layers 21-62, and the route the swarm chose (this laptop, Australia and a computer in Italy, ~/swarmllm-gate/field354/r27b.sh, 10:36-10:40Z) wrote 2.8-3.7 tokens a second of code and 2.0-4.6 of prose. -->
+<!-- measured on: every across-computer row main 9adf3f94e's CUDA build on this laptop (the scheduler code v0.3.354 ships; what follows it is docs and the version bump) against the far computer aa3d1e66 in Australia on the published v0.3.353, 12-19 10:02-11:22Z, 296-314 ms minimum round trip as each arm measured it (ICMP ping 293-299 ms), Chrome open on this laptop throughout (since 12-18 11:44Z, as for the published v0.3.353's own figures that morning), ~/swarmllm-gate/deep/fr/real_link.sh (real_link9b.sh for the 9B), 160-token greedy replies after a warm-up, the client's decode_tok_s on the rig's "code" and "prose" prompts: the 14B sixth-and-rest row TAG=ab354g arms 1 and 4 (~/swarmllm-gate/field354/ab354g.sh, 10:02-10:36Z, the owner's reply store off, the 1.5B helper on this card for all 26 replies, every reply flowed: code 25.90 / 29.76 / 30.28 / 33.96 / 32.83 / 29.71, prose 9.70 / 10.71 / 12.27 / 10.96 / 11.11 / 11.56 and prose2/prose3 to 15.07); the laptop-alone 14B figures TAG=readme354 arms locald 1, 3 and 5 (~/swarmllm-gate/field354/readme354.sh, 10:54-11:06Z: code 14.95 / 14.55 / 14.44, prose 11.92 / 11.98 / 12.09), the "start and finish" row TAG=sft354b arms 2 and 3 (~/swarmllm-gate/field354/sft354b.sh, 12-19 14:32-14:51Z, 296-307 ms; the same 9adf3f94e build with SWARMLLM_DRAFT_TREES=0, the checks streamed as v0.3.355 does by default up to a 420 ms round trip, FUTURE_WORK #634; this laptop [0, 12) and the end, the far computer [12, 38) on its card, the 0.5B helper on this card: code 20.14 / 18.73, prose 6.65 / 6.52; arms 1 and 4, trees as v0.3.354 drew them at this link: code 16.78 / 13.69, prose 5.94 / 5.50); its processor-helper figures TAG=readme354h arms 1-2 (11:06-11:12Z, SWARMLLM_PROCESSOR_MODELS=qwen2.5-0.5b-instruct-q8-0, drafter_on_card=false in every reply: code 12.67 / 12.77, prose 5.30 / 5.28); the Qwen3.5 9B row TAG=readme354_9b arms flowc 1-2 (11:12-11:16Z; parts 0-4 [0, 17) here with Qwen3.5-2B Q8_0 guessing on this card, 5-9 and the head on the far computer's card: code 15.86 / 13.69, prose 10.57 / 10.62). The Qwen3.8 27B row left: the far computer now holds only its layers 21-62, and the route the swarm chose (this laptop, Australia and a computer in Italy, ~/swarmllm-gate/field354/r27b.sh, 10:36-10:40Z) wrote 2.8-3.7 tokens a second of code and 2.0-4.6 of prose. -->
 
 These replies always take the model's likeliest next word. Many chat apps ask
 for some randomness instead (a "temperature" of 0.7 to 1.0): on the 14B split
@@ -532,7 +533,7 @@ SwarmLLM is built by a human developer working with Claude Code, an AI
 programming assistant: the human sets the direction, tests and reviews, and
 Claude writes the code. We say so openly so you can judge the project on its
 merits. Every change is checked by thousands of automated tests
-(5510 lib tests + 80 integration tests) before it ships, and regular
+(5520 lib tests + 80 integration tests) before it ships, and regular
 automated audits are logged in the repository. Scrutiny and contributions are
 welcome.
 

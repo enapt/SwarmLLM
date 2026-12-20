@@ -1,5 +1,49 @@
 # Changelog
 
+## [0.3.355-alpha] — 2026-12-20
+
+**A large model split across computers can now end on the computer that started it.** A split sent its last layers
+and output head to a far processor whenever this computer's card had no room left for a second stretch, even though
+a fresh worker here would load both. Qwen3.8-27B from an 8 GB card in Thailand went Thailand → Australia → Italy at
+2.7 tokens a second. The planner now lets a chain that starts the model here also end it here when both stretches
+fit what a fresh worker would load, and the load leaves room for the second stretch. On the live network, four
+alternating runs with no route forced: Thailand → Australia → Thailand wrote code at 7.0 and 2.99 tokens a second and
+prose at 4.77 and 2.45, against 2.4 and 1.54 (code) and 0.39 and 0.92 (prose) through Italy.
+`SWARMLLM_ENDS_HERE_TOGETHER=0` restores the old rule. (`4c02150c6`, FUTURE_WORK #635)
+
+**A Qwen 3.5 split keeps its conversation's prompt between turns.** The next turn of a conversation through a split
+of a Qwen 3.5-family model (the 27B and the 35B-A3B among them) read the whole prompt again from the start, because
+a split's stored prompt refused any model whose layers keep a recurrent state: two turns of one 27B conversation
+took 25.0 and 28.0 s to their first word. Every computer in such a split now saves its part of the prompt at the
+same point, a little short of the prompt's end, and the next turn resumes there when every part holds it. Two
+computers splitting Qwen3.5-2B on their processors: turn 2 answered in 2.07 s instead of 21.5 s, turn 1 unchanged,
+replies identical. A turn too short to reach a new save point keeps the earlier one for the turn after: a six-turn
+conversation whose fifth turn was short answered its sixth in 2.3 s instead of 24.1 s. It takes effect once every
+computer in a split runs this version; with an older one the turn is read from the start as before.
+`SWARMLLM_SPLIT_RECURRENT_SAVE=0` and `SWARMLLM_SPLIT_HELD_ANSWER=0` restore the old behaviour. (`12063ee8b`,
+`a4d0aead2`, FUTURE_WORK #10)
+
+**A new Qwen 3.5 conversation starts where the last one's opening ended.** An agent repeats its system prompt and
+tool list in every new conversation, but a Qwen 3.5 model on one computer saved only a point just short of each
+prompt's end, so every new conversation read its whole opening again. A first turn now also saves where its user
+message starts. Three new conversations sharing one opening: the second and third wrote their first word in 0.22 s
+instead of 21.6 s on a processor (Qwen3.5-2B, 3,745-token opening) and in 0.31-0.38 s instead of 3.1 s on the card
+(Qwen3.5-4B, 7,754 tokens); the first conversation pays about 0.18 s for the extra save on the card.
+`SWARMLLM_OPENING_SAVE=0` turns it off. (`03518587c`, FUTURE_WORK #639)
+
+**Each turn of a Qwen 3.5 conversation saves only what is new.** Every turn used to save its whole prompt as a copy
+of its own, so a six-turn conversation held six copies of the same long prompt. A turn's save now replaces the
+conversation's last one and copies only the new positions and the model's recurrent state. A six-turn conversation
+on the card (Qwen3.5-4B, 7,754-token opening): each later save copied about 20 positions in 81-99 ms instead of the
+whole 243 MB in 194-316 ms, the first word of turns 2-6 came in 0.20-0.24 s instead of 0.30-0.44 s, and the saved
+prompts took 2 copies instead of 6. Every reply on the processor was identical. `SWARMLLM_RECURRENT_SEGMENTS=whole`
+restores the old behaviour. (`01fce49fd`, FUTURE_WORK #639)
+
+**"Start and finish on this computer" is faster on links up to 420 ms.** At a ~300 ms round trip, a split kept on
+this computer at both ends wrote 13% slower when it drew a tree of guesses than with the plain stream of checks:
+Qwen2.5-14B between Thailand and Australia, the stream ahead on all five prompts (code 19.4 against 15.2 tokens a
+second, prose 6.6 against 5.7). It now draws the tree only past a 420 ms round trip. (`6a3160ecf`, FUTURE_WORK #634)
+
 ## [0.3.354-alpha] — 2026-12-19
 
 **A split keeps its guessing model on the graphics card.** A computer that split a model such as Qwen2.5 14B with a
