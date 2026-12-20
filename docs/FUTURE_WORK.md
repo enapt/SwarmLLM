@@ -7886,7 +7886,7 @@ measured prompt rate is per layer × TOKEN (`ModelSpeed::prompt_ms_per_layer_tok
 hidden state that crossed), never per byte priced at a nominal width — the 70B's segment here was priced at
 1.88× its own time (Q8_0 at width 8,192); tests `a_prompt_is_priced_at_the_time_it_took_whatever_its_width`,
 `a_measured_prompt_is_priced_at_the_time_it_took`. And the TRANSFER term charges the bytes that cross: the
-model's own width in the wire's Q8_0 (`scheduler::activation_bytes_per_token_for`), not a nominal 4,096 in f32
+model's own width in the wire's Q8_0 (`scheduler::PromptRowWidth`; 5 bits to a rotated-rows reader since #647), not a nominal 4,096 in f32
 over a goodput measured in real bytes (Petals' `measure_network_rps`: bandwidth over `hidden_size` × the bits a
 value crosses as), f32 where `inference.activation_compression` is off (read live); test
 `a_prompt_crossing_to_a_segment_is_charged_the_bytes_that_cross`. A/B `SWARMLLM_TRANSFER_BYTES=nominal`. A

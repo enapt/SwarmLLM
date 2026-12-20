@@ -163,9 +163,9 @@ pub(super) const PREFILL_SPEEDUP_CPU: f32 = 4.5;
 
 /// Bytes of activation one token of prompt carries at a nominal hidden width
 /// (4,096) in f32: the transfer term's stand-in where the model's own width is
-/// unknown (`scheduler::activation_bytes_per_token_for`, which prices the
-/// model's width in the wire's Q8_0). The measured prompt PRICE is per token
-/// and never reads it.
+/// unknown (`scheduler::PromptRowWidth`, which prices the model's width in the
+/// encoding each peer reads). The measured prompt PRICE is per token and never
+/// reads it.
 pub(super) const ACTIVATION_BYTES_PER_TOKEN: usize =
     crate::daemon::state::peer_speed::NOMINAL_DECODE_ACTIVATION_BYTES;
 

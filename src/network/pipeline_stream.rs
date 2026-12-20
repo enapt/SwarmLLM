@@ -938,6 +938,20 @@ pub(crate) fn rotated_rows_width_for(
     {
         return None;
     }
+    prompt_rows_bits_to(peer, shared_state)
+}
+
+/// The bits a value a prompt pass's rows cross to `peer` in, rotated — `None`
+/// where they cross as Q8_0: a peer that does not advertise
+/// `features::ROTATED_ROWS`, `inference.activation_compression` off, or the
+/// A/B switch ([`rotated_rows_bits`]). The one answer for what is SENT
+/// ([`rotated_rows_width_for`]) and for what the planner CHARGES the crossing
+/// (`scheduler::PromptRowWidth`), so a price never describes bytes that do not
+/// cross.
+pub(crate) fn prompt_rows_bits_to(
+    peer: Option<&crate::types::NodeId>,
+    shared_state: &SharedState,
+) -> Option<u8> {
     let bits = rotated_rows_bits()?;
     let reads = peer.is_some_and(|n| {
         shared_state.peer_advertises_feature(n, swarmllm_types::node::features::ROTATED_ROWS)

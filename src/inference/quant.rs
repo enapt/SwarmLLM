@@ -156,6 +156,15 @@ pub mod rotated {
         2 + 4 * bits as usize
     }
 
+    /// What a value weighs in a `bits` block, in bytes — 0.6875 at 5 bits
+    /// against Q8_0's 34/32: the figure a planner prices rows that cross
+    /// rotated by (`scheduler::PromptRowWidth`). A row kept at Q8_0 as an
+    /// outlier and the payload's few header bytes are left out: a handful of
+    /// rows in thousands.
+    pub fn bytes_per_value(bits: u8) -> f32 {
+        block_bytes(bits) as f32 / GROUP_SIZE as f32
+    }
+
     fn largest(row: &[f32]) -> f32 {
         row.iter().fold(0f32, |m, v| m.max(v.abs()))
     }

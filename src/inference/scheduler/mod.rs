@@ -209,8 +209,8 @@ struct NodeCandidate {
     /// unknown, which prices as before #250.
     layer_work: f32,
     /// What one token of a prompt weighs crossing to this candidate's
-    /// segment, in bytes ([`activation_bytes_per_token_for`]): the same for
-    /// every candidate of one model, the transfer term's unit.
+    /// segment, in bytes ([`PromptRowWidth::bytes_per_token_to`]): the model's
+    /// width in the encoding THIS peer reads, the transfer term's unit.
     activation_bytes_per_token: f32,
     /// What one decode step of THIS model costs the peer's own worker, per
     /// layer, in ms — the figure it publishes from timing the steps it ran
@@ -652,39 +652,67 @@ pub(crate) fn experts_share_for(state: &SharedState, model_id: &ModelId) -> f32 
         .map_or(0.0, |share| share as f32)
 }
 
-/// What one token of a prompt weighs crossing to a segment, in bytes: the
-/// model's own width in the encoding this node writes hidden states in — Q8_0
-/// (34 bytes a 32 values) under `inference.activation_compression`, every
-/// node's default, read LIVE; f32 (4 a value) with it off, or a prompt was
-/// charged a quarter of the bytes that cross (v0.3.282 review). A peer's own
-/// setting is not known here; its default is assumed. The unit of the transfer
-/// term (`parallax::vertex_cost`), which divides it by a goodput measured in
-/// the bytes that CROSSED. The nominal 4,096 wide in f32
-/// (`parallax::ACTIVATION_BYTES_PER_TOKEN`) when this node holds no header, a
-/// width no model has, or under `SWARMLLM_TRANSFER_BYTES=nominal` (the A/B
-/// switch, read once). Priced at the nominal width, a 70B's prompt (8,192
-/// wide, 8,704 bytes a token) was charged 1.88× the bytes that cross, a
-/// 4,096-wide model's 3.8× (2026-11-12). Prior art: Petals'
-/// `measure_network_rps` — bandwidth over the model's `hidden_size` × the
-/// bits a value crosses as, per model.
-pub(crate) fn activation_bytes_per_token_for(state: &SharedState, model_id: &ModelId) -> f32 {
-    static NOMINAL_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let nominal = parallax::ACTIVATION_BYTES_PER_TOKEN as f32;
-    if *NOMINAL_ONLY
-        .get_or_init(|| std::env::var("SWARMLLM_TRANSFER_BYTES").is_ok_and(|v| v == "nominal"))
-    {
-        return nominal;
+/// What one token of a prompt weighs crossing to a segment: the model's own
+/// width, read once a plan ([`Self::of`]), in the encoding the rows cross to
+/// THAT peer in ([`Self::bytes_per_token_to`]). The unit of the transfer term
+/// (`parallax::vertex_cost`), which divides it by a goodput measured in the
+/// bytes that CROSSED.
+///
+/// Each value crosses as: f32 (4 bytes) with `inference.activation_compression`
+/// off, read LIVE, or a prompt was charged a quarter of the bytes that cross
+/// (v0.3.282 review); rotated at 5 bits (0.6875 bytes, `quant::rotated`) to a
+/// peer that reads them — `pipeline_stream::prompt_rows_bits_to`, the same
+/// answer the sender narrows by (#647); Q8_0 (34 bytes a 32 values) to any
+/// other. Priced at Q8_0, a prompt's crossing to a reader was charged 1.55×
+/// its bytes (2026-12-20). A peer's own setting is not known here; its default
+/// is assumed — and so is a CHAINED hop's sender narrowing as this node does.
+///
+/// The nominal 4,096 wide in f32 (`parallax::ACTIVATION_BYTES_PER_TOKEN`)
+/// where this node holds no header, a width no model has, or under
+/// `SWARMLLM_TRANSFER_BYTES=nominal` (the A/B switch, read once), whatever the
+/// peer. Priced at the nominal width, a 70B's prompt (8,192 wide, 8,704 bytes a
+/// token) was charged 1.88× the bytes that cross, a 4,096-wide model's 3.8×
+/// (2026-11-12). Prior art: Petals' `measure_network_rps` — bandwidth over the
+/// model's `hidden_size` × the bits a value crosses as, per model; one
+/// encoding for every server there, so the per-PEER encoding is ours.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PromptRowWidth {
+    /// Values a token's row carries; `None` prices the nominal figure.
+    values: Option<usize>,
+}
+
+impl PromptRowWidth {
+    pub(crate) fn of(state: &SharedState, model_id: &ModelId) -> Self {
+        static NOMINAL_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *NOMINAL_ONLY
+            .get_or_init(|| std::env::var("SWARMLLM_TRANSFER_BYTES").is_ok_and(|v| v == "nominal"))
+        {
+            return Self { values: None };
+        }
+        Self {
+            values: state
+                .gguf_meta_for(model_id)
+                .map(|meta| meta.embedding_length)
+                .filter(|&width| (64..=65_536).contains(&width)),
+        }
     }
-    let bytes_a_value = if state.cfg().inference.activation_compression {
-        34.0 / 32.0
-    } else {
-        4.0
-    };
-    state
-        .gguf_meta_for(model_id)
-        .map(|meta| meta.embedding_length)
-        .filter(|&width| (64..=65_536).contains(&width))
-        .map_or(nominal, |width| width as f32 * bytes_a_value)
+
+    /// The bytes one token's row crosses to `peer`'s segment in; `None` for
+    /// this node's own, which crosses nothing and is priced as Q8_0.
+    pub(crate) fn bytes_per_token_to(&self, state: &SharedState, peer: Option<&NodeId>) -> f32 {
+        let Some(values) = self.values else {
+            return parallax::ACTIVATION_BYTES_PER_TOKEN as f32;
+        };
+        let bytes_a_value = if !state.cfg().inference.activation_compression {
+            4.0
+        } else {
+            crate::network::pipeline_stream::prompt_rows_bits_to(peer, state).map_or(
+                34.0 / 32.0,
+                crate::inference::quant::rotated::bytes_per_value,
+            )
+        };
+        values as f32 * bytes_a_value
+    }
 }
 
 /// A layer that reads `active_bytes_per_layer` per token, in reference layers:
@@ -6639,8 +6667,7 @@ impl PipelineScheduler {
         // One model, one weight per layer, for every candidate (#250).
         let layer_work = layer_work_for(&self.shared_state, &manifest.id);
         let experts_share = experts_share_for(&self.shared_state, &manifest.id);
-        let activation_bytes_per_token =
-            activation_bytes_per_token_for(&self.shared_state, &manifest.id);
+        let prompt_row_width = PromptRowWidth::of(&self.shared_state, &manifest.id);
 
         for (node_id, mut shard_indices) in node_shards {
             shard_indices.sort();
@@ -7559,6 +7586,8 @@ impl PipelineScheduler {
                     card_layers,
                     &held_ranges,
                 );
+            let activation_bytes_per_token = prompt_row_width
+                .bytes_per_token_to(&self.shared_state, (!is_local).then_some(&node_id));
             candidates.push(
                 NodeCandidate {
                     // Measured on real forwards to this peer, like `ack_srtt_ms`

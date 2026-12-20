@@ -11124,9 +11124,85 @@ fn a_prompt_crossing_to_a_segment_is_charged_the_bytes_that_cross() {
     uncompressed.inference.activation_compression = false;
     state.apply_live_config(uncompressed);
     assert_eq!(
-        super::activation_bytes_per_token_for(&state, &model),
+        super::PromptRowWidth::of(&state, &model).bytes_per_token_to(&state, Some(&b)),
         8_192.0 * 4.0,
         "with compression off a token crosses as f32"
+    );
+}
+
+/// **A prompt crossing to a peer that reads rotated rows is charged the 5 bits
+/// it crosses in** (#647's follow-up, 2026-12-20): the sender narrows a prompt
+/// pass's rows to such a peer (`pipeline_stream::prompt_rows_bits_to`, the one
+/// answer both read), so its crossing is 22 bytes a 32 values — 5,632 bytes a
+/// token of an 8,192-wide model, not Q8_0's 8,704. A peer that does not read
+/// them is still charged Q8_0, and with compression off nothing narrows: f32.
+#[test]
+fn a_prompt_crossing_to_a_peer_that_reads_rotated_rows_is_charged_its_narrow_bytes() {
+    let (state, local, b, c, model) = two_whole_model_card_peers();
+    state.gguf_meta.insert(
+        model.clone(),
+        crate::inference::split::GgufTensorMeta {
+            tensors: Default::default(),
+            tensor_data_offset: 0,
+            model_name: None,
+            head_count: 64,
+            head_count_kv: 8,
+            block_count: 32,
+            embedding_length: 8192,
+            head_dim: 128,
+            rope_dim: 128,
+            rope_freq_base: 500_000.0,
+            rms_norm_eps: 1e-5,
+            expert_count: 0,
+            expert_used_count: 0,
+            architecture: "llama".into(),
+            context_length: 8192,
+            pooling_type: 0,
+            kv_layout: None,
+            unbuilt_part: None,
+            shared_kv_layers: 0,
+        },
+    );
+    if let Some(mut p) = state.peer_registry.get_mut(&b) {
+        if let Some(cap) = p.capability.as_mut() {
+            cap.features |= swarmllm_types::node::features::ROTATED_ROWS;
+        }
+    }
+    let scheduler =
+        PipelineScheduler::with_local_processor_speed(state.clone(), LOCAL_PROCESSOR_TPS);
+    let manifest = state.model_registry.get_manifest(&model).unwrap();
+    let got = scheduler.gather_candidates(
+        &manifest,
+        &local,
+        uuid::Uuid::new_v4(),
+        None.into(),
+        super::Purpose::Preview,
+        &|| true,
+        crate::types::KeepAsked::Unasked,
+    );
+    let bytes_to = |n: &NodeId| {
+        got.iter()
+            .find(|x| &x.node_id == n)
+            .unwrap()
+            .activation_bytes_per_token
+    };
+    assert_eq!(
+        bytes_to(&b),
+        5_632.0,
+        "a reader of rotated rows is sent 22 bytes a 32 values"
+    );
+    assert_eq!(
+        bytes_to(&c),
+        8_704.0,
+        "a peer that does not read them, Q8_0"
+    );
+    let mut uncompressed = (**state.cfg()).clone();
+    uncompressed.inference.activation_compression = false;
+    state.apply_live_config(uncompressed);
+    assert_eq!(
+        super::PromptRowWidth::of(&state, &model).bytes_per_token_to(&state, Some(&b)),
+        8_192.0 * 4.0,
+        "with compression off nothing is narrowed, to a reader either"
     );
 }
 

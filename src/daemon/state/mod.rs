@@ -2296,7 +2296,7 @@ impl SharedState {
         let live = self.cfg();
         self.set_worker_threads_from(&live);
         // The next worker encodes what crosses as this says, and the planner
-        // charges a transfer by it live (`scheduler::activation_bytes_per_token_for`):
+        // charges a transfer by it live (`scheduler::PromptRowWidth`):
         // kept only from the boot snapshot, a reload left the two 3.76× apart
         // (the pre-release review, 2026-11-12). Workers already running keep
         // theirs, as their threads.

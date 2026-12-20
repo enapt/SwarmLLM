@@ -2222,8 +2222,8 @@ speculative one on a cost model whose own calibration is an open question
 **The payload is priced as it crosses (2026-11-12).** The goodput divides the
 bytes that CROSSED, so the payload is the model's own width in the wire's Q8_0
 (34 bytes a 32 values, every node's default `activation_compression`):
-**`scheduler::activation_bytes_per_token_for`**, one figure a model, carried as
-`NodeCandidate::activation_bytes_per_token`. It was a nominal 4,096 in f32
+**`scheduler::PromptRowWidth`** (the width read once a plan, the bytes a value
+per peer), carried as `NodeCandidate::activation_bytes_per_token`. It was a nominal 4,096 in f32
 (16,384 bytes a token) for every model: a 70B's prompt (8,704 bytes a token)
 was charged 1.88× what crossed, a 4,096-wide model's 3.8×, so a split's later
 segments were priced dearer than the link made them. The nominal stays where
@@ -2231,6 +2231,19 @@ no header is held. Prior art: Petals' `measure_network_rps` (bandwidth over
 `hidden_size` × the bits a value crosses as). A/B
 `SWARMLLM_TRANSFER_BYTES=nominal`; test
 `a_prompt_crossing_to_a_segment_is_charged_the_bytes_that_cross`.
+
+**To a peer that reads rotated rows, at the bits they cross in (2026-12-20,
+#647's follow-up).** Since #647 a prompt pass's rows cross to a peer advertising
+`features::ROTATED_ROWS` at 5 bits (22 bytes a 32 values, 0.6875 a value); the
+planner kept charging Q8_0, 1.55× the bytes that cross — a far reader's later
+segment priced dearer than the link made it, the 2026-11-12 error again at a
+smaller ratio. The encoding is now decided per peer by the answer the sender
+narrows by, `pipeline_stream::prompt_rows_bits_to`, so the two cannot drift
+apart; a peer that does not read them stays at Q8_0. A chained hop's sender is
+assumed to narrow as this node does. Test
+`a_prompt_crossing_to_a_peer_that_reads_rotated_rows_is_charged_its_narrow_bytes`;
+A/B `SWARMLLM_ROTATED_ROWS=0` (the sender's own switch: nothing narrows, nothing
+is priced narrow).
 
 **Unknown charges nothing**, so a peer never sent a large forward is priced
 exactly as before this existed — the standing contract of every routing input
