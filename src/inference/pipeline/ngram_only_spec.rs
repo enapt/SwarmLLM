@@ -46,7 +46,8 @@
 //! miss — costs a few bytes back. An older tail still returns a
 //! full-vocabulary f32 vector per position (~513 KB on a 128k-vocab model),
 //! including on a MISS round; `payoff_justifies_the_wire` is what stops a
-//! workload that never hits from paying that to such a peer indefinitely.
+//! workload that never hits from paying that to such a peer indefinitely —
+//! and only to such a peer (`tail_ships_logits`, #654).
 
 use crate::error::SwarmError;
 use crate::inference::router::{InferenceOutput, StreamingTokenTx};
@@ -134,6 +135,44 @@ fn required_tokens_per_round_x100(
 /// flat constant otherwise.
 fn payoff_justifies_the_wire(seen_x100: u32, required_x100: Option<u32>) -> bool {
     seen_x100 == 0 || seen_x100 >= required_x100.unwrap_or(PAYOFF_WORTH_THE_WIRE_X100)
+}
+
+/// Whether the loop may run a request on a plan whose tail does or does not
+/// ship logits, given the payoff seen and the bar: the figure gates only a
+/// plan it describes ([`tail_ships_logits`], #654).
+fn payoff_admits(seen_x100: u32, required_x100: Option<u32>, ships_logits: bool) -> bool {
+    !ships_logits || payoff_justifies_the_wire(seen_x100, required_x100)
+}
+
+/// Whether this plan's checks bring a vocabulary a position back: its tail is
+/// a peer that does not walk them (`pipeline::peer_walks_at_tail`) — our own
+/// worker always walks. The one question the payoff gate is for (#654).
+///
+/// A tail that walks answers a round in a few bytes, so a round that guessed
+/// nothing costs what a plain step does, and every guesser in the loop prices
+/// its own guesses — γ = 0 is an answer, copies too (#646). Gating such a plan
+/// on the figure was a latch (gotcha #644 saw it and read it as a probe's
+/// trap): only a request that runs the loop moves it, so two prose replies
+/// under the bar turned the loop off for every later split of every model
+/// until a restart — its guess head, block drafter and far-run stand-in with
+/// it. Seen 2026-12-20 on the split rig (Llama-3.2-1B, A → B → A): payoff
+/// 150 → 135 → 125, and the fourth ask, a list copying its own lines, ran a
+/// plain step a token. Prior art: gotcha #1104 lifted the same latch off one
+/// computer's guessing loop; an arm a bandit stops pulling is never measured
+/// again, so adaptive speculators re-decide per step (SmartSpec, arXiv
+/// 2406.14066) and none latches. `SWARMLLM_SPEC_PAYOFF_GATE=all` gates every
+/// plan as before 2026-12-20, for A/B inside one binary.
+fn tail_ships_logits(exec: &PipelineExecutor) -> bool {
+    static EVERY_TAIL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *EVERY_TAIL
+        .get_or_init(|| std::env::var("SWARMLLM_SPEC_PAYOFF_GATE").as_deref() == Ok("all"))
+    {
+        return true;
+    }
+    let local = exec.shared_state.identity.node_id();
+    exec.assignment.segments.last().is_some_and(|tail| {
+        &tail.node_id != local && !super::peer_walks_at_tail(&exec.shared_state, &tail.node_id)
+    })
 }
 
 /// Fold one request's result into the running figure.
@@ -594,7 +633,7 @@ pub(super) fn eligible(exec: &PipelineExecutor, guessed: bool) -> bool {
     })();
 
     let seen = DIST_SPEC_PAYOFF_X100.load(std::sync::atomic::Ordering::Relaxed);
-    if !guessed && !payoff_justifies_the_wire(seen, required) {
+    if !guessed && !payoff_admits(seen, required, tail_ships_logits(exec)) {
         tracing::debug!(
             seen_x100 = seen,
             required_x100 = ?required,
@@ -1461,9 +1500,15 @@ impl PipelineExecutor {
         }
 
         // The payoff is prompt lookup's: a reply the requester guessed for
-        // says nothing about what prompt lookup earns the next one.
+        // says nothing about what prompt lookup earns the next one. Only a
+        // plan whose tail ships logits moves it — the plans it gates (#654).
         let far_run_rounds = far_run.as_ref().map_or(0, |g| g.rounds);
-        if guess_rounds == 0 && far_run_rounds == 0 && block_rounds == 0 && head_rounds == 0 {
+        if guess_rounds == 0
+            && far_run_rounds == 0
+            && block_rounds == 0
+            && head_rounds == 0
+            && tail_ships_logits(self)
+        {
             record_payoff(generated.len() as u32, ngram_rounds + fallback_rounds);
         }
         if let Some(store) = &earlier {
@@ -1583,7 +1628,18 @@ impl PipelineExecutor {
 
 #[cfg(test)]
 mod payoff_tests {
-    use super::{payoff_justifies_the_wire, PAYOFF_WORTH_THE_WIRE_X100};
+    use super::{payoff_admits, payoff_justifies_the_wire, PAYOFF_WORTH_THE_WIRE_X100};
+
+    /// A payoff under the bar keeps the loop off only a plan whose tail ships
+    /// logits; a tail that walks — our own worker, a peer saying so — is never
+    /// latched off by replies that copied little (#654).
+    #[test]
+    fn a_payoff_under_the_bar_gates_only_a_tail_that_ships_logits() {
+        assert!(payoff_admits(125, None, false), "a walking tail");
+        assert!(!payoff_admits(125, None, true), "a tail that ships logits");
+        assert!(payoff_admits(0, None, true), "unknown still finds out");
+        assert!(payoff_admits(140, None, true));
+    }
 
     /// Unknown must try. A gate that refused on no evidence would never
     /// collect any, and the path would be dead on arrival for every workload

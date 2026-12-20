@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #654**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #655**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -12456,7 +12456,21 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-20** (#641, #643, #644, #645, #646, #647, #648, #649, #650, #652, #653)
+**Closed 2026-12-20** (#641, #643, #644, #645, #646, #647, #648, #649, #650, #652, #653, #654)
+- #654 — `P1` · split speed — **A split's guessing loop latched itself off for the rest of a node's run — CLOSED
+  2026-12-20, the day it was found.** The n-gram loop (where a split's copies, guess head, block drafter and far-run
+  stand-in all guess) was skipped whenever one process-wide payoff figure fell under 1.3 tokens a round, and only a
+  request INSIDE the loop moves that figure — so two prose replies through a split turned speculation off for every
+  later split of every model until a restart. Gotcha #644 had seen it in September and written it down as a probe's
+  trap. Its premise, a round dragging a full vocabulary back, held only for a tail that does not walk its checks; ours
+  always walks, and so does every peer advertising `SPEC_WALK_AT_TAIL`. Now the figure gates and is moved only by a
+  plan whose tail ships logits (`ngram_only_spec::tail_ships_logits`, `payoff_admits`). Rig (Llama-3.2-1B, processor
+  nodes, 4 Mbit/s, 200 ms, A → B → A, ABBA, one binary): the loop took 5 of 5 asks against 3 of 5 with the old gate
+  (payoff 150 → 135 → 125); an explanation over a 1,500-token document 30.8/31.0 s against 52.3/52.5 (1.7×, 48
+  copy rounds), a list copying its lines 46.0/46.1 against 47.5/47.5; the first three asks level. A/B
+  `SWARMLLM_SPEC_PAYOFF_GATE=all`. Prior art: gotcha #1104 lifted the same latch off one computer's guessing loop;
+  SmartSpec re-decides per step and never latches. Evidence: `docs/invariants/scheduling.md` § "Speculation that does
+  not pay steps aside" (the bullet after #646's).
 - #646 — `P2` · split speed — **A split with no guesser beside its first segment checks a copied run only as far as
   it pays — CLOSED 2026-12-20, the day it was filed.** #645 weighed a split's copies only where a block drafter or a
   guess head sat beside the first segment; every other split (a model with no head in its file, a drafter refused)

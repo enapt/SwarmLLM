@@ -3464,7 +3464,7 @@ The ordering shows in the log and is the part worth keeping: the choke point
 records at 07:13:28, and the router hands it over nine minutes later only after
 `should_retry_after` has had its turn and the second attempt has also died.
 
-⚠ **Reproduction trap**: the n-gram path self-disables after one request —
+⚠ **Reproduction trap** (lifted 2026-12-20 for every plan whose tail walks its checks, #654): the n-gram path self-disables after one request —
 `payoff_justifies_the_wire` lets an unknown figure through, this workload scores
 106 against a bar of 130, and the figure is a per-process static. **A probe on
 this path needs a freshly started coordinator**, not just a fresh request. The
@@ -8838,6 +8838,15 @@ From the rules file (moved 2026-11-29):
   with far-run guesses off (an 11-row check ≈ 1.3 steps) the prose replies were level within noise and copies were
   set aside in one reply of four — where a check costs about a step, it checks. Logged: `plain_step_ms`, `check_fit`,
   `copies_set_aside`, `copies_weighed` (now every split).
+- **A split's loop is never latched off by its payoff** (`ngram_only_spec::tail_ships_logits`, FUTURE_WORK #654,
+  2026-12-20). `payoff_justifies_the_wire` reads one process-wide figure that only a request inside the loop moves:
+  under its bar, nothing could move it back, and every later split of every model ran a plain step a token until a
+  restart — copies, guess head, block drafter and far-run stand-in alike (gotcha #644 met it in September as a
+  probe's trap). Its premise, a miss round shipping a vocabulary back, holds only for a tail that does not walk its
+  checks; the figure now gates, and is moved by, only such a plan (`payoff_admits`). Rig
+  (`~/swarmllm-gate/n1220/gate654/`, Llama-3.2-1B, processor nodes, 4 Mbit/s, 200 ms, ABBA vs
+  `SWARMLLM_SPEC_PAYOFF_GATE=all`): the loop took 5 of 5 asks against 3 of 5 (payoff 150 → 135 → 125); an explanation
+  over a 1,500-token document 30.8/31.0 s against 52.3/52.5, a list copying its lines 46.0/46.1 against 47.5/47.5.
 - **A split's guess head may guess up to 8 a round** (`block_draft::SPLIT_HEAD_MOST_GUESSES`, FUTURE_WORK #648,
   2026-12-20); one computer's loop keeps 4 (`HEAD_MOST_GUESSES`), where a round is priced by one α that cannot see the
   deeper guesses kept less often. The split's head is priced by each depth's own survival (`DepthAcceptance`) and its
