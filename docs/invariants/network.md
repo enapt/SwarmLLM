@@ -7406,7 +7406,10 @@ answer to a forward that carried no rows (a first segment's token ids) stays Q8_
 **Why not every decode row (#650)**: where `FarRunGuesses` stands in for the far run it fits Δ = the far run's
 output − its input over the kept positions; 5-bit noise is large next to Δ and enters twice (the result, and the
 forward along the far run's residual stream), and #650's rig measured the stand-in losing 5% of its kept guesses
-(gotcha #1344). The 27B field split (Qwen3.5 recurrent, TH → AU → TH) has no stand-in on any reply — a recurrent
+(gotcha #1344). Returning Δ instead of the rows does not rescue it (#651, measured and dropped 2026-12-21): over a far
+run of most of a model ‖Δ‖ is 0.96 of the rows it returns, so Δ at 5 bits carries the rows' error (Qwen3.5-4B three
+segments `[0,10)`/`[10,31)`/`[31,32)`: Δ's error as a learner reads it 0.067 against the rows' 0.068, Q8_0 0.047; Llama-3.1-8B
+0.053 against 0.054; `activation_width_probe` `SWARM_AW_THREE=1`). The 27B field split (Qwen3.5 recurrent, TH → AU → TH) has no stand-in on any reply — a recurrent
 model's checks do not roll back a guess at a time — so there a round's ~27 KB each way of Q8_0 rows (7 rows × 5,120)
 costs 25-100 ms of a ~400 ms round with nothing reading them but the next layer.
 

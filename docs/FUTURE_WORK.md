@@ -7132,25 +7132,6 @@ the measurement that can kill it), `docs/plans/split_speculation.md` (guess-and-
 `docs/plans/standing_ring.md` (#492: one reply faster than local on a short ring of cards — a concept with its
 kill ladder).
 
-#### #651 — A far run could return what it ADDED to the rows, not the rows: narrow decode rows without costing a learner
-`P2` · split speed / network · **OPEN** — 2026-12-20 · seen: #650's rig (5-bit decode rows cost the far-run stand-in 5% of its kept guesses)
-
-A far split's decode round carries ~5 KB a row each way at Q8_0; on the 27B (TH `[0,21)` → AU `[21,63)` → TH) the
-link's slope over a round's bytes was 0.55-2.7 ms a KB (2026-12-20 field profile, `docs/DIAGNOSTICS.md` § "This
-node's share of a split round"), ~25-100 ms of a ~400 ms round. #650 crossed decode rows at #647's 5 bits and measured
-why that alone does not pay: wherever a drafter LEARNS from the rows that crossed (`split::RunStandIn` fits Δ = the far
-run's output − its input over the kept positions), 5-bit noise is large next to Δ — which is small next to the rows —
-and enters twice: through the result, and through the forward carried along the far run's residual stream.
-**The idea**: a run whose answer goes back to the computer that sent its input returns Δ (`out − in` as it read it),
-rotated at 5 bits; the sender adds it to the rows it KEPT, exact. The error then scales with Δ, not with the stream,
-the forward's noise never reaches the residual, and a learner reads Δ near as sent. Stateless (unlike #205's
-token-to-token deltas): the sender already holds what it sent until the answer. Needs: a dtype tag or result trailer
-for "rows added", a feature bit gated at the SENDER, the coordinator keeping a pass's sent rows until its answer, and
-`activation_width_probe` grown to three segments (forward codec, return codec, Δ return) with Δ's own error measured
-beside the logits' KL — the kill criterion before anything is built. Prior art: none found for a run returning its own
-residual; CompactFusion (arXiv 2507.17511) sends step-to-step residuals in diffusion serving, Echo (arXiv 2610.14277)
-argues a hidden state has no temporal redundancy — both about time, not layers.
-
 #### #497 — A flowing chain's middle hops tell the coordinator nothing about their own time
 `P3` · network · **OPEN** — 2026-11-23 · seen: reading the 27B all-card chain's plan (here + AU + BE + US) before its next run
 
@@ -12456,7 +12437,19 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-20** (#641, #643, #644, #645, #646, #647, #648, #649, #650, #652, #653, #654)
+**Closed 2026-12-20/21** (#641, #643, #644, #645, #646, #647, #648, #649, #650, #651, #652, #653, #654)
+- #651 — `P2` · split speed / network — **A far run could return what it ADDED to the rows, not the rows — MEASURED AND
+  DROPPED 2026-12-21, before anything was built.** The idea: a far run whose answer goes back to the computer that sent
+  its input returns Δ (its output less what it read) at 5 bits, and the sender adds it to the row it kept, so the error
+  scales with Δ and a guesser learning Δ (`split::RunStandIn`) reads it nearly as sent. Its premise was that Δ is small
+  next to the rows. It is not: over a far run of most of a model, ‖Δ‖ is 0.96 of the rows it returns (Qwen3.5-4B,
+  `[0,10)` here, `[10,31)` far, `[31,32)` here, the 27B field split's shape). Kill criterion
+  (`examples/activation_width_probe.rs`, `SWARM_AW_THREE=1`, 48 tokens teacher-forced, Δ's error as a learner reads it):
+  with the prompt whole, Δ returned at 5 bits 0.067 against rows at 5 bits 0.068 (Q8_0 rows 0.047); with the prompt at
+  5 bits as production sends it, 0.069 against 0.070 (Q8_0 0.051) — Llama-3.1-8B 0.053 against 0.054 (Q8_0 0.034).
+  Logits level with rows at 5 bits; 4-bit Δ 0.11 (48/49). Prior art: none found for a run returning its own residual
+  (CompactFusion, Echo: about time, not layers). Evidence: `docs/invariants/network.md` § "A prompt pass's rows cross
+  rotated" (**Why not every decode row**).
 - #654 — `P1` · split speed — **A split's guessing loop latched itself off for the rest of a node's run — CLOSED
   2026-12-20, the day it was found.** The n-gram loop (where a split's copies, guess head, block drafter and far-run
   stand-in all guess) was skipped whenever one process-wide payoff figure fell under 1.3 tokens a round, and only a
@@ -12524,7 +12517,7 @@ grep `^| N |`).
   Δ from the rows that crossed, and 5-bit noise is large next to Δ. #647's prompt rows do NOT do this (same rig, 1,880-
   token prompts, decode Q8_0 in both arms, A/B `SWARMLLM_ROTATED_ROWS=0`: replies identical, kept 121 against 118-120,
   decode 1-3% faster): thousands of prompt rows average the noise a handful of decode rows a round do not. Reverted;
-  the design that would remove the trade is #651.
+  the design proposed to remove the trade, #651 (return Δ), was measured and dropped: Δ is 0.96 of the rows.
 - #649 — `P2` · split speed — **Every prompt pass of a split waited one round trip for its peers' room answer
   before any segment ran — now asked beside this node's own first segment — CLOSED 2026-12-20, the day it was
   filed.** Field: 138-140 ms to Australia a turn (~241 ms mean over 1,190 asks), on every turn of a split, not only

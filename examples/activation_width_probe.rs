@@ -28,6 +28,11 @@
 //! `SWARM_AW_SPLIT` (0.33) is the share of layers before the boundary,
 //! `SWARM_AW_DECODE` (48) the continuation's length, `SWARM_AW_TEXT` a file to
 //! read the prompt from (default: the lease the 27B field runs ask about).
+//!
+//! `SWARM_AW_THREE=1` runs FUTURE_WORK #651's kill criterion instead: three
+//! segments shaped as the 27B field split (`[0, k1)` here, `[k1, k2)` far,
+//! `[k2, n)` here again; `SWARM_AW_SPLIT2`, 0.98, places the second cut), the
+//! far run returning its rows or what it ADDED to them ([`three_segments`]).
 
 use std::path::{Path, PathBuf};
 
@@ -341,6 +346,216 @@ fn lease() -> String {
     )
 }
 
+/// What the far run sends back for a decode step.
+#[derive(Clone, Copy)]
+enum Back {
+    /// Its rows, through this codec (production).
+    Rows(Codec),
+    /// Δ = its rows − the rows it READ, through this codec; this side adds it
+    /// to the row it kept (#651).
+    Added(Codec),
+}
+
+/// #651's kill criterion, run before anything is built: a far run whose answer
+/// goes back to the computer that sent its input returns Δ (what its layers
+/// added), and the sender adds it to the row it KEPT. Three segments of a real
+/// model in one process, as the 27B field split runs them. The prompt crosses
+/// as production sends it since #647 (rotated 5-bit both ways) in every arm but
+/// the reference. Each decode step's row goes to the far run through the arm's
+/// forward codec and comes back as rows or as Δ through the return codec.
+/// Read along the reference's greedy tokens: the logits' KL, top-1 agreement,
+/// P(ref), and Δ's own error as a learner here would read it — ‖Δ_seen −
+/// Δ_ref‖ / ‖Δ_ref‖, where Δ_seen is what reached the last segment less the
+/// row kept here (`split::RunStandIn` fits Δ from what crossed, #650).
+fn three_segments(
+    model_dir: &Path,
+    text: &str,
+    decode: usize,
+    outlier_factor: f32,
+) -> anyhow::Result<()> {
+    let manifest: ModelManifest =
+        serde_json::from_slice(&std::fs::read(model_dir.join("manifest.json"))?)?;
+    let n = manifest.num_layers as usize;
+    let cut = |key: &str, default: f64| {
+        std::env::var(key)
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(default)
+    };
+    let k1 = ((n as f64 * cut("SWARM_AW_SPLIT", 0.33)) as usize).clamp(1, n - 2);
+    let k2 = ((n as f64 * cut("SWARM_AW_SPLIT2", 0.98)) as usize).clamp(k1 + 1, n - 1);
+    let mut a = load_segment(model_dir, 0, k1, true, false)?;
+    let mut b = load_segment(model_dir, k1, k2, false, false)?;
+    let mut c = load_segment(model_dir, k2, n, false, true)?;
+    let tokens: Vec<i64> = a
+        .tokenizer()
+        .ok_or_else(|| anyhow::anyhow!("no tokenizer in the header"))?
+        .encode(text);
+    let t = tokens.len();
+    println!(
+        "model {}  layers {n}, here [0,{k1}) far [{k1},{k2}) here [{k2},{n})  prompt {t} tokens  continuation {decode}",
+        model_dir.display()
+    );
+    let store = KvCacheStore::new(std::time::Duration::from_secs(3600));
+    let started = std::time::Instant::now();
+    let prompt = Tensor::from_vec(tokens, &[1, t], &Device::Cpu)?;
+    let h_prompt = a
+        .forward(&prompt, 0, &store, "a")
+        .map_err(|e| anyhow::anyhow!("A prompt: {e}"))?;
+
+    // The reference, interleaved with A: its greedy tokens are the
+    // continuation every arm reads along; A's rows and the far run's Δ for
+    // them are kept.
+    let mut ref_lp: Vec<Vec<f64>> = Vec::new();
+    let mut a_rows: Vec<Tensor> = Vec::new();
+    let mut ref_added: Vec<Tensor> = Vec::new();
+    let h2 = b
+        .forward_pre_embedded(&h_prompt, 0, &store, "ref")
+        .map_err(|e| anyhow::anyhow!("B ref prompt: {e}"))?;
+    ref_lp.push(log_softmax(
+        &c.forward_pre_embedded(&h2, 0, &store, "ref")
+            .map_err(|e| anyhow::anyhow!("C ref prompt: {e}"))?,
+    )?);
+    for i in 0..decode {
+        let next = argmax(ref_lp.last().unwrap());
+        let step = Tensor::from_vec(vec![next as i64], &[1, 1], &Device::Cpu)?;
+        let h1 = a
+            .forward(&step, t + i, &store, "a")
+            .map_err(|e| anyhow::anyhow!("A step: {e}"))?;
+        let h2 = b
+            .forward_pre_embedded(&h1, t + i, &store, "ref")
+            .map_err(|e| anyhow::anyhow!("B ref step: {e}"))?;
+        ref_added.push((&h2 - &h1)?);
+        a_rows.push(h1);
+        ref_lp.push(log_softmax(
+            &c.forward_pre_embedded(&h2, t + i, &store, "ref")
+                .map_err(|e| anyhow::anyhow!("C ref step: {e}"))?,
+        )?);
+    }
+    let norm = |x: &Tensor| -> anyhow::Result<f64> {
+        let v: Vec<f32> = x.flatten_all()?.to_vec1()?;
+        Ok(v.iter()
+            .map(|e| (*e as f64) * (*e as f64))
+            .sum::<f64>()
+            .sqrt())
+    };
+    // How large what the far run ADDS is next to the rows it returns: the
+    // Δ return's whole premise (#651) is that it is small.
+    let mut share = 0.0;
+    for (h1, added) in a_rows.iter().zip(&ref_added) {
+        share += norm(added)? / norm(&(h1 + added)?)?.max(1e-12);
+    }
+    println!(
+        "reference done in {:.1} s; ‖Δ‖ / ‖rows returned‖ = {:.3} (mean of {} steps)\n",
+        started.elapsed().as_secs_f64(),
+        share / a_rows.len().max(1) as f64,
+        a_rows.len()
+    );
+    println!(
+        "{:<12} {:>10} {:>10} {:>9} {:>9} {:>10} {:>10}",
+        "arm", "mean KL", "max KL", "top1 =", "P(ref)", "Δ err mean", "Δ err max"
+    );
+    // `f32/…` arms send the prompt whole: the floor every other arm stands on.
+    let arms: Vec<(&str, Codec, Back)> = vec![
+        ("f32/rows-f32", Codec::F32, Back::Rows(Codec::F32)),
+        ("f32/rows-q8", Codec::Q8, Back::Rows(Codec::Q8)),
+        ("f32/add-w5", Codec::Q8, Back::Added(Codec::WireDecode(5))),
+        ("f32/rows-w5", Codec::Q8, Back::Rows(Codec::WireDecode(5))),
+        ("q8/rows-q8", Codec::Q8, Back::Rows(Codec::Q8)),
+        (
+            "w5/rows-w5",
+            Codec::WireDecode(5),
+            Back::Rows(Codec::WireDecode(5)),
+        ),
+        ("q8/rows-w5", Codec::Q8, Back::Rows(Codec::WireDecode(5))),
+        ("q8/add-q8", Codec::Q8, Back::Added(Codec::Q8)),
+        ("q8/add-w5", Codec::Q8, Back::Added(Codec::WireDecode(5))),
+        (
+            "w5/add-w5",
+            Codec::WireDecode(5),
+            Back::Added(Codec::WireDecode(5)),
+        ),
+        ("q8/add-w4", Codec::Q8, Back::Added(Codec::WireDecode(4))),
+        (
+            "w5/add-w4",
+            Codec::WireDecode(5),
+            Back::Added(Codec::WireDecode(4)),
+        ),
+    ];
+    for (id, forward, back) in arms {
+        // The prompt as production sends it since #647, both ways; whole in
+        // an `f32/` arm.
+        let prompt_codec = if id.starts_with("f32/") {
+            Codec::F32
+        } else {
+            Codec::Wire(5)
+        };
+        let (h1, _) = round_trip(&h_prompt, prompt_codec, outlier_factor)?;
+        let h2 = b
+            .forward_pre_embedded(&h1, 0, &store, id)
+            .map_err(|e| anyhow::anyhow!("B {id} prompt: {e}"))?;
+        let (h2, _) = round_trip(&h2, prompt_codec, outlier_factor)?;
+        let mut lps = vec![log_softmax(
+            &c.forward_pre_embedded(&h2, 0, &store, id)
+                .map_err(|e| anyhow::anyhow!("C {id} prompt: {e}"))?,
+        )?];
+        let mut errs = Vec::new();
+        for (i, row) in a_rows.iter().enumerate() {
+            // What this side holds of its own row: the worker's Q8_0 row
+            // (the row itself in the all-f32 floor).
+            let kept = match forward {
+                Codec::F32 => row.clone(),
+                _ => decode_rows(row, Codec::Q8)?,
+            };
+            let read = decode_rows(row, forward)?;
+            let out = b
+                .forward_pre_embedded(&read, t + i, &store, id)
+                .map_err(|e| anyhow::anyhow!("B {id} step: {e}"))?;
+            let last_in = match back {
+                Back::Rows(codec) => decode_rows(&out, codec)?,
+                Back::Added(codec) => (&kept + decode_rows(&(&out - &read)?, codec)?)?,
+            };
+            let seen = (&last_in - &kept)?;
+            errs.push(norm(&(&seen - &ref_added[i])?)? / norm(&ref_added[i])?.max(1e-12));
+            lps.push(log_softmax(
+                &c.forward_pre_embedded(&last_in, t + i, &store, id)
+                    .map_err(|e| anyhow::anyhow!("C {id} step: {e}"))?,
+            )?);
+        }
+        let kls: Vec<f64> = ref_lp.iter().zip(&lps).map(|(p, q)| kl(p, q)).collect();
+        let same = ref_lp
+            .iter()
+            .zip(&lps)
+            .filter(|(p, q)| argmax(p) == argmax(q))
+            .count();
+        let p_ref = ref_lp
+            .iter()
+            .zip(&lps)
+            .map(|(p, q)| q[argmax(p) as usize].exp())
+            .sum::<f64>()
+            / lps.len() as f64;
+        println!(
+            "{:<12} {:>10.2e} {:>10.2e} {:>6}/{:<3} {:>8.4} {:>10.4} {:>10.4}",
+            id,
+            kls.iter().sum::<f64>() / kls.len() as f64,
+            kls.iter().cloned().fold(0.0, f64::max),
+            same,
+            kls.len(),
+            p_ref,
+            errs.iter().sum::<f64>() / errs.len().max(1) as f64,
+            errs.iter().cloned().fold(0.0, f64::max),
+        );
+    }
+    println!("\nmean P(ref) of the reference itself: {:.4}", {
+        ref_lp
+            .iter()
+            .map(|p| p[argmax(p) as usize].exp())
+            .sum::<f64>()
+            / ref_lp.len() as f64
+    });
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     let dir = std::env::var("SWARM_AW_MODEL")
         .map_err(|_| anyhow::anyhow!("set SWARM_AW_MODEL to a model dir holding every shard"))?;
@@ -354,6 +569,9 @@ fn main() -> anyhow::Result<()> {
         Ok(path) => std::fs::read_to_string(shellexpand(&path))?,
         Err(_) => lease(),
     };
+    if std::env::var("SWARM_AW_THREE").as_deref() == Ok("1") {
+        return three_segments(&model_dir, &text, decode, outlier_factor);
+    }
     let manifest: ModelManifest =
         serde_json::from_slice(&std::fs::read(model_dir.join("manifest.json"))?)?;
     let n = manifest.num_layers as usize;
