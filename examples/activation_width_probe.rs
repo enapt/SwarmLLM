@@ -1,0 +1,437 @@
+//! How few bits can a split's hidden states cross in, before the reply moves?
+//! (FUTURE_WORK #647 — the kill criterion, run before anything is built.)
+//!
+//! A far split's prompt pass is bound by the bytes a row: the 27B's 2,072-token
+//! prompt sent ~11 MB each way as Q8_0 (32 int8 and an f16 scale a block) and
+//! spent ~10 of its ~11 s on the link. This drives two real segments of a real
+//! model in one process — `[0, k)` and `[k, n)`, as two computers hold them —
+//! and round-trips the PROMPT's boundary rows through each codec, the decode
+//! steps' rows through Q8_0 as production sends them (f32 in the reference).
+//!
+//! The continuation is teacher-forced on the reference's greedy tokens, so each
+//! arm is read at the same positions: the logits' KL against the reference,
+//! whether its top token is the reference's, and the probability it gives the
+//! reference's token. A codec that moves the reply shows here first.
+//!
+//! Arms: `ref` (f32 everywhere), `q8` (today), then `bN` / `bNr` — N bits a
+//! value, uniform signed, one f16 absmax scale a block of 32, `r` = a 32-wide
+//! Hadamard inside each block before quantizing (2509.23202) — with rows whose
+//! absmax stands `SWARM_AW_OUTLIER` (8) × above the median row's kept at Q8_0
+//! (the massive activations of Sun et al. 2402.17762), and `*x` arms without
+//! that exemption, to see the trap.
+//!
+//! ```bash
+//! SWARM_AW_MODEL=~/.local/share/swarmllm-test-models/qwen-qwen3.5-4b-q4-k-m \
+//!   cargo run --release --example activation_width_probe
+//! ```
+//!
+//! `SWARM_AW_SPLIT` (0.33) is the share of layers before the boundary,
+//! `SWARM_AW_DECODE` (48) the continuation's length, `SWARM_AW_TEXT` a file to
+//! read the prompt from (default: the lease the 27B field runs ask about).
+
+use std::path::{Path, PathBuf};
+
+use candle_core::{Device, Tensor};
+use swarmllm::inference::split::{bytes_to_tensor, tensor_to_bytes_q8_0, KvCacheStore, SplitModel};
+use swarmllm_types::{ModelManifest, ShardTensorEntry};
+
+fn env_usize(key: &str, default: usize) -> usize {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+fn shellexpand(p: &str) -> String {
+    match (p.strip_prefix("~/"), std::env::var("HOME")) {
+        (Some(rest), Ok(home)) => format!("{home}/{rest}"),
+        _ => p.to_string(),
+    }
+}
+
+/// One contiguous layer range as its own segment, as a node holding part of a
+/// model loads it (`failover_kv_probe`'s loader).
+fn load_segment(
+    model_dir: &Path,
+    layer_start: usize,
+    layer_end: usize,
+    is_first: bool,
+    is_last: bool,
+) -> anyhow::Result<SplitModel> {
+    swarmllm::inference::split::ensure_gguf_header(model_dir)
+        .map_err(|e| anyhow::anyhow!("gguf header: {e}"))?;
+    let manifest: ModelManifest =
+        serde_json::from_slice(&std::fs::read(model_dir.join("manifest.json"))?)?;
+    let mut shard_files: Vec<(u32, PathBuf)> = manifest
+        .shards
+        .iter()
+        .map(|s| (s.index, model_dir.join(format!("shard_{:03}.bin", s.index))))
+        .filter(|(_, p)| p.exists())
+        .collect();
+    shard_files.sort_by_key(|(i, _)| *i);
+    anyhow::ensure!(
+        shard_files.len() == manifest.shards.len(),
+        "need every shard of {}: have {} of {}",
+        model_dir.display(),
+        shard_files.len(),
+        manifest.shards.len()
+    );
+    let tensor_entries: Vec<Vec<ShardTensorEntry>> = shard_files
+        .iter()
+        .map(|(idx, _)| {
+            manifest
+                .shards
+                .iter()
+                .find(|s| s.index == *idx)
+                .map(|s| s.tensors.clone())
+                .unwrap_or_default()
+        })
+        .collect();
+    SplitModel::load_from_shards_cpu(
+        model_dir,
+        shard_files,
+        &tensor_entries,
+        manifest.total_size_bytes,
+        layer_start,
+        layer_end,
+        is_first,
+        is_last,
+    )
+    .map_err(|e| anyhow::anyhow!("load {layer_start}..{layer_end}: {e}"))
+}
+
+/// A codec for the prompt's boundary rows.
+#[derive(Clone, Copy)]
+enum Codec {
+    F32,
+    /// Production's encoder and decoder.
+    Q8,
+    Bits {
+        bits: u32,
+        rotate: bool,
+        exempt_outliers: bool,
+    },
+}
+
+impl Codec {
+    fn name(self) -> String {
+        match self {
+            Codec::F32 => "ref".into(),
+            Codec::Q8 => "q8".into(),
+            Codec::Bits {
+                bits,
+                rotate,
+                exempt_outliers,
+            } => format!(
+                "b{bits}{}{}",
+                if rotate { "r" } else { "" },
+                if exempt_outliers { "" } else { "x" }
+            ),
+        }
+    }
+}
+
+/// The orthonormal 32-point Walsh-Hadamard transform, its own inverse.
+fn fwht32(v: &mut [f32]) {
+    let mut h = 1;
+    while h < 32 {
+        for i in (0..32).step_by(h * 2) {
+            for j in i..i + h {
+                let (a, b) = (v[j], v[j + h]);
+                v[j] = a + b;
+                v[j + h] = a - b;
+            }
+        }
+        h *= 2;
+    }
+    let norm = 1.0 / (32f32).sqrt();
+    v.iter_mut().for_each(|x| *x *= norm);
+}
+
+/// Quantize a block in place to a signed uniform grid of `bits`, one f16
+/// absmax scale (Q8_0's shape at 8 bits).
+fn quantize_block(v: &mut [f32], bits: u32) {
+    let levels = ((1u32 << (bits - 1)) - 1) as f32;
+    let amax = v.iter().fold(0f32, |m, x| m.max(x.abs()));
+    if amax == 0.0 {
+        return;
+    }
+    let scale = half::f16::from_f32(amax / levels).to_f32();
+    if scale == 0.0 {
+        v.iter_mut().for_each(|x| *x = 0.0);
+        return;
+    }
+    v.iter_mut()
+        .for_each(|x| *x = (*x / scale).round().clamp(-levels, levels) * scale);
+}
+
+/// The rows `[1, rows, hidden]` round-tripped through `codec`, and how many
+/// rows were kept at Q8_0 as outliers.
+fn round_trip(h: &Tensor, codec: Codec, outlier_factor: f32) -> anyhow::Result<(Tensor, usize)> {
+    match codec {
+        Codec::F32 => Ok((h.clone(), 0)),
+        Codec::Q8 => {
+            let bytes = tensor_to_bytes_q8_0(h).map_err(|e| anyhow::anyhow!("{e}"))?;
+            Ok((
+                bytes_to_tensor(&bytes).map_err(|e| anyhow::anyhow!("{e}"))?,
+                0,
+            ))
+        }
+        Codec::Bits {
+            bits,
+            rotate,
+            exempt_outliers,
+        } => {
+            let dims = h.dims().to_vec();
+            let hidden = *dims.last().unwrap();
+            anyhow::ensure!(
+                hidden.is_multiple_of(32),
+                "hidden {hidden} is not a multiple of 32"
+            );
+            let mut v: Vec<f32> = h.flatten_all()?.to_vec1()?;
+            let rows = v.len() / hidden;
+            let amax: Vec<f32> = v
+                .chunks(hidden)
+                .map(|r| r.iter().fold(0f32, |m, x| m.max(x.abs())))
+                .collect();
+            let mut sorted = amax.clone();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            let median = sorted[rows / 2];
+            let mut exempt = 0;
+            for (r, row) in v.chunks_mut(hidden).enumerate() {
+                let outlier = exempt_outliers && (r == 0 || amax[r] > outlier_factor * median);
+                exempt += usize::from(outlier);
+                for block in row.chunks_mut(32) {
+                    if outlier {
+                        quantize_block(block, 8);
+                        continue;
+                    }
+                    if rotate {
+                        fwht32(block);
+                    }
+                    quantize_block(block, bits);
+                    if rotate {
+                        fwht32(block);
+                    }
+                }
+            }
+            Ok((Tensor::from_vec(v, dims, &Device::Cpu)?, exempt))
+        }
+    }
+}
+
+/// The decode step's rows as production sends them: Q8_0, f32 in the reference.
+fn decode_rows(h: &Tensor, codec: Codec) -> anyhow::Result<Tensor> {
+    match codec {
+        Codec::F32 => Ok(h.clone()),
+        _ => round_trip(h, Codec::Q8, 0.0).map(|(t, _)| t),
+    }
+}
+
+fn log_softmax(logits: &Tensor) -> anyhow::Result<Vec<f64>> {
+    let v: Vec<f32> = logits.flatten_all()?.to_vec1()?;
+    let max = v.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let lse = v.iter().map(|x| (*x as f64 - max).exp()).sum::<f64>().ln() + max;
+    Ok(v.iter().map(|x| *x as f64 - lse).collect())
+}
+
+fn argmax(lp: &[f64]) -> u32 {
+    lp.iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map_or(0, |(i, _)| i as u32)
+}
+
+/// KL(p || q) of two log-distributions.
+fn kl(p: &[f64], q: &[f64]) -> f64 {
+    p.iter().zip(q).map(|(a, b)| a.exp() * (a - b)).sum()
+}
+
+fn lease() -> String {
+    let clauses: String = (1..46)
+        .map(|i| {
+            format!(
+                "Clause {i}: the tenant shall keep the premises at unit {i} clean, report damage within {} days, \
+                 and pay a late fee of {} dollars if rent arrives after the {}th. ",
+                i % 7 + 1,
+                i * 3,
+                i % 28 + 1
+            )
+        })
+        .collect();
+    format!(
+        "You are a careful assistant reviewing a lease. {clauses}\n\nQuestion: explain in plain words, as one \
+         friendly paragraph for a first-time renter, what this lease asks of the tenant and why each duty \
+         matters.\n\nAnswer:"
+    )
+}
+
+fn main() -> anyhow::Result<()> {
+    let dir = std::env::var("SWARM_AW_MODEL")
+        .map_err(|_| anyhow::anyhow!("set SWARM_AW_MODEL to a model dir holding every shard"))?;
+    let model_dir = PathBuf::from(shellexpand(&dir));
+    let decode = env_usize("SWARM_AW_DECODE", 48);
+    let outlier_factor: f32 = std::env::var("SWARM_AW_OUTLIER")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8.0);
+    let text = match std::env::var("SWARM_AW_TEXT") {
+        Ok(path) => std::fs::read_to_string(shellexpand(&path))?,
+        Err(_) => lease(),
+    };
+    let manifest: ModelManifest =
+        serde_json::from_slice(&std::fs::read(model_dir.join("manifest.json"))?)?;
+    let n = manifest.num_layers as usize;
+    let split: f64 = std::env::var("SWARM_AW_SPLIT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0.33);
+    let k = ((n as f64 * split) as usize).clamp(1, n - 1);
+
+    let mut a = load_segment(&model_dir, 0, k, true, false)?;
+    let mut b = load_segment(&model_dir, k, n, false, true)?;
+    let tokens: Vec<i64> = a
+        .tokenizer()
+        .ok_or_else(|| anyhow::anyhow!("no tokenizer in the header"))?
+        .encode(&text);
+    let t = tokens.len();
+    println!(
+        "model {}  layers {n}, boundary at {k}  prompt {t} tokens  continuation {decode}",
+        model_dir.display()
+    );
+
+    let store = KvCacheStore::new(std::time::Duration::from_secs(3600));
+    let started = std::time::Instant::now();
+    let prompt = Tensor::from_vec(tokens.clone(), &[1, t], &Device::Cpu)?;
+    let h_prompt = a
+        .forward(&prompt, 0, &store, "a")
+        .map_err(|e| anyhow::anyhow!("A prompt: {e}"))?;
+    {
+        let v: Vec<f32> = h_prompt.flatten_all()?.to_vec1()?;
+        let hidden = *h_prompt.dims().last().unwrap();
+        let mut amax: Vec<(usize, f32, usize)> = v
+            .chunks(hidden)
+            .enumerate()
+            .map(|(r, row)| {
+                let (c, m) = row.iter().enumerate().fold((0, 0f32), |(bc, bm), (c, x)| {
+                    if x.abs() > bm {
+                        (c, x.abs())
+                    } else {
+                        (bc, bm)
+                    }
+                });
+                (r, m, c)
+            })
+            .collect();
+        let mut by = amax.iter().map(|x| x.1).collect::<Vec<_>>();
+        by.sort_by(|a, b| a.total_cmp(b));
+        amax.sort_by(|a, b| b.1.total_cmp(&a.1));
+        println!(
+            "boundary rows: median absmax {:.2}; largest (row, absmax, channel): {:?}",
+            by[by.len() / 2],
+            &amax[..6.min(amax.len())]
+        );
+    }
+
+    // The reference arm, interleaved with segment A: its greedy tokens are the
+    // continuation every arm is read along, and A's rows for them are kept.
+    let mut ref_lp: Vec<Vec<f64>> = Vec::new();
+    let mut a_rows: Vec<Tensor> = Vec::new();
+    let (h_ref, _) = round_trip(&h_prompt, Codec::F32, outlier_factor)?;
+    let logits = b
+        .forward_pre_embedded(&h_ref, 0, &store, "ref")
+        .map_err(|e| anyhow::anyhow!("B ref prompt: {e}"))?;
+    ref_lp.push(log_softmax(&logits)?);
+    for i in 0..decode {
+        let next = argmax(ref_lp.last().unwrap());
+        let step = Tensor::from_vec(vec![next as i64], &[1, 1], &Device::Cpu)?;
+        let h = a
+            .forward(&step, t + i, &store, "a")
+            .map_err(|e| anyhow::anyhow!("A step: {e}"))?;
+        a_rows.push(h.clone());
+        let logits = b
+            .forward_pre_embedded(&decode_rows(&h, Codec::F32)?, t + i, &store, "ref")
+            .map_err(|e| anyhow::anyhow!("B ref step: {e}"))?;
+        ref_lp.push(log_softmax(&logits)?);
+    }
+    println!(
+        "reference done in {:.1} s\n",
+        started.elapsed().as_secs_f64()
+    );
+    println!(
+        "{:<6} {:>9} {:>6} {:>10} {:>10} {:>9} {:>9}",
+        "arm", "bytes/val", "exempt", "mean KL", "max KL", "top1 =", "P(ref)"
+    );
+
+    let mut arms = vec![Codec::Q8];
+    for (bits, rotate, exempt_outliers) in [
+        (6, false, true),
+        (6, true, true),
+        (5, true, true),
+        (4, true, true),
+        (4, false, true),
+        (6, true, false),
+        (4, true, false),
+    ] {
+        arms.push(Codec::Bits {
+            bits,
+            rotate,
+            exempt_outliers,
+        });
+    }
+    for codec in arms {
+        let id = codec.name();
+        let (h, exempt) = round_trip(&h_prompt, codec, outlier_factor)?;
+        let mut lps = vec![log_softmax(
+            &b.forward_pre_embedded(&h, 0, &store, &id)
+                .map_err(|e| anyhow::anyhow!("B {id} prompt: {e}"))?,
+        )?];
+        for (i, row) in a_rows.iter().enumerate() {
+            let h = decode_rows(row, codec)?;
+            lps.push(log_softmax(
+                &b.forward_pre_embedded(&h, t + i, &store, &id)
+                    .map_err(|e| anyhow::anyhow!("B {id} step: {e}"))?,
+            )?);
+        }
+        let kls: Vec<f64> = ref_lp.iter().zip(&lps).map(|(p, q)| kl(p, q)).collect();
+        let same = ref_lp
+            .iter()
+            .zip(&lps)
+            .filter(|(p, q)| argmax(p) == argmax(q))
+            .count();
+        let p_ref: f64 = ref_lp
+            .iter()
+            .zip(&lps)
+            .map(|(p, q)| q[argmax(p) as usize].exp())
+            .sum::<f64>()
+            / lps.len() as f64;
+        let bytes_per_value = match codec {
+            Codec::F32 => 4.0,
+            Codec::Q8 => 34.0 / 32.0,
+            Codec::Bits { bits, .. } => {
+                let rows = t as f64;
+                let low = (bits as f64 / 8.0) + 2.0 / 32.0;
+                ((rows - exempt as f64) * low + exempt as f64 * 34.0 / 32.0) / rows
+            }
+        };
+        println!(
+            "{:<6} {:>9.3} {:>6} {:>10.2e} {:>10.2e} {:>6}/{:<3} {:>8.4}",
+            id,
+            bytes_per_value,
+            exempt,
+            kls.iter().sum::<f64>() / kls.len() as f64,
+            kls.iter().cloned().fold(0.0, f64::max),
+            same,
+            kls.len(),
+            p_ref
+        );
+    }
+    println!("\nmean P(ref) of the reference itself: {:.4}", {
+        ref_lp
+            .iter()
+            .map(|p| p[argmax(p) as usize].exp())
+            .sum::<f64>()
+            / ref_lp.len() as f64
+    });
+    Ok(())
+}

@@ -7165,6 +7165,16 @@ new feature bit, and a peer answers in it only when the forward says its sender 
 a whole model run here in two segments with the boundary's bytes round-tripped through each codec, the logits' KL
 against Q8_0 and the replies at temperature 0, short and long prompts, a hybrid (Qwen3.5) and a dense model; not
 built if 6 bits moves a reply. Expected: the 27B pass ~10.3 → ~6.5 s.
+**Kill criterion PASSED (12-20 08:00Z)** — `examples/activation_width_probe.rs` (two real segments in one process, the
+boundary at a third of the layers, a ~2,000-token lease prompt, 48 tokens teacher-forced on the f32 reference's greedy
+reply; KL of the logits against f32, `~/swarmllm-gate/n1220/width/probe.out`):
+Qwen3.5-4B (hybrid) mean KL Q8_0 2.7e-4, 6-bit rotated 2.3e-4, 5-bit rotated 5.7e-4, 4-bit rotated 4.2e-4, 4-bit plain
+2.3e-3; every arm 49/49 top tokens but plain 4-bit (48). Llama-3.1-8B (dense) Q8_0 1.0e-3 (48/49), 6r 1.2e-3 (47/49),
+5r 1.3e-3 (49/49), 4r 2.2e-3 (48/49), 4-bit rotated WITHOUT the outlier rows at Q8_0 4.1e-3 (45/49) — its first row
+carried 322 against a median of 1.4 (the massive activation), so the exemption is the half that matters. A misses only
+at near-ties (Q8_0 itself misses one). **Next: build 5 bits rotated, outlier rows at Q8_0** (0.69 bytes a value, 35%
+fewer than Q8_0): its divergence is within ~1.3× of today's Q8_0 on the dense model and ~25× under what Q4_K_M weights
+already cost (KL ~0.03); width an A/B setting (4-8) for the field.
 Prior art: Petals/SWARM (8-bit blockwise), Dong et al. (keep the outlier features exact), 2509.23202 (block-32 rotation).
 
 #### #497 — A flowing chain's middle hops tell the coordinator nothing about their own time
