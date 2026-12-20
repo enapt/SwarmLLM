@@ -3786,11 +3786,12 @@ uplink. Separately, the Italian processors' rounds run ~140 ms over their ping o
 not in spikes: `served_ms` starts at the decode, so a network loop late to read the forward on a computer whose
 processor runs every core counts as link (`network::manager::served_time`).
 
-**Plan.** (1) Measure: the vendored `libp2p-quic` muxer publishes its quinn `Connection::stats()` (`PathStats`:
+**Plan.** (1) **BUILT 2026-12-20** (`network::quic_loss`, `libp2p::quic::path_snapshots`; field reading pending) — measure: the vendored `libp2p-quic` muxer publishes its quinn `Connection::stats()` (`PathStats`:
 `lost_packets`, `rtt`, `cwnd`, `congestion_events`) from its own poll into a map keyed by remote address, removed on
 drop — values, never a handle (quinn 0.11.11 has no weak handle; a held clone would keep a dropped connection open);
-a spiking round logs the loss delta beside its `link_ms`. Rising `lost_packets` with the spikes = loss; rising `rtt`
-without loss during uploads = queueing. Ships in a release so peers log their own direction. (2) If loss: send the
+as built, each connection that lost packets in a 10 s window logs `DIAG: a QUIC connection lost packets in the last
+10 s (#642)` (lost, sent, congestion events, rtt, cwnd), read against the rounds' `link_ms` by time. Rising `lost_packets`
+with the spikes = loss; rising `rtt` without loss during uploads = queueing. Ships in a release so peers log their own direction. (2) If loss: send the
 tail of a decode message again at ~1.1-1.5 RTT (QUIC drops duplicate STREAM data, so no second compute), or mark the
 burst's last packet `IMMEDIATE_ACK` (ack-frequency draft) with an earlier probe when nothing else is in flight — both
 a vendored `quinn-proto` patch, both ends ours. (3) If queueing: pause or pace this node's part uploads while a

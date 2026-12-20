@@ -1862,6 +1862,9 @@ impl NetworkManager {
                 "pipeline_stream behaviour armed"
             );
         }
+        // Each QUIC connection's packet losses, logged beside the decode rounds
+        // they are read against (FUTURE_WORK #642).
+        crate::network::quic_loss::spawn_loss_log(self.shutdown_rx.clone());
 
         // Layer 2: Load cached peers from last session and dial them. Offline
         // mode is read from the switch, not the boot snapshot: the Dashboard's

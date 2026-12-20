@@ -7,6 +7,7 @@ pub mod peer_cache;
 pub mod pipeline_stream;
 pub mod protocol;
 pub mod protocol_traffic;
+pub(crate) mod quic_loss;
 pub mod redact;
 pub mod relay;
 pub mod transport;

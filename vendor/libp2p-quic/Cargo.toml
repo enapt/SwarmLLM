@@ -9,7 +9,8 @@
 # will likely look very different (and much more reasonable).
 # See Cargo.toml.orig for the original contents.
 
-# SwarmLLM: standalone workspace so our patch (`Congestion`, src/config.rs) can be
+# SwarmLLM: standalone workspace so our patches (`Congestion`, src/config.rs; `path_snapshots`,
+# src/connection.rs) can be
 # unit-tested here. The root Cargo.toml `exclude`s this path.
 [workspace]
 

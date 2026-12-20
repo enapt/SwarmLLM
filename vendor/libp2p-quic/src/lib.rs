@@ -69,7 +69,7 @@ mod transport;
 use std::net::SocketAddr;
 
 pub use config::{Config, Congestion};
-pub use connection::{Connecting, Connection, Stream};
+pub use connection::{path_snapshots, Connecting, Connection, PathSnapshot, Stream};
 #[cfg(feature = "tokio")]
 pub use provider::tokio;
 pub use provider::Provider;
