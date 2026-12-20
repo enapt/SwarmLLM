@@ -1725,8 +1725,21 @@ impl PipelineExecutor {
                                 // non-chunked path borrows the original `&forward`.
                                 let chunks: Vec<crate::types::LayerForward>;
                                 let frames: &[crate::types::LayerForward] = if chunked_eligible {
+                                    // Its hidden rows as this peer reads them,
+                                    // before the cut: the gate cannot read a frame.
+                                    let rows = crate::network::pipeline_stream::rows_as_read_by(
+                                        &forward,
+                                        crate::network::transport::peer_id_to_node_id(&peer_id)
+                                            .as_ref(),
+                                        &self.shared_state,
+                                    )
+                                    .map(|activations| crate::types::LayerForward {
+                                        activations,
+                                        ..forward.clone()
+                                    });
                                     chunks = crate::network::pipeline_stream::chunk_layer_forward(
-                                        &forward, chunk_size,
+                                        rows.as_ref().unwrap_or(&forward),
+                                        chunk_size,
                                     );
                                     &chunks
                                 } else {

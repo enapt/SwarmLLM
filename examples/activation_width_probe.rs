@@ -111,6 +111,9 @@ enum Codec {
         rotate: bool,
         exempt_outliers: bool,
     },
+    /// Production's narrowing as it runs on a node: the worker's Q8_0 rows,
+    /// decoded and re-encoded by `quant::rotated` at `bits` (`wN`).
+    Wire(u8),
 }
 
 impl Codec {
@@ -118,6 +121,7 @@ impl Codec {
         match self {
             Codec::F32 => "ref".into(),
             Codec::Q8 => "q8".into(),
+            Codec::Wire(bits) => format!("w{bits}"),
             Codec::Bits {
                 bits,
                 rotate,
@@ -176,6 +180,42 @@ fn round_trip(h: &Tensor, codec: Codec, outlier_factor: f32) -> anyhow::Result<(
                 bytes_to_tensor(&bytes).map_err(|e| anyhow::anyhow!("{e}"))?,
                 0,
             ))
+        }
+        Codec::Wire(bits) => {
+            let dims = h.dims().to_vec();
+            let width = *dims.last().unwrap();
+            let v: Vec<f32> = h.flatten_all()?.to_vec1()?;
+            let q8 = swarmllm::inference::quant::dequantize_q8_0(
+                &swarmllm::inference::quant::quantize_q8_0(&v),
+                v.len(),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+            let rows = v.len() / width;
+            let (mut enc, mut dec) = (f64::MAX, f64::MAX);
+            let mut bytes = Vec::new();
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                bytes = swarmllm::inference::quant::rotated::encode(&q8, width, bits)
+                    .ok_or_else(|| anyhow::anyhow!("rotated encode refused"))?;
+                enc = enc.min(t.elapsed().as_secs_f64() * 1e3);
+            }
+            let mut back = Vec::new();
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                back = swarmllm::inference::quant::rotated::decode(&bytes, rows, width)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                dec = dec.min(t.elapsed().as_secs_f64() * 1e3);
+            }
+            let kept = (0..rows)
+                .filter(|r| bytes[1 + r / 8] & (1 << (r % 8)) != 0)
+                .count();
+            println!(
+                "  w{bits}: {rows} rows x {width}: {} bytes against Q8_0's {} ({:.3}x); encode {enc:.1} ms, decode {dec:.1} ms (min of 5)",
+                bytes.len(),
+                swarmllm::inference::quant::quantize_q8_0(&v).len(),
+                bytes.len() as f64 / swarmllm::inference::quant::quantize_q8_0(&v).len() as f64
+            );
+            Ok((Tensor::from_vec(back, dims, &Device::Cpu)?, kept))
         }
         Codec::Bits {
             bits,
@@ -363,7 +403,7 @@ fn main() -> anyhow::Result<()> {
         "arm", "bytes/val", "exempt", "mean KL", "max KL", "top1 =", "P(ref)"
     );
 
-    let mut arms = vec![Codec::Q8];
+    let mut arms = vec![Codec::Q8, Codec::Wire(5), Codec::Wire(4), Codec::Wire(6)];
     for (bits, rotate, exempt_outliers) in [
         (6, false, true),
         (6, true, true),
@@ -408,6 +448,11 @@ fn main() -> anyhow::Result<()> {
         let bytes_per_value = match codec {
             Codec::F32 => 4.0,
             Codec::Q8 => 34.0 / 32.0,
+            Codec::Wire(bits) => {
+                let rows = t as f64;
+                let low = (bits as f64 / 8.0) + 2.0 / 32.0;
+                ((rows - exempt as f64) * low + exempt as f64 * 34.0 / 32.0) / rows
+            }
             Codec::Bits { bits, .. } => {
                 let rows = t as f64;
                 let low = (bits as f64 / 8.0) + 2.0 / 32.0;

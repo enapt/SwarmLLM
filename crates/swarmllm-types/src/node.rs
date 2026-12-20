@@ -627,6 +627,15 @@ pub mod features {
     /// and the sender gate strips the ask for any other.
     pub const FRESH_SLICE: u64 = 1 << 60;
 
+    /// Reads a prompt pass's hidden-state rows ROTATED and narrowed (dtype tag
+    /// 2, `inference::quant::rotated`, FUTURE_WORK #647): each 32-value block
+    /// turned by a Walsh-Hadamard transform and kept at 4-8 bits with an f16
+    /// scale, a row carrying a massive activation kept Q8_0 — 0.69 bytes a
+    /// value at 5 bits where Q8_0 takes 1.06. A node narrows a prompt pass's
+    /// rows, a forward's or a result's, only for a peer advertising this; an
+    /// older one is sent Q8_0 as before.
+    pub const ROTATED_ROWS: u64 = 1 << 61;
+
     /// The full feature set THIS build implements. Advertised by every node,
     /// with [`KV_HALF_ON_CARD`], [`KV_WINDOW_SLIDES`], [`REQUESTER_GUESSES`],
     /// [`SERVES_SLICES`], [`PROCESSOR_RUN_FIRST`], [`CARD_RANGES`],
@@ -681,7 +690,8 @@ pub mod features {
         | PEX_CIRCUITS
         | HELD_DRAW
         | SERVES_MODEL_HEADER
-        | KEEPS_REPLY;
+        | KEEPS_REPLY
+        | ROTATED_ROWS;
 
     /// Does `advertised` include every bit in `needed`?
     pub fn supports(advertised: u64, needed: u64) -> bool {
@@ -691,7 +701,7 @@ pub mod features {
     /// Every bit by its name, lowest first — what the diagnostics report and
     /// the peers list print, so a peer that lacks one is read without this
     /// file. A new bit is named here too (`every_feature_bit_is_named`).
-    pub const NAMED: [(u64, &str); 61] = [
+    pub const NAMED: [(u64, &str); 62] = [
         (RELAY, "RELAY"),
         (TENSOR_RELAY, "TENSOR_RELAY"),
         (PIPELINE_CHAIN, "PIPELINE_CHAIN"),
@@ -753,6 +763,7 @@ pub mod features {
         (KV_Q8_ON_PROCESSOR, "KV_Q8_ON_PROCESSOR"),
         (KEEPS_REPLY, "KEEPS_REPLY"),
         (FRESH_SLICE, "FRESH_SLICE"),
+        (ROTATED_ROWS, "ROTATED_ROWS"),
     ];
 
     /// The names of the bits set in `bits`, lowest first.

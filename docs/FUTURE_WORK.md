@@ -7140,43 +7140,6 @@ Prior art: SmartSpec's γ = 0 (`docs/invariants/scheduling.md` § "Speculation t
 acceptance read from its match's length (SuffixDecoding's α·p, already `ngram_lookup::copied_lead`) is the next
 refinement if one α per source is not enough.
 
-#### #647 — A far split's first word waits on its hidden states crossing at 8 bits: ~10 of the 27B's 11 s
-`P1` · split speed / network · **OPEN** — 2026-12-20 · seen: the 27B split's prompt pass, TH `[0,21)` → AU `[21,63)` → TH `[63,64)`
-
-A 2,072-token prompt crossed in four pieces of 512 rows, 2,785,300 bytes each way a piece (Q8_0: 32 int8 and an f16
-scale a block, 5,440 bytes a row at hidden 5120; `tensor_util::tensor_to_bytes_q8_0`, no compressor after it). The pass
-took 10,262 ms (`prompt pass in pieces completed pipeline_ms=10262`, 12-20 06:57Z); Australia computed 611-1,209 ms a
-piece (`served_ms`), the rest was the link at ~10 Mbit/s (`link_ms` 1,960-3,205 a piece). #642's A/B showed it is the
-link's capacity, not loss: Cubic lost 0-8% where BBR lost 27-61% and the pass took the same time. So the first word of
-every far split with a long prompt is bound by bytes a row. A lossless coder buys little (absmax scaling fills the
-8-bit range); fewer bits is the lever.
-**Research (12-20)**: Petals and SWARM ship 8-bit blockwise hidden states ("halves the bandwidth without noticeable
-effect", no 4-6-bit inference figure); 3-4 bits are shown only for training (AQ-SGD 2206.01299 — direct quantization
-did NOT converge, it sends deltas; TAH-Quant 2506.01352) and tensor parallelism (Dong et al. 2411.07942: Int4 with the
-top features kept in BF16 kept ~98% on Gemma 2 27B; plain Int4 lost 3.6 points on ARC-easy). The trap is MASSIVE
-activations (Sun et al. 2402.17762): a few fixed channels at ~10^3-10^4 on the first token and some delimiters, which
-the model needs nearly exact (zeroed → perplexity infinite); in Gated-DeltaNet hybrids a few channels spike before each
-attention layer (2608.12149). Rotating a whole row (QuaRot) would smear such a value over every block; a block-32
-rotation helps uniform INT4 at group 32 (92.6 → 94.7% kept, 2509.23202), not at 16.
-**Design**: a row whose absmax stands far above the median row's crosses as Q8_0 (the first row always); the rest at
-6 bits — a 32-wide Hadamard inside each block, uniform signed grid, f16 scale (~6.5 bits a value, 1.6× fewer bytes;
-5 bits 1.9×). Prompt pieces only; a decode step's few rows stay Q8_0. A new dtype tag, sent only to a peer advertising a
-new feature bit, and a peer answers in it only when the forward says its sender reads it. **Kill criterion first**: on
-a whole model run here in two segments with the boundary's bytes round-tripped through each codec, the logits' KL
-against Q8_0 and the replies at temperature 0, short and long prompts, a hybrid (Qwen3.5) and a dense model; not
-built if 6 bits moves a reply. Expected: the 27B pass ~10.3 → ~6.5 s.
-**Kill criterion PASSED (12-20 08:00Z)** — `examples/activation_width_probe.rs` (two real segments in one process, the
-boundary at a third of the layers, a ~2,000-token lease prompt, 48 tokens teacher-forced on the f32 reference's greedy
-reply; KL of the logits against f32, `~/swarmllm-gate/n1220/width/probe.out`):
-Qwen3.5-4B (hybrid) mean KL Q8_0 2.7e-4, 6-bit rotated 2.3e-4, 5-bit rotated 5.7e-4, 4-bit rotated 4.2e-4, 4-bit plain
-2.3e-3; every arm 49/49 top tokens but plain 4-bit (48). Llama-3.1-8B (dense) Q8_0 1.0e-3 (48/49), 6r 1.2e-3 (47/49),
-5r 1.3e-3 (49/49), 4r 2.2e-3 (48/49), 4-bit rotated WITHOUT the outlier rows at Q8_0 4.1e-3 (45/49) — its first row
-carried 322 against a median of 1.4 (the massive activation), so the exemption is the half that matters. A misses only
-at near-ties (Q8_0 itself misses one). **Next: build 5 bits rotated, outlier rows at Q8_0** (0.69 bytes a value, 35%
-fewer than Q8_0): its divergence is within ~1.3× of today's Q8_0 on the dense model and ~25× under what Q4_K_M weights
-already cost (KL ~0.03); width an A/B setting (4-8) for the field.
-Prior art: Petals/SWARM (8-bit blockwise), Dong et al. (keep the outlier features exact), 2509.23202 (block-32 rotation).
-
 #### #497 — A flowing chain's middle hops tell the coordinator nothing about their own time
 `P3` · network · **OPEN** — 2026-11-23 · seen: reading the 27B all-card chain's plan (here + AU + BE + US) before its next run
 
@@ -12482,7 +12445,28 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-20** (#641, #643, #644, #645, #648)
+**Closed 2026-12-20** (#641, #643, #644, #645, #647, #648)
+- #647 — `P1` · split speed / network — **A far split's first word waited on its hidden states crossing at 8 bits: a
+  prompt pass's rows now cross at 5 bits, 22% faster on a link-bound split — CLOSED 2026-12-20, the day it was filed.**
+  The 27B's 2,072-token prompt (TH → AU → TH) crossed 2,785,300 bytes each way a 512-row piece as Q8_0 and took
+  10,262 ms, Australia computing 611-1,209 ms a piece; the rest was the ~10 Mbit/s link. **Fixed**: dtype tag 2
+  (`quant::rotated`): each 32-value block turned by a Walsh-Hadamard transform and kept at 5 bits with an f16 scale,
+  the first row and any carrying a massive activation (8× the median row's peak) kept Q8_0 — 0.65× the bytes on a real
+  prompt. Only a prompt pass's hidden rows, only to a peer advertising `features::ROTATED_ROWS` (bit 61), decided in
+  one place (`pipeline_stream::rotated_rows_for`: the sender-side forward gate and a served result); rows that arrived
+  rotated are widened back to Q8_0 for a peer without the bit. **Measured before it was built**
+  (`examples/activation_width_probe.rs`, logits' KL against f32 along a teacher-forced reply): Llama-3.1-8B Q8_0
+  1.00e-3 vs 5 bits 1.41e-3 (top token 48/49 both), Qwen3.5-4B 2.69e-4 vs 2.68e-4 (49/49); 4 bits with no row kept
+  whole lost 4 of 49. **Measured after** (ONE release binary, `split_rig.sh split` in a network namespace, 200 ms
+  round trip, Llama-3.2-1B on the processor, A `[0,3)+[10,16)` → B `[3,10)` → A, 1,880-token prompts, ABBA, A/B
+  `SWARMLLM_ROTATED_ROWS=0`; `~/swarmllm-gate/n1220/width/link{1,4}`): at 4 Mbit/s the pass took 17.6 s against 22.8 s
+  (client 21.4 against 26.6 s); at 10 Mbit/s, where the processor's compute hides most of the link, 11.8 against 13.2 s.
+  Mechanism: 17 forwards narrowed on A, 17 results on B in each rotated arm, none in the Q8_0 arms. One prompt of five
+  answered differently between the encodings; llama.cpp (`score_against_reference.py`) ranks the 5-bit reply first at
+  all 8 tokens, the Q8_0 one's second token rank 2 at a 0.134 gap — a near-tie. The 27B field split gains once its
+  far peer runs a release carrying the bit. Evidence: `docs/invariants/network.md` § "A prompt pass's rows cross
+  rotated to a peer that reads them". Prior art: Petals/SWARM (8-bit blockwise), Dong et al. 2411.07942 (outlier
+  features kept exact), 2509.23202 (block-32 rotation), Sun et al. 2402.17762 (massive activations).
 - #648 — `P2` · split speed — **A split's guess head stopped at 4 guesses a round, a cap set for one computer's loop:
   lists on the 27B split now 11-24% faster — CLOSED 2026-12-20, the day it was filed.** `HEAD_MOST_GUESSES` (4) capped both
   one computer's head, priced by one α that cannot see deeper guesses kept less often, and the split's, priced by each

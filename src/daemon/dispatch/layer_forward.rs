@@ -823,6 +823,47 @@ pub(super) async fn handle_layer_forward(
             let _ = network_tx.send(NetworkCommand::NoteHeldAsHop(held)).await;
         }
     }
+    // A prompt pass's rows go back rotated and narrowed to a coordinator that
+    // reads them (`pipeline_stream::rotated_rows_for`, FUTURE_WORK #647) — the
+    // arithmetic off this task's thread: a long prompt's piece is millions of
+    // values. Not a last segment's answer, never a decode step's or a check's.
+    let coordinator = crate::network::transport::node_id_of_peer_bytes(&reply.0);
+    if let Some(bits) = crate::network::pipeline_stream::rotated_rows_width_for(
+        &result.activations,
+        sequence_num == 0 && !is_last,
+        coordinator.as_ref(),
+        &shared_state,
+    ) {
+        let built = std::mem::take(&mut result.activations);
+        let built_len = built.len();
+        result.activations = match tokio::task::spawn_blocking(move || {
+            crate::inference::tensor_util::rotated_for_the_wire(&built, bits).ok_or(built)
+        })
+        .await
+        {
+            Ok(Ok(narrow)) => {
+                tracing::info!(
+                    %request_id,
+                    bytes = narrow.len(),
+                    built = built_len,
+                    "DIAG: a prompt pass's rows go back rotated and narrowed"
+                );
+                narrow
+            }
+            Ok(Err(built)) => built,
+            Err(e) => {
+                send_error_result(
+                    &network_tx,
+                    &reply,
+                    request_id,
+                    answering,
+                    &format!("narrowing a prompt pass's rows failed: {e}"),
+                )
+                .await;
+                return;
+            }
+        };
+    }
     send_result_timed(&network_tx, &reply, result).await;
 }
 

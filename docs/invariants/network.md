@@ -7302,6 +7302,48 @@ From the rules file (moved 2026-11-29):
 
 `pipeline::prompt_chunks` runs a prompt pass of ≥ 2 pieces with one driver per segment, concurrently; a piece carries `LayerForward::prompt_span` (`0x0E`, AAD-bound, gated at the SENDER on `features::PROMPT_CHUNKS`). Never a PEER twice (this node's own segments take turns, `local_turn`); this node on EVERY boundary unless the pass keeps its prompt (#10). A failure reads the pass whole once, ONLY if every piece was answered (`PiecesFailed::every_piece_answered`). One piece to a peer until it answers one; a piece waits `PIECE_TURN_WAIT` (600 s). Each piece is timed for its segment's prompt PRICE (`PassTimed::add`, `note_prompt_timed`). A/B `SWARMLLM_PROMPT_CHUNKS=0`; rig `split_rig.sh splitcache` with `CPUS_A/B`.
 
+## A prompt pass's rows cross rotated to a peer that reads them (2026-12-20, #647)
+
+**The rule**: a PROMPT PASS's hidden-state rows go to a peer advertising `features::ROTATED_ROWS` (bit 61, in `ALL`)
+as dtype tag 2 (`inference::quant::rotated`): each 32-value block turned by an orthonormal Walsh-Hadamard transform and
+kept at 5 bits with an f16 scale; the first row, and any whose largest value stands 8× above the median row's, kept
+Q8_0. **`network::pipeline_stream::rotated_rows_for`** is the one answer, asked at the sender-side forward gate
+(`as_this_peer_reads_it`, through `rows_as_read_by`) and before a served result leaves (`dispatch::layer_forward`,
+its arithmetic in `spawn_blocking`). Rows that arrived here rotated and go on to a peer without the bit — a peer's
+answer handed to the next segment, a failover's replay — are widened back to Q8_0 by the same gate
+(`tensor_util::q8_0_unless_read_rotated`); a persistent stream asks it before cutting the forward into frames. A
+decode step's or a check's rows stay Q8_0, and `inference.activation_compression = false` sends exact rows as
+before. Every reader of hidden-state bytes measures them through `tensor_util::payload_len` (the #98 trap: an
+encoding taught to one reader makes a healthy answer read as broken); a cut or a join by position refuses them
+(`cut_by_position`), and its caller decodes. A/B `SWARMLLM_ROTATED_ROWS=0` (Q8_0), or 4-8 for that width.
+
+**Why**: a far split's prompt pass is bound by its bytes. The 27B's 2,072-token prompt (TH → AU → TH) crossed
+2,785,300 bytes each way a piece of 512 rows and took 10,262 ms, of which Australia computed 611-1,209 ms a piece; the
+rest was the ~10 Mbit/s link (#642 showed capacity, not loss). Q8_0 is 1.06 bytes a value; 5 bits rotated is 0.69
+(0.65× on a real prompt, the first row kept whole).
+
+**Measured before it was built** (`examples/activation_width_probe.rs`: two real segments in one process, the
+boundary a third of the way in, a ~2,000-token prompt's boundary rows round-tripped through each codec, 48 tokens
+teacher-forced on the f32 reference's greedy reply, KL of the logits against f32): Llama-3.1-8B — Q8_0 1.00e-3 (top
+token 48/49), the production path (Q8_0 rows re-encoded at 5 bits) 1.41e-3 (48/49), 6 bits 1.02e-3 (49/49), 4 bits
+2.28e-3 (48/49); 4 bits rotated with NO row kept whole 4.14e-3 (45/49) — its first row carried 322 against a median
+row's 1.4, the massive activation of Sun et al. (2402.17762), so keeping that row is the half that matters.
+Qwen3.5-4B (hybrid) — Q8_0 2.69e-4, 5 bits 2.68e-4, 49/49 for both. Q4_K_M weights alone cost ~3e-2. Encoding
+1,889 × 4,096 values took 36.5 ms, decoding 11.7 ms (release build, one thread): ~12 ms for one of the 27B's pieces.
+
+**Measured after** (ONE release binary, `split_rig.sh split` in a network namespace with a 200 ms round trip,
+Llama-3.2-1B on the processor planned A → B → A so rows cross both ways, 1,880-token prompts, ABBA, A/B
+`SWARMLLM_ROTATED_ROWS=0`): at 4 Mbit/s the prompt pass took 17.6 s against 22.8 s, at 10 Mbit/s 11.8 against 13.2 s
+(there the processor's compute hides most of the link); a piece crossed in 722 KB against 1,114 KB. The one reply of
+five that differed between the encodings was a near-tie: llama.cpp ranks the 5-bit reply first at every token, the
+Q8_0 one's second token second at a 0.134 gap.
+
+**Prior art**: Petals and SWARM send 8-bit blockwise hidden states and give no inference figure below it; 3-4 bits
+appear for training (AQ-SGD 2206.01299 sends deltas; direct quantization did not converge) and tensor parallelism
+(Dong et al. 2411.07942: Int4 with the largest features kept in BF16). A rotation inside 32-value blocks helps INT4 at
+group 32 (2509.23202); a whole-row rotation (QuaRot) would smear a massive activation over every block — so the row
+carrying one is kept Q8_0 instead.
+
 ## A request someone is waiting on is sent until it is answered (2026-10-15)
 
 A gossip publish that succeeds says the message left; it says nothing about who

@@ -8,20 +8,78 @@ use crate::inference::quant;
 /// dtype_tag values used by `tensor_to_bytes` / `bytes_to_tensor`.
 /// 0 = raw little-endian f32 (legacy default)
 /// 1 = Q8_0 group-32 symmetric quantized (see `inference::quant`)
+/// 2 = a prompt pass's rows rotated and narrowed (`quant::rotated`, #647) —
+///     sent only to a peer advertising `features::ROTATED_ROWS`
 const DTYPE_TAG_F32: u32 = 0;
 const DTYPE_TAG_Q8_0: u32 = 1;
+const DTYPE_TAG_ROTATED: u32 = 2;
 
-/// How many payload bytes a count of values takes in the encoding `dtype_tag`
-/// names — `None` for a tag this build does not decode; the length function
-/// answers `None` for a count that overflows. The ONE rule for both readers
-/// (`bytes_to_tensor` and `activation_shape_matches`): a new encoding taught
+/// How many payload bytes a buffer of `shape` takes in the encoding
+/// `dtype_tag` names, read off the payload itself where the encoding carries
+/// its own layout (the rotated rows' map of rows kept whole) — `None` for a tag
+/// this build does not decode, a shape the encoding cannot carry, or a count
+/// that overflows. The ONE rule for every reader (`bytes_to_tensor`,
+/// `activation_shape_matches`, `PositionsPart::parse`): a new encoding taught
 /// to only one would refuse a healthy peer's activation (FUTURE_WORK #98).
-fn payload_len(dtype_tag: u32) -> Option<fn(usize) -> Option<usize>> {
+fn payload_len(dtype_tag: u32, shape: &[usize], payload: &[u8]) -> Option<usize> {
+    let values = shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))?;
+    match dtype_tag {
+        DTYPE_TAG_ROTATED => {
+            let width = *shape.last().filter(|&&w| w > 0)?;
+            quant::rotated::payload_len(payload, values / width, width)
+        }
+        tag => cut_by_position(tag)?(values),
+    }
+}
+
+/// The encodings whose every position takes the same bytes, so a buffer can
+/// be cut or joined by position with no decode ([`take_positions`],
+/// [`join_positions`]) — the length function answers `None` for a count that
+/// overflows. Rotated rows are not one: each buffer carries its own map.
+fn cut_by_position(dtype_tag: u32) -> Option<fn(usize) -> Option<usize>> {
     match dtype_tag {
         DTYPE_TAG_F32 => Some(|n| n.checked_mul(4)),
         DTYPE_TAG_Q8_0 => Some(quant::q8_0_byte_len_checked),
         _ => None,
     }
+}
+
+/// `bytes` (f32 or Q8_0 hidden-state rows) in the rotated encoding at `bits`
+/// a value (`quant::rotated`, FUTURE_WORK #647) — `None` where it does not
+/// apply and the bytes go as they are: a header that does not parse, an
+/// encoding already narrow or unknown, rows that are not whole 32-value
+/// blocks, or fewer bytes than Q8_0 would take already.
+///
+/// For a PROMPT PASS's rows only, to a peer advertising
+/// `features::ROTATED_ROWS`: a decode step's or a check's rows are a few KB
+/// and bound by the round trip, not the bytes, and keep Q8_0.
+pub(crate) fn rotated_for_the_wire(bytes: &[u8], bits: u8) -> Option<Vec<u8>> {
+    let part = PositionsPart::parse(bytes)?;
+    cut_by_position(part.dtype)?;
+    let width = *part.shape.last()? as usize;
+    let count = part
+        .shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d as usize))?;
+    let values = match part.dtype {
+        DTYPE_TAG_Q8_0 => quant::dequantize_q8_0(part.payload, count).ok()?,
+        _ => part
+            .payload
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect(),
+    };
+    let narrow = quant::rotated::encode(&values, width, bits)?;
+    let header = 4 + part.shape.len() * 4;
+    let mut out = Vec::with_capacity(header + 4 + narrow.len());
+    out.extend_from_slice(&bytes[..header]);
+    out.extend_from_slice(&DTYPE_TAG_ROTATED.to_le_bytes());
+    out.extend_from_slice(&narrow);
+    (out.len() < bytes.len()).then_some(out)
 }
 
 pub fn tensor_to_bytes(tensor: &Tensor) -> Result<Vec<u8>, SwarmError> {
@@ -74,6 +132,20 @@ pub fn tensor_to_bytes_q8_0(tensor: &Tensor) -> Result<Vec<u8>, SwarmError> {
     bytes.extend_from_slice(&DTYPE_TAG_Q8_0.to_le_bytes());
     bytes.extend_from_slice(&qbytes);
     Ok(bytes)
+}
+
+/// Rotated rows (`DTYPE_TAG_ROTATED`) re-encoded as Q8_0 — `None` for bytes
+/// in any other encoding, or that do not decode. For a peer that does not
+/// read rotated rows, handed rows that arrived here rotated
+/// (`pipeline_stream::rows_as_read_by`).
+pub(crate) fn q8_0_unless_read_rotated(bytes: &[u8]) -> Option<Vec<u8>> {
+    let ndim = u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?) as usize;
+    let at = 4usize.checked_add(ndim.checked_mul(4)?)?;
+    let tag = u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?);
+    if tag != DTYPE_TAG_ROTATED {
+        return None;
+    }
+    tensor_to_bytes_q8_0(&bytes_to_tensor(bytes).ok()?).ok()
 }
 
 /// Element-wise add of two tensors in tensor_to_bytes format.
@@ -198,12 +270,15 @@ pub fn bytes_to_tensor(bytes: &[u8]) -> Result<Tensor, SwarmError> {
 
     // How many bytes this payload must contain for the shape it declares.
     // Unknown dtype is answered here, before anything is allocated.
-    let Some(len_of) = payload_len(dtype_tag) else {
+    if !matches!(
+        dtype_tag,
+        DTYPE_TAG_F32 | DTYPE_TAG_Q8_0 | DTYPE_TAG_ROTATED
+    ) {
         return Err(SwarmError::Internal(format!(
             "Unknown tensor dtype tag: {dtype_tag}"
         )));
-    };
-    let Some(required) = len_of(num_elements) else {
+    }
+    let Some(required) = payload_len(dtype_tag, &shape, &bytes[pos..]) else {
         return Err(SwarmError::Internal(format!(
             "Tensor shape overflow: {num_elements} elements of dtype {dtype_tag}"
         )));
@@ -235,6 +310,17 @@ pub fn bytes_to_tensor(bytes: &[u8]) -> Result<Tensor, SwarmError> {
                     ));
                 }
                 data.push(val);
+            }
+            data
+        }
+        DTYPE_TAG_ROTATED => {
+            let width = shape[ndim - 1];
+            let data = quant::rotated::decode(payload, num_elements / width, width)
+                .map_err(SwarmError::Inference)?;
+            if data.iter().any(|v: &f32| !v.is_finite()) {
+                return Err(SwarmError::Inference(
+                    "Tensor rotated rows decoded to non-finite values (NaN/Inf)".into(),
+                ));
             }
             data
         }
@@ -537,16 +623,20 @@ pub fn activation_shape_matches(sent: &[u8], returned: &[u8]) -> bool {
     if want != got {
         return false;
     }
-    let Some(elements) = got
+    if !got
         .iter()
         .try_fold(1usize, |acc, &d| acc.checked_mul(d as usize))
-        .filter(|&n| n > 0)
-    else {
+        .is_some_and(|n| n > 0)
+    {
         return false;
-    };
-    payload_len(dtype)
-        .and_then(|len_of| len_of(elements))
-        .is_some_and(|need| returned.len().saturating_sub(payload_at) >= need)
+    }
+    let shape: Vec<usize> = got.iter().map(|&d| d as usize).collect();
+    payload_len(
+        dtype,
+        &shape,
+        returned.get(payload_at..).unwrap_or_default(),
+    )
+    .is_some_and(|need| returned.len().saturating_sub(payload_at) >= need)
 }
 
 /// Several hidden states laid end to end along their positions, as ONE
@@ -572,6 +662,7 @@ pub(crate) fn join_positions(parts: &[&[u8]]) -> Option<Vec<u8>> {
         .map(|b| PositionsPart::parse(b))
         .collect::<Option<_>>()?;
     let first = parts.first()?;
+    cut_by_position(first.dtype)?;
     let at = first.shape.len() - 2;
     let mut positions: u32 = 0;
     for part in &parts {
@@ -636,8 +727,9 @@ impl<'a> PositionsPart<'a> {
         if dtype == DTYPE_TAG_Q8_0 && values % quant::GROUP_SIZE != 0 {
             return None;
         }
-        let need = payload_len(dtype)?(values)?;
         let at = 4 + ndim * 4 + 4;
+        let dims: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
+        let need = payload_len(dtype, &dims, bytes.get(at..)?)?;
         let payload = bytes.get(at..at.checked_add(need)?)?;
         Some(Self {
             shape,
@@ -671,7 +763,7 @@ pub(crate) fn take_positions(bytes: &[u8], from: u32, to: u32) -> Option<Vec<u8>
     if part.dtype == DTYPE_TAG_Q8_0 && per_position % quant::GROUP_SIZE != 0 {
         return None;
     }
-    let len_of = payload_len(part.dtype)?;
+    let len_of = cut_by_position(part.dtype)?;
     let start = len_of((from as usize).checked_mul(per_position)?)?;
     let end = len_of((to as usize).checked_mul(per_position)?)?;
     let payload = part.payload.get(start..end)?;
@@ -697,6 +789,36 @@ mod join_positions_tests {
             .map(|i| start + i as f32 * 0.01 - (i % 7) as f32)
             .collect();
         Tensor::from_vec(values, (1, positions, width), &Device::Cpu).unwrap()
+    }
+
+    /// FUTURE_WORK #647: rotated rows are read by every reader of a hidden
+    /// state's bytes — decoded, measured, their positions counted for a price
+    /// — and refused only where a cut or a join by position would need the same
+    /// bytes a position, which each buffer's own map of whole rows breaks.
+    #[test]
+    fn rotated_rows_are_read_everywhere_and_never_cut_by_position() {
+        let whole = hidden(6, 64, 1.0);
+        let q8 = tensor_to_bytes_q8_0(&whole).unwrap();
+        let rotated = rotated_for_the_wire(&q8, 5).unwrap();
+        assert!(rotated.len() < q8.len());
+        assert_eq!(
+            rotated_for_the_wire(&tensor_to_bytes(&whole).unwrap(), 5).map(|b| b.len()),
+            Some(rotated.len()),
+            "f32 rows narrow to the same length"
+        );
+        assert!(rotated_for_the_wire(&rotated, 5).is_none(), "never twice");
+        assert!(rotated_for_the_wire(&q8, 9).is_none());
+        let back = bytes_to_tensor(&rotated).unwrap();
+        assert_eq!(back.dims(), whole.dims());
+        assert!(activation_shape_matches(&q8, &rotated));
+        assert!(!activation_shape_matches(
+            &q8,
+            &rotated[..rotated.len() - 1]
+        ));
+        assert_eq!(positions_borne_out(&rotated, 64), Some(6));
+        assert_eq!(take_positions(&rotated, 0, 3), None);
+        assert_eq!(join_positions(&[&rotated, &rotated]), None);
+        assert!(bytes_to_tensor(&rotated[..rotated.len() - 1]).is_err());
     }
 
     #[test]

@@ -100,6 +100,209 @@ pub fn q8_0_byte_len_checked(n: usize) -> Option<usize> {
     n.div_ceil(GROUP_SIZE).checked_mul(BLOCK_BYTES)
 }
 
+/// A prompt pass's hidden-state rows in fewer bits than Q8_0 (FUTURE_WORK #647).
+///
+/// A far split's prompt pass is bound by the bytes a row: the 27B's 2,072-token
+/// prompt crossed ~11 MB each way as Q8_0 and spent ~8 of its ~10 s on the link.
+/// Each row is rotated by an orthonormal 32-wide Walsh-Hadamard transform a
+/// block at a time, which spreads a block's largest value over all 32 lanes, then
+/// quantized to `bits` (4-8) a value, symmetric, one f16 scale a block — 0.69
+/// bytes a value at 5 bits against Q8_0's 1.06. A row carrying a massive
+/// activation (the first row always; any row whose largest value stands
+/// [`rotated::OUTLIER_FACTOR`] × above the median row's) stays Q8_0, unrotated.
+///
+/// Measured before it was built (`examples/activation_width_probe.rs`, a
+/// ~2,000-token prompt, the logits' KL against an f32 reference along a
+/// teacher-forced reply): at 5 bits Llama-3.1-8B 1.3e-3 against Q8_0's 1.0e-3
+/// and Qwen3.5-4B 5.7e-4 against 2.7e-4, the reference's top token kept at 49
+/// of 49 positions in both; 4 bits rotated with no outlier rows lost 4 of 49.
+///
+/// Prior art: Petals/SWARM send 8-bit blockwise; Dong et al. (2411.07942) keep
+/// the outlier features exact at 4 bits; 2509.23202 rotates 32-wide blocks
+/// before INT4; Sun et al. (2402.17762) locate the massive activations.
+///
+/// Payload: `[bits: u8][a bit a row, set = Q8_0: ceil(rows / 8) bytes]`, then
+/// each row in order — Q8_0 blocks ([`BLOCK_BYTES`]) or `bits` blocks
+/// (`2 + 4 * bits` bytes: an f16 scale, 32 values of `bits` packed low bit
+/// first). A row's length must be a whole number of 32-value blocks.
+pub mod rotated {
+    use super::{dequantize_q8_0, quantize_q8_0, BLOCK_BYTES, GROUP_SIZE};
+    use half::f16;
+
+    /// A row stays Q8_0 when its largest value stands this many times above
+    /// the median row's (the probe's Llama-3.1-8B: 322 against 1.4).
+    pub const OUTLIER_FACTOR: f32 = 8.0;
+    /// The widths this encoding carries; 8 is the rotated 8-bit form.
+    pub const BITS: std::ops::RangeInclusive<u8> = 4..=8;
+
+    /// The orthonormal 32-point Walsh-Hadamard transform, its own inverse.
+    fn rotate(block: &mut [f32; GROUP_SIZE]) {
+        let mut h = 1;
+        while h < GROUP_SIZE {
+            for i in (0..GROUP_SIZE).step_by(h * 2) {
+                for j in i..i + h {
+                    let (a, b) = (block[j], block[j + h]);
+                    block[j] = a + b;
+                    block[j + h] = a - b;
+                }
+            }
+            h *= 2;
+        }
+        let norm = 1.0 / (GROUP_SIZE as f32).sqrt();
+        block.iter_mut().for_each(|x| *x *= norm);
+    }
+
+    fn block_bytes(bits: u8) -> usize {
+        2 + 4 * bits as usize
+    }
+
+    fn largest(row: &[f32]) -> f32 {
+        row.iter()
+            .filter(|v| v.is_finite())
+            .fold(0f32, |m, v| m.max(v.abs()))
+    }
+
+    /// `values` as rows of `row_len`, encoded — `None` where the shape does
+    /// not fit the encoding (a row not whole blocks, no rows, a width outside
+    /// [`BITS`]) and the caller sends Q8_0.
+    pub fn encode(values: &[f32], row_len: usize, bits: u8) -> Option<Vec<u8>> {
+        if row_len == 0
+            || !row_len.is_multiple_of(GROUP_SIZE)
+            || values.is_empty()
+            || !values.len().is_multiple_of(row_len)
+            || !BITS.contains(&bits)
+        {
+            return None;
+        }
+        let rows = values.len() / row_len;
+        let peaks: Vec<f32> = values.chunks(row_len).map(largest).collect();
+        let mut sorted = peaks.clone();
+        sorted.sort_by(f32::total_cmp);
+        let median = sorted[rows / 2];
+        let kept_whole = |r: usize| r == 0 || (median > 0.0 && peaks[r] > OUTLIER_FACTOR * median);
+        let blocks = row_len / GROUP_SIZE;
+        let mut out = Vec::with_capacity(1 + rows.div_ceil(8) + rows * blocks * block_bytes(bits));
+        out.push(bits);
+        let mut map = vec![0u8; rows.div_ceil(8)];
+        for r in (0..rows).filter(|&r| kept_whole(r)) {
+            map[r / 8] |= 1 << (r % 8);
+        }
+        out.extend_from_slice(&map);
+        let levels = ((1u32 << (bits - 1)) - 1) as f32;
+        for (r, row) in values.chunks(row_len).enumerate() {
+            if kept_whole(r) {
+                out.extend_from_slice(&quantize_q8_0(row));
+                continue;
+            }
+            for chunk in row.as_chunks::<GROUP_SIZE>().0 {
+                let mut block = [0f32; GROUP_SIZE];
+                for (b, v) in block.iter_mut().zip(chunk) {
+                    *b = if v.is_finite() { *v } else { 0.0 };
+                }
+                rotate(&mut block);
+                let amax = block.iter().fold(0f32, |m, v| m.max(v.abs()));
+                let scale = f16::from_f32(amax / levels);
+                if !scale.is_finite() {
+                    // A block past f16's range would decode as NaN: Q8_0's
+                    // own wider scale carries it, or refuses it the same way.
+                    return None;
+                }
+                out.extend_from_slice(&scale.to_le_bytes());
+                let step = scale.to_f32();
+                let inv = if step > 0.0 { 1.0 / step } else { 0.0 };
+                let (mut acc, mut held) = (0u64, 0u32);
+                for v in block {
+                    let q = ((v * inv).round().clamp(-levels, levels) + levels) as u64;
+                    acc |= q << held;
+                    held += bits as u32;
+                    while held >= 8 {
+                        out.push(acc as u8);
+                        acc >>= 8;
+                        held -= 8;
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// How many bytes an encoded payload of `rows` × `row_len` values takes,
+    /// read off its own first bytes — `None` for a width outside [`BITS`], a
+    /// row not whole blocks, a payload too short to say, or an overflow. The
+    /// shape comes off the wire: every product is checked.
+    pub fn payload_len(payload: &[u8], rows: usize, row_len: usize) -> Option<usize> {
+        let bits = *payload.first()?;
+        if !BITS.contains(&bits) || row_len == 0 || !row_len.is_multiple_of(GROUP_SIZE) {
+            return None;
+        }
+        let blocks = row_len / GROUP_SIZE;
+        let map_len = rows.div_ceil(8);
+        let map = payload.get(1..1usize.checked_add(map_len)?)?;
+        // A bit past the last row names no row: refused, so the count below
+        // is the rows the decoder reads whole.
+        if !rows.is_multiple_of(8) && map.last()? >> (rows % 8) != 0 {
+            return None;
+        }
+        let whole: usize = map.iter().map(|b| b.count_ones() as usize).sum();
+        let whole_bytes = whole.checked_mul(blocks)?.checked_mul(BLOCK_BYTES)?;
+        let low_bytes = (rows - whole)
+            .checked_mul(blocks)?
+            .checked_mul(block_bytes(bits))?;
+        1usize
+            .checked_add(map_len)?
+            .checked_add(whole_bytes)?
+            .checked_add(low_bytes)
+    }
+
+    /// The values of a payload [`payload_len`] measured.
+    pub fn decode(payload: &[u8], rows: usize, row_len: usize) -> Result<Vec<f32>, String> {
+        let need = payload_len(payload, rows, row_len).ok_or_else(|| {
+            format!("rotated rows: a payload of {rows} × {row_len} does not parse")
+        })?;
+        if payload.len() < need {
+            return Err(format!(
+                "rotated rows: {} bytes, {need} needed for {rows} × {row_len}",
+                payload.len()
+            ));
+        }
+        let bits = payload[0];
+        let levels = ((1u32 << (bits - 1)) - 1) as f32;
+        let mask = (1u64 << bits) - 1;
+        let blocks = row_len / GROUP_SIZE;
+        let map = &payload[1..1 + rows.div_ceil(8)];
+        let mut at = 1 + map.len();
+        let mut out = Vec::with_capacity(rows * row_len);
+        for r in 0..rows {
+            if map[r / 8] & (1 << (r % 8)) != 0 {
+                let len = blocks * BLOCK_BYTES;
+                out.extend(dequantize_q8_0(&payload[at..at + len], row_len)?);
+                at += len;
+                continue;
+            }
+            for _ in 0..blocks {
+                let step = f16::from_le_bytes([payload[at], payload[at + 1]]).to_f32();
+                let packed = &payload[at + 2..at + block_bytes(bits)];
+                at += block_bytes(bits);
+                let mut block = [0f32; GROUP_SIZE];
+                let (mut acc, mut held, mut next) = (0u64, 0u32, 0usize);
+                for v in block.iter_mut() {
+                    while held < bits as u32 {
+                        acc |= (packed[next] as u64) << held;
+                        next += 1;
+                        held += 8;
+                    }
+                    *v = ((acc & mask) as f32 - levels) * step;
+                    acc >>= bits;
+                    held -= bits as u32;
+                }
+                rotate(&mut block);
+                out.extend_from_slice(&block);
+            }
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,6 +423,126 @@ mod tests {
         assert!(
             err_block_2 < 1e-4,
             "block 2 contaminated by outliers: err={err_block_2}"
+        );
+    }
+
+    /// Rows of a hidden state as a prompt pass carries them: most values near
+    /// one, a few channels larger, and the first row carrying a massive
+    /// activation in one channel (Llama-3.1-8B's: 322 against a median of 1.4).
+    fn prompt_rows(rows: usize, width: usize) -> Vec<f32> {
+        let mut seed: u64 = 0x5eed_0647;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+        };
+        let mut v: Vec<f32> = (0..rows * width).map(|_| next()).collect();
+        for r in 0..rows {
+            v[r * width + 7] *= 4.0;
+        }
+        v[788 % width] = 322.0;
+        v
+    }
+
+    fn rms(a: &[f32], b: &[f32]) -> f32 {
+        (a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum::<f32>() / a.len() as f32).sqrt()
+    }
+
+    #[test]
+    fn rotated_rows_come_back_within_their_widths_step_and_smaller() {
+        let (rows, width) = (24, 256);
+        let v = prompt_rows(rows, width);
+        let q8 = quantize_q8_0(&v);
+        let mut last = 0.0;
+        for bits in [8u8, 6, 5, 4] {
+            let bytes = rotated::encode(&v, width, bits).unwrap();
+            assert_eq!(
+                rotated::payload_len(&bytes, rows, width),
+                Some(bytes.len()),
+                "{bits} bits: the length read off the payload is the payload's"
+            );
+            let back = rotated::decode(&bytes, rows, width).unwrap();
+            assert_eq!(back.len(), v.len());
+            // Rows after the first are values in [-4, 4]: an RMS error under
+            // one step of the width's grid at that scale.
+            let err = rms(&v[width..], &back[width..]);
+            let step = 4.0 / ((1u32 << (bits - 1)) - 1) as f32;
+            assert!(
+                err < step,
+                "{bits} bits: RMS {err} against a step of {step}"
+            );
+            assert!(err >= last, "{bits} bits erred less than a wider width");
+            last = err;
+            if bits <= 6 {
+                assert!(
+                    bytes.len() < q8.len(),
+                    "{bits} bits: {} bytes against Q8_0's {}",
+                    bytes.len(),
+                    q8.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_carrying_a_massive_activation_stays_q8_0() {
+        let (rows, width) = (16, 128);
+        let mut v = prompt_rows(rows, width);
+        // A delimiter token's row far above the median, past the first row.
+        v[9 * width + 3] = 60.0;
+        let bytes = rotated::encode(&v, width, 5).unwrap();
+        let map = bytes[1] as u16 | (bytes[2] as u16) << 8;
+        assert_eq!(
+            map,
+            1 | 1 << 9,
+            "the first row and the outlier row are kept whole"
+        );
+        let back = rotated::decode(&bytes, rows, width).unwrap();
+        let whole = dequantize_q8_0(&quantize_q8_0(&v[9 * width..10 * width]), width).unwrap();
+        assert_eq!(&back[9 * width..10 * width], whole.as_slice());
+        let first = dequantize_q8_0(&quantize_q8_0(&v[..width]), width).unwrap();
+        assert_eq!(&back[..width], first.as_slice());
+    }
+
+    #[test]
+    fn a_rotated_payload_off_the_wire_is_measured_before_it_is_read() {
+        let (rows, width) = (5, 64);
+        let bytes = rotated::encode(&prompt_rows(rows, width), width, 5).unwrap();
+        // One byte short, a width the encoding does not carry, a map claiming
+        // more rows whole than are there, a row not whole blocks.
+        assert!(rotated::decode(&bytes[..bytes.len() - 1], rows, width).is_err());
+        let mut odd = bytes.clone();
+        odd[0] = 3;
+        assert!(rotated::decode(&odd, rows, width).is_err());
+        let mut all = bytes.clone();
+        all[1] = 0x1f;
+        assert!(
+            rotated::decode(&all, rows, width).is_err(),
+            "longer than the bytes present"
+        );
+        let mut past = bytes.clone();
+        past[1] |= 0x20;
+        assert!(
+            rotated::payload_len(&past, rows, width).is_none(),
+            "a bit past the last row"
+        );
+        assert!(rotated::payload_len(&bytes, rows, 48).is_none());
+        assert!(rotated::payload_len(&[5], usize::MAX, 32).is_none());
+        assert!(
+            rotated::encode(&[1.0; 48], 48, 5).is_none(),
+            "a row not whole blocks is Q8_0's"
+        );
+        assert!(rotated::encode(&[1.0; 64], 32, 9).is_none());
+        // Every row that large, so none stands out to be kept Q8_0.
+        let mut huge = prompt_rows(rows, width);
+        for r in 0..rows {
+            // Rotated, its block's peak is ~1/√32 of it: past 65,504 × 15.
+            huge[r * width + 1] = 2.0e7;
+        }
+        assert!(
+            rotated::encode(&huge, width, 5).is_none(),
+            "a scale past f16 is Q8_0's"
         );
     }
 

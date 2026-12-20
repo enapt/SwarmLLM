@@ -798,6 +798,8 @@ pub(crate) fn encode_plaintext_forward_for(
 
 /// The forward a peer is sent where it differs from the one built — or `None`
 /// to send it as it is:
+/// - a prompt pass's hidden-state rows go ROTATED and narrowed to a peer that
+///   reads them ([`rotated_rows_for`], `features::ROTATED_ROWS`, #647);
 /// - the ask for a range loaded on its own (`LayerForward::fresh_slice`, the
 ///   `0x17` trailer, #574) is SET here, and only here, on the forward that
 ///   starts a pass of a segment this node's attempt asks that peer for
@@ -821,6 +823,118 @@ fn as_this_peer_reads_it(
     shared_state: &SharedState,
 ) -> Option<LayerForward> {
     let node = crate::network::transport::peer_id_to_node_id(peer_id);
+    let rows =
+        rows_as_read_by(forward, node.as_ref(), shared_state).map(|activations| LayerForward {
+            activations,
+            ..forward.clone()
+        });
+    if let Some(rows) = &rows {
+        tracing::info!(
+            request_id = %forward.request_id,
+            %peer_id,
+            layers = format!("[{}..{})", forward.layer_range.0, forward.layer_range.1),
+            bytes = rows.activations.len(),
+            built = forward.activations.len(),
+            "DIAG: a forward's hidden rows go to a peer in the encoding it reads"
+        );
+    }
+    trailers_as_this_peer_reads_them(rows.as_ref().unwrap_or(forward), node, shared_state).or(rows)
+}
+
+/// A forward's hidden rows as `peer` reads them, where that differs from how
+/// they were built — `None` to send them as they are: a prompt pass's rows
+/// narrowed for a peer that reads them rotated ([`rotated_rows_for`]), or rows
+/// that arrived here rotated (a peer's answer this node hands on, a failover's
+/// replay) widened back to Q8_0 for a peer that does not. The ONE answer for
+/// [`as_this_peer_reads_it`] and for a persistent stream's send, which cuts the
+/// bytes into frames before the gate could read them whole.
+pub(crate) fn rows_as_read_by(
+    forward: &LayerForward,
+    peer: Option<&crate::types::NodeId>,
+    shared_state: &SharedState,
+) -> Option<Vec<u8>> {
+    rotated_rows_for(
+        &forward.activations,
+        forward.sequence_num == 0 && (forward.pre_embedded || forward.layer_range.0 > 0),
+        peer,
+        shared_state,
+    )
+    .or_else(|| {
+        let reads = peer.is_some_and(|n| {
+            shared_state.peer_advertises_feature(n, swarmllm_types::node::features::ROTATED_ROWS)
+        });
+        (!reads)
+            .then(|| crate::inference::tensor_util::q8_0_unless_read_rotated(&forward.activations))
+            .flatten()
+    })
+}
+
+/// A prompt pass's hidden-state rows ROTATED and narrowed for `peer`
+/// (`tensor_util::rotated_for_the_wire`, FUTURE_WORK #647) — `None` to send
+/// them as built. The ONE answer for a forward ([`as_this_peer_reads_it`]) and
+/// a serving node's result (`dispatch::layer_forward`); `prompt_rows` says
+/// the bytes ARE a prompt pass's hidden rows (a sequence number of 0, and not
+/// a first segment's token ids nor a last segment's answer) — a decode step's
+/// or a check's rows are a few KB, bound by the round trip, and keep Q8_0.
+///
+/// Only for a peer advertising `features::ROTATED_ROWS`, only while
+/// `inference.activation_compression` is on (off asks for exact rows), at
+/// [`rotated_rows_bits`]. A prompt pass on a far split is bound by its bytes
+/// (the 27B's crossed ~11 MB each way and spent ~8 of ~10 s on the link).
+pub(crate) fn rotated_rows_for(
+    activations: &[u8],
+    prompt_rows: bool,
+    peer: Option<&crate::types::NodeId>,
+    shared_state: &SharedState,
+) -> Option<Vec<u8>> {
+    let bits = rotated_rows_width_for(activations, prompt_rows, peer, shared_state)?;
+    crate::inference::tensor_util::rotated_for_the_wire(activations, bits)
+}
+
+/// [`rotated_rows_for`]'s decision alone, the bits it would narrow to — for a
+/// caller that does the arithmetic off its async thread.
+pub(crate) fn rotated_rows_width_for(
+    activations: &[u8],
+    prompt_rows: bool,
+    peer: Option<&crate::types::NodeId>,
+    shared_state: &SharedState,
+) -> Option<u8> {
+    if !prompt_rows
+        || crate::inference::tensor_util::activation_positions(activations).is_none_or(|n| n < 2)
+    {
+        return None;
+    }
+    let bits = rotated_rows_bits()?;
+    let reads = peer.is_some_and(|n| {
+        shared_state.peer_advertises_feature(n, swarmllm_types::node::features::ROTATED_ROWS)
+    });
+    (reads && shared_state.cfg().inference.activation_compression).then_some(bits)
+}
+
+/// How many bits a value a prompt pass's rows cross in, rotated — 5 unless
+/// `SWARMLLM_ROTATED_ROWS` names another width (4-8), `None` (Q8_0 as before)
+/// for `0` or anything else: the A/B switch. At 5 bits the probe's divergence
+/// from exact rows stayed within ~2× of Q8_0's on Llama-3.1-8B and Qwen3.5-4B,
+/// every top token kept (`examples/activation_width_probe.rs`).
+pub(crate) fn rotated_rows_bits() -> Option<u8> {
+    static BITS: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| match std::env::var("SWARMLLM_ROTATED_ROWS") {
+        Ok(v) => v
+            .trim()
+            .parse::<u8>()
+            .ok()
+            .filter(|b| crate::inference::quant::rotated::BITS.contains(b)),
+        Err(_) => Some(5),
+    })
+}
+
+/// [`as_this_peer_reads_it`]'s trailers: the fresh-slice ask set or dropped,
+/// sampling extras made neutral for a peer that cannot read them.
+fn trailers_as_this_peer_reads_them(
+    forward: &LayerForward,
+    node: Option<crate::types::NodeId>,
+    shared_state: &SharedState,
+) -> Option<LayerForward> {
     let asked = !forward.fresh_slice
         && node
             .as_ref()
@@ -856,7 +970,7 @@ fn as_this_peer_reads_it(
         }
         tracing::info!(
             request_id = %forward.request_id,
-            %peer_id,
+            peer = %node.as_ref().map(|n| n.to_string()).unwrap_or_default(),
             layers = format!("[{}..{})", forward.layer_range.0, forward.layer_range.1),
             "DIAG: asked a peer for its slice loaded on its own"
         );
@@ -866,7 +980,7 @@ fn as_this_peer_reads_it(
     };
     tracing::debug!(
         request_id = %forward.request_id,
-        %peer_id,
+        peer = %node.as_ref().map(|n| n.to_string()).unwrap_or_default(),
         extras_dropped = carries_extras && !peer_reads.sampling_extras,
         fresh_slice_dropped = forward.fresh_slice && !peer_reads.fresh_slice,
         "this peer cannot read part of a forward — it is sent without it"
@@ -1328,6 +1442,129 @@ mod tests {
         let stripped = stripped_unless_read(&forward, reads(true, false)).unwrap();
         assert!(!stripped.fresh_slice);
         assert!(stripped.sampling.unwrap().carries_extras());
+    }
+
+    /// FUTURE_WORK #647: a prompt pass's hidden rows cross ROTATED and
+    /// narrowed to a peer advertising `ROTATED_ROWS`, and only there — never to
+    /// an older peer, never a decode step's rows, never a first segment's token
+    /// ids — and what arrives decodes to the rows within the width's error.
+    #[test]
+    fn a_prompt_pass_s_rows_cross_narrowed_only_to_a_peer_that_reads_them() {
+        let mut config = crate::config::Config::default();
+        config.network.enable_encryption = false;
+        let (state, _, _) = SharedState::new(
+            config,
+            crate::identity::Identity::generate(),
+            crate::storage::db::Database::open(tempfile::tempdir().unwrap().path()).unwrap(),
+            Arc::new(Mutex::new(crate::inference::executor::ModelExecutor::new())),
+            None,
+        );
+        let insert = |features: u64| {
+            let peer = crate::identity::Identity::generate();
+            let node = peer.node_id().clone();
+            let peer_id = crate::network::transport::node_id_to_peer_id(&node).unwrap();
+            let mut cap = crate::health::monitor::tests::capability_for_test();
+            cap.node_id = node.clone();
+            cap.features = features;
+            state.peer_registry.insert(
+                node.clone(),
+                crate::types::PeerInfo {
+                    node_id: node.clone(),
+                    addresses: vec![],
+                    capability: Some(cap),
+                    last_seen: chrono::Utc::now(),
+                    latency_ms: Some(10),
+                    trust_score: 0.5,
+                    peer_id_bytes: Some(peer_id.to_bytes()),
+                    ack_srtt_ms: None,
+                    active_request_count: 0,
+                    first_seen: 0,
+                    verified_transaction_count: 0,
+                    is_lan_peer: false,
+                    goodput_bytes_per_sec: None,
+                    goodput_samples: 0,
+                },
+            );
+            peer_id
+        };
+        let reads = insert(swarmllm_types::node::features::ROTATED_ROWS);
+        let older = insert(
+            swarmllm_types::node::features::ALL & !swarmllm_types::node::features::ROTATED_ROWS,
+        );
+        let values: Vec<f32> = (0..24 * 128)
+            .map(|i| ((i * 37 % 101) as f32 / 50.0 - 1.0) * if i == 5 { 300.0 } else { 1.0 })
+            .collect();
+        let rows =
+            candle_core::Tensor::from_vec(values.clone(), (1, 24, 128), &candle_core::Device::Cpu)
+                .unwrap();
+        let q8 = crate::inference::tensor_util::tensor_to_bytes_q8_0(&rows).unwrap();
+        let mut forward = base_layer_forward(q8.clone());
+        forward.sequence_num = 0;
+        forward.layer_range = (10, 20);
+        let sent = |f: &LayerForward, peer: &PeerId| {
+            protocol::decode_layer_forward(&encode_forward_for_wire(f, peer, &state).unwrap())
+                .unwrap()
+                .activations
+        };
+        let narrow = sent(&forward, &reads);
+        assert!(
+            narrow.len() * 10 < q8.len() * 7,
+            "{} bytes against Q8_0's {}",
+            narrow.len(),
+            q8.len()
+        );
+        let back: Vec<f32> = crate::inference::tensor_util::bytes_to_tensor(&narrow)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1()
+            .unwrap();
+        let rms = (values
+            .iter()
+            .zip(&back)
+            .map(|(a, b)| (a - b).powi(2))
+            .sum::<f32>()
+            / values.len() as f32)
+            .sqrt();
+        assert!(rms < 0.1, "RMS {rms}");
+        assert!(crate::inference::tensor_util::activation_shape_matches(
+            &q8, &narrow
+        ));
+
+        assert_eq!(sent(&forward, &older), q8, "an older peer is sent Q8_0");
+        let mut step = forward.clone();
+        step.sequence_num = 4;
+        assert_eq!(sent(&step, &reads), q8, "a decode step's or a check's rows");
+        let mut first = forward.clone();
+        first.layer_range = (0, 10);
+        assert_eq!(
+            sent(&first, &reads),
+            q8,
+            "a first segment's input is token ids"
+        );
+        first.pre_embedded = true;
+        assert_ne!(
+            sent(&first, &reads),
+            q8,
+            "pre-embedded rows are hidden rows"
+        );
+
+        // Rows that arrived here rotated — a peer's answer handed on to the
+        // next segment — reach an older peer as Q8_0, whatever the step.
+        let handed_on = LayerForward {
+            activations: narrow.clone(),
+            sequence_num: 7,
+            ..forward.clone()
+        };
+        let widened = sent(&handed_on, &older);
+        assert_eq!(widened.len(), q8.len(), "Q8_0 again");
+        assert!(crate::inference::tensor_util::q8_0_unless_read_rotated(&widened).is_none());
+        assert!(crate::inference::tensor_util::bytes_to_tensor(&widened).is_ok());
+        assert_eq!(
+            sent(&handed_on, &reads),
+            narrow,
+            "a peer that reads them takes them as they are"
+        );
     }
 
     /// FUTURE_WORK #574: the gate is the one place the ask is SET — on the
