@@ -3810,8 +3810,14 @@ window), rtt 133-162 ms, BBR's window 7-28 MB — and none in decode time. So (a
 and Australia's direction only once it runs a release with the log; (b) a new question: a prompt pass's pieces (2.8 MB, 1.8-3 s
 each) are sent at a rate the path drops a third of — quinn's `bbr` is quiche's `bbr_sender.cc`, BBR v1, whose
 `on_congestion_event` only adds up the lost bytes (BBRv2/v3 added a loss bound), so a
-policed or shallow-buffered uplink is overdriven and every lost packet is sent twice. Whether that costs the pass time is
-the next A/B: `SWARMLLM_QUIC_CC=cubic` against BBR, a 27B first turn's `pipeline_ms`, one binary.
+policed or shallow-buffered uplink is overdriven and every lost packet is sent twice. **A/B (2026-12-20 05:59-06:14Z, one
+binary, ABBA, fresh node an arm, four fresh 2,065-token prompts an arm, the first dropped as cold; `~/swarmllm-gate/n1220/cc/`):
+it costs no time.** The prompt pass took 10,929-11,300 ms with BBR (mean 11,118) and 10,393-11,600 with `SWARMLLM_QUIC_CC=cubic`
+(mean 10,970); the first word 11.3-11.7 s against 10.8-12.0; the decode rounds' link 151-152 ms median against 151-153 (25 rounds
+an arm). Cubic lost 0-8% of a window's packets with a ~1.3 MB window, BBR 27-61% and sent ~15-24K packets a 10 s window for the
+work Cubic did in 9-14K. So BBR stays (#318's measured lead on a fresh or lossy connection stands, and nothing here is slower);
+what its overrun costs is the person's OTHER traffic on that uplink while a pass runs — a residual, not a speed lever: bound
+BBR's in-flight by the loss it sees (BBRv2's `inflight_hi`, cut at ~2% loss) in the vendored `quinn-proto`.
 
 #### #620 — Every holder over the target gave its copy back at once, and the part was fetched again
 `P2` · auto-manage / storage · **BUILT on main 2026-12-17; its v0.3.353 field check found a second loop, fixed
