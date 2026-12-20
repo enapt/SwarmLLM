@@ -468,8 +468,10 @@ pub(crate) const HEAD_MOST_GUESSES: u32 = 4;
 pub(crate) const SPLIT_HEAD_MOST_GUESSES: u32 = 8;
 
 /// The most this reply's split guess head may guess: [`SPLIT_HEAD_MOST_GUESSES`]
-/// unless `SWARMLLM_SPLIT_HEAD_MOST` names fewer (A/B inside one binary).
-fn split_head_most() -> u32 {
+/// unless `SWARMLLM_SPLIT_HEAD_MOST` names fewer (A/B inside one binary). Read
+/// by the coordinator for its rounds AND by the worker for how far a chain runs
+/// ahead of a check (`MtpGuesses::split_most`), so the A/B arm switches both.
+pub(crate) fn split_head_most() -> u32 {
     static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
         std::env::var("SWARMLLM_SPLIT_HEAD_MOST")

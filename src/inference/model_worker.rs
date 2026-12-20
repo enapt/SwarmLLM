@@ -6894,6 +6894,14 @@ impl MtpGuesses {
     const SPLIT_MOST_GUESSES: usize =
         crate::inference::pipeline::block_draft::SPLIT_HEAD_MOST_GUESSES as usize;
 
+    /// How far a split's chain runs past what a check sent:
+    /// [`Self::SPLIT_MOST_GUESSES`], or fewer under the coordinator's own A/B
+    /// switch (`block_draft::split_head_most`, `SWARMLLM_SPLIT_HEAD_MOST`), so
+    /// that arm's worker runs no further ahead than its rounds ask.
+    fn split_most() -> usize {
+        crate::inference::pipeline::block_draft::split_head_most() as usize
+    }
+
     fn for_model(
         model: &crate::inference::split::SplitModel,
         kv_store: &crate::inference::split::KvCacheStore,
@@ -7341,7 +7349,7 @@ impl HeadChain {
             fed: guessed.len() - 1,
             rows_out: Some(rows_out),
             last_row: Some(last_row),
-            most: guessed.len() + 1 + MtpGuesses::SPLIT_MOST_GUESSES,
+            most: guessed.len() + 1 + MtpGuesses::split_most(),
             check_pos: index_pos,
             armed: false,
             rebase: false,
@@ -7356,7 +7364,7 @@ impl HeadChain {
             fed: 0,
             rows_out: None,
             last_row: None,
-            most: served.len() + 1 + MtpGuesses::SPLIT_MOST_GUESSES,
+            most: served.len() + 1 + MtpGuesses::split_most(),
             check_pos: index_pos,
             armed: false,
             rebase: true,

@@ -8858,6 +8858,9 @@ From the rules file (moved 2026-11-29):
   against 21.0/21.4, a window list (270) 14.9/14.7 against 18.3/18.2 (18.3 against 14.8 tok/s); prose level — a
   paragraph 7.4/7.4 against 6.8/7.2 tok/s, a letter 8.0/7.4 against 8.3/7.5 (each prose prompt carried its own salt, so
   those replies differ and are compared by rate). The head guessed 7.2-7.7 a round on lists, ~3.5 on prose.
+  In that arm the worker still ran its chain up to 8 past a check (`MtpGuesses::SPLIT_MOST_GUESSES`) until 2026-12-21,
+  when it began reading the same switch (`MtpGuesses::split_most`); the rounds were capped at 4 by the coordinator,
+  so the figures compare the rounds' cap, with the head's idle-time chain deeper than before in both arms.
 
 ## What a peer HOLDS on disk and what it has LOADED are different facts
 
