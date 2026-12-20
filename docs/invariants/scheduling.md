@@ -8813,6 +8813,17 @@ From the rules file (moved 2026-11-29):
   11.7/11.5 against 12.8/12.4 — copies still took 22-34 rounds there. Before, a two-token match was found in nearly every
   round of a prompt that repeats itself: 172-203 rounds checked copies and kept ~0.1 a round, the head (4.2 tokens a
   round) asked in 2. `copies_set_aside`, `copies_judged`, `copies_judged_kept` on `ngram-only: complete` show it firing.
+- **A split's guess head may guess up to 8 a round** (`block_draft::SPLIT_HEAD_MOST_GUESSES`, FUTURE_WORK #648,
+  2026-12-20); one computer's loop keeps 4 (`HEAD_MOST_GUESSES`), where a round is priced by one α that cannot see the
+  deeper guesses kept less often. The split's head is priced by each depth's own survival (`DepthAcceptance`) and its
+  check costs the round trip, not the rows (the 27B's checks' line: 256-311 ms fixed, 0 a position), so the depth curve
+  decides how deep pays. After #645, 64-69% of the head's rounds on a list kept all four guesses a cap of 4 allowed.
+  Prior art caps a recursive MTP head at 1-3 (vLLM, SGLang): there a check's every row costs a batch's compute, and a
+  head trained to look one token ahead is kept less often the deeper it reads its own output — the curve prices that.
+  Measured (live 27B split, ONE CUDA binary, ABBA, A/B `SWARMLLM_SPLIT_HEAD_MOST=4`): a fee list (288 tokens) 19.7/18.4 s
+  against 21.0/21.4, a window list (270) 14.9/14.7 against 18.3/18.2 (18.3 against 14.8 tok/s); prose level — a
+  paragraph 7.4/7.4 against 6.8/7.2 tok/s, a letter 8.0/7.4 against 8.3/7.5 (each prose prompt carried its own salt, so
+  those replies differ and are compared by rate). The head guessed 7.2-7.7 a round on lists, ~3.5 on prose.
 
 ## What a peer HOLDS on disk and what it has LOADED are different facts
 

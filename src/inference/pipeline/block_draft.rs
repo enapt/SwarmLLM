@@ -378,9 +378,35 @@ pub(super) fn note_refusal(by: By, model: &str) {
     }
 }
 
-/// The most a guess head's draft makes. The worker's `MtpGuesses::MOST_GUESSES`
-/// IS this figure, so the round priced here is the round the head makes.
+/// The most a guess head's draft makes on one computer, priced there by one
+/// α: the worker's `MtpGuesses::MOST_GUESSES` IS this figure.
 pub(crate) const HEAD_MOST_GUESSES: u32 = 4;
+/// The most a SPLIT's guess head guesses in a round. Its rounds are priced by
+/// each depth's own survival (`DepthAcceptance`), so a deeper guess is asked
+/// only while the curve says it is kept often enough to pay, and a split's
+/// check costs about the same at any width — the round trip, not the rows:
+/// on the 27B TH → AU the checks' line was 256-311 ms fixed and 0 a position.
+/// There 64-69% of the head's rounds kept all four guesses a cap of 4 allowed
+/// (2026-12-20). Prior art caps a recursive MTP head at 1-3 (vLLM, SGLang),
+/// where a check's every row costs a batch's compute; its acceptance falls
+/// with depth, which the curve prices. The worker's
+/// `MtpGuesses::SPLIT_MOST_GUESSES` IS this figure. A/B
+/// `SWARMLLM_SPLIT_HEAD_MOST=4`.
+pub(crate) const SPLIT_HEAD_MOST_GUESSES: u32 = 8;
+
+/// The most this reply's split guess head may guess: [`SPLIT_HEAD_MOST_GUESSES`]
+/// unless `SWARMLLM_SPLIT_HEAD_MOST` names fewer (A/B inside one binary).
+fn split_head_most() -> u32 {
+    static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("SWARMLLM_SPLIT_HEAD_MOST")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .map_or(SPLIT_HEAD_MOST_GUESSES, |n| {
+                n.clamp(1, SPLIT_HEAD_MOST_GUESSES)
+            })
+    })
+}
 /// A guess head's first draft, before its guesses are timed — llama.cpp's
 /// default; the worker's `MtpGuesses::FIRST_GUESSES` is this figure.
 pub(crate) const HEAD_FIRST_GUESSES: u32 = 3;
@@ -539,7 +565,7 @@ impl By {
 pub(super) struct Guesser {
     by: By,
     /// The most guesses a draft makes: a block less the next token, or the
-    /// head's [`HEAD_MOST_GUESSES`].
+    /// head's [`split_head_most`].
     most: u32,
     acceptance: crate::inference::dsd_controller::DepthAcceptance,
     /// Its record moves on every round, whether it takes the round or not
@@ -877,7 +903,7 @@ impl SplitBlockDrafter {
         Self {
             first,
             block: block_most.map(|most| Guesser::new(By::Block, most, rule)),
-            head: head_layer.map(|_| Guesser::new(By::Head, HEAD_MOST_GUESSES, rule)),
+            head: head_layer.map(|_| Guesser::new(By::Head, split_head_most(), rule)),
             step_ms: Default::default(),
             check: crate::inference::dsd_controller::CheckCost::for_a_plan(reach),
             calls: 0,
@@ -1937,5 +1963,33 @@ mod tests {
         copied.judge(&[1, 2, 3, 5, 6, 8, 9, 9, 4, 4]);
         assert_eq!((copied.judged, copied.judged_kept), (2, 4));
         assert!(copied.alpha(prompt) > kept_alpha);
+    }
+
+    /// A split's head is priced by each depth's own record, and its check
+    /// costs the round trip, not the rows: where every guess is kept it is
+    /// asked past the 4 one computer's loop allows.
+    #[test]
+    fn a_split_head_that_keeps_every_guess_guesses_deeper_than_four() {
+        let mut b = SplitBlockDrafter::new(
+            (0, 1),
+            None,
+            Some(40),
+            CheckReach::Peer {
+                round_trip_ms: Some(130),
+            },
+            true,
+        );
+        assert_eq!(b.gamma(200), (By::Head, HEAD_FIRST_GUESSES));
+        b.head.as_mut().unwrap().record_draft(3, 36.0);
+        b.record_step(260.0);
+        for (rows, ms) in [(4, 265.0), (9, 268.0), (5, 266.0), (9, 270.0), (4, 264.0)] {
+            b.record_check(rows, ms);
+        }
+        for _ in 0..6 {
+            b.record_round(By::Head, 8, 8, 9, 270.0);
+        }
+        let (by, gamma) = b.gamma(200);
+        assert_eq!(by, By::Head);
+        assert!(gamma > HEAD_MOST_GUESSES, "asked {gamma}");
     }
 }

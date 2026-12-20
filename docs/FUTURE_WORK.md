@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #647**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #649**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -7140,6 +7140,33 @@ Prior art: SmartSpec's γ = 0 (`docs/invariants/scheduling.md` § "Speculation t
 acceptance read from its match's length (SuffixDecoding's α·p, already `ngram_lookup::copied_lead`) is the next
 refinement if one α per source is not enough.
 
+#### #647 — A far split's first word waits on its hidden states crossing at 8 bits: ~10 of the 27B's 11 s
+`P1` · split speed / network · **OPEN** — 2026-12-20 · seen: the 27B split's prompt pass, TH `[0,21)` → AU `[21,63)` → TH `[63,64)`
+
+A 2,072-token prompt crossed in four pieces of 512 rows, 2,785,300 bytes each way a piece (Q8_0: 32 int8 and an f16
+scale a block, 5,440 bytes a row at hidden 5120; `tensor_util::tensor_to_bytes_q8_0`, no compressor after it). The pass
+took 10,262 ms (`prompt pass in pieces completed pipeline_ms=10262`, 12-20 06:57Z); Australia computed 611-1,209 ms a
+piece (`served_ms`), the rest was the link at ~10 Mbit/s (`link_ms` 1,960-3,205 a piece). #642's A/B showed it is the
+link's capacity, not loss: Cubic lost 0-8% where BBR lost 27-61% and the pass took the same time. So the first word of
+every far split with a long prompt is bound by bytes a row. A lossless coder buys little (absmax scaling fills the
+8-bit range); fewer bits is the lever.
+**Research (12-20)**: Petals and SWARM ship 8-bit blockwise hidden states ("halves the bandwidth without noticeable
+effect", no 4-6-bit inference figure); 3-4 bits are shown only for training (AQ-SGD 2206.01299 — direct quantization
+did NOT converge, it sends deltas; TAH-Quant 2506.01352) and tensor parallelism (Dong et al. 2411.07942: Int4 with the
+top features kept in BF16 kept ~98% on Gemma 2 27B; plain Int4 lost 3.6 points on ARC-easy). The trap is MASSIVE
+activations (Sun et al. 2402.17762): a few fixed channels at ~10^3-10^4 on the first token and some delimiters, which
+the model needs nearly exact (zeroed → perplexity infinite); in Gated-DeltaNet hybrids a few channels spike before each
+attention layer (2608.12149). Rotating a whole row (QuaRot) would smear such a value over every block; a block-32
+rotation helps uniform INT4 at group 32 (92.6 → 94.7% kept, 2509.23202), not at 16.
+**Design**: a row whose absmax stands far above the median row's crosses as Q8_0 (the first row always); the rest at
+6 bits — a 32-wide Hadamard inside each block, uniform signed grid, f16 scale (~6.5 bits a value, 1.6× fewer bytes;
+5 bits 1.9×). Prompt pieces only; a decode step's few rows stay Q8_0. A new dtype tag, sent only to a peer advertising a
+new feature bit, and a peer answers in it only when the forward says its sender reads it. **Kill criterion first**: on
+a whole model run here in two segments with the boundary's bytes round-tripped through each codec, the logits' KL
+against Q8_0 and the replies at temperature 0, short and long prompts, a hybrid (Qwen3.5) and a dense model; not
+built if 6 bits moves a reply. Expected: the 27B pass ~10.3 → ~6.5 s.
+Prior art: Petals/SWARM (8-bit blockwise), Dong et al. (keep the outlier features exact), 2509.23202 (block-32 rotation).
+
 #### #497 — A flowing chain's middle hops tell the coordinator nothing about their own time
 `P3` · network · **OPEN** — 2026-11-23 · seen: reading the 27B all-card chain's plan (here + AU + BE + US) before its next run
 
@@ -12445,7 +12472,18 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-20** (#641, #643, #644, #645)
+**Closed 2026-12-20** (#641, #643, #644, #645, #648)
+- #648 — `P2` · split speed — **A split's guess head stopped at 4 guesses a round, a cap set for one computer's loop:
+  lists on the 27B split now 11-24% faster — CLOSED 2026-12-20, the day it was filed.** `HEAD_MOST_GUESSES` (4) capped both
+  one computer's head, priced by one α that cannot see deeper guesses kept less often, and the split's, priced by each
+  depth's record (`DepthAcceptance`) over a check that costs the round trip whatever its rows. After #645 the head kept
+  all four in 64-69% of its rounds on a list. **Fixed**: `SPLIT_HEAD_MOST_GUESSES` (8) for the split's coordinator and
+  the worker's `MtpGuesses::SPLIT_MOST_GUESSES` (its draft and the chain it keeps ahead of a check); one computer's loop
+  keeps 4. Test `a_split_head_that_keeps_every_guess_guesses_deeper_than_four` (asks 4 with the old cap). **Measured**
+  (ONE CUDA binary, ABBA, A/B `SWARMLLM_SPLIT_HEAD_MOST=4`): fee list 14.6/15.6 tok/s against 13.7/13.4, window list
+  18.2/18.4 against 14.8/14.8, prose level (7.4-8.0 against 6.8-8.3). Evidence: `docs/invariants/scheduling.md` §
+  "Speculation that does not pay steps aside". Prior art: vLLM and SGLang run a recursive MTP head 1-3 deep, where a
+  check's rows cost a batch's compute.
 - #645 — `P1` · split speed — **A split checked every copied run first and whole, so its guess head was asked in 2 of
   ~200 rounds: the 27B split's list replies decoded at 5.3-5.9 tok/s — CLOSED 2026-12-20, the day it was filed: 13.8-15.1
   tok/s (2.6×), quotes 7-13% faster.** The split's n-gram loop (`ngram_only_spec`) took the conversation's copies before

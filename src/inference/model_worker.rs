@@ -6805,11 +6805,16 @@ impl MtpGuesses {
     /// the figure the coordinator prices a head's first round by.
     const FIRST_GUESSES: usize =
         crate::inference::pipeline::block_draft::HEAD_FIRST_GUESSES as usize;
-    /// The most a round makes: the head was trained to look ONE token ahead,
-    /// and each further guess reads its own output, so they are kept less
-    /// often the deeper they go — which the round's single acceptance figure
-    /// does not see. The coordinator prices a head's round by this same figure.
+    /// The most a round makes on one computer: the head was trained to look
+    /// ONE token ahead, and each further guess reads its own output, so they
+    /// are kept less often the deeper they go — which the round's single
+    /// acceptance figure does not see.
     const MOST_GUESSES: usize = crate::inference::pipeline::block_draft::HEAD_MOST_GUESSES as usize;
+    /// The most a round makes for a split's coordinator, which prices each
+    /// depth by its own record (`block_draft::SPLIT_HEAD_MOST_GUESSES`), and
+    /// the most a chain kept ahead of a check runs past what was sent.
+    const SPLIT_MOST_GUESSES: usize =
+        crate::inference::pipeline::block_draft::SPLIT_HEAD_MOST_GUESSES as usize;
 
     fn for_model(
         model: &crate::inference::split::SplitModel,
@@ -7258,7 +7263,7 @@ impl HeadChain {
             fed: guessed.len() - 1,
             rows_out: Some(rows_out),
             last_row: Some(last_row),
-            most: guessed.len() + 1 + MtpGuesses::MOST_GUESSES,
+            most: guessed.len() + 1 + MtpGuesses::SPLIT_MOST_GUESSES,
             check_pos: index_pos,
             armed: false,
             rebase: false,
@@ -7273,7 +7278,7 @@ impl HeadChain {
             fed: 0,
             rows_out: None,
             last_row: None,
-            most: served.len() + 1 + MtpGuesses::MOST_GUESSES,
+            most: served.len() + 1 + MtpGuesses::SPLIT_MOST_GUESSES,
             check_pos: index_pos,
             armed: false,
             rebase: true,
@@ -8183,7 +8188,7 @@ async fn handle_block_draft(
             if !head_active {
                 return Err(stopped("guess head", h.g.stopped.as_deref()));
             }
-            let gamma = (d.gamma as usize).min(MtpGuesses::MOST_GUESSES);
+            let gamma = (d.gamma as usize).min(MtpGuesses::SPLIT_MOST_GUESSES);
             if let Some(served) = h.g.serve_ahead(&h.tokens, d.index_pos as usize, gamma) {
                 h.g.rounds += 1;
                 h.g.proposed += served.len() as u64;
