@@ -242,6 +242,14 @@ struct FarRunGuesses {
     empty: u32,
 }
 
+/// Whether a far-run stand-in may learn from `exec`'s crossing rows
+/// ([`FarRunGuesses::for_plan`], asked of the plan before any reply chooses
+/// its guesser) — what keeps its checks' rows at Q8_0 (#652,
+/// `PipelineExecutor::execute`).
+pub(super) fn far_run_may_learn(exec: &PipelineExecutor) -> bool {
+    FarRunGuesses::for_plan(exec).is_some()
+}
+
 impl FarRunGuesses {
     /// Guesses asked before any is timed or checked: enough to fit the
     /// check's line from, few enough to cost little where they miss.

@@ -33,6 +33,7 @@ mod load_rate;
 pub(crate) mod manifest_sync;
 mod metrics;
 mod models;
+pub(crate) mod narrowed_checks;
 pub(crate) mod peer_exchange;
 mod peer_header;
 mod peer_links;
@@ -1703,6 +1704,7 @@ impl SharedState {
                 hop_reports_awaited: Default::default(),
                 peer_worker_uses: Default::default(),
                 fresh_slice_asks: Default::default(),
+                narrowed_checks: Default::default(),
                 upnp_verdict: Default::default(),
                 host_heat: Default::default(),
                 peer_model_warm_at: DashMap::new(),

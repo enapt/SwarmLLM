@@ -7312,10 +7312,12 @@ Q8_0. **`network::pipeline_stream::rotated_rows_for`** is the one answer, asked 
 its arithmetic in `spawn_blocking`). Rows that arrived here rotated and go on to a peer without the bit — a peer's
 answer handed to the next segment, a failover's replay — are widened back to Q8_0 by the same gate
 (`tensor_util::q8_0_unless_read_rotated`); a persistent stream asks it before cutting the forward into frames. A
-decode step's or a check's rows stay Q8_0, and `inference.activation_compression = false` sends exact rows as
-before. Every reader of hidden-state bytes measures them through `tensor_util::payload_len` (the #98 trap: an
-encoding taught to one reader makes a healthy answer read as broken); a cut or a join by position refuses them
-(`cut_by_position`), and its caller decodes. A/B `SWARMLLM_ROTATED_ROWS=0` (Q8_0), or 4-8 for that width.
+decode step's rows stay Q8_0 (the codec keeps a payload's first row whole, so one row never narrows); a check's rows
+narrow only as § "A check's rows cross rotated where nothing learns from them" says, and
+`inference.activation_compression = false` sends exact rows as before. Every reader of hidden-state bytes measures
+them through `tensor_util::payload_len` (the #98 trap: an encoding taught to one reader makes a healthy answer read as
+broken); a cut or a join by position widens rotated rows to Q8_0 first (`tensor_util::rows_are_rotated`, #652). A/B
+`SWARMLLM_ROTATED_ROWS=0` (Q8_0), or 4-8 for that width.
 
 **Why**: a far split's prompt pass is bound by its bytes. The 27B's 2,072-token prompt (TH → AU → TH) crossed
 2,785,300 bytes each way a piece of 512 rows and took 10,262 ms, of which Australia computed 611-1,209 ms a piece; the
@@ -7356,6 +7358,47 @@ appear for training (AQ-SGD 2206.01299 sends deltas; direct quantization did not
 (Dong et al. 2411.07942: Int4 with the largest features kept in BF16). A rotation inside 32-value blocks helps INT4 at
 group 32 (2509.23202); a whole-row rotation (QuaRot) would smear a massive activation over every block — so the row
 carrying one is kept Q8_0 instead.
+
+## A check's rows cross rotated where nothing learns from them (2026-12-20, #652)
+
+**The rule**: a reply's checks (a forward of 2+ positions after the prompt pass) send their hidden rows at #647's 5
+bits to a peer that reads tag 2, unless a far-run stand-in may learn from them (`ngram_only_spec::far_run_may_learn`:
+a chain that starts and ends here on a model whose checks roll back) or the plan is tensor-parallel.
+`PipelineExecutor::execute` marks the reply for the attempt (`SharedState::narrowing_checks`, a guard that takes the
+mark back); the sender gate reads it (`pipeline_stream::HiddenRows::of_a_forward`, the one classification:
+`OfAPromptPass` / `OfACheck` / `No`). A serving node narrows its answer and its onward hop only where the check
+ARRIVED narrowed (`HiddenRows::served`), so the coordinator's choice travels a chain with no new wire bit; the tail's
+answer to a forward that carried no rows (a first segment's token ids) stays Q8_0. A/B `SWARMLLM_ROTATED_CHECK_ROWS=0`.
+
+**Why not every decode row (#650)**: where `FarRunGuesses` stands in for the far run it fits Δ = the far run's
+output − its input over the kept positions; 5-bit noise is large next to Δ and enters twice (the result, and the
+forward along the far run's residual stream), and #650's rig measured the stand-in losing 5% of its kept guesses
+(gotcha #1344). The 27B field split (Qwen3.5 recurrent, TH → AU → TH) has no stand-in on any reply — a recurrent
+model's checks do not roll back a guess at a time — so there a round's ~27 KB each way of Q8_0 rows (7 rows × 5,120)
+costs 25-100 ms of a ~400 ms round with nothing reading them but the next layer.
+
+**Measured before it was built** (`examples/activation_width_probe.rs`, arms `w5d` / `w4d`: each decoded token's row
+narrowed as the SECOND row of a payload, the first kept whole as the codec does; 48 tokens teacher-forced; KL against
+f32): Qwen3.5-4B — Q8_0 2.69e-4 (49/49), 5-bit check rows 5.07e-4 (49/49, 1.88× Q8_0), 4-bit 9.91e-4 (49/49);
+Llama-3.1-8B — Q8_0 1.00e-3 (48/49), 5-bit check rows 1.45e-3 (47/49, 1.45×), 4-bit 3.28e-3 (48/49), 6-bit 1.02e-3
+(49/49). Llama's top-1 counts do not follow precision (4 bits 48, 5 bits 47) — near-ties at a reference P ≈ 0.75 —
+so the KL ratio, within 2× on both, is the reading. The first run was vacuous: a one-row payload is the kept first
+row, so `w5d` equalled `w5` to every digit until the probe put a context row ahead of it (`4f458945e`).
+
+**Measured after** (2026-12-20, CUDA build of the change, both rig nodes on the processor in a network namespace at
+4 Mbit/s and 200 ms, A → B → A, `SWARMLLM_FAR_RUN_GUESSES=0` in every arm, five questions of 200 tokens, ABBA in ONE
+binary against `SWARMLLM_ROTATED_CHECK_ROWS=0`; `~/swarmllm-gate/n1220/chk652/`): the mechanism fired on every check
+of the on arms and on none of the off arms — Llama-3.2-1B 178 checks narrowed (B answered each narrowed), 7,632 bytes a
+check forward; Qwen3.5-2B (recurrent, the 27B's kind) 231, 7,160 bytes. Decode, summed over the five replies: Llama
+153.7 / 153.8 s against 155.3 / 155.3 s (1.0% faster); Qwen 154.6 / 152.0 s against 154.3 / 154.2 s (0.6%, inside the
+arms' spread). Qwen's replies were identical in all four arms; Llama's were identical on four of five, the fifth (a
+200-token story) parting at a near-tie ("the horizon" against "the waves below"), both fluent. At 2,048 values a row
+and ~4.5 rows a check the rig saves ~2.6 KB each way a check; the 27B's rows are 5,120 wide and a round's bytes were
+25-100 ms of ~400 ms on the AU link, where the same third of the bytes is worth ~2-9% — to be read once AU runs a
+release reading tag 2 (#647's field check).
+
+**Prior art**: Petals (arXiv 2209.01188) sends every inference step's hidden states 8-bit blockwise; none found that
+keeps a learner's rows exact while narrowing the rest.
 
 ## A request someone is waiting on is sent until it is answered (2026-10-15)
 

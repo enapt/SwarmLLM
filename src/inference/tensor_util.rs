@@ -139,13 +139,25 @@ pub fn tensor_to_bytes_q8_0(tensor: &Tensor) -> Result<Vec<u8>, SwarmError> {
 /// read rotated rows, handed rows that arrived here rotated
 /// (`pipeline_stream::rows_as_read_by`).
 pub(crate) fn q8_0_unless_read_rotated(bytes: &[u8]) -> Option<Vec<u8>> {
-    let ndim = u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?) as usize;
-    let at = 4usize.checked_add(ndim.checked_mul(4)?)?;
-    let tag = u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?);
-    if tag != DTYPE_TAG_ROTATED {
+    if !rows_are_rotated(bytes) {
         return None;
     }
     tensor_to_bytes_q8_0(&bytes_to_tensor(bytes).ok()?).ok()
+}
+
+/// Whether `bytes` are hidden-state rows in the rotated encoding
+/// (`DTYPE_TAG_ROTATED`) — read off the header alone. A serving node hands a
+/// check's narrowing on only where the check ARRIVED so (#652,
+/// `pipeline_stream::HiddenRows::served`).
+pub(crate) fn rows_are_rotated(bytes: &[u8]) -> bool {
+    let tag_of = || -> Option<u32> {
+        let ndim = u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?) as usize;
+        let at = 4usize.checked_add(ndim.checked_mul(4)?)?;
+        Some(u32::from_le_bytes(
+            bytes.get(at..at.checked_add(4)?)?.try_into().ok()?,
+        ))
+    };
+    tag_of() == Some(DTYPE_TAG_ROTATED)
 }
 
 /// Element-wise add of two tensors in tensor_to_bytes format.
@@ -657,6 +669,22 @@ pub fn activation_shape_matches(sent: &[u8], returned: &[u8]) -> bool {
 /// Only the bytes each shape needs are copied: a payload LONGER than its shape
 /// is accepted by `bytes_to_tensor`, and its tail is not this tensor's.
 pub(crate) fn join_positions(parts: &[&[u8]]) -> Option<Vec<u8>> {
+    // Rotated rows carry their own map, so they cut by no position: widened to
+    // Q8_0 first (#652), never decoded to f32 at four times the bytes.
+    if parts.iter().any(|b| rows_are_rotated(b)) {
+        let widened: Vec<Vec<u8>> = parts
+            .iter()
+            .map(|b| {
+                if rows_are_rotated(b) {
+                    q8_0_unless_read_rotated(b)
+                } else {
+                    Some(b.to_vec())
+                }
+            })
+            .collect::<Option<_>>()?;
+        let widened: Vec<&[u8]> = widened.iter().map(Vec::as_slice).collect();
+        return join_positions(&widened);
+    }
     let parts: Vec<PositionsPart> = parts
         .iter()
         .map(|b| PositionsPart::parse(b))
@@ -752,6 +780,10 @@ impl<'a> PositionsPart<'a> {
 /// - a Q8_0 buffer whose positions do not each fill whole 32-value blocks —
 ///   a block's one scale would cover values on both sides of the cut.
 pub(crate) fn take_positions(bytes: &[u8], from: u32, to: u32) -> Option<Vec<u8>> {
+    // Rotated rows widened to Q8_0 first, as in [`join_positions`] (#652).
+    if rows_are_rotated(bytes) {
+        return take_positions(&q8_0_unless_read_rotated(bytes)?, from, to);
+    }
     let part = PositionsPart::parse(bytes)?;
     let at = part.shape.len() - 2;
     if from >= to || to > part.shape[at] {
@@ -793,10 +825,12 @@ mod join_positions_tests {
 
     /// FUTURE_WORK #647: rotated rows are read by every reader of a hidden
     /// state's bytes — decoded, measured, their positions counted for a price
-    /// — and refused only where a cut or a join by position would need the same
-    /// bytes a position, which each buffer's own map of whole rows breaks.
+    /// — and cut or joined by position only once widened to Q8_0 (#652): each
+    /// buffer's own map of whole rows breaks a cut of its own bytes, and a
+    /// check's narrowed answer cut into the next forward must not go as f32
+    /// at four times the bytes (`dsd_stream::rows_of`, a flow's join).
     #[test]
-    fn rotated_rows_are_read_everywhere_and_never_cut_by_position() {
+    fn rotated_rows_are_read_everywhere_and_cut_only_once_widened() {
         let whole = hidden(6, 64, 1.0);
         let q8 = tensor_to_bytes_q8_0(&whole).unwrap();
         let rotated = rotated_for_the_wire(&q8, 5).unwrap();
@@ -816,8 +850,26 @@ mod join_positions_tests {
             &rotated[..rotated.len() - 1]
         ));
         assert_eq!(positions_borne_out(&rotated, 64), Some(6));
-        assert_eq!(take_positions(&rotated, 0, 3), None);
-        assert_eq!(join_positions(&[&rotated, &rotated]), None);
+        assert!(rows_are_rotated(&rotated));
+        assert!(!rows_are_rotated(&q8));
+        assert!(!rows_are_rotated(&rotated[..6]), "a header cut short");
+        let widened = q8_0_unless_read_rotated(&rotated).unwrap();
+        let taken = take_positions(&rotated, 1, 4).unwrap();
+        assert_eq!(taken, take_positions(&widened, 1, 4).unwrap());
+        assert_eq!(
+            taken.len(),
+            take_positions(&q8, 1, 4).unwrap().len(),
+            "Q8_0's bytes, not f32's"
+        );
+        assert_eq!(
+            join_positions(&[&rotated, &q8]).unwrap(),
+            join_positions(&[&widened, &q8]).unwrap(),
+            "a narrowed part joins a Q8_0 one once widened"
+        );
+        assert_eq!(
+            join_positions(&[&rotated, &rotated[..rotated.len() - 1]]),
+            None
+        );
         assert!(bytes_to_tensor(&rotated[..rotated.len() - 1]).is_err());
     }
 

@@ -2440,8 +2440,19 @@ impl PipelineExecutor {
             &self.request.model_id,
             &self.assignment.segments,
         );
+        // A plan no far-run stand-in may learn from sends its checks' rows
+        // narrowed to peers that read them (#652), marked for the sender gate
+        // until the attempt ends; one that may keeps them at Q8_0 — the
+        // stand-in learns the far run's Δ from the rows that crossed, and
+        // 5-bit noise is large next to Δ (#650, gotcha #1344). Not a
+        // tensor-parallel plan: its ranks' partial sums are added, never
+        // measured narrowed.
+        let narrowing_checks = (self.assignment.tp_groups.is_empty()
+            && !ngram_only_spec::far_run_may_learn(self))
+        .then(|| self.shared_state.narrowing_checks(self.request.id));
         let outcome = self.execute_attempt(token_tx).await;
         drop(asking_fresh);
+        drop(narrowing_checks);
         if let (Ok(out), Some(before)) = (&outcome, rounds_before) {
             self.note_split_rounds(out, before);
             self.expect_hop_reports(before, started.elapsed());

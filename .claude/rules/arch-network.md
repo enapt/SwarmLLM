@@ -35,7 +35,7 @@ Headings are the rules; read the pointed `docs/invariants/network.md` section be
 
 A responder parks the key in `unconfirmed`; `open` promotes it. Gated on `features::SESSION_KEY_CONFIRM`.
 
-→ `docs/invariants/network.md` § "A key derived while ANSWERING an exchange waits until the peer proves it has it"
+→ `docs/invariants/network.md` § "A key derived while ANSWERING an exchange…"
 
 ## A downloaded shard is hashed OFF the event loop
 
@@ -53,13 +53,13 @@ No disk wait, header parse, or `peer_registry` guard across a write on the loop;
 
 Claim with `ModelMgmt::claim_shard_download` from the first byte; blame only a sole sender (`PartTransfer::sole_sender`).
 
-→ `docs/invariants/network.md` § "One writer per shard file, and finishing one shard says nothing about the others"
+→ `docs/invariants/network.md` § "One writer per shard file, and finishing one…"
 
 ## Destroying a shard we hold needs better evidence than a stranger's claim
 
 **`ModelRegistry::mismatch_policy`**: quarantine our copy only against the ORIGIN hash; a gossiped disagreement is kept, never settled.
 
-→ `docs/invariants/network.md` § "Destroying a shard we hold needs better evidence than a stranger's claim"
+→ `docs/invariants/network.md` § "Destroying a shard we hold needs better…"
 
 ## A holder claim means VERIFIED, not transferred
 
@@ -69,7 +69,7 @@ Record a holder only after its BLAKE3 check passed (`progress_claims_the_peer_ho
 
 ## A held part is read again only when it changed (#477)
 
-`verify_shard` takes a required `Reread`; a part that changed while read judges nothing (`shard::judged_nothing`). A/B `SWARMLLM_PARTS_CHECKED=0`.
+`verify_shard` takes a required `Reread`; a part that changed while read judges nothing (`shard::judged_nothing`). A/B `…_PARTS_CHECKED=0`.
 
 → `docs/invariants/network.md` § "A held part is read again only when it changed"
 
@@ -77,7 +77,7 @@ Record a holder only after its BLAKE3 check passed (`progress_claims_the_peer_ho
 
 Gate an `emit_activity` event on a state change, one entry per event not per item.
 
-→ `docs/invariants/network.md` § "The activity list reports a TRANSITION; the log may report every message"
+→ `docs/invariants/network.md` § "The activity list reports a TRANSITION; the…"
 
 ## A holder record names a BUILD, not just a shard
 
@@ -160,7 +160,7 @@ A `CancelInference` acts only from the owner (`dispatch::cancel_is_the_owners`);
 
 ## A block drafter's rows come back with the answer, asked for and bounded (#428 stage 3)
 
-`block_rows_wanted` (`0x14`) gated at the SENDER on `features::SENDS_BLOCK_ROWS`; `LayerResult::block_rows` (`0x0B`) bounded on read. A drafter its worker refused (at load or a draft) is asked no rows: `block_draft::block_refused`, read by `BlockRowsAsk::wanted` (A/B `SWARMLLM_BLOCK_REFUSED_AT_LOAD=0`).
+`block_rows_wanted` (`0x14`) gated at the SENDER on `features::SENDS_BLOCK_ROWS`; `LayerResult::block_rows` (`0x0B`) bounded on read. A drafter its worker refused is asked no rows (`block_draft::block_refused`; A/B `…_BLOCK_REFUSED_AT_LOAD=0`).
 
 → `docs/invariants/network.md` § "A block drafter's rows come back with the answer"
 
@@ -168,20 +168,20 @@ A `CancelInference` acts only from the owner (`dispatch::cancel_is_the_owners`);
 
 `inference.persistent_pipeline_stream` stays OFF (#133); run the failover rigs before any default flip.
 
-→ `docs/invariants/network.md` § "A split token crosses on the pipeline stream, keyed by (request, peer)"
+→ `docs/invariants/network.md` § "A split token crosses on the pipeline stream, keyed by…"
 
 ## A substream sends with its protocol proposal; a ping sample is a COST, a distance is converted
 
-A distance goes through **`network::manager::physical_rtt_ms`**. A/B `SWARMLLM_SUBSTREAM_V1=1`.
+A distance goes through **`network::manager::physical_rtt_ms`**. A/B `…_SUBSTREAM_V1=1`.
 
-→ `docs/invariants/network.md` § "A substream sends with its protocol proposal; a ping sample is a COST, a distance is converted"
+→ `docs/invariants/network.md` § "A substream sends with its protocol proposal;…"
 
 ## A burst is paced by the link, not by a window it never fills (#318)
 
-QUIC runs BBR via **`network::transport::quic_congestion`** (A/B `SWARMLLM_QUIC_CC=cubic`). Keep the vendored `quinn-proto` patch (`arch-dependencies.md`).
+QUIC runs BBR via **`network::transport::quic_congestion`** (A/B `…_QUIC_CC=cubic`). Keep the vendored `quinn-proto` patch (`arch-dependencies.md`).
 
 → `docs/invariants/network.md` § "A QUIC stream behind lost packets is kept, not closed"
-→ `docs/invariants/network.md` § "A burst is paced by the link, not by a window it never fills"
+→ `docs/invariants/network.md` § "A burst is paced by the link, not by a window…"
 
 ## A speculative verify is walked where the logits are
 
@@ -206,7 +206,7 @@ QUIC runs BBR via **`network::transport::quic_congestion`** (A/B `SWARMLLM_QUIC_
 
 `stream_seq` (`0x0C`, `features::STREAMED_VERIFY`) runs in order; trailers `0x12` (`features::STREAM_LOOKAHEAD`), `0x13` (`features::STREAM_SPARES`) gated at the SENDER; chains need `features::CHAINED_STREAM`.
 
-→ `docs/invariants/network.md` § "A stream of verifies runs in its order, and each answer names its number"
+→ `docs/invariants/network.md` § "A stream of verifies runs in its order, and…"
 
 ## Every reply a serving node sends goes to whoever is WAITING — failures included
 
@@ -218,7 +218,7 @@ QUIC runs BBR via **`network::transport::quic_congestion`** (A/B `SWARMLLM_QUIC_
 
 Every peer work takes a `PeerWorkSlot`; a refusal is ANSWERED (`layer_forward::refuse_forward`), never dropped.
 
-→ `docs/invariants/network.md` § "Work a serving node will not run is refused OUT LOUD, and counted per peer whatever its kind"
+→ `docs/invariants/network.md` § "Work a serving node will not run is refused…"
 
 ## UPnP that the router refuses is said out loud, and a stopping node hands its ports back
 
@@ -242,13 +242,13 @@ Use the patched `vendor/libp2p-upnp`; `UpnpWatch` explains a silent refusal; nev
 
 Hand confirmed direct addresses to DCUtR's `on_swarm_event` (`relay::offer_for_hole_punch`); never raise them as swarm candidates.
 
-→ `docs/invariants/network.md` § "A hole punch offers our confirmed addresses, handed straight to DCUtR"
+→ `docs/invariants/network.md` § "A hole punch offers our confirmed addresses,…"
 
 ## A lost peer is looked up; peer exchange names every peer in turn (#465)
 
 Peer-exchange answers are built ONLY by **`helpers::pex_answer`**; lost peers are looked up (`lost_peers::LostPeers`).
 
-→ `docs/invariants/network.md` § "A lost peer is looked up, and peer exchange names every peer in turn"
+→ `docs/invariants/network.md` § "A lost peer is looked up, and peer exchange…"
 
 ## Offline mode reaches nothing on the internet — one gate at the transport, one for HTTP (#468, #564)
 
@@ -308,7 +308,7 @@ Dial a peer only by **`NetworkManager::dial_peer`** (a circuit waits for its rel
 
 **`network::redact::redact_addresses`** hides hosts in the diagnostics report; `?full=1` opts in.
 
-→ `docs/invariants/network.md` § "A report built to be handed to a stranger is a publishing surface"
+→ `docs/invariants/network.md` § "A report built to be handed to a stranger is…"
 
 ## A peer's question is weighed, never granted — nothing is held or keyed by the asker's request id (#252 (b))
 
@@ -320,13 +320,13 @@ Dial a peer only by **`NetworkManager::dial_peer`** (a circuit waits for its rel
 
 Resend what someone waits on: a pool join via `pool::manager::JoinResend`, answered with the same invitation.
 
-→ `docs/invariants/network.md` § "A request someone is waiting on is sent until it is answered"
+→ `docs/invariants/network.md` § "A request someone is waiting on is sent until…"
 
 ## A metered connection holds back what this node uploads for others (#277)
 
 Read `SharedState::metered_hold_now`; relaying: **`relay_forwarding_enabled`** (all), **`relay_for_now`** (circuits, #586).
 
-→ `docs/invariants/network.md` § "A metered connection holds back what this node uploads for others"
+→ `docs/invariants/network.md` § "A metered connection holds back what this…"
 
 ## A hot computer takes no new work for others (#440)
 
@@ -338,7 +338,7 @@ Read `SharedState::metered_hold_now`; relaying: **`relay_forwarding_enabled`** (
 
 `swarm_use::verdict` is the one rule; a forward is judged as its coordinator (`features::JUDGES_THE_COORDINATOR`).
 
-→ `docs/invariants/network.md` § "A computer that shares nothing may look at the swarm, not use it", § "A computer this node has not heard from is not judged allowed"
+→ `docs/invariants/network.md` § "A computer that shares nothing may look at…", § "A computer this node has not heard from is…"
 
 ## A computer two releases behind loses contact, not only use
 
@@ -350,19 +350,19 @@ Read `SharedState::metered_hold_now`; relaying: **`relay_forwarding_enabled`** (
 
 **`NetworkManager::dispatch_authenticated`** holds an unmapped peer's catch-ups (`is_a_catch_up`), no forward; bulk sends ≤ 32/peer (`bulk_window`, #569).
 
-→ `docs/invariants/network.md` § "A peer's catch-up that lands before its Identify is held, not dropped"
+→ `docs/invariants/network.md` § "A peer's catch-up that lands before its…"
 
 ## Every part this node serves shares ONE upload limit (#335)
 
-**`UploadPacer`** is the one timeline; BUSY to a `features::SHARD_BUSY` downloader. A/B `SWARMLLM_UPLOAD_SHARE=0`.
+**`UploadPacer`** is the one timeline; BUSY to a `features::SHARD_BUSY` downloader. A/B `…_UPLOAD_SHARE=0`.
 
 → `docs/invariants/network.md` § "Every part this node serves shares ONE upload limit"
 
 ## A part is asked of the holder with the most upload to spare for it (#517)
 
-**`SharedState::select_best_allowed_peer`** ranks by upload to spare, then nearness; mid-part `faster_part_source` moves (#517 C); a newcomer takes the origin below 50 Mbit/s (`origin_before_peers`). A/B `SWARMLLM_SPREAD_PART_SOURCES=0`, `…_NEWCOMER_ORIGIN_FIRST=0`, `…_PART_RATE_SWITCH=0`.
+**`SharedState::select_best_allowed_peer`** ranks by upload to spare, then nearness; mid-part `faster_part_source` moves (#517 C); a newcomer takes the origin below 50 Mbit/s (`origin_before_peers`). A/B `…_SPREAD_PART_SOURCES=0`, `…_NEWCOMER_ORIGIN_FIRST=0`, `…_PART_RATE_SWITCH=0`.
 
-→ `docs/invariants/network.md` § "A part is asked of the holder with the most upload to spare for it"
+→ `docs/invariants/network.md` § "A part is asked of the holder with the most…"
 
 ## Centralised Wire-Format Helpers
 
@@ -387,15 +387,15 @@ Read `SharedState::metered_hold_now`; relaying: **`relay_forwarding_enabled`** (
 
 ## A full holder list takes a stranger's claim only in a stale record's place (#339)
 
-`holder_to_give_up` at `MAX_HOLDERS_PER_SHARD`; a DHT record is never the holder's word. A/B `SWARMLLM_HOLDERS_ON_THEIR_WORD=0`.
+`holder_to_give_up` at `MAX_HOLDERS_PER_SHARD`; a DHT record is never the holder's word. A/B `…_HOLDERS_ON_THEIR_WORD=0`.
 
-→ `docs/invariants/network.md` § "A full holder list takes a stranger's claim only in a stale record's place"
+→ `docs/invariants/network.md` § "A full holder list takes a stranger's claim…"
 
 ## Gossip says what CHANGED, to everyone — and what one peer lacks, to that peer
 
-Publish on change, gated on a digest without timestamps; **`health::monitor::capability_news`** compares whole capabilities. A/B `SWARMLLM_QUIET_REPEAT=fixed`.
+Publish on change, gated on a digest without timestamps; **`health::monitor::capability_news`** compares whole capabilities. A/B `…_QUIET_REPEAT=fixed`.
 
-→ `docs/invariants/network.md` § "Gossip says what CHANGED, to everyone — and what one peer lacks, to that peer"
+→ `docs/invariants/network.md` § "Gossip says what CHANGED, to everyone — and…"
 
 ## A parts list longer than a receiver takes goes in pieces, each model whole
 
@@ -419,38 +419,38 @@ Read via **`ModelRegistry::holds_part_of`**. Guard `a_peers_parts_are_read_from_
 
 Keep the vendored `libp2p-gossipsub` patch (**`Behaviour::send_our_subscriptions`**); guard `gossip_runs_on_the_vendored_copy_that_tells_a_reconnected_peer_our_subscriptions`.
 
-→ `docs/invariants/network.md` § "A peer that reconnects beside an old connection is told our subscriptions again"
+→ `docs/invariants/network.md` § "A peer that reconnects beside an old…"
 
 ## A computer's country is read as two letters, in one place (#407)
 
 **`api::admin::country_code`** reads every country; a peer's region goes through `capability_as_kept`.
 
-→ `docs/invariants/network.md` § "A peer that reconnects beside an old connection is told our subscriptions again"
+→ `docs/invariants/network.md` § "A peer that reconnects beside an old…"
 
 ## A counter named for an outcome may only be counting the attempt
 
 GossipSub's `sent_bytes` counts attempts; never assert `sum(sent_bytes) <= out_bytes`.
 
-→ `docs/invariants/network.md` § "A counter named for an outcome may only be counting the attempt"
+→ `docs/invariants/network.md` § "A counter named for an outcome may only be…"
 
 ## A manifest's tensor table is DERIVED data, and the shard count is its OUTPUT
 
 **`derive_tensor_entries`** is a fallback; tables come from `LayerShardLayout::tensor_entries`; return `None` rather than a partial table.
 
-→ `docs/invariants/network.md` § "A manifest's tensor table is DERIVED data, and the shard count is its OUTPUT"
+→ `docs/invariants/network.md` § "A manifest's tensor table is DERIVED data,…"
 
 ## A request reaches only the nodes its scope names, on every path
 
 **`pool::scope::request_scope`** is the single answer; `InferenceRequest::local` takes `KeepAsked` as a required argument.
 
-→ `docs/invariants/network.md` § "A request reaches only the nodes its scope names, on every path"
+→ `docs/invariants/network.md` § "A request reaches only the nodes its scope…"
 
 ## Network coordinates: publish them rough, feed them a MINIMUM
 
-Feed the windowed MINIMUM, never a raw sample (**`SharedState::observe_network_coord`**); A/B `SWARMLLM_COORD_FILTER=0`.
+Feed the windowed MINIMUM, never a raw sample (**`SharedState::observe_network_coord`**); A/B `…_COORD_FILTER=0`.
 Two OTHER computers' distance: **`SharedState::pair_min_rtt_ms`** (both ends' word, the larger; #540).
 
-→ `docs/invariants/network.md` § "A network coordinate must be published rough, and fed a MINIMUM"
+→ `docs/invariants/network.md` § "A network coordinate must be published rough,…"
 
 ## Single-source-of-truth helpers — Network protocol, peers and the model registry
 
@@ -475,4 +475,4 @@ Two OTHER computers' distance: **`SharedState::pair_min_rtt_ms`** (both ends' wo
 - `ModelManifest::context_length`: declared context, outside `manifest_hash`.
 - `NodeCapability::keep_worker_ends_bounded` (in `capability_as_kept`): a peer's worker ends, shown, never planned by (#551).
 
-→ `docs/invariants/network.md` § "Single-source-of-truth helpers — Network protocol, peers and the model registry"
+→ `docs/invariants/network.md` § "Single-source-of-truth helpers — Network…"

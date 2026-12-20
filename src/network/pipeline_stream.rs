@@ -828,26 +828,97 @@ fn as_this_peer_reads_it(
             activations,
             ..forward.clone()
         });
-    if let Some(rows) = &rows {
-        tracing::info!(
+    match &rows {
+        // A check's every round would fill the log (#652): at debug, and
+        // counted for one line when its reply's mark goes.
+        Some(rows) if forward.sequence_num > 0 => {
+            shared_state.note_check_narrowed(
+                &forward.request_id,
+                forward.activations.len(),
+                rows.activations.len(),
+            );
+            tracing::debug!(
+                request_id = %forward.request_id,
+                %peer_id,
+                layers = format!("[{}..{})", forward.layer_range.0, forward.layer_range.1),
+                bytes = rows.activations.len(),
+                built = forward.activations.len(),
+                "DIAG: a check's hidden rows go to a peer in the encoding it reads"
+            )
+        }
+        Some(rows) => tracing::info!(
             request_id = %forward.request_id,
             %peer_id,
             layers = format!("[{}..{})", forward.layer_range.0, forward.layer_range.1),
             bytes = rows.activations.len(),
             built = forward.activations.len(),
             "DIAG: a forward's hidden rows go to a peer in the encoding it reads"
-        );
+        ),
+        None => {}
     }
     trailers_as_this_peer_reads_them(rows.as_ref().unwrap_or(forward), node, shared_state).or(rows)
 }
 
+/// What a payload of hidden-state rows is, for the narrowing of
+/// [`rotated_rows_for`]: never a first segment's token ids nor a last
+/// segment's answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HiddenRows {
+    /// Not hidden-state rows, or rows that keep Q8_0: a decode step's or a
+    /// check's where nothing narrows them.
+    No,
+    /// A prompt pass's (#647).
+    OfAPromptPass,
+    /// A check's — a decode step carrying guesses, a tree, a flow — where its
+    /// coordinator narrows them (#652): rows the coordinator sends for a
+    /// reply it marked ([`SharedState::checks_narrowed`]), or a serving
+    /// node's answer and onward hop to a check that ARRIVED narrowed.
+    OfACheck,
+}
+
+impl HiddenRows {
+    /// What `forward`'s rows are as THIS node sends them: a prompt pass's
+    /// past the first segment's ids; a check's only for a reply an attempt
+    /// here narrows (a serving node's own sends are judged where the check
+    /// arrived, `dispatch::layer_forward`).
+    fn of_a_forward(forward: &LayerForward, shared_state: &SharedState) -> Self {
+        let hidden = forward.pre_embedded || forward.layer_range.0 > 0;
+        if !hidden {
+            Self::No
+        } else if forward.sequence_num == 0 {
+            Self::OfAPromptPass
+        } else if shared_state.checks_narrowed(&forward.request_id) {
+            Self::OfACheck
+        } else {
+            Self::No
+        }
+    }
+
+    /// What a serving node's answer, or its onward hop, carries: the rows of
+    /// a prompt pass (`sequence_num` 0), or of a check whose rows ARRIVED
+    /// narrowed — the coordinator's choice, handed on with no wire bit — and
+    /// nothing for a last segment's answer.
+    pub(crate) fn served(sequence_num: u32, arrived_narrowed: bool, is_last: bool) -> Self {
+        if is_last {
+            Self::No
+        } else if sequence_num == 0 {
+            Self::OfAPromptPass
+        } else if arrived_narrowed {
+            Self::OfACheck
+        } else {
+            Self::No
+        }
+    }
+}
+
 /// A forward's hidden rows as `peer` reads them, where that differs from how
-/// they were built — `None` to send them as they are: a prompt pass's rows
-/// narrowed for a peer that reads them rotated ([`rotated_rows_for`]), or rows
-/// that arrived here rotated (a peer's answer this node hands on, a failover's
-/// replay) widened back to Q8_0 for a peer that does not. The ONE answer for
-/// [`as_this_peer_reads_it`] and for a persistent stream's send, which cuts the
-/// bytes into frames before the gate could read them whole.
+/// they were built — `None` to send them as they are: a prompt pass's rows, or
+/// a narrowed reply's checks, narrowed for a peer that reads them rotated
+/// ([`rotated_rows_for`]), or rows that arrived here rotated (a peer's answer
+/// this node hands on, a failover's replay) widened back to Q8_0 for a peer
+/// that does not. The ONE answer for [`as_this_peer_reads_it`] and for a
+/// persistent stream's send, which cuts the bytes into frames before the gate
+/// could read them whole.
 pub(crate) fn rows_as_read_by(
     forward: &LayerForward,
     peer: Option<&crate::types::NodeId>,
@@ -855,21 +926,21 @@ pub(crate) fn rows_as_read_by(
 ) -> Option<Vec<u8>> {
     activations_as_read_by(
         &forward.activations,
-        forward.sequence_num == 0 && (forward.pre_embedded || forward.layer_range.0 > 0),
+        HiddenRows::of_a_forward(forward, shared_state),
         peer,
         shared_state,
     )
 }
 
-/// [`rows_as_read_by`] over the rows alone; `prompt_rows` as in
+/// [`rows_as_read_by`] over the rows alone; `rows` as in
 /// [`rotated_rows_for`].
 fn activations_as_read_by(
     activations: &[u8],
-    prompt_rows: bool,
+    rows: HiddenRows,
     peer: Option<&crate::types::NodeId>,
     shared_state: &SharedState,
 ) -> Option<Vec<u8>> {
-    rotated_rows_for(activations, prompt_rows, peer, shared_state).or_else(|| {
+    rotated_rows_for(activations, rows, peer, shared_state).or_else(|| {
         let reads = peer.is_some_and(|n| {
             shared_state.peer_advertises_feature(n, swarmllm_types::node::features::ROTATED_ROWS)
         });
@@ -897,19 +968,20 @@ pub(crate) async fn rows_as_read_by_off_thread(
     }
     let (state, peer) = (shared_state.clone(), peer.clone());
     tokio::task::spawn_blocking(move || {
-        activations_as_read_by(&activations, true, Some(&peer), &state).unwrap_or(activations)
+        activations_as_read_by(&activations, HiddenRows::OfAPromptPass, Some(&peer), &state)
+            .unwrap_or(activations)
     })
     .await
     .map_err(|e| SwarmError::Internal(format!("narrowing a prompt pass's rows failed: {e}")))
 }
 
-/// A prompt pass's hidden-state rows ROTATED and narrowed for `peer`
-/// (`tensor_util::rotated_for_the_wire`, FUTURE_WORK #647) — `None` to send
-/// them as built. The ONE answer for a forward ([`as_this_peer_reads_it`]) and
-/// a serving node's result (`dispatch::layer_forward`); `prompt_rows` says
-/// the bytes ARE a prompt pass's hidden rows (a sequence number of 0, and not
-/// a first segment's token ids nor a last segment's answer) — a decode step's
-/// or a check's rows are a few KB, bound by the round trip, and keep Q8_0.
+/// A prompt pass's hidden-state rows, or a narrowed reply's checks', ROTATED
+/// and narrowed for `peer` (`tensor_util::rotated_for_the_wire`, FUTURE_WORK
+/// #647, #652) — `None` to send them as built. The ONE answer for a forward
+/// ([`as_this_peer_reads_it`]), a serving node's result and its onward hop
+/// (`dispatch::layer_forward`); `rows` says what the bytes ARE
+/// ([`HiddenRows`]). A payload of one row never narrows: the encoding keeps
+/// its first row at Q8_0, so a plain decode step goes as before.
 ///
 /// Only for a peer advertising `features::ROTATED_ROWS`, only while
 /// `inference.activation_compression` is on (off asks for exact rows), at
@@ -917,11 +989,11 @@ pub(crate) async fn rows_as_read_by_off_thread(
 /// (the 27B's crossed ~11 MB each way and spent ~8 of ~10 s on the link).
 pub(crate) fn rotated_rows_for(
     activations: &[u8],
-    prompt_rows: bool,
+    rows: HiddenRows,
     peer: Option<&crate::types::NodeId>,
     shared_state: &SharedState,
 ) -> Option<Vec<u8>> {
-    let bits = rotated_rows_width_for(activations, prompt_rows, peer, shared_state)?;
+    let bits = rotated_rows_width_for(activations, rows, peer, shared_state)?;
     crate::inference::tensor_util::rotated_for_the_wire(activations, bits)
 }
 
@@ -929,16 +1001,29 @@ pub(crate) fn rotated_rows_for(
 /// caller that does the arithmetic off its async thread.
 pub(crate) fn rotated_rows_width_for(
     activations: &[u8],
-    prompt_rows: bool,
+    rows: HiddenRows,
     peer: Option<&crate::types::NodeId>,
     shared_state: &SharedState,
 ) -> Option<u8> {
-    if !prompt_rows
+    let narrows = match rows {
+        HiddenRows::No => false,
+        HiddenRows::OfAPromptPass => true,
+        HiddenRows::OfACheck => check_rows_narrow(),
+    };
+    if !narrows
         || crate::inference::tensor_util::activation_positions(activations).is_none_or(|n| n < 2)
     {
         return None;
     }
     prompt_rows_bits_to(peer, shared_state)
+}
+
+/// A check's rows narrow like a prompt pass's (#652) unless
+/// `SWARMLLM_ROTATED_CHECK_ROWS=0` (A/B in one binary): then every check
+/// keeps Q8_0, as before.
+pub(crate) fn check_rows_narrow() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_ROTATED_CHECK_ROWS").as_deref() != Ok("0"))
 }
 
 /// The bits a value a prompt pass's rows cross to `peer` in, rotated — `None`
@@ -1492,6 +1577,26 @@ mod tests {
         assert!(stripped.sampling.unwrap().carries_extras());
     }
 
+    /// A serving node's answer and onward hop carry a check's rows narrowed
+    /// only where the check ARRIVED narrowed (#652) — its coordinator's
+    /// choice, handed on with no wire bit; a prompt pass's always (#647); a
+    /// last segment's answer never.
+    #[test]
+    fn a_served_check_narrows_only_where_it_arrived_narrowed() {
+        use HiddenRows::*;
+        assert_eq!(HiddenRows::served(0, false, false), OfAPromptPass);
+        assert_eq!(HiddenRows::served(0, true, false), OfAPromptPass);
+        assert_eq!(HiddenRows::served(5, true, false), OfACheck);
+        assert_eq!(HiddenRows::served(5, false, false), No);
+        for (seq, narrowed) in [(0, false), (0, true), (5, true), (5, false)] {
+            assert_eq!(
+                HiddenRows::served(seq, narrowed, true),
+                No,
+                "a last segment's answer is no rows"
+            );
+        }
+    }
+
     /// FUTURE_WORK #647: a prompt pass's hidden rows cross ROTATED and
     /// narrowed to a peer advertising `ROTATED_ROWS`, and only there — never to
     /// an older peer, never a decode step's rows, never a first segment's token
@@ -1582,7 +1687,33 @@ mod tests {
         assert_eq!(sent(&forward, &older), q8, "an older peer is sent Q8_0");
         let mut step = forward.clone();
         step.sequence_num = 4;
-        assert_eq!(sent(&step, &reads), q8, "a decode step's or a check's rows");
+        assert_eq!(
+            sent(&step, &reads),
+            q8,
+            "a check's rows of a reply no attempt here narrows"
+        );
+        // A reply an attempt here marks (#652): its checks narrow to a reader
+        // as a prompt pass's do, never to an older peer, never a one-row step
+        // (the encoding keeps a payload's first row at Q8_0), never a first
+        // segment's token ids — and only while the mark is held.
+        if check_rows_narrow() {
+            let marked = state.narrowing_checks(step.request_id);
+            assert_eq!(sent(&step, &reads), narrow, "a marked reply's check");
+            assert_eq!(sent(&step, &older), q8, "an older peer reads Q8_0");
+            let one_row =
+                crate::inference::tensor_util::tensor_to_bytes_q8_0(&rows.narrow(1, 0, 1).unwrap())
+                    .unwrap();
+            let lone = LayerForward {
+                activations: one_row.clone(),
+                ..step.clone()
+            };
+            assert_eq!(sent(&lone, &reads), one_row, "a one-row step");
+            let mut ids = step.clone();
+            ids.layer_range = (0, 10);
+            assert_eq!(sent(&ids, &reads), q8, "a first segment's token ids");
+            drop(marked);
+            assert_eq!(sent(&step, &reads), q8, "the attempt ended");
+        }
         let mut first = forward.clone();
         first.layer_range = (0, 10);
         assert_eq!(

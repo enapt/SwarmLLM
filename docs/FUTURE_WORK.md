@@ -7124,27 +7124,6 @@ the measurement that can kill it), `docs/plans/split_speculation.md` (guess-and-
 `docs/plans/standing_ring.md` (#492: one reply faster than local on a short ring of cards — a concept with its
 kill ladder).
 
-#### #652 — A split with no far-run stand-in could send its decode rows at 5 bits: the 27B never has one
-`P2` · split speed / network · **OPEN** — 2026-12-20 · seen: #650's rig and the 27B's field profile
-
-#650 measured 5-bit decode rows cost only where `ngram_only_spec::FarRunGuesses` learns from them; it exists only for
-a chain that starts and ends here on a model whose checks roll back (`speculation_can_roll_back`), so never for a
-recurrent model — the 27B field split (Qwen3.8, TH → AU → TH) logged `far_run_guesses=false` on every reply of the
-2026-12-20 profile, where a round's ~27 KB of Q8_0 bytes (7 rows × 5,120, each way) cost 25-100 ms of ~400 ms.
-**The design**: the coordinator narrows a decode step's or a check's rows to a reader (#650's shape, never
-committed: `enum HiddenRows { No, OfAPromptPass, OfADecodeStep }` in place of `rotated_rows_width_for`'s `prompt_rows: bool`) unless THIS reply's stand-in learns — a `PipelineExecutor` flag the n-gram loop
-clears where `FarRunGuesses::for_plan` is `Some`; a serving node narrows its result and its onward hop only where the
-forward it received ARRIVED rotated (tag 2), so the coordinator's choice travels the chain without a new wire bit;
-the position cut and join widen rotated rows to Q8_0 first (`dsd_stream::rows_of` otherwise falls back to f32, 4× the
-bytes). The codec keeps a payload's first row at Q8_0, so a one-row step never narrows — only checks of 2+ rows gain.
-**Kill criterion first**: `examples/activation_width_probe.rs`'s `w5d` / `w4d` arms (each step's row narrowed as the
-second row of a payload) on `qwen-qwen3.5-4b-q4-k-m` and `meta-llama-3.1-8b-instruct-q4-k-m` against `w5` / `q8`:
-build only if `w5d` keeps every top token and its KL stays within ~2× of `q8`'s. Its first run was vacuous (`w5d` =
-`w5` to every digit: the one-row payload was the kept first row) — fixed, to re-run (`~/swarmllm-gate/n1220/probe_dec/`).
-Then a rig ABBA in ONE binary on a recurrent model (`qwen3.5-2b-q8-0`, A → B → A, 4 Mbit/s) and the field 27B once AU
-runs a release reading tag 2. Prior art: Petals (arXiv 2209.01188) sends every step's hidden states 8-bit blockwise;
-none found that keeps a learner's rows exact while narrowing the rest.
-
 #### #651 — A far run could return what it ADDED to the rows, not the rows: narrow decode rows without costing a learner
 `P2` · split speed / network · **OPEN** — 2026-12-20 · seen: #650's rig (5-bit decode rows cost the far-run stand-in 5% of its kept guesses)
 
@@ -12485,7 +12464,21 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-20** (#641, #643, #644, #645, #647, #648, #649, #650, #653)
+**Closed 2026-12-20** (#641, #643, #644, #645, #647, #648, #649, #650, #652, #653)
+- #652 — `P2` · split speed / network — **A reply's checks cross at 5 bits where no far-run stand-in learns from
+  them — CLOSED 2026-12-20, the day it was filed.** #650 had dropped 5-bit decode rows everywhere because
+  `ngram_only_spec::FarRunGuesses` fits the far run's small change to the rows and loses guesses to the noise; it
+  exists only for a chain that starts and ends here on a model whose checks roll back, so never for the 27B field
+  split. Now `PipelineExecutor::execute` marks a reply with neither a stand-in nor a tensor-parallel group
+  (`SharedState::narrowing_checks`), the sender gate classifies each forward once (`pipeline_stream::HiddenRows`) and
+  narrows a check's rows to a peer reading tag 2, and a serving node narrows its answer and onward hop only where the
+  check ARRIVED narrowed (`HiddenRows::served`) — no new wire bit; the position cut and join widen rotated rows to
+  Q8_0 first. Kill criterion passed first (`activation_width_probe` `w5d`: KL 1.88× Q8_0 on Qwen3.5-4B, 49/49 top
+  tokens; 1.45× on Llama-3.1-8B). Rig (processor, 4 Mbit/s, 200 ms, ABBA, one binary): every check narrowed in the on
+  arms (178 on Llama-3.2-1B, 231 on Qwen3.5-2B), decode 1.0% and 0.6% faster, Qwen's replies identical, Llama's one of
+  five parting at a near-tie. The 27B's rows are 2.5× wider on a slower link; its gain is read at #647's field check.
+  A/B `SWARMLLM_ROTATED_CHECK_ROWS=0`. Prior art: Petals sends every step's hidden states 8-bit blockwise. Evidence:
+  `docs/invariants/network.md` § "A check's rows cross rotated where nothing learns from them".
 - #653 — `P2` · split speed / network — **A block drafter its first segment's worker refused is asked no rows —
   CLOSED 2026-12-20, the day it was filed.** A worker decides at a range's load whether its block drafter sits
   beside it; the coordinator learned it only at the reply's first draft. So after each spawn the prompt pass asked

@@ -346,6 +346,10 @@ pub(super) async fn handle_layer_forward(
         .flow_walk
         .filter(|_| draft_tree_from_onward.is_some());
     let sequence_num = forward.sequence_num;
+    // A check whose rows ARRIVED narrowed (#652): its coordinator narrows this
+    // reply's checks, so this node's answer and onward hop go narrowed too —
+    // the choice travels the chain with no wire bit of its own.
+    let arrived_narrowed = crate::inference::tensor_util::rows_are_rotated(&forward.activations);
     // A streamed check's number, handed on with it so the next hop runs the
     // stream in its order too (`features::CHAINED_STREAM`, #318).
     let stream_seq = forward.stream_seq;
@@ -622,11 +626,31 @@ pub(super) async fn handle_layer_forward(
             let next_has = |bit| shared_state.peer_advertises_feature(&next.node_id, bit);
             match shared_state.resolve_connected_peer_id_bytes(&next.node_id) {
                 Some(next_peer_bytes) => {
+                    // A check that arrived narrowed goes on narrowed, to a
+                    // hop that reads it (#652): this node's own sends of a
+                    // check are never marked, so the gate would not. A few
+                    // KB, narrowed here. A prompt pass's rows the gate
+                    // narrows as before.
+                    let activations = if sequence_num > 0 {
+                        crate::network::pipeline_stream::rotated_rows_for(
+                            &result.activations,
+                            crate::network::pipeline_stream::HiddenRows::served(
+                                sequence_num,
+                                arrived_narrowed,
+                                false,
+                            ),
+                            Some(&next.node_id),
+                            &shared_state,
+                        )
+                        .unwrap_or(result.activations)
+                    } else {
+                        result.activations
+                    };
                     let onward = crate::types::LayerForward {
                         request_id,
                         sequence_num,
                         index_pos,
-                        activations: result.activations,
+                        activations,
                         format: crate::types::TensorFormat::FP32,
                         model_id: model_id.clone(),
                         layer_range: next.layer_range,
@@ -826,11 +850,17 @@ pub(super) async fn handle_layer_forward(
     // A prompt pass's rows go back rotated and narrowed to a coordinator that
     // reads them (`pipeline_stream::rotated_rows_for`, FUTURE_WORK #647) — the
     // arithmetic off this task's thread: a long prompt's piece is millions of
-    // values. Not a last segment's answer, never a decode step's or a check's.
+    // values. Not a last segment's answer; a check's only where the check
+    // arrived narrowed (#652, `HiddenRows::served`).
     let coordinator = crate::network::transport::node_id_of_peer_bytes(&reply.0);
+    let rows = crate::network::pipeline_stream::HiddenRows::served(
+        sequence_num,
+        arrived_narrowed,
+        is_last,
+    );
     if let Some(bits) = crate::network::pipeline_stream::rotated_rows_width_for(
         &result.activations,
-        sequence_num == 0 && !is_last,
+        rows,
         coordinator.as_ref(),
         &shared_state,
     ) {
@@ -842,12 +872,22 @@ pub(super) async fn handle_layer_forward(
         .await
         {
             Ok(Ok(narrow)) => {
-                tracing::info!(
-                    %request_id,
-                    bytes = narrow.len(),
-                    built = built_len,
-                    "DIAG: a prompt pass's rows go back rotated and narrowed"
-                );
+                // A check's every round would fill the log: counted at debug.
+                if rows == crate::network::pipeline_stream::HiddenRows::OfAPromptPass {
+                    tracing::info!(
+                        %request_id,
+                        bytes = narrow.len(),
+                        built = built_len,
+                        "DIAG: a prompt pass's rows go back rotated and narrowed"
+                    );
+                } else {
+                    tracing::debug!(
+                        %request_id,
+                        bytes = narrow.len(),
+                        built = built_len,
+                        "DIAG: a check's rows go back rotated and narrowed"
+                    );
+                }
                 narrow
             }
             Ok(Err(built)) => built,
@@ -857,7 +897,7 @@ pub(super) async fn handle_layer_forward(
                     &reply,
                     request_id,
                     answering,
-                    &format!("narrowing a prompt pass's rows failed: {e}"),
+                    &format!("narrowing the rows of its answer failed: {e}"),
                 )
                 .await;
                 return;

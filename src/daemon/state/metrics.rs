@@ -286,6 +286,12 @@ pub struct MetricsProviders {
     /// served the view when asked by `note_fresh_slice_answer`
     /// (`wait_for_result`), read via `fresh_slice_declined_lately`.
     pub fresh_slice_asks: super::fresh_slice_asks::FreshSliceAsks,
+    /// The replies whose checks' hidden rows go narrowed to peers that read
+    /// them (#652, `narrowed_checks`). Written ONLY by
+    /// `SharedState::narrowing_checks` (`PipelineExecutor::execute`; its
+    /// guard takes the mark back), read ONLY by `checks_narrowed` (the sender
+    /// gate, `pipeline_stream::rows_as_read_by`).
+    pub narrowed_checks: super::narrowed_checks::NarrowedChecks,
     /// What stands between this node and a computer connecting to it
     /// directly (`network::manager::UpnpVerdict`): written ONLY by the network
     /// manager's `publish_upnp_verdict`, read ONLY by
