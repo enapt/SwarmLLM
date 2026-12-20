@@ -1041,6 +1041,36 @@ fn context_served_here(
     })
 }
 
+/// The context `model_id`'s header in `model_dir` declares, cached once read.
+/// Unknown is not remembered: a header may still arrive — fetched for a render
+/// (#580) or downloaded — and the manifest's figure only stands in for it until
+/// then. It was remembered, so a model first listed before its header landed
+/// kept the stand-in until a restart (the sibling rule:
+/// `engine_drafter::vocabulary_matches`).
+fn declared_context(model_dir: &std::path::Path, model_id: &str) -> Option<usize> {
+    use std::sync::OnceLock;
+    static DECLARED: OnceLock<dashmap::DashMap<String, usize>> = OnceLock::new();
+    let cache = DECLARED.get_or_init(dashmap::DashMap::new);
+    if let Some(hit) = cache.get(model_id).map(|hit| *hit) {
+        return Some(hit);
+    }
+    let read = (|| {
+        let header = model_dir.join(crate::model::shard::HEADER_FILENAME);
+        let file = std::fs::File::open(header).ok()?;
+        let mut reader = std::io::BufReader::new(file);
+        let ct = candle_core::quantized::gguf_file::Content::read(&mut reader).ok()?;
+        let arch = crate::inference::split::gguf_arch_str(&ct);
+        ct.metadata
+            .get(&format!("{arch}.context_length"))
+            .and_then(|v| v.to_u32().ok())
+            .map(|v| v as usize)
+    })();
+    if let Some(context) = read {
+        cache.insert(model_id.to_string(), context);
+    }
+    read
+}
+
 /// Longest conversation this node will serve for `model_id`, or `None` when its
 /// declared context cannot be read.
 ///
@@ -1066,29 +1096,7 @@ fn context_served_here(
 /// said 8,192, and a client learned the difference only from refused requests
 /// (field report #035). With no worker loaded, the declared figure stands.
 pub(crate) fn max_model_len_for(state: &AppState, model_id: &str) -> Option<usize> {
-    use std::sync::OnceLock;
-    static DECLARED: OnceLock<dashmap::DashMap<String, Option<usize>>> = OnceLock::new();
-    let cache = DECLARED.get_or_init(dashmap::DashMap::new);
-    let declared = match cache.get(model_id) {
-        Some(hit) => *hit,
-        None => {
-            let read = (|| {
-                let header = state
-                    .model_dir(model_id)
-                    .join(crate::model::shard::HEADER_FILENAME);
-                let file = std::fs::File::open(header).ok()?;
-                let mut reader = std::io::BufReader::new(file);
-                let ct = candle_core::quantized::gguf_file::Content::read(&mut reader).ok()?;
-                let arch = crate::inference::split::gguf_arch_str(&ct);
-                ct.metadata
-                    .get(&format!("{arch}.context_length"))
-                    .and_then(|v| v.to_u32().ok())
-                    .map(|v| v as usize)
-            })();
-            cache.insert(model_id.to_string(), read);
-            read
-        }
-    };
+    let declared = declared_context(&state.model_dir(model_id), model_id);
     // No header here — a model only peers hold, the swarm's main use: the
     // context its holders declare in the manifest they gossip (FUTURE_WORK
     // #189; OpenClaw assumed 128k on `null` and its agent turns were refused).
@@ -1586,6 +1594,27 @@ mod tests {
         assert_eq!(super::context_from_manifest(&state, "told"), Some(2048));
         assert_eq!(super::context_from_manifest(&state, "older"), None);
         assert_eq!(super::context_from_manifest(&state, "unheard-of"), None);
+    }
+
+    /// A header not here yet is not remembered as missing: once it arrives,
+    /// its declared context is read (a model listed off its manifest, then
+    /// fetched).
+    #[test]
+    fn a_header_that_arrives_later_is_read_then() {
+        use candle_core::quantized::gguf_file::{self, Value};
+        let dir = tempfile::tempdir().unwrap();
+        let id = "declared-context-arrives-later";
+        assert_eq!(super::declared_context(dir.path(), id), None);
+        let md = [
+            ("general.architecture", Value::String("llama".into())),
+            ("llama.context_length", Value::U32(4096)),
+        ];
+        let refs: Vec<(&str, &Value)> = md.iter().map(|(k, v)| (*k, v)).collect();
+        let mut file =
+            std::fs::File::create(dir.path().join(crate::model::shard::HEADER_FILENAME)).unwrap();
+        gguf_file::write(&mut file, &refs, &[]).unwrap();
+        drop(file);
+        assert_eq!(super::declared_context(dir.path(), id), Some(4096));
     }
 
     /// Field report #035: a 12 GB card held about 5,100 positions of
