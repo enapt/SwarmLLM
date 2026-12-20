@@ -3894,13 +3894,6 @@ async fn handle_forward(
                 input_positions,
                 hint.block_tokens,
             )
-        })
-        // The rows a guesser asked for are the pass's last: the part after
-        // the save point must hold them all.
-        .filter(|&at| {
-            rows_capture
-                .as_ref()
-                .is_none_or(|c| index_pos + input_positions - at >= c.last)
         });
     let saved_mid_pass: std::cell::Cell<Option<u32>> = Default::default();
     // Run forward pass — CPU-bound, use block_in_place. A tree of guesses
@@ -4202,7 +4195,10 @@ async fn handle_forward(
             } else if let (Some(at), Some(hint)) = (recurrent_save_at, prompt_cache.as_ref()) {
                 // Up to the save point, saved there whole (the states are at
                 // its position only now), then the rest — the same rows a
-                // pass in one piece makes, joined as its chunks are.
+                // pass in one piece makes, joined as its chunks are. A
+                // guesser's rows are kept from both and joined
+                // (`Capture::joined`): fewer than it asks for follow the save
+                // point on most turns.
                 let head_len = at - index_pos;
                 let cut = |from: usize, len: usize| {
                     input_tensor
@@ -4210,7 +4206,7 @@ async fn handle_forward(
                         .and_then(|t| t.contiguous())
                         .map_err(|e| format!("Forward: {e}"))
                 };
-                let (head_out, _) = model
+                let (head_out, head_caught) = model
                     .forward_prompt_in_chunks_keeping(
                         &cut(0, head_len)?,
                         index_pos,
@@ -4219,7 +4215,7 @@ async fn handle_forward(
                         lora_adapter.as_deref(),
                         false,
                         prefill_chunk_tokens,
-                        None,
+                        rows_capture,
                     )
                     .map_err(|e| format!("Forward: {e}"))?;
                 saved_mid_pass.set(Some(save_split_prompt_at_its_position(
@@ -4241,7 +4237,13 @@ async fn handle_forward(
                         prefill_chunk_tokens,
                         rows_capture,
                     )
-                    .map(|(out, caught)| keep_rows(caught, out))
+                    .and_then(|(out, caught)| {
+                        let caught = match rows_capture {
+                            Some(capture) => capture.joined(head_caught, caught, model.device())?,
+                            None => caught,
+                        };
+                        Ok(keep_rows(caught, out))
+                    })
                     .map_err(|e| format!("Forward: {e}"))?;
                 if is_last {
                     rest_out
@@ -11170,9 +11172,8 @@ fn split_held_answer_on() -> bool {
 }
 
 /// Where a split's prompt pass of a model with recurrent layers is stopped
-/// and saved: the last whole block at least `RECURRENT_SAVE_BEFORE_END` short
-/// of the prompt's end (`PrefixCache::save_point`, on the coordinator's block
-/// grid so every segment saves at the same position), where it falls inside
+/// and saved: `PrefixCache::split_save_position` (the coordinator's block
+/// grid, so every segment saves at the same position), where it falls inside
 /// this forward's positions and the forward ends the prompt. `None`: no save.
 fn split_save_point(
     prompt_end: usize,
@@ -11180,12 +11181,10 @@ fn split_save_point(
     positions: usize,
     block_tokens: u32,
 ) -> Option<usize> {
-    let bt = block_tokens as usize;
-    if bt == 0 || from + positions != prompt_end {
+    if from + positions != prompt_end {
         return None;
     }
-    let at = PrefixCache::save_point(prompt_end, true) / bt * bt;
-    (from < at && at < prompt_end).then_some(at)
+    PrefixCache::split_save_position(prompt_end, block_tokens).filter(|&at| from < at)
 }
 
 /// Save a split segment's part of the prompt at the position its pass was

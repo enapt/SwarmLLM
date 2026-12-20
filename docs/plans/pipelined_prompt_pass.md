@@ -56,8 +56,9 @@ segment kept); this is for the turns it does not cover — the first, and a one-
    round trip between pieces), and hands each output to the next driver as soon as it exists.
    Unchained: every piece comes back here (a chain answers only from its tail).
 4. **Where it applies.** A prompt pass of a plan with two or more segments, none of them a
-   tensor-parallel group and no machine twice (a worker holding two segments of one request
-   would cross their replies, gotcha #180 — the boomerang stays whole), every peer advertising
+   tensor-parallel group and no PEER twice (a worker holding two segments of one request
+   would cross their replies, gotcha #180; this node's own segments take turns on its worker
+   since 2026-12-20, so a chain that starts and finishes here is read in pieces), every peer advertising
    the bit, THIS node on every boundary between segments (pieces come back here; between two
    peers a whole pass is chained straight across, and a far coordinator relaying every piece
    could cost more than it saves) — unless the pass keeps its prompt for #10, which is never

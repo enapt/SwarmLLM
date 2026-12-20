@@ -985,6 +985,19 @@ forwards on this node, not their rows, and not the link.
    the far range could end at the middle one) — llama.cpp's EAGLE-3 is chain-only (PR #18039).
    For a thin uplink, 4-bit activations with ~1/64 of channels kept wide (Dong et al.
    2411.07942: 97-99.5% accuracy) and a residual against a predictor both ends hold.
+   **Looked up again 2026-12-20, still held** (the 27B's first turn sent 11 MB of Q8_0 hidden
+   states each way for 2,038 tokens; 7.1 s of its 9.5 s at AU was the link, ~3 MB/s at 125 ms):
+   no published measurement of 4-bit hidden states at one or two pipeline boundaries exists.
+   Petals and SWARM ship 8-bit blockwise ("no noticeable effect", no table); RAC (2608.04991)
+   measured a split point's hidden state at one global scale — INT8 cost Llama-3.3-70B perplexity
+   13.46 → 20.36, INT4 was catastrophic (16,933) — and holds 4-bit only as a residual against a
+   reference with an fp16 outlier side channel; QuaRot keeps the residual stream in fp16; the
+   massive-activation channels (Sun et al. 2402.17762: 2-4 fixed channels, values ~2,600 against a
+   median ~0.2) set a 4-bit block's step for everything beside them. So: block-32 4-bit plus a
+   side channel for the model's massive channels, scored against llama.cpp at the real
+   boundaries before anything ships; the cheaper first-turn lever was the pass itself — a chain
+   starting and finishing here now reads its prompt in pieces (#171), so the link overlaps the
+   work on both ends.
 8. **Read off vLLM, TensorRT-LLM and NVIDIA Dynamo (survey, 2026-10-30, docs only).** Already here:
    suffix-style copies grafted onto the tree (`FlowOp::Copy`, SuffixDecoding 2411.04975), the
    fused QKV-bias transpose, best-first trees, shared-noise drawing. New, in order: (a) the

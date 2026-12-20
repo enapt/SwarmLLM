@@ -203,6 +203,38 @@ impl Capture<'_> {
             .and_then(|t| t.to_device(home))
             .map_err(SwarmError::internal)
     }
+
+    /// The rows a pass run as two forwards keeps — `earlier`'s caught rows,
+    /// then `later`'s, each layer held to its last `last` on `home`: what one
+    /// forward over both keeps. A split of a model with recurrent layers runs
+    /// its prompt pass to the save point, saves, then runs the rest (#10,
+    /// `model_worker::save_split_prompt_at_its_position`); a block drafter's
+    /// rows (#428) span the cut whenever fewer than `last` positions follow
+    /// it, which they do on three turns in four (`last` 64 against 16-79).
+    /// Asked to keep only the later forward's, that pass skipped the save,
+    /// answered 0, and the next turn read its prompt from position 0 (the
+    /// 27B's TH→AU→TH conversation, 2026-12-20: 14.4 s to the first word).
+    /// Prior art: this file's own chunked pass joins a chunk's rows to the
+    /// last ones the same way ([`SplitModel::forward_prompt_in_chunks_keeping`]).
+    pub fn joined(
+        &self,
+        earlier: HashMap<usize, Tensor>,
+        mut later: HashMap<usize, Tensor>,
+        home: &Device,
+    ) -> Result<HashMap<usize, Tensor>, SwarmError> {
+        let mut out = HashMap::with_capacity(earlier.len().max(later.len()));
+        for (layer, first) in earlier {
+            let rows = match later.remove(&layer) {
+                Some(then) => Tensor::cat(&[first, then], 1).map_err(SwarmError::internal)?,
+                None => first,
+            };
+            out.insert(layer, self.kept_on(&rows, home)?);
+        }
+        for (layer, rows) in later {
+            out.insert(layer, self.kept_on(&rows, home)?);
+        }
+        Ok(out)
+    }
 }
 
 /// A stand-in for a skipped run of layers ([`SplitModel::forward_with_skip_bridge`]):

@@ -1865,6 +1865,83 @@ fn a_chunked_prompt_pass_keeps_the_same_last_rows_as_the_whole_pass() {
     assert!(none.is_empty(), "nothing kept unasked");
 }
 
+/// A split of a model with recurrent layers runs its prompt pass to the save
+/// point, saves, then runs the rest (#10): two forwards. A block drafter asks
+/// for more of the pass's last rows than follow the save point on most turns
+/// (64 against 16-79), and the rows of the two forwards, joined
+/// (`Capture::joined`), are the one-shot pass's — the six last rows of an
+/// 11-position pass cut at 7, four of them after the cut. Kept only from the
+/// second forward they were four; the worker skipped the save instead, and the
+/// next turn read its whole prompt again (2026-12-20, the 27B field check).
+#[test]
+fn a_prompt_pass_cut_at_its_save_point_keeps_the_whole_passs_last_rows() {
+    let hidden_dim = 128;
+    let mut model = make_test_split_model(3, hidden_dim);
+    let kv_store = KvCacheStore::new(std::time::Duration::from_secs(600));
+    let input = Tensor::randn(0f32, 1.0, (1, 11, hidden_dim), &Device::Cpu).unwrap();
+    let layers: std::collections::HashSet<usize> = [0usize, 2].into_iter().collect();
+    let capture = Capture {
+        layers: &layers,
+        last: 6,
+    };
+    let (_, whole) = model
+        .forward_prompt_in_chunks_keeping(
+            &input,
+            0,
+            &kv_store,
+            "whole",
+            None,
+            false,
+            0,
+            Some(capture),
+        )
+        .unwrap();
+    let cut = 7;
+    let (_, earlier) = model
+        .forward_prompt_in_chunks_keeping(
+            &input.narrow(1, 0, cut).unwrap().contiguous().unwrap(),
+            0,
+            &kv_store,
+            "cut",
+            None,
+            false,
+            0,
+            Some(capture),
+        )
+        .unwrap();
+    let (_, later) = model
+        .forward_prompt_in_chunks_keeping(
+            &input
+                .narrow(1, cut, 11 - cut)
+                .unwrap()
+                .contiguous()
+                .unwrap(),
+            cut,
+            &kv_store,
+            "cut",
+            None,
+            false,
+            0,
+            Some(capture),
+        )
+        .unwrap();
+    assert_eq!(later[&0].dims(), &[1, 11 - cut, hidden_dim]);
+    let joined = capture.joined(earlier, later, &Device::Cpu).unwrap();
+    for layer in [0usize, 2] {
+        assert_eq!(joined[&layer].dims(), &[1, 6, hidden_dim], "layer {layer}");
+        assert_tensors_close(
+            &joined[&layer],
+            &whole[&layer],
+            1e-3,
+            "a pass cut at its save point keeps the one-shot pass's last rows",
+        );
+    }
+    assert!(
+        !joined.contains_key(&1),
+        "a layer not asked for is not kept"
+    );
+}
+
 /// A card/processor split's first prompt (the .298 and .299 gates' 14B): its
 /// processor layers read a chunk of 32 or more ON THE CARD (#138 (1c)) and a
 /// shorter one on the processor, so a prompt cut 512 + 8 kept a processor

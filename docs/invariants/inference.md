@@ -9558,6 +9558,16 @@ copy's states left out), `a_recurrent_split_resumes_only_at_a_chain_every_segmen
 the opening's: `a_first_turns_opening_ends_where_its_user_message_starts` (red without the one-message
 rule), `a_prefill_chunk_ends_at_the_opening_too` (red without the slot's stop).
 
+**A guesser's rows never cost the save (2026-12-20).** A split's guessers ask a prompt pass for its
+last 64 rows (`Capture { last }`), and the save point sits 16-79 positions short of the end, so the
+worker skipped its save wherever fewer than 64 followed it — three turns in four of the 27B's TH→AU→TH
+conversation resumed from 0. The pass now captures over both forwards around the save point and joins
+them (`executor::Capture::joined`, test `a_prompt_pass_cut_at_its_save_point_keeps_the_whole_passs_last_rows`,
+red without the join). A pass read in pieces holds the save point in its LAST piece
+(`prompt_chunks::pieces_keeping_the_save`), the position read through the one
+`PrefixCache::split_save_position` that `split_save_point` delegates to. Measured on the live node:
+turns 2 and 3 resumed at 1,984 and 2,048, the first word in 1.9-2.6 s against 14.4 s.
+
 ## Qwen 3.5's delta rule is ONE op per layer, on the processor and on a card (2026-10-11, FUTURE_WORK #228 (3))
 
 **What it replaced.** `layers::qwen35::delta_rule` follows llama.cpp's

@@ -133,10 +133,35 @@ pub(super) fn pieces(start: u32, end: u32, piece_tokens: u32) -> Vec<(u32, u32)>
     out
 }
 
-/// Can a plan's prompt pass be read in pieces? Two or more segments, no
-/// machine twice — a worker holding two segments of one request would cross
-/// their replies (gotcha #180), so the boomerang stays whole — every peer reads
-/// pieces (`serves`; this node's own segments always do), and, unless the
+/// `cuts` with the final piece holding `save_at`, the position a kept pass of
+/// a model with recurrent layers saves at (#10,
+/// `PrefixCache::split_save_position`): a worker saves only inside the forward
+/// that ends the prompt, after its first position (`model_worker::
+/// split_save_point`), so a last piece starting at or past it saved nothing
+/// and the next turn read from 0 — a 2,068-token turn cut 512 × 4 + 20 saves
+/// at 2,048, in the fourth piece. The pieces past it join the one before.
+pub(super) fn pieces_keeping_the_save(
+    mut cuts: Vec<(u32, u32)>,
+    save_at: Option<u32>,
+) -> Vec<(u32, u32)> {
+    let Some(at) = save_at else {
+        return cuts;
+    };
+    while cuts.len() >= 2 && cuts.last().is_some_and(|&(from, _)| from >= at) {
+        let Some((_, to)) = cuts.pop() else {
+            break;
+        };
+        if let Some(before) = cuts.last_mut() {
+            before.1 = to;
+        }
+    }
+    cuts
+}
+
+/// Can a plan's prompt pass be read in pieces? Two or more segments, no PEER
+/// twice — a peer's worker holding two segments of one request would cross
+/// their replies (gotcha #180) — every peer reads pieces (`serves`; this
+/// node's own segments always do), and, unless the
 /// whole pass would come back here between every pair of segments anyway
 /// (`whole_pass_relays`), this node is on every boundary between two segments.
 ///
@@ -147,6 +172,13 @@ pub(super) fn pieces(start: u32, end: u32, piece_tokens: u32) -> Vec<(u32, u32)>
 /// segment's answer says what it stored — so for it the relay is already the
 /// cost of the whole pass, pieces only overlap it, and a split across three or
 /// four peers reads in pieces too.
+///
+/// This node may hold two segments — a chain that starts and finishes here
+/// (#635, the 27B's TH→AU→TH): its segments take their turns on its worker
+/// (`drive_local`'s `local_turn`), one forward of the request out at a time,
+/// and its card runs them in turn anyway; what the pieces overlap is the far
+/// peer's link and work. Read whole, that chain's first turn ran here, then
+/// there, then here: 21.5 s to the first word for 2,038 tokens (2026-12-20).
 fn shape_reads_in_pieces(
     segments: &[PipelineSegment],
     me: &NodeId,
@@ -159,7 +191,7 @@ fn shape_reads_in_pieces(
     let mut seen = std::collections::HashSet::new();
     segments
         .iter()
-        .all(|s| seen.insert(&s.node_id) && (s.node_id == *me || serves(&s.node_id)))
+        .all(|s| s.node_id == *me || (seen.insert(&s.node_id) && serves(&s.node_id)))
         && (whole_pass_relays
             || segments
                 .windows(2)
@@ -309,7 +341,25 @@ impl PipelineExecutor {
         let end = u32::try_from(ids.len()).map_err(|_| {
             before_sending(SwarmError::Validation("a prompt past u32 positions".into()))
         })?;
-        let cuts = pieces(start, end, piece_tokens());
+        // A kept pass of a model with recurrent layers saves inside its final
+        // piece (#10): that piece must hold the save point.
+        let save_at = self
+            .prompt_cache_hint
+            .as_ref()
+            .filter(|_| {
+                super::split_prompt_cache::ChainMatch::for_model(
+                    &self.shared_state,
+                    &self.request.model_id,
+                ) == super::split_prompt_cache::ChainMatch::Whole
+            })
+            .and_then(|hint| {
+                crate::inference::split::PrefixCache::split_save_position(
+                    end as usize,
+                    hint.block_tokens,
+                )
+            })
+            .and_then(|at| u32::try_from(at).ok());
+        let cuts = pieces_keeping_the_save(pieces(start, end, piece_tokens()), save_at);
         if cuts.is_empty() {
             return Err(before_sending(SwarmError::Internal(
                 "a prompt too short for pieces was sent to be read in pieces".into(),
@@ -359,6 +409,8 @@ impl PipelineExecutor {
 
         let failed = AtomicBool::new(false);
         let unanswered = AtomicBool::new(false);
+        // This node's segments of the request take their turns (`drive_local`).
+        let local_turn = tokio::sync::Mutex::new(());
         let mut drivers = Vec::with_capacity(segments.len());
         for (idx, segment) in segments.iter().enumerate() {
             let input = receivers[idx]
@@ -376,6 +428,7 @@ impl PipelineExecutor {
                 generated_ids,
                 &failed,
                 &unanswered,
+                &local_turn,
             ));
         }
         // Every driver runs to its end — a failed one's neighbours drain what
@@ -460,6 +513,7 @@ impl PipelineExecutor {
         generated_ids: &[u32],
         failed: &AtomicBool,
         unanswered: &AtomicBool,
+        local_turn: &tokio::sync::Mutex<()>,
     ) -> DriverResult {
         let outcome = if segment.node_id == *self.shared_state.identity.node_id() {
             self.drive_local(
@@ -472,6 +526,7 @@ impl PipelineExecutor {
                 &output,
                 generated_ids,
                 failed,
+                local_turn,
             )
             .await
         } else {
@@ -498,7 +553,11 @@ impl PipelineExecutor {
         outcome
     }
 
-    /// This node's own segment, one piece after another.
+    /// This node's own segment, one piece after another. Where this node holds
+    /// two segments of the request (a chain starting and finishing here), each
+    /// forward takes `local_turn` first: the worker routes its replies by
+    /// request id, so two forwards of one request out at once would cross them
+    /// (gotcha #180).
     #[allow(clippy::too_many_arguments)]
     async fn drive_local(
         &self,
@@ -511,6 +570,7 @@ impl PipelineExecutor {
         output: &Option<mpsc::Sender<Vec<u8>>>,
         generated_ids: &[u32],
         failed: &AtomicBool,
+        local_turn: &tokio::sync::Mutex<()>,
     ) -> DriverResult {
         let mut answer = None;
         for (k, &(from, to)) in cuts.iter().enumerate() {
@@ -522,6 +582,7 @@ impl PipelineExecutor {
             }
             let final_piece = k + 1 == cuts.len();
             let input_bytes = activations.len();
+            let turn = local_turn.lock().await;
             let started = Instant::now();
             let result = self
                 .run_local_forward(
@@ -547,6 +608,7 @@ impl PipelineExecutor {
                     },
                 )
                 .await?;
+            drop(turn);
             if let Some(err) = super::peer_error_from_result(&result) {
                 return Err(err);
             }
@@ -1015,12 +1077,45 @@ mod tests {
         );
     }
 
-    /// The boomerang (this node twice) and a single segment stay whole; a peer
-    /// that does not read pieces keeps the whole plan whole; and so does a
-    /// boundary between two peers that a whole pass would chain straight
-    /// across — but not one a kept pass (#10) relays through here anyway.
+    /// A kept pass of a model with recurrent layers saves inside its final
+    /// piece (#10): a last piece starting at or past the save point joins the
+    /// one before, so the final piece holds it; otherwise the cut is left as
+    /// it was, and a pass that saves nothing keeps every piece.
     #[test]
-    fn only_a_plan_of_distinct_machines_that_all_read_pieces_is_cut() {
+    fn the_final_piece_of_a_recurrent_kept_pass_holds_its_save_point() {
+        let block = 64;
+        let at = |end: u32| {
+            crate::inference::split::PrefixCache::split_save_position(end as usize, block)
+                .map(|a| a as u32)
+        };
+        // 2,068 = 512 × 4 + 20: the save point 2,048 is the last piece's start.
+        let cut = pieces(0, 2068, 512);
+        assert_eq!(cut.last(), Some(&(2048, 2068)));
+        assert_eq!(at(2068), Some(2048));
+        let kept = pieces_keeping_the_save(cut.clone(), at(2068));
+        assert_eq!(
+            kept.last(),
+            Some(&(1536, 2068)),
+            "joined to the piece before"
+        );
+        assert_eq!(kept.len(), cut.len() - 1);
+        let (from, to) = *kept.last().unwrap();
+        assert!(from < at(2068).unwrap() && at(2068).unwrap() < to);
+        assert!(kept.windows(2).all(|w| w[0].1 == w[1].0));
+        // 2,038: the save point 1,984 already falls inside the last piece.
+        let fine = pieces(0, 2038, 512);
+        assert_eq!(pieces_keeping_the_save(fine.clone(), at(2038)), fine);
+        assert_eq!(pieces_keeping_the_save(cut.clone(), None), cut);
+    }
+
+    /// A single segment and a PEER twice stay whole; a peer that does not
+    /// read pieces keeps the whole plan whole; and so does a boundary between
+    /// two peers that a whole pass would chain straight across — but not one a
+    /// kept pass (#10) relays through here anyway. This node twice — a chain
+    /// that starts and finishes here (#635) — is cut: its segments take their
+    /// turns on its worker.
+    #[test]
+    fn only_a_plan_of_distinct_peers_that_all_read_pieces_is_cut() {
         let me = NodeId([1; 32]);
         let yes = |_: &NodeId| true;
         let whole = |s: &[PipelineSegment]| shape_reads_in_pieces(s, &me, yes, false);
@@ -1049,8 +1144,13 @@ mod tests {
         assert!(!whole(&[seg(1, (0, 28))]) && !kept(&[seg(1, (0, 28))]));
         let boomerang = [seg(1, (0, 1)), seg(2, (1, 27)), seg(1, (27, 28))];
         assert!(
-            !whole(&boomerang) && !kept(&boomerang),
-            "never a machine twice"
+            whole(&boomerang) && kept(&boomerang),
+            "this node twice: its own segments take their turns"
+        );
+        let peer_twice = [seg(2, (0, 10)), seg(1, (10, 20)), seg(2, (20, 28))];
+        assert!(
+            !whole(&peer_twice) && !kept(&peer_twice),
+            "never a peer twice: its worker would cross the replies (gotcha #180)"
         );
         let not_three = |n: &NodeId| *n != NodeId([3; 32]);
         assert!(!shape_reads_in_pieces(&three, &me, not_three, true));

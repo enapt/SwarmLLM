@@ -7237,8 +7237,10 @@ meet and each receiver runs its pieces in order from turn 0 (`forward_streams`, 
 request, range and attempt); at most two are out at once, so the peer never idles a round trip
 between pieces.
 
-**Where it applies.** Two or more segments; no machine twice (a worker holding two segments of
-one request would cross their replies, gotcha #180 — the boomerang stays whole); every peer
+**Where it applies.** Two or more segments; no PEER twice (a worker holding two segments of
+one request would cross their replies, gotcha #180) — this node may be twice, its segments
+taking their turns on its worker (`drive_local`'s `local_turn`, 2026-12-20: the 27B's TH→AU→TH
+first turn 21.1 → 17.2 s); every peer
 advertising the bit; and this node on EVERY boundary between segments — pieces come back here,
 and between two peers a whole pass is chained straight across, which a far coordinator relaying
 every piece would undo — UNLESS the pass keeps its prompt for #10, which is never chained (each
@@ -7280,7 +7282,7 @@ machine), a kept pass relayed between B and C: 76.8 / 70.1 s whole, 46.5 / 47.0 
 
 From the rules file (moved 2026-11-29):
 
-`pipeline::prompt_chunks` runs a prompt pass of ≥ 2 pieces with one driver per segment, concurrently; a piece carries `LayerForward::prompt_span` (`0x0E`, AAD-bound, gated at the SENDER on `features::PROMPT_CHUNKS`). Never a machine twice; this node on EVERY boundary unless the pass keeps its prompt (#10). A failure reads the pass whole once, ONLY if every piece was answered (`PiecesFailed::every_piece_answered`). One piece to a peer until it answers one; a piece waits `PIECE_TURN_WAIT` (600 s). Each piece is timed for its segment's prompt PRICE (`PassTimed::add`, `note_prompt_timed`). A/B `SWARMLLM_PROMPT_CHUNKS=0`; rig `split_rig.sh splitcache` with `CPUS_A/B`.
+`pipeline::prompt_chunks` runs a prompt pass of ≥ 2 pieces with one driver per segment, concurrently; a piece carries `LayerForward::prompt_span` (`0x0E`, AAD-bound, gated at the SENDER on `features::PROMPT_CHUNKS`). Never a PEER twice (this node's own segments take turns, `local_turn`); this node on EVERY boundary unless the pass keeps its prompt (#10). A failure reads the pass whole once, ONLY if every piece was answered (`PiecesFailed::every_piece_answered`). One piece to a peer until it answers one; a piece waits `PIECE_TURN_WAIT` (600 s). Each piece is timed for its segment's prompt PRICE (`PassTimed::add`, `note_prompt_timed`). A/B `SWARMLLM_PROMPT_CHUNKS=0`; rig `split_rig.sh splitcache` with `CPUS_A/B`.
 
 ## A request someone is waiting on is sent until it is answered (2026-10-15)
 

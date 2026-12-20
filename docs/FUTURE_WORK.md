@@ -8872,6 +8872,22 @@ prompt pass goes through `forward_through_segments`. What is left:
   still holds of the prompt (`PrefixCache::chain_blocks_held`; A/B `SWARMLLM_SPLIT_HELD_ANSWER=0`).
   `split_rig.sh splitcache TURNS=6`, Qwen3.5-2B, both on the processor (`n1219/held/`): turn 5 stored
   nothing; turn 6 resumed at 2,432 in **2.3 s against 24.1 s** read from 0, replies identical all six turns.
+- **A guesser's rows across the save point (2026-12-20, found on the live node).** The 27B on its intended
+  route TH→AU→TH, two turns of one conversation on v0.3.355: 2,038 then 2,080 tokens, both `resumed_from=0` (21.5
+  and 14.4 s to the first word). A split's guessers ask for the prompt pass's last 64 rows (the guess head the last
+  segment's, a block drafter every segment its layers'), and the save point is 16-79 positions short of the end:
+  the worker skipped its save wherever fewer than 64 followed it — three turns in four — answered 0, and the
+  coordinator believed nothing. The pass now keeps the rows of both forwards around the save point and joins
+  them (`executor::Capture::joined`; test `a_prompt_pass_cut_at_its_save_point_keeps_the_whole_passs_last_rows`,
+  red without the join). Found beside it: a pass read in pieces whose last piece started at or past the save
+  point (2,068 tokens cut 512 × 4 + 20) saved nothing either — that piece now joins the one before
+  (`prompt_chunks::pieces_keeping_the_save`, on `PrefixCache::split_save_position`, the one position both ends
+  compute). **Measured** (`~/swarmllm-gate/n1220/ends/ab1`, the live node on a CUDA build of the fix, AU on
+  v0.3.355, three turns a fresh conversation, four arms): turns 2 and 3 resumed at 1,984 and 2,048 in every
+  arm, the first word in **1.9-2.6 s against 14.4 s** read from 0; replies word for word the same in all arms.
+  A peer still on v0.3.355 skips its own save while ITS rows are asked (a block drafter's), so where one is
+  planned the resume starts once peers update; a turn asking only the head's rows (the last segment's, here)
+  saves on every segment.
 - **Limits the split half accepts**: a resumed request gives up the mid-reply replay onto a
   stand-in (the router continues the reply instead, #236); a model with a recurrent state (Qwen
   3.5) keeps no reply (its state is saved inside the prompt pass); images, pre-embedded input and tensor-parallel groups run whole; the
@@ -8913,6 +8929,17 @@ prompt (today it is chained whole there, since relaying every piece through a fa
 could cost more than it saves; a kept pass relays either way and reads in pieces); (b) a speed
 sample per piece (none is recorded — a piece's wait includes the one queued before it); (c) a
 measurement on two real machines.
+
+**2026-12-20: a chain that starts and finishes HERE reads in pieces too.** #635 made the 27B's plan TH→AU→TH,
+and "no machine twice" kept that pass whole: 21.0-21.5 s to the first word for ~2,050 tokens — this node's 21
+layers (7 of them on the processor, the card's room) 5-10 s, then AU 9.5 s (7.1 s of it the link: 11 MB each way
+at ~3 MB/s, 125 ms), then the last two layers here. The rule is now "no PEER twice": this node's segments of one
+request take their turns on its worker (`drive_local`'s `local_turn`), so no two forwards of the request are out
+at once there (gotcha #180), and the far peer's link and work overlap both ends. **Measured** (one CUDA build on
+the live node, `SWARMLLM_PROMPT_CHUNKS=0` the control, ABBA, a fresh node and conversation an arm, 2,061
+tokens, `~/swarmllm-gate/n1220/ends/ab1`): 4 pieces, first word **16.9 / 17.4 s against 21.2 / 21.0 s**
+whole (−19%), replies word for word the same. What is left on this route is this node's processor share and
+the link, read in turn inside each piece.
 
 During the prompt pass — 94% of a long request's cost — only one machine of N works at a
 time, so the ceiling is ~2-2.8× on long prompts. *(The original design — compute each chunk

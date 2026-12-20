@@ -1317,6 +1317,21 @@ impl PrefixCache {
         }
     }
 
+    /// Where a split's prompt pass of a model with recurrent layers is stopped
+    /// and saved (#10): the last whole block at or before [`Self::save_point`],
+    /// on the coordinator's block grid — the ONE position every segment saves
+    /// at (`model_worker::split_save_point`) and the coordinator cuts its
+    /// pieces around (`pipeline::prompt_chunks::pieces_keeping_the_save`).
+    /// `None` where no block lies short of the prompt's end.
+    pub fn split_save_position(prompt_tokens: usize, block_tokens: u32) -> Option<usize> {
+        let bt = block_tokens as usize;
+        if bt == 0 {
+            return None;
+        }
+        let at = Self::save_point(prompt_tokens, true) / bt * bt;
+        (at > 0 && at < prompt_tokens).then_some(at)
+    }
+
     /// Where a FIRST turn's opening ends (FUTURE_WORK #639): the position of
     /// its one user message's start ([`USER_TURN_OPENS`]), which a model
     /// restored whole or not at all also saves at. A new conversation repeats
