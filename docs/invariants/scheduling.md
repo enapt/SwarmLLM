@@ -8797,6 +8797,23 @@ From the rules file (moved 2026-11-29):
 - **A split's block drafter is priced the same way** (`pipeline::block_draft::SplitBlockDrafter`, #428 stage 3; `dsd_controller::Step::OverTheChecksRoute`) and **JUDGED by the reply, never probed** (#425 (a); `dsd_controller::BlockShadow`, `DepthAcceptance`); `SET_ASIDE_AFTER_JUDGED` (8) judgements under a plain step or the head's price set it aside (`SplitBlockDrafter::note_judgement`, `PipelineExecutor::block_drafter_set_aside`).
 - **Where a block check costs two plain steps or more** (`model_worker::SHADOW_FROM_STEPS`) **a block probe is drafted, NOT checked**; A/B `SWARMLLM_BLOCK_PROBE=check`.
 
+- **A split's copied run goes first only while it writes faster than the guessers beside its first segment**
+  (`SplitBlockDrafter::weigh_copies`, FUTURE_WORK #645, 2026-12-20): each priced at the count that writes fastest beside
+  the step over the checks' route and the checks' line, a copy costing nothing to draft; none is an answer. Untimed, by
+  acceptance alone — the head takes the round where its guesses have been kept more often, the rule one computer's loop
+  already kept (`LocalSpec`'s `head_wants`); the split loop had never had it (one invariant, two paths). A run left
+  unchecked is judged by the reply's next tokens (`block_draft::CopiedRuns`): a copy's guess is kept only where it is the
+  token drawn, so the reply says what a check would have kept, and copies come back when the reply starts quoting
+  (HedgeSpec, arXiv 2510.20064: every drafter's record moves without a call to the target). Measured on the live 27B
+  split TH `[0,21)` → AU `[21,63)` → TH `[63,64)` (`~/swarmllm-gate/n1220/copies/`, ONE CUDA binary, ABBA, fresh
+  node an arm, 2,065-token lease prompt, 300-token cap, temperature 0, `SWARMLLM_FLOW_COPY_STORE=0` in every arm; the
+  replies were byte-identical across arms): a list of fees (288 tokens) decoded in 20.7/21.0 s against 53.9/53.9 with
+  every copied run first (13.8 against 5.3 tok/s), a list of reporting windows (270) in 17.7/17.9 against 45.7/45.6
+  (15.1 against 5.9); quoting four clauses word for word (181, 178), where copies pay, 12.6/12.4 against 14.1/14.3 and
+  11.7/11.5 against 12.8/12.4 — copies still took 22-34 rounds there. Before, a two-token match was found in nearly every
+  round of a prompt that repeats itself: 172-203 rounds checked copies and kept ~0.1 a round, the head (4.2 tokens a
+  round) asked in 2. `copies_set_aside`, `copies_judged`, `copies_judged_kept` on `ngram-only: complete` show it firing.
+
 ## What a peer HOLDS on disk and what it has LOADED are different facts
 
 `NodeCapability::hosted_shards` is disk; `NodeCapability::resident_layers` is

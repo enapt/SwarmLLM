@@ -872,6 +872,10 @@ impl PipelineExecutor {
             })
             .map(|_| super::dsd_tree::TreeRounds::new());
         let trees_planned = trees.is_some();
+        // Copied runs weighed against the guessers beside the first segment,
+        // and judged by the reply on the rounds they are set aside
+        // (`block_draft::CopiedRuns`).
+        let mut copied = super::block_draft::CopiedRuns::new();
 
         while finish_reason.is_empty() && (generated.len() as u32) < max_tokens {
             if self.request.is_cancelled() {
@@ -884,6 +888,7 @@ impl PipelineExecutor {
             // reads them again, whatever it guesses (#437).
             let rereading = trees.as_ref().is_some_and(|t| !t.reread.is_empty());
 
+            copied.judge(&generated);
             // ── The requester's guesses, then the n-gram cascade ──
             let take = guess_gamma.min(remaining);
             let mut guessed = guess_slot
@@ -908,8 +913,6 @@ impl PipelineExecutor {
                     crate::inference::ngram_lookup::NgramHitSource::None,
                 )
             };
-            let from_earlier =
-                looked_up_from == crate::inference::ngram_lookup::NgramHitSource::EarlierReply;
             // Nothing to check but one position: wait for the requester's next
             // window where it is due soon enough to pay (#318 (a)).
             if guessed.is_empty() && looked_up.is_empty() && !guess_wait_switched_off() {
@@ -939,6 +942,32 @@ impl PipelineExecutor {
                     }
                 }
             }
+            // A copied run goes first only while it writes faster than the
+            // guessers beside the first segment, and only as many of it as
+            // pay (`SplitBlockDrafter::weigh_copies`); one set aside is judged
+            // by the reply.
+            let looked_up = match block.as_ref() {
+                Some(b)
+                    if guessed.is_empty()
+                        && !looked_up.is_empty()
+                        && super::block_draft::copies_weighed() =>
+                {
+                    match b.weigh_copies(copied.alpha(looked_up_from), looked_up.len() as u32) {
+                        super::block_draft::Copies::Check(count) => {
+                            let mut run = looked_up;
+                            run.truncate(count as usize);
+                            run
+                        }
+                        super::block_draft::Copies::SetAside => {
+                            copied.set_aside(generated.len(), &looked_up, looked_up_from);
+                            Vec::new()
+                        }
+                    }
+                }
+                _ => looked_up,
+            };
+            let from_earlier = !looked_up.is_empty()
+                && looked_up_from == crate::inference::ngram_lookup::NgramHitSource::EarlierReply;
             let from_requester = !guessed.is_empty();
             let drafts = if from_requester { guessed } else { looked_up };
             // A stand-in that cannot take a check of this model back into it
@@ -949,6 +978,7 @@ impl PipelineExecutor {
             } else {
                 Vec::new()
             };
+            let from_copies = !from_requester && !drafts.is_empty();
             // The guessers beside the first segment — the block drafter and
             // the model's guess head — take in the rows the last round's
             // segments sent every round, and one guesses where nothing else
@@ -1329,6 +1359,9 @@ impl PipelineExecutor {
                 earlier_checked += sent;
                 earlier_kept += accepted.len() as u32;
             }
+            if from_copies {
+                copied.record(looked_up_from, accepted.len() as u32, sent);
+            }
             if let Some(b) = block.as_mut() {
                 b.record_check(verify_tokens.len() as u32, check_ms);
             }
@@ -1475,6 +1508,10 @@ impl PipelineExecutor {
             block_judged_kept = block.as_ref().map_or(0, |b| b.shadow_kept),
             block_set_aside_at = ?block.as_ref().and_then(|b| b.set_aside_at),
             split_head = head_planned,
+            copies_weighed = (block_planned || head_planned) && super::block_draft::copies_weighed(),
+            copies_set_aside = copied.rounds_set_aside,
+            copies_judged = copied.judged,
+            copies_judged_kept = copied.judged_kept,
             split_head_stopped = head_planned && !block.as_ref().is_some_and(|b| b.head.is_some()),
             split_head_rounds = head_rounds,
             split_head_guessed = head_guessed,

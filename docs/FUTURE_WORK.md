@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #645**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #647**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -7124,6 +7124,22 @@ the measurement that can kill it), `docs/plans/split_speculation.md` (guess-and-
 `docs/plans/standing_ring.md` (#492: one reply faster than local on a short ring of cards — a concept with its
 kill ladder).
 
+#### #646 — A split with no guesser beside its first segment checks every copied run whole, whatever it keeps
+`P2` · split speed · **OPEN** — 2026-12-20 · seen: #645's A/B (copies kept ~0.1 a round on a prompt that repeats itself)
+
+#645 weighs a split's copied runs only where a block drafter or a guess head sits beside the first segment
+(`SplitBlockDrafter::weigh_copies`, which owns the step and the checks' line). Every other split — any model without a
+guess head in its file, or whose drafter was refused — still checks each run of up to `ngram_num_pred_tokens` (10)
+copies, found on a two-token match, however few the reply keeps. Where a check of 11 positions costs about one (cards,
+a short link) that loses little; where a segment checks on a PROCESSOR or a recurrent layer rolls back the rows it
+refused, each wide check of copies that miss costs several plain steps. Next: time the plain step and the checks in the
+n-gram loop itself (as `SplitBlockDrafter` does) so `CopiedRuns`' acceptance prices the copies' count with
+`dsd_controller::rated_beside_a_step_per_guess` in every split, none an answer; measure first on a split with a
+processor segment and no head (an 8B across this node and a peer's processor), ABBA in one binary.
+Prior art: SmartSpec's γ = 0 (`docs/invariants/scheduling.md` § "Speculation that does not pay steps aside"); a copy's
+acceptance read from its match's length (SuffixDecoding's α·p, already `ngram_lookup::copied_lead`) is the next
+refinement if one α per source is not enough.
+
 #### #497 — A flowing chain's middle hops tell the coordinator nothing about their own time
 `P3` · network · **OPEN** — 2026-11-23 · seen: reading the 27B all-card chain's plan (here + AU + BE + US) before its next run
 
@@ -12429,7 +12445,27 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-20** (#641, #643, #644)
+**Closed 2026-12-20** (#641, #643, #644, #645)
+- #645 — `P1` · split speed — **A split checked every copied run first and whole, so its guess head was asked in 2 of
+  ~200 rounds: the 27B split's list replies decoded at 5.3-5.9 tok/s — CLOSED 2026-12-20, the day it was filed: 13.8-15.1
+  tok/s (2.6×), quotes 7-13% faster.** The split's n-gram loop (`ngram_only_spec`) took the conversation's copies before
+  the guessers beside its first segment and checked every run whole (`ngram_num_pred_tokens`, 10). A 2,065-token prompt
+  that repeats itself has a two-token match almost every round, so a 300-token list reply spent 172-239 rounds checking
+  copies that kept ~0.1 a round, while the file's guess head — 2.8 of 3.4 kept when asked — took 1-10 rounds
+  (`ngram-only: complete … ngram_rounds=239 split_head_rounds=1`, 12-20 04:40Z). One computer's loop already let the head
+  take a round where its guesses are kept more often (`LocalSpec`'s `head_wants`); the split loop never had the rule.
+  **Fixed**: `SplitBlockDrafter::weigh_copies` sets a copied run aside where a guesser writes faster — each at the count
+  that writes fastest beside the step and the checks' line, untimed by acceptance — and checks only as many copies as
+  pay; a run set aside is judged by the reply's next tokens (`block_draft::CopiedRuns`, per source), so copies come back
+  when the reply quotes. Tests `copies_that_keep_less_than_the_head_leave_it_the_round` and
+  `untimed_the_copies_and_the_head_are_weighed_by_acceptance` (both red with the copies always checked whole),
+  `a_copied_run_set_aside_is_judged_by_the_reply`. **Measured** (live 27B split TH → AU → TH, ONE CUDA binary, ABBA,
+  A/B `SWARMLLM_SPLIT_COPIES=first`, replies byte-identical across arms): fee list 20.7/21.0 s against 53.9/53.9, window
+  list 17.7/17.9 against 45.7/45.6, two four-clause quotes 12.6/12.4 against 14.1/14.3 and 11.7/11.5 against 12.8/12.4;
+  the head wrote 4.2 tokens a round in 68 rounds where it had 2. Evidence: `docs/invariants/scheduling.md` § "Speculation
+  that does not pay steps aside". Residual: a split with NO guesser beside its first segment still checks every copied
+  run whole (#646). Prior art: `LocalSpec`'s rule; BanditSpec (Hou et al., ICML 2025) chooses a drafter by realised
+  speed; HedgeSpec (arXiv 2510.20064) moves every drafter's record without a call to the target.
 - #644 — `P2` · split speed / prompt cache — **A split's first conversation after this node started resumed its second turn
   from 0: the PEER's released worker skipped its save — CLOSED 2026-12-20, the day it was filed; fixed on main by `ab549cc4c`
   (not in a release yet), reaching a peer when it runs the next one.** In #643's A/B the first conversation after each start

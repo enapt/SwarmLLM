@@ -405,6 +405,118 @@ pub(super) fn judged_by_the_reply() -> bool {
     *ON.get_or_init(|| std::env::var("SWARMLLM_SPLIT_GUESS_PRICE").as_deref() != Ok("geometric"))
 }
 
+/// Copied guesses — the conversation's own words, an earlier reply's — are
+/// weighed against the guessers beside the first segment
+/// ([`SplitBlockDrafter::weigh_copies`]) — on unless
+/// `SWARMLLM_SPLIT_COPIES=first`, which checks every copied run first and
+/// whole, as before 2026-12-20, for A/B inside one binary.
+pub(super) fn copies_weighed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_SPLIT_COPIES").as_deref() != Ok("first"))
+}
+
+/// What a round does with the copied run it found
+/// ([`SplitBlockDrafter::weigh_copies`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Copies {
+    /// Check this many of them, at least one.
+    Check(u32),
+    /// Check none: a guesser beside the first segment writes faster, or no
+    /// copy is worth its row. The run is judged by the reply instead
+    /// ([`CopiedRuns::set_aside`]).
+    SetAside,
+}
+
+/// What copied guesses keep in this reply, by where they were copied from,
+/// and the run set aside last, judged by the reply's next tokens. A copy
+/// costs nothing to draft, so the reply says what a check would have kept: a
+/// check keeps a copied guess only where it is the token drawn there
+/// (`ngram_spec_eligible`'s rule), and the token the reply commits is that
+/// draw. Prior art: HedgeSpec (arXiv 2510.20064) moves every drafter's record
+/// without a call to the target, where a bandit learns only the arm it pulled.
+pub(super) struct CopiedRuns {
+    /// The prompt's, the reply's own tail's, an earlier reply's.
+    acceptance: [crate::inference::dsd_controller::AcceptanceEstimate; 3],
+    /// Where the run set aside starts in the reply, the run, its source.
+    shadow: Option<(usize, Vec<u32>, usize)>,
+    /// Rounds that set a run aside, runs judged by the reply and the copies
+    /// those kept — for the log.
+    pub(super) rounds_set_aside: u32,
+    pub(super) judged: u32,
+    pub(super) judged_kept: u32,
+}
+
+impl CopiedRuns {
+    pub(super) fn new() -> Self {
+        Self {
+            acceptance: std::array::from_fn(|_| {
+                crate::inference::dsd_controller::AcceptanceEstimate::recent()
+            }),
+            shadow: None,
+            rounds_set_aside: 0,
+            judged: 0,
+            judged_kept: 0,
+        }
+    }
+
+    fn slot(source: crate::inference::ngram_lookup::NgramHitSource) -> Option<usize> {
+        use crate::inference::ngram_lookup::NgramHitSource;
+        match source {
+            NgramHitSource::Prompt => Some(0),
+            NgramHitSource::Generation => Some(1),
+            NgramHitSource::EarlierReply => Some(2),
+            NgramHitSource::None => None,
+        }
+    }
+
+    /// The share of the copies from `source` kept lately.
+    pub(super) fn alpha(&self, source: crate::inference::ngram_lookup::NgramHitSource) -> f64 {
+        Self::slot(source).map_or(0.0, |i| self.acceptance[i].alpha())
+    }
+
+    /// A check kept `kept` of the `sent` copies from `source`.
+    pub(super) fn record(
+        &mut self,
+        source: crate::inference::ngram_lookup::NgramHitSource,
+        kept: u32,
+        sent: u32,
+    ) {
+        if let Some(i) = Self::slot(source).filter(|_| sent > 0) {
+            self.acceptance[i].record(kept, sent);
+        }
+    }
+
+    /// A round set `run`, copied from `source`, aside where the reply had
+    /// written `at` tokens. One run waits to be judged at a time.
+    pub(super) fn set_aside(
+        &mut self,
+        at: usize,
+        run: &[u32],
+        source: crate::inference::ngram_lookup::NgramHitSource,
+    ) {
+        self.rounds_set_aside += 1;
+        if let Some(i) = Self::slot(source).filter(|_| self.shadow.is_none() && !run.is_empty()) {
+            self.shadow = Some((at, run.to_vec(), i));
+        }
+    }
+
+    /// Judge the run set aside against the reply so far, once the reply has
+    /// either written all of it or left it.
+    pub(super) fn judge(&mut self, reply: &[u32]) {
+        let Some((at, run, i)) = self.shadow.as_ref() else {
+            return;
+        };
+        let written = reply.get(*at..).unwrap_or_default();
+        let kept = run.iter().zip(written).take_while(|(a, b)| a == b).count();
+        if kept == run.len() || kept < written.len() {
+            self.acceptance[*i].record(kept as u32, run.len() as u32);
+            self.judged += 1;
+            self.judged_kept += kept as u32;
+            self.shadow = None;
+        }
+    }
+}
+
 /// Which guesser beside the split's first segment a round asks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum By {
@@ -1110,6 +1222,55 @@ impl SplitBlockDrafter {
         )
     }
 
+    /// What a round does with a copied run of `run` guesses whose source
+    /// keeps `copies_alpha` of them: set aside where a guesser here writes
+    /// faster — each at the count that writes fastest beside the step over
+    /// the checks' route and the checks' line, a copy costing nothing to
+    /// draft — else as many checked as write fastest, none an answer
+    /// (`dsd_controller::best_beside_a_step`'s rule). Until the step, a
+    /// check and a guesser's draft are timed, by acceptance alone: a guesser
+    /// whose guesses have been kept more often takes the round, the rule one
+    /// computer's loop keeps (`model_worker::LocalSpec`'s `head_wants`), and
+    /// the copies go whole.
+    ///
+    /// Before 2026-12-20 every copied run went first and whole. On a 27B
+    /// split TH → AU over a 2,065-token prompt, a two-token match was found
+    /// nearly every round: 235-239 of a 300-token reply's ~250 rounds checked
+    /// copies and kept ~0.1 a round, while the file's guess head, asked only
+    /// where nothing was copied, kept 2.8 of 3.4 (FUTURE_WORK #645).
+    pub(super) fn weigh_copies(&self, copies_alpha: f64, run: u32) -> Copies {
+        use crate::inference::dsd_controller::{
+            expected_tokens_per_round, rated_beside_a_step_per_guess, Step,
+        };
+        let guessers = || self.block.iter().chain(self.head.iter());
+        let step = self.step_ms.median();
+        let copies = step.and_then(|step| {
+            rated_beside_a_step_per_guess(
+                |g| expected_tokens_per_round(copies_alpha, g),
+                Some(Step::OverTheChecksRoute(step)),
+                &self.check,
+                run,
+                0.0,
+            )
+        });
+        let fastest_guesser = step.and_then(|step| {
+            guessers()
+                .filter_map(|g| g.priced(g.most, step, &self.check))
+                .map(|(_, rate)| rate)
+                .max_by(f64::total_cmp)
+        });
+        let guesser_faster = match (copies, fastest_guesser) {
+            (Some((_, copies_rate)), Some(rate)) => rate > copies_rate,
+            _ => guessers().any(|g| g.acceptance.alpha() > copies_alpha),
+        };
+        match copies.map(|(count, _)| count) {
+            _ if guesser_faster => Copies::SetAside,
+            Some(0) => Copies::SetAside,
+            Some(count) => Copies::Check(count),
+            None => Copies::Check(run),
+        }
+    }
+
     /// A one-token round took `ms`: the step. The first ends the wait for
     /// one, which is no decline of a price.
     pub(super) fn record_step(&mut self, ms: f64) {
@@ -1718,5 +1879,63 @@ mod tests {
             By::Block,
             "unpriced"
         );
+    }
+
+    /// Copies kept as seldom as on the 27B split (#645) leave the round to
+    /// the head, which keeps most of its guesses; copies kept nearly always
+    /// are still checked first.
+    #[test]
+    fn copies_that_keep_less_than_the_head_leave_it_the_round() {
+        let b = judged_pair();
+        assert_eq!(b.weigh_copies(0.07, 10), Copies::SetAside);
+        assert!(
+            matches!(b.weigh_copies(0.97, 10), Copies::Check(n) if n >= 1),
+            "{:?}",
+            b.weigh_copies(0.97, 10)
+        );
+    }
+
+    /// Before anything is timed, acceptance alone: the head's prior beside
+    /// copies that missed takes the round; copies no worse go whole.
+    #[test]
+    fn untimed_the_copies_and_the_head_are_weighed_by_acceptance() {
+        let b = SplitBlockDrafter::new(
+            (0, 1),
+            None,
+            Some(40),
+            CheckReach::Peer {
+                round_trip_ms: Some(130),
+            },
+            true,
+        );
+        let mut copied = CopiedRuns::new();
+        let prompt = crate::inference::ngram_lookup::NgramHitSource::Prompt;
+        assert_eq!(b.weigh_copies(copied.alpha(prompt), 10), Copies::Check(10));
+        copied.record(prompt, 0, 10);
+        assert_eq!(b.weigh_copies(copied.alpha(prompt), 10), Copies::SetAside);
+    }
+
+    /// A run set aside is judged once the reply wrote all of it or left it,
+    /// and one waits at a time.
+    #[test]
+    fn a_copied_run_set_aside_is_judged_by_the_reply() {
+        let prompt = crate::inference::ngram_lookup::NgramHitSource::Prompt;
+        let mut copied = CopiedRuns::new();
+        let before = copied.alpha(prompt);
+        copied.set_aside(3, &[5, 6, 7], prompt);
+        copied.set_aside(4, &[9, 9], prompt);
+        assert_eq!(copied.rounds_set_aside, 2);
+        copied.judge(&[1, 2, 3, 5, 6]);
+        assert_eq!(copied.judged, 0, "the reply has not left the run yet");
+        copied.judge(&[1, 2, 3, 5, 6, 8]);
+        assert_eq!((copied.judged, copied.judged_kept), (1, 2));
+        assert!(copied.alpha(prompt) < before);
+        copied.judge(&[1, 2, 3, 5, 6, 8, 9, 9]);
+        assert_eq!(copied.judged, 1, "the second run was never waiting");
+        let kept_alpha = copied.alpha(prompt);
+        copied.set_aside(8, &[4, 4], prompt);
+        copied.judge(&[1, 2, 3, 5, 6, 8, 9, 9, 4, 4]);
+        assert_eq!((copied.judged, copied.judged_kept), (2, 4));
+        assert!(copied.alpha(prompt) > kept_alpha);
     }
 }

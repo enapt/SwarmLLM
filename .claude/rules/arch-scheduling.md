@@ -189,7 +189,7 @@ State scoped to one attempt (e.g. `engine_drafter::draft_key`) is keyed by the a
 
 ## Speculation that does not pay steps aside — γ = 0 is an answer
 
-**`dsd_controller::best_gamma_for_check` may choose zero guesses**; a new speculating path needs a way to stop guessing, and every check cost goes through `CheckCost::record`. A/B `SWARMLLM_LOCAL_GUESS_GAMMA=fixed`.
+**`dsd_controller::best_gamma_for_check` may choose zero guesses**; a new speculating path needs a way to stop guessing, and every check cost goes through `CheckCost::record`. A/B `SWARMLLM_LOCAL_GUESS_GAMMA=fixed`. A split's copies go first only while faster than its guessers (`SplitBlockDrafter::weigh_copies`; A/B `SWARMLLM_SPLIT_COPIES=first`).
 
 → `docs/invariants/scheduling.md` § "Speculation that does not pay steps aside — γ = 0 is an answer (2026-09-29)"
 
@@ -207,9 +207,9 @@ A peer's parts lists (`ShardAnnounce`) are disk, `resident_layers` memory; **`in
 
 ## A peer advertises the memory it will HONOUR, not the memory it has
 
-**`NodeCapability::memory_for_model_layers_mb`** is how much memory a peer can give a model's layers, asked for a model, of ONE copy: `capability_as_this_node_knows_it` (#484; A/B `SWARMLLM_OWN_USE_ROOM=0`). Price a range per device (`NodeCandidate::layers_by_device`), never one blended speed.
+**`NodeCapability::memory_for_model_layers_mb`** is the memory a peer gives a model's layers, of ONE copy: `capability_as_this_node_knows_it` (#484; A/B `SWARMLLM_OWN_USE_ROOM=0`). Price a range per device (`NodeCandidate::layers_by_device`), never one blended speed.
 
-→ `docs/invariants/scheduling.md` § "A peer advertises the memory it will HONOUR" (#484), § "A range that runs partly on a card is priced per device", § "A peer that must load the model is weighed as its spawn weighs it", § "A node holding every layer that would run the model on its processor lets the priced search compete with its fast path" (the back-to-back pieces)
+→ `docs/invariants/scheduling.md` § "A peer advertises the memory it will HONOUR" (#484), § "A range that runs partly on a card is priced per device", § "A peer that must load the model is weighed as its spawn weighs it", § "A node holding every layer that would run the model on its processor lets the priced search compete with its fast path"
 
 ## A hand-off is priced as the shape it will be given, not as the whole model
 
@@ -235,9 +235,9 @@ A peer's parts lists (`ShardAnnounce`) are disk, `resident_layers` memory; **`in
 
 → `docs/invariants/scheduling.md` § "A model's geometry is learned in one place, and unknown must not be silent"
 
-## Three consumers have now read `standbys.len()` as an answer it cannot give
+## `standbys.len()` is never an answer
 
-Never read `standbys.len()` as an answer: ask `scheduler::standby_covers` (the one predicate behind `segments_without_standby` and `failover_segment`'s search), `standby_has_room` or `peer_segment_has_standby`.
+Ask `scheduler::standby_covers` (the one predicate behind `segments_without_standby` and `failover_segment`'s search), `standby_has_room` or `peer_segment_has_standby`.
 
 → `docs/invariants/scheduling.md` § "Three consumers have now read `standbys.len()` as an answer it cannot give", § "A count and an outcome that disagree are two different questions"
 
