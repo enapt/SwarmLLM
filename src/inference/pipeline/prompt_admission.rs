@@ -534,18 +534,8 @@ impl PeersRoomAnswer {
             )
             .await;
             // Every peer's verdict is kept for the re-plan, whichever refusal
-            // is reported.
-            for refusal in &refusals {
-                shared_state.note_peer_prompt_refusal(
-                    request_id,
-                    &refusal.node_id,
-                    crate::daemon::state::PeerPromptFit {
-                        from: refusal.from,
-                        layers: refusal.layers_that_fit,
-                        counted: refusal.counted,
-                    },
-                );
-            }
+            // is reported — while the request lasts.
+            note_refusals_while_live(&shared_state, request_id, &refusals);
             let refusal = refusals.into_iter().next()?;
             tracing::info!(
                 %request_id,
@@ -611,6 +601,37 @@ impl PeersRoomAnswer {
     }
 }
 
+/// Note each refusal for the re-plan (`SharedState::note_peer_prompt_refusal`)
+/// only while the request is live; returns whether it was. The answer is
+/// awaited only before the pass's first send to a peer, so a request that ended
+/// first (its own first segment failed) left a refusal arriving after
+/// `release_request_state` in a map nothing cleared again (#655). That release
+/// removes `active_pipelines` first, and the entry is held while noting, so a
+/// note lands before the release or not at all. Every executor that asks is
+/// made by the router's distributed path after it inserts the entry
+/// (`router::distributed_exec`), a split led for a peer included.
+fn note_refusals_while_live(
+    shared_state: &SharedState,
+    request_id: uuid::Uuid,
+    refusals: &[PeerRefusal],
+) -> bool {
+    let Some(_live) = shared_state.active_pipelines.get(&request_id) else {
+        return false;
+    };
+    for refusal in refusals {
+        shared_state.note_peer_prompt_refusal(
+            request_id,
+            &refusal.node_id,
+            crate::daemon::state::PeerPromptFit {
+                from: refusal.from,
+                layers: refusal.layers_that_fit,
+                counted: refusal.counted,
+            },
+        );
+    }
+    true
+}
+
 /// `SWARMLLM_ROOM_ASK_BESIDE=0` waits for the peers' answers before the pass,
 /// as before #649 — the A/B arm. Read once.
 pub(super) fn asked_beside_the_pass() -> bool {
@@ -632,6 +653,65 @@ mod tests {
             layer_range: range,
             fresh_slice: false,
         }
+    }
+
+    /// A refusal is noted for the re-plan while its request is live, and not
+    /// after the request was released: nothing would remove it (#655).
+    #[test]
+    fn a_refusal_is_noted_only_while_its_request_is_live() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = crate::storage::db::Database::open(temp.path()).unwrap();
+        let executor = Arc::new(tokio::sync::Mutex::new(
+            crate::inference::executor::ModelExecutor::new(),
+        ));
+        let (state, _, _) = SharedState::new(
+            crate::config::Config::default(),
+            crate::identity::Identity::generate(),
+            db,
+            executor,
+            None,
+        );
+        let refusal = PeerRefusal {
+            node_id: NodeId([3; 32]),
+            message: "no room".into(),
+            layers_that_fit: 7,
+            from: 10,
+            asked_layers: 20,
+            counted: swarmllm_types::LayersCounted::Loading,
+        };
+        let live = uuid::Uuid::new_v4();
+        state.active_pipelines.insert(
+            live,
+            crate::types::PipelineAssignment {
+                request_id: live,
+                segments: vec![segment(3, (10, 30))],
+                standbys: vec![],
+                tp_groups: vec![],
+                supports_speculative: false,
+            },
+        );
+        assert!(note_refusals_while_live(
+            &state,
+            live,
+            std::slice::from_ref(&refusal)
+        ));
+        assert_eq!(
+            state
+                .peer_prompt_fits_for_request(live, &refusal.node_id)
+                .len(),
+            1
+        );
+
+        state.release_request_state(&live);
+        assert!(!note_refusals_while_live(
+            &state,
+            live,
+            std::slice::from_ref(&refusal)
+        ));
+        assert!(
+            !state.peer_prompt_refusals.contains_key(&live),
+            "a refusal arriving after the release leaves nothing behind"
+        );
     }
 
     /// Every peer whose segment runs after other work is asked, for every

@@ -7132,21 +7132,6 @@ the measurement that can kill it), `docs/plans/split_speculation.md` (guess-and-
 `docs/plans/standing_ring.md` (#492: one reply faster than local on a short ring of cards — a concept with its
 kill ladder).
 
-#### #655 — A peer's room refusal that arrives after its request ended leaves one small entry behind
-`P3` · state hygiene · **OPEN** — 2026-12-21 · seen: the pre-release review of v0.3.355..main (#649's code)
-
-`prompt_admission::PeersRoomAnswer::ask` asks the plan's peers about room in a task of its own (#649), and that task
-notes each refusal (`SharedState::note_peer_prompt_refusal`) when the answer arrives. If the request ends before the
-pass's first send to a peer, the task is not awaited. That happens when this node's own first segment failed, the
-error was not a cancel, and no re-plan took the request on. A refusal arriving after `release_request_state` then
-leaves one `peer_prompt_refusals` entry that nothing removes. It is about 100 bytes, and only where a peer refused
-within the same round trip as a local failure. Nothing reads it again, since request ids are never reused.
-**Fix:** note a refusal only while the request is live. That needs every coordinator path that asks (the owner's
-request, a split led for a peer) to register the request before it asks. Read `active_traces` under its guard while
-noting, which `release_request_state` removes first, so a note either lands before the release or is skipped. Verify
-each path first: a path that never registers would lose every refusal its re-plan needs. Not done the night before a
-cut for that reason. Prior art: none needed — the release pattern every other per-request map follows.
-
 #### #497 — A flowing chain's middle hops tell the coordinator nothing about their own time
 `P3` · network · **OPEN** — 2026-11-23 · seen: reading the 27B all-card chain's plan (here + AU + BE + US) before its next run
 
@@ -12452,7 +12437,18 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-20/21** (#641, #643, #644, #645, #646, #647, #648, #649, #650, #651, #652, #653, #654)
+**Closed 2026-12-20/21** (#641, #643, #644, #645, #646, #647, #648, #649, #650, #651, #652, #653, #654, #655)
+- #655 — `P3` · state hygiene — **A peer's room refusal that arrived after its request ended left one small entry
+  behind — CLOSED 2026-12-21, the night it was filed.** The peers' room question is asked in a task of its own beside
+  the first segment (#649), and the answer is awaited only before the pass's first send. A request that ended first
+  (its own first segment failed, no re-plan) let a refusal arriving after `release_request_state` leave a
+  `peer_prompt_refusals` entry nothing removed (~100 bytes; found by the pre-release review). Now the refusals are
+  noted only while the request's `active_pipelines` entry is held (`prompt_admission::note_refusals_while_live`). That
+  release removes the entry first, so a note lands before it or not at all. Every executor that asks is made by the
+  router's distributed path after inserting it, a split led for a peer included. Test
+  `a_refusal_is_noted_only_while_its_request_is_live` (red with the guard removed). The pass test registers its request
+  as the router does. Prior art: none applies — the per-request release pattern, with the check and the note made under
+  one lock.
 - #651 — `P2` · split speed / network — **A far run could return what it ADDED to the rows, not the rows — MEASURED AND
   DROPPED 2026-12-21, before anything was built.** The idea: a far run whose answer goes back to the computer that sent
   its input returns Δ (its output less what it read) at 5 bits, and the sender adds it to the row it kept, so the error

@@ -3700,6 +3700,11 @@ mod tests {
                 tp_groups: vec![],
                 supports_speculative: false,
             };
+            // As the router's distributed path registers every request it
+            // runs: a refusal is noted only while its request is live (#655).
+            state
+                .active_pipelines
+                .insert(request_id, assignment.clone());
             let mut executor =
                 PipelineExecutor::new(state.clone(), tx.clone(), request, assignment);
             let started = tokio::time::Instant::now();
