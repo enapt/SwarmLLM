@@ -114,6 +114,14 @@ enum Codec {
     /// Production's narrowing as it runs on a node: the worker's Q8_0 rows,
     /// decoded and re-encoded by `quant::rotated` at `bits` (`wN`).
     Wire(u8),
+    /// `Wire` for the prompt AND every decode step's row (`wNd`, #650's
+    /// follow-up), each step's row narrowed as the SECOND row of a payload:
+    /// the codec keeps a payload's first row at Q8_0 (`rotated::encode`), so a
+    /// step's one row sent alone never narrows — the first run of this arm
+    /// matched `wN` to every digit for that reason (2026-12-20). Paired with a
+    /// copy of itself, it is never kept whole as an outlier either — harsher
+    /// than production, which keeps a massive row of a check whole.
+    WireDecode(u8),
 }
 
 impl Codec {
@@ -122,6 +130,7 @@ impl Codec {
             Codec::F32 => "ref".into(),
             Codec::Q8 => "q8".into(),
             Codec::Wire(bits) => format!("w{bits}"),
+            Codec::WireDecode(bits) => format!("w{bits}d"),
             Codec::Bits {
                 bits,
                 rotate,
@@ -174,6 +183,7 @@ fn quantize_block(v: &mut [f32], bits: u32) {
 fn round_trip(h: &Tensor, codec: Codec, outlier_factor: f32) -> anyhow::Result<(Tensor, usize)> {
     match codec {
         Codec::F32 => Ok((h.clone(), 0)),
+        Codec::WireDecode(bits) => round_trip(h, Codec::Wire(bits), outlier_factor),
         Codec::Q8 => {
             let bytes = tensor_to_bytes_q8_0(h).map_err(|e| anyhow::anyhow!("{e}"))?;
             Ok((
@@ -260,10 +270,35 @@ fn round_trip(h: &Tensor, codec: Codec, outlier_factor: f32) -> anyhow::Result<(
     }
 }
 
-/// The decode step's rows as production sends them: Q8_0, f32 in the reference.
+/// The decode step's rows as production sends them: Q8_0, f32 in the
+/// reference, and narrowed as on the wire in a `wNd` arm.
 fn decode_rows(h: &Tensor, codec: Codec) -> anyhow::Result<Tensor> {
     match codec {
         Codec::F32 => Ok(h.clone()),
+        Codec::WireDecode(bits) => {
+            let dims = h.dims().to_vec();
+            let width = *dims.last().unwrap();
+            let v: Vec<f32> = h.flatten_all()?.to_vec1()?;
+            let q8 = swarmllm::inference::quant::dequantize_q8_0(
+                &swarmllm::inference::quant::quantize_q8_0(&v),
+                v.len(),
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+            let paired: Vec<f32> = q8.iter().chain(&q8).copied().collect();
+            let bytes = swarmllm::inference::quant::rotated::encode(&paired, width, bits)
+                .ok_or_else(|| anyhow::anyhow!("rotated encode refused"))?;
+            if bytes[1] & 0b10 != 0 {
+                anyhow::bail!("a step's row was kept at Q8_0: the arm would measure nothing");
+            }
+            let back =
+                swarmllm::inference::quant::rotated::decode(&bytes, paired.len() / width, width)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+            Ok(Tensor::from_vec(
+                back[q8.len()..].to_vec(),
+                dims,
+                &Device::Cpu,
+            )?)
+        }
         _ => round_trip(h, Codec::Q8, 0.0).map(|(t, _)| t),
     }
 }
@@ -403,7 +438,14 @@ fn main() -> anyhow::Result<()> {
         "arm", "bytes/val", "exempt", "mean KL", "max KL", "top1 =", "P(ref)"
     );
 
-    let mut arms = vec![Codec::Q8, Codec::Wire(5), Codec::Wire(4), Codec::Wire(6)];
+    let mut arms = vec![
+        Codec::Q8,
+        Codec::Wire(5),
+        Codec::WireDecode(5),
+        Codec::Wire(4),
+        Codec::WireDecode(4),
+        Codec::Wire(6),
+    ];
     for (bits, rotate, exempt_outliers) in [
         (6, false, true),
         (6, true, true),
@@ -448,7 +490,7 @@ fn main() -> anyhow::Result<()> {
         let bytes_per_value = match codec {
             Codec::F32 => 4.0,
             Codec::Q8 => 34.0 / 32.0,
-            Codec::Wire(bits) => {
+            Codec::Wire(bits) | Codec::WireDecode(bits) => {
                 let rows = t as f64;
                 let low = (bits as f64 / 8.0) + 2.0 / 32.0;
                 ((rows - exempt as f64) * low + exempt as f64 * 34.0 / 32.0) / rows

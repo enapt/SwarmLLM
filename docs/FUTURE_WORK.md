@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #652**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
+  number (**next free: #653**; #505 is reserved for the carry ask, memory `next_up.md` item 5b). Numbers below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
   number that is no longer open, with where it went.
@@ -7123,6 +7123,27 @@ the measurement that can kill it), `docs/plans/split_speculation.md` (guess-and-
 (placement by distance, #192), `docs/plans/faster_than_local.md` (the ranked list),
 `docs/plans/standing_ring.md` (#492: one reply faster than local on a short ring of cards — a concept with its
 kill ladder).
+
+#### #652 — A split with no far-run stand-in could send its decode rows at 5 bits: the 27B never has one
+`P2` · split speed / network · **OPEN** — 2026-12-20 · seen: #650's rig and the 27B's field profile
+
+#650 measured 5-bit decode rows cost only where `ngram_only_spec::FarRunGuesses` learns from them; it exists only for
+a chain that starts and ends here on a model whose checks roll back (`speculation_can_roll_back`), so never for a
+recurrent model — the 27B field split (Qwen3.8, TH → AU → TH) logged `far_run_guesses=false` on every reply of the
+2026-12-20 profile, where a round's ~27 KB of Q8_0 bytes (7 rows × 5,120, each way) cost 25-100 ms of ~400 ms.
+**The design**: the coordinator narrows a decode step's or a check's rows to a reader (#650's shape, never
+committed: `enum HiddenRows { No, OfAPromptPass, OfADecodeStep }` in place of `rotated_rows_width_for`'s `prompt_rows: bool`) unless THIS reply's stand-in learns — a `PipelineExecutor` flag the n-gram loop
+clears where `FarRunGuesses::for_plan` is `Some`; a serving node narrows its result and its onward hop only where the
+forward it received ARRIVED rotated (tag 2), so the coordinator's choice travels the chain without a new wire bit;
+the position cut and join widen rotated rows to Q8_0 first (`dsd_stream::rows_of` otherwise falls back to f32, 4× the
+bytes). The codec keeps a payload's first row at Q8_0, so a one-row step never narrows — only checks of 2+ rows gain.
+**Kill criterion first**: `examples/activation_width_probe.rs`'s `w5d` / `w4d` arms (each step's row narrowed as the
+second row of a payload) on `qwen-qwen3.5-4b-q4-k-m` and `meta-llama-3.1-8b-instruct-q4-k-m` against `w5` / `q8`:
+build only if `w5d` keeps every top token and its KL stays within ~2× of `q8`'s. Its first run was vacuous (`w5d` =
+`w5` to every digit: the one-row payload was the kept first row) — fixed, to re-run (`~/swarmllm-gate/n1220/probe_dec/`).
+Then a rig ABBA in ONE binary on a recurrent model (`qwen3.5-2b-q8-0`, A → B → A, 4 Mbit/s) and the field 27B once AU
+runs a release reading tag 2. Prior art: Petals (arXiv 2209.01188) sends every step's hidden states 8-bit blockwise;
+none found that keeps a learner's rows exact while narrowing the rest.
 
 #### #651 — A far run could return what it ADDED to the rows, not the rows: narrow decode rows without costing a learner
 `P2` · split speed / network · **OPEN** — 2026-12-20 · seen: #650's rig (5-bit decode rows cost the far-run stand-in 5% of its kept guesses)
