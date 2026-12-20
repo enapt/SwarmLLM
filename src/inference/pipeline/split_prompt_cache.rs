@@ -242,6 +242,35 @@ pub(super) fn resume_at(
     }
 }
 
+/// What each of `segments` is believed to hold of the prompt `keys` name, in
+/// tokens, met as `matching` says — the figures [`resume_at`] takes the least
+/// (or, met whole, the common chain) of. Logged with each kept pass, so a
+/// pass that resumes at 0 says which segment held nothing (#644).
+fn believed_by_segment(
+    segments: &[PipelineSegment],
+    keys: &[[u8; 32]],
+    prompt_len: usize,
+    block_tokens: u32,
+    matching: ChainMatch,
+) -> Vec<u32> {
+    let bt = block_tokens as usize;
+    if bt == 0 || prompt_len == 0 {
+        return vec![0; segments.len()];
+    }
+    segments
+        .iter()
+        .map(|s| match matching {
+            ChainMatch::Prefix => {
+                believed_tokens(&belief_key(s), keys, prompt_len, block_tokens, matching)
+            }
+            ChainMatch::Whole => whole_chains_met(&belief_key(s), keys, (prompt_len - 1) / bt)
+                .into_iter()
+                .max()
+                .map_or(0, |n| (n * bt) as u32),
+        })
+        .collect()
+}
+
 /// The lengths, in blocks, of the chains the segment `key` names is believed
 /// to hold that `keys` repeats WHOLE, none past `limit`.
 fn whole_chains_met(key: &BeliefKey, keys: &[[u8; 32]], limit: usize) -> Vec<usize> {
@@ -699,11 +728,19 @@ impl super::PipelineExecutor {
                     .mark_unrestorable(request_id, s.layer_range);
             }
         }
+        let held = believed_by_segment(
+            &self.assignment.segments,
+            &keys,
+            ids.len(),
+            BLOCK_TOKENS,
+            ChainMatch::for_model(&self.shared_state, &self.request.model_id),
+        );
         tracing::info!(
             %request_id,
             prompt_tokens = ids.len(),
             resumed_from = resume,
             blocks = keys.len(),
+            ?held,
             "DIAG: a split prompt pass keeping its prompt"
         );
         self.prompt_cache_hint = Some(PromptCacheHint {
@@ -780,6 +817,13 @@ impl super::PipelineExecutor {
         if let (Some(hint), Some(segment)) =
             (&self.prompt_cache_hint, self.assignment.segments.get(idx))
         {
+            tracing::info!(
+                request_id = %self.request.id,
+                node = %segment.node_id,
+                layers = ?segment.layer_range,
+                stored = ?result.prompt_blocks_stored,
+                "DIAG: a split segment answered what it stored of the prompt"
+            );
             note_stored(segment, hint, result.prompt_blocks_stored.unwrap_or(0));
         }
     }
@@ -1099,6 +1143,17 @@ mod tests {
             run(53, 54, ReplyKeeping::Always),
             0,
             "the arm before #643: the tail's kept reply leaves no common chain"
+        );
+        // What the pass logs (#644): each segment's own figure.
+        let believed = |head: u8, far: u8| {
+            let plan = vec![seg(head, (0, 21)), seg(far, (21, 63)), seg(head, (63, 64))];
+            believed_by_segment(&plan, &next_keys, next.len(), 64, ChainMatch::Whole)
+        };
+        assert_eq!(believed(51, 52), vec![256, 256, 256]);
+        assert_eq!(
+            believed(53, 54),
+            vec![256, 256, 448],
+            "the tail holds the reply"
         );
         assert!(keeps_the_reply(
             ReplyKeeping::WhereItCanBeResumed,

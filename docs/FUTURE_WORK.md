@@ -3771,19 +3771,6 @@ holder-set) counter of the first class only, with hysteresis — never a continu
 
 ### Network and transport
 
-#### #644 — A split's FIRST conversation after this node starts resumes its second turn from 0
-`P2` · split speed / prompt cache · **OPEN** — 2026-12-20
-
-In #643's A/B (27B TH `[0,21)` → AU `[21,63)` → TH `[63,64)`, fresh node an arm), the second conversation's second turn
-resumed at 2,048 (first word 3.4 s), but the FIRST conversation's resumed at 0 (11.4-13.2 s) in both arms that kept no reply,
-though both of this node's segments logged storing 2,048 positions and restored them on the second conversation. Only the
-first conversation after a start tried the block drafter and met its refusal (`a guesser beside the first segment stopped for
-this reply`), and only it shows `fallback_rounds=1` — in every arm. Nothing at `info` says which segment's belief was 0:
-a coordinator believes nothing of a segment whose prompt-pass answer is 0 (`note_stored_keys`), and Australia's answer is
-not logged. In one arm Australia also reloaded its range between the turns (`layers_from="disk_first"`), in the other not.
-**Next**: log each segment's answered `prompt_blocks_stored` with the pass (a DIAG beside `a split prompt pass keeping its
-prompt`), run one fresh-node pair, then fix where it points. A node restarts rarely in use, but every update restarts it.
-
 #### #642 — A far split's decode round waits 200-670 ms extra on some rounds: tail loss or queueing, unmeasured
 `P1` · split speed / transport · **OPEN** — 2026-12-20
 
@@ -12436,7 +12423,16 @@ Every number that is no longer open, with how it closed. Numbers 6-9, 13-16 and 
 retired before the 2026-09-09 index existed. The history of each is in the archive (rows:
 grep `^| N |`).
 
-**Closed 2026-12-20** (#641, #643)
+**Closed 2026-12-20** (#641, #643, #644)
+- #644 — `P2` · split speed / prompt cache — **A split's first conversation after this node started resumed its second turn
+  from 0: the PEER's released worker skipped its save — CLOSED 2026-12-20, the day it was filed; fixed on main by `ab549cc4c`
+  (not in a release yet), reaching a peer when it runs the next one.** In #643's A/B the first conversation after each start
+  resumed at 0 while the second resumed at 2,048. A DIAG of each segment's answer (`a split segment answered what it stored of
+  the prompt`, and `held=[..]` on `a split prompt pass keeping its prompt`, both kept) showed Australia `[21,63)` answering
+  `stored=Some(0)` on that pass only. Only that pass asked for a block drafter's rows — the drafter's refusal is remembered only
+  after its first try (`block_draft::REFUSAL_HOLDS`) — and Australia's v0.3.355 worker drops the mid-pass save of a recurrent
+  segment when the rows asked for run past the save point; main joins the rows from both sides of it (`Capture::joined`,
+  `ab549cc4c`). This node's own segments, on main, stored in the same pass. Gotcha #1343.
 - #643 — `P1` · split speed / prompt cache — **A split of a recurrent model (Qwen 3.5/3.8) read its whole prompt again on the
   second turn after any reply past a block — CLOSED 2026-12-20, the day it was filed.** The finished reply was kept on the
   segments (#433 (3)); a segment holding a recurrent layer keeps nothing short of its pass's save point, while this node's one-layer

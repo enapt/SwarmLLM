@@ -7230,7 +7230,9 @@ length, never the reply's.
   with the keep (`always`) all four second turns resumed at 0 — first word 11.2-11.6 s, the turn 15.1-16.4 s, the tail kept 36
   blocks and `[0,21)` 0 each time; without it the second conversation's second turn resumed at 2,048 (both local segments
   restored 2,048 positions) — first word 3.43 / 3.34 s, the turn 7.15 / 7.11 s. The FIRST conversation after each start resumed at
-  0 in both arms without the keep too: a second contributor, open as FUTURE_WORK #644.
+  0 in both arms without the keep too: a second contributor (FUTURE_WORK #644, closed) — Australia's released worker
+  answered `stored=Some(0)` on the one pass that asked for a block drafter's rows past the save point, a save main keeps
+  (`Capture::joined`).
 
 ## A split reads its prompt in pieces, every machine at once (2026-10-10, FUTURE_WORK #171)
 
