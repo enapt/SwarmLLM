@@ -462,6 +462,46 @@ fn holder_grace(since_start: std::time::Duration, start_window: bool) -> std::ti
     DHT_ASSEMBLY_GRACE.max(START_HOLDERS_WINDOW.saturating_sub(since_start))
 }
 
+/// Whether a plan refused for ROOM in the start window waits too. A/B:
+/// `SWARMLLM_START_WAIT_FOR_ROOM=0` answers it at once, as before.
+fn start_wait_for_room_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SWARMLLM_START_WAIT_FOR_ROOM")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// Whether a plan's FIRST failure waits for holders heard later, and for how
+/// long — the one answer [`assemble_awaiting_dht`] asks.
+///
+/// No holder known for part of the model: the grace, or the start window's
+/// rest ([`holder_grace`]). The known holders short of room: only inside the
+/// start window, which it waits out the same way — in a node's first seconds
+/// the holder with room can be one whose parts list has not landed. Twice on
+/// 2026-12-21 the live node, asked ~20 s after a restart, was refused "Not
+/// enough memory in the swarm" for a 3B model in ~150 ms: the one holder heard
+/// from had no room; the other, connected, sent the list naming its copy 4 s
+/// and 10 s later (a list past 512 parts goes in pieces, seconds apart). After
+/// the window the holders are settled and the refusal is answered at once — a
+/// wait there would only delay it. Anything else never waits.
+fn wait_for_holders(
+    first: &SwarmError,
+    since_start: std::time::Duration,
+    start_window: bool,
+) -> Option<std::time::Duration> {
+    if assembly_failed_for_lack_of_holders(first) {
+        return Some(holder_grace(since_start, start_window));
+    }
+    let short_of_room = matches!(first, SwarmError::SwarmShortOfMemory { .. });
+    (short_of_room
+        && start_window
+        && since_start < START_HOLDERS_WINDOW
+        && start_wait_for_room_on())
+    .then(|| holder_grace(since_start, true))
+}
+
 /// How long a request from a computer short of the parts it needs to use the
 /// swarm is held while those parts are on their way (#517 (E)) — about what a
 /// fresh install's first two parts took on the real swarm (asked ~20 s after
@@ -682,12 +722,20 @@ async fn assemble_awaiting_dht(
         }
         return first;
     };
-    if !assembly_failed_for_lack_of_holders(&err) {
+    let Some(grace) = wait_for_holders(&err, since_start, start_holders_wait_on()) else {
         return Err(err);
-    }
-
-    let grace = holder_grace(since_start, start_holders_wait_on());
-    if grace > DHT_ASSEMBLY_GRACE {
+    };
+    if matches!(err, SwarmError::SwarmShortOfMemory { .. }) {
+        tracing::info!(
+            %request_id,
+            model = %model_id,
+            started_ms_ago = since_start.as_millis() as u64,
+            wait_ms = grace.as_millis() as u64,
+            short = %err,
+            "DIAG: this node started moments ago and the holders heard from have no room — waiting \
+             for the rest of its peers' parts lists before answering (#575)"
+        );
+    } else if grace > DHT_ASSEMBLY_GRACE {
         tracing::info!(
             %request_id,
             model = %model_id,
@@ -2166,6 +2214,50 @@ mod tests {
         )
         .await;
         assert_eq!(ok.ok(), Some(2));
+    }
+
+    /// A plan refused for ROOM in a node's first seconds waits for the rest of
+    /// its peers' parts lists, as one with no holder does (2026-12-21: the live
+    /// node, asked ~20 s after a restart, was refused "Not enough memory in the
+    /// swarm" while the holder with room had not yet listed its copy) — and
+    /// only then: after the window the refusal is the answer.
+    #[test]
+    fn a_plan_short_of_room_just_after_a_start_waits_for_the_peers_lists() {
+        let s = std::time::Duration::from_secs;
+        let short = SwarmError::SwarmShortOfMemory {
+            model_id: "llama-3.2-3b-instruct-q4-k-m".into(),
+            room: "room for 0 of its 28 layers".into(),
+        };
+        assert_eq!(
+            wait_for_holders(&short, s(17), true),
+            Some(s(13)),
+            "17 s into the node's life: the start window's rest"
+        );
+        assert_eq!(
+            wait_for_holders(&short, s(31), true),
+            None,
+            "after the window the holders are settled — answered at once"
+        );
+        assert_eq!(
+            wait_for_holders(&short, s(17), false),
+            None,
+            "the window off (`SWARMLLM_START_HOLDERS_WAIT=0`): as before"
+        );
+        let gap = SwarmError::ModelIncompleteInSwarm {
+            model_id: "llama-3.2-3b-instruct-q4-k-m".into(),
+            layer: 0,
+            span: crate::error::describe_missing_layers(0, 28),
+        };
+        assert_eq!(
+            wait_for_holders(&gap, s(31), true),
+            Some(DHT_ASSEMBLY_GRACE),
+            "no holder known still waits the grace after the window"
+        );
+        assert_eq!(
+            wait_for_holders(&SwarmError::Validation("too long".into()), s(1), true),
+            None,
+            "a failure no holder could change never waits"
+        );
     }
 
     /// A split asked in a node's first seconds waits for its peers' parts lists

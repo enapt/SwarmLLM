@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #661**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #662**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -5916,6 +5916,11 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, one line each: what closed it and when. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
+
+**Closed 2026-12-21** (#661)
+- #661 — Asked in a restart's first seconds, a model was refused "Not enough memory in the swarm" while the holder with
+  room had not yet listed its copy (#575's window waited only for a plan with no holder) — CLOSED 2026-12-21, the day
+  it was found (`router::distributed_exec::wait_for_holders`).
 
 **Closed 2026-12-20/21** (#659, #660, #572, #616, #658, #641, #643, #644, #645, #646, #647, #648, #649, #650, #651, #652, #653, #654, #655)
 - #659 — The first ask of a model after a restart waited 1-3 s to fetch a header the node deleted an hour after use —

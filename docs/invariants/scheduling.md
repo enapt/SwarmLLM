@@ -9185,6 +9185,18 @@ review's finding (2026-12-10): the retry had polled through every failure, harml
 30. How long a peer's list takes is how long its CONNECTION takes: a NAT'd peer is back when it redials this node
 (28 of 29 connections to AU that day; its schedule 2-5 s, then 5 / 15 / 45 s) — this node's circuit dial to it
 formed no connection (FUTURE_WORK #575's residual).
+
+**A plan refused for ROOM in the window waits too (2026-12-21, #661).** The window was entered only by a first plan
+with no holder; one whose known holders had no room was answered at once. Twice that evening the live node, asked ~20 s
+after a restart, refused a 3B model "Not enough memory in the swarm" in ~150 ms: the one holder heard from had room
+for 0 of 28 layers, the other — connected — listed its copy 4 s and 10 s later (878 parts go as two pieces, seconds
+apart). **`router::distributed_exec::wait_for_holders`** is now the one answer to "does a first failure wait, and how
+long": no holder known — the grace or the window's rest; known holders short of room — the window's rest, only inside
+the window (after it the holders are settled and the refusal is the answer). A/B `SWARMLLM_START_WAIT_FOR_ROOM=0`;
+test `a_plan_short_of_room_just_after_a_start_waits_for_the_peers_lists` (red with the old entry). Rig
+(`~/swarmllm-gate/n1221/firsthour/` "start_room_rig", a 122B the swarm cannot fit asked 9 s after a restart, two
+rounds an arm): on — the DIAG line, refused 22-26 s later at the window's end, its last plan reading "room for about
+8 of its 48 layers"; off — refused in 0.4-3.8 s reading "about 3 of 48". The reading at 9 s was a third of the swarm.
 ## Inference Router Queue
 
 `drain_queue` only fires on `RouterCommand::Submit` / `StreamSubmit` or
