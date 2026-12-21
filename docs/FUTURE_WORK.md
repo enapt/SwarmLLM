@@ -4874,11 +4874,12 @@ manifest 48 s after its start in 1 of 14 probe starts (4-10 s in the other 13, 2
 (an API client; the chat lists only known models) was answered 404 "Model not available" until then. Since #662
 (2026-12-21) such a request waits while every connection is under 30 s old, up to 30 s — the 4-10 s starts are
 answered; the 48 s one still hears the 404 from 30 s to 48 s. **Measured and dropped 2026-12-21** (restarts, the
-reference model asked 5 s in; diffs in `~/swarmllm-gate/n1221/firsthour/dropped_*.diff`): pulling reference models
-first, and asking every peer naming one while joining (BitTorrent's endgame) — one slow start in four or five either
-way (~33 s). Traced (21:42Z, manifest-sync debug): only the Mac's digest named it in time, 11 s in, and the Mac
-answers slowly (#618); it landed once the general retry asked every peer, `PULL_PATIENCE` (20 s) plus the next
-manifest round. The lever left is that TIMING: re-ask an unanswered reference pull within seconds while joining. In 1 of 7 later starts the second holder of the reference model
+reference model asked 5 s in; diffs `~/swarmllm-gate/n1221/firsthour/dropped_*.diff`): pulling reference models first;
+asking every naming peer while joining (BitTorrent's endgame); re-asking every peer 3 s after an unanswered reference
+pull while joining (hedged requests: it fired 6 s in, nobody answered). One slow start in four to six every way (33-46
+s). Likely the RIG (UNDETERMINED): it restarts one node id every ~70 s, and a peer answers one peer a model once per
+`ANSWER_AGAIN_AFTER` (10 min), so from round 2 only peers not yet asked can answer; a real restart's last pulls are
+usually older. Next: re-measure with a fresh identity per round, or rounds 10 min apart, before any lever. In 1 of 7 later starts the second holder of the reference model
 connected 107 s in, and the first holder advertised no room: "Not enough memory in the swarm" (503) for ~90 s after
 the parts landed, though the second holder was KNOWN (`left_out=not connected`). **Built 2026-12-21 (dial only)**: a
 plan refused for want of a holder with room dials ≤ 4 holders it heard of but is not connected to, the most-holding
