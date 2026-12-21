@@ -512,6 +512,14 @@ with a start-up warning, the saved value kept (`--shards all` still clears it). 
 the setting — nothing on the wire carries it. If its first list after the next release's restart still drops to
 ~10 a model, this was not it.
 
+**Field read 2026-12-21** (this node's `node.log`, the Mac on v0.3.356): its catch-up after each of two restarts HERE
+named 878 parts in two pieces (506 + 372) — not ~10 a model, so the fix's signal reads as held, pending the Mac's own
+restart. But the pieces landed late: 0.8 s and 14.9 s after its connection at 18:54Z, 15.3 s and 17.2 s at 19:38Z,
+while every other peer's list came within 0.3 s (one piece each). The Mac reaches this node by dialling in (inbound TCP;
+this node's circuit dial formed no connection). Not a bulk-window hold here (`ShardAnnounce` is not bulk) and no 15 s
+timeout on either side matches; the sender's log is what tells a lost piece re-sent from a slow first send. What it
+cost is fixed on the asking side (#661, #662); the delivery itself is open.
+
 **Seen 2026-12-17** (receivers' logs only: this node's `node.log`, Proxmox's `swarmllm.log`). Peer `99aafc41`
 (an Apple M4, 776 parts of 65 models, 750 GB limit, 735 GB held) announced its parts in two pieces (~505 + 281)
 until it restarted into v0.3.350 at 11:55:36Z. Its first list after the restart (11:55:48) carried **443** parts, and
