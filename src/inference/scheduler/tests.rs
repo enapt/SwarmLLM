@@ -12176,3 +12176,52 @@ fn no_fresh_slice_without_gives_way_or_the_bit() {
         "it served the view when asked lately"
     );
 }
+
+/// A newcomer in private mode, asking for a model only a stranger holds, is
+/// told private mode's refusal — the one no wait lifts — not the newcomer's,
+/// which the router holds up to two minutes for this computer's own parts
+/// before the switch refuses it anyway (pre-release review, 2026-12-21).
+#[test]
+fn a_newcomer_in_private_mode_hears_the_refusal_no_wait_lifts() {
+    let state = make_shared_state();
+    let local_id = state.identity.node_id().clone();
+    let model = ModelId("held-by-a-stranger".into());
+    let shard = |index: u32, layer_range: (u32, u32)| ShardInfo {
+        index,
+        layer_range,
+        size_bytes: 1_000_000,
+        hash: [0u8; 32],
+        tensors: vec![],
+    };
+    state.model_registry.register_manifest(make_manifest(
+        "held-by-a-stranger",
+        2,
+        vec![shard(0, (0, 1)), shard(1, (1, 2))],
+    ));
+    for index in 0..2 {
+        state.model_registry.record_shard_holder(
+            ShardId {
+                model_id: model.clone(),
+                index,
+            },
+            NodeId([9u8; 32]),
+        );
+    }
+    state.models.own_shard_announce.store(None);
+    let plan = || PipelineScheduler::new(state.clone()).assemble_pipeline(&model, &local_id);
+
+    let err = plan().expect_err("a newcomer is refused");
+    assert!(
+        matches!(err, SwarmError::TooFewPartsToUseTheSwarm { .. }),
+        "the control, private mode off: the newcomer's refusal, which a wait lifts; got {err:?}"
+    );
+    state
+        .credits
+        .private_mode
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let err = plan().expect_err("a newcomer is refused");
+    assert!(
+        matches!(err, SwarmError::PrivateModeUnavailable { .. }),
+        "private mode, no allowed computer holds it: refused as {err:?}"
+    );
+}

@@ -8797,7 +8797,11 @@ the 2 s let that announcement reach the computers that judge this one by it (`ro
 hold_for_own_parts`, before `assemble_awaiting_dht`'s holder wait; A/B `SWARMLLM_WAIT_FOR_OWN_PARTS=0`). Anything else
 — auto-manage off, a metered hold, nothing coming, or no room for the pass to fetch a part into (the budget it plans by
 leaves under 100 MB: a disk under its reserve, #1143, or its own limit; `room_to_fetch_a_part`) — is refused at once as
-before, so the wait is never for nothing longer than one minute. The node's age for the holder wait after it counts the
+before, so the wait is never for nothing longer than one minute. Nor where private mode or "Local network only" would
+refuse the plan once the parts landed — no computer they allow holds the model (`pool::scope::home_refusal_no_wait_lifts`,
+answered before the newcomer's refusal in the scheduler; pre-release review 2026-12-21: the hold waited up to two
+minutes, then the switch refused; test `a_refusal_no_wait_lifts_is_said_before_a_newcomers`). Cluster Autoscaler's rule:
+wait for capacity only where capacity would make the pod fit. The node's age for the holder wait after it counts the
 minute held (the review found a hold, then a stale 29 s start window: ~90 s to a refusal). While held, the chat says
 so (`LivePhase::FetchingOwnParts`, "Fetching this computer's first model parts — about a minute…"), never "working
 out where to run this". Verified streamed (18:12-18:13Z, `probe_stream3.sh`): the first question 1 s after a fresh
@@ -9205,7 +9209,11 @@ itself is the announcement:
   auto-update restart. Read off this node's own connections, which no peer's word makes young — each peer's
   current connected SPELL (`Connection::connected_since`, its first connection since it had none), never its newest
   connection, so a lone peer's relayed path made direct is not a join (pre-release review): a typo in those seconds
-  hears its 404 after the wait. A/B `SWARMLLM_UNKNOWN_WAITS_AFTER_JOIN=0`; test
+  hears its 404 after the wait. A streamed request hears nothing during the poll (≤ 30 s, then up to `hold_the_head`'s
+  15 s): a client that gives up at 30 s fails only where the old 404 failed it at 10 s (pre-release review, accepted).
+  The poll's permit (`COLD_START_SEMAPHORE`, 5) is given back when the poll ends, before the dispatch (`ColdStartFound`):
+  held across it, a reply not streamed kept it to its end, and a sixth request in those seconds got the 404 at once.
+  A/B `SWARMLLM_UNKNOWN_WAITS_AFTER_JOIN=0`; test
   `a_node_that_has_just_joined_awaits_a_name_it_has_not_heard` (red with `just_joined` false).
   **Accepted residual** (the review's re-check, Low): a peer that opens one more connection
   every three minutes stays "catching up" for good. Ending the wait on the peer's digest or

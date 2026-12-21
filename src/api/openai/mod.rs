@@ -42,6 +42,17 @@ const COLD_START_WAIT_WHILE_JOINING_SECS: u32 = 30;
 /// Maximum number of concurrent requests in the cold-start polling loop.
 /// Prevents unbounded task pile-up when many requests arrive for unavailable models.
 const MAX_COLD_START_SLOTS: usize = 5;
+/// What a cold-start poll found — returned out of the poll's scope, so the
+/// poll's permit is given back before the request is dispatched or forwarded.
+enum ColdStartFound {
+    /// Every part is now reachable from here: dispatch.
+    Here,
+    /// A peer that holds the model: forward to it.
+    Peer(resolver::PeerTarget),
+    /// The wait ran out.
+    Nothing,
+}
+
 static COLD_START_SEMAPHORE: std::sync::LazyLock<tokio::sync::Semaphore> =
     std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(MAX_COLD_START_SLOTS));
 
@@ -683,45 +694,74 @@ async fn routed(
         }
 
         // Cold-start wait: shard announcements may still be propagating.
-        // Poll for up to 10 seconds before giving up.
-        // Semaphore prevents unbounded pile-up under burst traffic.
-        let _cold_permit = match resolver::cold_start_slot(
-            &state.shared_state,
-            &crate::types::ModelId(req.model.clone()),
-            &COLD_START_SEMAPHORE,
-        ) {
-            Ok(permit) => permit,
-            Err(answer) => {
-                tracing::warn!(
-                    request_id = %request_id,
-                    model = %req.model,
-                    "Cold-start wait slots full — answering as the wait would"
-                );
-                return Err(ApiError(answer));
+        // Poll for up to 10 seconds (30 while this node has just joined)
+        // before giving up. The semaphore bounds how many requests POLL at
+        // once, and only that: its permit is given back when the poll ends,
+        // before the request is dispatched or forwarded. Held across the
+        // dispatch, a request not streamed kept it for its whole reply, and a
+        // sixth request in a restart's first seconds was answered "not found"
+        // at once (pre-release review, 2026-12-21).
+        let found = {
+            let _cold_permit = match resolver::cold_start_slot(
+                &state.shared_state,
+                &crate::types::ModelId(req.model.clone()),
+                &COLD_START_SEMAPHORE,
+            ) {
+                Ok(permit) => permit,
+                Err(answer) => {
+                    tracing::warn!(
+                        request_id = %request_id,
+                        model = %req.model,
+                        "Cold-start wait slots full — answering as the wait would"
+                    );
+                    return Err(ApiError(answer));
+                }
+            };
+            let max_polls = COLD_START_WAIT_SECS * 2; // 500ms intervals
+            let most_polls = COLD_START_WAIT_WHILE_JOINING_SECS * 2;
+            let mut attempt = 0;
+            loop {
+                attempt += 1;
+                // Past the usual wait, a node that has just joined waits on
+                // while it is joining: the manifest naming the model is on its
+                // way.
+                if attempt > max_polls
+                    && (attempt > most_polls
+                        || !state.shared_state.just_joined_at(std::time::Instant::now()))
+                {
+                    break ColdStartFound::Nothing;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                // Re-check distributed inference availability
+                if all_shards_available(&state, &req.model) {
+                    tracing::info!(
+                        request_id = %request_id,
+                        model = %req.model,
+                        wait_ms = attempt * 500,
+                        "Model became available after cold-start wait"
+                    );
+                    break ColdStartFound::Here;
+                }
+                // Re-check peer forwarding
+                if !is_forwarded {
+                    if let Some(peer) =
+                        find_peer_with_model(&state.shared_state, &req.model, req.keep_asked())
+                            .map_err(ApiError)?
+                    {
+                        tracing::info!(
+                            request_id = %request_id,
+                            peer_url = %peer.url,
+                            cold_loads = peer.load.cold_loads(),
+                            wait_ms = attempt * 500,
+                            "Found peer after cold-start wait"
+                        );
+                        break ColdStartFound::Peer(peer);
+                    }
+                }
             }
         };
-        let max_polls = COLD_START_WAIT_SECS * 2; // 500ms intervals
-        let most_polls = COLD_START_WAIT_WHILE_JOINING_SECS * 2;
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            // Past the usual wait, a node that has just joined waits on while
-            // it is joining: the manifest naming the model is on its way.
-            if attempt > max_polls
-                && (attempt > most_polls
-                    || !state.shared_state.just_joined_at(std::time::Instant::now()))
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            // Re-check distributed inference availability
-            if all_shards_available(&state, &req.model) {
-                tracing::info!(
-                    request_id = %request_id,
-                    model = %req.model,
-                    wait_ms = attempt * 500,
-                    "Model became available after cold-start wait"
-                );
+        match found {
+            ColdStartFound::Here => {
                 if let Some(router_tx) = &state.router_tx {
                     return dispatch_inference(
                         &state,
@@ -734,27 +774,14 @@ async fn routed(
                     )
                     .await;
                 }
-                break;
             }
-            // Re-check peer forwarding
-            if !is_forwarded {
-                if let Some(peer) =
-                    find_peer_with_model(&state.shared_state, &req.model, req.keep_asked())
-                        .map_err(ApiError)?
-                {
-                    tracing::info!(
-                        request_id = %request_id,
-                        peer_url = %peer.url,
-                        cold_loads = peer.load.cold_loads(),
-                        wait_ms = attempt * 500,
-                        "Found peer after cold-start wait"
-                    );
-                    let auth = headers
-                        .get(axum::http::header::AUTHORIZATION)
-                        .and_then(|v| v.to_str().ok());
-                    return forward_to_peer(&peer, &req, req.stream, auth).await;
-                }
+            ColdStartFound::Peer(peer) => {
+                let auth = headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok());
+                return forward_to_peer(&peer, &req, req.stream, auth).await;
             }
+            ColdStartFound::Nothing => {}
         }
 
         // Cloud provider fallback: proxy to configured cloud provider if model matches

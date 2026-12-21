@@ -172,9 +172,40 @@ pub fn request_scope(
     if !shared.swarm_use_here().is_allowed() {
         return Some(this_computer_and_its_pool(shared));
     }
+    scope_once_the_swarm_is_allowed(shared, model_id)
+}
+
+/// The scope a request for `model_id` has once this computer may use the
+/// swarm: private mode's or "Local network only"'s allowed computers, plus the
+/// foreign pools the owner opted into ([`request_scope`]'s last answer).
+fn scope_once_the_swarm_is_allowed(
+    shared: &SharedState,
+    model_id: &ModelId,
+) -> Option<HashSet<NodeId>> {
     let mut scope = allowed_node_set(shared)?;
     scope.extend(cross_pool_extras(shared, model_id));
     Some(scope)
+}
+
+/// The refusal private mode or "Local network only" gives a request for
+/// `manifest` even once this computer may use the swarm — the parts no
+/// computer those switches allow holds — or `None` when neither is on or the
+/// allowed computers hold every part.
+///
+/// The scheduler answers it BEFORE a newcomer's refusal (`swarm_use`). That
+/// one is held while this computer's own first parts arrive
+/// (`distributed_exec::hold_for_own_parts`, up to two minutes), and parts
+/// arriving cannot make such a plan possible: the switch refused it after the
+/// wait (pre-release review, 2026-12-21). Cluster Autoscaler's rule: wait for
+/// capacity only where capacity would make the pod fit.
+pub fn home_refusal_no_wait_lifts(
+    shared: &SharedState,
+    manifest: &crate::types::ModelManifest,
+) -> Option<crate::error::SwarmError> {
+    let home = home_scope(shared)?;
+    let scope = scope_once_the_swarm_is_allowed(shared, &manifest.id)?;
+    let outside = parts_outside(shared, manifest, &scope);
+    (!outside.is_empty()).then(|| home.refusal(manifest.name.clone(), outside))
 }
 
 /// Who keeps a request on this computer, if anyone (#251).
@@ -227,6 +258,15 @@ pub fn parts_outside_scope(
     asked: KeepAsked,
 ) -> Vec<u32> {
     let scope = request_scope(shared, &manifest.id, asked).unwrap_or_default();
+    parts_outside(shared, manifest, &scope)
+}
+
+/// The parts of `manifest` no node in `scope` holds.
+fn parts_outside(
+    shared: &SharedState,
+    manifest: &crate::types::ModelManifest,
+    scope: &HashSet<NodeId>,
+) -> Vec<u32> {
     manifest
         .shards
         .iter()
@@ -482,6 +522,104 @@ mod tests {
         );
         state.shares_enough_to_use_the_swarm();
         assert!(request_scope(&state, &model, KeepAsked::Unasked).is_none());
+    }
+
+    /// A newcomer in private mode whose allowed computers hold none of a model
+    /// is told private mode's refusal, the one no wait lifts — not the
+    /// newcomer's, which is held up to two minutes for its own parts and then
+    /// refused by the switch anyway (pre-release review, 2026-12-21). Where a
+    /// LAN computer the switch allows holds it, the newcomer's refusal stands:
+    /// its parts arriving is what the plan waits on.
+    #[test]
+    fn a_refusal_no_wait_lifts_is_said_before_a_newcomers() {
+        use crate::types::{ModelArchitecture, ModelManifest, Quantization, ShardId};
+        let state = make_state(Config::default());
+        let model = ModelManifest {
+            id: ModelId("m".into()),
+            name: "m".into(),
+            architecture: ModelArchitecture::Llama,
+            num_layers: 2,
+            num_params_billions: 0.001,
+            quantization: Quantization::Q4KM,
+            total_size_bytes: 2,
+            shard_count: 2,
+            shards: (0..2)
+                .map(|i| swarmllm_types::ShardInfo {
+                    index: i,
+                    layer_range: (i, i + 1),
+                    size_bytes: 1,
+                    hash: [0u8; 32],
+                    tensors: Vec::new(),
+                })
+                .collect(),
+            tokenizer_hash: [0u8; 32],
+            manifest_hash: [0u8; 32],
+            publisher: NodeId([0u8; 32]),
+            publish_date: chrono::Utc::now(),
+            license: "MIT".into(),
+            mmproj: None,
+            context_length: None,
+            header: None,
+        };
+        state.model_registry.register_manifest(model.clone());
+        let stranger = NodeId([9u8; 32]);
+        for index in 0..2 {
+            state.model_registry.record_shard_holder(
+                ShardId {
+                    model_id: model.id.clone(),
+                    index,
+                },
+                stranger.clone(),
+            );
+        }
+        state.models.own_shard_announce.store(None);
+        assert!(
+            !state.swarm_use_here().is_allowed(),
+            "a newcomer, or this proves nothing"
+        );
+        assert!(
+            home_refusal_no_wait_lifts(&state, &model).is_none(),
+            "the control: private mode off, the newcomer's refusal stands"
+        );
+
+        state.credits.private_mode.store(true, Relaxed);
+        assert!(matches!(
+            home_refusal_no_wait_lifts(&state, &model),
+            Some(crate::error::SwarmError::PrivateModeUnavailable { ref missing_shards, .. })
+                if missing_shards == &vec![0, 1]
+        ));
+
+        // A LAN computer private mode allows holds it: waiting can help.
+        let lan = NodeId([5u8; 32]);
+        state.peer_registry.insert(
+            lan.clone(),
+            crate::types::PeerInfo {
+                node_id: lan.clone(),
+                addresses: vec![],
+                capability: None,
+                last_seen: chrono::Utc::now(),
+                latency_ms: Some(1),
+                trust_score: 0.5,
+                peer_id_bytes: None,
+                ack_srtt_ms: None,
+                active_request_count: 0,
+                first_seen: 0,
+                verified_transaction_count: 0,
+                is_lan_peer: true,
+                goodput_bytes_per_sec: None,
+                goodput_samples: 0,
+            },
+        );
+        for index in 0..2 {
+            state.model_registry.record_shard_holder(
+                ShardId {
+                    model_id: model.id.clone(),
+                    index,
+                },
+                lan.clone(),
+            );
+        }
+        assert!(home_refusal_no_wait_lifts(&state, &model).is_none());
     }
 
     /// **Trust for handing over a credential must be a positive act.**

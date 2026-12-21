@@ -4688,7 +4688,14 @@ impl PipelineScheduler {
             if !crate::pool::scope::parts_outside_scope(&self.shared_state, &manifest, keep)
                 .is_empty()
             {
-                return Err(refusal);
+                // Unless private mode or "Local network only" refuses it
+                // anyway: that is said first, as no wait for this computer's
+                // own parts would lift it (`home_refusal_no_wait_lifts`).
+                return Err(crate::pool::scope::home_refusal_no_wait_lifts(
+                    &self.shared_state,
+                    &manifest,
+                )
+                .unwrap_or(refusal));
             }
         }
 
