@@ -4851,7 +4851,10 @@ refused at once (503), the first reply at 61 s on a later ask. Prior art: gRPC's
 connecting channel, bounded by its deadline).
 
 **Residual.** The dashboard's download button chooses its holder before the network manager parks the slot, so
-two clicks within one command's handling can still name one holder. A real newcomer's log after the release (its
+two clicks within one command's handling can still name one holder. A fresh node learned the reference model's
+manifest 48 s after its start in 1 of 14 probe starts (4-10 s in the other 13, 2026-12-21): a request NAMING it
+(an API client; the chat lists only known models) was answered 404 "Model not available" until then — the catch-up
+could ask for the reference models first. A real newcomer's log after the release (its
 first parts' DIAG lines and the first reply's time). Not: lifting the 10 Mbit/s default — that is the serving owner's
 connection.
 
