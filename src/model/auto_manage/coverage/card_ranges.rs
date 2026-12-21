@@ -30,6 +30,12 @@
 //!   one, … up to the target — the weakest layer lifted first;
 //! - a machine whose best window lifts no layer below the target is not
 //!   planned: the model has its copies on cards without it.
+//! - the model's END weighs as its head (#657, [`end_weight`]): a window
+//!   ending the model lifts the head's bytes in layers too, and a settled
+//!   card moves to end a model whose end no card planned before it holds,
+//!   while it still holds half its card's worth there. Left on no card, the
+//!   head runs beside another card's run and pushes that run's layers to its
+//!   processor. A/B `SWARMLLM_CARD_END_WEIGHED=0`.
 //! - a machine whose card holds none of the model runs it on its PROCESSOR
 //!   (#532, `features::PROCESSOR_RUNS`): weighed with its memory ceiling's
 //!   width and planned after every card over the layers they leave short
@@ -304,14 +310,59 @@ fn lacking_bytes(parts: &[Part], has: &[bool], x: u32, e: u32, layers: u32) -> u
 /// How many of `[x, e)`'s layers stand on no card, on one, … up to
 /// `copies - 1`: compared lexicographically, the window lifting the weakest
 /// layers is the greatest (Petals' sorted-throughput rule, in layer counts).
-fn shortfall(coverage: &[u32], x: u32, e: u32, copies: u32) -> Vec<u32> {
+/// A window ending the model lifts its head too, counted as `end_weight`
+/// more layers at the last layer's depth ([`end_weight`], #657).
+fn shortfall(coverage: &[u32], x: u32, e: u32, copies: u32, end_weight: u32) -> Vec<u32> {
     let mut counts = vec![0; copies as usize];
     for &c in &coverage[x as usize..e as usize] {
         if c < copies {
             counts[c as usize] += 1;
         }
     }
+    if e as usize == coverage.len() {
+        if let Some(&c) = coverage.last().filter(|&&c| c < copies) {
+            counts[c as usize] += end_weight;
+        }
+    }
     counts
+}
+
+/// The model's head, in layers (#657): the bytes of the parts past its last
+/// layer over a layer's mean. Whoever runs the model's end holds them, so a
+/// plan leaving the end on no card leaves the head there too: on 2026-12-21
+/// the 27B's head (1.28 GB, ~5 layers) stood on no card, the computer holding
+/// its last parts ran it beside its own run, and 8 of that run's 21 layers
+/// went to the processor — 122-155 ms a check of 8 rows against 22 on the
+/// card. Prior art: Megatron-LM's `--account-for-loss-in-pipeline-split`
+/// counts the output layer as a layer when it splits a pipeline; DeepSpeed's
+/// `partition_method="parameters"` balances stages by their parameters, the
+/// head's included. 0 where the head is the token table (a tied model) or
+/// with `SWARMLLM_CARD_END_WEIGHED=0`.
+fn end_weight(parts: &[Part], layers: u32) -> u32 {
+    if !card_end_weighed() || layers == 0 {
+        return 0;
+    }
+    let (body, head) = parts.iter().fold((0u64, 0u64), |(body, head), p| {
+        if p.start >= layers {
+            (body, head.saturating_add(p.size))
+        } else {
+            (body.saturating_add(p.size), head)
+        }
+    });
+    let per_layer = body / u64::from(layers);
+    if per_layer == 0 {
+        return 0;
+    }
+    u32::try_from((head + per_layer / 2) / per_layer).unwrap_or(u32::MAX)
+}
+
+/// The end weighed as its head (#657), unless `SWARMLLM_CARD_END_WEIGHED=0`.
+fn card_end_weighed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("SWARMLLM_CARD_END_WEIGHED")
+            .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+    })
 }
 
 /// A processor's window `(x, e)` trimmed to what it lifts (#532): an end part
@@ -379,6 +430,7 @@ fn plan_card_ranges(
     copies: u32,
 ) -> Vec<Option<(u32, u32)>> {
     let copies = copies.max(1);
+    let end_weight = end_weight(parts, layers);
     // Layers on cards, and on any machine: a card weighs its windows by the
     // first and a processor by the second (#532), so a processor run never
     // takes a card's place.
@@ -506,32 +558,48 @@ fn plan_card_ranges(
                     w
                 };
                 let own = if card.processor { &on_any } else { &on_cards };
-                let short = shortfall(own, x, e, target);
-                let around = shortfall(&on_any, x, e, copies);
+                let short = shortfall(own, x, e, target, end_weight);
+                let around = shortfall(&on_any, x, e, copies, end_weight);
                 let held = layers_held(parts, &card.has, x, e);
                 let again = card.before == Some((x, e));
                 let lacking = lacking_bytes(parts, &card.has, x, e, layers);
-                ((x, e), short, around, held, again, lacking)
+                // #657: a settled card may move to END the model where no
+                // card planned before it holds the end — its head stands on
+                // no card otherwise — while the window still holds half its
+                // card's worth, so it stays settled and moves by little.
+                let ends_it = end_weight > 0
+                    && !card.processor
+                    && is_settled
+                    && e == layers
+                    && on_cards[layers as usize - 1] == 0
+                    && 2 * held >= card.layers.min(layers);
+                ((x, e), short, around, held, again, lacking, ends_it)
             })
-            .max_by(|(wa, sa, aa, ha, ra, la), (wb, sb, ab, hb, rb, lb)| {
-                // A processor (#532) takes the window lifting the weakest
-                // layers, of those the one fetching least, then holding most.
-                // A settled card stays where it holds most, and among equals
-                // where it was planned before; any other takes the weakest.
-                // Then, for a card, the window processor runs leave weakest.
-                let first = if card.processor {
-                    sa.cmp(sb).then_with(|| lb.cmp(la)).then_with(|| ha.cmp(hb))
-                } else if is_settled {
-                    ha.cmp(hb).then_with(|| ra.cmp(rb)).then_with(|| sa.cmp(sb))
-                } else {
-                    sa.cmp(sb).then_with(|| ha.cmp(hb))
-                };
-                first
-                    .then_with(|| aa.cmp(ab))
-                    .then_with(|| (wa.1 - wa.0).cmp(&(wb.1 - wb.0)))
-                    .then_with(|| wb.0.cmp(&wa.0))
-            });
-        let Some(((x, e), short, _, _, _, _)) = best else {
+            .max_by(
+                |(wa, sa, aa, ha, ra, la, ea), (wb, sb, ab, hb, rb, lb, eb)| {
+                    // A processor (#532) takes the window lifting the weakest
+                    // layers, of those the one fetching least, then holding most.
+                    // A settled card stays where it holds most, and among equals
+                    // where it was planned before — unless it can end a model
+                    // whose end no card holds (#657); any other takes the weakest.
+                    // Then, for a card, the window processor runs leave weakest.
+                    let first = if card.processor {
+                        sa.cmp(sb).then_with(|| lb.cmp(la)).then_with(|| ha.cmp(hb))
+                    } else if is_settled {
+                        ea.cmp(eb)
+                            .then_with(|| ha.cmp(hb))
+                            .then_with(|| ra.cmp(rb))
+                            .then_with(|| sa.cmp(sb))
+                    } else {
+                        sa.cmp(sb).then_with(|| ha.cmp(hb))
+                    };
+                    first
+                        .then_with(|| aa.cmp(ab))
+                        .then_with(|| (wa.1 - wa.0).cmp(&(wb.1 - wb.0)))
+                        .then_with(|| wb.0.cmp(&wa.0))
+                },
+            );
+        let Some(((x, e), short, _, _, _, _, _)) = best else {
             continue;
         };
         // A window lifting no layer below the target is not planned — unless
@@ -1492,6 +1560,72 @@ mod tests {
         );
         let (x, e) = runs[3].expect("the 3060 is planned");
         assert!(e - x >= 36, "one run of its card's width: {runs:?}");
+    }
+
+    /// The 27B on 2026-12-21 (#657), its real parts and sizes: this node's
+    /// card settled on `[0,21)` (and holding the last three parts, its disk
+    /// under the reserve), Australia's 3060 settled on `[21,62)`, two Italian
+    /// processors holding it whole and a Thai one four parts. Planned by held
+    /// layers alone, Australia kept `[21,62)` and the last two layers and the
+    /// head (1.28 GB) stood on no card: this node ran them beside its own run
+    /// and put 8 of its 21 layers on the processor. Weighed as its head, the
+    /// end moves Australia to `[24,64)`, still holding 38 of its 40 layers;
+    /// this node keeps its run. And where a card already holds the end, a
+    /// settled card stays where it holds most.
+    #[test]
+    fn a_settled_card_moves_to_end_a_model_whose_end_no_card_holds() {
+        let mb: [u64; 32] = [
+            1036, 556, 531, 556, 531, 556, 531, 556, 705, 682, 682, 677, 682, 682, 451, 456, 451,
+            456, 451, 456, 451, 464, 451, 467, 451, 467, 451, 456, 226, 226, 359, 1282,
+        ];
+        let bounds = [
+            0, 1, 3, 5, 7, 9, 11, 13, 15, 18, 21, 24, 27, 30, 33, 35, 37, 39, 41, 43, 45, 47, 49,
+            51, 53, 55, 57, 59, 61, 62, 63, 64, 65,
+        ];
+        let parts: Vec<Part> = bounds
+            .windows(2)
+            .enumerate()
+            .map(|(i, w)| Part {
+                index: i as u32,
+                start: w[0],
+                end: w[1],
+                size: mb[i] * 1_000_000,
+            })
+            .collect();
+        let machine = |byte: u8, layers: u32, has: &[u32], disk_gb: u64, processor: bool| {
+            let has: Vec<bool> = (0..32).map(|i| has.contains(&i)).collect();
+            Card {
+                node: NodeId([byte; 32]),
+                layers,
+                held: has.clone(),
+                fetching: vec![false; 32],
+                has,
+                disk_bytes: disk_gb * GB,
+                rank: [byte; 32],
+                before: None,
+                follows: true,
+                processor,
+            }
+        };
+        let all: Vec<u32> = (0..32).collect();
+        let here = machine(1, 21, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 29, 30, 31], 0, false);
+        let australia = machine(2, 41, &(10..29).collect::<Vec<u32>>(), 20, false);
+        let thai = machine(3, 8, &[17, 18, 19, 20], 6, true);
+        let italy = machine(4, 30, &all, 36, true);
+        let italy_small = machine(5, 11, &all, 34, true);
+        let fleet = [here.clone(), australia.clone(), thai, italy, italy_small];
+        let runs = plan_card_ranges(64, &parts, &fleet, 4);
+        assert_eq!(runs[0], Some((0, 21)), "this node keeps its run: {runs:?}");
+        assert_eq!(
+            runs[1],
+            Some((24, 64)),
+            "Australia's card ends the model: {runs:?}"
+        );
+        // A card already holding the end: Australia stays where it holds most.
+        let end_held = machine(6, 21, &(21..32).collect::<Vec<u32>>(), 0, false);
+        let runs = plan_card_ranges(64, &parts, &[here, australia, end_held], 4);
+        assert_eq!(runs[2], Some((47, 64)), "{runs:?}");
+        assert_eq!(runs[1], Some((21, 62)), "{runs:?}");
     }
 
     /// A card is planned only where its disk takes what it lacks of the run:

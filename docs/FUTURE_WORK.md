@@ -62,8 +62,9 @@ entry closes on a confirming read; a closed one (#644, #647, #652) is reopened o
 3. **#637** — holdings fragment across far machines (design chosen 12-19): check its premise on the fleet first
    (AU's disk was full; nobody has asked the 35B since 12-17).
 4. **#577** — the 70B's first plan leaves a slice loaded that every later plan needs: field check of (a), then (b).
-5. **#657** — the 27B's head sits on no card in the plan, so this node's run reads 8 of its 21 layers on the
-   processor (~100-150 ms of a 464 ms round, measured 12-21): weigh the model's end in the card ranges plan.
+5. **#657** — the 27B's head sat on no card in the plan, so this node's run read 8 of its 21 layers on the
+   processor (~100-150 ms of a 464 ms round, measured 12-21). The plan's end is weighed on main: field read after the
+   release.
 6. **#481 (3c)**, **#492 (1)** — price guesses by where they run; a head whose slice fills its card gets drafter room.
 7. **#427** — re-read the tier table on the next release; fix by the tier a fix makes usable (27-35B, then the 70B).
 
@@ -1563,7 +1564,7 @@ loop counts as link). **Prior art**: RFC 8985 (RACK-TLP), RFC 9002 § 6.2, draft
 at Scale", RFC 6817 (LEDBAT; its two-packet floor), libtorrent uTP, Windows BITS / Delivery Optimization, TCP-LP.
 
 #### #657 — A split's near card holds the model's head beside its own run, so a third of its run reads on the processor
-`P1` · split speed / placement (the models between) · **OPEN** — 2026-12-21 (measured) · related: #637, #574, #481, #559
+`P1` · split speed / placement (the models between) · **PARTIAL** — 2026-12-21 (measured; the plan's end built the same day, on main) · related: #637, #574, #481, #559
 
 **Now:** The 27B split TH `[0,21)` → AU `[21,62)` → TH `[62,64)`: the card ranges plan (`225e6fe7:0-21
 aa3d1e66:21-62`, `least=0`) leaves the model's last two layers and its head (part 31, 1.28 GB) on no card. AU is
@@ -1581,11 +1582,19 @@ not the lever.
 card 6.0 GB; AU 12 GB, which loaded `[21,64)` with 39 of 43 on its card on 12-16). So at least ~4 layers run on some
 processor. Today 8 do, on the hottest computer, and AU returns hidden rows for the tail rather than tokens.
 
-**Next:** Weigh the model's end in the card ranges plan. A model's last layers on no card are a shortfall the size of
-their head. A settled card whose window can end the model moves to end it, fetching the last part. Expected: this
-node's processor layers fall from 8 to ~1, AU's rise from 0 to ~4, ~50-70 ms less a round, and AU walks the checks
-(tokens back). Kill test first, with no node time: replay today's holdings through `plan_card_ranges`. The end must
-land on a card without moving any other card's run.
+**Built 2026-12-21 (on main, not in a release yet):** the card ranges plan weighs the model's end as its head
+(`card_ranges::end_weight`: the parts past the last layer, in layers by bytes). A settled card moves to end a model
+whose end no card planned before it holds, while the new window still holds half its card's width. A/B
+`SWARMLLM_CARD_END_WEIGHED=0`. Replayed on 12-21's holdings, AU moves to `[24,64)` (it holds 38 of those 40 layers)
+and this node keeps `[0,21)`. Test `a_settled_card_moves_to_end_a_model_whose_end_no_card_holds`, red without the
+weight. Evidence: `docs/invariants/memory.md` § Card ranges (**The model's end weighs as its head**).
+
+**Next:** Field read once AU runs a release carrying it. AU's plan line should read `aa3d1e66…:24-64` and AU fetch
+parts 29-31. The 27B's route should end at AU, and this node's worker should hold its run with at most ~1 layer on
+the processor (`placing N of 21 layers there`). Then time a quiet 300-token reply against today's 464 ms a round.
+Expected: this node's processor layers fall from 8 to ~1, AU's rise from 0 to ~4, ~50-70 ms less a round, and AU walks
+the checks (tokens back). If the router still ends the route here, price the tail's squeeze: this node's run placed
+beside a tail it holds.
 
 **Keep:**
 - Not taken: repacking the processor layers beside a card (#559: checks of 4-8 rows −22-24%). A card/processor split

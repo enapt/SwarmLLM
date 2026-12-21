@@ -15,7 +15,7 @@ paths:
 
 # Worker memory: graphics, RAM and the KV cache
 
-Heading = rule, text = what to do; read the linked invariants topic before changing what it names.
+Heading = rule, text = what to do; read the linked invariants before changing it.
 
 ## What a task took, a task gives back by being dropped — an abort is not a return
 
@@ -249,7 +249,7 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 
 ## The download pass fetches only what prune would keep
 
-**`AutoShardManager::would_shed_copy` is the one answer to "would prune shed this copy?"** — prune of what it holds, EVERY automatic fetch first (**`fetch_passes_over`**: selection, pending, room asks, #533), asked `prune::FETCH_HEADROOM` above the landing pressure (#620; A/B `SWARMLLM_FETCH_HEADROOM=0`). Files follow DISK pressure, never graphics memory. Guards: `fetch_what_prune_keeps::*`, `coverage::tests::*`.
+**`AutoShardManager::would_shed_copy` is the one answer to "would prune shed this copy?"** — prune of what it holds, EVERY automatic fetch first (**`fetch_passes_over`**: selection, pending, asks, #533), asked `prune::FETCH_HEADROOM` above the landing pressure (#620; A/B `SWARMLLM_FETCH_HEADROOM=0`). Files follow DISK pressure, never the card's. Guards: `fetch_what_prune_keeps::*`, `coverage::tests::*`.
 
 - Which copies matter: `coverage.rs`, asked by both passes; prune sheds a HELD copy over `shed_target_replicas` by rank (`kept_over_the_target_by_rank`); fetches announce (`announce_part_progress`).
 - A room ask takes a copy only through **`prune::not_spare_for_room`** (`copy_floor`, `model_value`, rank); a PLACED copy only for a placed part worth MORE (#534), else steps aside 30 min (`note_placed_room_unmet`); a CARRIER's takes all the advertised room counts (`spare_in_the_advertisement`, #550).
@@ -262,8 +262,8 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 - `SharedState::metered_hold` before each auto download (`every_automatic_download_asks_whether_the_connection_is_metered`).
 - Carrying (#231), card ranges, near chains count a machine by max(loaded layers, PUBLISHED room) (**`AutoShardManager::carry_layers`**); a carrier takes only parts raising the flow; a roomless SOLE holder keeps (`seeds_a_part`). A/B `…_CARRY_BY_ROOM=0`, `…_BY_GAIN=0`, `…_TAKES_PROMISED=0`.
 - A near chain's processor layers stand only through **`near_processors_weighed`** (#560); layers outside its segment go back after the conversation gap (`near_chain::loaded_outside_near_segment`), later per undone give-back (`OffSegmentRelease::after`). A/B `SWARMLLM_NEAR_CHAIN=0`, `…_NEAR_VS_FAR=0`, `…_OFF_SEGMENT_HOLD=fixed`. → `docs/invariants/memory.md` § Nearby machines
-- Card ranges plan a model the cards should split — **`AutoShardManager::wanted_on_cards`**, not `asked_for` alone; an unasked one only into FREE room (`coverage::RoomTaken`, #537). A run is sized by **`NodeCapability::card_budget_mb`**; a processor run (#532) follows the cards (`trimmed_to_what_it_lifts`). A/B `SWARMLLM_CARD_RANGES=0`, `…_FOR=asked`, `…_PROCESSOR_RUNS=0`.
-- **The owner's own download comes first**: while one runs (`scoring::owners_downloads`, 3 h cap), `gather_candidates` (`owner_first`) fetches only parts needed to use the swarm. → `docs/invariants/memory.md` § Card ranges (#506)
+- Card ranges plan a model the cards should split (**`AutoShardManager::wanted_on_cards`**, not `asked_for`); an unasked one only into FREE room (`coverage::RoomTaken`, #537). A run is sized by **`NodeCapability::card_budget_mb`**; processor runs (#532) follow cards (`trimmed_to_what_it_lifts`); the end weighs its head (#657). A/B `SWARMLLM_CARD_RANGES=0`, `…_FOR=asked`, `…_PROCESSOR_RUNS=0`, `…_CARD_END_WEIGHED=0`.
+- **The owner's own download comes first**: while one runs (`scoring::owners_downloads`, 3 h cap), `gather_candidates` (`owner_first`) fetches only what using the swarm needs. → `docs/invariants/memory.md` § Card ranges (#506)
 
 → `docs/invariants/memory.md` § "`AutoShardManager::would_shed_copy` is the ONE answer"
 
