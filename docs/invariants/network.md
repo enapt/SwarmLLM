@@ -8776,7 +8776,12 @@ two starts each: landed 27 / 23 s from 2.3 / 1.6 GB, against 34 / 27 s from 2.7 
 computer is short, two uploads a pass, the reference models first (`canonical::pass_gap`, `models_to_settle`;
 `SWARMLLM_SHORT_CANONICAL_PASS=0`) — and before them the uploads whose parts the download pass may TAKE (trusted
 or the owner's choice): two settles spent on reference models it may not fetch ("trust=discovered") left 3 of 8 starts
-asking their first parts 30-43 s in, against 19-21 s in 3 of 3 with the order, each upload it settles waking the download pass; and that pass, notified while the
+asking their first parts 30-43 s in, against 19-21 s in 3 of 3 with the order. While short, the task also looks
+every 2 s for an upload it may fetch parts of, unsettled and not unsettled at its last pass, and settles it at once
+(`canonical::looks_for_news`, `SWARMLLM_SETTLE_ON_NEWS=0`) — Kubernetes' informer pattern: an event reconciles at
+once, the periodic resync is the backstop, and a key already queued is not queued again, so a model the origin will
+not settle never repeats the 16 MB probe each look. One binary, alternating, 19:11-19:18Z: first settle 5.4 / 5.3 s,
+parts asked 9.9 / 9.2 s, first reply 41 / 40 s, against 17.3 / 16.7 s, 19.2 / 18.8 s and 49 / 42 s off, each upload it settles waking the download pass; and that pass, notified while the
 computer has neither held nor in flight the parts it needs, waits a 10 s cooldown instead of 60
 (`AutoShardManager::notify_cooldown`, `paced_as_a_newcomer`, `SWARMLLM_NEWCOMER_PASS_NOW=0`). **Both short paces end
 15 minutes after the start** (`NEWCOMER_PACE_FOR`, `canonical::SHORT_PACE_FOR`): the first version let a notified pass

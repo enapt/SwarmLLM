@@ -174,19 +174,95 @@ pub async fn run(
     STARTED.get_or_init(std::time::Instant::now);
     let mut next = tokio::time::Instant::now() + pace(&state, true).0;
     let mut checked = CheckedParts::default();
+    // The uploads the download pass may fetch from that were unsettled at the
+    // last pass (none before the first): one heard since wakes a pass at once
+    // while this computer is short ([`looks_for_news`]).
+    let mut unsettled_at_last_pass: HashSet<ModelId> = HashSet::new();
     loop {
+        let looks = looks_for_news(&state);
+        let wake = if looks {
+            next.min(tokio::time::Instant::now() + SHORT_LOOK_EVERY)
+        } else {
+            next
+        };
         tokio::select! {
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     return;
                 }
             }
-            _ = tokio::time::sleep_until(next) => {
+            _ = tokio::time::sleep_until(wake) => {
+                let unsettled = if looks {
+                    unsettled_fetchable(&state)
+                } else {
+                    HashSet::new()
+                };
+                if tokio::time::Instant::now() < next {
+                    if !heard_since(&unsettled, &unsettled_at_last_pass) {
+                        continue;
+                    }
+                    tracing::info!(
+                        uploads = unsettled.difference(&unsettled_at_last_pass).count(),
+                        "DIAG: an upload this computer may fetch parts of was heard while it is \
+                         short of the swarm — settled now, not at the next pass"
+                    );
+                }
+                unsettled_at_last_pass = unsettled;
                 pass(&state, &network_tx, &mut checked).await;
                 next = tokio::time::Instant::now() + pace(&state, false).0;
             }
         }
     }
+}
+
+/// While short, how often [`run`] looks for an upload heard since its last
+/// pass ([`looks_for_news`]).
+const SHORT_LOOK_EVERY: Duration = Duration::from_secs(2);
+
+/// Whether [`run`] looks every [`SHORT_LOOK_EVERY`] for an upload heard since
+/// its last pass, and settles it at once rather than at the next pass: while
+/// this computer keeps the short pace ([`short_pace`]). A fresh install heard
+/// its first uploads 4-10 s after the start and settled them at its first pass,
+/// 15 s in (2026-12-21): its first parts were asked ~19 s in, ~30 s before its
+/// first reply. Each upload wakes at most one pass — one unsettled at the last
+/// pass never wakes another, so a model the origin will not settle cannot
+/// repeat the 16 MB probe each look. A/B `SWARMLLM_SETTLE_ON_NEWS=0`.
+fn looks_for_news(state: &SharedState) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_SETTLE_ON_NEWS").as_deref() != Ok("0"))
+        && short_pace(
+            state,
+            STARTED.get_or_init(std::time::Instant::now).elapsed(),
+        )
+}
+
+/// Has an upload become unsettled since the last pass that was not then?
+fn heard_since(unsettled: &HashSet<ModelId>, at_last_pass: &HashSet<ModelId>) -> bool {
+    !unsettled.is_subset(at_last_pass)
+}
+
+/// Whether the download pass may take parts of `model` this computer does not
+/// hold — the owner chose it, or the swarm runs it (`ModelTrustLevel::
+/// DemandVerified`): the bar `gather_candidates` holds (#1202).
+fn may_fetch_parts_of(state: &SharedState, model: &ModelId) -> bool {
+    state.models.model_trust.get(model).is_some_and(|t| {
+        t.pinned_by_user || t.trust_level >= crate::types::ModelTrustLevel::DemandVerified
+    })
+}
+
+/// The uploads heard of whose parts the download pass may fetch and could not
+/// yet, for want of a settled upload (`canonical_allows_acquisition`).
+fn unsettled_fetchable(state: &SharedState) -> HashSet<ModelId> {
+    let known: Vec<ModelId> = state
+        .models
+        .hf_sources
+        .iter()
+        .map(|e| e.key().clone())
+        .collect();
+    known
+        .into_iter()
+        .filter(|m| may_fetch_parts_of(state, m) && !state.canonical_allows_acquisition(m))
+        .collect()
 }
 
 /// How long after the start a computer short of the swarm keeps the short
@@ -214,15 +290,20 @@ fn pace(state: &SharedState, first: bool) -> (Duration, usize) {
 /// in its first [`SHORT_PACE_FOR`]. A/B `SWARMLLM_SHORT_CANONICAL_PASS=0`:
 /// every pass at the fixed pace.
 fn pass_gap(state: &SharedState, first: bool, since_start: Duration) -> (Duration, usize) {
-    let short = since_start < SHORT_PACE_FOR
-        && state.parts_short_of_using_the_swarm() > 0
-        && std::env::var("SWARMLLM_SHORT_CANONICAL_PASS").as_deref() != Ok("0");
-    match (short, first) {
+    match (short_pace(state, since_start), first) {
         (true, true) => (SHORT_FIRST_PASS_AFTER, RESOLVES_PER_PASS_SHORT),
         (true, false) => (SHORT_PASS_EVERY, RESOLVES_PER_PASS_SHORT),
         (false, true) => (FIRST_PASS_AFTER, RESOLVES_PER_PASS),
         (false, false) => (PASS_EVERY, RESOLVES_PER_PASS),
     }
+}
+
+/// Whether a pass `since_start` into this task's run keeps the short pace
+/// ([`pass_gap`]).
+fn short_pace(state: &SharedState, since_start: Duration) -> bool {
+    since_start < SHORT_PACE_FOR
+        && state.parts_short_of_using_the_swarm() > 0
+        && std::env::var("SWARMLLM_SHORT_CANONICAL_PASS").as_deref() != Ok("0")
 }
 
 /// Which of a model's parts this run has checked against the canonical
@@ -496,10 +577,7 @@ fn models_to_settle(state: &SharedState) -> Vec<ModelId> {
         .collect();
     let mut fetchable = HashSet::new();
     for model in known {
-        let wanted = state.models.model_trust.get(&model).is_some_and(|t| {
-            t.pinned_by_user || t.trust_level >= crate::types::ModelTrustLevel::DemandVerified
-        });
-        if wanted {
+        if may_fetch_parts_of(state, &model) {
             fetchable.insert(model.clone());
             models.push(model);
         }
@@ -2198,6 +2276,60 @@ mod tests {
     /// sooner and fewer at a time, the reference models first (2026-12-21: a
     /// fresh install's first pass at 30 s settled nothing, the next came at
     /// 150 s, its first reply at 238 s).
+    /// **An upload heard while short is settled at once** (2026-12-21): a fresh
+    /// install heard its first uploads 4-10 s in and settled them at its first
+    /// pass, 15 s in. Only an upload it may fetch parts of, unsettled, and not
+    /// already unsettled at the last pass; never once it shares enough.
+    #[test]
+    fn an_upload_heard_while_short_wakes_a_pass_at_once() {
+        let (state, _manager) = crate::model::auto_manage::test_support::newcomer_with_config(
+            crate::config::Config::default(),
+        );
+        assert!(looks_for_news(&state), "short: it looks");
+        let none = HashSet::new();
+        assert!(
+            !heard_since(&unsettled_fetchable(&state), &none),
+            "nothing heard"
+        );
+        let mid = ModelId("tinyllama-1.1b-chat-v1.0.q4-k-m".into());
+        let source = HfSource {
+            repo_id: "TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF".into(),
+            filename: "tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf".into(),
+        };
+        assert!(
+            state.note_origin_claim(&mid, source.clone()),
+            "fixture: a claim"
+        );
+        assert!(
+            !heard_since(&unsettled_fetchable(&state), &none),
+            "heard, but the download pass may not take its parts"
+        );
+        let mut trust = crate::types::ModelTrustInfo::new_discovered();
+        trust.trust_level = crate::types::ModelTrustLevel::DemandVerified;
+        state.models.model_trust.insert(mid.clone(), trust);
+        let unsettled = unsettled_fetchable(&state);
+        assert!(
+            heard_since(&unsettled, &none),
+            "heard, fetchable, unsettled"
+        );
+        assert!(
+            !heard_since(&unsettled, &unsettled),
+            "already unsettled at the last pass: no second wake"
+        );
+        state.note_origin_refused(&mid, &source, 600);
+        assert!(
+            unsettled_fetchable(&state).is_empty(),
+            "refused by the origin: nothing to settle"
+        );
+        state.announces_parts_for_the_swarm_use_gate(
+            crate::daemon::state::swarm_use::PARTS_TO_USE_THE_SWARM,
+        );
+        assert!(
+            !looks_for_news(&state),
+            "sharing enough: the fixed pace only"
+        );
+    }
+
     #[test]
     fn a_newcomer_settles_the_reference_model_first_and_sooner() {
         let (state, _manager) = crate::model::auto_manage::test_support::newcomer_with_config(

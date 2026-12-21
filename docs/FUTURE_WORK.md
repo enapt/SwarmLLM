@@ -4842,7 +4842,10 @@ poll (30 s after the start) kept it trusted, so while short that poll comes at 3
 were still spent on reference models the pass may not take ("trust=discovered"), so 3 of 8 starts asked their first
 parts 30-43 s in: the uploads it may take settle first (`canonical::models_to_settle`) — 19-21 s in 3 of 3 after.
 And of the origin's parts the smallest go first (`SWARMLLM_FIRST_PARTS_SMALLEST=0`): parts landed 27 / 23 s
-against 34 / 27 s (one binary, two each, a small sample). Evidence: `docs/invariants/network.md` § "A part is asked of the holder with the
+against 34 / 27 s (one binary, two each, a small sample). An upload heard while short is settled at once, not at
+the first pass 15 s in (`canonical::looks_for_news`, a look every 2 s, each upload waking at most one pass;
+`SWARMLLM_SETTLE_ON_NEWS=0`): first settle 5.4 / 5.3 s, parts asked 9.9 / 9.2 s, first reply **41 / 40 s**, against
+17.3 / 16.7 s, 19.2 / 18.8 s, 49 / 42 s off (one binary, alternating). Evidence: `docs/invariants/network.md` § "A part is asked of the holder with the
 most upload to spare for it".
 
 **(E) BUILT 2026-12-21: the first question is held, not refused.** The owner's first question usually comes before
@@ -4860,7 +4863,9 @@ manifest 48 s after its start in 1 of 14 probe starts (4-10 s in the other 13, 2
 (an API client; the chat lists only known models) was answered 404 "Model not available" until then — the catch-up
 could ask for the reference models first. In 1 of 7 later starts the second holder of the reference model
 connected 107 s in, and the first holder advertised no room: "Not enough memory in the swarm" (503) for ~90 s after
-the parts landed, though the second holder was KNOWN (`left_out=not connected`). A real newcomer's log after the release (its
+the parts landed, though the second holder was KNOWN (`left_out=not connected`): the plan could ask the network to
+dial a holder it leaves out as not connected (`NetworkCommand::DialPeer`, as `layer_forward` does for a next hop;
+libp2p's request-response dials an unconnected peer on demand), bounded per peer. A real newcomer's log after the release (its
 first parts' DIAG lines and the first reply's time). Not: lifting the 10 Mbit/s default — that is the serving owner's
 connection.
 
