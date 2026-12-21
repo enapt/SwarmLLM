@@ -45,8 +45,8 @@ to the archive's § "PRIORITIES as they stood". The order follows the user's sta
 models between (~14B, 27-35B, 70B) at 20-30 tok/s are THE aim, cards first, the load spread thin, new users first,
 and a model-independent speed lever every night that reaches processors and the Mac.
 
-**0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** Each closes
-its entry on a confirming read, or reopens it with the numbers.
+**0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** An open
+entry closes on a confirming read; a closed one (#644, #647, #652) is reopened only if the read contradicts it.
 - From .356: #647/#652 (AU's tag-2 rows and `link_ms`; "this reply's checks crossed at 5 bits"), #639 (1) (a second
   conversation's `resumed_from` at the opening, bit 62), #644, #642's 10 s QUIC lines on both ends of a lossy pass.
 - Older, still unread: #616 (`priced_rtt_ms` after a restart), #618 (the Mac's first parts list after its restart),
@@ -6128,7 +6128,7 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
   `every_processor_reason_reaches_peers_in_its_own_words`.
 
 **Closed 2026-11-22** (#177's second half)
-- #177 — A DHT provider record counted as a copy of a part.
+- #177 (second half) — A DHT provider record counted as a copy of a part.
 
 **Closed 2026-11-21, released in v0.3.305** (#439, #297)
 - #439 — The relay hint said "turn on UPnP" where a router found late refused the ports.
@@ -6171,12 +6171,12 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 - #464 — A computer that could not be dialled lost its way back to a node that became directly reachable.
 
 **Closed 2026-11-16 (v0.3.293-alpha)** (#463; #458's double head — the entry keeps its residual)
-- #458 — A computer running both ends of a split kept two copies of the model's output layer, and the second could
+- #458 (its seen cause) — A computer running both ends of a split kept two copies of the model's output layer, and the second could
   push the whole model off the card.
 - #463 — Leaving the drafter room, a plan could send ONE layer to a slow third computer and come back.
 
 **Closed 2026-11-15 (v0.3.292)** (#460, #461's growth half)
-- #461 — A range taking in the one a model's worker was started with was placed beside it, mostly on the processor.
+- #461 (growth half) — A range taking in the one a model's worker was started with was placed beside it, mostly on the processor.
 - #460 — A split asked in the first seconds after a start found no drafter and wrote its whole reply a token a round.
 
 **Closed 2026-11-15 (v0.3.291)** (#456, #457)
@@ -6248,8 +6248,8 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 - #416 (nicknames) — A computer whose clock ran half a minute fast had its name shown to nobody.
 
 **Closed 2026-11-06, released in v0.3.276 (published 2026-11-07 00:57:02Z)** (#416's gossip half and owner warning, #415, #414, #413, #388)
-- #416 — Gossip from a computer whose clock runs a little fast was dropped by every peer.
-- #416 — A computer whose clock was off told its owner nothing.
+- #416 (gossip half) — Gossip from a computer whose clock runs a little fast was dropped by every peer.
+- #416 (owner warning) — A computer whose clock was off told its owner nothing.
 - #413 — Dead identities kept being dialled at addresses another computer now holds.
 - #415 — A peer's own catch-up was dropped when it arrived before its Identify.
 - #414 — A country removed while the node runs was kept until a restart.
@@ -6357,7 +6357,7 @@ alone, sustained", v0.3.262)
 
 **Closed 2026-10-26, ships in v0.3.256** (#353's refusal count)
 - #353 (correction) — A peer's count of what fits is weighed in its own unit.
-- #353 — A range a peer has loaded costs its width in its total.
+- #353 (second correction) — A range a peer has loaded costs its width in its total.
 
 **Closed 2026-10-26, ships in v0.3.255** (#350 (1), #351, #353)
 - #350 (1) — A re-plan finds the route through the layers this node already holds.
@@ -6486,7 +6486,7 @@ alone, sustained", v0.3.262)
 - #281 (1) — A windowed layer's cache keeps its window, not the whole conversation.
 - #281 (2) — A Gemma model is charged for the window its sliding layers keep, not the whole conversation.
 - #281 (3) — A Gemma model is placed by the memory it will use.
-- #282 — Gemma 4's tool calls are tool calls.
+- #282 (calls, channel) — Gemma 4's tool calls are tool calls.
 - #283 — A conversation's earlier tool calls and their answers reach the model.
 - #115 (3) — Gemma 4 runs (text, the dense 12B and 31B).
 - #280 — a model file that declares YaRN context extension is served as llama.cpp serves it.
@@ -6498,13 +6498,13 @@ alone, sustained", v0.3.262)
 
 **Closed 2026-10-15, released in v0.3.239 (2026-10-15 10:46 UTC)** (#275's reply-sized charge; #275 (2), judged beside the plan; #250's stale card reading; #3's cold-load share)
 - #3 — a restarted node no longer prices its first cold load as a slow loader.
-- #250 — a model the card holds only part of is no longer planned here whole after another program has taken the card.
+- #250 (report #036) — a model the card holds only part of is no longer planned here whole after another program has taken the card.
 - #275 (1) — the room a split leaves for its drafter is the reply's cache, not a typical conversation's.
 - #275 (2) — a drafter is judged beside the layers the plan loads here, not those loaded so far.
 
 **Closed 2026-10-14, released in v0.3.239 (2026-10-15 10:46 UTC)** (#273, #274; #137's 8-thread half; #275's first half)
-- #275 — a split of a big model guesses ahead on a node without a graphics card, where the peers offer room.
-- #137 — processor decode no longer slows down from 4 threads to 8.
+- #275 (first half) — a split of a big model guesses ahead on a node without a graphics card, where the peers offer room.
+- #137 (8-thread half) — processor decode no longer slows down from 4 threads to 8.
 - #273 — a split of a mixture-of-experts model guesses ahead with a held small model again, and of two copies of one
   drafter the lighter one drafts.
 - #274 — a speculative check on a processor costs ~20 ms an extra position instead of ~60.
@@ -6611,7 +6611,8 @@ alone, sustained", v0.3.262)
   ever served anyone (a tester's node: `99.3 ms per layer served` → `(no segments served yet)` after an update)
 
 **Closed 2026-10-06, released in v0.3.228 (2026-10-06)** (#222, #223) (`docs/invariants/memory.md` § "`AutoShardManager::would_shed_copy` is the ONE answer")
-- #222 — A second way in, found on v0.3.228 the same day and fixed in v0.3.229:
+- #222 — A node near its storage limit deleted parts and fetched the same parts back, for ever (a second way in
+  fixed in v0.3.229).
 - #223 — a node with no region forgot its own demand every ten minutes
 
 **Closed 2026-10-05, released in v0.3.226 (2026-10-05)** (#221) (`docs/invariants/inference.md` § "A graph pays only when it is updated")
