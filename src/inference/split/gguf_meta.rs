@@ -67,7 +67,15 @@ pub struct SidecarSpec<'a> {
 pub fn read_gguf_header(path: &Path) -> Result<gguf_file::Content, SwarmError> {
     let file = std::fs::File::open(path).map_err(SwarmError::Io)?;
     let mut reader = std::io::BufReader::with_capacity(GGUF_HEADER_READ_BUFFER_BYTES, file);
-    gguf_file::Content::read(&mut reader).map_err(|e| {
+    parse_gguf_header(&mut reader)
+}
+
+/// Parse a GGUF header from `reader` — [`read_gguf_header`]'s parse, for bytes
+/// already read ([`HeaderCache`]'s racy parse hashes the bytes it parses).
+fn parse_gguf_header<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+) -> Result<gguf_file::Content, SwarmError> {
+    gguf_file::Content::read(reader).map_err(|e| {
         SwarmError::Internal(format!(
             "Failed to read GGUF header: {}",
             explain_gguf_parse_error(&e)
@@ -171,10 +179,17 @@ const GGUF_HEADER_READ_BUFFER_BYTES: usize = 1 << 20;
 /// modification time, as Python's `linecache.checkcache` does — so a header
 /// replaced on disk (a canonical-upload switch, a re-fetch) is parsed again
 /// without any writer having to remember to forget it. A file modified within
-/// [`HEADER_STAMP_RACY_WITHIN`] of the read is parsed but not kept: a second
-/// write inside a coarse timestamp's resolution leaves the stamp unchanged,
-/// which is Git's "racy clean" entry (`Documentation/technical/racy-git.txt`)
-/// and why ccache refuses an include file newer than the compile.
+/// [`HEADER_STAMP_RACY_WITHIN`] of the read could be written again inside a
+/// coarse timestamp's resolution and keep its stamp — Git's "racily clean"
+/// entry (`Documentation/technical/racy-git.txt`). Git answers such an entry
+/// by comparing CONTENT, and so does this cache: a racy parse is kept with the
+/// BLAKE3 digest of the bytes it was parsed from, and answered only while the
+/// file still hashes to it; checked once its stamp has settled, it is trusted
+/// by the stamp from then on. Until 2026-12-21 a racy parse was not kept at
+/// all (ccache's refusal), and the first plan after a header was fetched
+/// parsed it on every one of its dozens of reads until the stamp was 2 s old:
+/// a cold 35B plan sat 2.0 s on it (11 MB, ~50 ms a parse). A/B
+/// `SWARMLLM_HEADER_RACY_CHECK=0` restores the refusal.
 ///
 /// What is kept is the header WITHOUT its tokenizer's vocabulary-sized arrays
 /// (a 70B's weigh ~25 MB as parsed values); [`CachedHeader::vocabulary_strings`]
@@ -182,10 +197,27 @@ const GGUF_HEADER_READ_BUFFER_BYTES: usize = 1 << 20;
 /// vocabulary itself parses the file with [`read_gguf_header`].
 /// `SWARMLLM_HEADER_CACHE=0` parses on every read, as before.
 pub struct HeaderCache {
-    entries: dashmap::DashMap<std::path::PathBuf, (HeaderStamp, std::sync::Arc<CachedHeader>)>,
+    entries: dashmap::DashMap<std::path::PathBuf, KeptHeader>,
     enabled: bool,
+    /// A racy parse is kept against its content's digest (`true`), or not
+    /// kept at all (`false`, the A/B arm).
+    checks_racy_content: bool,
     parses: std::sync::atomic::AtomicU64,
 }
+
+/// One kept parse (see [`HeaderCache`]).
+struct KeptHeader {
+    stamp: HeaderStamp,
+    header: std::sync::Arc<CachedHeader>,
+    /// `Some` while the stamp alone cannot be trusted — the parse came within
+    /// [`HEADER_STAMP_RACY_WITHIN`] of the file's modification time: the digest
+    /// of the bytes parsed, which the file must still hash to.
+    racy_digest: Option<blake3::Hash>,
+}
+
+/// The largest file a racy parse is kept for: its bytes are read whole to be
+/// hashed with what is parsed. A `gguf_header.bin` is the header alone, 1-25 MB.
+const RACY_KEPT_UP_TO_BYTES: u64 = 64 << 20;
 
 /// A parsed header with its tokenizer's arrays left out (see [`HeaderCache`]).
 pub struct CachedHeader {
@@ -213,9 +245,34 @@ struct HeaderStamp {
     modified: std::time::SystemTime,
 }
 
+impl HeaderStamp {
+    /// Is this stamp at least [`HEADER_STAMP_RACY_WITHIN`] from now? Racy only
+    /// NEAR now, either side: a later write is stamped about now, so it cannot
+    /// land on a stamp further off. A stamp AHEAD of the clock (skew, a copied
+    /// file) is not "never settled" — `duration_since`'s error carries how far
+    /// ahead (gotcha #192: that error's natural fallback is the backwards
+    /// answer).
+    fn settled(&self) -> bool {
+        let distance = match std::time::SystemTime::now().duration_since(self.modified) {
+            Ok(age) => age,
+            Err(ahead) => ahead.duration(),
+        };
+        distance >= HEADER_STAMP_RACY_WITHIN
+    }
+}
+
+/// The BLAKE3 digest of a file's bytes, read as a stream.
+fn content_digest(path: &Path) -> std::io::Result<blake3::Hash> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(std::fs::File::open(path)?)?;
+    Ok(hasher.finalize())
+}
+
 impl Default for HeaderCache {
     fn default() -> Self {
-        Self::with_caching(header_cache_enabled())
+        let mut cache = Self::with_caching(header_cache_enabled());
+        cache.checks_racy_content = header_racy_check_enabled();
+        cache
     }
 }
 
@@ -225,12 +282,14 @@ impl HeaderCache {
         Self {
             entries: dashmap::DashMap::new(),
             enabled,
+            checks_racy_content: true,
             parses: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
     /// The header at `path`: the kept parse while the file's stamp is the one
-    /// it was parsed at, else a fresh [`read_gguf_header`].
+    /// it was parsed at — and, for a stamp that was racy, while the file still
+    /// hashes to what was parsed — else a fresh [`read_gguf_header`].
     pub fn read(&self, path: &Path) -> Result<std::sync::Arc<CachedHeader>, SwarmError> {
         let stamp = match std::fs::metadata(path) {
             Ok(meta) => meta.modified().ok().map(|modified| HeaderStamp {
@@ -244,44 +303,72 @@ impl HeaderCache {
         };
         if self.enabled {
             if let Some(stamp) = stamp {
+                // Cloned out: no map guard is held while the file is hashed.
                 let hit = self
                     .entries
                     .get(path)
-                    .filter(|entry| entry.0 == stamp)
-                    .map(|entry| std::sync::Arc::clone(&entry.1));
-                if let Some(hit) = hit {
-                    return Ok(hit);
+                    .filter(|kept| kept.stamp == stamp)
+                    .map(|kept| (std::sync::Arc::clone(&kept.header), kept.racy_digest));
+                match hit {
+                    Some((header, None)) => return Ok(header),
+                    Some((header, Some(digest)))
+                        if content_digest(path).is_ok_and(|now| now == digest) =>
+                    {
+                        // The bytes are the ones parsed. Read again once the
+                        // stamp has settled, a later write can only move it,
+                        // so the stamp is enough from here (Git rewrites a
+                        // racily clean entry once its content has been
+                        // checked).
+                        if stamp.settled() {
+                            if let Some(mut kept) = self.entries.get_mut(path) {
+                                if kept.stamp == stamp && kept.racy_digest == Some(digest) {
+                                    kept.racy_digest = None;
+                                }
+                            }
+                        }
+                        return Ok(header);
+                    }
+                    Some(_) | None => {}
                 }
             }
         }
-        let content = read_gguf_header(path)?;
+        // A racy parse is kept only with the digest of the very bytes parsed.
+        let racy = stamp.is_some_and(|stamp| !stamp.settled());
+        let keeps_racy = self.enabled
+            && self.checks_racy_content
+            && racy
+            && stamp.is_some_and(|stamp| stamp.len <= RACY_KEPT_UP_TO_BYTES);
+        let (content, racy_digest) = if keeps_racy {
+            let bytes = std::fs::read(path).map_err(SwarmError::Io)?;
+            (
+                parse_gguf_header(&mut std::io::Cursor::new(&bytes))?,
+                Some(blake3::hash(&bytes)),
+            )
+        } else {
+            (read_gguf_header(path)?, None)
+        };
         self.parses
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let header = std::sync::Arc::new(CachedHeader::without_vocabulary(content));
-        // Racy only NEAR now, either side: a later write is stamped about now,
-        // so it cannot land on a stamp further off. A stamp AHEAD of the clock
-        // (skew, a copied file) is not "never settled" — `duration_since`'s
-        // error carries how far ahead (gotcha #192: that error's natural
-        // fallback is the backwards answer).
-        let settled = stamp.filter(|stamp| {
-            let distance = match std::time::SystemTime::now().duration_since(stamp.modified) {
-                Ok(age) => age,
-                Err(ahead) => ahead.duration(),
-            };
-            distance >= HEADER_STAMP_RACY_WITHIN
-        });
-        match settled {
-            Some(stamp) if self.enabled => {
+        let kept = match stamp {
+            Some(stamp) if self.enabled && (!racy || racy_digest.is_some()) => Some(KeptHeader {
+                stamp,
+                header: std::sync::Arc::clone(&header),
+                racy_digest,
+            }),
+            _ => None,
+        };
+        match kept {
+            Some(kept) => {
                 if self.entries.len() >= MOST_CACHED_HEADERS && !self.entries.contains_key(path) {
                     let evicted = self.entries.iter().next().map(|e| e.key().clone());
                     if let Some(evicted) = evicted {
                         self.entries.remove(&evicted);
                     }
                 }
-                self.entries
-                    .insert(path.to_path_buf(), (stamp, std::sync::Arc::clone(&header)));
+                self.entries.insert(path.to_path_buf(), kept);
             }
-            _ => {
+            None => {
                 self.entries.remove(path);
             }
         }
@@ -318,6 +405,19 @@ fn header_cache_enabled() -> bool {
     *ON.get_or_init(|| {
         !matches!(
             std::env::var("SWARMLLM_HEADER_CACHE").ok().as_deref(),
+            Some("0")
+        )
+    })
+}
+
+/// `SWARMLLM_HEADER_RACY_CHECK=0` keeps no racy parse: a header written in the
+/// last [`HEADER_STAMP_RACY_WITHIN`] is parsed on every read, as before
+/// 2026-12-21 (the A/B switch of [`HeaderCache`]'s content check).
+fn header_racy_check_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("SWARMLLM_HEADER_RACY_CHECK").ok().as_deref(),
             Some("0")
         )
     })
@@ -3200,13 +3300,57 @@ mod header_cache_tests {
         cleanup(&path);
     }
 
-    /// A second write inside a timestamp's resolution would leave the stamp
-    /// as it was, so a file written this moment is parsed on every read until
-    /// it has settled.
+    /// A header written this moment — the first plan after it was fetched
+    /// reads it dozens of times — is parsed once and kept against its bytes'
+    /// digest (2026-12-21: a cold 35B plan re-parsed it for 2.0 s).
     #[test]
-    fn a_header_written_just_now_is_not_kept() {
-        let path = header_at("racy", 2, Duration::ZERO);
+    fn a_header_written_just_now_is_parsed_once_and_checked_by_its_content() {
+        let path = header_at("racy-kept", 2, Duration::ZERO);
         let cache = HeaderCache::with_caching(true);
+        let first = cache.read(&path).unwrap();
+        for _ in 0..15 {
+            assert!(std::sync::Arc::ptr_eq(&first, &cache.read(&path).unwrap()));
+        }
+        assert_eq!(
+            cache.parses(),
+            1,
+            "sixteen reads of a racy stamp, one parse"
+        );
+        let kept = cache.entries.get(&path).unwrap();
+        assert!(kept.racy_digest.is_some(), "kept against its content");
+        drop(kept);
+        cleanup(&path);
+    }
+
+    /// A second write inside a timestamp's resolution leaves the stamp as it
+    /// was (same length, same time): the content check is what tells them
+    /// apart, as Git's racily clean entry is checked.
+    #[test]
+    fn a_racy_header_written_again_under_the_same_stamp_is_parsed_again() {
+        let path = header_at("racy-rewritten", 2, Duration::ZERO);
+        let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let cache = HeaderCache::with_caching(true);
+        assert_eq!(layers(&cache.read(&path).unwrap()), 2);
+        rewrite(&path, 3, Duration::ZERO);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), stamp);
+        assert_eq!(layers(&cache.read(&path).unwrap()), 3, "the new bytes");
+        assert_eq!(cache.parses(), 2);
+        cleanup(&path);
+    }
+
+    /// Switched off (`SWARMLLM_HEADER_RACY_CHECK=0`), a file written this
+    /// moment is parsed on every read until it has settled, as before.
+    #[test]
+    fn without_the_content_check_a_header_written_just_now_is_not_kept() {
+        let path = header_at("racy", 2, Duration::ZERO);
+        let mut cache = HeaderCache::with_caching(true);
+        cache.checks_racy_content = false;
         cache.read(&path).unwrap();
         cache.read(&path).unwrap();
         assert_eq!(cache.parses(), 2);
@@ -3214,6 +3358,30 @@ mod header_cache_tests {
         cache.read(&path).unwrap();
         cache.read(&path).unwrap();
         assert_eq!(cache.parses(), 3, "kept once settled");
+        cleanup(&path);
+    }
+
+    /// A racy entry whose content was checked after its stamp settled is
+    /// trusted by the stamp from then on: the digest is dropped.
+    #[test]
+    fn a_racy_entry_checked_once_settled_is_kept_by_its_stamp() {
+        let path = header_at("racy-settles", 2, Duration::ZERO);
+        let cache = HeaderCache::with_caching(true);
+        cache.read(&path).unwrap();
+        // The stamp as it would read two seconds on: the entry's stamp moved
+        // back with the file's, so the next read meets a settled stamp whose
+        // entry is still racy.
+        let settled = std::fs::metadata(&path).unwrap().modified().unwrap() - AN_HOUR;
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(settled)
+            .unwrap();
+        cache.entries.get_mut(&path).unwrap().stamp.modified = settled;
+        cache.read(&path).unwrap();
+        assert_eq!(cache.parses(), 1);
+        assert!(cache.entries.get(&path).unwrap().racy_digest.is_none());
         cleanup(&path);
     }
 

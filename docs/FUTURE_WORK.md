@@ -4662,6 +4662,21 @@ chunk, without breaking the OpenAI/Anthropic wire shapes.
 
 ### Dashboard and first-hour experience
 
+#### #659 — The first ask of a model after a restart waits 1-3 s to fetch a header the node deleted an hour after use
+`P3` · first hour, request path · **OPEN** — 2026-12-21 · related: #658, #589, #580
+
+**Measured 2026-12-21** (live node): a model this node holds no part of keeps its `gguf_header.bin` only
+`shard::DERIVED_FILES_KEPT_FOR` (1 h) past its WRITE (`cleanup_orphaned_model_files`, prune's sweep). The next ask
+fetches it again: 2.0 s from Hugging Face for Gemma 2 2B on each of the gate probe's asks (12-20 20:08Z, 12-21
+02:14Z), 1-3 s for the 35B (11 MB). A node with the model's figures in memory plans without it (08:24Z: plan 2 ms,
+the header fetched beside the reply), so the wait falls on the first ask after each restart (every update), when
+the plan needs the header's geometry: the 35B's at 08:17Z waited 3 s for it, then #658's 2 s. **Constraint**: the
+sweep exists because `held_disk_bytes` charges derived files, and a charge prune cannot free makes a full node shed
+parts chasing a floor (the sweep's doc). **Next**: keep the header alone (1-25 MB; the tied output and the vision
+encoder still go) of a model the OWNER asked within a quiet window, counted, and given back first under disk
+pressure. Prior art to check before building: Ollama keeps a pulled manifest whatever its use; HF's hub cache keeps
+`config.json` with its blobs.
+
 #### #578 — The dashboard's Activity and Network logs are a flood of near-identical lines, and they show little of what the node knows
 `P2` · dashboard / first-hour · **PARTIAL** — 2026-12-11 (reported by the owner); 1 and 2 built 2026-12-11 · related: #517
 
@@ -5822,7 +5837,9 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-20/21** (#572, #616, #641, #643, #644, #645, #646, #647, #648, #649, #650, #651, #652, #653, #654, #655)
+**Closed 2026-12-20/21** (#572, #616, #658, #641, #643, #644, #645, #646, #647, #648, #649, #650, #651, #652, #653, #654, #655)
+- #658 — The first plan after a model's header was fetched spent up to 2 s re-reading it — CLOSED 2026-12-21, the day
+  it was found.
 - #572 — A part held only by a computer without room to run it counted as covered — CONFIRMED in the field 2026-12-21
   (v0.3.356): carriers fetched the 35B's parts (12-17 here, 12-20 on another node) and the 35B now answers.
 - #616 — The first plans after a restart priced a peer by one raw ping — CONFIRMED in the field 2026-12-21 (v0.3.356):

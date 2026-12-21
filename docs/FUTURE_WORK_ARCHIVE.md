@@ -18097,7 +18097,22 @@ flicker, in bounded batches. Not local "I hold it" bias in the planner: nodes wo
 The § "Closed" of `FUTURE_WORK.md` as it stood on 2026-12-21, moved here word for word when it went back
 to one line an item. Grep `^- #NNN` for an entry.
 
-**Closed 2026-12-20/21** (#572, #616, #641, #643, #644, #645, #646, #647, #648, #649, #650, #651, #652, #653, #654, #655)
+**Closed 2026-12-20/21** (#572, #616, #658, #641, #643, #644, #645, #646, #647, #648, #649, #650, #651, #652, #653, #654, #655)
+- #658 — `P2` · first hour, request path — **The first plan after a model's header was fetched spent up to 2 s
+  re-reading it — CLOSED 2026-12-21, the day it was found.** A 35B request on the live node planned in 4,988 ms: 3 s
+  fetching the header (none was on this computer), then 2.0 s exactly between "Learned GGUF geometry" and its
+  candidates. 109 plans in the node's log since 12-04 took 2-8 s (median of the last 400: 85 ms), each the first after
+  a header fetch. `split::HeaderCache` (#360) kept no parse of a file stamped within 2 s of now (the racy-clean
+  rule), and a cold plan reads the header dozens of times (73 for a 70B), so it parsed the 11 MB header on every read
+  until the stamp settled. A warm plan with a just-touched header reads it once (55 ms against 4 ms settled, measured
+  the same hour), so only the cold first plan paid. Fix: a racy parse is kept with the BLAKE3 digest of the bytes
+  parsed, answered while the file still hashes to it, and trusted by its stamp once checked after the stamp settled.
+  Measured on that header (one binary, ABAB): 20 reads in 2.0 s and 20 parses without the check, 73 reads in 0.365 s
+  and one parse with it. A/B `SWARMLLM_HEADER_RACY_CHECK=0`. Prior art: Git's racy-git
+  (`Documentation/technical/racy-git.txt`: a racily clean entry is compared by content) and Mercurial's dirstate
+  (an entry written in the same second is marked for a content check); ccache's refusal was the old rule. Left, filed
+  as #659: the header of a model this node holds no part of is deleted an hour after it was written, so the first ask
+  after a restart fetches it again (1-3 s from Hugging Face).
 - #572 — **A part held only by a computer without room to run it counted as covered, so nobody fetched another copy —
   CONFIRMED in the field 2026-12-21 (v0.3.356)**: the carrier line ("the computers holding this model cannot run it —
   fetching parts of it to carry it") named `qwen-qwen3.6-35b-a3b-q4-k-m` on the live node (12-17 14:53-14:58Z, 21

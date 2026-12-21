@@ -2282,17 +2282,31 @@ still on .257.
   A canonical-upload switch or a re-fetch replaces the file; the next read
   parses it.
 - A stamp within `HEADER_STAMP_RACY_WITHIN` (2 s) of now, either side, is
-  parsed but not kept: a second write inside a coarse timestamp (FAT: 2 s)
-  leaves the stamp as it was — Git's "racy clean" index entry, ccache's refusal
-  of an include file newer than the compile. A stamp further AHEAD of the clock
-  is kept: a write now cannot produce it, and `duration_since`'s error is not
-  "never settled" (gotcha #192 — the first cut kept nothing dated ahead).
+  racy: a second write inside a coarse timestamp (FAT: 2 s; a kernel's coarse
+  clock: milliseconds) leaves the stamp as it was — Git's "racily clean" index
+  entry. Such a parse is kept with the BLAKE3 digest of the very bytes parsed
+  and answered only while the file still hashes to it, as Git compares a racily
+  clean entry's content (`Documentation/technical/racy-git.txt`); checked once
+  the stamp has settled, the digest is dropped and the stamp suffices. Until
+  2026-12-21 a racy parse was not kept at all (ccache's refusal of an include
+  newer than the compile), and the FIRST plan after a header was fetched — a
+  cold one, every figure derived from the header still to be learned — parsed
+  it on every read until the stamp was 2 s old: a 35B plan on the live node sat
+  2.0 s exactly between "Learned GGUF geometry" and its candidates
+  (`schedule_ms=4988`, 3 s of it the fetch; 109 such plans in the node's log
+  since 12-04, 2-8 s). Measured on that 11 MB header (one dev binary, ABAB,
+  `tmp_time_racy_reads`, not kept): **20 reads in 2.0 s, 20 parses, without
+  the check; 73 reads in 0.365 s, one parse, with it** (~100 ms a parse, ~3.7
+  ms a hash). A/B `SWARMLLM_HEADER_RACY_CHECK=0`. A stamp further AHEAD of the
+  clock is settled: a write now cannot produce it, and `duration_since`'s error
+  is not "never settled" (gotcha #192 — the first cut kept nothing dated ahead).
 - What is kept has no `tokenizer.ggml.*` ARRAY (a 70B's are ~25 MB as parsed
   values); `vocabulary_strings` is their count, the one figure geometry read
   from them. Anything that needs the vocabulary parses with `read_gguf_header`.
 - Bounded: 64 headers, and an entry is dropped when its file is gone.
 Tests: `header_cache_tests::*` (each guard switched off turns its own test red:
-the stamp, the racy rule, the ahead-of-the-clock case, the hit itself),
+the stamp, the racy rule and its content check, the ahead-of-the-clock case,
+the hit itself),
 `a_models_header_is_parsed_once_for_every_estimate_a_plan_asks` (15 estimates,
 one parse, each answer equal to a fresh parse's).
 
