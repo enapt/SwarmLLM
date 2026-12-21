@@ -243,12 +243,20 @@ fn describe_swarm_use(swarm_use: Option<&serde_json::Value>) -> Option<String> {
         ));
     }
     match u.get("verdict").and_then(|v| v.as_str())? {
+        // With auto-manage on (the default) a new install fetches its parts
+        // itself in about a minute (2026-12-21): told to turn on what is on,
+        // its owner would look for a fault that is not there.
         "too_few_parts" => Some(format!(
             "off — other computers run requests only for one that shares at least {} model \
-             parts, and this one shares {}. Turn on auto-manage (auto_manage.enabled = true) \
-             and give it room on disk; models held whole here still run.",
+             parts, and this one shares {}. {}; models held whole here still run.",
             count("parts_needed"),
             count("parts_held"),
+            if u.get("auto_manage").and_then(|v| v.as_bool()) == Some(true) {
+                "Auto-manage is on, so it fetches them by itself while it has room on disk — \
+                 about a minute on a fast connection"
+            } else {
+                "Turn on auto-manage (auto_manage.enabled = true) and give it room on disk"
+            },
         )),
         "too_far_behind" => Some(format!(
             "off — computers on newer releases disconnect one two or more releases behind, \
@@ -545,6 +553,13 @@ mod tests {
         let line = describe_swarm_use(Some(&few)).unwrap();
         assert!(line.contains("at least 2"), "{line}");
         assert!(line.contains("auto_manage.enabled = true"), "{line}");
+        // On (the default): it is told the parts are on their way, never to
+        // turn on what is on.
+        let mut fetching = few.clone();
+        fetching["auto_manage"] = serde_json::json!(true);
+        let line = describe_swarm_use(Some(&fetching)).unwrap();
+        assert!(line.contains("fetches them by itself"), "{line}");
+        assert!(!line.contains("Turn on"), "{line}");
         let behind = serde_json::json!({
             "verdict": "too_far_behind", "parts_held": 40, "parts_needed": 2,
             "running": "0.3.268-alpha", "newest": "0.3.270-alpha", "auto_manage": true

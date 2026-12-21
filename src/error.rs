@@ -255,7 +255,8 @@ pub enum SwarmError {
     /// A request this computer cannot run on its own, refused before any peer
     /// is asked because this computer shares too few model parts for other
     /// computers to run its requests (`daemon::state::swarm_use`). A POLICY
-    /// refusal for this node's own owner: retrying cannot help, sharing can —
+    /// refusal for this node's own owner: sharing helps, so a retry helps once
+    /// Auto-Download Models has fetched the parts (about a minute, 2026-12-21) —
     /// so its own variant and hint, never `ServiceUnavailable`'s "try
     /// another". Never sent to a peer as itself: a head's hand-off failure
     /// becomes a plain "cannot serve" (`dispatch::remote_generate::
@@ -1820,10 +1821,11 @@ pub fn error_hint_with_key(err: &SwarmError) -> Option<(&'static str, &'static s
         )),
         SwarmError::TooFewPartsToUseTheSwarm { .. } => Some((
             "too_few_parts_to_use_the_swarm",
-            "The swarm runs on what its computers share. Turn on Auto-Download Models in Settings \
-             and leave it room on disk: once this computer holds 2 model parts, other computers \
-             will run your requests. Models this computer holds whole still run here. Retrying \
-             as-is won't help.",
+            "The swarm runs on what its computers share: other computers run your requests once \
+             this computer holds 2 model parts. With Auto-Download Models on (the default) and \
+             room on disk, it fetches them by itself — about a minute on a fast connection, \
+             longer on a slow one — so try again then. If Auto-Download Models is off, turn it \
+             on in Settings. Models this computer holds whole still run here.",
         )),
         SwarmError::TooFarBehindToUseTheSwarm { .. } => Some((
             "too_far_behind_to_use_the_swarm",
@@ -2069,6 +2071,29 @@ mod tests {
             assert!(!text.is_empty(), "hint {key:?} has no English text");
         }
         assert_eq!(seen.len(), samples.len());
+    }
+
+    /// A new install is refused this until its first parts land, about a
+    /// minute with Auto-Download Models on (the default, 2026-12-21). Its hint
+    /// once said "Retrying as-is won't help" — the one thing that does help
+    /// on a default install — and the dashboard shows en.json's copy of it.
+    #[test]
+    fn a_computer_short_of_parts_is_told_a_retry_will_work_once_they_land() {
+        let err = SwarmError::TooFewPartsToUseTheSwarm {
+            model_id: "m".into(),
+            parts_held: 0,
+        };
+        let (key, hint) = error_hint_with_key(&err).expect("a hint");
+        assert!(hint.contains("try again"), "{hint}");
+        assert!(!hint.contains("won't help"), "{hint}");
+        assert!(hint.contains("Auto-Download Models is off"), "{hint}");
+        let en: serde_json::Value =
+            serde_json::from_str(include_str!("../frontend/i18n/en.json")).expect("en.json parses");
+        assert_eq!(
+            en[format!("error_hint.{key}")].as_str(),
+            Some(hint),
+            "the dashboard shows en.json's copy"
+        );
     }
 
     /// `error_hint` must stay a view of `error_hint_with_key`, never a second
