@@ -87,6 +87,26 @@ use super::{rendezvous, RoomTaken, CARRIER_PATIENCE, PASSED_OVER_FOR};
 /// minute (`near_chain::CHAIN_ANSWERS_FOR`).
 const PLAN_ANSWERS_FOR: Duration = Duration::from_secs(60);
 
+/// What a card machine's own processor may spend a token on the layers it
+/// carries past its card's run ([`processor_tails`]), µs. A tail stands in
+/// for a hop to a processor machine elsewhere and back; capped well under the
+/// shortest long link the core group crosses (Thailand-Australia, ~140 ms a
+/// round trip), so a tail is cheaper than the crossing it saves even where
+/// that machine is one region away — and a slow processor is given few dense
+/// layers (a laptop's 12-19 ms a layer: two or three) where a mixture of
+/// experts' cheap layers go many to one.
+const TAIL_BUDGET_US: u64 = 40_000;
+
+/// The layers a card machine's processor may carry past its card's run: its
+/// memory ceiling's room beyond the card, no more than its processor reads in
+/// [`TAIL_BUDGET_US`] a token (`near_chain::Devices::processor_us`, the
+/// routers' own conversion of its stated speed).
+fn tail_layers(ceiling: u32, card_layers: u32, processor_us: u64) -> u32 {
+    let room = ceiling.saturating_sub(card_layers);
+    let affordable = TAIL_BUDGET_US / processor_us.max(1);
+    room.min(u32::try_from(affordable).unwrap_or(u32::MAX))
+}
+
 /// How long a planned run may go with no progress of its own while its card
 /// makes progress on its OTHER planned runs (2026-11-30). Planned by use
 /// (#506), a card is given runs of a dozen models at once and fetches
@@ -138,13 +158,23 @@ pub(in crate::model::auto_manage) struct CardRangeBook {
     passed_over_until: DashMap<(ModelId, NodeId), Instant>,
     /// When each machine last made progress on any run planned it ([`run_lease`]).
     busy: DashMap<NodeId, Instant>,
+    /// A planned tail's lease ([`run_lease`], as a run's), apart from its
+    /// card's window: a tail that never fetches gives its layers back to the
+    /// processor machines, never its card its run.
+    tail_leases: DashMap<(ModelId, NodeId), (Instant, u32)>,
+    /// Until when a machine whose tail lapsed is planned no tail of a model.
+    tail_passed_over_until: DashMap<(ModelId, NodeId), Instant>,
 }
 
 /// A model's card ranges.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::model::auto_manage) struct CardRanges {
-    /// Each planned machine's run, `[start, end)`, in planning order.
+    /// Each planned machine's run, `[start, end)`, in planning order — the
+    /// layers its own processor carries past its card's window included
+    /// (`processor_tails`).
     runs: Vec<(NodeId, (u32, u32))>,
+    /// The card's window of each machine whose run carries a tail past it.
+    windows: Vec<(NodeId, (u32, u32))>,
     /// Every machine with a card the plan weighed, planned or not.
     weighed: HashSet<NodeId>,
     /// Those of them that place their parts by the ranges
@@ -167,15 +197,29 @@ impl CardRanges {
             .map(|(_, run)| *run)
     }
 
-    /// `node:start-end` for each run, in planning order — for the log.
+    /// The window `node`'s card was planned, its tail left out — what the
+    /// next plan keeps for a card part-way through it (`Card::before`).
+    fn window_of(&self, node: &NodeId) -> Option<(u32, u32)> {
+        self.windows
+            .iter()
+            .find(|(n, _)| n == node)
+            .map(|(_, window)| *window)
+            .or_else(|| self.run_of(node))
+    }
+
+    /// `node:start-end` for each run, in planning order — for the log; a run
+    /// carrying a tail names its card's window too.
     fn describe(&self) -> String {
         self.runs
             .iter()
             .map(|(node, (start, end))| {
                 let on = if self.processors.contains(node) {
-                    "(processor)"
+                    "(processor)".to_string()
                 } else {
-                    ""
+                    self.windows
+                        .iter()
+                        .find(|(n, _)| n == node)
+                        .map_or(String::new(), |(_, (wx, we))| format!("(card {wx}-{we})"))
                 };
                 format!("{node}:{start}-{end}{on}")
             })
@@ -227,6 +271,13 @@ struct Card {
     /// ceiling's width, and it is planned after every card, over the layers
     /// the cards leave short — a card never moves for one.
     processor: bool,
+    /// The layers its own processor may carry past its card's run
+    /// ([`tail_layers`], [`processor_tails`]). 0 for a processor machine.
+    tail: u32,
+    /// The last plan gave it a tail: it claims the layers beside its window
+    /// before a machine that had none (a tail's incumbency, as Petals keeps a
+    /// server's span).
+    had_tail: bool,
 }
 
 /// The layers of `[x, e)` the parts marked in `has` cover.
@@ -421,14 +472,154 @@ fn longest_held_window(
     best
 }
 
+/// A machine's planned run: the window its card (or, for a processor
+/// machine, its memory) was planned, and the run with the layers its own
+/// processor carries past that window ([`processor_tails`]) — the window
+/// itself where it carries none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Planned {
+    window: (u32, u32),
+    run: (u32, u32),
+}
+
 /// The plan over `cards`: each card's run, by position, or `None` where it is
-/// not planned. See the module's doc for the order and the rule.
+/// not planned — its tail included ([`plan_runs`]).
+#[cfg(test)]
 fn plan_card_ranges(
     layers: u32,
     parts: &[Part],
     cards: &[Card],
     copies: u32,
 ) -> Vec<Option<(u32, u32)>> {
+    plan_runs(layers, parts, cards, copies)
+        .into_iter()
+        .map(|p| p.map(|p| p.run))
+        .collect()
+}
+
+/// #637 (second design debate, 2026-12-21): a card machine's run continues
+/// onto its OWN processor over the layers no card is planned on, beside its
+/// card's window, before any processor machine is planned. The machine was
+/// planned by its card alone, so a model's layers no card in reach holds went
+/// to processor machines elsewhere — on 12-21 the 35B ran Proxmox → AU's card
+/// → the Italian Mac → the Italian Windows machine at 0.65 tok/s while AU had
+/// 47 GB of memory planned for nothing, and on 11-20 the same machine, holding
+/// the model whole on its card and processor, answered a Thai asker at
+/// 33.9-37.4 tok/s. A tail counts in `on_any`, never `on_cards`: a card still
+/// sees those layers short and is planned there, and the tail gives way —
+/// cards first, the processor only as the fallback. Toward the model's end
+/// first (its run then carries the output head, #657), then toward its start;
+/// whole parts only, within the machine's [`Card::tail`] and its disk, and one
+/// tail per layer: a machine that carried one in the last plan first, then by
+/// rank. A machine not placing by the ranges takes none, nor one stating no
+/// processor speed; a tail that fetches nothing lapses as a run does, and its
+/// layers go back to the processor machines for a while
+/// ([`AutoShardManager::tail_keeps_its_place`]). Prior art: llama.cpp's partial offload
+/// (`--n-gpu-layers`: the layers past the card's run on the same machine's
+/// processor, no hop between them); Petals serves one contiguous span per
+/// server. A/B `SWARMLLM_CARD_TAILS=0`.
+fn processor_tails(
+    layers: u32,
+    parts: &[Part],
+    cards: &[Card],
+    order: &[usize],
+    windows: &[Option<(u32, u32)>],
+    on_cards: &[u32],
+    on_any: &mut [u32],
+) -> Vec<Option<(u32, u32)>> {
+    let mut on_tails = vec![0u32; layers as usize];
+    let mut runs = windows.to_vec();
+    // A machine that carried a tail in the last plan claims first, then by
+    // rank — never by the plan's own order, which counts the parts a tail has
+    // fetched: a tail's fetch would lengthen its machine's held run, hand the
+    // gap to the card on its other side, and back again (review 2026-12-21).
+    let mut order = order.to_vec();
+    order.sort_by(|&a, &b| {
+        cards[b]
+            .had_tail
+            .cmp(&cards[a].had_tail)
+            .then_with(|| cards[b].rank.cmp(&cards[a].rank))
+    });
+    for i in order {
+        let card = &cards[i];
+        let Some((x, e)) = windows[i] else {
+            continue;
+        };
+        if card.processor || !card.follows || card.tail == 0 {
+            continue;
+        }
+        let free =
+            |a: u32, b: u32| (a..b).all(|l| on_cards[l as usize] == 0 && on_tails[l as usize] == 0);
+        // As `windows_of` charges it: a part still downloading is not yet off
+        // the room the machine advertises.
+        let in_flight: u64 = parts
+            .iter()
+            .zip(card.fetching.iter().zip(&card.held))
+            .filter(|(_, (&f, &h))| f && !h)
+            .map(|(p, _)| p.size)
+            .sum();
+        let fits = |a: u32, b: u32| {
+            lacking_bytes(parts, &card.has, a, b, layers).saturating_add(in_flight)
+                <= card.disk_bytes
+        };
+        let mut room = card.tail;
+        let (mut tx, mut te) = (x, e);
+        while let Some(p) = parts.iter().find(|p| p.start == te && p.start < layers) {
+            let end = p.end.min(layers);
+            if end - te > room || !free(te, end) || !fits(tx, end) {
+                break;
+            }
+            room -= end - te;
+            te = end;
+        }
+        while let Some(p) = parts
+            .iter()
+            .find(|p| p.start < tx && p.end.min(layers) == tx)
+        {
+            if tx - p.start > room || !free(p.start, tx) || !fits(p.start, te) {
+                break;
+            }
+            room -= tx - p.start;
+            tx = p.start;
+        }
+        for l in (tx..x).chain(e..te) {
+            on_any[l as usize] += 1;
+            on_tails[l as usize] += 1;
+        }
+        runs[i] = Some((tx, te));
+    }
+    runs
+}
+
+/// Card tails ([`processor_tails`]) switched off for an A/B
+/// (`SWARMLLM_CARD_TAILS=0`), or by a test on its own thread
+/// (`without_card_tails`).
+fn card_tails_on() -> bool {
+    #[cfg(test)]
+    if TAILS_OFF_ON_THIS_THREAD.with(std::cell::Cell::get) {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_CARD_TAILS").map_or(true, |v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TAILS_OFF_ON_THIS_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Plans on this test's thread without card tails, as before #637's second
+/// debate: for a test of the cards' windows or the processor runs a tail
+/// would take the place of.
+#[cfg(test)]
+pub(in crate::model::auto_manage) fn without_card_tails() {
+    TAILS_OFF_ON_THIS_THREAD.with(|t| t.set(true));
+}
+
+/// The plan over `cards`: each machine's window and run, by position, or
+/// `None` where it is not planned. See the module's doc for the order and the
+/// rule.
+fn plan_runs(layers: u32, parts: &[Part], cards: &[Card], copies: u32) -> Vec<Option<Planned>> {
     let copies = copies.max(1);
     let end_weight = end_weight(parts, layers);
     // Layers on cards, and on any machine: a card weighs its windows by the
@@ -505,6 +696,8 @@ fn plan_card_ranges(
             })
             .then_with(|| cb.rank.cmp(&ca.rank))
     });
+    let tail_order = order.clone();
+    let mut tails: Option<Vec<Option<(u32, u32)>>> = None;
     let mut marked: Vec<Option<(u32, u32)>> = vec![None; cards.len()];
     for &i in &order {
         let c = &cards[i];
@@ -519,6 +712,18 @@ fn plan_card_ranges(
     }
     for i in order {
         let card = &cards[i];
+        // Every card planned: their machines' tails, before any processor.
+        if card.processor && tails.is_none() {
+            tails = Some(processor_tails(
+                layers,
+                parts,
+                cards,
+                &tail_order,
+                &runs,
+                &on_cards,
+                &mut on_any,
+            ));
+        }
         let is_settled = settled(card);
         let kept = (!is_settled).then(|| committed(card)).flatten();
         // A machine that does not place by the ranges is weighed only where
@@ -616,7 +821,26 @@ fn plan_card_ranges(
         }
         runs[i] = Some((x, e));
     }
-    runs
+    let tails = tails.unwrap_or_else(|| {
+        processor_tails(
+            layers,
+            parts,
+            cards,
+            &tail_order,
+            &runs,
+            &on_cards,
+            &mut on_any,
+        )
+    });
+    runs.iter()
+        .zip(&tails)
+        .map(|(&window, &tail)| {
+            window.map(|window| Planned {
+                window,
+                run: tail.unwrap_or(window),
+            })
+        })
+        .collect()
 }
 
 /// Card ranges switched off for an A/B (`SWARMLLM_CARD_RANGES=0`).
@@ -930,6 +1154,22 @@ impl AutoShardManager {
                 .map(|(&h, &f)| h || f)
                 .collect();
             let follows = node == local || state.peer_advertises_feature(&node, follows_bit);
+            // Only a processor whose speed the machine states: an unstated one
+            // is priced at the routers' guess, and a machine with a card states
+            // none where its models may not run beside the card (review
+            // 2026-12-21).
+            let tail = if processor
+                || !card_tails_on()
+                || !devices.processor_stated
+                || self.tail_passed_over(&manifest.id, &node)
+            {
+                0
+            } else {
+                tail_layers(ceiling, card_layers, devices.processor_us)
+            };
+            let had_tail = before
+                .as_ref()
+                .is_some_and(|p| p.windows.iter().any(|(n, _)| n == &node));
             cards.push(Card {
                 held,
                 fetching: fetching_here,
@@ -939,11 +1179,13 @@ impl AutoShardManager {
                     0
                 },
                 rank: rendezvous(&manifest.id, &node),
-                before: before.as_ref().and_then(|p| p.run_of(&node)),
+                before: before.as_ref().and_then(|p| p.window_of(&node)),
                 follows,
                 node,
                 layers: if processor { ceiling } else { card_layers },
                 processor,
+                tail,
+                had_tail,
                 has,
             });
         }
@@ -961,9 +1203,13 @@ impl AutoShardManager {
             .shed_target_replicas(&manifest.id, live.auto_manage.min_replicas, pool_size)
             .max(1);
         loop {
-            let runs = plan_card_ranges(layers, &parts, &cards, copies);
+            let planned = plan_runs(layers, &parts, &cards, copies);
+            let runs: Vec<Option<(u32, u32)>> =
+                planned.iter().map(|p| p.map(|p| p.window)).collect();
             // A planned machine lacking parts of its run keeps its place only
-            // while it fetches (`CARRIER_PATIENCE`), as a chain's does.
+            // while it fetches (`CARRIER_PATIENCE`), as a chain's does — its
+            // card's window, not the tail its processor carries past it: a
+            // tail the disk will not take never costs a card its run.
             let mut named = HashSet::new();
             let stalled = runs.iter().enumerate().find_map(|(i, run)| {
                 let (x, e) = (*run)?;
@@ -977,6 +1223,27 @@ impl AutoShardManager {
             });
             if let Some(i) = stalled {
                 cards.remove(i);
+                continue;
+            }
+            // A tail lacking parts keeps its layers only while its machine
+            // fetches them: lapsed, its machine is planned without one.
+            let mut tails_named = HashSet::new();
+            let tail_stalled = planned.iter().enumerate().find_map(|(i, p)| {
+                let p = (*p)?;
+                let card = &cards[i];
+                let tail_lacks = lacking_bytes(&parts, &card.has, p.run.0, p.run.1, layers)
+                    > lacking_bytes(&parts, &card.has, p.window.0, p.window.1, layers);
+                if !tail_lacks {
+                    return None;
+                }
+                tails_named.insert(card.node.clone());
+                (!self.tail_keeps_its_place(&manifest.id, card, &parts, p, layers)).then_some(i)
+            });
+            self.card_range_book
+                .tail_leases
+                .retain(|(model, node), _| model != &manifest.id || tails_named.contains(node));
+            if let Some(i) = tail_stalled {
+                cards[i].tail = 0;
                 continue;
             }
             // The guard above asks of the cards WEIGHED; a card weighed but
@@ -1014,10 +1281,18 @@ impl AutoShardManager {
                 }
             }
             return Some(CardRanges {
-                runs: runs
+                runs: planned
                     .iter()
                     .zip(&cards)
-                    .filter_map(|(run, card)| run.map(|r| (card.node.clone(), r)))
+                    .filter_map(|(p, card)| p.map(|p| (card.node.clone(), p.run)))
+                    .collect(),
+                windows: planned
+                    .iter()
+                    .zip(&cards)
+                    .filter_map(|(p, card)| {
+                        p.filter(|p| p.run != p.window)
+                            .map(|p| (card.node.clone(), p.window))
+                    })
                     .collect(),
                 // A processor machine planned no run is not weighed: its
                 // parts stay today's rules' to place, as before #532.
@@ -1041,6 +1316,71 @@ impl AutoShardManager {
                     .map(|(_, c)| c.node.clone())
                     .collect(),
             });
+        }
+    }
+
+    /// Does a machine's tail of `model` keep its layers? Its lease, apart from
+    /// its card's window's ([`Self::planned_card_keeps_its_place`]): renewed by
+    /// progress inside the tail, waiting while the machine makes progress on
+    /// its other runs ([`run_lease`]). Lapsed, the machine is planned no tail
+    /// of the model for [`PASSED_OVER_FOR`] and the processor machines take
+    /// those layers again (review 2026-12-21: a tail its machine never fetches
+    /// held them from every processor for good). Prior art: Ceph marks an OSD
+    /// out only past `mon_osd_down_out_interval`, as `run_lease` waits.
+    fn tail_keeps_its_place(
+        &self,
+        model: &ModelId,
+        card: &Card,
+        parts: &[Part],
+        planned: Planned,
+        layers: u32,
+    ) -> bool {
+        let book = &self.card_range_book;
+        let key = (model.clone(), card.node.clone());
+        let now = Instant::now();
+        let ((x, e), (wx, we)) = (planned.run, planned.window);
+        let held_layers = layers_held(parts, &card.held, x, e)
+            .saturating_sub(layers_held(parts, &card.held, wx, we));
+        let fetching = parts.iter().zip(&card.fetching).any(|(p, &f)| {
+            let serves =
+                |a, b| crate::inference::split::part_serves_layers((p.start, p.end), a, b, layers);
+            f && serves(x, e) && !serves(wx, we)
+        });
+        let lease = book.tail_leases.get(&key).map(|l| *l);
+        let busy_at = book.busy.get(&card.node).map(|t| *t);
+        let (lapsed, renewed) = run_lease(lease, held_layers, fetching, busy_at, now);
+        if let Some(renewed) = renewed {
+            book.tail_leases.insert(key.clone(), renewed);
+            if lease.is_some() {
+                book.busy.insert(card.node.clone(), now);
+            }
+        }
+        if lapsed {
+            tracing::info!(
+                model = %model,
+                machine = %card.node,
+                "DIAG: a card machine planned to carry layers on its processor has fetched none \
+                 of them — planning the card ranges without its tail for a while (#637)"
+            );
+            book.tail_leases.remove(&key);
+            book.tail_passed_over_until
+                .insert(key, now + PASSED_OVER_FOR);
+        }
+        !lapsed
+    }
+
+    /// Is `node` planned no tail of `model` because its tail's lease lapsed?
+    fn tail_passed_over(&self, model: &ModelId, node: &NodeId) -> bool {
+        let key = (model.clone(), node.clone());
+        let book = &self.card_range_book;
+        let until = book.tail_passed_over_until.get(&key).map(|u| *u);
+        match until {
+            Some(until) if Instant::now() < until => true,
+            Some(_) => {
+                book.tail_passed_over_until.remove(&key);
+                false
+            }
+            None => false,
         }
     }
 
@@ -1271,6 +1611,8 @@ mod tests {
             before: None,
             follows: true,
             processor: false,
+            tail: 0,
+            had_tail: false,
         }
     }
 
@@ -1312,6 +1654,121 @@ mod tests {
         let wide = card(1, 24, &[]);
         let runs = plan_card_ranges(32, &parts(), &[roomy, wide], 1);
         assert_eq!(runs, vec![Some((24, 32)), Some((0, 24))]);
+    }
+
+    /// #637 (second design debate, 2026-12-21): a card machine's run
+    /// continues onto its own processor over the layers no card is planned on
+    /// — the 35B's field case, where AU's card held `[1,23)`, this laptop's
+    /// card a few layers past it, and the rest went to processors in Italy.
+    /// Its tail stops at the next card's run, and the processor machines take
+    /// only what neither holds.
+    #[test]
+    fn a_card_machines_run_continues_onto_its_own_processor_where_no_card_is() {
+        let au = Card {
+            tail: 16,
+            ..card(4, 16, &[0, 1, 2, 3])
+        };
+        let th = card(1, 4, &[5]);
+        let mac = processor(10, 16, &[]);
+        let win = processor(11, 8, &[]);
+        let runs = plan_card_ranges(32, &parts(), &[au, th.clone(), mac.clone(), win.clone()], 2);
+        assert_eq!(
+            runs[0],
+            Some((0, 20)),
+            "AU's processor carries [16,20), up to the Thai card's run"
+        );
+        assert_eq!(runs[1], Some((20, 24)), "the Thai card keeps its run");
+        assert!(
+            runs[2..].iter().flatten().all(|&(x, _)| x >= 24),
+            "the processors take only the layers neither holds: {runs:?}"
+        );
+        // Control: planned by its card alone, AU leaves [16,20) to a processor.
+        let runs = plan_card_ranges(32, &parts(), &[card(4, 16, &[0, 1, 2, 3]), th, mac, win], 2);
+        assert_eq!(runs[0], Some((0, 16)));
+        assert!(
+            runs[2..].iter().flatten().any(|&(x, e)| x <= 16 && 20 <= e),
+            "{runs:?}"
+        );
+    }
+
+    /// A tail gives way to a card: a card planned over the layers a tail
+    /// could take is planned there, and the tail stops short of it. And one
+    /// tail a layer: the second card's tail does not take the layers the
+    /// first's carries.
+    #[test]
+    fn a_tail_gives_way_to_a_card_and_takes_no_layer_another_tail_carries() {
+        // A card with no run yet lands on the layers the tails would take.
+        let first = Card {
+            tail: 32,
+            ..card(4, 8, &[0, 1])
+        };
+        let newcomer = card(2, 8, &[]);
+        let runs = plan_card_ranges(32, &parts(), &[first.clone(), newcomer], 1);
+        let (nx, ne) = runs[1].expect("the new card is planned");
+        let (fx, fe) = runs[0].expect("the first card is planned");
+        assert!(fe <= nx || ne <= fx, "no tail over a card's run: {runs:?}");
+        // Two cards with tails, one gap between them: carried once.
+        let second = Card {
+            tail: 32,
+            ..card(3, 8, &[6, 7])
+        };
+        let runs = plan_card_ranges(32, &parts(), &[first, second], 1);
+        let (a, b) = (runs[0].unwrap(), runs[1].unwrap());
+        assert!(a.1 <= b.0 || b.1 <= a.0, "the tails overlap: {runs:?}");
+        assert_eq!(
+            (a.1 - a.0) + (b.1 - b.0),
+            32,
+            "between them they carry the gap, once: {runs:?}"
+        );
+    }
+
+    /// A tail stays with the machine that carried it (review 2026-12-21):
+    /// fetched, its parts lengthen that machine's held run, which the plan's
+    /// own order sorts LATER — the card on the gap's other side would take it,
+    /// the first give its copy back, and the gap move again. The card at
+    /// `[0,8)` carried `[8,24)` last plan and holds half of it; the card at
+    /// `[24,32)` ranks above it. Control: with no tail last plan, rank decides.
+    #[test]
+    fn a_tail_stays_with_the_machine_that_carried_it() {
+        let carried = Card {
+            tail: 32,
+            had_tail: true,
+            ..card(4, 8, &[0, 1, 2, 3])
+        };
+        let above = Card {
+            tail: 32,
+            ..card(5, 8, &[6, 7])
+        };
+        let runs = plan_card_ranges(32, &parts(), &[carried.clone(), above.clone()], 1);
+        assert_eq!(runs, vec![Some((0, 24)), Some((24, 32))]);
+        let runs = plan_card_ranges(
+            32,
+            &parts(),
+            &[
+                Card {
+                    had_tail: false,
+                    ..carried
+                },
+                above,
+            ],
+            1,
+        );
+        assert_eq!(runs[1], Some((8, 32)), "control: rank decides: {runs:?}");
+    }
+
+    /// A tail is the processor's room past the card, priced: a processor
+    /// reading a mixture of experts' layer in 1.5 ms carries all 20 the
+    /// 35B's ceiling leaves; a laptop's at 15 ms a dense layer carries two.
+    #[test]
+    fn a_tail_is_what_the_processor_reads_within_its_budget() {
+        assert_eq!(super::tail_layers(40, 20, 1_500), 20);
+        assert_eq!(super::tail_layers(64, 21, 15_000), 2);
+        assert_eq!(
+            super::tail_layers(20, 20, 1_000),
+            0,
+            "no room past the card"
+        );
+        assert_eq!(super::tail_layers(40, 20, 0), 20, "a price of 0 is no cap");
     }
 
     /// The replica target is the cards' (pre-release review, 2026-12-01): at
@@ -1537,6 +1994,8 @@ mod tests {
                 before: None,
                 follows: true,
                 processor: false,
+                tail: 0,
+                had_tail: false,
             }
         };
         let here = card(1, 22, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 30, 31]);
@@ -1605,6 +2064,8 @@ mod tests {
                 before: None,
                 follows: true,
                 processor,
+                tail: 0,
+                had_tail: false,
             }
         };
         let all: Vec<u32> = (0..32).collect();
@@ -1757,6 +2218,20 @@ mod manager_tests {
                 run.sort_unstable();
                 run
             })
+        }
+
+        /// This node's card's window, computed afresh: its run less the
+        /// layers its processor carries past it (`processor_tails`).
+        fn window(&self) -> Option<Vec<u32>> {
+            self.manager.forget_card_ranges();
+            let manifest = self.state.model_registry.get_manifest(&self.mid).unwrap();
+            let window = self
+                .manager
+                .card_ranges(&manifest)?
+                .window_of(&self.local())?;
+            let mut parts = super::super::near_chain::parts_touching(&manifest, window);
+            parts.sort_unstable();
+            Some(parts)
         }
 
         fn sheds(&self, index: u32, holders: &[NodeId]) -> bool {
@@ -2091,6 +2566,44 @@ mod manager_tests {
             .models_served = Some(vec![entry]);
     }
 
+    /// #637 (second debate) through the planner's own reading of a machine: a
+    /// card whose processor reads a layer fast enough and whose memory runs
+    /// past its card is planned its card's window AND the layers no card
+    /// holds beside it, fetches them, and prune keeps them as its run.
+    #[test]
+    fn a_card_machines_tail_is_planned_fetched_and_kept() {
+        let f = fleet();
+        f.state.region_demand.clear();
+        let now = chrono::Utc::now().timestamp();
+        whole_holder_says(&f, now - 30 * 86_400, now - 86_400);
+        let run = f
+            .run()
+            .expect("served yesterday: this card is planned its run");
+        let window = f.window().expect("…and its card a window");
+        assert_eq!(window.len(), 3, "a 12-layer card: {window:?}");
+        assert!(
+            run.len() > window.len() && window.iter().all(|p| run.contains(p)),
+            "its processor carries parts past its card's window: {window:?} → {run:?}"
+        );
+        assert!(
+            run.windows(2).all(|w| w[1] == w[0] + 1),
+            "one contiguous run: {run:?}"
+        );
+        let tail_part = *run.iter().find(|p| !window.contains(p)).unwrap();
+        assert_eq!(
+            f.manager.card_range_copy(&f.part(tail_part)),
+            CardRangeCopy::InThisRun,
+            "prune keeps what the plan fetches"
+        );
+        // A tail whose lease lapsed (it fetched nothing): planned without one
+        // for a while, its layers left to the processor machines.
+        f.manager.card_range_book.tail_passed_over_until.insert(
+            (f.mid.clone(), f.local()),
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+        );
+        assert_eq!(f.run(), Some(window), "a lapsed tail is not planned");
+    }
+
     /// #506 for a model NOBODY asks for now (user, 2026-11-30: "pickup popular
     /// models swarmwide not just ones they are requested for"): the cards
     /// split it where the swarm served it within the quiet window, or where
@@ -2107,7 +2620,8 @@ mod manager_tests {
         let run = f
             .run()
             .expect("served yesterday: this card is planned its run");
-        assert_eq!(run.len(), 3, "{run:?}");
+        let window = f.window().expect("…and its card a window");
+        assert_eq!(window.len(), 3, "{window:?}");
         // A peer placing by the ranges only for what is asked for keeps no run
         // of this model: its copy is never counted as the keeper of ours.
         let mut held = run.clone();
@@ -2156,7 +2670,7 @@ mod manager_tests {
             },
         ));
         assert!(
-            f.run().is_some_and(|run| run.len() == 3),
+            f.window().is_some_and(|window| window.len() == 3),
             "people run it outside the swarm: planned"
         );
         whole_holder_says(&f, now - 30 * DAY, 0);
@@ -2316,7 +2830,7 @@ mod manager_tests {
         };
         local_storage_says(&f, full);
         assert!(
-            f.run().is_some_and(|run| run.len() == 3),
+            f.window().is_some_and(|window| window.len() == 3),
             "asked for: planned in the room it would give back"
         );
         f.state.region_demand.clear();
@@ -2335,7 +2849,7 @@ mod manager_tests {
             },
         );
         assert!(
-            f.run().is_some_and(|run| run.len() == 3),
+            f.window().is_some_and(|window| window.len() == 3),
             "2 GB free under its limit: planned its 1.5 GB run"
         );
     }
@@ -2347,6 +2861,7 @@ mod manager_tests {
     #[test]
     fn a_processor_only_machine_is_planned_the_run_the_cards_leave_short() {
         let f = fleet();
+        super::without_card_tails();
         let mut own = (*f.state.local_capability.load_full().unwrap()).clone();
         own.gpu = None;
         f.state.local_capability.store(Some(Arc::new(own)));
@@ -2366,6 +2881,7 @@ mod manager_tests {
     #[test]
     fn a_processor_with_no_room_lately_is_planned_no_run() {
         let f = fleet();
+        super::without_card_tails();
         let stating = |budget_mb: u64, stood_mb: u64| {
             let mut own = (*f.state.local_capability.load_full().unwrap()).clone();
             own.gpu = None;

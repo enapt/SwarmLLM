@@ -622,7 +622,12 @@ pub(super) struct Devices {
     /// One layer a token on its card, µs.
     card_us: u64,
     /// One layer a token on its processor, µs.
-    processor_us: u64,
+    pub(super) processor_us: u64,
+    /// It states its processor's speed: `processor_us` was measured, not the
+    /// routers' price for a speed nobody stated (`UNKNOWN_COMPUTE_MS`). A
+    /// machine with a card states one only where its models may run beside
+    /// the card (`node_machine_room_beside_card_mb`).
+    pub(super) processor_stated: bool,
 }
 
 impl Devices {
@@ -655,6 +660,7 @@ impl Devices {
                 card: None,
                 card_us: processor_us,
                 processor_us,
+                processor_stated: c.est_tokens_per_sec_7b > 0.0,
             };
         }
         let card = c
@@ -674,6 +680,7 @@ impl Devices {
             card: Some(card.unwrap_or(0)),
             card_us: us(c.est_tokens_per_sec_7b),
             processor_us: us(c.processor_tokens_per_sec_7b.unwrap_or(0.0)),
+            processor_stated: c.processor_tokens_per_sec_7b.is_some_and(|s| s > 0.0),
         }
     }
 }
@@ -3721,7 +3728,8 @@ mod tests {
             "control: running it whole is cheaper than any chain"
         );
         // With no chain, the card ranges place this node's card (#506): its
-        // one run, and nothing else of the model.
+        // one run — its card's window and, its processor fast, the layers no
+        // card holds beside it (#637) — and nothing else of the model.
         s.manager.forget_card_ranges();
         let mut run: Vec<u32> = s
             .manager
@@ -3730,9 +3738,36 @@ mod tests {
             .into_iter()
             .collect();
         run.sort_unstable();
-        assert!(run.len() <= 3, "a 12-layer card: {run:?}");
+        assert!(
+            !run.is_empty() && run.windows(2).all(|w| w[1] == w[0] + 1),
+            "one contiguous run: {run:?}"
+        );
         s.manager.forget_card_ranges();
         assert_eq!(s.offered(), run);
+    }
+
+    /// A processor beside a card is "stated" only where the machine states
+    /// its speed (`processor_tokens_per_sec_7b`): one it does not state is
+    /// priced at the routers' guess, and carries no card tail
+    /// (`card_ranges::processor_tails`, review 2026-12-21).
+    #[test]
+    fn a_processor_beside_a_card_is_stated_only_where_its_speed_is() {
+        let devices = |speed: Option<f32>| {
+            let mut c = capability(None, 100_000);
+            c.gpu = Some(crate::types::GpuInfo {
+                name: "card".to_string(),
+                vram_total_mb: ceiling_for(12),
+                vram_available_mb: ceiling_for(12),
+                compute_capability: None,
+                memory_bandwidth_gbps: 0.0,
+            });
+            c.est_tokens_per_sec_7b = 56.0;
+            c.processor_tokens_per_sec_7b = speed;
+            super::Devices::of(&c, 32, Some(CURVE), 1.0)
+        };
+        assert!(devices(Some(20.0)).processor_stated);
+        assert!(!devices(None).processor_stated);
+        assert!(!devices(Some(0.0)).processor_stated);
     }
 
     /// A card's run is sized by what its models may hold of it

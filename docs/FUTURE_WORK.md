@@ -615,6 +615,34 @@ cluster's makeup needs `CARRIER_PATIENCE`-like patience); near hops are still pr
 (#560). Prior art: Petals `block_selection.py` (one contiguous span per server, incumbency), Parallax
 (consecutive ranges), CRUSH (placement by failure domain: here a cluster is the domain cover is counted
 in). Debate run `wf_290ccf2b-07c` (journal in the session's workflow transcripts).
+**Read 2026-12-21, and a second debate on what the cluster count leaves out.** On v0.3.356 the 35B answered
+at 0.65 tok/s (40 tokens in 61.8 s) over Proxmox `[0,1)` → AU `[1,23)` → IT Mac `[23,36)` → IT Windows
+`[36,40)`; the plan from Proxmox all morning was AU's card `3-23`, this laptop's card `28-30`, processors for
+the rest. AU's own processor is never planned: a card machine is sized by `card_layers` alone, though AU has
+47 GB of RAM free and advertises no RAM budget (so it counts at its full ceiling, `coverage.rs` 275-316) —
+and on 11-20 the same machine holding the 35B whole ran it for a TH asker at 33.9-37.4 tok/s. The cluster
+count does not fix this today: the cards in reach hold ~31 of 40 layers, so the cluster grows to the whole
+fleet and the far processors stay in it. **Verdict** (debate `wf_aea3e85a-666`, Fable + Opus drafts, Opus
+judge): after the cards loop, a card machine's run may continue contiguously onto its OWN processor over
+layers no card holds (`on_cards == 0`), at most `ceiling − card_layers`, counted in `on_any` never
+`on_cards` (a new card still sees those layers short); each short span goes to whichever is cheaper by
+`near_chain::Devices` — the card machine's processor (`tail × processor_us`) or a processor-only machine
+(`span × processor_us` plus the crossing it adds); never a processor run over layers a card holds; a
+planned tail is kept (as `before`/`committed` keep runs) until a card has held its layers past the
+conversation gap, or one card coming and going sheds and refetches ~9 GB. Expected (ESTIMATE): 35B prose
+11-17, code 26-39 tok/s for a TH asker; the 27B stays card-memory-bound (~7 prose, 15-17 code), whatever
+the rule. Risks: AU would hold ~37 of 40 layers while cards are few (dissolves as cards arrive);
+`held_in_runs` must count only parts a tail HOLDS, or another holder's copy goes while the tail still
+fetches. Open question before code: does verifying k drafted tokens multiply a MoE processor's expert
+reads (the 11-20 figure is a hand-off, not a split)? **Built 2026-12-21 (the tail; the cluster count stays
+open)**: `card_ranges::processor_tails` between the cards and the processor machines, `Card::tail` from
+`tail_layers` (room past the card, capped at what its processor reads in `TAIL_BUDGET_US` = 40 ms a token —
+the per-span comparison with processor machines reduced to a fixed budget, since every planner must compute
+alike from advertised figures; a tail's incumbency, `Card::had_tail`, and its own lease, `tail_keeps_its_place`,
+from the review the same day). A/B
+`SWARMLLM_CARD_TAILS=0`. Field read owed after the next release: AU's run of the 35B past `[1,23)`
+(`DIAG: card ranges planned`, `(card x-y)`), the Italian processors planned none of it, and the 35B's tok/s
+for a Thai asker against 0.65.
 
 #### #639 — A new conversation sharing a long opening re-reads it on a Qwen 3.5 split; each turn copies the whole prompt again
 `P2` · prompt cache / agents · **OPEN (residual)** — 2026-12-19
