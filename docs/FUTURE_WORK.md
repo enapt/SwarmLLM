@@ -50,17 +50,19 @@ entry closes on a confirming read; a closed one (#644, #647, #652) is reopened o
 - From .356, read 12-21 and confirmed: #647/#652 ("this reply's checks crossed at 5 bits"), #639 (1)
   (`resumed_from=1984` at a second conversation's opening), #644 (`resumed_from=2048`). Owed after the next release:
   #642's rounds to Australia while it serves parts (uploads yield), and the 10 s QUIC lines on a bad hour.
-- Older, still unread: #618 (the Mac's first parts list after its restart), #620, #541 (a
+- Older, still unread: #618 (the Mac's first parts list after its restart), #541 (a
   sibling beside a hand-off), #490, #453 (a widening gate arm), #557 (the Intel Mac `765dcbaf`, offline since 12-07).
-  Read 12-21: #452 (a) on another node (its body), #550's carrier delivered (its body), #572 closed.
+  Read 12-21: #452 (a) on another node (its body), #550's carrier delivered (its body), #572 closed, #620 (a third
+  loop shape, fixed as #660). Owed after the next release too: #660, #637's tail, #656, #658.
 
 **1. Split speed of the models between** (the aim):
 1. **#642** — far split rounds queued behind part uploads (measured 12-21; on main: uploads yield to a reply, answers
    sized by their delay): the field read after the next release; loss only if a bad hour's QUIC lines show it.
 2. **#428 → #437, #436, #435** — a block drafter at the split's far end, 4-5 tokens a round trip on every popular
    model: stage 2's all-card chain once the US card is not held for heat.
-3. **#637** — holdings fragment across far machines (design chosen 12-19): check its premise on the fleet first
-   (AU's disk was full; nobody has asked the 35B since 12-17).
+3. **#637** — holdings fragment across far machines: premise read 12-21 (the 35B at 0.65 tok/s over four machines,
+   AU's 47 GB unplanned); a card machine's processor now carries the layers no card holds beside its run (on main):
+   field read after the release. The cluster count stays open.
 4. **#577** — the 70B's first plan leaves a slice loaded that every later plan needs: field check of (a), then (b).
 5. **#657** — the 27B's head sat on no card in the plan, so this node's run read 8 of its 21 layers on the
    processor (~100-150 ms of a 464 ms round, measured 12-21). The plan's end is weighed on main: field read after the
@@ -1651,6 +1653,14 @@ counted at once: `pressure_urgent=true` from 05:20:28) put it over. **Built**: `
 window's 0.8 alike. Test `a_run_part_is_fetched_only_a_band_below_where_prune_lets_it_go` (red with
 `SWARMLLM_FETCH_HEADROOM=0`, the A/B). Prior art: the kubelet's image GC (frees from 85% down to 80%), kswapd's low/high
 watermarks.
+
+**Field read 2026-12-21 (Proxmox's journal, 12-19 → 12-21 07:53Z): 37 parts given back over the target and fetched
+again, three shapes.** 8 are the pressure-line loop above on v0.3.353 (the 27B's parts 30 and 31, 12-19 02:56-13:38Z,
+fetched back `asks_room=Some(Placed)`), none after 13:38Z that day. 27 are Gemma 4 26B's six parts given back the
+minute this laptop reconnected and fetched again just past `HOLDER_MAY_RETURN_WITHIN` after it left (12-20 14:53Z →
+12-21 02:11Z): a third shape, fixed as #660. 2 are gpt-oss-20b's parts 11 and 12, given back at 03:23-03:29Z on 12-20
+(`holders=3 target=2`) — the second Proxmox became the 35B's carrier — and fetched back for the card plan
+(`Placed`) 14-24 min later: a plan that moved once, not repeated. Field check after the next release: none of the three.
 
 #### #619 — A downloaded part's chunk is written to disk on the network loop
 `P3` · network / latency · **BUILT on main 2026-12-17** (the write moved to the blocking pool), **log-write residual BUILT 2026-12-18** — field check: no `reply:ShardData` stall line, and no off-processor no-fault stall on an arm that opens no file, on Proxmox or this node over the first week of the release that carries both; `DIAG: a log line waited` lines in their place · related: #314, gotcha #11, #1329
