@@ -2661,6 +2661,7 @@ mod fetch_what_prune_keeps {
                     &mid,
                     &[local.clone(), id.clone()],
                     &local,
+                    &Default::default(),
                 )
             });
         let a = above.next().expect("a node ranked above this one");
@@ -2670,6 +2671,7 @@ mod fetch_what_prune_keeps {
                 &mid,
                 &[local.clone(), a.clone(), b.clone()],
                 &local,
+                &Default::default(),
             ),
             "two holders ranked above this one: it is not among the two kept"
         );
@@ -2867,6 +2869,7 @@ mod fetch_what_prune_keeps {
                     &ModelId(name.clone()),
                     &[local.clone(), above[0].clone(), above[1].clone()],
                     &local,
+                    &Default::default(),
                 )
             })
             .expect("a model both other computers are ranked above this one for");
@@ -2892,6 +2895,59 @@ mod fetch_what_prune_keeps {
             "its last part here went: remembered as given back"
         );
         assert!(record(&only_here).is_some_and(|r| r.gave_back_unused == 0));
+    }
+
+    /// A cooled model's copy on a CARD stays though two processors rank above
+    /// it by the hash (#638, 2026-12-19: the Australian 3060 gave back the
+    /// 35B-A3B run its card had been planned while processors kept theirs).
+    /// The hash's two keep theirs too, so a computer of an older release,
+    /// ranking by the hash alone, still finds its two kept.
+    #[tokio::test]
+    async fn a_cooled_models_copy_on_a_card_stays_beside_the_hashs_two() {
+        use crate::model::auto_manage::coverage::keeps_a_cooled_copy;
+        use crate::model::auto_manage::unused::Verdict;
+        let (state, manager) = manager_with(Config::default());
+        let local = state.identity.node_id().clone();
+        let above = [NodeId([10; 32]), NodeId([11; 32])];
+        let three = [local.clone(), above[0].clone(), above[1].clone()];
+        let name = (0..256)
+            .map(|i| format!("card-{i}-q4"))
+            .find(|name| {
+                !keeps_a_cooled_copy(&ModelId(name.clone()), &three, &local, &Default::default())
+            })
+            .expect("a model both processors are ranked above this one for");
+        let mid = model_nobody_runs(&state, &manager, &name, 3);
+        close_peer_holding(&state, 10, &mid, 0);
+        close_peer_holding(&state, 11, &mid, 0);
+        swarm_says(&state, &[]);
+        assert_eq!(manager.unused_verdict(&mid, 0.0), Verdict::Cooled);
+        // This computer runs its models on a card; the two above it do not.
+        let mut own = super::super::test_support::capability(None, 100_000);
+        own.gpu = Some(crate::types::GpuInfo {
+            name: "card".to_string(),
+            vram_total_mb: 12_288,
+            vram_available_mb: 12_288,
+            compute_capability: None,
+            memory_bandwidth_gbps: 0.0,
+        });
+        own.ram_model_budget_mb = None;
+        state.local_capability.store(Some(Arc::new(own)));
+        let cards = manager.on_cards(&three);
+        assert!(
+            keeps_a_cooled_copy(&mid, &three, &local, &cards),
+            "the card keeps its copy"
+        );
+        for processor in &above {
+            assert!(
+                keeps_a_cooled_copy(&mid, &three, processor, &cards),
+                "and the hash's two keep theirs"
+            );
+        }
+        manager.evaluate_and_prune().await;
+        let held = crate::model::shard::model_dir(&state.config.node.data_dir, &mid.0)
+            .join(crate::model::shard::shard_filename(0))
+            .exists();
+        assert!(held, "prune keeps the card's copy of the quiet model");
     }
 
     /// The cards plan no run of a popular model this computer has held quiet
@@ -2945,6 +3001,7 @@ mod fetch_what_prune_keeps {
                 &ModelId(name.into()),
                 &pair,
                 &local,
+                &Default::default(),
             )
         };
         let first_name = (0..256)
@@ -3073,7 +3130,12 @@ mod fetch_what_prune_keeps {
             (0u32..)
                 .map(|i| NodeId(*blake3::hash(&i.to_le_bytes()).as_bytes()))
                 .find(|id| {
-                    keeps_the_first_cooled_copy(&mid, &[local.clone(), id.clone()], &local) != above
+                    keeps_the_first_cooled_copy(
+                        &mid,
+                        &[local.clone(), id.clone()],
+                        &local,
+                        &Default::default(),
+                    ) != above
                 })
                 .unwrap()
         };

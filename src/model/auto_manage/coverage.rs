@@ -136,6 +136,17 @@ impl AutoShardManager {
         })
     }
 
+    /// Which of `holders` run models on a card ([`OnCards`], #638): each by
+    /// what it advertises (`NodeCapability::models_run_on_card`), this node by
+    /// its own last broadcast, so every computer ranks a cooled part's holders
+    /// alike. A holder not heard from is read as no card.
+    pub(in crate::model::auto_manage) fn on_cards(&self, holders: &[NodeId]) -> OnCards {
+        OnCards::of(holders, |node| {
+            self.advertised(node, |c| c.models_run_on_card())
+                .unwrap_or(false)
+        })
+    }
+
     /// The model's processor admission curve, `(fixed_mb, per_layer_mb)`, the
     /// same one every node's admission computes from the header (#230).
     fn carry_curve(&self, model_id: &ModelId) -> Option<(u64, u64)> {
@@ -1329,8 +1340,19 @@ pub(super) const COOLED_COPIES: usize = 2;
 /// holders — which see themselves — never do. A view stale by a gossip round
 /// (a holder above it gone, unannounced) is the case the second copy and the
 /// execution's re-check of the live holders cover.
-pub(super) fn keeps_a_cooled_copy(model: &ModelId, holders: &[NodeId], node: &NodeId) -> bool {
-    holders_ranked_above(model, holders, node) < COOLED_COPIES
+///
+/// And where some of the holders run models on a card ([`OnCards`], #638),
+/// the first [`COOLED_COPIES`] with cards ranked before processors keep
+/// theirs TOO: the card keeps the run that made the model fast.
+pub(super) fn keeps_a_cooled_copy(
+    model: &ModelId,
+    holders: &[NodeId],
+    node: &NodeId,
+    on_cards: &OnCards,
+) -> bool {
+    holders_ranked_above(model, holders, node, None) < COOLED_COPIES
+        || on_cards.ranks_cards_first()
+            && holders_ranked_above(model, holders, node, Some(on_cards)) < COOLED_COPIES
 }
 
 /// Does `node` keep the FIRST of a cooled part's copies — no holder it sees
@@ -1341,12 +1363,84 @@ pub(super) fn keeps_a_cooled_copy(model: &ModelId, holders: &[NodeId], node: &No
 /// holders it sees, so the one ranked first among them all always keeps its
 /// copy; a stale view only keeps more (HDFS deletes a block's excess replicas
 /// down to its minimum, never the last).
+///
+/// Of both orders ([`keeps_a_cooled_copy`], #638): the first by the hash and
+/// the first with cards ranked before processors each keep it.
 pub(super) fn keeps_the_first_cooled_copy(
     model: &ModelId,
     holders: &[NodeId],
     node: &NodeId,
+    on_cards: &OnCards,
 ) -> bool {
-    holders_ranked_above(model, holders, node) == 0
+    holders_ranked_above(model, holders, node, None) == 0
+        || on_cards.ranks_cards_first()
+            && holders_ranked_above(model, holders, node, Some(on_cards)) == 0
+}
+
+/// Which of a cooled part's holders run models on a card, as every computer
+/// reads it from what each advertises (`NodeCapability::models_run_on_card`,
+/// #638) — a REQUIRED argument of [`keeps_a_cooled_copy`] and
+/// [`keeps_the_first_cooled_copy`], built only by
+/// `AutoShardManager::on_cards`.
+///
+/// Why: ranked by the hash alone, a quiet model kept its two copies on
+/// processors as readily as on the card whose run had made it fast. On
+/// 2026-12-19 the Australian 3060 gave back the 35B-A3B run every node's card
+/// plan had given it while two Italian processors, a US one and a nearby one
+/// kept theirs, and the next request ran the processor zigzag. A cooled part
+/// now ALSO keeps its first two holders with cards ranked first, beside the
+/// hash's two: a holder keeps its copy where either order keeps it. Both
+/// orders, never the card order alone, because a computer of an older release
+/// ranks by the hash only; were this one to rank by cards alone, a card ranked
+/// first here and a processor ranked first there could BOTH give theirs back.
+/// Kept by both, nothing the hash order keeps is ever given back, so any mix
+/// of releases keeps at least the hash's two. Raft changes its membership the
+/// same way (joint consensus: during the change a decision needs both the old
+/// and the new configuration); HDFS chooses which excess replica to delete by
+/// policy (`BlockPlacementPolicy::chooseReplicasToDelete`), never at random.
+/// What it costs: up to two more copies of a quiet part, where its cards are
+/// not among the hash's two, until a room ask takes them. A/B
+/// `SWARMLLM_COOLED_CARDS_FIRST=0`.
+#[derive(Debug, Clone, Default)]
+pub(in crate::model::auto_manage) struct OnCards(HashSet<NodeId>);
+
+impl OnCards {
+    /// The `holders` `runs_on_card` says run models on a card — none with
+    /// `SWARMLLM_COOLED_CARDS_FIRST=0`.
+    pub(in crate::model::auto_manage) fn of(
+        holders: &[NodeId],
+        runs_on_card: impl Fn(&NodeId) -> bool,
+    ) -> Self {
+        if !cooled_cards_first() {
+            return Self::default();
+        }
+        Self(
+            holders
+                .iter()
+                .filter(|n| runs_on_card(n))
+                .cloned()
+                .collect(),
+        )
+    }
+
+    /// Does the card order rank anyone first — is any holder on a card?
+    fn ranks_cards_first(&self) -> bool {
+        !self.0.is_empty()
+    }
+
+    fn on_card(&self, node: &NodeId) -> bool {
+        self.0.contains(node)
+    }
+}
+
+/// A cooled part keeps its cards' copies too (#638), unless
+/// `SWARMLLM_COOLED_CARDS_FIRST=0`.
+fn cooled_cards_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("SWARMLLM_COOLED_CARDS_FIRST")
+            .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+    })
 }
 
 /// The bytes of holes in models people run outside the swarm one computer
@@ -1398,12 +1492,24 @@ impl HoleRepairs {
     }
 }
 
-/// How many distinct `holders` rank above `node` for `model` ([`rendezvous`]).
-fn holders_ranked_above(model: &ModelId, holders: &[NodeId], node: &NodeId) -> usize {
-    let weight = rendezvous(model, node);
+/// How many distinct `holders` rank above `node` for `model` ([`rendezvous`]),
+/// with the holders on a card first where `cards_first` names them (#638).
+fn holders_ranked_above(
+    model: &ModelId,
+    holders: &[NodeId],
+    node: &NodeId,
+    cards_first: Option<&OnCards>,
+) -> usize {
+    let key = |n: &NodeId| {
+        (
+            cards_first.is_some_and(|c| c.on_card(n)),
+            rendezvous(model, n),
+        )
+    };
+    let weight = key(node);
     let mut above: Vec<&NodeId> = holders
         .iter()
-        .filter(|h| *h != node && rendezvous(model, h) > weight)
+        .filter(|h| *h != node && key(h) > weight)
         .collect();
     above.sort_by_key(|n| n.0);
     above.dedup();
@@ -1501,17 +1607,18 @@ mod tests {
     #[test]
     fn a_cooled_model_keeps_two_whole_copies_on_the_same_holders() {
         let model = ModelId("cooled-14b-q4".into());
+        let none = super::OnCards::default();
         let holders: Vec<NodeId> = (0u8..12).map(|b| NodeId([b; 32])).collect();
         let keepers: Vec<NodeId> = holders
             .iter()
-            .filter(|n| super::keeps_a_cooled_copy(&model, &holders, n))
+            .filter(|n| super::keeps_a_cooled_copy(&model, &holders, n, &none))
             .cloned()
             .collect();
         assert_eq!(keepers.len(), super::COOLED_COPIES, "exactly two keep");
         let mut reversed = holders.clone();
         reversed.reverse();
         for keeper in &keepers {
-            assert!(super::keeps_a_cooled_copy(&model, &reversed, keeper));
+            assert!(super::keeps_a_cooled_copy(&model, &reversed, keeper, &none));
         }
         // The rank room is made by is the model's too (#506): its 24 parts'
         // first two holders are the same two computers, never scattered.
@@ -1545,20 +1652,80 @@ mod tests {
         assert_eq!(
             others
                 .iter()
-                .filter(|n| super::keeps_a_cooled_copy(&model, &others, n))
+                .filter(|n| super::keeps_a_cooled_copy(&model, &others, n, &none))
                 .count(),
             2
         );
         let pair = [holders[3].clone(), holders[5].clone()];
         assert!(
             pair.iter()
-                .all(|n| super::keeps_a_cooled_copy(&model, &pair, n)),
+                .all(|n| super::keeps_a_cooled_copy(&model, &pair, n, &none)),
             "two holders both keep"
         );
         assert!(
-            super::keeps_a_cooled_copy(&model, &[], &holders[3]),
+            super::keeps_a_cooled_copy(&model, &[], &holders[3], &none),
             "a holder that sees no other keeps"
         );
+    }
+
+    /// A cooled part keeps its cards' first two copies BESIDE the hash's two
+    /// (#638): every holder the hash keeps still keeps, so a computer of an
+    /// older release ranking by the hash alone finds its two kept whatever
+    /// this one decides; a card outside the hash's two keeps too, and the
+    /// first by either order keeps through a room ask.
+    #[test]
+    fn a_cooled_part_keeps_its_cards_copies_beside_the_hashs_two() {
+        let model = ModelId("cooled-35b-q4".into());
+        let holders: Vec<NodeId> = (0u8..8).map(|b| NodeId([b; 32])).collect();
+        let none = super::OnCards::default();
+        let keepers = |cards: &super::OnCards| -> Vec<NodeId> {
+            holders
+                .iter()
+                .filter(|n| super::keeps_a_cooled_copy(&model, &holders, n, cards))
+                .cloned()
+                .collect()
+        };
+        let by_hash = keepers(&none);
+        assert_eq!(by_hash.len(), 2);
+        let first_by_hash = holders
+            .iter()
+            .find(|n| super::keeps_the_first_cooled_copy(&model, &holders, n, &none))
+            .expect("one first")
+            .clone();
+        let rest: Vec<NodeId> = holders
+            .iter()
+            .filter(|n| !by_hash.contains(n))
+            .cloned()
+            .collect();
+        // One card, outside the hash's two: it keeps, and so do they.
+        let card = rest[0].clone();
+        let one = super::OnCards::of(&holders, |n| *n == card);
+        let kept = keepers(&one);
+        assert!(kept.contains(&card), "the card keeps its copy: {kept:?}");
+        assert!(
+            by_hash.iter().all(|n| kept.contains(n)),
+            "the hash's two keep"
+        );
+        assert_eq!(kept.len(), 3, "and nobody else");
+        let firsts: Vec<&NodeId> = holders
+            .iter()
+            .filter(|n| super::keeps_the_first_cooled_copy(&model, &holders, n, &one))
+            .collect();
+        assert_eq!(firsts, {
+            let mut f = vec![&first_by_hash, &card];
+            f.sort_by_key(|n| holders.iter().position(|h| h == *n));
+            f
+        });
+        // Three cards outside the hash's two: two of them keep, by the hash
+        // among the cards.
+        let three: Vec<NodeId> = rest[..3].to_vec();
+        let cards = super::OnCards::of(&holders, |n| three.contains(n));
+        let kept = keepers(&cards);
+        assert_eq!(kept.len(), 4, "{kept:?}");
+        assert_eq!(kept.iter().filter(|n| three.contains(n)).count(), 2);
+        // Every holder on a card: the orders are one, two keep.
+        let all = super::OnCards::of(&holders, |_| true);
+        assert_eq!(keepers(&all), by_hash);
     }
 
     /// The report's shape: a 32-layer model in four 8-layer parts, held whole by

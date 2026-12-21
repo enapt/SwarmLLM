@@ -72,7 +72,7 @@ entry closes on a confirming read; a closed one (#644, #647, #652) is reopened o
 shared runs (needs exact shared-run accounting), #609 processor attention at depth, #606's ARM residual, #10, #337.
 
 **3. Placement that lets the models between run:** #506 (rebalance a settled run), #540 (regional chains; waits on
-storage room), #638, #633.
+storage room), #638 (its residual: a card takes a quiet model's run back), #633.
 
 **4. First hour:** #517 (a new computer's first parts come from one peer), #516, #578 (the dashboard's logs).
 
@@ -709,7 +709,20 @@ end save is one whole copy beside it; sharing its runs needs the byte accounting
 entries share once (memory `issue367e_plan_1129.md` § 2).
 
 #### #638 — A cooled model keeps its two copies by hash, so the card's run is the one given back
-`P2` · placement · **OPEN** — 2026-12-19
+`P2` · placement · **PARTIAL** — 2026-12-19 · which copies stay built 2026-12-21 (on main, not in a release yet)
+
+**Built 2026-12-21: a cooled part keeps its cards' copies too.** Beside the hash's two, the first two of the part's
+holders with CARDS ranked first keep theirs (`coverage::OnCards`, built only by `AutoShardManager::on_cards` from
+`NodeCapability::models_run_on_card`, a REQUIRED argument of `keeps_a_cooled_copy` / `keeps_the_first_cooled_copy`).
+A holder keeps where EITHER order keeps it, so nothing the hash keeps is ever given back. That makes it safe beside
+older releases without the feature bit this entry weighed (one is left): Raft's joint consensus, both configurations
+during a change. Cost: up to two more copies of a quiet part. A/B `SWARMLLM_COOLED_CARDS_FIRST=0`. Tests
+`a_cooled_part_keeps_its_cards_copies_beside_the_hashs_two`, `a_cooled_models_copy_on_a_card_stays_beside_the_hashs_two`
+(red without it). Evidence: `docs/invariants/memory.md` § the use rule (**Beside the hash's two**). **Residual**: (a)
+the card cannot take a cooled model's run BACK until it is asked again (`wanted_on_cards` vetoed by AU's own
+give-back record while the other nodes keep planning it; only the lease lapse corrects them, below); (b) once every
+computer runs it, the hash arm may go (safe: both rules keep the cards' two). Field read: a quiet model's parts
+on a card stay past the quiet window (`DIAG` prune `kept: … cooled`), the processors' extra copies go.
 
 Found checking #637 on the live network (2026-12-19, every node on .354). AU's card (RTX 3060) had been
 planned the base Qwen3.6-35B-A3B run `[16,36)`/`[13,33)` by every node's card ranges (#506), yet AU gave

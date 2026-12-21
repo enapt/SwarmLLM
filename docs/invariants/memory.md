@@ -1756,7 +1756,26 @@ parts. it needs to be smart".
    (`coverage::keeps_a_cooled_copy`, rendezvous by the model, not by the part (`coverage::RankBy`) —
    a model three computers hold whole keeps two whole copies on two of them, never its parts
    scattered over three; a holder gives back only once two holders it ranks above itself hold the
-   part, so the first two, which see fewer above them, never do). The download pass asks the same
+   part, so the first two, which see fewer above them, never do). **Beside the hash's two, the first two
+   with CARDS ranked first keep theirs too (#638, 2026-12-21)**: `coverage::OnCards`, built only by
+   `AutoShardManager::on_cards` from what each holder advertises (`NodeCapability::models_run_on_card`,
+   this node by its own last broadcast), is a REQUIRED argument of `keeps_a_cooled_copy` and
+   `keeps_the_first_cooled_copy`, and a holder keeps where EITHER order keeps it (the first likewise).
+   Why: ranked by the hash alone, a quiet model kept its copies on processors as readily as on the
+   card whose run made it fast. On 12-19 the Australian 3060 gave back the 35B-A3B run every node's
+   card plan gave it while two Italian processors, a US one and a nearby one kept theirs, and the next
+   request would have run the processor zigzag. Why BOTH orders and not the card order alone: a
+   computer of an older release ranks by the hash only, and a card ranked first by one computer
+   beside a processor ranked first by another could both give their copies back. Kept by both, nothing the
+   hash keeps is ever given back, so any mix of releases keeps at least the hash's two. No feature
+   bit is spent (one is left). Narrowing to the card order alone later is safe too, since both rules keep the
+   cards' two. Cost: up to two more copies of a quiet part where its cards are outside the hash's two,
+   until a room ask takes the second. Prior art: Raft's joint consensus (during a membership change a
+   decision needs both the old and the new configuration); HDFS chooses which excess replica to
+   delete by policy (`BlockPlacementPolicy::chooseReplicasToDelete`). Tests
+   `a_cooled_part_keeps_its_cards_copies_beside_the_hashs_two`,
+   `a_cooled_models_copy_on_a_card_stays_beside_the_hashs_two` (prune keeps the card's copy, red
+   without the card order). A/B `SWARMLLM_COOLED_CARDS_FIRST=0`. The download pass asks the same
    (`cooled_copy_kept_because`: a part not held here is never fetched). The FIRST of the two stays
    for the week whatever room is asked (`coverage::keeps_the_first_cooled_copy`,
    `KEPT_AS_THE_FIRST_COOLED_COPY`, re-checked at execution against the live holders — pre-release

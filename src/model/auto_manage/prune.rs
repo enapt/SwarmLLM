@@ -919,8 +919,12 @@ impl AutoShardManager {
                 // arrived — are asked of it as of a model nobody runs: the two
                 // copies are what the swarm keeps.
                 let cooled_copy = cooled.then(|| {
-                    if super::coverage::keeps_a_cooled_copy(&manifest.id, &holders, &local_node_id)
-                    {
+                    if super::coverage::keeps_a_cooled_copy(
+                        &manifest.id,
+                        &holders,
+                        &local_node_id,
+                        &self.on_cards(&holders),
+                    ) {
                         CooledCopy::Kept { quiet_since }
                     } else {
                         CooledCopy::Extra
@@ -1403,6 +1407,7 @@ impl AutoShardManager {
                     &candidate.model_id,
                     &current_holder_ids,
                     &local_node_id,
+                    &self.on_cards(&current_holder_ids),
                 ),
                 // ...and never once this holder has become the first of them
                 // (the one above it gone since the scan).
@@ -1412,6 +1417,7 @@ impl AutoShardManager {
                             &candidate.model_id,
                             &current_holder_ids,
                             &local_node_id,
+                            &self.on_cards(&current_holder_ids),
                         )
                 }
                 // Past the ceiling: only while this computer is still over it,
@@ -2997,6 +3003,7 @@ impl AutoShardManager {
                 &shard_id.model_id,
                 holders,
                 self.shared_state.identity.node_id(),
+                &self.on_cards(holders),
             ) {
                 return Some(KEPT_AS_THE_FIRST_COOLED_COPY);
             }
@@ -3043,7 +3050,12 @@ impl AutoShardManager {
         // fetching, read as the day's allowance reads it
         // (`coverage::nobody_else_holds_or_fetches`) — never by connections.
         let the_parts_one_copy = if state.model_registry.shard_holders(shard_id).contains(local) {
-            super::coverage::keeps_the_first_cooled_copy(&shard_id.model_id, holders, local)
+            super::coverage::keeps_the_first_cooled_copy(
+                &shard_id.model_id,
+                holders,
+                local,
+                &self.on_cards(holders),
+            )
         } else {
             self.nobody_else_holds_or_fetches(shard_id, local)
         };
@@ -3085,7 +3097,12 @@ impl AutoShardManager {
             .model_registry
             .shard_holders(shard_id)
             .contains(local)
-            && super::coverage::keeps_a_cooled_copy(&shard_id.model_id, holders, local)
+            && super::coverage::keeps_a_cooled_copy(
+                &shard_id.model_id,
+                holders,
+                local,
+                &self.on_cards(holders),
+            )
     }
 
     /// Would prune shed `candidate` again once it had landed — counted among
