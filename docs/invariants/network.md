@@ -8773,8 +8773,12 @@ the swarm, the parts the origin serves now (`download::newcomers_part_from_the_o
 libtorrent's `initial_picker_threshold`); and the canonical pass runs 15 s after the start and every 20 s while the
 computer is short, two uploads a pass, the reference models first (`canonical::pass_gap`, `models_to_settle`;
 `SWARMLLM_SHORT_CANONICAL_PASS=0`), each upload it settles waking the download pass; and that pass, notified while the
-computer has neither held nor in flight the parts it needs, runs at once instead of owing a pass at the 60 s cooldown's
-end (`AutoShardManager::short_of_the_swarm_passes_now`, `SWARMLLM_NEWCOMER_PASS_NOW=0`).
+computer has neither held nor in flight the parts it needs, waits a 10 s cooldown instead of 60
+(`AutoShardManager::notify_cooldown`, `paced_as_a_newcomer`, `SWARMLLM_NEWCOMER_PASS_NOW=0`). **Both short paces end
+15 minutes after the start** (`NEWCOMER_PACE_FOR`, `canonical::SHORT_PACE_FOR`): the first version let a notified pass
+skip the cooldown outright, and the pre-release review found a computer that stays short for a reason no pass changes
+(a metered connection, a disk under its reserve, every part in backoff) would then run a pass ~2 s after every notify,
+up to ~30 a minute in a busy swarm.
 **Measured** (`~/swarmllm-gate/n1221/firsthour/` A/B on one dev binary, the real swarm, a fresh install each run, the
 reference model asked every 10 s; off = all four switches): first reply **97 s** and **72 s** on, **304 s** off
 (16:21-16:32Z). On: the reference model's upload settled at ~17 s, the pass at ~44 s took one of its parts and one other

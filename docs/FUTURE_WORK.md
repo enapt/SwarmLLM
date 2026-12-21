@@ -4832,7 +4832,8 @@ from HuggingFace lands in ~7 s: its first pass (~16 s) found every upload unsett
 ADVERTISING room whose uploads stepped aside for replies (#642) — unfinished after 160 s. Now, while a computer is
 short: only a MEASURED holder is weighed against the origin (`most_upload_to_spare_kbps`), the parts the origin
 serves now are taken first (`download::newcomers_part_from_the_origin`, BitTorrent's "random first piece"), uploads
-settle from 15 s every 20 s, the reference models first, and a notified pass skips the cooldown. A/B
+settle from 15 s every 20 s, the reference models first, and a notified pass waits 10 s instead of 60 — both short
+paces only in the first 15 minutes. A/B
 `SWARMLLM_NEWCOMER_TRUSTS_ADVERTISED=1`, `…_FIRST_PARTS_FAST=0`, `…_SHORT_CANONICAL_PASS=0`, `…_NEWCOMER_PASS_NOW=0`.
 Measured on the real swarm (one binary, a fresh install each run): first reply **97 s / 72 s** against **304 s** with
 all four off. The pass ~5 s after the reference upload settled still skipped it as untrusted until the watcher's first

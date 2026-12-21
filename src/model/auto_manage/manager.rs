@@ -73,28 +73,53 @@ fn owe_a_pass(owed: &mut Option<tokio::time::Instant>, at: tokio::time::Instant)
     *owed = Some(owed.map_or(at, |o| o.min(at)));
 }
 
-/// `SWARMLLM_NEWCOMER_PASS_NOW=0` holds a computer short of the parts it needs
-/// to use the swarm to the cooldown like any other (the A/B, 2026-12-21).
+/// `SWARMLLM_NEWCOMER_PASS_NOW=0` paces a computer short of the parts it needs
+/// to use the swarm like any other (the A/B, 2026-12-21).
 fn newcomer_passes_now() -> bool {
     std::env::var("SWARMLLM_NEWCOMER_PASS_NOW").as_deref() != Ok("0")
 }
 
+/// A newcomer's notify cooldown ([`AutoShardManager::notify_cooldown`]).
+const NEWCOMER_NOTIFY_COOLDOWN: Duration = Duration::from_secs(10);
+/// How long after the start a computer short of the swarm is paced as a
+/// newcomer ([`AutoShardManager::paced_as_a_newcomer`]).
+const NEWCOMER_PACE_FOR: Duration = Duration::from_secs(15 * 60);
+
 impl AutoShardManager {
-    /// Whether a notify runs the pass now whatever the cooldown says, because
-    /// this computer has neither held nor in flight the parts it needs to use
-    /// the swarm (`parts_short_of_using_the_swarm` counts parts in flight, so
-    /// it ends the moment they are asked for).
-    fn short_of_the_swarm_passes_now(&self) -> bool {
-        newcomer_passes_now() && self.shared_state.parts_short_of_using_the_swarm() > 0
+    /// Whether this computer is paced as a newcomer: it has neither held nor in
+    /// flight the parts it needs to use the swarm (`parts_short_of_using_the_swarm`
+    /// counts parts in flight, so it ends the moment they are asked for), in
+    /// its first [`NEWCOMER_PACE_FOR`]. Bounded in time because a computer can
+    /// stay short for reasons a pass cannot change — a metered connection, a
+    /// disk under its reserve, every part in backoff — and each notify would
+    /// then run a pass (pre-release review, 2026-12-21). Prior art: a
+    /// Kubernetes startup probe polls faster only inside its startup window;
+    /// client-go's workqueue bounds an item's retries however often it fails.
+    fn paced_as_a_newcomer(&self) -> bool {
+        newcomer_passes_now()
+            && self.born.elapsed() < NEWCOMER_PACE_FOR
+            && self.shared_state.parts_short_of_using_the_swarm() > 0
+    }
+
+    /// One notify-driven pass a this-long: [`NEWCOMER_NOTIFY_COOLDOWN`] for a
+    /// newcomer, whose first pass finds nothing until a model is trusted and its
+    /// upload settled — the 60 s cooldown then held its next pass to ~80 s
+    /// (2026-12-21) — [`AUTO_MANAGE_NOTIFY_COOLDOWN_SECS`] otherwise.
+    fn notify_cooldown(&self) -> Duration {
+        if self.paced_as_a_newcomer() {
+            NEWCOMER_NOTIFY_COOLDOWN
+        } else {
+            Duration::from_secs(AUTO_MANAGE_NOTIFY_COOLDOWN_SECS)
+        }
     }
 
     /// How long a notified pass waits for gossip to settle first: the short
-    /// [`OWNER_PART_SETTLE`] while the owner waits on a part (#602) or while
-    /// this computer is short of the swarm (the news it waits on is the trust
-    /// or the upload that lets it fetch: a fresh install's pass came 15 s after
-    /// either, 2026-12-21); otherwise long enough for peers to announce theirs.
+    /// [`OWNER_PART_SETTLE`] while the owner waits on a part (#602) or for a
+    /// newcomer (the news it waits on is the trust or the upload that lets it
+    /// fetch: a fresh install's pass came 15 s after either, 2026-12-21);
+    /// otherwise long enough for peers to announce theirs.
     fn notify_settle(&self) -> Duration {
-        if self.owner_waits_on_a_part() || self.short_of_the_swarm_passes_now() {
+        if self.owner_waits_on_a_part() || self.paced_as_a_newcomer() {
             OWNER_PART_SETTLE
         } else {
             Duration::from_secs(AUTO_MANAGE_NOTIFY_SETTLE_SECS)
@@ -309,6 +334,9 @@ pub struct AutoShardManager {
     pub(super) shared_state: Arc<SharedState>,
     pub(super) network_tx: mpsc::Sender<NetworkCommand>,
     shutdown_rx: watch::Receiver<bool>,
+    /// When this manager was made — the daemon's start, for the newcomer's
+    /// pace ([`Self::paced_as_a_newcomer`]).
+    born: std::time::Instant,
     /// Notify trigger -- woken when new HF sources or manifests arrive from peers.
     notify: Arc<tokio::sync::Notify>,
     /// Semaphore to limit concurrent shard downloads.
@@ -666,6 +694,7 @@ impl AutoShardManager {
             swarm_card_mb: std::sync::atomic::AtomicU64::new(0),
             card_pool_peak: std::sync::Mutex::new(None),
             hole_repairs: Default::default(),
+            born: std::time::Instant::now(),
         }
     }
 
@@ -859,13 +888,13 @@ impl AutoShardManager {
         let mut idle_unload_check = tokio::time::interval(super::prune::IDLE_UNLOAD_CHECK_EVERY);
         idle_unload_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        // Cooldown: minimum time between evaluations triggered by notify.
-        // `None` until the first one, so the first notify after launch isn't
-        // throttled. This used to back-date an `Instant` by two cooldowns, which
-        // panics on Windows when the machine has been up for less than that —
-        // an `Instant` there is time since boot — and a panic in this task
-        // shuts the daemon down, so a node started at login could die at startup.
-        let notify_cooldown = Duration::from_secs(AUTO_MANAGE_NOTIFY_COOLDOWN_SECS);
+        // Cooldown: minimum time between evaluations triggered by notify
+        // (`notify_cooldown`). `None` until the first one, so the first notify
+        // after launch isn't throttled. This used to back-date an `Instant` by
+        // two cooldowns, which panics on Windows when the machine has been up
+        // for less than that — an `Instant` there is time since boot — and a
+        // panic in this task shuts the daemon down, so a node started at login
+        // could die at startup.
         let mut last_notify_eval: Option<std::time::Instant> = None;
         // A pass the cooldown or the peer warm-up held back, run when it ends
         // ([`NotifyVerdict`], #600). `None` when nothing is owed.
@@ -1023,18 +1052,11 @@ impl AutoShardManager {
                             "AutoShardManager: a part the owner waits on has landed — the next pass runs now (#602)"
                         );
                     }
-                    // And while this computer has neither held nor in flight
-                    // the parts it needs to use the swarm: the pass that found
-                    // nothing to fetch at the start held the next back 60 s, the
-                    // settled upload or the first part that ends that waiting
-                    // included (2026-12-21: a fresh install's second pass came
-                    // at ~80 s). The shortfall counts parts in flight, so this
-                    // ends the moment they are asked for.
-                    let short = self.short_of_the_swarm_passes_now();
+                    // A newcomer's cooldown is short (`notify_cooldown`).
                     if let NotifyVerdict::OweIn(left) = notify_verdict(
                         last_notify_eval.map(|t| t.elapsed()),
-                        notify_cooldown,
-                        has_p2p_failures || owner_waits || short,
+                        self.notify_cooldown(),
+                        has_p2p_failures || owner_waits,
                     ) {
                         let kept = owed_passes_kept();
                         if kept {
@@ -3895,16 +3917,28 @@ mod newcomer_pass_tests {
     /// fetch had settled at ~37 s); one that shares, or has them in flight,
     /// waits the cooldown out.
     #[test]
-    fn a_computer_short_of_the_swarm_is_not_held_to_the_cooldown() {
+    fn a_computer_short_of_the_swarm_is_paced_faster_in_its_first_minutes() {
         use crate::daemon::state::swarm_use::PARTS_TO_USE_THE_SWARM;
-        let (state, manager) = newcomer_with_config(Config::default());
-        assert!(manager.short_of_the_swarm_passes_now());
-        assert_eq!(manager.notify_settle(), super::OWNER_PART_SETTLE);
-        state.announces_parts_for_the_swarm_use_gate(PARTS_TO_USE_THE_SWARM);
-        assert!(!manager.short_of_the_swarm_passes_now(), "it shares");
-        assert_eq!(
-            manager.notify_settle(),
-            std::time::Duration::from_secs(super::AUTO_MANAGE_NOTIFY_SETTLE_SECS)
+        use std::time::Duration;
+        let (state, mut manager) = newcomer_with_config(Config::default());
+        let usual = (
+            Duration::from_secs(super::AUTO_MANAGE_NOTIFY_COOLDOWN_SECS),
+            Duration::from_secs(super::AUTO_MANAGE_NOTIFY_SETTLE_SECS),
         );
+        let paced = |m: &super::AutoShardManager| (m.notify_cooldown(), m.notify_settle());
+        assert_eq!(
+            paced(&manager),
+            (super::NEWCOMER_NOTIFY_COOLDOWN, super::OWNER_PART_SETTLE)
+        );
+        // Still short a quarter of an hour on: something a pass cannot change
+        // holds it there, and it is paced as any computer is.
+        if let Some(earlier) = std::time::Instant::now().checked_sub(super::NEWCOMER_PACE_FOR) {
+            let born = manager.born;
+            manager.born = earlier;
+            assert_eq!(paced(&manager), usual, "past its first minutes");
+            manager.born = born;
+        }
+        state.announces_parts_for_the_swarm_use_gate(PARTS_TO_USE_THE_SWARM);
+        assert_eq!(paced(&manager), usual, "it shares");
     }
 }

@@ -171,7 +171,8 @@ pub async fn run(
     network_tx: mpsc::Sender<NetworkCommand>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let mut next = tokio::time::Instant::now() + pass_gap(&state, true).0;
+    STARTED.get_or_init(std::time::Instant::now);
+    let mut next = tokio::time::Instant::now() + pace(&state, true).0;
     let mut checked = CheckedParts::default();
     loop {
         tokio::select! {
@@ -182,19 +183,39 @@ pub async fn run(
             }
             _ = tokio::time::sleep_until(next) => {
                 pass(&state, &network_tx, &mut checked).await;
-                next = tokio::time::Instant::now() + pass_gap(&state, false).0;
+                next = tokio::time::Instant::now() + pace(&state, false).0;
             }
         }
     }
 }
 
+/// How long after the start a computer short of the swarm keeps the short
+/// pace ([`pass_gap`]): one that stays short past it does so for a reason a
+/// pass cannot change (a metered connection, a disk under its reserve), and
+/// is paced like any other (pre-release review, 2026-12-21).
+const SHORT_PACE_FOR: Duration = Duration::from_secs(15 * 60);
+
+/// When this task started ([`run`]); a test reads it as just now.
+static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// [`pass_gap`] at this task's age.
+fn pace(state: &SharedState, first: bool) -> (Duration, usize) {
+    pass_gap(
+        state,
+        first,
+        STARTED.get_or_init(std::time::Instant::now).elapsed(),
+    )
+}
+
 /// How long until the next pass (the first, after the start, when `first`),
-/// and how many uploads it asks HuggingFace about: sooner and fewer while this
-/// computer is short of the parts it needs to use the swarm
-/// ([`SHORT_PASS_EVERY`]), which a part landing ends. A/B
-/// `SWARMLLM_SHORT_CANONICAL_PASS=0`: every pass at the fixed pace.
-fn pass_gap(state: &SharedState, first: bool) -> (Duration, usize) {
-    let short = state.parts_short_of_using_the_swarm() > 0
+/// and how many uploads it asks HuggingFace about, `since_start` into this
+/// task's run: sooner and fewer while this computer is short of the parts it
+/// needs to use the swarm ([`SHORT_PASS_EVERY`]), which a part landing ends,
+/// in its first [`SHORT_PACE_FOR`]. A/B `SWARMLLM_SHORT_CANONICAL_PASS=0`:
+/// every pass at the fixed pace.
+fn pass_gap(state: &SharedState, first: bool, since_start: Duration) -> (Duration, usize) {
+    let short = since_start < SHORT_PACE_FOR
+        && state.parts_short_of_using_the_swarm() > 0
         && std::env::var("SWARMLLM_SHORT_CANONICAL_PASS").as_deref() != Ok("0");
     match (short, first) {
         (true, true) => (SHORT_FIRST_PASS_AFTER, RESOLVES_PER_PASS_SHORT),
@@ -335,7 +356,7 @@ async fn pass_inner(
     let models = models_to_settle(state);
     if origin == Origin::Ask {
         let mut asked = 0usize;
-        let most = pass_gap(state, false).1;
+        let most = pace(state, false).1;
         for model in &models {
             if asked >= most {
                 break;
@@ -525,7 +546,7 @@ async fn resolve(state: &Arc<SharedState>, model: &ModelId) -> Asked {
             // A computer short of the parts it needs to use the swarm can
             // fetch this model's now: the download pass is told at once rather
             // than at its next tick (2026-12-21, `pass_gap`).
-            if pass_gap(state, false).0 == SHORT_PASS_EVERY {
+            if pace(state, false).0 == SHORT_PASS_EVERY {
                 state.models.auto_manage_notify.notify_one();
             }
             Asked::Answered
@@ -2172,13 +2193,19 @@ mod tests {
             state.parts_short_of_using_the_swarm() > 0,
             "fixture: no part"
         );
+        let now = Duration::ZERO;
         assert_eq!(
-            pass_gap(&state, true),
+            pass_gap(&state, true, now),
             (SHORT_FIRST_PASS_AFTER, RESOLVES_PER_PASS_SHORT)
         );
         assert_eq!(
-            pass_gap(&state, false),
+            pass_gap(&state, false, now),
             (SHORT_PASS_EVERY, RESOLVES_PER_PASS_SHORT)
+        );
+        assert_eq!(
+            pass_gap(&state, false, SHORT_PACE_FOR),
+            (PASS_EVERY, RESOLVES_PER_PASS),
+            "still short a quarter of an hour on: the fixed pace"
         );
         let models = state.config.node.data_dir.join("models");
         for name in ["alpha-7b", "llama-3.2-3b-instruct-q4-k-m", "zeta-1b"] {
@@ -2192,7 +2219,7 @@ mod tests {
         );
         state.announces_parts_for_the_swarm_use_gate(2);
         assert_eq!(
-            pass_gap(&state, false),
+            pass_gap(&state, false, now),
             (PASS_EVERY, RESOLVES_PER_PASS),
             "a computer that shares: the fixed pace"
         );
