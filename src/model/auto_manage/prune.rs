@@ -1447,21 +1447,17 @@ impl AutoShardManager {
                         model_id: candidate.model_id.clone(),
                         index: candidate.shard_index,
                     }) == super::coverage::CardRangeCopy::Surplus
-                        || (current_holders > effective_target as usize
-                            && !self.kept_over_the_target_by_rank(
-                                &shard_id_check,
-                                &current_holder_ids,
-                                effective_target,
-                            ))
-                }
-                None => {
-                    current_holders > effective_target as usize
-                        && !self.kept_over_the_target_by_rank(
+                        || self.still_over_the_target(
                             &shard_id_check,
                             &current_holder_ids,
                             effective_target,
                         )
                 }
+                None => self.still_over_the_target(
+                    &shard_id_check,
+                    &current_holder_ids,
+                    effective_target,
+                ),
             };
             if !still_spare && (!candidate.nobody_runs || candidate.past_the_ceiling.is_some()) {
                 tracing::debug!(
@@ -2673,6 +2669,52 @@ impl AutoShardManager {
             )
     }
 
+    /// The holders a copy HELD here counts as over the target against: every
+    /// live holder but one back from an absence that has held the part again
+    /// for less than [`HOLDER_SETTLES_AFTER`]. Away past
+    /// `HOLDER_MAY_RETURN_WITHIN`, its part was copied again meanwhile; counted
+    /// at once on its return, that copy went straight back and was fetched
+    /// again at its next absence (Proxmox, 2026-12-20: six parts of Gemma 4 26B
+    /// twice in three hours as one holder came and went, ~3 GB each way). A
+    /// copy is still fetched at once — a returning holder counts as a copy for
+    /// that, as an away one does (#625). A part not held here (the download
+    /// pass asking) is counted with every live holder, as before. A/B
+    /// `SWARMLLM_SETTLED_HOLDERS=0` counts every live holder.
+    ///
+    /// [`HOLDER_SETTLES_AFTER`]: crate::model::registry::HOLDER_SETTLES_AFTER
+    fn holders_counted_over_the_target(
+        &self,
+        shard_id: &ShardId,
+        holders: &[NodeId],
+    ) -> Vec<NodeId> {
+        let registry = &self.shared_state.model_registry;
+        let me = self.shared_state.identity.node_id();
+        if !counts_settled_holders() || !registry.shard_holders(shard_id).contains(me) {
+            return holders.to_vec();
+        }
+        holders
+            .iter()
+            .filter(|h| {
+                *h == me
+                    || !registry.holder_just_returned(
+                        shard_id,
+                        h,
+                        crate::model::registry::HOLDER_SETTLES_AFTER,
+                    )
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// At the moment of giving a copy back: is this computer's copy of
+    /// `shard_id` still over `target`, counted as the scan counted it
+    /// ([`Self::holders_counted_over_the_target`]) and not kept by its rank?
+    fn still_over_the_target(&self, shard_id: &ShardId, holders: &[NodeId], target: u32) -> bool {
+        let counted = self.holders_counted_over_the_target(shard_id, holders);
+        counted.len() > target as usize
+            && !self.kept_over_the_target_by_rank(shard_id, &counted, target)
+    }
+
     /// [`Self::would_shed_copy`] with its reason: `None` sheds the copy,
     /// `Some(rule)` keeps it. The download pass logs the rule when it fetches
     /// a part (`would_shed_once_fetched`): the .232 gate's step 12t saw a part
@@ -2919,21 +2961,22 @@ impl AutoShardManager {
         // In auto mode, a shard over-replicated by ≥SATURATION_FACTOR_AUTO×
         // target bypasses the RELAXED nudge and uses the raw target — so a
         // node with zero local pressure still sheds once the swarm has plenty.
+        let counted = self.holders_counted_over_the_target(shard_id, holders);
         let kept_for_its_copies = if !sheds_at(
             target,
             pressure,
-            holders.len(),
+            counted.len(),
             live.node.contribution_auto,
             live.auto_manage.min_replicas,
         ) {
             Some(KEPT_FOR_ITS_COUNT)
         } else if self.kept_over_the_target_by_rank(
             shard_id,
-            holders,
+            &counted,
             effective_prune_target(
                 target,
                 pressure,
-                holders.len(),
+                counted.len(),
                 live.node.contribution_auto,
                 live.auto_manage.min_replicas,
             ),
@@ -3550,6 +3593,15 @@ pub(crate) fn effective_prune_target(
 fn sheds_over_the_target_by_rank() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SWARMLLM_SHED_BY_RANK").map_or(true, |v| v != "0"))
+}
+
+/// Does the over-target count wait for a returning holder to stay
+/// ([`AutoShardManager::holders_counted_over_the_target`])? Off
+/// (`SWARMLLM_SETTLED_HOLDERS=0`) every live holder counts at once, as before
+/// 2026-12-21.
+fn counts_settled_holders() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_SETTLED_HOLDERS").map_or(true, |v| v != "0"))
 }
 
 /// Is a part held by `holder_count` live nodes (this one among them) a copy

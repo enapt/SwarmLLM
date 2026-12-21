@@ -1445,6 +1445,20 @@ tests that assumed any holder over the target sheds now draw this node ranked be
 What a change must keep: every reading of "over the target, so shed" asks the rank, including the
 execution re-check, or the herd comes back through the path that skipped it.
 
+**A holder back from an absence counts over the target only once it has stayed (#660, 2026-12-21).**
+The download pass counts an away holder as a copy for `HOLDER_MAY_RETURN_WITHIN` (10 min, #625); past
+that the part is short and is copied again. When the away holder returned, the count read one over and
+the copy made in its absence went straight back — to be fetched again at the next absence. Proxmox did
+this to six parts of Gemma 4 26B twice in three hours on 2026-12-20 as this laptop came and went for
+builds (~3 GB each way a cycle). `ModelRegistry::holder_just_returned` (departures kept a day) and
+`HOLDER_SETTLES_AFTER` (1 h): `prune::holders_counted_over_the_target` leaves such a holder out of the
+over-target count of a copy HELD here, at the scan and the execution re-check (`still_over_the_target`).
+A holder that never left, or left before this node started, counts at once; a part not held here is
+counted as before, so the download pass never sees a copy prune would not. Prior art: Kubernetes' HPA
+adds replicas at once and removes them only after its stabilization window; BGP damps a route that keeps
+returning (RFC 2439). Test `a_copy_is_not_given_back_for_holders_that_have_just_returned` fails with
+`SWARMLLM_SETTLED_HOLDERS=0`.
+
 **The fetch half (2026-12-17 ~18:00Z): a part fetched from a peer says it is coming.** Each fetch
 that started the herd read `holders=1`. Other computers count a fetch under way as a holder on its
 way (`peer_shard_downloads`: the download pass's candidate count, the hole repair, card ranges and

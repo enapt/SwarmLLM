@@ -2218,6 +2218,70 @@ mod fetch_what_prune_keeps {
         );
     }
 
+    /// A holder back from an absence counts toward the copies OVER the
+    /// target only once it has stayed (`registry::HOLDER_SETTLES_AFTER`).
+    /// On 2026-12-20 the Proxmox node gave back six parts of Gemma 4 26B the
+    /// minute one holder reconnected and fetched them again at its next
+    /// absence, twice in three hours. Five holders against a target of three:
+    /// 9 and 10 have just come back from an absence, and this computer ranks
+    /// below all four others. Once they have stayed an hour, it goes.
+    #[tokio::test]
+    async fn a_copy_is_not_given_back_for_holders_that_have_just_returned() {
+        let (state, manager) = manager_ranked_below("busy-model", 1, &[7, 8, 9, 10]);
+        let mid = busy_model(&state, &manager, "busy-model");
+        for byte in [9, 10] {
+            close_peer_holding(&state, byte, &mid, 1);
+        }
+        let part = ShardId {
+            model_id: mid.clone(),
+            index: 1,
+        };
+        let local = state.identity.node_id().clone();
+        state
+            .model_registry
+            .record_shard_holder(part.clone(), local.clone());
+        write_sparse_shards(&state, &mid, [1], PART);
+        let path = crate::model::shard::model_dir(&state.config.node.data_dir, &mid.0)
+            .join(crate::model::shard::shard_filename(1));
+        // Landed two hours ago, past the protection of a part just arrived.
+        let two_hours = std::time::Duration::from_secs(7_200);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - two_hours)
+            .unwrap();
+        // 9 and 10 left and have just come back: a disconnect, then their
+        // parts lists again.
+        for byte in [9, 10] {
+            state
+                .model_registry
+                .remove_peer_from_all_shards(&NodeId([byte; 32]));
+            close_peer_holding(&state, byte, &mid, 1);
+        }
+        let holders: Vec<NodeId> = std::iter::once(local.clone())
+            .chain([7, 8, 9, 10].map(|byte| NodeId([byte; 32])))
+            .collect();
+        assert!(
+            !manager.would_shed_copy(&part, &holders, 0.1, &[]),
+            "9 and 10 have just come back: the three settled copies meet the target"
+        );
+        manager.evaluate_and_prune().await;
+        assert!(path.exists(), "…and prune keeps it");
+
+        for byte in [9, 10] {
+            state
+                .model_registry
+                .backdate_holder(&part, &NodeId([byte; 32]), two_hours);
+        }
+        assert!(
+            manager.would_shed_copy(&part, &holders, 0.1, &[]),
+            "control: once they have stayed, the copy is over the target"
+        );
+        manager.evaluate_and_prune().await;
+        assert!(!path.exists(), "control: and prune gives it back");
+    }
+
     /// **A part of a model this node holds whole** (field report 2026-10-16).
     /// Three computers held part 25 of a 30B, the target was two, and prune
     /// took it from the one holding all 34 parts — the hole turned a reply

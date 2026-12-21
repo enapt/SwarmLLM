@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #658**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #661**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -50,9 +50,9 @@ entry closes on a confirming read; a closed one (#644, #647, #652) is reopened o
 - From .356, read 12-21 and confirmed: #647/#652 ("this reply's checks crossed at 5 bits"), #639 (1)
   (`resumed_from=1984` at a second conversation's opening), #644 (`resumed_from=2048`). Owed after the next release:
   #642's rounds to Australia while it serves parts (uploads yield), and the 10 s QUIC lines on a bad hour.
-- Older, still unread: #618 (the Mac's first parts list after its restart), #620, #550 (a carrier elected), #541 (a
+- Older, still unread: #618 (the Mac's first parts list after its restart), #620, #541 (a
   sibling beside a hand-off), #490, #453 (a widening gate arm), #557 (the Intel Mac `765dcbaf`, offline since 12-07).
-  Read 12-21: #452 (a) on another node (its body), #572 closed.
+  Read 12-21: #452 (a) on another node (its body), #550's carrier delivered (its body), #572 closed.
 
 **1. Split speed of the models between** (the aim):
 1. **#642** — far split rounds queued behind part uploads (measured 12-21; on main: uploads yield to a reply, answers
@@ -1026,9 +1026,11 @@ ceiling is held to room had lately (v0.3.348; verified on the live node); card r
 rule; a carrier's part asks room as `RoomFor::Carried` and takes every copy the advertisement counted (12-18, built;
 release not stated). On the fleet no computer has free disk for the 70B (Australia and the Mac are full).
 
-**Next:** Once a release carries the 12-18 take, check the next carrier of a model short of holders delivers its plan
-("fetching parts of it to carry it" then its parts, no "made no progress") and that the 27B/35B elect a carrier (Swiss
-`b78f364b`, 13.9 GB budget, 5 TB room; Belgium `7c10`) and answer; also AU's 14B card run before/after.
+**Field read 2026-12-21** (the 12-18 take shipped in v0.3.354; Proxmox's journal 12-19 → 12-21): the Proxmox node,
+elected to carry the 35B-A3B, logged "fetching parts of it to carry it" (12-20 03:23:46Z), asked part 0 as
+`RoomFor::Carried` the same second, and holds it; no "made no progress" since .354 (the one line, 12-19 03:19Z, ran
+.353). The 35B answers (#572, closed). **Next:** AU's 14B card run before/after; the 27B needs no carrier (the TH and
+AU cards hold it).
 
 **Keep:**
 - A/B switches: `SWARMLLM_CARRY_BY_ROOM=0`, `SWARMLLM_CARRY_BY_GAIN=0`, `SWARMLLM_PLAN_BY_ROOM=0`,
@@ -5837,7 +5839,9 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-20/21** (#572, #616, #658, #641, #643, #644, #645, #646, #647, #648, #649, #650, #651, #652, #653, #654, #655)
+**Closed 2026-12-20/21** (#660, #572, #616, #658, #641, #643, #644, #645, #646, #647, #648, #649, #650, #651, #652, #653, #654, #655)
+- #660 — A copy made while a holder was away went straight back when it returned, and was fetched again at its next
+  absence — CLOSED 2026-12-21, the day it was found.
 - #658 — The first plan after a model's header was fetched spent up to 2 s re-reading it — CLOSED 2026-12-21, the day
   it was found.
 - #572 — A part held only by a computer without room to run it counted as covered — CONFIRMED in the field 2026-12-21

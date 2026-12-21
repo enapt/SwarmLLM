@@ -18097,7 +18097,25 @@ flicker, in bounded batches. Not local "I hold it" bias in the planner: nodes wo
 The § "Closed" of `FUTURE_WORK.md` as it stood on 2026-12-21, moved here word for word when it went back
 to one line an item. Grep `^- #NNN` for an entry.
 
-**Closed 2026-12-20/21** (#572, #616, #658, #641, #643, #644, #645, #646, #647, #648, #649, #650, #651, #652, #653, #654, #655)
+**Closed 2026-12-20/21** (#660, #572, #616, #658, #641, #643, #644, #645, #646, #647, #648, #649, #650, #651, #652, #653, #654, #655)
+- #660 — `P2` · storage, upload — **A copy made while a holder was away went straight back when it returned, and was
+  fetched again at its next absence — CLOSED 2026-12-21, the day it was found.** Proxmox's journal, 2026-12-20: this
+  laptop (holding Gemma 4 26B-A4B parts 0-6) reconnected at 14:52:39 and Proxmox gave back "over-replicated
+  holders=3 target=2" at 14:53:56; the laptop dropped at 15:42:28 for a build, and at 15:54:34 — 12 min later, just
+  past `HOLDER_MAY_RETURN_WITHIN` (10 min, #625) — Proxmox fetched the part again ("holders=1
+  asks_room=Some(Scarce)"). The laptop returned 16:07:44, Proxmox gave back at 16:08:44, fetched again ~17:15.
+  Six parts each way per cycle, ~3 GB, twice in three hours; 39 over-replicated give-backs on 12-20/21. Each pass
+  was right by its own count: away past the window, the part was short; back, it was over. **Built**: a holder back
+  from an absence (`ModelRegistry::holder_just_returned`, departures kept a day) counts toward the copies OVER the
+  target only after `HOLDER_SETTLES_AFTER` (1 h) — `prune::holders_counted_over_the_target`, asked by the scan and
+  the execution re-check (`still_over_the_target`) alike. A copy is still fetched at once; only the give-back waits,
+  and only of a copy held here (the download pass counts every live holder, as before, so the two passes never
+  disagree toward a fetch). Prior art: Kubernetes' HPA scales up at once and down only after a 300 s stabilization
+  window; BGP route-flap damping (RFC 2439) suppresses a route that keeps returning; Ceph waits
+  `mon_osd_down_out_interval` (600 s) before re-replicating — our 10 min is that half, this is the other. Test
+  `a_copy_is_not_given_back_for_holders_that_have_just_returned` fails with `SWARMLLM_SETTLED_HOLDERS=0`. Field read
+  owed after the next release: no "Pruning over-replicated" within an hour of the same holder's reconnect in
+  Proxmox's journal.
 - #658 — `P2` · first hour, request path — **The first plan after a model's header was fetched spent up to 2 s
   re-reading it — CLOSED 2026-12-21, the day it was found.** A 35B request on the live node planned in 4,988 ms: 3 s
   fetching the header (none was on this computer), then 2.0 s exactly between "Learned GGUF geometry" and its

@@ -39,6 +39,22 @@ pub(crate) const MOST_PARTS_A_HOLDER: usize = 4096;
 /// that held that piece has gone", with a hint that it may fix itself).
 pub(crate) const HOLDER_MAY_RETURN_WITHIN: Duration = Duration::from_secs(10 * 60);
 
+/// How long a holder back from an absence must have held a part here again
+/// before its copy counts toward the part's copies OVER the target — the count
+/// that makes a holder give its own copy back (`prune`'s over-target rule).
+/// Past [`HOLDER_MAY_RETURN_WITHIN`] away, the part was copied again meanwhile,
+/// and the returning holder counted at once made that copy go straight back,
+/// to be fetched again at its next absence: on 2026-12-20 the Proxmox node
+/// gave back and re-fetched six parts of Gemma 4 26B twice in three hours as
+/// one holder came and went (~3 GB each way). A copy is still added at once;
+/// one goes back only once the holder stays, as BGP damps a route that keeps
+/// returning (RFC 2439) and Kubernetes' autoscaler scales down only after its
+/// stabilization window.
+pub(crate) const HOLDER_SETTLES_AFTER: Duration = Duration::from_secs(60 * 60);
+
+/// How long [`ModelRegistry`] remembers that a holder left: a night away.
+pub(crate) const DEPARTURES_KEPT_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+
 pub(crate) const STALE_HOLDER_AFTER: Duration = Duration::from_secs(3 * 10 * 10 * 30);
 
 /// How long a holder's own retraction outranks a DHT provider record naming it.
@@ -264,6 +280,11 @@ pub struct ModelRegistry {
     /// Entries older than [`HOLDER_MAY_RETURN_WITHIN`] are swept at the next
     /// departure.
     holders_left: DashMap<ShardId, Vec<(NodeId, Instant)>>,
+    /// When each computer that held parts here last left
+    /// ([`Self::remove_peer_from_all_shards`]), kept [`DEPARTURES_KEPT_FOR`]:
+    /// a holder back from an absence must stay before its copies count over a
+    /// part's target ([`Self::holder_just_returned`]).
+    departures: DashMap<NodeId, Instant>,
     /// When this registry began hearing holders: this node's start.
     listening_since: Instant,
 }
@@ -287,6 +308,7 @@ impl ModelRegistry {
             stale_after: STALE_HOLDER_AFTER,
             local_node_id: None,
             holders_left: DashMap::new(),
+            departures: DashMap::new(),
             listening_since: Instant::now(),
         }
     }
@@ -312,6 +334,7 @@ impl ModelRegistry {
             stale_after: STALE_HOLDER_AFTER,
             local_node_id: Some(local_node_id),
             holders_left: DashMap::new(),
+            departures: DashMap::new(),
             listening_since: Instant::now(),
         }
     }
@@ -2221,6 +2244,9 @@ impl ModelRegistry {
     pub fn remove_peer_from_all_shards(&self, node_id: &NodeId) {
         if let Some((_, shards)) = self.node_shards.remove(node_id) {
             let now = Instant::now();
+            self.departures
+                .retain(|_, at| now.duration_since(*at) < DEPARTURES_KEPT_FOR);
+            self.departures.insert(node_id.clone(), now);
             self.holders_left.retain(|_, left| {
                 left.retain(|(_, at)| now.duration_since(*at) < HOLDER_MAY_RETURN_WITHIN);
                 !left.is_empty()
@@ -2232,6 +2258,42 @@ impl ModelRegistry {
                 let mut left = self.holders_left.entry(shard_id).or_default();
                 left.retain(|(n, _)| n != node_id);
                 left.push((node_id.clone(), now));
+            }
+        }
+    }
+
+    /// Did `node` come back from an absence and start holding `shard_id`
+    /// again less than `within` ago? Its record starts when it enters the list
+    /// and ends when it leaves (`remove_peer_from_all_shards`, which notes the
+    /// departure); a holder that never left here, or left before this node
+    /// started, has not "returned" ([`HOLDER_SETTLES_AFTER`]).
+    pub fn holder_just_returned(
+        &self,
+        shard_id: &ShardId,
+        node: &NodeId,
+        within: Duration,
+    ) -> bool {
+        let Some(left) = self.departures.get(node).map(|at| *at) else {
+            return false;
+        };
+        self.shard_holders
+            .get(shard_id)
+            .and_then(|holders| {
+                holders
+                    .get(node)
+                    .map(|rec| rec.since >= left && rec.since.elapsed() < within)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Test hook: date `node`'s record of `shard_id` as entered `ago` ago.
+    #[cfg(test)]
+    pub(crate) fn backdate_holder(&self, shard_id: &ShardId, node: &NodeId, ago: Duration) {
+        if let Some(mut holders) = self.shard_holders.get_mut(shard_id) {
+            if let Some(rec) = holders.get_mut(node) {
+                rec.since = Instant::now()
+                    .checked_sub(ago)
+                    .expect("a test backdates by less than the uptime");
             }
         }
     }

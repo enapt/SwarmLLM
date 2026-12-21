@@ -251,7 +251,7 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 
 **`AutoShardManager::would_shed_copy` is the one answer to "would prune shed this copy?"** — prune of what it holds, EVERY automatic fetch first (**`fetch_passes_over`**: selection, pending, asks, #533), asked `prune::FETCH_HEADROOM` above the landing pressure (#620; A/B `SWARMLLM_FETCH_HEADROOM=0`). Files follow DISK pressure, not the card's. Guards: `fetch_what_prune_keeps::*`, `coverage::tests::*`.
 
-- Which copies matter: `coverage.rs`, asked by both passes; prune sheds a HELD copy over `shed_target_replicas` by rank (`kept_over_the_target_by_rank`); fetches announce (`announce_part_progress`).
+- Which copies matter: `coverage.rs`, both passes; prune sheds a HELD copy over target by rank (`kept_over_the_target_by_rank`), counting a returning holder after `HOLDER_SETTLES_AFTER` (#660).
 - A room ask takes a copy only through **`prune::not_spare_for_room`** (`copy_floor`, `model_value`, rank); a PLACED copy only for a placed part worth MORE (#534), else steps aside 30 min (`note_placed_room_unmet`); a CARRIER's takes what the advertised room counts (`spare_in_the_advertisement`, #550).
 - **The limit is a ceiling** (`copies_past_the_ceiling`): all but the owner's choices and work in hand go, least used first (`ceiling_order`); a part's last copy (`keeps_the_parts_last_copy`) last, never if no origin or for the reserve.
 - `room_to_fetch_bytes` is the ONE disk reading a part is planned by (never `disk_available_mb`); `NodeCapability::storage` is built ONLY by `auto_manage::storage_room`.
