@@ -831,6 +831,14 @@ impl ShardStore {
 /// than that.
 pub const DERIVED_FILES_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
+/// How long the header of a model held in no part is kept past its last use
+/// (#659) — the one derived file a request reads before anything is held, and
+/// the one a plan needs: given back an hour after its write, the first ask
+/// after each restart waited 1-3 s to fetch it again. Prune measures the use
+/// (`prune::header_kept_by_use`) and gives it back first under urgent disk
+/// pressure; it is charged to the node's storage meanwhile, 1-25 MB a model.
+pub const HEADER_KEPT_AFTER_USE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
 /// Remove the derived files a model leaves behind once none of its parts are
 /// held any more, and report the bytes reclaimed.
 ///
@@ -875,11 +883,15 @@ pub const DERIVED_FILES_KEPT_FOR: std::time::Duration = std::time::Duration::fro
 /// a writer creates objects before the refs that name them; Gitaly pruned with
 /// `now` and lost objects that way ("housekeeping: Don't prune recent objects").
 /// A file whose age cannot be read counts as new.
+///
+/// `keep_header`: the header is still in use (#659, [`HEADER_KEPT_AFTER_USE`])
+/// and stays, while the other derived files go as before.
 pub fn cleanup_orphaned_model_files(
     dir: &std::path::Path,
     model_id: &ModelId,
     held_shards: usize,
     download_under_way: bool,
+    keep_header: bool,
     now: std::time::SystemTime,
 ) -> u64 {
     if held_shards > 0 || download_under_way || !dir.exists() {
@@ -912,6 +924,9 @@ pub fn cleanup_orphaned_model_files(
                 .is_some_and(|age| age >= DERIVED_FILES_KEPT_FOR);
             if !old_enough {
                 return 0;
+            }
+            if keep_header && name == HEADER_FILENAME {
+                continue;
             }
             derived.push(path);
         }
@@ -1064,7 +1079,7 @@ mod orphaned_model_file_tests {
     fn a_model_with_no_parts_left_gives_its_derived_files_back() {
         let dir = orphaned_dir();
 
-        let freed = cleanup_orphaned_model_files(dir.path(), &model_id(), 0, false, later());
+        let freed = cleanup_orphaned_model_files(dir.path(), &model_id(), 0, false, false, later());
 
         assert_eq!(freed, 4096 + 8192, "both derived files are reclaimed");
         assert!(!dir.path().join(HEADER_FILENAME).exists());
@@ -1082,7 +1097,7 @@ mod orphaned_model_file_tests {
     fn a_model_still_holding_a_part_keeps_everything() {
         let dir = orphaned_dir();
 
-        let freed = cleanup_orphaned_model_files(dir.path(), &model_id(), 1, false, later());
+        let freed = cleanup_orphaned_model_files(dir.path(), &model_id(), 1, false, false, later());
 
         assert_eq!(freed, 0);
         assert!(dir.path().join(TIED_OUTPUT_FILENAME).exists());
@@ -1096,7 +1111,7 @@ mod orphaned_model_file_tests {
         let dir = orphaned_dir();
         std::fs::write(dir.path().join("shard_000.bin"), b"bytes").unwrap();
 
-        let freed = cleanup_orphaned_model_files(dir.path(), &model_id(), 0, false, later());
+        let freed = cleanup_orphaned_model_files(dir.path(), &model_id(), 0, false, false, later());
 
         assert_eq!(freed, 0);
         assert!(dir.path().join(HEADER_FILENAME).exists());
@@ -1110,7 +1125,7 @@ mod orphaned_model_file_tests {
     fn a_download_under_way_stops_the_sweep() {
         let dir = orphaned_dir();
 
-        let freed = cleanup_orphaned_model_files(dir.path(), &model_id(), 0, true, later());
+        let freed = cleanup_orphaned_model_files(dir.path(), &model_id(), 0, true, false, later());
 
         assert_eq!(freed, 0);
         assert!(dir.path().join(HEADER_FILENAME).exists());
@@ -1124,8 +1139,14 @@ mod orphaned_model_file_tests {
     fn a_derived_file_written_just_now_is_kept_with_nothing_registered() {
         let dir = orphaned_dir();
 
-        let freed =
-            cleanup_orphaned_model_files(dir.path(), &model_id(), 0, false, SystemTime::now());
+        let freed = cleanup_orphaned_model_files(
+            dir.path(),
+            &model_id(),
+            0,
+            false,
+            false,
+            SystemTime::now(),
+        );
 
         assert_eq!(freed, 0, "the files were written moments ago");
         assert!(dir.path().join(HEADER_FILENAME).exists());
@@ -1145,8 +1166,14 @@ mod orphaned_model_file_tests {
             .set_modified(old)
             .unwrap();
 
-        let freed =
-            cleanup_orphaned_model_files(dir.path(), &model_id(), 0, false, SystemTime::now());
+        let freed = cleanup_orphaned_model_files(
+            dir.path(),
+            &model_id(),
+            0,
+            false,
+            false,
+            SystemTime::now(),
+        );
 
         assert_eq!(freed, 0);
         assert!(dir.path().join(TIED_OUTPUT_FILENAME).exists());
@@ -1735,30 +1762,34 @@ mod tests {
         info.hash = blake3::hash(&good).into();
         let path = store.shard_path(&model_id, 0);
         // A chunk a second: the read sits in its first sleep while the
-        // replacement lands.
+        // replacement lands — once its first chunk is read, never by a timer
+        // (a 300 ms timer lost the race on a loaded run: the read started
+        // after the replacement and hashed the good copy whole).
         let pace = crate::model::read_pace::ReadPace::with_rate(
             chunk as u64,
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
-        let replacer = {
-            let (path, good) = (path.clone(), good.clone());
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(300));
+        let err = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while pace.bytes_read() == 0 {
+                    assert!(std::time::Instant::now() < deadline, "the read never began");
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
                 let tmp = path.with_extension("bin.tmp");
                 std::fs::write(&tmp, &good).unwrap();
                 std::fs::rename(&tmp, &path).unwrap();
-            })
-        };
-        let err = store
-            .verify_shard(
-                &model_id,
-                &info,
-                OnMismatch::Quarantine,
-                &checks(),
-                Reread::IfChangedPaced(&pace),
-            )
-            .unwrap_err();
-        replacer.join().unwrap();
+            });
+            store
+                .verify_shard(
+                    &model_id,
+                    &info,
+                    OnMismatch::Quarantine,
+                    &checks(),
+                    Reread::IfChangedPaced(&pace),
+                )
+                .unwrap_err()
+        });
         assert!(judged_nothing(&err), "{err:?}");
         assert_eq!(
             hash_file_blake3(&path).unwrap(),

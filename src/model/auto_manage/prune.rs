@@ -1887,6 +1887,10 @@ impl AutoShardManager {
             counts
         };
 
+        // A header in use stays (#659), but goes first under urgent pressure.
+        let urgent = self.disk_pressure() >= PRESSURE_URGENT;
+        let used_at = &self.shared_state.models.header_used_at;
+        used_at.retain(|model, _| registry.get_manifest(model).is_some());
         let mut total = 0u64;
         for manifest in registry.models() {
             let held = held_per_model.get(&manifest.id).copied().unwrap_or(0);
@@ -1898,12 +1902,19 @@ impl AutoShardManager {
             // Claims alone miss a download before its first part, when it has
             // fetched the header it will load from (2026-11-17).
             let download_under_way = self.shared_state.models.model_download_under_way(&model_id);
+            // First seen now if never used since this node started: the guard
+            // is dropped at the end of the statement.
+            let used = *used_at
+                .entry(model_id.clone())
+                .or_insert_with(std::time::Instant::now);
+            let keep_header = !urgent && header_kept_by_use(used.elapsed());
             let freed = tokio::task::spawn_blocking(move || {
                 crate::model::shard::cleanup_orphaned_model_files(
                     &dir,
                     &model_id,
                     held,
                     download_under_way,
+                    keep_header,
                     std::time::SystemTime::now(),
                 )
             })
@@ -3587,6 +3598,23 @@ pub(crate) fn effective_prune_target(
     }
 }
 
+/// Is the header of a model held in no part still in use, last used (or, never
+/// used since this node started, first seen by the sweep) `since` ago? #659:
+/// given back an hour after its WRITE, it was fetched again (1-3 s) by the
+/// first ask after each restart. Kept [`HEADER_KEPT_AFTER_USE`] past its last
+/// use, measured in memory and from this node's start after a restart — as
+/// kubelet's image garbage collection keeps `lastUsed` / `firstDetected` in
+/// memory and, after a restart, waits its whole maximum age before an image
+/// counts as unused. A/B `SWARMLLM_HEADER_KEPT_BY_USE=0` (an hour past its
+/// write, as before).
+///
+/// [`HEADER_KEPT_AFTER_USE`]: crate::model::shard::HEADER_KEPT_AFTER_USE
+fn header_kept_by_use(since: Duration) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_HEADER_KEPT_BY_USE").map_or(true, |v| v != "0"))
+        && since < crate::model::shard::HEADER_KEPT_AFTER_USE
+}
+
 /// Is the over-replication prune ranked ([`AutoShardManager::
 /// kept_over_the_target_by_rank`])? Off (`SWARMLLM_SHED_BY_RANK=0`) every
 /// holder over the target may give its copy back, as before 2026-12-17.
@@ -5153,10 +5181,64 @@ mod reclaim_orphaned_files_tests {
             "the download's header was taken from under it"
         );
 
-        // Control: with the download gone the same header IS reclaimed, so the
-        // assertion above is the download's doing, not a sweep that never ran.
+        // Control: with the download gone and the header unused for a day,
+        // the same header IS reclaimed, so the assertion above is the
+        // download's doing, not a sweep that never ran.
         assert!(state.remove_acquisition_if_idle(&mid));
+        state.models.header_used_at.insert(
+            mid.clone(),
+            std::time::Instant::now().checked_sub(DAY).unwrap(),
+        );
         manager.reclaim_orphaned_model_files().await;
         assert!(!header.exists());
+    }
+
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60 + 60);
+
+    /// #659: the header of a model held in no part, written two hours ago,
+    /// stays while it was asked for within a day — or, never asked since this
+    /// node started, for a day from the sweep first seeing it — and goes once
+    /// it has not been. Its other derived files go an hour after their write,
+    /// as before. Measured 12-21: given back an hour after its write, the
+    /// first ask after each restart fetched it again, 1-3 s.
+    #[tokio::test]
+    async fn a_header_in_use_is_kept_past_its_write_and_goes_once_unused() {
+        let (state, manager) = make_test_manager();
+        let mid = register_manifest_with_shards(&state, "gemma-2-2b-it-q4-k-m", 4, &[(0, 4)]);
+        let dir = model_dir(&state.config.node.data_dir, &mid.0);
+        std::fs::create_dir_all(&dir).unwrap();
+        let header = dir.join(HEADER_FILENAME);
+        let tied = dir.join(crate::inference::split::TIED_OUTPUT_FILENAME);
+        for file in [&header, &tied] {
+            std::fs::write(file, vec![7u8; 4096]).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(2 * 60 * 60))
+                .unwrap();
+        }
+
+        manager.reclaim_orphaned_model_files().await;
+        assert!(header.exists(), "first seen just now: kept a day");
+        assert!(!tied.exists(), "the other derived files go as before");
+
+        state.models.header_used_at.insert(
+            mid.clone(),
+            std::time::Instant::now().checked_sub(DAY).unwrap(),
+        );
+        assert!(
+            state.model_header_here(&mid).await.is_some(),
+            "asked for now"
+        );
+        manager.reclaim_orphaned_model_files().await;
+        assert!(header.exists(), "asked for just now: kept");
+
+        state.models.header_used_at.insert(
+            mid.clone(),
+            std::time::Instant::now().checked_sub(DAY).unwrap(),
+        );
+        manager.reclaim_orphaned_model_files().await;
+        assert!(!header.exists(), "unused for a day: given back");
     }
 }

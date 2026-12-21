@@ -3247,6 +3247,18 @@ leftovers reclaimable on the next cycle.
   not yet finished); and no derived file of it is younger than
   `shard::DERIVED_FILES_KEPT_FOR` (1 h). `manifest.json` and `hf_source.json` are
   kept — they are what the model IS.
+- **The header stays while it is in use** (2026-12-21, #659). Given back an hour after
+  its WRITE, a model's header was fetched again (2.0 s for Gemma 2 2B, 1-3 s for the
+  35B's 11 MB) by the first ask after each restart, when the plan needs its geometry.
+  `SharedState::model_header_here` (the request path's one header reader) marks it
+  used (`ModelMgmt::header_used_at`); the sweep marks a header it has not seen used
+  since this node started as used at that moment, and keeps it
+  `shard::HEADER_KEPT_AFTER_USE` (24 h) past that (`prune::header_kept_by_use`,
+  `keep_header`) — unless disk pressure is urgent. The other derived files keep the
+  hour. Prior art: kubelet's image garbage collection keeps `lastUsed` and
+  `firstDetected` in memory and, after a restart, waits its whole maximum age before
+  an image counts as unused. Test `a_header_in_use_is_kept_past_its_write_and_goes_once_unused`
+  (red with `SWARMLLM_HEADER_KEPT_BY_USE=0`, the A/B).
 - **Claims alone are not "a download is running"** (2026-11-17, gotcha #1128). A
   download fetches the header and side files BEFORE it claims its first part, so a
   sweep reading only claims took a dashboard download's header three seconds after

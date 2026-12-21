@@ -18097,7 +18097,26 @@ flicker, in bounded batches. Not local "I hold it" bias in the planner: nodes wo
 The § "Closed" of `FUTURE_WORK.md` as it stood on 2026-12-21, moved here word for word when it went back
 to one line an item. Grep `^- #NNN` for an entry.
 
-**Closed 2026-12-20/21** (#660, #572, #616, #658, #641, #643, #644, #645, #646, #647, #648, #649, #650, #651, #652, #653, #654, #655)
+**Closed 2026-12-20/21** (#659, #660, #572, #616, #658, #641, #643, #644, #645, #646, #647, #648, #649, #650, #651, #652, #653, #654, #655)
+- #659 — `P3` · first hour, request path — **The first ask of a model after a restart waited 1-3 s to fetch a header
+  the node deleted an hour after use — CLOSED 2026-12-21, the day it was found.** **Measured 2026-12-21** (live node):
+  a model this node holds no part of keeps its `gguf_header.bin` only `shard::DERIVED_FILES_KEPT_FOR` (1 h) past its
+  WRITE (`cleanup_orphaned_model_files`, prune's sweep). The next ask fetches it again: 2.0 s from Hugging Face for
+  Gemma 2 2B on each of the gate probe's asks (12-20 20:08Z, 12-21 02:14Z), 1-3 s for the 35B (11 MB). A node with the
+  model's figures in memory plans without it (08:24Z: plan 2 ms, the header fetched beside the reply), so the wait
+  falls on the first ask after each restart (every update), when the plan needs the header's geometry: the 35B's at
+  08:17Z waited 3 s for it, then #658's 2 s. **Constraint**: the sweep exists because `held_disk_bytes` charges
+  derived files, and a charge prune cannot free makes a full node shed parts chasing a floor (the sweep's doc).
+  **Next**: keep the header alone (1-25 MB; the tied output and the vision encoder still go) of a model the OWNER
+  asked within a quiet window, counted, and given back first under disk pressure. Prior art to check before building:
+  Ollama keeps a pulled manifest whatever its use; HF's hub cache keeps `config.json` with its blobs. **Built**:
+  `SharedState::model_header_here` marks a header used (`ModelMgmt::header_used_at`); prune's sweep marks one it has
+  not seen used since this node started as used then, and keeps it `shard::HEADER_KEPT_AFTER_USE` (24 h) past that
+  unless disk pressure is urgent (`prune::header_kept_by_use`); the other derived files keep the hour. Prior art:
+  kubelet's image GC (`lastUsed` / `firstDetected` in memory; after a restart it waits the whole maximum age). Test
+  `a_header_in_use_is_kept_past_its_write_and_goes_once_unused`, red with `SWARMLLM_HEADER_KEPT_BY_USE=0`. Field read
+  owed: no "Reclaimed a derived file" of a model's header within a day of its ask, and no header fetch on the first
+  ask after an update.
 - #660 — `P2` · storage, upload — **A copy made while a holder was away went straight back when it returned, and was
   fetched again at its next absence — CLOSED 2026-12-21, the day it was found.** Proxmox's journal, 2026-12-20: this
   laptop (holding Gemma 4 26B-A4B parts 0-6) reconnected at 14:52:39 and Proxmox gave back "over-replicated

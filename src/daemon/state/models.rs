@@ -228,6 +228,13 @@ pub struct ModelMgmt {
     /// the model's name meanwhile. Taken only by `model_header_here`; one
     /// entry per model asked for.
     pub header_fetches: DashMap<crate::types::ModelId, std::sync::Arc<HeaderFetch>>,
+    /// #659: when each model's header was last read for a request here
+    /// (`SharedState::model_header_here`) or, failing that, first seen by
+    /// prune's sweep since this node started — kept in memory, as kubelet
+    /// keeps an image's `lastUsed` / `firstDetected`. Prune gives back the
+    /// header of a model held in no part only once this is older than
+    /// `shard::HEADER_KEPT_AFTER_USE` (`prune::header_kept_by_use`).
+    pub header_used_at: DashMap<crate::types::ModelId, std::time::Instant>,
     /// #589: header pieces asked of a holder of part 0, by request id —
     /// inserted only by `SharedState::ask_header_piece` before it sends the
     /// ask (and taken back by its guard), resolved only by the network
@@ -1568,6 +1575,7 @@ mod tests {
             shard_download_backoff: DashMap::new(),
             header_fetch_retry_after: DashMap::new(),
             header_fetches: DashMap::new(),
+            header_used_at: DashMap::new(),
             pending_header_fetches: DashMap::new(),
             header_asks: std::sync::OnceLock::new(),
             manifest_heard: DashMap::new(),

@@ -1846,6 +1846,7 @@ impl SharedState {
                 shard_download_backoff: DashMap::new(),
                 header_fetch_retry_after: DashMap::new(),
                 header_fetches: DashMap::new(),
+                header_used_at: DashMap::new(),
                 pending_header_fetches: DashMap::new(),
                 header_asks: std::sync::OnceLock::new(),
                 manifest_heard,
@@ -3941,8 +3942,11 @@ impl SharedState {
     /// every prompt on a pipeline path is rendered from
     /// (`PipelineExecutor::header_data`).
     ///
-    /// Prune gives a header back an hour after this node's last part of the
-    /// model went (`shard::cleanup_orphaned_model_files`), while the geometry
+    /// A call marks the header used (`ModelsState::header_used_at`): prune
+    /// keeps the header of a model held in no part for
+    /// `shard::HEADER_KEPT_AFTER_USE` past its last use (#659). Before that,
+    /// prune gave a header back an hour after it was WRITTEN
+    /// (`shard::cleanup_orphaned_model_files`), while the geometry
     /// read from it stays in memory — so the fetch before routing, which asks
     /// the geometry, never fetched it again, and every prompt after was
     /// rendered from the model's NAME: a caller's `enable_thinking` was dropped
@@ -3972,6 +3976,10 @@ impl SharedState {
         self: &std::sync::Arc<Self>,
         model_id: &crate::types::ModelId,
     ) -> Option<std::path::PathBuf> {
+        // Asked for now: prune keeps this header past its write (#659).
+        self.models
+            .header_used_at
+            .insert(model_id.clone(), std::time::Instant::now());
         let path = self
             .model_dir(&model_id.0)
             .join(crate::model::shard::HEADER_FILENAME);

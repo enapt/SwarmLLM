@@ -2909,8 +2909,8 @@ reasoning tokens (minutes on a split).
 
 **What it replaced.** Four pipeline sites (`build_prompt`, `reply_stops`, `prompt_opened`, the distributed
 coordinator) each read `models/<id>/gguf_header.bin` themselves and none fetched it; the decoder fetched its own.
-On a computer holding none of a model, prune gives the header back an hour after the last part went
-(`shard::cleanup_orphaned_model_files`) while `gguf_meta` stays in memory — so `ensure_model_geometry`, which asks
+On a computer holding none of a model, prune gave the header back an hour after the last part went
+(`shard::cleanup_orphaned_model_files`; since #659, a day past its last use) while `gguf_meta` stays in memory — so `ensure_model_geometry`, which asks
 the geometry, never fetched it again, and every prompt was rendered from the model's NAME
 (`fallback_by_model_name`, else ChatML). Two field reports of 2026-12-11 from one such computer: Qwen3 thought
 through `reasoning_effort: "none"` (51 prompt tokens, the thinking-on render, where the template writes 55) and a
