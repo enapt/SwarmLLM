@@ -8774,7 +8774,20 @@ libtorrent's `initial_picker_threshold`); and the canonical pass runs 15 s after
 computer is short, two uploads a pass, the reference models first (`canonical::pass_gap`, `models_to_settle`;
 `SWARMLLM_SHORT_CANONICAL_PASS=0`), each upload it settles waking the download pass; and that pass, notified while the
 computer has neither held nor in flight the parts it needs, runs at once instead of owing a pass at the 60 s cooldown's
-end (`AutoShardManager::short_of_the_swarm_passes_now`, `SWARMLLM_NEWCOMER_PASS_NOW=0`). Tests
+end (`AutoShardManager::short_of_the_swarm_passes_now`, `SWARMLLM_NEWCOMER_PASS_NOW=0`).
+**Measured** (`~/swarmllm-gate/n1221/firsthour/` A/B on one dev binary, the real swarm, a fresh install each run, the
+reference model asked every 10 s; off = all four switches): first reply **97 s** and **72 s** on, **304 s** off
+(16:21-16:32Z). On: the reference model's upload settled at ~17 s, the pass at ~44 s took one of its parts and one other
+part from HuggingFace (the DIAG "taken first", 34 candidates), both landed by ~66-73 s. Off: the reference model's two parts asked
+of one peer at ~91 s had not landed when the run ended at 304 s; the swarm became usable once two 70B parts came from
+HuggingFace (landed ~223 s and ~280 s). In every arm
+the pass ~5 s after the upload settled still skipped the model as untrusted (`debug!`, gotcha #1202): a model never held
+is adopted only once the watcher's "what people run" read keeps it trusted (`keep_trusted`, ~41 s). So while short,
+the watcher's first poll comes 3 s after the start, not 30 (`watcher::startup_delay`,
+`SWARMLLM_NEWCOMER_WATCHER_SOON=0`), and a notified pass settles 2 s, as for the owner's own part
+(`AutoShardManager::notify_settle`). Prior art: Chrome's component updater delays its background check but fetches at
+once what the user waits on (`OnDemandUpdate`). Not taken: trusting the reference list itself — "nothing here is ever
+fetched automatically" (`model::reference`). Tests `a_newcomers_watcher_polls_soon_after_the_start`,
 `a_computer_short_of_the_swarm_is_not_held_to_the_cooldown`, `a_new_install_takes_first_the_parts_that_come_from_the_origin`,
 `a_newcomer_settles_the_reference_model_first_and_sooner`, `the_most_upload_to_spare_counts_what_each_holder_sends_us`.
 

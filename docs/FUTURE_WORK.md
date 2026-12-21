@@ -4834,12 +4834,16 @@ short: only a MEASURED holder is weighed against the origin (`most_upload_to_spa
 serves now are taken first (`download::newcomers_part_from_the_origin`, BitTorrent's "random first piece"), uploads
 settle from 15 s every 20 s, the reference models first, and a notified pass skips the cooldown. A/B
 `SWARMLLM_NEWCOMER_TRUSTS_ADVERTISED=1`, `…_FIRST_PARTS_FAST=0`, `…_SHORT_CANONICAL_PASS=0`, `…_NEWCOMER_PASS_NOW=0`.
-Evidence: `docs/invariants/network.md` § "A part is asked of the holder with the most upload to spare for it".
+Measured on the real swarm (one binary, a fresh install each run): first reply **97 s / 72 s** against **304 s** with
+all four off. The pass ~5 s after the reference upload settled still skipped it as untrusted until the watcher's first
+poll (30 s after the start) kept it trusted, so while short that poll comes at 3 s and a notified pass settles 2 s
+(`SWARMLLM_NEWCOMER_WATCHER_SOON=0`). Evidence: `docs/invariants/network.md` § "A part is asked of the holder with the
+most upload to spare for it".
 
 **Residual.** The dashboard's download button chooses its holder before the network manager parks the slot, so
-two clicks within one command's handling can still name one holder. The real-swarm first reply with (D), measured
-against its control arm, is the next check (`~/swarmllm-gate/n1221/firsthour/ab.sh`). Not: lifting the 10 Mbit/s
-default — that is the serving owner's connection.
+two clicks within one command's handling can still name one holder. A real newcomer's log after the release (its
+first parts' DIAG lines and the first reply's time). Not: lifting the 10 Mbit/s default — that is the serving owner's
+connection.
 
 #### #516 — A split's first peer loads only when its forward arrives (≤ one ask round trip; the other two paths are closed)
 `P3` · first-hour / speed · **PARTIAL** — 2026-11-29 · P2 → P3 2026-12-21 (narrowed) · history: none (code map, the night's first-hour track)

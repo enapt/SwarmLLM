@@ -47,6 +47,29 @@ const HF_WATCHER_INTERVAL_SECS: u64 = 3600;
 /// Initial delay before the first poll. Lets the daemon finish startup
 /// (peer discovery, manifest hydration) before we hit HF.
 const HF_WATCHER_STARTUP_DELAY_SECS: u64 = 30;
+/// The first poll's delay for a computer short of the parts it needs to use
+/// the swarm ([`startup_delay`]).
+const HF_WATCHER_STARTUP_DELAY_SHORT_SECS: u64 = 3;
+
+/// How long the watcher waits before its first poll, given how many parts
+/// this computer is short of using the swarm. A computer that already shares
+/// waits for its noisy start to pass; one that shares nothing waits on this
+/// poll, since a model it has never held is fetched only once trusted (gotcha
+/// #1202), and "what people run" is what first trusts the model a new user
+/// asks for: a fresh install against the real swarm (2026-12-21) skipped the
+/// reference model as untrusted in its pass at ~22 s and fetched it only after
+/// this poll, at ~41 s. Prior art: Chrome's component updater delays its
+/// background check but fetches at once what the user waits on
+/// (`OnDemandUpdate`). A/B `SWARMLLM_NEWCOMER_WATCHER_SOON=0`.
+fn startup_delay(parts_short: usize) -> Duration {
+    let soon =
+        parts_short > 0 && std::env::var("SWARMLLM_NEWCOMER_WATCHER_SOON").as_deref() != Ok("0");
+    Duration::from_secs(if soon {
+        HF_WATCHER_STARTUP_DELAY_SHORT_SECS
+    } else {
+        HF_WATCHER_STARTUP_DELAY_SECS
+    })
+}
 
 /// On error, exponential back-off doubles the wait up to this cap.
 const HF_WATCHER_MAX_BACKOFF_SECS: u64 = 7200;
@@ -348,7 +371,7 @@ impl HfWatcher {
 
         // Initial delay so the daemon's noisy startup phase completes
         // before our first network hit.
-        let startup_sleep = Duration::from_secs(HF_WATCHER_STARTUP_DELAY_SECS);
+        let startup_sleep = startup_delay(self.shared_state.parts_short_of_using_the_swarm());
         tokio::select! {
             _ = tokio::time::sleep(startup_sleep) => {},
             _ = self.shutdown_rx.changed() => {
@@ -1087,6 +1110,15 @@ fn already_trusted_enough(state: &SharedState, model_id: &crate::types::ModelId)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A computer short of the parts it needs to use the swarm polls 3 s after
+    /// its start, one that shares waits out its start (2026-12-21).
+    #[test]
+    fn a_newcomers_watcher_polls_soon_after_the_start() {
+        assert_eq!(startup_delay(2), Duration::from_secs(3));
+        assert_eq!(startup_delay(1), Duration::from_secs(3));
+        assert_eq!(startup_delay(0), Duration::from_secs(30));
+    }
 
     #[test]
     fn task_tag_inference_basics() {

@@ -23,7 +23,8 @@ const AUTO_MANAGE_NOTIFY_SETTLE_SECS: u64 = 15;
 /// fetches any from the origin ([`AutoShardManager::peer_warmup_left`]).
 const PEER_WARMUP_SECS: u64 = 60;
 /// The settle after a notify while the owner waits on a part no computer
-/// holds ([`AutoShardManager::owner_waits_on_a_landed_part`], #602): long
+/// holds ([`AutoShardManager::owner_waits_on_a_landed_part`], #602), or while
+/// this computer is short of the swarm ([`AutoShardManager::notify_settle`]): long
 /// enough for the part's own landing to clear its progress entry, not the
 /// 15 s a burst of gossip needs.
 const OWNER_PART_SETTLE: Duration = Duration::from_secs(2);
@@ -85,6 +86,19 @@ impl AutoShardManager {
     /// it ends the moment they are asked for).
     fn short_of_the_swarm_passes_now(&self) -> bool {
         newcomer_passes_now() && self.shared_state.parts_short_of_using_the_swarm() > 0
+    }
+
+    /// How long a notified pass waits for gossip to settle first: the short
+    /// [`OWNER_PART_SETTLE`] while the owner waits on a part (#602) or while
+    /// this computer is short of the swarm (the news it waits on is the trust
+    /// or the upload that lets it fetch: a fresh install's pass came 15 s after
+    /// either, 2026-12-21); otherwise long enough for peers to announce theirs.
+    fn notify_settle(&self) -> Duration {
+        if self.owner_waits_on_a_part() || self.short_of_the_swarm_passes_now() {
+            OWNER_PART_SETTLE
+        } else {
+            Duration::from_secs(AUTO_MANAGE_NOTIFY_SETTLE_SECS)
+        }
     }
 }
 
@@ -974,11 +988,7 @@ impl AutoShardManager {
                     // While the owner waits on a part, its landing is the news:
                     // a short settle, then the check below (#602).
                     let mut shutdown_rx = self.shutdown_rx.clone();
-                    let settle = if self.owner_waits_on_a_part() {
-                        OWNER_PART_SETTLE
-                    } else {
-                        Duration::from_secs(AUTO_MANAGE_NOTIFY_SETTLE_SECS)
-                    };
+                    let settle = self.notify_settle();
                     tokio::select! {
                         _ = tokio::time::sleep(settle) => {}
                         _ = shutdown_rx.changed() => {
@@ -3889,7 +3899,12 @@ mod newcomer_pass_tests {
         use crate::daemon::state::swarm_use::PARTS_TO_USE_THE_SWARM;
         let (state, manager) = newcomer_with_config(Config::default());
         assert!(manager.short_of_the_swarm_passes_now());
+        assert_eq!(manager.notify_settle(), super::OWNER_PART_SETTLE);
         state.announces_parts_for_the_swarm_use_gate(PARTS_TO_USE_THE_SWARM);
         assert!(!manager.short_of_the_swarm_passes_now(), "it shares");
+        assert_eq!(
+            manager.notify_settle(),
+            std::time::Duration::from_secs(super::AUTO_MANAGE_NOTIFY_SETTLE_SECS)
+        );
     }
 }
