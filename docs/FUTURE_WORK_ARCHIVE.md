@@ -18097,7 +18097,60 @@ flicker, in bounded batches. Not local "I hold it" bias in the planner: nodes wo
 The § "Closed" of `FUTURE_WORK.md` as it stood on 2026-12-21, moved here word for word when it went back
 to one line an item. Grep `^- #NNN` for an entry.
 
-**Closed 2026-12-20/21** (#616, #641, #643, #644, #645, #646, #647, #648, #649, #650, #651, #652, #653, #654, #655)
+**Closed 2026-12-20/21** (#572, #616, #641, #643, #644, #645, #646, #647, #648, #649, #650, #651, #652, #653, #654, #655)
+- #572 — **A part held only by a computer without room to run it counted as covered, so nobody fetched another copy —
+  CONFIRMED in the field 2026-12-21 (v0.3.356)**: the carrier line ("the computers holding this model cannot run it —
+  fetching parts of it to carry it") named `qwen-qwen3.6-35b-a3b-q4-k-m` on the live node (12-17 14:53-14:58Z, 21
+  lines) and on the Proxmox node (12-20 03:23Z). On 12-21 08:17Z the 35B planned and answered: 40 tokens in 61.8 s
+  over four computers (Proxmox `[0,1)`, Australia `[1,23)`, two Italian processors `[23,40)`), where on 12-10 it
+  could not be asked at all. Its speed on that chain is #637's. The entry as it stood when closed, word for word:
+
+  #### #572 — A part held only by a computer without room to run it counts as covered, so nobody fetches another copy
+  `P1` · placement / the models between · **BUILT 2026-12-10, field check left** (needs the fleet on the release) · related: #491 (holes), #231, #540
+
+  **Measured 2026-12-10 15:16Z** (`~/swarmllm-gate/tiers1210`, v0.3.338): Qwen3.6-35B-A3B — one of the popular
+  models between (`model_popularity_1108.md`) — could not be asked at all: "Not enough memory in the swarm … the
+  computers holding it have room for about 39 of its 40 layers between them — 96842635 has room for 7 of the 14
+  layers it holds". The parts as this node's registry had them: parts 10, 29, 32, 33, 36-39 held ONLY by the LAN i5
+  (8 GB of RAM, room for 7 of its 14), parts 0, 4-6, 9, 11 only by the Mac mini in Italy; this laptop held 12-20 and
+  23-28 with room to spare, Australia 26 parts. Hole repair (`nobody_else_holds_or_fetches`, #491) counts a part as
+  held when ANY computer holds it, so nothing fetches a second copy of a part its only holder cannot run; the
+  planner then refuses the model as short of memory (`scheduler::short_of_memory`), and `SwarmShortOfMemory`'s
+  advice ("trying again won't help") stands for as long as the holdings do.
+
+  **How it got there** (this node's log): it gave back its OWN copies of parts 9 and 10 on 12-07 19:04Z and of
+  part 11 on 12-10 07:45Z, each "a spare copy to make room for a part the swarm is short of" (the 70B's, then the
+  30B-A3B's) with `holders=2` — the other holder being the i5 or the Mac. The model was not asked here then, so
+  carrying (#231, `copy_carries_model`, which DOES weigh room through `carried_layers`) kept nothing, and the
+  popular-model keep (#491, `popular_models_last_copy_kept_because`) keeps a part's ONE copy, counting a holder
+  that cannot run it as that copy. Tonight's ask could not repair it either: carrying runs only where the model
+  is asked (`needs_carrier` → `asked_for`), only this node asked, and this node sits at its disk reserve
+  (`disk_pressure=1.00`, gotcha #1143), so the carrier chosen can be none or a peer that has not heard the ask.
+
+  **Direction** (one answer, both passes — the rule `would_shed_copy` already enforces): a popular model is
+  judged by what its holders can CARRY (`carried_layers`), not by who holds a part — (1) the #491 keep keeps a
+  copy whose loss lowers `carried_layers` (per PART: the node's holdings without this part, not the per-holder
+  `falls_short_without` that kept all 62 layers of a holder with room for 7, #346); (2) a popular model short of
+  carrying gets a carrier on the PUBLIC reading as #491's holes do (no one's ask, #389 (a)), into free room,
+  inside `HOLE_REPAIR_BYTES_A_DAY`. Prior art: HDFS counts only replicas on nodes that can serve a block (a
+  decommissioning node's replica is not one); Ceph's CRUSH places by capacity weight.
+
+  **Built** (2026-12-10, the smaller cut of that direction): `coverage::carrying_wanted` replaces `asked_for` in
+  `needs_carrier` and `copy_carries_model` — asked for, OR popular on the public reading and short of carrying
+  by ≤ 1 layer in 8 (`carry_short_by_few`); with no ask the carrier takes FREE room only (`RoomTaken::FreeOnly`).
+  So (1) the copies the model would fall short without are kept before the room rules, and (2) one carrier
+  fetches the shortfall. Not built: the per-PART #491 keep. Guard
+  `a_popular_model_a_few_layers_short_is_carried_though_nobody_asked`; A/B `SWARMLLM_POPULAR_CARRYING=0`.
+  **Field check left**: after the release reaches the fleet, the 35B-A3B answers, and a carrier's "DIAG: the
+  computers holding this model cannot run it — fetching parts of it to carry it (#231)" names it.
+  **Field check read 2026-12-17 07:20Z — blocked by disk, not decided** (live node, every holder on v0.3.349,
+  `~/swarmllm-gate/n1217/f572/`): `qwen-qwen3.6-35b-a3b-q4-k-m` is still refused — "room for about 31 of its 40 layers …
+  6871fc97 has room for 0 of the 32 layers it holds". That holder (US, processors only) advertises
+  `ram_model_budget_mb=0` and a full store (92,745 MB held against its 80,000 MB setting) — #572's shape exactly. The
+  computers that could carry a second copy cannot fetch: this node has room for every layer but 89 GB free under its 103
+  GB reserve (it fetches nothing, #1143), and AU's store is full. So no carrier line exists to read; the check waits on
+  a carrier with disk. (`qwen3.6-35b-a3b-q4-k-m`: layers 0-17 held by nobody reachable; the `-ud-` build: too few
+  holders.)
 - #616 — **The first plans after a restart price a peer by ONE raw ping, and one sample can read 3-7x its link — CONFIRMED in the field 2026-12-21 (v0.3.356)**: read at 5, 15, 30, 45, 60, 90, 120 and 180 s after
   a restart of the live node (`~/swarmllm-gate/n1221/f616/`), every peer's `priced_rtt_ms` was its measured least round
   trip from 5 s on (AU 147→140, the US peer 241/230 while raw samples read 460, 323 and 331, an Italian peer 271-369
