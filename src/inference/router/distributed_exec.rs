@@ -809,6 +809,99 @@ fn a_holder_heard_later_may_change(err: &SwarmError) -> bool {
     assembly_failed_for_lack_of_holders(err) || matches!(err, SwarmError::SwarmShortOfMemory { .. })
 }
 
+/// At most this many holders a refused plan left out as not connected are
+/// dialled after it ([`dial_holders_left_out`]).
+const DIALS_AFTER_A_REFUSED_PLAN: usize = 4;
+
+/// Ask the network to connect to holders of `model_id` this computer has heard
+/// of but is not connected to, after a plan the connected ones could not make
+/// ([`a_holder_heard_later_may_change`]: no holder of a part, or none with
+/// room). A fresh install, 2026-12-21: its first question's plan found the one
+/// connected holder of the reference model with no room and was refused — "Not
+/// enough memory in the swarm" — for ~90 s, while the second holder, heard of
+/// 47 s in, stayed unconnected until 107 s in (`left_out=not connected`).
+///
+/// Those holding the most of the model first, and only within the request's
+/// scope (`pool::scope::request_scope`: private mode, a pool, a computer that
+/// may not use the swarm yet). The refused request is not held for them — a
+/// failure answers no later than before — the next one finds them connected.
+/// The network loop skips a peer already connected or being dialled and looks
+/// one up in the DHT when nothing here knows its address
+/// (`NetworkCommand::DialPeer`, bounded there). Prior art: libp2p's
+/// request-response dials an unconnected peer on demand. Returns how many were
+/// asked for. A/B `SWARMLLM_DIAL_LEFT_OUT_HOLDERS=0`.
+fn dial_holders_left_out(
+    shared: &SharedState,
+    network_tx: &mpsc::Sender<NetworkCommand>,
+    model_id: &crate::types::ModelId,
+    keep: crate::types::KeepAsked,
+    err: &SwarmError,
+) -> usize {
+    if !a_holder_heard_later_may_change(err)
+        || std::env::var("SWARMLLM_DIAL_LEFT_OUT_HOLDERS").as_deref() == Ok("0")
+    {
+        return 0;
+    }
+    let Some(manifest) = shared.model_registry.get_manifest(model_id) else {
+        return 0;
+    };
+    let scope = crate::pool::scope::request_scope(shared, model_id, keep);
+    let me = shared.identity.node_id().clone();
+    let mut parts_held: std::collections::HashMap<crate::types::NodeId, usize> =
+        std::collections::HashMap::new();
+    for shard in &manifest.shards {
+        let part = crate::types::ShardId {
+            model_id: model_id.clone(),
+            index: shard.index,
+        };
+        for holder in shared.model_registry.shard_holders(&part) {
+            *parts_held.entry(holder).or_default() += 1;
+        }
+    }
+    let mut left_out: Vec<(crate::types::NodeId, usize)> = parts_held
+        .into_iter()
+        .filter(|(node, _)| {
+            *node != me
+                && !shared.connected_node_ids.contains(node)
+                && !shared.peer_reachable_via_relay(node)
+                && scope.as_ref().is_none_or(|s| s.contains(node))
+        })
+        .collect();
+    left_out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0 .0.cmp(&b.0 .0)));
+    let mut asked = 0;
+    for (node, _) in left_out.into_iter().take(DIALS_AFTER_A_REFUSED_PLAN) {
+        let Some(peer_id_bytes) = shared
+            .resolve_peer_id_bytes(&node)
+            .or_else(|| crate::network::transport::node_id_to_peer_id(&node).map(|p| p.to_bytes()))
+        else {
+            continue;
+        };
+        let hints = shared
+            .peer_registry
+            .get(&node)
+            .map(|p| p.addresses.clone())
+            .unwrap_or_default();
+        if network_tx
+            .try_send(NetworkCommand::DialPeer {
+                peer_id_bytes,
+                hints,
+            })
+            .is_ok()
+        {
+            asked += 1;
+        }
+    }
+    if asked > 0 {
+        tracing::info!(
+            model = %model_id,
+            dialled = asked,
+            "DIAG: a plan was refused while holders of this model were heard of but not connected \
+             — dialling them, so the next request can reach them (#517)"
+        );
+    }
+    asked
+}
+
 /// The plan for a request naming a LoRA adapter: ONE segment, on this node,
 /// over every layer — or a refusal saying why there cannot be one.
 ///
@@ -1308,7 +1401,10 @@ pub(super) async fn execute_request(
             since_start,
         )
         .await
-        .map_err(|err| the_gap_as_it_stands(&shared_state, err))?
+        .map_err(|err| {
+            dial_holders_left_out(&shared_state, &network_tx, model_id, request.keep, &err);
+            the_gap_as_it_stands(&shared_state, err)
+        })?
     };
     let schedule_ms = schedule_start.elapsed().as_millis() as u64;
 
@@ -1889,6 +1985,103 @@ mod tests {
                     < OWN_PARTS_WAIT_WHILE_WRITTEN + std::time::Duration::from_secs(2),
             "{:?}",
             began.elapsed()
+        );
+    }
+
+    /// **A refused plan dials the holders it left out as not connected**
+    /// (2026-12-21: a fresh install was refused "Not enough memory in the
+    /// swarm" for ~90 s while a holder it had heard of stayed unconnected):
+    /// the most-holding first, at most [`DIALS_AFTER_A_REFUSED_PLAN`], never a
+    /// connected one, and none for a failure a holder could not change.
+    #[test]
+    fn a_refused_plan_dials_the_holders_it_left_out_as_not_connected() {
+        use crate::types::{ModelId, NodeId, ShardId};
+        let (state, _temp) = newcomer();
+        state.announces_parts_for_the_swarm_use_gate(
+            crate::daemon::state::swarm_use::PARTS_TO_USE_THE_SWARM,
+        );
+        let mid = ModelId("held-elsewhere-3b".into());
+        let shards = (0..2)
+            .map(|index| crate::types::ShardInfo {
+                index,
+                layer_range: (index * 14, index * 14 + 14),
+                size_bytes: 1_000_000_000,
+                hash: [0u8; 32],
+                tensors: vec![],
+            })
+            .collect();
+        state
+            .model_registry
+            .register_manifest(crate::types::ModelManifest {
+                id: mid.clone(),
+                name: "Held elsewhere".into(),
+                architecture: crate::types::ModelArchitecture::Llama,
+                num_layers: 28,
+                num_params_billions: 3.0,
+                quantization: crate::types::Quantization::Q4KM,
+                total_size_bytes: 2_000_000_000,
+                shard_count: 2,
+                shards,
+                tokenizer_hash: [0u8; 32],
+                manifest_hash: [0u8; 32],
+                publisher: NodeId([0u8; 32]),
+                publish_date: chrono::Utc::now(),
+                license: "MIT".into(),
+                mmproj: None,
+                context_length: None,
+                header: None,
+            });
+        let peer = || crate::identity::Identity::generate().node_id().clone();
+        let (connected, whole, half) = (peer(), peer(), peer());
+        state.connected_node_ids.insert(connected.clone());
+        for index in 0..2 {
+            let part = ShardId {
+                model_id: mid.clone(),
+                index,
+            };
+            state
+                .model_registry
+                .record_shard_holder(part.clone(), connected.clone());
+            state
+                .model_registry
+                .record_shard_holder(part, whole.clone());
+        }
+        state.model_registry.record_shard_holder(
+            ShardId {
+                model_id: mid.clone(),
+                index: 0,
+            },
+            half.clone(),
+        );
+        let peer_bytes = |n: &NodeId| {
+            crate::network::transport::node_id_to_peer_id(n)
+                .unwrap()
+                .to_bytes()
+        };
+        let short = SwarmError::SwarmShortOfMemory {
+            model_id: mid.0.clone(),
+            room: "none".into(),
+        };
+        let keep = crate::types::KeepAsked::Unasked;
+        let (tx, mut rx) = mpsc::channel(16);
+        assert_eq!(dial_holders_left_out(&state, &tx, &mid, keep, &short), 2);
+        let mut dialled = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                NetworkCommand::DialPeer { peer_id_bytes, .. } => dialled.push(peer_id_bytes),
+                other => panic!("only dials: {other:?}"),
+            }
+        }
+        assert_eq!(
+            dialled,
+            vec![peer_bytes(&whole), peer_bytes(&half)],
+            "the left-out holders, the one holding more first — never the connected one"
+        );
+        let final_failure = SwarmError::Validation("bad request".into());
+        assert_eq!(
+            dial_holders_left_out(&state, &tx, &mid, keep, &final_failure),
+            0,
+            "a failure no holder could change dials nobody"
         );
     }
 

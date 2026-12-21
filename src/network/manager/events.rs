@@ -983,7 +983,7 @@ impl NetworkManager {
                                 Ok(()) => tracing::info!(
                                     peer_id = %target,
                                     addrs = addrs.len(),
-                                    "Dialing a chained run's next hop the DHT found"
+                                    "Dialing a peer asked for, as the DHT found it"
                                 ),
                                 Err(e) => {
                                     tracing::debug!(peer_id = %target, error = %e, "Next-hop dial skipped")

@@ -317,7 +317,8 @@ impl NetworkManager {
                     Ok(()) => tracing::info!(
                         %peer_id,
                         hints = addrs.len(),
-                        "Dialing a chained run's next hop"
+                        "Dialing a peer asked for (a chained run's next hop, or a holder a \
+                         refused plan left out)"
                     ),
                     // Nothing knows where it is: a node the swarm has not
                     // introduced to this one is in no routing table here. Ask
@@ -335,7 +336,7 @@ impl NetworkManager {
                                 .kademlia
                                 .get_closest_peers(peer_id);
                             self.next_hop_lookups.insert(query, peer_id);
-                            tracing::info!(%peer_id, "Looking up a chained run's next hop");
+                            tracing::info!(%peer_id, "Looking up a peer asked for in the DHT");
                         }
                     }
                     Err(e) => tracing::debug!(%peer_id, error = %e, "Next-hop dial skipped"),

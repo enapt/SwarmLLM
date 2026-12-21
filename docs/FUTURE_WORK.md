@@ -4866,9 +4866,13 @@ manifest 48 s after its start in 1 of 14 probe starts (4-10 s in the other 13, 2
 (an API client; the chat lists only known models) was answered 404 "Model not available" until then — the catch-up
 could ask for the reference models first. In 1 of 7 later starts the second holder of the reference model
 connected 107 s in, and the first holder advertised no room: "Not enough memory in the swarm" (503) for ~90 s after
-the parts landed, though the second holder was KNOWN (`left_out=not connected`): the plan could ask the network to
-dial a holder it leaves out as not connected (`NetworkCommand::DialPeer`, as `layer_forward` does for a next hop;
-libp2p's request-response dials an unconnected peer on demand), bounded per peer. A real newcomer's log after the release (its
+the parts landed, though the second holder was KNOWN (`left_out=not connected`). **Built 2026-12-21 (dial only)**: a
+plan refused for want of a holder with room dials ≤ 4 holders it heard of but is not connected to, the most-holding
+first, within the request's scope (`router::distributed_exec::dial_holders_left_out`, `NetworkCommand::DialPeer` —
+#318's bounded next-hop dial; prior art: libp2p request-response's `send_request` dials an unconnected peer;
+`SWARMLLM_DIAL_LEFT_OUT_HOLDERS=0`); the refused request is not held, the next finds them connected. Not yet seen
+firing on the real swarm: two probes' refused plans left no holder out as not connected. Left: re-plan the SAME
+request once a dialled holder connects within ~10 s — a changed fact (`arch-scheduling.md`). A real newcomer's log after the release (its
 first parts' DIAG lines and the first reply's time). Not: lifting the 10 Mbit/s default — that is the serving owner's
 connection.
 
