@@ -4845,7 +4845,10 @@ And of the origin's parts the smallest go first (`SWARMLLM_FIRST_PARTS_SMALLEST=
 against 34 / 27 s (one binary, two each, a small sample). An upload heard while short is settled at once, not at
 the first pass 15 s in (`canonical::looks_for_news`, a look every 2 s, each upload waking at most one pass;
 `SWARMLLM_SETTLE_ON_NEWS=0`): first settle 5.4 / 5.3 s, parts asked 9.9 / 9.2 s, first reply **41 / 40 s**, against
-17.3 / 16.7 s, 19.2 / 18.8 s, 49 / 42 s off (one binary, alternating). Evidence: `docs/invariants/network.md` § "A part is asked of the holder with the
+17.3 / 16.7 s, 19.2 / 18.8 s, 49 / 42 s off (one binary, alternating). **Measured and dropped**: letting a short
+computer adopt a REFERENCE model without the "people run it" trust (gotcha #1202), for its smaller parts — fired in 1
+of 2 starts and the parts landed no sooner (15.5 / 18.5 s against 14.8 / 25.3 s; at 0.3-1.1 GB HuggingFace's pace,
+not the size, sets the time). Diff kept at `~/swarmllm-gate/n1221/firsthour/dropped_reference_while_short.diff`. Evidence: `docs/invariants/network.md` § "A part is asked of the holder with the
 most upload to spare for it".
 
 **(E) BUILT 2026-12-21: the first question is held, not refused.** The owner's first question usually comes before
