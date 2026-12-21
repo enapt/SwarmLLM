@@ -56,9 +56,11 @@ pub(crate) const ORIGIN_FIRST_BELOW_MBPS: u64 = 50;
 /// part fewer than `PARTS_TO_USE_THE_SWARM`), the origin may serve it
 /// (`can_fetch_shard_from_origin`: online, and the swarm's own upload), the
 /// part has not `failed_recently` (a failed origin must not be asked again
-/// first — peers are), and no permitted holder has `ORIGIN_FIRST_BELOW_MBPS`
-/// of upload to spare for it. Every other part goes to peers first, as the
-/// swarm is meant to seed itself.
+/// first — peers are), and no permitted holder was MEASURED with
+/// `ORIGIN_FIRST_BELOW_MBPS` of upload to spare for it
+/// (`SharedState::most_upload_to_spare_kbps`: a newcomer has measured nobody,
+/// so its first parts come from the origin). Every other part goes to peers
+/// first, as the swarm is meant to seed itself.
 ///
 /// Prior art: Windows Delivery Optimization downloads from the HTTP source
 /// beside peers and trims HTTP only once peers reach a target speed; BitTorrent
@@ -87,6 +89,37 @@ fn newcomer_origin_first() -> bool {
 }
 
 impl AutoShardManager {
+    /// Whether a part this computer needs to use the swarm comes from the
+    /// origin now ([`origin_before_peers`] on its holders as measured), with
+    /// the best measured holder's share for the line that says so. The one
+    /// answer for `trigger_download`, which fetches it so, and for the
+    /// selection, which takes such parts first while this computer is short
+    /// of the swarm (`select_within_budget`).
+    pub(super) fn newcomers_part_from_the_origin(&self, part: &ShardId) -> (bool, Option<u64>) {
+        let offline = self
+            .shared_state
+            .credits
+            .offline_mode
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if offline || !newcomer_origin_first() {
+            return (false, None);
+        }
+        let most_upload_kbps = self
+            .shared_state
+            .most_upload_to_spare_kbps(&self.shared_state.model_registry.places_to_ask(part), part);
+        let first = origin_before_peers(
+            true,
+            self.shared_state
+                .can_fetch_shard_from_origin(&part.model_id),
+            self.shared_state
+                .models
+                .shard_download_backoff
+                .contains_key(part),
+            most_upload_kbps,
+        );
+        (first, most_upload_kbps)
+    }
+
     /// Trigger download of a single shard.
     ///
     /// Strategy: try peers first if any hold the shard, fall back to HuggingFace.
@@ -338,32 +371,16 @@ impl AutoShardManager {
         // The holders are weighed only for a computer still waiting on parts.
         let origin_first = has_peer_holders
             && !offline_mode
-            && newcomer_origin_first()
             && waiting_on_parts
             && {
-                let most_upload_kbps = self.shared_state.most_upload_to_spare_kbps(
-                    &self
-                        .shared_state
-                        .model_registry
-                        .places_to_ask(&sid_for_failed_check),
-                    &sid_for_failed_check,
-                );
-                let first = origin_before_peers(
-                    waiting_on_parts,
-                    self.shared_state
-                        .can_fetch_shard_from_origin(&candidate.model_id),
-                    self.shared_state
-                        .models
-                        .shard_download_backoff
-                        .contains_key(&sid_for_failed_check),
-                    most_upload_kbps,
-                );
+                let (first, most_upload_kbps) =
+                    self.newcomers_part_from_the_origin(&sid_for_failed_check);
                 if first {
                     tracing::info!(
                         model = %candidate.model_id,
                         shard = candidate.shard_index,
                         most_upload_kbps = ?most_upload_kbps,
-                        "DIAG: a part this computer needs to use the swarm comes from HuggingFace — no holder can send it faster"
+                        "DIAG: a part this computer needs to use the swarm comes from HuggingFace — no holder was measured sending faster"
                     );
                 }
                 first
@@ -1108,7 +1125,7 @@ impl AutoShardManager {
                         model = %candidate.model_id,
                         shard = candidate.shard_index,
                         peer = %target,
-                        "AutoShardManager: downloading shard from peer (no HF source)"
+                        "AutoShardManager: downloading shard from peer"
                     );
                     {
                         let mname = self

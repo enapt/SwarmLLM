@@ -72,6 +72,22 @@ fn owe_a_pass(owed: &mut Option<tokio::time::Instant>, at: tokio::time::Instant)
     *owed = Some(owed.map_or(at, |o| o.min(at)));
 }
 
+/// `SWARMLLM_NEWCOMER_PASS_NOW=0` holds a computer short of the parts it needs
+/// to use the swarm to the cooldown like any other (the A/B, 2026-12-21).
+fn newcomer_passes_now() -> bool {
+    std::env::var("SWARMLLM_NEWCOMER_PASS_NOW").as_deref() != Ok("0")
+}
+
+impl AutoShardManager {
+    /// Whether a notify runs the pass now whatever the cooldown says, because
+    /// this computer has neither held nor in flight the parts it needs to use
+    /// the swarm (`parts_short_of_using_the_swarm` counts parts in flight, so
+    /// it ends the moment they are asked for).
+    fn short_of_the_swarm_passes_now(&self) -> bool {
+        newcomer_passes_now() && self.shared_state.parts_short_of_using_the_swarm() > 0
+    }
+}
+
 /// `SWARMLLM_OWED_PASS=0` drops a pass the cooldown or the peer warm-up held
 /// back, as before 2026-12-14 (the A/B); anything else keeps it owed.
 fn owed_passes_kept() -> bool {
@@ -997,10 +1013,18 @@ impl AutoShardManager {
                             "AutoShardManager: a part the owner waits on has landed — the next pass runs now (#602)"
                         );
                     }
+                    // And while this computer has neither held nor in flight
+                    // the parts it needs to use the swarm: the pass that found
+                    // nothing to fetch at the start held the next back 60 s, the
+                    // settled upload or the first part that ends that waiting
+                    // included (2026-12-21: a fresh install's second pass came
+                    // at ~80 s). The shortfall counts parts in flight, so this
+                    // ends the moment they are asked for.
+                    let short = self.short_of_the_swarm_passes_now();
                     if let NotifyVerdict::OweIn(left) = notify_verdict(
                         last_notify_eval.map(|t| t.elapsed()),
                         notify_cooldown,
-                        has_p2p_failures || owner_waits,
+                        has_p2p_failures || owner_waits || short,
                     ) {
                         let kept = owed_passes_kept();
                         if kept {
@@ -3847,5 +3871,25 @@ mod room_wanted {
             without_it,
             "the owner's own requests never move what other computers are told"
         );
+    }
+}
+
+#[cfg(test)]
+mod newcomer_pass_tests {
+    use crate::config::Config;
+    use crate::model::auto_manage::test_support::newcomer_with_config;
+
+    /// A computer with neither held nor in flight the parts it needs to use
+    /// the swarm runs a notified pass now, past the cooldown (2026-12-21: a
+    /// fresh install's second pass came ~80 s in, after the upload it could
+    /// fetch had settled at ~37 s); one that shares, or has them in flight,
+    /// waits the cooldown out.
+    #[test]
+    fn a_computer_short_of_the_swarm_is_not_held_to_the_cooldown() {
+        use crate::daemon::state::swarm_use::PARTS_TO_USE_THE_SWARM;
+        let (state, manager) = newcomer_with_config(Config::default());
+        assert!(manager.short_of_the_swarm_passes_now());
+        state.announces_parts_for_the_swarm_use_gate(PARTS_TO_USE_THE_SWARM);
+        assert!(!manager.short_of_the_swarm_passes_now(), "it shares");
     }
 }

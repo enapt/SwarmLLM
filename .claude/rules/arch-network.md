@@ -360,7 +360,7 @@ Read `SharedState::metered_hold_now`; relaying: **`relay_forwarding_enabled`** (
 
 ## A part is asked of the holder with the most upload to spare for it (#517)
 
-**`SharedState::select_best_allowed_peer`** ranks by upload to spare, then nearness; mid-part `faster_part_source` moves (#517 C); a newcomer takes the origin below 50 Mbit/s (`origin_before_peers`). A/B `…_SPREAD_PART_SOURCES=0`, `…_NEWCOMER_ORIGIN_FIRST=0`, `…_PART_RATE_SWITCH=0`.
+**`SharedState::select_best_allowed_peer`** ranks by upload to spare, then nearness; mid-part `faster_part_source` moves (#517 C); a newcomer takes the origin unless a holder was MEASURED past 50 Mbit/s (`origin_before_peers`), those parts first (`newcomers_part_from_the_origin`). A/B `…_SPREAD_PART_SOURCES=0`, `…_NEWCOMER_ORIGIN_FIRST=0`, `…_NEWCOMER_TRUSTS_ADVERTISED=1`, `…_FIRST_PARTS_FAST=0`, `…_PART_RATE_SWITCH=0`.
 
 → `docs/invariants/network.md` § "A part is asked of the holder with the most…"
 

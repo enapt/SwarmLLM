@@ -4825,10 +4825,21 @@ beside one giving 80): a ~430 MB part landed in 62.5 s against 348.4 s. Evidence
 § "A part is asked of the holder with the most upload to spare for it". Prior art: aria2's `--uri-selector=feedback`
 (the fastest server it measured) and `--lowest-speed-limit`.
 
+**(D) BUILT 2026-12-21: the real swarm, measured — and what stood in line.** A fresh install against the REAL swarm
+(processor, default config, the reference model asked until it replied) first replied at 238 s and 254 s, though a part
+from HuggingFace lands in ~7 s: its first pass (~16 s) found every upload unsettled, the canonical pass came next at
+150 s, the cooldown held the download pass to ~80 s, and that pass took a 35B's parts (tier `Placed`) from holders
+ADVERTISING room whose uploads stepped aside for replies (#642) — unfinished after 160 s. Now, while a computer is
+short: only a MEASURED holder is weighed against the origin (`most_upload_to_spare_kbps`), the parts the origin
+serves now are taken first (`download::newcomers_part_from_the_origin`, BitTorrent's "random first piece"), uploads
+settle from 15 s every 20 s, the reference models first, and a notified pass skips the cooldown. A/B
+`SWARMLLM_NEWCOMER_TRUSTS_ADVERTISED=1`, `…_FIRST_PARTS_FAST=0`, `…_SHORT_CANONICAL_PASS=0`, `…_NEWCOMER_PASS_NOW=0`.
+Evidence: `docs/invariants/network.md` § "A part is asked of the holder with the most upload to spare for it".
+
 **Residual.** The dashboard's download button chooses its holder before the network manager parks the slot, so
-two clicks within one command's handling can still name one holder. A fresh install against the REAL swarm, with
-Minimal peers in it, is unmeasured (the one run, #518's, took both parts from an unlimited holder in ~1 min — the case
-the rule keeps). Not: lifting the 10 Mbit/s default — that is the serving owner's connection.
+two clicks within one command's handling can still name one holder. The real-swarm first reply with (D), measured
+against its control arm, is the next check (`~/swarmllm-gate/n1221/firsthour/ab.sh`). Not: lifting the 10 Mbit/s
+default — that is the serving owner's connection.
 
 #### #516 — A split's first peer loads only when its forward arrives (≤ one ask round trip; the other two paths are closed)
 `P3` · first-hour / speed · **PARTIAL** — 2026-11-29 · P2 → P3 2026-12-21 (narrowed) · history: none (code map, the night's first-hour track)

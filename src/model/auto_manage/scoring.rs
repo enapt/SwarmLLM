@@ -1065,6 +1065,41 @@ impl AutoShardManager {
                 tier.push(candidate);
             }
         }
+        // A computer short of the swarm takes first the parts that come from
+        // the origin now (`newcomers_part_from_the_origin`), each tier's in its
+        // order, ahead of every tier — BitTorrent's "random first piece"
+        // (Cohen 2003, § 2.4.3; libtorrent's `initial_picker_threshold`): a
+        // peer with nothing to share wants a piece fast, and the rare one sits
+        // on one slow peer. A fresh install against the real swarm
+        // (2026-12-21) was planned a 35B's parts as its own (tier `Placed`),
+        // held by one or two computers whose uploads stepped aside for
+        // replies, while the reference model's parts came from the origin in
+        // 7 s each. A/B `SWARMLLM_FIRST_PARTS_FAST=0`.
+        if short_of_the_swarm > 0 && first_parts_fast() {
+            let mut fast = Vec::new();
+            for (_, tier) in &mut tiers {
+                let (from_origin, rest): (Vec<_>, Vec<_>) =
+                    std::mem::take(tier).into_iter().partition(|c| {
+                        self.newcomers_part_from_the_origin(&ShardId {
+                            model_id: c.model_id.clone(),
+                            index: c.shard_index,
+                        })
+                        .0
+                    });
+                fast.extend(from_origin);
+                *tier = rest;
+            }
+            if !fast.is_empty() {
+                tracing::info!(
+                    parts = fast.len(),
+                    short = short_of_the_swarm,
+                    "DIAG: this computer is short of the parts it needs to use the swarm — \
+                     the parts that come from the origin now are taken first"
+                );
+                // `None` asks no hole's patience of the tiers below it.
+                tiers.insert(0, (None, fast));
+            }
+        }
         for (reason, tier) in tiers {
             let mut a_hole_did_not_fit = false;
             let mut by_model: std::collections::HashMap<String, Vec<ShardCandidate>> =
@@ -1318,6 +1353,14 @@ pub(super) fn fills_a_hole(assembling_an_asked_model: bool, holder_count: usize)
 fn counts_holders_away() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SWARMLLM_HOLDERS_AWAY").as_deref() != Ok("0"))
+}
+
+/// The A/B switch for a newcomer's first parts (2026-12-21):
+/// `SWARMLLM_FIRST_PARTS_FAST=0` takes the parts a computer short of the swarm
+/// fetches in the tiers' order alone, wherever they would come from.
+fn first_parts_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_FIRST_PARTS_FAST").as_deref() != Ok("0"))
 }
 
 /// Is a part SCARCE — a reason it may ask a full node for room
@@ -3473,6 +3516,45 @@ mod fetch_what_prune_keeps {
             state.parts_short_of_using_the_swarm(),
             PARTS_TO_USE_THE_SWARM
         );
+    }
+
+    /// **A new install's first parts are the ones that come fast** (2026-12-21,
+    /// BitTorrent's "random first piece"): of the parts it may take to use the
+    /// swarm, those the origin serves now go first, whatever order the tiers
+    /// and scores give — here parts 1 and 2 just failed (so they would be
+    /// asked of the one slow holder), parts 3 and 4 come from the origin.
+    #[test]
+    fn a_new_install_takes_first_the_parts_that_come_from_the_origin() {
+        use super::super::manager::ShardCandidate;
+        let (state, manager, mid) = newcomer_beside_a_model_nobody_runs();
+        assert!(
+            state.can_fetch_shard_from_origin(&mid),
+            "fixture: an origin"
+        );
+        let part = |index| ShardId {
+            model_id: mid.clone(),
+            index,
+        };
+        state.models.record_shard_download_failure(&part(1));
+        state.models.record_shard_download_failure(&part(2));
+        let candidates: Vec<ShardCandidate> = (1..=4)
+            .map(|index| ShardCandidate {
+                model_id: mid.clone(),
+                model_name: mid.0.clone(),
+                shard_index: index,
+                shard_size_bytes: PART,
+                holder_count: 1,
+                score: 10.0 - f64::from(index),
+                asks_room: None,
+                to_use_the_swarm: true,
+            })
+            .collect();
+        let chosen: Vec<u32> = manager
+            .select_within_budget(candidates, &report_holding(0))
+            .into_iter()
+            .map(|c| c.shard_index)
+            .collect();
+        assert_eq!(chosen, vec![3, 4], "the parts the origin sends now");
     }
 
     /// **And keeps them** (#518): prune asks the same predicate, so a part a

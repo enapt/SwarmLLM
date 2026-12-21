@@ -6126,19 +6126,30 @@ impl SharedState {
             .collect()
     }
 
-    /// The most upload, in kbit/s, any permitted holder has to spare for
-    /// `part` — its advertised part upload limit shared among the transfers it
-    /// already sends us (the figure `select_best_allowed_peer` ranks by first).
-    /// `None` when no permitted holder remains. Asked by the automatic pass to
+    /// The most upload, in kbit/s, a permitted holder was MEASURED having to
+    /// spare for `part` — its share as `select_best_allowed_peer` ranks it
+    /// ([`Self::part_source_share_kbps`]), counted only for a holder whose
+    /// delivery here is believed (`ModelMgmt::part_rate_kbps_from`). `None`
+    /// when no permitted holder was measured. Asked by the automatic pass to
     /// decide whether a newcomer's part comes faster from the origin (#517).
+    ///
+    /// Only measured: an advertised limit is what a holder allows, not what
+    /// reaches us, and a newcomer has measured nobody. A fresh install against
+    /// the real swarm (2026-12-21, twice) was sent to holders advertising room
+    /// whose uploads stepped aside for the replies crossing them (#642): 512 MB
+    /// parts still unfinished after 160 s, where the origin sent each in 7 s —
+    /// a first reply at 238 and 254 s. `SWARMLLM_NEWCOMER_TRUSTS_ADVERTISED=1`
+    /// counts every holder at its advertised share, as before (the A/B).
     pub fn most_upload_to_spare_kbps(
         &self,
         holders: &[crate::types::NodeId],
         part: &crate::types::ShardId,
     ) -> Option<u64> {
         let ours_from = self.models.p2p_transfers_by_source(part);
+        let advertised_counts = newcomer_trusts_advertised_upload();
         self.permitted_part_sources(holders)
             .into_iter()
+            .filter(|nid| advertised_counts || self.models.part_rate_kbps_from(nid).is_some())
             .map(|nid| {
                 let sending_us = ours_from.get(nid).copied().unwrap_or(0);
                 let peer = self.peer_registry.get(nid);
@@ -7021,7 +7032,10 @@ mod shard_peer_scope_tests {
     }
 
     /// The figure a newcomer weighs the origin against (#517) is the best
-    /// holder's share, counting what each already sends us.
+    /// MEASURED holder's share, counting what each already sends us; a holder
+    /// nobody measured is not weighed (2026-12-21: advertised room on holders
+    /// whose uploads stepped aside for replies kept a fresh install off the
+    /// origin for minutes).
     #[test]
     fn the_most_upload_to_spare_counts_what_each_holder_sends_us() {
         let state = test_state();
@@ -7042,6 +7056,14 @@ mod shard_peer_scope_tests {
             Some(8),
         );
         let holders = [near.clone(), far.clone()];
+        assert_eq!(
+            state.most_upload_to_spare_kbps(&holders, &part(1)),
+            None,
+            "measured nobody: no holder is weighed against the origin"
+        );
+        // 8 MiB a second (~67 Mbit/s) from each: their advertised shares bind.
+        delivered(&state, &near, 2, 1.0);
+        delivered(&state, &far, 2, 1.0);
         assert_eq!(
             state.most_upload_to_spare_kbps(&holders, &part(1)),
             Some(10_000)
@@ -7195,10 +7217,13 @@ mod shard_peer_scope_tests {
             Some(capped.clone()),
             "two chunks at ~12 Mbit/s: the holder advertising 80 is asked"
         );
-        assert_eq!(
-            state.most_upload_to_spare_kbps(&holders, &part(0)),
-            Some(80_000),
-            "the newcomer's comparison with the origin reads the same figure"
+        assert!(
+            matches!(
+                state.most_upload_to_spare_kbps(&holders, &part(0)),
+                Some(kbps) if (11_000..13_000).contains(&kbps)
+            ),
+            "the newcomer's comparison with the origin reads the same figure, \
+             for the holders measured: the one advertising 80 is not yet"
         );
     }
 
@@ -7406,6 +7431,16 @@ const SWITCH_PART_SOURCE_AT: u64 = 2;
 fn switches_part_source_on_measured_rate() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SWARMLLM_PART_RATE_SWITCH").map_or(true, |v| v.trim() != "0"))
+}
+
+/// `SWARMLLM_NEWCOMER_TRUSTS_ADVERTISED=1` weighs a newcomer's origin against
+/// every holder at its advertised share, measured or not, as before
+/// 2026-12-21 — the control arm of `most_upload_to_spare_kbps`'s A/B.
+fn newcomer_trusts_advertised_upload() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SWARMLLM_NEWCOMER_TRUSTS_ADVERTISED").is_ok_and(|v| v.trim() == "1")
+    })
 }
 
 /// `SWARMLLM_SPREAD_PART_SOURCES=0` ranks a part's holders as before #517 —

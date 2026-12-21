@@ -1341,7 +1341,7 @@ def at(l):
 def times(needle):
     return [round(at(l) - t0, 1) for l in log if needle in l and at(l)]
 hf, p2p = times("AutoShardManager: shard downloaded from HF"), times("P2P shard download complete")
-diag = times("comes from HuggingFace — no holder can send it faster")
+diag = times("comes from HuggingFace — no holder was measured sending faster")
 asked = times("Sending shard transfer request to peer")
 panics = sum("panicked" in l for l in log)
 trusted = times("HfWatcher: promoted to DemandVerified")

@@ -8756,6 +8756,28 @@ from A over P2P at **610.4 s** (asked at 55.4 s, landed 585.5 / 610.4 s) — ele
 adopts only a model its watcher has made trusted (`MIN_DOWNLOADS_FOR_TRUST`, 100K; that upload has 7.6K), so the rig
 runs the watcher and a model it trusts.
 
+**A newcomer weighs only MEASURED holders, takes the origin's parts first, and settles uploads sooner (2026-12-21).**
+A fresh install against the REAL swarm (`~/swarmllm-gate/n1221/firsthour/probe.sh`, processor, default config, the live
+node stopped, the reference model asked every 30 s) replied first at **238 s** and, with `auto_manage` at debug, at
+**254 s**. Three things stood in line, none of them the transfer (a 512 MB part from HuggingFace in 7 s):
+(1) the first pass, at ~16 s, fetched nothing — every model's upload still unsettled (`canonical_allows_acquisition`);
+the canonical pass ran at 30 s, before the watcher had heard any origin, and next at 150 s; (2) the pass at ~85 s took a
+35B's parts as this computer's own (tier `Placed`, one or two holders) ahead of the reference model's, which the origin
+could already serve; (3) those parts went to holders ADVERTISING room — one chosen at a 10 kbit/s share, the rest by
+an advertised limit — whose uploads step aside for the replies crossing them (#642): unfinished after 160 s, each
+moved once to the other holder (#517 C) and no faster. Now: `most_upload_to_spare_kbps` counts only a holder whose
+delivery here is measured (`part_rate_kbps_from`), so a newcomer that measured nobody takes the origin
+(`SWARMLLM_NEWCOMER_TRUSTS_ADVERTISED=1` restores the advertised reading); the selection takes first, while short of
+the swarm, the parts the origin serves now (`download::newcomers_part_from_the_origin`, the same answer
+`trigger_download` acts on; `SWARMLLM_FIRST_PARTS_FAST=0`) — BitTorrent's "random first piece" (Cohen 2003, § 2.4.3;
+libtorrent's `initial_picker_threshold`); and the canonical pass runs 15 s after the start and every 20 s while the
+computer is short, two uploads a pass, the reference models first (`canonical::pass_gap`, `models_to_settle`;
+`SWARMLLM_SHORT_CANONICAL_PASS=0`), each upload it settles waking the download pass; and that pass, notified while the
+computer has neither held nor in flight the parts it needs, runs at once instead of owing a pass at the 60 s cooldown's
+end (`AutoShardManager::short_of_the_swarm_passes_now`, `SWARMLLM_NEWCOMER_PASS_NOW=0`). Tests
+`a_computer_short_of_the_swarm_is_not_held_to_the_cooldown`, `a_new_install_takes_first_the_parts_that_come_from_the_origin`,
+`a_newcomer_settles_the_reference_model_first_and_sooner`, `the_most_upload_to_spare_counts_what_each_holder_sends_us`.
+
 **What a change must keep.** The holder share leaves out the part's own transfer; "no limit" ranks above every level's
 default; the origin rule reads only parts HELD (`parts_toward_using_the_swarm`, not the claims) and never a part in
 backoff; the peer branch runs only while the slot is unspent. Tests:

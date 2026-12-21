@@ -53,6 +53,17 @@ const FIRST_PASS_AFTER: Duration = Duration::from_secs(30);
 const PASS_EVERY: Duration = Duration::from_secs(120);
 /// Uploads checked against HuggingFace per pass — each is one 16 MB probe.
 const RESOLVES_PER_PASS: usize = 4;
+/// While this computer holds fewer parts than it needs to use the swarm, a
+/// pass every this often, from this long after the start, asking about at most
+/// [`RESOLVES_PER_PASS_SHORT`] uploads ([`pass_gap`]): no part of a model whose
+/// upload is unsettled is fetched (`canonical_allows_acquisition`), and a fresh
+/// install against the real swarm (2026-12-21) settled none in its first pass
+/// at 30 s — the origins it heard were not asked about yet — and the next came
+/// at 150 s, the first reply at 238 s.
+const SHORT_PASS_EVERY: Duration = Duration::from_secs(20);
+const SHORT_FIRST_PASS_AFTER: Duration = Duration::from_secs(15);
+/// Fewer at a time, more often: a newcomer's link carries its first parts too.
+const RESOLVES_PER_PASS_SHORT: usize = 2;
 /// How much of each held part is compared against the upload.
 const SPOT_CHECK_BYTES: u64 = 64 * 1024;
 /// Records which upload a staging directory holds files of (its header, its
@@ -160,7 +171,7 @@ pub async fn run(
     network_tx: mpsc::Sender<NetworkCommand>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let mut next = tokio::time::Instant::now() + FIRST_PASS_AFTER;
+    let mut next = tokio::time::Instant::now() + pass_gap(&state, true).0;
     let mut checked = CheckedParts::default();
     loop {
         tokio::select! {
@@ -171,9 +182,25 @@ pub async fn run(
             }
             _ = tokio::time::sleep_until(next) => {
                 pass(&state, &network_tx, &mut checked).await;
-                next = tokio::time::Instant::now() + PASS_EVERY;
+                next = tokio::time::Instant::now() + pass_gap(&state, false).0;
             }
         }
+    }
+}
+
+/// How long until the next pass (the first, after the start, when `first`),
+/// and how many uploads it asks HuggingFace about: sooner and fewer while this
+/// computer is short of the parts it needs to use the swarm
+/// ([`SHORT_PASS_EVERY`]), which a part landing ends. A/B
+/// `SWARMLLM_SHORT_CANONICAL_PASS=0`: every pass at the fixed pace.
+fn pass_gap(state: &SharedState, first: bool) -> (Duration, usize) {
+    let short = state.parts_short_of_using_the_swarm() > 0
+        && std::env::var("SWARMLLM_SHORT_CANONICAL_PASS").as_deref() != Ok("0");
+    match (short, first) {
+        (true, true) => (SHORT_FIRST_PASS_AFTER, RESOLVES_PER_PASS_SHORT),
+        (true, false) => (SHORT_PASS_EVERY, RESOLVES_PER_PASS_SHORT),
+        (false, true) => (FIRST_PASS_AFTER, RESOLVES_PER_PASS),
+        (false, false) => (PASS_EVERY, RESOLVES_PER_PASS),
     }
 }
 
@@ -308,8 +335,9 @@ async fn pass_inner(
     let models = models_to_settle(state);
     if origin == Origin::Ask {
         let mut asked = 0usize;
+        let most = pass_gap(state, false).1;
         for model in &models {
-            if asked >= RESOLVES_PER_PASS {
+            if asked >= most {
                 break;
             }
             match resolve(state, model).await {
@@ -453,7 +481,13 @@ fn models_to_settle(state: &SharedState) -> Vec<ModelId> {
             models.push(model);
         }
     }
-    models.sort_by(|a, b| a.0.cmp(&b.0));
+    // The reference models first — what the first-run wizard offers and a
+    // new user runs, so a computer with no part settles first the upload it
+    // most likely fetches and asks the swarm for — then by name.
+    models.sort_by(|a, b| {
+        let reference = |m: &ModelId| !crate::model::reference::is_reference_model(&m.0);
+        (reference(a), &a.0).cmp(&(reference(b), &b.0))
+    });
     models.dedup();
     models
 }
@@ -488,6 +522,12 @@ async fn resolve(state: &Arc<SharedState>, model: &ModelId) -> Asked {
             state.adopt_canonical_build(model, build);
             // Judge the copy held here afresh against the new upload.
             state.note_canonical_holding(model, None);
+            // A computer short of the parts it needs to use the swarm can
+            // fetch this model's now: the download pass is told at once rather
+            // than at its next tick (2026-12-21, `pass_gap`).
+            if pass_gap(state, false).0 == SHORT_PASS_EVERY {
+                state.models.auto_manage_notify.notify_one();
+            }
             Asked::Answered
         }
         Err((why, permanent)) => {
@@ -2116,6 +2156,45 @@ mod tests {
             models_to_settle(&state),
             vec![ModelId("meta-only".into())],
             "the directory, and not a backup copy's or a file"
+        );
+    }
+
+    /// A computer short of the parts it needs to use the swarm settles uploads
+    /// sooner and fewer at a time, the reference models first (2026-12-21: a
+    /// fresh install's first pass at 30 s settled nothing, the next came at
+    /// 150 s, its first reply at 238 s).
+    #[test]
+    fn a_newcomer_settles_the_reference_model_first_and_sooner() {
+        let (state, _manager) = crate::model::auto_manage::test_support::newcomer_with_config(
+            crate::config::Config::default(),
+        );
+        assert!(
+            state.parts_short_of_using_the_swarm() > 0,
+            "fixture: no part"
+        );
+        assert_eq!(
+            pass_gap(&state, true),
+            (SHORT_FIRST_PASS_AFTER, RESOLVES_PER_PASS_SHORT)
+        );
+        assert_eq!(
+            pass_gap(&state, false),
+            (SHORT_PASS_EVERY, RESOLVES_PER_PASS_SHORT)
+        );
+        let models = state.config.node.data_dir.join("models");
+        for name in ["alpha-7b", "llama-3.2-3b-instruct-q4-k-m", "zeta-1b"] {
+            std::fs::create_dir_all(models.join(name)).unwrap();
+        }
+        assert_eq!(
+            models_to_settle(&state),
+            ["llama-3.2-3b-instruct-q4-k-m", "alpha-7b", "zeta-1b"]
+                .map(|m| ModelId(m.into()))
+                .to_vec(),
+        );
+        state.announces_parts_for_the_swarm_use_gate(2);
+        assert_eq!(
+            pass_gap(&state, false),
+            (PASS_EVERY, RESOLVES_PER_PASS),
+            "a computer that shares: the fixed pace"
         );
     }
 }
