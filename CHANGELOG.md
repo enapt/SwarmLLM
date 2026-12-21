@@ -1,5 +1,85 @@
 # Changelog
 
+## [0.3.356-alpha] — 2026-12-21
+
+**A 27B split's list and code replies write up to 2.6 times faster.** A split checked the conversation's copied
+guesses before any other guesser whenever it found a two-token match, and always ten at a time. On a long prompt that
+repeats itself a match exists almost every round, so a Qwen3.8-27B split across two countries spent ~200 of a
+300-token reply's rounds checking copies that kept about one token in ten, and asked the model's own guess head (which
+keeps ~80% of its guesses) in only 2. A copied run now goes first only while it writes faster than the guessers beside
+the split's first segment, and only as many copies are checked as pay. The guess head may now also guess up to 8 tokens
+a round in a split instead of 4, its depth priced by how often each depth is kept. On the live 27B split (Thailand →
+Australia → Thailand), one binary: list replies 13.8-15.1 tokens a second against 5.3-5.9, then 14.6-18.4 against
+13.4-14.8 with the deeper guesses; prose level; replies identical across arms. `SWARMLLM_SPLIT_COPIES=first` and
+`SWARMLLM_SPLIT_HEAD_MOST=4` restore the old behaviour. (`df73069be`, `c1673af2a`, `0770921dd`, FUTURE_WORK #645, #648)
+
+**The next turn of a conversation through a Qwen 3.5 split starts in about 2 seconds instead of 11-14.** A split of a
+model with recurrent layers resumes a conversation only where every computer saved its prompt, and three things kept
+that save from being made or used:
+- where a guesser asked for the prompt pass's last rows, a computer skipped its save;
+- a finished reply longer than 64 tokens replaced the prompt's save on a segment of attention layers alone, so no
+  opening was held by every segment;
+- a far computer asked for a guess drafter's rows that this computer could not load skipped its save.
+On the live 27B split: turns 2 and 3 resumed at 1,984 and 2,048 tokens, their first word in 1.9-2.6 s against 14.4 s;
+a second turn after a long reply answered in 3.3-3.4 s against 11.2-11.6 s. The first fix reaches a far computer once
+it runs this version; the third works at once, since this computer stops asking for those rows. `SWARMLLM_KEEP_REPLY=always` and `SWARMLLM_BLOCK_REFUSED_AT_LOAD=0` restore the old
+behaviour. (`ab549cc4c`, `6f738f6d6`, `59a05c999`, FUTURE_WORK #643, #644, #653)
+
+**A split's first word comes sooner.**
+- A long prompt's hidden states cross to a far computer at 5 bits a value instead of 8 (each block of 32 turned by a
+  Walsh-Hadamard transform before rounding; a row with one of the model's huge activations stays at 8 bits). That is
+  35% fewer bytes, and the logits moved no more than the 8-bit encoding moves them. On two computers over a
+  4 Mbit/s, 200 ms link a 1,880-token prompt took 17.6 s instead of 22.8 s (10 Mbit/s: 11.8 s instead of 13.2 s).
+  The planner prices the narrower rows too.
+- A chain that starts and finishes on this computer (here → a peer → here) now reads its prompt in pieces, so the far
+  computer's work and the link overlap both ends: the 27B's first answer 19% sooner (21.1 s → 17.2 s for ~2,050 tokens).
+- The question to each peer about room for the conversation goes out beside this computer's own first part of the work
+  instead of before it: one round trip sooner every turn (the first send waited 0 ms in 10 of 10 prompts, against
+  138-235 ms).
+Off switches: `SWARMLLM_ROTATED_ROWS=0`, `SWARMLLM_PROMPT_CHUNKS=0`, `SWARMLLM_ROOM_ASK_BESIDE=0`. (`18e3d4f2f`,
+`1dd728291`, `41d9f9fb1`, `ab549cc4c`, `a08c5dbe2`, FUTURE_WORK #647, #649)
+
+**A new conversation through a Qwen 3.5 split resumes at the instructions an earlier one saved.** An agent repeats its
+long instructions in every new conversation, but a split's computers saved a recurrent model's prompt only near its
+end, so each new conversation read the instructions again on every computer. A first conversation's prompt pass now
+also saves where its user message starts. On two computers at 10 Mbit/s and 200 ms (Qwen3.5-2B, a ~2,240-token
+system prompt): a new conversation answered in 8.5 s against 30.1 s, the first one unchanged, every reply identical.
+It takes effect once every computer in the split runs this version. `SWARMLLM_SPLIT_OPENING_SAVE=0` turns it off.
+(`958216a80`, FUTURE_WORK #639)
+
+**A split keeps guessing after replies that copied little.** The loop where a split guesses its next tokens was
+switched off whenever the tokens it had been keeping per round fell under 1.3, a figure kept for the whole run of the
+node. Only a request inside the loop moves that figure, so two prose replies turned guessing off for every later split
+of every model until a restart. The figure now applies only to a split whose far end sends a whole vocabulary of
+scores back; every current computer checks guesses where the scores are. This affects splits with no guess model
+beside them (a Qwen 3.5 split's guess head was never gated). On two processor computers over a 4 Mbit/s, 200 ms link
+(Llama-3.2-1B): an explanation over a 1,500-token document 30.9 s against 52.4 s. `SWARMLLM_SPEC_PAYOFF_GATE=all`
+restores the old gate. (`d7c060307`, FUTURE_WORK #654)
+
+**Smaller split speed-ups.**
+- A split with no guess model checks copied guesses only as far as they pay beside a plain step: 1-4% faster on
+  processor splits of Llama-3.1-8B and Llama-3.2-1B, prose level (`SWARMLLM_SPLIT_COPIES=first`; `dd9678fb4`, #646).
+- A reply's checks cross at 5 bits where no guesser learns from the rows, the 27B's split among them: ~1% faster on a
+  4 Mbit/s rig, more where rows are wider (`SWARMLLM_ROTATED_CHECK_ROWS=0`; `8f31fe5ff`, #652).
+- A split that starts here ends here again when a peer's loaded range runs one layer past its tail: the 27B's second
+  turn wrote 5.5 tokens a second instead of 2.2-2.3 through a far processor (`SWARMLLM_ENTER_HERE_AT_PEER_END=0`;
+  `64785517d`, #641).
+
+**Fixes.** The model list (`/v1/models`) reads a model's context length from its header once the header arrives,
+instead of showing the stand-in figure until a restart (`255b710ab`). A computer handing a peer's rows on to another
+passes non-finite values on as they came, for the next computer to refuse, instead of turning them into zeros
+(`41d9f9fb1`). A split no longer keeps a peer's room refusal that arrives after its request ended
+(`9776001eb`, FUTURE_WORK #655).
+
+**For diagnosing splits across computers.** Each QUIC connection that lost packets logs, every 10 seconds, how many it
+sent and lost with its round trip and congestion events, to tell a lossy link from a queue (`216bafd86`, FUTURE_WORK
+#642). A split prompt pass logs what each segment stored for the next turn (`a84b9448e`), and a reply logs how many of
+its checks crossed at 5 bits.
+
+**Compatibility.** Two new feature bits (5-bit rows, and the opening save). Each new encoding or trailer is sent only
+to a computer that advertises it; an older computer is sent what it reads, and rows that arrived narrowed are widened
+back for it.
+
 ## [0.3.355-alpha] — 2026-12-20
 
 **A large model split across computers can now end on the computer that started it.** A split sent its last layers

@@ -14,9 +14,9 @@ Qwen, Gemma, gpt-oss, Mistral and more) on your Windows, Mac or Linux computer.
 **No account · No subscription · No ads · No crypto · Open source · Updates itself**
 
 <!-- headline:begin. Every number here must appear in the speed section's visible text below: the_readme_headline_figures_come_from_its_speed_section -->
-- **1.4× the speed of llama.cpp.** On an 8 GB laptop graphics card it writes
-  78–91 tokens a second to llama.cpp's 61; on the processor alone it reads a
-  document 1.7× as fast. ([The numbers](#how-fast-is-it))
+- **1.5× the speed of llama.cpp.** On an 8 GB laptop graphics card it writes
+  91–99 tokens a second to llama.cpp's 61; on the processor alone it reads a
+  document 1.9× as fast. ([The numbers](#how-fast-is-it))
 - **Twice as fast together.** A 14B model shared between a laptop in Thailand
   and a volunteer's computer in Australia writes code about twice as fast as
   the laptop can alone.
@@ -237,25 +237,24 @@ For the technically curious — the details are in the
 
 ## How fast is it?
 
-<!-- speeds:begin, reviewed for 0.3.355-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
+<!-- speeds:begin, reviewed for 0.3.356-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
 Speed is in **tokens a second**: a token is a word or part of one, and most
 people read about 5 a second. The figures are from the project's test laptop,
 with an 8 GB NVIDIA RTX 3070 graphics card and an 8-core AMD Ryzen 7 5800H
 processor, on its own or teamed up with volunteers' computers.
 
 <!-- release-check:begin -->
-<!-- from the v0.3.353 release check's speed step, timed again on the published release with the machine idle, the check's own figures set aside -->
+<!-- from the v0.3.355 release check, timed on the downloaded release -->
 **On one computer.** Each model reads a 1,800-token document and writes 128
 tokens about it.
 
 | Model | Runs on | Writing (tokens a second) | Reading (tokens a second) |
 |---|---|---|---|
-| Qwen2.5 Coder 7B | the graphics card | 81–86 | 2,120–2,190 |
-| Qwen2.5 14B | card and processor (too big for the card) | 14.5–15.1 | 720–760 |
-| Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 31–33 | 1,060–1,070 |
-| Llama 3.2 3B | the processor only | 20.2–22.8 | 130–140 |
+| Qwen2.5 Coder 7B | the graphics card | 106–107 | 2,500–2,510 |
+| Qwen2.5 14B | card and processor (too big for the card) | 16.8–17.3 | 830–850 |
+| Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 36–37 | 1,180–1,190 |
+| Llama 3.2 3B | the processor only | 21.6–21.9 | 160 |
 <!-- release-check:end -->
-<!-- release-check:skipped v0.3.354 — Chrome shared the card through the check's speed step (card 74-88 tokens a second across its own repeats) -->
 
 **Across computers.** The same laptop, in Thailand, asking a volunteer's
 computer in Australia with a 12 GB RTX 3060 card, about 300 ms there and back.
@@ -291,13 +290,13 @@ the graphics card, asked the same way as SwarmLLM, through its own server:
 
 | Model, and where it runs | Writing: SwarmLLM | Writing: llama.cpp | Reading: SwarmLLM | Reading: llama.cpp |
 |---|---|---|---|---|
-| Qwen2.5 Coder 7B, the graphics card | 78–91 | 61 | 2,050–2,160 | 2,010–2,040 |
-| Llama 3.2 3B, the processor only | 17–20 | 13.5–13.9 | 125–133 | 73–74 |
+| Qwen2.5 Coder 7B, the graphics card | 91–99 | 61 | 2,040–2,190 | 2,030 |
+| Llama 3.2 3B, the processor only | 18–21 | 14.6–14.7 | 141–143 | 74 |
 
-On the card SwarmLLM writes about 1.4× as fast and reads the document a
+On the card SwarmLLM writes about 1.5× as fast and reads the document a
 little faster. On the processor it writes about 1.4× as fast and reads the
-document about 1.7× as fast.
-<!-- measured on: both programs in one sitting, 12-19 03:34-03:47Z (~/swarmllm-gate-common/vs_llamacpp.sh, ~/swarmllm-gate/readme353/vs_llamacpp.out), the card idle at 828 MiB with the live node stopped: SwarmLLM the published v0.3.353 as the release check runs it (its own 1,807-1,812-token document, 128 tokens written, two runs of two replies, range across all four; card writing 83.9 / 90.6 and 77.8 / 91.2, reading 2,160 / 2,118 and 2,076 / 2,052; processor writing 17.2 / 20.1 and 19.8 / 18.6, reading 125.0 / 132.5 and 129.6 / 129.8); on the card llama.cpp 4b1a27f's llama-server (-ngl 99, flash attention on, -c 8192, no prompt cache) asked by the SAME client, nonces and warm-up (reading 2,009 / 2,036, writing 60.9 / 61.0) — llama-bench reads back to back and never meets the card's clock drop after ~2 s idle (flash attention on: read 2,251-2,258, wrote 62.1-62.3; off: read 1,865-1,873, wrote 57.7-59.6); on the processor llama.cpp's CPU-only build in llama-bench, 8 threads (reading 73.5 / 73.9, writing 13.5-13.9; 4 threads: reading 51.2-51.5, writing 13.0-13.2). 0 driver events. -->
+document about 1.9× as fast.
+<!-- measured on: both programs in one sitting, 12-21 00:23-00:36Z (~/swarmllm-gate-common/vs_llamacpp.sh, ~/swarmllm-gate/readme356/vs_llamacpp.out), the live node stopped, the card at 1,177 MiB with the desktop's own apps open (llama.cpp's server wrote 61.3 against 61.0 at the 12-19 sitting on an idle card): SwarmLLM the published v0.3.355 as the release check runs it (its own 1,806-1,812-token document, 128 tokens written, two runs of two replies, range across all four; card writing 90.6 / 96.5 and 90.7 / 98.6, reading 2,130 / 2,041 and 2,189 / 2,091; processor writing 21.0 / 17.7 and 19.9 / 20.0, reading 141.0 / 141.7 and 140.5 / 142.7); on the card llama.cpp 4b1a27f's llama-server (-ngl 99, flash attention on, -c 8192, no prompt cache) asked by the SAME client, nonces and warm-up (reading 2,032 / 2,030, writing 61.3 / 61.1) — llama-bench reads back to back and never meets the card's clock drop after ~2 s idle (flash attention on: read 2,290-2,297, wrote 62.8; off: read 1,898-1,904, wrote 58.5-59.0); on the processor llama.cpp's CPU-only build in llama-bench, 8 threads (reading 74.2 / 74.5, writing 14.6-14.7; 4 threads: reading 48.9-49.6, writing 13.0-13.2). 0 driver events. -->
 
 **Deep into a conversation.** With about 8,000 tokens of conversation already
 read, on the processor only, each program timed by its own benchmark tool:
@@ -533,7 +532,7 @@ SwarmLLM is built by a human developer working with Claude Code, an AI
 programming assistant: the human sets the direction, tests and reviews, and
 Claude writes the code. We say so openly so you can judge the project on its
 merits. Every change is checked by thousands of automated tests
-(5520 lib tests + 80 integration tests) before it ships, and regular
+(5550 lib tests + 80 integration tests) before it ships, and regular
 automated audits are logged in the repository. Scrutiny and contributions are
 welcome.
 
