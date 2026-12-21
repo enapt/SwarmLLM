@@ -462,6 +462,107 @@ fn holder_grace(since_start: std::time::Duration, start_window: bool) -> std::ti
     DHT_ASSEMBLY_GRACE.max(START_HOLDERS_WINDOW.saturating_sub(since_start))
 }
 
+/// How long a request from a computer short of the parts it needs to use the
+/// swarm is held while those parts are on their way (#517 (E)) — about what a
+/// fresh install's first two parts took on the real swarm (asked ~20 s after
+/// the start, landed ~10 s later, 2026-12-21), with room for a slower link.
+const OWN_PARTS_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How often a held request looks again.
+const OWN_PARTS_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long after the parts land before the held request is planned: a landed
+/// part is announced at once (`announce_shard_acquired`, `finish_p2p_shard`),
+/// and other computers judge this one by that announcement — a plan made the
+/// instant the verdict here changed could reach a computer it had not reached.
+const OWN_PARTS_ANNOUNCE_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+/// The first this long of a node's life counts as "on their way" before any
+/// part is asked: the download pass asked a fresh install's parts ~20 s in.
+const OWN_PARTS_ASKED_WITHIN: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// Whether a refused request waits for this computer's own parts (#517 (E)).
+/// A/B: `SWARMLLM_WAIT_FOR_OWN_PARTS=0` refuses it at once, as before.
+fn own_parts_wait_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SWARMLLM_WAIT_FOR_OWN_PARTS")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
+    })
+}
+
+/// Whether the parts this computer needs before other computers run its
+/// requests are on their way, `since_start` into its life: auto-manage
+/// fetches them (on, and not held by a metered connection), and a part is
+/// being written now or the first download pass has not had time to ask.
+fn own_parts_on_their_way(shared: &SharedState, since_start: std::time::Duration) -> bool {
+    shared
+        .models
+        .auto_manage_enabled
+        .load(std::sync::atomic::Ordering::Relaxed)
+        && !shared.metered_hold_now()
+        && (!shared.models.shard_download_claims.is_empty() || since_start < OWN_PARTS_ASKED_WITHIN)
+}
+
+/// Hold a request refused because this computer does not yet share the parts
+/// other computers ask of it, while those parts are on their way — at most
+/// [`OWN_PARTS_WAIT`]. True when they landed (and their announcement had
+/// [`OWN_PARTS_ANNOUNCE_SETTLE`] to spread): plan it again. False when they
+/// were not on their way, did not land in time, or its reader left: the
+/// refusal stands.
+///
+/// A new install is refused for its first ~30 s on the real swarm, and its
+/// owner's first question usually comes inside them: it was answered "this
+/// one shares 0 … try again", 6 s before the parts that let it through landed
+/// (the first-hour probe, 2026-12-21). Prior art: gRPC's `wait_for_ready` —
+/// a call on a channel that is still connecting waits for it, bounded by the
+/// call's deadline, instead of failing fast; and the Chrome component
+/// updater's on-demand update for what the user is waiting on. Only a refusal
+/// whose cause is already being fixed waits: the shortfall alone, with
+/// auto-manage off or held, is answered at once as before.
+async fn hold_for_own_parts(
+    shared: &SharedState,
+    request: &InferenceRequest,
+    since_start: std::time::Duration,
+) -> bool {
+    if !own_parts_wait_on() || !own_parts_on_their_way(shared, since_start) {
+        return false;
+    }
+    tracing::info!(
+        request_id = %request.id,
+        model = %request.model_id,
+        parts_shared = shared.parts_toward_using_the_swarm(),
+        parts_on_their_way = shared.models.shard_download_claims.len(),
+        "DIAG: this computer's own parts are on their way — holding the request until they \
+         land instead of refusing it (#517)"
+    );
+    // tokio's clock: a test with the runtime's time paused runs the wait.
+    let held = tokio::time::Instant::now();
+    loop {
+        if shared.swarm_use_here().is_allowed() {
+            tokio::time::sleep(OWN_PARTS_ANNOUNCE_SETTLE).await;
+            tracing::info!(
+                request_id = %request.id,
+                held_ms = held.elapsed().as_millis() as u64,
+                "DIAG: this computer's own parts landed — planning the request it held"
+            );
+            return true;
+        }
+        if held.elapsed() >= OWN_PARTS_WAIT
+            || request.is_cancelled()
+            || !own_parts_on_their_way(shared, since_start + held.elapsed())
+        {
+            tracing::info!(
+                request_id = %request.id,
+                held_ms = held.elapsed().as_millis() as u64,
+                cancelled = request.is_cancelled(),
+                "DIAG: this computer's own parts did not land while the request was held — \
+                 it is refused"
+            );
+            return false;
+        }
+        tokio::time::sleep(OWN_PARTS_POLL).await;
+    }
+}
+
 /// Assemble a pipeline, giving holders' own announcements a brief chance to
 /// land if the first attempt finds no holder — a peer that has just connected
 /// sends its parts list straight after its capability (#359). A DHT provider
@@ -472,6 +573,7 @@ fn holder_grace(since_start: std::time::Duration, start_window: bool) -> std::ti
 /// error is returned immediately — waiting would add latency without changing
 /// the outcome.
 async fn assemble_awaiting_dht(
+    shared: &SharedState,
     scheduler: &PipelineScheduler,
     model_id: &crate::types::ModelId,
     local_node_id: &crate::types::NodeId,
@@ -502,14 +604,22 @@ async fn assemble_awaiting_dht(
     // A real request: every routing line is wanted at `info`, which is what
     // the diagnostics guide's "why did my machine run this itself" answer
     // reads (`scheduler::Purpose`).
-    let first = scheduler.assemble_pipeline_for(
-        model_id,
-        local_node_id,
-        request_id,
-        Purpose::Route,
-        prompt.clone(),
-        keep,
-    );
+    let plan = || {
+        scheduler.assemble_pipeline_for(
+            model_id,
+            local_node_id,
+            request_id,
+            Purpose::Route,
+            prompt.clone(),
+            keep,
+        )
+    };
+    let mut first = plan();
+    if matches!(first, Err(SwarmError::TooFewPartsToUseTheSwarm { .. }))
+        && hold_for_own_parts(shared, request, since_start).await
+    {
+        first = plan();
+    }
     let Err(err) = first else {
         if let Ok(ref a) = first {
             // Book this plan's demand on each peer before anyone else is
@@ -542,16 +652,7 @@ async fn assemble_awaiting_dht(
         DHT_ASSEMBLY_POLL,
         a_holder_heard_later_may_change,
         || request.is_cancelled(),
-        || {
-            scheduler.assemble_pipeline_for(
-                model_id,
-                local_node_id,
-                request_id,
-                Purpose::Route,
-                prompt.clone(),
-                keep,
-            )
-        },
+        plan,
     )
     .await?;
     scheduler.record_peer_commitments(&assignment, local_node_id, prompt_tokens);
@@ -1145,6 +1246,7 @@ pub(super) async fn execute_request(
             (chrono::Utc::now() - started).to_std().unwrap_or_default()
         };
         assemble_awaiting_dht(
+            &shared_state,
             &scheduler,
             model_id,
             &local_node_id,
@@ -1493,6 +1595,117 @@ mod tests {
 
     use super::*;
     use crate::types::ModelId;
+
+    /// A new install whose parts are on their way, as the first-hour probe
+    /// found it (2026-12-21): nothing announced, auto-manage on.
+    fn newcomer() -> (std::sync::Arc<SharedState>, tempfile::TempDir) {
+        let temp = tempfile::tempdir().unwrap();
+        let db = crate::storage::db::Database::open(temp.path()).unwrap();
+        let executor = std::sync::Arc::new(tokio::sync::Mutex::new(
+            crate::inference::executor::ModelExecutor::new(),
+        ));
+        let (state, _, _) = SharedState::new(
+            crate::config::Config::default(),
+            crate::identity::Identity::generate(),
+            db,
+            executor,
+            None,
+        );
+        state.models.own_shard_announce.store(None);
+        state
+            .models
+            .auto_manage_enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(!state.swarm_use_here().is_allowed(), "fixture: short");
+        (state, temp)
+    }
+
+    fn asked() -> InferenceRequest {
+        InferenceRequest::local(
+            ModelId("llama-3.2-3b-instruct-q4-k-m".into()),
+            vec![],
+            Default::default(),
+            false,
+            None,
+            None,
+            None,
+            None,
+            Default::default(),
+            Default::default(),
+        )
+    }
+
+    /// The owner's first question, 5 s after the start, while the parts that
+    /// let it through are on their way: held until they land (8 s later) and
+    /// their announcement has spread, then planned — where it was refused
+    /// "this one shares 0" 6 s before they landed (#517 (E)).
+    #[tokio::test(start_paused = true)]
+    async fn a_request_short_of_its_own_parts_is_held_while_they_come() {
+        let (state, _temp) = newcomer();
+        let lands = {
+            let state = state.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                state.announces_parts_for_the_swarm_use_gate(
+                    crate::daemon::state::swarm_use::PARTS_TO_USE_THE_SWARM,
+                );
+            })
+        };
+        let began = tokio::time::Instant::now();
+        let held = hold_for_own_parts(&state, &asked(), std::time::Duration::from_secs(5)).await;
+        lands.await.unwrap();
+        assert!(held, "the parts landed inside the wait");
+        let took = began.elapsed();
+        assert!(
+            took >= std::time::Duration::from_secs(8) + OWN_PARTS_ANNOUNCE_SETTLE
+                && took < std::time::Duration::from_secs(12),
+            "planned a settle after they landed, not at the wait's end: {took:?}"
+        );
+    }
+
+    /// The refusal stands, at once, where nothing is fetching the parts — and,
+    /// bounded, where the parts never land.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_is_held_only_while_its_own_parts_can_still_come() {
+        let (state, _temp) = newcomer();
+        let began = tokio::time::Instant::now();
+        // Auto-manage off: no part is coming.
+        state
+            .models
+            .auto_manage_enabled
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(!hold_for_own_parts(&state, &asked(), std::time::Duration::from_secs(5)).await);
+        state
+            .models
+            .auto_manage_enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        // Long past the start, nothing being written: the pass asked nothing.
+        assert!(!hold_for_own_parts(&state, &asked(), OWN_PARTS_ASKED_WITHIN).await);
+        assert_eq!(
+            began.elapsed(),
+            std::time::Duration::ZERO,
+            "answered at once"
+        );
+
+        // Coming, but they never land: refused at the wait's end.
+        let held = hold_for_own_parts(&state, &asked(), std::time::Duration::from_secs(5)).await;
+        assert!(!held);
+        assert!(
+            began.elapsed() >= OWN_PARTS_WAIT
+                && began.elapsed() < OWN_PARTS_WAIT + std::time::Duration::from_secs(2),
+            "{:?}",
+            began.elapsed()
+        );
+
+        // Its reader left: refused at the next look.
+        let mut gone = asked();
+        gone.cancel = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        )));
+        let began = tokio::time::Instant::now();
+        assert!(!hold_for_own_parts(&state, &gone, std::time::Duration::from_secs(5)).await);
+        assert!(began.elapsed() <= OWN_PARTS_POLL, "{:?}", began.elapsed());
+    }
 
     /// The DHT wait must key on the failure's TYPE, not its wording.
     ///

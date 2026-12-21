@@ -8779,7 +8779,15 @@ computer has neither held nor in flight the parts it needs, waits a 10 s cooldow
 skip the cooldown outright, and the pre-release review found a computer that stays short for a reason no pass changes
 (a metered connection, a disk under its reserve, every part in backoff) would then run a pass ~2 s after every notify,
 up to ~30 a minute in a busy swarm. Re-measured with the bound (`0cf42150b`, the same probe, 17:05-17:09Z): first reply
-**50 s** and **42 s**.
+**50 s** and **42 s**. **And the question asked meanwhile is held, not refused** (#517 (E)): a request refused because
+this computer shares too few parts, while those parts are on their way (auto-manage on, no metered hold, a part being
+written, or the node under 90 s old so the first pass has not asked yet), waits up to 60 s, polling each second, and is
+planned 2 s after they land — a landed part is announced at once (`announce_shard_acquired`, `finish_p2p_shard`), and
+the 2 s let that announcement reach the computers that judge this one by it (`router::distributed_exec::
+hold_for_own_parts`, before `assemble_awaiting_dht`'s holder wait; A/B `SWARMLLM_WAIT_FOR_OWN_PARTS=0`). Anything else
+— auto-manage off, a metered hold, nothing coming — is refused at once as before, so the wait is never for nothing
+longer than one minute. Measured 17:33-17:37Z, one binary, the first question 1 s after the start: held 47 s, answered
+(200 at 64.8 s); off, refused (503 at once), first reply 61 s. Prior art: gRPC's `wait_for_ready`.
 **Measured** (`~/swarmllm-gate/n1221/firsthour/` A/B on one dev binary, the real swarm, a fresh install each run, the
 reference model asked every 10 s; off = all four switches): first reply **97 s** and **72 s** on, **304 s** off
 (16:21-16:32Z). On: the reference model's upload settled at ~17 s, the pass at ~44 s took one of its parts and one other
