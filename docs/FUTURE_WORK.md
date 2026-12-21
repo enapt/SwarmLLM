@@ -4838,7 +4838,11 @@ paces only in the first 15 minutes (re-measured: 50 s / 42 s). A/B
 Measured on the real swarm (one binary, a fresh install each run): first reply **97 s / 72 s** against **304 s** with
 all four off. The pass ~5 s after the reference upload settled still skipped it as untrusted until the watcher's first
 poll (30 s after the start) kept it trusted, so while short that poll comes at 3 s and a notified pass settles 2 s
-(`SWARMLLM_NEWCOMER_WATCHER_SOON=0`): first reply **55 s / 54 s** (62 s with that switch off). Evidence: `docs/invariants/network.md` § "A part is asked of the holder with the
+(`SWARMLLM_NEWCOMER_WATCHER_SOON=0`): first reply **55 s / 54 s** (62 s with that switch off). Two settles a pass
+were still spent on reference models the pass may not take ("trust=discovered"), so 3 of 8 starts asked their first
+parts 30-43 s in: the uploads it may take settle first (`canonical::models_to_settle`) — 19-21 s in 3 of 3 after.
+And of the origin's parts the smallest go first (`SWARMLLM_FIRST_PARTS_SMALLEST=0`): parts landed 27 / 23 s
+against 34 / 27 s (one binary, two each, a small sample). Evidence: `docs/invariants/network.md` § "A part is asked of the holder with the
 most upload to spare for it".
 
 **(E) BUILT 2026-12-21: the first question is held, not refused.** The owner's first question usually comes before
@@ -4854,7 +4858,9 @@ connecting channel, bounded by its deadline).
 two clicks within one command's handling can still name one holder. A fresh node learned the reference model's
 manifest 48 s after its start in 1 of 14 probe starts (4-10 s in the other 13, 2026-12-21): a request NAMING it
 (an API client; the chat lists only known models) was answered 404 "Model not available" until then — the catch-up
-could ask for the reference models first. A real newcomer's log after the release (its
+could ask for the reference models first. In 1 of 7 later starts the second holder of the reference model
+connected 107 s in, and the first holder advertised no room: "Not enough memory in the swarm" (503) for ~90 s after
+the parts landed, though the second holder was KNOWN (`left_out=not connected`). A real newcomer's log after the release (its
 first parts' DIAG lines and the first reply's time). Not: lifting the 10 Mbit/s default — that is the serving owner's
 connection.
 

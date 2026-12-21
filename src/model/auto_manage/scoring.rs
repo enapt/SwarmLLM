@@ -1089,6 +1089,15 @@ impl AutoShardManager {
                 fast.extend(from_origin);
                 *tier = rest;
             }
+            // The smallest first: a piece is picked for how soon it COMPLETES,
+            // and parts range from a few hundred MB to over a GB. A fresh
+            // install took two ~1.1 GB parts of the scarcest models (2026-12-21,
+            // 32 s of its 53 s first reply) while 0.3-0.6 GB parts came from the
+            // origin too. Stable, so equal sizes keep the tiers' order. A/B
+            // `SWARMLLM_FIRST_PARTS_SMALLEST=0`.
+            if first_parts_smallest() {
+                fast.sort_by_key(|c| c.shard_size_bytes);
+            }
             if !fast.is_empty() {
                 tracing::info!(
                     parts = fast.len(),
@@ -1361,6 +1370,13 @@ fn counts_holders_away() -> bool {
 fn first_parts_fast() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SWARMLLM_FIRST_PARTS_FAST").as_deref() != Ok("0"))
+}
+
+/// `SWARMLLM_FIRST_PARTS_SMALLEST=0` takes the origin's parts a computer short
+/// of the swarm fetches first in the tiers' order, not the smallest first.
+fn first_parts_smallest() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_FIRST_PARTS_SMALLEST").as_deref() != Ok("0"))
 }
 
 /// Is a part SCARCE — a reason it may ask a full node for room
@@ -3555,6 +3571,38 @@ mod fetch_what_prune_keeps {
             .map(|c| c.shard_index)
             .collect();
         assert_eq!(chosen, vec![3, 4], "the parts the origin sends now");
+    }
+
+    /// **Of those, the smallest first** (2026-12-21): a first part is wanted
+    /// for how soon it lands, and a fresh install took two 1.1 GB parts while
+    /// smaller ones came from the origin too — whatever the scores say.
+    #[test]
+    fn a_new_install_takes_the_smallest_of_the_origins_parts_first() {
+        use super::super::manager::ShardCandidate;
+        let (_state, manager, mid) = newcomer_beside_a_model_nobody_runs();
+        let sizes = [4 * PART, 3 * PART, PART, 2 * PART];
+        let candidates: Vec<ShardCandidate> = (1..=4)
+            .map(|index| ShardCandidate {
+                model_id: mid.clone(),
+                model_name: mid.0.clone(),
+                shard_index: index,
+                shard_size_bytes: sizes[index as usize - 1],
+                holder_count: 1,
+                score: 10.0 - f64::from(index),
+                asks_room: None,
+                to_use_the_swarm: true,
+            })
+            .collect();
+        let chosen: Vec<u32> = manager
+            .select_within_budget(candidates, &report_holding(0))
+            .into_iter()
+            .map(|c| c.shard_index)
+            .collect();
+        assert_eq!(
+            chosen,
+            vec![3, 4],
+            "the two smallest, not the two scored highest"
+        );
     }
 
     /// **And keeps them** (#518): prune asks the same predicate, so a part a

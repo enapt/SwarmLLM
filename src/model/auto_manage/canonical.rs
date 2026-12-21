@@ -494,20 +494,34 @@ fn models_to_settle(state: &SharedState) -> Vec<ModelId> {
         .iter()
         .map(|e| e.key().clone())
         .collect();
+    let mut fetchable = HashSet::new();
     for model in known {
         let wanted = state.models.model_trust.get(&model).is_some_and(|t| {
             t.pinned_by_user || t.trust_level >= crate::types::ModelTrustLevel::DemandVerified
         });
         if wanted {
+            fetchable.insert(model.clone());
             models.push(model);
         }
     }
-    // The reference models first — what the first-run wizard offers and a
-    // new user runs, so a computer with no part settles first the upload it
-    // most likely fetches and asks the swarm for — then by name.
+    // First the uploads whose parts the download pass may TAKE — a model it
+    // does not hold needs this trust or the owner's choice (#1202) — then the
+    // rest; the reference models first within each, then by name. A computer
+    // short of parts settles two uploads a pass (`RESOLVES_PER_PASS_SHORT`):
+    // spent on reference models it may not fetch, its first parts waited a
+    // pass for the trusted models (a fresh install, 2026-12-21: llama-3.2-3b
+    // and gemma-2-2b settled at 17 s, "trust=discovered", no part asked until
+    // the next pass settled two trusted ones at 39 s). Prior art: BitTorrent's
+    // "random first piece" — a newcomer takes first what it can complete
+    // soonest, so it has something to share.
     models.sort_by(|a, b| {
-        let reference = |m: &ModelId| !crate::model::reference::is_reference_model(&m.0);
-        (reference(a), &a.0).cmp(&(reference(b), &b.0))
+        let key = |m: &ModelId| {
+            (
+                !fetchable.contains(m),
+                !crate::model::reference::is_reference_model(&m.0),
+            )
+        };
+        (key(a), &a.0).cmp(&(key(b), &b.0))
     });
     models.dedup();
     models
@@ -2211,11 +2225,34 @@ mod tests {
         for name in ["alpha-7b", "llama-3.2-3b-instruct-q4-k-m", "zeta-1b"] {
             std::fs::create_dir_all(models.join(name)).unwrap();
         }
+        // Heard of and trusted, not on disk: the download pass may take their
+        // parts — the reference one first.
+        for name in ["beta-1b", "tinyllama-1.1b-chat-v1.0.q4-k-m"] {
+            let mid = ModelId(name.into());
+            state.models.hf_sources.insert(
+                mid.clone(),
+                HfSource {
+                    repo_id: format!("Org/{name}"),
+                    filename: format!("{name}.gguf"),
+                },
+            );
+            let mut trust = crate::types::ModelTrustInfo::new_discovered();
+            trust.trust_level = crate::types::ModelTrustLevel::DemandVerified;
+            state.models.model_trust.insert(mid, trust);
+        }
         assert_eq!(
             models_to_settle(&state),
-            ["llama-3.2-3b-instruct-q4-k-m", "alpha-7b", "zeta-1b"]
-                .map(|m| ModelId(m.into()))
-                .to_vec(),
+            [
+                "tinyllama-1.1b-chat-v1.0.q4-k-m",
+                "beta-1b",
+                "llama-3.2-3b-instruct-q4-k-m",
+                "alpha-7b",
+                "zeta-1b"
+            ]
+            .map(|m| ModelId(m.into()))
+            .to_vec(),
+            "what the download pass may take first, then the rest — the reference models \
+             first within each"
         );
         state.announces_parts_for_the_swarm_use_gate(2);
         assert_eq!(

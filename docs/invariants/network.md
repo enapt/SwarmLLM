@@ -8770,9 +8770,13 @@ delivery here is measured (`part_rate_kbps_from`), so a newcomer that measured n
 (`SWARMLLM_NEWCOMER_TRUSTS_ADVERTISED=1` restores the advertised reading); the selection takes first, while short of
 the swarm, the parts the origin serves now (`download::newcomers_part_from_the_origin`, the same answer
 `trigger_download` acts on; `SWARMLLM_FIRST_PARTS_FAST=0`) — BitTorrent's "random first piece" (Cohen 2003, § 2.4.3;
-libtorrent's `initial_picker_threshold`); and the canonical pass runs 15 s after the start and every 20 s while the
+libtorrent's `initial_picker_threshold`), the smallest of them first — a first part is wanted for how soon it
+lands, and parts run from a few hundred MB to over a GB (`SWARMLLM_FIRST_PARTS_SMALLEST=0`; one binary 18:47-18:56Z,
+two starts each: landed 27 / 23 s from 2.3 / 1.6 GB, against 34 / 27 s from 2.7 / 2.2 GB, a small sample); and the canonical pass runs 15 s after the start and every 20 s while the
 computer is short, two uploads a pass, the reference models first (`canonical::pass_gap`, `models_to_settle`;
-`SWARMLLM_SHORT_CANONICAL_PASS=0`), each upload it settles waking the download pass; and that pass, notified while the
+`SWARMLLM_SHORT_CANONICAL_PASS=0`) — and before them the uploads whose parts the download pass may TAKE (trusted
+or the owner's choice): two settles spent on reference models it may not fetch ("trust=discovered") left 3 of 8 starts
+asking their first parts 30-43 s in, against 19-21 s in 3 of 3 with the order, each upload it settles waking the download pass; and that pass, notified while the
 computer has neither held nor in flight the parts it needs, waits a 10 s cooldown instead of 60
 (`AutoShardManager::notify_cooldown`, `paced_as_a_newcomer`, `SWARMLLM_NEWCOMER_PASS_NOW=0`). **Both short paces end
 15 minutes after the start** (`NEWCOMER_PACE_FOR`, `canonical::SHORT_PACE_FOR`): the first version let a notified pass
