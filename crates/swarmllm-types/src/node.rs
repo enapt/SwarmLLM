@@ -19,6 +19,14 @@ pub const PROTOCOL_VERSION: u16 = 1;
 /// node is never handed a variant it can't decode. This is the mechanism that
 /// makes network evolution backward-compatible — new features are extensions,
 /// never a hard cutover (see `.claude/rules/architecture.md`).
+///
+/// **Bit 63 is the last free bit** (2026-12-21). The feature after it starts a
+/// second word: a new `NodeCapability` field, `#[serde(default)]` so an older
+/// node reads as advertising none of it, with its own `ALL` and its own check
+/// beside `features::supports`. Never reuse a bit: a node two releases back
+/// may still read it as the old feature until the cut-off removes it. A rule
+/// that only has to be SAFE beside older nodes may need no bit at all: #638's
+/// cooled copies are kept where either the old or the new order keeps them.
 pub mod features {
     /// Understands the NETWORKING_PLAN Phase 1 `RelayedEnvelope` (can receive an
     /// inference message routed through a relay).
