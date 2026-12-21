@@ -358,6 +358,10 @@ impl NetworkManager {
                 // PrefixKvFetch path immediately below.
                 if self.pending_shard_responses.len() >= MAX_INBOUND_SHARD_FETCHES {
                     tracing::warn!(%peer, "ShardTransfer: inbound queue full, replying busy");
+                    self.upload_pacer.answered_busy_before_grant(
+                        peer,
+                        super::upload_pacer::Fetched::Part(shard_req.shard_id.clone()),
+                    );
                     self.answer_part_request_busy(channel, &peer, BUSY_QUEUE_FULL_RETRY);
                     return;
                 }

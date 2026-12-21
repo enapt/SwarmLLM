@@ -1239,13 +1239,17 @@ impl AutoShardManager {
                 tails_named.insert(card.node.clone());
                 (!self.tail_keeps_its_place(&manifest.id, card, &parts, p, layers)).then_some(i)
             });
-            self.card_range_book
-                .tail_leases
-                .retain(|(model, node), _| model != &manifest.id || tails_named.contains(node));
             if let Some(i) = tail_stalled {
                 cards[i].tail = 0;
                 continue;
             }
+            // Only once no tail lapsed has every tail lacking parts been asked
+            // (`find_map` stops at the first lapse): let go of the others'
+            // leases here, as the runs' are below, never a later tail's while
+            // it still fetches (pre-release review, 2026-12-21).
+            self.card_range_book
+                .tail_leases
+                .retain(|(model, node), _| model != &manifest.id || tails_named.contains(node));
             // The guard above asks of the cards WEIGHED; a card weighed but
             // planned no run — no room on its disk, automatic downloads off,
             // or the one card removed as stalled just now — leads nothing,
@@ -2174,7 +2178,7 @@ mod manager_tests {
 
     use super::super::super::test_support::{
         capability, holds, ids_ranked_above, make_test_manager_with_config, offered,
-        peer_with_disk, peer_with_id, register_manifest_with_sized_shards,
+        peer_with_disk, peer_with_id, register_manifest_with_sized_shards, write_sparse_shards,
     };
     use super::super::super::AutoShardManager;
     use super::CardRangeCopy;
@@ -2602,6 +2606,98 @@ mod manager_tests {
             std::time::Instant::now() + std::time::Duration::from_secs(60),
         );
         assert_eq!(f.run(), Some(window), "a lapsed tail is not planned");
+    }
+
+    /// Pre-release review (2026-12-21): the pass that lets one tail's lease
+    /// lapse let go of every LATER tail's lease too — the lease search stops
+    /// at the first lapse, and the leases it had not reached were dropped as
+    /// unplanned — so each lapse gave the next tail a fresh patience. Both
+    /// machines carry a tail lacking parts (more copies than the cards hold);
+    /// each in turn lapses, and every other's lease, whichever is planned
+    /// first, is kept as it was.
+    #[test]
+    fn a_lapsed_tail_lets_go_of_no_other_tails_lease() {
+        let f = fleet();
+        f.state.region_demand.clear();
+        let now = chrono::Utc::now().timestamp();
+        whole_holder_says(&f, now - 30 * 86_400, now - 86_400);
+        // Two 12-layer cards over 32 layers, the whole holder card-less: this
+        // node holds layers 0-12 and the other card machine 20-32, so the
+        // cards keep those windows and leave 12-20 between them; each card
+        // machine's processor is slow enough (4 tok/s) that its tail carries
+        // one 4-layer part — both machines carry a tail, lacking its part.
+        // The other card machine places by the ranges for a model nobody asks
+        // for.
+        let other_id = NodeId([2u8; 32]);
+        holds(&f.state, &f.mid, &f.local(), &[0, 1, 2]);
+        write_sparse_shards(&f.state, &f.mid, [0, 1, 2], 500 * MIB);
+        holds(&f.state, &f.mid, &other_id, &[5, 6, 7]);
+        {
+            let mut whole = f.state.peer_registry.get_mut(&f.whole).unwrap();
+            let cap = whole.capability.as_mut().unwrap();
+            cap.gpu = None;
+            cap.processor_tokens_per_sec_7b = None;
+        }
+        {
+            let mut other = f.state.peer_registry.get_mut(&other_id).unwrap();
+            let cap = other.capability.as_mut().unwrap();
+            cap.features |= swarmllm_types::node::features::CARD_RANGES_BY_USE;
+            cap.processor_tokens_per_sec_7b = Some(4.0);
+        }
+        let mut own = (**f.state.local_capability.load().as_ref().unwrap()).clone();
+        own.processor_tokens_per_sec_7b = Some(4.0);
+        f.state.local_capability.store(Some(Arc::new(own)));
+        let book = &f.manager.card_range_book;
+        let leased = || -> Vec<NodeId> {
+            book.tail_leases
+                .iter()
+                .filter(|l| l.key().0 == f.mid)
+                .map(|l| l.key().1.clone())
+                .collect()
+        };
+        for copies in 1..=4 {
+            let mut cfg = (**f.state.cfg()).clone();
+            cfg.auto_manage.min_replicas = copies;
+            f.state.live_config.store(Arc::new(cfg));
+            f.run();
+            if leased().len() >= 2 {
+                break;
+            }
+        }
+        let leased = leased();
+        let manifest = f.state.model_registry.get_manifest(&f.mid).unwrap();
+        assert!(
+            leased.len() >= 2,
+            "fixture: two tails lacking parts: {leased:?} in {:?}",
+            f.manager.card_ranges(&manifest)
+        );
+        let soon = std::time::Instant::now();
+        let later = soon + std::time::Duration::from_secs(3_600);
+        let key = |node: &NodeId| (f.mid.clone(), node.clone());
+        for lapses in &leased {
+            book.tail_passed_over_until.clear();
+            book.busy.clear();
+            for node in &leased {
+                let lease = if node == lapses {
+                    (soon, 0)
+                } else {
+                    (later, 0)
+                };
+                book.tail_leases.insert(key(node), lease);
+            }
+            f.run();
+            assert!(
+                book.tail_passed_over_until.contains_key(&key(lapses)),
+                "fixture: the stale tail lapsed"
+            );
+            for keeps in leased.iter().filter(|n| *n != lapses) {
+                assert_eq!(
+                    book.tail_leases.get(&key(keeps)).map(|l| *l),
+                    Some((later, 0)),
+                    "another tail keeps its lease as it was"
+                );
+            }
+        }
     }
 
     /// #506 for a model NOBODY asks for now (user, 2026-11-30: "pickup popular

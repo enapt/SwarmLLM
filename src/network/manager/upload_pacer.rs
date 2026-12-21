@@ -306,6 +306,14 @@ impl AnswerSizes {
         (size.bytes, news)
     }
 
+    /// A request was answered busy without reaching [`UploadPacer::grant`]:
+    /// the answer it followed is confirmed by no request that measures it — the
+    /// downloader asks again at the same offset after the busy answer's wait,
+    /// which judged as the answer's own would cut its answers to the least.
+    fn answered_elsewhere(&mut self, peer: libp2p::PeerId, what: Fetched) {
+        self.sent.remove(&(peer, what));
+    }
+
     /// An answer was granted: the request that follows it confirms it.
     fn on_answer(&mut self, asking: Asking, bytes: u64, release: Instant) {
         if bytes == 0 {
@@ -607,6 +615,13 @@ impl UploadPacer {
             self.sizes.on_answer(asking, bytes, release);
         }
         (grant, news)
+    }
+
+    /// A part request answered busy BEFORE [`Self::grant`] (the inbound queue
+    /// full): the answer it followed is judged by no request — its retry, a
+    /// busy wait later, measures the wait (pre-release review, 2026-12-21).
+    pub(super) fn answered_busy_before_grant(&mut self, peer: libp2p::PeerId, what: Fetched) {
+        self.sizes.answered_elsewhere(peer, what);
     }
 
     /// Note what the uploads do for inference now, and say whether the hold
@@ -1236,5 +1251,24 @@ mod tests {
             size = bytes;
         }
         assert_eq!((size, whole), (CHUNK, 1));
+    }
+
+    /// Pre-release review (2026-12-21): a request answered busy before the
+    /// pacer is asked (the inbound queue full) left its answer unconfirmed, so
+    /// the retry a busy wait later was judged as that answer's own wait and
+    /// cut the downloader's answers to the least. The busy answer lets the
+    /// record go; the retry judges nothing.
+    #[test]
+    fn a_busy_answer_before_the_pacer_is_asked_cuts_no_answer_size() {
+        let p = libp2p::PeerId::random();
+        let t0 = Instant::now();
+        let mut pacer = UploadPacer::default();
+        let (grant, _) = pacer.grant(t0, asking(p, 0), CHUNK, 0, None, Yield::None);
+        let first = served(grant).0;
+        let what = asking(p, first).what;
+        pacer.answered_busy_before_grant(p, what);
+        let retry = t0 + Duration::from_secs(5);
+        let (grant, news) = pacer.grant(retry, asking(p, first), CHUNK, 0, None, Yield::None);
+        assert_eq!((served(grant).0, news), (ANSWER_FIRST_BYTES, None));
     }
 }
