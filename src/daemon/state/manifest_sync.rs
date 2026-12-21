@@ -149,6 +149,12 @@ struct Answered {
 struct Connection {
     number: u64,
     since: Instant,
+    /// When the peer's current spell of being connected began: its first
+    /// connection since it had none. A second connection beside the first (a
+    /// relayed one made direct, both ends dialling at once) leaves it — what
+    /// [`ManifestSync::just_joined`] reads, where "a peer seconds old" means
+    /// one whose catch-up has not landed, not one that opened another path.
+    connected_since: Instant,
 }
 
 /// The receiving half of announce-then-pull: which versions this node has
@@ -465,8 +471,19 @@ impl ManifestSync {
             .next_connection
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
-        self.connections
-            .insert(peer.clone(), Connection { number, since: now });
+        let connected_since = self
+            .connections
+            .get(peer)
+            .map(|c| c.connected_since)
+            .unwrap_or(now);
+        self.connections.insert(
+            peer.clone(),
+            Connection {
+                number,
+                since: now,
+                connected_since,
+            },
+        );
         if let Some(mut answered) = self.answered.get_mut(peer) {
             let may_forget = answered
                 .forgotten_at
@@ -494,7 +511,7 @@ impl ManifestSync {
             && self
                 .connections
                 .iter()
-                .all(|c| now.saturating_duration_since(c.since) < JOINED_WITHIN)
+                .all(|c| now.saturating_duration_since(c.connected_since) < JOINED_WITHIN)
     }
 
     /// The number of `peer`'s newest connection, `None` once it has none.

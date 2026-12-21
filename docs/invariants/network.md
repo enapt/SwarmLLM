@@ -9202,8 +9202,10 @@ itself is the announcement:
   `~/swarmllm-gate/n1221/firsthour/` "just_joined_rig", three restarts an arm): off — 404 "not found" in 5 ms, 3 of 3;
   on with the 10 s poll — 2 of 3 answered, one 404 after 10 s; on, waiting while joining — 3 of 3 answered in 1.0-3.5
   s. OpenAI-style clients retry a 503, never a 404, so the old answer ended an API client's session across an
-  auto-update restart. Read off this node's own connections, which no peer's word makes young: a typo in those
-  seconds hears its 404 after the wait. A/B `SWARMLLM_UNKNOWN_WAITS_AFTER_JOIN=0`; test
+  auto-update restart. Read off this node's own connections, which no peer's word makes young — each peer's
+  current connected SPELL (`Connection::connected_since`, its first connection since it had none), never its newest
+  connection, so a lone peer's relayed path made direct is not a join (pre-release review): a typo in those seconds
+  hears its 404 after the wait. A/B `SWARMLLM_UNKNOWN_WAITS_AFTER_JOIN=0`; test
   `a_node_that_has_just_joined_awaits_a_name_it_has_not_heard` (red with `just_joined` false).
   **Accepted residual** (the review's re-check, Low): a peer that opens one more connection
   every three minutes stays "catching up" for good. Ending the wait on the peer's digest or

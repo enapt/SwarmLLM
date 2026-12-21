@@ -922,6 +922,24 @@ mod tests {
             state.reject_if_unknown_model_at(&asked, later).is_some(),
             "one new connection beside an older one is not a join"
         );
+        // The only peer opening a second path beside its first (a relayed
+        // connection made direct) has not just joined either (pre-release
+        // review, 2026-12-21).
+        let alone = pool_member_hosting(crate::config::Config::default(), "theirs").await;
+        add_model(&alone, "ours-q4", Held::WholeHere);
+        alone
+            .models
+            .manifest_sync
+            .note_new_connection_at(&first, now);
+        alone.connected_node_ids.insert(first.clone());
+        alone
+            .models
+            .manifest_sync
+            .note_new_connection_at(&first, later);
+        assert!(
+            alone.reject_if_unknown_model_at(&asked, later).is_some(),
+            "a second connection of a peer connected 30 s ago is not a join"
+        );
     }
 
     /// A request that finds every cold-start place taken is answered as the
