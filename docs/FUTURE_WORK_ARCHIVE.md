@@ -18097,7 +18097,34 @@ flicker, in bounded batches. Not local "I hold it" bias in the planner: nodes wo
 The § "Closed" of `FUTURE_WORK.md` as it stood on 2026-12-21, moved here word for word when it went back
 to one line an item. Grep `^- #NNN` for an entry.
 
-**Closed 2026-12-20/21** (#641, #643, #644, #645, #646, #647, #648, #649, #650, #651, #652, #653, #654, #655)
+**Closed 2026-12-20/21** (#616, #641, #643, #644, #645, #646, #647, #648, #649, #650, #651, #652, #653, #654, #655)
+- #616 — **The first plans after a restart price a peer by ONE raw ping, and one sample can read 3-7x its link — CONFIRMED in the field 2026-12-21 (v0.3.356)**: read at 5, 15, 30, 45, 60, 90, 120 and 180 s after
+  a restart of the live node (`~/swarmllm-gate/n1221/f616/`), every peer's `priced_rtt_ms` was its measured least round
+  trip from 5 s on (AU 147→140, the US peer 241/230 while raw samples read 460, 323 and 331, an Italian peer 271-369
+  while raw read 367-696), within 1.36x of the minimum. The entry as it stood when closed, word for word:
+
+  #### #616 — The first plans after a restart price a peer by ONE raw ping, and one sample can read 3-7x its link
+  `P2` · routing, first hour · **BUILT — field check left** — 2026-12-17 · history: `docs/FUTURE_WORK_ARCHIVE.md` § "Entry bodies to 2026-12-21" #616 · related: #3, #574
+
+  **Now:** SHIPPED 2026-12-17: `SharedState::priced_round_trip_ms` prices a peer by the forward's smoothed figure, else
+  the LEAST of the last four exchange samples (PEX and pong, `daemon/state/exchange_price.rs`), else the last; read by
+  `get_peer_metrics` and `allocate_offline`, shown as `priced_rtt_ms` in `/api/admin/peers`; `latency_ms` stays raw for
+  deadlines. A/B `SWARMLLM_EXCHANGE_PRICE=last`. Same day the per-peer sample maps got one sweep each health tick
+  (`forget_round_trips_of_departed_peers`). Seen 12-16: a first plan priced AU at 956 ms against 128 (arithmetic, not a
+  replay, says that alone could flip a plan). The first restart rig showed the priced figure within 1.13x of the minimum
+  at 4 min.
+
+  **Next:** Field read of `priced_rtt_ms` against `latency_ms` after the next restart on a release carrying this.
+  Residual: a peer's first ~90 s (one or two samples); a short burst of PEX exchanges on connect is the lead, not built.
+
+  **Keep:**
+  - Measured on `n1216b/pingsrc/s1.txt`: smoothing was the worst estimator (seeded by IT's 1,188 spike it priced 833
+    against a 339 minimum; median of three 400; least of four 340). No figure fixes a spike that is the ONLY sample.
+  - Prior art: Ledlie, Pietzuch, Seltzer (ICDCS 2006) § 4.1 chose the same predictor (the minimum of the previous four);
+    Karn's rule (RFC 6298 § 3); BBR's windowed minimum. Evidence: `docs/invariants/scheduling.md` § "A peer no forward
+    has timed is priced by the least of its last four exchanges".
+  - Do not move the fix to the writers: three readers want three estimators (price, deadline in `prompt_admission.rs`,
+    floor in `remote_generate.rs`).
 - #655 — `P3` · state hygiene — **A peer's room refusal that arrived after its request ended left one small entry
   behind — CLOSED 2026-12-21, the night it was filed.** The peers' room question is asked in a task of its own beside
   the first segment (#649), and the answer is awaited only before the pass's first send. A request that ended first

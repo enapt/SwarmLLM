@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #657**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #658**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -62,8 +62,10 @@ entry closes on a confirming read; a closed one (#644, #647, #652) is reopened o
 3. **#637** — holdings fragment across far machines (design chosen 12-19): check its premise on the fleet first
    (AU's disk was full; nobody has asked the 35B since 12-17).
 4. **#577** — the 70B's first plan leaves a slice loaded that every later plan needs: field check of (a), then (b).
-5. **#481 (3c)**, **#492 (1)** — price guesses by where they run; a head whose slice fills its card gets drafter room.
-6. **#427** — re-read the tier table on the next release; fix by the tier a fix makes usable (27-35B, then the 70B).
+5. **#657** — the 27B's head sits on no card in the plan, so this node's run reads 8 of its 21 layers on the
+   processor (~100-150 ms of a 464 ms round, measured 12-21): weigh the model's end in the card ranges plan.
+6. **#481 (3c)**, **#492 (1)** — price guesses by where they run; a head whose slice fills its card gets drafter room.
+7. **#427** — re-read the tier table on the next release; fix by the tier a fix makes usable (27-35B, then the 70B).
 
 **2. Agents' long conversations** (OpenClaw, Claude Code: 6-40K-token turns, served mostly by processors): #639 (2)
 shared runs (needs exact shared-run accounting), #609 processor attention at depth, #606's ARM residual, #10, #337.
@@ -819,29 +821,6 @@ seconds show in first-token time.
   § "A slice asked for on its own".
 
 
-#### #616 — The first plans after a restart price a peer by ONE raw ping, and one sample can read 3-7x its link
-`P2` · routing, first hour · **BUILT — field check left** — 2026-12-17 · history: `docs/FUTURE_WORK_ARCHIVE.md` § "Entry bodies to 2026-12-21" #616 · related: #3, #574
-
-**Now:** SHIPPED 2026-12-17: `SharedState::priced_round_trip_ms` prices a peer by the forward's smoothed figure, else
-the LEAST of the last four exchange samples (PEX and pong, `daemon/state/exchange_price.rs`), else the last; read by
-`get_peer_metrics` and `allocate_offline`, shown as `priced_rtt_ms` in `/api/admin/peers`; `latency_ms` stays raw for
-deadlines. A/B `SWARMLLM_EXCHANGE_PRICE=last`. Same day the per-peer sample maps got one sweep each health tick
-(`forget_round_trips_of_departed_peers`). Seen 12-16: a first plan priced AU at 956 ms against 128 (arithmetic, not a
-replay, says that alone could flip a plan). The first restart rig showed the priced figure within 1.13x of the minimum
-at 4 min.
-
-**Next:** Field read of `priced_rtt_ms` against `latency_ms` after the next restart on a release carrying this.
-Residual: a peer's first ~90 s (one or two samples); a short burst of PEX exchanges on connect is the lead, not built.
-
-**Keep:**
-- Measured on `n1216b/pingsrc/s1.txt`: smoothing was the worst estimator (seeded by IT's 1,188 spike it priced 833
-  against a 339 minimum; median of three 400; least of four 340). No figure fixes a spike that is the ONLY sample.
-- Prior art: Ledlie, Pietzuch, Seltzer (ICDCS 2006) § 4.1 chose the same predictor (the minimum of the previous four);
-  Karn's rule (RFC 6298 § 3); BBR's windowed minimum. Evidence: `docs/invariants/scheduling.md` § "A peer no forward
-  has timed is priced by the least of its last four exchanges".
-- Do not move the fix to the writers: three readers want three estimators (price, deadline in `prompt_admission.rs`,
-  floor in `remote_generate.rs`).
-
 #### #617 — A 27B question got no token in 15 minutes: its plan handed the head to a processor that had to load 30 layers, and the silent head was then driven again
 `P2` · split reliability, the models between · **PARTIAL** ((b) the retry and (a)'s cause shipped 2026-12-17; a peer's load rate held to what it delivered is the residual) — 2026-12-17 · related: #610 (3), #574, #616, #3 (a)
 
@@ -1582,6 +1561,44 @@ cannot be recalled: a whole 8 MiB chunk is ~10 s of a 7 Mbit/s uplink, which is 
 rounds run ~140 ms over their ping on the MEDIAN, not in spikes (`served_ms` starts at the decode; a late network
 loop counts as link). **Prior art**: RFC 8985 (RACK-TLP), RFC 9002 § 6.2, draft-ietf-quic-ack-frequency, "The Tail
 at Scale", RFC 6817 (LEDBAT; its two-packet floor), libtorrent uTP, Windows BITS / Delivery Optimization, TCP-LP.
+
+#### #657 — A split's near card holds the model's head beside its own run, so a third of its run reads on the processor
+`P1` · split speed / placement (the models between) · **OPEN** — 2026-12-21 (measured) · related: #637, #574, #481, #559
+
+**Now:** The 27B split TH `[0,21)` → AU `[21,62)` → TH `[62,64)`: the card ranges plan (`225e6fe7:0-21
+aa3d1e66:21-62`, `least=0`) leaves the model's last two layers and its head (part 31, 1.28 GB) on no card. AU is
+settled where it holds most, so its 41-layer window keeps `[21,62)` against `[23,64)`. The router runs the tail where
+its parts are: here. This node's worker then leaves 1,620 MB for the tail (#481 (5)) and puts 13 of its 21 layers on
+the card and 8 on the processor. **Field (12-21, v0.3.356, a quiet 300-token reply):** 464 ms a round. AU's segment took
+273 ms of it (served 40, link 233), and this node ~190 ms (130-300, growing with the rows checked). The
+block drafter's guess costs 12 ms of that. **Bench** (`prefill_bench` on this card, live node stopped, `n1221/rowcost/`,
+2,000 positions deep, min of pairs, two rounds): the segment checking 2 / 4 / 8 / 12 rows took 71.8-83.3 / 78.3-94.6
+/ 122.5-154.5 / 177.1-199.9 ms with 8 layers on the processor, against 20.9-21.5 / 21.2 / 22.3 / 24.9 with all 21
+on the card. One decoded token took 94.4 against 22.0 ms, and a 2,000-token prompt 6.50 against 1.31 s. The processor's
+8 layers cost ~48 ms plus ~13 ms a row, ~230 GMAC/s, near this laptop's ceiling (thermal zone 88 C). The kernel is
+not the lever.
+**Room:** about 19 GB is needed (64 layers, the head, the drafter ~0.5 GB, caches) against about 17 GB of card (this
+card 6.0 GB; AU 12 GB, which loaded `[21,64)` with 39 of 43 on its card on 12-16). So at least ~4 layers run on some
+processor. Today 8 do, on the hottest computer, and AU returns hidden rows for the tail rather than tokens.
+
+**Next:** Weigh the model's end in the card ranges plan. A model's last layers on no card are a shortfall the size of
+their head. A settled card whose window can end the model moves to end it, fetching the last part. Expected: this
+node's processor layers fall from 8 to ~1, AU's rise from 0 to ~4, ~50-70 ms less a round, and AU walks the checks
+(tokens back). Kill test first, with no node time: replay today's holdings through `plan_card_ranges`. The end must
+land on a card without moving any other card's run.
+
+**Keep:**
+- Not taken: repacking the processor layers beside a card (#559: checks of 4-8 rows −22-24%). A card/processor split
+  copies those layers to the card for every prompt chunk (`layers::weight_on`), so each chunk would un-interleave
+  ~2.2 GB. That is ~+1-1.6 s on a 2,000-token prompt, about what it saves over a 300-token reply.
+- Not taken: the head kept on the processor in place of layers (llama.cpp's order: the output layer is offloaded
+  last, as `n_layer + 1`). Per byte of card a layer offloads ~1.4x the head's arithmetic for each checked row, which
+  is ~10-15% on this slope at most.
+- The check-cost fit is floored at the 140 ms round trip, so its 34 ms a row stands for everything above the trip.
+  A row's own cost is ~13 ms here, ~1 ms at AU and ~5 ms on the link. The guess count is chosen against that line;
+  not acted on.
+- Streams and flows stay off for this reply: a recurrent model streams no checks (`dsd.rs`, `!recurrent`), and its
+  flow was refused for card room on 12-19 (#574).
 
 #### #620 — Every holder over the target gave its copy back at once, and the part was fetched again
 `P2` · auto-manage / storage · **BUILT on main 2026-12-17; its v0.3.353 field check found a second loop, fixed
@@ -5811,7 +5828,10 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-20/21** (#641, #643, #644, #645, #646, #647, #648, #649, #650, #651, #652, #653, #654, #655)
+**Closed 2026-12-20/21** (#616, #641, #643, #644, #645, #646, #647, #648, #649, #650, #651, #652, #653, #654, #655)
+- #616 — The first plans after a restart priced a peer by one raw ping — CONFIRMED in the field 2026-12-21 (v0.3.356):
+  from 5 s after a restart every peer was priced at its measured least round trip (within 1.36x for 180 s) while
+  raw samples read up to 2.6x it.
 - #655 — A peer's room refusal that arrived after its request ended left one small entry behind — CLOSED 2026-12-21,
   the night it was filed.
 - #651 — A far run could return what it ADDED to the rows, not the rows — MEASURED AND DROPPED 2026-12-21, before
