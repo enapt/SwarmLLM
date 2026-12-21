@@ -4873,7 +4873,15 @@ two clicks within one command's handling can still name one holder. A fresh node
 manifest 48 s after its start in 1 of 14 probe starts (4-10 s in the other 13, 2026-12-21): a request NAMING it
 (an API client; the chat lists only known models) was answered 404 "Model not available" until then. Since #662
 (2026-12-21) such a request waits while every connection is under 30 s old, up to 30 s — the 4-10 s starts are
-answered; the 48 s one still hears the 404 from 30 s to 48 s. The catch-up could ask for the reference models first. In 1 of 7 later starts the second holder of the reference model
+answered; the 48 s one still hears the 404 from 30 s to 48 s. **Measured and dropped 2026-12-21: pulling the
+reference models first** (a digest's reference versions sorted ahead; four restarts an arm, the reference model asked
+5 s in): its manifest landed after 21-26 others either way (on 7.6 / 3.4 / 33.0 s; off 3.4 / 3.4 / 3.0 / 33.5 s) —
+arrival is set by WHICH peer the pull asked, not its place in the pull (diff kept at
+`~/swarmllm-gate/n1221/firsthour/dropped_reference_manifests_first.diff`). **The slow start in each arm (~33 s) is the
+pull's patience**: a version is asked of the first peer whose digest named it, and re-asked of the rest only once
+`PULL_PATIENCE` (20 s) has passed, at the next manifest round (`health::monitor::retry_overdue_manifest_pulls`). The
+next lever: a shorter patience for the reference models while this node is joining (`ManifestSync::just_joined`) —
+a few duplicate ~56 KB answers against a question that waits. In 1 of 7 later starts the second holder of the reference model
 connected 107 s in, and the first holder advertised no room: "Not enough memory in the swarm" (503) for ~90 s after
 the parts landed, though the second holder was KNOWN (`left_out=not connected`). **Built 2026-12-21 (dial only)**: a
 plan refused for want of a holder with room dials ≤ 4 holders it heard of but is not connected to, the most-holding
