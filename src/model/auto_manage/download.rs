@@ -828,7 +828,8 @@ impl AutoShardManager {
                                     entry.verified_shards = entry.verified_shards.saturating_add(1);
                                 }
                                 let all_shards_done = entry.total_shards > 0
-                                    && entry.verified_shards >= entry.total_shards;
+                                    && entry.verified_shards >= entry.total_shards
+                                    && !entry.a_part_in_flight();
                                 let was_already_complete = matches!(
                                     entry.state,
                                     crate::model::acquisition::AcquisitionState::Complete
@@ -1048,8 +1049,8 @@ impl AutoShardManager {
 
                 if let Some(bytes) = peer_id_bytes {
                     // Create/update acquisition_progress so frontend shows a download bar.
-                    // For P2P, we download one shard at a time — total_bytes is THIS shard's size,
-                    // not the entire model. total_shards reflects shards being P2P downloaded.
+                    // Peers send one part at a time into ONE job per model, which counts
+                    // every part it took on (`take_on_part`), never the whole model.
                     let shard_bytes = candidate.shard_size_bytes;
                     if let Some(mut entry) = self
                         .shared_state
@@ -1058,18 +1059,8 @@ impl AutoShardManager {
                         .get_mut(&candidate.model_id)
                     {
                         revive_as_auto_manage(&mut entry);
-                        entry.total_bytes = shard_bytes;
-                        entry.downloaded_bytes = 0;
                         entry.speed_bytes_per_sec = 0;
-                        entry
-                            .shard_progress
-                            .entry(candidate.shard_index)
-                            .or_insert_with(|| {
-                                crate::model::acquisition::ShardProgress::new_downloading(
-                                    candidate.shard_index,
-                                    shard_bytes,
-                                )
-                            });
+                        entry.take_on_part(candidate.shard_index, shard_bytes);
                         entry.log_push(format!(
                             "P2P: downloading {} from another computer",
                             crate::types::ShardId::display_index(candidate.shard_index)

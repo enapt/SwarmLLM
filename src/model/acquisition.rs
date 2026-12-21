@@ -74,6 +74,48 @@ impl AcquisitionStatus {
         }
     }
 
+    /// Take one more part into this job, keeping its totals at least what its
+    /// parts add up to.
+    ///
+    /// Auto-manage fetches a model's parts from peers one at a time, into ONE
+    /// job per model. The job was sized for its FIRST part (`total_shards` 1,
+    /// that part's bytes) and every later part joined `shard_progress` with
+    /// the totals reset to its own size, so the downloads panel read "2 of 1
+    /// parts · 109 %" and the job read complete while a part still moved
+    /// (2026-12-21, the live node completing Qwen3.5-9B). A job sized from
+    /// the manifest (a Hugging Face download) already counts the part and
+    /// keeps its totals.
+    ///
+    /// Prior art: Transmission's `tr_stat` measures a partial fetch against
+    /// `sizeWhenDone`, the pieces WANTED, never the whole torrent, and
+    /// `percentDone` stays in [0, 1]; taken whole.
+    pub fn take_on_part(&mut self, index: u32, part_bytes: u64) {
+        let part = self
+            .shard_progress
+            .entry(index)
+            .or_insert_with(|| ShardProgress::new_downloading(index, part_bytes));
+        // A part tried before and failed is moving again; a finished one
+        // keeps its mark, which is what stops it being counted twice.
+        if matches!(part.state, ShardState::Failed | ShardState::Pending) {
+            part.state = ShardState::Downloading;
+        }
+        let parts = u32::try_from(self.shard_progress.len()).unwrap_or(u32::MAX);
+        let bytes: u64 = self
+            .shard_progress
+            .values()
+            .fold(0u64, |sum, part| sum.saturating_add(part.total_bytes));
+        self.total_shards = self.total_shards.max(parts);
+        self.total_bytes = self.total_bytes.max(bytes);
+    }
+
+    /// Whether a part of this job is still moving or being checked: a job is
+    /// not done while one is, whatever its counts say.
+    pub fn a_part_in_flight(&self) -> bool {
+        self.shard_progress
+            .values()
+            .any(|part| matches!(part.state, ShardState::Downloading | ShardState::Verifying))
+    }
+
     /// Append a log line, capping total entries to prevent unbounded growth.
     pub fn log_push(&mut self, msg: String) {
         if self.log.len() >= MAX_ACQUISITION_LOG_ENTRIES {
@@ -104,9 +146,12 @@ impl ShardProgress {
 }
 
 /// Compute download progress as a 0–100 percentage (truncated).
+///
+/// Never over 100: a part fetched again after a failed check, or resumed,
+/// can count bytes past the total.
 pub fn shard_pct(downloaded_bytes: u64, total_bytes: u64) -> u32 {
     if total_bytes > 0 {
-        (downloaded_bytes as f64 / total_bytes as f64 * 100.0) as u32
+        ((downloaded_bytes as f64 / total_bytes as f64 * 100.0) as u32).min(100)
     } else {
         0
     }
@@ -1132,6 +1177,66 @@ fn format_speed(bytes_per_sec: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 2026-12-21: auto-manage fetched three parts of one model from peers
+    /// into one job made for the first, and the downloads panel read "2 of 1
+    /// parts · 109 %" — complete while the third still moved. The job counts
+    /// every part it takes on, and is done only when none is moving.
+    #[test]
+    fn a_job_fetching_parts_one_at_a_time_counts_every_part_it_took_on() {
+        let mut job = AcquisitionStatus::new_downloading(
+            ModelId("m".into()),
+            1,
+            700,
+            "peers",
+            "auto_manage",
+            "P2P: downloading part 1 from another computer",
+        );
+        job.shard_progress
+            .insert(0, ShardProgress::new_downloading(0, 700));
+        job.take_on_part(1, 500);
+        job.take_on_part(9, 300);
+        job.take_on_part(1, 500);
+        assert_eq!(job.total_shards, 3, "each part counted once");
+        assert_eq!(job.total_bytes, 1_500);
+
+        for index in [0, 1] {
+            let part = job.shard_progress.get_mut(&index).unwrap();
+            part.state = ShardState::Complete;
+            job.downloaded_shards += 1;
+        }
+        assert!(
+            job.a_part_in_flight(),
+            "part 10 still moves, so the job is not done"
+        );
+        job.shard_progress.get_mut(&9).unwrap().state = ShardState::Failed;
+        assert!(!job.a_part_in_flight());
+        job.take_on_part(9, 300);
+        assert!(job.a_part_in_flight(), "a failed part tried again moves");
+        assert_eq!(job.total_shards, 3);
+    }
+
+    /// A job sized from the manifest keeps its totals when a peer's part joins it.
+    #[test]
+    fn a_job_sized_from_the_manifest_keeps_its_totals() {
+        let mut job = AcquisitionStatus::new_downloading(
+            ModelId("m".into()),
+            10,
+            7_000,
+            "huggingface",
+            "auto_manage",
+            "",
+        );
+        job.take_on_part(4, 700);
+        assert_eq!((job.total_shards, job.total_bytes), (10, 7_000));
+    }
+
+    #[test]
+    fn a_percentage_never_reads_past_100() {
+        assert_eq!(shard_pct(782_023_392, 714_523_392), 100);
+        assert_eq!(shard_pct(357, 714), 50);
+        assert_eq!(shard_pct(1, 0), 0);
+    }
 
     /// #420: a part another download writes sends the job no chunks (#418
     /// refuses the job's peer start while it has another writer), and the job

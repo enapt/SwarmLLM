@@ -1868,7 +1868,10 @@ impl NetworkManager {
             if !was_complete {
                 entry.downloaded_shards = entry.downloaded_shards.saturating_add(1);
             }
-            if entry.total_shards > 0 && entry.downloaded_shards >= entry.total_shards {
+            if entry.total_shards > 0
+                && entry.downloaded_shards >= entry.total_shards
+                && !entry.a_part_in_flight()
+            {
                 entry.state = crate::model::acquisition::AcquisitionState::Complete;
                 entry.downloaded_bytes = entry.total_bytes;
             }
