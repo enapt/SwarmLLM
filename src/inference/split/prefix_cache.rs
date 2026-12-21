@@ -252,22 +252,116 @@ pub(crate) struct BroughtBack {
     pub left: u64,
 }
 
+/// How a byte figure of the cache weighs a snapshot's tensors — the one
+/// reading behind its totals, its evictions and a save's room, so a run two
+/// entries share (#639 (2): a conversation's first save keeps the opening's
+/// runs, and the opening stays for every other conversation) is weighed the
+/// same way by each, and counted once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Measure {
+    /// Every byte, wherever it is kept ([`KvSnapshot::bytes`]).
+    All,
+    /// Kept beside the live cache in that memory ([`KvSnapshot::bytes_on`]).
+    BesideLiveOn(KvHome),
+    /// Kept in that home ([`KvSnapshot::bytes_in`]).
+    In(SnapshotHome),
+}
+
+impl Measure {
+    /// Whether `k`, a tensor of `s`, counts.
+    fn counts(self, s: &KvSnapshot, k: &Tensor) -> bool {
+        match self {
+            Self::All => true,
+            Self::BesideLiveOn(memory) => {
+                s.home() == SnapshotHome::BesideLive && KvHome::of(k.device()) == memory
+            }
+            Self::In(home) => s.home() == home,
+        }
+    }
+}
+
+/// Runs, by address — what a set of entries keeps alive.
+type HeldRuns = std::collections::HashSet<*const SnapshotSegment>;
+
+/// The runs `snapshots` hold.
+fn runs_held_by<'a>(snapshots: impl IntoIterator<Item = &'a KvSnapshot>) -> HeldRuns {
+    snapshots
+        .into_iter()
+        .flat_map(|s| s.segments.iter().map(Arc::as_ptr))
+        .collect()
+}
+
+/// Bytes by `m` that `snapshots` hold, a run two of them share counted once.
+fn held_once<'a>(snapshots: impl IntoIterator<Item = &'a KvSnapshot>, m: Measure) -> usize {
+    let mut held = HeldRuns::new();
+    snapshots
+        .into_iter()
+        .map(|s| s.bytes_past(m, &mut held))
+        .sum()
+}
+
 /// Bytes the runs and recurrent states of `snapshots` hold, a run two of them
 /// share counted once — what moving them all copies.
 fn bytes_held_once<'a>(snapshots: impl Iterator<Item = &'a KvSnapshot>) -> u64 {
-    let mut seen = std::collections::HashSet::new();
-    let mut bytes = 0u64;
-    for s in snapshots {
-        let runs = s
-            .segments
+    held_once(snapshots, Measure::All) as u64
+}
+
+/// The runs a save keeps from the snapshot it extends, by address with their
+/// bytes — counted as held by the save while room is made for it, so an
+/// entry that also holds them is never counted as giving them back. Only the
+/// addresses are kept: never a run alive past the entry that holds it.
+#[derive(Debug, Default)]
+struct KeptRuns(Vec<(*const SnapshotSegment, usize)>);
+
+impl KeptRuns {
+    fn of(base: Option<&KvSnapshot>) -> Self {
+        Self(base.map_or_else(Vec::new, |b| {
+            b.segments
+                .iter()
+                .map(|run| {
+                    let bytes = run.layers.iter().flatten().map(|(k, v)| pair_bytes(k, v));
+                    (Arc::as_ptr(run), bytes.sum())
+                })
+                .collect()
+        }))
+    }
+
+    fn addresses(&self) -> HeldRuns {
+        self.0.iter().map(|(at, _)| *at).collect()
+    }
+
+    fn bytes(&self) -> usize {
+        self.0.iter().map(|(_, b)| b).sum()
+    }
+
+    /// Bytes `bucket` holds once the save lands: its entries and these runs,
+    /// each run once.
+    fn beside(&self, bucket: &[Entry]) -> usize {
+        let mut held = HeldRuns::new();
+        let entries: usize = bucket
             .iter()
-            .filter(|seg| seen.insert(Arc::as_ptr(seg)))
-            .flat_map(|seg| seg.layers.iter());
-        for (a, b) in runs.chain(s.ssm.iter()).flatten() {
-            bytes += pair_bytes(a, b) as u64;
+            .map(|e| e.snapshot.bytes_past(Measure::All, &mut held))
+            .sum();
+        let kept: usize = self
+            .0
+            .iter()
+            .filter(|(at, _)| held.insert(*at))
+            .map(|(_, b)| b)
+            .sum();
+        entries + kept
+    }
+}
+
+/// Bytes by `m` letting `bucket[i]` go would give back now: its states and
+/// the runs no other entry of the bucket — nor `also` — still holds.
+fn frees_now(bucket: &[Entry], i: usize, also: &HeldRuns, m: Measure) -> usize {
+    let mut held = also.clone();
+    for (j, e) in bucket.iter().enumerate() {
+        if j != i {
+            held.extend(e.snapshot.segments.iter().map(Arc::as_ptr));
         }
     }
-    bytes
+    bucket[i].snapshot.bytes_past(m, &mut held)
 }
 
 /// Every tensor of layer `i` of a snapshot: its K and V in each run, or its
@@ -609,6 +703,22 @@ impl KvSnapshot {
         self.pairs().map(|(k, v)| pair_bytes(k, v)).sum()
     }
 
+    /// Bytes by `m` of this snapshot's recurrent states and of its runs `held`
+    /// does not hold yet, each added to `held` — so a run two snapshots share
+    /// is counted once, by the first to reach it (#639 (2)).
+    fn bytes_past(&self, m: Measure, held: &mut HeldRuns) -> usize {
+        let runs = self
+            .segments
+            .iter()
+            .filter(|run| held.insert(Arc::as_ptr(run)))
+            .flat_map(|run| run.layers.iter());
+        runs.chain(self.ssm.iter())
+            .flatten()
+            .filter(|(k, _)| m.counts(self, k))
+            .map(|(k, v)| pair_bytes(k, v))
+            .sum()
+    }
+
     /// Bytes this snapshot costs the KV budget of `memory` (#262): its layers
     /// kept beside the live cache whose copy is THERE — a card/processor
     /// split's card layers on the card, its processor layers in the machine's
@@ -790,10 +900,10 @@ pub struct SnapshotRoom {
 impl SnapshotRoom {
     /// What `snapshot` holds in the memory this room was planned in — the
     /// one measure its eviction and its plan are both made in.
-    fn counted(&self, snapshot: &KvSnapshot) -> usize {
+    fn measure(&self) -> Measure {
         match self.home {
-            SnapshotHome::BesideLive => snapshot.bytes_on(self.memory),
-            SnapshotHome::HostRam => snapshot.bytes_in(SnapshotHome::HostRam),
+            SnapshotHome::BesideLive => Measure::BesideLiveOn(self.memory),
+            SnapshotHome::HostRam => Measure::In(SnapshotHome::HostRam),
         }
     }
 
@@ -823,12 +933,35 @@ pub struct LetGo {
 }
 
 impl LetGo {
-    fn of<'a>(entries: impl Iterator<Item = &'a Entry>) -> Self {
-        entries.fold(Self::default(), |sum, e| Self {
-            beside_card: sum.beside_card + e.snapshot.bytes_on(KvHome::Card) as u64,
-            beside_host: sum.beside_host + e.snapshot.bytes_on(KvHome::Host) as u64,
-            host_ram: sum.host_ram + e.snapshot.bytes_in(SnapshotHome::HostRam) as u64,
-        })
+    /// What a save replacing `gone` lets go of while `staying` stays, the
+    /// runs it keeps from `base` counted as its own (#639 (2)): by each
+    /// measure, the bytes `gone` frees — never a run a staying entry still
+    /// holds — and the bytes of `base`'s runs a staying entry holds anyway,
+    /// which the copy need not make. Where nothing is shared this is `gone`'s
+    /// whole bytes, as before: a replaced base's runs move into the new entry,
+    /// counted let go against a whole new copy coming.
+    fn of(gone: &[&KvSnapshot], staying: &[&KvSnapshot], base: Option<&KvSnapshot>) -> Self {
+        let held = runs_held_by(staying.iter().copied());
+        let by = |m: Measure| -> u64 {
+            let mut past = held.clone();
+            let freed: usize = gone.iter().map(|s| s.bytes_past(m, &mut past)).sum();
+            let kept: usize = base.map_or(0, |b| {
+                b.segments
+                    .iter()
+                    .filter(|run| held.contains(&Arc::as_ptr(run)))
+                    .flat_map(|run| run.layers.iter())
+                    .flatten()
+                    .filter(|(k, _)| m.counts(b, k))
+                    .map(|(k, v)| pair_bytes(k, v))
+                    .sum()
+            });
+            (freed + kept) as u64
+        };
+        Self {
+            beside_card: by(Measure::BesideLiveOn(KvHome::Card)),
+            beside_host: by(Measure::BesideLiveOn(KvHome::Host)),
+            host_ram: by(Measure::In(SnapshotHome::HostRam)),
+        }
     }
 
     /// The bytes let go of beside the live cache in `memory`.
@@ -907,6 +1040,33 @@ impl RoomPlan for SnapshotRoom {
     fn plan(self, _let_go: LetGo) -> SnapshotRoom {
         self
     }
+}
+
+/// The snapshot a save extends, keeping its runs and copying only past them
+/// (#367 (e)): an entry the save replaces, taken out of the cache — its runs
+/// move to the new entry — or one that stays (#639 (2)): a first turn's
+/// opening, which every other conversation still resumes from, its runs
+/// then held by both.
+enum Base {
+    Replaced(Entry),
+    Staying(Arc<KvSnapshot>),
+}
+
+impl Base {
+    fn snapshot(&self) -> &KvSnapshot {
+        match self {
+            Self::Replaced(e) => &e.snapshot,
+            Self::Staying(s) => s,
+        }
+    }
+}
+
+/// `SWARMLLM_SHARED_OPENING=0`: a conversation's first save copies its whole
+/// prompt beside the opening it resumed from — the rule before #639 (2) — for
+/// an A/B inside one binary. Read once.
+fn opening_shared() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_SHARED_OPENING").map_or(true, |v| v.trim() != "0"))
 }
 
 struct Entry {
@@ -1535,10 +1695,46 @@ impl PrefixCache {
             }
             return manifest;
         }
-        let planned_let_go = self.let_go(model_key, |e| {
-            replaces(e, &prompt_tokens[..whole], held.serves_once_saved(whole))
-        });
+        // #639 (2): what this save extends. The longest entry it replaces, as
+        // #367 (e) keeps one; else, a first turn of a model restored whole
+        // extends the opening it resumed from, which stays for every other
+        // conversation — its runs are shared, not copied. The plan counts the
+        // runs it keeps as its own, in the memory they are in, and only there.
+        let opening = if extends_earlier && opening_shared() {
+            self.opening_to_share(
+                model_key,
+                kv_store,
+                &key,
+                &prompt_tokens[..whole],
+                |e| replaces(e, &prompt_tokens[..whole], held.serves_once_saved(whole)),
+                held.dim,
+            )
+        } else {
+            None
+        };
+        let base_of = |replaced: &dyn Fn(&Entry) -> bool| -> Option<Arc<KvSnapshot>> {
+            if segmenting != Segmenting::Delta {
+                return None;
+            }
+            opening
+                .clone()
+                .or_else(|| self.longest_replaced(model_key, replaced))
+        };
+        let planned =
+            |e: &Entry| replaces(e, &prompt_tokens[..whole], held.serves_once_saved(whole));
+        let planned_base = base_of(&planned);
+        let planned_let_go = self.let_go(model_key, planned, planned_base.as_deref());
+        // What the plan counts on the base's runs being kept: a copy of the
+        // whole prompt instead would need that much more than was planned.
+        let counts_on_keeping = |room: &SnapshotRoom| {
+            room.let_go_counted(planned_let_go)
+                .saturating_sub(room.let_go_counted(self.let_go(model_key, planned, None)))
+        };
+        // Its address only: a replaced base must be free to go before the copy.
+        let kept = KeptRuns::of(planned_base.as_deref());
+        drop(planned_base);
         let room = room.plan(planned_let_go);
+        let planned_on_keeping = counts_on_keeping(&room);
         if room.max_positions == 0 {
             tracing::info!(
                 model_key,
@@ -1600,7 +1796,10 @@ impl PrefixCache {
                 }
                 return manifest;
             }
-            let let_go = self.let_go(model_key, |e| replaces(e, snap_tokens, serves_once_saved));
+            let cut = |e: &Entry| replaces(e, snap_tokens, serves_once_saved);
+            let cut_base = base_of(&cut).filter(|b| b.token_count < available);
+            let let_go = self.let_go(model_key, cut, cut_base.as_deref());
+            drop(cut_base);
             if room.let_go_counted(let_go) < room.let_go_counted(planned_let_go) {
                 tracing::info!(
                     model_key,
@@ -1626,6 +1825,7 @@ impl PrefixCache {
             model_key,
             |e| replaces(e, snap_tokens, serves_once_saved),
             held.cost.bytes_at(available),
+            &kept,
             room,
         );
         // #367 (e): the longest entry this save replaces, kept as its opening
@@ -1638,7 +1838,8 @@ impl PrefixCache {
             .enumerate()
             .max_by_key(|(_, e)| e.snapshot.token_count)
             .map(|(i, _)| i)
-            .filter(|_| segmenting == Segmenting::Delta);
+            .filter(|_| segmenting == Segmenting::Delta && opening.is_none());
+        let mut refused = None;
         let base = longest.and_then(|i| {
             let candidate = &replaced[i];
             let verdict = if candidate.tokens.len() != candidate.snapshot.token_count {
@@ -1654,26 +1855,64 @@ impl PrefixCache {
                 )
             };
             match verdict {
-                Ok(()) => Some(replaced.swap_remove(i)),
+                Ok(()) => Some(Base::Replaced(replaced.swap_remove(i))),
                 Err(why) => {
-                    tracing::debug!(
-                        model_key,
-                        why,
-                        "prefix-cache: copying the whole prompt — the entry it replaces is not \
-                         kept as its opening"
-                    );
+                    refused = Some(why);
                     None
                 }
             }
         });
+        // The opening a first turn resumed from (#639 (2)): checked again
+        // against the cache as it stands, in the home the room chose.
+        let base = base.or_else(|| {
+            let shared = opening.as_ref()?;
+            match base_extends(
+                shared,
+                &entry.layers,
+                &entry.ssm_states,
+                available,
+                held.dim,
+                room.home,
+            ) {
+                Ok(()) => Some(Base::Staying(shared.clone())),
+                Err(why) => {
+                    refused = Some(why);
+                    None
+                }
+            }
+        });
+        drop(opening);
+        if base.is_none() {
+            if let Some(why) = refused {
+                // A whole copy needs the room the plan counted on keeping.
+                if planned_on_keeping > 0 {
+                    drop(entry);
+                    tracing::info!(
+                        model_key,
+                        why,
+                        counted_on_mb = planned_on_keeping / (1024 * 1024),
+                        "prefix-cache: not snapshotting — the runs its room was planned to keep \
+                         can no longer be kept"
+                    );
+                    return Vec::new();
+                }
+                tracing::debug!(
+                    model_key,
+                    why,
+                    "prefix-cache: copying the whole prompt — the entry it extends is not \
+                     kept as its opening"
+                );
+            }
+        }
         // What it replaces and does not keep goes before the copy (#367).
         drop(replaced);
-        let kept_positions = base.as_ref().map_or(0, |b| b.snapshot.token_count);
+        let kept_positions = base.as_ref().map_or(0, |b| b.snapshot().token_count);
+        let shares_the_opening = matches!(base, Some(Base::Staying(_)));
         let copy_started = Instant::now();
         let (snap, parts) = match snapshot_at(
             &entry.layers,
             &entry.ssm_states,
-            base.as_ref().map(|b| &*b.snapshot),
+            base.as_ref().map(Base::snapshot),
             available,
             held.dim,
             held.max_seq_len,
@@ -1687,7 +1926,7 @@ impl PrefixCache {
                 // request. An entry it was extending is put back: the copy
                 // took nothing from it.
                 let base_kept = base.is_some();
-                if let Some(base) = base {
+                if let Some(Base::Replaced(base)) = base {
                     drop(entry);
                     self.put_back(model_key, base);
                 }
@@ -1771,6 +2010,7 @@ impl PrefixCache {
             evicted_before_copy = room_made.evicted,
             copied_positions = available - kept_positions,
             kept_positions,
+            shares_the_opening,
             copied_mb = copied_bytes / (1024 * 1024),
             runs,
             "DIAG: prefix-cache inserted snapshot"
@@ -1818,6 +2058,84 @@ impl PrefixCache {
                 .filter(|e| e.chain_block == block_tokens && e.chain == chain)
             {
                 e.opening = true;
+            }
+        }
+    }
+
+    /// The longest entry of `model_key` a save replaces (`replaced`), whose
+    /// tokens are its positions — the one #367 (e) keeps as the save's
+    /// opening — for its room's plan.
+    fn longest_replaced(
+        &self,
+        model_key: &str,
+        replaced: &dyn Fn(&Entry) -> bool,
+    ) -> Option<Arc<KvSnapshot>> {
+        let inner = self.inner.read().ok()?;
+        inner
+            .per_model
+            .get(model_key)?
+            .iter()
+            .filter(|e| replaced(e))
+            .max_by_key(|e| e.snapshot.token_count)
+            .filter(|e| e.tokens.len() == e.snapshot.token_count)
+            .map(|e| e.snapshot.clone())
+    }
+
+    /// The opening a first turn's save of a model restored whole can extend
+    /// without replacing it (#639 (2)): the longest first-turn opening whose
+    /// tokens open `tokens` — the one this conversation resumed from — where
+    /// no entry of the conversation is replaced (its own save is then the
+    /// base), checked against the cache `key` holds as it would be kept where
+    /// the opening is. Each conversation's first save copied the opening
+    /// whole beside it: on a card ~0.18 s and the opening's bytes again for
+    /// every conversation sharing it (Qwen3.5 4B, 7,754 tokens: ~243 MB).
+    fn opening_to_share(
+        &self,
+        model_key: &str,
+        kv_store: &KvCacheStore,
+        key: &str,
+        tokens: &[u32],
+        replaced: impl Fn(&Entry) -> bool,
+        dim: usize,
+    ) -> Option<Arc<KvSnapshot>> {
+        let candidate = {
+            let inner = self.inner.read().ok()?;
+            let bucket = inner.per_model.get(model_key)?;
+            if bucket.iter().any(&replaced) {
+                return None;
+            }
+            bucket
+                .iter()
+                .filter(|e| {
+                    e.opening
+                        && e.chain.is_empty()
+                        && e.tokens.len() == e.snapshot.token_count
+                        && e.tokens.len() < tokens.len()
+                        && tokens.starts_with(&e.tokens)
+                        && e.snapshot.carries_recurrent_state()
+                })
+                .max_by_key(|e| e.snapshot.token_count)?
+                .snapshot
+                .clone()
+        };
+        let entry = kv_store_get(kv_store, key)?;
+        match base_extends(
+            &candidate,
+            &entry.layers,
+            &entry.ssm_states,
+            tokens.len(),
+            dim,
+            candidate.home(),
+        ) {
+            Ok(()) => Some(candidate),
+            Err(why) => {
+                tracing::debug!(
+                    model_key,
+                    why,
+                    "prefix-cache: the opening this conversation resumed from is not kept as \
+                     its save's base — copying the whole prompt"
+                );
+                None
             }
         }
     }
@@ -1885,14 +2203,25 @@ impl PrefixCache {
 
     /// What a save lets go of in `model_key`'s bucket — the entries
     /// `replaced` names — by where each is kept ([`LetGo`]).
-    fn let_go(&self, model_key: &str, replaced: impl Fn(&Entry) -> bool) -> LetGo {
+    fn let_go(
+        &self,
+        model_key: &str,
+        replaced: impl Fn(&Entry) -> bool,
+        base: Option<&KvSnapshot>,
+    ) -> LetGo {
         self.inner
             .read()
             .ok()
             .and_then(|i| {
-                i.per_model
-                    .get(model_key)
-                    .map(|b| LetGo::of(b.iter().filter(|e| replaced(e))))
+                i.per_model.get(model_key).map(|b| {
+                    let (gone, staying): (Vec<&Entry>, Vec<&Entry>) =
+                        b.iter().partition(|e| replaced(e));
+                    LetGo::of(
+                        &gone.iter().map(|e| &*e.snapshot).collect::<Vec<_>>(),
+                        &staying.iter().map(|e| &*e.snapshot).collect::<Vec<_>>(),
+                        base,
+                    )
+                })
             })
             .unwrap_or_default()
     }
@@ -1925,6 +2254,10 @@ impl PrefixCache {
         model_key: &str,
         superseded: impl Fn(&Entry) -> bool,
         incoming_bytes: usize,
+        // The runs the save keeps from the snapshot it extends: held by it
+        // from the moment it lands, so neither counted as coming nor as freed
+        // by an entry that also holds them (#639 (2)).
+        kept: &KeptRuns,
         room: SnapshotRoom,
     ) -> (RoomMade, Vec<Entry>) {
         // `SWARMLLM_SNAPSHOT_ROOM=after-copy`: the old order — each insert's
@@ -1947,33 +2280,47 @@ impl PrefixCache {
                 replaced = gone.len();
                 replaced_kept_here = gone.iter().any(|e| e.kept_here);
                 bucket.sort_by_key(|e| e.last_hit.load(Ordering::Relaxed));
-                let mut total: usize = bucket.iter().map(|e| e.snapshot.bytes()).sum();
+                // What the save adds beyond the runs it keeps, beside what the
+                // bucket and those runs hold, each run once.
+                let coming = incoming_bytes.saturating_sub(kept.bytes());
+                let mut total = kept.beside(bucket);
                 while !bucket.is_empty()
                     && (bucket.len() >= self.max_entries
-                        || (self.max_bytes > 0
-                            && total.saturating_add(incoming_bytes) > self.max_bytes))
+                        || (self.max_bytes > 0 && total.saturating_add(coming) > self.max_bytes))
                 {
-                    let oldest = bucket.remove(0);
-                    total = total.saturating_sub(oldest.snapshot.bytes());
-                    gone.push(oldest);
-                }
-                if bucket.is_empty() {
-                    inner.per_model.remove(model_key);
+                    gone.push(bucket.remove(0));
+                    total = kept.beside(bucket);
                 }
             }
             // The plan's eviction counts what the caps already gave back in
-            // the same memory; the replaced entries were its own room.
+            // the same memory — never a run an entry that stays, or the save,
+            // still holds; the replaced entries were its own room.
+            let mut held = kept.addresses();
+            if let Some(bucket) = inner.per_model.get(model_key) {
+                held.extend(runs_held_by(bucket.iter().map(|e| &*e.snapshot)));
+            }
             let freed_in_home: u64 = gone[replaced..]
                 .iter()
-                .map(|e| room.counted(&e.snapshot) as u64)
+                .map(|e| e.snapshot.bytes_past(room.measure(), &mut held) as u64)
                 .sum();
+            if inner
+                .per_model
+                .get(model_key)
+                .is_some_and(|bucket| bucket.is_empty())
+            {
+                inner.per_model.remove(model_key);
+            }
             let over_caps = gone.len();
             if room.evict_bytes > freed_in_home {
-                gone.extend(take_least_recently_hit(
-                    &mut inner,
-                    room.evict_bytes - freed_in_home,
-                    |snapshot| room.counted(snapshot),
-                ));
+                gone.extend(
+                    take_least_recently_hit(
+                        &mut inner,
+                        room.evict_bytes - freed_in_home,
+                        room.measure(),
+                        &kept.addresses(),
+                    )
+                    .0,
+                );
             }
             let room_made = RoomMade {
                 replaced,
@@ -2178,7 +2525,8 @@ impl PrefixCache {
             gone.extend(bucket.drain(..drop_count));
         }
         if self.max_bytes > 0 {
-            let mut total: usize = bucket.iter().map(|e| e.snapshot.bytes()).sum();
+            // A run two entries share counted once (#639 (2)).
+            let mut total = held_once(bucket.iter().map(|e| &*e.snapshot), Measure::All);
             if total > self.max_bytes {
                 bucket.sort_by_key(|e| e.last_hit.load(Ordering::Relaxed));
                 // Never evict everything: the entry just inserted is the most
@@ -2188,9 +2536,8 @@ impl PrefixCache {
                 // it arises only where a position's weight could not be read —
                 // and then holding it beats holding nothing.
                 while total > self.max_bytes && bucket.len() > 1 {
-                    let dropped = bucket.remove(0);
-                    total = total.saturating_sub(dropped.snapshot.bytes());
-                    gone.push(dropped);
+                    gone.push(bucket.remove(0));
+                    total = held_once(bucket.iter().map(|e| &*e.snapshot), Measure::All);
                 }
             }
         }
@@ -2370,9 +2717,11 @@ impl PrefixCache {
             return settled(blocks);
         }
         let serves = held.serves;
-        let planned_let_go = self.let_go(model_key, |e| {
-            e.replaced_by_chain(&keys[..whole / bt], block_tokens, serves)
-        });
+        let planned_let_go = self.let_go(
+            model_key,
+            |e| e.replaced_by_chain(&keys[..whole / bt], block_tokens, serves),
+            None,
+        );
         let room = room.plan(planned_let_go);
         let positions = whole.min(room.max_positions) / bt * bt;
         let blocks = positions / bt;
@@ -2408,9 +2757,11 @@ impl PrefixCache {
             if let Some(blocks) = self.covered_by_chain(model_key, chain, block_tokens, positions) {
                 return settled(blocks);
             }
-            let let_go = self.let_go(model_key, |e| {
-                e.replaced_by_chain(chain, block_tokens, serves)
-            });
+            let let_go = self.let_go(
+                model_key,
+                |e| e.replaced_by_chain(chain, block_tokens, serves),
+                None,
+            );
             if room.let_go_counted(let_go) < room.let_go_counted(planned_let_go) {
                 tracing::info!(
                     model_key,
@@ -2482,6 +2833,7 @@ impl PrefixCache {
             model_key,
             |e| e.replaced_by_chain(chain, block_tokens, serves),
             bytes,
+            &KeptRuns::default(),
             room,
         );
         // #367 (e): the longest entry this save replaces, kept as its opening
@@ -2920,14 +3272,19 @@ impl PrefixCache {
     /// ⚠ Never a KV budget's charge — a split's snapshot beside the live
     /// cache spans two memories; that is [`Self::bytes_on`].
     pub fn bytes_in(&self, home: SnapshotHome) -> usize {
+        self.held_once_by(Measure::In(home))
+    }
+
+    /// Bytes by `m` across every model, a run two entries share counted once
+    /// (#639 (2)) — what the memory actually holds.
+    fn held_once_by(&self, m: Measure) -> usize {
         self.inner
             .read()
             .ok()
             .map(|i| {
                 i.per_model
                     .values()
-                    .flatten()
-                    .map(|e| e.snapshot.bytes_in(home))
+                    .map(|bucket| held_once(bucket.iter().map(|e| &*e.snapshot), m))
                     .sum()
             })
             .unwrap_or(0)
@@ -2938,17 +3295,7 @@ impl PrefixCache {
     /// ([`KvSnapshot::bytes_on`]). The figure `admit_prompt` and the head-room
     /// guard charge, and the only one (#262).
     pub fn bytes_on(&self, memory: KvHome) -> usize {
-        self.inner
-            .read()
-            .ok()
-            .map(|i| {
-                i.per_model
-                    .values()
-                    .flatten()
-                    .map(|e| e.snapshot.bytes_on(memory))
-                    .sum()
-            })
-            .unwrap_or(0)
+        self.held_once_by(Measure::BesideLiveOn(memory))
     }
 
     /// Evict least-recently-hit entries kept beside the live cache that hold
@@ -2969,10 +3316,13 @@ impl PrefixCache {
         let Ok(mut inner) = self.inner.write() else {
             return 0;
         };
-        let gone = take_least_recently_hit(&mut inner, needed as u64, |snapshot| {
-            snapshot.bytes_on(memory)
-        });
-        let freed: usize = gone.iter().map(|e| e.snapshot.bytes_on(memory)).sum();
+        let (gone, freed) = take_least_recently_hit(
+            &mut inner,
+            needed as u64,
+            Measure::BesideLiveOn(memory),
+            &HeldRuns::new(),
+        );
+        let freed = freed as usize;
         if freed > 0 {
             tracing::info!(
                 freed_mb = freed / (1024 * 1024),
@@ -2986,8 +3336,10 @@ impl PrefixCache {
                 remaining_mb = inner
                     .per_model
                     .values()
-                    .flatten()
-                    .map(|e| e.snapshot.bytes_on(memory))
+                    .map(|bucket| held_once(
+                        bucket.iter().map(|e| &*e.snapshot),
+                        Measure::BesideLiveOn(memory)
+                    ))
                     .sum::<usize>()
                     / (1024 * 1024),
                 "DIAG: prefix-cache released cached prompts to make room"
@@ -3012,7 +3364,7 @@ impl PrefixCache {
             .and_then(|i| {
                 i.per_model
                     .get(model_key)
-                    .map(|b| b.iter().map(|e| e.snapshot.bytes()).sum())
+                    .map(|b| held_once(b.iter().map(|e| &*e.snapshot), Measure::All))
             })
             .unwrap_or(0)
     }
@@ -3124,14 +3476,19 @@ fn note_long_prompts_let_go(for_model: Option<&str>, why: &'static str, gone: &[
 /// none is left — the ONE eviction order of [`PrefixCache::release`] and of a
 /// save's planned room ([`PrefixCache::make_room`]). The caller drops them
 /// once its lock is released.
-/// Entries, least recently hit first, until `counted` of those taken reaches
-/// `needed` — only entries holding something by that measure, so an entry in
-/// another memory is never let go for this one.
+/// Entries, least recently hit first, until what letting them go gives back
+/// by `m` reaches `needed` — only entries whose going gives back something by
+/// that measure, so an entry in another memory is never let go for this one.
+/// An entry is credited only what it frees NOW (#639 (2)): its states and the
+/// runs no other entry, nor `also` (a save in hand), still holds — a run two
+/// entries share comes back with the second. Returns the entries and the
+/// bytes they give back.
 fn take_least_recently_hit(
     inner: &mut Inner,
     needed: u64,
-    counted: impl Fn(&KvSnapshot) -> usize,
-) -> Vec<Entry> {
+    m: Measure,
+    also: &HeldRuns,
+) -> (Vec<Entry>, u64) {
     let mut gone = Vec::new();
     let mut freed = 0u64;
     while freed < needed {
@@ -3139,14 +3496,16 @@ fn take_least_recently_hit(
             .per_model
             .iter()
             .flat_map(|(key, bucket)| {
-                bucket
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| counted(&e.snapshot) > 0)
-                    .map(move |(i, e)| (e.last_hit.load(Ordering::Relaxed), key.clone(), i))
+                (0..bucket.len()).filter_map(move |i| {
+                    let frees = frees_now(bucket, i, also, m);
+                    (frees > 0).then(|| {
+                        let hit = bucket[i].last_hit.load(Ordering::Relaxed);
+                        (hit, key.clone(), i, frees)
+                    })
+                })
             })
-            .min_by_key(|(hit, _, _)| *hit);
-        let Some((_, key, idx)) = oldest else {
+            .min_by_key(|(hit, _, _, _)| *hit);
+        let Some((_, key, idx, frees)) = oldest else {
             break;
         };
         let bucket = inner
@@ -3157,10 +3516,10 @@ fn take_least_recently_hit(
         if bucket.is_empty() {
             inner.per_model.remove(&key);
         }
-        freed = freed.saturating_add(counted(&removed.snapshot) as u64);
+        freed = freed.saturating_add(frees as u64);
         gone.push(removed);
     }
-    gone
+    (gone, freed)
 }
 
 fn kv_store_get<'a>(
@@ -6776,6 +7135,108 @@ mod tests {
 
     /// #639's residual: a recurrent conversation's next save replaces its
     /// last one and keeps that one's runs, copying only its own positions and
+    /// A conversation's first save sharing the opening it resumed from, on
+    /// `pc`: the opening at 64, the end at 72. Returns the opening's and the
+    /// end's snapshots and the room the end's save was handed.
+    fn opening_and_first_save(pc: &PrefixCache) -> (Arc<KvSnapshot>, Arc<KvSnapshot>, LetGo) {
+        let kv_store = KvCacheStore::new(std::time::Duration::from_secs(600));
+        let tokens = |n: u32| (1..=n).collect::<Vec<u32>>();
+        recurrent_turn(&kv_store, "t0", 0, 64);
+        pc.insert_opening_from_kv(
+            "m",
+            "t0",
+            &kv_store,
+            &tokens(64),
+            ANYWHERE,
+            KeepAsked::Unasked,
+            Segmenting::Delta,
+        );
+        recurrent_turn(&kv_store, "t0", 64, 72);
+        let mut handed = None;
+        pc.insert_from_kv(
+            "m",
+            "t0",
+            &kv_store,
+            &tokens(72),
+            |let_go: LetGo| {
+                handed = Some(let_go);
+                ANYWHERE
+            },
+            KeepAsked::Unasked,
+            Segmenting::Delta,
+        );
+        let other: Vec<u32> = tokens(64).into_iter().chain([999]).collect();
+        let opening = pc.lookup("m", &other).expect("the opening stays");
+        let first = pc.lookup("m", &tokens(74)).expect("the end was saved");
+        (opening, first, handed.expect("the end's room was planned"))
+    }
+
+    fn run_bytes(run: &SnapshotSegment) -> usize {
+        run.layers
+            .iter()
+            .flatten()
+            .map(|(a, b)| pair_bytes(a, b))
+            .sum()
+    }
+
+    fn state_bytes(s: &KvSnapshot) -> usize {
+        s.ssm.iter().flatten().map(|(a, b)| pair_bytes(a, b)).sum()
+    }
+
+    /// #639 (2): a run two saves share is counted once — in what the cache
+    /// holds, in the room a save is planned with, and in what letting an entry
+    /// go gives back: the opening gives back only its states while the
+    /// conversation's save holds its run, and the run comes back with the
+    /// second.
+    #[test]
+    fn a_run_two_saves_share_is_counted_once_and_given_back_with_the_second() {
+        let pc = PrefixCache::new(true, 8, 0, 4, 8192, 0);
+        let (opening, first, handed) = opening_and_first_save(&pc);
+        assert!(Arc::ptr_eq(&first.segments[0], &opening.segments[0]));
+        let shared = run_bytes(&opening.segments[0]);
+        let own = run_bytes(&first.segments[1]);
+        assert!(shared > 0 && own > 0);
+        assert_eq!(
+            handed.beside_host, shared as u64,
+            "the room was planned with the opening's run as kept, not copied"
+        );
+        assert_eq!(
+            pc.bytes_on(KvHome::Host),
+            shared + own + state_bytes(&opening) + state_bytes(&first)
+        );
+        // The opening was hit first, so it goes first.
+        let freed = pc.release(1, KvHome::Host);
+        assert_eq!(freed, state_bytes(&opening), "the shared run is still held");
+        assert_eq!(
+            pc.bytes_on(KvHome::Host),
+            shared + own + state_bytes(&first)
+        );
+        let freed = pc.release(usize::MAX, KvHome::Host);
+        assert_eq!(freed, shared + own + state_bytes(&first));
+        assert_eq!(pc.bytes_on(KvHome::Host), 0);
+    }
+
+    /// #639 (2): a cache whose byte cap holds the opening and the
+    /// conversation's save once keeps both — counted twice, the save's own
+    /// room let the opening go, and every new conversation read it again.
+    #[test]
+    fn a_byte_cap_counts_a_shared_run_once() {
+        let measured = PrefixCache::new(true, 8, 0, 4, 8192, 0);
+        let (opening, first, _) = opening_and_first_save(&measured);
+        let held = measured.bytes_held("m");
+        assert!(held < opening.bytes() + first.bytes());
+        let pc = PrefixCache::new(true, 8, 0, 4, 8192, held);
+        let (opening, first, _) = opening_and_first_save(&pc);
+        assert_eq!(
+            pc.entry_count("m"),
+            2,
+            "the opening and the save both fit the cap"
+        );
+        assert_eq!(opening.token_count, 64);
+        assert_eq!(first.token_count, 72);
+        assert_eq!(pc.bytes_held("m"), held);
+    }
+
     /// the states — and never replaces a first turn's opening, which every
     /// new conversation shares. What it restores is the whole copy's. Under
     /// `Segmenting::Whole` (the A/B) every save stays a whole copy of its own.
@@ -6830,15 +7291,49 @@ mod tests {
             (pc, first, second, opening)
         };
         let (pc, first, second, opening) = hold(Segmenting::Delta);
-        // The end beside the opening is copied whole: the opening is no base.
-        assert_eq!(first.segments.len(), 1);
-        let ends: Vec<usize> = second.segments.iter().map(|run| run.end).collect();
-        assert_eq!(ends, [12, 20], "turn 2 kept turn 1's run and added its own");
-        assert!(Arc::ptr_eq(&second.segments[0], &first.segments[0]));
+        // Turn 1's end extends the opening it resumed from and leaves it in
+        // the cache: the opening's run is held by both (#639 (2)).
+        let ends = |s: &KvSnapshot| s.segments.iter().map(|run| run.end).collect::<Vec<_>>();
         assert_eq!(
-            second.segments[1].layers[0].as_ref().unwrap().0.dims()[2],
+            ends(&first),
+            [8, 12],
+            "turn 1 kept the opening's run and added its own"
+        );
+        assert!(Arc::ptr_eq(&first.segments[0], &opening.segments[0]));
+        assert_eq!(
+            ends(&second),
+            [8, 12, 20],
+            "turn 2 kept turn 1's runs and added its own"
+        );
+        assert!(Arc::ptr_eq(&second.segments[0], &opening.segments[0]));
+        assert!(Arc::ptr_eq(&second.segments[1], &first.segments[1]));
+        assert_eq!(
+            second.segments[2].layers[0].as_ref().unwrap().0.dims()[2],
             8
         );
+        // The shared run is counted once: the opening and the last save's own
+        // runs and states, not the opening's positions twice.
+        let states = |s: &KvSnapshot| {
+            s.ssm
+                .iter()
+                .flatten()
+                .map(|(a, b)| pair_bytes(a, b))
+                .sum::<usize>()
+        };
+        let run = |r: &SnapshotSegment| {
+            r.layers
+                .iter()
+                .flatten()
+                .map(|(a, b)| pair_bytes(a, b))
+                .sum::<usize>()
+        };
+        assert_eq!(
+            pc.bytes_held("m"),
+            second.segments.iter().map(|r| run(r)).sum::<usize>()
+                + states(&second)
+                + states(&opening),
+        );
+        assert!(pc.bytes_held("m") < second.bytes() + opening.bytes());
         assert_eq!(
             pc.entry_count("m"),
             2,

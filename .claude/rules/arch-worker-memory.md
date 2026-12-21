@@ -49,13 +49,13 @@ The worker's IPC writer is the main loop's; **`IpcWriter::second_handle`** exist
 
 ## A subprocess you are waiting for can die instead, and the graphics stack can go mid-run
 
-Code waiting for a subprocess handles it dying (`spawn_worker` races `child.wait()`). **`daemon::gpu_support::gpu_runtime_has_failed`** answers "has the graphics stack stopped working?"; never tell the owner the processor takes over. Guard: `both_inference_outages_withdraw_through_one_predicate`.
+A wait on a subprocess handles its death (`spawn_worker` races `child.wait()`). **`daemon::gpu_support::gpu_runtime_has_failed`** answers "has the graphics stack stopped working?"; never tell the owner the processor takes over. Guard: `both_inference_outages_withdraw_through_one_predicate`.
 
 → `docs/invariants/memory.md` § "A worker that dies is not a worker that is slow, and the graphics stack can go mid-run"
 
 ## A reply between two forwards is not idle
 
-Idle time starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHandle::in_use`** answers "is this worker in use?" (a reply in flight or a conversation held). Guard: `whether_a_worker_is_in_use_is_decided_in_one_place`. A new forward path states its `HoldStamp` (`WorkerHandle::note_conversation`); a new way to take a handle out of the map stamps `WorkerHandle::handed_out_ms`.
+Idle starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHandle::in_use`** answers "is this worker in use?" (a reply in flight or a conversation held). Guard: `whether_a_worker_is_in_use_is_decided_in_one_place`. A new forward path states its `HoldStamp` (`WorkerHandle::note_conversation`); a new way to take a handle out of the map stamps `WorkerHandle::handed_out_ms`.
 
 → `docs/invariants/memory.md` § "A reply between two forwards is in use, and a lost conversation is refused"
 
@@ -181,13 +181,13 @@ The loader records the card's KV budget with or without `inference.max_seq_len_o
 
 ## A card full of our own model is not pressure (#035)
 
-Prune's soft-unload narrows only the largest model NOT in use, priced by its own charge, and only when our CHARGED memory exceeds `compute_vram_budget` — never a fraction of the card's total.
+Prune's soft-unload narrows only the largest idle model, by its own charge, only when our CHARGED memory exceeds `compute_vram_budget` — never a share of the card.
 
 → `docs/invariants/memory.md` § "A card full of our own model is not pressure"
 
 ## A memory pin ends, and it ends in `cpu_reason`
 
-**`process_pool::CpuPins`**: a card that FAILED a model holds it on the processor for a doubling hold (`PIN_HOLD_FIRST`), then `cpu_reason` stops reporting it. Never end a pin in one path, nor wait for another worker to leave. `ArchitectureTooOld` never ends.
+**`process_pool::CpuPins`**: a card that FAILED a model holds it on the processor for a doubling hold (`PIN_HOLD_FIRST`), then `cpu_reason` stops reporting it. Never end a pin in one path, nor wait for a worker to leave. `ArchitectureTooOld` never ends.
 
 → `docs/invariants/memory.md` § "Graphics memory has ONE owner" (**A memory pin ENDS**)
 
@@ -211,9 +211,9 @@ Prune's soft-unload narrows only the largest model NOT in use, priced by its own
 
 ## A card's pool keeps what the worker frees until it is idle
 
-**`split::loader::load_device` is the one place a worker picks the card** (guard `every_split_model_reaches_the_card_through_load_device`; A/B `SWARMLLM_CUDA_POOL_KEEP=0`); any "free for this process" reading adds `cuda_pool::reusable_bytes`. Allocate via vendored `CudaDevice::ask_again_after_a_refusal`, never cudarc's; refused twice, a forward's buffer borrows the long-lived pool's idle space (`borrow_idle_long_lived`; A/B `SWARMLLM_CUDA_BORROW_IDLE=0`). A refused step is put back (`executor::put_back_where_the_step_began`), rerun once (A/B `SWARMLLM_FORWARD_RERUN=0`).
+**`split::loader::load_device` is the one place a worker picks the card** (guard `every_split_model_reaches_the_card_through_load_device`; A/B `SWARMLLM_CUDA_POOL_KEEP=0`); any "free for this process" figure adds `cuda_pool::reusable_bytes`. Allocate via vendored `CudaDevice::ask_again_after_a_refusal`, never cudarc's; refused twice, a forward's buffer borrows the long-lived pool's idle space (`borrow_idle_long_lived`; A/B `…_CUDA_BORROW_IDLE=0`). A refused step is put back (`executor::put_back_where_the_step_began`), rerun once (A/B `…_FORWARD_RERUN=0`).
 
-A buffer outliving its forward (weights, caches, saves) comes from vendored `long_lived::allocating_long_lived` (a second pool). Packing (at idle; between turns where saves stay on the card, `model_worker::pack_between_turns`) runs past `cuda_pool::worth_packing`, yields to a request, brings back only `Entry::parked` (#367 (d); A/B `SWARMLLM_CUDA_CACHE_POOL=0`, `…_COMPACT=0|always`, `…_PACK_GAP=0`).
+A buffer outliving its forward (weights, caches, saves) comes from vendored `long_lived::allocating_long_lived` (a second pool). Packing (idle; between turns, `model_worker::pack_between_turns`) runs past `cuda_pool::worth_packing`, yields to a request, brings back only `Entry::parked` (#367 (d); A/B `SWARMLLM_CUDA_CACHE_POOL=0`, `…_COMPACT=0|always`, `…_PACK_GAP=0`).
 
 → `docs/invariants/memory.md` § "A card's memory pool keeps what the worker frees", § "A buffer that outlives its forward has a pool of its own"
 
@@ -231,13 +231,13 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 
 ## A save copies only what the entry it replaces lacks (#367 (e))
 
-**`prefix_cache::Segmenting`** is REQUIRED at `insert_from_kv` and `finish_chain_insert`, chosen only by `Segmenting::for_model` (whole where a cache slides). A recurrent save replaces its last, never an opening (`extended_by_a_recurrent_save`). Runs kept only where `base_extends` says, ≤ `MOST_SEGMENTS`; a failed copy puts it back. A/B `SWARMLLM_PREFIX_SEGMENTS=whole`, `…_RECURRENT_SEGMENTS=whole`.
+**`prefix_cache::Segmenting`** is REQUIRED at `insert_from_kv` and `finish_chain_insert`, chosen only by `Segmenting::for_model` (whole where a cache slides). A recurrent save replaces its last, never an opening (`extended_by_a_recurrent_save`); a first save shares the opening's runs (`Base::Staying`, #639), a run counted once (`held_once`). Runs kept only where `base_extends` says, ≤ `MOST_SEGMENTS`; a failed copy puts it back. A/B `SWARMLLM_PREFIX_SEGMENTS=whole`, `…_RECURRENT_SEGMENTS=whole`, `…_SHARED_OPENING=0`.
 
 → `docs/invariants/memory.md` § "A save copies only what the entry it replaces lacks"
 
 ## The owner is told when fresh card memory has become slow
 
-**`cuda_pool::probe_once`** times fresh allocations once per worker at `load_device`, never per request. `pace::Step::begin`'s `CardStep` is REQUIRED at every forward entry point; a step that waits on other computers is `NotJudged`. To watch it fire: `SWARMLLM_CARD_STALL_MS=0` (every judged step a stall).
+**`cuda_pool::probe_once`** times fresh allocations once per worker at `load_device`, never per request. `pace::Step::begin`'s `CardStep` is REQUIRED at every forward entry point; a step waiting on other computers is `NotJudged`. To see it fire: `SWARMLLM_CARD_STALL_MS=0` (every step a stall).
 
 → `docs/invariants/memory.md` § "The owner is told when the card has become slow to hand out memory", § "… and when its short steps stall (#146 (4))"
 
@@ -269,7 +269,7 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 
 ## A model is admitted against the card as it stands NOW
 
-**`ModelProcessPool::vram_budget_now`** is what `admit_to_gpu` and promotion (`promotion_weighed`) weigh, read live. Promotion: `segment` REQUIRED in `worker_should_return_to_gpu`, a processor-only slice moves for any range (#571); no idle gap. A plan reads the card through `card_budget_for_planning`; never cache a live condition. A/B `SWARMLLM_SPLIT_PROMOTION=whole`, `SWARMLLM_PROMOTION_FLOOR=swarm`.
+**`ModelProcessPool::vram_budget_now`** is what `admit_to_gpu` and promotion (`promotion_weighed`) weigh, read live. Promotion: `segment` REQUIRED in `worker_should_return_to_gpu`, a processor-only slice moves for any range (#571); no idle gap. A plan reads the card through `card_budget_for_planning`; never cache a live condition. A/B `SWARMLLM_SPLIT_PROMOTION=whole`, `…_PROMOTION_FLOOR=swarm`.
 
 → `docs/invariants/memory.md` § "A model is admitted against the card as it stands NOW"
 

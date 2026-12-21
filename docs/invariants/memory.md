@@ -7287,12 +7287,17 @@ restore sends each run to the card on its own, so the 17th save copies the whole
 again as one run. A prompt carrying a picture is never a key (§ "An image sits at its
 marker", `inference.md`), so equal tokens give equal keys and values.
 
-**Accounting needs nothing new.** The room is still planned with the replaced entry's bytes
-as let go and the whole new snapshot as coming; the kept runs move into the new entry
-instead of being freed, so what is held at the peak — what stays, the base, the new run — is
-what the plan sized. No two entries share a run after a save, so every byte sum stays a
-plain sum. (Sharing between branches of one conversation would need per-run accounting:
-memory `issue367e_plan_1129.md` § 2 names its three traps.)
+**Accounting.** The room is planned with the replaced entry's bytes as let go and the whole
+new snapshot as coming; the kept runs move into the new entry instead of being freed, so what
+is held at the peak — what stays, the base, the new run — is what the plan sized. Since #639 (2)
+(below) two live entries can share a run, so every byte figure counts a run once
+(`held_once`, `Measure`): the cache-wide `bytes_on` / `bytes_in`, both byte caps
+(`make_room`, `evict_over_caps`), and an eviction credits only what it frees NOW — its states
+and the runs no other entry, nor the save in hand, still holds (`frees_now`,
+`take_least_recently_hit`); `LetGo::of` counts a replaced entry's freed bytes the same way
+and adds the base's runs a staying entry holds anyway. Where nothing is shared each figure is
+the plain sum it was. The three traps were in memory `issue367e_plan_1129.md` § 2: a double
+count (early eviction), an early free (a refusal let through), an overstated let-go.
 
 **A failed copy keeps what it had.** A whole copy that fails keeps neither the old entry nor
 the new (`a_restored_snapshot_is_freed_by_the_save_that_replaces_it`); a delta copy puts its
@@ -7340,9 +7345,8 @@ extends (`Entry::extended_by_a_recurrent_save`: no chain, not an opening, carrie
 keeping its attention runs as the base; the states are copied whole at their own position past it
 (`snapshot_at`), and `base_extends` takes a recurrent base only where the live cache carries states too.
 The opening is never replaced (an opening's save that finds its entry already there marks it,
-`mark_opening`), so a new conversation still resumes there, and it is never a base: the first turn's end
-is one whole copy beside it, and no run is shared by two live entries, so the accounting above holds as
-written. A split's chain save offers no live state to `base_extends` and so stays a whole copy
+`mark_opening`), so a new conversation still resumes there; it is never REPLACED as a base, and since #639 (2) (below) the
+first turn's end shares its runs instead of copying them beside it. A split's chain save offers no live state to `base_extends` and so stays a whole copy
 (`a_split_segments_recurrent_save_is_a_whole_copy_even_in_runs`). A/B `SWARMLLM_RECURRENT_SEGMENTS=whole`
 (every turn a whole copy of its own, as before). Measured (`~/swarmllm-gate/n1219/open639/open639f.sh`,
 one CUDA release binary, a fresh node per arm, live node stopped, safety kit, 0 driver events; a six-turn
@@ -7356,6 +7360,31 @@ off arm; the new conversation resumed at the opening (7,754) instead of turn 1's
 reply parted, the card's width non-invariance. Tests:
 `a_recurrent_conversations_save_keeps_its_last_runs_and_never_the_opening` (red with the replacement off:
 one run, `[20]`; red with the opening guard off: the opening replaced).
+
+**A conversation's first save shares the opening it resumed from (2026-12-21, FUTURE_WORK #639 (2)).**
+The opening is kept for every other conversation, so it was never a base: each conversation's first end
+save copied it whole beside it — on this laptop's card under WSL2 242 MB in 144-232 ms for Qwen3.5-4B's
+7,754-token opening, and the opening's bytes again in the cache for every conversation sharing it. Now
+such a save extends the opening without replacing it (`Base::Staying`, found by
+`PrefixCache::opening_to_share`: the longest first-turn opening whose tokens open the prompt, only where no
+entry of the conversation is replaced, checked by `base_extends` against the live cache where the opening
+is kept); both entries hold its runs by `Arc`. The room plan counts those runs as the save's own, in the
+memory they are in and only there (`LetGo::of`'s `base`), so a plan in another home is a whole copy and
+copies one; a save whose plan counted on keeping runs it then cannot keep is not made
+(`planned_on_keeping`) rather than copied whole past its room. A/B `SWARMLLM_SHARED_OPENING=0`. Measured
+(`~/swarmllm-gate/n1221/open639b/rig.sh`, one CUDA release binary, a fresh node an arm, live node stopped,
+safety kit; three new conversations A, B, C sharing one system prompt, temperature 0): on the card
+(Qwen3.5-4B, ABBA) the first saves of A and B copied 3-4 positions and 0 MB in 34-87 ms against 7,757-7,758
+positions and 242 MB in 144-232 ms, B's first word came in 0.24-0.27 s against 0.385-0.387 s, and every
+reply of A, B and C was byte-identical across the four arms; on a processor (Qwen3.5-2B, 3,745 tokens) all
+three conversations' saves copied 1-6 positions against the whole 3,746-3,751 (5-9 ms against 14-22 ms;
+B and C answered in 2.4-2.5 s against 3.2-3.3 s, one arm each), replies identical. A split's chain save
+still copies whole (a recurrent one always did, above). Tests
+`a_run_two_saves_share_is_counted_once_and_given_back_with_the_second` (red with an eviction credited its
+whole bytes; red with the switch off), `a_byte_cap_counts_a_shared_run_once` (red with the caps summed per
+entry), and the test above (red with the switch off). Prior art: vLLM's prefix caching shares
+reference-counted KV blocks between requests and frees a block when its count reaches zero — here the count
+is the `Arc`'s, and the byte figures follow the memory, not the entries.
 
 ## A split's stored prompt lives in the worker's prefix cache, under its one budget (2026-10-09, FUTURE_WORK #10)
 

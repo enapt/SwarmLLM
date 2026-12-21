@@ -70,8 +70,8 @@ entry closes on a confirming read; a closed one (#644, #647, #652) is reopened o
 6. **#481 (3c)**, **#492 (1)** — price guesses by where they run; a head whose slice fills its card gets drafter room.
 7. **#427** — re-read the tier table on the next release; fix by the tier a fix makes usable (27-35B, then the 70B).
 
-**2. Agents' long conversations** (OpenClaw, Claude Code: 6-40K-token turns, served mostly by processors): #639 (2)
-shared runs (needs exact shared-run accounting), #609 processor attention at depth, #606's ARM residual, #10, #337.
+**2. Agents' long conversations** (OpenClaw, Claude Code: 6-40K-token turns, served mostly by processors): #639's
+split saves (one computer shares the opening since 12-21), #609 processor attention at depth, #606's ARM residual, #10, #337.
 
 **3. Placement that lets the models between run:** #506 (rebalance a settled run), #540 (regional chains; waits on
 storage room), #638 (its residual: a card takes a quiet model's run back), #633.
@@ -646,8 +646,8 @@ from the review the same day). A/B
 (`DIAG: card ranges planned`, `(card x-y)`), the Italian processors planned none of it, and the 35B's tok/s
 for a Thai asker against 0.65.
 
-#### #639 — A new conversation sharing a long opening re-reads it on a Qwen 3.5 split; each turn copies the whole prompt again
-`P2` · prompt cache / agents · **OPEN (residual)** — 2026-12-19
+#### #639 — A Qwen 3.5 split's segment saves each turn whole, its first save copying the opening again
+`P2` · prompt cache / agents · **PARTIAL (one computer done; the split's saves are the residual)** — 2026-12-19
 
 **DONE 2026-12-19 on one computer**: a first turn's opening is saved too, where its one user message starts
 (`PrefixCache::opening_save_point`, `model_worker::opening_stop`, both local paths; A/B
@@ -686,10 +686,19 @@ opening is saved by every segment too**). **Prior art**: llama.cpp's `is_user_st
 pipeline stages share one block table, so a prefix hit is every stage's — here each segment keeps its own, hence
 the every-segment gate.
 
-**Residual.** (2) **The first turn's end copies the opening
-again.** The opening is never a base (it is kept for other conversations), so each conversation's first
-end save is one whole copy beside it; sharing its runs needs the byte accounting to count a run two live
-entries share once (memory `issue367e_plan_1129.md` § 2).
+**DONE 2026-12-21, its residual (2) on one computer: a conversation's first save shares the opening.** It
+extends the opening it resumed from without replacing it, both entries holding its runs, and every byte figure
+of the cache counts a shared run once (`held_once`; an eviction credits only what it frees, `frees_now`). Card
+(Qwen3.5-4B, 7,754-token opening, ABBA): a first save copied 3-4 positions in 34-87 ms against 242 MB in
+144-232 ms, the second conversation's first word 0.24-0.27 s against 0.385-0.387 s, replies byte-identical.
+A/B `SWARMLLM_SHARED_OPENING=0`. Evidence: `docs/invariants/memory.md` § "A save copies only what the entry it
+replaces lacks" (**A conversation's first save shares the opening**). Prior art: vLLM's reference-counted
+prefix blocks.
+
+**Residual: a split.** A segment's chain save of a recurrent model is a whole copy every turn (`base_extends`
+is offered no live state there), so each turn of a Qwen 3.5 split copies its whole prompt on every machine, the
+first beside the opening. Next: offer the chain save its states as the token path does, then the same shared
+opening.
 
 #### #638 — A cooled model keeps its two copies by hash, so the card's run is the one given back
 `P2` · placement · **PARTIAL** — 2026-12-19 · which copies stay built 2026-12-21 (on main, not in a release yet)
