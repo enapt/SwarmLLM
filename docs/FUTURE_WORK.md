@@ -71,12 +71,12 @@ entry closes on a confirming read; a closed one (#644, #647, #652) is reopened o
 7. **#427** — re-read the tier table on the next release; fix by the tier a fix makes usable (27-35B, then the 70B).
 
 **2. Agents' long conversations** (OpenClaw, Claude Code: 6-40K-token turns, served mostly by processors): #639's
-split saves (one computer shares the opening since 12-21), #609 processor attention at depth, #606's ARM residual, #10, #337.
+split room plan (its saves copy only what is new since 12-21), #609 processor attention at depth, #606's ARM residual, #10, #337.
 
 **3. Placement that lets the models between run:** #506 (rebalance a settled run), #540 (regional chains; waits on
 storage room), #638 (its residual: a card takes a quiet model's run back), #633.
 
-**4. First hour:** #517 (a new computer's first parts come from one peer), #516, #578 (the dashboard's logs).
+**4. First hour:** #517 (a new computer's first parts come from one peer), #578 (the dashboard's logs).
 
 **5. Reliability:** #367 (card pool fragmentation: the field read on a native-Linux RTX 3060 first), #617's residual,
 #440 (C) (macOS thermal state), #434.
@@ -646,8 +646,8 @@ from the review the same day). A/B
 (`DIAG: card ranges planned`, `(card x-y)`), the Italian processors planned none of it, and the 35B's tok/s
 for a Thai asker against 0.65.
 
-#### #639 — A Qwen 3.5 split's segment saves each turn whole, its first save copying the opening again
-`P2` · prompt cache / agents · **PARTIAL (one computer done; the split's saves are the residual)** — 2026-12-19
+#### #639 — A Qwen 3.5 conversation's saves copy only what is new — on one computer and on a split; a split's room is still planned for a whole copy
+`P3` · prompt cache / agents · **PARTIAL (built on one computer and on a split; the split's room plan and a field read are the residual)** — 2026-12-19 · P2 → P3 2026-12-21
 
 **DONE 2026-12-19 on one computer**: a first turn's opening is saved too, where its one user message starts
 (`PrefixCache::opening_save_point`, `model_worker::opening_stop`, both local paths; A/B
@@ -695,10 +695,26 @@ A/B `SWARMLLM_SHARED_OPENING=0`. Evidence: `docs/invariants/memory.md` § "A sav
 replaces lacks" (**A conversation's first save shares the opening**). Prior art: vLLM's reference-counted
 prefix blocks.
 
-**Residual: a split.** A segment's chain save of a recurrent model is a whole copy every turn (`base_extends`
-is offered no live state there), so each turn of a Qwen 3.5 split copies its whole prompt on every machine, the
-first beside the opening. Next: offer the chain save its states as the token path does, then the same shared
-opening.
+**DONE 2026-12-21, on a split: each segment's save copies only what is new.** A segment's chain save is
+offered the live states (`finish_chain_insert` → `base_extends`), so a turn keeps the last turn's runs and copies
+its own positions and the states whole at their position; a save that replaces nothing — the first conversation's
+end, or a new conversation's first save — extends the first-conversation opening its chain starts with
+(`PrefixCache::chain_opening_to_share`, `ChainBase::Staying`), both entries holding its runs. Same switches
+(`SWARMLLM_RECURRENT_SEGMENTS=whole`, `SWARMLLM_SHARED_OPENING=0`); the DIAG line `stored a split's prompt` carries
+`shares_the_opening`. Rig (`~/swarmllm-gate/n1221/split639/`, `split_rig.sh splitcache NEW_CONVERSATION=1 TURNS=5`,
+Qwen3.5-2B, A shard 0 → B the rest, both processors, 200 ms / 10 Mbit, one CUDA release binary, ABBA): on both
+machines the first conversation's end and the new one's first save kept the 2,240-position opening and copied 256,
+turns 3-5 kept 2,496-2,624 and copied 64 each (off: every save whole, 2,240-2,688); B then held the runs of 2,944
+positions against 7,424 (the opening and two conversations); every turn resumed at all the whole blocks the turn
+before held; all 20 replies byte-identical across the arms; turn times level (the processor's copies took 2-17 ms
+either way — the card's ~0.2 s a save and its bytes are what this saves, measured on one computer above).
+Tests `a_split_segments_recurrent_save_keeps_its_last_runs_and_copies_its_states`,
+`a_split_conversations_first_save_shares_the_opening` (red with the states withheld and the opening not offered).
+
+**Residual.** A split's room is still planned for a whole copy (`plan_chain_insert_saving` counts no kept run),
+so on a full card a save that would fit as the new positions alone is refused — the token path counts the
+opening's runs as the save's own (`LetGo::of`'s `base`, `planned_on_keeping`). Field read after the next release:
+the 27B split's `stored a split's prompt` lines on AU (`kept_positions` > 0).
 
 #### #638 — A cooled model keeps its two copies by hash, so the card's run is the one given back
 `P2` · placement · **PARTIAL** — 2026-12-19 · which copies stay built 2026-12-21 (on main, not in a release yet)
@@ -4814,59 +4830,43 @@ two clicks within one command's handling can still name one holder. A fresh inst
 Minimal peers in it, is unmeasured (the one run, #518's, took both parts from an unlimited holder in ~1 min — the case
 the rule keeps). Not: lifting the 10 Mbit/s default — that is the serving owner's connection.
 
-#### #516 — A split's first peer, and every peer of a coordinator with no tokenizer, loads only when its forward arrives
-`P2` · first-hour / speed · **PARTIAL** — 2026-11-29 · history: none (code map, the night's first-hour track)
+#### #516 — A split's first peer loads only when its forward arrives (≤ one ask round trip; the other two paths are closed)
+`P3` · first-hour / speed · **PARTIAL** — 2026-11-29 · P2 → P3 2026-12-21 (narrowed) · history: none (code map, the night's first-hour track)
 
-**The chat box's case BUILT 2026-11-29**: while the owner types, `/load` on a model that does not run whole here
-warms the route the router would plan now (`pipeline::prompt_admission::warm_the_route_ahead`): this node's segments
-load as the owner's, every planned peer — the pass's FIRST and a whole hand-off's included — is sent the 1-token
-`PromptAdmissionAsk` whose "go ahead" loads its ranges (no wire change, once a model a minute, A/B
-`SWARMLLM_ROUTE_PRELOAD=0`); the page now asks for a model on the swarm too. Measured (`split_rig.sh typing`, every
-load held 20 s, the question 25 s after `/load`): a split 1.63 / 1.61 s against 23.30 / 23.28 s, a whole hand-off
-1.37 s against 23.01 s, one load per node (evidence: `docs/invariants/memory.md` § "A split's peers are asked about
-room before the pass too"). Prior art: none found for loading on intent to ask (searched 2026-11-29); nearest WarmServe
-(prewarm from a predicted workload), Petals (blocks kept resident), Chrome Speculation Rules (start on hover, capped).
-**Residual — a request that did not come through the chat box** (an API client, an agent): (1), (2) and (3) below
-stand as written. (1) is still one line for the request path; measure it on a real cold peer before building, since
-the typing case now covers the owner's own chats.
+**Now:** The chat box's case is BUILT (2026-11-29): while the owner types, `/load` on a model that does not run whole
+here warms the route the router would plan now (`pipeline::prompt_admission::warm_the_route_ahead`): this node's
+segments load as the owner's and every planned peer — the pass's FIRST and a whole hand-off's included — is sent the
+1-token `PromptAdmissionAsk` whose "go ahead" loads its ranges (no wire change, once a model a minute, A/B
+`SWARMLLM_ROUTE_PRELOAD=0`). Measured (`split_rig.sh typing`, every load held 20 s, the question 25 s after `/load`):
+a split 1.63 / 1.61 s against 23.30 / 23.28 s, a whole hand-off 1.37 s against 23.01 s, one load per node (evidence:
+`docs/invariants/memory.md` § "A split's peers are asked about room before the pass too"). For a request that did
+not come through the chat box (an API client, an agent), re-read 2026-12-21 against the code:
+- **(1) the pass's first peer is never asked** (`prompt_admission::peers_to_ask` drops it when it runs one range):
+  its load starts when the first forward arrives, which leaves once the other peers' asks are answered — so asking it
+  would start its load at most one ask round trip sooner (~150-300 ms to a far peer), against loads of seconds.
+- **(2) a coordinator with no tokenizer skips the whole ask** — closed in effect: since #580/#589 the header is
+  fetched in a task of its own (HuggingFace, then any holder), and since #659 a used header is kept a day, so a
+  coordinator lacks one only after a FAILED fetch (logged at `warn`, naming the model).
+- **(3) the whole-model hand-off sends no ask** — nothing to overlap: it is one hop, and its request is the first
+  message that peer gets, so an ask would arrive no sooner than the request that starts the load.
 
-A worker unloads after 5 idle minutes whoever it served (`prune::idle_secs_of`), and the swarm's traffic is sparse, so
-a request often meets cold workers (a load: 5.5-7.1 s for an 8B whole, `lifecycle.rs`). #263's up-front ask
-(`PromptAdmissionAsk`, bit 25) already overlaps the LATER hops' loads (`dispatch/prompt_admission.rs` loads after
-answering; Qwen3-30B over 3 peers went from 73 s of loads end to end to overlapped). Three paths it does not cover,
-from the code only (UNMEASURED): (1) the peer running the pass's FIRST segment is never asked
-(`prompt_admission::peers_to_ask` — "the forward answers just as early", true for admission, not for a load: the first
-forward leaves only after the asks are answered, so that peer's load starts after the ask round trip); (2) a
-coordinator with no tokenizer for the model (`prompt_chunks::tokenize_prompt` → `None`, likely on a computer holding
-none of the model's parts) skips the whole ask, so every hop loads when its forward arrives — in series; (3) the
-whole-model hand-off (`remote_generate`) sends no ask. Next: MEASURE first — one request to a cold 2-hop chain from a
-computer with and without the model's header, the peers' `node.log` load lines against the request's timeline — then
-(1) is one line, (2) needs an ask that carries no token count (a gated variant; check `weigh_peer_prompt` with 0
-tokens first). Prior art: Petals keeps servers' blocks resident (no cold path at all); Ollama and LM Studio load at
-the first request. Not: keeping workers warm for the swarm — the memory is the owner's. **Checked 2026-11-29 (code,
-not measured):** (2) is rarer than "likely" — before every plan
-`ensure_model_geometry` (`router/distributed_exec.rs`) fetches the header from HuggingFace when the model's origin is
-known, within 8 s (`GEOMETRY_PROBE_BUDGET`), so the ask is skipped only where no origin is known or that fetch failed or
-ran over, and both of those log at `debug!`; count them before building (2). On this test laptop's whole log history the
-header was present at the first forward of every request (0 mid-request header fetches, 0 "cannot tell where this
-model ends its turn"), so find a computer where (2) happens — a fresh install's first chat — before building it. An
-ask needs no zero-token variant: a
-peer drops `prompt_tokens == 0` unanswered, and its verdict is monotone in the count (`kv_cache_reservation` rounds up
-from `prompt_tokens + 512`), so a refusal at 1 holds at any length — a "fits" at 1 is only necessary. (1) gains one
-ask round trip, since the first forward leaves as soon as the asks are answered.
+**Next:** (1) only if a field log shows a first peer's cold load following a long ask round: the send line's
+`cold_loads` and the reply line's `first_token_ms` say it. Not: keeping workers warm for the swarm — the memory is the
+owner's (#424 (4) was debated and not built).
 
-**How long a cold load is** (measured 2026-11-29 from this laptop's `node.log`, 10-31 → 11-29: each `spawning worker`
-paired with its `Model loaded`; NVMe, RTX 3060-class card): 200 loads of a split's SLICE (here mostly one served for
-another computer; the rigs log elsewhere),
-p50 3.4 s, p90 8.0 s, max 13.2 s — the 70B's slices p50 6.4 s, p90 11.6 s (n = 44), the 27B's 4.7 / 6.0 s (n = 48), the
-35B-A3B's 2.2 / 3.7 s (n = 68); 678 whole-model loads p50 1.8 s, p90 4.2 s. So a cold peer costs a request seconds,
-not the "< ~1 s" that would drop the typing preload: it stays first (memory `issue516_preload_design_1129.md`). The
-count of how OFTEN a request meets a cold peer is not in this log (slice loads here fell from 13-26 a day 11-18..21 to
-~1 a day since — fewer requests reached this node, not fewer cold ones). Script: memory `tools/loads516.py`. **Since
-2026-11-30 a whole hand-off's wait is in this node's log**: the end-of-reply line "how the computer that wrote this
-reply guessed ahead" carries `first_token_ms` (send → first token: the far load when cold, plus the prompt), and the
-send line carries `cold_loads`. First reading: a 27B handed whole to AU, cold, 64-token prompt — 34 s of 56 s
-(18:19Z, 6.2 tok/s after it).
+**Keep:**
+- A worker unloads after 5 idle minutes whoever it served (`prune::idle_secs_of`); #263's up-front ask
+  (`PromptAdmissionAsk`, bit 25) overlaps the LATER hops' loads (`dispatch/prompt_admission.rs` loads after
+  answering; Qwen3-30B over 3 peers went from 73 s of loads end to end to overlapped). A peer drops
+  `prompt_tokens == 0` unanswered; its verdict is monotone in the count, so a refusal at 1 holds at any length.
+- How long a cold load is (this laptop's `node.log`, 10-31 → 11-29, each `spawning worker` paired with its
+  `Model loaded`, NVMe, RTX 3060-class card; script memory `tools/loads516.py`): 200 split SLICE loads p50 3.4 s, p90
+  8.0 s, max 13.2 s (70B slices p50 6.4 / p90 11.6 s, n = 44; 27B 4.7 / 6.0 s, n = 48; 35B-A3B 2.2 / 3.7 s, n = 68);
+  678 whole-model loads p50 1.8 s, p90 4.2 s. First reading of a cold whole hand-off (11-30): a 27B to AU, 64-token
+  prompt — 34 s of 56 s before the first token.
+- Prior art: none found for loading on intent to ask (searched 2026-11-29); nearest WarmServe (prewarm from a
+  predicted workload), Petals (blocks kept resident), Chrome Speculation Rules (start on hover, capped); Ollama and
+  LM Studio load at the first request.
 
 #### #62 — The Network map is blank on a node that has not served across regions
 `P3` · ux · **PARTIAL** — 2026-09-13 · history: archive row #62 and § "The Network map is blank on a node that has not served across regions"

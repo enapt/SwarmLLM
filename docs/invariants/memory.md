@@ -7346,8 +7346,8 @@ keeping its attention runs as the base; the states are copied whole at their own
 (`snapshot_at`), and `base_extends` takes a recurrent base only where the live cache carries states too.
 The opening is never replaced (an opening's save that finds its entry already there marks it,
 `mark_opening`), so a new conversation still resumes there; it is never REPLACED as a base, and since #639 (2) (below) the
-first turn's end shares its runs instead of copying them beside it. A split's chain save offers no live state to `base_extends` and so stays a whole copy
-(`a_split_segments_recurrent_save_is_a_whole_copy_even_in_runs`). A/B `SWARMLLM_RECURRENT_SEGMENTS=whole`
+first turn's end shares its runs instead of copying them beside it. A split's chain save does the same since 2026-12-21 (below, **A split's segment
+too**). A/B `SWARMLLM_RECURRENT_SEGMENTS=whole`
 (every turn a whole copy of its own, as before). Measured (`~/swarmllm-gate/n1219/open639/open639f.sh`,
 one CUDA release binary, a fresh node per arm, live node stopped, safety kit, 0 driver events; a six-turn
 conversation from a long opening, then a new one): on the card (Qwen3.5-4B, 7,754-token opening, ABBA)
@@ -7379,12 +7379,26 @@ positions and 242 MB in 144-232 ms, B's first word came in 0.24-0.27 s against 0
 reply of A, B and C was byte-identical across the four arms; on a processor (Qwen3.5-2B, 3,745 tokens) all
 three conversations' saves copied 1-6 positions against the whole 3,746-3,751 (5-9 ms against 14-22 ms;
 B and C answered in 2.4-2.5 s against 3.2-3.3 s, one arm each), replies identical. A split's chain save
-still copies whole (a recurrent one always did, above). Tests
+does the same since that night (below). Tests
 `a_run_two_saves_share_is_counted_once_and_given_back_with_the_second` (red with an eviction credited its
 whole bytes; red with the switch off), `a_byte_cap_counts_a_shared_run_once` (red with the caps summed per
 entry), and the test above (red with the switch off). Prior art: vLLM's prefix caching shares
 reference-counted KV blocks between requests and frees a block when its count reaches zero — here the count
 is the `Arc`'s, and the byte figures follow the memory, not the entries.
+
+**A split's segment too (2026-12-21, FUTURE_WORK #639's split residual).** A segment's chain save
+(`finish_chain_insert`) offered `base_extends` no live state, so a recurrent base was refused and each turn of a
+Qwen 3.5 split copied its whole prompt on every machine, the first conversation's end and every new
+conversation's first save beside the opening. Now the live states are offered (a recurrent split entry is saved
+where its pass stopped, a block boundary, so the cut to the chain's proven blocks is its whole length and the
+state is never cut back), and a save that replaces nothing extends the longest entry marked an opening
+(`mark_chain_opening`) whose chain opens its own and which holds exactly its whole blocks
+(`PrefixCache::chain_opening_to_share`, `ChainBase::Staying`), checked by `base_extends` in the home the room
+chose. The room is still planned for a whole copy, so a base refused at the copy still fits; the cost is a save
+refused on a full card that the new positions alone would fit (the token path's `planned_on_keeping`, not yet
+here). Rig and figures: FUTURE_WORK #639 (B held the runs of 2,944 positions against 7,424; 20 replies
+byte-identical). Tests `a_split_segments_recurrent_save_keeps_its_last_runs_and_copies_its_states`,
+`a_split_conversations_first_save_shares_the_opening` (red with the states withheld and the opening not offered).
 
 ## A split's stored prompt lives in the worker's prefix cache, under its one budget (2026-10-09, FUTURE_WORK #10)
 

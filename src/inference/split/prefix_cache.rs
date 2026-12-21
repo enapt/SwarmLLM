@@ -1061,6 +1061,23 @@ impl Base {
     }
 }
 
+/// [`Base`] on a split's segment ([`PrefixCache::finish_chain_insert`]): a
+/// replaced entry is kept cut to the blocks its chain proves equal to the new
+/// save's; an opening that stays is whole blocks already.
+enum ChainBase {
+    Replaced(Entry, KvSnapshot),
+    Staying(Arc<KvSnapshot>),
+}
+
+impl ChainBase {
+    fn snapshot(&self) -> &KvSnapshot {
+        match self {
+            Self::Replaced(_, cut) => cut,
+            Self::Staying(s) => s,
+        }
+    }
+}
+
 /// `SWARMLLM_SHARED_OPENING=0`: a conversation's first save copies its whole
 /// prompt beside the opening it resumed from — the rule before #639 (2) — for
 /// an A/B inside one binary. Read once.
@@ -2062,6 +2079,37 @@ impl PrefixCache {
         }
     }
 
+    /// The first-conversation opening a split's save of `chain` can extend
+    /// without replacing it (#639 (2) on a split): the longest entry marked an
+    /// opening ([`Self::mark_chain_opening`]) whose chain opens `chain` and
+    /// holds exactly its whole blocks, short of `positions`. The caller checks
+    /// it against the live cache (`base_extends`). Without it each segment's
+    /// first save of every conversation copied the opening again beside it.
+    fn chain_opening_to_share(
+        &self,
+        model_key: &str,
+        chain: &[[u8; 32]],
+        block_tokens: u32,
+        positions: usize,
+    ) -> Option<Arc<KvSnapshot>> {
+        let inner = self.inner.read().ok()?;
+        inner
+            .per_model
+            .get(model_key)?
+            .iter()
+            .filter(|e| {
+                e.opening
+                    && e.chain_block == block_tokens
+                    && !e.chain.is_empty()
+                    && e.chain.len() < chain.len()
+                    && chain.starts_with(&e.chain)
+                    && e.snapshot.token_count == e.chain.len() * block_tokens as usize
+                    && e.snapshot.token_count < positions
+            })
+            .max_by_key(|e| e.chain.len())
+            .map(|e| e.snapshot.clone())
+    }
+
     /// The longest entry of `model_key` a save replaces (`replaced`), whose
     /// tokens are its positions — the one #367 (e) keeps as the save's
     /// opening — for its room's plan.
@@ -2795,7 +2843,18 @@ impl PrefixCache {
     /// entry it replaces keeps that entry's runs — cut to the blocks its chain
     /// proves equal, since its last run can hold a partial block no hash
     /// covers — and copies only the positions past them, as the token path
-    /// does (#367 (e)); a failed copy puts the entry back.
+    /// does (#367 (e)); a failed copy puts the entry back. A recurrent model's
+    /// save is offered the live states too, copied whole at their position
+    /// (#639's split residual): each turn of a Qwen 3.5 split copied its whole
+    /// prompt on every machine. A save that replaces nothing — a
+    /// conversation's first — extends the first-conversation opening its
+    /// chain starts with, sharing that opening's runs as the token path does
+    /// ([`Self::chain_opening_to_share`], #639 (2)). The room stays planned
+    /// for a whole copy, so a base refused here still fits. Prior art:
+    /// llama.cpp's server checkpoints only a hybrid model's recurrent part
+    /// (`LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY`), its attention rows shared; vLLM's
+    /// pipeline stages share one reference-counted block table — here each
+    /// segment keeps its own entry, so each shares its own runs.
     pub fn finish_chain_insert(
         &self,
         kv_store: &KvCacheStore,
@@ -2848,6 +2907,7 @@ impl PrefixCache {
             .max_by_key(|(_, e)| e.chain.len())
             .map(|(i, _)| i)
             .filter(|_| segmenting == Segmenting::Delta);
+        let replaced_none = replaced.is_empty();
         let base = longest.and_then(|i| {
             let candidate = &replaced[i];
             let proven = (candidate.chain.len() * candidate.chain_block as usize)
@@ -2861,16 +2921,26 @@ impl PrefixCache {
                 narrow_snapshot(&candidate.snapshot, proven)
             })
             .map_err(|_| "its proven blocks cannot be cut out of it")
-            // No live state is offered (`&[]`), so a base carrying one is
-            // refused: its state sits at its own end, which a cut to the
-            // proven blocks cannot move (llama.cpp's partial-state checkpoint
-            // is likewise restored only at its own `pos_max`). A split's
-            // recurrent save stays a whole copy (#639's residual (1)).
+            // The live states are offered (#639's split residual): a base
+            // carrying one keeps its attention runs and the states are copied
+            // whole at their own position (`snapshot_at`). Such a base is
+            // whole blocks — saved where its pass stopped, a block boundary —
+            // so the cut above is its whole length; a state is never cut back
+            // (`narrow_snapshot` refuses), as llama.cpp's partial-state
+            // checkpoint is restored only at its own `pos_max`.
             .and_then(|cut| {
-                base_extends(&cut, &entry.layers, &[], positions, dim, room.home).map(|()| cut)
+                base_extends(
+                    &cut,
+                    &entry.layers,
+                    &entry.ssm_states,
+                    positions,
+                    dim,
+                    room.home,
+                )
+                .map(|()| cut)
             });
             match verdict {
-                Ok(cut) => Some((replaced.swap_remove(i), cut)),
+                Ok(cut) => Some(ChainBase::Replaced(replaced.swap_remove(i), cut)),
                 Err(why) => {
                     tracing::debug!(
                         model_key,
@@ -2882,16 +2952,46 @@ impl PrefixCache {
                 }
             }
         });
+        // #639 (2) on a split: a conversation's first save extends the opening
+        // it resumed from — or, on the first conversation, the one its own
+        // pass just saved — and the opening stays for every new conversation,
+        // its runs then held by both.
+        let base = base.or_else(|| {
+            if !replaced_none || segmenting != Segmenting::Delta || !opening_shared() {
+                return None;
+            }
+            let shared = self.chain_opening_to_share(model_key, chain, block_tokens, positions)?;
+            match base_extends(
+                &shared,
+                &entry.layers,
+                &entry.ssm_states,
+                positions,
+                dim,
+                room.home,
+            ) {
+                Ok(()) => Some(ChainBase::Staying(shared)),
+                Err(why) => {
+                    tracing::debug!(
+                        model_key,
+                        why,
+                        "prefix-cache: the split opening this conversation starts with is not \
+                         kept as its save's base — copying the whole prompt"
+                    );
+                    None
+                }
+            }
+        });
         // What it replaces and does not keep goes before the copy (#367).
         drop(replaced);
-        let kept_positions = base.as_ref().map_or(0, |(_, cut)| cut.token_count);
+        let kept_positions = base.as_ref().map_or(0, |b| b.snapshot().token_count);
+        let shares_the_opening = matches!(base, Some(ChainBase::Staying(_)));
         // A recurrent layer's state goes with its caches: planned only at the
         // position it is at (`plan_chain_insert_at_its_position`), checked
         // again by the copy.
         let (snap, parts) = match snapshot_at(
             &entry.layers,
             &entry.ssm_states,
-            base.as_ref().map(|(_, cut)| cut),
+            base.as_ref().map(ChainBase::snapshot),
             positions,
             dim,
             max_seq_len,
@@ -2900,9 +3000,9 @@ impl PrefixCache {
             Ok((s, parts)) => (Arc::new(s), parts),
             Err(e) => {
                 // The entry it was extending is put back: the copy took
-                // nothing from it.
+                // nothing from it. An opening it shared never left.
                 let base_kept = base.is_some();
-                if let Some((replaced, _)) = base {
+                if let Some(ChainBase::Replaced(replaced, _)) = base {
                     drop(entry);
                     self.put_back(model_key, replaced);
                 }
@@ -2958,6 +3058,7 @@ impl PrefixCache {
             minor_faults = ?parts.minor_faults,
             copied_positions = positions - kept_positions,
             kept_positions,
+            shares_the_opening,
             runs,
             "DIAG: prefix-cache stored a split's prompt"
         );
@@ -7133,8 +7234,6 @@ mod tests {
         entry.ssm_states[1] = Some(SsmState::new(slot, to));
     }
 
-    /// #639's residual: a recurrent conversation's next save replaces its
-    /// last one and keeps that one's runs, copying only its own positions and
     /// A conversation's first save sharing the opening it resumed from, on
     /// `pc`: the opening at 64, the end at 72. Returns the opening's and the
     /// end's snapshots and the room the end's save was handed.
@@ -7367,39 +7466,120 @@ mod tests {
         assert_eq!(state_of(opening), (vec![8.0; 6], vec![8.5; 8]));
     }
 
-    /// A split's recurrent save keeps no base even where runs are asked
-    /// (#639's residual (1)): a state cannot be cut to the blocks a chain
-    /// proves, so each turn's save is one whole copy, its state its own.
-    #[test]
-    fn a_split_segments_recurrent_save_is_a_whole_copy_even_in_runs() {
-        let pc = PrefixCache::new(true, 8, 4, 4, 8192, 0);
-        let kv_store = KvCacheStore::new(std::time::Duration::from_secs(600));
-        let keys: Vec<[u8; 32]> = (0..4u8).map(|i| [i; 32]).collect();
-        recurrent_turn(&kv_store, "t0", 0, 8);
-        let plan = pc.plan_chain_insert_at_its_position("m", "t0", &kv_store, 4, &keys, ANYWHERE);
-        assert_eq!(
-            pc.finish_chain_insert(&kv_store, plan, Segmenting::Delta),
-            2
-        );
-        recurrent_turn(&kv_store, "t1", 0, 16);
-        let plan = pc.plan_chain_insert_at_its_position("m", "t1", &kv_store, 4, &keys, ANYWHERE);
-        assert_eq!(
-            pc.finish_chain_insert(&kv_store, plan, Segmenting::Delta),
-            4
-        );
-        let snap = pc
-            .lookup_chain("m", 4, &keys, 16)
-            .expect("turn 2 was saved");
-        assert_eq!(snap.token_count, 16);
-        assert_eq!(snap.segments.len(), 1, "a recurrent base was kept");
+    /// The state a snapshot restores, on a fresh store.
+    fn restored_state(snap: Arc<KvSnapshot>) -> (Vec<f32>, Vec<f32>) {
         let store = KvCacheStore::new(std::time::Duration::from_secs(600));
-        pc.hydrate_request_from_snapshot(&store, "m", "r", snap, &[])
+        let fresh = PrefixCache::new(true, 8, 4, 4, 8192, 0);
+        fresh
+            .hydrate_request_from_snapshot(&store, "m", "r", snap, &[])
             .unwrap();
         let entry = store.get_entry(&KvCacheStore::cache_key("m", "r")).unwrap();
+        recurrent_values(entry.ssm_states[1].as_ref().unwrap())
+    }
+
+    /// #639's split residual: a segment's recurrent save is offered the live
+    /// states, so a turn's save keeps the last turn's attention runs and
+    /// copies only its own positions, its states copied whole at their own
+    /// position — what it restores is the whole copy's.
+    #[test]
+    fn a_split_segments_recurrent_save_keeps_its_last_runs_and_copies_its_states() {
+        let keys: Vec<[u8; 32]> = (0..4u8).map(|i| [i; 32]).collect();
+        let hold = |segmenting| {
+            let pc = PrefixCache::new(true, 8, 4, 4, 8192, 0);
+            let kv_store = KvCacheStore::new(std::time::Duration::from_secs(600));
+            recurrent_turn(&kv_store, "t0", 0, 8);
+            let plan =
+                pc.plan_chain_insert_at_its_position("m", "t0", &kv_store, 4, &keys, ANYWHERE);
+            assert_eq!(pc.finish_chain_insert(&kv_store, plan, segmenting), 2);
+            let first = pc.lookup_chain("m", 4, &keys, 8).expect("turn 1 was saved");
+            recurrent_turn(&kv_store, "t1", 0, 16);
+            let plan =
+                pc.plan_chain_insert_at_its_position("m", "t1", &kv_store, 4, &keys, ANYWHERE);
+            assert_eq!(pc.finish_chain_insert(&kv_store, plan, segmenting), 4);
+            let second = pc
+                .lookup_chain("m", 4, &keys, 16)
+                .expect("turn 2 was saved");
+            assert_eq!(second.token_count, 16);
+            assert_eq!(pc.entry_count("m"), 1, "turn 2's save replaced turn 1's");
+            (pc, first, second)
+        };
+        let (delta_pc, first, second) = hold(Segmenting::Delta);
+        let ends = |s: &KvSnapshot| s.segments.iter().map(|run| run.end).collect::<Vec<_>>();
+        assert_eq!(ends(&second), [8, 16], "turn 2 kept turn 1's run");
+        assert!(Arc::ptr_eq(&second.segments[0], &first.segments[0]));
+        let (whole_pc, _, whole) = hold(Segmenting::Whole);
+        assert_eq!(ends(&whole), [16], "SWARMLLM_RECURRENT_SEGMENTS=whole");
         assert_eq!(
-            recurrent_values(entry.ssm_states[1].as_ref().unwrap()),
-            (vec![16.0; 6], vec![16.5; 8])
+            restored_rows(Arc::clone(&second)),
+            restored_rows(Arc::clone(&whole))
         );
+        assert_eq!(delta_pc.bytes_held("m"), whole_pc.bytes_held("m"));
+        assert_eq!(restored_state(second), (vec![16.0; 6], vec![16.5; 8]));
+    }
+
+    /// #639 (2) on a split: a conversation's first save extends the opening
+    /// its chain starts with — the first conversation's end beside the
+    /// opening its own pass saved, and a new conversation's resumed from it —
+    /// sharing the opening's run, which stays; each shared run is charged once.
+    #[test]
+    fn a_split_conversations_first_save_shares_the_opening() {
+        let keys: Vec<[u8; 32]> = (0..4u8).map(|i| [i; 32]).collect();
+        let other: Vec<[u8; 32]> = keys[..2]
+            .iter()
+            .copied()
+            .chain([[9; 32], [8; 32]])
+            .collect();
+        let hold = |segmenting| {
+            let pc = PrefixCache::new(true, 8, 4, 4, 8192, 0);
+            let kv_store = KvCacheStore::new(std::time::Duration::from_secs(600));
+            let save = |id: &str, chain: &[[u8; 32]]| {
+                let plan =
+                    pc.plan_chain_insert_at_its_position("m", id, &kv_store, 4, chain, ANYWHERE);
+                pc.finish_chain_insert(&kv_store, plan, segmenting)
+            };
+            // The first conversation: its opening at 8, its end at 16.
+            recurrent_turn(&kv_store, "a", 0, 8);
+            assert_eq!(save("a", &keys), 2);
+            pc.mark_chain_opening("m", 4, &keys[..2]);
+            recurrent_turn(&kv_store, "a", 8, 16);
+            assert_eq!(save("a", &keys), 4);
+            // A new conversation resumes at the opening and saves at 16.
+            let opening = pc
+                .lookup_chain("m", 4, &other, 8)
+                .expect("the opening stayed");
+            pc.hydrate_request_from_snapshot(&kv_store, "m", "b", Arc::clone(&opening), &[])
+                .unwrap();
+            recurrent_turn(&kv_store, "b", 8, 16);
+            assert_eq!(save("b", &other), 4);
+            assert_eq!(
+                pc.entry_count("m"),
+                3,
+                "the opening and both conversations' ends"
+            );
+            let a = pc.lookup_chain("m", 4, &keys, 16).expect("a's end");
+            let b = pc.lookup_chain("m", 4, &other, 16).expect("b's end");
+            (pc, opening, a, b)
+        };
+        let (delta_pc, opening, a, b) = hold(Segmenting::Delta);
+        let ends = |s: &KvSnapshot| s.segments.iter().map(|run| run.end).collect::<Vec<_>>();
+        for (name, end) in [("a", &a), ("b", &b)] {
+            assert_eq!(ends(end), [8, 16], "{name} kept the opening's run");
+            assert!(
+                Arc::ptr_eq(&end.segments[0], &opening.segments[0]),
+                "{name}"
+            );
+        }
+        let (whole_pc, _, whole_a, whole_b) = hold(Segmenting::Whole);
+        assert_eq!(ends(&whole_b), [16]);
+        assert_eq!(restored_rows(Arc::clone(&a)), restored_rows(whole_a));
+        assert_eq!(restored_rows(Arc::clone(&b)), restored_rows(whole_b));
+        // The opening's run is held three times and charged once.
+        assert_eq!(
+            delta_pc.bytes_held("m"),
+            whole_pc.bytes_held("m") - 2 * run_bytes(&opening.segments[0])
+        );
+        assert_eq!(restored_state(b), (vec![16.0; 6], vec![16.5; 8]));
+        assert_eq!(restored_state(opening), (vec![8.0; 6], vec![8.5; 8]));
     }
 
     /// #10's residual: a segment whose pass saved nothing new answers the
