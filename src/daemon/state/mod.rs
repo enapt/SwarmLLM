@@ -1378,6 +1378,18 @@ pub(crate) fn override_keeps_whole_model(
     }
 }
 
+/// Whether a name this node has not heard of waits while it has just joined
+/// (`SharedState::reject_if_unknown_model`). A/B:
+/// `SWARMLLM_UNKNOWN_WAITS_AFTER_JOIN=0` refuses it at once, as before.
+fn unknown_waits_after_a_join() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SWARMLLM_UNKNOWN_WAITS_AFTER_JOIN")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true)
+    })
+}
+
 impl SharedState {
     /// Record that a remote machine dialled us and it worked — the single way
     /// [`SharedState::observed_inbound_connection`] is ever set.
@@ -4694,12 +4706,25 @@ impl SharedState {
     /// Only first: a peer is waited for within `CATCH_UP_WITHIN` of its
     /// connection (`ManifestSync::catching_up`), or one listing popular names
     /// it never sends would turn every typo here into a 10 s wait (security
-    /// review, 2026-10-20).
+    /// review, 2026-10-20). And while this node has JUST JOINED
+    /// (`ManifestSync::just_joined`: every connection it holds younger than
+    /// 30 s), any name it has not heard is awaited: the lists naming it are
+    /// still on their way (#662). This node's own reading, which no peer's word
+    /// extends; a typo then hears its 404 after the 10 s cold-start wait.
+    /// A/B `SWARMLLM_UNKNOWN_WAITS_AFTER_JOIN=0`.
     pub fn reject_if_unknown_model(
         &self,
         model_id: &crate::types::ModelId,
     ) -> Option<crate::error::SwarmError> {
         self.reject_if_unknown_model_at(model_id, std::time::Instant::now())
+    }
+
+    /// Has this node just joined the swarm at `now` — every connection it
+    /// holds under 30 s old (`ManifestSync::just_joined`)? A model it has not
+    /// heard of is then early: the one reading for the unknown-name check and
+    /// the cold-start wait (#662). A/B `SWARMLLM_UNKNOWN_WAITS_AFTER_JOIN=0`.
+    pub fn just_joined_at(&self, now: std::time::Instant) -> bool {
+        unknown_waits_after_a_join() && self.models.manifest_sync.just_joined(now)
     }
 
     pub(crate) fn reject_if_unknown_model_at(
@@ -4714,10 +4739,11 @@ impl SharedState {
         // connecting peer sends its list right behind its capability (#359),
         // and one holding nothing sends none — so no list is "holds nothing",
         // never a reason to make a mistyped name wait.
-        let awaited = connected.iter().any(|node| {
-            self.models.manifest_sync.catching_up(node, now)
-                && self.model_registry.holds_part_of(node, model_id)
-        });
+        let awaited = self.just_joined_at(now)
+            || connected.iter().any(|node| {
+                self.models.manifest_sync.catching_up(node, now)
+                    && self.model_registry.holds_part_of(node, model_id)
+            });
         self.model_registry
             .reject_if_unknown_model(model_id, awaited)
     }

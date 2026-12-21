@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #662**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #663**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -5917,7 +5917,10 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-21** (#661)
+**Closed 2026-12-21** (#661, #662)
+- #662 — A model asked in a restart's first seconds was answered 404 "not found" before the peers' lists naming it had
+  landed; OpenAI-style clients do not retry a 404 — CLOSED 2026-12-21, the day it was found
+  (`SharedState::just_joined_at`).
 - #661 — Asked in a restart's first seconds, a model was refused "Not enough memory in the swarm" while the holder with
   room had not yet listed its copy (#575's window waited only for a plan with no holder) — CLOSED 2026-12-21, the day
   it was found (`router::distributed_exec::wait_for_holders`).

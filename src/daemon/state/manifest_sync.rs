@@ -86,6 +86,12 @@ pub const ANSWER_AGAIN_AFTER: Duration = Duration::from_secs(10 * 60);
 /// node can use.
 pub const CATCH_UP_WITHIN: Duration = Duration::from_secs(3 * 60);
 
+/// How young every one of this node's connections is while it counts as just
+/// joined ([`ManifestSync::just_joined`]) — #575's start window, the same 30 s
+/// a plan waits for its peers' parts lists after a start
+/// (`router::distributed_exec::START_HOLDERS_WINDOW`).
+pub const JOINED_WITHIN: Duration = Duration::from_secs(30);
+
 /// How long a pull nobody answered waits for the round that asks every peer
 /// for it, before it is forgotten — a round runs every 30-120 s.
 const RETRY_WAITS_AT_MOST: Duration = Duration::from_secs(5 * 60);
@@ -470,6 +476,25 @@ impl ManifestSync {
                 answered.forgotten_at = Some(now);
             }
         }
+    }
+
+    /// Has this node just joined the swarm at `now` — does it hold a
+    /// connection, and is every one younger than [`JOINED_WITHIN`]? A start,
+    /// or a return from an outage: its peers' parts lists and manifests are
+    /// still on their way, so a model it has not heard of is early, not
+    /// unknown (`SharedState::reject_if_unknown_model`). On 2026-12-21 the
+    /// reference model's manifest landed 3.5 s after one start and 13.6 s after
+    /// another; asked 9.4 s after a third, it was answered 404 "not found" —
+    /// no peer's parts list naming it had landed either, and a long list comes
+    /// in pieces up to 15 s after its connection. Read off this node's own
+    /// connections, never a peer's word: a long-running node's are older.
+    /// False with none — nothing is on its way.
+    pub fn just_joined(&self, now: Instant) -> bool {
+        !self.connections.is_empty()
+            && self
+                .connections
+                .iter()
+                .all(|c| now.saturating_duration_since(c.since) < JOINED_WITHIN)
     }
 
     /// The number of `peer`'s newest connection, `None` once it has none.

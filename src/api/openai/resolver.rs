@@ -843,6 +843,17 @@ mod tests {
         add_model(&state, "ours-q4", Held::WholeHere);
         let asked = ModelId("theirs".into());
         let peer = crate::types::NodeId([0xC4; 32]);
+        // A node past its first seconds: one connection a minute old, so the
+        // just-joined wait (#662) is not what is tested here.
+        let settled = crate::types::NodeId([0xC5; 32]);
+        let a_minute_ago = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(60))
+            .unwrap();
+        state
+            .models
+            .manifest_sync
+            .note_new_connection_at(&settled, a_minute_ago);
+        state.connected_node_ids.insert(settled);
         assert!(
             matches!(
                 state.reject_if_unknown_model(&asked),
@@ -867,6 +878,49 @@ mod tests {
         assert!(
             state.reject_if_unknown_model_at(&asked, later).is_some(),
             "past its catch-up, a model it lists and never sent is not waited for"
+        );
+    }
+
+    /// A node that has JUST JOINED — every connection under 30 s old — awaits
+    /// a name it has not heard of: the parts lists and manifests naming it are
+    /// on their way (2026-12-21: asked 9.4 s after a restart, the reference
+    /// model was answered 404 "not found"; its manifest landed 3.5-13.6 s after
+    /// other starts). Once a connection is older, a typo is refused at once
+    /// again, and a node with no connection waits for nothing (#662).
+    #[tokio::test]
+    async fn a_node_that_has_just_joined_awaits_a_name_it_has_not_heard() {
+        let state = pool_member_hosting(crate::config::Config::default(), "theirs").await;
+        add_model(&state, "ours-q4", Held::WholeHere);
+        let asked = ModelId("reference-3b".into());
+        assert!(
+            state.reject_if_unknown_model(&asked).is_some(),
+            "no connection yet: nothing is on its way — refused as before"
+        );
+        let now = std::time::Instant::now();
+        let first = crate::types::NodeId([0xD1; 32]);
+        state
+            .models
+            .manifest_sync
+            .note_new_connection_at(&first, now);
+        state.connected_node_ids.insert(first.clone());
+        assert!(
+            state.reject_if_unknown_model_at(&asked, now).is_none(),
+            "every connection seconds old: the name is early, not unknown"
+        );
+        let later = now + crate::daemon::state::manifest_sync::JOINED_WITHIN;
+        assert!(
+            state.reject_if_unknown_model_at(&asked, later).is_some(),
+            "past the window the node has joined: an unheard name is refused at once"
+        );
+        let second = crate::types::NodeId([0xD2; 32]);
+        state
+            .models
+            .manifest_sync
+            .note_new_connection_at(&second, later);
+        state.connected_node_ids.insert(second);
+        assert!(
+            state.reject_if_unknown_model_at(&asked, later).is_some(),
+            "one new connection beside an older one is not a join"
         );
     }
 

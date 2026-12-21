@@ -9193,6 +9193,18 @@ itself is the announcement:
   lists is awaited, not refused as unknown, only within `CATCH_UP_WITHIN` (3 min) of the peer's
   connection (`ManifestSync::catching_up`, read by `SharedState::reject_if_unknown_model`).
   Otherwise a peer listing popular names it never sends would turn every typo into a 10 s wait.
+  **And while this node has JUST JOINED (2026-12-21, #662)** — every connection it holds under 30 s old
+  (`ManifestSync::just_joined`, `JOINED_WITHIN`, #575's window; read through `SharedState::just_joined_at`) — any
+  name it has not heard of is awaited, and the cold-start poll goes on past its 10 s while joining (≤ 30 s,
+  `COLD_START_WAIT_WHILE_JOINING_SECS`). The catch-up rule above needs a peer's parts list to NAME the model, and after
+  a restart those lists are what has not landed: a 878-part list came 15 s after its connection, in pieces up to 14 s
+  apart, and the reference model's manifest 3.5 s and 13.6 s after two starts. Asked 5-6 s after a restart (rig
+  `~/swarmllm-gate/n1221/firsthour/` "just_joined_rig", three restarts an arm): off — 404 "not found" in 5 ms, 3 of 3;
+  on with the 10 s poll — 2 of 3 answered, one 404 after 10 s; on, waiting while joining — 3 of 3 answered in 1.0-3.5
+  s. OpenAI-style clients retry a 503, never a 404, so the old answer ended an API client's session across an
+  auto-update restart. Read off this node's own connections, which no peer's word makes young: a typo in those
+  seconds hears its 404 after the wait. A/B `SWARMLLM_UNKNOWN_WAITS_AFTER_JOIN=0`; test
+  `a_node_that_has_just_joined_awaits_a_name_it_has_not_heard` (red with `just_joined` false).
   **Accepted residual** (the review's re-check, Low): a peer that opens one more connection
   every three minutes stays "catching up" for good. Ending the wait on the peer's digest or
   manifest would not stop it either: every signal that the catch-up landed is one the peer

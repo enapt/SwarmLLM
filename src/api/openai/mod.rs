@@ -32,6 +32,12 @@ use super::DEFAULT_TOP_K;
 
 /// Maximum cold-start wait time before returning 503 (seconds).
 const COLD_START_WAIT_SECS: u32 = 10;
+/// How long the cold-start wait may go on past [`COLD_START_WAIT_SECS`] while
+/// this node has just joined (`SharedState::just_joined_at`, #662): a restart's
+/// manifests landed 3.5-13.6 s after it and once not within 15 s (2026-12-21).
+/// Joining ends 30 s after the node's connections open; this caps the wait if
+/// they keep reopening.
+const COLD_START_WAIT_WHILE_JOINING_SECS: u32 = 30;
 
 /// Maximum number of concurrent requests in the cold-start polling loop.
 /// Prevents unbounded task pile-up when many requests arrive for unavailable models.
@@ -695,7 +701,18 @@ async fn routed(
             }
         };
         let max_polls = COLD_START_WAIT_SECS * 2; // 500ms intervals
-        for attempt in 1..=max_polls {
+        let most_polls = COLD_START_WAIT_WHILE_JOINING_SECS * 2;
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            // Past the usual wait, a node that has just joined waits on while
+            // it is joining: the manifest naming the model is on its way.
+            if attempt > max_polls
+                && (attempt > most_polls
+                    || !state.shared_state.just_joined_at(std::time::Instant::now()))
+            {
+                break;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             // Re-check distributed inference availability
             if all_shards_available(&state, &req.model) {
