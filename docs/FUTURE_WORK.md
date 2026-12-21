@@ -55,9 +55,8 @@ entry closes on a confirming read; a closed one (#644, #647, #652) is reopened o
   hand-off), #490, #453 (a widening gate arm), #557 (the Intel Mac `765dcbaf`, offline since 12-07).
 
 **1. Split speed of the models between** (the aim):
-1. **#642** — far split rounds queued behind part uploads (measured 12-21; uploads now yield to a reply, on main):
-   size an answer by the measured uplink so the first reply after a quiet spell is not queued either; loss only if a
-   bad hour's QUIC lines show it costing time.
+1. **#642** — far split rounds queued behind part uploads (measured 12-21; on main: uploads yield to a reply, answers
+   sized by their delay): the field read after the next release; loss only if a bad hour's QUIC lines show it.
 2. **#428 → #437, #436, #435** — a block drafter at the split's far end, 4-5 tokens a round trip on every popular
    model: stage 2's all-card chain once the US card is not held for heat.
 3. **#637** — holdings fragment across far machines (design chosen 12-19): check its premise on the fleet first
@@ -1548,6 +1547,11 @@ it. **Built (12-21):** uploads step aside for a reply crossing this computer (`u
 `docs/invariants/network.md` § "A reply crossing this computer holds the part uploads"): held for 3 s after the last
 inference frame (busy answers, the downloader keeps its bytes), 256 KiB answers for 120 s after, and a floor of one
 128 KiB piece per downloader every 20 s so a long hold never fails a downloader over. A/B `SWARMLLM_PARTS_YIELD=0`.
+And each answer is sized by how the last one to that downloader fared (`UploadPacer::grant`): its next request more
+than 0.5 s past the round trip shrinks the next answer in proportion, so what a starting reply finds queued is
+bounded without knowing the uplink's rate. A/B `SWARMLLM_ANSWER_DELAY=0`. Rig (ABBA, 60 s of fetching alone, then
+three replies): the first reply 56.2 / 56.8 s against 76.1 / 63.6 s sized by the limit (52.7 s with no fetch), and
+the fetch 66 MB a minute against 49.
 **Rig A/B (2026-12-21, one CUDA release build, ABBA + a quiet arm; `split_rig.sh repeat`, llama-3.2-3b split A=[0] →
 B=[1,28) on processors over one shaped link (200 ms, 8 Mbit/s, QUIC), A fetching qwen2.5-coder-7b from B
 (`YIELD_MODEL`), three 200-token replies an arm; `~/swarmllm-gate/n1221/yield/`):** uploads not yielding (two runs) — decode-round link median 206 / 4,871 ms, p90 4,402 / 5,891 ms, max 10.7 / 11.0 s,
@@ -1568,10 +1572,7 @@ a window's packets under BBR v1 at no time cost (A/B BBR vs Cubic, 12-20) — a 
 says `DIAG: part uploads held …`; on our end the rounds' `link_ms` and `/api/admin/peers` for AU's upload). (2) If a
 bad hour shows decode-time loss in the 10 s QUIC lines (`DIAG: a QUIC connection lost packets`), send a decode
 message's tail again at ~1.1-1.5 RTT or mark its last packet `IMMEDIATE_ACK` — a vendored `quinn-proto` patch, both
-ends ours. (3) The first reply after a quiet spell waits behind the full-size answers already sent (+18-21 s on the
-rig's 8 Mbit/s): an answer holds ≤ 4 s of the CONFIGURED limit (Moderate 50 Mbit/s), which is far longer on a home
-uplink below it — size an answer by the upload rate actually measured. (4) Residual: bound BBR's in-flight by the
-loss it sees (BBRv2's `inflight_hi`, cut at ~2% loss).
+ends ours. (3) Residual: bound BBR's in-flight by the loss it sees (BBRv2's `inflight_hi`, cut at ~2% loss).
 
 **Keep:** a decode message is 5-27 KB, 4-19 packets, one in flight: a lost LAST packet waits for QUIC's probe
 timeout (`srtt + max(4·rttvar, 1 ms) + max_ack_delay`, doubling — RFC 9002 § 6.2), +200-670 ms. A sent part piece

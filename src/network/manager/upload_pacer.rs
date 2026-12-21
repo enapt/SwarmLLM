@@ -169,6 +169,168 @@ pub(super) fn turned_busy_at_release(
     release > granted_at && uploads_yield(traffic) == Yield::Held
 }
 
+/// How long past the round trip a downloader's next request may follow an
+/// answer before its answers are made smaller (#642): the time the answer's
+/// bytes, and everything sent ahead of them, waited on the way. Bounding it
+/// bounds what a reply that starts finds queued ahead of it on this computer's
+/// uplink — a sent answer cannot be recalled, and an 8 MiB one is ~9 s of an
+/// 8 Mbit/s uplink: the first reply after a quiet spell waited 18-21 s on the
+/// rig (2026-12-21). The rate the uplink really carries is never needed: an
+/// answer that waited too long is followed late, whatever the cause.
+/// Prior art: libtorrent queues at most `send_buffer_watermark_factor` (50 %)
+/// of a peer's last-second rate (`peer_connection::fill_send_buffer`), between
+/// a floor and a ceiling; draft-cheshire-sbm bounds a send buffer by TIME, not
+/// bytes; LEDBAT (RFC 6817) backs off on queueing delay past a target. A rate
+/// measured through a bounded queue bounds itself (libtorrent's floor is there
+/// for that), and here every answer costs the downloader a round trip, so the
+/// size follows the DELAY, not a measured rate.
+pub(super) const ANSWER_DELAY_TARGET: Duration = Duration::from_millis(500);
+
+/// A downloader's first answers, until its requests say how its answers fare.
+pub(super) const ANSWER_FIRST_BYTES: u64 = 1024 * 1024;
+
+/// The least an answer is made: three at a time keep a 300 ms-away downloader
+/// at ~0.6 MB/s, and a 1 Mbit/s uplink waits ~1.5 s behind them.
+pub(super) const ANSWER_LEAST_BYTES: u64 = 64 * 1024;
+
+/// A downloader unheard of this long starts again from [`ANSWER_FIRST_BYTES`].
+const ANSWER_SIZE_KEPT_FOR: Duration = Duration::from_secs(600);
+
+/// Downloaders and fetches remembered at once; only a bound.
+const MOST_ANSWERS_REMEMBERED: usize = 4096;
+
+/// `SWARMLLM_ANSWER_DELAY=0|off|false`: answers are sized by the upload limit
+/// alone (before #642's answer sizes), for an A/B inside one binary. Read once.
+fn answer_sizes_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("SWARMLLM_ANSWER_DELAY").ok().as_deref(),
+            Some("0") | Some("off") | Some("false")
+        )
+    })
+}
+
+/// The next answer size for a downloader whose last answer, `bytes` long, was
+/// followed by its next request `past` after the round trip, its size `size`:
+/// smaller in proportion where it waited past [`ANSWER_DELAY_TARGET`], twice
+/// as large where it waited under half of it and used the size, never under
+/// [`ANSWER_LEAST_BYTES`] nor over a chunk.
+pub(super) fn next_answer_bytes(size: u64, bytes: u64, past: Duration) -> u64 {
+    let chunk = crate::network::protocol::SHARD_CHUNK_SIZE;
+    if past > ANSWER_DELAY_TARGET {
+        let fits = bytes as f64 * ANSWER_DELAY_TARGET.as_secs_f64() / past.as_secs_f64();
+        (fits as u64).min(size).clamp(ANSWER_LEAST_BYTES, chunk)
+    } else if past < ANSWER_DELAY_TARGET / 2 && bytes.saturating_mul(2) >= size {
+        size.saturating_mul(2).clamp(ANSWER_LEAST_BYTES, chunk)
+    } else {
+        size.clamp(ANSWER_LEAST_BYTES, chunk)
+    }
+}
+
+/// What an answer carries, so the downloader's next request confirms it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum Fetched {
+    Part(crate::types::ShardId),
+    Header(crate::types::ModelId),
+}
+
+/// A request as the answer sizes read it ([`UploadPacer::grant`]).
+#[derive(Debug, Clone)]
+pub(super) struct Asking {
+    pub(super) peer: libp2p::PeerId,
+    pub(super) what: Fetched,
+    /// Where the asked bytes start.
+    pub(super) offset: u64,
+    /// The least round trip to the downloader, where known
+    /// (`SharedState::pair_min_rtt_ms`); unknown counts as none, so its
+    /// answers are judged by their whole wait.
+    pub(super) base_rtt: Option<Duration>,
+}
+
+/// What changed about a downloader's answer size, for the one line each
+/// change logs: made smaller for the first time in a while, or whole again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SizeNews {
+    Cut { waited_past: Duration, bytes: u64 },
+    Whole,
+}
+
+/// Each downloader's answer size, and the last answer of each fetch.
+#[derive(Debug, Default)]
+struct AnswerSizes {
+    /// Each downloader's size now, when it last asked, and whether it is cut.
+    per_peer: HashMap<libp2p::PeerId, PeerSize>,
+    /// The last answer of each (downloader, fetch): where it ends, its bytes,
+    /// its release.
+    sent: HashMap<(libp2p::PeerId, Fetched), (u64, u64, Instant)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PeerSize {
+    bytes: u64,
+    asked_at: Instant,
+    cut: bool,
+}
+
+impl AnswerSizes {
+    /// A request arrived: the answer it follows says how answers to this
+    /// downloader fare; returns the most this answer may carry.
+    fn on_request(&mut self, now: Instant, asking: &Asking) -> (u64, Option<SizeNews>) {
+        self.forget_old(now);
+        let size = self.per_peer.entry(asking.peer).or_insert(PeerSize {
+            bytes: ANSWER_FIRST_BYTES,
+            asked_at: now,
+            cut: false,
+        });
+        size.asked_at = now;
+        let mut news = None;
+        let followed = self.sent.remove(&(asking.peer, asking.what.clone()));
+        if let Some((_, bytes, released)) = followed.filter(|(end, ..)| *end == asking.offset) {
+            let past = now
+                .saturating_duration_since(released)
+                .saturating_sub(asking.base_rtt.unwrap_or_default());
+            let was = size.bytes;
+            size.bytes = next_answer_bytes(was, bytes, past);
+            if size.bytes < was && !size.cut {
+                size.cut = true;
+                news = Some(SizeNews::Cut {
+                    waited_past: past,
+                    bytes: size.bytes,
+                });
+            } else if size.cut && size.bytes >= crate::network::protocol::SHARD_CHUNK_SIZE {
+                size.cut = false;
+                news = Some(SizeNews::Whole);
+            }
+        }
+        (size.bytes, news)
+    }
+
+    /// An answer was granted: the request that follows it confirms it.
+    fn on_answer(&mut self, asking: Asking, bytes: u64, release: Instant) {
+        if bytes == 0 {
+            return;
+        }
+        let end = asking.offset.saturating_add(bytes);
+        self.sent
+            .insert((asking.peer, asking.what), (end, bytes, release));
+    }
+
+    fn forget_old(&mut self, now: Instant) {
+        if self.per_peer.len() + self.sent.len() < MOST_ANSWERS_REMEMBERED {
+            return;
+        }
+        let fresh = |at: &Instant| now.saturating_duration_since(*at) < ANSWER_SIZE_KEPT_FOR;
+        self.per_peer.retain(|_, s| fresh(&s.asked_at));
+        self.sent.retain(|_, (_, _, released)| fresh(released));
+        // Still full of fresh ones: an attack's shape, not a swarm's — start over.
+        if self.per_peer.len() + self.sent.len() >= MOST_ANSWERS_REMEMBERED {
+            self.per_peer.clear();
+            self.sent.clear();
+        }
+    }
+}
+
 /// `SWARMLLM_PARTS_YIELD=0|off|false`: uploads never step aside for inference
 /// (before #642), for an A/B inside one binary. Read once.
 fn parts_yield_on() -> bool {
@@ -264,6 +426,8 @@ pub(super) struct UploadPacer {
     /// The hold for a reply in force (#642), said once when it ends
     /// ([`Self::note_yield`]).
     held: Option<Hold>,
+    /// Each downloader's answer size ([`next_answer_bytes`], #642).
+    sizes: AnswerSizes,
 }
 
 /// A hold for a reply crossing this computer (#642).
@@ -345,8 +509,9 @@ impl UploadPacer {
     /// request from the network `from` (`None`: shares not bounded, the A/B
     /// [`network_share_on`]), while this computer's uploads do `yielding` for
     /// the inference crossing its link ([`uploads_yield`], #642) — required, so
-    /// no upload path books a share without saying it was asked.
-    pub(super) fn reserve(
+    /// no upload path books a share without saying it was asked. Reached only
+    /// through [`Self::grant`].
+    fn reserve(
         &mut self,
         now: Instant,
         asked: u64,
@@ -416,6 +581,32 @@ impl UploadPacer {
             hold,
         });
         Grant::Serve { bytes, release }
+    }
+
+    /// The one way an upload path is given its answer: the request confirms
+    /// the answer it follows, whose wait sizes this one ([`next_answer_bytes`],
+    /// #642; A/B `SWARMLLM_ANSWER_DELAY=0`), the asked bytes are cut to that
+    /// size and booked on the timeline ([`Self::reserve`]), and a served answer
+    /// is noted for the request that will follow it.
+    pub(super) fn grant(
+        &mut self,
+        now: Instant,
+        asking: Asking,
+        asked: u64,
+        mbps: u64,
+        from: Option<NetGroup>,
+        yielding: Yield,
+    ) -> (Grant, Option<SizeNews>) {
+        let (most, news) = if answer_sizes_on() {
+            self.sizes.on_request(now, &asking)
+        } else {
+            (u64::MAX, None)
+        };
+        let grant = self.reserve(now, asked.min(most), mbps, from, yielding);
+        if let Grant::Serve { bytes, release } = grant {
+            self.sizes.on_answer(asking, bytes, release);
+        }
+        (grant, news)
     }
 
     /// Note what the uploads do for inference now, and say whether the hold
@@ -488,11 +679,48 @@ impl super::NetworkManager {
         yielding
     }
 
+    /// A request as the answer sizes read it: the downloader, what it fetches,
+    /// from where, and the least round trip to it (#642).
+    pub(super) fn asking(&self, peer: libp2p::PeerId, what: Fetched, offset: u64) -> Asking {
+        let base_rtt = self
+            .peer_to_node
+            .get(&peer)
+            .and_then(|node| {
+                self.shared_state
+                    .pair_min_rtt_ms(self.shared_state.identity.node_id(), node.value())
+            })
+            .filter(|ms| ms.is_finite() && *ms >= 0.0)
+            .map(|ms| Duration::from_secs_f64(f64::from(ms) / 1000.0));
+        Asking {
+            peer,
+            what,
+            offset,
+            base_rtt,
+        }
+    }
+
     /// An answer booked before a hold, turned busy at its release by the hold
     /// (#642): counted on the hold, as a busy answer at a request is.
     pub(super) fn note_answer_held_at_release(&mut self) {
         let news = self.upload_pacer.count_turned_busy(Instant::now());
         log_hold_news(news);
+    }
+}
+
+/// The one line each change of a downloader's answer size logs (#642).
+pub(super) fn log_size_news(peer: &libp2p::PeerId, news: Option<SizeNews>) {
+    match news {
+        Some(SizeNews::Cut { waited_past, bytes }) => tracing::info!(
+            %peer,
+            waited_past_ms = waited_past.as_millis() as u64,
+            answer_kb = bytes / 1024,
+            "DIAG: answers to this downloader made smaller — they waited on the way (#642)"
+        ),
+        Some(SizeNews::Whole) => tracing::info!(
+            %peer,
+            "DIAG: answers to this downloader whole again (#642)"
+        ),
+        None => {}
     }
 }
 
@@ -918,5 +1146,95 @@ mod tests {
             turned_busy_at_release(now, now + Duration::from_secs(1), &traffic),
             "one that waited for its share is judged again"
         );
+    }
+
+    fn asking(peer: libp2p::PeerId, offset: u64) -> Asking {
+        Asking {
+            peer,
+            what: Fetched::Part(crate::types::ShardId {
+                model_id: crate::types::ModelId("m".into()),
+                index: 3,
+            }),
+            offset,
+            base_rtt: Some(Duration::from_millis(200)),
+        }
+    }
+
+    /// An answer whose next request came 8.4 s past the round trip (an 8 MiB
+    /// answer up an 8 Mbit/s uplink) makes the next ~0.5 s of it; one followed
+    /// at once lets the size double back, never past a chunk nor under the
+    /// least.
+    #[test]
+    fn an_answer_that_waited_on_the_way_makes_the_next_smaller() {
+        let ms = Duration::from_millis;
+        let cut = next_answer_bytes(CHUNK, CHUNK, ms(8_400));
+        assert!((480_000..=520_000).contains(&cut), "{cut}");
+        assert_eq!(
+            next_answer_bytes(cut, cut, ms(100)),
+            cut * 2,
+            "grows when quick"
+        );
+        assert_eq!(
+            next_answer_bytes(cut, 1_000, ms(100)),
+            cut,
+            "an answer far under the size says nothing of it"
+        );
+        assert_eq!(next_answer_bytes(cut, cut, ms(400)), cut, "held between");
+        assert_eq!(
+            next_answer_bytes(CHUNK, CHUNK, ms(10)),
+            CHUNK,
+            "never past a chunk"
+        );
+        assert_eq!(
+            next_answer_bytes(
+                ANSWER_LEAST_BYTES,
+                ANSWER_LEAST_BYTES,
+                Duration::from_secs(60)
+            ),
+            ANSWER_LEAST_BYTES
+        );
+    }
+
+    /// The defect (#642's first reply): a downloader's answers were sized by
+    /// the configured limit, so a slower uplink queued seconds of them, and a
+    /// reply that started found them all ahead of it. The request that follows
+    /// an answer sizes the next by how long it took; another downloader keeps
+    /// its own size.
+    #[test]
+    fn a_downloader_whose_answers_wait_is_given_smaller_ones() {
+        let (p, q) = (libp2p::PeerId::random(), libp2p::PeerId::random());
+        let t0 = Instant::now();
+        let mut pacer = UploadPacer::default();
+        let serve = |pacer: &mut UploadPacer, at: Instant, who, offset| {
+            let (grant, news) = pacer.grant(at, asking(who, offset), CHUNK, 0, None, Yield::None);
+            (served(grant).0, news)
+        };
+        let (first, _) = serve(&mut pacer, t0, p, 0);
+        assert_eq!(first, ANSWER_FIRST_BYTES, "a newcomer's first answer");
+        // Followed 0.3 s later (0.1 s past the round trip): it grows.
+        let (second, _) = serve(&mut pacer, t0 + Duration::from_millis(300), p, first);
+        assert_eq!(second, 2 * ANSWER_FIRST_BYTES);
+        // Followed 4.2 s past the round trip: cut to what fits half a second.
+        let at = t0 + Duration::from_millis(300 + 4_400);
+        let (third, news) = serve(&mut pacer, at, p, first + second);
+        assert!((240_000..=260_000).contains(&third), "{third}");
+        assert!(matches!(news, Some(SizeNews::Cut { .. })), "{news:?}");
+        // A request that does not follow the last answer judges nothing.
+        let (again, news) = serve(&mut pacer, at, p, 0);
+        assert_eq!((again, news), (third, None));
+        // Another downloader starts on its own.
+        assert_eq!(serve(&mut pacer, at, q, 0).0, ANSWER_FIRST_BYTES);
+        // Quick answers bring the size back to a whole chunk, said once.
+        let (mut offset, mut at, mut size, mut whole) = (again, at, again, 0);
+        for _ in 0..12 {
+            at += Duration::from_millis(250);
+            let (bytes, news) = serve(&mut pacer, at, p, offset);
+            if news == Some(SizeNews::Whole) {
+                whole += 1;
+            }
+            offset += bytes;
+            size = bytes;
+        }
+        assert_eq!((size, whole), (CHUNK, 1));
     }
 }

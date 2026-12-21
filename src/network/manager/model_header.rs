@@ -111,13 +111,21 @@ impl NetworkManager {
         });
         // A reply crossing this computer comes first (#642), as for a part.
         let yielding = self.uploads_yield_now();
-        let (most, release) = match self.upload_pacer.reserve(
+        let asking = self.asking(
+            peer,
+            super::upload_pacer::Fetched::Header(req.model_id.clone()),
+            req.offset,
+        );
+        let (grant, news) = self.upload_pacer.grant(
             std::time::Instant::now(),
+            asking,
             to_book,
             bw_limit,
             from,
             yielding,
-        ) {
+        );
+        super::upload_pacer::log_size_news(&peer, news);
+        let (most, release) = match grant {
             super::upload_pacer::Grant::Serve { bytes, release } => (bytes, release),
             super::upload_pacer::Grant::Busy { .. } => {
                 self.answer_header_ask(channel, req.request_id, HeaderAnswer::Busy);

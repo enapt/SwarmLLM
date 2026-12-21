@@ -8577,10 +8577,41 @@ since an answer can wait up to `ANSWER_HOLDS_AT_MOST` (4 s), longer than a hold.
 `shard_bytes_out`. A downloader without `features::SHARD_BUSY` gets the empty answer, as with the metered hold
 (#277).
 
+**An answer is sized by how the last one fared.** The hold cannot recall what was sent before the first reply
+crossed. An answer sized by the configured limit (Moderate, 50 Mbit/s: a whole 8 MiB chunk) is ~9 s of an 8 Mbit/s
+uplink, so the first reply after a quiet spell waited 18-21 s on the rig. `UploadPacer::grant` is the one way an
+upload path is given its answer (`reserve` is private to it):
+- The downloader's next request for the bytes that follow an answer confirms it.
+- The time from the answer's release to that request, less the least round trip to the downloader
+  (`SharedState::pair_min_rtt_ms`, never a minimum of transits, which an 8 MiB answer would inflate), is how long
+  the answer and everything ahead of it waited on the way.
+- `next_answer_bytes`: past `ANSWER_DELAY_TARGET` (0.5 s) the next answer shrinks in proportion; under half of it,
+  an answer that used its size doubles. The size starts at `ANSWER_FIRST_BYTES` (1 MiB) and stays between
+  `ANSWER_LEAST_BYTES` (64 KiB) and a chunk.
+- Every downloader's answers share the uplink's queue, so every size falls together. The rate is never measured:
+  a rate read through a bounded queue bounds itself, and here every answer costs a round trip.
+- `DIAG: answers to this downloader made smaller — they waited on the way (#642)` and `… whole again` are logged
+  once each way. A/B `SWARMLLM_ANSWER_DELAY=0`.
+
+Rig (2026-12-21, one binary, ABBA): uploads yielding in every arm, A fetching alone for 60 s before three
+200-token replies, same link as above.
+
+| | Fetched in the 60 s alone | First reply | Next two replies |
+|---|---|---|---|
+| Sized by delay | 66, 66 MB | 56.2, 56.8 s | 30-32 s |
+| Sized by the limit | 49, 49 MB | 76.1, 63.6 s | 30-32 s |
+| No fetch | — | 52.7 s | — |
+
+The first answers were cut once an arm, from 1 MiB to ~230 KB after a 2.2 s wait. Prior art: libtorrent's
+`fill_send_buffer` queues at most `send_buffer_watermark_factor` (50 %) of a peer's last-second rate, between a
+10 KiB floor and a 500 KiB ceiling. draft-cheshire-sbm bounds a send buffer by time, not bytes. TCP Small Queues
+needs a floor at low rates. LEDBAT (RFC 6817) backs off on queueing delay.
+
 **Tests.** `upload_pacer::tests::a_reply_crossing_this_computer_turns_a_part_request_busy` (red with the
 `Yield::Held` arm serving), `a_reply_holds_the_uploads_then_keeps_them_small_then_lets_them_go`,
 `after_a_reply_an_answer_carries_a_small_piece`, `a_hold_frees_the_timeline_and_is_said_once_each_way`,
-`a_long_hold_still_sends_each_downloader_a_small_piece`. Rig:
+`a_long_hold_still_sends_each_downloader_a_small_piece`, `an_answer_that_waited_on_the_way_makes_the_next_smaller`,
+`a_downloader_whose_answers_wait_is_given_smaller_ones` (red with `grant` passing the asked bytes through). Rig:
 `split_rig.sh repeat` with `YIELD_MODEL=<model B holds whole>`. A fetches it from B across the shaped link while
 the asks run, and the run prints B's hold lines and A's decode-round link figures.
 

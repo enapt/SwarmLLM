@@ -382,13 +382,22 @@ impl NetworkManager {
                     Some((path, offset, asked, model_id, shard_index)) => {
                         // A reply crossing this computer comes first (#642).
                         let yielding = self.uploads_yield_now();
-                        match self.upload_pacer.reserve(
+                        // Its size follows how the last answer fared (#642).
+                        let asking = self.asking(
+                            peer,
+                            super::upload_pacer::Fetched::Part(shard_req.shard_id.clone()),
+                            offset,
+                        );
+                        let (grant, news) = self.upload_pacer.grant(
                             std::time::Instant::now(),
+                            asking,
                             asked,
                             bw_limit,
                             from,
                             yielding,
-                        ) {
+                        );
+                        super::upload_pacer::log_size_news(&peer, news);
+                        match grant {
                             super::upload_pacer::Grant::Serve { bytes, release } => {
                                 (Some((path, offset, bytes, model_id, shard_index)), release)
                             }
