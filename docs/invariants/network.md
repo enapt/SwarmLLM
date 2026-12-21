@@ -8787,7 +8787,11 @@ the watcher's first poll comes 3 s after the start, not 30 (`watcher::startup_de
 `SWARMLLM_NEWCOMER_WATCHER_SOON=0`), and a notified pass settles 2 s, as for the owner's own part
 (`AutoShardManager::notify_settle`). Prior art: Chrome's component updater delays its background check but fetches at
 once what the user waits on (`OnDemandUpdate`). Not taken: trusting the reference list itself — "nothing here is ever
-fetched automatically" (`model::reference`). Tests `a_newcomers_watcher_polls_soon_after_the_start`,
+fetched automatically" (`model::reference`). **Measured** (16:44-16:50Z, the same probe, one binary at `b5e7d1238`):
+first reply **55 s** and **54 s**, against **62 s** with `SWARMLLM_NEWCOMER_WATCHER_SOON=0` (the 2 s settle on in all
+three): parts taken at ~22 s and landed by ~37-42 s with it, taken at ~31 s (after the watcher's 30 s poll) without.
+The probe asks every 10 s, so the watcher's own share is within its resolution; together with the settle the newcomer
+went from 72-97 s to 54-55 s. Tests `a_newcomers_watcher_polls_soon_after_the_start`,
 `a_computer_short_of_the_swarm_is_not_held_to_the_cooldown`, `a_new_install_takes_first_the_parts_that_come_from_the_origin`,
 `a_newcomer_settles_the_reference_model_first_and_sooner`, `the_most_upload_to_spare_counts_what_each_holder_sends_us`.
 

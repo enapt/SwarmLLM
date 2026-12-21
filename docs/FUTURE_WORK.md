@@ -4837,7 +4837,7 @@ settle from 15 s every 20 s, the reference models first, and a notified pass ski
 Measured on the real swarm (one binary, a fresh install each run): first reply **97 s / 72 s** against **304 s** with
 all four off. The pass ~5 s after the reference upload settled still skipped it as untrusted until the watcher's first
 poll (30 s after the start) kept it trusted, so while short that poll comes at 3 s and a notified pass settles 2 s
-(`SWARMLLM_NEWCOMER_WATCHER_SOON=0`). Evidence: `docs/invariants/network.md` § "A part is asked of the holder with the
+(`SWARMLLM_NEWCOMER_WATCHER_SOON=0`): first reply **55 s / 54 s** (62 s with that switch off). Evidence: `docs/invariants/network.md` § "A part is asked of the holder with the
 most upload to spare for it".
 
 **Residual.** The dashboard's download button chooses its holder before the network manager parks the slot, so
