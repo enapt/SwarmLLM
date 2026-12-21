@@ -109,20 +109,25 @@ impl NetworkManager {
                 .get(&peer)
                 .map_or(crate::network::helpers::NetGroup::UNADDRESSED, |r| r.group)
         });
-        let (most, release) =
-            match self
-                .upload_pacer
-                .reserve(std::time::Instant::now(), to_book, bw_limit, from)
-            {
-                super::upload_pacer::Grant::Serve { bytes, release } => (bytes, release),
-                super::upload_pacer::Grant::Busy { .. } => {
-                    self.answer_header_ask(channel, req.request_id, HeaderAnswer::Busy);
-                    return;
-                }
-            };
+        // A reply crossing this computer comes first (#642), as for a part.
+        let yielding = self.uploads_yield_now();
+        let (most, release) = match self.upload_pacer.reserve(
+            std::time::Instant::now(),
+            to_book,
+            bw_limit,
+            from,
+            yielding,
+        ) {
+            super::upload_pacer::Grant::Serve { bytes, release } => (bytes, release),
+            super::upload_pacer::Grant::Busy { .. } => {
+                self.answer_header_ask(channel, req.request_id, HeaderAnswer::Busy);
+                return;
+            }
+        };
+        let granted_at = std::time::Instant::now();
         let ticket = uuid::Uuid::new_v4();
         self.pending_model_header_inbound
-            .insert(ticket, (req.request_id, std::time::Instant::now(), channel));
+            .insert(ticket, (req.request_id, granted_at, channel));
         let net_tx = self.internal_cmd_tx.clone();
         let state = self.shared_state.clone();
         let (request_id, offset) = (req.request_id, req.offset);
@@ -135,13 +140,23 @@ impl NetworkManager {
             let answer = match piece {
                 Some(piece) => {
                     // Sent when its share of the upload limit ends, counted
-                    // with the parts' bytes it shares the limit with.
+                    // with the parts' bytes it shares the limit with — busy
+                    // instead if a reply began crossing this computer while
+                    // it waited (#642).
                     tokio::time::sleep_until(tokio::time::Instant::from_std(release)).await;
-                    state.metrics.shard_bytes_out.fetch_add(
-                        piece.bytes.len() as u64,
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                    HeaderAnswer::Piece(piece)
+                    if super::upload_pacer::turned_busy_at_release(
+                        granted_at,
+                        release,
+                        &state.metrics.inference,
+                    ) {
+                        HeaderAnswer::Busy
+                    } else {
+                        state.metrics.shard_bytes_out.fetch_add(
+                            piece.bytes.len() as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        HeaderAnswer::Piece(piece)
+                    }
                 }
                 None => HeaderAnswer::Declined,
             };
@@ -185,6 +200,12 @@ impl NetworkManager {
         };
         let served = match &answer {
             HeaderAnswer::Piece(p) => p.bytes.len(),
+            // The task answers busy only for a reply that began crossing this
+            // computer while the piece waited (#642): counted on the hold.
+            HeaderAnswer::Busy => {
+                self.note_answer_held_at_release();
+                0
+            }
             _ => 0,
         };
         // The stored id: the task was handed it, and only this is the asker's.

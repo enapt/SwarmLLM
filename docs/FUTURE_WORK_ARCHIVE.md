@@ -31448,6 +31448,66 @@ nothing, the worker reads weights on `DaemonMsg::LoadRange`.
    the wire (above). Risks the judge named for any later build: a full card hides a game (free memory never
    moves), a far part held mostly in RAM, a warm peer still priced cold by its advertised rate.
 
+#### #642 — A far split's decode round waits 200-670 ms extra on some rounds: tail loss or queueing, unmeasured
+`P1` · split speed / transport · **OPEN** — 2026-12-20
+
+A decode round's network time (`DIAG: segment result received`, `link_ms` = elapsed less the peer's `served_ms`) is
+bimodal. To the Australian card (ping ~135 ms) most rounds take ~150 ms, but on 2026-12-20's 27B run 8 of 25 rounds took
+350-820 ms (mean 277 ms against a 38 ms compute — the round's largest term). Across this node's log (Australia,
+2026-11-14 → 12-20): 0-3% of rounds spike (> median + 150 ms) on most days, costing 1-12% of the mean link time;
+on bad days (11-18, 11-23, 12-18, 12-20) 9-14% spike and they are 28-42% of it. A decode message is 5-27 KB, 4-19
+packets, one in flight: a lost LAST packet has no later packet to trigger packet- or time-threshold detection and
+waits for QUIC's probe timeout (`srtt + max(4·rttvar, 1 ms) + max_ack_delay`, doubling — RFC 9002 § 6.2), which fits
++200-670 ms. The competing cause is queueing behind this node's own uploads (parts served to peers) on the same
+uplink. Separately, the Italian processors' rounds run ~140 ms over their ping on the MEDIAN (482 vs 342, 378 vs 233),
+not in spikes: `served_ms` starts at the decode, so a network loop late to read the forward on a computer whose
+processor runs every core counts as link (`network::manager::served_time`).
+
+**Plan.** (1) **BUILT 2026-12-20** (`network::quic_loss`, `libp2p::quic::path_snapshots`; first field reading below) —
+measure: the vendored `libp2p-quic` muxer publishes its quinn `Connection::stats()` (`PathStats`:
+`lost_packets`, `rtt`, `cwnd`, `congestion_events`) from its own poll into a map keyed by remote address, removed on
+drop — values, never a handle (quinn 0.11.11 has no weak handle; a held clone would keep a dropped connection open);
+as built, each connection that lost packets in a 10 s window logs `DIAG: a QUIC connection lost packets in the last
+10 s (#642)` (lost, sent, congestion events, rtt, cwnd), read against the rounds' `link_ms` by time. Rising `lost_packets`
+with the spikes = loss; rising `rtt` without loss during uploads = queueing. Ships in a release so peers log their own
+direction. (2) If loss: send the
+tail of a decode message again at ~1.1-1.5 RTT (QUIC drops duplicate STREAM data, so no second compute), or mark the
+burst's last packet `IMMEDIATE_ACK` (ack-frequency draft) with an earlier probe when nothing else is in flight — both
+a vendored `quinn-proto` patch, both ends ours. (3) If queueing: pause or pace this node's part uploads while a
+decode round is out (`UploadPacer` is already the one upload timeline). Not `time_threshold` tuning (no later packet
+to measure against) nor a LEDBAT controller first (quinn's `ControllerFactory::build` gets no peer identity).
+**Prior art**: RFC 8985 (RACK-TLP: probe at ~2·SRTT, not the RTO), RFC 9002 § 6.2 (PTO), draft-ietf-quic-ack-frequency
+(`IMMEDIATE_ACK` on the last packet before an idle period), Dean & Barroso, "The Tail at Scale" (hedged requests at
+~p95), RFC 6817 (LEDBAT, ≤ 100 ms added queueing for bulk); quinn `paths.rs` / `connection/mod.rs` (PTO as the RFC,
+no multiplier knob), `PathStats` (docs.rs quinn-proto 0.11).
+
+**First field reading (2026-12-20 04:34-04:42Z, CUDA build of `216bafd86` on the live node, 27B TH `[0,21)` → AU
+`[21,63)` →
+TH `[63,64)`, three conversations of two turns, 300-token replies; `~/swarmllm-gate/n1220/loss/`).** 769 decode rounds to
+Australia, link median 151 ms, NO spike (none over median + 150 ms): the spikes did not come back that hour. This node's
+direction lost packets only during the six prompt passes — nine 10 s windows, 40,453 of 130,884 packets lost (31%;
+10-56% a
+window), rtt 133-162 ms, BBR's window 7-28 MB — and none in decode time. So (a) a decode spike needs a reading on a
+bad hour,
+and Australia's direction only once it runs a release with the log; (b) a new question: a prompt pass's pieces (2.8
+MB, 1.8-3 s
+each) are sent at a rate the path drops a third of — quinn's `bbr` is quiche's `bbr_sender.cc`, BBR v1, whose
+`on_congestion_event` only adds up the lost bytes (BBRv2/v3 added a loss bound), so a
+policed or shallow-buffered uplink is overdriven and every lost packet is sent twice. **A/B (2026-12-20 05:59-06:14Z, one
+binary, ABBA, fresh node an arm, four fresh 2,065-token prompts an arm, the first dropped as cold;
+`~/swarmllm-gate/n1220/cc/`):
+it costs no time.** The prompt pass took 10,929-11,300 ms with BBR (mean 11,118) and 10,393-11,600 with
+`SWARMLLM_QUIC_CC=cubic`
+(mean 10,970); the first word 11.3-11.7 s against 10.8-12.0; the decode rounds' link 151-152 ms median against 151-153
+(25 rounds
+an arm). Cubic lost 0-8% of a window's packets with a ~1.3 MB window, BBR 27-61% and sent ~15-24K packets a 10 s
+window for the
+work Cubic did in 9-14K. So BBR stays (#318's measured lead on a fresh or lossy connection stands, and nothing here is
+slower);
+what its overrun costs is the person's OTHER traffic on that uplink while a pass runs — a residual, not a speed lever:
+bound
+BBR's in-flight by the loss it sees (BBRv2's `inflight_hi`, cut at ~2% loss) in the vendored `quinn-proto`.
+
 ## PRIORITIES as they stood on 2026-12-21 (superseded)
 
 The § "▶ PRIORITIES" of `FUTURE_WORK.md` before its 2026-12-21 rewrite into one ranked list, word for word.

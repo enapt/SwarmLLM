@@ -893,11 +893,14 @@ pub struct NetworkManager {
     /// `NetworkCommand::DeliverShardResponse { ticket, ... }` when the
     /// task completes. Manager then pops the stored channel and sends the
     /// response on its substream. Without this indirection a 4 MB chunk
-    /// at a 1 Mbps cap would suspend the swarm task for ~32s.
+    /// at a 1 Mbps cap would suspend the swarm task for ~32s. The peer is
+    /// kept for an answer turned busy at its release (#642): busy goes only
+    /// to a downloader that reads it (`answer_part_request_busy`).
     pending_shard_responses: HashMap<
         uuid::Uuid,
         (
             std::time::Instant,
+            libp2p::PeerId,
             request_response::ResponseChannel<SwarmResponse>,
         ),
     >,
@@ -2341,7 +2344,7 @@ impl NetworkManager {
                     // (30s) closes the substream — but the entry counts
                     // against MAX_INBOUND_SHARD_FETCHES until then.
                     let before_shard = self.pending_shard_responses.len();
-                    self.pending_shard_responses.retain(|_ticket, (inserted, _chan)| {
+                    self.pending_shard_responses.retain(|_ticket, (inserted, _peer, _chan)| {
                         inserted.elapsed().as_secs() < PENDING_SHARD_TICKET_TTL_SECS
                     });
                     let removed_shard = before_shard - self.pending_shard_responses.len();

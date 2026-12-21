@@ -1045,7 +1045,7 @@ const BUSY_WAIT_LEAST: std::time::Duration = std::time::Duration::from_secs(1);
 /// before it is handled as a failure. Each wait is at most
 /// `upload_pacer::RELEASED_WITHIN`, so a part gives up on holders that stay
 /// busy within ~5 min.
-const MOST_BUSY_ANSWERS: u32 = 16;
+pub(super) const MOST_BUSY_ANSWERS: u32 = 16;
 
 /// Transfers with busy-holder memory at once; only a bound.
 const MAX_BUSY_ENTRIES: usize = 4096;

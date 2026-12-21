@@ -354,9 +354,9 @@ Read `SharedState::metered_hold_now`; relaying: **`relay_forwarding_enabled`** (
 
 ## Every part this node serves shares ONE upload limit (#335)
 
-**`UploadPacer`** is the one timeline; BUSY to a `features::SHARD_BUSY` downloader. A/B `…_UPLOAD_SHARE=0`.
+**`UploadPacer`** is the one timeline; BUSY to a `features::SHARD_BUSY` downloader. A/B `…_UPLOAD_SHARE=0`. Inference crossing this node holds it (`upload_pacer::uploads_yield`, #642; `…_PARTS_YIELD=0`).
 
-→ `docs/invariants/network.md` § "Every part this node serves shares ONE upload limit"
+→ `docs/invariants/network.md` § "Every part this node serves shares ONE upload limit", § "A reply crossing…"
 
 ## A part is asked of the holder with the most upload to spare for it (#517)
 

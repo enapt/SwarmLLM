@@ -66,6 +66,12 @@
 #          the swarm would: B meets C when a chained run it cannot hand on makes it
 #          dial (`layer_forward::dial_next_hop`), and the runs before that finish
 #          unchained. C_MEETS_B=1 has C dial B as well, so the chain runs at once.
+#   repeat YIELD_MODEL=<model id>: B holds that model whole, A only its manifest and header;
+#          just before the first ask A is told to fetch every part of it, so the replies
+#          decode while B uploads parts to A over the same link (#642). Pair with
+#          RIG_NETNS=1 RIG_RTT_MS=… RIG_RATE=… (one shared queue, as a home uplink is);
+#          ENV_B=SWARMLLM_PARTS_YIELD=0 is the arm where B's uploads do not yield.
+#          YIELD_LEAD_SECS (default 15) is how long the parts flow before the first ask.
 #   repeat FETCH_DRAFTER=<model id>: a split with no drafter fetches one (#134). B holds
 #          that model WHOLE; A only its manifest and header (no origin file, so nothing
 #          comes from HuggingFace) and runs its download pass every 30 s with prune off
@@ -992,6 +998,15 @@ if [ -n "${FETCH_DRAFTER:-}" ]; then
     cp "$FSRC/$f" "$BASE/A/models/$FETCH_DRAFTER/" || { echo "cannot copy $f"; exit 2; }
   done
 fi
+if [ -n "${YIELD_MODEL:-}" ]; then
+  YSRC="$MODELS_DIR/$YIELD_MODEL"
+  [ -f "$YSRC/manifest.json" ] || { echo "no manifest for $YIELD_MODEL in $MODELS_DIR"; exit 2; }
+  mkdir -p "$BASE/A/models/$YIELD_MODEL"
+  # Copies, as above: A writes the parts it fetches into this directory.
+  for f in manifest.json gguf_header.bin; do
+    cp "$YSRC/$f" "$BASE/A/models/$YIELD_MODEL/" || { echo "cannot copy $f"; exit 2; }
+  done
+fi
 if [ -n "${DRAFTER:-}" ]; then
   DSRC="$MODELS_DIR/$DRAFTER"
   [ -f "$DSRC/manifest.json" ] || { echo "no manifest for drafter $DRAFTER in $MODELS_DIR"; exit 2; }
@@ -1055,6 +1070,10 @@ make_node "$BASE/B" "$SHARDS_B" "\"$ADDR\""
 if [ -n "${FETCH_DRAFTER:-}" ]; then
   mkdir -p "$BASE/B/models/$FETCH_DRAFTER"
   for f in "$FSRC"/*; do ln "$f" "$BASE/B/models/$FETCH_DRAFTER/" || { echo "cannot link $f"; exit 2; }; done
+fi
+if [ -n "${YIELD_MODEL:-}" ]; then
+  mkdir -p "$BASE/B/models/$YIELD_MODEL"
+  for f in "$YSRC"/*; do ln "$f" "$BASE/B/models/$YIELD_MODEL/" || { echo "cannot link $f"; exit 2; }; done
 fi
 if [ "$MODE" = mixed ]; then
   # Unlink first: B's header is a hard link to the live node's file, and
@@ -2730,6 +2749,16 @@ b=json.loads(os.environ["RIG_BODY"] or "{}")
 users=[m["content"] for m in b.get("messages",[]) if m.get("role")=="user" and isinstance(m.get("content"),str)]
 sys.stdout.write(users[-1] if users else sys.argv[1])' "$PROMPT" > "$OUT/prompt.txt"
   : > "$OUT/repeat.jsonl"
+  # YIELD_MODEL: A starts fetching every part of it from B, then the asks run while B uploads.
+  if [ -n "${YIELD_MODEL:-}" ]; then
+    KA=$(cat "$BASE/A/api_key")
+    for s in $(ls "$YSRC" | grep -oE '^shard_[0-9]+\.bin$' | grep -oE '[0-9]+' | sed 's/^0*\([0-9]\)/\1/'); do
+      echo "yield: A asked for part $s of $YIELD_MODEL: $(curl -s -m 30 -X POST -H "Authorization: Bearer $KA" \
+        "localhost:8900/api/admin/models/$YIELD_MODEL/shards/$s/download" | head -c 100)"
+    done
+    sleep "${YIELD_LEAD_SECS:-15}"
+    echo "yield: A held $(du -sm "$BASE/A/models/$YIELD_MODEL" | cut -f1) MB of $YIELD_MODEL when the first ask went"
+  fi
   for i in $(seq 1 "${REPEAT:-3}"); do
     [ "$i" -gt 1 ] && sleep "${REPEAT_GAP:-0}"
     # The last reply of a FETCH_DRAFTER run is the one that must guess with it: wait (up to
@@ -2748,6 +2777,16 @@ sys.stdout.write(users[-1] if users else sys.argv[1])' "$PROMPT" > "$OUT/prompt.
   # bar — llama-3.2-3b on this prompt reads 1.30 tokens/round, all 3 of 3 on .218 too.
   echo "repeat: n-gram path taken by $(grep -c 'try_ngram_only_distributed ELIGIBLE' "$BASE/A/node.log") of ${REPEAT:-3} requests (payoff_x100: $(grep -a -o 'payoff_x100=[0-9]*' "$BASE/A/node.log" | tail -1))"
   echo "repeat: streamed replies by peers crossed: $(grep -a 'DSD: streamed checks complete' "$BASE/A/node.log" | grep -o 'peers=[0-9]*' | sort | uniq -c | paste -sd' ')"
+  if [ -n "${YIELD_MODEL:-}" ]; then
+    echo "yield: A holds $(du -sm "$BASE/A/models/$YIELD_MODEL" | cut -f1) MB of $YIELD_MODEL;" \
+      "B held its uploads $(grep -ac 'part uploads held while a reply crosses' "$BASE/B/node.log")x," \
+      "resumed $(grep -ac 'part uploads resumed after a reply crossed' "$BASE/B/node.log")x"
+    grep -a 'segment result received' "$BASE/A/node.log" | grep -a 'is_prefill=false' | grep -o 'link_ms=[0-9]*' \
+      | cut -d= -f2 | python3 -c 'import sys
+l=sorted(int(x) for x in sys.stdin)
+q=lambda p: l[min(len(l)-1, int(len(l)*p))]
+print("yield: A decode rounds %d, link median %d ms, p90 %d ms, max %d ms, total %.1f s" % (len(l), q(.5), q(.9), l[-1], sum(l)/1e3) if l else "yield: no decode rounds")'
+  fi
   if [ -n "${FETCH_DRAFTER:-}" ]; then
     held=$(ls "$BASE/A/models/$FETCH_DRAFTER" | grep -c '^shard_[0-9]*\.bin$')
     want=$(ls "$FSRC" | grep -c '^shard_')

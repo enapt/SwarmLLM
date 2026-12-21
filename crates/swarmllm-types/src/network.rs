@@ -1209,11 +1209,13 @@ pub enum NetworkCommand {
     /// NetworkManager looks up the stored ResponseChannel by `ticket`,
     /// constructs `SwarmResponse::ShardData { data, total_size }`, emits
     /// the reply, and bumps the `shard_bytes_served` atomic for credit
-    /// seeding.
+    /// seeding. `held`: a reply began crossing this computer while the
+    /// answer waited for its share (#642) — it goes busy, without the bytes.
     DeliverShardResponse {
         ticket: uuid::Uuid,
         data: Vec<u8>,
         total_size: u64,
+        held: bool,
     },
     /// #589: ask `target_peer_bytes` (a holder of a part of `model_id`
     /// advertising `features::SERVES_MODEL_HEADER`) for the piece of its

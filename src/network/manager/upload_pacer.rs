@@ -40,10 +40,146 @@
 //! bounded, and asking for more it still has three answers queued, so the link
 //! never runs dry while it asks again.
 
-use std::collections::VecDeque;
+//!
+//! **A reply crossing this computer comes first (#642).** A part upload fills a
+//! home uplink, and a split's decode messages (5-30 KB, a round every 0.2-0.8 s)
+//! queue behind it in the router: measured 2026-12-21, the 27B's rounds through
+//! a card in Australia that was serving this node parts at ~0.8 MB/s computed in
+//! ~40 ms and waited a median 270-330 ms on the link against ~150 ms, 8 of 59
+//! rounds 1.3-3.8 s. Both kinds of traffic can share one QUIC connection, so no
+//! congestion controller can tell them apart; the uploads must step aside here.
+//! [`uploads_yield`] is the one answer, read from when inference last crossed
+//! this computer either way (`InferenceTraffic::quiet_for`, both ends of a split
+//! and every hop): within [`HELD_AFTER_INFERENCE`] a part or header request is
+//! answered BUSY past the floor below (the downloader asks another holder at
+//! once, or this one when the wait ends, keeping its bytes), and an answer
+//! booked earlier is turned BUSY at its release too; within [`SMALL_ANSWERS_AFTER_INFERENCE`] an answer
+//! carries at most [`SMALL_ANSWER_BYTES`], so a reply that starts finds at most
+//! a small answer per downloader already in the router's queue — a sent answer
+//! cannot be recalled, and a whole 8 MiB chunk is ~10 s of a 7 Mbit/s uplink.
+//! A/B `SWARMLLM_PARTS_YIELD=0`.
+//! Prior art: libtorrent's uTP (LEDBAT, a 75 ms delay target) stops sending
+//! against a competing flow and is back within ~1 s, and requests 16 KiB blocks
+//! with ~1-2 s queued; Windows BITS and Delivery Optimization use only idle
+//! bandwidth with a small floor for progress; Steam throttles downloads while
+//! a game streams; TCP-LP holds for 3x the measured delay after an early
+//! congestion signal (libtorrent.org/utp.html, blog.libtorrent.org/?p=54,
+//! learn.microsoft.com BITS "network bandwidth", RFC 6817, linux tcp_lp.c).
+//! Taken: a fast yield at a small grain, a short resume, and a floor — each
+//! downloader still gets a small piece every [`HELD_TRICKLE_PER_NETWORK`], as
+//! LEDBAT keeps two packets and BITS a trickle, since a downloader takes a long
+//! run of busy answers as a failed holder and a sole holder may serve replies
+//! for minutes. Not taken: a delay controller (RFC 6817: it may not yield to a
+//! light flow that builds no queue, and quinn's controller gets no peer
+//! identity to tell flows apart).
+
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::network::helpers::NetGroup;
+
+/// How long after the last inference frame crossed this computer its part and
+/// header uploads are held (#642): longer than the gap between two rounds of a
+/// reply, short enough that the uploads resume within seconds of its end.
+pub(super) const HELD_AFTER_INFERENCE: Duration = Duration::from_secs(3);
+
+/// How long after the last inference frame an answer stays small: a
+/// conversation's next turn, or an agent's, usually comes within it.
+pub(super) const SMALL_ANSWERS_AFTER_INFERENCE: Duration = Duration::from_secs(120);
+
+/// The most one answer carries within [`SMALL_ANSWERS_AFTER_INFERENCE`]: ~0.3 s
+/// of a 7 Mbit/s uplink, so a reply that starts waits that long at most behind
+/// what is already sent. libtorrent asks 16 KiB blocks; a part answer is one
+/// request a round trip, so a larger answer keeps a far downloader's rate.
+pub(super) const SMALL_ANSWER_BYTES: u64 = 256 * 1024;
+
+/// The wait a held answer names: a downloader that has no other holder asks
+/// again then, and a reply of a minute costs it about a dozen busy answers.
+pub(super) const HELD_RETRY: Duration = Duration::from_secs(5);
+
+/// While the uploads are held, each downloader's network still gets one small
+/// answer this often: a bulk flow is slowed, never starved (LEDBAT never
+/// takes its window under two packets, RFC 6817 § 2.4.2). A downloader takes
+/// a run of `MOST_BUSY_ANSWERS` busy answers with no chunk landing as a
+/// failure — ~80 s at [`HELD_RETRY`] — and one chunk from this holder ends
+/// that run for every part it fetches here (#340), so a computer that serves
+/// replies for minutes on end keeps its downloaders (the rig, 2026-12-21: a
+/// hold lasted the whole run).
+pub(super) const HELD_TRICKLE_PER_NETWORK: Duration = Duration::from_secs(20);
+
+/// The least time between two of those answers, whoever asked: ten networks
+/// kept alive at once, at most one piece in the queue at a time.
+pub(super) const HELD_TRICKLE_SPACING: Duration = Duration::from_secs(2);
+
+/// The most one of those answers carries: ~0.13 s of an 8 Mbit/s uplink, the
+/// most a decode round waits behind it — about one round in a hundred with
+/// one downloader.
+pub(super) const HELD_TRICKLE_BYTES: u64 = 128 * 1024;
+
+// A downloader hears from a held holder at least twice before it would count
+// that holder as failing.
+const _: () = assert!(
+    HELD_TRICKLE_PER_NETWORK.as_secs() * 2
+        <= super::shard_transfer::MOST_BUSY_ANSWERS as u64 * HELD_RETRY.as_secs()
+);
+
+/// What this computer's uploads do for the inference crossing its link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Yield {
+    /// No inference crossed lately: uploads as before.
+    None,
+    /// Inference crossed within [`SMALL_ANSWERS_AFTER_INFERENCE`]: small answers.
+    Small,
+    /// Inference crossed within [`HELD_AFTER_INFERENCE`]: no answer goes.
+    Held,
+}
+
+/// What the uploads do, given how long since an inference frame last crossed
+/// this computer's link (`None`: never).
+pub(super) fn yield_after(quiet_for: Option<Duration>) -> Yield {
+    match quiet_for {
+        Some(q) if q < HELD_AFTER_INFERENCE => Yield::Held,
+        Some(q) if q < SMALL_ANSWERS_AFTER_INFERENCE => Yield::Small,
+        _ => Yield::None,
+    }
+}
+
+/// The one answer to "do this computer's uploads step aside for a reply now?"
+/// (#642): read at a request, and again at a booked answer's release
+/// ([`turned_busy_at_release`]).
+pub(super) fn uploads_yield(traffic: &crate::network::bandwidth::InferenceTraffic) -> Yield {
+    if parts_yield_on() {
+        yield_after(traffic.quiet_for())
+    } else {
+        Yield::None
+    }
+}
+
+/// Whether an answer granted at `granted_at` for release at `release` goes
+/// busy instead of its bytes (#642): only one that WAITED for its share, and
+/// only if a reply began crossing this computer meanwhile. One released at
+/// once was judged at its request — a held computer's small answer
+/// ([`HELD_TRICKLE_PER_NETWORK`]) among them, which a second look would turn
+/// busy every time.
+pub(super) fn turned_busy_at_release(
+    granted_at: Instant,
+    release: Instant,
+    traffic: &crate::network::bandwidth::InferenceTraffic,
+) -> bool {
+    release > granted_at && uploads_yield(traffic) == Yield::Held
+}
+
+/// `SWARMLLM_PARTS_YIELD=0|off|false`: uploads never step aside for inference
+/// (before #642), for an A/B inside one binary. Read once.
+fn parts_yield_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("SWARMLLM_PARTS_YIELD").ok().as_deref(),
+            Some("0") | Some("off") | Some("false")
+        )
+    })
+}
 
 /// The longest stretch of the upload limit one answer holds. At the default
 /// 10 Mbps that is 5 MB of an 8 MiB chunk; at 100 Mbps the whole chunk.
@@ -99,14 +235,21 @@ pub(super) fn bytes_to_book(part_len: u64, offset: u64, asked: u64) -> u64 {
 pub(super) enum Grant {
     /// Serve `bytes` (never more than asked) and send them at `release`.
     Serve { bytes: u64, release: Instant },
-    /// The limit is spoken for past [`RELEASED_WITHIN`], or this network
-    /// already holds its share ([`NETWORK_HOLDS_AT_MOST`]; `network_share`):
-    /// answer busy. An answer asked for `retry_after` from now would be
-    /// admitted.
-    Busy {
-        retry_after: Duration,
-        network_share: bool,
-    },
+    /// Answer busy, for `why`. An answer asked for `retry_after` from now
+    /// would be admitted (would be, for [`BusyWhy::Inference`], if the reply has
+    /// ended by then).
+    Busy { retry_after: Duration, why: BusyWhy },
+}
+
+/// Why an answer is busy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BusyWhy {
+    /// The limit is spoken for past [`RELEASED_WITHIN`].
+    Queue,
+    /// This network already holds its share ([`NETWORK_HOLDS_AT_MOST`]).
+    NetworkShare,
+    /// A reply is crossing this computer ([`Yield::Held`], #642).
+    Inference,
 }
 
 /// The one timeline every served part's share of the upload limit is booked on.
@@ -118,6 +261,63 @@ pub(super) struct UploadPacer {
     /// its end, so booking order is release order. At most one per answer
     /// waiting to be sent, and those are bounded by the inbound queue.
     booked: VecDeque<Booked>,
+    /// The hold for a reply in force (#642), said once when it ends
+    /// ([`Self::note_yield`]).
+    held: Option<Hold>,
+}
+
+/// A hold for a reply crossing this computer (#642).
+#[derive(Debug)]
+struct Hold {
+    since: Instant,
+    /// Answers it turned busy.
+    busy_answers: u32,
+    /// Small answers it let through ([`HELD_TRICKLE_PER_NETWORK`]).
+    small_answers: u32,
+    /// When each network last had one; cleared with the hold.
+    small_to: HashMap<Option<NetGroup>, Instant>,
+    /// When anyone last had one.
+    last_small: Option<Instant>,
+}
+
+impl Hold {
+    fn new(since: Instant) -> Self {
+        Self {
+            since,
+            busy_answers: 0,
+            small_answers: 0,
+            small_to: HashMap::new(),
+            last_small: None,
+        }
+    }
+
+    /// Whether `from` may have a small answer now, noting it if so.
+    fn lets_a_small_answer_through(&mut self, now: Instant, from: Option<NetGroup>) -> bool {
+        let spaced = |last: Option<&Instant>, gap: Duration| {
+            last.is_none_or(|t| now.saturating_duration_since(*t) >= gap)
+        };
+        if !spaced(self.last_small.as_ref(), HELD_TRICKLE_SPACING)
+            || !spaced(self.small_to.get(&from), HELD_TRICKLE_PER_NETWORK)
+        {
+            self.busy_answers = self.busy_answers.saturating_add(1);
+            return false;
+        }
+        self.last_small = Some(now);
+        self.small_to.insert(from, now);
+        self.small_answers = self.small_answers.saturating_add(1);
+        true
+    }
+}
+
+/// What changed about the hold for a reply, for the one line each change logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HoldNews {
+    Began,
+    Ended {
+        held_for: Duration,
+        busy_answers: u32,
+        small_answers: u32,
+    },
 }
 
 /// One answer's share of the timeline.
@@ -143,15 +343,43 @@ impl UploadPacer {
     /// Book a share of the limit for an answer asked to carry `asked` bytes,
     /// at `mbps` (read live by the caller; 0 = no limit, served at once), for a
     /// request from the network `from` (`None`: shares not bounded, the A/B
-    /// [`network_share_on`]).
+    /// [`network_share_on`]), while this computer's uploads do `yielding` for
+    /// the inference crossing its link ([`uploads_yield`], #642) — required, so
+    /// no upload path books a share without saying it was asked.
     pub(super) fn reserve(
         &mut self,
         now: Instant,
         asked: u64,
         mbps: u64,
         from: Option<NetGroup>,
+        yielding: Yield,
     ) -> Grant {
-        if mbps == 0 || asked == 0 {
+        if asked == 0 {
+            return Grant::Serve {
+                bytes: 0,
+                release: now,
+            };
+        }
+        let asked = match yielding {
+            Yield::Held => {
+                let hold = self.held.get_or_insert_with(|| Hold::new(now));
+                if hold.lets_a_small_answer_through(now, from) {
+                    // Nothing else is booked while the uploads are held, so
+                    // the piece goes at once, whatever the limit.
+                    return Grant::Serve {
+                        bytes: asked.min(HELD_TRICKLE_BYTES),
+                        release: now,
+                    };
+                }
+                return Grant::Busy {
+                    retry_after: HELD_RETRY,
+                    why: BusyWhy::Inference,
+                };
+            }
+            Yield::Small => asked.min(SMALL_ANSWER_BYTES),
+            Yield::None => asked,
+        };
+        if mbps == 0 {
             return Grant::Serve {
                 bytes: asked,
                 release: now,
@@ -174,7 +402,11 @@ impl UploadPacer {
         if let Some(wait) = queue_waits.max(network_waits) {
             return Grant::Busy {
                 retry_after: wait.max(BUSY_WAIT_LEAST),
-                network_share: network_waits.is_some_and(|w| Some(w) >= queue_waits),
+                why: if network_waits.is_some_and(|w| Some(w) >= queue_waits) {
+                    BusyWhy::NetworkShare
+                } else {
+                    BusyWhy::Queue
+                },
             };
         }
         self.next_free = Some(release);
@@ -184,6 +416,40 @@ impl UploadPacer {
             hold,
         });
         Grant::Serve { bytes, release }
+    }
+
+    /// Note what the uploads do for inference now, and say whether the hold
+    /// for a reply began or ended: once each, for the one line each logs. A
+    /// hold that begins frees the timeline — every share booked before it is
+    /// answered busy at its release ([`uploads_yield`] again), so it must not
+    /// keep the requests after the hold waiting behind bytes never sent.
+    pub(super) fn note_yield(&mut self, now: Instant, yielding: Yield) -> Option<HoldNews> {
+        match (yielding, self.held.is_some()) {
+            (Yield::Held, true) => None,
+            (Yield::Held, false) => {
+                self.held = Some(Hold::new(now));
+                self.booked.clear();
+                self.next_free = None;
+                Some(HoldNews::Began)
+            }
+            (_, true) => self.held.take().map(|hold| HoldNews::Ended {
+                held_for: now.saturating_duration_since(hold.since),
+                busy_answers: hold.busy_answers,
+                small_answers: hold.small_answers,
+            }),
+            (_, false) => None,
+        }
+    }
+
+    /// An answer booked before a hold and turned busy at its release by it
+    /// ([`turned_busy_at_release`]): counted on the hold, as a busy answer at a
+    /// request is.
+    fn count_turned_busy(&mut self, now: Instant) -> Option<HoldNews> {
+        let news = self.note_yield(now, Yield::Held);
+        if let Some(hold) = self.held.as_mut() {
+            hold.busy_answers = hold.busy_answers.saturating_add(1);
+        }
+        news
     }
 
     /// How long until `from` may hold `hold` more of the timeline, if it may
@@ -211,6 +477,44 @@ impl UploadPacer {
     }
 }
 
+impl super::NetworkManager {
+    /// What this computer's uploads do for the inference crossing its link
+    /// now ([`uploads_yield`]), for an upload about to be booked — noted on the
+    /// timeline, a hold's start and end logged once each.
+    pub(super) fn uploads_yield_now(&mut self) -> Yield {
+        let yielding = uploads_yield(&self.shared_state.metrics.inference);
+        let news = self.upload_pacer.note_yield(Instant::now(), yielding);
+        log_hold_news(news);
+        yielding
+    }
+
+    /// An answer booked before a hold, turned busy at its release by the hold
+    /// (#642): counted on the hold, as a busy answer at a request is.
+    pub(super) fn note_answer_held_at_release(&mut self) {
+        let news = self.upload_pacer.count_turned_busy(Instant::now());
+        log_hold_news(news);
+    }
+}
+
+fn log_hold_news(news: Option<HoldNews>) {
+    match news {
+        Some(HoldNews::Began) => {
+            tracing::info!("DIAG: part uploads held while a reply crosses this computer (#642)")
+        }
+        Some(HoldNews::Ended {
+            held_for,
+            busy_answers,
+            small_answers,
+        }) => tracing::info!(
+            held_ms = held_for.as_millis() as u64,
+            busy_answers,
+            small_answers,
+            "DIAG: part uploads resumed after a reply crossed this computer (#642)"
+        ),
+        None => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,9 +536,9 @@ mod tests {
     fn parts_served_at_once_share_one_limit() {
         let mut pacer = UploadPacer::default();
         let now = Instant::now();
-        let (b1, r1) = served(pacer.reserve(now, CHUNK, 10, None));
-        let (b2, r2) = served(pacer.reserve(now, CHUNK, 10, None));
-        let (b3, r3) = served(pacer.reserve(now, CHUNK, 10, None));
+        let (b1, r1) = served(pacer.reserve(now, CHUNK, 10, None, Yield::None));
+        let (b2, r2) = served(pacer.reserve(now, CHUNK, 10, None, Yield::None));
+        let (b3, r3) = served(pacer.reserve(now, CHUNK, 10, None, Yield::None));
         // 10 Mbps = 1.25 MB/s: an answer holds 4 s, 5 MB of the 8 MiB asked.
         assert_eq!(b1, 5_000_000);
         assert_eq!((b2, b3), (b1, b1));
@@ -255,22 +559,19 @@ mod tests {
         let mut pacer = UploadPacer::default();
         let now = Instant::now();
         for _ in 0..5 {
-            served(pacer.reserve(now, CHUNK, 10, None)); // releases at 4, 8, … 20 s
+            served(pacer.reserve(now, CHUNK, 10, None, Yield::None)); // releases at 4, 8, … 20 s
         }
-        match pacer.reserve(now, CHUNK, 10, None) {
-            Grant::Busy {
-                retry_after,
-                network_share,
-            } => {
+        match pacer.reserve(now, CHUNK, 10, None, Yield::None) {
+            Grant::Busy { retry_after, why } => {
                 assert_eq!(retry_after, Duration::from_secs(4), "24 s − 20 s");
-                assert!(!network_share);
+                assert_eq!(why, BusyWhy::Queue);
             }
             g => panic!("expected busy, got {g:?}"),
         }
         // Nothing was booked by the refusal: once the queue has drained by
         // the wait it named, the same request is served.
         let later = now + Duration::from_secs(4);
-        let (_, release) = served(pacer.reserve(later, CHUNK, 10, None));
+        let (_, release) = served(pacer.reserve(later, CHUNK, 10, None, Yield::None));
         assert_eq!(release.duration_since(now), Duration::from_secs(24));
         assert!(RELEASED_WITHIN < Duration::from_secs(super::super::SHARD_STALL_SECS));
     }
@@ -293,12 +594,12 @@ mod tests {
         // network fill the 20 s window; the other network is turned away.
         let mut pacer = UploadPacer::default();
         for _ in 0..5 {
-            served(pacer.reserve(now, CHUNK, 10, None));
+            served(pacer.reserve(now, CHUNK, 10, None, Yield::None));
         }
         assert!(matches!(
-            pacer.reserve(now, CHUNK, 10, Some(other)),
+            pacer.reserve(now, CHUNK, 10, Some(other), Yield::None),
             Grant::Busy {
-                network_share: false,
+                why: BusyWhy::Queue,
                 ..
             }
         ));
@@ -306,28 +607,25 @@ mod tests {
         // Bounded: three 4 s answers are 12 s; a fourth would be 16 s.
         let mut pacer = UploadPacer::default();
         for _ in 0..3 {
-            served(pacer.reserve(now, CHUNK, 10, Some(greedy)));
+            served(pacer.reserve(now, CHUNK, 10, Some(greedy), Yield::None));
         }
-        match pacer.reserve(now, CHUNK, 10, Some(greedy)) {
-            Grant::Busy {
-                retry_after,
-                network_share,
-            } => {
+        match pacer.reserve(now, CHUNK, 10, Some(greedy), Yield::None) {
+            Grant::Busy { retry_after, why } => {
                 assert_eq!(
                     retry_after,
                     Duration::from_secs(4),
                     "when its first share ends"
                 );
-                assert!(network_share);
+                assert_eq!(why, BusyWhy::NetworkShare);
             }
             g => panic!("expected busy, got {g:?}"),
         }
         // The other network is served, after what is already booked.
-        let (_, release) = served(pacer.reserve(now, CHUNK, 10, Some(other)));
+        let (_, release) = served(pacer.reserve(now, CHUNK, 10, Some(other), Yield::None));
         assert_eq!(release.duration_since(now), Duration::from_secs(16));
         // At the wait it was named, the greedy network is served again.
         let later = now + Duration::from_secs(4);
-        let (_, release) = served(pacer.reserve(later, CHUNK, 10, Some(greedy)));
+        let (_, release) = served(pacer.reserve(later, CHUNK, 10, Some(greedy), Yield::None));
         assert_eq!(release.duration_since(now), Duration::from_secs(20));
         assert_eq!(NETWORK_HOLDS_AT_MOST, Duration::from_secs(12));
     }
@@ -346,7 +644,7 @@ mod tests {
         let mut asks: Vec<Instant> = vec![now; crate::config::DEFAULT_MAX_CONCURRENT_DOWNLOADS];
         for _ in 0..12 {
             for at in asks.iter_mut() {
-                match pacer.reserve(*at, CHUNK, 10, Some(alone)) {
+                match pacer.reserve(*at, CHUNK, 10, Some(alone), Yield::None) {
                     Grant::Serve { release, .. } => *at = release,
                     g => panic!("a part at the default concurrency was answered {g:?}"),
                 }
@@ -366,7 +664,7 @@ mod tests {
         let mut at = now;
         // Three parts at once, each asking again the moment it may.
         while releases.len() < 12 {
-            match pacer.reserve(at, CHUNK, 10, Some(alone)) {
+            match pacer.reserve(at, CHUNK, 10, Some(alone), Yield::None) {
                 Grant::Serve { release, .. } => releases.push(release),
                 Grant::Busy { retry_after, .. } => at += retry_after,
             }
@@ -390,16 +688,21 @@ mod tests {
         assert_eq!(bytes_to_book(part_len, part_len, CHUNK), 0);
         for _ in 0..50 {
             let asked = bytes_to_book(part_len, u64::MAX, CHUNK);
-            served(pacer.reserve(now, asked, 10, None));
+            served(pacer.reserve(now, asked, 10, None, Yield::None));
         }
-        let (bytes, release) =
-            served(pacer.reserve(now, bytes_to_book(part_len, 0, CHUNK), 10, None));
+        let (bytes, release) = served(pacer.reserve(
+            now,
+            bytes_to_book(part_len, 0, CHUNK),
+            10,
+            None,
+            Yield::None,
+        ));
         assert_eq!(bytes, 5_000_000, "a real request still gets its full share");
         assert_eq!(release.duration_since(now), Duration::from_secs(4));
         // An answer of no bytes goes at once, behind no share — so it does not
         // wait in the inbound queue either.
         assert_eq!(
-            pacer.reserve(now, 0, 10, None),
+            pacer.reserve(now, 0, 10, None, Yield::None),
             Grant::Serve {
                 bytes: 0,
                 release: now
@@ -417,26 +720,203 @@ mod tests {
     #[test]
     fn an_answer_is_cut_only_by_a_low_limit() {
         let now = Instant::now();
-        let (bytes, release) = served(UploadPacer::default().reserve(now, CHUNK, 100, None));
+        let (bytes, release) =
+            served(UploadPacer::default().reserve(now, CHUNK, 100, None, Yield::None));
         assert_eq!(bytes, CHUNK, "50 MB a share at 100 Mbps: the chunk whole");
         assert!(release.duration_since(now) < Duration::from_secs(1));
         assert_eq!(
-            UploadPacer::default().reserve(now, CHUNK, 0, None),
+            UploadPacer::default().reserve(now, CHUNK, 0, None, Yield::None),
             Grant::Serve {
                 bytes: CHUNK,
                 release: now
             }
         );
-        let (bytes, release) = served(UploadPacer::default().reserve(now, CHUNK, 1, None));
+        let (bytes, release) =
+            served(UploadPacer::default().reserve(now, CHUNK, 1, None, Yield::None));
         assert_eq!(bytes, 500_000, "4 s at 1 Mbps");
         assert_eq!(release.duration_since(now), Duration::from_secs(4));
         // A share that ended in the past does not hold the next one back.
         let mut pacer = UploadPacer::default();
-        served(pacer.reserve(now, CHUNK, 10, None));
-        let (_, release) = served(pacer.reserve(now + Duration::from_secs(60), CHUNK, 10, None));
+        served(pacer.reserve(now, CHUNK, 10, None, Yield::None));
+        let (_, release) =
+            served(pacer.reserve(now + Duration::from_secs(60), CHUNK, 10, None, Yield::None));
         assert_eq!(
             release.duration_since(now + Duration::from_secs(60)),
             Duration::from_secs(4)
+        );
+    }
+
+    /// The window a reply holds the uploads for, and the longer one it keeps
+    /// their answers small for; nothing before the first inference frame.
+    #[test]
+    fn a_reply_holds_the_uploads_then_keeps_them_small_then_lets_them_go() {
+        let s = Duration::from_secs;
+        assert_eq!(yield_after(None), Yield::None, "no inference yet");
+        assert_eq!(yield_after(Some(Duration::ZERO)), Yield::Held);
+        assert_eq!(yield_after(Some(Duration::from_millis(2_999))), Yield::Held);
+        assert_eq!(yield_after(Some(HELD_AFTER_INFERENCE)), Yield::Small);
+        assert_eq!(yield_after(Some(s(119))), Yield::Small);
+        assert_eq!(
+            yield_after(Some(SMALL_ANSWERS_AFTER_INFERENCE)),
+            Yield::None
+        );
+        // A conversation's rounds come every 0.2-0.8 s, so the hold spans them.
+        assert!(HELD_AFTER_INFERENCE > s(1));
+    }
+
+    /// The defect (#642): a computer serving a split's rounds kept sending
+    /// parts at full speed, and the rounds queued behind them in its uplink.
+    /// A frame that just crossed holds every answer past a downloader's one
+    /// small piece — at no limit too, where nothing else would wait — and an
+    /// empty answer still goes.
+    #[test]
+    fn a_reply_crossing_this_computer_turns_a_part_request_busy() {
+        let traffic = crate::network::bandwidth::InferenceTraffic::default();
+        assert_eq!(yield_after(traffic.quiet_for()), Yield::None);
+        traffic.record_in(5_460);
+        let yielding = yield_after(traffic.quiet_for());
+        assert_eq!(yielding, Yield::Held, "a result just arrived");
+        let now = Instant::now();
+        for mbps in [0, 10, 100] {
+            let mut pacer = UploadPacer::default();
+            assert_eq!(
+                pacer.reserve(now, CHUNK, mbps, None, yielding),
+                Grant::Serve {
+                    bytes: HELD_TRICKLE_BYTES,
+                    release: now
+                },
+                "the floor's piece, at {mbps} Mbps"
+            );
+            for _ in 0..3 {
+                assert_eq!(
+                    pacer.reserve(now, CHUNK, mbps, None, yielding),
+                    Grant::Busy {
+                        retry_after: HELD_RETRY,
+                        why: BusyWhy::Inference
+                    },
+                    "at {mbps} Mbps"
+                );
+            }
+        }
+        assert_eq!(
+            UploadPacer::default().reserve(now, 0, 10, None, yielding),
+            Grant::Serve {
+                bytes: 0,
+                release: now
+            },
+            "an answer of no bytes holds nothing"
+        );
+    }
+
+    /// After a reply, an answer carries a small piece, at any limit: a reply
+    /// that starts then waits behind that much at most, not a whole chunk.
+    #[test]
+    fn after_a_reply_an_answer_carries_a_small_piece() {
+        let now = Instant::now();
+        assert_eq!(
+            UploadPacer::default().reserve(now, CHUNK, 0, None, Yield::Small),
+            Grant::Serve {
+                bytes: SMALL_ANSWER_BYTES,
+                release: now
+            }
+        );
+        let (bytes, release) =
+            served(UploadPacer::default().reserve(now, CHUNK, 10, None, Yield::Small));
+        assert_eq!(bytes, SMALL_ANSWER_BYTES);
+        assert!(
+            release.duration_since(now) < Duration::from_millis(250),
+            "its share, not 4 s"
+        );
+        let (bytes, _) = served(UploadPacer::default().reserve(now, 4_096, 10, None, Yield::Small));
+        assert_eq!(bytes, 4_096, "never more than asked");
+    }
+
+    /// A hold that begins frees the timeline, so the requests after it are not
+    /// queued behind answers it turned busy; it ends once, with its count.
+    #[test]
+    fn a_hold_frees_the_timeline_and_is_said_once_each_way() {
+        let now = Instant::now();
+        let mut pacer = UploadPacer::default();
+        for _ in 0..4 {
+            served(pacer.reserve(now, CHUNK, 10, None, Yield::None)); // up to 16 s out
+        }
+        assert_eq!(pacer.note_yield(now, Yield::Held), Some(HoldNews::Began));
+        assert_eq!(pacer.note_yield(now, Yield::Held), None, "said once");
+        assert_eq!(pacer.note_yield(now, Yield::Held), None);
+        served(pacer.reserve(now, CHUNK, 10, None, Yield::Held)); // the floor's piece
+        for _ in 0..2 {
+            assert!(matches!(
+                pacer.reserve(now, CHUNK, 10, None, Yield::Held),
+                Grant::Busy { .. }
+            ));
+        }
+        assert_eq!(pacer.count_turned_busy(now), None);
+        let later = now + Duration::from_secs(5);
+        assert_eq!(
+            pacer.note_yield(later, Yield::Small),
+            Some(HoldNews::Ended {
+                held_for: Duration::from_secs(5),
+                busy_answers: 3,
+                small_answers: 1
+            })
+        );
+        assert_eq!(pacer.note_yield(later, Yield::None), None, "said once");
+        let (_, release) = served(pacer.reserve(later, CHUNK, 10, None, Yield::None));
+        assert_eq!(
+            release.duration_since(later),
+            Duration::from_secs(4),
+            "not behind the 16 s booked before the hold"
+        );
+    }
+
+    /// A hold that lasts minutes — a computer serving replies back to back,
+    /// as the rig's did (2026-12-21) — must not starve its downloaders into
+    /// failing it: each network gets one small piece every
+    /// HELD_TRICKLE_PER_NETWORK, never two pieces within HELD_TRICKLE_SPACING.
+    #[test]
+    fn a_long_hold_still_sends_each_downloader_a_small_piece() {
+        let a = Some(NetGroup::UNADDRESSED);
+        let b = None;
+        let t0 = Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let mut pacer = UploadPacer::default();
+        assert_eq!(pacer.note_yield(t0, Yield::Held), Some(HoldNews::Began));
+        let piece =
+            |g: Grant| matches!(g, Grant::Serve { bytes, .. } if bytes == HELD_TRICKLE_BYTES);
+        assert!(piece(pacer.reserve(at(0), CHUNK, 10, a, Yield::Held)));
+        assert!(
+            !piece(pacer.reserve(at(1), CHUNK, 10, b, Yield::Held)),
+            "spaced from the last piece"
+        );
+        assert!(piece(pacer.reserve(at(2), CHUNK, 10, b, Yield::Held)));
+        let mut pieces_to_a = 0;
+        for secs in (5..=80).step_by(5) {
+            if piece(pacer.reserve(at(secs), CHUNK, 10, a, Yield::Held)) {
+                pieces_to_a += 1;
+            }
+        }
+        assert_eq!(pieces_to_a, 4, "at 20, 40, 60 and 80 s");
+        assert!(
+            HELD_TRICKLE_PER_NETWORK.as_secs() * 2
+                <= u64::from(super::super::shard_transfer::MOST_BUSY_ANSWERS)
+                    * HELD_RETRY.as_secs(),
+            "a downloader hears twice before it would count this holder as failing"
+        );
+        assert!(!turned_busy_at_release(
+            at(80),
+            at(80),
+            &crate::network::bandwidth::InferenceTraffic::default()
+        ));
+        let traffic = crate::network::bandwidth::InferenceTraffic::default();
+        traffic.record_out(5_460);
+        let now = Instant::now();
+        assert!(
+            !turned_busy_at_release(now, now, &traffic),
+            "a piece released at once was judged at its request"
+        );
+        assert!(
+            turned_busy_at_release(now, now + Duration::from_secs(1), &traffic),
+            "one that waited for its share is judged again"
         );
     }
 }

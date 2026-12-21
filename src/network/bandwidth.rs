@@ -273,19 +273,52 @@ pub struct GossipMeter {
 /// — counting them twice would make the split stop adding up — and
 /// `RelayedTensor`, which is somebody else's inference passing through and is
 /// already reported as `relay_bytes_forwarded`.
+///
+/// It also says WHEN inference last crossed this computer's link, either way
+/// ([`Self::quiet_for`]): the one answer to "is a reply crossing the link right
+/// now?", read by the part uploads that yield to it (#642,
+/// `network::manager::upload_pacer::uploads_yield`). Stamped here, beside the
+/// count, so the coordinator and every serving hop read the same frames.
+/// Prior art: libtorrent's uTP and Windows BITS yield bulk transfers to
+/// foreground traffic; see `upload_pacer` for what was taken.
 #[derive(Debug, Default)]
 pub struct InferenceTraffic {
     out: AtomicU64,
     inbound: AtomicU64,
+    /// Milliseconds from [`traffic_epoch`] to the last inference frame, plus
+    /// one; 0 = none yet.
+    last_frame_ms: AtomicU64,
+}
+
+/// The instant `InferenceTraffic::last_frame_ms` counts from: monotonic, and
+/// the same for every meter in the process.
+fn traffic_epoch() -> std::time::Instant {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(std::time::Instant::now)
 }
 
 impl InferenceTraffic {
     pub fn record_out(&self, bytes: u64) {
         self.out.fetch_add(bytes, Ordering::Relaxed);
+        self.stamp();
     }
 
     pub fn record_in(&self, bytes: u64) {
         self.inbound.fetch_add(bytes, Ordering::Relaxed);
+        self.stamp();
+    }
+
+    fn stamp(&self) {
+        let ms = traffic_epoch().elapsed().as_millis() as u64 + 1;
+        self.last_frame_ms.fetch_max(ms, Ordering::Relaxed);
+    }
+
+    /// How long since an inference frame last crossed this computer's link,
+    /// either way; `None` before the first.
+    pub fn quiet_for(&self) -> Option<std::time::Duration> {
+        let at = self.last_frame_ms.load(Ordering::Relaxed).checked_sub(1)?;
+        let now = traffic_epoch().elapsed().as_millis() as u64;
+        Some(std::time::Duration::from_millis(now.saturating_sub(at)))
     }
 
     /// `(sent, received)`. Zero genuinely means zero — unlike the transport and

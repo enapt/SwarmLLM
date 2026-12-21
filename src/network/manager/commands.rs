@@ -403,8 +403,9 @@ impl NetworkManager {
                 ticket,
                 data,
                 total_size,
+                held,
             } => {
-                let Some((stored_at, channel)) = self.pending_shard_responses.remove(&ticket)
+                let Some((stored_at, peer, channel)) = self.pending_shard_responses.remove(&ticket)
                 else {
                     tracing::debug!(
                         %ticket,
@@ -412,6 +413,13 @@ impl NetworkManager {
                     );
                     return;
                 };
+                if held {
+                    // A reply began crossing this computer while the answer
+                    // waited for its share (#642): busy, as at a request.
+                    self.note_answer_held_at_release();
+                    self.answer_part_request_busy(channel, &peer, super::upload_pacer::HELD_RETRY);
+                    return;
+                }
                 let bytes_served = data.len() as u64;
                 let age_ms = stored_at.elapsed().as_millis();
                 let resp =

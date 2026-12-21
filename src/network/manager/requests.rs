@@ -380,26 +380,28 @@ impl NetworkManager {
                 });
                 let (prepared, release) = match self.prepare_shard_read(&shard_req) {
                     Some((path, offset, asked, model_id, shard_index)) => {
+                        // A reply crossing this computer comes first (#642).
+                        let yielding = self.uploads_yield_now();
                         match self.upload_pacer.reserve(
                             std::time::Instant::now(),
                             asked,
                             bw_limit,
                             from,
+                            yielding,
                         ) {
                             super::upload_pacer::Grant::Serve { bytes, release } => {
                                 (Some((path, offset, bytes, model_id, shard_index)), release)
                             }
-                            super::upload_pacer::Grant::Busy {
-                                retry_after,
-                                network_share,
-                            } => {
+                            super::upload_pacer::Grant::Busy { retry_after, why } => {
                                 tracing::debug!(
                                     %peer,
                                     model = %shard_req.shard_id.model_id,
                                     index = shard_req.shard_id.index,
                                     retry_after_ms = retry_after.as_millis() as u64,
                                     upload_mbps = bw_limit,
-                                    network_share,
+                                    network_share =
+                                        why == super::upload_pacer::BusyWhy::NetworkShare,
+                                    ?why,
                                     "ShardTransfer: the upload limit is spoken for — replying busy"
                                 );
                                 self.answer_part_request_busy(channel, &peer, retry_after);
@@ -409,14 +411,16 @@ impl NetworkManager {
                     }
                     None => (None, std::time::Instant::now()),
                 };
+                let granted_at = std::time::Instant::now();
                 let ticket = uuid::Uuid::new_v4();
                 self.pending_shard_responses
-                    .insert(ticket, (std::time::Instant::now(), channel));
+                    .insert(ticket, (granted_at, peer, channel));
                 let net_tx = self.internal_cmd_tx.clone();
                 // Moved into the task so the count happens where the bytes are,
                 // off the swarm event loop.
                 let shared_for_count = self.shared_state.clone();
                 tokio::spawn(async move {
+                    let mut held = false;
                     let (data, total_size) = match prepared {
                         Some((path, offset, chunk_size, model_id, shard_index)) => {
                             let resp = super::shard_transfer::read_shard_chunk_async(
@@ -430,13 +434,21 @@ impl NetworkManager {
                             // Sent when its share of the upload limit ends
                             // (booked above; at once with no limit); a failed
                             // read is answered at once. Only part serving is
-                            // paced, never a tensor forward.
+                            // paced, never a tensor forward — and a reply that
+                            // began crossing this computer while the answer
+                            // waited turns it busy (#642).
                             if matches!(&resp, SwarmResponse::ShardData(sr) if !sr.data.is_empty())
                             {
                                 tokio::time::sleep_until(tokio::time::Instant::from_std(release))
                                     .await;
+                                held = super::upload_pacer::turned_busy_at_release(
+                                    granted_at,
+                                    release,
+                                    &shared_for_count.metrics.inference,
+                                );
                             }
                             match resp {
+                                SwarmResponse::ShardData(_) if held => (Vec::new(), 0),
                                 SwarmResponse::ShardData(sr) => {
                                     // Counted HERE, beside the throttle, so the
                                     // figure and the cap can never describe
@@ -466,6 +478,7 @@ impl NetworkManager {
                         ticket,
                         data,
                         total_size,
+                        held,
                     };
                     if net_tx.send(cmd).await.is_err() {
                         tracing::debug!(

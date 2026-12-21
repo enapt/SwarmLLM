@@ -8531,6 +8531,59 @@ released at 4/8/12 s — 1.25 MB/s together; red with per-request booking, as is
 `shard_transfer::tests::a_busy_holder_is_passed_over_and_the_first_free_one_is_waited_for`; the
 types crate's `only_a_busy_answer_reads_as_busy_and_it_carries_its_wait`.
 
+## A reply crossing this computer holds the part uploads (2026-12-21, FUTURE_WORK #642)
+
+**The rule.** `upload_pacer::uploads_yield` is the one answer to "may a part or header go out now?", and
+`UploadPacer::reserve` takes it as a REQUIRED argument. It reads `InferenceTraffic`, which the codec stamps on
+every inference frame (tensor payloads, tokens, hand-offs; parts, relayed bodies, prefix fetches and headers
+are left out). For `HELD_AFTER_INFERENCE` (3 s) after the last such frame, a part or header request gets BUSY
+with a 5 s wait (`HELD_RETRY`). An answer that was already waiting for its share when the hold began goes busy
+at release without its bytes: `DeliverShardResponse::held`, `HeaderAnswer::Busy`. For
+`SMALL_ANSWERS_AFTER_INFERENCE` (120 s) after that, an answer carries at most `SMALL_ANSWER_BYTES` (256 KiB,
+~0.26 s of queue at 8 Mbit/s). So the first round of a resumed conversation finds at most one small piece ahead
+of it. A hold clears the timeline, because a held answer's booked slot would otherwise delay the resume. It is
+logged once each way: `DIAG: part uploads held while a reply crosses this computer (#642)` and `… resumed …`,
+with `held_ms`, `busy_answers` and `small_answers`. A/B: `SWARMLLM_PARTS_YIELD=0`.
+
+**A hold has a floor.** Each downloader's network still gets one `HELD_TRICKLE_BYTES` (128 KiB) piece every
+`HELD_TRICKLE_PER_NETWORK` (20 s), and no two pieces go within `HELD_TRICKLE_SPACING` (2 s) of each other. A
+downloader counts a run of `MOST_BUSY_ANSWERS` (16) busy answers with no chunk landing as a failing holder, about
+80 s at `HELD_RETRY`. One chunk from the holder ends that run for every part the downloader fetches there (#340).
+A compile-time assert ties the two figures together. The first rig run had no floor, and its holder stayed held
+for the whole run: the fetch made 26-40 MB against 369 MB unheld. A check with four 400-token replies back to back
+held the holder for 3.5 min. Without the floor, two of the downloader's transfers took "every holder stayed busy"
+~80 s into the hold. With it they took ~3 pieces a minute and never that path, and the decode rounds did not change:
+p90 215 ms both ways, max 344 ms against 425, 165.3 s of link against 165.1. Prior art: LEDBAT never takes its window below two packets (RFC 6817 § 2.4.2), so
+a bulk flow is slowed but never starved. Only an answer that WAITED for its share is judged again at its release
+(`turned_busy_at_release`, used by both upload paths). A second look at a piece released at once would turn
+every floor piece busy.
+
+**Why.** On 2026-12-21 the 27B split TH → AU → TH decoded at 4.4-5.1 tok/s instead of .356's 13.8-18.4. The
+Australian card computed each round in ~40 ms and the link took the rest: one turn had 59 rounds, a link median
+of 271 ms, and 8 rounds of 1.3-3.8 s. This node was fetching a Qwen3.5-9B part from that same computer at
+0.8-0.9 MB/s, and the part filled its home uplink. Once the part had landed, the same turn decoded in 27.8 s
+instead of 48.0, with a link median of 183 ms and no round over 1 s. The downloader already handles BUSY (#335):
+it keeps its bytes, asks another holder, or waits ≤ 20 s. So holding costs a fetch some time and never a byte.
+
+**Prior art.** libtorrent's uTP (LEDBAT, RFC 6817) backs bulk transfers off at ~75-100 ms of added queue delay.
+Windows BITS and Delivery Optimization move bulk transfers only on otherwise idle bandwidth. Steam throttles its
+downloads while a game streams. TCP-LP yields at a smaller delay than LEDBAT. Taken: yield fast (the next
+request), keep a small grain afterwards (uTP keeps ~1-2 s of 16 KiB blocks queued) and resume shortly after.
+Not taken: a delay controller, because the queue sits in the far end's home router and quinn's
+`ControllerFactory::build` gets no peer identity; and BITS's trickle floor, which is a residual.
+
+**What a change must keep.** The yield is judged when the request arrives AND again when its share comes due,
+since an answer can wait up to `ANSWER_HOLDS_AT_MOST` (4 s), longer than a hold. A held answer counts no
+`shard_bytes_out`. A downloader without `features::SHARD_BUSY` gets the empty answer, as with the metered hold
+(#277).
+
+**Tests.** `upload_pacer::tests::a_reply_crossing_this_computer_turns_a_part_request_busy` (red with the
+`Yield::Held` arm serving), `a_reply_holds_the_uploads_then_keeps_them_small_then_lets_them_go`,
+`after_a_reply_an_answer_carries_a_small_piece`, `a_hold_frees_the_timeline_and_is_said_once_each_way`,
+`a_long_hold_still_sends_each_downloader_a_small_piece`. Rig:
+`split_rig.sh repeat` with `YIELD_MODEL=<model B holds whole>`. A fetches it from B across the shaped link while
+the asks run, and the run prints B's hold lines and A's decode-round link figures.
+
 ## A part is asked of the holder with the most upload to spare for it (2026-11-29, FUTURE_WORK #517)
 
 **What it replaced.** `SharedState::select_best_allowed_peer` ranked a part's holders LAN first,
