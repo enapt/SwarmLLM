@@ -842,6 +842,9 @@ impl NetworkManager {
                         external_addr: addr,
                     } => {
                         self.upnp_watch.note_mapped();
+                        // The router vouches for it: the one source besides the
+                        // owner's config a round trip may be read against (#656).
+                        self.vouched_addresses.vouch(addr.clone());
                         // The UPnP behaviour has already confirmed this address
                         // with the swarm (ExternalAddrConfirmed), which our
                         // handler above catches. Refresh explicitly too so the
@@ -880,6 +883,7 @@ impl NetworkManager {
                         ..
                     } => {
                         self.upnp_watch.note_expired();
+                        self.vouched_addresses.withdraw(&addr);
                         tracing::warn!(%addr, "UPnP external address mapping expired");
                         self.refresh_listen_multiaddrs();
                     }

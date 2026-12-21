@@ -2209,6 +2209,42 @@ inspects the statements that COMPUTE the decision (`let addr_is_lan =` /
 mDNS `Expired`), so a single spurious sub-5 ms RTT sample latches LAN for the
 life of the process. No longer attacker-controlled, but worth revisiting.
 
+**A round trip says LAN only behind this node's own router (2026-12-21, #656).**
+The measured round trip was a boundary drawn by DISTANCE: a computer across the
+city on the same provider answers in 1-2 ms too, and private mode would have
+sent it this owner's prompts. Now `network::manager::exchange_says_lan` also
+needs the peer's connection to run DIRECTLY to one of this node's own public
+IPv4 addresses that the owner (`network.external_addresses`) or the router (a
+UPnP mapping, withdrawn when it expires) VOUCHES for, exactly: the household's
+other computer reached back through the household's router (hairpin NAT), the one
+case the round trip served. The live node is a WSL2 computer whose LAN
+neighbour, the Proxmox node at 192.168.1.200, is reached at the household's
+UPnP-mapped 171.97.115.199 at 1-2 ms, and no other input sees it.
+`network::manager::VouchedAddresses` is a type of its own so
+`Swarm::external_addresses` cannot be handed to the rule. The security review
+of the first draft (2026-12-21, which read `Swarm::external_addresses`, IPv6 by
+/64) found three ways back in, each closed before it shipped:
+(1) an AutoNAT v2 confirmation is the word of whichever peer served the probe:
+libp2p-autonat 0.15's client accepts the dial-back nonce on any inbound
+connection and confirms on the server's OK, so a nearby attacker answering its
+own probe gets its address confirmed as ours (`v2/client/behaviour.rs`
+170-186, 224-239). (2) A relay reservation confirms a `/p2p-circuit` address
+whose first IP is the RELAY's, so the anchor, and any peer dialled through it,
+matched; both sides must be direct transports (`relay::addr_is_direct_transport`).
+(3) An IPv6 /64 is one link, but hosting providers and bridged access networks
+share one among strangers; IPv6 is left to mDNS. A router whose WAN address is a
+provider's shared one (carrier-grade NAT, `100.64.0.0/10`) maps nothing a
+hairpinned peer arrives from, so it fails closed. Prior art: Plex counts a
+connection from the server's own public address as local ("Treat WAN IP As LAN
+Bandwidth"); Syncthing decides LAN by the address alone (private ranges, its
+interfaces' networks), never by latency. No switch restores the round trip
+alone: it would only widen a privacy boundary. The latch above stands, but only
+a same-router reading can set it now. Test
+`a_short_round_trip_says_lan_only_behind_this_nodes_own_router` (red under the
+round trip alone, and red without the direct-transport filter).
+Pre-existing and left: a forged AutoNAT confirmation still flips Kademlia to
+server mode and `publicly_reachable` (`events.rs` `ExternalAddrConfirmed`).
+
 
 ---
 

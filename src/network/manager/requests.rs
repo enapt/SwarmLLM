@@ -707,6 +707,11 @@ impl NetworkManager {
                         // holding a Ref across another DashMap mutating call is the gotcha #10
                         // pattern that has bitten us before.
                         let node_id = self.peer_to_node.get(&peer).map(|r| r.clone());
+                        // A LAN's round trip says LAN only for a peer reached at
+                        // one of this node's own vouched public addresses (#656).
+                        let says_lan = self.peer_remote_addrs.get(&peer).is_some_and(|remote| {
+                            super::exchange_says_lan(rtt_ms, &remote.addr, &self.vouched_addresses)
+                        });
                         if let Some(node_id) = node_id {
                             if let Some(mut peer_info) =
                                 self.shared_state.peer_registry.get_mut(&node_id)
@@ -714,8 +719,9 @@ impl NetworkManager {
                                 peer_info.latency_ms = Some(rtt_ms);
                                 // Auto-detect a LAN peer from a short PHYSICAL round
                                 // trip — the sample times a whole exchange, which is
-                                // one or two round trips depending on negotiation.
-                                if super::exchange_says_lan(rtt_ms) && !peer_info.is_lan_peer {
+                                // one or two round trips depending on negotiation —
+                                // behind this node's own router.
+                                if says_lan && !peer_info.is_lan_peer {
                                     peer_info.is_lan_peer = true;
                                     drop(peer_info);
                                     let count = self

@@ -144,10 +144,81 @@ fn physical_rtt_ms_under(mode: libp2p::core::upgrade::Version, exchange_ms: f32)
 /// was written, now stated as the distance it always meant.
 pub(crate) const LAN_PHYSICAL_RTT_MS: f32 = 2.5;
 
-/// Does an exchange sample put this peer on our LAN? Through
-/// [`physical_rtt_ms`], so the boundary is a distance whatever the negotiation.
-pub(crate) fn exchange_says_lan(exchange_ms: u32) -> bool {
+/// Does an exchange sample put this peer on our LAN? Only a peer reached at
+/// one of THIS node's own public addresses — behind the same router, its
+/// connection looped back through it (hairpin NAT) — and only a LAN's round
+/// trip away ([`physical_rtt_ms`], so the boundary is a distance whatever the
+/// negotiation). `remote` is the connection's own remote address; `ours` the
+/// public addresses the owner or the router vouches for
+/// (`NetworkManager::vouched_addresses`), never an AutoNAT confirmation.
+///
+/// #656: the round trip alone was the rule, and `is_lan_peer` admits a peer
+/// to private mode (`pool::scope::allowed_node_set`, `private_mode_allow_lan`
+/// on by default). A computer across the city on the same provider is under
+/// 2.5 ms too, so it could receive this owner's private prompts. The round trip
+/// stays as evidence for one case only, the one it serves here: this WSL
+/// node reaches the household's other computer at the household's public
+/// address (the router's UPnP mapping), its private one behind Windows' own
+/// translation. Prior art: Plex's "Treat WAN IP As LAN Bandwidth" counts a
+/// connection from the server's own public address as local; Syncthing's LAN
+/// test reads the address (private ranges, its interfaces' networks), never a
+/// latency.
+///
+/// What the security review (2026-12-21) closed before it shipped: an
+/// AutoNAT v2 confirmation is the word of the peer that served the probe, so a
+/// nearby attacker answering it could have its own address confirmed as ours;
+/// a relay reservation confirms a circuit address whose first IP is the
+/// relay's; and an IPv6 /64 is one link, which hosting providers and bridged
+/// access networks share among strangers. So: owner- or router-vouched
+/// addresses only, direct transports only on both sides
+/// (`relay::addr_is_direct_transport`), IPv4 only, the same address exactly.
+/// A router whose own WAN address is a provider's shared one (carrier-grade
+/// NAT, `100.64.0.0/10`) maps nothing a hairpinned peer arrives from, so it
+/// fails closed.
+pub(crate) fn exchange_says_lan(
+    exchange_ms: u32,
+    remote: &Multiaddr,
+    ours: &VouchedAddresses,
+) -> bool {
     physical_rtt_ms(exchange_ms as f32) < LAN_PHYSICAL_RTT_MS
+        && reached_at_our_address(remote, ours)
+}
+
+/// This node's public addresses the owner (`network.external_addresses`) or
+/// the router (a UPnP mapping) vouches for — the only addresses
+/// [`exchange_says_lan`] reads, a type of its own so `Swarm::external_addresses`
+/// (AutoNAT's confirmations among them, a peer's word) cannot be handed to it.
+#[derive(Debug, Default)]
+pub(crate) struct VouchedAddresses(std::collections::HashSet<Multiaddr>);
+
+impl VouchedAddresses {
+    /// The owner declared it, or the router mapped it.
+    pub(crate) fn vouch(&mut self, addr: Multiaddr) {
+        self.0.insert(addr);
+    }
+
+    /// The router's mapping expired.
+    pub(crate) fn withdraw(&mut self, addr: &Multiaddr) {
+        self.0.remove(addr);
+    }
+}
+
+/// Is `remote` a direct connection to one of `ours`' IPv4 addresses, `ours`
+/// direct too? A circuit, a DNS name or an IPv6 address matches nothing.
+fn reached_at_our_address(remote: &Multiaddr, ours: &VouchedAddresses) -> bool {
+    let ip4_of = |a: &Multiaddr| {
+        if !crate::network::relay::addr_is_direct_transport(a) {
+            return None;
+        }
+        a.iter().find_map(|p| match p {
+            libp2p::multiaddr::Protocol::Ip4(ip) => Some(ip),
+            _ => None,
+        })
+    };
+    let Some(theirs) = ip4_of(remote) else {
+        return false;
+    };
+    ours.0.iter().filter_map(ip4_of).any(|mine| mine == theirs)
 }
 
 fn substream_negotiation_from(v1_switch: Option<&str>) -> libp2p::core::upgrade::Version {
@@ -746,6 +817,12 @@ pub struct NetworkManager {
     /// reaches us from, which keys its share of the relayed-body replay memory
     /// (`NetworkManager::admit_relayed`, #299).
     peer_remote_addrs: HashMap<libp2p::PeerId, PeerRemote>,
+    /// This node's public addresses that the OWNER (`network.external_addresses`)
+    /// or the ROUTER (a UPnP mapping) vouches for — never an AutoNAT
+    /// confirmation, which is the word of whichever peer answered the probe
+    /// (#656, security review 2026-12-21). The address half of
+    /// [`exchange_says_lan`] reads only these.
+    vouched_addresses: VouchedAddresses,
     /// Tracks rr_ping send times per OutboundRequestId for RTT measurement.
     /// When the PEX response arrives, RTT is calculated and stored as `latency_ms`
     /// on the peer's PeerInfo, enabling tensor-parallelism group detection.
@@ -1249,6 +1326,7 @@ impl NetworkManager {
             connection_addrs: HashMap::new(),
             peer_direct_conns: HashMap::new(),
             peer_remote_addrs: HashMap::new(),
+            vouched_addresses: VouchedAddresses::default(),
             ping_sent_times: HashMap::new(),
             shutdown_rx,
             pending_redial: Vec::new(),
@@ -1798,6 +1876,7 @@ impl NetworkManager {
                         maddr.pop();
                     }
                     self.swarm.add_external_address(maddr.clone());
+                    self.vouched_addresses.vouch(maddr.clone());
                     tracing::info!(%maddr, "Declared external address from config (network.external_addresses)");
                 }
                 Err(e) => {
@@ -2939,6 +3018,61 @@ mod tests {
             physical_rtt_ms_under(Version::V1, 412.0),
             physical_rtt_ms_under(Version::V1Lazy, 206.0)
         );
+    }
+
+    /// #656: a LAN's round trip says LAN only for a peer reached at one of
+    /// this node's own vouched public addresses — the household's other
+    /// computer through its own router (this WSL node's Proxmox case,
+    /// 2026-12-21: both at 171.97.115.199, 1-2 ms) — never for a computer
+    /// across the city at 1 ms on another address, which private mode would
+    /// then have sent this owner's prompts to. Never through a relay circuit
+    /// (its first IP is the relay's), never by IPv6 or a DNS name.
+    #[test]
+    fn a_short_round_trip_says_lan_only_behind_this_nodes_own_router() {
+        let a = |s: &str| s.parse::<Multiaddr>().expect("multiaddr");
+        let relay = "/ip4/212.132.104.177/tcp/8810/p2p/12D3KooWD3eckifWpRn9wQpMG9R9hX3sD158z7EqHWmweQAJU5SA";
+        let mut ours = VouchedAddresses::default();
+        for vouched in [
+            a("/ip4/171.97.115.199/udp/47681/quic-v1"),
+            a("/dns4/example.org/tcp/8810"),
+            a("/ip6/2001:db8:1:2::10/udp/8800/quic-v1"),
+            a(&format!("{relay}/p2p-circuit")),
+        ] {
+            ours.vouch(vouched);
+        }
+        let home = a("/ip4/171.97.115.199/udp/8800/quic-v1");
+        let across_town = a("/ip4/171.97.40.12/udp/8800/quic-v1");
+        let says = |ms, remote: &Multiaddr| exchange_says_lan(ms, remote, &ours);
+        assert!(says(1, &home), "behind our router, a LAN's round trip away");
+        assert!(
+            !says(1, &across_town),
+            "a LAN's round trip on another address"
+        );
+        assert!(!says(30, &home), "behind our router but far: not a LAN");
+        assert!(
+            !says(1, &a("/ip6/2001:db8:1:2::10/tcp/8810")),
+            "IPv6, even our own address: mDNS answers for an IPv6 network"
+        );
+        assert!(
+            !says(1, &a("/ip4/212.132.104.177/tcp/8810")),
+            "the relay our circuit address names is not behind our router"
+        );
+        assert!(
+            !says(
+                1,
+                &a(&format!(
+                    "{relay}/p2p-circuit/p2p/12D3KooWD3eckifWpRn9wQpMG9R9hX3sD158z7EqHWmweQAJU5SB"
+                ))
+            ),
+            "nor a peer reached through that relay"
+        );
+        assert!(
+            !exchange_says_lan(1, &home, &VouchedAddresses::default()),
+            "no vouched address of ours: nothing"
+        );
+        // A mapping the router let expire vouches no more.
+        ours.withdraw(&a("/ip4/171.97.115.199/udp/47681/quic-v1"));
+        assert!(!exchange_says_lan(1, &home, &ours), "the expired mapping");
     }
 
     /// One peer failing identically every 30s produced **1928 warnings over

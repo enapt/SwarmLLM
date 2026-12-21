@@ -1100,9 +1100,16 @@ to one other holder; one value per model, `coverage::model_value`). The #400 com
 a model pruned to no holder for ROOM leaves no give-back record; (c) an owner's request for a model nobody holds
 counts only here; (d) SCALE: only CONNECTED holders are asked.
 
-**Next:** After the release, read `DIAG: gave back a copy past this computer's storage limit` on Proxmox and US (under
-their limits within a pass) and `DIAG: gave back a spare copy to make room` with fewer than three holders. For (d) at
-a few hundred nodes: a gossiped served-day per model, not a wider "cannot say".
+**Field read 2026-12-21 (Proxmox's journal 12-19 → 12-21, v0.3.353 → .356):** (a) the ceiling fired twice
+(`gave back a copy past this computer's storage limit`, Gemma 4 12B, use rank 0, 12-20 12:56Z) and the node stood
+under its limit by the next pass (disk 79%, pressure 0.90). A spare copy went with two holders only where the use
+rule lets the SECOND cooled copy go for room a wanted part asks (Ornith 9B for the 35B's chain part, 4 times; an origin
+could give it back). On .356 the card plans held still all morning (Proxmox's 35B run `[21,28)`, 27B `[39,47)`). The
+12-19 04:50Z give-back and re-fetch of seven 35B parts within 8 minutes was #631's verdict flap, on .353 before its fix.
+22 room give-backs in two days, ~10 GB, each a spare copy (3-5 holders) toward a model asked for. (a) stands
+confirmed on Proxmox; the US node's journal is out of reach.
+
+**Next:** For (d) at a few hundred nodes: a gossiped served-day per model, not a wider "cannot say".
 
 **Keep:**
 - Windows: quiet 1 day (pressure >= 0.8) / 2 days below, all copies at 7 days; owner fetch lapses after 30 days unused
@@ -5031,8 +5038,20 @@ endpoints. `candle-*` stays on 0.10 deliberately (§ "Decided").
 ### Security, privacy and credits
 
 #### #656 — One round trip under 5 ms marks a peer as on this network for the life of the process, inside private mode
-`P3` · privacy · **OPEN** — 2026-12-21 (filed from `memory/next_up.md`'s constraints, where it waited since 2026-09) ·
+`P3` · privacy · **PARTIAL** — 2026-12-21 (filed from `memory/next_up.md`'s constraints, where it waited since 2026-09);
+the distance rule narrowed the same day (on main, not in a release yet) ·
 evidence: `docs/invariants/network.md` § "LAN membership is decided only from what we observed" ("Still open")
+
+**Built 2026-12-21: a round trip says LAN only behind this node's own router.** `network::manager::exchange_says_lan`
+also needs the peer's connection to run directly to one of this node's public IPv4 addresses that the owner's config or
+the router's UPnP mapping vouches for (`VouchedAddresses`, never `Swarm::external_addresses`). That is the household's
+other computer reached back through its router, the one case the round trip served. Here it is the Proxmox node at
+192.168.1.200, which this WSL node reaches at the household's public address at 1-2 ms. A computer across the city at
+1 ms on another address no longer joins private mode. The security review of the first draft closed three ways back in
+before it shipped: an AutoNAT confirmation (a peer's word), a relay circuit's address (the relay's IP), and IPv6 by /64
+(shared among strangers). Test `a_short_round_trip_says_lan_only_behind_this_nodes_own_router`; evidence
+`docs/invariants/network.md`. **Residual**: the latch (`was_lan ||`), and a forged AutoNAT confirmation still flips
+Kademlia to server mode and `publicly_reachable` (pre-existing, read in the same review).
 
 **Now:** `exchange_says_lan(rtt_ms)` (`network/manager/requests.rs`) sets `is_lan_peer` from one exchange sample, and
 the flag is sticky (`identify.rs`: `was_lan || addr_is_lan`, cleared only by mDNS `Expired`). With
