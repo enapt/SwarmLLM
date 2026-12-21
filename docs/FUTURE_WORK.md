@@ -4844,7 +4844,7 @@ most upload to spare for it".
 **(E) BUILT 2026-12-21: the first question is held, not refused.** The owner's first question usually comes before
 the parts land (~30 s), and was refused "this one shares 0". Now a request refused for that while the parts are on
 their way (auto-manage on, no metered hold, room to fetch a part, a part being written or the node under 90 s old; the
-chat shows "Fetching this computer's first model parts") is held up to 60 s, then
+chat shows "Fetching this computer's first model parts") is held up to 60 s (120 s while a part is being written), then
 planned 2 s after they land (`router::distributed_exec::hold_for_own_parts`, A/B `SWARMLLM_WAIT_FOR_OWN_PARTS=0`).
 Measured (the real swarm, one binary, the first question at t = 1 s): held 47 s, **answered** (200 at 64.8 s); off,
 refused at once (503), the first reply at 61 s on a later ask. Prior art: gRPC's `wait_for_ready` (a call waits for a

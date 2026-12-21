@@ -467,6 +467,11 @@ fn holder_grace(since_start: std::time::Duration, start_window: bool) -> std::ti
 /// fresh install's first two parts took on the real swarm (asked ~20 s after
 /// the start, landed ~10 s later, 2026-12-21), with room for a slower link.
 const OWN_PARTS_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long it is held while a part is being WRITTEN at [`OWN_PARTS_WAIT`]'s
+/// end: something is coming, and refusing it then sent its owner away a few
+/// seconds before it landed (a streamed probe, 2026-12-21: the pass asked its
+/// parts ~57 s in, the minute ran out with both on their way).
+const OWN_PARTS_WAIT_WHILE_WRITTEN: std::time::Duration = std::time::Duration::from_secs(120);
 /// How often a held request looks again.
 const OWN_PARTS_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 /// How long after the parts land before the held request is planned: a landed
@@ -575,7 +580,11 @@ async fn hold_while_they_come(
             );
             return true;
         }
-        if held.elapsed() >= OWN_PARTS_WAIT
+        let waited = held.elapsed();
+        let out_of_time = waited >= OWN_PARTS_WAIT
+            && (shared.models.shard_download_claims.is_empty()
+                || waited >= OWN_PARTS_WAIT_WHILE_WRITTEN);
+        if out_of_time
             || request.is_cancelled()
             || !own_parts_on_their_way(shared, since_start + held.elapsed())
         {
@@ -1818,6 +1827,69 @@ mod tests {
             .await
         );
         assert!(began.elapsed() <= OWN_PARTS_POLL, "{:?}", began.elapsed());
+    }
+
+    /// A part still being written when the minute ends keeps the request held
+    /// — up to [`OWN_PARTS_WAIT_WHILE_WRITTEN`] — and it is planned when the
+    /// part lands; one never landing is refused at that bound.
+    #[tokio::test(start_paused = true)]
+    async fn a_part_being_written_when_the_minute_ends_keeps_the_request_held() {
+        let (state, _temp) = newcomer();
+        let trace = crate::inference::trace::RequestTrace::new(uuid::Uuid::new_v4(), "m", "chat");
+        let part = crate::types::ShardId {
+            model_id: ModelId("llama-3.2-3b-instruct-q4-k-m".into()),
+            index: 0,
+        };
+        let lands = {
+            let state = state.clone();
+            let part = part.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(50)).await;
+                let claim = state.models.claim_shard_download(&part).expect("free");
+                tokio::time::sleep(std::time::Duration::from_secs(40)).await;
+                state.announces_parts_for_the_swarm_use_gate(
+                    crate::daemon::state::swarm_use::PARTS_TO_USE_THE_SWARM,
+                );
+                drop(claim);
+            })
+        };
+        let began = tokio::time::Instant::now();
+        let held = hold_for_own_parts(
+            &state,
+            &asked(),
+            &trace,
+            std::time::Duration::from_secs(5),
+            true,
+        )
+        .await;
+        lands.await.unwrap();
+        assert!(held, "the part being written landed at 90 s");
+        assert!(
+            began.elapsed() >= std::time::Duration::from_secs(90),
+            "{:?}",
+            began.elapsed()
+        );
+
+        // Written, never landing: refused at the bound.
+        let (state, _temp) = newcomer();
+        let _claim = state.models.claim_shard_download(&part).expect("free");
+        let began = tokio::time::Instant::now();
+        let held = hold_for_own_parts(
+            &state,
+            &asked(),
+            &trace,
+            std::time::Duration::from_secs(5),
+            true,
+        )
+        .await;
+        assert!(!held);
+        assert!(
+            began.elapsed() >= OWN_PARTS_WAIT_WHILE_WRITTEN
+                && began.elapsed()
+                    < OWN_PARTS_WAIT_WHILE_WRITTEN + std::time::Duration::from_secs(2),
+            "{:?}",
+            began.elapsed()
+        );
     }
 
     /// A limit with no room for a part is no room, whatever the disk has free.

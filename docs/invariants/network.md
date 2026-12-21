@@ -8781,7 +8781,8 @@ skip the cooldown outright, and the pre-release review found a computer that sta
 up to ~30 a minute in a busy swarm. Re-measured with the bound (`0cf42150b`, the same probe, 17:05-17:09Z): first reply
 **50 s** and **42 s**. **And the question asked meanwhile is held, not refused** (#517 (E)): a request refused because
 this computer shares too few parts, while those parts are on their way (auto-manage on, no metered hold, a part being
-written, or the node under 90 s old so the first pass has not asked yet), waits up to 60 s, polling each second, and is
+written, or the node under 90 s old so the first pass has not asked yet), waits up to 60 s, polling each second — 120 s while a part is still being WRITTEN at the minute's end (a streamed
+probe: the pass asked its parts ~57 s in, and the minute refused a request whose parts were on the wire) — and is
 planned 2 s after they land — a landed part is announced at once (`announce_shard_acquired`, `finish_p2p_shard`), and
 the 2 s let that announcement reach the computers that judge this one by it (`router::distributed_exec::
 hold_for_own_parts`, before `assemble_awaiting_dht`'s holder wait; A/B `SWARMLLM_WAIT_FOR_OWN_PARTS=0`). Anything else
@@ -8790,7 +8791,8 @@ leaves under 100 MB: a disk under its reserve, #1143, or its own limit; `room_to
 before, so the wait is never for nothing longer than one minute. The node's age for the holder wait after it counts the
 minute held (the review found a hold, then a stale 29 s start window: ~90 s to a refusal). While held, the chat says
 so (`LivePhase::FetchingOwnParts`, "Fetching this computer's first model parts — about a minute…"), never "working
-out where to run this". Measured 17:33-17:37Z, one binary, the first question 1 s after the start: held 47 s, answered
+out where to run this". Verified streamed (18:12-18:13Z, `probe_stream3.sh`): the first question 1 s after a fresh
+start showed "fetching_own_parts" three times, then "loading_model", then the reply at 70.6 s (held 48 s). Measured 17:33-17:37Z, one binary, the first question 1 s after the start: held 47 s, answered
 (200 at 64.8 s); off, refused (503 at once), first reply 61 s. Prior art: gRPC's `wait_for_ready`.
 **Measured** (`~/swarmllm-gate/n1221/firsthour/` A/B on one dev binary, the real swarm, a fresh install each run, the
 reference model asked every 10 s; off = all four switches): first reply **97 s** and **72 s** on, **304 s** off
