@@ -517,8 +517,10 @@ named 878 parts in two pieces (506 + 372) — not ~10 a model, so the fix's sign
 restart. But the pieces landed late: 0.8 s and 14.9 s after its connection at 18:54Z, 15.3 s and 17.2 s at 19:38Z,
 while every other peer's list came within 0.3 s (one piece each). The Mac reaches this node by dialling in (inbound TCP;
 this node's circuit dial formed no connection). Not a bulk-window hold here (`ShardAnnounce` is not bulk) and no 15 s
-timeout on either side matches; the sender's log is what tells a lost piece re-sent from a slow first send. What it
-cost is fixed on the asking side (#661, #662); the delivery itself is open.
+timeout on either side matches; the sender's log is what tells a lost piece re-sent from a slow first send. Code read
+(22:4xZ): both pieces are queued in one event-loop turn (`tensors.rs` `pieces_if_too_long` loop), no pacer, no ACK wait;
+the only seconds-scale path is an OutboundFailure, then the whole list re-sent after `CATCH_UP_RESEND_DELAY` (3 s) —
+grep the Mac's log for it. What it cost is fixed on the asking side (#661, #662); the delivery itself is open.
 
 **Seen 2026-12-17** (receivers' logs only: this node's `node.log`, Proxmox's `swarmllm.log`). Peer `99aafc41`
 (an Apple M4, 776 parts of 65 models, 750 GB limit, 735 GB held) announced its parts in two pieces (~505 + 281)
