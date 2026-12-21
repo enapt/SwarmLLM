@@ -4871,8 +4871,9 @@ connecting channel, bounded by its deadline).
 **Residual.** The dashboard's download button chooses its holder before the network manager parks the slot, so
 two clicks within one command's handling can still name one holder. A fresh node learned the reference model's
 manifest 48 s after its start in 1 of 14 probe starts (4-10 s in the other 13, 2026-12-21): a request NAMING it
-(an API client; the chat lists only known models) was answered 404 "Model not available" until then — the catch-up
-could ask for the reference models first. In 1 of 7 later starts the second holder of the reference model
+(an API client; the chat lists only known models) was answered 404 "Model not available" until then. Since #662
+(2026-12-21) such a request waits while every connection is under 30 s old, up to 30 s — the 4-10 s starts are
+answered; the 48 s one still hears the 404 from 30 s to 48 s. The catch-up could ask for the reference models first. In 1 of 7 later starts the second holder of the reference model
 connected 107 s in, and the first holder advertised no room: "Not enough memory in the swarm" (503) for ~90 s after
 the parts landed, though the second holder was KNOWN (`left_out=not connected`). **Built 2026-12-21 (dial only)**: a
 plan refused for want of a holder with room dials ≤ 4 holders it heard of but is not connected to, the most-holding
