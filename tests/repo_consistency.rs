@@ -3213,6 +3213,182 @@ fn frontend_payload_stays_within_budget() {
     );
 }
 
+/// What `future_work_shape_problems` allows. An open entry is its current state
+/// (heading, `P` line, what remains, the next step); a closed item is a line.
+const FUTURE_WORK_ENTRY_MOST_LINES: usize = 90;
+const FUTURE_WORK_CLOSED_LINES_PER_ITEM: usize = 3;
+const FUTURE_WORK_PRIORITIES_MOST_CHARS: usize = 6_000;
+
+/// Every way `docs/FUTURE_WORK.md` has outgrown being a ranked list, as one
+/// message each. Empty when the file keeps its shape.
+fn future_work_shape_problems(text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let find = |h: &str| lines.iter().position(|l| *l == h);
+    let (Some(prio), Some(open), Some(decided), Some(closed)) = (
+        find("## ▶ PRIORITIES — read this first"),
+        find("## Open items"),
+        find("## Decided — not doing"),
+        find("## Closed"),
+    ) else {
+        return vec!["a section heading changed: PRIORITIES, Open items, Decided or Closed".into()];
+    };
+    let mut problems = Vec::new();
+    let prio_chars: usize = lines[prio..open]
+        .iter()
+        .map(|l| l.chars().count() + 1)
+        .sum();
+    if prio_chars > FUTURE_WORK_PRIORITIES_MOST_CHARS {
+        problems.push(format!(
+            "§ PRIORITIES is {prio_chars} characters (most {FUTURE_WORK_PRIORITIES_MOST_CHARS}): \
+             rewrite the ONE ranked list in place and move the old text to the archive"
+        ));
+    }
+    let mut i = open;
+    while i < decided {
+        if !lines[i].starts_with("#### ") {
+            i += 1;
+            continue;
+        }
+        let mut end = i + 1;
+        while end < decided && !lines[end].starts_with("#### ") && !lines[end].starts_with("### ") {
+            end += 1;
+        }
+        let mut last = end;
+        while last > i + 1 && lines[last - 1].trim().is_empty() {
+            last -= 1;
+        }
+        let status = lines.get(i + 1).copied().unwrap_or("");
+        if !(status.starts_with("`P") && status[2..].starts_with(|c: char| c.is_ascii_digit())) {
+            problems.push(format!(
+                "{}: no `P<n>` status line under the heading",
+                lines[i]
+            ));
+        }
+        if last - i > FUTURE_WORK_ENTRY_MOST_LINES {
+            problems.push(format!(
+                "{}: {} lines (most {FUTURE_WORK_ENTRY_MOST_LINES}) — keep its current state, \
+                 move the history to the archive",
+                lines[i],
+                last - i
+            ));
+        }
+        i = end;
+    }
+    let mut i = closed;
+    while i < lines.len() {
+        if !lines[i].starts_with("- ") {
+            i += 1;
+            continue;
+        }
+        let mut end = i + 1;
+        while end < lines.len() && lines[end].starts_with("  ") {
+            end += 1;
+        }
+        let items = lines[i..end]
+            .iter()
+            .map(|l| l.matches(" · ").count())
+            .sum::<usize>()
+            + 1;
+        if end - i > FUTURE_WORK_CLOSED_LINES_PER_ITEM * items {
+            problems.push(format!(
+                "§ Closed, line {}: {} lines for {items} item(s) — one line each; the entry's \
+                 history goes to the archive",
+                i + 1,
+                end - i
+            ));
+        }
+        i = end;
+    }
+    problems
+}
+
+/// `docs/FUTURE_WORK.md` stays a ranked list, not a history.
+///
+/// It was rebuilt on 2026-10-02 from a 1.2 MB document and had grown back to
+/// 1.8 MB by 2026-12-21: § PRIORITIES was 58 KB of stacked dated orders, 22
+/// open entries ran 150-450 lines, and § Closed — "one line" by the file's own
+/// rule — averaged 14 lines an item. Sessions read entries by number, so every
+/// line of history is context paid on every later turn. The bodies moved word
+/// for word to the archive; this keeps them there.
+#[test]
+fn future_work_stays_a_ranked_list_not_a_history() {
+    let text = std::fs::read_to_string(repo_root().join("docs/FUTURE_WORK.md"))
+        .expect("docs/FUTURE_WORK.md");
+    let problems = future_work_shape_problems(&text);
+    assert!(
+        problems.is_empty(),
+        "docs/FUTURE_WORK.md:\n  {}",
+        problems.join("\n  ")
+    );
+}
+
+/// The shape check sees each way the file has grown before.
+#[test]
+fn the_future_work_shape_check_catches_each_kind_of_growth() {
+    let entry = |n: usize, body: usize| {
+        format!(
+            "#### #{n} — t\n`P2` · a · **OPEN** — 12-21\n{}\n",
+            "x\n".repeat(body)
+        )
+    };
+    let doc = |prio: &str, open: &str, closed: &str| {
+        format!(
+            "## ▶ PRIORITIES — read this first\n{prio}\n## Open items\n### S\n{open}\n\
+             ## Decided — not doing\n- d\n## Closed\n{closed}\n"
+        )
+    };
+    let good = doc(
+        "ranked",
+        &entry(1, 10),
+        "- #2 — fixed\n- #3 a · #4 b · #5 c\n  d\n  e\n  f\n",
+    );
+    assert!(
+        future_work_shape_problems(&good).is_empty(),
+        "{:?}",
+        future_work_shape_problems(&good)
+    );
+
+    let long_entry = doc(
+        "ranked",
+        &entry(1, FUTURE_WORK_ENTRY_MOST_LINES),
+        "- #2 — fixed\n",
+    );
+    assert_eq!(
+        future_work_shape_problems(&long_entry).len(),
+        1,
+        "a history-length entry"
+    );
+
+    let no_status = doc("ranked", "#### #1 — t\nbody\n", "- #2 — fixed\n");
+    assert_eq!(
+        future_work_shape_problems(&no_status).len(),
+        1,
+        "an entry without its P line"
+    );
+
+    let long_closed = doc(
+        "ranked",
+        &entry(1, 3),
+        &format!("- #2 — fixed\n{}", "  more\n".repeat(5)),
+    );
+    assert_eq!(
+        future_work_shape_problems(&long_closed).len(),
+        1,
+        "a closed item's paragraph"
+    );
+
+    let stacked = doc(
+        &"an older order\n".repeat(500),
+        &entry(1, 3),
+        "- #2 — fixed\n",
+    );
+    assert_eq!(
+        future_work_shape_problems(&stacked).len(),
+        1,
+        "stacked dated orders"
+    );
+}
+
 /// The instructions Claude Code loads are measured, like the frontend payload.
 ///
 /// A path-scoped rules file (`paths:` frontmatter) loads into the session AND

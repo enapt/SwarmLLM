@@ -23,7 +23,7 @@ something works today.
 | [ARCHITECTURE.md](ARCHITECTURE.md) | **Start here**: the subsystems, the source tree, the protocols, the security model, § "HTTP API Routes" and § "Deferred Items" |
 | [invariants/](invariants/) | The evidence behind each rule (`.claude/rules/arch-*.md`): what it replaced, what it was measured at, what a change must keep. Seven topics: `api-surfaces`, `frontend`, `inference`, `memory`, `network`, `scheduling`, `state-and-config` |
 | [DIAGNOSTICS.md](DIAGNOSTICS.md) | Every `DIAG:` log line and what it means; benchmark traps |
-| [FUTURE_WORK.md](FUTURE_WORK.md) | Open work, ranked (§ "PRIORITIES"). A fix moves its entry to § "Closed" in the same commit |
+| [FUTURE_WORK.md](FUTURE_WORK.md) | Open work, ranked (§ "PRIORITIES", one list). A fix moves its entry to § "Closed" as one line in the same commit |
 | [REFERENCE_MODELS.md](REFERENCE_MODELS.md) | The exact model files to test with (three tiers), so results from different computers compare |
 | [CREDITS_DESIGN.md](CREDITS_DESIGN.md) | The credit system — dormant: it gates nothing. Read before touching credits |
 | [plans/](plans/) | One design note per piece of work in progress (split speed, regional pipelines, decode submissions, a person's computers on one network by speed, …) |
@@ -36,7 +36,7 @@ rules load by path, so they arrive with the files they govern.
 
 | Document | What it is |
 |---|---|
-| [FUTURE_WORK_ARCHIVE.md](FUTURE_WORK_ARCHIVE.md) | Every closed entry, in full, and the re-ranking log |
+| [FUTURE_WORK_ARCHIVE.md](FUTURE_WORK_ARCHIVE.md) | Every closed entry in full, the long entries' bodies before their 2026-12-21 cut, and every superseded ranking |
 | [NETWORKING_PLAN.md](NETWORKING_PLAN.md) | The July 2026 plan for reaching computers behind NAT — implemented; the code cites its sections |
 | [plans/archive/](plans/archive/) | Plans that finished or were superseded (April 2026 speed-up plan, its next steps, the Responses API plans) |
 | [plans/benchmarks/](plans/benchmarks/) | Benchmark rounds 3-8, April-May 2026 |
