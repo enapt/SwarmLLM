@@ -502,6 +502,21 @@ fn own_parts_on_their_way(shared: &SharedState, since_start: std::time::Duration
         && (!shared.models.shard_download_claims.is_empty() || since_start < OWN_PARTS_ASKED_WITHIN)
 }
 
+/// Room the download pass must have for a hold to wait on it: no part it
+/// fetches is smaller (the smallest catalogue model's, qwen2.5-0.5b's, are
+/// 335 MB).
+const OWN_PARTS_MIN_ROOM_BYTES: u64 = 100 * 1024 * 1024;
+
+/// Whether the download pass has room to fetch a part: the budget it plans by
+/// (`scoring`'s `StorageReading`) leaves at least [`OWN_PARTS_MIN_ROOM_BYTES`]
+/// — never under the disk's reserve (#1143) nor at this node's own limit,
+/// where it fetches nothing and a hold would wait out its minute for nothing
+/// (pre-release review, 2026-12-21).
+fn room_to_fetch_a_part(shared: &SharedState) -> bool {
+    let reading = crate::model::auto_manage::StorageReading::now(shared);
+    reading.budget().remaining(reading.held_bytes) >= OWN_PARTS_MIN_ROOM_BYTES
+}
+
 /// Hold a request refused because this computer does not yet share the parts
 /// other computers ask of it, while those parts are on their way — at most
 /// [`OWN_PARTS_WAIT`]. True when they landed (and their announcement had
@@ -521,11 +536,25 @@ fn own_parts_on_their_way(shared: &SharedState, since_start: std::time::Duration
 async fn hold_for_own_parts(
     shared: &SharedState,
     request: &InferenceRequest,
+    trace: &crate::inference::trace::RequestTrace,
     since_start: std::time::Duration,
+    room_to_fetch: bool,
 ) -> bool {
-    if !own_parts_wait_on() || !own_parts_on_their_way(shared, since_start) {
+    if !own_parts_wait_on() || !room_to_fetch || !own_parts_on_their_way(shared, since_start) {
         return false;
     }
+    trace.note_fetching_own_parts(true);
+    let landed = hold_while_they_come(shared, request, since_start).await;
+    trace.note_fetching_own_parts(false);
+    landed
+}
+
+/// [`hold_for_own_parts`]'s wait, once it is decided to hold.
+async fn hold_while_they_come(
+    shared: &SharedState,
+    request: &InferenceRequest,
+    since_start: std::time::Duration,
+) -> bool {
     tracing::info!(
         request_id = %request.id,
         model = %request.model_id,
@@ -572,8 +601,10 @@ async fn hold_for_own_parts(
 /// Only retries the "nothing known to serve this" case. Any other scheduling
 /// error is returned immediately — waiting would add latency without changing
 /// the outcome.
+#[allow(clippy::too_many_arguments)]
 async fn assemble_awaiting_dht(
     shared: &SharedState,
+    trace: &crate::inference::trace::RequestTrace,
     scheduler: &PipelineScheduler,
     model_id: &crate::types::ModelId,
     local_node_id: &crate::types::NodeId,
@@ -615,11 +646,23 @@ async fn assemble_awaiting_dht(
         )
     };
     let mut first = plan();
+    let asked = tokio::time::Instant::now();
     if matches!(first, Err(SwarmError::TooFewPartsToUseTheSwarm { .. }))
-        && hold_for_own_parts(shared, request, since_start).await
+        && hold_for_own_parts(
+            shared,
+            request,
+            trace,
+            since_start,
+            room_to_fetch_a_part(shared),
+        )
+        .await
     {
         first = plan();
     }
+    // The node is older by the time held: the start window below must not
+    // grant a second wait for a minute already spent (pre-release review,
+    // 2026-12-21: a hold, then a stale 29 s window — ~90 s to a refusal).
+    let since_start = since_start + asked.elapsed();
     let Err(err) = first else {
         if let Ok(ref a) = first {
             // Book this plan's demand on each peer before anyone else is
@@ -1247,6 +1290,7 @@ pub(super) async fn execute_request(
         };
         assemble_awaiting_dht(
             &shared_state,
+            &trace,
             &scheduler,
             model_id,
             &local_node_id,
@@ -1604,8 +1648,10 @@ mod tests {
         let executor = std::sync::Arc::new(tokio::sync::Mutex::new(
             crate::inference::executor::ModelExecutor::new(),
         ));
+        let mut config = crate::config::Config::default();
+        config.node.data_dir = temp.path().to_path_buf();
         let (state, _, _) = SharedState::new(
-            crate::config::Config::default(),
+            config,
             crate::identity::Identity::generate(),
             db,
             executor,
@@ -1651,10 +1697,40 @@ mod tests {
                 );
             })
         };
+        let trace = std::sync::Arc::new(crate::inference::trace::RequestTrace::new(
+            uuid::Uuid::new_v4(),
+            "m",
+            "chat",
+        ));
+        trace.mark_dequeued();
+        let shown = {
+            let trace = trace.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                trace.live_status().phase
+            })
+        };
         let began = tokio::time::Instant::now();
-        let held = hold_for_own_parts(&state, &asked(), std::time::Duration::from_secs(5)).await;
+        let held = hold_for_own_parts(
+            &state,
+            &asked(),
+            &trace,
+            std::time::Duration::from_secs(5),
+            true,
+        )
+        .await;
         lands.await.unwrap();
         assert!(held, "the parts landed inside the wait");
+        assert_eq!(
+            shown.await.unwrap(),
+            crate::inference::trace::LivePhase::FetchingOwnParts,
+            "its asker is told why it waits"
+        );
+        assert_eq!(
+            trace.live_status().phase,
+            crate::inference::trace::LivePhase::Planning,
+            "and planning once they landed"
+        );
         let took = began.elapsed();
         assert!(
             took >= std::time::Duration::from_secs(8) + OWN_PARTS_ANNOUNCE_SETTLE
@@ -1674,13 +1750,34 @@ mod tests {
             .models
             .auto_manage_enabled
             .store(false, std::sync::atomic::Ordering::Relaxed);
-        assert!(!hold_for_own_parts(&state, &asked(), std::time::Duration::from_secs(5)).await);
+        let trace = crate::inference::trace::RequestTrace::new(uuid::Uuid::new_v4(), "m", "chat");
+        assert!(
+            !hold_for_own_parts(
+                &state,
+                &asked(),
+                &trace,
+                std::time::Duration::from_secs(5),
+                true
+            )
+            .await
+        );
         state
             .models
             .auto_manage_enabled
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        // No room for the pass to fetch a part into: nothing is coming.
+        assert!(
+            !hold_for_own_parts(
+                &state,
+                &asked(),
+                &trace,
+                std::time::Duration::from_secs(5),
+                false
+            )
+            .await
+        );
         // Long past the start, nothing being written: the pass asked nothing.
-        assert!(!hold_for_own_parts(&state, &asked(), OWN_PARTS_ASKED_WITHIN).await);
+        assert!(!hold_for_own_parts(&state, &asked(), &trace, OWN_PARTS_ASKED_WITHIN, true).await);
         assert_eq!(
             began.elapsed(),
             std::time::Duration::ZERO,
@@ -1688,7 +1785,14 @@ mod tests {
         );
 
         // Coming, but they never land: refused at the wait's end.
-        let held = hold_for_own_parts(&state, &asked(), std::time::Duration::from_secs(5)).await;
+        let held = hold_for_own_parts(
+            &state,
+            &asked(),
+            &trace,
+            std::time::Duration::from_secs(5),
+            true,
+        )
+        .await;
         assert!(!held);
         assert!(
             began.elapsed() >= OWN_PARTS_WAIT
@@ -1703,8 +1807,27 @@ mod tests {
             true,
         )));
         let began = tokio::time::Instant::now();
-        assert!(!hold_for_own_parts(&state, &gone, std::time::Duration::from_secs(5)).await);
+        assert!(
+            !hold_for_own_parts(
+                &state,
+                &gone,
+                &trace,
+                std::time::Duration::from_secs(5),
+                true
+            )
+            .await
+        );
         assert!(began.elapsed() <= OWN_PARTS_POLL, "{:?}", began.elapsed());
+    }
+
+    /// A limit with no room for a part is no room, whatever the disk has free.
+    #[test]
+    fn a_node_at_its_storage_limit_has_no_room_to_fetch_its_parts() {
+        let (state, _temp) = newcomer();
+        let mut full = crate::config::Config::clone(&state.cfg());
+        full.auto_manage.max_storage_mb = 1;
+        state.apply_live_config(full);
+        assert!(!room_to_fetch_a_part(&state));
     }
 
     /// The DHT wait must key on the failure's TYPE, not its wording.

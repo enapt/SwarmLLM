@@ -243,6 +243,7 @@
   "chat.source_network": "네트워크",
   "chat.status.contacting_nodes": "다른 컴퓨터에 연결하는 중…",
   "chat.status.eta_seconds": "약 {seconds}초 남음",
+  "chat.status.fetching_own_parts": "이 컴퓨터의 첫 모델 조각을 받아 오는 중 — 1분 정도…",
   "chat.status.loading_model": "모델을 불러오는 중…",
   "chat.status.node_layers": "{start}–{end}번째 층",
   "chat.status.on_node": "컴퓨터 {node}",

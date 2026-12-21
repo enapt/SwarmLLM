@@ -243,6 +243,9 @@ fn median(samples: &[u32]) -> Option<u32> {
 #[derive(Default)]
 struct TraceInner {
     t_dequeued: Option<Instant>,
+    /// Held for this computer's own parts, no plan yet
+    /// ([`RequestTrace::note_fetching_own_parts`]).
+    fetching_own_parts: bool,
     t_finished: Option<Instant>,
     /// Summed assembly time across attempts, ms.
     sched_ms_total: u64,
@@ -323,6 +326,9 @@ pub enum LivePhase {
     Queued,
     /// Working out which computers will run the model.
     Planning,
+    /// Held until this computer's own first parts land: other computers run
+    /// its requests only once it shares them (#517 (E)).
+    FetchingOwnParts,
     /// A plan exists and involves other computers, none of which has reported.
     ContactingNodes,
     /// A plan exists, all of it here, and the worker has not reported yet.
@@ -345,6 +351,7 @@ impl LivePhase {
         match self {
             LivePhase::Queued => "queued",
             LivePhase::Planning => "planning",
+            LivePhase::FetchingOwnParts => "fetching_own_parts",
             LivePhase::ContactingNodes => "contacting_nodes",
             LivePhase::Starting => "starting",
             LivePhase::LoadingModel => "loading_model",
@@ -584,6 +591,7 @@ impl RequestTrace {
             // somewhere to run it", and those are not the same wait.
             match inner.t_dequeued {
                 None => LivePhase::Queued,
+                Some(_) if inner.fetching_own_parts => LivePhase::FetchingOwnParts,
                 Some(_) => LivePhase::Planning,
             }
         } else if inner.segments.iter().any(|seg| !seg.is_local) {
@@ -747,6 +755,13 @@ impl RequestTrace {
     /// A computer this request was sent to outside any plan's route — a
     /// stand-in a failover sent the segment to, whether or not it then
     /// answered.
+    /// Whether the request is held for this computer's own parts
+    /// (`router::distributed_exec::hold_for_own_parts`): what its asker is
+    /// shown while it waits, never "working out where to run this".
+    pub fn note_fetching_own_parts(&self, held: bool) {
+        self.lock().fetching_own_parts = held;
+    }
+
     pub fn note_reached(&self, node_id: &NodeId, is_local: bool) {
         self.lock().note_node(node_id.to_string(), is_local);
     }
@@ -1487,6 +1502,14 @@ mod tests {
         );
 
         t.mark_dequeued();
+        assert_eq!(t.live_status().phase, LivePhase::Planning);
+        t.note_fetching_own_parts(true);
+        assert_eq!(
+            t.live_status().phase,
+            LivePhase::FetchingOwnParts,
+            "held for this computer's own parts is not 'working out where to run this'"
+        );
+        t.note_fetching_own_parts(false);
         assert_eq!(t.live_status().phase, LivePhase::Planning);
 
         t.mark_assembled(Route::Local, local_segment(&NodeId([7u8; 32]), (0, 32)), 3);

@@ -243,6 +243,7 @@
   "chat.source_network": "नेटवर्क",
   "chat.status.contacting_nodes": "दूसरे कंप्यूटरों से संपर्क किया जा रहा है…",
   "chat.status.eta_seconds": "लगभग {seconds} सेकंड बाकी",
+  "chat.status.fetching_own_parts": "इस कंप्यूटर के लिए मॉडल के पहले हिस्से डाउनलोड हो रहे हैं — लगभग एक मिनट…",
   "chat.status.loading_model": "मॉडल लोड हो रहा है…",
   "chat.status.node_layers": "परतें {start}–{end}",
   "chat.status.on_node": "कंप्यूटर {node}",

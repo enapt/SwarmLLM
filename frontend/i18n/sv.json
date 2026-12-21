@@ -243,6 +243,7 @@
   "chat.source_network": "Nätverk",
   "chat.status.contacting_nodes": "Kontaktar de andra datorerna…",
   "chat.status.eta_seconds": "cirka {seconds} s kvar",
+  "chat.status.fetching_own_parts": "Hämtar den här datorns första modelldelar – ungefär en minut…",
   "chat.status.loading_model": "Läser in modellen…",
   "chat.status.node_layers": "lager {start}–{end}",
   "chat.status.on_node": "Dator {node}",

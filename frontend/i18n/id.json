@@ -243,6 +243,7 @@
   "chat.source_network": "Jaringan",
   "chat.status.contacting_nodes": "Menghubungi komputer lain…",
   "chat.status.eta_seconds": "sekitar {seconds} dtk lagi",
+  "chat.status.fetching_own_parts": "Mengunduh bagian model pertama untuk komputer ini — sekitar satu menit…",
   "chat.status.loading_model": "Memuat model…",
   "chat.status.node_layers": "lapisan {start}–{end}",
   "chat.status.on_node": "Komputer {node}",

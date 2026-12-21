@@ -243,6 +243,7 @@
   "chat.source_network": "เครือข่าย",
   "chat.status.contacting_nodes": "กำลังติดต่อคอมพิวเตอร์เครื่องอื่น…",
   "chat.status.eta_seconds": "เหลืออีกประมาณ {seconds} วินาที",
+  "chat.status.fetching_own_parts": "กำลังดาวน์โหลดส่วนของโมเดลชุดแรกของเครื่องนี้ ใช้เวลาประมาณหนึ่งนาที…",
   "chat.status.loading_model": "กำลังโหลดโมเดล…",
   "chat.status.node_layers": "ชั้นที่ {start}–{end}",
   "chat.status.on_node": "คอมพิวเตอร์ {node}",

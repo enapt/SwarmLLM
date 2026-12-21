@@ -243,6 +243,7 @@
   "chat.source_network": "Síť",
   "chat.status.contacting_nodes": "Navazuje se spojení s ostatními počítači…",
   "chat.status.eta_seconds": "zbývá asi {seconds} s",
+  "chat.status.fetching_own_parts": "Stahují se první části modelu pro tento počítač – zhruba minutu…",
   "chat.status.loading_model": "Načítá se model…",
   "chat.status.node_layers": "vrstvy {start}–{end}",
   "chat.status.on_node": "Počítač {node}",

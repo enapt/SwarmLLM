@@ -243,6 +243,7 @@
   "chat.source_network": "ネットワーク",
   "chat.status.contacting_nodes": "他のコンピューターに接続しています…",
   "chat.status.eta_seconds": "残り約 {seconds} 秒",
+  "chat.status.fetching_own_parts": "このコンピューターが最初に持つモデルのパーツを取得しています（1 分ほど）…",
   "chat.status.loading_model": "モデルを読み込んでいます…",
   "chat.status.node_layers": "第 {start}–{end} 層",
   "chat.status.on_node": "コンピューター {node}",

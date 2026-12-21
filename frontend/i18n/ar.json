@@ -243,6 +243,7 @@
   "chat.source_network": "الشبكة",
   "chat.status.contacting_nodes": "يجري الاتصال بالحواسيب الأخرى…",
   "chat.status.eta_seconds": "يتبقى نحو {seconds} ثانية",
+  "chat.status.fetching_own_parts": "يجري تنزيل أول أجزاء النماذج لهذا الحاسوب — نحو دقيقة…",
   "chat.status.loading_model": "يجري تحميل النموذج…",
   "chat.status.node_layers": "الطبقات {start}–{end}",
   "chat.status.on_node": "الجهاز {node}",

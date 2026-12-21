@@ -48,7 +48,7 @@ a test: minijinja's template settings, `preserve_order` on `serde_json` + `minij
 ### Frontend
 - Vanilla HTML/CSS/JS, no framework or build step, embedded via `include_dir!` (rules: `arch-frontend.md`).
 - **5** WS message types, **2** broadcast channels. Do not add to either set.
-- i18n: **1577 translation keys** (**1579 entries per locale** incl. `_lang` + `_dir`) × 21, sorted. Counts
+- i18n: **1578 translation keys** (**1580 entries per locale** incl. `_lang` + `_dir`) × 21, sorted. Counts
   asserted — **update BOTH CLAUDE.md and `docs/ARCHITECTURE.md`**. A new key — from the frontend OR minted in
   Rust — MUST be translated into all 21; never rely on the runtime English fallback.
 - Payload ~1213 KB, capped by `frontend_payload_stays_within_budget` — a regression budget, not a goal.

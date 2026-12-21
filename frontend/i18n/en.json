@@ -243,6 +243,7 @@
   "chat.source_network": "Network",
   "chat.status.contacting_nodes": "Contacting the other computers…",
   "chat.status.eta_seconds": "about {seconds}s left",
+  "chat.status.fetching_own_parts": "Fetching this computer's first model parts — about a minute…",
   "chat.status.loading_model": "Loading the model…",
   "chat.status.node_layers": "layers {start}–{end}",
   "chat.status.on_node": "Computer {node}",

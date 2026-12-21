@@ -243,6 +243,7 @@
   "chat.source_network": "Red",
   "chat.status.contacting_nodes": "Contactando con los demás ordenadores…",
   "chat.status.eta_seconds": "quedan unos {seconds} s",
+  "chat.status.fetching_own_parts": "Descargando las primeras partes de modelo para este ordenador — en torno a un minuto…",
   "chat.status.loading_model": "Cargando el modelo…",
   "chat.status.node_layers": "capas {start}–{end}",
   "chat.status.on_node": "Ordenador {node}",

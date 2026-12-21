@@ -243,6 +243,7 @@
   "chat.source_network": "网络",
   "chat.status.contacting_nodes": "正在联系其他电脑…",
   "chat.status.eta_seconds": "还需约 {seconds} 秒",
+  "chat.status.fetching_own_parts": "正在为本机获取首批模型部分——约一分钟…",
   "chat.status.loading_model": "正在加载模型…",
   "chat.status.node_layers": "第 {start}–{end} 层",
   "chat.status.on_node": "电脑 {node}",

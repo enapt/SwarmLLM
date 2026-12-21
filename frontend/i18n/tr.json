@@ -243,6 +243,7 @@
   "chat.source_network": "Ağ",
   "chat.status.contacting_nodes": "Diğer bilgisayarlara bağlanılıyor…",
   "chat.status.eta_seconds": "yaklaşık {seconds} sn kaldı",
+  "chat.status.fetching_own_parts": "Bu bilgisayarın ilk model parçaları indiriliyor — yaklaşık bir dakika…",
   "chat.status.loading_model": "Model yükleniyor…",
   "chat.status.node_layers": "{start}–{end}. katmanlar",
   "chat.status.on_node": "Bilgisayar {node}",

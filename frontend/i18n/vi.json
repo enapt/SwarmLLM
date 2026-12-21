@@ -243,6 +243,7 @@
   "chat.source_network": "Mạng",
   "chat.status.contacting_nodes": "Đang liên hệ các máy tính khác…",
   "chat.status.eta_seconds": "còn khoảng {seconds} giây",
+  "chat.status.fetching_own_parts": "Đang tải các phần mô hình đầu tiên cho máy tính này — khoảng một phút…",
   "chat.status.loading_model": "Đang tải mô hình…",
   "chat.status.node_layers": "lớp {start}–{end}",
   "chat.status.on_node": "Máy tính {node}",

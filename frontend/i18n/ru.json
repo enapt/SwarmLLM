@@ -243,6 +243,7 @@
   "chat.source_network": "Сеть",
   "chat.status.contacting_nodes": "Связь с другими компьютерами…",
   "chat.status.eta_seconds": "осталось около {seconds} с",
+  "chat.status.fetching_own_parts": "Скачивание первых частей модели на этот компьютер — около минуты…",
   "chat.status.loading_model": "Загрузка модели…",
   "chat.status.node_layers": "слои {start}–{end}",
   "chat.status.on_node": "Компьютер {node}",
