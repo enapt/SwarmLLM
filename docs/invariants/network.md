@@ -8778,7 +8778,8 @@ computer has neither held nor in flight the parts it needs, waits a 10 s cooldow
 15 minutes after the start** (`NEWCOMER_PACE_FOR`, `canonical::SHORT_PACE_FOR`): the first version let a notified pass
 skip the cooldown outright, and the pre-release review found a computer that stays short for a reason no pass changes
 (a metered connection, a disk under its reserve, every part in backoff) would then run a pass ~2 s after every notify,
-up to ~30 a minute in a busy swarm.
+up to ~30 a minute in a busy swarm. Re-measured with the bound (`0cf42150b`, the same probe, 17:05-17:09Z): first reply
+**50 s** and **42 s**.
 **Measured** (`~/swarmllm-gate/n1221/firsthour/` A/B on one dev binary, the real swarm, a fresh install each run, the
 reference model asked every 10 s; off = all four switches): first reply **97 s** and **72 s** on, **304 s** off
 (16:21-16:32Z). On: the reference model's upload settled at ~17 s, the pass at ~44 s took one of its parts and one other
