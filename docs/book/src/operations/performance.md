@@ -266,6 +266,7 @@ These models guess ahead without a separate small model, in two ways:
   guess head anywhere), `SWARMLLM_SPLIT_GUESS_HEAD=0` (none beside a split),
   `SWARMLLM_SPLIT_HEAD_AHEAD=0` (no guessing the next round during a check),
   `SWARMLLM_MOST_COPIES=4` (at most four words copied from the conversation a check),
+  `SWARMLLM_SPLIT_COUPLING=0` (a split's guess head always guesses the likeliest word),
   `SWARMLLM_BLOCK_DRAFTER=0` (no block drafter).
 
 ### Activation compression Q8_0 (`activation_compression`)

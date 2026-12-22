@@ -1429,7 +1429,8 @@ impl SplitBlockDrafter {
     /// `prompt` and `generated` are the conversation's words so far; the
     /// worker is told those it has not been. `tree` asks the block for a
     /// tree of at most that many guesses (#437), its `gamma` picks the trunk;
-    /// 0 a chain.
+    /// 0 a chain. `noise` is what this reply's checks draw on, for the head to
+    /// draw its guesses on too (#686).
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn round(
         &mut self,
@@ -1441,6 +1442,7 @@ impl SplitBlockDrafter {
         tree: u32,
         prompt: &[u32],
         generated: &[u32],
+        noise: Option<&crate::inference::coupled_noise::CoupledNoise>,
     ) -> Result<Guesses, SwarmError> {
         let words: Vec<u32> = prompt
             .iter()
@@ -1494,6 +1496,12 @@ impl SplitBlockDrafter {
                         0
                     },
                     ahead,
+                    drawn_with: noise.filter(|_| by == By::Head).map(|n| {
+                        crate::inference::worker_ipc::SharedDraw::of(
+                            n,
+                            &exec.request.sampling_params,
+                        )
+                    }),
                 },
                 &payload,
                 crate::inference::pipeline::worker_requester(&exec.request),
@@ -1578,6 +1586,7 @@ impl SplitBlockDrafter {
                     block_aside: self.block_aside_for_the_worker(),
                     tree: 0,
                     ahead: 0,
+                    drawn_with: None,
                 },
                 &[],
                 crate::inference::pipeline::worker_requester(&exec.request),

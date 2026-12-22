@@ -1049,8 +1049,10 @@ fn chain_ends() -> (SplitModel, SplitModel) {
 
 /// A guess at the head of such a chain reads exactly what its two ends read
 /// a token at a time with the stand-in between them — each guess the greedy
-/// pick, read back in for the next — and leaves both ends' caches where the
-/// reply is (`guesses_through_far_run`).
+/// pick or, in a sampled reply, the word drawn there with the reply's shared
+/// noise at the place the check's row draws (#686) — read back in for the next
+/// — and leaves both ends' caches where the reply is
+/// (`guesses_through_far_run`).
 #[test]
 fn a_guess_through_a_far_run_is_the_two_ends_read_step_by_step() {
     let (mut first, mut last) = chain_ends();
@@ -1063,49 +1065,83 @@ fn a_guess_through_a_far_run_is_the_two_ends_read_step_by_step() {
                 kv: &KvCacheStore,
                 ids: &[u32],
                 at: usize|
-     -> u32 {
+     -> Vec<f32> {
         let input = first.tensor_from_ids(ids).unwrap();
         let h = first.forward(&input, at, kv, "r").unwrap();
         let h = bridge.apply(&h).unwrap();
-        let logits: Vec<f32> = last
-            .forward(&h, at, kv, "r")
+        last.forward(&h, at, kv, "r")
             .unwrap()
             .flatten_all()
             .unwrap()
             .to_vec1()
-            .unwrap();
-        crate::inference::sampling::argmax(&logits)
+            .unwrap()
+    };
+    let noise = crate::inference::coupled_noise::CoupledNoise::new(11);
+    let sampling = crate::types::SamplingParams {
+        temperature: 4.0,
+        top_p: 1.0,
+        top_k: 0,
+        ..Default::default()
+    };
+    // The word after a row at `at`: its greedy pick, or its draw there.
+    let pick = |mut row: Vec<f32>, at: usize, drawn: bool| {
+        if !drawn {
+            return crate::inference::sampling::argmax(&row);
+        }
+        let mut ctx = crate::inference::sampling::SamplingContext::new(0);
+        crate::inference::sampling::sample_token_coupled(
+            &mut row,
+            &sampling,
+            &[],
+            &mut ctx,
+            &noise,
+            at as u64 + 1,
+        )
     };
     let prompt = [3u32, 17, 42, 9, 101];
-    let kv = KvCacheStore::new(std::time::Duration::from_secs(60));
-    let next = step(&mut first, &mut last, &kv, &prompt, 0);
-    let got = guesses_through_far_run(
-        &mut first,
-        &mut last,
-        &bridge,
-        &kv,
-        "r",
-        prompt.len(),
-        next,
-        4,
-    )
-    .unwrap();
-    for key in ["0-1-3", "2-3-3"] {
-        assert_eq!(
-            kv.request_positions(key, "r"),
+    let mut both = Vec::new();
+    for drawn in [false, true] {
+        let kv = KvCacheStore::new(std::time::Duration::from_secs(60));
+        let row = step(&mut first, &mut last, &kv, &prompt, 0);
+        let next = pick(row, prompt.len() - 1, false);
+        let coupled = drawn.then_some(CoupledGuessing {
+            noise: &noise,
+            sampling: &sampling,
+            place: prompt.len() as u64 + 1,
+            history: &[],
+        });
+        let got = guesses_through_far_run(
+            &mut first,
+            &mut last,
+            &bridge,
+            &kv,
+            "r",
             prompt.len(),
-            "{key} cut back"
-        );
+            next,
+            4,
+            coupled,
+        )
+        .unwrap();
+        for key in ["0-1-3", "2-3-3"] {
+            assert_eq!(
+                kv.request_positions(key, "r"),
+                prompt.len(),
+                "{key} cut back"
+            );
+        }
+        let fresh = KvCacheStore::new(std::time::Duration::from_secs(60));
+        step(&mut first, &mut last, &fresh, &prompt, 0);
+        let mut want = Vec::new();
+        let mut token = next;
+        for at in prompt.len()..prompt.len() + 4 {
+            let row = step(&mut first, &mut last, &fresh, &[token], at);
+            token = pick(row, at, drawn);
+            want.push(token);
+        }
+        assert_eq!(got, want, "drawn {drawn}");
+        both.push(got);
     }
-    let fresh = KvCacheStore::new(std::time::Duration::from_secs(60));
-    step(&mut first, &mut last, &fresh, &prompt, 0);
-    let mut want = Vec::new();
-    let mut token = next;
-    for j in 0..4 {
-        token = step(&mut first, &mut last, &fresh, &[token], prompt.len() + j);
-        want.push(token);
-    }
-    assert_eq!(got, want);
+    assert_ne!(both[0], both[1], "control: the draws are not the picks");
 }
 
 /// A flowing forward this segment's memory refuses ends the TREE, never the

@@ -6806,6 +6806,9 @@ struct MtpGuesses {
     /// where [`ahead_on`] (#425 (f)).
     chain: Option<HeadChain>,
     ahead: bool,
+    /// What a split's sampled reply draws its checks with, for the chain to
+    /// guess on with ([`Self::extend_ahead`], #686).
+    drawn_with: Option<crate::inference::worker_ipc::SharedDraw>,
     /// Rounds answered from the chain, and the chain's steps run while a
     /// check was abroad.
     served_ahead: u64,
@@ -7018,6 +7021,7 @@ impl MtpGuesses {
             real_len: 0,
             chain: None,
             ahead: false,
+            drawn_with: None,
             served_ahead: 0,
             steps_ahead: 0,
         }
@@ -7356,6 +7360,7 @@ impl MtpGuesses {
             kv_reserve,
             for_the_owner,
             words,
+            drawn_with,
             steps_ahead,
             ..
         } = self;
@@ -7423,7 +7428,18 @@ impl MtpGuesses {
                     .last_row
                     .as_ref()
                     .ok_or_else(|| internal("no row to guess from"))?;
-                c.tokens.push(model.mtp_guess(l, over)?);
+                // Drawn as a fresh draft that deep would draw it.
+                let guess = match drawn_with.as_ref() {
+                    Some(d) => model.mtp_coupled_guess(
+                        l,
+                        over,
+                        &d.noise(),
+                        &d.sampling,
+                        (c.from_pos + c.tokens.len()) as u64,
+                    )?,
+                    None => model.mtp_guess(l, over)?,
+                };
+                c.tokens.push(guess);
             }
             steps += 1;
         }
@@ -8400,6 +8416,7 @@ async fn handle_block_draft(
             if !head_active {
                 return Err(stopped("guess head", h.g.stopped.as_deref()));
             }
+            h.g.drawn_with = d.drawn_with.clone();
             let gamma = (d.gamma as usize).min(MtpGuesses::SPLIT_MOST_GUESSES);
             let most = MtpGuesses::SPLIT_MOST_GUESSES;
             if d.ahead > 0 {
@@ -8416,8 +8433,20 @@ async fn handle_block_draft(
                         .unwrap_or_default();
             }
             h.g.words = g.words.take();
+            // A sampled reply's head draws on the noise its checks draw on, the
+            // first guess where the check's first row draws (#686).
+            let noise = d.drawn_with.as_ref().map(|s| (s.noise(), &s.sampling));
+            let coupled =
+                noise.as_ref().map(
+                    |(noise, sampling)| crate::inference::split::CoupledGuessing {
+                        noise,
+                        sampling,
+                        place: u64::from(d.index_pos) + 1,
+                        history: &[],
+                    },
+                );
             let guesses =
-                h.g.guesses(model, d.token, d.index_pos as usize, gamma, None);
+                h.g.guesses(model, d.token, d.index_pos as usize, gamma, coupled);
             g.words = h.g.words.take();
             let guesses = match guesses {
                 Ok(guesses) => guesses,
@@ -9464,18 +9493,12 @@ impl LocalSpec {
     }
 
     /// Draw this reply's checks and its sibling's guesses on one shared noise
-    /// ([`Self::coupling`]) where the reply samples with no `seed` and no
-    /// grammar holds its draws.
+    /// ([`Self::coupling`]) where `sampling::noise_shared_with_the_guessers`
+    /// gives one.
     fn with_coupling(mut self, sampling: &crate::types::SamplingParams) -> Self {
-        self.coupling = (local_coupling_wanted()
-            && sampling.temperature > 0.0
-            && sampling.seed.is_none()
-            && !sampling.holds_the_draw())
-        .then(|| {
-            crate::inference::coupled_noise::CoupledNoise::new(
-                crate::inference::sampling::coupling_seed_for(sampling),
-            )
-        });
+        self.coupling = local_coupling_wanted()
+            .then(|| crate::inference::sampling::noise_shared_with_the_guessers(sampling))
+            .flatten();
         self
     }
 
@@ -14705,6 +14728,17 @@ async fn handle_head_guess(
                 g.request_id
             )));
         };
+        // Drawn where the check's rows draw (#686).
+        let noise = g.drawn_with.as_ref().map(|s| (s.noise(), &s.sampling));
+        let coupled =
+            noise.as_ref().map(
+                |(noise, sampling)| crate::inference::split::CoupledGuessing {
+                    noise,
+                    sampling,
+                    place: u64::from(g.index_pos) + 1,
+                    history: &[],
+                },
+            );
         let started = std::time::Instant::now();
         let guesses = crate::inference::split::guesses_through_far_run(
             first,
@@ -14715,6 +14749,7 @@ async fn handle_head_guess(
             index_pos,
             g.token,
             g.gamma as usize,
+            coupled,
         )?;
         far.asked += 1;
         far.guessed += guesses.len() as u64;
@@ -21007,6 +21042,61 @@ mod up_front_admission_tests {
         let guessed = g.guesses(&model, 6, 6, 3, None).unwrap();
         assert_eq!(guessed.len(), 3, "the reply goes on guessing");
         assert!(!g.cache.on_card(), "from the head itself");
+    }
+
+    /// **A sampled reply's chain is guessed on past its check with the draws a
+    /// fresh draft that deep would make** (#686): the guess for a position is
+    /// drawn with that position's noise whether the round drafted it or the
+    /// chain reached it while the check was abroad, so a chain that answers the
+    /// next round answers what a draft would have. Controls: another reply's
+    /// noise draws other words, and so does a head told of none.
+    #[test]
+    fn a_chain_guessed_on_past_its_check_draws_each_place_with_its_own_noise() {
+        use crate::inference::split::tests::guess_head_copy::{
+            first_segment_that_guesses, trunk_rows,
+        };
+        use crate::inference::worker_ipc::SharedDraw;
+        let model = first_segment_that_guesses(1000, 1 << 30);
+        let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+        let rows = trunk_rows(4);
+        let drawn = |coupling_seed: u64| SharedDraw {
+            coupling_seed,
+            sampling: crate::types::SamplingParams {
+                temperature: 8.0,
+                top_p: 1.0,
+                top_k: 0,
+                ..Default::default()
+            },
+        };
+        // `now` guesses in the round, the chain then guessed on to `deep`.
+        let words = |with: Option<SharedDraw>, now: usize, deep: usize| {
+            let mut g = MtpGuesses::for_split(&model, &kv, "reply").expect("a split's guess head");
+            g.ahead = true;
+            g.take_the_prompt(&model, &[1, 2, 3, 4], &rows, 0).unwrap();
+            g.drawn_with = with.clone();
+            let noise = with.as_ref().map(|d| (d.noise(), &d.sampling));
+            let coupled =
+                noise.as_ref().map(
+                    |(noise, sampling)| crate::inference::split::CoupledGuessing {
+                        noise,
+                        sampling,
+                        place: 5,
+                        history: &[],
+                    },
+                );
+            let mut words = g.guesses(&model, 5, 4, now, coupled).unwrap();
+            assert_eq!(words.len(), now);
+            if deep > now {
+                g.chain.as_mut().unwrap().armed = true;
+                g.extend_ahead(&model, &|| true).unwrap();
+                words = g.chain.as_ref().unwrap().tokens[..deep].to_vec();
+            }
+            words
+        };
+        let fresh = words(Some(drawn(7)), 8, 8);
+        assert_eq!(words(Some(drawn(7)), 2, 8), fresh);
+        assert_ne!(words(Some(drawn(8)), 8, 8), fresh, "control: other noise");
+        assert_ne!(words(None, 8, 8), fresh, "control: its likeliest words");
     }
 
     /// **A guess the card had no room for stops that reply's guesses, and

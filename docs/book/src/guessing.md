@@ -177,7 +177,8 @@ For comparing speeds, these environment variables switch single parts off:
 `SWARMLLM_MTP=0` (no guess head anywhere), `SWARMLLM_SPLIT_GUESS_HEAD=0` (no
 guess head beside a split), `SWARMLLM_SPLIT_HEAD_AHEAD=0` (no guessing the next
 round during a check), `SWARMLLM_MOST_COPIES=4` (at most four words copied from
-the conversation a check), `SWARMLLM_BLOCK_DRAFTER=0` (no block drafter),
+the conversation a check), `SWARMLLM_SPLIT_COUPLING=0` (a split's guess head always
+guesses the likeliest word), `SWARMLLM_BLOCK_DRAFTER=0` (no block drafter),
 `SWARMLLM_SPEC_STREAM=0` (checks one batch at a time) and
 `SWARMLLM_FLOW_COPY_STORE=0` (no guessing from your earlier replies).
 

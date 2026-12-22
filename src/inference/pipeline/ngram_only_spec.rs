@@ -197,6 +197,14 @@ fn record_payoff(accepted_tokens: u32, rounds: u32) {
     DIST_SPEC_PAYOFF_X100.store(blended.max(1), std::sync::atomic::Ordering::Relaxed);
 }
 
+/// `SWARMLLM_SPLIT_COUPLING=0`: a sampled reply's guess head beside a split's
+/// first segment, or its far run's stand-in, guesses its likeliest words and each check draws on its own
+/// noise, as before #686 — for A/B inside one binary. Read once.
+fn split_coupling_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_SPLIT_COUPLING").as_deref() != Ok("0"))
+}
+
 /// The requester's guesses for this reply (#318): a split a peer handed over
 /// asking to guess for it (`daemon::state::requester_guesses`), led here from
 /// its first token. A continued reply takes none — its positions are not the
@@ -347,6 +355,7 @@ impl FarRunGuesses {
         index_pos: usize,
         token: u32,
         take: u32,
+        noise: Option<&crate::inference::coupled_noise::CoupledNoise>,
     ) -> Result<Vec<u32>, SwarmError> {
         let started = std::time::Instant::now();
         let guesses = exec
@@ -361,6 +370,12 @@ impl FarRunGuesses {
                     index_pos: index_pos as u32,
                     token,
                     gamma: take,
+                    drawn_with: noise.map(|n| {
+                        crate::inference::worker_ipc::SharedDraw::of(
+                            n,
+                            &exec.request.sampling_params,
+                        )
+                    }),
                 },
                 crate::inference::pipeline::worker_requester(&exec.request),
                 None,
@@ -808,6 +823,21 @@ impl PipelineExecutor {
             }
             Some(crate::inference::coupled_noise::CoupledNoise::new(seed))
         });
+        // With nobody else's, the noise this node's own guesser draws on — the
+        // guess head beside its first segment, or its far run's stand-in
+        // (#686): a greedy guess is kept by a sampled
+        // check only with its probability, a draw on the same noise wherever
+        // the two agree.
+        let noise = noise.or_else(|| {
+            ((far_run.is_some() || block.as_ref().is_some_and(|b| b.head.is_some()))
+                && split_coupling_wanted())
+            .then(|| {
+                crate::inference::sampling::noise_shared_with_the_guessers(
+                    &self.request.sampling_params,
+                )
+            })
+            .flatten()
+        });
 
         // ── Phase 2: decode loop ──
         // From the first token on: the reply's decode time, logged at the end.
@@ -1083,6 +1113,7 @@ impl PipelineExecutor {
                             tree_nodes,
                             &prompt_tokens,
                             &generated,
+                            noise.as_ref(),
                         )
                         .await
                     {
@@ -1122,7 +1153,10 @@ impl PipelineExecutor {
             let drafts = match far_run.as_mut() {
                 Some(g) if drafts.is_empty() && g.gamma > 0 && !rereading => {
                     let take = g.gamma.min(remaining);
-                    match g.guess(self, current_pos, last_token, take).await {
+                    match g
+                        .guess(self, current_pos, last_token, take, noise.as_ref())
+                        .await
+                    {
                         Ok(guesses) => {
                             from_far_run = !guesses.is_empty();
                             guesses

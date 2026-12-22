@@ -121,6 +121,18 @@ pub(crate) fn coupling_seed_for(params: &SamplingParams) -> u64 {
     }
 }
 
+/// The shared noise a reply's checks AND this computer's own guessers draw on,
+/// or `None` where each check draws on its own: a greedy reply (nothing is
+/// drawn), a caller's `seed` (its draws are keyed by the word's place in the
+/// reply, so it reads the same with or without guesses) and a held draw — a
+/// grammar's or a scratchpad budget's, drawn only through its `HeldReply`. The
+/// one answer for a whole model's guessers (`model_worker::LocalSpec`) and for
+/// those beside a split's first segment (`pipeline::ngram_only_spec`, #686).
+pub(crate) fn noise_shared_with_the_guessers(params: &SamplingParams) -> Option<CoupledNoise> {
+    (params.temperature > 0.0 && params.seed.is_none() && !params.holds_the_draw())
+        .then(|| CoupledNoise::new(coupling_seed_for(params)))
+}
+
 /// Apply the repetition penalties in-place: CTRL's multiplicative
 /// `repetition_penalty`, then OpenAI's frequency and presence penalties.
 ///

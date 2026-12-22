@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #686**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #687**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -5919,7 +5919,10 @@ retired before the 2026-09-09 index existed. The whole entry as it was written h
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
 **Closed 2026-12-22** (#618, #657, #664, #665, #666, #667, #668, #670, #671, #672, #673, #674, #675, #676, #677, #678,
-#679, #680, #684, #685)
+#679, #680, #684, #685, #686)
+- #686 — On a split, a reply with any temperature had its guess head guess the likeliest word while each check drew on
+  its own noise, so guesses were kept less often than on one computer — FIXED 2026-12-22: both draw on one noise
+  (`sampling::noise_shared_with_the_guessers`; `docs/invariants/inference.md`, "A split's head draws").
 - #685 — After a check that kept every guess, a split answered from guesses made on top of guesses, which are kept half
   as often as fresh ones — FIXED 2026-12-22: whichever writes faster answers (`block_draft::KeptChain`); code +11%, a
   copied passage +13% on the live 27B split (`docs/invariants/inference.md`, "A chain kept past a check").

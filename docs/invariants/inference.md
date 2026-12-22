@@ -324,8 +324,20 @@ on the card (`tree_rank::top_k_on_the_card`, the selector set aside) the draft c
 was level and the kept rate did not move, 29.8% against 29.5% (`out/cpm7_*`).
 Unchecked guess at why: a block's rows are made in one pass from the anchor, none
 from the word drawn before it. That the draw fired was not proven either (no
-counter). A split segment's head and drafter answering a coordinator draw as before
-too.
+counter).
+
+**A split's head draws on it too (2026-12-22, FUTURE_WORK #686).** Until then the coordinator of a split drew each check on
+its own noise and the head beside its first segment guessed its likeliest words, so any temperature above zero cost a
+split the guesses a whole model kept. `sampling::noise_shared_with_the_guessers` is now the one rule for both: a sampled
+reply with no `seed` and no held draw. `ngram_only_spec` keeps the noise for the reply (a requester's own, where one
+guesses for it, comes first), sends its seed with every check (`TailWalk::coupling`, on the wire since 2026-09-27) and
+hands it to the worker with each ask (`worker_ipc::SharedDraw`); the head draws guess `j` at `index_pos + 1 + j`, the
+place the check's row `j` draws, and so does a chain guessed on past its check (`MtpGuesses::extend_ahead`). The stand-in
+for a far run (`guesses_through_far_run`) draws the same way. A split's block drafter keeps its own picks, as a whole
+model's does. A/B `SWARMLLM_SPLIT_COUPLING=0`; the reply's closing line says `coupled`. Tests
+`a_chain_guessed_on_past_its_check_draws_each_place_with_its_own_noise`,
+`a_guess_through_a_far_run_is_the_two_ends_read_step_by_step`.
+
 Measured at temperature 1.0, no seed, arms alternating (`out/cp14_*`, `cpm5_*`,
 `cpu3_*`): the 14B's stand-in kept 63.3% of its guesses against 52.4% (replies
 13.6 against 12.6 tok/s, processor-bound and noisy); Qwen3.5-4B's head alone

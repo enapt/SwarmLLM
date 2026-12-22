@@ -1472,6 +1472,26 @@ the map in memory beside the tail, on the card that is already the round's bottl
 training positions, and a recurrent family (Qwen3.5 9B with its 0.8B), whose state after a made-up row is itself made up.
 Rig: `~/swarmllm-gate/n1223/stitch/` (not in the repo).
 
+## 19. Where a round of the 27B split goes, and which ways past it were priced and dropped (2026-12-22)
+
+Qwen3.8 27B, layers 0-21 on this laptop's RTX 3070 and 21-64 on an RTX 3060 in Australia, 131 ms apart. A round that
+checks eight guesses took ~300 ms: 131 the link's own round trip, ~110 the far computer, ~35 this one, the rest the rows'
+bytes (~4 ms a row unpacked). The far computer read 60 or 97 ms at the same width because two of its 43 layers ran on its
+processor; the same card took 37-42 ms with every layer on it (58 replies, 12-20 and 12-21). With #681 (all 43 on the
+card) and #683 (rows packed to a third) on both ends a round is ESTIMATED at ~230 ms. The link's round trip is then more
+than half of it, so what is left is words a round, not milliseconds.
+
+| idea | what it promised | why it was dropped |
+|---|---|---|
+| Send the next check before this one's answer is back (PEARL) | two rounds a round trip | the second check's guesses are made on top of guesses and wasted unless the first keeps every one: 1.0-1.1x estimated |
+| A tree of the guess head's words instead of a chain | 3.16 words a check of prose against 2.48 (offline, 16 rows) | the extra rows cost far compute and link, and a masked check runs outside the card's captured graph: the gain is gone |
+| The far end writes on over made-up rows | the wait itself | § 18: prose misses the bar at every cut |
+| The next guesses taken from a chain that ran on during the check | a round's draft time | kept half as often as fresh ones; now used only where it is priced faster (#685) |
+
+Against one computer: the whole 27B on Australia's machine (card and processor) wrote code at 6.3-10.8 tok/s and prose at
+4.5-5.4 (§ 17, v0.3.322). The split tonight wrote 15.6-16.9 and 8.8-9.4. Not one sitting: Australia no longer holds the
+whole model, and other releases lie between.
+
 ## Sources
 
 Petals 2312.08361 · Pope et al. 2211.05102 · StagFormer 2501.15665 · Layer

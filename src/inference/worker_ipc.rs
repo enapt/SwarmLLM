@@ -781,6 +781,9 @@ pub struct IpcHeadGuess {
     pub index_pos: u32,
     pub token: u32,
     pub gamma: u32,
+    /// [`IpcBlockDraft::drawn_with`], for the stand-in's guesses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawn_with: Option<SharedDraw>,
 }
 
 /// A block of guesses from the drafter beside a split's FIRST segment
@@ -836,6 +839,35 @@ pub struct IpcBlockDraft {
     /// to judge ([`Drafted::ahead`]).
     #[serde(default)]
     pub ahead: u32,
+    /// What the reply's checks draw with, for the head to draw its guesses
+    /// with too (#686); `None` guesses its likeliest words. The block drafter
+    /// keeps its own picks either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawn_with: Option<SharedDraw>,
+}
+
+/// A sampled reply's shared noise (`inference::coupled_noise`), keyed by the
+/// position a word will occupy, and the sampling its checks draw with.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SharedDraw {
+    pub coupling_seed: u64,
+    pub sampling: SamplingParams,
+}
+
+impl SharedDraw {
+    pub(crate) fn of(
+        noise: &crate::inference::coupled_noise::CoupledNoise,
+        sampling: &SamplingParams,
+    ) -> Self {
+        Self {
+            coupling_seed: noise.seed(),
+            sampling: sampling.clone(),
+        }
+    }
+
+    pub(crate) fn noise(&self) -> crate::inference::coupled_noise::CoupledNoise {
+        crate::inference::coupled_noise::CoupledNoise::new(self.coupling_seed)
+    }
 }
 
 /// Forward-pass result header.

@@ -1716,69 +1716,76 @@ pub(crate) struct CoupledGuessing<'a> {
 }
 
 impl SplitModel {
-    /// [`Self::card_guesses`]'s loop for a sampled reply: guess `j` is drawn
-    /// with the reply's shared noise at `place + j` — off the card's ranking of
-    /// the row's top k where the draw reads only those
-    /// ([`coupled_guess_on_the_card`]), else the whole row read back — and read
-    /// in as the next step's input. A stand-in close to the whole model then
-    /// draws what the check draws (`docs/invariants/network.md` § "Shared
-    /// noise for a speculative walk"). Each guess waits for its draw on the
-    /// host: on a 14B whose card guesses take ~19 ms, a few hundred
-    /// microseconds.
+    /// [`Self::card_guesses`]'s loop for a sampled reply ([`coupled_guesses_with`]):
+    /// a stand-in close to the whole model then draws what the check draws
+    /// (`docs/invariants/network.md` § "Shared noise for a speculative walk").
     #[allow(clippy::too_many_arguments)]
     fn coupled_card_guesses(
         &mut self,
         kv: &KvCacheStore,
         request_id: &str,
         first: usize,
-        mut logits: candle_core::Tensor,
+        logits: candle_core::Tensor,
         gamma: usize,
         (skips, bridge): (&[bool], Option<&super::SkipBridge>),
         coupled: CoupledGuessing<'_>,
     ) -> Result<Vec<u32>, SwarmError> {
-        let CoupledGuessing {
-            noise,
-            sampling,
-            place,
-            history,
-        } = coupled;
-        let mut ctx = crate::inference::sampling::SamplingContext::new(0);
-        let mut guesses = Vec::with_capacity(gamma);
-        let mut history = history.to_vec();
-        for j in 0..gamma {
-            let at = place + j as u64;
-            let t = match coupled_guess_on_the_card(&logits, sampling, &mut ctx, noise, at)? {
-                Some((t, _)) => t,
-                None => {
-                    let mut row: Vec<f32> = logits
-                        .flatten_all()
-                        .and_then(|t| t.to_dtype(candle_core::DType::F32))
-                        .and_then(|t| t.to_vec1())
-                        .map_err(SwarmError::internal)?;
-                    crate::inference::sampling::sample_token_coupled(
-                        &mut row, sampling, &history, &mut ctx, noise, at,
-                    )
+        coupled_guesses_with(logits, gamma, coupled, &mut |t, j| {
+            let next = self.token_tensor(t)?;
+            match bridge {
+                Some(bridge) => {
+                    self.forward_with_skip_bridge(&next, first + j, kv, request_id, skips, bridge)
                 }
-            };
-            guesses.push(t);
-            history.push(t);
-            if j + 1 < gamma {
-                let next = self.token_tensor(t)?;
-                logits = match bridge {
-                    Some(bridge) => self.forward_with_skip_bridge(
-                        &next,
-                        first + j,
-                        kv,
-                        request_id,
-                        skips,
-                        bridge,
-                    )?,
-                    None => self.forward_with_skip_mask(&next, first + j, kv, request_id, skips)?,
-                };
+                None => self.forward_with_skip_mask(&next, first + j, kv, request_id, skips),
             }
-        }
-        Ok(guesses)
+        })
     }
+}
+
+/// A sampled reply's guess loop, whatever makes each step's logits
+/// ([`argmax_guesses_with`]'s other half): guess `j` is drawn with the reply's
+/// shared noise at `place + j` — off the card's ranking of the row's top k
+/// where the draw reads only those ([`coupled_guess_on_the_card`]), else the
+/// whole row read back — and, while more are wanted, `step(guess, j)` reads it
+/// back in. Each guess waits for its draw on the host: on a 14B whose card
+/// guesses take ~19 ms, a few hundred microseconds.
+fn coupled_guesses_with(
+    mut logits: candle_core::Tensor,
+    gamma: usize,
+    coupled: CoupledGuessing<'_>,
+    step: &mut dyn FnMut(u32, usize) -> Result<candle_core::Tensor, SwarmError>,
+) -> Result<Vec<u32>, SwarmError> {
+    let CoupledGuessing {
+        noise,
+        sampling,
+        place,
+        history,
+    } = coupled;
+    let mut ctx = crate::inference::sampling::SamplingContext::new(0);
+    let mut guesses = Vec::with_capacity(gamma);
+    let mut history = history.to_vec();
+    for j in 0..gamma {
+        let at = place + j as u64;
+        let t = match coupled_guess_on_the_card(&logits, sampling, &mut ctx, noise, at)? {
+            Some((t, _)) => t,
+            None => {
+                let mut row: Vec<f32> = logits
+                    .flatten_all()
+                    .and_then(|t| t.to_dtype(candle_core::DType::F32))
+                    .and_then(|t| t.to_vec1())
+                    .map_err(SwarmError::internal)?;
+                crate::inference::sampling::sample_token_coupled(
+                    &mut row, sampling, &history, &mut ctx, noise, at,
+                )
+            }
+        };
+        guesses.push(t);
+        history.push(t);
+        if j + 1 < gamma {
+            logits = step(t, j)?;
+        }
+    }
+    Ok(guesses)
 }
 
 /// The guess loop of [`SplitModel::argmax_guesses_on_card`], whatever makes
@@ -1868,6 +1875,7 @@ pub(crate) fn guesses_through_far_run(
     index_pos: usize,
     token: u32,
     gamma: usize,
+    coupled: Option<CoupledGuessing<'_>>,
 ) -> Result<Vec<u32>, SwarmError> {
     let cut = |first: &SplitModel, last: &SplitModel| -> Result<(), SwarmError> {
         kv.truncate_request_to(first.kv_model_key(), request_id, index_pos)?;
@@ -1879,15 +1887,19 @@ pub(crate) fn guesses_through_far_run(
     }
     let input = first.token_tensor(token)?;
     let guessed = {
-        let mut through = |ids: &candle_core::Tensor, at: usize| {
+        let mut through = |first: &mut SplitModel, ids: &candle_core::Tensor, at: usize| {
             let h = first.forward(ids, at, kv, request_id)?;
             let h = bridge.apply(&h).map_err(SwarmError::internal)?;
             last.forward(&h, at, kv, request_id)
         };
-        through(&input, index_pos).and_then(|logits| {
-            argmax_guesses_with(logits, gamma, 0.0, None, &mut |next, j| {
-                through(next, index_pos + 1 + j)
-            })
+        through(first, &input, index_pos).and_then(|logits| match coupled {
+            Some(coupled) => coupled_guesses_with(logits, gamma, coupled, &mut |t, j| {
+                let next = first.token_tensor(t)?;
+                through(first, &next, index_pos + 1 + j)
+            }),
+            None => argmax_guesses_with(logits, gamma, 0.0, None, &mut |next, j| {
+                through(first, next, index_pos + 1 + j)
+            }),
         })
     };
     cut(first, last)?;
