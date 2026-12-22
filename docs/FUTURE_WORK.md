@@ -5878,7 +5878,12 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-22** (#618, #657, #664, #665, #666, #667, #668, #670, #671, #672, #673, #674)
+**Closed 2026-12-22** (#618, #657, #664, #665, #666, #667, #668, #670, #671, #672, #673, #674, #675, #676)
+- #675 — With a cloud provider's key saved, a question for a model of the swarm could go to that provider because their
+  names look alike: always on `/v1/responses`, elsewhere while a part was out of reach — FIXED 2026-12-22, the day it was
+  found (`providers::cloud_route`; `docs/invariants/api-surfaces.md` § "A provider is sent what the caller sent").
+- #676 — Codex-style requests to a provider without `/responses` (NVIDIA, Cerebras) failed as "not found" — FIXED
+  2026-12-22 (`providers::has_no_responses_api`; same section).
 - #665 — OpenAI's reasoning models were sent a reply budget under a name they refuse and a temperature nobody chose, and
   Compare could not reach a model known only from its provider's list — FIXED 2026-12-22, not tried against a live key
   (`providers::cloud_route`; `docs/invariants/api-surfaces.md` § "A provider is sent what the caller sent").

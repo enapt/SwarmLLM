@@ -510,17 +510,37 @@ pub(crate) struct CloudRoute {
 /// [`CloudRoute`] for `model`, or `None` where no provider that speaks
 /// OpenAI's API is configured for it (Claude's go to Anthropic).
 pub(crate) async fn cloud_route(state: &AppState, model: &str) -> Option<CloudRoute> {
+    let of_the_swarm = is_a_model_of_the_swarm(state, model).await;
     let metrics = &state.shared_state.metrics;
     let config = metrics.providers_config.read().await;
-    cloud_route_in(model, &config, &metrics.provider_model_map)
+    cloud_route_in(model, of_the_swarm, &config, &metrics.provider_model_map)
+}
+
+/// Whether a computer here or in the swarm has a model of this name, whole or
+/// not. `provider:model` names a provider's, whatever the model is called.
+async fn is_a_model_of_the_swarm(state: &AppState, model: &str) -> bool {
+    let id = crate::api::openai::resolve_model_for_inference(state, model).await;
+    state
+        .shared_state
+        .model_registry
+        .get_manifest(&crate::types::ModelId(id))
+        .is_some()
 }
 
 fn cloud_route_in(
     model: &str,
+    of_the_swarm: bool,
     config: &ProvidersConfig,
     listed: &dashmap::DashMap<String, String>,
 ) -> Option<CloudRoute> {
-    let by_name = resolve_provider(model, config)
+    // A provider GUESSED from the name (`gemma…` is Groq's, `mistral…` is
+    // Mistral's) is for a name nobody here knows. For a model of the swarm the
+    // guess sent its prompt to a company the owner had not asked, which did
+    // not know our name for the model either (#675); there only the caller's
+    // own prefix or the provider's own list says it is that provider's.
+    let by_name = (!of_the_swarm || model.contains(':'))
+        .then(|| resolve_provider(model, config))
+        .flatten()
         .filter(|p| !p.is_anthropic)
         .map(|p| (p, crate::api::strip_provider_prefix(model)));
     let (provider, name) = by_name.or_else(|| {
@@ -546,12 +566,7 @@ pub(crate) fn claude_provider(model: &str, config: &ProvidersConfig) -> Option<P
 /// has such a model. A setting of OURS is for the models we run; a provider's
 /// model is left to its provider's own (#664, #665).
 pub(crate) async fn names_a_cloud_model(state: &AppState, model: &str) -> bool {
-    let of_the_swarm = state
-        .shared_state
-        .model_registry
-        .get_manifest(&crate::types::ModelId(model.to_string()))
-        .is_some();
-    !of_the_swarm
+    !is_a_model_of_the_swarm(state, model).await
         && (crate::api::anthropic::names_a_claude_model(model)
             || cloud_route(state, model).await.is_some())
 }
@@ -746,9 +761,11 @@ fn is_private_ip(ip: std::net::IpAddr) -> bool {
 /// - `Ok(Some(response))` when an OpenAI-compatible provider matched and
 ///   the request was proxied (provider's response, including non-2xx).
 /// - `Err(_)` when the upstream request errored.
-/// - `Ok(None)` when no provider that speaks OpenAI's API matches the model —
-///   caller should continue with local inference. Claude's models do not come
-///   here: the caller asks the Anthropic bridge first.
+/// - `Ok(None)` when the caller should go on to the chat path: the model is the
+///   swarm's, no provider that speaks OpenAI's API matches it, or the one that
+///   does has no `/responses` ([`has_no_responses_api`]) and is asked there by
+///   chat completions. Claude's models do not come here: the caller asks the
+///   Anthropic bridge first.
 pub async fn try_proxy_openai_responses(
     state: &AppState,
     body: serde_json::Value,
@@ -760,8 +777,12 @@ pub async fn try_proxy_openai_responses(
         .and_then(|v| v.as_str())
         .unwrap_or_default();
     // Tried BEFORE local inference, so a kept model skips the cloud rather
-    // than being refused here: the local path gives the answer.
-    if cloud_refused_for(state, model, asked).await.is_some() {
+    // than being refused here: the local path gives the answer. So does any
+    // model of the swarm, as on the other two surfaces (#675): with a Groq key
+    // saved, a question for the Gemma on this computer went to Groq.
+    if cloud_refused_for(state, model, asked).await.is_some()
+        || is_a_model_of_the_swarm(state, model).await
+    {
         return Ok(None);
     }
 
@@ -778,8 +799,50 @@ pub async fn try_proxy_openai_responses(
     let ProviderInfo {
         base_url, api_key, ..
     } = &route.provider;
-    let response = proxy_openai_responses(base_url, api_key, &route.named(body), stream).await?;
-    Ok(Some(response))
+    let known_without = NO_RESPONSES_API
+        .get(base_url)
+        .is_some_and(|since| since.elapsed() < NO_RESPONSES_API_HOLDS);
+    if known_without {
+        return Ok(None);
+    }
+    match proxy_openai_responses(base_url, api_key, &route.named(body), stream).await {
+        Err(ApiError(e)) if has_no_responses_api(&e) => {
+            tracing::info!(
+                provider = %route.provider.name,
+                "The provider has no /responses: asking it by /chat/completions"
+            );
+            NO_RESPONSES_API.insert(base_url.clone(), std::time::Instant::now());
+            Ok(None)
+        }
+        answered => answered.map(Some),
+    }
+}
+
+/// The providers that said they have no `/responses`, by base URL, so a request
+/// to one is not sent twice. Forgotten after [`NO_RESPONSES_API_HOLDS`]: they
+/// have been adding it.
+static NO_RESPONSES_API: std::sync::LazyLock<dashmap::DashMap<String, std::time::Instant>> =
+    std::sync::LazyLock::new(dashmap::DashMap::new);
+const NO_RESPONSES_API_HOLDS: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Whether a provider's refusal of `/responses` says it has no such address,
+/// so the request can be put to it by `/chat/completions` instead (#676).
+/// NVIDIA answers `404 page not found` and Cerebras an empty 404 (asked
+/// 2026-12-22). A 404 about a model or an earlier reply comes from a provider
+/// that has it, and is the caller's to read. Decided by the answer, as
+/// mozilla-ai/otari does, never by a table of providers: most of them added
+/// the address within a year.
+fn has_no_responses_api(refusal: &crate::error::SwarmError) -> bool {
+    let crate::error::SwarmError::ProviderError { status, body } = refusal else {
+        return false;
+    };
+    let about_something_it_has = || {
+        let body = body.to_lowercase();
+        ["model", "previous response", "resp_", "item with"]
+            .iter()
+            .any(|word| body.contains(word))
+    };
+    matches!(status, 405 | 501) || (*status == 404 && !about_something_it_has())
 }
 
 /// Low-level POST against an OpenAI-compatible provider endpoint. Handles
@@ -984,6 +1047,78 @@ mod tests {
     use crate::config::{CustomProvider, ProviderEntry, ProvidersConfig};
     use crate::types::KeepAsked;
 
+    fn a_swarm_model(id: &str, name: &str) -> crate::types::ModelManifest {
+        crate::types::ModelManifest {
+            id: crate::types::ModelId(id.into()),
+            name: name.into(),
+            architecture: crate::types::ModelArchitecture::Llama,
+            num_layers: 28,
+            num_params_billions: 7.0,
+            quantization: crate::types::Quantization::Q4KM,
+            total_size_bytes: 4_000_000_000,
+            shard_count: 1,
+            shards: vec![crate::types::ShardInfo {
+                index: 0,
+                layer_range: (0, 28),
+                size_bytes: 4_000_000_000,
+                hash: [0u8; 32],
+                tensors: vec![],
+            }],
+            tokenizer_hash: [0u8; 32],
+            manifest_hash: [0u8; 32],
+            publisher: crate::types::NodeId([0u8; 32]),
+            publish_date: chrono::Utc::now(),
+            license: "MIT".into(),
+            mmproj: None,
+            context_length: None,
+            header: None,
+        }
+    }
+
+    /// **A model of the swarm is not sent to a provider its name only
+    /// resembles** (#675): with a Groq key saved, `/v1/responses` sent a
+    /// question for the Gemma on this computer to Groq, and the other two
+    /// surfaces did while a part of it was out of reach.
+    #[tokio::test]
+    async fn a_model_of_the_swarm_never_goes_to_a_provider_guessed_from_its_name() {
+        let app = crate::api::route_test_support::test_app();
+        let metrics = &app.state.shared_state.metrics;
+        metrics.providers_config.write().await.groq = Some(ProviderEntry {
+            api_key: "k".into(),
+            default_model: None,
+        });
+        let id = "gemma-2-2b-it-q4-k-m";
+        let to = |route: Option<CloudRoute>| route.map(|r| (r.provider.name, r.model));
+        let groq = |model: &str| Some(("groq".to_string(), model.to_string()));
+
+        // THE CONTROL: a name nobody here knows is still guessed.
+        assert_eq!(to(cloud_route(&app.state, id).await), groq(id));
+        assert!(names_a_cloud_model(&app.state, id).await);
+
+        app.state
+            .shared_state
+            .model_registry
+            .register_manifest(a_swarm_model(id, "Gemma 2 2B It"));
+        assert_eq!(to(cloud_route(&app.state, id).await), None);
+        assert!(!names_a_cloud_model(&app.state, id).await);
+        let ask = |model: &str| serde_json::json!({ "model": model, "input": "hi" });
+        let answered = try_proxy_openai_responses(&app.state, ask(id), false, KeepAsked::Unasked);
+        assert!(matches!(answered.await, Ok(None)), "answered here instead");
+
+        // The owner's own word still decides: a prefix, or the provider's list.
+        assert_eq!(
+            to(cloud_route(&app.state, &format!("groq:{id}")).await),
+            groq(id)
+        );
+        metrics
+            .provider_model_map
+            .insert(id.to_string(), "groq".to_string());
+        assert_eq!(to(cloud_route(&app.state, id).await), groq(id));
+        // Even listed, the Responses surface asks the swarm first.
+        let answered = try_proxy_openai_responses(&app.state, ask(id), false, KeepAsked::Unasked);
+        assert!(matches!(answered.await, Ok(None)));
+    }
+
     /// **A model of the swarm never reaches a cloud provider while private
     /// mode is on, nor a model kept on this computer at all** (#251). A cloud
     /// provider is picked by NAME, so `deepseek-…`, `mistral…` and `gemma…`
@@ -1008,31 +1143,7 @@ mod tests {
         let swarm_model = crate::types::ModelId("deepseek-swarm-7b".into());
         shared
             .model_registry
-            .register_manifest(crate::types::ModelManifest {
-                id: swarm_model.clone(),
-                name: "DeepSeek Swarm 7B".into(),
-                architecture: crate::types::ModelArchitecture::Llama,
-                num_layers: 28,
-                num_params_billions: 7.0,
-                quantization: crate::types::Quantization::Q4KM,
-                total_size_bytes: 4_000_000_000,
-                shard_count: 1,
-                shards: vec![crate::types::ShardInfo {
-                    index: 0,
-                    layer_range: (0, 28),
-                    size_bytes: 4_000_000_000,
-                    hash: [0u8; 32],
-                    tensors: vec![],
-                }],
-                tokenizer_hash: [0u8; 32],
-                manifest_hash: [0u8; 32],
-                publisher: crate::types::NodeId([0u8; 32]),
-                publish_date: chrono::Utc::now(),
-                license: "MIT".into(),
-                mmproj: None,
-                context_length: None,
-                header: None,
-            });
+            .register_manifest(a_swarm_model("deepseek-swarm-7b", "DeepSeek Swarm 7B"));
 
         // THE CONTROL: private mode off, nothing kept → the cloud may answer.
         let id = "deepseek-swarm-7b";
@@ -1447,7 +1558,7 @@ mod tests {
             listed.insert(model.to_string(), provider.to_string());
         }
         let route = |model: &str| {
-            cloud_route_in(model, &config, &listed).map(|r| (r.provider.name, r.model))
+            cloud_route_in(model, false, &config, &listed).map(|r| (r.provider.name, r.model))
         };
         let to = |provider: &str, model: &str| Some((provider.to_string(), model.to_string()));
         assert_eq!(route("gpt-5"), to("openai", "gpt-5"));
@@ -1466,7 +1577,7 @@ mod tests {
         // The budget under the field the provider takes, whoever set it up.
         let sent = serde_json::json!({ "model": "x:m", "max_tokens": 7, "messages": [] });
         let body = |model: &str| {
-            cloud_route_in(model, &config, &listed)
+            cloud_route_in(model, false, &config, &listed)
                 .unwrap()
                 .chat_body(sent.clone())
         };
@@ -1479,10 +1590,44 @@ mod tests {
         assert_eq!(body("cerebras:m")["max_tokens"], 7);
         assert!(body("cerebras:m").get("max_completion_tokens").is_none());
         // A budget nobody named is not made up.
-        let unset = cloud_route_in("gpt-5", &config, &listed)
+        let unset = cloud_route_in("gpt-5", false, &config, &listed)
             .unwrap()
             .chat_body(serde_json::json!({ "model": "gpt-5" }));
         assert_eq!(unset, serde_json::json!({ "model": "gpt-5" }));
+    }
+
+    /// Which refusals of `/responses` mean "no such address" (#676), in the
+    /// words providers answered with on 2026-12-22.
+    #[test]
+    fn a_provider_without_the_responses_api_is_told_from_one_that_refuses() {
+        let refusal = |status: u16, body: &str| {
+            has_no_responses_api(&crate::error::SwarmError::ProviderError {
+                status,
+                body: body.into(),
+            })
+        };
+        for body in [
+            "404 page not found",
+            "",
+            "Not Found",
+            "no Route matched with those values",
+        ] {
+            assert!(refusal(404, body), "{body:?}");
+        }
+        assert!(refusal(405, "Method Not Allowed"));
+        assert!(refusal(501, "The model server does not implement this"));
+        for body in [
+            "The model `m` does not exist or you do not have access to it.",
+            "Previous response with id 'resp_1' not found.",
+            "Item with id 'rs_1' not found. Items are not persisted when `store` is false.",
+        ] {
+            assert!(!refusal(404, body), "{body:?}");
+        }
+        assert!(!refusal(401, "Wrong API Key"));
+        assert!(!refusal(400, "Not Found"));
+        assert!(!has_no_responses_api(
+            &crate::error::SwarmError::NoModelLoaded
+        ));
     }
 
     /// A bare name is passed through untouched and without cloning.

@@ -3042,6 +3042,22 @@ and its providers take one. The 1,024-token budget of Compare and the MCP tools 
 bounds what a comparison costs, and an answer it leaves empty is reported as empty. The guard
 `every_cloud_path_asks_whether_the_model_is_kept_here` knows both route functions by name.
 
+**A model of the swarm is not sent to a provider its name resembles (#675, the same day).** `resolve_provider` guesses
+from the name: `gemma…` is Groq's, `mistral…` Mistral's, `deepseek…` DeepSeek's, and with an NVIDIA key any name with a
+slash is NVIDIA's. `/v1/responses` asks a provider BEFORE this computer, so on v0.3.357 with a Groq key saved a question
+for `gemma-2-2b-it-q4-k-m`, held whole on the computer asked, went to Groq (its log: "Proxying /v1/responses request to
+cloud provider provider=groq"; the reply was Groq's refusal of the made-up key), while `/v1/chat/completions` and
+`/v1/messages` answered it here. Those two asked the guess as well, once a part of the model was out of reach, as in a
+restart's first seconds: the prompt left, and the provider did not know our name for the model. The guess is now for a
+name no manifest here knows; the caller's own `provider:` prefix and the provider's own list still decide, and
+`/v1/responses` never sends a model of the swarm out before asking the swarm. Test
+`a_model_of_the_swarm_never_goes_to_a_provider_guessed_from_its_name`.
+
+**A provider with no `/responses` is asked by chat completions (#676).** NVIDIA answers `404 page not found` there and
+Cerebras an empty 404 (asked 2026-12-22); DeepSeek, Mistral, Moonshot and SambaNova have it. `has_no_responses_api` reads
+the refusal (404 naming no model and no earlier reply, 405, 501), remembers it for an hour by base URL, and the request
+goes on to the chat path. What that path cannot translate, a hosted tool, it refuses by name.
+
 ## Single-source-of-truth helpers — API surfaces, errors and streaming
 
 Each names the ONE place a decision is made. A second implementation of any of

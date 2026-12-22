@@ -447,9 +447,10 @@ pub(crate) fn first_builtin_tool(tools: &[ToolDef]) -> Option<&'static str> {
 ///    the provider's own. Built-in tools, streaming, background, reasoning
 ///    effort, text.verbosity, include[], previous_response_id, and any future
 ///    field all round-trip via `#[serde(flatten)] extras` and the upstream
-///    handles them.
-/// 2. Local inference: built-in-tool gate, M6/M8/M9 stubs, then translate
-///    to Chat Completions and run the local model.
+///    handles them. Never for a model of the swarm (#675).
+/// 2. The chat path: built-in-tool gate, M6/M8/M9 stubs, then translate to
+///    Chat Completions, which runs the model here or in the swarm, or asks a
+///    provider that has no `/responses` of its own (#676).
 pub async fn create_response(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,

@@ -21,21 +21,25 @@ All endpoints accept the same Bearer-auth header as the rest of the API.
 
 ## Routing
 
-`POST /v1/responses` picks one of three execution paths in this order:
+`POST /v1/responses` picks one of three execution paths in this order. A model
+your computer or the swarm has always takes the third: it is never sent to a
+cloud provider because its name resembles one of theirs.
 
-1. **Cloud proxy** — when the requested `model` resolves to an OpenAI-routed
-   provider, the request is serialized verbatim and forwarded to the
-   upstream `/v1/responses` endpoint. Built-in tools, streaming, background,
-   reasoning effort, `text.verbosity`, `include[]`, `previous_response_id`,
-   and any future field round-trip via `#[serde(flatten)]` extras.
-2. **Anthropic-Messages bridge (V3)** — when the model resolves to an
+1. **Anthropic-Messages bridge (V3)** — when the model resolves to an
    Anthropic provider (or the local `claude-subscription` subprocess), the
    Responses request is translated to an Anthropic Messages request,
    forwarded, and translated back. This lets Claude Code clients drive
    `/v1/responses` end-to-end without losing tool-call or streaming
    semantics.
-3. **Local inference** — translates to `/v1/chat/completions` and runs on
-   the local model. `text.format` (`json_object`, `json_schema`) becomes
+2. **Cloud proxy** — when the requested `model` resolves to another cloud
+   provider, the request is forwarded to its `/responses` endpoint with only
+   the model's name changed to the provider's own. Built-in tools, streaming,
+   background, reasoning effort, `text.verbosity`, `include[]`,
+   `previous_response_id`, and any future field reach it as sent. A provider
+   that has no such endpoint (NVIDIA and Cerebras in December 2026) is asked
+   through its chat completions instead, as in path 3.
+3. **The chat path** — translates to `/v1/chat/completions` and runs the
+   model here or in the swarm. `text.format` (`json_object`, `json_schema`) becomes
    `response_format` and is held the same way (see the chat page's
    `response_format`). Function tools and `tool_choice` translate through;
    built-in tools (`web_search`, `file_search`, `computer_use_preview`,

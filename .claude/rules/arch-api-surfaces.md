@@ -145,7 +145,7 @@ Anything that removes a shard file or model MUST first check `active_pipelines` 
 
 ## A provider is sent what the caller sent, never our defaults (2026-12-22)
 
-A Claude model gets the caller's own JSON (**`anthropic::proxy::AsSent`** + `body_for_anthropic`), never a body rebuilt from our types; `options_held_here` limits only what runs here. An unset field is not serialized; our defaults and our reply ceiling are applied where a model here is chosen, never to a `names_a_cloud_model` (#665). Another provider and its name for the model: **`providers::cloud_route`**, on every surface; `CloudRoute::chat_body` names the budget as it reads it. Responses effort goes through `insert_effort`, a stop reason through `status_of`.
+A Claude model gets the caller's own JSON (**`anthropic::proxy::AsSent`** + `body_for_anthropic`), never a body rebuilt from our types; `options_held_here` limits only what runs here. An unset field is not serialized; our defaults and our reply ceiling are applied where a model here is chosen, never to a `names_a_cloud_model` (#665). Another provider and its name for the model: **`providers::cloud_route`**, on every surface, never GUESSED from the name of a model the swarm has (#675); `CloudRoute::chat_body` names the budget as it reads it. Responses effort goes through `insert_effort`, a stop reason through `status_of`.
 
 → `docs/invariants/api-surfaces.md` § "A provider is sent what the caller sent"
 
