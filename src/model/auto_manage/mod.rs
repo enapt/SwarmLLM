@@ -172,17 +172,15 @@ impl StorageLimit {
 /// storage budget reads them) and prune's last pass (`PartsKeptReport::
 /// spare_bytes_now`; nothing while prune is off, which gives nothing back).
 /// The limit is the one its own fetches keep ([`FetchInto::RoomKept`], #666):
-/// room it would not fetch into is not offered to a plan, nor is anything it
-/// would give back while a part may have to wait for the disk's past instead
-/// ([`StorageReading::owed_to_the_room_lost`]).
+/// room it would not fetch into is not offered to a plan, nor are copies a part
+/// would not ask for ([`StorageReading::room_giving_back_makes`]).
 pub fn storage_room(
     state: &crate::daemon::SharedState,
     reading: &StorageReading,
 ) -> swarmllm_types::StorageRoom {
     const MB: u64 = 1024 * 1024;
     let budget = reading.budget_into(FetchInto::RoomKept);
-    let owes_the_past = reading.owed_to_the_room_lost(FetchInto::RoomKept) > 0;
-    let spare_bytes = if state.cfg().auto_manage.prune_enabled && !owes_the_past {
+    let spare_bytes = if state.cfg().auto_manage.prune_enabled {
         state
             .models
             .parts_kept_by
@@ -195,7 +193,7 @@ pub fn storage_room(
     swarmllm_types::StorageRoom {
         limit_mb: budget.bytes / MB,
         held_mb: reading.held_bytes.div_ceil(MB),
-        spare_mb: budget.room_a_give_back_makes(spare_bytes) / MB,
+        spare_mb: reading.room_giving_back_makes(spare_bytes, FetchInto::RoomKept) / MB,
         limited_by: budget.limited_by.kind(),
     }
 }
@@ -472,6 +470,18 @@ impl StorageReading {
         self.budget_into(into)
             .short_of_the_reserve_bytes()
             .saturating_sub(self.budget().short_of_the_reserve_bytes())
+    }
+
+    /// The room that giving back `bytes` of spare copies makes for parts
+    /// fetched `into` this room ([`StorageBudget::room_a_give_back_makes`]):
+    /// none where so much is owed to the disk's past that a part of the usual
+    /// size would wait rather than ask ([`Self::owed_to_the_room_lost`]) — room
+    /// told to other computers, or a run chosen on it, would never be made.
+    pub(crate) fn room_giving_back_makes(&self, bytes: u64, into: FetchInto) -> u64 {
+        if self.owed_to_the_room_lost(into) > crate::model::canonical::CANONICAL_SHARD_SIZE_BYTES {
+            return 0;
+        }
+        self.budget_into(into).room_a_give_back_makes(bytes)
     }
 
     /// The room the disk has for models: what is held and what is free, less
@@ -1474,6 +1484,14 @@ mod tests {
         assert_eq!(owed(98_000, 58_000, FetchInto::RoomKept), 0);
         assert_eq!(owed(105_000, 61_000, FetchInto::RoomKept), 0);
         assert_eq!(owed(105_000, 58_000, FetchInto::RoomNow), 0);
+        // What spare copies are worth to a plan: less what is owed while a part
+        // would still ask for them, nothing once it would not.
+        let worth = |lost_mb: u64, into: FetchInto| {
+            reading(60_000, 105_000, Some(lost_mb)).room_giving_back_makes(mib(30_000), into)
+        };
+        assert_eq!(worth(59_800, FetchInto::RoomKept), mib(29_800));
+        assert_eq!(worth(40_000, FetchInto::RoomKept), 0);
+        assert_eq!(worth(40_000, FetchInto::RoomNow), mib(30_000));
 
         // No line, or one above the room there is: the disk as it stands.
         for lost in [None, Some(70_000)] {

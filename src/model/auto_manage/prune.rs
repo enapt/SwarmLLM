@@ -2305,8 +2305,7 @@ impl AutoShardManager {
                 .is_none()
         });
         super::StorageReading::now(&self.shared_state)
-            .budget_into(super::FetchInto::RoomKept)
-            .room_a_give_back_makes(spare)
+            .room_giving_back_makes(spare, super::FetchInto::RoomKept)
     }
 
     /// The bytes of the parts held here that `counts` says yes of, asked with
