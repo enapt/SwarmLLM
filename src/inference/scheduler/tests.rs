@@ -1062,6 +1062,7 @@ fn a_run_inside_a_peers_loaded_range_costs_no_load_where_it_serves_slices() {
                 start: 0,
                 end: 48,
                 releasable_layers: 0,
+                card_layers: None,
             }],
             decode_us_per_layer: None,
             card_layers: Some(48),
@@ -1173,6 +1174,7 @@ fn a_peer_idle_since_our_own_use_is_offered_a_fresh_slice() {
             start: 23,
             end: 80,
             releasable_layers: 0,
+            card_layers: None,
         }],
         decode_us_per_layer: None,
         card_layers: Some(20),
@@ -1296,6 +1298,7 @@ fn a_warm_peers_card_layers_are_the_ones_its_card_runs() {
                 start: 23,
                 end: 80,
                 releasable_layers: 0,
+                card_layers: None,
             }],
             decode_us_per_layer: None,
             card_layers: card_share,
@@ -1347,11 +1350,9 @@ fn a_warm_peers_card_layers_are_the_ones_its_card_runs() {
         "its card's 20 and what 1,300 MB free adds, not its 57: {on_card}"
     );
     // The first 20 of a range it holds at the card's speed, the rest at its
-    // processor's.
-    assert_eq!(
-        stating.layers_by_device((23, 80), 0),
-        (on_card, 57 - on_card)
-    );
+    // processor's — whatever its free room would take of a load yet to come:
+    // the copy's layers do not move (#681).
+    assert_eq!(stating.layers_by_device((23, 80), 0), (20, 37));
 
     // An older peer says nothing of its card's share: no more than 12 GB holds.
     let older = run(None);
@@ -2017,6 +2018,7 @@ fn this_nodes_offer_counts_the_layers_its_worker_holds() {
         range: (0, 13),
         releasable_layers: 13,
         serves_slices: false,
+        card_layers: None,
     }];
     let mut rest = simple_candidate(2, vec![(13, 80)]);
     rest.max_hostable_layers_at_face_value = Some(67);
@@ -3604,6 +3606,7 @@ fn greedy_keeps_a_segment_on_the_warm_holder_over_a_cold_spare() {
         range: (21, 28),
         releasable_layers: 0,
         serves_slices: false,
+        card_layers: None,
     }];
     warm.cold_load_ms_per_layer = 752.0;
     let mut spare = cost_cand(
@@ -3662,6 +3665,7 @@ fn greedy_next_turn(other_ms_per_layer: f32, other_has_gpu: bool) -> NodeId {
             range: (21, 28),
             releasable_layers: 0,
             serves_slices: false,
+            card_layers: None,
         }];
         c.cold_load_ms_per_layer = 752.0;
         c
@@ -5215,6 +5219,7 @@ fn a_layer_a_peer_already_holds_still_costs_this_prompts_kv() {
         range: (0, 20),
         releasable_layers: 0,
         serves_slices: false,
+        card_layers: None,
     }];
     let room = |reused_share: f64| super::PublishedRoom {
         new_layers: Some(8.0),
@@ -5259,6 +5264,7 @@ fn a_peer_with_less_than_a_layer_free_still_runs_the_range_it_holds() {
         range: (18, 48),
         releasable_layers: 0,
         serves_slices: false,
+        card_layers: None,
     }];
     // ~1.5 MB of KV over 30 layers of ~360 MB each: share ~1.4e-4.
     c.published_room = Some(super::PublishedRoom {
@@ -5306,6 +5312,7 @@ fn a_peer_that_publishes_its_ranges_is_priced_by_them() {
                 start: 2,
                 end: 14,
                 releasable_layers: 0,
+                card_layers: None,
             }],
         ),
         (&count_only, vec![]),
@@ -5371,6 +5378,7 @@ fn a_peer_that_publishes_its_ranges_is_priced_by_them() {
             range: (2, 14),
             releasable_layers: 0,
             serves_slices: false,
+            card_layers: None,
         }]
     );
     let room = a
@@ -7704,6 +7712,7 @@ fn this_node_stands_in_for_a_range_it_holds_loaded() {
         range: (0, 13),
         releasable_layers: 13,
         serves_slices: false,
+        card_layers: None,
     }];
     here.max_hostable_layers = Some(7);
     let mut first = simple_candidate(0xF1, vec![(0, 13)]);
@@ -8723,11 +8732,13 @@ fn holding_part_of_a_model_counts_toward_holding_all_of_it() {
             range: (0, 2),
             releasable_layers: 0,
             serves_slices: false,
+            card_layers: None,
         },
         HeldRange {
             range: (14, 40),
             releasable_layers: 26,
             serves_slices: false,
+            card_layers: None,
         },
     ];
     c.max_hostable_layers = Some(14);
@@ -9622,6 +9633,7 @@ fn a_slice_of_a_loaded_copy_is_priced_where_the_copys_layers_are() {
             range: (0, 64),
             releasable_layers: 0,
             serves_slices,
+            card_layers: None,
         }];
         c
     };
@@ -9661,6 +9673,51 @@ fn a_slice_of_a_loaded_copy_is_priced_where_the_copys_layers_are() {
     );
 }
 
+/// **A loaded copy is priced by the card layers it HAS, not by those its card
+/// would have room for** (2026-12-22): a 12 GB card ran 35 of a 27B's
+/// `[21..64)`, and 3 GB free beside it read as ten more, so the range was
+/// priced all on the card and each check took twice as long as its price. The
+/// controls: a run no copy covers is a load, and fills the card's room; a copy
+/// wholly on the processor may move to the card at its next request, so it
+/// keeps the room's count. Fails with `SWARMLLM_COPY_CARD_COUNT=room`.
+#[test]
+fn a_loaded_copy_is_priced_by_the_card_layers_it_has() {
+    let holding = |on_card: Option<u32>| {
+        let mut c = simple_candidate(0xA7, vec![(0, 64)]);
+        c.card_layers = Some(45);
+        c.held_ranges = vec![crate::inference::process_pool::HeldRange {
+            range: (21, 64),
+            releasable_layers: 0,
+            serves_slices: true,
+            card_layers: on_card,
+        }];
+        c
+    };
+    let split = holding(Some(35));
+    assert_eq!(split.layers_by_device((21, 64), 0), (35, 8), "as loaded");
+    assert_eq!(
+        split.layers_by_device((21, 56), 0),
+        (35, 0),
+        "its card part"
+    );
+    assert_eq!(split.layers_by_device((50, 64), 0), (6, 8), "a slice of it");
+    assert_eq!(
+        split.layers_by_device((10, 64), 0),
+        (45, 9),
+        "a run the copy does not cover is loaded, into the card's room"
+    );
+    assert_eq!(
+        holding(Some(0)).layers_by_device((21, 64), 0),
+        (43, 0),
+        "a processor copy moves to a card with room when it is next asked"
+    );
+    assert_eq!(
+        holding(None).layers_by_device((21, 64), 0),
+        (43, 0),
+        "a holder that does not say is read as before"
+    );
+}
+
 /// **A copy loaded processor-first is priced where its card layers are**
 /// (#461 (4)): a holder that gives a far range's processor its FIRST layers
 /// (`features::PROCESSOR_RUN_FIRST`; this node by `hybrid::processor_run_first`)
@@ -9678,6 +9735,7 @@ fn a_copy_loaded_processor_first_is_priced_where_its_card_layers_are() {
             range,
             releasable_layers: 0,
             serves_slices: true,
+            card_layers: None,
         }];
         c
     };
@@ -10912,6 +10970,7 @@ fn publish_resident(state: &SharedState, node: &NodeId, model: &ModelId, range: 
             start: range.0,
             end: range.1,
             releasable_layers: 0,
+            card_layers: None,
         }],
         decode_us_per_layer: None,
         card_layers: None,
@@ -12025,6 +12084,7 @@ fn a_live_drafter_keeps_its_room_and_a_plain_plan_past_it_is_priced_without_it()
         range: (0, 8),
         releasable_layers: 8,
         serves_slices: false,
+        card_layers: None,
     }];
     // The bound as gathered: the idle drafter's card counted as room.
     here.max_hostable_layers = Some(25);
@@ -12146,6 +12206,7 @@ fn no_fresh_slice_without_gives_way_or_the_bit() {
         range,
         releasable_layers: range.1 - range.0,
         serves_slices,
+        card_layers: None,
     };
     let wide = [copy((16, 64), true)];
     assert!(super::offers_a_fresh_slice(

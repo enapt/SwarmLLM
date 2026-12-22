@@ -894,34 +894,49 @@ impl NodeCandidate {
     /// llama.cpp fixes each layer's device at load (`dev_layer[il]`) and
     /// every later use reads it. A/B `SWARMLLM_SLICE_PLACEMENT=start` (read
     /// once): every run counted from its own start, as before.
+    ///
+    /// **Counted by the COPY's own card layers** ([`HeldRange::card_layers`](
+    /// crate::inference::process_pool::HeldRange::card_layers)), never by
+    /// [`Self::card_layers`], which for a peer is what its card holds PLUS
+    /// what its free room would take: loaded layers do not move onto a card
+    /// that has room again. A 12 GB card running 35 of the 43 layers it had
+    /// loaded of a 27B, 3 GB free beside them, was read as holding 45, so the
+    /// range was priced all on the card while eight layers ran on its
+    /// processor and each check took 71-101 ms where an all-card range takes
+    /// 39 (2026-12-22). A copy with NONE of its layers on the card keeps the
+    /// room's count: its next request may move it there
+    /// (`worker_should_return_to_gpu`). A/B `SWARMLLM_COPY_CARD_COUNT=room`
+    /// (read once).
     fn layers_by_device(&self, range: (u32, u32), ahead: u32) -> (u32, u32) {
         static FROM_THE_START: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static WITH_THE_ROOM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let width = range.1.saturating_sub(range.0);
         let Some(card) = self.card_layers else {
             return (width, 0);
         };
+        let with_the_room = *WITH_THE_ROOM
+            .get_or_init(|| std::env::var("SWARMLLM_COPY_CARD_COUNT").is_ok_and(|v| v == "room"));
         let run = (range.0.saturating_sub(ahead), range.1);
         let from_the_start = *FROM_THE_START
             .get_or_init(|| std::env::var("SWARMLLM_SLICE_PLACEMENT").is_ok_and(|v| v == "start"));
         // The layers a load of `loaded` puts on the card: its first `card`,
         // or its last where the processor takes a far run's first layers.
-        let card_part = |loaded: (u32, u32)| {
+        let card_part = |loaded: (u32, u32), card: u32| {
             if self.processor_run_first && loaded.0 > 0 {
                 (loaded.1.saturating_sub(card).max(loaded.0), loaded.1)
             } else {
                 (loaded.0, loaded.0.saturating_add(card).min(loaded.1))
             }
         };
-        let on_card_of = |loaded: (u32, u32)| {
-            let held = card_part(loaded);
-            held.1.min(range.1).saturating_sub(held.0.max(range.0))
-        };
         if let Some(copy) = self
             .held_ranges
             .iter()
             .find(|held| !from_the_start && held.covers_without_a_load(run))
         {
-            let on_card = on_card_of(copy.range).min(width);
+            let its_own = copy.card_layers.filter(|&k| k > 0 && !with_the_room);
+            let held = card_part(copy.range, its_own.unwrap_or(card));
+            let on_card = held.1.min(range.1).saturating_sub(held.0.max(range.0));
+            let on_card = on_card.min(width);
             return (on_card, width - on_card);
         }
         // A fresh load: counted from the run's first layer whichever end its
@@ -7018,6 +7033,7 @@ impl PipelineScheduler {
                                 // range loads nothing (#449); an older peer
                                 // loads it again, and is charged for it.
                                 serves_slices: peer_serves_slices,
+                                card_layers: r.card_layers_of(h),
                             })
                             .collect()
                     })
@@ -7250,7 +7266,15 @@ impl PipelineScheduler {
                         .checked_div(held_bytes_per_layer)?;
                     Some(u32::try_from(layers).unwrap_or(u32::MAX))
                 });
-                let card_layers = (beside(DELEGATE_VRAM_MARGIN) > 0.0).then(|| {
+                // A split already loaded there keeps its processor layers
+                // whether or not the machine has room for more beside them.
+                let splits_a_loaded_copy = held_ranges.iter().any(|h| {
+                    h.card_layers.is_some_and(|on_card| {
+                        on_card > 0 && on_card < h.range.1.saturating_sub(h.range.0)
+                    })
+                });
+                let splits = splits_a_loaded_copy || beside(DELEGATE_VRAM_MARGIN) > 0.0;
+                let card_layers = splits.then(|| {
                     let card = bound(card_residency, DELEGATE_VRAM_MARGIN).unwrap_or(0);
                     card_could_hold.map_or(card, |most| card.min(most))
                 });

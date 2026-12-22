@@ -4154,6 +4154,7 @@ mod capability_fits_tests {
                     start: i as u32,
                     end: i as u32 + 1,
                     releasable_layers: 0,
+                    card_layers: None,
                 })
                 .collect(),
             decode_us_per_layer: None,

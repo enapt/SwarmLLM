@@ -207,7 +207,7 @@ A peer's parts lists (`ShardAnnounce`) are disk, `resident_layers` memory; **`in
 
 ## A peer advertises the memory it will HONOUR, not the memory it has
 
-**`NodeCapability::memory_for_model_layers_mb`** is the memory a peer gives a model's layers, of ONE copy: `capability_as_this_node_knows_it` (#484; A/B `SWARMLLM_OWN_USE_ROOM=0`). Price a range per device (`NodeCandidate::layers_by_device`), never one blended speed.
+**`NodeCapability::memory_for_model_layers_mb`** is the memory a peer gives a model's layers, of ONE copy: `capability_as_this_node_knows_it` (#484; A/B `SWARMLLM_OWN_USE_ROOM=0`). Price a range per device (`NodeCandidate::layers_by_device`), a loaded copy by `HeldRange::card_layers`.
 
 → `docs/invariants/scheduling.md` § "A peer advertises the memory it will HONOUR" (#484), § "A range that runs partly on a card is priced per device", § "A peer that must load the model is weighed as its spawn weighs it", § "A node holding every layer that would run the model on its processor lets the priced search compete with its fast path"
 

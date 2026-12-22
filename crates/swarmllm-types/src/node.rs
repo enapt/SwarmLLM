@@ -1725,6 +1725,42 @@ pub struct ResidentLayerRange {
     /// side, since over-crediting it is what plans a load it refuses.
     #[serde(default)]
     pub releasable_layers: u32,
+    /// How many of THIS range's layers its node runs on its graphics card —
+    /// [`ResidentModelLayers::card_layers`] range by range. A range loaded
+    /// first may sit whole on the card and one grown beside it partly on the
+    /// processor (2026-12-22: a 27B's `[39..64)` all on a 12 GB card, its
+    /// `[21..35)` with four layers beside it), which the sum cannot say.
+    ///
+    /// `None` from a node predating the field; a peer then shares the sum by
+    /// width. Read past by older nodes, as `ranges` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_layers: Option<u32>,
+}
+
+impl ResidentModelLayers {
+    /// How many layers of `range` — one of [`Self::ranges`] — run on this
+    /// node's card, by its own word: the range's own count, else the model's
+    /// ([`Self::card_layers`]) where that settles it (every layer on the card,
+    /// or one range), else the model's shared by width, rounded down: a range
+    /// is never read as all on the card while the node says some layer is not.
+    /// `None` from a node that says neither.
+    pub fn card_layers_of(&self, range: &ResidentLayerRange) -> Option<u32> {
+        let width = range.end.saturating_sub(range.start);
+        if let Some(own) = range.card_layers {
+            return Some(own.min(width));
+        }
+        let on_card = self.card_layers?;
+        let held: u64 = self
+            .ranges
+            .iter()
+            .map(|r| u64::from(r.end.saturating_sub(r.start)))
+            .sum();
+        if u64::from(on_card) >= held {
+            return Some(width);
+        }
+        let share = u64::from(on_card) * u64::from(width) / held;
+        Some(u32::try_from(share).unwrap_or(width))
+    }
 }
 
 impl NodeCapability {
@@ -2799,6 +2835,43 @@ mod resident_ranges_tests {
     use super::version_compat_tests::base_fields;
     use super::*;
 
+    /// How many of ONE range's layers a peer's card runs: the range's own word,
+    /// else the model's count shared by width and never rounded up to "all on
+    /// the card" while the node says some layer is not.
+    #[test]
+    fn a_ranges_card_layers_are_its_own_word_or_its_share_of_the_models() {
+        let range = |start, end, card_layers| ResidentLayerRange {
+            start,
+            end,
+            releasable_layers: 0,
+            card_layers,
+        };
+        let entry = |card_layers: Option<u32>, ranges: Vec<ResidentLayerRange>| {
+            let entry: ResidentModelLayers = serde_json::from_value(serde_json::json!({
+                "model_id": "m", "layers": 39, "card_layers": card_layers, "ranges": ranges,
+            }))
+            .unwrap();
+            let of: Vec<_> = entry
+                .ranges
+                .iter()
+                .map(|r| entry.card_layers_of(r))
+                .collect();
+            of
+        };
+        let own = vec![range(39, 64, Some(25)), range(21, 35, Some(10))];
+        assert_eq!(entry(Some(35), own), [Some(25), Some(10)]);
+        let unsaid = || vec![range(39, 64, None), range(21, 35, None)];
+        assert_eq!(entry(Some(35), unsaid()), [Some(22), Some(12)], "shared");
+        assert_eq!(entry(Some(39), unsaid()), [Some(25), Some(14)], "all");
+        assert_eq!(entry(Some(0), unsaid()), [Some(0), Some(0)], "none");
+        assert_eq!(entry(None, unsaid()), [None, None], "an older node");
+        assert_eq!(
+            entry(Some(9), vec![range(0, 9, Some(12))]),
+            [Some(9)],
+            "never more than the range is wide"
+        );
+    }
+
     /// A residency entry from a build before FUTURE_WORK #99 carries a count
     /// and no ranges, and must still parse — to NO ranges, which a reader
     /// takes as "priced by the count, as before". And one that carries ranges
@@ -2827,11 +2900,13 @@ mod resident_ranges_tests {
                     start: 2,
                     end: 14,
                     releasable_layers: 0,
+                    card_layers: None,
                 },
                 ResidentLayerRange {
                     start: 20,
                     end: 22,
                     releasable_layers: 2,
+                    card_layers: None,
                 },
             ],
             decode_us_per_layer: Some(1_250),

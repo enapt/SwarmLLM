@@ -5044,6 +5044,22 @@ sequence: the first round would have nothing to read).
 
 ## A slice of a loaded copy runs where the copy's layers are
 
+**A copy is counted by the card layers it HAS (2026-12-22, FUTURE_WORK #681).** The copy's placement
+below was counted from the candidate's `card_layers`, which for a peer is what its card runs PLUS
+what the card's free room would take (#361) — right for layers still to load, wrong for loaded ones,
+which stay where they were put. Australia's RTX 3060 held `[21..64)` of Qwen3.8-27B with 35 layers on
+its card and room for ten more beside them, so the copy read as 45 of 43: all on the card. The range
+was priced at 39 ms a check and took 71-101 (15:28Z; `NodeCapability::resident_layers`), and
+`runs_all_on_card` credited the plan with a flow's yield. Now each range says its own count
+(`ResidentLayerRange::card_layers`, from `RangeCharge::layers_on_card`; additive), read through
+`ResidentModelLayers::card_layers_of` — an older peer's sum shared by width, rounded down, so a range
+is never all on the card while its node says some layer is not — onto `HeldRange::card_layers`. A copy
+with NO layer on the card keeps the room's count, because its next request may move it there
+(`worker_should_return_to_gpu`); a run no copy covers is a load and keeps it too. Prior art: llama.cpp
+fixes each layer's device at load (`dev_layer[il]`) and every later use reads it. Tests
+`a_loaded_copy_is_priced_by_the_card_layers_it_has`,
+`a_ranges_card_layers_are_its_own_word_or_its_share_of_the_models`. A/B `SWARMLLM_COPY_CARD_COUNT=room`.
+
 **Rule (2026-11-15, FUTURE_WORK #3 (j15)).** `NodeCandidate::layers_by_device` prices a run that a
 held copy serves without a load (`HeldRange::covers_without_a_load`: the copy itself, or a run
 inside one whose holder serves slices, #449) at that COPY's placement: the loader filled the card

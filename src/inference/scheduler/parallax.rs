@@ -4187,6 +4187,7 @@ mod tests {
                 range: (0, peer_hi),
                 releasable_layers: 0,
                 serves_slices: true,
+                card_layers: None,
             }];
             for c in [&mut me, &mut peer] {
                 c.split_tokens_per_round = Some(2.7);
@@ -4253,6 +4254,7 @@ mod tests {
                     range: (21, 63),
                     releasable_layers: 0,
                     serves_slices: false,
+                    card_layers: None,
                 }];
             }
             card.cold_load_ms_per_layer = 10.0;
@@ -6542,11 +6544,13 @@ mod tests {
                 range: (0, 20),
                 releasable_layers: 0,
                 serves_slices: false,
+                card_layers: None,
             },
             crate::inference::process_pool::HeldRange {
                 range: (30, 40),
                 releasable_layers: 0,
                 serves_slices: false,
+                card_layers: None,
             },
         ];
         me.max_hostable_layers = Some(0);
@@ -7508,6 +7512,7 @@ mod tests {
             range,
             releasable_layers,
             serves_slices: false,
+            card_layers: None,
         }
     }
 
@@ -8098,6 +8103,7 @@ mod tests {
             range: (16, 64),
             releasable_layers: 48,
             serves_slices: true,
+            card_layers: None,
         }];
         peer.fresh_slice_offered = offered;
         (NodeId([1; 32]), vec![here, peer])

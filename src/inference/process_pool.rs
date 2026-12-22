@@ -4925,6 +4925,13 @@ pub struct HeldRange {
     /// `SWARMLLM_ELASTIC_SPANS` is on; a peer's where it advertises
     /// `features::SERVES_SLICES` — an older peer loads the run again.
     pub serves_slices: bool,
+    /// How many of its layers its holder's card runs, as they were LOADED
+    /// (`RangeCharge::layers_on_card`; a peer's by its word,
+    /// `ResidentModelLayers::card_layers_of`). What a run served from this
+    /// range is priced by (`NodeCandidate::layers_by_device`): the layers do
+    /// not move while it stays loaded, however much room the card has beside
+    /// it. `None` where its holder does not say.
+    pub card_layers: Option<u32>,
 }
 
 impl HeldRange {
@@ -11882,6 +11889,7 @@ impl ModelProcessPool {
                             start: h.range.0,
                             end: h.range.1,
                             releasable_layers: h.releasable_layers,
+                            card_layers: h.card_layers.or(Some(0)),
                         })
                         .collect(),
                     // What this worker timed of its own decode steps (#3 (f)).
@@ -12073,19 +12081,22 @@ impl ModelProcessPool {
         } else {
             0
         };
+        let on_the_card = handle.holds_gpu_memory();
         segments
             .iter()
-            .map(|&RangeCharge { range, cost, .. }| HeldRange {
-                range,
+            .map(|charge| HeldRange {
+                range: charge.range,
                 // What `charge_additional_segment` will actually take off its
                 // admission for this range, in layers — zero for the spawn's
                 // own segment, which is recorded at zero MB.
-                releasable_layers: cost
+                releasable_layers: charge
+                    .cost
                     .mb
                     .checked_div(per_layer_mb)
                     .map_or(0, |layers| u32::try_from(layers).unwrap_or(u32::MAX)),
                 // The worker serves a run inside it from its weights (#449).
                 serves_slices: crate::inference::split::view::elastic_spans_on(),
+                card_layers: on_the_card.then(|| charge.layers_on_card()),
             })
             .collect()
     }
@@ -23514,11 +23525,13 @@ mod tests {
                     // Its worker serves any run inside it (#449), unless
                     // `SWARMLLM_ELASTIC_SPANS=0`.
                     serves_slices: crate::inference::split::view::elastic_spans_on(),
+                    card_layers: None,
                 },
                 HeldRange {
                     range: (14, 40),
                     releasable_layers: 26,
                     serves_slices: crate::inference::split::view::elastic_spans_on(),
+                    card_layers: None,
                 },
             ]
         );
@@ -23845,6 +23858,7 @@ mod tests {
             range: (8, 10),
             releasable_layers: 2,
             serves_slices: false,
+            card_layers: None,
         }];
         assert_eq!(bytes_added_by((8, 10), &held, &w, 10, false), 0);
         // [6..10) loads afresh and gives back [8..10): two more layers.
@@ -23923,11 +23937,13 @@ mod tests {
                 range: (0, 2),
                 releasable_layers: 0,
                 serves_slices: false,
+                card_layers: None,
             },
             HeldRange {
                 range: (14, 40),
                 releasable_layers: 26,
                 serves_slices: false,
+                card_layers: None,
             },
         ];
         // An exact hit loads nothing.
