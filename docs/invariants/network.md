@@ -8683,11 +8683,22 @@ asks for both at once — both went to the same holder, every time.
   what a Moderate holder gives a part alone) to spare, the origin may serve it
   (`can_fetch_shard_from_origin`), and the part has not failed recently
   (`shard_download_backoff`: a failing origin hands the part back to peers, so an outage cannot
-  hold a newcomer). Every other part still goes to peers first — the swarm seeds itself. The
+  hold a newcomer). Every other part still goes to peers first — the swarm seeds itself — but one
+  a reply waits for (#670, below). The
   pass's two branches share one download slot: the peer branch runs only while `permit` is
   unspent (`has_peer_holders && permit.is_some()`); without that, a part the origin took was
   asked of a peer too and the second `take()` of the slot panicked.
 
+- **A part that repairs a model somebody asked for takes the same rule (#670, 2026-12-22).** Gemma 4
+  26B-A4B was refused three times with six of its 30 layers on no computer that could run them. The
+  repair began within a minute, and its 508 MB parts then took 13 to 17 minutes EACH: their holders
+  advertise no limit, and their uploads step aside for the replies crossing them (#642). The one part
+  the peers could not vouch for came from HuggingFace in 7 s. `download::a_reply_waits_for`: asked for,
+  and a hole, a carrier's part or this computer's planned part (`RoomFor`); a further copy, and any
+  part of a model nobody asked for, stay with the peers — that is also how their speed gets measured.
+  A holder on this network counts at what it advertises, measured or not
+  (`most_upload_to_spare_kbps`). Prior art: Windows Delivery Optimization sets the wait before the HTTP
+  source apart for a foreground and a background download. A/B `SWARMLLM_REPAIR_ORIGIN_FIRST=0`.
 - **A holder's limit is what it ALLOWS, not what reaches us (#517 C, 2026-11-30).** Each chunk that
   lands records the holder's rate (`ModelMgmt::note_part_rate_from`: the chunk's bytes over the time
   from its ask to its landing, times the parts that holder is sending us, so its delivery to this
@@ -8768,7 +8779,7 @@ an advertised limit — whose uploads step aside for the replies crossing them (
 moved once to the other holder (#517 C) and no faster. Now: `most_upload_to_spare_kbps` counts only a holder whose
 delivery here is measured (`part_rate_kbps_from`), so a newcomer that measured nobody takes the origin
 (`SWARMLLM_NEWCOMER_TRUSTS_ADVERTISED=1` restores the advertised reading); the selection takes first, while short of
-the swarm, the parts the origin serves now (`download::newcomers_part_from_the_origin`, the same answer
+the swarm, the parts the origin serves now (`download::awaited_part_from_the_origin`, the same answer
 `trigger_download` acts on; `SWARMLLM_FIRST_PARTS_FAST=0`) — BitTorrent's "random first piece" (Cohen 2003, § 2.4.3;
 libtorrent's `initial_picker_threshold`), the smallest of them first — a first part is wanted for how soon it
 lands, and parts run from a few hundred MB to over a GB (`SWARMLLM_FIRST_PARTS_SMALLEST=0`; one binary 18:47-18:56Z,

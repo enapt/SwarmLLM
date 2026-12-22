@@ -1072,7 +1072,7 @@ impl AutoShardManager {
             }
         }
         // A computer short of the swarm takes first the parts that come from
-        // the origin now (`newcomers_part_from_the_origin`), each tier's in its
+        // the origin now (`awaited_part_from_the_origin`), each tier's in its
         // order, ahead of every tier — BitTorrent's "random first piece"
         // (Cohen 2003, § 2.4.3; libtorrent's `initial_picker_threshold`): a
         // peer with nothing to share wants a piece fast, and the rare one sits
@@ -1086,7 +1086,7 @@ impl AutoShardManager {
             for (_, tier) in &mut tiers {
                 let (from_origin, rest): (Vec<_>, Vec<_>) =
                     std::mem::take(tier).into_iter().partition(|c| {
-                        self.newcomers_part_from_the_origin(&ShardId {
+                        self.awaited_part_from_the_origin(&ShardId {
                             model_id: c.model_id.clone(),
                             index: c.shard_index,
                         })

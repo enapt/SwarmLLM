@@ -1,6 +1,6 @@
 use crate::types::{ModelId, NetworkCommand, ShardId};
 
-use super::manager::{AutoShardManager, ShardCandidate};
+use super::manager::{AutoShardManager, RoomFor, ShardCandidate};
 use super::scan::check_and_load_model;
 use super::vram::compute_vram_budget;
 
@@ -51,9 +51,10 @@ fn report_refused_model(
 /// (`SharedState::faster_part_source`, #517 C).
 pub(crate) const ORIGIN_FIRST_BELOW_MBPS: u64 = 50;
 
-/// Whether a part comes from the origin although peers hold it (#517): only
-/// while this computer is still `waiting_on_parts` to use the swarm (one held
-/// part fewer than `PARTS_TO_USE_THE_SWARM`), the origin may serve it
+/// Whether a part comes from the origin although peers hold it: only while
+/// somebody is `waiting` for it — this computer is still one held part fewer
+/// than `PARTS_TO_USE_THE_SWARM` from using the swarm (#517), or
+/// [`a_reply_waits_for`] it (#670) —, the origin may serve it
 /// (`can_fetch_shard_from_origin`: online, and the swarm's own upload), the
 /// part has not `failed_recently` (a failed origin must not be asked again
 /// first — peers are), and no permitted holder was MEASURED with
@@ -68,12 +69,12 @@ pub(crate) const ORIGIN_FIRST_BELOW_MBPS: u64 = 50;
 /// choice is made up front from the holders' advertised limits
 /// (`NodeCapability::part_upload_mbps`), so no part is fetched twice.
 fn origin_before_peers(
-    waiting_on_parts: bool,
+    waiting: bool,
     origin_usable: bool,
     failed_recently: bool,
     most_upload_kbps: Option<u64>,
 ) -> bool {
-    waiting_on_parts
+    waiting
         && origin_usable
         && !failed_recently
         && most_upload_kbps.is_none_or(|kbps| kbps < ORIGIN_FIRST_BELOW_MBPS * 1000)
@@ -88,14 +89,42 @@ fn newcomer_origin_first() -> bool {
     })
 }
 
+/// Does a reply wait for this part (#670)? A model somebody `asked_for` that
+/// no chain of its holders can run ([`RoomFor::Carried`], [`RoomFor::Hole`]),
+/// or that runs slowly until this computer holds its planned part
+/// ([`RoomFor::Placed`]): the part repairs what a person is looking at. A
+/// further copy ([`RoomFor::Scarce`], none) and a model nobody asked for stay
+/// with the peers, whose speed is measured by exactly those fetches.
+///
+/// Measured (2026-12-22): Gemma 4 26B-A4B, refused three times, was repaired
+/// by parts of 508 MB that took 13 to 17 minutes each from holders
+/// advertising no limit, whose uploads step aside for the replies crossing
+/// them (#642); the one part the origin sent took 7 s.
+///
+/// Prior art: Windows Delivery Optimization sets the wait before it goes to
+/// the HTTP source apart for a FOREGROUND download, one somebody looks at,
+/// and a background one (`DODelayForegroundDownloadFromHttp`,
+/// `DODelayBackgroundDownloadFromHttp`). A/B `SWARMLLM_REPAIR_ORIGIN_FIRST=0`.
+fn a_reply_waits_for(asks_room: Option<RoomFor>, asked_for: bool) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    asked_for
+        && matches!(
+            asks_room,
+            Some(RoomFor::Hole | RoomFor::Carried | RoomFor::Placed)
+        )
+        && *ON.get_or_init(|| {
+            std::env::var("SWARMLLM_REPAIR_ORIGIN_FIRST").map_or(true, |v| v.trim() != "0")
+        })
+}
+
 impl AutoShardManager {
-    /// Whether a part this computer needs to use the swarm comes from the
-    /// origin now ([`origin_before_peers`] on its holders as measured), with
-    /// the best measured holder's share for the line that says so. The one
-    /// answer for `trigger_download`, which fetches it so, and for the
-    /// selection, which takes such parts first while this computer is short
-    /// of the swarm (`select_within_budget`).
-    pub(super) fn newcomers_part_from_the_origin(&self, part: &ShardId) -> (bool, Option<u64>) {
+    /// Whether a part somebody waits for comes from the origin now
+    /// ([`origin_before_peers`] on its holders as measured), with the best
+    /// measured holder's share for the line that says so. The one answer for
+    /// `trigger_download`, which fetches it so, and for the selection, which
+    /// takes such parts first while this computer is short of the swarm
+    /// (`select_within_budget`).
+    pub(super) fn awaited_part_from_the_origin(&self, part: &ShardId) -> (bool, Option<u64>) {
         let offline = self
             .shared_state
             .credits
@@ -358,8 +387,9 @@ impl AutoShardManager {
         let has_peer_holders = candidate.holder_count > 0 && !p2p_exhausted && peer_copy_checkable;
 
         // Download from HuggingFace when no peer holds the shard — or, for a
-        // computer still waiting on the parts it needs to use the swarm, when
-        // no holder can send it faster (#517, `origin_before_peers`).
+        // part somebody waits for (a computer short of the parts it needs to
+        // use the swarm, #517; a model asked for that this part repairs,
+        // #670), when no holder can send it faster (`origin_before_peers`).
         // In offline mode, skip automatic HF downloads (user must trigger manually)
         let offline_mode = self
             .shared_state
@@ -368,14 +398,22 @@ impl AutoShardManager {
             .load(std::sync::atomic::Ordering::Relaxed);
         let waiting_on_parts = self.shared_state.parts_toward_using_the_swarm()
             < crate::daemon::state::swarm_use::PARTS_TO_USE_THE_SWARM;
-        // The holders are weighed only for a computer still waiting on parts.
+        // The holders are weighed only for a part somebody waits for.
         let origin_first = has_peer_holders
             && !offline_mode
-            && waiting_on_parts
+            && (waiting_on_parts
+                || a_reply_waits_for(candidate.asks_room, self.asked_for(&candidate.model_id)))
             && {
                 let (first, most_upload_kbps) =
-                    self.newcomers_part_from_the_origin(&sid_for_failed_check);
-                if first {
+                    self.awaited_part_from_the_origin(&sid_for_failed_check);
+                if first && !waiting_on_parts {
+                    tracing::info!(
+                        model = %candidate.model_id,
+                        shard = candidate.shard_index,
+                        most_upload_kbps = ?most_upload_kbps,
+                        "DIAG: a part of a model somebody asked for comes from HuggingFace — no holder was measured sending faster (#670)"
+                    );
+                } else if first {
                     tracing::info!(
                         model = %candidate.model_id,
                         shard = candidate.shard_index,
@@ -1252,7 +1290,8 @@ fn revive_as_auto_manage(entry: &mut crate::model::acquisition::AcquisitionStatu
 
 #[cfg(test)]
 mod origin_first_tests {
-    use super::origin_before_peers;
+    use super::super::manager::RoomFor;
+    use super::{a_reply_waits_for, origin_before_peers};
 
     /// #517: a computer still short of the parts it needs to use the swarm
     /// takes a part from the origin when no holder can send it faster — a
@@ -1284,6 +1323,20 @@ mod origin_first_tests {
             "a part that just failed is asked of peers first, so an origin \
              that fails cannot hold a newcomer back"
         );
+    }
+
+    /// #670: the parts that repair a model somebody asked for are waited for;
+    /// a further copy of one, and any part of a model nobody asked for, are
+    /// not — those come from peers, whatever their speed.
+    #[test]
+    fn only_a_part_that_repairs_a_model_asked_for_is_waited_for() {
+        for repairs in [RoomFor::Hole, RoomFor::Carried, RoomFor::Placed] {
+            assert!(a_reply_waits_for(Some(repairs), true), "{repairs:?}");
+            assert!(!a_reply_waits_for(Some(repairs), false), "{repairs:?}");
+        }
+        for a_copy in [Some(RoomFor::Scarce), None] {
+            assert!(!a_reply_waits_for(a_copy, true), "{a_copy:?}");
+        }
     }
 }
 

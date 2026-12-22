@@ -6167,6 +6167,9 @@ impl SharedState {
     /// parts still unfinished after 160 s, where the origin sent each in 7 s —
     /// a first reply at 238 and 254 s. `SWARMLLM_NEWCOMER_TRUSTS_ADVERTISED=1`
     /// counts every holder at its advertised share, as before (the A/B).
+    ///
+    /// A holder on this network counts at what it advertises, measured or
+    /// not (#670): what crosses the room is not what a home uplink gives.
     pub fn most_upload_to_spare_kbps(
         &self,
         holders: &[crate::types::NodeId],
@@ -6176,7 +6179,11 @@ impl SharedState {
         let advertised_counts = newcomer_trusts_advertised_upload();
         self.permitted_part_sources(holders)
             .into_iter()
-            .filter(|nid| advertised_counts || self.models.part_rate_kbps_from(nid).is_some())
+            .filter(|nid| {
+                advertised_counts
+                    || self.models.part_rate_kbps_from(nid).is_some()
+                    || self.peer_registry.get(nid).is_some_and(|p| p.is_lan_peer)
+            })
             .map(|nid| {
                 let sending_us = ours_from.get(nid).copied().unwrap_or(0);
                 let peer = self.peer_registry.get(nid);
@@ -7252,6 +7259,27 @@ mod shard_peer_scope_tests {
             "the newcomer's comparison with the origin reads the same figure, \
              for the holders measured: the one advertising 80 is not yet"
         );
+    }
+
+    /// #670: the comparison with the origin counts a holder on this network at
+    /// what it advertises, before anything came from it; one elsewhere is
+    /// counted once measured.
+    #[test]
+    fn a_holder_on_this_network_counts_before_it_is_measured() {
+        let state = test_state();
+        let beside = NodeId([1u8; 32]);
+        let far = NodeId([2u8; 32]);
+        register(&state, &beside, 2, true);
+        register(&state, &far, 200, false);
+        for holder in [&beside, &far] {
+            let level = crate::types::ContributionLevel::Maximum;
+            advertise(&state, holder, level, Some(80));
+        }
+        let most = |holder: &NodeId| {
+            state.most_upload_to_spare_kbps(std::slice::from_ref(holder), &part(0))
+        };
+        assert_eq!(most(&far), None, "not measured yet");
+        assert!(most(&beside).is_some_and(|kbps| kbps > 50_000));
     }
 
     /// #517 C: mid-part, the rest goes to another holder only where its share
