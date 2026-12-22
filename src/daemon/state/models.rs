@@ -551,7 +551,20 @@ pub struct ShardDownloadBackoff {
     pub fail_count: u32,
     /// The earliest instant the shard becomes eligible for re-download.
     pub retry_after: std::time::Instant,
+    /// When the computers holding it get another turn, should it fail until
+    /// then ([`ModelMgmt::peers_turn_again`]). A deadline, never a start in the
+    /// past: an `Instant` cannot be older than the machine's boot everywhere.
+    pub peers_again_at: std::time::Instant,
 }
+
+/// How long a part's origin fails before the computers holding the part are
+/// asked again, once each such while (#687). Long, because what they send may
+/// be what failed its check: a whole part of somebody's upload each time.
+pub const PEERS_AGAIN_AFTER_SECS: u64 = 3600;
+/// From how many failures in a row a fetch already decided on waits out its
+/// pause too: the first ones are tried again at the next pass, as a passing
+/// fault of the network deserves.
+pub const PAUSE_FROM_FAILURES: u32 = 3;
 
 /// First-failure cooldown, doubled on each subsequent consecutive failure.
 pub const SHARD_BACKOFF_BASE_SECS: u64 = 30;
@@ -1061,6 +1074,8 @@ impl ModelMgmt {
             .or_insert(ShardDownloadBackoff {
                 fail_count: 0,
                 retry_after: std::time::Instant::now(),
+                peers_again_at: std::time::Instant::now()
+                    + std::time::Duration::from_secs(PEERS_AGAIN_AFTER_SECS),
             });
         entry.fail_count = entry.fail_count.saturating_add(1);
         let delay = shard_backoff_delay_secs(entry.fail_count);
@@ -1088,6 +1103,28 @@ impl ModelMgmt {
             }
         }
         false
+    }
+
+    /// Is a shard pausing after [`PAUSE_FROM_FAILURES`] failures in a row or
+    /// more?
+    pub fn shard_keeps_failing(&self, shard_id: &crate::types::ShardId) -> bool {
+        self.shard_download_backoff.get(shard_id).is_some_and(|e| {
+            e.fail_count >= PAUSE_FROM_FAILURES && e.retry_after > std::time::Instant::now()
+        })
+    }
+
+    /// Has this shard failed for [`PEERS_AGAIN_AFTER_SECS`], so that the
+    /// computers holding it get another turn? Yes starts the next such while.
+    pub fn peers_turn_again(&self, shard_id: &crate::types::ShardId) -> bool {
+        let Some(mut entry) = self.shard_download_backoff.get_mut(shard_id) else {
+            return false;
+        };
+        let now = std::time::Instant::now();
+        if now < entry.peers_again_at {
+            return false;
+        }
+        entry.peers_again_at = now + std::time::Duration::from_secs(PEERS_AGAIN_AFTER_SECS);
+        true
     }
 
     /// Clear a shard's download backoff after a successful completion.
@@ -2023,6 +2060,8 @@ mod tests {
                 retry_after: std::time::Instant::now()
                     .checked_sub(std::time::Duration::from_secs(10))
                     .expect("up for more than 10 s"),
+                peers_again_at: std::time::Instant::now()
+                    + std::time::Duration::from_secs(PEERS_AGAIN_AFTER_SECS),
             },
         );
         assert!(!m.shard_in_backoff(&s), "expired entry is not blocking");
@@ -2033,6 +2072,24 @@ mod tests {
         let (fails, delay) = m.record_shard_download_failure(&s);
         assert_eq!(fails, 3, "escalates from the retained count");
         assert_eq!(delay, 120);
+    }
+
+    /// #687: the holders of a part whose origin keeps failing get one turn a
+    /// while, and the first failures are not paused.
+    #[test]
+    fn a_part_its_origin_keeps_failing_goes_back_to_its_peers_once_a_while() {
+        let m = make_mgmt();
+        let s = sid("m1", 5);
+        assert!(!m.peers_turn_again(&s) && !m.shard_keeps_failing(&s));
+        m.record_shard_download_failure(&s);
+        m.record_shard_download_failure(&s);
+        assert!(!m.shard_keeps_failing(&s), "two in a row may be passing");
+        m.record_shard_download_failure(&s);
+        assert!(m.shard_keeps_failing(&s));
+        assert!(!m.peers_turn_again(&s), "it has only begun to fail");
+        m.shard_download_backoff.get_mut(&s).unwrap().peers_again_at = std::time::Instant::now();
+        assert!(m.peers_turn_again(&s));
+        assert!(!m.peers_turn_again(&s), "one turn a while");
     }
 
     #[test]
@@ -2048,6 +2105,8 @@ mod tests {
                         SHARD_BACKOFF_FORGET_SECS + 60,
                     ))
                     .expect("up for longer than the forget window"),
+                peers_again_at: std::time::Instant::now()
+                    + std::time::Duration::from_secs(PEERS_AGAIN_AFTER_SECS),
             },
         );
         assert!(!m.shard_in_backoff(&s));

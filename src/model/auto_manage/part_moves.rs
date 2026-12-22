@@ -33,6 +33,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use swarmllm_types::{PartMove, PartMoveKind};
 
@@ -54,6 +55,10 @@ const MOST_KEPT: usize = 512;
 /// (`process_pool::WORKER_END_SHOWN_FOR_SECS`).
 const SHOWN_FOR_SECS: i64 = 24 * 3600;
 
+/// How often the log names a part that is held back: every pass asks about
+/// every such part, and one line an hour shows the rule at work.
+const SAID_EVERY: Duration = Duration::from_secs(3600);
+
 /// The redb tree and key the record lives under — beside `room_lost`'s.
 const TREE: &str = "measured_here";
 const KEY: &str = "part_moves";
@@ -62,6 +67,8 @@ const KEY: &str = "part_moves";
 #[derive(Default)]
 pub(crate) struct PartMoves {
     moves: Mutex<VecDeque<PartMove>>,
+    /// When a part held back was last reported ([`SAID_EVERY`]).
+    said: Mutex<Option<Instant>>,
 }
 
 impl PartMoves {
@@ -218,15 +225,18 @@ impl AutoShardManager {
         if ago >= hold {
             return false;
         }
-        tracing::debug!(
-            model = %part.model_id,
-            shard = part.index,
-            gave_back_secs_ago = ago,
-            times_this_week = times,
-            hold_secs = hold,
-            asks_room = ?candidate.asks_room,
-            "DIAG: not fetching back a part this computer gave back"
-        );
+        if super::prune::due_every(&self.shared_state.models.part_moves.said, SAID_EVERY) {
+            tracing::info!(
+                model = %part.model_id,
+                shard = part.index,
+                gave_back_secs_ago = ago,
+                times_this_week = times,
+                hold_secs = hold,
+                asks_room = ?candidate.asks_room,
+                "DIAG: not fetching back a part this computer gave back (#682), one of them \
+                 named an hour"
+            );
+        }
         true
     }
 }

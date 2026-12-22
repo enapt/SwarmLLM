@@ -117,6 +117,29 @@ fn a_reply_waits_for(asks_room: Option<RoomFor>, asked_for: bool) -> bool {
         })
 }
 
+/// Is a peer's copy of `sid` worth fetching? Only when it can be checked: with
+/// no hash for the part, the accept path discards it and fetches from the
+/// origin anyway (`classify_p2p_shard_acceptance`) — the same rule, asked
+/// first, so the transfer is not made to be thrown away. A part pruned for not
+/// being the canonical upload's has no hash until a holder's gossip supplies
+/// one. With no origin the accept path keeps an unchecked copy.
+pub(super) fn a_peers_copy_can_be_checked(
+    state: &crate::daemon::state::SharedState,
+    sid: &ShardId,
+) -> bool {
+    state
+        .model_registry
+        .get_manifest(&sid.model_id)
+        .and_then(|m| {
+            m.shards
+                .iter()
+                .find(|s| s.index == sid.index)
+                .map(|s| s.hash != [0u8; 32])
+        })
+        .unwrap_or(false)
+        || !state.can_fetch_shard_from_origin(&sid.model_id)
+}
+
 impl AutoShardManager {
     /// Whether a part somebody waits for comes from the origin now
     /// ([`origin_before_peers`] on its holders as measured), with the best
@@ -371,27 +394,8 @@ impl AutoShardManager {
             .models
             .shard_p2p_failed
             .contains(&sid_for_failed_check);
-        // A peer's copy is worth fetching only when it can be checked: with no
-        // hash for the part, the accept path discards it and fetches from the
-        // origin anyway (`classify_p2p_shard_acceptance`) — the same rule, asked
-        // here first, so the transfer is not made to be thrown away. A part
-        // pruned for not being the canonical upload's has no hash until a
-        // holder's gossip supplies one.
-        let peer_copy_checkable = self
-            .shared_state
-            .model_registry
-            .get_manifest(&candidate.model_id)
-            .and_then(|m| {
-                m.shards
-                    .iter()
-                    .find(|s| s.index == candidate.shard_index)
-                    .map(|s| s.hash != [0u8; 32])
-            })
-            .unwrap_or(false)
-            || !self
-                .shared_state
-                .can_fetch_shard_from_origin(&candidate.model_id);
-        let has_peer_holders = candidate.holder_count > 0 && !p2p_exhausted && peer_copy_checkable;
+        let peer_copy_checkable =
+            a_peers_copy_can_be_checked(&self.shared_state, &sid_for_failed_check);
 
         // Download from HuggingFace when no peer holds the shard — or, for a
         // part somebody waits for (a computer short of the parts it needs to
@@ -403,6 +407,15 @@ impl AutoShardManager {
             .credits
             .offline_mode
             .load(std::sync::atomic::Ordering::Relaxed);
+        // Held only by computers this one may not ask (private mode), it is the
+        // origin's — which offline mode leaves alone, saying so below.
+        let has_peer_holders = candidate.holder_count > 0
+            && !p2p_exhausted
+            && peer_copy_checkable
+            && (offline_mode
+                || self
+                    .shared_state
+                    .a_holder_may_be_asked_for(&sid_for_failed_check));
         let waiting_on_parts = self.shared_state.parts_toward_using_the_swarm()
             < crate::daemon::state::swarm_use::PARTS_TO_USE_THE_SWARM;
         // The holders are weighed only for a part somebody waits for.

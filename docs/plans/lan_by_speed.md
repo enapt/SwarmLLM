@@ -106,7 +106,8 @@ A person's own computers measure one another ~1 ms apart, so they see the same n
 ### 3.6 Damping and visibility
 
 - **Damping:** a changed verdict — which plan is adopted: the near chain, the far chain, or the cards and carrying,
-  never only whether the near chain gave way (pre-release review, 2026-12-07) — holds 30 minutes before the first fetch, and far card copies seen within 6 hours
+  never only whether the near chain gave way (pre-release review, 2026-12-07) — holds 30 minutes before the first fetch, and the last two
+  passes must have read the same one (#688: after a hold of mixed readings, one pass's chose); far card copies seen within 6 hours
   still count. A far card that blinks off for an hour starts no downloads; one that comes back finds nothing to undo.
 - **Visibility:** one info-level `DIAG:` line per verdict change gives:
   - the four prices: near chain, far chain, a card holding the model whole, one computer running it alone;

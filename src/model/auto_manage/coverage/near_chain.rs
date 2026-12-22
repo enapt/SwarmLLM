@@ -305,19 +305,25 @@ struct NearVerdict {
     winner: Adopt,
     /// Since when another verdict has read, every pass.
     other_since: Option<Instant>,
+    /// Which one the last pass read, where not `winner`: it is acted on only
+    /// if the next reads it too. With only the time kept, readings going
+    /// between the two others for the hold adopted whichever the last pass
+    /// happened to read, and its parts were fetched (#688).
+    other_last: Option<Adopt>,
 }
 
 impl NearVerdict {
     /// The verdict to act on after a pass that read `winner_now` at `now`,
     /// and whether it changed: the first reading is acted on at once (nothing
     /// was planned on the old one), a change only after it has read the same
-    /// for [`VERDICT_HOLD`].
+    /// for [`VERDICT_HOLD`], and the last two passes read the same one.
     fn after(previous: Option<Self>, winner_now: Adopt, now: Instant) -> (Self, bool) {
         let Some(previous) = previous else {
             return (
                 Self {
                     winner: winner_now,
                     other_since: None,
+                    other_last: None,
                 },
                 true,
             );
@@ -326,17 +332,20 @@ impl NearVerdict {
             return (
                 Self {
                     other_since: None,
+                    other_last: None,
                     ..previous
                 },
                 false,
             );
         }
         let since = previous.other_since.unwrap_or(now);
-        if now.saturating_duration_since(since) >= VERDICT_HOLD {
+        let twice_in_a_row = previous.other_last == Some(winner_now);
+        if twice_in_a_row && now.saturating_duration_since(since) >= VERDICT_HOLD {
             return (
                 Self {
                     winner: winner_now,
                     other_since: None,
+                    other_last: None,
                 },
                 true,
             );
@@ -344,6 +353,7 @@ impl NearVerdict {
         (
             Self {
                 other_since: Some(since),
+                other_last: Some(winner_now),
                 ..previous
             },
             false,
@@ -4225,6 +4235,24 @@ mod tests {
         assert_eq!(still.winner, Near);
         let (after, changed) = NearVerdict::after(Some(still), Nothing, t0 + VERDICT_HOLD);
         assert!(changed && after.winner == Nothing && after.other_since.is_none());
+    }
+
+    /// #688: after a hold of readings that differ from the plan but not from
+    /// one another alike, one pass's reading does not choose; two in a row do.
+    #[test]
+    fn one_reading_does_not_choose_the_plan_after_a_hold_of_mixed_ones() {
+        use super::Adopt::{Far, Near, Nothing};
+        use super::{NearVerdict, VERDICT_HOLD};
+        let t0 = Instant::now();
+        let pass = |n: u32| t0 + VERDICT_HOLD + Duration::from_secs(300) * n;
+        let (held, _) = NearVerdict::after(None, Near, t0);
+        let (held, _) = NearVerdict::after(Some(held), Far, t0);
+        let (held, changed) = NearVerdict::after(Some(held), Nothing, pass(0));
+        assert!(!changed && held.winner == Near, "{held:?}");
+        let (held, changed) = NearVerdict::after(Some(held), Far, pass(1));
+        assert!(!changed && held.winner == Near, "{held:?}");
+        let (held, changed) = NearVerdict::after(Some(held), Far, pass(2));
+        assert!(changed && held.winner == Far, "{held:?}");
     }
 
     /// Pre-release review (#560): once the near chain has given way, WHICH

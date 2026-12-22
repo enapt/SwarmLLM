@@ -363,6 +363,20 @@ impl SharedState {
         }
     }
 
+    /// The computers holding this part get another turn (#687): its origin has
+    /// failed for a while since they last could not send it. The repair set
+    /// asks them first and the origin after them, whatever the auto-manage
+    /// switch says.
+    pub fn ask_the_peers_again(&self, shard_id: &ShardId) {
+        self.models.shard_p2p_failed.remove(shard_id);
+        self.models.shards_needing_repair.insert(shard_id.clone());
+        tracing::info!(
+            model = %shard_id.model_id,
+            shard = shard_id.index,
+            "DIAG: a part's origin keeps failing — the computers holding it are asked again (#687)"
+        );
+    }
+
     /// Drop the repair request once the shard is back. Called when a download
     /// completes so the set stays bounded and nothing re-fetches a good shard.
     pub fn clear_shard_repair(&self, shard_id: &ShardId) {

@@ -12,7 +12,7 @@ and was not.
 
 `state.models.shards_needing_repair` — 2026-08-25 (gotchas #381/#382). `DashSet<ShardId>`
 of shards whose bytes were found WRONG and which need a fresh, verified copy. Written
-ONLY by `SharedState::mark_shard_for_repair`; drained by
+by `SharedState::mark_shard_for_repair`, and by `ask_the_peers_again` (#687, below); drained by
 `AutoShardManager::complete_pending_shard_fetches`; cleared by
 `clear_shard_repair` on a landed copy.
 **Why it exists**: three places can catch a bad shard — the P2P accept path, the
@@ -30,6 +30,20 @@ which is the behaviour wanted. Repair therefore runs from peers OR the origin.
 `try_idle_vram_unload` does: a shard this node already held is not a new acquisition
 decision. And it refuses a shard in `removed_by_user` — a deletion is an instruction,
 not a gap.
+**A part whose origin keeps failing goes back to its peers by this set (#687, 2026-12-22).**
+`shard_p2p_failed` sends a part to HuggingFace alone and was left only by a success, so a part
+whose peers failed once (five tries on a home link) and whose file there was then replaced was
+asked of that file on every pass, and of the computers holding it never again before a restart.
+`manager::pending_turn` is the one answer now: ask; wait, where the origin failed three times in
+a row and is pausing (`shard_keeps_failing`; the first two failures are tried at the next pass,
+which a new install's first minutes need); or `ask_the_peers_again`, once the origin has failed
+for an hour (`peers_turn_again`, at most once each such hour). Not at the first failure: a part
+can be in that set because the peers' BYTES failed their check, and asking again costs somebody a
+whole part of upload. **And only where one can be asked** — connected, permitted in private mode
+(`SharedState::a_holder_can_be_asked_for_now`), its copy checkable (`download::a_peers_copy_can_be_checked`):
+the turn takes the part out of `shard_p2p_failed`, so a turn nobody could answer lost it its origin too. The
+download asks the same private-mode question (`a_holder_may_be_asked_for`): it counted ANY holder, so a part held
+only by strangers was asked of nobody and never of its origin (#691). Test `a_part_whose_origin_keeps_failing_goes_back_to_the_computers_holding_it`.
 
 ## `state.models.shards_pending_verification`
 

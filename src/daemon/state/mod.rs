@@ -6170,6 +6170,24 @@ impl SharedState {
             .collect()
     }
 
+    /// May any computer that holds `part` be asked for it — private mode's
+    /// members only while it is on? A count of holders says less: with only
+    /// strangers holding a part, a node in private mode asked nobody, and its
+    /// origin neither (#691).
+    pub fn a_holder_may_be_asked_for(&self, part: &crate::types::ShardId) -> bool {
+        let holders = self.model_registry.places_to_ask(part);
+        !self.permitted_part_sources(&holders).is_empty()
+    }
+
+    /// [`Self::a_holder_may_be_asked_for`] of a computer that says itself it
+    /// holds the part, as the download counts holders, and is connected now.
+    pub fn a_holder_can_be_asked_for_now(&self, part: &crate::types::ShardId) -> bool {
+        let holders = self.model_registry.shard_holders(part);
+        self.permitted_part_sources(&holders)
+            .into_iter()
+            .any(|n| self.connected_node_ids.contains(n))
+    }
+
     /// The most upload, in kbit/s, a permitted holder was MEASURED having to
     /// spare for `part` — its share as `select_best_allowed_peer` ranks it
     /// ([`Self::part_source_share_kbps`]), counted only for a holder whose

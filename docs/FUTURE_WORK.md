@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #687**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #692**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -5919,7 +5919,14 @@ retired before the 2026-09-09 index existed. The whole entry as it was written h
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
 **Closed 2026-12-22** (#618, #657, #664, #665, #666, #667, #668, #670, #671, #672, #673, #674, #675, #676, #677, #678,
-#679, #680, #684, #685, #686)
+#679, #680, #684, #685, #686, #687, #688, #691)
+- #691 — In private mode a part held only by computers outside the pool was asked of nobody, HuggingFace neither — FIXED
+  2026-12-22: it is its origin's (`SharedState::a_holder_may_be_asked_for`; same section as #687).
+- #687 — A part whose peers failed once and whose HuggingFace file was then replaced was asked of that file on every pass
+  and of the computers holding it never again before a restart — FIXED 2026-12-22: another turn an hour into the
+  failures (`manager::pending_turn`; `docs/invariants/state-and-config.md` § `shards_needing_repair`).
+- #688 — A model's plan could change on one pass's reading after half an hour of mixed ones, and fetch its parts — FIXED
+  2026-12-22: two passes in a row must read the same (`NearVerdict::other_last`; `docs/plans/lan_by_speed.md` § 3.6).
 - #686 — On a split, a reply with any temperature had its guess head guess the likeliest word while each check drew on
   its own noise, so guesses were kept less often than on one computer — FIXED 2026-12-22: both draw on one noise
   (`sampling::noise_shared_with_the_guessers`; `docs/invariants/inference.md`, "A split's head draws").

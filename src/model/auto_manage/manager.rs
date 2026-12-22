@@ -267,6 +267,40 @@ fn pending_fetch_can_proceed(state: &SharedState, sid: &ShardId, needs_repair: b
     needs_repair || state.can_fetch_shard_from_origin(&sid.model_id)
 }
 
+/// What this pass does with a fetch pending in either set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingTurn {
+    /// Ask now: its origin, or for a repair the peers first.
+    Ask,
+    /// Its origin has failed several times in a row and is pausing.
+    Wait,
+    /// Its peers could not send it and its origin has failed for a while
+    /// since: the peers again.
+    PeersAgain,
+}
+
+/// Whose turn a pending fetch is (#687). Left with the origin alone, a part
+/// whose file there was replaced was asked for on every pass, and never again
+/// of the computers holding it, until a restart.
+fn pending_turn(state: &SharedState, sid: &ShardId) -> PendingTurn {
+    if !state.models.shard_p2p_failed.contains(sid) {
+        return PendingTurn::Ask;
+    }
+    // A turn only where one can be asked: the part leaves `shard_p2p_failed`,
+    // so one nobody could be asked for lost its origin's pause too.
+    let a_peer_can_send = || {
+        super::download::a_peers_copy_can_be_checked(state, sid)
+            && state.a_holder_can_be_asked_for_now(sid)
+    };
+    if a_peer_can_send() && state.models.peers_turn_again(sid) {
+        PendingTurn::PeersAgain
+    } else if state.models.shard_keeps_failing(sid) {
+        PendingTurn::Wait
+    } else {
+        PendingTurn::Ask
+    }
+}
+
 /// Sweep `p2p_download_permits` for entries older than `P2P_PERMIT_STALL_SECS`.
 /// Releases the permit (drop semantics on the OwnedSemaphorePermit) and
 /// clears the matching `acquisition_progress` shard entry so the next
@@ -1421,6 +1455,13 @@ impl AutoShardManager {
                 self.shared_state.clear_shard_repair(&sid);
                 continue;
             }
+            // Its owner deleted it since: an instruction, not a gap. Asked for
+            // again, the mark is gone (`clear_shard_removed_by_user`).
+            if self.shared_state.shard_removed_by_user(&sid) {
+                self.shared_state.models.shard_p2p_failed.remove(&sid);
+                self.shared_state.clear_shard_repair(&sid);
+                continue;
+            }
             let needs_repair = self
                 .shared_state
                 .models
@@ -1498,6 +1539,11 @@ impl AutoShardManager {
                 self.shared_state.models.shard_p2p_failed.remove(&sid);
                 self.shared_state.clear_shard_repair(&sid);
                 continue;
+            }
+            match pending_turn(&self.shared_state, &sid) {
+                PendingTurn::Ask => {}
+                PendingTurn::Wait => continue,
+                PendingTurn::PeersAgain => self.shared_state.ask_the_peers_again(&sid),
             }
             // Say where it is going. This line read "Fetching from the model's
             // origin" for every repair, and a repair with a hash and holders
@@ -2937,6 +2983,94 @@ mod pending_fetches_follow_prune {
             state.models.shard_p2p_failed.is_empty(),
             "nothing left to keep the cooldown bypassed or the peers skipped"
         );
+    }
+
+    /// A part its owner deleted while a fetch of it was pending, by either
+    /// set, is not fetched back.
+    #[tokio::test]
+    async fn a_pending_fetch_of_a_part_its_owner_deleted_is_dropped() {
+        let (state, manager) = make_test_manager();
+        let mid =
+            register_manifest_with_sized_shards(&state, "qwen3-like", 16, &[(0, 8), (8, 16)], PART);
+        let a = close_peer(&state, 7);
+        for index in [0, 1] {
+            state
+                .model_registry
+                .record_shard_holder(part(&mid, index), a.clone());
+            state.mark_shard_removed_by_user(&part(&mid, index));
+        }
+        with_origin(&state, &mid);
+        state.models.shard_p2p_failed.insert(part(&mid, 0));
+        state.models.shards_needing_repair.insert(part(&mid, 1));
+
+        manager.complete_pending_shard_fetches().await;
+
+        assert!(state.models.shard_p2p_failed.is_empty());
+        assert!(state.models.shards_needing_repair.is_empty());
+    }
+
+    /// #687: a part whose peers failed once and whose origin's file was then
+    /// replaced stayed the origin's for the node's life. Its holders get a
+    /// turn once the origin has failed for a while — by the repair set, so
+    /// with auto-manage off too — and before that a pass leaves an origin that
+    /// failed three times in a row to its pause.
+    #[tokio::test]
+    async fn a_part_whose_origin_keeps_failing_goes_back_to_the_computers_holding_it() {
+        let (state, manager) = make_test_manager();
+        let mid =
+            register_manifest_with_sized_shards(&state, "qwen3-like", 16, &[(0, 8), (8, 16)], PART);
+        let a = close_peer(&state, 7);
+        let sid = part(&mid, 0);
+        state
+            .model_registry
+            .record_shard_holder(sid.clone(), a.clone());
+        state.models.shard_p2p_failed.insert(sid.clone());
+        with_origin(&state, &mid);
+        let turn = || super::pending_turn(&state, &sid);
+        assert_eq!(turn(), super::PendingTurn::Ask, "the origin's first ask");
+        state.models.record_shard_download_failure(&sid);
+        assert_eq!(turn(), super::PendingTurn::Ask, "one failure may pass");
+        for _ in 0..3 {
+            state.models.record_shard_download_failure(&sid);
+        }
+        assert_eq!(turn(), super::PendingTurn::Wait);
+        manager.complete_pending_shard_fetches().await;
+        assert!(
+            state.models.shard_p2p_failed.contains(&sid),
+            "still pending"
+        );
+
+        state
+            .models
+            .shard_download_backoff
+            .get_mut(&sid)
+            .unwrap()
+            .peers_again_at = std::time::Instant::now();
+        // No checksum yet: a peer's copy could not be checked, so none is asked.
+        assert_eq!(turn(), super::PendingTurn::Wait);
+        let mut manifest = state.model_registry.get_manifest(&mid).unwrap();
+        manifest.shards[0].hash = [9; 32];
+        state.model_registry.register_manifest(manifest);
+        // Held only by a computer private mode may not ask: no turn is spent,
+        // and the download is its origin's, not nobody's.
+        assert!(state.a_holder_may_be_asked_for(&sid));
+        let private = &state.credits.private_mode;
+        private.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(!state.a_holder_may_be_asked_for(&sid));
+        assert_eq!(turn(), super::PendingTurn::Wait);
+        private.store(false, std::sync::atomic::Ordering::Relaxed);
+        // Nor by one that is away.
+        state.connected_node_ids.remove(&a);
+        assert_eq!(turn(), super::PendingTurn::Wait);
+        state.connected_node_ids.insert(a);
+        manager.complete_pending_shard_fetches().await;
+        assert!(!state.models.shard_p2p_failed.contains(&sid));
+        assert!(
+            state.models.shards_needing_repair.contains(&sid),
+            "pending still, its peers first"
+        );
+        state.models.shard_p2p_failed.insert(sid.clone());
+        assert_eq!(turn(), super::PendingTurn::Wait, "one turn a while");
     }
 
     /// A repair waiting on a model this node no longer has any description of
