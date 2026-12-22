@@ -682,7 +682,7 @@ pub(super) async fn forward_verify_through_segments(
                             swarmllm_types::node::features::SENDS_BLOCK_ROWS,
                         )
                 })
-                .and_then(|ask| ask.wanted(verify_tokens.len() as u32, shared_state));
+                .and_then(|ask| ask.wanted(verify_tokens.len() as u32, !local, shared_state));
             if !chain.is_empty() {
                 forward.chain = chain.clone();
                 // The reply-to the tail answers (the `0x07` trailer), as on a
@@ -4314,6 +4314,7 @@ mod tests {
                 models_served: None,
                 resident_layers: Vec::new(),
                 worker_ends: Vec::new(),
+                part_moves: Vec::new(),
                 rtt_minima: Vec::new(),
                 context_ceiling_tokens: None,
                 model_load_ms_per_gib: None,

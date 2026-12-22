@@ -8863,8 +8863,8 @@ From the rules file (moved 2026-11-29):
   (`~/swarmllm-gate/n1220/gate654/`, Llama-3.2-1B, processor nodes, 4 Mbit/s, 200 ms, ABBA vs
   `SWARMLLM_SPEC_PAYOFF_GATE=all`): the loop took 5 of 5 asks against 3 of 5 (payoff 150 → 135 → 125); an explanation
   over a 1,500-token document 30.8/31.0 s against 52.3/52.5, a list copying its lines 46.0/46.1 against 47.5/47.5.
-- **A split's guess head may guess up to 8 a round** (`block_draft::SPLIT_HEAD_MOST_GUESSES`, FUTURE_WORK #648,
-  2026-12-20); one computer's loop keeps 4 (`HEAD_MOST_GUESSES`), where a round is priced by one α that cannot see the
+- **A split's guess head may guess up to 16 a round** (`block_draft::SPLIT_HEAD_MOST_GUESSES`; 8 from 2026-12-20,
+  FUTURE_WORK #648, 16 since 2026-12-22, #683); one computer's loop keeps 4 (`HEAD_MOST_GUESSES`), where a round is priced by one α that cannot see the
   deeper guesses kept less often. The split's head is priced by each depth's own survival (`DepthAcceptance`) and its
   check costs the round trip, not the rows (the 27B's checks' line: 256-311 ms fixed, 0 a position), so the depth curve
   decides how deep pays. After #645, 64-69% of the head's rounds on a list kept all four guesses a cap of 4 allowed.
@@ -8877,6 +8877,23 @@ From the rules file (moved 2026-11-29):
   In that arm the worker still ran its chain up to 8 past a check (`MtpGuesses::SPLIT_MOST_GUESSES`) until 2026-12-21,
   when it began reading the same switch (`MtpGuesses::split_most`); the rounds were capped at 4 by the coordinator,
   so the figures compare the rounds' cap, with the head's idle-time chain deeper than before in both arms.
+  Why 16 (12-22): under the cap of 8 a code reply of the 27B between this laptop and Australia kept every guess in 20 of
+  44 and 29 of 51 rounds, so the cap, not the curve, chose; a guess then cost 11-15 ms in system memory and costs ~2 on the
+  card (#481 (3c)). A check's position costs that split ~3 ms of the far end's computing and 6 of link, most of the link
+  part the row the head reads (packed since #683). A hybrid's check past 8 positions runs uncaptured on a card
+  (`cuda_graph::MAX_POSITIONS`): the figures above already hold that, nine positions being past it. A/B
+  `SWARMLLM_SPLIT_HEAD_MOST=8`.
+- **A copied run is as long as its price says, up to 15 words** (`block_draft::most_copies`, 2026-12-22, FUTURE_WORK
+  #684). The n-gram lookup stopped at the engine drafter's `speculative_gamma`, 4: a 27B copying a passage across the
+  same link kept 135 of 144 copied words, all four in most of its 36 checks, so the cap chose. Once a reply has timed
+  its step and its checks, the lookup may answer `MOST_COPIES` (16 rows with the word before them, the widest check a
+  dense card records) and `copies_priced` cuts it to what pays; before that, and for an owner's own smaller
+  `ngram_num_pred_tokens`, the old number stands. A/B `SWARMLLM_MOST_COPIES=4`. Test
+  `a_copied_run_is_as_long_as_its_price_says`.
+- **What the last three did together** (live 27B split `[0,21)` here, `[21,64)` in Australia, RTT 131 ms, ONE binary,
+  two arms a side, AU still on v0.3.357 so rows crossed unpacked, 2026-12-22 16:46-16:57Z; tok/s, the v0.3.357 rules →
+  head on the card + 16 guesses + 15 copies + a fresh draft every round): code 11.5/11.7 → 16.1/15.6, a second code ask
+  13.8/13.8 → 16.9/16.9, prose 7.6/7.5 → 8.8/9.4, a copied passage 14.7/14.9 → 26.2/24.1.
 
 ## What a peer HOLDS on disk and what it has LOADED are different facts
 

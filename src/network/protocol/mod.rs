@@ -936,6 +936,7 @@ mod layer_result;
 pub use encrypted::{
     build_layer_forward_aad, decode_layer_forward_encrypted, encode_layer_forward_encrypted,
 };
+pub(crate) use layer_forward::MOST_BLOCK_ROW_LAYERS;
 pub use layer_forward::{decode_layer_forward, encode_layer_forward};
 pub(crate) use layer_result::MOST_BLOCK_ROW_BYTES;
 pub use layer_result::{decode_layer_result, encode_layer_result};

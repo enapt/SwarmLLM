@@ -3127,6 +3127,8 @@ struct BlockRowsHere {
     set: std::collections::HashSet<usize>,
     layers: Vec<u32>,
     most_rows: usize,
+    /// The coordinator reads them packed (`BlockRowsWanted::READS_PACKED`).
+    packed: bool,
 }
 
 /// [`BlockRowsHere`] for a segment running `layers` of `hidden` wide rows;
@@ -3209,6 +3211,9 @@ fn block_rows_here(
         set,
         layers: here,
         most_rows,
+        packed: wanted
+            .layers
+            .contains(&crate::types::BlockRowsWanted::READS_PACKED),
     })
 }
 
@@ -4566,7 +4571,17 @@ async fn handle_forward(
                 kept.as_deref(),
             )
         }) {
-            Ok(rows) => result.block_rows = Some(rows),
+            Ok(rows) => {
+                let bits = crate::network::pipeline_stream::rotated_rows_bits();
+                result.block_rows = Some(match bits.filter(|_| here.packed) {
+                    Some(bits) => crate::inference::pipeline::block_draft::packed(
+                        rows,
+                        model.hidden_dim,
+                        bits,
+                    ),
+                    None => rows,
+                });
+            }
             // The reply is whole without them: the coordinator stops drafting
             // by block for it.
             Err(e) => tracing::warn!(%request_id, error = %e,
@@ -7285,6 +7300,20 @@ impl MtpGuesses {
         Ok(guessed)
     }
 
+    /// What [`Self::serve_ahead`] would answer, the chain left as it is.
+    fn kept_ahead(&self, words: &[u32], index_pos: usize, gamma: usize) -> Option<Vec<u32>> {
+        let c = self.chain.as_ref()?;
+        if c.rebase || self.next_pos != index_pos || index_pos < c.from_pos {
+            return None;
+        }
+        let j = index_pos - c.from_pos;
+        if words.get(c.from_pos..=index_pos)? != c.tokens.get(..=j)? {
+            return None;
+        }
+        let served: Vec<u32> = c.tokens[j + 1..].iter().take(gamma).copied().collect();
+        (!served.is_empty()).then_some(served)
+    }
+
     /// The next round's guesses from the chain kept past the last check
     /// (#425 (f)): where every word committed since the chain began is its
     /// own — the check's bonus word included — and it reaches past
@@ -7294,18 +7323,9 @@ impl MtpGuesses {
     /// draft would have read it, and the chain is rebuilt from the trunk's
     /// states while this round's check is abroad ([`Self::extend_ahead`]).
     fn serve_ahead(&mut self, words: &[u32], index_pos: usize, gamma: usize) -> Option<Vec<u32>> {
-        let c = self.chain.take()?;
-        if c.rebase || self.next_pos != index_pos || index_pos < c.from_pos {
-            return None;
-        }
-        let j = index_pos - c.from_pos;
-        if words.get(c.from_pos..=index_pos)? != c.tokens.get(..=j)? {
-            return None;
-        }
-        let served: Vec<u32> = c.tokens[j + 1..].iter().take(gamma).copied().collect();
-        if served.is_empty() {
-            return None;
-        }
+        let served = self.kept_ahead(words, index_pos, gamma);
+        self.chain = None;
+        let served = served?;
         let before = self.last_h.clone()?;
         self.tokens.push(words[index_pos]);
         self.hidden.push(before);
@@ -8279,6 +8299,7 @@ async fn handle_block_draft(
     // drafter's wire form (0 follows `token`, k follows guess k - 1) and its
     // path's log-probability. Empty for a chain.
     let mut tree: (Vec<u16>, Vec<f32>) = Default::default();
+    let mut ahead: Vec<u32> = Vec::new();
     let guessed = tokio::task::block_in_place(|| -> Result<Vec<u32>, SwarmError> {
         if d.first {
             drafts.0.remove(&d.request_id);
@@ -8380,10 +8401,19 @@ async fn handle_block_draft(
                 return Err(stopped("guess head", h.g.stopped.as_deref()));
             }
             let gamma = (d.gamma as usize).min(MtpGuesses::SPLIT_MOST_GUESSES);
-            if let Some(served) = h.g.serve_ahead(&h.tokens, d.index_pos as usize, gamma) {
-                h.g.rounds += 1;
-                h.g.proposed += served.len() as u64;
-                return Ok(served);
+            let most = MtpGuesses::SPLIT_MOST_GUESSES;
+            if d.ahead > 0 {
+                let most = (d.ahead as usize).min(most);
+                if let Some(served) = h.g.serve_ahead(&h.tokens, d.index_pos as usize, most) {
+                    h.g.rounds += 1;
+                    h.g.proposed += served.len() as u64;
+                    ahead = served.clone();
+                    return Ok(served);
+                }
+            } else {
+                ahead =
+                    h.g.kept_ahead(&h.tokens, d.index_pos as usize, most)
+                        .unwrap_or_default();
             }
             h.g.words = g.words.take();
             let guesses =
@@ -8480,6 +8510,7 @@ async fn handle_block_draft(
             parents: tree.0,
             scores: tree.1,
             runner_ups: Vec::new(),
+            ahead,
         },
         &[],
     )
@@ -14212,6 +14243,7 @@ async fn handle_draft(
                 parents,
                 scores: Vec::new(),
                 runner_ups: Vec::new(),
+                ahead: Vec::new(),
             },
             &[],
         )
@@ -14311,6 +14343,7 @@ async fn handle_draft(
             parents,
             scores,
             runner_ups,
+            ahead: Vec::new(),
         },
         &[],
     )
@@ -14696,6 +14729,7 @@ async fn handle_head_guess(
             parents: Vec::new(),
             scores: Vec::new(),
             runner_ups: Vec::new(),
+            ahead: Vec::new(),
         },
         &[],
     )
@@ -18071,28 +18105,7 @@ mod local_speculation_tests {
             return;
         };
         let dir = std::path::PathBuf::from(dir);
-        let manifest: crate::types::ModelManifest =
-            serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
-        let shard_files: Vec<(u32, PathBuf)> = (0..manifest.shard_count)
-            .map(|i| (i, dir.join(format!("shard_{i:03}.bin"))))
-            .filter(|(_, p)| p.exists())
-            .collect();
-        let mut entries: Vec<Vec<crate::types::ShardTensorEntry>> = shard_files
-            .iter()
-            .map(|(i, _)| {
-                manifest
-                    .shards
-                    .iter()
-                    .find(|s| s.index == *i)
-                    .map(|s| s.tensors.clone())
-                    .unwrap_or_default()
-            })
-            .collect();
-        if entries.iter().all(Vec::is_empty) {
-            entries =
-                crate::daemon::shard_loader::derive_tensor_entries(&dir, &manifest, &shard_files)
-                    .expect("no tensor table");
-        }
+        let (manifest, shard_files, entries) = parts_in(&dir);
         let model = SplitModel::load_from_shards(
             &dir,
             shard_files,
@@ -18685,7 +18698,7 @@ mod local_speculation_tests {
             .copied()
             .collect();
         let input = model.tensor_from_ids(&text).unwrap();
-        let (_, caught) = model
+        let (_, mut caught) = model
             .forward_keeping(
                 &input,
                 0,
@@ -18698,6 +18711,32 @@ mod local_speculation_tests {
                 false,
             )
             .unwrap();
+        // `SWARMLLM_SPARE_TEST_ROW_BITS`: the rows as they reach a drafter
+        // packed over a link (`block_draft::packed`), a check's 7 at a time.
+        if let Some(bits) = std::env::var("SWARMLLM_SPARE_TEST_ROW_BITS")
+            .ok()
+            .and_then(|b| b.parse::<u8>().ok())
+        {
+            use crate::inference::quant::rotated;
+            for rows in caught.values_mut() {
+                let (_, n, width) = rows.dims3().unwrap();
+                let values: Vec<f32> = rows
+                    .to_dtype(candle_core::DType::F32)
+                    .and_then(|r| r.flatten_all())
+                    .and_then(|r| r.to_vec1())
+                    .unwrap();
+                let back: Vec<f32> = values
+                    .chunks(7 * width)
+                    .flat_map(|c| {
+                        let sent = rotated::encode(c, width, bits).unwrap();
+                        rotated::decode(&sent, c.len() / width, width).unwrap()
+                    })
+                    .collect();
+                *rows = candle_core::Tensor::from_vec(back, (1, n, width), rows.device())
+                    .and_then(|r| r.to_dtype(rows.dtype()))
+                    .unwrap();
+            }
+        }
         (prompt, text, caught)
     }
 
@@ -19040,6 +19079,263 @@ mod local_speculation_tests {
         }
         eprintln!("{}", line.join("; "));
         assert!(chain_kept > 0, "the chain kept nothing");
+    }
+
+    /// What a TREE from the model's own guess head keeps a check against its
+    /// chain, over one fixed text (as
+    /// [`a_block_drafters_tree_from_its_marginals`]). Three shapes, each
+    /// walking the reply by its own checks: the head's chain; the chain with
+    /// the rest of the rows taken best-first from the SAME forwards' ranked
+    /// words (`GrownTree::from_marginals`: a branch goes on with the words
+    /// ranked after the chain's own guess); and a tree whose branches the head
+    /// went on from itself, best-first, for as many head forwards as the chain
+    /// makes. `SWARMLLM_TREE_TEST_GUESSES` (default 8) forwards a check;
+    /// budgets `SWARMLLM_TREE_TEST_BUDGETS` (default `12,16,24,31` rows past
+    /// the anchor's). `SWARMLLM_TREE_TEST_SERVED=4,8,16` measures instead, at
+    /// those counts, the chain kept past a check against a fresh draft. Needs a guess head and a block drafter beside the model
+    /// (the text helper reads both).
+    /// `cargo dev-test --lib a_guess_heads_tree_beside_its_chain -- --ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a GGUF or a folder of parts in SWARMLLM_GUESS_TEST_GGUF, with a guess head"]
+    async fn a_guess_heads_tree_beside_its_chain() {
+        use crate::inference::draft_tree::{GrownTree, MARGINAL_WORDS};
+        use crate::inference::split::{GuessOver, MtpCache};
+        type Ranked = Vec<(u32, f32)>;
+        let env = |name: &str| std::env::var(name).ok();
+        let guesses: usize = env("SWARMLLM_TREE_TEST_GUESSES")
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(8);
+        let budgets: Vec<usize> = env("SWARMLLM_TREE_TEST_BUDGETS").map_or_else(
+            || vec![12, 16, 24, 31],
+            |s| s.split(',').filter_map(|n| n.trim().parse().ok()).collect(),
+        );
+        let Some(mut model) = guess_test_model() else {
+            return;
+        };
+        let layer = model.mtp_capture_layer().expect("no guess head");
+        let (prompt, text, caught) = spare_test_text(&mut model, &[layer]);
+        let trunk = model.mtp_hidden_from(&caught[&layer]).unwrap();
+        // The head pairs the token at `p` with the trunk's state at `p - 1`.
+        let first = trunk.narrow(1, 0, 1).unwrap().zeros_like().unwrap();
+        let states =
+            candle_core::Tensor::cat(&[&first, &trunk.narrow(1, 0, text.len() - 1).unwrap()], 1)
+                .unwrap();
+        let mut cache = MtpCache::default();
+        let run = |cache: &mut MtpCache, tokens: &[u32], states: &candle_core::Tensor| {
+            let (out, last) = model
+                .mtp_forward(cache, tokens, states, text.len() + 64, true)
+                .unwrap();
+            let ranked: Ranked = model
+                .mtp_ranked(&last, GuessOver::Everything, MARGINAL_WORDS)
+                .unwrap()
+                .unwrap()
+                .remove(0);
+            let n = out.dim(1).unwrap();
+            (ranked, out.narrow(1, n - 1, 1).unwrap())
+        };
+        #[derive(Clone, Copy)]
+        enum Arm {
+            Chain(usize),
+            Same(usize),
+            Own(usize),
+        }
+        // The last anchor leaves the longest line of any arm its whole length.
+        const LONGEST: usize = 24;
+        let arms: Vec<Arm> = [2, 4, 6, 8, 12, 16, LONGEST]
+            .map(Arm::Chain)
+            .into_iter()
+            .chain(budgets.iter().map(|&b| Arm::Same(b)))
+            .chain(budgets.iter().map(|&b| Arm::Own(b)))
+            .collect();
+        // The chain kept past a check, against a fresh draft from the states
+        // that check brought back, at the same anchors (`serve_ahead`): a
+        // check of `n` kept whole whose bonus word is the chain's next is
+        // answered by the chain's following `n` words.
+        if let Some(counts) = env("SWARMLLM_TREE_TEST_SERVED") {
+            for n in counts
+                .split(',')
+                .filter_map(|n| n.trim().parse::<usize>().ok())
+            {
+                let (mut p, mut checks, mut tokens) = (prompt.len(), 0usize, 0usize);
+                let (mut served, mut kept_served, mut kept_fresh) = (0usize, 0usize, 0usize);
+                let mut waiting: Option<Vec<u32>> = None;
+                cache.truncate(0);
+                while p + 2 * n + 2 < text.len() {
+                    let held = cache.len();
+                    let (root, out) = run(
+                        &mut cache,
+                        &text[held..=p],
+                        &states.narrow(1, held, p + 1 - held).unwrap(),
+                    );
+                    let real = cache.len();
+                    // `first` words read as given, then its own guesses.
+                    let mut line = |first: &[u32], upto: usize| {
+                        cache.truncate(real);
+                        let mut words: Vec<u32> = first.to_vec();
+                        let (mut ranked, mut out) = (root.clone(), out.clone());
+                        let mut read = 0;
+                        while words.len() < upto {
+                            if read == words.len() {
+                                words.push(ranked[0].0);
+                                continue;
+                            }
+                            (ranked, out) = run(&mut cache, &[words[read]], &out);
+                            read += 1;
+                        }
+                        words
+                    };
+                    let kept = |words: &[u32]| {
+                        words
+                            .iter()
+                            .take(n)
+                            .zip(&text[p + 1..])
+                            .take_while(|(a, b)| a == b)
+                            .count()
+                    };
+                    let words = match waiting.take() {
+                        Some(chain) => {
+                            served += 1;
+                            kept_served += kept(&chain);
+                            kept_fresh += kept(&line(&[], n));
+                            line(&chain, 2 * n + 1)
+                        }
+                        None => line(&[], 2 * n + 1),
+                    };
+                    cache.truncate(real);
+                    let k = kept(&words);
+                    if k == n && words[n] == text[p + 1 + n] {
+                        waiting = Some(words[n + 1..].to_vec());
+                    }
+                    checks += 1;
+                    tokens += k + 1;
+                    p += k + 1;
+                }
+                eprintln!(
+                    "checks of {n}: {:.2} tokens a check over {checks}; {served} answered by the \
+                     chain kept past the last one kept {:.2} of {n}, a fresh draft there {:.2}",
+                    tokens as f64 / checks.max(1) as f64,
+                    kept_served as f64 / served.max(1) as f64,
+                    kept_fresh as f64 / served.max(1) as f64,
+                );
+            }
+            return;
+        }
+        for arm in arms {
+            let (mut p, mut checks, mut tokens, mut rows, mut kept_all) =
+                (prompt.len(), 0usize, 0usize, 0usize, 0usize);
+            cache.truncate(0);
+            let started = std::time::Instant::now();
+            while p + LONGEST + 2 < text.len() {
+                // The reply's own rows, then the head's guesses after them.
+                let held = cache.len();
+                let (root, out) = run(
+                    &mut cache,
+                    &text[held..=p],
+                    &states.narrow(1, held, p + 1 - held).unwrap(),
+                );
+                let real = cache.len();
+                let mut chain = |upto: usize| {
+                    let mut ranked = vec![root.clone()];
+                    let mut out = out.clone();
+                    while ranked.len() < upto {
+                        let word = ranked[ranked.len() - 1][0].0;
+                        let (next, row) = run(&mut cache, &[word], &out);
+                        ranked.push(next);
+                        out = row;
+                    }
+                    ranked
+                };
+                let tree = match arm {
+                    Arm::Chain(n) => {
+                        GrownTree::chain(&chain(n).iter().map(|r| r[0].0).collect::<Vec<_>>())
+                    }
+                    Arm::Same(budget) => {
+                        GrownTree::from_marginals(&chain(guesses), guesses, budget)
+                    }
+                    Arm::Own(budget) => {
+                        // (parent, word, path rating, its output row once run).
+                        let mut nodes: Vec<(Option<usize>, u32, f32)> = Vec::new();
+                        let mut outs: Vec<Option<candle_core::Tensor>> = Vec::new();
+                        let mut offers: Vec<(f32, Option<usize>, u32)> =
+                            root.iter().map(|w| (w.1, None, w.0)).collect();
+                        let mut forwards = 1;
+                        while nodes.len() < budget && !offers.is_empty() {
+                            let best = (0..offers.len())
+                                .max_by(|&a, &b| {
+                                    offers[a].0.total_cmp(&offers[b].0).then(b.cmp(&a))
+                                })
+                                .unwrap();
+                            let (rating, parent, word) = offers.swap_remove(best);
+                            let at = nodes.len();
+                            nodes.push((parent, word, rating));
+                            outs.push(None);
+                            if forwards >= guesses {
+                                continue;
+                            }
+                            forwards += 1;
+                            // Its path read again in one forward: the head's
+                            // cache holds one line at a time.
+                            let mut path = vec![at];
+                            while let Some(up) = nodes[*path.last().unwrap()].0 {
+                                path.push(up);
+                            }
+                            path.reverse();
+                            let words: Vec<u32> = path.iter().map(|&n| nodes[n].1).collect();
+                            let mut beside = vec![out.clone()];
+                            beside.extend(
+                                path[..path.len() - 1]
+                                    .iter()
+                                    .map(|&n| outs[n].clone().unwrap()),
+                            );
+                            cache.truncate(real);
+                            let (next, row) = run(
+                                &mut cache,
+                                &words,
+                                &candle_core::Tensor::cat(&beside, 1).unwrap(),
+                            );
+                            outs[at] = Some(row);
+                            offers.extend(next.iter().map(|w| (rating + w.1, Some(at), w.0)));
+                        }
+                        GrownTree {
+                            tokens: nodes.iter().map(|n| n.1).collect(),
+                            parents: nodes.iter().map(|n| n.0.map(|p| p as u16)).collect(),
+                            path_logp: nodes.iter().map(|n| n.2).collect(),
+                        }
+                    }
+                };
+                cache.truncate(real);
+                let (mut at, mut k) = (None, 0);
+                while let Some(next) = (0..tree.tokens.len())
+                    .find(|&n| tree.parents[n] == at && tree.tokens[n] == text[p + 1 + k])
+                {
+                    at = Some(next as u16);
+                    k += 1;
+                    if p + 1 + k >= text.len() {
+                        break;
+                    }
+                }
+                checks += 1;
+                tokens += k + 1;
+                rows += tree.tokens.len() + 1;
+                kept_all += usize::from(match arm {
+                    Arm::Chain(n) => k >= n,
+                    _ => k >= guesses,
+                });
+                p += k + 1;
+            }
+            eprintln!(
+                "{}: {:.2} tokens a check of {:.1} rows, {checks} checks, the whole line kept in \
+                 {kept_all}, {:.0} s",
+                match arm {
+                    Arm::Chain(n) => format!("chain of {n}"),
+                    Arm::Same(b) => format!("chain of {guesses} + the same forwards' words, {b}"),
+                    Arm::Own(b) => format!("the head's own tree, {guesses} forwards, {b}"),
+                },
+                tokens as f64 / checks.max(1) as f64,
+                rows as f64 / checks.max(1) as f64,
+                started.elapsed().as_secs_f64()
+            );
+        }
     }
 
     /// A record to copy: a reply held to JSON that repeats it is mostly guessed.
@@ -19442,6 +19738,40 @@ mod local_speculation_tests {
         "def add(a, b):\n    return a + b\n\ndef sub(a, b):\n    return a - b\n\n\
          def mul(a, b):\n    return a * b\n\ndef div(a, b):\n";
 
+    /// A model's folder of parts, as a loader takes it: its manifest, the
+    /// part files present and their tensor tables.
+    #[allow(clippy::type_complexity)]
+    fn parts_in(
+        dir: &std::path::Path,
+    ) -> (
+        crate::types::ModelManifest,
+        Vec<(u32, PathBuf)>,
+        Vec<Vec<crate::types::ShardTensorEntry>>,
+    ) {
+        let manifest: crate::types::ModelManifest =
+            serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+        let files: Vec<(u32, PathBuf)> = (0..manifest.shard_count)
+            .map(|i| (i, dir.join(format!("shard_{i:03}.bin"))))
+            .filter(|(_, p)| p.exists())
+            .collect();
+        let mut entries: Vec<Vec<crate::types::ShardTensorEntry>> = files
+            .iter()
+            .map(|(i, _)| {
+                manifest
+                    .shards
+                    .iter()
+                    .find(|s| s.index == *i)
+                    .map(|s| s.tensors.clone())
+                    .unwrap_or_default()
+            })
+            .collect();
+        if entries.iter().all(Vec::is_empty) {
+            entries = crate::daemon::shard_loader::derive_tensor_entries(dir, &manifest, &files)
+                .expect("no tensor table");
+        }
+        (manifest, files, entries)
+    }
+
     /// The file the guessing tests read (`SWARMLLM_GUESS_TEST_GGUF`), on the
     /// card with `SWARMLLM_GUESS_TEST_ON_CARD=1`; `None` skips the test.
     /// `SWARMLLM_GUESS_TEST_LOG=swarmllm::inference::cuda_graph=info` prints
@@ -19457,15 +19787,24 @@ mod local_speculation_tests {
                 .with_writer(std::io::stderr)
                 .try_init();
         }
-        let mut model = SplitModel::load_from_gguf(
-            std::path::Path::new(&path),
-            0,
-            999,
-            true,
-            true,
-            std::env::var("SWARMLLM_GUESS_TEST_ON_CARD").is_err(),
-        )
-        .expect("load the file");
+        let on_processor = std::env::var("SWARMLLM_GUESS_TEST_ON_CARD").is_err();
+        let path = std::path::Path::new(&path);
+        let mut model = if path.is_dir() {
+            // A model held in parts: its folder in the test models.
+            let (manifest, files, entries) = parts_in(path);
+            let (total, layers) = (manifest.total_size_bytes, manifest.num_layers as usize);
+            if on_processor {
+                SplitModel::load_from_shards_cpu(
+                    path, files, &entries, total, 0, layers, true, true,
+                )
+            } else {
+                SplitModel::load_from_shards(path, files, &entries, total, 0, layers, true, true)
+            }
+            .expect("load the parts")
+        } else {
+            SplitModel::load_from_gguf(path, 0, 999, true, true, on_processor)
+                .expect("load the file")
+        };
         // A block drafter (#428), as a worker attaches one beside a whole model.
         if let Ok(dir) = std::env::var("SWARMLLM_GUESS_TEST_DRAFTER_DIR") {
             model.attach_block_drafter(std::path::Path::new(&dir));

@@ -852,7 +852,6 @@ impl PipelineExecutor {
 
         let live = self.shared_state.cfg();
         let cfg = &live.inference;
-        let max_draft = cfg.ngram_num_pred_tokens.min(cfg.guesses_per_check());
         // The owner's earlier replies (#337): looked in where the conversation
         // has no match, by who this round's guesses reach; this reply is kept
         // as seen by its peers, only if they are the peers it ends with — a
@@ -934,7 +933,16 @@ impl PipelineExecutor {
                 break;
             }
             let remaining = max_tokens - generated.len() as u32;
-            let this_gamma = max_draft.min(remaining).max(1);
+            // Priced by whichever line weighs the copies below: the guessers'
+            // beside the first segment, else this loop's own.
+            let copies_priced = plain_step_ms.median().is_some()
+                && match block.as_ref() {
+                    Some(b) => b.check_fit().is_some(),
+                    None => check_cost.fit().is_some(),
+                };
+            let this_gamma = super::block_draft::most_copies(cfg, copies_priced)
+                .min(remaining)
+                .max(1);
             // Kept tokens a tree check left out of place: this round's check
             // reads them again, whatever it guesses (#437).
             let rereading = trees.as_ref().is_some_and(|t| !t.reread.is_empty());
@@ -1071,6 +1079,7 @@ impl PipelineExecutor {
                             current_pos,
                             last_token,
                             ask,
+                            remaining,
                             tree_nodes,
                             &prompt_tokens,
                             &generated,
@@ -1585,6 +1594,8 @@ impl PipelineExecutor {
             split_head_guess_ms = ?block.as_ref().and_then(|b| b.head.as_ref()?.draft_ms()).map(|m| (m * 10.0).round() / 10.0),
             split_head_declined = block.as_ref().and_then(|b| b.head.as_ref()).map_or(0, |g| g.declined),
             split_head_probes = block.as_ref().and_then(|b| b.head.as_ref()).map_or(0, |g| g.probes),
+            // Judged, answered, and the tokens eight of its words and eight fresh ones are priced at.
+            split_head_kept_chain = ?block.as_ref().filter(|b| b.head.is_some()).map(|b| b.kept_chain_record()),
             guess_waits = waits.waits,
             guess_waits_paid = waits.paid,
             guess_waited_ms = waits.waited_ms.round(),

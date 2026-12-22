@@ -799,6 +799,8 @@ impl PipelineExecutor {
                     is_prefill = budget.is_prefill(),
                     tokens = result.token_ids.len(),
                     activations_bytes = result.activations.len(),
+                    // What it sent back for the guessers here (#683).
+                    guess_rows_bytes = result.block_rows.as_ref().map(|r| r.data.len()),
                     finish = ?result.finish_reason,
                     "DIAG: segment result received"
                 );

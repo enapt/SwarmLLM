@@ -1078,9 +1078,14 @@ pub(super) fn ngram_lookup_drafts(
     )>,
 ) -> (Vec<u32>, crate::inference::ngram_lookup::NgramHitSource) {
     use crate::inference::ngram_lookup::{cascade_find_candidate, NgramHitSource};
-    let Some(lookup_cfg) = ngram_lookup_config(cfg) else {
+    let Some(mut lookup_cfg) = ngram_lookup_config(cfg) else {
         return (Vec::new(), NgramHitSource::None);
     };
+    // The caller's count is the bound (`block_draft::most_copies`), but where
+    // someone asked for fewer copies than the default.
+    if lookup_cfg.num_pred_tokens >= crate::inference::ngram_lookup::DEFAULT_NUM_PRED_TOKENS {
+        lookup_cfg.num_pred_tokens = lookup_cfg.num_pred_tokens.max(this_gamma as usize);
+    }
     let mut context: Vec<u32> = Vec::with_capacity(prompt_tokens.len() + generated.len());
     context.extend_from_slice(prompt_tokens);
     context.extend_from_slice(generated);

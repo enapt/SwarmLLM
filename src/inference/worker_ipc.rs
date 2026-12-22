@@ -301,6 +301,10 @@ pub enum WorkerMsg {
         /// One per guess where `IpcDraft::runner_ups` asked; else empty.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         runner_ups: Vec<RunnerUp>,
+        /// The guess head's own chain kept past the last check, where it
+        /// could answer this round ([`Drafted::ahead`]).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ahead: Vec<u32>,
     },
     /// What a `DaemonMsg::KeepReply` kept: the blocks stored for each layer
     /// range that held the request (none where none did). Sent only in answer
@@ -826,6 +830,12 @@ pub struct IpcBlockDraft {
     /// the head (`by_head`).
     #[serde(default)]
     pub tree: u32,
+    /// At most this many guesses from the head's chain kept past the last
+    /// check, where that chain can answer (`MtpGuesses::serve_ahead`); 0 asks
+    /// a fresh draft always, the chain's words sent beside it for the reply
+    /// to judge ([`Drafted::ahead`]).
+    #[serde(default)]
+    pub ahead: u32,
 }
 
 /// Forward-pass result header.
@@ -1300,6 +1310,10 @@ pub struct Drafted {
     pub scores: Vec<f32>,
     /// Each guess's runner-up, where the call asked (`IpcDraft::runner_ups`).
     pub runner_ups: Vec<RunnerUp>,
+    /// The guess head's chain kept past the last check, where it could answer
+    /// this round: the guesses themselves where [`IpcBlockDraft::ahead`] let
+    /// it, else what it would have guessed beside the fresh draft.
+    pub ahead: Vec<u32>,
 }
 
 impl IpcDraft {
@@ -1846,6 +1860,7 @@ mod tests {
                 parents: vec![],
                 scores: vec![],
                 runner_ups: vec![],
+                ahead: vec![],
             },
             WorkerMsg::PromptAdmitted {
                 request_id: Uuid::nil(),

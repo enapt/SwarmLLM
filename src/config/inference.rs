@@ -279,8 +279,9 @@ pub struct InferenceConfig {
     pub ngram_max_size: u32,
     /// Number of candidate tokens to emit per n-gram match. Default 10
     /// matches HuggingFace `prompt_lookup_num_tokens`. Capped at
-    /// `guesses_per_check()` at runtime (no point proposing more
-    /// drafts than the spec wire format will verify).
+    /// `guesses_per_check()` at runtime — but a split that has timed its
+    /// checks copies as far as they pay (`block_draft::most_copies`), unless
+    /// this or `speculative_gamma` was set below its default.
     #[serde(default = "default_ngram_num_pred_tokens")]
     pub ngram_num_pred_tokens: u32,
     /// Path to a smaller draft model for speculative decoding.
@@ -989,8 +990,11 @@ fn default_kv_cache_ttl() -> Option<u64> {
     Some(600)
 }
 
+/// `speculative_gamma` where nobody chose one.
+pub(crate) const DEFAULT_SPECULATIVE_GAMMA: u32 = 4;
+
 fn default_speculative_gamma() -> u32 {
-    4
+    DEFAULT_SPECULATIVE_GAMMA
 }
 
 fn default_speculative_decoding() -> bool {

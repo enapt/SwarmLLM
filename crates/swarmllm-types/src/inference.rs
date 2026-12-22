@@ -837,6 +837,15 @@ pub struct BlockRowsWanted {
     pub most_rows: u32,
 }
 
+impl BlockRowsWanted {
+    /// Named among [`Self::layers`], it is no layer: the asker also reads
+    /// rows PACKED (`pipeline::block_draft::packed`), and a segment that knows
+    /// this answers so, naming it again in [`BlockRows::layers`]. An older
+    /// segment answers for the layers it runs, and runs no such layer: it
+    /// sends the rows as it always has, with no feature bit asked of it.
+    pub const READS_PACKED: u32 = u32::MAX;
+}
+
 /// The outputs of a block drafter's layers that ONE segment ran, for
 /// consecutive positions ([`LayerResult::block_rows`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -846,8 +855,10 @@ pub struct BlockRows {
     /// The position of the first row.
     pub from: u32,
     /// `[positions, layers × hidden]` as little-endian bf16, row-major — the
-    /// precision the drafters are trained on. Numbers a peer chose: the
-    /// coordinator holds them to what it asked before reading them.
+    /// precision the drafters are trained on — or, where `layers` ends with
+    /// [`BlockRowsWanted::READS_PACKED`], how many rows (`u32` LE) and the
+    /// rows in the rotated encoding. Numbers a peer chose: the coordinator
+    /// holds them to what it asked before reading them.
     pub data: Vec<u8>,
 }
 

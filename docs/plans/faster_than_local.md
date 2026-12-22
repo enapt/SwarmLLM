@@ -1444,6 +1444,34 @@ the processor share.
 The failed flow's 2.8 tok/s against this loop's 4.6-10.3 on the same route is what #529 fixes: a recurrent flow that
 failed holds its run's next replies off the flow for 10 minutes. The flow fitting a tight split's room is #530.
 
+## 18. A tail that goes on without its front needs a better guess of the front than a small sibling gives (2026-12-22)
+
+The idea (§ 6.6, its test never run until now): the computer holding a model's LAST layers has the exact caches of every
+confirmed position. Handed made-up rows for the layers in front of it, it could write on by itself while the real rows
+are still crossing the ocean, and take back what they disprove. The rows would come from a small sibling of the model
+running beside it, through a linear map fitted once between the two models' hidden states.
+
+**The bar was set before measuring.** By the speed model of a 27B at ~145 ms, running ahead beats today's loop with its
+guess head on the card only if the made-up tail's first choice agrees with the whole model on 88.5% of prose and 89% of
+code. Under that a wrong token costs more than the wait it saves.
+
+**Measured** on Qwen2.5 14B (48 layers) with its 0.5B, 1.5B and 3B siblings: maps fitted on 45,156 positions, judged on
+12 held-out greedy replies, 3,132 positions, 1 to 8 made-up rows in a line. The first choice agrees on (%):
+
+| the front that is made up | code, 3B sibling | prose, 3B sibling | prose, 1.5B | prose, 0.5B |
+|---|---|---|---|---|
+| none: the sibling's own next token | 87.2 | 71.8 | 70.4 | 63.8 |
+| 16 of 48 layers | 91.7 | **82.3** | 75.9 | 73.4 |
+| 24 of 48 | 90.6 | 79.6 | 78.5 | 75.9 |
+| 32 of 48 | 83.2 | 64.1 | | |
+
+(Handed the true rows, the same probe agrees on 100%.) **Prose misses the bar at every cut, so nothing was built.** The
+tail does know more than its sibling (+10.5 points on prose at a third of the layers), and among its first two choices the
+answer is there 92.9% of the time, so as a guesser for a TREE it would beat the 3B alone. It also needs the sibling and
+the map in memory beside the tail, on the card that is already the round's bottleneck. Not measured: ten times the
+training positions, and a recurrent family (Qwen3.5 9B with its 0.8B), whose state after a made-up row is itself made up.
+Rig: `~/swarmllm-gate/n1223/stitch/` (not in the repo).
+
 ## Sources
 
 Petals 2312.08361 · Pope et al. 2211.05102 · StagFormer 2501.15665 · Layer

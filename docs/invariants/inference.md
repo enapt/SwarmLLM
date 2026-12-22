@@ -9496,6 +9496,23 @@ that kept every guess fell 18 → 8-9, so the chain answered 8 rounds against
 14 — deeper rounds trade the guess-ahead's gain for words a round. The cap
 stays at `MOST_GUESSES` (4).
 
+**A chain kept past a check answers only where it writes faster than a fresh draft (2026-12-22, FUTURE_WORK #685).**
+The rule above always answered from it. That was right while a guess cost 11-17 ms; with the head on the card
+(#481 (3c)) a fresh draft of eight costs ~13 ms, and the chain's words are worse: they are guessed from the head's own
+guesses, up to sixteen past the last real row. Offline on Qwen3.5-4B, words 9-16 of a chain kept ~2.2 of 8 where a
+fresh draft from the same place kept ~4.9. On the live 27B split (one binary, two arms a side) a fresh draft every round
+wrote code at 16.1/15.6 tok/s against 14.8/13.7 with the chain answering, a copied passage 26.2/24.1 against 22.2/22.3,
+prose level (8.8/9.4 against 9.6/8.7) and a second code ask level (16.9/16.9 against 17.4/16.5). So the head drafts
+afresh, and the chain's words come back beside its guesses (`Drafted::ahead`) to be judged by the words the reply then
+commits: `block_draft::KeptChain` prices both by what each keeps and costs, after `JUDGED_FIRST` (3) judgements, and
+drafts afresh after `ANSWERS_IN_A_ROW` (8) of the chain's so its record cannot go stale. A guess in system memory still
+favours the chain. The head's own draft time is now read from fresh drafts only: a served round cost 0 ms and pulled the
+average down, which priced deep drafts as free. The chain never answers with more words than the reply may still write
+(`SplitBlockDrafter::words_from_the_kept_chain`, `remaining` REQUIRED by `round`): it runs up to sixteen past a check, and
+near the end of a full context that check would pass what the segments serve and fail the reply (review, before any
+release carried it). A/B `SWARMLLM_SPLIT_HEAD_AHEAD=serve` (always the chain, the rule
+before) and `=0` (never guess ahead). Test `a_kept_chain_answers_only_where_it_writes_faster_than_a_fresh_draft`.
+
 **Residuals.** (1) A tied output head (Qwen3.5-4B/2B) has no `output.weight` to
 borrow — not loaded. (2) A card segment asked for layer n−1's rows that its
 captured step does not keep (`graph_keeps_rows`) runs uncaptured. (3) Where the
@@ -9514,7 +9531,7 @@ Qwen 3.5/3.6/3.8 files carry a next-token-prediction block (`nextn_predict_layer
 
 - **A first segment's full card sends it to system memory** (#485): **`mtp::split_head_home`** is the one answer (card where block + output head fit beside one conversation, else the machine's live room at a quarter, else nowhere; `LayerPlacement::for_the_block_in_system_memory`); the output head is read WHERE ITS BLOCK RUNS unless a block drafter that will ATTACH on the card needs it there — the drafter's own fit rule, weighed once at load (`mtp::drafter_takes_the_card` → `SplitModel::block_drafter_takes_the_card`, #613; its FILE alone kept the 27B's head off and the split unguessed, ~1.7-1.9× on code; A/B `SWARMLLM_GUESS_HEAD_BESIDE_UNFIT_DRAFTER=0`) (`SplitModel::guess_head_in_system_memory`), charged to the processor-side budget, scored on its own device (`guess_scoring_device`). Never read the head's small tensors off the TRUNK placement. A/B `SWARMLLM_SPLIT_GUESS_HEAD_IN_RAM=0`.
 
-- **It guesses the next round while the check is abroad** (#425 (f), PEARL's post-verify): `model_worker::HeadChain` (`MtpGuesses::real_len`, `MtpGuesses::extend_ahead`) answers only where the check kept every guess and its bonus word is the chain's next (`serve_ahead`; `note_forward` ends it). A/B `SWARMLLM_SPLIT_HEAD_AHEAD=0`.
+- **It guesses the next round while the check is abroad** (#425 (f), PEARL's post-verify): `model_worker::HeadChain` (`MtpGuesses::real_len`, `MtpGuesses::extend_ahead`) answers only where the check kept every guess and its bonus word is the chain's next (`serve_ahead`; `note_forward` ends it), and only where that writes faster than a fresh draft (`block_draft::KeptChain`, #685). A/B `SWARMLLM_SPLIT_HEAD_AHEAD=0|serve`.
 
 - **On the processor a guess reads fewer words** (#425 (b), FR-Spec): the head's first `mtp::DRAFT_HOT_ROWS` (32,768) rows plus the conversation's own words (`model_worker::DraftWords`), picked in ONE place, `SplitModel::mtp_guess`; from a reply's start also the vocabulary's ALPHABET (`mtp::alphabet_past`), built only by `DraftWords::for_prompt(model, …)` (#428 stage 4); every word is read where the prompt is a third past the hot rows, own words pass `DRAFT_MOST_OWN_WORDS`, or new words pass one in six; a card reads the whole head. A/B `SWARMLLM_MTP_VOCAB=full|<rows>`, `SWARMLLM_MTP=0`. Test: `the_models_own_guess_head_writes_the_reply_read_one_token_at_a_time`.
 

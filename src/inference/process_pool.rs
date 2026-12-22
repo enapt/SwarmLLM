@@ -15867,6 +15867,7 @@ impl ModelProcessPool {
                             parents,
                             scores,
                             runner_ups,
+                            ahead,
                         },
                         _,
                     )) if rid == request_id => {
@@ -15876,6 +15877,7 @@ impl ModelProcessPool {
                             parents,
                             scores,
                             runner_ups,
+                            ahead,
                         });
                     }
                     Some((
@@ -16061,6 +16063,7 @@ impl ModelProcessPool {
                         parents,
                         scores,
                         runner_ups,
+                        ahead,
                     },
                     _,
                 )) if rid == request_id => {
@@ -16070,6 +16073,7 @@ impl ModelProcessPool {
                         parents,
                         scores,
                         runner_ups,
+                        ahead,
                     });
                 }
                 Some((

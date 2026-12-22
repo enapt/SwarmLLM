@@ -110,19 +110,32 @@ impl BlockRowsAsk {
     /// layer at 5,120 wide — and a v0.3.355 peer asked for rows skips its
     /// recurrent prompt save, so the conversation's next turn reads its whole
     /// prompt again (FUTURE_WORK #10).
+    ///
+    /// `from_a_peer`: the rows cross a link, so the ask says they may come
+    /// packed ([`packed`]) where this model's rows may ([`reads_packed`]).
     pub(super) fn wanted(
         &self,
         most_rows: u32,
+        from_a_peer: bool,
         state: &crate::daemon::state::SharedState,
     ) -> Option<BlockRowsWanted> {
         let drop_block = !self.block_only.is_empty() && block_refused(state, &self.model);
-        let layers: Vec<u32> = self
+        let mut layers: Vec<u32> = self
             .layers
             .iter()
             .copied()
             .filter(|l| !(drop_block && self.block_only.contains(l)))
             .collect();
-        (!layers.is_empty()).then_some(BlockRowsWanted { layers, most_rows })
+        if layers.is_empty() {
+            return None;
+        }
+        if from_a_peer
+            && layers.len() < crate::network::protocol::MOST_BLOCK_ROW_LAYERS
+            && reads_packed(&self.model, state)
+        {
+            layers.push(BlockRowsWanted::READS_PACKED);
+        }
+        Some(BlockRowsWanted { layers, most_rows })
     }
 
     /// Keep the rows a segment running `runs` answered with, to an ask for at
@@ -139,22 +152,55 @@ impl BlockRowsAsk {
     }
 
     fn keep(&self, rows: &BlockRows, runs: (u32, u32), most_rows: u32) {
+        // The layers before the rows: how wide a packed row is, and so what
+        // unpacking it costs, is read off the peer's own list of them.
+        let named = match rows.layers.split_last() {
+            Some((&BlockRowsWanted::READS_PACKED, named)) => named,
+            _ => &rows.layers[..],
+        };
         let mut seen = std::collections::HashSet::new();
-        let asked = !rows.layers.is_empty()
-            && rows.layers.iter().all(|&l| {
+        let asked = !named.is_empty()
+            && named.iter().all(|&l| {
                 (runs.0..runs.1).contains(&l) && self.layers.contains(&l) && seen.insert(l)
             });
+        if !asked {
+            tracing::debug!(
+                layers = ?rows.layers,
+                bytes = rows.data.len(),
+                ?runs,
+                "block drafter: rows of layers a segment was not asked for, dropped"
+            );
+            return;
+        }
+        let unpacked;
+        let rows = match unpacked_if_packed(rows, self.hidden, most_rows) {
+            Ok(None) => rows,
+            Ok(Some(as_asked)) => {
+                unpacked = as_asked;
+                &unpacked
+            }
+            Err(why) => {
+                tracing::debug!(
+                    layers = ?rows.layers,
+                    bytes = rows.data.len(),
+                    most_rows,
+                    why,
+                    "block drafter: packed rows that do not read, dropped"
+                );
+                return;
+            }
+        };
         let most_bytes = (most_rows as usize)
             .saturating_mul(rows.layers.len())
             .saturating_mul(self.hidden)
             .saturating_mul(2);
-        if !asked || rows.data.len() > most_bytes {
+        if rows.data.len() > most_bytes {
             tracing::debug!(
                 layers = ?rows.layers,
                 bytes = rows.data.len(),
                 most_rows,
                 ?runs,
-                "block drafter: rows a segment was not asked for, dropped"
+                "block drafter: more rows than a segment was asked for, dropped"
             );
             return;
         }
@@ -216,11 +262,101 @@ impl BlockRowsAsk {
     }
 }
 
+/// May the rows a guesser of this reply reads cross a link packed
+/// ([`packed`])? Where a prompt pass's rows of `model` may cross narrowed: a
+/// family that encoding was measured on (`pipeline_stream::rows_may_rotate`,
+/// #672), `inference.activation_compression` on. A/B in one binary:
+/// `SWARMLLM_PACKED_GUESSER_ROWS=0` (the coordinator's switch: it asks as
+/// before).
+fn reads_packed(model: &crate::types::ModelId, state: &crate::daemon::state::SharedState) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_PACKED_GUESSER_ROWS").as_deref() != Ok("0"))
+        && crate::network::pipeline_stream::rows_may_rotate(model, state)
+        && state.cfg().inference.activation_compression
+}
+
+/// A segment's rows for the guessers beside the first segment, as they cross
+/// a link to a coordinator that reads them so
+/// ([`BlockRowsWanted::READS_PACKED`]): how many rows, then the rows in the
+/// rotated encoding (`quant::rotated`), the mark among the layers. The rows
+/// as they are where that takes no fewer bytes or cannot carry them.
+///
+/// Why: the check's own rows cross in 5 bits a value since #652, and the row
+/// a guess head reads came back at 16. On the 27B between this laptop and
+/// Australia (2026-12-22) a code round sent 27 KB and brought 65 KB back,
+/// and each position more in a check cost 6 ms of link beside ~3 of
+/// computing: the longer the run of guesses, the more of it was that row.
+pub(crate) fn packed(rows: BlockRows, hidden: usize, bits: u8) -> BlockRows {
+    let width = rows.layers.len() * hidden;
+    let values: Vec<f32> = rows
+        .data
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| half::bf16::from_le_bytes(*b).to_f32())
+        .collect();
+    let Some(narrow) = crate::inference::quant::rotated::encode(&values, width, bits)
+        .filter(|n| n.len() + 4 < rows.data.len())
+    else {
+        return rows;
+    };
+    let mut data = Vec::with_capacity(4 + narrow.len());
+    data.extend_from_slice(&((values.len() / width) as u32).to_le_bytes());
+    data.extend_from_slice(&narrow);
+    let mut layers = rows.layers;
+    layers.push(BlockRowsWanted::READS_PACKED);
+    BlockRows {
+        layers,
+        from: rows.from,
+        data,
+    }
+}
+
+/// `rows` as [`BlockRows::data`]'s plain bf16 where a segment sent them
+/// [`packed`]; `Ok(None)` where it did not. The count, the width and the
+/// length are the peer's word: held to `most_rows`, what was asked, before
+/// anything is sized by them.
+fn unpacked_if_packed(
+    rows: &BlockRows,
+    hidden: usize,
+    most_rows: u32,
+) -> Result<Option<BlockRows>, String> {
+    use crate::inference::quant::rotated;
+    let Some((&BlockRowsWanted::READS_PACKED, layers)) = rows.layers.split_last() else {
+        return Ok(None);
+    };
+    let (count, payload) = rows
+        .data
+        .split_first_chunk::<4>()
+        .ok_or("no count of rows")?;
+    let count = u32::from_le_bytes(*count);
+    if count > most_rows {
+        return Err(format!("{count} rows, more than asked"));
+    }
+    let count = count as usize;
+    let width = layers.len().checked_mul(hidden).ok_or("too wide")?;
+    if rotated::payload_len(payload, count, width) != Some(payload.len()) {
+        return Err(format!("not {count} rows of {width}"));
+    }
+    let values = rotated::decode(payload, count, width)?;
+    Ok(Some(BlockRows {
+        layers: layers.to_vec(),
+        from: rows.from,
+        data: values
+            .iter()
+            .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+            .collect(),
+    }))
+}
+
 /// A round's guesses: a chain, or a tree's (#437) with its shape.
 pub(super) struct Guesses {
     pub tokens: Vec<u32>,
     /// The tree they are, where one was asked and grown; `None` for a chain.
     pub tree: Option<crate::inference::draft_tree::GrownTree>,
+    /// The guess head's chain kept past the last check, where it could
+    /// answer ([`KeptChain`]).
+    ahead: Vec<u32>,
 }
 
 impl Guesses {
@@ -232,6 +368,7 @@ impl Guesses {
             return Ok(Self {
                 tokens: d.tokens,
                 tree: None,
+                ahead: d.ahead,
             });
         }
         if d.parents.len() != d.tokens.len() || d.scores.len() != d.tokens.len() {
@@ -249,6 +386,7 @@ impl Guesses {
                 tokens: d.tokens,
                 path_logp: d.scores,
             }),
+            ahead: d.ahead,
         })
     }
 }
@@ -269,7 +407,7 @@ impl PipelineExecutor {
             || self
                 .shared_state
                 .peer_advertises_feature(node, swarmllm_types::node::features::SENDS_BLOCK_ROWS))
-        .then(|| ask.wanted(most_rows, &self.shared_state))
+        .then(|| ask.wanted(most_rows, !here, &self.shared_state))
         .flatten()
     }
 
@@ -460,12 +598,15 @@ pub(crate) const HEAD_MOST_GUESSES: u32 = 4;
 /// check costs about the same at any width — the round trip, not the rows:
 /// on the 27B TH → AU the checks' line was 256-311 ms fixed and 0 a position.
 /// There 64-69% of the head's rounds kept all four guesses a cap of 4 allowed
-/// (2026-12-20). Prior art caps a recursive MTP head at 1-3 (vLLM, SGLang),
-/// where a check's every row costs a batch's compute; its acceptance falls
-/// with depth, which the curve prices. The worker's
-/// `MtpGuesses::SPLIT_MOST_GUESSES` IS this figure. A/B
-/// `SWARMLLM_SPLIT_HEAD_MOST=4`.
-pub(crate) const SPLIT_HEAD_MOST_GUESSES: u32 = 8;
+/// (2026-12-20), and under a cap of 8 the code rounds of 12-22 kept the whole
+/// run 45-57% of the time (20 of 44, 29 of 51), a guess then costing 12-15 ms
+/// in system memory; on the card it costs ~2 (#481 (3c)). Prior art caps a
+/// recursive MTP head at 1-3 (vLLM, SGLang), where a check's every row costs a
+/// batch's compute; its acceptance falls with depth, which the curve prices.
+/// The worker's `MtpGuesses::SPLIT_MOST_GUESSES` IS this figure, held under
+/// what a recurrent layer takes back (`SsmState::MOST_ROWS_KEPT`, 32 rows). A/B
+/// `SWARMLLM_SPLIT_HEAD_MOST=8`.
+pub(crate) const SPLIT_HEAD_MOST_GUESSES: u32 = 16;
 
 /// The most this reply's split guess head may guess: [`SPLIT_HEAD_MOST_GUESSES`]
 /// unless `SWARMLLM_SPLIT_HEAD_MOST` names fewer (A/B inside one binary). Read
@@ -515,6 +656,51 @@ pub(super) fn copies_weighed() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SWARMLLM_SPLIT_COPIES").as_deref() != Ok("first"))
 }
+
+/// How long a copied run a check of a split may carry: [`MOST_COPIES`] once a
+/// step and a check are timed (`priced`), since the count checked is then the
+/// one that writes fastest ([`copies_priced`]); before that, and where copies
+/// are not weighed ([`copies_weighed`]), the fixed count the settings name.
+///
+/// The settings' count is the DRAFTER's (`speculative_gamma`, 4), whose every
+/// guess costs a forward; a copy costs none. On the 27B between this laptop
+/// and Australia (2026-12-22) a reply that copied an earlier one checked four
+/// copies in each of 36 checks and kept 135 of the 144, a round trip for
+/// every five tokens. A smaller `ngram_num_pred_tokens` than the default is
+/// someone's choice and is kept. A/B `SWARMLLM_MOST_COPIES=4`.
+pub(super) fn most_copies(cfg: &crate::config::InferenceConfig, priced: bool) -> u32 {
+    static MOST: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let switch = *MOST.get_or_init(|| {
+        std::env::var("SWARMLLM_MOST_COPIES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+    });
+    most_copies_with(cfg, priced && copies_weighed(), switch)
+}
+
+/// [`most_copies`] with its switches read.
+fn most_copies_with(
+    cfg: &crate::config::InferenceConfig,
+    priced: bool,
+    switch: Option<u32>,
+) -> u32 {
+    use crate::inference::ngram_lookup::DEFAULT_NUM_PRED_TOKENS;
+    let named = cfg.ngram_num_pred_tokens.min(cfg.guesses_per_check());
+    let long = priced
+        && cfg.ngram_num_pred_tokens as usize >= DEFAULT_NUM_PRED_TOKENS
+        && cfg.guesses_per_check() >= crate::config::DEFAULT_SPECULATIVE_GAMMA;
+    match switch {
+        _ if !long => named,
+        Some(n) => n.clamp(1, crate::config::MAX_GUESSES_PER_CHECK),
+        None => MOST_COPIES,
+    }
+}
+
+/// The most copies one check carries: with the token before them, the widest
+/// check a dense model's card has recorded (`cuda_graph::MAX_TREE_POSITIONS`,
+/// 16 rows) — one row more runs op by op, for 3-5 ms at each end.
+const MOST_COPIES: u32 = crate::inference::cuda_graph::MAX_TREE_POSITIONS as u32 - 1;
+const _: () = assert!(MOST_COPIES <= crate::config::MAX_GUESSES_PER_CHECK);
 
 /// What a round does with the copied run it found
 /// ([`SplitBlockDrafter::weigh_copies`]).
@@ -891,6 +1077,171 @@ impl Guesser {
     }
 }
 
+/// The guess head's chain kept past a check, against a fresh draft from the
+/// states that check brought back (#685).
+///
+/// While a check is abroad the head guesses on (`MtpGuesses::extend_ahead`),
+/// so where the check keeps every guess and its bonus word is the chain's
+/// next, the chain's following words are a round's guesses at no draft time.
+/// But they are guesses a round deeper, chained over the head's own outputs,
+/// where a fresh draft reads the model's. Which writes faster depends on how
+/// deep a round guesses and what a draft costs here, so it is measured in the
+/// reply, at the rounds where the chain COULD answer and on both sides:
+/// while a fresh draft answers, the reply's next words also say what the
+/// chain's would have kept ([`BlockShadow`]). After [`Self::JUDGED_FIRST`]
+/// such rounds the one priced to write faster answers, a fresh draft again
+/// after [`Self::ANSWERS_IN_A_ROW`] of the chain's so its record cannot go
+/// stale.
+///
+/// Prior art: PEARL (arXiv 2408.11850) and AMUSD (2410.17375) always go on
+/// from the chain drafted during verification; HedgeSpec (2510.20064) scores
+/// every drafter by the tokens the reply commits — taken here. A/B
+/// `SWARMLLM_SPLIT_HEAD_AHEAD=serve` (the chain wherever it can, as before
+/// 2026-12-22; its rounds still leave the head's own record alone) and `=0`
+/// (never guess on).
+///
+/// [`BlockShadow`]: crate::inference::dsd_controller::BlockShadow
+struct KeptChain {
+    /// What the chain's words, and a fresh draft's at the same rounds, kept.
+    chain: crate::inference::dsd_controller::DepthAcceptance,
+    fresh: crate::inference::dsd_controller::DepthAcceptance,
+    /// Rounds the chain could answer whose words were judged.
+    judged: u32,
+    /// Rounds it answered: this reply, and since a fresh draft last did.
+    answered: u32,
+    answered_run: u32,
+    /// Its words beside a fresh draft, until the reply decides them.
+    waiting: Option<crate::inference::dsd_controller::BlockShadow>,
+    /// The round now being checked, where the chain could answer it: whether
+    /// it did.
+    round: Option<bool>,
+    always: bool,
+}
+
+impl KeptChain {
+    const JUDGED_FIRST: u32 = 3;
+    const ANSWERS_IN_A_ROW: u32 = 8;
+
+    fn new(always: bool) -> Self {
+        use crate::inference::dsd_controller::DepthAcceptance;
+        Self {
+            chain: DepthAcceptance::recent(),
+            fresh: DepthAcceptance::recent(),
+            judged: 0,
+            answered: 0,
+            answered_run: 0,
+            waiting: None,
+            round: None,
+            always,
+        }
+    }
+
+    /// `SWARMLLM_SPLIT_HEAD_AHEAD=serve`.
+    fn always_answers() -> bool {
+        static ALWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ALWAYS.get_or_init(|| {
+            std::env::var("SWARMLLM_SPLIT_HEAD_AHEAD").is_ok_and(|v| v.trim() == "serve")
+        })
+    }
+
+    /// How many of its words may answer the next round, zero asking a fresh
+    /// draft. `gamma`: the count a fresh draft would make.
+    fn count(
+        &self,
+        gamma: u32,
+        most: u32,
+        draft_ms: Option<f64>,
+        step: Option<f64>,
+        check: &crate::inference::dsd_controller::CheckCost,
+    ) -> u32 {
+        use crate::inference::dsd_controller::{rated_beside_a_step_per_guess, Step};
+        if self.always {
+            return gamma;
+        }
+        if self.judged < Self::JUDGED_FIRST || self.answered_run >= Self::ANSWERS_IN_A_ROW {
+            return 0;
+        }
+        let rated = |kept: &crate::inference::dsd_controller::DepthAcceptance, each: f64| {
+            rated_beside_a_step_per_guess(
+                |g| kept.expected_tokens(g),
+                Some(Step::OverTheChecksRoute(step?)),
+                check,
+                most,
+                each,
+            )
+        };
+        match (
+            rated(&self.chain, 0.0),
+            rated(&self.fresh, draft_ms.unwrap_or(0.0)),
+        ) {
+            (Some((count, chain)), Some((_, fresh))) if chain > fresh => count,
+            _ => 0,
+        }
+    }
+
+    /// A round's guesses came back: `words` the chain's own (none where it
+    /// could not answer), `answered` whether they are the round's guesses,
+    /// the first at position `from`.
+    fn note_round(&mut self, words: Vec<u32>, answered: bool, from: usize) {
+        if words.is_empty() {
+            self.round = None;
+            return;
+        }
+        self.round = Some(answered);
+        if answered {
+            self.answered += 1;
+            self.answered_run += 1;
+            return;
+        }
+        self.answered_run = 0;
+        // Followed as far as the reply went: judged by that much.
+        if let Some(kept) = self.waiting.take().map(|w| w.followed as u32) {
+            self.judge(kept, kept);
+        }
+        self.waiting = Some(crate::inference::dsd_controller::BlockShadow {
+            from,
+            guesses: words,
+            followed: 0,
+            draft_ms: 0.0,
+        });
+    }
+
+    fn judge(&mut self, kept: u32, of: u32) {
+        if of > 0 {
+            self.chain.record(kept, of);
+            self.judged += 1;
+        }
+    }
+
+    /// The round's check kept `kept` of `guessed`: true where they were the
+    /// chain's words, whose record is this one's and never a fresh draft's.
+    fn note_check(&mut self, kept: u32, guessed: u32) -> bool {
+        match self.round.take() {
+            Some(true) => {
+                self.judge(kept, guessed);
+                true
+            }
+            Some(false) => {
+                self.fresh.record(kept, guessed);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// The reply committed `committed` from position `at`.
+    fn reply_committed(&mut self, at: usize, committed: &[u32]) {
+        let decided = self
+            .waiting
+            .as_mut()
+            .and_then(|w| Some((w.follow(at, committed)? as u32, w.guesses.len() as u32)));
+        if let Some((kept, of)) = decided {
+            self.waiting = None;
+            self.judge(kept, of);
+        }
+    }
+}
+
 /// The coordinator's side of a split's guessers beside its FIRST segment —
 /// the block drafter (#428 stage 3) and the model's own guess head (#425
 /// (a)): which one a round asks, how many guesses, and how each has done this
@@ -937,6 +1288,7 @@ pub(super) struct SplitBlockDrafter {
     first: (u32, u32),
     pub(super) block: Option<Guesser>,
     pub(super) head: Option<Guesser>,
+    kept_chain: KeptChain,
     /// A one-token round's time: what a round of guesses must beat.
     step_ms: crate::inference::dsd_controller::RecentMedian,
     /// Checks of more than one position — every guess source's, over the
@@ -1040,6 +1392,7 @@ impl SplitBlockDrafter {
             first,
             block: block_most.map(|most| Guesser::new(By::Block, most, rule)),
             head: head_layer.map(|_| Guesser::new(By::Head, split_head_most(), rule)),
+            kept_chain: KeptChain::new(KeptChain::always_answers()),
             step_ms: Default::default(),
             check: crate::inference::dsd_controller::CheckCost::for_a_plan(reach),
             calls: 0,
@@ -1070,7 +1423,8 @@ impl SplitBlockDrafter {
     /// Hand the worker every row the segments sent since the last call — up
     /// to `upto`, the position after the last one committed — and ask `by`
     /// for up to `gamma` guesses after `token`, the token at `upto`
-    /// ([`Self::gamma`]'s answer). `gamma` 0 only keeps the guessers' rows
+    /// ([`Self::gamma`]'s answer), of the `remaining` tokens the reply may
+    /// still write. `gamma` 0 only keeps the guessers' rows
     /// level with the reply. An error ends the guesser asked for the reply.
     /// `prompt` and `generated` are the conversation's words so far; the
     /// worker is told those it has not been. `tree` asks the block for a
@@ -1083,6 +1437,7 @@ impl SplitBlockDrafter {
         upto: usize,
         token: u32,
         (by, gamma): (By, u32),
+        remaining: u32,
         tree: u32,
         prompt: &[u32],
         generated: &[u32],
@@ -1114,6 +1469,7 @@ impl SplitBlockDrafter {
             By::Head => self.head.as_ref().map_or(0, |g| g.most),
         };
         let gamma = gamma.min(most);
+        let ahead = self.words_from_the_kept_chain((by, gamma), remaining);
         let started = std::time::Instant::now();
         let guessed = exec
             .shared_state
@@ -1137,6 +1493,7 @@ impl SplitBlockDrafter {
                     } else {
                         0
                     },
+                    ahead,
                 },
                 &payload,
                 crate::inference::pipeline::worker_requester(&exec.request),
@@ -1144,10 +1501,14 @@ impl SplitBlockDrafter {
             .await
             .and_then(Guesses::read);
         self.calls += 1;
+        let answered = ahead > 0 && guessed.as_ref().is_ok_and(|g| !g.ahead.is_empty());
+        if let (Ok(guesses), By::Head, true) = (&guessed, by, gamma > 0) {
+            self.kept_chain
+                .note_round(guesses.ahead.clone(), answered, upto + 1);
+        }
         let asked = (gamma > 0).then_some(by);
         let guesser = match asked {
-            Some(By::Block) => self.block.as_mut(),
-            Some(By::Head) => self.head.as_mut(),
+            Some(by) => self.guesser_mut(by),
             None => None,
         };
         let first_ask = guesser.as_ref().is_some_and(|g| g.asked == 0);
@@ -1155,11 +1516,9 @@ impl SplitBlockDrafter {
             g.asked += 1;
         }
         match (&guessed, asked) {
-            (Ok(guesses), Some(by)) if !guesses.tokens.is_empty() => {
+            (Ok(guesses), Some(by)) => {
                 let ms = started.elapsed().as_secs_f64() * 1000.0;
-                if let Some(g) = self.guesser_mut(by) {
-                    g.record_draft(guesses.tokens.len(), ms);
-                }
+                self.note_draft(by, guesses.tokens.len(), answered, ms);
             }
             (Ok(_), _) => {}
             (Err(e), Some(by)) => {
@@ -1218,6 +1577,7 @@ impl SplitBlockDrafter {
                     by_head: false,
                     block_aside: self.block_aside_for_the_worker(),
                     tree: 0,
+                    ahead: 0,
                 },
                 &[],
                 crate::inference::pipeline::worker_requester(&exec.request),
@@ -1256,6 +1616,7 @@ impl SplitBlockDrafter {
     /// it would not have written faster — it could not beat a plain step,
     /// or the head was priced faster.
     pub(super) fn reply_committed(&mut self, at: usize, committed: &[u32], reply_len: usize) {
+        self.kept_chain.reply_committed(at, committed);
         let Some(shadow) = self.shadow.as_mut() else {
             return;
         };
@@ -1432,6 +1793,39 @@ impl SplitBlockDrafter {
         self.step_ms.record(ms);
     }
 
+    /// How many words of the head's kept chain may answer a round that asks
+    /// `by` for `gamma`, zero asking a fresh draft ([`KeptChain::count`]) —
+    /// never more than the `remaining` the reply may write: the chain runs up
+    /// to twice a draft's length, and a check past the reply's end can pass
+    /// the context the segments serve, which fails the reply.
+    fn words_from_the_kept_chain(&self, (by, gamma): (By, u32), remaining: u32) -> u32 {
+        match self.head.as_ref() {
+            Some(g) if by == By::Head && gamma > 0 && !g.probing => self
+                .kept_chain
+                .count(
+                    gamma,
+                    g.most.min(remaining),
+                    g.draft_ms.median(),
+                    self.step_ms.median(),
+                    &self.check,
+                )
+                .min(remaining),
+            _ => 0,
+        }
+    }
+
+    /// `by` answered a round with `guessed` guesses after `ms`. The kept
+    /// chain's words (`from_the_chain`) took no draft: recorded, they would
+    /// price the head's next draft as free.
+    fn note_draft(&mut self, by: By, guessed: usize, from_the_chain: bool, ms: f64) {
+        if guessed == 0 || from_the_chain {
+            return;
+        }
+        if let Some(g) = self.guesser_mut(by) {
+            g.record_draft(guessed, ms);
+        }
+    }
+
     /// A check of `positions` took `ms`, whatever guessed it — the segments
     /// it crossed are these guessers'.
     pub(super) fn record_check(&mut self, positions: u32, ms: f64) {
@@ -1451,7 +1845,8 @@ impl SplitBlockDrafter {
         check_ms: f64,
     ) {
         let step = self.step_ms.median();
-        if let Some(g) = self.guesser_mut(by) {
+        let chains = by == By::Head && self.kept_chain.note_check(kept, guessed);
+        if let Some(g) = self.guesser_mut(by).filter(|_| !chains) {
             g.record_round(kept, guessed, wrote, check_ms, step);
         }
         // A judged block's own round is a judgement by what it WROTE — the
@@ -1476,6 +1871,17 @@ impl SplitBlockDrafter {
 
     pub(super) fn step_ms(&self) -> Option<f64> {
         self.step_ms.median()
+    }
+
+    /// For the log: rounds the head's kept chain was judged at and answered,
+    /// and what eight guesses of its and of a fresh draft's there are priced
+    /// to write.
+    pub(super) fn kept_chain_record(&self) -> (u32, u32, f64, f64) {
+        let c = &self.kept_chain;
+        let tokens = |a: &crate::inference::dsd_controller::DepthAcceptance| {
+            (a.expected_tokens(8) * 10.0).round() / 10.0
+        };
+        (c.judged, c.answered, tokens(&c.chain), tokens(&c.fresh))
     }
 
     pub(super) fn check_fit(&self) -> Option<(f64, f64)> {
@@ -1606,7 +2012,7 @@ mod tests {
             .with_block_only(vec![15, 31, 47], mid.clone());
         let block_alone =
             BlockRowsAsk::new(vec![15, 31], 8).with_block_only(vec![15, 31], mid.clone());
-        let layers = |ask: &BlockRowsAsk| ask.wanted(4, &state).map(|w| w.layers);
+        let layers = |ask: &BlockRowsAsk| ask.wanted(4, true, &state).map(|w| w.layers);
         assert_eq!(layers(&ask), Some(vec![15, 31, 47, 63]), "no worker yet");
 
         state
@@ -1669,11 +2075,14 @@ mod tests {
             .await;
         let ask = BlockRowsAsk::new(vec![15, 31, 63], 8).with_block_only(vec![15, 31], mid.clone());
         assert_eq!(
-            ask.wanted(2, &state).map(|w| w.layers),
+            ask.wanted(2, true, &state).map(|w| w.layers),
             Some(vec![15, 31, 63])
         );
         note_refusal(By::Block, &mid.0);
-        assert_eq!(ask.wanted(2, &state).map(|w| w.layers), Some(vec![63]));
+        assert_eq!(
+            ask.wanted(2, true, &state).map(|w| w.layers),
+            Some(vec![63])
+        );
     }
 
     /// By default a tree goes only for a reply read as prose (#437 (2)): the
@@ -1714,6 +2123,81 @@ mod tests {
         assert!(ask.take().is_empty(), "a layer twice");
         ask.keep(&answer(vec![17], 4), b, 0);
         assert!(ask.take().is_empty(), "a forward that asked for none");
+    }
+
+    /// Rows a segment sent packed are kept as the plain ones it built, to
+    /// within what 5 bits lose, on a third of the bytes or so — and one whose count,
+    /// width or length is not what was asked is dropped before it sizes
+    /// anything. A segment that packs nothing (an older one) is read as ever.
+    #[test]
+    fn rows_that_crossed_packed_are_kept_as_they_were_built() {
+        let (hidden, asked) = (5120, 9u32);
+        let ask = BlockRowsAsk::new(vec![63], hidden);
+        let b = (21, 64);
+        let built = |rows: usize| {
+            let value = |i: usize| ((i * 7919 % 2003) as f32 - 1001.0) / 300.0;
+            BlockRows {
+                layers: vec![63],
+                from: 40,
+                data: (0..rows * hidden)
+                    .flat_map(|i| half::bf16::from_f32(value(i)).to_le_bytes())
+                    .collect(),
+            }
+        };
+        let read = |rows: &BlockRows| -> Vec<f32> {
+            rows.data
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| half::bf16::from_le_bytes(*b).to_f32())
+                .collect()
+        };
+        let plain = built(9);
+        let sent = packed(plain.clone(), hidden, 5);
+        assert_eq!(sent.layers, vec![63, BlockRowsWanted::READS_PACKED]);
+        assert!(sent.data.len() * 5 < plain.data.len() * 2, "a wire's worth");
+        ask.keep(&sent, b, asked);
+        let kept = ask.take();
+        assert_eq!(
+            (kept.len(), &kept[0].layers, kept[0].from),
+            (1, &vec![63], 40)
+        );
+        let (was, is) = (read(&plain), read(&kept[0]));
+        assert_eq!(was.len(), is.len());
+        let off = |f: fn(f32, f32) -> f32| -> f32 {
+            was.iter().zip(&is).map(|(&a, &b)| f(a, b).powi(2)).sum()
+        };
+        let lost = off(|a, b| a - b) / off(|a, _| a);
+        assert!(lost < 0.01, "{lost} of the rows' energy lost");
+
+        // Six kept of nine checked, as a walking tail answers.
+        ask.keep(&packed(built(6), hidden, 5), b, asked);
+        assert_eq!(read(&ask.take()[0]).len(), 6 * hidden);
+        ask.keep(&built(6), b, asked);
+        assert_eq!(ask.take(), vec![built(6)], "an older segment's");
+
+        ask.keep(&packed(built(10), hidden, 5), b, asked);
+        assert!(ask.take().is_empty(), "a row more than asked");
+        let mut lying = packed(built(9), hidden, 5);
+        lying.data[..4].copy_from_slice(&8u32.to_le_bytes());
+        ask.keep(&lying, b, asked);
+        assert!(ask.take().is_empty(), "a count the bytes do not bear out");
+        let mut short = packed(built(9), hidden, 5);
+        short.data.truncate(3);
+        ask.keep(&short, b, asked);
+        let mut cut = packed(built(9), hidden, 5);
+        cut.data.pop();
+        ask.keep(&cut, b, asked);
+        let mut nothing = packed(built(9), hidden, 5);
+        nothing.layers = vec![BlockRowsWanted::READS_PACKED];
+        ask.keep(&nothing, b, asked);
+        let mut others = packed(built(9), hidden, 5);
+        others.layers[0] = 62;
+        ask.keep(&others, b, asked);
+        assert!(
+            ask.take().is_empty(),
+            "short, cut, of no layer, or another's"
+        );
     }
 
     /// A tree check's rows (#437): a segment that ran before the walk sent
@@ -1766,6 +2250,7 @@ mod tests {
             parents,
             scores,
             runner_ups: Vec::new(),
+            ahead: Vec::new(),
         };
         let chain = Guesses::read(drafted(Vec::new(), Vec::new())).unwrap();
         assert_eq!((chain.tokens, chain.tree), (vec![10, 20, 21], None));
@@ -2157,6 +2642,92 @@ mod tests {
         assert_eq!(b.weigh_copies(copied.alpha(prompt), 10), Copies::SetAside);
     }
 
+    /// A copied run goes as long as a check may carry once checks are priced,
+    /// and one its source keeps is checked long where rows are cheap beside the
+    /// round trip and short where they are not; before a check is timed, or
+    /// where someone asked for fewer copies, the settings' count holds.
+    #[test]
+    fn a_copied_run_is_as_long_as_its_price_says() {
+        use crate::inference::dsd_controller::{CheckCost, CheckReach};
+        let cfg = crate::config::InferenceConfig::default();
+        assert_eq!(most_copies_with(&cfg, false, None), 4, "nothing timed yet");
+        let most = most_copies_with(&cfg, true, None);
+        assert_eq!(most, MOST_COPIES);
+        assert_eq!(most_copies_with(&cfg, true, Some(4)), 4, "the A/B arm");
+        let fewer = crate::config::InferenceConfig {
+            ngram_num_pred_tokens: 3,
+            ..Default::default()
+        };
+        assert_eq!(most_copies_with(&fewer, true, None), 3, "someone's choice");
+        // Checks of 1 and 5 rows timed over a far card and over a processor.
+        let timed = |one: f64, five: f64| {
+            let mut check = CheckCost::for_a_plan(CheckReach::Here);
+            for _ in 0..4 {
+                check.record(1, one);
+                check.record(5, five);
+            }
+            check
+        };
+        let count = |one, five| match copies_alone(0.94, most, Some(one), &timed(one, five)) {
+            Copies::Check(n) => n,
+            Copies::SetAside => 0,
+        };
+        assert!(count(228.0, 262.0) >= 12, "{}", count(228.0, 262.0));
+        // A row at a third of a step: some copies, not the whole run.
+        assert!(
+            (1..=10).contains(&count(300.0, 700.0)),
+            "{}",
+            count(300.0, 700.0)
+        );
+        assert_eq!(count(300.0, 1500.0), 0, "a copy costs what a step does");
+        // Someone who asked for narrow checks gets them.
+        let narrow = crate::config::InferenceConfig {
+            speculative_gamma: 2,
+            ..Default::default()
+        };
+        assert_eq!(most_copies_with(&narrow, true, None), 2);
+    }
+
+    /// The kept chain never answers past the reply's end, whatever it holds,
+    /// and its words leave the head's draft time as fresh drafts measured it.
+    #[test]
+    fn the_kept_chain_answers_within_the_reply_and_leaves_the_draft_time_alone() {
+        let mut b = SplitBlockDrafter::new(
+            (0, 1),
+            None,
+            Some(40),
+            CheckReach::Peer {
+                round_trip_ms: Some(130),
+            },
+            true,
+        );
+        b.kept_chain = KeptChain::new(true);
+        assert_eq!(b.words_from_the_kept_chain((By::Head, 8), 200), 8);
+        assert_eq!(b.words_from_the_kept_chain((By::Head, 8), 2), 2);
+        // The priced rule, its chain kept whole and the draft dear.
+        b.kept_chain = KeptChain::new(false);
+        b.record_step(260.0);
+        for (rows, ms) in [(1, 260.0), (4, 265.0), (9, 275.0), (5, 266.0), (9, 276.0)] {
+            b.record_check(rows, ms);
+        }
+        b.note_draft(By::Head, 8, false, 8.0 * 40.0);
+        let reply: Vec<u32> = (0..9).collect();
+        for round in 0..KeptChain::JUDGED_FIRST as usize {
+            let from = 1 + round * 9;
+            b.kept_chain.note_round(reply[..8].to_vec(), false, from);
+            b.kept_chain.note_check(8, 8);
+            b.kept_chain.reply_committed(from, &reply);
+        }
+        assert!(b.words_from_the_kept_chain((By::Head, 8), 200) >= 8);
+        assert_eq!(b.words_from_the_kept_chain((By::Head, 3), 3), 3);
+        let fresh = b.head.as_ref().and_then(Guesser::draft_ms);
+        for _ in 0..12 {
+            b.note_draft(By::Head, 8, true, 0.2);
+        }
+        assert_eq!(b.head.as_ref().and_then(Guesser::draft_ms), fresh);
+        assert_eq!(fresh, Some(40.0));
+    }
+
     /// With no guesser beside the first segment (#646), copies are priced
     /// against the reply's own one-token round: where a check of eleven reads
     /// as several steps (a processor segment) copies kept seldom are set
@@ -2247,5 +2818,65 @@ mod tests {
         let (by, gamma) = b.gamma(200);
         assert_eq!(by, By::Head);
         assert!(gamma > HEAD_MOST_GUESSES, "asked {gamma}");
+    }
+
+    /// The head's kept chain answers a round only once its words have been
+    /// judged beside fresh drafts and are priced to write faster: not where
+    /// they are kept half as far for a cheap draft, but where they are kept as
+    /// far and a draft is dear — and then a fresh draft again now and then.
+    /// What it kept never moves the fresh drafts' record.
+    #[test]
+    fn a_kept_chain_answers_only_where_it_writes_faster_than_a_fresh_draft() {
+        use crate::inference::dsd_controller::CheckCost;
+        let mut check = CheckCost::for_a_plan(CheckReach::Peer {
+            round_trip_ms: Some(130),
+        });
+        for (rows, ms) in [(4, 265.0), (9, 275.0), (5, 266.0), (9, 276.0), (4, 264.0)] {
+            check.record(rows, ms);
+        }
+        // Rounds of eight fresh guesses kept whole, the chain's words beside
+        // them right for the first `right`.
+        let after = |right: usize, draft_ms: f64| {
+            let mut c = KeptChain::new(false);
+            let count = |c: &KeptChain| c.count(8, 16, Some(draft_ms), Some(260.0), &check);
+            for round in 0..KeptChain::JUDGED_FIRST as usize + 1 {
+                if c.judged < KeptChain::JUDGED_FIRST {
+                    assert_eq!(count(&c), 0, "judged {} rounds", c.judged);
+                }
+                let from = 1 + round * 9;
+                let reply: Vec<u32> = (0..9).collect();
+                let mut words = reply[..8].to_vec();
+                words[right.min(7)] += u32::from(right < 8) * 100;
+                c.note_round(words, false, from);
+                assert!(!c.note_check(8, 8), "a fresh draft's round");
+                c.reply_committed(from, &reply);
+                assert_eq!(c.judged as usize, round + 1);
+            }
+            (count(&c), c)
+        };
+        assert_eq!(after(2, 2.2).0, 0, "kept a quarter as far");
+        let (count, mut c) = after(8, 40.0);
+        assert!(count >= 8, "kept as far, and no draft to wait for: {count}");
+        let fresh = c.fresh.expected_tokens(8);
+        for _ in 0..KeptChain::ANSWERS_IN_A_ROW {
+            c.note_round(vec![1; 8], true, 100);
+            assert!(c.note_check(8, 8), "the chain's round");
+        }
+        assert_eq!(c.fresh.expected_tokens(8), fresh);
+        assert_eq!(
+            c.count(8, 16, Some(40.0), Some(260.0), &check),
+            0,
+            "a fresh draft again"
+        );
+        // Words the reply ran out on are judged by as far as it went.
+        let mut c = KeptChain::new(false);
+        c.note_round(vec![5, 6, 7], false, 10);
+        c.reply_committed(10, &[5, 6]);
+        assert_eq!(c.judged, 0);
+        c.note_round(vec![8, 9], false, 12);
+        assert_eq!(c.judged, 1);
+        // The rule before: the chain wherever it can.
+        let always = KeptChain::new(true);
+        assert_eq!(always.count(8, 16, Some(2.0), Some(260.0), &check), 8);
     }
 }

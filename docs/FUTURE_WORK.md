@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #683**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #686**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -58,8 +58,8 @@ entry closes on a confirming read; a closed one (#644, #647, #652) is reopened o
   closed 12-22).
 
 **1. Split speed of the models between** (the aim):
-1. **#681** — a 27B's far card runs 8 of its 43 layers on its processor (12-22: 71-101 ms a check against 39 all on
-   the card). Two layers moved to this card, or a line that keeps less of a big card free.
+1. **#681** — a 27B's far card runs two of its 43 layers on its processor (12-22: 60-125 ms a check against 37-42 all on
+   the card). Built 12-22: a run wholly on a card keeps 1 GiB free, not 15%. Read it there after the release.
 2. **#428 → #437, #436, #435** — a block drafter at the split's far end, 4-5 tokens a round trip on every popular
    model: stage 2's all-card chain once the US card is not held for heat.
 3. **#669** — two of the most-run models between (Gemma 4 26B, gpt-oss-20b) are refused or run at 2-3 tok/s while the
@@ -1025,24 +1025,30 @@ the release. Its price in the plan is still one figure wherever it runs.
   expert in system memory as the processor reading its weights once a token.
 
 #### #681 — A 27B's far card leaves its last layers to its processor, and every check waits for them
-`P1` · split speed · **PARTIAL** — 2026-12-22 · #481, #365, #628
+`P1` · split speed · **BUILT — field check left** — 2026-12-22 · #481, #365, #628; evidence: `docs/invariants/memory.md` "A run wholly on the card keeps 1 GiB free"
 
-**Now:** Australia's 12 GB card runs 35 of the 43 layers it loads of Qwen3.8-27B (its own report, 12-22 15:28Z), eight
-on its processor at 4-7 ms each: 71-101 ms a check against 39 ms for `[21..62)` all on the card (12-21), of a
-296-390 ms round. The plan did not see it: a loaded copy was priced at its card layers plus the card's free room (45,
-so "all on the card"). On main since 12-22: a copy is priced by the layers it HAS on the card, range by range
-(`HeldRange::card_layers`, `ResidentLayerRange::card_layers`).
+**Now:** on main since 12-22: a run wholly on a card keeps 1 GiB of it free, not 15% (`kv_budget::CardHolds`), so
+Australia's 12 GB card should hold all 43 layers it loads of Qwen3.8-27B; it left two to its processor, at 60-125 ms a
+check against 37-42 with every layer on the card, of a ~300 ms round. A loaded copy is priced by the layers it HAS on
+the card, range by range (`HeldRange::card_layers`, `ResidentLayerRange::card_layers`).
 
-**Next:** (1) this card takes two more layers (it holds parts 0-9 of the 27B, so `[0..21)` is all it can be given): part
-10 fetched because a far card spills, room kept for the guess head's copy (weights 5,707 + caches 180 + copy 359 MB of
-6,237). (2) The load's line: it keeps 15% of the free memory, 1.6 GB on a 12 GB card where a 2,023-token prompt's
-forward needed ~330 MB (measured here, 12-22). One GiB kept is +2.5 layers there, nothing on 8 GB, 2.4 GB on 24 GB.
+**Next:** once that computer runs the release: its `card_layers` for `[21..64)` (43 of 43), `worker_ms` a check
+(~40-50 at 1-16 rows), no refusal for room at a prompt of a few thousand tokens. Then the same 1 GiB for a PART on the
+card: measure a long prompt on a 12 GB card WITH processor layers first (`Mlp::copied_block_tokens` would have 410 MB
+for its copies against 683 on 8 GB).
 
-**Keep:** the line is also what a prompt copies processor-held weights into (`Mlp::copied_block_tokens` reads what is
-free above the runtime margin, 5% of the card): at 1 GiB kept a 12 GB card has 410 MB for it against 683 on 8 GB, so
-measure a long prompt on a part WITH processor layers before moving it. Prior art: llama.cpp keeps measured compute
-buffers plus 1 GiB (`--fit-target`), Ollama ~457 MiB plus overhead, TabbyAPI 96-512 MiB; Windows and WSL spill to
-system memory silently past the end (794 → 61 tok/s).
+#### #683 — A position more in a check of the 27B costs 6 ms of link, most of it the row that comes back
+`P1` · split speed · **PARTIAL** — 2026-12-22 · #481 (3c), #648, #652, #435
+
+**Now:** on main since 12-22: a guesser's rows come back packed at 5 bits a value (`block_draft::packed`; 65 KB → ~24 KB a
+code round of the 27B between this laptop and Australia), and a split's guess head may guess 16 a round, not 8, priced
+by its depth curve: 45-57% of that split's code rounds had kept all eight. Both ends must run the release for the rows.
+
+**Next:** the packed rows on the real link once Australia runs them: `SWARMLLM_PACKED_GUESSER_ROWS=0` against unset, ABBA
+in one binary, the same asks (`real/run.sh`, `fit.py`: 4.0 ms of link a row unpacked). The deeper guesses are read there
+(12-22, with the head on the card and longer copies: code 11.6 → 15.9 tok/s, a copied passage 14.8 → 25.2).
+
+**Keep:** no feature bit was spent (one is left of 64): the ask names a layer no model has, which an older segment passes over.
 
 #### #682 — Parts come and go across the fleet, and two causes are only read in the code
 `P1` · storage · **PARTIAL** — 2026-12-22 · #666, #533, #620, #642
@@ -5913,7 +5919,12 @@ retired before the 2026-09-09 index existed. The whole entry as it was written h
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
 **Closed 2026-12-22** (#618, #657, #664, #665, #666, #667, #668, #670, #671, #672, #673, #674, #675, #676, #677, #678,
-#679, #680)
+#679, #680, #684, #685)
+- #685 — After a check that kept every guess, a split answered from guesses made on top of guesses, which are kept half
+  as often as fresh ones — FIXED 2026-12-22: whichever writes faster answers (`block_draft::KeptChain`); code +11%, a
+  copied passage +13% on the live 27B split (`docs/invariants/inference.md`, "A chain kept past a check").
+- #684 — A split copied at most four words a round trip from the conversation, whatever they cost — FIXED 2026-12-22, up
+  to 15 where the price says so (`block_draft::most_copies`; `docs/invariants/scheduling.md`, "A copied run is as long").
 - #679 — A backup copy of a model in the models folder (`<model>.FULLBACKUP`) counted as shared here and nowhere else, so
   its owner was not told that their computer shares too little — FIXED 2026-12-22, field read owed on the one computer
   seen (`ModelRegistry::record_holder`; `docs/invariants/network.md` § `model::manifest::is_backup_artifact_id`).

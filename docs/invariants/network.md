@@ -10129,6 +10129,29 @@ From the rules file (moved 2026-11-29):
 
 A forward to a segment running a layer the block drafter reads carries `LayerForward::block_rows_wanted` (`0x14`, after every other trailer, AAD-bound: layers ≤ `MOST_BLOCK_ROW_LAYERS`, how many last rows at most), gated at the SENDER on `features::SENDS_BLOCK_ROWS` (bit 39); only `PipelineExecutor::block_rows_wanted_for` builds one. The answer's `LayerResult::block_rows` (`0x0B`, after `0x0A`) holds bf16 rows of only the asked layers the segment runs, bounded on read by `MOST_BLOCK_ROW_BYTES`; a cut-short, empty or over-bound trailer is refused, never read as absent. The coordinator holds each answer to what it asked of THAT segment (`BlockRowsAsk::note`, REQUIRED segment and rows) and again before the drafter reads it (`block_rows_for_the_drafter`; `PROMPT_WINDOW`). The serving side never holds more on its device than the ask allows; an onward hop drops the ask.
 
+### And they come back packed to a coordinator that reads them so (2026-12-22, FUTURE_WORK #683)
+
+A check's own rows have crossed at 5 bits a value since #652; the row a guess head (or a block drafter) reads came back
+at 16. Read off the 27B's replies between this laptop `[0,21)` and Australia `[21,64)` on 2026-12-22 (320 checks, medians): the link's
+part of a round 144 ms at one position and 198 at nine — 6 ms a position beside ~3 of the far end's computing — with 27 KB sent
+and 65 KB brought back in a code round. So the row brought back was most of what a longer run of guesses cost.
+
+**The rule**: `BlockRowsAsk::wanted` names `BlockRowsWanted::READS_PACKED` (`u32::MAX`, no layer any model has) among the layers it asks
+of a PEER, where that model's rows may cross narrowed (`rows_may_rotate`, #672; `inference.activation_compression` on).
+A segment that knows the mark answers with `block_draft::packed` rows — how many (`u32` LE), then `quant::rotated` at
+`rotated_rows_bits` — and names the mark LAST among the answer's layers. The coordinator turns them back into the plain
+bf16 rows as they are kept (`BlockRowsAsk::keep` → `unpacked_if_packed`), so nothing past it knows.
+
+**No feature bit, on purpose**: one was left of 64. An older segment answers for the asked layers it RUNS
+(`block_rows_here`), and runs no such layer, so it sends bf16 as ever; an older coordinator never names the mark, so is
+never sent packed rows. Both trailers (`0x14`, `0x0B`) are unchanged on the wire, the ask bound into the AAD as before.
+
+**What a change must keep**: the count, the width and the length are the peer's word — held to `most_rows` and to
+`payload_len` before anything is sized; rows are packed by the segment's WORKER, off the daemon's threads; a row that is not
+finite, or a width of no whole blocks, goes as bf16.
+
+A/B `SWARMLLM_PACKED_GUESSER_ROWS=0` (the coordinator's). Test: `rows_that_crossed_packed_are_kept_as_they_were_built`.
+
 ## A hand-off's prompt read is reported while it runs (2026-11-12, FUTURE_WORK #430)
 
 **Why.** A whole-model hand-off's first token waits for the peer to read the whole
