@@ -5958,7 +5958,10 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-22** (#664, #666, #667)
+**Closed 2026-12-22** (#664, #666, #667, #668)
+- #668 — A computer holding layers that others ran was counted as having no memory for the ones nobody could run (Gemma
+  4 26B-A4B, refused 2026-12-22 with 34 GB free here) — FIXED 2026-12-22, field read owed (`coverage::parts_to_carry`;
+  `docs/invariants/memory.md` § #231). Repairing a popular model BEFORE somebody is refused it is #669's.
 - #667 — Placement planned a 27B onto two nearby computers' processors (392 ms a token) over the split it was answering
   on, two cards at 214 ms: every far alternative had to cost under half — CLOSED 2026-12-22, the day it was found
   (`near_chain::far_wins`; `docs/invariants/memory.md` § Nearby machines).

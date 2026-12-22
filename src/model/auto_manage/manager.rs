@@ -377,7 +377,7 @@ pub struct AutoShardManager {
     pub(super) carrier_leases: dashmap::DashMap<ModelId, super::coverage::CarrierLease>,
     /// Carriers passed over for a model after their lease lapsed, and when.
     pub(super) carriers_passed_over:
-        dashmap::DashMap<(ModelId, crate::types::NodeId), std::time::Instant>,
+        dashmap::DashMap<(ModelId, crate::types::NodeId), super::coverage::PassedOver>,
     /// What the near chain remembers between passes (`coverage::near_chain`,
     /// Stage 3): which machines are near, each model's chain, the parts this
     /// node was named for, and the named machines' leases.

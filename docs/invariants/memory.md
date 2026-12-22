@@ -6042,8 +6042,12 @@ only when the connected swarm's ceilings could carry it at all:
   adds nothing and is passed over — #550, 2026-12-15: counted by its layers, a carrier holding
   nothing took a model's first parts, "closed" the shortfall, and never reached the layers nobody
   could run; test `a_carrier_takes_the_layers_nobody_carries_not_the_first_ones`, red without it;
-  A/B `SWARMLLM_CARRY_BY_GAIN=0`), until they close the shortfall, never past its room (its
-  ceiling less what it holds). The carrier is the highest rendezvous weight
+  A/B `SWARMLLM_CARRY_BY_GAIN=0`), until they close the shortfall, never past what it could RUN, which
+  that flow counts. **A layer it holds takes none of its room where another computer runs it** (#668,
+  2026-12-22): its room was its ceiling less every layer it HELD, so `99aafc41` — 34 GB of storage free,
+  memory for 14 layers of Gemma 4 26B-A4B, holding 13 of them that other computers mostly ran — could be asked for one,
+  while six layers had copies only where no memory was. Test
+  `a_carrier_holding_layers_others_run_takes_the_ones_nobody_can`. The carrier is the highest rendezvous weight
   (`blake3(model ‖ node)`) among machines whose plan is not empty and fits the disk they advertise,
   judged from the figures every node gossips — its own included (`local_capability`) — so all of
   them pick the same one, and the one picked is one that will fetch. Its parts skip the replica
@@ -6112,6 +6116,22 @@ one layer in eight (`carry_short_by_few`) — the 35B's one of 40, never a 122B 
 the carrier is chosen by FREE room alone (`RoomTaken::FreeOnly`, as an unasked card run, #537). Prior art: HDFS
 counts only replicas on DataNodes able to serve a block when it decides one is under-replicated. Guard:
 `a_popular_model_a_few_layers_short_is_carried_though_nobody_asked`; A/B `SWARMLLM_POPULAR_CARRYING=0`.
+
+**The first ask starts the carriers' turns anew (2026-12-22, review of #668).** The carrier of a popular model nobody
+asked for is elected from public figures, but its own use rule refuses the parts where nobody ran the model lately
+(`Verdict::Cooled`, #630; it reads the owner's use, so the election cannot ask it, #389 (a)). Such a machine fetches
+nothing, its lease lapses after 20 min, and it is passed over for 2 h; the next one likewise. Somebody who then asked
+found the machines passed over. `CarrierLease::asked` and `PassedOver::asked` say whether anybody was asking: a turn
+that lapsed unasked is given again on the first ask, one that lapsed with somebody asking is not. Prior art:
+kube-scheduler queues an unschedulable pod again on the event that may change its answer (`QueueingHint`, KEP-4247),
+not on a timer alone. Test `the_first_ask_starts_the_carriers_turns_anew`.
+
+**Dropped before it shipped: electing a carrier for a popular model short by few BYTES.** Gemma 4 26B-A4B was six of 30
+layers short on 2026-12-22 (3 GB; `6871fc97` held 17 layers with room for none, `9594e1ff` 14 with room for 7,
+Australia's card had room for all 30 and held 6), nobody had asked it for days, and the first three asks were answered
+503. Letting ≤ 4 GiB count as few elected a carrier before anybody asked — and the use rule above then refused it the
+parts, since the swarm had tried the model and it had cooled. The tests stopped at the election and never asked
+whether the parts were fetched. Placing a popular model before it is asked for is #669's, with the keep rule it needs.
 
 **Evidence.** `coverage::tests::*` — the carrier is the machine that can, not the holder that
 cannot nor one without room; 8 layers short, a carrier with room for 16 is offered part 0 alone,

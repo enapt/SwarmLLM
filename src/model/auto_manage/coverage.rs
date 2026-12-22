@@ -117,6 +117,16 @@ pub(super) struct CarrierLease {
     node: NodeId,
     lapses_at: std::time::Instant,
     held_layers: u32,
+    /// Somebody had asked for the model when it was taken or last renewed.
+    asked: bool,
+}
+
+/// A carrier passed over for a model once its lease lapsed: when, and whether
+/// somebody was asking for the model then.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PassedOver {
+    at: std::time::Instant,
+    asked: bool,
 }
 
 impl AutoShardManager {
@@ -385,8 +395,8 @@ impl AutoShardManager {
     /// The parts `node` would fetch as `manifest`'s carrier: those it lacks,
     /// in model order, each only for what it ADDS to what the holders carry
     /// (`scheduler::layers_carried` with this node holding it), until they
-    /// close `shortfall` — never past its room (its ceiling less what it
-    /// holds). **The one plan** the choice of carrier reads (a machine that
+    /// close `shortfall` — never past what it could RUN, which that flow
+    /// counts. **The one plan** the choice of carrier reads (a machine that
     /// could take nothing is not chosen) and the carrier's own download pass
     /// fetches, so the two cannot disagree. Only the shortfall: a machine with
     /// room for the whole model is not asked to hold it ("no machine holds the
@@ -402,6 +412,15 @@ impl AutoShardManager {
     /// never a file in order; BitTorrent's rarest-first takes the pieces
     /// fewest peers have. A/B `SWARMLLM_CARRY_BY_GAIN=0` (model order, each
     /// part counted at its layers, as before).
+    ///
+    /// **A layer it holds takes none of its room where another computer runs
+    /// it** (#668): its room was its ceiling less every layer it HELD, so a
+    /// computer with 34 GB free and memory for 14 layers of Gemma 4 26B-A4B,
+    /// holding 13 that others mostly ran, could be asked for one — while six
+    /// layers had copies only where there was no memory to run them
+    /// (2026-12-22, the model refused whole). What a computer holds costs it
+    /// disk; memory goes to what it is given to run, which `layers_carried`
+    /// deals out anew over every holder.
     fn parts_to_carry(
         &self,
         manifest: &ModelManifest,
@@ -438,6 +457,7 @@ impl AutoShardManager {
         let mut held = holdings.get(node).cloned().unwrap_or_default();
         let held_layers =
             crate::inference::scheduler::layers_carried([(ranges_of(manifest, &held), u32::MAX)]);
+        // In model order only: by gain, the flow is held to `could` itself.
         let mut room = could.saturating_sub(held_layers);
         let mut carried_now = carried(&held);
         let lacking: Vec<(u32, u32, u64)> = manifest
@@ -455,10 +475,7 @@ impl AutoShardManager {
             if closed >= shortfall {
                 break;
             }
-            if layers > room {
-                if by_gain {
-                    continue;
-                }
+            if !by_gain && layers > room {
                 break;
             }
             let adds = if by_gain {
@@ -474,7 +491,7 @@ impl AutoShardManager {
             } else {
                 layers
             };
-            room -= layers;
+            room = room.saturating_sub(layers);
             closed = closed.saturating_add(adds);
             parts.push((index, size_bytes));
         }
@@ -861,6 +878,15 @@ impl AutoShardManager {
     /// whenever the node holds more of the model than at the last renewal or
     /// is fetching a part of it; after [`CARRIER_PATIENCE`] with neither, the
     /// node is passed over for [`PASSED_OVER_FOR`].
+    ///
+    /// **The first ask starts the turns anew** (review 2026-12-22). A popular
+    /// model nobody asked for has a carrier too ([`Self::carrying_wanted`]),
+    /// and its own use rule refuses the parts where nobody ran the model
+    /// lately (`unused::Verdict::Cooled`, #630) — nothing it gossips says so.
+    /// Each such machine's turn lapsed in turn, and the ask that ends the
+    /// refusal found them all passed over for up to two hours. Prior art:
+    /// kube-scheduler queues an unschedulable pod again on the event that may
+    /// change its answer (`QueueingHint`, KEP-4247), not on a timer alone.
     fn carrier_keeps_its_lease(
         &self,
         manifest: &ModelManifest,
@@ -868,8 +894,9 @@ impl AutoShardManager {
         holdings: &HashMap<NodeId, HashSet<u32>>,
     ) -> bool {
         let key = (manifest.id.clone(), node.clone());
-        if let Some(when) = self.carriers_passed_over.get(&key).map(|w| *w) {
-            if when.elapsed() < PASSED_OVER_FOR {
+        let asked = self.asked_for(&manifest.id);
+        if let Some(passed) = self.carriers_passed_over.get(&key).map(|w| *w) {
+            if passed.at.elapsed() < PASSED_OVER_FOR && (passed.asked || !asked) {
                 return false;
             }
             self.carriers_passed_over.remove(&key);
@@ -884,10 +911,14 @@ impl AutoShardManager {
             node: node.clone(),
             lapses_at: now + CARRIER_PATIENCE,
             held_layers,
+            asked,
         };
         let lapsed = match self.carrier_leases.get(&manifest.id).map(|l| l.clone()) {
             Some(lease) if &lease.node == node => {
-                if held_layers > lease.held_layers || self.is_fetching_part_of(manifest, node) {
+                if held_layers > lease.held_layers
+                    || (asked && !lease.asked)
+                    || self.is_fetching_part_of(manifest, node)
+                {
                     self.carrier_leases.insert(manifest.id.clone(), renewed);
                     false
                 } else {
@@ -907,7 +938,8 @@ impl AutoShardManager {
                  passing it over for the next (#231)"
             );
             self.carrier_leases.remove(&manifest.id);
-            self.carriers_passed_over.insert(key, now);
+            self.carriers_passed_over
+                .insert(key, PassedOver { at: now, asked });
         }
         !lapsed
     }
@@ -2292,6 +2324,66 @@ mod tests {
         assert_eq!(manager.carrier_for(&manifest), Some(next), "and keeps it");
     }
 
+    /// A turn that lapsed while nobody asked — the use rule of the computer
+    /// chosen refused the parts, and nothing it gossips says so — is given
+    /// again to whoever asks first; one that lapsed while somebody asked is not.
+    #[test]
+    fn the_first_ask_starts_the_carriers_turns_anew() {
+        use crate::model::huggingface::popular::{PopularBase, PopularSnapshot};
+        let (state, manager, mid, small) = the_reported_shape(0);
+        let manifest = state.model_registry.get_manifest(&mid).unwrap();
+        let big = peer(&state, 3, Some(ceiling_for(32)));
+        state
+            .peer_registry
+            .get_mut(&small)
+            .unwrap()
+            .capability
+            .as_mut()
+            .unwrap()
+            .model_memory_ceiling_mb = Some(ceiling_for(30));
+        state.models.hf_popular.store(Arc::new(PopularSnapshot {
+            bases: vec![PopularBase {
+                model_id: mid.0.clone(),
+                ..Default::default()
+            }],
+            fetched_at: chrono::Utc::now().timestamp(),
+            ..Default::default()
+        }));
+        state.region_demand.clear();
+        let lapse = || {
+            manager.carrier_leases.get_mut(&mid).unwrap().lapses_at = std::time::Instant::now();
+        };
+        assert_eq!(manager.carrier_for(&manifest), Some(big.clone()), "popular");
+        lapse();
+        assert_eq!(manager.carrier_for(&manifest), None, "its turn lapsed");
+
+        let ask = || {
+            state
+                .region_demand
+                .insert((mid.clone(), "BE".to_string()), 2.0)
+        };
+        ask();
+        assert_eq!(
+            manager.carrier_for(&manifest),
+            Some(big.clone()),
+            "somebody asked: its turn again"
+        );
+        lapse();
+        assert_eq!(
+            manager.carrier_for(&manifest),
+            None,
+            "lapsed with somebody asking: passed over"
+        );
+
+        // A lease still running unasked starts anew too.
+        manager.carriers_passed_over.clear();
+        state.region_demand.clear();
+        assert_eq!(manager.carrier_for(&manifest), Some(big.clone()));
+        lapse();
+        ask();
+        assert_eq!(manager.carrier_for(&manifest), Some(big));
+    }
+
     /// In private mode a machine outside the pool is neither chosen to carry
     /// the pool's model nor counted toward whether it could be carried.
     #[test]
@@ -2422,6 +2514,53 @@ mod tests {
             !manager.needs_carrier(&manifest),
             "8 of 32 short is no longer a few: popularity alone carries nothing"
         );
+    }
+
+    /// A computer that holds layers others run is still asked for those nobody
+    /// can (#668, Gemma 4 26B-A4B on 2026-12-22): this node holds parts 0-1,
+    /// which a peer runs, and has memory for 16 layers; parts 2-3 are held only
+    /// where there is no memory. Its room counted as its ceiling less what it
+    /// HELD was none, and nobody fetched them.
+    #[test]
+    fn a_carrier_holding_layers_others_run_takes_the_ones_nobody_can() {
+        let mut config = Config::default();
+        config.auto_manage.min_replicas = 1;
+        let (state, manager) = make_test_manager_with_config(config);
+        let mid = register_manifest_with_sized_shards(
+            &state,
+            "carry-beside-the-held",
+            32,
+            &[(0, 8), (8, 16), (16, 24), (24, 32)],
+            PART,
+        );
+        state
+            .model_process_pool
+            .test_cost_curve
+            .insert(mid.clone(), CURVE);
+        let front = peer(&state, 2, Some(ceiling_for(16)));
+        holds(&state, &mid, &front, &[0, 1]);
+        let roomless = peer(&state, 5, Some(ceiling_for(0)));
+        holds(&state, &mid, &roomless, &[2, 3]);
+        let local = state.identity.node_id().clone();
+        holds(&state, &mid, &local, &[0, 1]);
+        state
+            .local_capability
+            .store(Some(Arc::new(capability(Some(ceiling_for(16)), 100_000))));
+        let manifest = state.model_registry.get_manifest(&mid).unwrap();
+        assert_eq!(manager.carried_layers(&manifest, None), Some(16));
+        let plan = |node: &NodeId| {
+            let held = manager.holdings(&manifest);
+            manager
+                .parts_to_carry(&manifest, node, CURVE, &held, 16)
+                .into_iter()
+                .map(|(part, _)| part)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(plan(&local), vec![2, 3], "the peer runs what both hold");
+        assert!(plan(&roomless).is_empty(), "no memory, no part");
+        // With nobody else running parts 0-1, its memory is theirs.
+        state.connected_node_ids.remove(&front);
+        assert!(plan(&local).is_empty(), "16 layers held, 16 it can run");
     }
 
     fn says_its_storage(
