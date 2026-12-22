@@ -18,7 +18,7 @@ exclude = [
 
 [package]
 name = "swarmllm"
-version = "0.3.356-alpha"
+version = "0.3.357-alpha"
 edition = "2021"
 default-run = "swarmllm"
 description = "Decentralized peer-to-peer LLM inference network"

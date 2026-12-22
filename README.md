@@ -237,23 +237,23 @@ For the technically curious — the details are in the
 
 ## How fast is it?
 
-<!-- speeds:begin, reviewed for 0.3.356-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
+<!-- speeds:begin, reviewed for 0.3.357-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
 Speed is in **tokens a second**: a token is a word or part of one, and most
 people read about 5 a second. The figures are from the project's test laptop,
 with an 8 GB NVIDIA RTX 3070 graphics card and an 8-core AMD Ryzen 7 5800H
 processor, on its own or teamed up with volunteers' computers.
 
 <!-- release-check:begin -->
-<!-- from the v0.3.355 release check, timed on the downloaded release -->
+<!-- from the v0.3.356 release check's speed step, timed again on the published release with the machine idle, the check's own figures set aside -->
 **On one computer.** Each model reads a 1,800-token document and writes 128
 tokens about it.
 
 | Model | Runs on | Writing (tokens a second) | Reading (tokens a second) |
 |---|---|---|---|
-| Qwen2.5 Coder 7B | the graphics card | 106–107 | 2,500–2,510 |
-| Qwen2.5 14B | card and processor (too big for the card) | 16.8–17.3 | 830–850 |
-| Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 36–37 | 1,180–1,190 |
-| Llama 3.2 3B | the processor only | 21.6–21.9 | 160 |
+| Qwen2.5 Coder 7B | the graphics card | 95–96 | 2,250–2,260 |
+| Qwen2.5 14B | card and processor (too big for the card) | 17.0–17.1 | 780–810 |
+| Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 25–35 | 1,050–1,120 |
+| Llama 3.2 3B | the processor only | 21.2–22.0 | 150–160 |
 <!-- release-check:end -->
 
 **Across computers.** The same laptop, in Thailand, asking a volunteer's
@@ -403,7 +403,9 @@ source, and the computing power comes from people who leave it running.
 
 **Can someone use the swarm without helping?** Not for long. Other computers
 run your chats only while yours shares at least two parts of a model — leave
-auto-manage on and that happens by itself — and only while it stays up to date.
+auto-manage on and that happens by itself, usually within a minute of starting
+(a question asked before then waits for them) — and only while it stays up to
+date.
 A computer that shares nothing can still see the swarm, and still run the
 models it holds itself. The list of computers on the Dashboard shows, for each
 one, how many chats it ran for yours and how many yours ran for it, so anyone
@@ -532,7 +534,7 @@ SwarmLLM is built by a human developer working with Claude Code, an AI
 programming assistant: the human sets the direction, tests and reviews, and
 Claude writes the code. We say so openly so you can judge the project on its
 merits. Every change is checked by thousands of automated tests
-(5550 lib tests + 80 integration tests) before it ships, and regular
+(5596 lib tests + 80 integration tests) before it ships, and regular
 automated audits are logged in the repository. Scrutiny and contributions are
 welcome.
 

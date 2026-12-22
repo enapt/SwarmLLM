@@ -47,7 +47,8 @@ your computer.
 
 **The swarm helps the computers that help it.** Other computers run your chats
 only while yours shares at least two parts of a model — leave auto-manage on
-and that happens by itself — and only while it stays up to date: a computer two
+and that happens by itself, usually within a minute of starting (a question asked
+before then waits for them) — and only while it stays up to date: a computer two
 or more releases behind is disconnected until it updates. A model your
 computer holds whole always runs on it, sharing or not. The peer list on the Dashboard shows,
 for every computer, how many chats it ran for yours and how many yours ran for

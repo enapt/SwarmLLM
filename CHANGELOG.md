@@ -1,5 +1,108 @@
 # Changelog
 
+## [0.3.357-alpha] — 2026-12-22
+
+**Split replies no longer wait behind model parts a computer is uploading.** A computer that runs part of a split
+model often also sends model parts to other computers, and on a home connection those parts filled its uplink while
+every round of the reply queued behind them. On 2026-12-21 a 27B split through a graphics card in Australia wrote
+4.4-5.1 tokens a second instead of 13.8-18.4 while that computer was sending a part, single rounds taking up to 3.8 s.
+Now:
+- A computer holds its part uploads for 3 s after any reply traffic crosses it, then sends small 256 KiB pieces for
+  two minutes. The downloader keeps the bytes it has and asks another holder, or waits; each still gets a piece every
+  20 s, so no download is dropped as failed.
+- Each part answer is sized by how the last one to that downloader fared, so answers already on their way cannot pile
+  up in front of the next reply (as libtorrent bounds its send buffer to half a second of what a peer takes).
+On a shaped 8 Mbit/s, 200 ms link, replies during a download ran as fast as with none (90% of rounds in 215 ms or
+less, against 4.4-5.9 s), and the first reply after a minute of serving parts took 56-57 s against 64-76 s. No message
+format changes. `SWARMLLM_PARTS_YIELD=0` and `SWARMLLM_ANSWER_DELAY=0` turn them off. (`44662abec`, `59fe6e615`,
+FUTURE_WORK #642)
+
+**A new computer can use the swarm in under a minute instead of four or five.** Other computers run a computer's
+requests only once it shares two model parts. On the real swarm a fresh install first replied after 238-304 s, though one
+part comes from HuggingFace in seconds: its uploads were checked late, its first parts were asked of computers that had
+only ADVERTISED spare upload (and whose uploads step aside for replies), and its download pass waited out trust and
+cooldowns sized for computers that already share. Now, while a computer holds fewer parts than it needs:
+- only a computer MEASURED sending it parts fast is preferred to HuggingFace, and the parts HuggingFace can send now are
+  taken first, the smallest first (BitTorrent's "random first piece");
+- uploads are checked as soon as they are heard of (then every 20 s): first those whose parts it may fetch, the
+  reference models first — its first parts are asked ~9 s after the start instead of ~19 s;
+- the watcher that trusts what people run polls 3 s after the start instead of 30, and a woken download pass waits
+  10 s instead of 60 between runs (for the first 15 minutes only).
+Measured on the real swarm, a fresh install each run: first reply in 27-41 s over the last four runs, against 304 s with
+these changes switched off. Every piece has an off
+switch (`SWARMLLM_NEWCOMER_TRUSTS_ADVERTISED=1`, `SWARMLLM_FIRST_PARTS_FAST=0`, `SWARMLLM_FIRST_PARTS_SMALLEST=0`,
+`SWARMLLM_SHORT_CANONICAL_PASS=0`, `SWARMLLM_SETTLE_ON_NEWS=0`, `SWARMLLM_NEWCOMER_PASS_NOW=0`, `SWARMLLM_NEWCOMER_WATCHER_SOON=0`). (`cfcb2f584`,
+`b5e7d1238`, `0cf42150b`, `a3f9d42ee`, `a0ab3db21`, FUTURE_WORK #517)
+A question asked while those parts are on their way is now held until they land (up to a minute, two while a part is
+still arriving), and answered; it was refused. The chat says "Fetching this computer's first model parts — about a
+minute…" meanwhile. On the real swarm a first question 1 s after the start was answered after 65 s, where it had been refused
+at once (`SWARMLLM_WAIT_FOR_OWN_PARTS=0` restores the refusal). A computer whose disk or storage limit leaves no room
+for a part is not held: it is told at once — and so is one in private mode or "Local network only" when no computer it
+allows holds the model, which the parts arriving could not change. (`ff9e1f8f3`, `c204aed8d`, `870adb3e4`, `a9b0a29f8`)
+A question refused because no connected computer holding the model has room now dials up to four holders this computer
+has heard of but is not connected to, so the next try can reach them; one fresh install had been refused "Not enough
+memory in the swarm" for 90 s while such a holder stayed unconnected (`SWARMLLM_DIAL_LEFT_OUT_HOLDERS=0`; `ed948e3fe`).
+The message a new computer sees when it is still refused no longer says "Retrying as-is won't help": with Auto-Download Models on (the
+default) it says the parts arrive by themselves in about a minute, so try again then. It still says to turn the setting on
+where it is off, in all 21 languages and in `swarmllm status`. (`bdaab683d`)
+
+**Split models are placed better on graphics cards.**
+- A model's last layers and output head (1.28 GB on the 27B) are planned onto a card. The plan used to weigh every
+  layer the same and ignore the head, so the 27B's end landed on no card and the Thai computer ran 8 of its 21 layers
+  on its processor: each check of 8 guessed tokens took 122-155 ms there against 22 ms on the card. Takes effect once
+  the far computer runs this release. `SWARMLLM_CARD_END_WEIGHED=0`. (`e6464fff2`, #657)
+- A computer with a card also keeps, for its own processor, the layers no card holds beside its run, before any
+  processor-only computer elsewhere is planned them. That keeps a split to fewer long hops; the 35B had answered at
+  0.65 tokens a second over four machines in three countries while the Australian computer whose card ran half of it
+  had 47 GB of memory planned for nothing. A card that joins still takes those layers first. `SWARMLLM_CARD_TAILS=0`.
+  (`23652f2de`, #637)
+- A model nobody has run for a day or two keeps its copies on graphics cards, not only on the computers a hash picks:
+  on 12-19 a 3060 gave back the 35B run every card plan had given it while four processor computers kept theirs.
+  `SWARMLLM_COOLED_CARDS_FIRST=0`. (`22fa46f64`, #638)
+- A copy made while a computer was away is no longer deleted the moment it returns: one node fetched and gave back six
+  parts of a 26B twice in three hours, about 3 GB each way. A returning computer counts over the target only after an
+  hour. `SWARMLLM_SETTLED_HOLDERS=0`. (`e18c071ea`, #660)
+
+**Qwen 3.5 conversations copy far less memory between turns.**
+- A new conversation that opens with the same long system prompt shares the saved opening instead of copying it: on a
+  laptop card a 7,754-token opening had cost 242 MB and 144-232 ms per new conversation; the second conversation's
+  first word came in 0.24-0.27 s against 0.385-0.387 s. `SWARMLLM_SHARED_OPENING=0`. (`c9d7d3d79`, #639)
+- Across a split, each turn now copies only its own positions on every computer: on two computers over a 200 ms,
+  10 Mbit/s link each save after the opening copied 64-256 positions instead of 2,240-2,688, and the far computer held
+  the rows of 2,944 positions instead of 7,424. Replies identical to before. `SWARMLLM_RECURRENT_SEGMENTS=whole`.
+  (`790cc9b07`, #639)
+
+**The first request to a model comes sooner.** The first plan after a model's header was fetched re-read it for up to
+2 s (a fresh file was never kept parsed); it is now parsed once and checked by a fingerprint of its bytes, as Git
+treats files changed within its timestamp's resolution: 73 reads in 0.37 s against 20 in 2.0 s on the 35B's header
+(`SWARMLLM_HEADER_RACY_CHECK=0`; `606861d19`, #658). And a header is kept a day past its last use instead of an hour,
+so the first question after a restart (every update restarts) no longer waits 1-3 s to fetch it again
+(`SWARMLLM_HEADER_KEPT_BY_USE=0`; `610baec75`, #659).
+
+**A question in a computer's first seconds after a restart is answered, not refused.** Every update restarts a
+computer, and it then hears what other computers hold over its first seconds — a long parts list comes in pieces, up
+to 15 s after its connection. A question for a model held elsewhere was answered 404 "Model not found" before the
+list naming it landed, which OpenAI-style clients do not retry; it now waits for the lists while every connection is
+under 30 s old (asked 5-6 s after a restart: 3 of 3 answered in 1.0-3.5 s, against 3 of 3 refused;
+`SWARMLLM_UNKNOWN_WAITS_AFTER_JOIN=0`; `737ed7f3e`, #662). And a question whose known holders had no room was refused
+"Not enough memory in the swarm" while the holder with room had not yet listed its copy; it now waits the same 30 s
+start window, re-planned as lists land (`SWARMLLM_START_WAIT_FOR_ROOM=0`; `f74fd8f0b`, #661). A question waiting in
+those seconds gives its wait slot back once the model is found (five wait at once; a sixth had been answered "not
+found" at once while five replies ran) (`a9b0a29f8`).
+
+**Private mode counts a computer as on your network only if it is behind your own router.** This affects people who
+turn on private mode with "computers on my network" allowed. A computer counted as local after one round trip under
+about 2.5 ms, which a computer elsewhere in the same city on the same provider can also answer; a fast round trip now
+counts only when that computer reaches yours at your own public address. Nothing another computer reports can set that
+address. Computers on an IPv6 home network are still found through local discovery. (`1e9a3dec4`, #656)
+
+**Fixes.** The downloads panel counts every part of a model fetched part by part from other computers, instead of
+reading "2 of 1 parts · 109 %" and calling it complete while a part was still arriving (`afbd83dbf`). A part request
+turned away because the upload queue was full no longer shrinks the next answer to 64 KiB, and a card machine whose
+processor share lapsed no longer restarts other machines' patience (`e3beba4e8`).
+
+**Compatibility.** No new message types or feature bits; a "busy" part answer is one every current release reads.
+
 ## [0.3.356-alpha] — 2026-12-21
 
 **A 27B split's list and code replies write up to 2.6 times faster.** A split checked the conversation's copied

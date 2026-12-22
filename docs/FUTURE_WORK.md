@@ -61,7 +61,7 @@ entry closes on a confirming read; a closed one (#644, #647, #652) is reopened o
 2. **#428 → #437, #436, #435** — a block drafter at the split's far end, 4-5 tokens a round trip on every popular
    model: stage 2's all-card chain once the US card is not held for heat.
 3. **#637** — holdings fragment across far machines: premise read 12-21 (the 35B at 0.65 tok/s over four machines,
-   AU's 47 GB unplanned); a card machine's processor now carries the layers no card holds beside its run (on main):
+   AU's 47 GB unplanned); a card machine's processor now carries the layers no card holds beside its run (v0.3.357):
    field read after the release. The cluster count stays open.
 4. **#577** — the 70B's first plan leaves a slice loaded that every later plan needs: field check of (a), then (b).
 5. **#657** — the 27B's head sat on no card in the plan, so this node's run read 8 of its 21 layers on the
@@ -727,7 +727,7 @@ opening's runs as the save's own (`LetGo::of`'s `base`, `planned_on_keeping`). F
 the 27B split's `stored a split's prompt` lines on AU (`kept_positions` > 0).
 
 #### #638 — A cooled model keeps its two copies by hash, so the card's run is the one given back
-`P2` · placement · **PARTIAL** — 2026-12-19 · which copies stay built 2026-12-21 (on main, not in a release yet)
+`P2` · placement · **PARTIAL** — 2026-12-19 · which copies stay built 2026-12-21 (in v0.3.357)
 
 **Built 2026-12-21: a cooled part keeps its cards' copies too.** Beside the hash's two, the first two of the part's
 holders with CARDS ranked first keep theirs (`coverage::OnCards`, built only by `AutoShardManager::on_cards` from
@@ -1551,7 +1551,7 @@ holder-set) counter of the first class only, with hysteresis — never a continu
 ### Network and transport
 
 #### #642 — A far split's decode rounds queue behind part uploads on the far computer's uplink: uploads now step aside for a reply; tail loss unmeasured
-`P1` · split speed / transport · **PARTIAL** — 2026-12-20 · 12-21 uploads yield to inference (on main, not in a release yet) · history: archive § "Entry bodies to 2026-12-21" #642
+`P1` · split speed / transport · **PARTIAL** — 2026-12-20 · 12-21 uploads yield to inference (in v0.3.357) · history: archive § "Entry bodies to 2026-12-21" #642
 
 **Now:** A decode round's network time (`DIAG: segment result received`, `link_ms` = elapsed less the peer's
 `served_ms`) is bimodal on bad hours: to the Australian card (ping ~135 ms) most rounds take ~150 ms, and 9-14% of
@@ -1604,7 +1604,7 @@ loop counts as link). **Prior art**: RFC 8985 (RACK-TLP), RFC 9002 § 6.2, draft
 at Scale", RFC 6817 (LEDBAT; its two-packet floor), libtorrent uTP, Windows BITS / Delivery Optimization, TCP-LP.
 
 #### #657 — A split's near card holds the model's head beside its own run, so a third of its run reads on the processor
-`P1` · split speed / placement (the models between) · **PARTIAL** — 2026-12-21 (measured; the plan's end built the same day, on main) · related: #637, #574, #481, #559
+`P1` · split speed / placement (the models between) · **PARTIAL** — 2026-12-21 (measured; the plan's end built the same day, in v0.3.357) · related: #637, #574, #481, #559
 
 **Now:** The 27B split TH `[0,21)` → AU `[21,62)` → TH `[62,64)`: the card ranges plan (`225e6fe7:0-21
 aa3d1e66:21-62`, `least=0`) leaves the model's last two layers and its head (part 31, 1.28 GB) on no card. AU is
@@ -1622,7 +1622,7 @@ not the lever.
 card 6.0 GB; AU 12 GB, which loaded `[21,64)` with 39 of 43 on its card on 12-16). So at least ~4 layers run on some
 processor. Today 8 do, on the hottest computer, and AU returns hidden rows for the tail rather than tokens.
 
-**Built 2026-12-21 (on main, not in a release yet):** the card ranges plan weighs the model's end as its head
+**Built 2026-12-21 (in v0.3.357):** the card ranges plan weighs the model's end as its head
 (`card_ranges::end_weight`: the parts past the last layer, in layers by bytes). A settled card moves to end a model
 whose end no card planned before it holds, while the new window still holds half its card's width. A/B
 `SWARMLLM_CARD_END_WEIGHED=0`. Replayed on 12-21's holdings, AU moves to `[24,64)` (it holds 38 of those 40 layers)
@@ -5104,7 +5104,7 @@ endpoints. `candle-*` stays on 0.10 deliberately (§ "Decided").
 
 #### #656 — One round trip under 5 ms marks a peer as on this network for the life of the process, inside private mode
 `P3` · privacy · **PARTIAL** — 2026-12-21 (filed from `memory/next_up.md`'s constraints, where it waited since 2026-09);
-the distance rule narrowed the same day (on main, not in a release yet) ·
+the distance rule narrowed the same day (in v0.3.357) ·
 evidence: `docs/invariants/network.md` § "LAN membership is decided only from what we observed" ("Still open")
 
 **Built 2026-12-21: a round trip says LAN only behind this node's own router.** `network::manager::exchange_says_lan`
@@ -5517,7 +5517,7 @@ workspace and tries the next — never a smaller workspace for the same one); a 
 refusal → the forward's
 working set outgrew the room a hybrid segment's admission left it (`prime_pool_for_prompt` predicts a FIRST forward
 from its activations alone), and the fix is there.
-**And the fallback asks for less (2026-12-14, on main):** the f16 copy is dequantized a block of rows at a time
+**And the fallback asks for less (2026-12-14):** the f16 copy is dequantized a block of rows at a time
 (≤ 64 MB; llama.cpp's matmul op takes a row range of the weight), each block's GEMM writing its rows of the result in
 place (`SWARMLLM_F16_WEIGHT_BLOCK_MB=0`: whole, the A/B). A card test with MMQ's no-room injected goes red without the
 blocks and green with them. Measured with every prompt product on that route (`SWARMLLM_QMATMUL_MMQ=dp4a`, an 8B whole
