@@ -9,15 +9,21 @@ use crate::types::LayerResult;
 
 use super::PipelineExecutor;
 
-/// Extract chat template, BOS, and EOS strings from a GGUF header file on disk.
-/// Uses the centralized `GgufTokenizerMeta` extractor.
+/// Extract chat template, BOS, and EOS strings from a GGUF header file on disk,
+/// as the centralized `GgufTokenizerMeta` extractor reads them.
+///
+/// Asked for every request, so read off the header this process keeps
+/// (`HeaderCache`, checked against the file each time): each request parsed the
+/// whole vocabulary for these three strings, 36-60 ms of a runtime thread before
+/// a Qwen2.5 14B's first word (18 questions, 2026-12-22, #700). A/B
+/// `SWARMLLM_HEADER_CACHE=0`.
 pub fn template_from_header(
     header_path: &std::path::Path,
 ) -> Option<(Option<String>, String, String)> {
-    let tok = crate::inference::split::GgufTokenizerMeta::from_gguf_file(header_path).ok()?;
-    let bos = tok.bos_string();
-    let eos = tok.eos_string();
-    Some((tok.chat_template, bos, eos))
+    let header = crate::inference::split::HeaderCache::of_this_process()
+        .read(header_path)
+        .ok()?;
+    Some(header.template_bos_eos.clone())
 }
 
 /// The prompt text `request` renders to under its model's header template —

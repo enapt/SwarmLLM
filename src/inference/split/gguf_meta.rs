@@ -228,6 +228,10 @@ pub struct CachedHeader {
     /// How many entries of `tokenizer.ggml.tokens` are strings, counted before
     /// it was dropped — a vocabulary size for a file that declares none.
     pub vocabulary_strings: u64,
+    /// What every prompt of the model is rendered with: its chat template, and
+    /// the text of its BOS and EOS tokens, as [`GgufTokenizerMeta`] reads them
+    /// off the vocabulary before it is dropped (#700).
+    pub template_bos_eos: (Option<String>, String, String),
 }
 
 /// A header file whose modification time is this close to the read, before
@@ -277,6 +281,13 @@ impl Default for HeaderCache {
 }
 
 impl HeaderCache {
+    /// The one cache this process keeps: a request's plan and its prompt read
+    /// the same file (#700).
+    pub fn of_this_process() -> std::sync::Arc<Self> {
+        static KEPT: std::sync::OnceLock<std::sync::Arc<HeaderCache>> = std::sync::OnceLock::new();
+        std::sync::Arc::clone(KEPT.get_or_init(Default::default))
+    }
+
     /// A cache that keeps headers (`true`) or parses on every read (`false`).
     pub fn with_caching(enabled: bool) -> Self {
         Self {
@@ -389,12 +400,15 @@ impl CachedHeader {
             .and_then(|v| v.to_vec().ok())
             .map(|arr| arr.iter().filter(|v| v.to_string().is_ok()).count() as u64)
             .unwrap_or(0);
+        let tokenizer = GgufTokenizerMeta::from_content(&content);
+        let (bos, eos) = (tokenizer.bos_string(), tokenizer.eos_string());
         content.metadata.retain(|key, value| {
             !(key.starts_with("tokenizer.ggml.") && matches!(value, gguf_file::Value::Array(_)))
         });
         Self {
             content_without_vocabulary: content,
             vocabulary_strings,
+            template_bos_eos: (tokenizer.chat_template, bos, eos),
         }
     }
 }
@@ -3270,6 +3284,12 @@ mod header_cache_tests {
                 Value::Array(vec![Value::F32(0.0); 3]),
             ),
             ("tokenizer.ggml.model", word("llama")),
+            ("tokenizer.ggml.bos_token_id", Value::U32(1)),
+            ("tokenizer.ggml.eos_token_id", Value::U32(2)),
+            (
+                "tokenizer.chat_template",
+                word(&format!("template of {block_count} layers")),
+            ),
         ];
         let refs: Vec<(&str, &Value)> = md.iter().map(|(k, v)| (*k, v)).collect();
         let mut buf = std::io::Cursor::new(Vec::new());
@@ -3312,6 +3332,35 @@ mod header_cache_tests {
         assert!(!md.contains_key("tokenizer.ggml.scores"));
         assert!(md.contains_key("tokenizer.ggml.model"));
         cleanup(&path);
+    }
+
+    /// Every request renders its prompt from the header, and each one parsed
+    /// the whole file for it: 36-60 ms before the first word of a Qwen2.5 14B
+    /// (#700). Kept with the header, and as a fresh parse reads it — a header
+    /// replaced on disk is answered from the new file.
+    #[test]
+    fn a_prompts_template_is_read_off_the_kept_header() {
+        use crate::inference::pipeline::template_from_header;
+        let path = header_at("template", 2, AN_HOUR);
+        let cache = HeaderCache::of_this_process();
+        let of = |layers: u32| {
+            Some((
+                Some(format!("template of {layers} layers")),
+                "b".to_string(),
+                "c".to_string(),
+            ))
+        };
+        assert_eq!(template_from_header(&path), of(2));
+        let kept = cache.read(&path).unwrap();
+        assert_eq!(template_from_header(&path), of(2));
+        assert!(
+            std::sync::Arc::ptr_eq(&kept, &cache.read(&path).unwrap()),
+            "the second request parsed the file again"
+        );
+        rewrite(&path, 3, AN_HOUR / 2);
+        assert_eq!(template_from_header(&path), of(3));
+        cleanup(&path);
+        assert_eq!(template_from_header(&path), None, "no file, no template");
     }
 
     /// The same length, a later write: the stamp's time is what tells them apart.

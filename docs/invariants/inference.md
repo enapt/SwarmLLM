@@ -2282,6 +2282,15 @@ is a fixed amount of work, not contention; go and find the count.
 
 ## A header read for its geometry is parsed once while its file stands
 
+**The prompt's template comes off the same kept header (2026-12-22, FUTURE_WORK #700).** `pipeline::template_from_header`
+is asked for every request (`header_data`, `plan_prompt`, `api::resolve_chat_template`), and parsed the whole file each time
+for three strings: 36-60 ms, median 41, between the plan and the first forward on 18 questions of a Qwen2.5 14B (6 MB
+header) on a runtime thread; other families' headers are 8-16 MB. `CachedHeader::template_bos_eos` keeps them, read by
+`GgufTokenizerMeta` before the vocabulary is dropped, in the ONE cache of the process (`HeaderCache::of_this_process`, the
+pool's too, so a request's plan and its prompt share a parse). A replaced header is answered from the new file, as for
+geometry. Test `a_prompts_template_is_read_off_the_kept_header` (red with `SWARMLLM_HEADER_CACHE=0`). Prior art: llama.cpp
+and vLLM read the template once, when the model loads.
+
 (2026-10-27, FUTURE_WORK #360) — `split::HeaderCache`, read by
 `ModelProcessPool::segment_geometry` and so by every footprint estimate.
 **What it replaced**: each estimate parsed `gguf_header.bin` afresh. One plan of

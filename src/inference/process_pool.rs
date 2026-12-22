@@ -6155,10 +6155,10 @@ pub struct ModelProcessPool {
     /// The ranges the latest plan gives this node (#481 (5), [`PlannedHere`]).
     planned_here: PlannedHere,
     data_dir: PathBuf,
-    /// Each model's header, parsed once while its file is unchanged — read
-    /// ONLY by `segment_geometry`, which every footprint estimate goes through
-    /// (a 70B plan parsed its 7.8 MB header 73 times, #360).
-    header_cache: crate::inference::split::HeaderCache,
+    /// Each model's header, parsed once while its file is unchanged (a 70B
+    /// plan parsed its 7.8 MB header 73 times, #360) — the process's one cache,
+    /// which a request's prompt reads too.
+    header_cache: Arc<crate::inference::split::HeaderCache>,
     /// Active shard windows: which shards each model worker should load.
     /// If absent, the worker loads all on-disk shards (default behavior).
     active_shard_windows: DashMap<ModelId, Vec<u32>>,
@@ -6572,7 +6572,7 @@ impl ModelProcessPool {
             long_prompts: LongPrompts::default(),
             planned_here: PlannedHere::default(),
             data_dir,
-            header_cache: crate::inference::split::HeaderCache::default(),
+            header_cache: crate::inference::split::HeaderCache::of_this_process(),
             active_shard_windows: DashMap::new(),
             gpu_layers: std::sync::atomic::AtomicI32::new(-1),
             cpu_pins: CpuPins::default(),
@@ -26748,9 +26748,9 @@ mod tests {
             .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
             .unwrap();
         let mut kept = ModelProcessPool::new(data_dir.clone());
-        kept.header_cache = crate::inference::split::HeaderCache::with_caching(true);
+        kept.header_cache = crate::inference::split::HeaderCache::with_caching(true).into();
         let mut fresh = ModelProcessPool::new(data_dir.clone());
-        fresh.header_cache = crate::inference::split::HeaderCache::with_caching(false);
+        fresh.header_cache = crate::inference::split::HeaderCache::with_caching(false).into();
         let segments = [None, Some((0, 8)), Some((0, 3)), Some((3, 8)), Some((5, 6))];
         for _ in 0..3 {
             for segment in segments {

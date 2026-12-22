@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #700**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #702**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -535,14 +535,29 @@ Prior art to check first: contextual bandits (one arm's estimate per context), e
 read 50-60-token prompts over 17-21 layers at 0.04 ms a layer and token right after the warm-up and at 0.23-0.38 in the
 next four, 12-19 s apart: about 45 ms against 230-400 for the same work. One layer alone read 0.76-4.7 (`n1223y1fix`,
 `n1223w2kept`). So most of a short prompt's time does not grow with it; scaled up, a 2,000-token prompt over 20 layers is
-charged ~10 s where the card needs about one. NOT established what the fixed part is: the card's clocks after an idle
-stretch, the drafter reading the same prompt beside it, or the caches being made.
+charged ~10 s where the card needs about one. The worker itself takes that time (`received_to_computed_ms` 219-401 ms, equal
+to `segment_ms`), while the forward is launched in 6-8 ms: the card is slow, not the way to it. The clocks after an idle
+stretch fit (the hold had ended 6-10 s before each slow one; #487 saw 13 → 160 ms) and are NOT proven; the drafter reads
+the same prompt beside it.
 
 **Next:** Find the fixed part first (`segment_ms` against the worker's `received_to_computed_ms`, a prompt of 60 and of
-1,000 tokens, 2 and 20 s apart). Then fit two terms, as decode does (`decode_fit`), or take samples only above a length
+1,000 tokens, 2 and 20 s apart). If it is the clocks, try waking the card when the request ARRIVES: planning and rendering
+take 75-90 ms before the first forward, and a hold's pieces are cheap. Then fit two terms, as decode does (`decode_fit`), or take samples only above a length
 where the fixed part is small.
 
 **Keep:** A computer that has read only short prompts still needs a price for long ones.
+
+#### #701 — Each larger request waits for a credit record to reach the disk, though credits gate nothing
+`P3` · request path · **OPEN** — 2026-12-22 · history: `~/swarmllm-gate/deep/fr/real_link_n1223v1fix` · related: #202
+
+**Now:** A request whose `max_tokens` puts its estimated cost over the escrow threshold waits in `EscrowManager::create_escrow`
+for a durable database write before it is planned: 8.4, 12.9 and 9.0 ms on three questions here ("escrow created" to
+"escrow hold"), on an NVMe disk. A spinning disk takes longer; not measured. The end of the reply writes again.
+
+**Next:** Read `docs/CREDITS_DESIGN.md` first. Then either write behind the request, or create none while credits are dormant.
+
+**Keep:** The balance is taken off before the record is written (the crash order in `create_escrow`), and
+`credits_stay_dormant` stays green.
 
 #### #577 — A 70B request fails when its first plan leaves a slice loaded on the computer every later plan needs
 `P1` · split / the models between (70B) · **PARTIAL** — 2026-12-10 (measured); (a) built 2026-12-11 · history: `docs/FUTURE_WORK_ARCHIVE.md` § "Entry bodies to 2026-12-21" #577 · related: #574, #484, #461, #252
@@ -5967,7 +5982,9 @@ retired before the 2026-09-09 index existed. The whole entry as it was written h
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
 **Closed 2026-12-22** (#618, #657, #664, #665, #666, #667, #668, #670, #671, #672, #673, #674, #675, #676, #677, #678,
-#679, #680, #684, #685, #686, #687, #688, #689, #690, #691, #692, #693, #694, #695, #697, #698)
+#679, #680, #684, #685, #686, #687, #688, #689, #690, #691, #692, #693, #694, #695, #697, #698, #700)
+- #700 — Every request read the model's whole header file again for its chat template, 36-60 ms before a 14B's first word —
+  FIXED 2026-12-22: kept with the header already cached (`template_from_header`; `docs/invariants/inference.md`, header parse).
 - #698 — Loading a new part of a model was timed as prompt reading, so a computer's own card looked ~20 times too slow for the
   rest of a session and splits were planned around it — FIXED 2026-12-22: a pass that loaded its layers is no sample
   (`SharedState::layers_were_loaded`; `docs/invariants/scheduling.md`, warm work only).
