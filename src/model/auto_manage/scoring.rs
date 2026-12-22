@@ -2121,6 +2121,85 @@ mod fetch_what_prune_keeps {
         );
     }
 
+    /// **A part this computer's own rules gave back is not fetched straight
+    /// back**, whichever pair of rules disagreed (`part_moves`): as one more
+    /// copy it waits the day, wanted here three hours, longer once it has
+    /// flapped. Never held: a part nobody holds, one this computer needs to
+    /// use the swarm, a model its owner chose, one taken again since. Fails
+    /// with `SWARMLLM_GAVE_BACK_HOLD=0`.
+    #[test]
+    fn a_part_given_back_is_not_fetched_straight_back() {
+        use super::super::manager::{RoomFor, ShardCandidate};
+        use swarmllm_types::PartMoveKind as Moved;
+        const HOUR: i64 = 3600;
+        let (state, manager) = manager_with(Config::default());
+        let mid = register_manifest_with_sized_shards(&state, "ornith", 8, &[(0, 8)], PART);
+        close_peer_holding(&state, 7, &mid, 0);
+        let candidate = |holder_count: usize, asks_room: Option<RoomFor>| ShardCandidate {
+            model_id: mid.clone(),
+            model_name: mid.0.clone(),
+            shard_index: 0,
+            shard_size_bytes: PART,
+            holder_count,
+            score: 1.0,
+            asks_room,
+            to_use_the_swarm: false,
+        };
+        let part = ShardId {
+            model_id: mid.clone(),
+            index: 0,
+        };
+        let now = chrono::Utc::now().timestamp();
+        let gave_back = |hours_ago: i64| {
+            let at = now - hours_ago * HOUR;
+            let moves = &state.models.part_moves;
+            moves.note(&part, Moved::TookAnotherCopy, at);
+            moves.note(&part, Moved::GaveBackASpareCopy, at);
+        };
+        let passed_over =
+            |c: &ShardCandidate, short: usize| manager.fetch_passes_over(c, 0.1, &[], short);
+        let copy = candidate(1, None);
+        let placed = candidate(1, Some(RoomFor::Placed));
+        assert!(!passed_over(&copy, 0), "control: nothing was given back");
+
+        gave_back(25);
+        assert!(!passed_over(&copy, 0), "a day on, it may come back");
+        gave_back(4);
+        assert!(passed_over(&copy, 0), "one more copy waits the day");
+        assert!(
+            passed_over(&placed, 0),
+            "wanted here, but given back twice this week: six hours, not three"
+        );
+        assert!(
+            manager
+                .select_within_budget(vec![copy.clone()], &report_holding(1_000))
+                .is_empty(),
+            "selection asks the same question"
+        );
+
+        assert!(!passed_over(&candidate(0, None), 0), "nobody holds it");
+        assert!(
+            !passed_over(&candidate(1, Some(RoomFor::Hole)), 0),
+            "a hole"
+        );
+        assert!(!passed_over(&copy, 1), "needed to use the swarm");
+        state
+            .models
+            .part_moves
+            .note(&part, Moved::TookToUseTheSwarm, now);
+        assert!(!passed_over(&copy, 0), "taken again since");
+        gave_back(0);
+        assert!(passed_over(&copy, 0), "and given back again");
+        state.models.model_trust.insert(
+            mid.clone(),
+            crate::types::ModelTrustInfo {
+                pinned_by_user: true,
+                ..crate::types::ModelTrustInfo::new_discovered()
+            },
+        );
+        assert!(!passed_over(&copy, 0), "the owner's own model");
+    }
+
     /// **The loop** (gotcha #795). A third copy is wanted by the RAW target, so
     /// the download pass offered it at any pressure. But 8,000 MB held plus
     /// this 500 MB part is 85% of the budget, where prune keeps two copies —

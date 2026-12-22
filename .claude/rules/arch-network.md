@@ -467,16 +467,16 @@ Two OTHER computers' distance: **`SharedState::pair_min_rtt_ms`** (both ends' wo
 - `update::PeerVersionWatch`: a peer's version only brings the check forward.
 - `update::SelfUpdateBlocker`: why this node cannot update itself.
 - `update::InstallTarget`: the file an update replaces, restarts and asks the asset for (#538).
-- `ModelRegistry::manifests_to_gossip`: manifests to re-broadcast.
+- `ModelRegistry::manifests_to_gossip`: to re-broadcast.
 - `model::manifest::merge_known_shard_hashes`, `model::manifest::keep_known_hashes_over_contradicting_ones`: hashes go unknown to known.
-- `types::slugify_model_name`: model id from display name.
-- `model::huggingface::is_trusted_publisher`: curator allowlist.
+- `types::slugify_model_name`: id from name.
+- `model::huggingface::is_trusted_publisher`: allowlist.
 - `SharedState::resolve_connected_peer_id_bytes`: sender when `network::manager::relay::is_relay_eligible` refuses.
 - `ModelRegistry::describes_a_different_build`: another build under the name; shape, not hashes.
-- `model::manifest::is_backup_artifact_id`: copied-folder backup ids.
-- `pool::types::member_is_online`: pool liveness, never `PoolMembership::online`.
-- `pool::device_settings`: a device's settings, set only by its pool's owner (#565).
-- `ModelManifest::context_length`: declared context, outside `manifest_hash`.
-- `NodeCapability::keep_worker_ends_bounded` (in `capability_as_kept`): a peer's worker ends, shown, never planned by (#551).
+- `model::manifest::is_backup_artifact_id`: backup ids.
+- `pool::types::member_is_online`: never `PoolMembership::online`.
+- `pool::device_settings`: set only by the pool's owner (#565).
+- `ModelManifest::context_length`: outside `manifest_hash`.
+- `NodeCapability::keep_worker_ends_bounded`, `keep_part_moves_bounded` (in `capability_as_kept`): a peer's worker ends, part moves: shown, never planned by.
 
 → `docs/invariants/network.md` § "Single-source-of-truth helpers — Network…"

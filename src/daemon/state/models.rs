@@ -444,6 +444,13 @@ pub struct ModelMgmt {
     /// (`AutoShardManager::note_room_lost`), read only by
     /// `auto_manage::StorageReading::now`; kept across restarts.
     pub(crate) room_lost: crate::model::auto_manage::room_lost::RoomLost,
+    /// The parts this computer's own rules took and gave back over the last
+    /// week, with the rule that did it. Written only by
+    /// `AutoShardManager::note_part_move`; read by `fetch_passes_over` (a part
+    /// given back is not fetched straight back), by the capability
+    /// (`NodeCapability::part_moves`) and `/api/admin/prune-history`; kept
+    /// across restarts.
+    pub(crate) part_moves: crate::model::auto_manage::part_moves::PartMoves,
     /// R111: latest computed Wishlist snapshot. ArcSwap so the dashboard +
     /// REST + future HfWatcher all read a lock-free snapshot. Refreshed on
     /// every WS stats build (cheap pass over the model registry) and on
@@ -1635,6 +1642,7 @@ mod tests {
             shard_download_claims: Arc::new(dashmap::DashSet::new()),
             parts_promised: Arc::new(dashmap::DashMap::new()),
             room_lost: Default::default(),
+            part_moves: Default::default(),
             wishlist: arc_swap::ArcSwap::from_pointee(
                 crate::model::auto_manage::wishlist::Wishlist::default(),
             ),

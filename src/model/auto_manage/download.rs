@@ -243,6 +243,13 @@ impl AutoShardManager {
             asks_room = ?candidate.asks_room,
             "AutoShardManager: requesting shard download"
         );
+        self.note_part_move(
+            &shard_id_for_claim,
+            super::part_moves::why_taken(
+                candidate,
+                self.shared_state.parts_short_of_using_the_swarm(),
+            ),
+        );
 
         // Activity events are emitted at the point of download:
         // - HF downloads: shard_download_started (below in HF path)

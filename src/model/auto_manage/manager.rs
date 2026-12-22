@@ -675,6 +675,8 @@ impl AutoShardManager {
         // The room the disk last lost, so the restart every release brings is
         // not followed by fetching back what the disk took (#666).
         shared_state.models.room_lost.restore(&shared_state.db);
+        // Nor by fetching back what this computer's own rules gave back.
+        shared_state.models.part_moves.restore(&shared_state.db);
         let outside_runs = super::outside_runs::OutsideRuns::default();
         outside_runs.restore(&shared_state.db);
         // The demand an earlier run measured, so a restart does not end the
@@ -838,6 +840,19 @@ impl AutoShardManager {
             "DIAG: parts were given back because the disk ran short of its reserve — for a day, \
              parts are fetched only into the room it had then (#666)"
         );
+    }
+
+    /// Record that this computer's own rules moved `part`, and which one did
+    /// (`part_moves`). The one writer of `state.models.part_moves`.
+    pub(super) fn note_part_move(
+        &self,
+        part: &crate::types::ShardId,
+        how: swarmllm_types::PartMoveKind,
+    ) {
+        let moves = &self.shared_state.models.part_moves;
+        if moves.note(part, how, chrono::Utc::now().timestamp()) {
+            moves.persist(&self.shared_state.db);
+        }
     }
 
     /// The room a part the swarm is short of lacks here, while the download
@@ -3219,6 +3234,23 @@ mod room_wanted {
                 index: given_back,
             })
             .contains(state.identity.node_id()));
+        // And the swarm is told which part went, and by which rule.
+        let told = state
+            .models
+            .part_moves
+            .published(chrono::Utc::now().timestamp());
+        let moved: Vec<_> = told
+            .iter()
+            .map(|m| (m.model_id.as_str(), m.part, m.how))
+            .collect();
+        assert_eq!(
+            moved,
+            [(
+                shape.copies.0.as_str(),
+                given_back,
+                swarmllm_types::PartMoveKind::GaveBackForRoom
+            )]
+        );
 
         let next = chosen(&shape);
         assert_eq!(next.len(), 1, "one part a cycle at this contribution");

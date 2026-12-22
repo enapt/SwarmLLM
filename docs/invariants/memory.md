@@ -1585,6 +1585,39 @@ control, without the line, fetches at once), `a_copy_a_full_disk_put_over_its_ta
 `a_part_the_owners_limit_took_back_holds_no_fetch`,
 `a_fetch_keeps_to_the_room_the_disk_last_lost`, `room_lost::tests::*` (`another_disk_has_lost_nothing`).
 
+### A part given back is not fetched straight back (2026-12-22, FUTURE_WORK #682)
+
+Every rule that sheds a copy has a fetch rule written to agree with it, and each time the two disagreed the same
+part went round: a Qwen2.5-14B part an hour, five times (#533); ~4 GB an hour from HuggingFace (gotcha #797);
+parts 36 and 37 of the Qwen3.6 35B three times in 45 minutes (#666). Each was a different pair of rules, found
+after it had cost somebody's uplink. On 2026-12-22 the user saw parts churn across the whole fleet again: this
+computer's share was #666's, found in its log; a pressure line crossed after a fetch and the origin's retry are two
+more shapes read in the code and proven by nothing; and no other computer's could be read at all.
+
+**The rule**: the download pass asks what this computer DID, beside what prune would do. `state.models.part_moves`
+(`auto_manage::part_moves`, one writer `note_part_move`, a week, at most 512, kept across restarts) records each part
+its own rules took — as `trigger_download` begins it — or gave back — as prune deletes it — with the rule that did it
+(`PartMoveKind`). `fetch_passes_over` passes over a part whose last move is a give-back: as one more copy, for a day;
+wanted HERE (`ShardCandidate::asks_room`: too few hold it, or a chain, a card's run or a carried model was planned over
+it), 3 h after its first give-back of the week, doubled for each further one, never past the day.
+
+**What a change must keep**: the hold never covers a part nobody holds, a hole, a part the computer needs to use the
+swarm (#518; asked first) or a model its owner chose — a hold that keeps the swarm from a part it lacks costs more than
+the churn. What the OWNER downloads or removes is never recorded, so never told. A retried fetch is one move.
+
+**And peers say why** (`NodeCapability::part_moves`, additive, the newest 16 of the last day, bounded at the door by
+`keep_part_moves_bounded`; `/api/admin/peers`, `examples/fleet_report.py`): a parts list says what a computer holds,
+never why that changed. A move alone republishes nothing (`capability_news`); the next round carries it.
+
+**Prior art**: Linux's shadow entries tell a page read straight back from a new one (`mm/workingset.c`); BGP
+route-flap damping doubles a flapping route's hold (RFC 2439); Kubernetes' `stabilizationWindowSeconds`; an evicted
+pod's `status.reason`. #666 did not take the per-part hold because what flapped there was the disk's room, and holding
+one part back moves the fetch to the next: the two stand side by side.
+
+A/B `SWARMLLM_GAVE_BACK_HOLD=0`. Tests: `a_part_given_back_is_not_fetched_straight_back`, `part_moves::tests::*`,
+`a_full_node_gives_back_a_spare_copy_for_a_part_no_computer_holds` (the move told),
+`part_moves_decode_on_either_release_and_a_reader_keeps_them_bounded`, `a_peers_part_moves_are_kept_bounded_at_the_door`.
+
 ### A model nobody chose that has its safety training removed is not hosted automatically (2026-10-15)
 
 > **Hosting part lifted 2026-11-01 (#389 (c))** — the owner's words: "dont filter out uncensored -

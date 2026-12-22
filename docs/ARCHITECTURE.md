@@ -2026,7 +2026,9 @@ The module is split into: `manager.rs` (struct + run loop + housekeeping),
 `vram.rs` (VRAM budget utilities), `coverage.rs` (carrying, below), `target_hold.rs` (the
 highest replica target of the last 24 h, which prune sheds against, #286), `demand_kept.rs`
 (the demand figures across a restart, #491), `room_lost.rs` (the least room the disk had when it
-forced a give-back in the last 24 h, which fetches keep to, #666), `outside_runs.rs` (the models
+forced a give-back in the last 24 h, which fetches keep to, #666), `part_moves.rs` (the parts
+this computer's own rules took and gave back in the last week, and why: a part given back is not
+fetched straight back, #682), `outside_runs.rs` (the models
 people run outside the swarm this computer's card took a run of, one a day, #669).
 
 ### Scoring Formula
@@ -3065,7 +3067,9 @@ User guide: `docs/book/src/api/claude-subscription.md` (configuration, setup, re
   #449 and `HOW_SERVED` bits (2026-11-13). `worker_ends` is how its last eight
   model workers ended in the past day, oldest first (`model_id`, `at` in its clock's Unix
   seconds, `ran_secs`, `how`: `stopped` / `exited` / `fatal` / `lost_contact` /
-  `unknown`; empty from a release before 0.3.332, #551) — shown, never planned by. `rtt_minima` is the minimum
+  `unknown`; empty from a release before 0.3.332, #551) — shown, never planned by. `part_moves` is the last 16 parts its
+  own rules took or gave back in the past day, with the rule (`took_…` / `gave_back_…`, #682), never its owner's
+  downloads or removals; `examples/fleet_report.py` reads both for every peer. `rtt_minima` is the minimum
   round trip the peer published to each of its nearest peers (`peer`, `ms` rounded up to 5 ms, `samples`) with
   `both_ends_ms`, the pair as a region reads it (`SharedState::pair_min_rtt_ms`: the larger of both ends' word, or
   ours where we are the other end; `null` unless both spoke, #540). The WebSocket `peer_list`
@@ -3155,7 +3159,8 @@ User guide: `docs/book/src/api/claude-subscription.md` (configuration, setup, re
 - `GET    /api/admin/credits/transactions` — Bounded log of recent balance movements (delta, kind, reason, resulting balance), oldest first. Added because only the running totals were kept, so a node reporting large spend/refund figures against zero requests could not be investigated by anyone. Note `lifetime_refunded` is partly synthetic — `backfill_historical_refunds` attributes unexplained gaps to refunds, so the books close by construction rather than as evidence the movements were understood.
 - `GET    /api/admin/reference-models` — The pinned smoke/standard/stress models from `docs/REFERENCE_MODELS.md`, for cross-swarm comparison (opt-in via `swarmllm get-model`)
 - `GET/PUT /api/admin/schedule` — Resource schedule management
-- `GET    /api/admin/prune-history` — Recent auto-prune events
+- `GET    /api/admin/prune-history` — Recent auto-prune events (`events`, since the start), and `moves`: every part this
+  computer's own rules took or gave back in the last week and the rule that did it (`part_moves`, kept across restarts)
 - `GET/POST /api/admin/adapters` — List/register LoRA adapters
 - `DELETE /api/admin/adapters/{id}` — Delete a LoRA adapter
 - `GET/PUT /api/admin/providers` — View/configure cloud provider API keys

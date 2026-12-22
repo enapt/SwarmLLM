@@ -12,6 +12,7 @@ pub(crate) use download::ORIGIN_FIRST_BELOW_MBPS;
 pub(crate) mod nvml;
 mod outside_runs;
 mod parallax;
+pub(crate) mod part_moves;
 mod prune;
 pub mod quant;
 pub(crate) mod room_lost;

@@ -1453,6 +1453,9 @@ pub async fn prune_history(State(state): State<AppState>) -> Json<serde_json::Va
     Json(serde_json::json!({
         "events": events,
         "total": events.len(),
+        // What this computer's own rules took and gave back over the last
+        // week, newest first, kept across restarts (`events` is not).
+        "moves": state.shared_state.models.part_moves.newest_first(),
     }))
 }
 

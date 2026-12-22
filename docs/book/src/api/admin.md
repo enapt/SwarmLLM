@@ -238,7 +238,7 @@ Response (`status` is `loading`, `held` — already in memory — or `not_here`)
 Per-model storage breakdown, disk and VRAM usage.
 
 ### GET /api/admin/prune-history
-Recent auto-prune events.
+`events`: the parts given back automatically since the node started. `moves`: every part this computer's own rules took or gave back over the last week, newest first and kept across restarts — `model_id`, `part`, `at` (Unix seconds) and `how`, the rule (`took_a_hole`, `took_its_place`, `took_a_scarce_part`, `took_to_use_the_swarm`, `took_another_copy`, `gave_back_over_the_limit`, `gave_back_for_room`, `gave_back_unused`, `gave_back_a_spare_copy`). What you download or remove yourself is not listed.
 
 ### GET /api/admin/storage/breakdown
 The figures behind the storage bar, in MB: `total_mb`, `used_mb`, `free_mb`, `auto_target_mb` (the cap on what auto-manage may hold in total, not head-room on top of `used_mb`), `auto_remaining_mb`, `auto_limited_by`, plus `held_shards`, `auto_manage_enabled` and the contribution level.

@@ -62,6 +62,8 @@ pub(crate) fn capability_as_kept(
     cap.region = country_code(cap.region.as_deref());
     // A list the other computer sized, held to what a reader keeps (#551).
     cap.keep_worker_ends_bounded();
+    // And the parts it says it moved.
+    cap.keep_part_moves_bounded();
     // Its round-trip minima too (#540): finite, in range, none about itself.
     cap.keep_rtt_minima_bounded();
     cap.issued_at_ms = crate::daemon::state::swarm_use::issued_at_as_kept(
@@ -345,6 +347,13 @@ pub fn serialize_peer_to_json(
         "worker_ends": peer.capability.as_ref().map(|c| &c.worker_ends),
     });
     if let Some(o) = obj.as_object_mut() {
+        // The parts its own rules took and gave back in the last day, oldest
+        // first, each with the rule (`NodeCapability::part_moves`); its
+        // owner's downloads and removals are never in it.
+        o.insert(
+            "part_moves".into(),
+            serde_json::json!(peer.capability.as_ref().map(|c| &c.part_moves)),
+        );
         o.insert("priced_rtt_ms".into(), serde_json::json!(priced_rtt_ms));
         // How this node reaches it now (`PeerLinks::reached`, #578 (3)):
         // `direct`, `relayed` (with the relay's node id where its circuit names
@@ -4079,6 +4088,32 @@ mod tests {
         let kept = capability_as_kept(cap);
         let at: Vec<i64> = kept.worker_ends.iter().map(|e| e.at).collect();
         assert_eq!(at, (32..40).collect::<Vec<_>>());
+    }
+
+    /// The parts a peer says it moved are held to the newest
+    /// `MOST_PART_MOVES` from the moment they arrive, as its worker ends are.
+    #[test]
+    fn a_peers_part_moves_are_kept_bounded_at_the_door() {
+        use serde_json::json;
+        let moves: Vec<serde_json::Value> = (0..40)
+            .map(|i| json!({"model_id": "m", "part": i, "at": i, "how": "gave_back_for_room"}))
+            .collect();
+        let cap: crate::types::NodeCapability = serde_json::from_value(json!({
+            "node_id": vec![7u8; 32],
+            "ram_total_mb": 0,
+            "ram_available_mb": 0,
+            "disk_available_mb": 0,
+            "bandwidth_mbps": 0.0,
+            "hosted_shards": [],
+            "max_contribution": "Moderate",
+            "uptime_seconds": 0,
+            "version": "0.3.358-alpha",
+            "part_moves": moves,
+        }))
+        .expect("a capability as a peer sends it");
+        let kept = capability_as_kept(cap);
+        let at: Vec<i64> = kept.part_moves.iter().map(|m| m.at).collect();
+        assert_eq!(at, (24..40).collect::<Vec<_>>());
     }
 
     /// This computer's own region is read from the LIVE config and as a

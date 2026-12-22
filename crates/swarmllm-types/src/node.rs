@@ -1187,6 +1187,22 @@ pub struct NodeCapability {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub worker_ends: Vec<WorkerEnd>,
 
+    /// The parts this node's OWN rules took or gave back in the last day,
+    /// oldest first, at most [`MOST_PART_MOVES`], each with the rule that did
+    /// it. What its owner downloaded or removed is never in it. Shown, never
+    /// planned by.
+    ///
+    /// Why: a peer's parts lists say WHAT it holds, so the swarm saw parts come
+    /// and go and no computer could say why. On 2026-12-22 eight computers
+    /// gave back and took dozens of parts in a day; the cause was found for
+    /// the one whose log could be read, and for no other. Kubernetes keeps an
+    /// evicted pod's `status.reason` for the same need.
+    ///
+    /// `#[serde(default)]` (empty) for an older build; a reader keeps at most
+    /// [`MOST_PART_MOVES`] ([`NodeCapability::keep_part_moves_bounded`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub part_moves: Vec<PartMove>,
+
     /// The longest conversation this node serves for ANY model, before each
     /// model's own declared limit: its `inference.max_seq_len_override`, or the
     /// shipped default cap when that is unset. What it serves for a given model
@@ -1492,7 +1508,73 @@ pub enum WorkerEndKind {
     Unknown,
 }
 
+/// The most part moves a node publishes, and a reader keeps
+/// ([`NodeCapability::part_moves`]).
+pub const MOST_PART_MOVES: usize = 16;
+
+/// One part a node's own rules took or gave back
+/// ([`NodeCapability::part_moves`]).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct PartMove {
+    pub model_id: String,
+    pub part: u32,
+    /// When, Unix seconds by that node's clock: a fetch as it began, a
+    /// give-back as the file went.
+    pub at: i64,
+    pub how: PartMoveKind,
+}
+
+/// The rule that moved a part ([`PartMove::how`]): `took_…` began a fetch,
+/// `gave_back_…` deleted this node's copy.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PartMoveKind {
+    /// No computer held it.
+    TookAHole,
+    /// This node's place in a chain, a card's run or a model it carries.
+    TookItsPlace,
+    /// Too few computers held it, of a model people run.
+    TookAScarcePart,
+    /// To share enough parts to use the swarm.
+    TookToUseTheSwarm,
+    /// One more copy, short of the target for that model.
+    TookAnotherCopy,
+    /// Past this node's storage limit, or its disk short of the reserve.
+    GaveBackOverTheLimit,
+    /// Room for a part the swarm was shorter of.
+    GaveBackForRoom,
+    /// Nobody ran the model.
+    GaveBackUnused,
+    /// More copies than the target for that model.
+    GaveBackASpareCopy,
+    /// A kind a newer build names.
+    #[serde(other)]
+    Unknown,
+}
+
+impl PartMoveKind {
+    /// Did the part leave the node?
+    pub fn gave_back(self) -> bool {
+        matches!(
+            self,
+            Self::GaveBackOverTheLimit
+                | Self::GaveBackForRoom
+                | Self::GaveBackUnused
+                | Self::GaveBackASpareCopy
+        )
+    }
+}
+
 impl NodeCapability {
+    /// A peer's [`Self::part_moves`] as a reader keeps them: the newest
+    /// [`MOST_PART_MOVES`], none naming an over-long model id.
+    pub fn keep_part_moves_bounded(&mut self) {
+        self.part_moves
+            .retain(|m| m.model_id.len() <= MOST_WORKER_END_MODEL_ID_BYTES);
+        let over = self.part_moves.len().saturating_sub(MOST_PART_MOVES);
+        self.part_moves.drain(..over);
+    }
+
     /// A peer's [`Self::worker_ends`] as a reader keeps them: the newest
     /// [`MOST_WORKER_ENDS`], and none naming a model id longer than
     /// [`MOST_WORKER_END_MODEL_ID_BYTES`] — every list here is one the other
@@ -2586,6 +2668,39 @@ mod version_compat_tests {
             (12..20).collect::<Vec<_>>(),
             "the newest eight, oldest first"
         );
+    }
+
+    /// A capability from before `part_moves` decodes with none and sends no
+    /// field; a kind a newer build names reads as `Unknown`; a reader keeps the
+    /// newest `MOST_PART_MOVES`, none naming an over-long model id.
+    #[test]
+    fn part_moves_decode_on_either_release_and_a_reader_keeps_them_bounded() {
+        let old: NodeCapability = serde_json::from_value(base_fields()).unwrap();
+        assert!(old.part_moves.is_empty());
+        let sent = serde_json::to_value(&old).unwrap();
+        assert!(sent.get("part_moves").is_none(), "no moves, no field");
+        let one = |model: &str, at: i64, how: &str| serde_json::json!({"model_id": model, "part": 3, "at": at, "how": how});
+        let mut many: Vec<serde_json::Value> =
+            (0..40).map(|i| one("m", i, "gave_back_for_room")).collect();
+        many.push(one(
+            &"x".repeat(MOST_WORKER_END_MODEL_ID_BYTES + 1),
+            99,
+            "took_a_hole",
+        ));
+        many.push(one("m", 100, "a_kind_from_a_newer_build"));
+        let mut v = base_fields();
+        v.as_object_mut()
+            .unwrap()
+            .insert("part_moves".into(), serde_json::Value::Array(many));
+        let mut cap: NodeCapability = serde_json::from_value(v).unwrap();
+        cap.keep_part_moves_bounded();
+        let kept: Vec<i64> = cap.part_moves.iter().map(|m| m.at).collect();
+        assert_eq!(kept, (25..40).chain([100]).collect::<Vec<_>>());
+        assert_eq!(cap.part_moves[15].how, PartMoveKind::Unknown);
+        assert!(!PartMoveKind::Unknown.gave_back());
+        let back: NodeCapability =
+            serde_json::from_value(serde_json::to_value(&cap).unwrap()).unwrap();
+        assert_eq!(back.part_moves, cap.part_moves);
     }
 
     /// #540 (2026-12-06): a capability from before `rtt_minima` decodes with

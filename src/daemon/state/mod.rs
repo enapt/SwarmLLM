@@ -1875,6 +1875,7 @@ impl SharedState {
                 shard_download_claims: Arc::new(dashmap::DashSet::new()),
                 parts_promised: Arc::new(dashmap::DashMap::new()),
                 room_lost: Default::default(),
+                part_moves: Default::default(),
                 wishlist: arc_swap::ArcSwap::from_pointee(
                     crate::model::auto_manage::wishlist::Wishlist::default(),
                 ),

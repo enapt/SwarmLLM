@@ -249,7 +249,7 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 
 ## The download pass fetches only what prune would keep
 
-**`AutoShardManager::would_shed_copy` is the one answer to "would prune shed this copy?"** — prune of what it holds, EVERY automatic fetch first (**`fetch_passes_over`**: selection, pending, asks, #533), asked `prune::FETCH_HEADROOM` above the landing pressure (#620; A/B `SWARMLLM_FETCH_HEADROOM=0`), into the least room the disk had at a give-back it forced that day (`FetchInto` REQUIRED, #666; A/B `SWARMLLM_ROOM_LOST_HOLD=0`). Guard `fetch_what_prune_keeps`.
+**`AutoShardManager::would_shed_copy` is the one answer to "would prune shed this copy?"** — prune of what it holds, EVERY automatic fetch (**`fetch_passes_over`**: selection, pending, asks, #533), asked `prune::FETCH_HEADROOM` above the landing pressure (#620; A/B `…_FETCH_HEADROOM=0`), into the least room the disk had that day (`FetchInto` REQUIRED, #666; A/B `…_ROOM_LOST_HOLD=0`), none given back lately (`part_moves`; A/B `…_GAVE_BACK_HOLD=0`). Guard `fetch_what_prune_keeps`.
 
 - `coverage.rs` says which copies matter; prune sheds a HELD one over target by rank (`kept_over_the_target_by_rank`), counting a returning holder after `HOLDER_SETTLES_AFTER` (#660).
 - A room ask takes a copy only through **`prune::not_spare_for_room`** (`copy_floor`, `model_value`, rank); a PLACED copy only for a placed part worth MORE (#534), else steps aside 30 min (`note_placed_room_unmet`); a CARRIER's takes what the advertised room counts (`spare_in_the_advertisement`, #550).

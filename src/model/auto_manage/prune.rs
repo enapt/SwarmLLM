@@ -1598,6 +1598,7 @@ impl AutoShardManager {
             };
             registry.remove_shard_holder(&shard_id, &local_node_id);
             given_back.insert((candidate.model_id.clone(), candidate.shard_index));
+            self.note_part_move(&shard_id, super::part_moves::why_given_back(candidate));
             shared_toward_the_swarm = shared_toward_the_swarm.saturating_sub(1);
             // S5: Stop providing this shard via DHT
             let _ = self
@@ -3373,6 +3374,10 @@ impl AutoShardManager {
     /// `admit(candidate, victim)` says the candidate wins (TinyLFU, Einziger,
     /// Friedman & Manes 2017) — a rejected candidate is dropped, never the
     /// victim.
+    ///
+    /// **And a part this computer gave back lately is not fetched straight
+    /// back** ([`Self::gave_back_lately`]), whatever made the two rules
+    /// disagree that time.
     pub(super) fn fetch_passes_over(
         &self,
         candidate: &super::manager::ShardCandidate,
@@ -3382,11 +3387,12 @@ impl AutoShardManager {
     ) -> bool {
         let for_the_swarm = short_of_the_swarm > 0 && pressure_after <= PRESSURE_URGENT;
         !for_the_swarm
-            && self.would_shed_once_fetched(
-                candidate,
-                (pressure_after + fetch_headroom()).min(1.0),
-                shard_pins,
-            )
+            && (self.gave_back_lately(candidate)
+                || self.would_shed_once_fetched(
+                    candidate,
+                    (pressure_after + fetch_headroom()).min(1.0),
+                    shard_pins,
+                ))
     }
 
     /// Check if we can re-acquire this shard if needed later.

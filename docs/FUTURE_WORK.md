@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #682**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #683**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -1043,6 +1043,20 @@ free above the runtime margin, 5% of the card): at 1 GiB kept a 12 GB card has 4
 measure a long prompt on a part WITH processor layers before moving it. Prior art: llama.cpp keeps measured compute
 buffers plus 1 GiB (`--fit-target`), Ollama ~457 MiB plus overhead, TabbyAPI 96-512 MiB; Windows and WSL spill to
 system memory silently past the end (794 → 61 tok/s).
+
+#### #682 — Parts come and go across the fleet, and two causes are only read in the code
+`P1` · storage · **PARTIAL** — 2026-12-22 · #666, #533, #620, #642
+
+**Now:** on main since 12-22: a part this computer's own rules gave back is not fetched straight back, whichever pair
+of rules disagreed (a day as one more copy; three hours, doubled per give-back, where wanted here), and every peer
+says which parts it took and gave back, and by which rule (`NodeCapability::part_moves`).
+
+**Next:** the first morning after the release: `examples/fleet_report.py` on this node; a part that appears both ways
+names the rule at fault. Two shapes to confirm or drop by it: a fetch that itself carries the disk past prune's 0.95
+line (its size is counted, other fetches in flight may not be), and the origin's retry of a part peers failed to send,
+which weighs the disk as it stands and not the room it kept (`complete_pending_shard_fetches`).
+
+**Keep:** the hold never covers a hole, a part nobody holds, the parts needed to use the swarm, or the owner's models.
 
 #### #550 — A full computer holds the first ten parts of twenty models, and the swarm can run none of them
 `P2` · placement · **BUILT — field check left** — 2026-12-05 · history: `docs/FUTURE_WORK_ARCHIVE.md` § "Entry bodies to 2026-12-21" #550; #618 (the first shape's likely cause); #427, #389 (a)

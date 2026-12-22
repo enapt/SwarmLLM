@@ -524,6 +524,9 @@ fn capability_news(
     if sent.rtt_minima.is_empty() == now.rtt_minima.is_empty() {
         now.rtt_minima = sent.rtt_minima.clone();
     }
+    // Which parts moved is for a person to read, and the parts lists carry
+    // the change itself: the next round takes it along.
+    now.part_moves = sent.part_moves.clone();
     // Free RAM is the host's reading, so it moves with every other program on
     // the machine; on the two-node rig (2026-10-10) it was the only field that
     // republished an idle capability before its heartbeat. Its one reader is `memory_for_model_layers_mb`, which takes it
@@ -1780,6 +1783,13 @@ impl HealthMonitor {
             // How its last model workers ended (#551): stopped here, or died —
             // what no other computer could see. See `NodeCapability::worker_ends`.
             worker_ends: self.shared_state.model_process_pool.recent_worker_ends(),
+            // Which parts its own rules took and gave back in the last day,
+            // and why: `NodeCapability::part_moves`.
+            part_moves: self
+                .shared_state
+                .models
+                .part_moves
+                .published(chrono::Utc::now().timestamp()),
             // Its measured minimum round trip to its nearest peers (#540), so a
             // region can be read from measured pairs. See `NodeCapability::rtt_minima`.
             rtt_minima: self.shared_state.published_rtt_minima(),
@@ -3688,6 +3698,7 @@ pub(crate) mod tests {
             models_served: None,
             resident_layers: Vec::new(),
             worker_ends: Vec::new(),
+            part_moves: Vec::new(),
             rtt_minima: Vec::new(),
             context_ceiling_tokens: Some(8192),
             model_load_ms_per_gib: Some(900),
