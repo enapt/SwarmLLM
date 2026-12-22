@@ -334,6 +334,14 @@ const HEADER_HOLDERS_AWAITED: std::time::Duration = std::time::Duration::from_se
 /// plans ([`SharedState::record_peer_segment_latency`]).
 const PROMPT_COPY_DELAYS_FOR: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// `SWARMLLM_LOADS_TIMED=1` times a prompt pass that loaded its layers as
+/// prompt reading, as before #698 ([`SharedState::layers_were_loaded`]) — an
+/// A/B inside one binary. Read once.
+fn a_load_is_timed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_LOADS_TIMED").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Where the "a remote machine has successfully dialled us" observation is kept
 /// so it survives a restart. See [`SharedState::observed_inbound_connection`]
 /// for why it has to: the fact being recorded is a property of the machine's
@@ -2825,6 +2833,10 @@ impl SharedState {
     /// could believe it off a hidden state. A prompt is PRICED per layer and
     /// token (`ModelSpeed::prompt_ms_per_layer_token`), so a prompt forward
     /// without it prices nothing; `activation_bytes` still sizes the timeout.
+    ///
+    /// `had_its_layers`: were the layers this forward ran loaded there before
+    /// it began ([`Self::layers_were_loaded`]; a decode step's always are)?
+    /// The warm mark is the MODEL's, and a load is of a RANGE (#698).
     #[allow(clippy::too_many_arguments)]
     pub fn record_peer_segment_latency(
         &self,
@@ -2835,6 +2847,7 @@ impl SharedState {
         layers: u32,
         activation_bytes: usize,
         prompt: Option<PromptRead>,
+        had_its_layers: bool,
     ) {
         // Was the model already resident when this segment ran? Read it BEFORE
         // marking it warm below — otherwise every sample looks warm, including
@@ -2858,7 +2871,7 @@ impl SharedState {
                         .unwrap_or(promised_at);
                     started.saturating_duration_since(promised_at) < PROMPT_COPY_DELAYS_FOR
                 });
-        let was_warm = was_warm && !waited_for_a_copy;
+        let was_warm = was_warm && !waited_for_a_copy && (had_its_layers || a_load_is_timed());
         // The model's weight is asked only for its first sample on this peer,
         // and BEFORE the entry is held: `gguf_meta_for` may parse a header off
         // the disk, which must not stall every reader of this map's shard.
@@ -2878,6 +2891,40 @@ impl SharedState {
         // This peer has now demonstrably got the model resident, so the next
         // forward does not need the cold-load allowance.
         self.note_peer_model_resident(node_id, model_id);
+    }
+
+    /// Were layers `range` of `model_id` loaded on `node_id` before a prompt
+    /// pass about to be sent there? Asked BEFORE the pass; one that loads them
+    /// is the load's time, not the prompt's, and prices nothing
+    /// ([`Self::record_peer_segment_latency`]).
+    ///
+    /// Of this computer its process pool knows. A peer is asked for the model
+    /// ([`Self::peer_model_is_warm`]), then for the layers this node's last
+    /// reply ran there ([`Self::ranges_peer_ran`]); with no such reply on
+    /// record, the model's mark answers alone.
+    ///
+    /// The warm mark alone is per model, so a new range loaded beside one that
+    /// ran before was timed as prompt reading: `[0,6)` of a 14B took 1,212 ms
+    /// for 62 tokens here, 1,155 of them its load, and this laptop's card was
+    /// priced at 3.26 ms a layer and token against ~0.1 for the rest of the
+    /// session (2026-12-22, FUTURE_WORK #698).
+    pub fn layers_were_loaded(
+        &self,
+        node_id: &crate::types::NodeId,
+        model_id: &crate::types::ModelId,
+        range: (u32, u32),
+    ) -> bool {
+        if node_id == self.identity.node_id() {
+            return self.model_process_pool.holds_segment(model_id, range);
+        }
+        let kept_for =
+            std::time::Duration::from_secs(crate::inference::pipeline::PEER_MODEL_WARM_TTL_SECS);
+        let ran = self.ranges_peer_ran(node_id, model_id, kept_for);
+        self.peer_model_is_warm(node_id, model_id, kept_for)
+            && (ran.is_empty()
+                || ran
+                    .iter()
+                    .any(|&(from, to)| from <= range.0 && range.1 <= to))
     }
 
     /// `node_id` has just served `model_id` — a timed forward, or a whole
@@ -8850,6 +8897,71 @@ mod live_config_tests {
     /// from its request, so a reload of a hand-edited contribution level or
     /// `[auto_manage] enabled` reached neither (v0.3.259 pre-release review),
     /// and a save turned an anchor's forced-off auto-manage back on.
+    /// A load is of a RANGE, the warm mark of a model (#698): layers 0-6 of a
+    /// 14B, loaded here beside a range that had run before, took 1,212 ms for
+    /// 62 tokens, 1,155 of them the load, and priced this computer's card at
+    /// 3.26 ms a layer and token. Such a pass prices no prompt; the next does.
+    #[test]
+    fn a_pass_that_loaded_its_layers_prices_no_prompt() {
+        use crate::daemon::state::{PromptRead, WorkKind};
+        let node = crate::types::NodeId([7; 32]);
+        let model = crate::types::ModelId("load-test".into());
+        let priced_after = |loaded_before: bool| {
+            let state = test_state();
+            state.note_peer_model_resident(&node, &model);
+            let read = |ms, had_its_layers| {
+                state.record_peer_segment_latency(
+                    &node,
+                    &model,
+                    WorkKind::Prefill,
+                    ms,
+                    6,
+                    337_300,
+                    Some(PromptRead {
+                        positions: 62,
+                        bytes: 337_300,
+                    }),
+                    had_its_layers,
+                );
+                state.observed_prompt_ms_per_layer_token(&node, &model)
+            };
+            (read(1_212, loaded_before), read(40, true))
+        };
+        let (first, _) = priced_after(true);
+        assert!(
+            first.is_some_and(|ms| (ms - 3.258).abs() < 0.01),
+            "control: timed as reading, the load is the price: {first:?}"
+        );
+        let (first, second) = priced_after(false);
+        assert_eq!(first, None, "a load is no measure of reading");
+        assert!(second.is_some_and(|ms| (ms - 0.1075).abs() < 0.001));
+    }
+
+    /// What "loaded there before" means (#698): of a peer, the layers this
+    /// node's last reply ran there, or, with none on record, the model's own
+    /// mark; of this computer, what its process pool holds, whatever the
+    /// marks say.
+    #[test]
+    fn layers_are_loaded_there_only_where_they_ran() {
+        let state = test_state();
+        let peer = crate::types::NodeId([7; 32]);
+        let here = state.identity.node_id().clone();
+        let model = crate::types::ModelId("load-test".into());
+        let loaded =
+            |node: &crate::types::NodeId, range| state.layers_were_loaded(node, &model, range);
+        assert!(!loaded(&peer, (0, 36)), "never served: it loads first");
+        state.note_peer_model_resident(&peer, &model);
+        assert!(loaded(&peer, (6, 48)), "nothing says which layers it holds");
+        state.note_peer_ran(&peer, &model, vec![(0, 36)]);
+        assert!(loaded(&peer, (0, 36)));
+        assert!(loaded(&peer, (1, 20)), "inside what it ran");
+        assert!(!loaded(&peer, (6, 48)), "36-48 are still to load");
+
+        state.note_peer_model_resident(&here, &model);
+        state.note_peer_ran(&here, &model, vec![(0, 48)]);
+        assert!(!loaded(&here, (0, 6)), "no process here holds the model");
+    }
+
     /// The first decode step after a segment promised to copy its prompt behind
     /// its answer (#433) waited for that copy — 200-630 ms against a ~68 ms
     /// step on the rig — so it prices nothing; the steps after it do. A step
@@ -8861,7 +8973,16 @@ mod live_config_tests {
         let node = crate::types::NodeId([7; 32]);
         let model = crate::types::ModelId("copy-test".into());
         let decode = |ms| {
-            state.record_peer_segment_latency(&node, &model, WorkKind::Decode, ms, 10, 8, None)
+            state.record_peer_segment_latency(
+                &node,
+                &model,
+                WorkKind::Decode,
+                ms,
+                10,
+                8,
+                None,
+                true,
+            )
         };
         let figure = || {
             state

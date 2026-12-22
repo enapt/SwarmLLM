@@ -508,6 +508,7 @@ impl super::SharedState {
             segment.layer_end,
             0,
             None,
+            true,
         );
     }
 

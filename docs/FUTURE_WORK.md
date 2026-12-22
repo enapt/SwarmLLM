@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #698**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #700**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -527,6 +527,22 @@ explores the far tail at 8 a round and splits. Tests on the two arms' numbers, t
 (`an_explored_request_is_priced_at_the_tails_optimism_whatever_its_kind`). Since #692-#695 a fresh session keeps its
 split past the first questions, so code is measured early there; this is left for a peer that already holds the model whole.
 Prior art to check first: contextual bandits (one arm's estimate per context), e.g. LinUCB (Li et al. 2010).
+
+#### #699 — A short prompt's fixed cost is charged again for every token of a long one
+`P2` · routing · **OPEN** — 2026-12-22 · history: `~/swarmllm-gate/deep/fr/real_link_n1223v1fix` · related: #698, #287
+
+**Now:** `ModelSpeed::prompt_ms_per_layer_token` is a pass's time over layers × tokens. In `n1223v1fix` this laptop's card
+read 50-60-token prompts over 17-21 layers at 0.04 ms a layer and token right after the warm-up and at 0.23-0.38 in the
+next four, 12-19 s apart: about 45 ms against 230-400 for the same work. One layer alone read 0.76-4.7 (`n1223y1fix`,
+`n1223w2kept`). So most of a short prompt's time does not grow with it; scaled up, a 2,000-token prompt over 20 layers is
+charged ~10 s where the card needs about one. NOT established what the fixed part is: the card's clocks after an idle
+stretch, the drafter reading the same prompt beside it, or the caches being made.
+
+**Next:** Find the fixed part first (`segment_ms` against the worker's `received_to_computed_ms`, a prompt of 60 and of
+1,000 tokens, 2 and 20 s apart). Then fit two terms, as decode does (`decode_fit`), or take samples only above a length
+where the fixed part is small.
+
+**Keep:** A computer that has read only short prompts still needs a price for long ones.
 
 #### #577 — A 70B request fails when its first plan leaves a slice loaded on the computer every later plan needs
 `P1` · split / the models between (70B) · **PARTIAL** — 2026-12-10 (measured); (a) built 2026-12-11 · history: `docs/FUTURE_WORK_ARCHIVE.md` § "Entry bodies to 2026-12-21" #577 · related: #574, #484, #461, #252
@@ -5951,7 +5967,10 @@ retired before the 2026-09-09 index existed. The whole entry as it was written h
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
 **Closed 2026-12-22** (#618, #657, #664, #665, #666, #667, #668, #670, #671, #672, #673, #674, #675, #676, #677, #678,
-#679, #680, #684, #685, #686, #687, #688, #689, #690, #691, #692, #693, #694, #695, #697)
+#679, #680, #684, #685, #686, #687, #688, #689, #690, #691, #692, #693, #694, #695, #697, #698)
+- #698 — Loading a new part of a model was timed as prompt reading, so a computer's own card looked ~20 times too slow for the
+  rest of a session and splits were planned around it — FIXED 2026-12-22: a pass that loaded its layers is no sample
+  (`SharedState::layers_were_loaded`; `docs/invariants/scheduling.md`, warm work only).
 - #697 — After a large file had come and gone on the disk, making room for one model part could cost a computer every spare
   copy it held — FIXED 2026-12-22: a part asks for no room that would go first, and for more than its own size, to a
   shortage that has passed (`StorageReading::owed_to_the_room_lost`; `docs/invariants/memory.md`, room the disk lost).

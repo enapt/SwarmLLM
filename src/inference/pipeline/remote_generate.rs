@@ -882,6 +882,7 @@ fn note_a_whole_reply(
             layers,
             0,
             None,
+            true,
         );
     }
     if let Some(tokens) = prompt_floor_tokens {

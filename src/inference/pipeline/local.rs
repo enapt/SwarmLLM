@@ -1230,7 +1230,7 @@ mod segment_budget_tests {
         model: &ModelId,
         kind: WorkKind,
     ) -> SegmentBudget {
-        state.record_peer_segment_latency(node, model, kind, 1, 1, 8, None);
+        state.record_peer_segment_latency(node, model, kind, 1, 1, 8, None, true);
         SegmentBudget::for_forward(
             state,
             node,
@@ -1635,7 +1635,16 @@ mod segment_budget_tests {
         assert!(first_token_timeout(24, load, MeasuredRead::Unknown) > Duration::from_secs(300));
 
         // Once it has answered a forward of this model, neither path charges it.
-        state.record_peer_segment_latency(&node, &model, WorkKind::Delegated, 2_700, 32, 0, None);
+        state.record_peer_segment_latency(
+            &node,
+            &model,
+            WorkKind::Delegated,
+            2_700,
+            32,
+            0,
+            None,
+            true,
+        );
         assert_eq!(
             LoadAllowance::for_peer(&state, &node, &model).cold_loads(),
             0
@@ -1659,7 +1668,16 @@ mod segment_budget_tests {
         let state = test_state();
         let node = NodeId([7u8; 32]);
         let model = ModelId("qwen3.6-27b-q4-k-m".into());
-        state.record_peer_segment_latency(&node, &model, WorkKind::Delegated, 2_700, 32, 0, None);
+        state.record_peer_segment_latency(
+            &node,
+            &model,
+            WorkKind::Delegated,
+            2_700,
+            32,
+            0,
+            None,
+            true,
+        );
         assert_eq!(
             LoadAllowance::for_peer(&state, &node, &model).cold_loads(),
             0
@@ -1691,7 +1709,16 @@ mod segment_budget_tests {
         );
         assert!(segment.basis().contains("coldload"), "{}", segment.basis());
         std::thread::sleep(Duration::from_millis(2));
-        state.record_peer_segment_latency(&node, &model, WorkKind::Prefill, 9_000, 31, 0, None);
+        state.record_peer_segment_latency(
+            &node,
+            &model,
+            WorkKind::Prefill,
+            9_000,
+            31,
+            0,
+            None,
+            true,
+        );
         assert_eq!(
             LoadAllowance::for_peer(&state, &node, &model).cold_loads(),
             0,
@@ -1722,7 +1749,16 @@ mod segment_budget_tests {
         let plan = vec![seg(&a, (0, 13)), seg(&b, (13, 25)), seg(&a, (25, 32))];
         assert_eq!(LoadAllowance::for_segments(&state, &plan).cold_loads(), 3);
 
-        state.record_peer_segment_latency(&b, &model, WorkKind::Prefill, 5_000, 12, 200_000, None);
+        state.record_peer_segment_latency(
+            &b,
+            &model,
+            WorkKind::Prefill,
+            5_000,
+            12,
+            200_000,
+            None,
+            true,
+        );
         assert_eq!(LoadAllowance::for_segments(&state, &plan).cold_loads(), 2);
 
         let ours = vec![seg(&local, (0, 32))];
@@ -1746,6 +1782,7 @@ mod segment_budget_tests {
             8,
             213_268,
             None,
+            true,
         );
 
         let warm = SegmentBudget::for_forward(
@@ -1786,6 +1823,7 @@ mod segment_budget_tests {
             8,
             213_268,
             None,
+            true,
         );
         let chain = [crate::types::ChainHop {
             node_id: hop.clone(),
@@ -1844,6 +1882,7 @@ mod segment_budget_tests {
             8,
             213_268,
             None,
+            true,
         );
         state.record_peer_segment_latency(
             &fast,
@@ -1853,6 +1892,7 @@ mod segment_budget_tests {
             8,
             213_268,
             None,
+            true,
         );
 
         let mk = |n: &NodeId| {
@@ -1939,6 +1979,7 @@ mod segment_budget_tests {
             8,
             213_268,
             None,
+            true,
         );
 
         let b = SegmentBudget::for_forward(
@@ -1971,7 +2012,16 @@ mod segment_budget_tests {
         // A prefill sample marks the peer warm (so the cold-load allowance does
         // not blur the number) while leaving its decode speed unmeasured, which
         // is what sends the budget to the peer-agnostic fallback.
-        state.record_peer_segment_latency(&node, &model, WorkKind::Prefill, 4_900, 16, 146, None);
+        state.record_peer_segment_latency(
+            &node,
+            &model,
+            WorkKind::Prefill,
+            4_900,
+            16,
+            146,
+            None,
+            true,
+        );
         // The exact shape observed live: one packed token id, 16 layers.
         let (token_bytes, layers) = (8usize, 16u32);
         let mk = |kind| {
@@ -2021,8 +2071,8 @@ mod segment_budget_tests {
         // a cold decode sample is a load time wearing a compute figure's
         // clothes (`PeerSpeed::observe`) — while marking the peer warm, so
         // the second is the one that counts. Exactly production's order.
-        state.record_peer_segment_latency(&node, &model, WorkKind::Decode, 600, 16, 8, None);
-        state.record_peer_segment_latency(&node, &model, WorkKind::Decode, 600, 16, 8, None);
+        state.record_peer_segment_latency(&node, &model, WorkKind::Decode, 600, 16, 8, None, true);
+        state.record_peer_segment_latency(&node, &model, WorkKind::Decode, 600, 16, 8, None, true);
 
         let decode = SegmentBudget::for_forward(
             &state,
@@ -2101,6 +2151,7 @@ mod segment_budget_tests {
             8,
             213_268,
             None,
+            true,
         );
         let slow = SegmentBudget::for_forward(
             &state,
@@ -2124,7 +2175,16 @@ mod segment_budget_tests {
         let state = test_state();
         let node = NodeId([6u8; 32]);
         let model = ModelId("m".into());
-        state.record_peer_segment_latency(&node, &model, WorkKind::Decode, 5, 8, 16_384, None);
+        state.record_peer_segment_latency(
+            &node,
+            &model,
+            WorkKind::Decode,
+            5,
+            8,
+            16_384,
+            None,
+            true,
+        );
 
         let b = SegmentBudget::for_forward(
             &state,

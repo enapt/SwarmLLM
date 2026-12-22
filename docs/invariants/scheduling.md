@@ -6196,6 +6196,20 @@ branch has recorded single-token verifies since gotcha #418. It now records
 ours the same way (single-token rule included), so this node gets real decode
 samples, which outrank the fallback.
 
+**A load is of a RANGE, the warm mark of a model (2026-12-22, FUTURE_WORK #698, `SharedState::layers_were_loaded`; A/B
+`SWARMLLM_LOADS_TIMED=1`).** Once any part of a model had run on a computer, a new range loaded there was timed as prompt
+reading. Seen on the free-planner sessions of that night (`~/swarmllm-gate/deep/fr/real_link_n1223y1fix`, Qwen2.5 14B):
+this laptop took `[0,6)` in 1,212 ms for 62 tokens, 1,155 of them the load, and its card was priced at 3.26 ms a layer and
+token, where warm passes of the same session read ~0.1-0.4. The figure fades by a third a prompt, and only where this
+node's layers are used: seven questions later it stood at 2.5. The planner answered with ONE layer here and 47 on a card
+that takes 43, and an agent's 2,000-token prompt would have been charged ~39 s for six layers here. Now the pass says
+whether its layers were loaded BEFORE it began, a REQUIRED argument of `record_peer_segment_latency`: of this node its
+process pool answers (`holds_segment`), of a peer the layers this node's last reply ran there, beside the model's mark.
+Such a pass still sizes timeouts. All three paths ask: a whole pass here, a peer's (every hop of a chained run), a prompt
+read in pieces. Prior art: Ollama and llama.cpp report load time apart from prompt evaluation; Karn's algorithm (RFC 6298)
+takes no sample from a segment that was sent twice. Tests `a_pass_that_loaded_its_layers_prices_no_prompt`,
+`layers_are_loaded_there_only_where_they_ran`.
+
 Test: `a_cold_prefill_sample_times_a_load_and_does_not_rank` (the live
 numbers; red with the fallback pointed back at the cold-inclusive coefficient),
 beside `a_cold_segment_still_sizes_the_timeout`, which keeps the timeout half.

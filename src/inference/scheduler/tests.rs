@@ -3076,6 +3076,7 @@ fn peer_segment_latency_ema_math() {
         4,
         0,
         None,
+        true,
     );
     let v1 = state
         .observed_latency_ms_per_layer(&node, &speed_test_model())
@@ -3090,6 +3091,7 @@ fn peer_segment_latency_ema_math() {
         4,
         0,
         None,
+        true,
     );
     let v2 = state
         .observed_latency_ms_per_layer(&node, &speed_test_model())
@@ -3104,6 +3106,7 @@ fn peer_segment_latency_ema_math() {
         2,
         0,
         None,
+        true,
     );
     let v3 = state
         .observed_latency_ms_per_layer(&node, &speed_test_model())
@@ -3119,6 +3122,7 @@ fn peer_segment_latency_ema_math() {
         0,
         0,
         None,
+        true,
     );
     let v4 = state
         .observed_latency_ms_per_layer(&node, &speed_test_model())
@@ -3147,6 +3151,7 @@ fn a_peer_measured_on_one_model_is_unmeasured_for_another() {
             4,
             0,
             None,
+            true,
         );
     }
     let other = ModelId("a-much-larger-model".into());
@@ -3182,6 +3187,7 @@ fn merge_peer_segment_latency_zero_trust_is_noop() {
         4,
         0,
         None,
+        true,
     );
     let before = state
         .observed_latency_ms_per_layer(&node, &speed_test_model())
@@ -3240,6 +3246,7 @@ fn merge_peer_segment_latency_trust_weighted_ema() {
         2,
         0,
         None,
+        true,
     );
     let v0 = state
         .observed_latency_ms_per_layer(&node, &speed_test_model())
@@ -3269,6 +3276,7 @@ fn merge_peer_segment_latency_trust_weighted_ema() {
         2,
         0,
         None,
+        true,
     );
     state2.merge_peer_segment_latency(&node, 100.0, None, 0.5);
     let v2 = state2
@@ -3303,6 +3311,7 @@ fn merge_peer_segment_latency_preserves_direct_observations() {
             5,
             0,
             None,
+            true,
         );
     }
     let before = state
@@ -11067,6 +11076,7 @@ fn a_peers_published_timing_reaches_its_candidate_as_a_floor_on_its_price() {
             32,
             0,
             None,
+            true,
         );
     }
     let measured = cand(&c);
@@ -11102,6 +11112,7 @@ fn a_measured_prompt_is_priced_at_the_time_it_took() {
                 positions: tokens,
                 bytes: q8_bytes,
             }),
+            true,
         );
     }
     let scheduler =
@@ -11357,6 +11368,7 @@ fn a_cold_candidate_is_charged_its_own_load_and_a_warm_one_nothing() {
         32,
         0,
         None,
+        true,
     );
     assert_eq!(whole_model_cold_load_ms(&cands(), &b, &local), 0.0);
 

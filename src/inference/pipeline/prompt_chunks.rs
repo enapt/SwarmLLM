@@ -587,6 +587,7 @@ impl PipelineExecutor {
             let final_piece = k + 1 == cuts.len();
             let input_bytes = activations.len();
             let turn = local_turn.lock().await;
+            let had_its_layers = self.had_its_layers(segment);
             let started = Instant::now();
             let result = self
                 .run_local_forward(
@@ -627,7 +628,7 @@ impl PipelineExecutor {
                 },
                 result.activations.len(),
             );
-            self.note_prompt_timed(segment, piece);
+            self.note_prompt_timed(segment, piece, had_its_layers);
             if final_piece {
                 self.note_prompt_blocks_stored(idx, 0, &result);
             }
@@ -686,6 +687,7 @@ impl PipelineExecutor {
         // one before it on the link moves time between two pieces, not out
         // of the pass.
         let mut pass = PassTimed::default();
+        let had_its_layers = self.had_its_layers(segment);
         let mut sent = 0usize;
         let mut answered = 0usize;
         let mut input_open = true;
@@ -815,7 +817,7 @@ impl PipelineExecutor {
         match error {
             Some(e) => Err(e),
             None => {
-                self.note_prompt_timed(segment, pass);
+                self.note_prompt_timed(segment, pass, had_its_layers);
                 Ok(answer)
             }
         }
@@ -991,6 +993,16 @@ impl PipelineExecutor {
         }))
     }
 
+    /// Were `segment`'s layers loaded before the prompt pass about to begin
+    /// (`SharedState::layers_were_loaded`)?
+    pub(super) fn had_its_layers(&self, segment: &PipelineSegment) -> bool {
+        self.shared_state.layers_were_loaded(
+            &segment.node_id,
+            &segment.shard_id.model_id,
+            segment.layer_range,
+        )
+    }
+
     /// Pieces' time, for their segment's prompt PRICE
     /// (`ModelSpeed::prompt_ms_per_layer_token`), recorded as a whole pass's is
     /// (`forward_through_segments_inner`): a local piece by itself, a peer's
@@ -999,7 +1011,10 @@ impl PipelineExecutor {
     /// its input, or for the first segment, which reads ids, the state it
     /// handed on (`PromptRead`). Without it a prompt read in pieces — every
     /// split prompt past ~1,000 tokens — was never priced (2026-11-12).
-    fn note_prompt_timed(&self, segment: &PipelineSegment, timed: PassTimed) {
+    ///
+    /// `had_its_layers`: [`Self::had_its_layers`], asked before the piece, or
+    /// the pass, began.
+    fn note_prompt_timed(&self, segment: &PipelineSegment, timed: PassTimed, had_its_layers: bool) {
         if timed.positions == 0 {
             return;
         }
@@ -1014,6 +1029,7 @@ impl PipelineExecutor {
                 positions: timed.positions,
                 bytes: timed.read_bytes,
             }),
+            had_its_layers,
         );
     }
 }

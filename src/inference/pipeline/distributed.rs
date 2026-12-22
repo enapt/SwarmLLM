@@ -1284,6 +1284,8 @@ impl PipelineExecutor {
             }
 
             // Standard pipeline execution (no TP)
+            // Only a prompt pass loads layers.
+            let had_its_layers = sequence_num != 0 || self.had_its_layers(segment);
             let segment_start = std::time::Instant::now();
             // If this is the local node, process locally — move the activation
             // buffer in instead of cloning. We replace `activations` with
@@ -1352,6 +1354,7 @@ impl PipelineExecutor {
                     input_read.or_else(|| {
                         Self::prompt_read(prompt_width, &[], false, &result.activations, !is_last)
                     }),
+                    had_its_layers,
                 );
                 if is_last {
                     tracing::info!(
@@ -2097,6 +2100,15 @@ impl PipelineExecutor {
                                         &result.activations,
                                         !run_is_last,
                                     ),
+                                    had_its_layers
+                                        && (sequence_num != 0
+                                            || chain.iter().all(|hop| {
+                                                self.shared_state.layers_were_loaded(
+                                                    &hop.node_id,
+                                                    &segment.shard_id.model_id,
+                                                    hop.layer_range,
+                                                )
+                                            })),
                                 );
                             }
                             // Every hop of a run that answered has its layers

@@ -842,6 +842,7 @@ pub(super) async fn forward_verify_through_segments(
                     num_layers,
                     result.activations.len(),
                     None,
+                    true,
                 );
             }
             result
@@ -869,6 +870,7 @@ pub(super) async fn forward_verify_through_segments(
                     segment.layer_range.1 - segment.layer_range.0,
                     result.activations.len(),
                     None,
+                    true,
                 );
             }
             result
