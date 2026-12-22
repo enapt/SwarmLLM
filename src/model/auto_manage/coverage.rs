@@ -177,7 +177,7 @@ impl AutoShardManager {
     /// What `read` takes from the capability `node` advertises — this node's
     /// own last broadcast for itself, so every node judges every machine from
     /// the same figures. `None`: no capability heard from it yet.
-    fn advertised<R>(
+    pub(super) fn advertised<R>(
         &self,
         node: &NodeId,
         read: impl FnOnce(&crate::types::NodeCapability) -> R,
@@ -697,13 +697,19 @@ impl AutoShardManager {
     /// for what people run elsewhere and asked for by nobody in the swarm
     /// yet, was refused 99 MB of room on 54 parts of models nobody used — a
     /// newer popular model could never take an older unused one's place.
+    ///
+    /// A model this computer took an outside run of counts as run outside for as
+    /// long as the run is kept (`outside_runs`, #669): the list it came from
+    /// names three models a size, and on a day without a reading, or one it is
+    /// off the list, the run was worth nothing and any part asking took it.
     pub(super) fn model_value(&self, model_id: &ModelId) -> f64 {
-        let run_outside = self.worth_trying(model_id, || {
-            self.shared_state
-                .model_registry
-                .get_manifest(model_id)
-                .map(|manifest| super::vram::card_weight_bytes(&manifest))
-        }) == Some(true);
+        let run_outside = self.has_an_outside_run(model_id)
+            || self.worth_trying(model_id, || {
+                self.shared_state
+                    .model_registry
+                    .get_manifest(model_id)
+                    .map(|manifest| super::vram::card_weight_bytes(&manifest))
+            }) == Some(true);
         Self::use_value(self.demand_for(model_id), run_outside)
     }
 

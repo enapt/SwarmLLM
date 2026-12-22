@@ -111,14 +111,28 @@ impl AutoShardManager {
         answer
     }
 
-    /// The download pass's own gates on a model it was not asked for, asked of
-    /// a drafter candidate: not a backup copy, a family this build runs, its
-    /// upload settled, not switched off by policy, no part deleted by the
-    /// owner, trusted the way a new model
-    /// must be to be adopted — and a header that can be learned: here already,
-    /// or a HuggingFace source not tried in vain lately
+    /// [`Self::may_adopt_unasked`], and a header that can be learned: here
+    /// already, or a HuggingFace source not tried in vain lately
     /// (`SharedState::ensure_model_geometry`'s cooldown).
     fn may_fetch_as_a_drafter(&self, m: &ModelManifest) -> bool {
+        let state = &self.shared_state;
+        self.may_adopt_unasked(m)
+            && (state.gguf_meta_for(&m.id).is_some()
+                || (state.models.hf_sources.contains_key(&m.id)
+                    && !state
+                        .models
+                        .header_fetch_retry_after
+                        .get(&m.id)
+                        .is_some_and(|until| Instant::now() < *until)))
+    }
+
+    /// The download pass's own gates on a model this computer adopts without
+    /// being asked for it — a drafter (#134), a run of what people run outside
+    /// the swarm (#669): not a backup copy, a family this build runs, its
+    /// upload settled, not switched off by policy, no part deleted by the
+    /// owner, trusted the way a new model must be. Asked before one is NAMED:
+    /// a model the pass then skips would be named and never come.
+    pub(in crate::model::auto_manage) fn may_adopt_unasked(&self, m: &ModelManifest) -> bool {
         let state = &self.shared_state;
         if crate::model::manifest::is_backup_artifact_id(&m.id.0)
             || state.refused_model(&m.id).is_some()
@@ -144,22 +158,11 @@ impl AutoShardManager {
         }) {
             return false;
         }
-        let trusted =
-            state.models.model_trust.get(&m.id).is_some_and(|t| {
-                t.pinned_by_user || t.trust_level >= ModelTrustLevel::DemandVerified
-            });
-        if !trusted {
-            return false;
-        }
-        if state.gguf_meta_for(&m.id).is_some() {
-            return true;
-        }
-        state.models.hf_sources.contains_key(&m.id)
-            && !state
-                .models
-                .header_fetch_retry_after
-                .get(&m.id)
-                .is_some_and(|until| Instant::now() < *until)
+        state
+            .models
+            .model_trust
+            .get(&m.id)
+            .is_some_and(|t| t.pinned_by_user || t.trust_level >= ModelTrustLevel::DemandVerified)
     }
 
     /// The drafters to fetch now, one per want, each with the drafter held

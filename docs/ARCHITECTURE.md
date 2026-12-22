@@ -2014,7 +2014,7 @@ validates the trees in `CRITICAL_TREES` at startup and only reports.
 | peer_exchange | per computer, the whole requests this node ran for it and it saw through for this node (`"tabs"`, the peer list's give and take) |
 | hf_popular | the last reading of what people run outside the swarm (`"snapshot"`, #389 (b)) |
 | model_use | per held model, when this node first held a part and its last request here (#389 (d)) |
-| measured_here | figures this node measured about itself, kept across restarts: its model-load rate (`model_load_ms_per_gib`, `daemon/state/load_rate.rs`) and each model's replica targets of the last 24 h (`replica_targets_seen`, `auto_manage/target_hold.rs`, #286), the disk's room at the give-backs it forced in the last 24 h (`disk_room_lost`, `auto_manage/room_lost.rs`, #666), the demand rates `asked_for` and `demand_for` read, decayed by the time down when read back (`demand_rates`, `auto_manage/demand_kept.rs`, #491), and each model's recent reply lengths and split rounds (`reply_lengths`, `split_rounds`, `daemon/state/recent_by_model.rs`, #3 (g); counts only) |
+| measured_here | figures this node measured about itself, kept across restarts: its model-load rate (`model_load_ms_per_gib`, `daemon/state/load_rate.rs`) and each model's replica targets of the last 24 h (`replica_targets_seen`, `auto_manage/target_hold.rs`, #286), the disk's room at the give-backs it forced in the last 24 h (`disk_room_lost`, `auto_manage/room_lost.rs`, #666), the models its card took a run of for what people run outside the swarm (`outside_runs`, `auto_manage/outside_runs.rs`, #669), the demand rates `asked_for` and `demand_for` read, decayed by the time down when read back (`demand_rates`, `auto_manage/demand_kept.rs`, #491), and each model's recent reply lengths and split rounds (`reply_lengths`, `split_rounds`, `daemon/state/recent_by_model.rs`, #3 (g); counts only) |
 
 ## Auto-Manage Shards
 
@@ -2026,7 +2026,8 @@ The module is split into: `manager.rs` (struct + run loop + housekeeping),
 `vram.rs` (VRAM budget utilities), `coverage.rs` (carrying, below), `target_hold.rs` (the
 highest replica target of the last 24 h, which prune sheds against, #286), `demand_kept.rs`
 (the demand figures across a restart, #491), `room_lost.rs` (the least room the disk had when it
-forced a give-back in the last 24 h, which fetches keep to, #666).
+forced a give-back in the last 24 h, which fetches keep to, #666), `outside_runs.rs` (the models
+people run outside the swarm this computer's card took a run of, one a day, #669).
 
 ### Scoring Formula
 

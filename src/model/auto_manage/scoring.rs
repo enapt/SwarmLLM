@@ -3180,6 +3180,7 @@ mod fetch_what_prune_keeps {
                 model: ModelId("wanted-q4".into()),
                 value: demand,
                 why: RoomFor::Scarce,
+                outside_run: false,
                 noted: std::time::Instant::now(),
             });
         };
@@ -3292,6 +3293,7 @@ mod fetch_what_prune_keeps {
             model: ModelId("wanted-q4".into()),
             value: 1.0,
             why: RoomFor::Hole,
+            outside_run: false,
             noted: std::time::Instant::now(),
         });
         assert!(
@@ -4740,6 +4742,7 @@ mod holes_first {
             model: ModelId(model.into()),
             value: 1.0,
             why,
+            outside_run: false,
             noted: std::time::Instant::now(),
         };
         let now = std::time::Instant::now();

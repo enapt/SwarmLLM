@@ -27,6 +27,10 @@ pub struct PartsKeptReport {
     /// part of a model people ask for more (`prune::spare_for_any_room`) —
     /// the `spare_mb` its capability tells other computers (#400).
     pub spare_bytes: u64,
+    /// Bytes this computer would free for a run of a model people run outside
+    /// the swarm (`prune::room_for_an_outside_run`, #669). Never told to
+    /// another computer: it reads this owner's own use (#389 (a)).
+    pub room_for_an_outside_run: u64,
     pub at: std::time::Instant,
 }
 
@@ -39,8 +43,18 @@ impl PartsKeptReport {
     /// What this computer would give back now, bytes: the last pass's figure
     /// while it is fresh, else nothing.
     pub fn spare_bytes_now(&self) -> u64 {
+        self.while_fresh(self.spare_bytes)
+    }
+
+    /// What this computer would free for a run of a model people run outside
+    /// the swarm, read as [`Self::spare_bytes_now`] is.
+    pub fn room_for_an_outside_run_now(&self) -> u64 {
+        self.while_fresh(self.room_for_an_outside_run)
+    }
+
+    fn while_fresh(&self, bytes: u64) -> u64 {
         if self.at.elapsed() <= Self::SPARE_HOLDS_FOR {
-            self.spare_bytes
+            bytes
         } else {
             0
         }

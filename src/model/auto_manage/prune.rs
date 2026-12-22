@@ -278,6 +278,10 @@ const KEPT_FOR_ITS_REGION: &str = "the last close holder in this region";
 const NEAR_HOLDER_RTT_MS: f32 = 200.0;
 const KEPT_WHOLE_HERE: &str = "this computer holds the whole model, or completes it";
 const KEPT_IN_CARD_RUN: &str = "this copy is in the run of the model this computer's card holds";
+/// A copy of a model this computer's card took a run of for what people run
+/// outside the swarm (`outside_runs`, #669).
+pub(super) const KEPT_IN_AN_OUTSIDE_RUN: &str =
+    "people run this model outside the swarm, and this computer's card holds a run of it";
 /// Why a copy placed here is no spare for another part only placed (#534).
 pub(super) const PLACED_FOR_A_PLACED_ASK: &str =
     "this computer is placed to hold this copy, and the part asking is placed too and its model asked for no more";
@@ -476,9 +480,29 @@ pub(super) struct RoomAsk<'a> {
     /// ([`AutoShardManager::spare_in_the_advertisement`], #550) — never one of
     /// its own model's.
     pub carries: bool,
+    /// The part asking is of a run taken for what people run outside the swarm
+    /// (`outside_runs`, #669), of a model nobody here asks for. It takes a
+    /// cooled model's copy only where that model is worth less, and there the
+    /// copy kept for a card's sake too (#638) — never the one the hash ranks
+    /// first, which every release keeps.
+    pub outside_run: bool,
 }
 
 impl RoomAsk<'static> {
+    /// The room a run of a model people run outside the swarm would ask here
+    /// (#669): placed, and worth what outside popularity alone is worth.
+    fn for_an_outside_run(floor: usize) -> Self {
+        Self {
+            model: None,
+            floor,
+            value: AutoShardManager::use_value(0.0, true),
+            advertised: false,
+            placed: true,
+            carries: false,
+            outside_run: true,
+        }
+    }
+
     /// The room this computer could make for a part of a model asked for more
     /// than any it holds — what it advertises (`NodeCapability::storage`).
     pub(super) fn advertised(floor: usize) -> Self {
@@ -489,6 +513,7 @@ impl RoomAsk<'static> {
             advertised: true,
             placed: false,
             carries: false,
+            outside_run: false,
         }
     }
 }
@@ -1434,7 +1459,10 @@ impl AutoShardManager {
                             &candidate.model_id,
                             &current_holder_ids,
                             &local_node_id,
-                            &self.on_cards(&current_holder_ids),
+                            &self.cards_keeping_a_cooled_copy(
+                                &current_holder_ids,
+                                room_wanted.as_ref().is_some_and(|room| room.outside_run),
+                            ),
                         )
                 }
                 // Past the ceiling: only while this computer is still over it,
@@ -1874,6 +1902,8 @@ impl AutoShardManager {
                     summary: kept.summary(),
                     uses: uses.summary(),
                     spare_bytes: self.spare_for_any_room(disk_pressure, &shard_pins_cached),
+                    room_for_an_outside_run: self
+                        .room_for_an_outside_run(disk_pressure, &shard_pins_cached),
                     at: std::time::Instant::now(),
                 },
             )));
@@ -2228,6 +2258,38 @@ impl AutoShardManager {
         pressure: f64,
         shard_pins: &[crate::types::ShardPin],
     ) -> u64 {
+        self.held_bytes_where(|shard_id, holders| {
+            self.spare_in_the_advertisement(shard_id, holders, pressure, shard_pins)
+        })
+    }
+
+    /// What this computer would free for a run of a model people run outside
+    /// the swarm (`outside_runs`, #669), in bytes: the copies prune would give
+    /// back for such a part ([`RoomAsk::for_an_outside_run`]), less what the
+    /// disk is short of its reserve. Planned by here only — it reads this
+    /// owner's own use.
+    pub(super) fn room_for_an_outside_run(
+        &self,
+        pressure: f64,
+        shard_pins: &[crate::types::ShardPin],
+    ) -> u64 {
+        if !self.takes_outside_runs() {
+            return 0;
+        }
+        let ask =
+            RoomAsk::for_an_outside_run(self.floor_for_room(super::manager::RoomFor::Placed, 0));
+        let spare = self.held_bytes_where(|shard_id, holders| {
+            self.copy_kept_because(shard_id, holders, pressure, shard_pins, Some(&ask))
+                .is_none()
+        });
+        super::StorageReading::now(&self.shared_state)
+            .budget_into(super::FetchInto::RoomKept)
+            .room_a_give_back_makes(spare)
+    }
+
+    /// The bytes of the parts held here that `counts` says yes of, asked with
+    /// each part's live holders. A part a download is writing is not counted.
+    fn held_bytes_where(&self, counts: impl Fn(&ShardId, &[NodeId]) -> bool) -> u64 {
         let local = self.shared_state.identity.node_id().clone();
         let allowed_set = crate::pool::scope::allowed_node_set(&self.shared_state);
         let registry = &self.shared_state.model_registry;
@@ -2242,7 +2304,7 @@ impl AutoShardManager {
             })
             .filter_map(|shard_id| {
                 let holders = self.live_holders_with_us(&shard_id, &allowed_set);
-                self.spare_in_the_advertisement(&shard_id, &holders, pressure, shard_pins)
+                counts(&shard_id, &holders)
                     .then(|| registry.get_manifest(&shard_id.model_id))
                     .flatten()
                     .and_then(|m| {
@@ -2650,7 +2712,13 @@ impl AutoShardManager {
                     card_surplus: false,
                     asked_less: false,
                     past_the_ceiling: Some(super::manager::CopyValue {
-                        use_rank: use_rank(verdict),
+                        // A run taken for what people run outside the swarm
+                        // (#669) goes as a copy on its trial does.
+                        use_rank: if self.has_an_outside_run(&manifest.id) {
+                            use_rank(verdict).max(use_rank(super::unused::Verdict::WorthTrying))
+                        } else {
+                            use_rank(verdict)
+                        },
                         last_copy,
                         no_origin,
                         use_value,
@@ -2826,6 +2894,16 @@ impl AutoShardManager {
                 .contains(local_node_id)
         {
             return Some(KEPT_TO_USE_THE_SWARM);
+        }
+        // A run this computer took for what people run outside the swarm
+        // (#669), before the use rule, which would give it back within days of
+        // the swarm not asking — that is how these models left. A part of a
+        // model of the swarm's own worth more takes it as it takes any cooled
+        // copy; the advertised room does not count it, since it weighs no use.
+        if self.has_an_outside_run(&shard_id.model_id)
+            && !room.is_some_and(|r| r.worth_more_than(self.model_value(&shard_id.model_id)))
+        {
+            return Some(KEPT_IN_AN_OUTSIDE_RUN);
         }
         // A model nobody runs is given back (#389 (d), #452,
         // `unused::unused_verdict`): not run here for the window it was
@@ -3048,6 +3126,23 @@ impl AutoShardManager {
         kept_for_its_copies
     }
 
+    /// The holders whose cards keep a cooled model's copy ahead of the others
+    /// (#638), as room is asked for. For a run nobody asks for (`outside_run`,
+    /// #669) no card counts: the copy the hash ranks first stays, which every
+    /// release keeps. Asked as a copy is chosen AND again as it goes — ranked
+    /// by cards the second time, no such room was ever made.
+    fn cards_keeping_a_cooled_copy(
+        &self,
+        holders: &[NodeId],
+        outside_run: bool,
+    ) -> super::coverage::OnCards {
+        if outside_run {
+            super::coverage::OnCards::default()
+        } else {
+            self.on_cards(holders)
+        }
+    }
+
     /// [`Self::copy_kept_because`] for a copy of a model that has cooled
     /// (`unused::Verdict::Cooled`, 2026-11-15): `None` gives it back. A copy
     /// past the two its part keeps goes (`coverage::keeps_a_cooled_copy`);
@@ -3067,7 +3162,14 @@ impl AutoShardManager {
         if !self.keeps_a_cooled_copy_here(shard_id, holders) {
             return None;
         }
-        if room.is_some_and(|r| r.model != Some(&shard_id.model_id)) {
+        if let Some(room) = room.filter(|r| r.model != Some(&shard_id.model_id)) {
+            // A run nobody asks for (#669) takes the place of a model worth
+            // less, never of another people run as much: a tie keeps what is
+            // here (TinyLFU).
+            if room.outside_run && !room.worth_more_than(self.model_value(&shard_id.model_id)) {
+                return Some(KEPT_AS_A_COOLED_COPY);
+            }
+            let on_cards = self.cards_keeping_a_cooled_copy(holders, room.outside_run);
             // The first of the two stays for the week whatever the room —
             // a model asked for more too (`ASKED_MORE_BY` thins a model,
             // never holes it): both keepers full at once gave the model's
@@ -3078,7 +3180,7 @@ impl AutoShardManager {
                 &shard_id.model_id,
                 holders,
                 self.shared_state.identity.node_id(),
-                &self.on_cards(holders),
+                &on_cards,
             ) {
                 return Some(KEPT_AS_THE_FIRST_COOLED_COPY);
             }
@@ -4704,6 +4806,7 @@ mod room_all_or_nothing_tests {
             advertised: false,
             placed: false,
             carries: false,
+            outside_run: false,
         };
         assert!(asking(3.0).worth_more_than(2.0));
         assert!(

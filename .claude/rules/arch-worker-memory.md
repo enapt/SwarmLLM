@@ -15,7 +15,7 @@ paths:
 
 # Worker memory: graphics, RAM and the KV cache
 
-Heading = rule, text = what to do; read the linked section before changing it.
+Heading = rule; read the linked section before changing it.
 
 ## What a task took, a task gives back by being dropped — an abort is not a return
 
@@ -251,7 +251,7 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 
 **`AutoShardManager::would_shed_copy` is the one answer to "would prune shed this copy?"** — prune of what it holds, EVERY automatic fetch first (**`fetch_passes_over`**: selection, pending, asks, #533), asked `prune::FETCH_HEADROOM` above the landing pressure (#620; A/B `SWARMLLM_FETCH_HEADROOM=0`), into the least room the disk had at a give-back it forced that day (`FetchInto` REQUIRED, #666; A/B `SWARMLLM_ROOM_LOST_HOLD=0`). Guard `fetch_what_prune_keeps`.
 
-- Which copies matter: `coverage.rs`, both passes; prune sheds a HELD copy over target by rank (`kept_over_the_target_by_rank`), counting a returning holder after `HOLDER_SETTLES_AFTER` (#660).
+- `coverage.rs` says which copies matter; prune sheds a HELD one over target by rank (`kept_over_the_target_by_rank`), counting a returning holder after `HOLDER_SETTLES_AFTER` (#660).
 - A room ask takes a copy only through **`prune::not_spare_for_room`** (`copy_floor`, `model_value`, rank); a PLACED copy only for a placed part worth MORE (#534), else steps aside 30 min (`note_placed_room_unmet`); a CARRIER's takes what the advertised room counts (`spare_in_the_advertisement`, #550).
 - **The limit is a ceiling** (`copies_past_the_ceiling`): all but the owner's choices and work in hand go, least used first (`ceiling_order`); a part's last copy (`keeps_the_parts_last_copy`) last, never if no origin or for the reserve.
 - `room_to_fetch_bytes` is the ONE disk reading a part is planned by (never `disk_available_mb`); `NodeCapability::storage` is built ONLY by `auto_manage::storage_room`.
@@ -262,8 +262,8 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 - `SharedState::metered_hold` before each auto download (`every_automatic_download_asks_whether_the_connection_is_metered`).
 - Carrying (#231), card ranges, near chains count a machine by max(loaded layers, PUBLISHED room) (**`carry_layers`**); a carrier takes only parts raising the flow; a roomless SOLE holder keeps (`seeds_a_part`). A/B `…_CARRY_BY_ROOM=0`, `…_BY_GAIN=0`, `…_TAKES_PROMISED=0`.
 - A near chain's processor layers stand only through **`near_processors_weighed`** (#560, #667); layers outside it go back after the conversation gap (`loaded_outside_near_segment`; never a far chain's, #671), later per undone give-back (`OffSegmentRelease::after`). A/B `SWARMLLM_NEAR_CHAIN=0`, `…_NEAR_VS_FAR=0`, `…_OFF_SEGMENT_HOLD=fixed`. → `docs/invariants/memory.md` § Nearby machines
-- Card ranges plan a model the cards should split (**`wanted_on_cards`**); an unasked one only into FREE room (`RoomTaken`, #537). A run is sized by **`NodeCapability::card_budget_mb`**, its own processor carrying what no card holds beside it (`processor_tails`, #637); processor runs (#532) follow (`trimmed_to_what_it_lifts`); the end weighs its head (#657). A/B `SWARMLLM_CARD_RANGES=0`, `…_FOR=asked`, `…_PROCESSOR_RUNS=0`, `…_CARD_END_WEIGHED=0`, `…_CARD_TAILS=0`.
-- **The owner's own download comes first**: while one runs (`scoring::owners_downloads`, ≤3 h), `gather_candidates`' `owner_first` fetches only what using the swarm needs.
+- Card ranges plan a model the cards should split (**`wanted_on_cards`**); an unasked one only into FREE room (`RoomTaken`, #537) — but ONE a day people run outside, past the use rule (`outside_runs`, #669; A/B `…_OUTSIDE_RUNS=0`). A run is sized by **`NodeCapability::card_budget_mb`**, its own processor carrying what no card holds beside it (`processor_tails`, #637); processor runs (#532) follow (`trimmed_to_what_it_lifts`); the end weighs its head (#657). A/B `SWARMLLM_CARD_RANGES=0`, `…_FOR=asked`, `…_PROCESSOR_RUNS=0`, `…_CARD_END_WEIGHED=0`, `…_CARD_TAILS=0`.
+- **The owner's own download comes first** (`scoring::owners_downloads`, ≤3 h; `owner_first`).
 
 → `docs/invariants/memory.md` § "`AutoShardManager::would_shed_copy` is the ONE answer"
 

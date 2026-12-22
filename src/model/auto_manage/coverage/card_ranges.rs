@@ -146,6 +146,19 @@ fn run_lease(
     }
 }
 
+/// Whether a computed plan is the one the machines are held to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Planning {
+    /// The model's plan: a machine named a run it lacks parts of holds a lease
+    /// on it ([`run_lease`]), and the leases of machines not named go.
+    ForReal,
+    /// What a plan WOULD be: no lease is asked, written or let go. Asked of a
+    /// model with a plan of its own, a trial that wrote cleared the real plan's
+    /// leases on every pass, so a card that never fetched its run was never
+    /// passed over (review of #669, 2026-12-22).
+    OnTrial,
+}
+
 /// What the card ranges remember between passes. Each entry is a DEADLINE.
 #[derive(Default)]
 pub(in crate::model::auto_manage) struct CardRangeBook {
@@ -226,6 +239,21 @@ impl CardRanges {
             .collect::<Vec<_>>()
             .join(" ")
     }
+}
+
+/// Why the swarm's cards should split a model ([`AutoShardManager::why_on_cards`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnCardsFor {
+    /// Somebody asks for it now ([`AutoShardManager::asked_for`]).
+    Asked,
+    /// This computer took a run of it for what people run outside the swarm
+    /// (`outside_runs`, #669): planned for this card alone — nothing says
+    /// another computer would fetch or keep a run of it — into the room prune
+    /// would make for such a run, and with no tail on the processor.
+    AnOutsideRun,
+    /// The swarm served it lately, or people run it outside and the swarm has
+    /// not tried it (`unused::kept_on_the_cards`).
+    ItsUse,
 }
 
 /// What a copy of a part is to the card ranges ([`AutoShardManager::card_range_copy`]).
@@ -922,15 +950,25 @@ impl AutoShardManager {
     /// the square root of the request rate search best — not taken: the
     /// replica target stays `shed_target_replicas`.
     pub(in crate::model::auto_manage) fn wanted_on_cards(&self, manifest: &ModelManifest) -> bool {
+        self.why_on_cards(manifest).is_some()
+    }
+
+    /// [`Self::wanted_on_cards`], and why. A run this computer took for what
+    /// people run outside the swarm (#669) is planned as one also where the
+    /// swarm served the model lately: its room is what prune makes for it.
+    fn why_on_cards(&self, manifest: &ModelManifest) -> Option<OnCardsFor> {
         use super::super::unused::Verdict;
         if self.asked_for(&manifest.id) {
-            return true;
+            return Some(OnCardsFor::Asked);
         }
         if !card_ranges_by_use_on() {
-            return false;
+            return None;
+        }
+        if self.has_an_outside_run(&manifest.id) {
+            return Some(OnCardsFor::AnOutsideRun);
         }
         let now = chrono::Utc::now().timestamp();
-        super::super::unused::kept_on_the_cards(
+        let by_its_use = super::super::unused::kept_on_the_cards(
             || {
                 self.worth_trying(&manifest.id, || {
                     Some(super::super::vram::card_weight_bytes(manifest))
@@ -945,7 +983,8 @@ impl AutoShardManager {
             && matches!(
                 self.unused_verdict(&manifest.id, self.disk_pressure()),
                 Verdict::Unused | Verdict::Cooled
-            ))
+            ));
+        by_its_use.then_some(OnCardsFor::ItsUse)
     }
 
     /// Learn the header of each model the cards should split
@@ -1029,6 +1068,45 @@ impl AutoShardManager {
         plan
     }
 
+    /// Forget `model`'s computed plan: what it was made for has changed.
+    pub(in crate::model::auto_manage) fn forget_the_card_plan_of(&self, model: &ModelId) {
+        self.card_range_book.plans.remove(model);
+    }
+
+    /// The run of `manifest` this computer's card would be planned for what
+    /// people run outside the swarm ([`OnCardsFor::AnOutsideRun`]), whether or
+    /// not it took one yet, and the parts it reads.
+    pub(in crate::model::auto_manage) fn outside_run_planned_here(
+        &self,
+        manifest: &ModelManifest,
+    ) -> Option<((u32, u32), Vec<u32>)> {
+        let run = self
+            .plan_card_ranges(manifest, OnCardsFor::AnOutsideRun, Planning::OnTrial)?
+            .run_of(self.shared_state.identity.node_id())?;
+        Some((run, parts_touching(manifest, run)))
+    }
+
+    /// The machines holding a lease on a run of `model`, or on a tail of it.
+    #[cfg(test)]
+    pub(in crate::model::auto_manage) fn card_leases_of(&self, model: &ModelId) -> Vec<NodeId> {
+        let book = &self.card_range_book;
+        book.leases
+            .iter()
+            .chain(book.tail_leases.iter())
+            .filter(|l| &l.key().0 == model)
+            .map(|l| l.key().1.clone())
+            .collect()
+    }
+
+    /// Give `node` a lease on a run of `model`, as a real plan does.
+    #[cfg(test)]
+    pub(in crate::model::auto_manage) fn lease_a_card_run(&self, model: &ModelId, node: &NodeId) {
+        let lapses = Instant::now() + CARRIER_PATIENCE;
+        self.card_range_book
+            .leases
+            .insert((model.clone(), node.clone()), (lapses, 0));
+    }
+
     /// Forget every computed plan, as a minute passing would.
     #[cfg(test)]
     pub(in crate::model::auto_manage) fn forget_card_ranges(&self) {
@@ -1043,12 +1121,23 @@ impl AutoShardManager {
     /// (`features::PROCESSOR_RUNS`, #532) are planned beside the cards, for
     /// what the cards leave short; a fleet with no card plans nothing here.
     fn compute_card_ranges(&self, manifest: &ModelManifest) -> Option<CardRanges> {
+        if manifest.num_layers == 0 || card_ranges_switched_off() {
+            return None;
+        }
+        self.plan_card_ranges(manifest, self.why_on_cards(manifest)?, Planning::ForReal)
+    }
+
+    /// [`Self::compute_card_ranges`] for a model the cards split because of
+    /// `why`.
+    fn plan_card_ranges(
+        &self,
+        manifest: &ModelManifest,
+        why: OnCardsFor,
+        planning: Planning,
+    ) -> Option<CardRanges> {
+        let for_real = planning == Planning::ForReal;
         let layers = manifest.num_layers;
-        if layers == 0
-            || card_ranges_switched_off()
-            || !self.wanted_on_cards(manifest)
-            || self.chain_planned_for(manifest)
-        {
+        if self.chain_planned_for(manifest) {
             return None;
         }
         let curve = self.carry_curve(&manifest.id)?;
@@ -1094,17 +1183,17 @@ impl AutoShardManager {
         // model alone keeps no run of it, and counting it as the keeper would
         // let both give a copy back. And its run takes only free room: prune
         // gives no placed copy or model held whole for it (#537).
-        let (follows_bit, taking) = if self.asked_for(&manifest.id) {
-            (
+        let (follows_bit, taking) = match why {
+            OnCardsFor::Asked => (
                 swarmllm_types::node::features::CARD_RANGES,
                 RoomTaken::FreeAndGivenBack,
-            )
-        } else {
-            (
+            ),
+            OnCardsFor::ItsUse | OnCardsFor::AnOutsideRun => (
                 swarmllm_types::node::features::CARD_RANGES_BY_USE,
                 RoomTaken::FreeOnly,
-            )
+            ),
         };
+        let outside_run = why == OnCardsFor::AnOutsideRun;
         let mut cards = Vec::new();
         for node in self.machines_in_scope() {
             if self.passed_over_for_card_range(&manifest.id, &node) {
@@ -1153,12 +1242,14 @@ impl AutoShardManager {
                 .zip(&fetching_here)
                 .map(|(&h, &f)| h || f)
                 .collect();
-            let follows = node == local || state.peer_advertises_feature(&node, follows_bit);
+            let follows = node == local
+                || (!outside_run && state.peer_advertises_feature(&node, follows_bit));
             // Only a processor whose speed the machine states: an unstated one
             // is priced at the routers' guess, and a machine with a card states
             // none where its models may not run beside the card (review
             // 2026-12-21).
             let tail = if processor
+                || outside_run
                 || !card_tails_on()
                 || !devices.processor_stated
                 || self.tail_passed_over(&manifest.id, &node)
@@ -1173,10 +1264,12 @@ impl AutoShardManager {
             cards.push(Card {
                 held,
                 fetching: fetching_here,
-                disk_bytes: if follows {
-                    self.room_to_fetch_bytes(&node, taking)
-                } else {
+                disk_bytes: if !follows {
                     0
+                } else if outside_run {
+                    self.room_an_outside_run_may_fill(&manifest.id)
+                } else {
+                    self.room_to_fetch_bytes(&node, taking)
                 },
                 rank: rendezvous(&manifest.id, &node),
                 before: before.as_ref().and_then(|p| p.window_of(&node)),
@@ -1218,8 +1311,15 @@ impl AutoShardManager {
                     return None;
                 }
                 named.insert(card.node.clone());
-                (!self.planned_card_keeps_its_place(&manifest.id, card, &parts, (x, e), layers))
-                    .then_some(i)
+                (for_real
+                    && !self.planned_card_keeps_its_place(
+                        &manifest.id,
+                        card,
+                        &parts,
+                        (x, e),
+                        layers,
+                    ))
+                .then_some(i)
             });
             if let Some(i) = stalled {
                 cards.remove(i);
@@ -1237,7 +1337,8 @@ impl AutoShardManager {
                     return None;
                 }
                 tails_named.insert(card.node.clone());
-                (!self.tail_keeps_its_place(&manifest.id, card, &parts, p, layers)).then_some(i)
+                (for_real && !self.tail_keeps_its_place(&manifest.id, card, &parts, p, layers))
+                    .then_some(i)
             });
             if let Some(i) = tail_stalled {
                 cards[i].tail = 0;
@@ -1247,9 +1348,11 @@ impl AutoShardManager {
             // (`find_map` stops at the first lapse): let go of the others'
             // leases here, as the runs' are below, never a later tail's while
             // it still fetches (pre-release review, 2026-12-21).
-            self.card_range_book
-                .tail_leases
-                .retain(|(model, node), _| model != &manifest.id || tails_named.contains(node));
+            if for_real {
+                self.card_range_book
+                    .tail_leases
+                    .retain(|(model, node), _| model != &manifest.id || tails_named.contains(node));
+            }
             // The guard above asks of the cards WEIGHED; a card weighed but
             // planned no run — no room on its disk, automatic downloads off,
             // or the one card removed as stalled just now — leads nothing,
@@ -1268,9 +1371,11 @@ impl AutoShardManager {
                 }
                 continue;
             }
-            self.card_range_book
-                .leases
-                .retain(|(model, node), _| model != &manifest.id || named.contains(node));
+            if for_real {
+                self.card_range_book
+                    .leases
+                    .retain(|(model, node), _| model != &manifest.id || named.contains(node));
+            }
             // The fewest CARDS on any layer: a processor run is a fallback,
             // never a card's copy.
             let mut coverage = vec![0u32; layers as usize];
@@ -2800,6 +2905,7 @@ mod manager_tests {
                 advertised: false,
                 placed,
                 carries: false,
+                outside_run: false,
             };
             f.manager.not_spare_for_room(&f.part(index), &holders, &ask)
         };
@@ -2829,6 +2935,7 @@ mod manager_tests {
                     advertised: false,
                     placed: true,
                     carries: false,
+                    outside_run: false,
                 }
             ),
             Some(PLACED_FOR_A_PLACED_ASK),
@@ -2866,6 +2973,7 @@ mod manager_tests {
                 advertised: false,
                 placed: true,
                 carries,
+                outside_run: false,
             }
         }
         let kept = |model: &ModelId, carries: bool| {

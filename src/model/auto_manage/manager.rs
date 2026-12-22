@@ -420,6 +420,11 @@ pub struct AutoShardManager {
     /// only by `select_within_budget`, for a part
     /// `repairs_a_hole_in_a_popular_model` names.
     pub(super) hole_repairs: std::sync::Mutex<super::coverage::HoleRepairs>,
+    /// The models this computer's card took a run of for what people run
+    /// outside the swarm, kept across restarts (`outside_runs`, #669).
+    pub(super) outside_runs: super::outside_runs::OutsideRuns,
+    /// When the log last said no such run finds room here.
+    pub(super) last_outside_run_report: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 /// Why a part may ask a node with no storage left to give back a spare copy
@@ -492,6 +497,9 @@ pub(super) struct RoomWanted {
     /// (`prune::RoomAsk`).
     pub value: f64,
     pub why: RoomFor,
+    /// It is a part of a run taken for what people run outside the swarm
+    /// (`outside_runs`, #669): `prune::RoomAsk::outside_run`.
+    pub outside_run: bool,
     pub noted: std::time::Instant,
 }
 
@@ -505,6 +513,7 @@ impl RoomWanted {
             advertised: false,
             placed: self.why.is_placed(),
             carries: self.why == RoomFor::Carried,
+            outside_run: self.outside_run,
         }
     }
 }
@@ -666,6 +675,8 @@ impl AutoShardManager {
         // The room the disk last lost, so the restart every release brings is
         // not followed by fetching back what the disk took (#666).
         shared_state.models.room_lost.restore(&shared_state.db);
+        let outside_runs = super::outside_runs::OutsideRuns::default();
+        outside_runs.restore(&shared_state.db);
         // The demand an earlier run measured, so a restart does not end the
         // repairs and keeps it had asked for (#491).
         if super::demand_kept::restores() {
@@ -701,6 +712,8 @@ impl AutoShardManager {
             swarm_card_mb: std::sync::atomic::AtomicU64::new(0),
             card_pool_peak: std::sync::Mutex::new(None),
             hole_repairs: Default::default(),
+            outside_runs,
+            last_outside_run_report: std::sync::Mutex::new(None),
             born: std::time::Instant::now(),
         }
     }
@@ -716,6 +729,8 @@ impl AutoShardManager {
                 model: part.model_id.clone(),
                 value: self.model_value(&part.model_id),
                 why,
+                outside_run: why == RoomFor::Placed
+                    && self.asks_room_for_an_outside_run(&part.model_id),
                 noted: std::time::Instant::now(),
             })
         });
@@ -1702,6 +1717,9 @@ impl AutoShardManager {
         // storage check: a full node plans its part of a chain too, and asks
         // prune for room for it (#371) — it skipped this, so it never knew.
         self.learn_headers_near_chains_need().await;
+        // A model people run outside the swarm may get a run on this card
+        // before anybody asks (#669) — a full node's too, for the same reason.
+        self.choose_an_outside_run().await;
 
         if budget == 0 {
             const MB: u64 = 1024 * 1024;
@@ -3556,6 +3574,7 @@ mod room_wanted {
                 model: newcomer,
                 value,
                 why: RoomFor::Scarce,
+                outside_run: false,
                 noted: std::time::Instant::now(),
             });
             shape.manager.evaluate_and_prune().await;
@@ -3623,6 +3642,7 @@ mod room_wanted {
             model: ModelId("wanted".into()),
             value: 1.0,
             why: RoomFor::Scarce,
+            outside_run: false,
             noted: std::time::Instant::now(),
         });
         manager.evaluate_and_prune().await;

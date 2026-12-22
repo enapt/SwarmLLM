@@ -63,7 +63,8 @@ entry closes on a confirming read; a closed one (#644, #647, #652) is reopened o
 2. **#428 → #437, #436, #435** — a block drafter at the split's far end, 4-5 tokens a round trip on every popular
    model: stage 2's all-card chain once the US card is not held for heat.
 3. **#669** — two of the most-run models between (Gemma 4 26B, gpt-oss-20b) are refused or run at 2-3 tok/s while the
-   largest card's disk keeps ~40 GB of models nobody asks for. Design chosen 12-22: free the room, then plan.
+   largest card's disk keeps ~40 GB of models nobody asks for. Built 12-22: a card takes a run of one such model a day.
+   Read it on the fleet after the release.
 4. **#637** — holdings fragment across far machines: premise read 12-21 (the 35B at 0.65 tok/s over four machines,
    AU's 47 GB unplanned); a card machine's processor now carries the layers no card holds beside its run (v0.3.357):
    field read after the release. The cluster count stays open.
@@ -2949,54 +2950,21 @@ computer holding only a middle part of Gemma 4 12B downloads and keeps 826 MB it
 `rope_factors_for_a_load`; a head no held part needs is given back. Measure first how many holders of a last part lack it.
 
 #### #669 — A full disk keeps models nobody asks for, and popular ones it gave back never return until someone is refused
-`P1` · placement / the models between · **OPEN** (design chosen) — 2026-12-22 · found by #427's tier read; related: #668, #537, #638, #637
+`P1` · placement / the models between · **PARTIAL** (built 2026-12-22; residual: read it on the fleet) — 2026-12-22 · found by #427's tier read; related: #668, #537, #638, #637
 
-**Seen 12-22 04:55Z** (this node's `/api/admin/models` and `/api/admin/peers`): Australia, the swarm's largest card, holds
-144.5 GB, all its disk allows. About 40 GB of it is models no computer asked for in days, most with two or three complete
-copies: Qwen3-30B-A3B's Q2_K build beside its Q4_K_M (11.3 GB, last served 12-12), Qwen2.5 14B (9.0, 12-19), GLM-4 9B
-(6.2, 12-12), Llama 3.1 8B (4.9, 12-14), Qwen2.5-Coder 7B (4.7, never), Mistral 7B (4.4, 12-13). Of Gemma 4 26B-A4B it
-holds 6 parts of 30 and of gpt-oss-20b 3 of 21, both named by the day's reading of what people run (`HfWatcher: what
-people run, read`). Asked, they were refused and ran at 2-3 tok/s on processors; Gemma ran at 45-51 tok/s there on 12-06.
+**Built**: a computer with a card takes a run of ONE model a day that people run outside the swarm, before anybody asks,
+into free room and the room of models worth less, and keeps it while people run it (`auto_manage/outside_runs.rs`) →
+`docs/invariants/memory.md` § "One model people run outside the swarm gets a card run before anybody asks".
 
-**Why.** `wanted_on_cards` plans an unasked model's card run only while it is served within the quiet window or "worth
-trying" — popular outside and NOT YET TRIED by the swarm. Tried once and quiet for a day, it is cooled for good. A cooled
-model keeps two copies wherever they are, popular or not, so the disk stays with whatever was there; and an unasked run
-takes FREE room alone (`RoomTaken::FreeOnly`, #537), which a full disk never has. `model_value` already ranks the two
-(outside popularity counts 1, the seven above 0), but only an ASKED model's room ask reads it.
-
-**Design chosen 2026-12-22** (design debate: Fable and Opus drafts, one critique, Opus judge; its line references are
-hypotheses until read): **free the room first, then plan; no wire change.**
-- *Who takes what*: a card computer, for its OWN planned run of a model worth 1 (`model_value`), from its own copies
-  worth 0 — never an owner's choice, a loaded or used model. The victim must stand complete on another settled computer
-  **that can run it** and have an origin. For this ask alone #638's cards-first keep (`keeps_the_first_cooled_copy`) steps
-  aside; the hash-first keep stays, which every release honours, so two versions never both let go.
-- *Advertising*: nothing new. The full computer plans as if its takeable room were free; if that gives it a run it frees
-  the run's whole shortfall or nothing, and its ordinary `free_mb` rises for every planner to read (#537 avoided).
-- *Churn*: one run a computer a day, kept across restarts; a tie keeps the incumbent; the outside list with hysteresis
-  (in on 3 of 7 days, out after 7 absent). A second, lower build of a model complete elsewhere in a better one goes first.
-- *First step*: "run outside, and the cards could run it" passes `kept_on_the_cards`, the veto in `wanted_on_cards` and
-  prune's refusal to fetch a cooled part, for parts inside the planned run; the run outlives the 7-day judgement; the
-  swap. A/B `SWARMLLM_OUTSIDE_RUNS=0|log`, shipped in `log` first (planned run, victims, bytes, the rule keeping each
-  refused copy): whether Australia's quiet models are takeable at all is not known here — its owner may have chosen them,
-  and copies last served 12-12 to 12-14 are past the 7 days, so some rule keeps them.
-- *Read in the code 12-22 (plan, before any of it is built)*: the freed room must be charged as HELD, not shown as
-  `free_mb` — peers would plan this computer runs, ring places and carrying it would refuse; every peer counts as not
-  following such a run (both releases refuse them) unless it already holds it; the keep must come before the use rule at
-  any pressure (a card run is kept only below 0.95, and a fetch must land under 0.93); a pass with `budget == 0` returns
-  before it learns headers or selects; the outside list keeps only its latest reading, so "3 of 7 days" needs a history
-  first. Commits: (1) history, switch, dry plan and the `log` line; (2) `on` into free room; (3) the hold; (4) the swap.
-- *Also its job (from #668)*: a popular model a few GB short of running anywhere, before somebody is refused it — a carrier
-  elected for that fetches nothing today, because the use rule refuses a cooled model's parts (`copy_kept_for_its_own_reading`).
-- *Tests*: a tried popular model is planned, fetched and kept past 7 days; a swap frees the whole shortfall or nothing;
-  the hash-first copy never goes, in any mix of releases; a full disk with nothing takeable plans nothing; a restart does
-  not reopen the day.
-- *Expected* (ESTIMATE): Gemma's run 11-30 lacks 7-10 GB, one victim's worth; from refused to ~14-16 tok/s on code and
-  8-9 on prose over two cards, by the 35B's measured split (13.8-16.2 / 7.8-9.0 at 126 ms): availability, not yet the
-  20-30 bar. gpt-oss needs a second swap and has no pinned drafter.
-- *Not built*: a second advertised figure (it reads what this owner runs, #389 (a)), whole-model restores, eviction to no
-  holder, a global rebalancer.
-- *Risks*: the freed room taken by the owner's other programs mid-swap (#666 holds the line); two full cards swapping for
-  overlapping runs at once.
+**Residual**:
+- *Read it on the fleet* after the big Australian card's first day on a release carrying it: its advertised holdings
+  (`/api/admin/peers`: limit 144,816 MB, held 144,782 on 12-22) and its parts of Gemma 4 26B (6 of 30) and gpt-oss-20b (3
+  of 21). No change means no copy there was takeable — its owner may have chosen those models — and its log cannot reach
+  us: the reason would have to travel in a report the owner sends.
+- *Speed once it runs* (ESTIMATE): 14-16 tok/s on code, 8-9 on prose over two cards by the 35B's measured split
+  (13.8-16.2 / 7.8-9.0 at 126 ms). Availability, not yet the 20-30 bar; gpt-oss needs a second day and has no pinned drafter.
+- *Not built*: a second advertised figure (it reads what this owner runs, #389 (a)), giving a lower build of a model back
+  because a better one stands complete elsewhere, whole-model restores, a global rebalancer.
 
 #### #479 — A model refused as too big for the swarm a minute before it ran
 `P2` · inference-routing · **PARTIAL** (the advice fixed 2026-11-18; residual: wait for the room and plan again) — 2026-11-18 · history: #427 (measured), #447, #218

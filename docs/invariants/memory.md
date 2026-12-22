@@ -1497,6 +1497,45 @@ What a change must keep: no fetch is judged at the exact pressure prune judges b
 `card_ranges::manager_tests::a_run_part_is_fetched_only_a_band_below_where_prune_lets_it_go` (red with
 `SWARMLLM_FETCH_HEADROOM=0`, the A/B).
 
+### One model people run outside the swarm gets a card run before anybody asks (2026-12-22, FUTURE_WORK #669)
+
+**Seen**: the swarm's largest card held 144.5 GB, all its disk allowed, about 40 GB of it models no computer had
+asked for in days, beside 6 of Gemma 4 26B's 30 parts and 3 of gpt-oss-20b's 21 — both named by the day's reading of
+what people run. Asked, the first was refused three times of three and the second ran at 2-3 tok/s on processors;
+sixteen days before, that card had answered the first at 45-51. Three rules kept it so: a model the swarm tried and
+nobody ran for a day is never planned again (`unused::kept_on_the_cards`); an unasked plan takes free room alone
+(#537), which a full disk never has; and the use rule gives such a model's parts back.
+
+**The rule** (`auto_manage::outside_runs`): a computer with a card takes ONE such model a day
+(`choose_an_outside_run`, once a download pass, a full disk's too): people run it outside, the swarm's cards could,
+nobody asks for it now, no chain is planned for it, an origin has it, and part of it is on no card. First one no
+computer can run, then the least missing. It must yield a run of a quarter of the model or more. `why_on_cards`
+answers WHY a model is planned, and for this reason (`OnCardsFor::AnOutsideRun`) the plan is this card's alone, with no
+processor tail, into the free room plus what prune's last pass said it would give back for such a run
+(`PartsKeptReport::room_for_an_outside_run`; computed in prune, never in the planner: prune's keep rules ask the
+planner, so it would call itself). The parts come through the ordinary room ask, one a pass
+(`RoomFor::Placed`), with `RoomAsk::outside_run` set.
+
+**What a change must keep**:
+- *The victim is worth less, and a tie keeps the incumbent* (`worth_more_than(model_value)`): two popular models never
+  take each other's place.
+- *The copy the hash ranks first never goes*: every release keeps that one, so two computers of different releases never
+  both let go of a part's last two. For this ask alone the cards-first keep (#638) steps aside.
+- *Only the newest run may take given-back room*; older ones keep what they hold and fill free room. Six runs planned
+  into the same room lapsed together (#537).
+- *Peers are counted at what they HOLD*, never at what they might fetch: nothing on the wire names another computer's
+  run. The figure is never advertised either — it reads what this owner runs (#389 (a)).
+- *The keep (`prune::KEPT_IN_AN_OUTSIDE_RUN`) comes before the use rule, at any pressure*, and gives way to a model of the
+  swarm's own worth more and to the storage ceiling, where such a copy goes no earlier than one on its trial.
+- *Only a model the download pass may take parts of* (`may_adopt_unasked`: not switched off, no part deleted by its
+  owner, trusted, a family this build runs): any other would spend the day and hold the room for parts that never come.
+- *Kept across restarts* (`measured_here/outside_runs`), so a release does not reopen the day; a run ends once its model
+  has been off the reading for 7 days, and a day without a reading says nothing.
+
+A/B `SWARMLLM_OUTSIDE_RUNS=0`. Tests: `outside_runs::tests`. **Not measured on the fleet yet**: the effect expected is
+that a popular model runs at all (an estimate of 14-16 tok/s on code over two cards), read from the big card's
+advertised holdings after its first day on a release carrying this.
+
 ### Room the disk lost is not filled again the same day (2026-12-22, FUTURE_WORK #666)
 
 A computer whose disk is nearly full holds parts up to a limit that follows the FREE disk (a tenth is always
@@ -6512,7 +6551,7 @@ against 5.18 — the larger drafter keeps ~20% more, so the largest that can dra
 - **Small things only**: ≤ `MOST_DRAFTER_BYTES_TO_FETCH` (2 GiB — a 3B at Q4, a 1.5B at Q8).
   A quarter of a 70B target is a 17B, and no design for split speed may need a user to hold a
   large model (user, 2026-09-28). A drafter the owner holds is still chosen at any size.
-- **The download pass's own gates** (`may_fetch_as_a_drafter`): not a backup artifact, not a
+- **The download pass's own gates** (`may_adopt_unasked`, shared with the runs of #669; `may_fetch_as_a_drafter` adds the header): not a backup artifact, not a
   refused family, the canonical upload settled, not off by policy, no part the owner deleted
   (scoring never fetches one back, so such a model would be named and never come), trust ≥
   `DemandVerified` or pinned (what adopting a model requires) — content is not judged (#389 (c));
