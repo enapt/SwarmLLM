@@ -29,12 +29,18 @@ impl<'de> Deserialize<'de> for AsSent {
 }
 
 /// The body to send upstream: as sent, under the name Anthropic knows the model
-/// by (`route_model`), without our own `swarmllm` options.
+/// by (`route_model`), without our own `swarmllm` options — and without an
+/// option set to `null`, which says what leaving it out says. Clients that write
+/// every option they know (`"system": null`) were served by the releases that
+/// rebuilt the body, and Anthropic's reference has `system`, `tools`,
+/// `tool_choice`, `thinking` and `stop_sequences` as optional, not nullable
+/// (2026-12-22). Top level only: inside `diagnostics` a `null` has a meaning.
 pub(super) fn body_for_anthropic(mut raw: Value, upstream_model: &str) -> Value {
     if let Some(body) = raw.as_object_mut() {
         body.insert("model".into(), Value::String(upstream_model.to_string()));
         // `shift_remove` keeps the order of the rest; `remove` would not.
         body.shift_remove("swarmllm");
+        body.retain(|_, value| !value.is_null());
     }
     raw
 }

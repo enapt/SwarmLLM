@@ -887,9 +887,10 @@ share, a drafter on its card, and, when the head holds both ends, the flow (sinc
 ~1.1-1.2x of the default shape's; LEVEL with it since 2026-11-01's dead wait — `shape1101`, ABBA × 3,
 one binary: prose 6.69 against 6.88 tok/s, code 18.52 against 17.20).
 
-**Do users get it? Asked with nothing pinned, 2026-12-22** (Qwen2.5 14B, held whole here and in Australia, default
-settings, a 1.5B drafter, 131 ms, nine questions of 160 tokens a session, `n1223/ab692.sh`). They get something faster than
-this laptop alone (code 14.5-17.2, prose 13.2-16.6 tok/s) in every session, and not always the split:
+**Do users get it? The planner choosing between two computers, 2026-12-22** (Qwen2.5 14B, held whole here and in Australia,
+the swarm's six other computers left out (`real_link.sh`), a 1.5B drafter, 131 ms, nine questions of 160 tokens a session,
+`n1223/ab692.sh`). Most replies beat this laptop alone (code 14.5-17.2, prose 13.2-16.6 tok/s); a copy placed badly and a
+session's first reply did not, and what ran was not always the split:
 
 | Session | What ran | Prose | Code |
 |---|---|---|---|
@@ -897,10 +898,13 @@ this laptop alone (code 14.5-17.2, prose 13.2-16.6 tok/s) in every session, and 
 | `n1223v1fix`, last three | the whole model loaded in Australia with 20 of 48 layers on its card | 10.6-11.0 | 14.5 |
 | `n1223w1fix` | the whole model in Australia, 43 of 48 on its card | 21.7-25.8 | 23.5-31.7 |
 | `n1223w2kept` | prose whole there, code split | 22.2-26.7 | 28.7-37.1 |
+| `n1223x1fix`, with #695 as well, first six | the split | 13.3 (the first, cold), then 19.3-24.0 | 34.7-46.7 |
+| `n1223x1fix`, last three | prose whole in Australia, code "start and finish here" | 20.9-23.2 | 27.6 |
 
 So a whole copy on a 12 GB card is the better way to write prose there, the split the better way to write code, and what
 turned a session slow was the far computer placing its copy badly (FUTURE_WORK #694, fixed; it reaches Australia with the
-release). A code question is priced like the prose before it until one has been measured (#696, open).
+release). With the far computer's load priced too (#695), one session: six questions split, then prose went whole there
+and came out as fast. A code question is priced like the prose before it until one has been measured (#696, open).
 
 **A second far card, 2026-11-16: the US RTX 3080 Ti (`a661155f`, least round trip 308 ms, 2.4× the
 Australian link's).** Released v0.3.293 at both ends, this laptop's card idle, one sitting, arms alternating

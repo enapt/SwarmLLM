@@ -1567,6 +1567,15 @@ itself, the storage bar and the owner's notices read the disk as it stands. A ma
 A carrier's or a chain's part keeps to the line too — the room advertised keeps to it, so a computer without that room
 is not the one elected.
 
+**What a give-back may cost for the past (#697, the pre-release review of v0.3.358)**: the line is the least of a day,
+and a large file that came and went (a game being unpacked) can leave it tens of GB under what is held, on a disk with
+hundreds free. What copies given back pay first is that whole gap, so one 500 MB part could cost every spare copy, which
+`part_moves` then keeps from being fetched back for a day. A part asks for room only where the gap that is the past's
+alone (`StorageReading::owed_to_the_room_lost`) is no more than its own size (`first_part_wanting_room`, the one place
+both the full and the not-full pass choose from); else it waits for the line to lapse. What the disk is short of NOW is
+paid as before. While anything is owed, no spare room is offered to other computers' plans (`storage_room`): the asker
+cannot know which part would come first. Test `a_part_asks_for_no_room_that_would_go_to_a_shortage_that_has_passed`.
+
 **What a change must keep**: the budget is shaped as a disk under its reserve is — never below what is held,
 with what stands past the line in `short_of_the_reserve` — or prune gives back a spare copy for a part the
 fetch then refuses (#511's shape). Only the disk leaves a line: the owner's own limit moves by their hand

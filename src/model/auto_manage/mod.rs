@@ -172,14 +172,17 @@ impl StorageLimit {
 /// storage budget reads them) and prune's last pass (`PartsKeptReport::
 /// spare_bytes_now`; nothing while prune is off, which gives nothing back).
 /// The limit is the one its own fetches keep ([`FetchInto::RoomKept`], #666):
-/// room it would not fetch into is not offered to a plan.
+/// room it would not fetch into is not offered to a plan, nor is anything it
+/// would give back while a part may have to wait for the disk's past instead
+/// ([`StorageReading::owed_to_the_room_lost`]).
 pub fn storage_room(
     state: &crate::daemon::SharedState,
     reading: &StorageReading,
 ) -> swarmllm_types::StorageRoom {
     const MB: u64 = 1024 * 1024;
     let budget = reading.budget_into(FetchInto::RoomKept);
-    let spare_bytes = if state.cfg().auto_manage.prune_enabled {
+    let owes_the_past = reading.owed_to_the_room_lost(FetchInto::RoomKept) > 0;
+    let spare_bytes = if state.cfg().auto_manage.prune_enabled && !owes_the_past {
         state
             .models
             .parts_kept_by
@@ -454,6 +457,21 @@ impl StorageReading {
             };
         }
         budget
+    }
+
+    /// What copies given back for a part fetched `into` this room would pay
+    /// before they made any room for it, for the disk's PAST alone: what is
+    /// held past the room it last lost, less what it is short of now.
+    ///
+    /// A part asks for room only where this is no more than its own size
+    /// (`AutoShardManager::first_part_wanting_room`, #697). The room lost is
+    /// the least of a day, and a large file that came and went (a game being
+    /// unpacked) can leave it tens of GB under what is held: one 500 MB part
+    /// then cost every spare copy on a disk that had room for it.
+    pub(crate) fn owed_to_the_room_lost(&self, into: FetchInto) -> u64 {
+        self.budget_into(into)
+            .short_of_the_reserve_bytes()
+            .saturating_sub(self.budget().short_of_the_reserve_bytes())
     }
 
     /// The room the disk has for models: what is held and what is free, less
@@ -1446,6 +1464,16 @@ mod tests {
         let past = reading(60_000, 105_000, Some(58_000)).budget_into(FetchInto::RoomKept);
         assert_eq!(past.remaining(mib(60_000)), 0);
         assert_eq!(past.room_a_give_back_makes(mib(2_500)), mib(500));
+        // Of that, what is owed to the past alone: none where the disk is as
+        // short now, and none for a part that takes the disk as it is.
+        let owed = |free_mb: u64, lost_mb: u64, into: FetchInto| {
+            reading(60_000, free_mb, Some(lost_mb)).owed_to_the_room_lost(into)
+        };
+        assert_eq!(owed(105_000, 58_000, FetchInto::RoomKept), mib(2_000));
+        assert_eq!(owed(99_000, 58_000, FetchInto::RoomKept), mib(1_000));
+        assert_eq!(owed(98_000, 58_000, FetchInto::RoomKept), 0);
+        assert_eq!(owed(105_000, 61_000, FetchInto::RoomKept), 0);
+        assert_eq!(owed(105_000, 58_000, FetchInto::RoomNow), 0);
 
         // No line, or one above the room there is: the disk as it stands.
         for lost in [None, Some(70_000)] {

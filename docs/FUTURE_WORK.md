@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #697**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #698**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -510,10 +510,18 @@ Two causes:
 - `YieldPrior::Explore` counts as ONE 64-token reply at 8 a round beside the recorded splits, so after a 158-token prose
   reply the "optimistic" figure is 2.8, and the schedule (3rd, then 6th, 12th request) is spent on whichever kind comes.
 
-**Next:** Explore for the KIND: an exploring request whose kind has no split of its own is priced at the undiluted
-`EXPLORED_TOKENS_A_ROUND`, and a due exploration waits (a few requests at most) for a request of the unmeasured kind.
-Test on the two arms' numbers; then the free-planner run (`n1223/ab692.sh`), which must split code by the 3rd code question
-in either order of prompts.
+**Next:** Three small changes in `split_rounds.rs`, together (the first two alone would not have helped `w1fix`):
+- (a) `yield_of`: an exploring request whose kind has NO split of its own on that tail reads the undiluted
+  `EXPLORED_TOKENS_A_ROUND`, not 64 tokens at it beside another kind's splits;
+- (b) `prior_for_request` takes the request's kind; a due exploration whose tail has splits of this kind and none of the
+  other waits for a request of the other, a few requests at most;
+- (c) an exploration that came out whole (`assemble_pipeline_for`'s second planning) tried nothing: hand it back ONCE, so the
+  next request may try the other tail, instead of doubling the wait. Bounded, or a split that can never win is planned twice
+  on every request, and one with a waived load is run more often than the schedule means.
+Replayed on `w1fix` by hand: question 3 (prose) explores the near tail, comes out whole, is handed back; question 4 (code)
+explores the far tail at 8 a round and splits. Tests on the two arms' numbers, then the free-planner run
+(`n1223/ab692.sh`): code must split by the 2nd code question in either order of prompts, and a first-hour run
+(a node with nothing loaded) must not load more often than before.
 
 **Keep:** An exploration's optimism may stay on the tail for a kind that HAS splits
 (`an_explored_request_is_priced_at_the_tails_optimism_whatever_its_kind`). Since #692-#695 a fresh session keeps its
@@ -5943,7 +5951,10 @@ retired before the 2026-09-09 index existed. The whole entry as it was written h
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
 **Closed 2026-12-22** (#618, #657, #664, #665, #666, #667, #668, #670, #671, #672, #673, #674, #675, #676, #677, #678,
-#679, #680, #684, #685, #686, #687, #688, #689, #690, #691, #692, #693, #694, #695)
+#679, #680, #684, #685, #686, #687, #688, #689, #690, #691, #692, #693, #694, #695, #697)
+- #697 — After a large file had come and gone on the disk, making room for one model part could cost a computer every spare
+  copy it held — FIXED 2026-12-22: a part asks for no room that would go first, and for more than its own size, to a
+  shortage that has passed (`StorageReading::owed_to_the_room_lost`; `docs/invariants/memory.md`, room the disk lost).
 - #695 — For up to 30 s after a computer ran part of a model, every other part of it was priced as loaded there too, so a
   whole hand-off looked free right after a split — FIXED 2026-12-22: priced by the layers this node ran there, until the
   computer says what it holds (`SharedState::ranges_peer_ran`; `docs/invariants/scheduling.md`, cold loads).

@@ -1401,6 +1401,8 @@ mod tests {
             "swarmllm": {},
             "output_config": {"effort": "medium"},
             "extra_future_field": {"nested": true},
+            "system": null,
+            "diagnostics": {"previous_message_id": null},
             "messages": [
                 {"role": "user", "content": [
                     {"type": "text", "text": "Hi", "cache_control": {"type": "ephemeral"}}]},
@@ -1418,10 +1420,13 @@ mod tests {
 
         let mut expected = sent;
         expected["model"] = "claude-opus-5-6".into();
-        expected.as_object_mut().unwrap().shift_remove("swarmllm");
+        // An option set to `null` is one left out: the reference has `system`
+        // as optional, not nullable, and earlier releases dropped it.
+        for ours in ["swarmllm", "system"] {
+            expected.as_object_mut().unwrap().shift_remove(ours);
+        }
         // As text: the order of the keys is part of "unchanged".
         assert_eq!(body.to_string(), expected.to_string());
-        assert!(body.get("temperature").is_none());
 
         // The same conversation is refused, not half-read, by a model here.
         assert!(budget_held_here(&req).is_err(), "128,000 is over our cap");

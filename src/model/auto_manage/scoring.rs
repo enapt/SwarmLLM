@@ -1490,6 +1490,11 @@ impl AutoShardManager {
     /// it by. What the room noted for prune is measured by, and held to.
     /// Without the last, prune gave back a copy every cycle for a part
     /// selection then skipped as one prune would shed again (#533).
+    ///
+    /// Nor does a part ask where the copies given back would go first, and for
+    /// more than its own size, to room the disk no longer lacks
+    /// (`StorageReading::owed_to_the_room_lost`, #697): it waits for the day to
+    /// pass, and a part that may take the disk as it is asks in its place.
     pub(super) fn first_part_wanting_room<'a>(
         &self,
         candidates: &'a [ShardCandidate],
@@ -1503,6 +1508,10 @@ impl AutoShardManager {
                 && !self.placed_room_unmet_lately(c, now)
                 && c.shard_size_bytes > 0
                 && could_ever_hold(c.shard_size_bytes, report)
+                && report
+                    .reading
+                    .owed_to_the_room_lost(FetchInto::of(c.asks_room, short_of_the_swarm))
+                    <= c.shard_size_bytes
                 && !self
                     .shared_state
                     .models
@@ -4545,6 +4554,93 @@ mod holes_first {
             "a hole was chosen"
         );
         assert_eq!(room_lacked(None, false, 0, 0), None, "no hole offered");
+    }
+
+    /// A large file that came and went leaves the room lost far under what is
+    /// held (#697). A part then asks prune for no room that would go first, and
+    /// for more than the part's own size, to a shortage that has passed: one
+    /// 500 MB part cost every spare copy, on a disk with room for it. Nor is
+    /// that room offered to a plan elsewhere.
+    #[test]
+    fn a_part_asks_for_no_room_that_would_go_to_a_shortage_that_has_passed() {
+        use super::super::manager::ShardCandidate;
+        use super::super::{DiskSpace, StorageReading};
+        use super::BudgetReport;
+        use crate::types::ShardId;
+
+        let (state, manager) = make_test_manager_with_config(Config::default());
+        let model = register_manifest_with_sized_shards(&state, "m", 8, &[(0, 8)], 500 * MIB);
+        let held = register_manifest_with_sized_shards(&state, "held", 8, &[(0, 8)], 100 * MIB);
+        for index in 0..8 {
+            let shard = ShardId {
+                model_id: held.clone(),
+                index,
+            };
+            state
+                .model_registry
+                .record_shard_holder(shard, state.identity.node_id().clone());
+        }
+        assert_eq!(
+            state.parts_short_of_using_the_swarm(),
+            0,
+            "fixture: a computer that shares enough keeps to the room lost"
+        );
+        let asks = |why: RoomFor, held_mb: u64, lost_mb: Option<u64>, free_mb: u64| {
+            let reading = StorageReading {
+                max_storage_mb: 500_000,
+                max_disk_mb: 1_000_000,
+                contribution: ContributionMode::Maximum,
+                disk: Some(DiskSpace {
+                    free_bytes: free_mb * MIB,
+                    total_bytes: 1_000_000 * MIB,
+                }),
+                held_bytes: held_mb * MIB,
+                coming_bytes: 0,
+                coming_from_free: 0,
+                lost_room: lost_mb.map(|mb| mb * MIB),
+            };
+            let report = BudgetReport {
+                held_bytes: reading.held_bytes,
+                held_shards: 8,
+                budget: reading.budget(),
+                reading,
+            };
+            let part = ShardCandidate {
+                model_id: model.clone(),
+                model_name: model.0.clone(),
+                shard_index: 0,
+                shard_size_bytes: 500 * MIB,
+                holder_count: 1,
+                score: 1.0,
+                asks_room: Some(why),
+                to_use_the_swarm: false,
+            };
+            manager
+                .first_part_wanting_room(std::slice::from_ref(&part), &report)
+                .is_some()
+        };
+        let scarce = RoomFor::Scarce;
+        assert!(asks(scarce, 60_000, None, 400_000), "control: no line");
+        assert!(
+            !asks(scarce, 60_000, Some(10_000), 400_000),
+            "50 GB would go before the first byte of room for it"
+        );
+        assert!(
+            !asks(scarce, 60_000, Some(10_000), 100_200),
+            "nor where the disk now lacks a little of it"
+        );
+        assert!(
+            asks(scarce, 60_000, Some(59_600), 400_000),
+            "no more than its own size again: a disk that swings a little"
+        );
+        assert!(
+            asks(RoomFor::Hole, 60_000, Some(10_000), 400_000),
+            "a part no computer holds takes the disk as it is"
+        );
+        assert!(
+            asks(scarce, 60_000, Some(40_000), 80_000),
+            "a disk that is as short now: what goes pays what is short"
+        );
     }
 
     /// While the owner downloads a model (`trigger` "user"), a cycle fetches
