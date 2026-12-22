@@ -48,16 +48,17 @@ and a model-independent speed lever every night that reaches processors and the 
 **0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** An open
 entry closes on a confirming read; a closed one (#644, #647, #652) is reopened only if the read contradicts it.
 - From .356, read 12-21 and confirmed: #647/#652 ("this reply's checks crossed at 5 bits"), #639 (1)
-  (`resumed_from=1984` at a second conversation's opening), #644 (`resumed_from=2048`). Owed after the next release:
-  #642's rounds to Australia while it serves parts (uploads yield), and the 10 s QUIC lines on a bad hour.
+  (`resumed_from=1984` at a second conversation's opening), #644 (`resumed_from=2048`). Owed now that v0.3.357 is out
+  (published 12-22 02:19Z): #642's rounds to Australia while it serves parts (uploads yield), the 10 s QUIC lines on a
+  bad hour; #661/#662 (a restart's first-seconds DIAG lines in this node's log); #517 (D)/(E) on a real newcomer's log.
 - Older, still unread: #618 (the Mac's first parts list after its restart), #541 (a
   sibling beside a hand-off), #490, #453 (a widening gate arm), #557 (the Intel Mac `765dcbaf`, offline since 12-07).
   Read 12-21: #452 (a) on another node (its body), #550's carrier delivered (its body), #572 closed, #620 (a third
-  loop shape, fixed as #660). Owed after the next release too: #660, #637's tail, #656, #658.
+  loop shape, fixed as #660). Owed from v0.3.357 too: #660, #637's tail, #656, #658, #657.
 
 **1. Split speed of the models between** (the aim):
-1. **#642** — far split rounds queued behind part uploads (measured 12-21; on main: uploads yield to a reply, answers
-   sized by their delay): the field read after the next release; loss only if a bad hour's QUIC lines show it.
+1. **#642** — far split rounds queued behind part uploads (measured 12-21; v0.3.357: uploads yield to a reply, answers
+   sized by their delay): the field read now; loss only if a bad hour's QUIC lines show it.
 2. **#428 → #437, #436, #435** — a block drafter at the split's far end, 4-5 tokens a round trip on every popular
    model: stage 2's all-card chain once the US card is not held for heat.
 3. **#637** — holdings fragment across far machines: premise read 12-21 (the 35B at 0.65 tok/s over four machines,
@@ -65,8 +66,8 @@ entry closes on a confirming read; a closed one (#644, #647, #652) is reopened o
    field read after the release. The cluster count stays open.
 4. **#577** — the 70B's first plan leaves a slice loaded that every later plan needs: field check of (a), then (b).
 5. **#657** — the 27B's head sat on no card in the plan, so this node's run read 8 of its 21 layers on the
-   processor (~100-150 ms of a 464 ms round, measured 12-21). The plan's end is weighed on main: field read after the
-   release.
+   processor (~100-150 ms of a 464 ms round, measured 12-21). The plan's end is weighed in v0.3.357: field read once
+   the far computer runs it.
 6. **#481 (3c)**, **#492 (1)** — price guesses by where they run; a head whose slice fills its card gets drafter room.
 7. **#427** — re-read the tier table on the next release; fix by the tier a fix makes usable (27-35B, then the 70B).
 
@@ -2108,6 +2109,19 @@ addresses to its connected peers by
 identify-push, which is how they reach the DHT; libp2p relay v2 reservations last 1 h by default.
 
 ### Speed on one computer
+
+#### #663 — The 30B mixture-of-experts on card and processor decodes 22-35 tok/s from run to run on one idle machine
+`P3` · perf-local · **OPEN** (measure first) — 2026-12-22 · related: gotchas #1024 (decode width luck), #1042 (warm-up slope), #1086
+
+**Seen at v0.3.357's cut.** Qwen3 30B-A3B (2-bit), too big for the 8 GB card, in the release check's placement. The
+idle re-time of the published v0.3.356 (card 754 MiB, 0 %) read 35.25 and 25.18 in its two arms, then 32.98, 34.51 and
+21.55 in three more; the v0.3.357 gate read the candidate at 22.6-29.7 against the previous release's 33.1-35.7
+(0.76x); its 6-rep re-run, every arm at `decode_threads=4`, read 1.01x, with the PREVIOUS binary's last arm at
+23.8-32.5. One gate arm's width was 2 (calibration luck, #1024); the others were not: a slow phase of whole replies past
+the warm-up (#1042), on either binary. Unknown: heat (the processor near 95 °C, #1086), expert weights paged in from
+the page cache, or where a load put the experts. Next: one arm × 12 replies with the safety kit's telemetry (processor
+temperature, clocks) and `-v` per-reply timings, then a slow reply's card vs processor time per layer. It sets the
+README's MoE row (25-35 at v0.3.357) and every gate's MoE verdict.
 
 #### #629 — A sampled reply checks one guess a place, where a check of several costs the same
 `P4` · perf-local, model-independent · **OPEN, demoted 2026-12-19 (premise checked)** — 2026-12-19 · related: #628 (coupled noise), #134 (draft trees)
