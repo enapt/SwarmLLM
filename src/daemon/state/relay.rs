@@ -275,6 +275,12 @@ impl super::SharedState {
             .or_insert(offered);
     }
 
+    /// Forget it: the plan it describes was dropped for another of the same
+    /// request (`scheduler`'s second planning, #692), which writes its own.
+    pub fn forget_planned_past_offered_memory(&self, request_id: uuid::Uuid) {
+        self.planned_past_offered_memory.remove(&request_id);
+    }
+
     /// What the holders offered, if this request was planned past it.
     pub fn planned_past_offered_memory(
         &self,
@@ -737,6 +743,16 @@ impl super::SharedState {
                 assumed_tokens_per_round,
                 terms,
             );
+        }
+    }
+
+    /// Drop what an earlier plan of `request_id` predicted
+    /// ([`Self::note_predicted_route_cost`]): a plan that keeps the request
+    /// here records nothing, and its completion line would print the route it
+    /// did not take. A no-op without a live trace.
+    pub fn forget_predicted_route_cost(&self, request_id: uuid::Uuid) {
+        if let Some(t) = self.active_traces.get(&request_id) {
+            t.forget_predicted_cost();
         }
     }
 

@@ -124,9 +124,22 @@ pub struct PromptPlan {
     /// [`Self::may_guess_ahead`], never apart from it. `Unsure` (every kind's
     /// figure) where no request is behind the plan.
     pub(crate) reply_kind: crate::daemon::state::split_rounds::ReplyKind,
+    /// Nothing is explored for this plan, whatever the schedules would answer
+    /// ([`Self::exploring_nothing`]). `false` but in the second plan of a
+    /// request whose exploration chose no split.
+    pub(crate) explores_nothing: bool,
 }
 
 impl PromptPlan {
+    /// This plan as an ordinary request's — no yield optimistic, every load
+    /// charged: made for a request that explored and chose no split
+    /// (`PipelineScheduler::assemble_pipeline_for`, FUTURE_WORK #692).
+    pub(crate) fn exploring_nothing(mut self) -> Self {
+        self.yield_prior = self.yield_prior.unexplored();
+        self.explores_nothing = true;
+        self
+    }
+
     /// The leading tokens of this prompt `peer` is believed to hold for a
     /// whole-model run, from an earlier hand-off.
     pub(crate) fn handed_off_to(&self, peer: &NodeId) -> u32 {
@@ -312,6 +325,8 @@ pub(crate) fn plan_prompt(state: &SharedState, request: &InferenceRequest) -> Op
             crate::daemon::state::split_rounds::YieldPrior::None,
         ),
         reply_kind: crate::daemon::state::split_rounds::ReplyKind::Unsure,
+        // The planner's own, in its second plan of a request.
+        explores_nothing: false,
         handed_off: if crate::inference::pipeline::remote_generate::request_may_be_handed_off(
             state, request,
         ) {

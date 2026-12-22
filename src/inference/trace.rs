@@ -701,6 +701,15 @@ impl RequestTrace {
         g.predicted_terms = Some(terms);
     }
 
+    /// Drop the prediction of a plan the request will not run.
+    pub fn forget_predicted_cost(&self) {
+        let mut g = self.lock();
+        g.predicted_ms = None;
+        g.assumed_forward_passes = None;
+        g.assumed_tokens_per_round = None;
+        g.predicted_terms = None;
+    }
+
     /// The kind of reply this request's split is priced for (#469), as its
     /// figures are kept (`split_rounds::ReplyKind`); written where the router
     /// plans it, beside the price's own guess-ahead inputs.

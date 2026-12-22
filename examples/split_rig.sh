@@ -559,10 +559,12 @@ fi
 # holds only our tensor messages. RIG_RATE=20mbit caps the link's rate as
 # well. A worker talks to its node over a local socket, which netem never
 # touches. Measured 2026-10-20: delay 50ms gave a 101-104 ms ping.
-# RIG_LOSS=1% drops that share of packets as well (each way).
+# RIG_LOSS=1% drops that share of packets as well (each way). RIG_JITTER_MS=15
+# spreads each wait by that much, which REORDERS packets as a real far link
+# does: over QUIC a request's end then overtakes steps already sent (#694).
 if [ -n "${RIG_RTT_MS:-}" ]; then
   [ -n "${RIG_IN_NETNS:-}" ] || { echo "RIG_RTT_MS needs RIG_NETNS=1"; exit 2; }
-  tc qdisc add dev lo root netem delay "$((RIG_RTT_MS / 2))ms" ${RIG_RATE:+rate "$RIG_RATE"} \
+  tc qdisc add dev lo root netem limit 200000 delay "$((RIG_RTT_MS / 2))ms" ${RIG_JITTER_MS:+"${RIG_JITTER_MS}ms"} ${RIG_RATE:+rate "$RIG_RATE"} \
     ${RIG_LOSS:+loss "$RIG_LOSS"} \
     || { echo "cannot add the delay to loopback (tc netem)"; exit 2; }
   echo "rig: loopback round trip ${RIG_RTT_MS} ms${RIG_RATE:+, rate $RIG_RATE}${RIG_LOSS:+, loss $RIG_LOSS}: $(ping -c 2 -q 127.0.0.1 | tail -1)"
@@ -2008,9 +2010,26 @@ if [ "$MODE" = overlap ]; then
     RIG_ROUTE="$2" ask "$Q" 96 "$1" | tee -a "$OUT/replies.jsonl" | cut -c1-200
     echo "$1 $ma $(wc -l < "$BASE/A/node.log") $mb $(wc -l < "$BASE/B/node.log") $t0 $(date +%s.%N)" >> "$OUT/marks.txt"
   }
+  # OVERLAP_STEPS="split split whole": instead of the three requests above, B's
+  # parts BACK..LAST over and over, or the whole model handed to B, with
+  # OVERLAP_STEP_GAP seconds (6) between two — what a computer that just served
+  # a fast split takes next (#694).
+  if [ -n "${OVERLAP_STEPS:-}" ]; then
+    n=0
+    for step in $OVERLAP_STEPS; do
+      n=$((n + 1))
+      case $step in
+        split) overlap_ask "split$n" "{\"pretend_local_holds\":\"0-$((BACK - 1))\",\"pretend_peer_holds\":{\"$IDB\":\"$BACK-$LAST\"}}" ;;
+        whole) overlap_ask "whole$n" '{"pretend_local_holds":"none"}' ;;
+        *) echo "OVERLAP_STEPS takes split and whole, not $step"; exit 2 ;;
+      esac
+      sleep "${OVERLAP_STEP_GAP:-6}"
+    done
+  else
   overlap_ask back1 "{\"pretend_local_holds\":\"0-$((BACK - 1))\",\"pretend_peer_holds\":{\"$IDB\":\"$BACK-$LAST\"}}"
   overlap_ask front2 "{\"pretend_local_holds\":\"$((FRONT + 1))-$LAST\",\"pretend_peer_holds\":{\"$IDB\":\"0-$FRONT\"}}"
   overlap_ask front3 "{\"pretend_local_holds\":\"$((FRONT + 1))-$LAST\",\"pretend_peer_holds\":{\"$IDB\":\"0-$FRONT\"}}"
+  fi
   echo "overlap: B is $IDB; B's environment: ${ENV_B:-default}"
   python3 - "$OUT/marks.txt" "$BASE/A/node.log" "$BASE/B/node.log" "$IDB" <<'PY2'
 import re, statistics as st, sys

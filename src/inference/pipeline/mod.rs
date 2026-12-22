@@ -2457,6 +2457,9 @@ impl PipelineExecutor {
             self.note_split_rounds(out, before);
             self.expect_hop_reports(before, started.elapsed());
         }
+        if outcome.is_ok() && !self.led_elsewhere {
+            self.note_what_each_peer_ran();
+        }
         let ended_with = self.assignment.segments.iter().map(|s| s.node_id.clone());
         // A stand-in that took a range over was used too; every use ends here.
         let me = self.shared_state.identity.node_id().clone();
@@ -2536,6 +2539,28 @@ impl PipelineExecutor {
             rounds.saturating_add(1),
             SplitHead::kept_apart(),
         );
+    }
+
+    /// What each peer of the plan as it ENDED ran of the model: until its own
+    /// next word, that is what a later plan knows to be loaded there (#695).
+    fn note_what_each_peer_ran(&self) {
+        let here = self.shared_state.identity.node_id();
+        let mut ran: Vec<(crate::types::NodeId, Vec<(u32, u32)>)> = Vec::new();
+        for s in self
+            .assignment
+            .segments
+            .iter()
+            .filter(|s| s.node_id != *here)
+        {
+            match ran.iter_mut().find(|(node, _)| *node == s.node_id) {
+                Some((_, ranges)) => ranges.push(s.layer_range),
+                None => ran.push((s.node_id.clone(), vec![s.layer_range])),
+            }
+        }
+        for (node, ranges) in ran {
+            self.shared_state
+                .note_peer_ran(&node, &self.request.model_id, ranges);
+        }
     }
 
     /// A reply whose decode ran HERE through two or more peer segments may

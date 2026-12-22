@@ -55,7 +55,7 @@ A wait on a subprocess handles its death (`spawn_worker`). **`daemon::gpu_suppor
 
 ## A reply between two forwards is not idle
 
-Idle starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHandle::in_use`** answers "is this worker in use?" (a reply in flight or a conversation held). Guard: `whether_a_worker_is_in_use_is_decided_in_one_place`. A new forward path states its `HoldStamp` (`WorkerHandle::note_conversation`); a new way to take a handle out of the map stamps `WorkerHandle::handed_out_ms`.
+Idle starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHandle::in_use`**: is it in use (a reply or conversation held)? Guard: `whether_a_worker_is_in_use_is_decided_in_one_place`. A new forward path states its `HoldStamp` (`note_conversation`) and answers a late step of a request `EndedHow::Over` itself (#694). Taking a handle off the map stamps `handed_out_ms`.
 
 → `docs/invariants/memory.md` § "A reply between two forwards is in use, and a lost conversation is refused"
 

@@ -1704,6 +1704,19 @@ ACK cross at once. **To delay every packet, `split_rig.sh` with `RIG_NETNS=1 RIG
 the rig, so netem goes on that namespace's loopback (`RIG_RATE=20mbit` caps the rate too; a 50 ms
 delay each way read a 101-104 ms ping). A worker's socket to its node is untouched.
 
+**A computer that just served a fast split over a far link, on one machine** (2026-12-22, #694; three replies of five
+showed it): what arrives late there shows only with delay, QUIC AND jitter together.
+
+```bash
+RIG_NETNS=1 RIG_RTT_MS=130 RIG_JITTER_MS=15 RIG_TRANSPORT=quic SWARMLLM_LOGGING_LEVEL=debug GPU_A=-1 GPU_B=-1 \
+MODEL=qwen2.5-coder-7b-instruct-q4-k-m DRAFTER=qwen2.5-0.5b-instruct-q8-0 OVERLAP_STEPS="split split split split split whole" \
+EXTRA_TOML=$'[inference]\nspeculative_decoding = true\ndecentralized_spec_decoding = true' \
+examples/split_rig.sh overlap <binary>
+```
+
+In `B.log`: `a forward of a request that ended here` is a late step answered; `skipping already-cancelled request` after a
+forward is one nobody answered, and the reply slot it left holds the worker (`ServiceUnavailable`, "a reply is under way").
+
 **Split speculation's continuous stream** (`pipeline::dsd_stream`, ON by default on the coordinator since
 v0.3.216 — `SWARMLLM_SPEC_STREAM=0` keeps the rounds; it streams only to a node on v0.3.216 or later, `features::STREAM_AS_ONE_WORK`): `SWARMLLM_SPEC_STREAM_GUESSES` guesses per
 chunk, the look-ahead included (default 3) — or two more where they pay (`StreamWidth`, #374; the line's

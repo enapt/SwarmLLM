@@ -135,6 +135,12 @@ pub enum DaemonMsg {
     /// request is dropped; a cancel that arrives before the request does is
     /// remembered briefly so the request is skipped on arrival.
     CancelRequest { request_id: Uuid },
+    /// A pass of this request from its first position follows although the
+    /// request was ended here before (a failover gave this computer up and a
+    /// later plan of the same request chose it again): take the end's mark
+    /// back, or the worker skips that pass without a word (#694). Sent just
+    /// before the pass, by the same writer.
+    RequestGoesOn { request_id: Uuid },
     /// Release the KV cache this request holds. The request is over.
     ///
     /// The worker's KV is keyed by REQUEST id — `session_id` rides along on

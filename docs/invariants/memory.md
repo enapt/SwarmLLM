@@ -3943,6 +3943,52 @@ peer cannot claim the owner's width. Guard:
 `the_owner_segment_guard_catches_a_forward_that_says_nothing`); round trip:
 `a_forward_says_whether_it_is_the_owners`.
 
+
+### A late step of a request that ended here is answered, never waited on (2026-12-22, #694)
+
+The other half of #503, which its own entry had named as a possibility ("a response slot left in `responses` would
+also read as use"). A cancel or a keep marks the request's id in the worker, and the worker skips the next message
+naming it WITHOUT A WORD (`model_worker::handle_daemon_msg`), so that a cancel overtaking its own request stops it.
+That is right where the asker has gone: its `ResponseGuard` closed the slot. A step that reaches this computer AFTER
+the end has an asker of its own, the task spawned for it, and `ModelProcessPool::forward` for another computer's
+segment has no timeout. So the slot stayed open until the coordinator disconnected. While it was open:
+
+- `in_use` was true: the worker was never unloaded for idleness, never reclaimed, never replaced;
+- the next split of another shape was refused beside it. A whole model asked of that computer was sized on the room
+  BESIDE the copy it replaces, because a worker in use is grown in place (#461);
+- the sender's place among the forwards run at once (`max_forwards_per_peer`, 4 at the least) stayed taken.
+
+A flow sends ahead of the reply, so on a far link such a step is ordinary. Over QUIC the end travels on a stream of
+its own and can overtake steps already sent.
+
+Seen on the real link with Australia on v0.3.357 (`~/swarmllm-gate/n1223/au_gap.py`, the 14B, a fresh node here).
+After ONE flowing reply the whole model asked 2 s and 13 s later went 43 of 48 layers on its card, as from nothing.
+After TWO, `[20,48)` asked 13 s and 25 s after the last reply was refused ("... beside the copy this node is running
+for a conversation now ... (a reply is under way)"), the request failed, and the whole model 37 s after went 15 of 48.
+The same evening's free-planner runs had it at 20 of 48, twice: a 14B split at 20-42 tok/s left for a whole copy at
+9-15. "A reply is under way" is `last_heard_beside` finding no conversation, so only a slot could be holding it.
+
+**Reproduced on one machine** with a simulated far link: two nodes on this laptop's card, `split_rig.sh`'s `RIG_NETNS=1
+RIG_RTT_MS=130 RIG_TRANSPORT=quic` and 15 ms of jitter (`~/swarmllm-gate/n1223/farlink.sh`), five flowing replies of
+Qwen2.5-Coder-7B and then the whole model. Over TCP no step arrived late in three replies. Over QUIC three replies of
+five left one, 3, 20 and 27 ms after the end, each followed by "skipping already-cancelled request", and the whole
+model asked 6 s after the last was refused: the worker could not be replaced, and the request came back 503. With the
+fix, the same run again had three late steps in five replies, each answered, none skipped, and the whole model was placed
+afresh and answered in 7.0 s. The repo's rig does it with `OVERLAP_STEPS` (`docs/DIAGNOSTICS.md`).
+
+The fix is in the daemon, at the point every such step passes: `EndedHow` says how the request ended (REQUIRED by
+`forget_conversation`), and a step within a pass of one that is `Over` returns `request_abandoned` before a slot is
+opened. `Released` alone still sends it: that worker holds no mark and answers. A pass from the first position is a new
+pass (#448) and is sent, with `DaemonMsg::RequestGoesOn` just ahead of it: a failover ends a request on the computer it
+gives up, a later plan of the same request may choose that computer again, and the mark would have skipped it. The answer goes out without a warning (`layer_forward`, `send_refusal`). What a change must keep:
+no path waits on a worker for a message the worker skips. Test
+`a_late_step_of_an_ended_request_is_answered_and_leaves_the_worker_free` (its worker never answers, as the skip does;
+red with `SWARMLLM_LATE_FORWARDS=wait`, the A/B). Prior art: RFC 9113 § 5.1, as #503: frames still in flight on a
+reset stream are ignored, and a closed stream takes no place among the concurrent ones.
+
+Left (#461): a worker that IS in use still takes a wider range sized beside the copy it drops, and goes on being
+charged for that copy.
+
 ### The card too: the owner's request takes it from a model only the swarm used lately (2026-11-20, FUTURE_WORK #483 (a))
 
 **What it replaced.** Both card reclaims (`free_vram_for_admission`,

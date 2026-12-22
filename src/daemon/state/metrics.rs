@@ -9,6 +9,14 @@ use crate::types::NodeStats;
 
 use super::capacity::SwarmCapacity;
 
+/// What a peer ran of one model in this node's last finished reply of it
+/// (`MetricsProviders::peer_ran_ranges`, #695).
+#[derive(Clone, Debug)]
+pub struct RanThere {
+    pub ranges: Vec<(u32, u32)>,
+    pub at: std::time::Instant,
+}
+
 /// Metrics, stats, and provider configuration.
 pub struct MetricsProviders {
     /// This node's Vivaldi network coordinate — the position that lets ANY
@@ -314,6 +322,13 @@ pub struct MetricsProviders {
     /// in 10s.
     pub peer_model_warm_at:
         DashMap<(crate::types::NodeId, crate::types::ModelId), std::time::Instant>,
+    /// The layer ranges a peer ran in this node's last finished reply of a
+    /// model, and when. Between that reply and the peer's next capability (up
+    /// to ~30 s) it is all this node knows of what is loaded there (#695).
+    /// Write ONLY [`super::SharedState::note_peer_ran`], read only
+    /// [`super::SharedState::ranges_peer_ran`]; forgotten with
+    /// `peer_model_warm_at`.
+    pub peer_ran_ranges: DashMap<(crate::types::NodeId, crate::types::ModelId), RanThere>,
     /// When a segment of `(node, model)` last answered a prompt pass with a
     /// prompt it will copy AFTER the answer (`prompt_blocks_stored`, #433):
     /// the next forward that worker takes waits for the copy, so its timing is

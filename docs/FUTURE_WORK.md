@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #692**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #697**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -495,6 +495,30 @@ frame, then add a receipt ACK or a per-frame read deadline mirroring request-res
 § 4 item 7); with V1Lazy (#136) request-response is as fast, so there is no speed reason to.
 
 ### Routing and placement
+
+#### #696 — After one prose reply a code question's split is priced at the prose yield, and the trial that would correct it cannot win
+`P2` · routing · **OPEN** — 2026-12-22 · history: `~/swarmllm-gate/deep/fr/real_link_n1223w1fix`, `…w2kept` · related: #469, #692, #695
+
+**Now:** Seen with the 14B held whole here (8 GB card) and whole, LOADED, in Australia (43 of 48 layers on a 12 GB card),
+the planner free. Arm `w1fix`: the session's one split was prose, 158 tokens in 72 rounds (2.19 a round). Every code
+question after it was priced at 2.19 too (`SplitRounds::yield_of`: with none of the kind, the tail's figure as it is), so
+a code split read 12.0-15.0 s against the hand-off's 6.1-7.3 s and none ran: code 23.5-31.7 tok/s. Arm `w2kept`: the
+exploration fell on a code question before any split had been recorded, measured 5.1-5.3 a round, and every code question
+after it split: 29.6-37.1 tok/s, 4.9-6.1 s against 6.6-7.2 s. Prose is right to go whole there (22-27 tok/s, a split ~20).
+Two causes:
+- a kind with no split of its own takes the figure of a DIFFERENT kind; code yields ~2x prose on the 14B, ~1.8x on the 27B;
+- `YieldPrior::Explore` counts as ONE 64-token reply at 8 a round beside the recorded splits, so after a 158-token prose
+  reply the "optimistic" figure is 2.8, and the schedule (3rd, then 6th, 12th request) is spent on whichever kind comes.
+
+**Next:** Explore for the KIND: an exploring request whose kind has no split of its own is priced at the undiluted
+`EXPLORED_TOKENS_A_ROUND`, and a due exploration waits (a few requests at most) for a request of the unmeasured kind.
+Test on the two arms' numbers; then the free-planner run (`n1223/ab692.sh`), which must split code by the 3rd code question
+in either order of prompts.
+
+**Keep:** An exploration's optimism may stay on the tail for a kind that HAS splits
+(`an_explored_request_is_priced_at_the_tails_optimism_whatever_its_kind`). Since #692-#695 a fresh session keeps its
+split past the first questions, so code is measured early there; this is left for a peer that already holds the model whole.
+Prior art to check first: contextual bandits (one arm's estimate per context), e.g. LinUCB (Li et al. 2010).
 
 #### #577 — A 70B request fails when its first plan leaves a slice loaded on the computer every later plan needs
 `P1` · split / the models between (70B) · **PARTIAL** — 2026-12-10 (measured); (a) built 2026-12-11 · history: `docs/FUTURE_WORK_ARCHIVE.md` § "Entry bodies to 2026-12-21" #577 · related: #574, #484, #461, #252
@@ -5919,7 +5943,19 @@ retired before the 2026-09-09 index existed. The whole entry as it was written h
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
 **Closed 2026-12-22** (#618, #657, #664, #665, #666, #667, #668, #670, #671, #672, #673, #674, #675, #676, #677, #678,
-#679, #680, #684, #685, #686, #687, #688, #689, #690, #691)
+#679, #680, #684, #685, #686, #687, #688, #689, #690, #691, #692, #693, #694, #695)
+- #695 — For up to 30 s after a computer ran part of a model, every other part of it was priced as loaded there too, so a
+  whole hand-off looked free right after a split — FIXED 2026-12-22: priced by the layers this node ran there, until the
+  computer says what it holds (`SharedState::ranges_peer_ran`; `docs/invariants/scheduling.md`, cold loads).
+- #694 — A far computer that had just served a fast split could count as busy until the asker disconnected: the next split
+  refused, a whole model placed at 15-20 of 48 card layers — FIXED 2026-12-22: a step arriving after its request ended is
+  answered, not waited on (`process_pool::EndedHow`; `docs/invariants/memory.md`, "A late step of a request").
+- #693 — A computer holding part of a model for a split was priced to load only the layers it lacked when offered the
+  whole model, though it reads all of them again: a 14B split was left at the eighth question, 20-42 → 9-15 tok/s — FIXED
+  2026-12-22: charged by the layers read (`process_pool::layers_read_by`; `docs/invariants/scheduling.md`, cold loads).
+- #692 — A request trying a split at its best also waived the loading of a whole hand-off, so it could go whole to a far
+  computer that then kept most of the model on its processor: 14B 18-35 → 10-15 tok/s for the rest of the session — FIXED
+  2026-12-22: planned again as an ordinary one (`scheduler::runs_whole_on_one`; `docs/invariants/scheduling.md`, cold loads).
 - #691 — In private mode a part held only by computers outside the pool was asked of nobody, HuggingFace neither — FIXED
   2026-12-22: it is its origin's (`SharedState::a_holder_may_be_asked_for`; same section as #687).
 - #690 — A sampled reply's guess head always guessed by the check's noise, though where it predicts poorly (prose) its

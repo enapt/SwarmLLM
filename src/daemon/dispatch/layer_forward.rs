@@ -463,6 +463,20 @@ pub(super) async fn handle_layer_forward(
 
     let mut result = match result {
         Ok(r) => r,
+        // A step that arrived after its request ended here (#694): the request
+        // is over at its coordinator too, so the answer is the design working,
+        // not a failure to warn about.
+        Err(e) if crate::inference::cancel::is_request_abandoned(&e) => {
+            send_refusal(
+                &network_tx,
+                &reply_to(),
+                request_id,
+                answering,
+                &format!("Worker: {e}"),
+            )
+            .await;
+            return;
+        }
         Err(e) => {
             send_error_result(
                 &network_tx,

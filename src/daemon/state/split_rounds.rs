@@ -545,6 +545,21 @@ impl YieldPriors {
         }
     }
 
+    /// These priors for a request that explores nothing: each explored tail at
+    /// the drafter's, as [`SplitRounds::prior_for_request`] answers every
+    /// request between two explorations.
+    pub fn unexplored(self) -> Self {
+        let ordinary = |prior| match prior {
+            YieldPrior::Explore => YieldPrior::Drafter,
+            prior => prior,
+        };
+        Self {
+            here: ordinary(self.here),
+            far: ordinary(self.far),
+            far_head: ordinary(self.far_head),
+        }
+    }
+
     /// Does either tail explore?
     pub fn explores(self) -> bool {
         self.here == YieldPrior::Explore || self.far == YieldPrior::Explore
@@ -911,6 +926,16 @@ impl SplitRounds {
         answer
     }
 
+    /// Was `request` the last one of `model` answered
+    /// [`Self::without_the_drafter_prior_for_request`], and does it explore?
+    /// Reads the answer given; moves nothing. `false` where another request of
+    /// the model was answered since.
+    pub fn explores_without_the_drafter(&self, model: &str, request: uuid::Uuid) -> bool {
+        self.exploring_without
+            .get(model)
+            .is_some_and(|e| e.last == Some((request, YieldPrior::Explore)))
+    }
+
     /// Is either tail of `model`'s arm without the drafter trusted?
     fn without_the_drafter_trusted(&self, model: &str) -> bool {
         SplitTail::BOTH.into_iter().any(|tail| {
@@ -1261,6 +1286,12 @@ mod tests {
                 answer,
                 "a re-plan moves nothing"
             );
+            assert_eq!(
+                r.explores_without_the_drafter("m", request),
+                answer == YieldPrior::Explore,
+                "the answer given is the answer read back"
+            );
+            assert!(!r.explores_without_the_drafter("m", uuid::Uuid::new_v4()));
             answer
         };
         let answers: Vec<YieldPrior> = (0..9).map(|_| ask(&r)).collect();

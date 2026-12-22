@@ -4572,6 +4572,52 @@ From the rules file (moved 2026-11-29):
 - **`NodeCandidate::cold_load_ms(range)`** (`cold_load_ms_per_layer` × `layers_it_would_add`) is the one formula — 0 on a request that explores (`YieldPrior::Explore`): `parallax::vertex_cost`'s `cold_load_ms` (once per request, never × `expected_attempts`) AND greedy's `estimated_cost_per_layer` (÷ covered ÷ `ASSUMED_FORWARD_PASSES`; #10).
 - Rigs: `cold_load_test.sh … price`, `split_rig.sh splitcache` with `SPARE=1`.
 
+**An exploration that chose no split gets no load free (2026-12-22, FUTURE_WORK #692).** The waiver exists so an
+untried split may win once. It covered every candidate, so on such a request a whole hand-off was priced as if already
+loaded. A fresh node holding Qwen2.5 14B whole (8 GB card), a 3060 in Australia holding it too, default settings, the
+planner free to choose (`real_link.sh` `TAG=n1223u`, arm `flowall`): questions 1 to 3 split, `[0,21)` here and `[21,48)`
+there, all 27 of those layers on its card, at 17.9-20.6 tok/s of prose and 35.2 of code. Question 4 explored: the hand-off
+was priced 6,064 ms against the split's 8,003, its 5,801 ms of loading waived. It took 21,398 ms. The peer (v0.3.357)
+had dropped its slice for `[0,48)` with 20 layers on its card, and the next six replies ran at 11.3-18.7 tok/s, the
+last three whole there at 11.4-12.8. Now `PipelineScheduler::assemble_pipeline_for` plans such a request again with
+`PromptPlan::exploring_nothing` (every load charged, no yield optimistic) when the first plan runs the whole model on
+one computer (`runs_whole_on_one`), this node or a peer. Charging the loads alone would leave the splits at the best
+yield they had just lost at (review). Two passes rather than a waiver on splits alone: with every route cold, a split whose load is free
+against a whole run whose load is charged would be tried where it cannot win warm. A computer that already holds the
+model whole has nothing to charge and still wins. Test `an_exploration_that_chose_no_split_does_not_get_its_load_free`;
+A/B `SWARMLLM_EXPLORED_WHOLE=kept`.
+
+**It counts the layers a load READS, not the ones it ADDS (2026-12-22, FUTURE_WORK #693).** The two part at a range wider
+than the one a worker holds: `model_worker::ensure_model_loaded` drops the held range first, so its memory comes back, and
+reads every layer of the wider one again. The charge used the memory count (`layers_added_by`), though this section's
+"One residency reading" said otherwise. With #692 fixed, the same 14B split held for seven questions
+(`real_link.sh` `TAG=n1223v1fix`: prose 19.4-20.5 tok/s, code 34.2-42.6) and lost the eighth: the 3060 holding `[17,48)`
+was priced 1,289 ms to load for `[0,48)`, 17 layers at its rate, and won at 8,693 ms against 10,731. It took 17,878 ms, held 20
+of 48 layers on its card after it, and the questions after ran at 10.6-14.5. Read whole, that load is 3,640 ms at the rate
+it published then (5,726 at the one it published before its first load), and the hand-off 11,044. Now
+`process_pool::layers_read_by`; `layers_added_by` stays the memory's count. Tests
+`a_split_already_loaded_is_not_left_for_a_wider_copy_priced_by_what_it_lacks`, `layers_added_by_mirrors_what_the_worker_loads`;
+A/B `SWARMLLM_WIDER_LOAD_PRICE=added`. Checked and left alone: a flow's rounds are its decode over its least answer, which
+already holds this node's own pass (143 ms = 18 here + 21 there + the link), so the yield is not short of one.
+
+**A computer that served one part is charged for the rest before it has said what it holds (2026-12-22, FUTURE_WORK #695).**
+A peer names what it has loaded in its capability, up to ~30 s old. Between a reply and the next one a peer that ran
+`[21,48)` for this node named nothing of the model, was "warm, amount unknown" (`PeerResidency::WarmAmountUnknown`), and
+every range was free there. `real_link.sh` `TAG=n1223w1fix` (#692 and #693 fixed): 10 s after the session's first split
+reply the whole 14B was priced at 5,010 ms, none of it loading, against the split's 9,181. The hand-off loaded all 48
+layers (first word 2.4 s) and the peer's `[21,48)` was gone, so no later question found the split loaded. Now the end of a
+reply notes the ranges each peer ran in it (`PipelineExecutor::note_what_each_peer_ran` → `SharedState::note_peer_ran`),
+and `NodeCandidate::ran_for_us` stands in for `held_ranges` in `cold_load_ms` until the peer names the model itself. The
+LOAD only: the memory bounds stay as generous as that residency makes them. No range on record = free, as before. Test
+`a_cold_candidate_is_charged_its_own_load_and_a_warm_one_nothing`; A/B `SWARMLLM_WARM_LOAD_PRICE=free`. Prior art: SGLang's
+cache-aware router keeps its own approximate record of what it SENT each worker and routes by that between reports.
+
+**What the three are worth, measured.** One free-planner session a side on the real link (nine questions, 160 tokens):
+with #692 and #693 on 63.6 s, with both off 58.5 s. NOT a speed-up: that evening Australia placed its whole copy with 43
+of 48 layers on its card, and there a hand-off (prose 22-27 tok/s) is as good as the split (prose ~20, code 29-43). The
+sessions that ended at 9-15 tok/s had its copy at 15-20 card layers, which was #694 (`docs/invariants/memory.md`), not a
+price. The prices are right by the terms they charge; the slow sessions were the peer's placement.
+
 **The rate behind it is sampled as what the loader READ over its own time**
 (2026-12-17, gotcha #1322). `cold_load_ms_per_layer` is this node's
 `LoadRate` (advertised as `model_load_ms_per_gib`) × a layer's bytes. The
@@ -5448,10 +5494,8 @@ retirement's gate; none once the worker is in use, #93) and
 sent, the worker not marked used; controls: the held range, and the worker in
 use). Each was red with its own fix switched off.
 
-**Left.** The local candidate's `cold_load_ms` charges only the layers a run
-ADDS, so a run that replaces an idle worker is priced without reloading the
-layers it held — it under-prices the respawn, which matters only against a peer
-holding them warm.
+The load of a run that replaces an idle worker was priced by the layers it ADDS until 2026-12-22, for this node and
+every peer; it mattered (#693, "A candidate that must first load the model is charged for it").
 
 ## `inference::scheduler::delegation_target`
 

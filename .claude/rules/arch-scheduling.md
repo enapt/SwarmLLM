@@ -183,7 +183,7 @@ Price a peer's whole-model vertex with no delegated figure by **`NodeCandidate::
 
 ## State that belongs to an ATTEMPT is keyed by the attempt, never by the request id
 
-State scoped to one attempt (e.g. `engine_drafter::draft_key`) is keyed by the attempt, not the request id (#749).
+E.g. `engine_drafter::draft_key` (#749).
 
 → `docs/invariants/scheduling.md` § "State that belongs to an attempt is keyed by the attempt, never by the request id (2026-09-28)"
 
@@ -261,7 +261,7 @@ Ask `scheduler::standby_covers` (the one predicate behind `segments_without_stan
 
 ## A candidate that must first load the model is CHARGED for it
 
-**`NodeCandidate::cold_load_ms(range)`** is the one formula, 0 on one exploring (`exploring_waives_the_load`).
+**`NodeCandidate::cold_load_ms(range)`** is the one formula: layers READ (`layers_read_by`), of what a peer names or ran for us (#695); 0 exploring, planned again where no split won.
 
 → `docs/invariants/scheduling.md` § "A candidate that must first load the model is charged for it"
 

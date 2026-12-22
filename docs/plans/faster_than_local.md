@@ -882,10 +882,25 @@ What it means for the aim. On a far link with a card at each end, the per-token 
 is no longer the limit once a good drafter's tree flows. Code ran past local, because a code
 reply is easy to guess. Prose is held by how often the drafter's guesses land (§ 7, § 8: the flow
 is held by the drafter's first-choice rate), so the next prose gains are better guesses, not
-shorter trips. The open question for users is whether they GET this shape: a head with the even
+shorter trips. The question for users is whether they GET this shape (answered below, 2026-12-22): a head with the even
 share, a drafter on its card, and, when the head holds both ends, the flow (since #369, within
 ~1.1-1.2x of the default shape's; LEVEL with it since 2026-11-01's dead wait — `shape1101`, ABBA × 3,
 one binary: prose 6.69 against 6.88 tok/s, code 18.52 against 17.20).
+
+**Do users get it? Asked with nothing pinned, 2026-12-22** (Qwen2.5 14B, held whole here and in Australia, default
+settings, a 1.5B drafter, 131 ms, nine questions of 160 tokens a session, `n1223/ab692.sh`). They get something faster than
+this laptop alone (code 14.5-17.2, prose 13.2-16.6 tok/s) in every session, and not always the split:
+
+| Session | What ran | Prose | Code |
+|---|---|---|---|
+| `n1223v1fix`, first six | the split | 19.4-20.5 | 34.2-42.6 |
+| `n1223v1fix`, last three | the whole model loaded in Australia with 20 of 48 layers on its card | 10.6-11.0 | 14.5 |
+| `n1223w1fix` | the whole model in Australia, 43 of 48 on its card | 21.7-25.8 | 23.5-31.7 |
+| `n1223w2kept` | prose whole there, code split | 22.2-26.7 | 28.7-37.1 |
+
+So a whole copy on a 12 GB card is the better way to write prose there, the split the better way to write code, and what
+turned a session slow was the far computer placing its copy badly (FUTURE_WORK #694, fixed; it reaches Australia with the
+release). A code question is priced like the prose before it until one has been measured (#696, open).
 
 **A second far card, 2026-11-16: the US RTX 3080 Ti (`a661155f`, least round trip 308 ms, 2.4× the
 Australian link's).** Released v0.3.293 at both ends, this laptop's card idle, one sitting, arms alternating

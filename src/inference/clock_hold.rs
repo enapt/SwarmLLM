@@ -345,6 +345,7 @@ pub(crate) fn starts_a_hold(msg: &DaemonMsg) -> Hold {
         | DaemonMsg::ExportPrefixSnapshot { .. }
         | DaemonMsg::AdmitPrompt(_)
         | DaemonMsg::CancelRequest { .. }
+        | DaemonMsg::RequestGoesOn { .. }
         | DaemonMsg::ReleaseRequestKv { .. }
         | DaemonMsg::KeepReply(_)
         | DaemonMsg::Pace { .. }

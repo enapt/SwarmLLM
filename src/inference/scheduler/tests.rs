@@ -1753,6 +1753,7 @@ fn simple_candidate(byte: u8, ranges: Vec<(u32, u32)>) -> NodeCandidate {
         observed_whole_prompt_floor_ms_per_layer_token: None,
         has_gpu: false,
         held_ranges: Vec::new(),
+        ran_for_us: Vec::new(),
         published_room: None,
         cached_prefix_tokens: 0,
         split_openings: Vec::new(),
@@ -2243,6 +2244,7 @@ fn greedy_assign_multi_range_candidate() {
             observed_whole_prompt_floor_ms_per_layer_token: None,
             has_gpu: false,
             held_ranges: Vec::new(),
+            ran_for_us: Vec::new(),
             published_room: None,
             cached_prefix_tokens: 0,
             split_openings: Vec::new(),
@@ -2303,6 +2305,7 @@ fn greedy_assign_multi_range_candidate() {
             observed_whole_prompt_floor_ms_per_layer_token: None,
             has_gpu: false,
             held_ranges: Vec::new(),
+            ran_for_us: Vec::new(),
             published_room: None,
             cached_prefix_tokens: 0,
             split_openings: Vec::new(),
@@ -3381,6 +3384,7 @@ fn cost_cand(
         observed_whole_prompt_floor_ms_per_layer_token: None,
         has_gpu: false,
         held_ranges: Vec::new(),
+        ran_for_us: Vec::new(),
         published_room: None,
         cached_prefix_tokens: 0,
         split_openings: Vec::new(),
@@ -4812,6 +4816,7 @@ fn one_node_is_not_made_standby_for_more_layers_than_it_can_run() {
         observed_whole_prompt_floor_ms_per_layer_token: None,
         has_gpu: false,
         held_ranges: Vec::new(),
+        ran_for_us: Vec::new(),
         published_room: None,
         cached_prefix_tokens: 0,
         split_openings: Vec::new(),
@@ -4936,6 +4941,7 @@ fn a_node_with_room_still_stands_in_for_every_segment() {
         observed_whole_prompt_floor_ms_per_layer_token: None,
         has_gpu: false,
         held_ranges: Vec::new(),
+        ran_for_us: Vec::new(),
         published_room: None,
         cached_prefix_tokens: 0,
         split_openings: Vec::new(),
@@ -5060,6 +5066,7 @@ fn a_standby_is_chosen_by_cost_not_by_ping() {
         observed_whole_prompt_floor_ms_per_layer_token: None,
         has_gpu: gpu,
         held_ranges: Vec::new(),
+        ran_for_us: Vec::new(),
         published_room: None,
         cached_prefix_tokens: 0,
         split_openings: Vec::new(),
@@ -6624,6 +6631,7 @@ fn the_next_turn_of_a_split_goes_to_the_peer_holding_its_opening() {
                     may_guess_ahead: false,
                     yield_prior: YieldPrior::None.into(),
                     reply_kind: ReplyKind::Unsure,
+                    explores_nothing: false,
                 },
                 crate::types::KeepAsked::Unasked,
             )
@@ -11351,6 +11359,31 @@ fn a_cold_candidate_is_charged_its_own_load_and_a_warm_one_nothing() {
         None,
     );
     assert_eq!(whole_model_cold_load_ms(&cands(), &b, &local), 0.0);
+
+    // ...until this node knows WHICH layers it ran there (#695): the far half
+    // of a split it has just driven is resident, the rest is a load, and a run
+    // wider than that half reads all of itself. Australia served `[21, 48)`
+    // of a 14B and was offered the whole of it at no load 10 s later, before
+    // it had said what it holds (2026-12-22).
+    state.note_peer_ran(&b, &model, vec![(16, 32)]);
+    let got = cands();
+    let cand = got.iter().find(|x| x.node_id == b).unwrap();
+    let cost = |range| parallax::vertex_cost(cand, range, &local, 32, None).cold_load_ms;
+    assert_eq!(cost((16, 32)), 0.0);
+    assert!((cost((0, 16)) - at(2_000.0) / 2.0).abs() < 1.0);
+    assert!((cost((0, 32)) - at(2_000.0)).abs() < 1.0);
+    // What it says itself replaces that...
+    publish_resident(&state, &b, &model, (0, 32));
+    assert_eq!(whole_model_cold_load_ms(&cands(), &b, &local), 0.0);
+    // ...and a whole model it was handed is all of it.
+    state.note_peer_ran(&c, &model, vec![(0, 32)]);
+    assert_eq!(
+        state.ranges_peer_ran(&c, &model, std::time::Duration::from_secs(60)),
+        vec![(0, 32)]
+    );
+    assert!(state
+        .ranges_peer_ran(&c, &model, std::time::Duration::ZERO)
+        .is_empty());
 }
 
 /// This node is charged its own figure too, from its own timed loads — or
@@ -12197,6 +12230,129 @@ fn exploring_the_arm_without_the_drafter_waives_the_load() {
         ..YieldPriors::default()
     };
     assert!(super::exploring_waives_the_load(explored, YieldPrior::None));
+    // Planned again, the request is an ordinary one (#692).
+    let ordinary = explored.unexplored();
+    assert_eq!(ordinary.here, YieldPrior::Drafter);
+    assert_eq!(ordinary.far, explored.far, "a tail not explored is kept");
+    assert!(!super::exploring_waives_the_load(
+        ordinary,
+        YieldPrior::None
+    ));
+}
+
+/// A plan that keeps the request here records no prediction of its own, so what
+/// an earlier plan of the same request predicted is dropped: the completion
+/// line printed the hand-off the request did not take (#692's review).
+#[test]
+fn a_plan_that_stays_here_shows_no_earlier_plans_prediction() {
+    // Peers far away and slow: the whole run here, on the processor, wins.
+    let (state, local, ..) = processor_holder_beside_two_gpu_halves_with(900, 1.0, |c| {
+        c.inference.encrypted_pipeline_auto = false;
+    });
+    let scheduler = PipelineScheduler::with_local_processor_speed(state.clone(), 50.0);
+    let request_id = uuid::Uuid::new_v4();
+    let trace = std::sync::Arc::new(crate::inference::trace::RequestTrace::new(
+        request_id,
+        "split-14b",
+        "chat",
+    ));
+    state.active_traces.insert(request_id, trace.clone());
+    trace.note_predicted_cost(6_064, 136, None, Default::default());
+    let plan = scheduler
+        .assemble_pipeline_for(
+            &ModelId("split-14b".into()),
+            &local,
+            request_id,
+            super::Purpose::Route,
+            None,
+            crate::types::KeepAsked::Unasked,
+        )
+        .unwrap();
+    assert!(
+        plan.segments.iter().all(|s| s.node_id == local),
+        "control: the request stays here, got {:?}",
+        plan.segments
+    );
+    assert_ne!(trace.snapshot().predicted_ms, Some(6_064));
+}
+
+/// FUTURE_WORK #692: a request that explores a split has its loads waived so an
+/// untried split may win. Where the waived loads choose one computer for the
+/// WHOLE model instead, nothing was explored: it is planned again as an
+/// ordinary request, and the split already loaded keeps it. A computer
+/// that already holds the whole model loaded has no load to charge and is still
+/// handed it.
+#[test]
+fn an_exploration_that_chose_no_split_does_not_get_its_load_free() {
+    use crate::daemon::state::split_rounds::YieldPriors;
+    let (state, local, b, c) = processor_holder_beside_two_gpu_halves_with(20, 40.0, |c| {
+        c.inference.encrypted_pipeline_auto = false;
+    });
+    let whole = NodeId([0xD1; 32]);
+    let model = ModelId("split-14b".into());
+    for i in 0..2 {
+        state.model_registry.record_shard_holder(
+            ShardId {
+                model_id: model.clone(),
+                index: i,
+            },
+            whole.clone(),
+        );
+    }
+    state
+        .peer_registry
+        .insert(whole.clone(), gpu_holder_info(&whole, 20, 60.0));
+    state.connected_node_ids.insert(whole.clone());
+    // The two halves are loaded where they are; the whole model nowhere.
+    publish_resident(&state, &b, &model, (0, 16));
+    publish_resident(&state, &c, &model, (16, 32));
+    let scheduler = PipelineScheduler::with_delegation_footprint(state.clone(), 1.0, 8_000);
+    // The tail that would stay here is the one tried; the far one is priced
+    // from the drafter's prior, as on a fresh node.
+    let planned = |here: YieldPrior| {
+        let plan = cached_prefix::PromptPlan::from(Some(40))
+            .with_reply_of_at_most(2_048)
+            .with_guessing_ahead(
+                true,
+                YieldPriors {
+                    here,
+                    ..YieldPriors::both(YieldPrior::Drafter)
+                },
+                ReplyKind::Unsure,
+            );
+        scheduler
+            .assemble_pipeline_for(
+                &model,
+                &local,
+                uuid::Uuid::new_v4(),
+                super::Purpose::Route,
+                plan,
+                crate::types::KeepAsked::Unasked,
+            )
+            .unwrap()
+            .segments
+            .iter()
+            .map(|s| (s.node_id.clone(), s.layer_range))
+            .collect::<Vec<_>>()
+    };
+    let split = vec![(b.clone(), (0, 16)), (c.clone(), (16, 32))];
+    assert_eq!(
+        planned(YieldPrior::Drafter),
+        split,
+        "control: an ordinary request runs the split that is loaded"
+    );
+    assert_eq!(
+        planned(YieldPrior::Explore),
+        split,
+        "the whole model was handed to a computer that must first load all of it, \
+         because the request's exploration waived that load"
+    );
+    publish_resident(&state, &whole, &model, (0, 32));
+    assert_eq!(
+        planned(YieldPrior::Explore),
+        vec![(whole, (0, 32))],
+        "a computer holding the whole model loaded has nothing to charge"
+    );
 }
 
 /// FUTURE_WORK #574: a peer is offered a fresh slice only by its own word on

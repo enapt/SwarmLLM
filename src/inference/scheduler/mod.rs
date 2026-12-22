@@ -343,6 +343,11 @@ struct NodeCandidate {
     /// planned a range its loader must load afresh because it holds a
     /// DIFFERENT one of the same length (#99).
     held_ranges: Vec<crate::inference::process_pool::HeldRange>,
+    /// What a peer that has not yet SAID what it holds of the model ran of it
+    /// in this node's last reply (`SharedState::ranges_peer_ran`, #695). Read
+    /// only by [`Self::cold_load_ms`]: the memory bounds stay as generous as
+    /// `PeerResidency::WarmAmountUnknown` makes them. Empty everywhere else.
+    ran_for_us: Vec<crate::inference::process_pool::HeldRange>,
     /// A peer's room for NEW layers, and what a layer it already holds still
     /// costs this prompt. `Some` only for a peer that published its ranges;
     /// see [`PublishedRoom`].
@@ -369,8 +374,8 @@ struct NodeCandidate {
     /// What reading ONE layer of this model into memory costs this candidate
     /// before it can run it, in ms — [`cold_load_ms_per_layer`] of its own
     /// rate. `parallax::vertex_cost` charges it, once per request, on the
-    /// layers the candidate would ADD (`layers_it_would_add`), so held layers
-    /// are free. 0 where [`PeerResidency`] says warm but cannot say which
+    /// layers the candidate would READ ([`Self::cold_load_ms`]), so a run it
+    /// can serve off what it holds is free. 0 where [`PeerResidency`] says warm but cannot say which
     /// layers: that reading prices weights as resident, and so does this.
     ///
     /// A peer that must first load was predicted like a warm one — 4.5 s
@@ -999,13 +1004,35 @@ impl NodeCandidate {
         crate::inference::process_pool::layers_added_by(range, &self.held_ranges)
     }
 
-    /// What reading in `range`'s missing layers costs this candidate before it
-    /// can start, in ms: its own per-layer load figure × the layers it would
-    /// ADD. The ONE formula for the charge — `parallax::vertex_cost` and the
-    /// greedy fallback's [`PipelineScheduler::estimated_cost_per_layer`] both
-    /// ask it, so a cold peer costs the same to both routers.
+    /// What loading `range` costs this candidate before it can start, in ms:
+    /// its own per-layer load figure × the layers it would READ
+    /// (`process_pool::layers_read_by`). The ONE formula for the charge —
+    /// `parallax::vertex_cost` and the greedy fallback's
+    /// [`PipelineScheduler::estimated_cost_per_layer`] both ask it, so a cold
+    /// peer costs the same to both routers.
+    ///
+    /// Not the layers it would ADD: a range wider than the one a worker holds
+    /// is loaded whole, the held one dropped first. A far card running
+    /// `[17..48)` of a 14B for a split was priced 1.3 s for `[0..48)` — its 17
+    /// missing layers — so the eighth question of a conversation left a split
+    /// writing 20-42 tokens a second for the whole model there, 20 of its 48
+    /// layers on the card, at 9-11 (FUTURE_WORK #693, 2026-12-22). A/B
+    /// `SWARMLLM_WIDER_LOAD_PRICE=added` (read once).
     fn cold_load_ms(&self, range: (u32, u32)) -> f32 {
-        self.cold_load_ms_per_layer * self.layers_it_would_add(range) as f32
+        static BY_THE_LAYERS_ADDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let layers = if *BY_THE_LAYERS_ADDED
+            .get_or_init(|| std::env::var("SWARMLLM_WIDER_LOAD_PRICE").is_ok_and(|v| v == "added"))
+        {
+            self.layers_it_would_add(range)
+        } else {
+            let held = if self.held_ranges.is_empty() {
+                &self.ran_for_us
+            } else {
+                &self.held_ranges
+            };
+            crate::inference::process_pool::layers_read_by(range, held)
+        };
+        self.cold_load_ms_per_layer * layers as f32
     }
 
     /// This peer as the search prices it ASKED to load its slice on its own
@@ -3757,12 +3784,41 @@ fn plain_trial_every_drafter() -> bool {
 /// arm's exploration still charged a fresh node the plain plan's whole load,
 /// ~21 layers on the 27B against the room plan's one, and it could lose
 /// every time (pre-release review 2026-12-17).
+///
+/// Only so that a SPLIT may win: a request whose waived loads chose one
+/// computer for the whole model is planned again, exploring nothing
+/// ([`PipelineScheduler::assemble_pipeline_for`], #692).
 pub(super) fn exploring_waives_the_load(
     yields: crate::daemon::state::split_rounds::YieldPriors,
     without_the_drafter: crate::daemon::state::split_rounds::YieldPrior,
 ) -> bool {
     yields.explores()
         || without_the_drafter == crate::daemon::state::split_rounds::YieldPrior::Explore
+}
+
+/// `SWARMLLM_WARM_LOAD_PRICE=free` (read once): a peer that served the model and
+/// has not yet said what it holds loads nothing for ANY range, as before #695.
+fn a_warm_load_is_free() -> bool {
+    static FREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FREE.get_or_init(|| std::env::var("SWARMLLM_WARM_LOAD_PRICE").is_ok_and(|v| v == "free"))
+}
+
+/// `SWARMLLM_EXPLORED_WHOLE=kept` keeps the plan of a request that explored and
+/// chose one computer for the whole model, its loads waived — the rule before
+/// #692, for an A/B inside one binary. Read once.
+fn an_explored_whole_plan_is_kept() -> bool {
+    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEPT.get_or_init(|| {
+        std::env::var("SWARMLLM_EXPLORED_WHOLE")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("kept"))
+    })
+}
+
+/// Does `plan` run all of the model's `num_layers` on ONE computer?
+fn runs_whole_on_one(plan: &PipelineAssignment, num_layers: u32) -> bool {
+    plan.tp_groups.is_empty()
+        && matches!(plan.segments.as_slice(),
+            [only] if only.layer_range.0 == 0 && only.layer_range.1 >= num_layers)
 }
 
 /// `SWARMLLM_DRAFTER_ROOM_PRICED=0` keeps the plan leaving the drafter room
@@ -4582,6 +4638,20 @@ impl PipelineScheduler {
     /// kept to such plans where it is built (`runs_only_whole`); this is the
     /// one check every return passes, so a plan shape added later cannot hand
     /// such a model a split.
+    ///
+    /// **A request that explores and chooses no split is planned again as one
+    /// that explores nothing** (FUTURE_WORK #692): every load charged, no yield
+    /// optimistic. Its loads are waived so that an untried split may win ([`exploring_waives_the_load`]); a plan that puts
+    /// the whole model on one computer tried none, and was chosen as if the load
+    /// it makes were free. 2026-12-22, Qwen2.5 14B: the fourth question of a
+    /// fresh node, three splits with a 3060 in Australia behind it at 18-21
+    /// (prose) and 35 (code) tok/s, went there whole, 5.8 s of loading waived,
+    /// and took 21.4 s. The peer dropped its `[21, 48)`, all on its card, for `[0, 48)`
+    /// with 20 of 48 layers there, and every later reply, split or whole, wrote
+    /// 10-19 tok/s. A pull that changes the state the other arm needs is not a
+    /// free sample (`plain_plan_is_tried`'s prior art; ServerlessLLM, OSDI '24,
+    /// prices every server with its load time, and Bao, SIGMOD '21, falls back
+    /// on the plan it would have made without exploring).
     pub fn assemble_pipeline_for(
         &self,
         model_id: &ModelId,
@@ -4603,33 +4673,66 @@ impl PipelineScheduler {
         let _plan = purpose
             .explains_a_real_request()
             .then(|| tracing::info_span!("plan", request_id = %request_id).entered());
-        let plan = self.assemble_any_pipeline_for(
-            model_id,
-            local_node_id,
-            request_id,
-            purpose,
-            prompt,
-            keep,
-        )?;
-        if self.runs_only_whole(model_id) {
-            let num_layers = self
-                .shared_state
-                .model_registry
-                .get_manifest(model_id)
-                .map_or(0, |m| m.num_layers);
-            let whole_on_one = plan.tp_groups.is_empty()
-                && matches!(plan.segments.as_slice(),
-                    [only] if only.layer_range.0 == 0 && only.layer_range.1 >= num_layers);
-            if !whole_on_one {
-                route_info!(purpose,
-                    model = %model_id,
-                    segments = plan.segments.len(),
-                    tp_groups = plan.tp_groups.len(),
-                    "This model runs only whole on one computer, and no computer holding all \
-                     of it has the room"
-                );
-                return Err(SwarmError::InsufficientCapacity(model_id.clone()));
+        let prompt: cached_prefix::PromptPlan = prompt.into();
+        let num_layers = self
+            .shared_state
+            .model_registry
+            .get_manifest(model_id)
+            .map_or(0, |m| m.num_layers);
+        let plan_with = |prompt: cached_prefix::PromptPlan| {
+            // A plan that keeps the request here records no prediction, so an
+            // earlier plan's is dropped before each.
+            self.shared_state.forget_predicted_route_cost(request_id);
+            self.assemble_any_pipeline_for(
+                model_id,
+                local_node_id,
+                request_id,
+                purpose,
+                prompt,
+                keep,
+            )
+        };
+        let offers_noted_before = self
+            .shared_state
+            .planned_past_offered_memory(request_id)
+            .is_some();
+        let mut plan = plan_with(prompt.clone())?;
+        let explored = || {
+            prompt.yield_prior.explores()
+                || self
+                    .shared_state
+                    .metrics
+                    .split_rounds
+                    .explores_without_the_drafter(&model_id.0, request_id)
+        };
+        if runs_whole_on_one(&plan, num_layers) && explored() && !an_explored_whole_plan_is_kept() {
+            // Prices change which plan is made, never whether one can be: an
+            // error here is the swarm's since, and fails the request as it
+            // would have failed the first plan.
+            // What the dropped plan noted about its holders' memory goes with
+            // it; an earlier attempt's note stands.
+            if !offers_noted_before {
+                self.shared_state
+                    .forget_planned_past_offered_memory(request_id);
             }
+            plan = plan_with(prompt.exploring_nothing())?;
+            route_info!(purpose,
+                model = %model_id,
+                segments = plan.segments.len(),
+                still_whole = runs_whole_on_one(&plan, num_layers),
+                "DIAG: this request was to try a split at its best and its plan ran the whole \
+                 model on one computer, so it was planned again as an ordinary request"
+            );
+        }
+        if self.runs_only_whole(model_id) && !runs_whole_on_one(&plan, num_layers) {
+            route_info!(purpose,
+                model = %model_id,
+                segments = plan.segments.len(),
+                tp_groups = plan.tp_groups.len(),
+                "This model runs only whole on one computer, and no computer holding all \
+                 of it has the room"
+            );
+            return Err(SwarmError::InsufficientCapacity(model_id.clone()));
         }
         Ok(plan)
     }
@@ -6376,7 +6479,7 @@ impl PipelineScheduler {
             crate::inference::pipeline::DrafterUse::for_target(&self.shared_state, &manifest.id);
         let without_prior = without_the_drafter_prior(
             purpose,
-            prompt.may_guess_ahead && drafter_room,
+            prompt.may_guess_ahead && drafter_room && !prompt.explores_nothing,
             drafter_use,
             || {
                 self.shared_state
@@ -7055,6 +7158,7 @@ impl PipelineScheduler {
             };
             let mut published_room = None;
             let mut range_weights = None;
+            let mut ran_for_us = Vec::new();
             // Room, and what loading the model would cost, from ONE residency
             // reading per candidate, so the memory bound and the load price
             // cannot disagree about what is already held.
@@ -7316,10 +7420,29 @@ impl PipelineScheduler {
                     .peer_registry
                     .get(&node_id)
                     .and_then(|p| p.capability.as_ref().and_then(|c| c.model_load_ms_per_gib));
+                if residency == PeerResidency::WarmAmountUnknown && !a_warm_load_is_free() {
+                    ran_for_us = self
+                        .shared_state
+                        .ranges_peer_ran(
+                            &node_id,
+                            &manifest.id,
+                            std::time::Duration::from_secs(PEER_MODEL_WARM_TTL_SECS),
+                        )
+                        .into_iter()
+                        .map(|range| crate::inference::process_pool::HeldRange {
+                            range,
+                            releasable_layers: range.1.saturating_sub(range.0),
+                            serves_slices: peer_serves_slices,
+                            card_layers: None,
+                        })
+                        .collect();
+                }
                 let load = match residency {
                     // Warm by the only signal there is, amount unknown:
-                    // priced as resident, as the memory bound prices it.
-                    PeerResidency::WarmAmountUnknown => 0.0,
+                    // priced as resident, as the memory bound prices it —
+                    // unless this node knows which layers it ran there
+                    // ([`NodeCandidate::ran_for_us`]).
+                    PeerResidency::WarmAmountUnknown if ran_for_us.is_empty() => 0.0,
                     // A count with no ranges (a build before #99) covering
                     // the whole model is the whole model.
                     PeerResidency::Layers(n)
@@ -7676,6 +7799,7 @@ impl PipelineScheduler {
                     observed_whole_prompt_floor_ms_per_layer_token,
                     has_gpu,
                     held_ranges,
+                    ran_for_us,
                     published_room,
                     // Ours, or what a peer was handed — see the field.
                     cached_prefix_tokens: if is_local {

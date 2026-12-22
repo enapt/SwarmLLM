@@ -344,6 +344,28 @@ impl HoldStamp {
     }
 }
 
+/// How a request ended on a worker ([`WorkerHandle::released`]) — REQUIRED
+/// where it is told ([`WorkerHandle::forget_conversation`]), because it decides
+/// what a forward arriving afterwards meets there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndedHow {
+    /// Its caches were released (`DaemonMsg::ReleaseRequestKv`): the worker
+    /// still runs, and answers, a forward that follows.
+    Released,
+    /// It was cancelled or kept (`CancelRequest`, `KeepReply`): the worker
+    /// marks its id and SKIPS the next message naming it without a word —
+    /// unless `DaemonMsg::RequestGoesOn` took the mark back first
+    /// (`model_worker::handle_daemon_msg`), as a cancel that overtakes its request
+    /// must. Nobody may then wait on an answer (#694).
+    Over,
+}
+
+/// Is a late forward of a request that is over here answered at once? The A/B
+/// `SWARMLLM_LATE_FORWARDS=wait` sends it to the worker as before #694.
+fn late_forwards_are_answered() -> bool {
+    std::env::var("SWARMLLM_LATE_FORWARDS").as_deref() != Ok("wait")
+}
+
 /// The `DaemonMsg::AdmitPrompt` a peer's question becomes
 /// ([`ModelProcessPool::weigh_peer_prompt`]): weighed only, under a FRESH
 /// correlation id — the worker routes its answer by it — and naming the
@@ -1663,8 +1685,9 @@ struct WorkerHandle {
     /// still in flight on a stream it has reset, which never reopen it (RFC
     /// 9113 § 5.1); vLLM V1's `OutputProcessor.process_outputs` skips output
     /// for a request it already aborted; the worker remembers a cancel that
-    /// overtakes its own request (`CANCEL_RETENTION_SECS`).
-    released: std::sync::Mutex<std::collections::HashMap<Uuid, std::time::Instant>>,
+    /// overtakes its own request (`CANCEL_RETENTION_SECS`). Each mark says how
+    /// the request ended here ([`EndedHow`], #694).
+    released: std::sync::Mutex<std::collections::HashMap<Uuid, (std::time::Instant, EndedHow)>>,
     /// Requests whose prompt pass was sent to this worker and whose first step
     /// has not come yet, by when the pass was sent (#448 (b)) — the daemon's
     /// half of the worker's own hold (`KvCacheStore::note_forward_ran`). A
@@ -2990,13 +3013,13 @@ impl WorkerHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let window = std::time::Duration::from_secs(CONVERSATION_GAP_SECS);
-        released.retain(|_, at| at.elapsed() <= window);
+        released.retain(|_, (at, _)| at.elapsed() <= window);
         match stamp {
             HoldStamp::OpensAPass => {
                 released.remove(&request_id);
             }
             HoldStamp::WithinAPass => {
-                if let Some(at) = released.get(&request_id) {
+                if let Some((at, _)) = released.get(&request_id) {
                     tracing::debug!(
                         %request_id,
                         released_ms_ago = at.elapsed().as_millis() as u64,
@@ -3073,7 +3096,7 @@ impl WorkerHandle {
 
     /// `request_id` released its cache here, or was cancelled: its hold goes,
     /// and a straggling forward of it stamps none ([`Self::note_conversation`]).
-    fn forget_conversation(&self, request_id: Uuid) {
+    fn forget_conversation(&self, request_id: Uuid, how: EndedHow) {
         {
             // ONE critical section, in `note_conversation`'s order (holders,
             // then released): a straggler stamping between dropping the hold
@@ -3094,8 +3117,14 @@ impl WorkerHandle {
             // worker's own cancel set does; Cassandra drops a tombstone past its
             // grace period the same way).
             let window = std::time::Duration::from_secs(CONVERSATION_GAP_SECS);
-            released.retain(|_, at| at.elapsed() <= window);
-            released.insert(request_id, std::time::Instant::now());
+            released.retain(|_, (at, _)| at.elapsed() <= window);
+            // A release that follows a cancel does not take the worker's mark
+            // back, so it never turns `Over` into `Released`.
+            let how = match released.get(&request_id) {
+                Some((_, EndedHow::Over)) => EndedHow::Over,
+                _ => how,
+            };
+            released.insert(request_id, (std::time::Instant::now(), how));
         }
         self.pass_ranges
             .lock()
@@ -3105,6 +3134,16 @@ impl WorkerHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&request_id);
+    }
+
+    /// Would this worker skip a forward of `request_id` without answering it —
+    /// was the request cancelled or kept here ([`EndedHow::Over`], #694)?
+    fn is_over_here(&self, request_id: Uuid) -> bool {
+        self.released
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&request_id)
+            .is_some_and(|(_, how)| *how == EndedHow::Over)
     }
 
     /// A forward for `request_id` is being sent to this worker: sequence 0 is
@@ -4988,15 +5027,25 @@ fn layers_common(a: (u32, u32), b: (u32, u32)) -> (u32, u32) {
 /// With nothing held this is the width, so a node with no live worker — and
 /// every peer, which carries no held ranges — is priced exactly as before.
 pub(crate) fn layers_added_by(range: (u32, u32), held: &[HeldRange]) -> u32 {
-    let width = range.1.saturating_sub(range.0);
-    if held.iter().any(|h| h.covers_without_a_load(range)) {
-        return 0;
-    }
     let released: u32 = held
         .iter()
         .filter(|h| strictly_subsumes(range, h.range))
         .fold(0u32, |acc, h| acc.saturating_add(h.releasable_layers));
-    width.saturating_sub(released)
+    layers_read_by(range, held).saturating_sub(released)
+}
+
+/// How many layers a worker that already holds `held` READS to run `range` —
+/// what a load's TIME is counted in, where [`layers_added_by`] counts the new
+/// memory it leaves held. They part at one case: a range that strictly
+/// contains held ones drops those before it loads, so their memory comes back
+/// but every layer of `range` is read again
+/// (`model_worker::ensure_model_loaded`). None where the worker runs `range`
+/// off what it holds ([`HeldRange::covers_without_a_load`]).
+pub(crate) fn layers_read_by(range: (u32, u32), held: &[HeldRange]) -> u32 {
+    if held.iter().any(|h| h.covers_without_a_load(range)) {
+        return 0;
+    }
+    range.1.saturating_sub(range.0)
 }
 
 /// What a range of a model really weighs on a machine, against the average
@@ -15680,14 +15729,13 @@ impl ModelProcessPool {
             return Err(SwarmError::ServiceUnavailable("worker is dead".into()));
         }
 
-        // Register a response channel BEFORE sending so the reader actor can
-        // route any early error/reply. Unregistered on drop via ResponseGuard.
-        let (resp_tx, mut resp_rx) = mpsc::channel(RESPONSE_CHANNEL_CAPACITY);
-        let (mut guard, _) = handle.register_response(request_id, resp_tx, true, requester);
-        let attempt_token = guard.token;
+        // A new pass of a request that was ended here — a failover gave this
+        // computer up, and a later plan of the same request chose it again:
+        // the worker's mark is taken back ahead of it, or it is skipped (#694).
+        let goes_on = starts_a_pass && handle.is_over_here(request_id);
         // A forward leaves this request's cache on the worker for the next one,
         // so the worker stays in use after `guard` is gone (`kv_holders`).
-        handle.note_conversation(
+        let holds = handle.note_conversation(
             request_id,
             if starts_a_pass {
                 HoldStamp::OpensAPass
@@ -15695,6 +15743,30 @@ impl ModelProcessPool {
                 HoldStamp::WithinAPass
             },
         );
+        // A step that arrives after its request was cancelled or kept here is
+        // answered now, before a slot is opened for it: the worker skips it
+        // without a word, and nothing would ever close the slot (#694). A
+        // flow sends ahead of the reply, so on a far link such a step is
+        // ordinary; its slot read as "a reply is under way" until the asking
+        // computer disconnected — the next split was refused beside it, a whole
+        // model was placed 15-20 of 48 layers on a card that takes 43, and the
+        // sender's place among the forwards this node runs at once stayed
+        // taken (Australia, 2026-12-22).
+        if !holds && handle.is_over_here(request_id) && late_forwards_are_answered() {
+            tracing::debug!(
+                %request_id,
+                model = %model_id,
+                "a forward of a request that ended here — answered, not sent to the worker, \
+                 which would skip it (#694)"
+            );
+            return Err(crate::inference::cancel::request_abandoned());
+        }
+
+        // Register a response channel BEFORE sending so the reader actor can
+        // route any early error/reply. Unregistered on drop via ResponseGuard.
+        let (resp_tx, mut resp_rx) = mpsc::channel(RESPONSE_CHANNEL_CAPACITY);
+        let (mut guard, _) = handle.register_response(request_id, resp_tx, true, requester);
+        let attempt_token = guard.token;
         handle.note_forward_sent(request_id, sequence_num, pass_parties);
 
         let payload_buf: Vec<u8> = if vision_len == 0 {
@@ -15708,9 +15780,15 @@ impl ModelProcessPool {
 
         {
             let mut writer = handle.writer.lock().await;
-            if let Err(e) =
-                send_daemon(&mut *writer, &DaemonMsg::Forward(ipc_fwd), &payload_buf).await
-            {
+            let mut sent = Ok(());
+            if goes_on {
+                let lift = DaemonMsg::RequestGoesOn { request_id };
+                sent = send_daemon(&mut *writer, &lift, &[]).await;
+            }
+            if sent.is_ok() {
+                sent = send_daemon(&mut *writer, &DaemonMsg::Forward(ipc_fwd), &payload_buf).await;
+            }
+            if let Err(e) = sent {
                 drop(writer);
                 self.evict_this_worker(&model_id, &handle, WorkerGone::IpcSendFailed);
                 tracing::warn!(model = %model_id, error = %e, "Worker send failed — evicting dead worker");
@@ -17037,7 +17115,7 @@ impl ModelProcessPool {
     /// Locally-originated cancels don't need this: `ResponseGuard` knows its
     /// own worker and messages it directly on drop.
     pub async fn cancel_request(&self, request_id: Uuid) {
-        self.forget_conversation_everywhere(request_id);
+        self.forget_conversation_everywhere(request_id, EndedHow::Over);
         self.notify_every_worker(&DaemonMsg::CancelRequest { request_id }, "cancel")
             .await;
     }
@@ -17045,9 +17123,9 @@ impl ModelProcessPool {
     /// `request_id` no longer keeps any worker in use. Every worker, for the
     /// same reason the release fans out to every worker: a plan can give this
     /// node two ranges of one model, and the request id is all we have.
-    fn forget_conversation_everywhere(&self, request_id: Uuid) {
+    fn forget_conversation_everywhere(&self, request_id: Uuid, how: EndedHow) {
         for worker in self.workers.iter() {
-            worker.value().forget_conversation(request_id);
+            worker.value().forget_conversation(request_id, how);
         }
     }
 
@@ -17170,7 +17248,7 @@ impl ModelProcessPool {
         block_tokens: u32,
         keys: Vec<[u8; 32]>,
     ) -> impl std::future::Future<Output = Vec<((u32, u32), u32)>> + Send + 'static {
-        self.forget_conversation_everywhere(request_id);
+        self.forget_conversation_everywhere(request_id, EndedHow::Over);
         let msg = DaemonMsg::KeepReply(crate::inference::worker_ipc::IpcKeepReply {
             request_id,
             block_tokens,
@@ -17346,7 +17424,7 @@ impl ModelProcessPool {
     /// precisely would mean tracking which workers a request reached for no
     /// benefit over sending it to all of them.
     pub async fn release_request_kv(&self, request_id: Uuid) {
-        self.forget_conversation_everywhere(request_id);
+        self.forget_conversation_everywhere(request_id, EndedHow::Released);
         self.notify_every_worker(&DaemonMsg::ReleaseRequestKv { request_id }, "release-kv")
             .await;
     }
@@ -18710,7 +18788,7 @@ mod tests {
         );
 
         h.note_forward_sent(pass, 0, PassParties::default());
-        h.forget_conversation(pass);
+        h.forget_conversation(pass, EndedHow::Released);
         assert!(
             p.models_awaiting_a_first_step().is_empty(),
             "a release or a cancel ends it"
@@ -18850,7 +18928,7 @@ mod tests {
             0,
             "a pass naming nobody is never released for absence"
         );
-        h.forget_conversation(local);
+        h.forget_conversation(local, EndedHow::Released);
         assert!(
             p.models_awaiting_a_first_step().is_empty(),
             "every released pass left the wait"
@@ -19283,7 +19361,7 @@ mod tests {
         let busy = Uuid::new_v4();
         h.note_conversation(busy, HoldStamp::OpensAPass);
         assert_eq!(p.idle_vram_reclaimable_mb(&wanted, Requester::Owner), 0);
-        h.forget_conversation(busy);
+        h.forget_conversation(busy, EndedHow::Released);
 
         // The owner's own use protects it from the owner as from anyone.
         drop(h.register_response(Uuid::new_v4(), dummy_tx(), false, Requester::Owner));
@@ -19377,7 +19455,7 @@ mod tests {
         let busy = Uuid::new_v4();
         h.note_conversation(busy, HoldStamp::OpensAPass);
         assert_eq!(p.idle_vram_reclaimable_mb(&y, a), 0);
-        h.forget_conversation(busy);
+        h.forget_conversation(busy, EndedHow::Released);
 
         // B's admission leaves it; A's takes it.
         assert_eq!(p.free_vram_for_admission(&y, 4_000, b).await, 0);
@@ -22586,6 +22664,99 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// **A step that arrives after its request ended here is answered at once
+    /// and opens no reply slot** (#694). The worker skips a message naming a
+    /// cancelled request without a word, and a segment served for another
+    /// computer waits with no timeout: one late step of a flowing split left
+    /// Australia "running a reply" until the asker disconnected, and the next
+    /// split was refused beside it (2026-12-22). The worker here is one that
+    /// never answers, as that skip is.
+    #[tokio::test]
+    async fn a_late_step_of_an_ended_request_is_answered_and_leaves_the_worker_free() {
+        let p = ModelProcessPool::new(std::path::PathBuf::from("/tmp/swarmllm-late-step"));
+        let late = |id: Uuid| crate::types::LayerForward {
+            request_id: id,
+            // A flow's step: its own turn in the stream, never batched.
+            stream_seq: Some(3),
+            ..schedulable_decode_forward()
+        };
+        let model = late(Uuid::new_v4()).model_id;
+        let (h, worker_end) = fake_worker_handle_split_with_its_end(
+            false,
+            Some(CpuReason::Configured),
+            true,
+            std::time::Instant::now(),
+            None,
+        )
+        .await;
+        h.record_charged_segment((0, 4), 0);
+        p.workers.insert(model.clone(), h.clone());
+        let (mut told, _write_half) = split_ipc(worker_end);
+        let soon = std::time::Duration::from_secs(2);
+
+        // Cancelled, as a coordinator ends its split reply here...
+        let flow = Uuid::new_v4();
+        h.note_conversation(flow, HoldStamp::OpensAPass);
+        p.cancel_request(flow).await;
+        let answer = tokio::time::timeout(soon, p.forward(late(flow)))
+            .await
+            .expect("answered, not left waiting on a worker that skips it");
+        assert!(crate::inference::cancel::is_request_abandoned(
+            &answer.expect_err("nothing ran")
+        ));
+        assert!(
+            !h.in_use(p.conversation_window()),
+            "no slot is left open: the worker is free for the next split"
+        );
+        // ...and a release after the cancel does not take the worker's mark back.
+        p.release_request_kv(flow).await;
+        assert!(h.is_over_here(flow));
+
+        // One only released is still sent: the worker answers it itself.
+        let released = Uuid::new_v4();
+        h.note_conversation(released, HoldStamp::OpensAPass);
+        p.release_request_kv(released).await;
+        assert!(!h.is_over_here(released));
+        let waits = std::time::Duration::from_millis(150);
+        assert!(
+            tokio::time::timeout(waits, p.forward(late(released)))
+                .await
+                .is_err(),
+            "sent to the worker, whose answer it waits for"
+        );
+        // A later plan's pass from the first position, keeping the id, is a
+        // new pass wherever the request was ended (#448): sent, and the
+        // worker's mark taken back just ahead of it.
+        let again = crate::types::LayerForward {
+            sequence_num: 0,
+            index_pos: 0,
+            ..late(flow)
+        };
+        assert!(
+            tokio::time::timeout(waits, p.forward(again)).await.is_err(),
+            "a new pass of the same request is sent"
+        );
+        // What the worker was told of the ended request, in order: no step
+        // after its end, then the mark's lift and the new pass together (and
+        // the end of that pass, whose wait this test dropped).
+        let mut of_the_flow = Vec::new();
+        while let Ok(Ok((msg, _))) =
+            tokio::time::timeout(waits, crate::inference::worker_ipc::recv_daemon(&mut told)).await
+        {
+            match msg {
+                DaemonMsg::CancelRequest { request_id } if request_id == flow => {
+                    of_the_flow.push("end")
+                }
+                DaemonMsg::RequestGoesOn { request_id } if request_id == flow => {
+                    of_the_flow.push("goes on")
+                }
+                DaemonMsg::Forward(f) if f.request_id == flow => of_the_flow.push("forward"),
+                _ => {}
+            }
+        }
+        assert_eq!(of_the_flow, ["end", "goes on", "forward", "end"]);
+    }
+
     /// A request released here keeps no hold through its stragglers (#503).
     /// A 14B flow's forwards, sent ahead of the reply, reached Australia after
     /// its coordinator's release and stamped the hold again; the next split's
@@ -22640,8 +22811,11 @@ mod tests {
         let past = std::time::Instant::now()
             .checked_sub(std::time::Duration::from_secs(CONVERSATION_GAP_SECS + 1))
             .expect("fixture: the clock is past the window");
-        h.released.lock().unwrap().insert(expired, past);
-        h.forget_conversation(Uuid::new_v4());
+        h.released
+            .lock()
+            .unwrap()
+            .insert(expired, (past, EndedHow::Released));
+        h.forget_conversation(Uuid::new_v4(), EndedHow::Released);
         assert!(
             !h.released.lock().unwrap().contains_key(&expired),
             "a release prunes the tombstones past the window"
@@ -23993,6 +24167,17 @@ mod tests {
             "a partial overlap still loads all of it"
         );
         assert_eq!(layers_added_by((0, 40), &serving), 40 - 26);
+
+        // What is READ for it: the same, but a consolidation gives the held
+        // layers' memory back and reads every layer again (#693).
+        for held in [&held, &serving] {
+            assert_eq!(layers_read_by((14, 40), held), 0);
+            assert_eq!(layers_read_by((0, 40), held), 40);
+            assert_eq!(layers_read_by((10, 20), held), 10);
+        }
+        assert_eq!(layers_read_by((22, 40), &held), 18);
+        assert_eq!(layers_read_by((22, 40), &serving), 0);
+        assert_eq!(layers_read_by((3, 9), &[]), 6);
     }
 
     /// The regression the whole-model capacity check would otherwise have been.

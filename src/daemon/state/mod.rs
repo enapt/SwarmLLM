@@ -1218,7 +1218,7 @@ pub struct SharedState {
     /// busy; "the peer that held that piece has gone" was the answer to both
     /// (FUTURE_WORK #218).
     ///
-    /// Write ONLY `note_planned_past_offered_memory`, read only
+    /// Write ONLY `note_planned_past_offered_memory` / `forget_…`, read only
     /// `planned_past_offered_memory`; released by `release_request_state`.
     pub planned_past_offered_memory: DashMap<uuid::Uuid, OfferedMemory>,
 
@@ -1720,6 +1720,7 @@ impl SharedState {
                 upnp_verdict: Default::default(),
                 host_heat: Default::default(),
                 peer_model_warm_at: DashMap::new(),
+                peer_ran_ranges: DashMap::new(),
                 prompt_copy_promised_at: DashMap::new(),
                 swarm_capacity: arc_swap::ArcSwap::from_pointee(SwarmCapacity::default()),
                 segment_latency: Arc::new(
@@ -2899,6 +2900,40 @@ impl SharedState {
         );
     }
 
+    /// A reply this node drove has finished, and `node_id` ran `ranges` of
+    /// `model_id` in it: what it holds of the model, until it says so itself.
+    pub fn note_peer_ran(
+        &self,
+        node_id: &crate::types::NodeId,
+        model_id: &crate::types::ModelId,
+        ranges: Vec<(u32, u32)>,
+    ) {
+        self.metrics.peer_ran_ranges.insert(
+            (node_id.clone(), model_id.clone()),
+            metrics::RanThere {
+                ranges,
+                at: std::time::Instant::now(),
+            },
+        );
+    }
+
+    /// The layer ranges `node_id` ran in this node's last finished reply of
+    /// `model_id` within `ttl` ([`Self::note_peer_ran`]); empty where there was
+    /// none.
+    pub fn ranges_peer_ran(
+        &self,
+        node_id: &crate::types::NodeId,
+        model_id: &crate::types::ModelId,
+        ttl: std::time::Duration,
+    ) -> Vec<(u32, u32)> {
+        self.metrics
+            .peer_ran_ranges
+            .get(&(node_id.clone(), model_id.clone()))
+            .filter(|ran| ran.at.elapsed() <= ttl)
+            .map(|ran| ran.ranges.clone())
+            .unwrap_or_default()
+    }
+
     /// A reply this node drove through `hops` (peer, layers of its segment)
     /// ended after `rounds` decode rounds in `took`: each hop may now report
     /// how long it held the steps (#427, [`hop_reports`]). The model's weight
@@ -3106,6 +3141,9 @@ impl SharedState {
             .filter(|e| e.value().elapsed() > ttl)
             .map(|e| e.key().clone())
             .collect();
+        self.metrics
+            .peer_ran_ranges
+            .retain(|_, ran| ran.at.elapsed() <= ttl);
         removed += stale_warm.len();
         for key in stale_warm {
             self.metrics.peer_model_warm_at.remove(&key);

@@ -451,6 +451,12 @@ pub async fn run_worker(
                         tracing::debug!(%request_id, "model-worker: request cancelled by daemon");
                         continue;
                     }
+                    // Taken back where the marks are made, so the two are
+                    // read in the order the daemon wrote them (#694).
+                    if let DaemonMsg::RequestGoesOn { request_id } = msg {
+                        reader_cancelled.remove(&request_id);
+                        continue;
+                    }
                     // A pace is read between steps by the thread running them
                     // (`inference::pace`), so it takes effect inside the reply
                     // under way, not after it.
@@ -16672,6 +16678,10 @@ async fn handle_daemon_msg(
             // (a direct-dispatch test harness). Record it anyway so the
             // semantics hold on either path.
             cancelled.insert(request_id, std::time::Instant::now());
+        }
+        DaemonMsg::RequestGoesOn { request_id } => {
+            // As above: the reader task takes these.
+            cancelled.remove(&request_id);
         }
         DaemonMsg::ReleaseRequestKv { request_id } => {
             // The request is over. Its KV can never be read again — the entry

@@ -64,9 +64,9 @@ pub(super) struct VertexCost {
     /// why this is its own term instead of joining `network_ms`, which is
     /// multiplied by the request's passes.
     pub(super) transfer_ms: f32,
-    /// Reading the model's weights into memory before the first pass, for the
-    /// layers this candidate does not already hold (FUTURE_WORK #129).
-    /// `NodeCandidate::cold_load_ms_per_layer` × `layers_it_would_add`.
+    /// Reading the model's weights into memory before the first pass, where
+    /// this candidate cannot run the range off what it holds (FUTURE_WORK
+    /// #129): [`NodeCandidate::cold_load_ms`].
     ///
     /// **Charged ONCE and never scaled by `expected_attempts`**: a retry finds
     /// the model already loaded. Not to be confused with `load_ms`, which is
@@ -3393,6 +3393,7 @@ mod tests {
             observed_whole_prompt_floor_ms_per_layer_token: None,
             has_gpu: false,
             held_ranges: Vec::new(),
+            ran_for_us: Vec::new(),
             published_room: None,
             cached_prefix_tokens: 0,
             split_openings: Vec::new(),
@@ -4610,6 +4611,58 @@ mod tests {
                 "a load is once per request, budget {most:?}"
             );
         }
+    }
+
+    /// **A run wider than the one a peer holds is charged every layer it
+    /// reads** (FUTURE_WORK #693). A 14B's split, this laptop's `[0..17)` and a
+    /// 3060 139 ms away with `[17..48)`, both loaded: handed the whole model
+    /// the peer drops its copy and reads all 48 layers, where the 17 it lacks
+    /// were charged — so the eighth question of a conversation left the split
+    /// (2026-12-22; the run's own figures).
+    #[test]
+    fn a_split_already_loaded_is_not_left_for_a_wider_copy_priced_by_what_it_lacks() {
+        use crate::inference::process_pool::HeldRange;
+        let held = |range: (u32, u32)| HeldRange {
+            range,
+            releasable_layers: range.1 - range.0,
+            serves_slices: true,
+            card_layers: Some(range.1 - range.0),
+        };
+        let local = NodeId([1; 32]);
+        let mut here = cand(1, vec![(0, 17)], 0, 0.0, true, false, 56.0);
+        here.held_ranges = vec![held((0, 17))];
+        let mut peer = cand(2, vec![(0, 48)], 139, 0.0, true, true, 45.0);
+        peer.held_ranges = vec![held((17, 48))];
+        for c in [&mut here, &mut peer] {
+            c.has_gpu = true;
+            c.layer_work = 1.294_575_6;
+            c.cold_load_ms_per_layer = 119.3;
+            c.reply_tokens_expected = Some(160);
+            c.split_tokens_per_round = Some(2.19);
+            c.split_tokens_per_round_far_tail = Some(2.77);
+        }
+        assert_eq!(peer.layers_it_would_add((0, 48)), 17, "the memory it needs");
+        assert!((peer.cold_load_ms((0, 48)) - 48.0 * 119.3).abs() < 0.5);
+        assert_eq!(peer.cold_load_ms((17, 48)), 0.0);
+        let route = |peer: &NodeCandidate| {
+            route_shortest_path(
+                48,
+                &[here.clone(), peer.clone()],
+                &local,
+                false,
+                true,
+                CapacityBound::Everyone,
+                Some(36),
+            )
+            .expect("a route exists")
+            .iter()
+            .map(|s| s.layer_range)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(route(&peer), vec![(0, 17), (17, 48)]);
+        // Holding it whole, the peer has nothing to read and wins.
+        peer.held_ranges = vec![held((0, 48))];
+        assert_eq!(route(&peer), vec![(0, 48)], "control: loaded, it is faster");
     }
 
     /// The decision the bound changes: a slow machine here holding the whole
@@ -8262,6 +8315,7 @@ mod transfer_cost_tests {
             max_hostable_layers_at_ceiling: None,
             has_gpu: true,
             held_ranges: Vec::new(),
+            ran_for_us: Vec::new(),
             published_room: None,
             cached_prefix_tokens: 0,
             split_openings: Vec::new(),
