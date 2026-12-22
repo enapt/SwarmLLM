@@ -580,6 +580,22 @@ impl CloudRoute {
         body
     }
 
+    /// OpenAI itself, not one of the providers speaking its API.
+    fn is_openai(&self) -> bool {
+        self.provider.name == "openai"
+            || self.provider.base_url.starts_with("https://api.openai.com")
+    }
+
+    /// Does this provider's `refusal` say it has no `/responses` address
+    /// ([`has_no_responses_api`])? Never OpenAI's, whose API it is: a 404 there
+    /// is about an object the request named — a container, a conversation, a
+    /// prompt — and read as "no such address" it sent the request to
+    /// `/chat/completions` and kept every later one from `/responses` for an
+    /// hour (pre-release review, 2026-12-22).
+    fn has_no_responses_api(&self, refusal: &crate::error::SwarmError) -> bool {
+        !self.is_openai() && has_no_responses_api(refusal)
+    }
+
     /// A chat-completions `body` as this provider reads it: the model by its
     /// own name, and the reply budget under the field it takes. OpenAI's
     /// reasoning models refuse `max_tokens` ("Use 'max_completion_tokens'
@@ -588,9 +604,7 @@ impl CloudRoute {
     /// models: LiteLLM's went stale with each new one (its issue 33171).
     pub(crate) fn chat_body(&self, body: serde_json::Value) -> serde_json::Value {
         let mut body = self.named(body);
-        let is_openai = self.provider.name == "openai"
-            || self.provider.base_url.starts_with("https://api.openai.com");
-        if let Some(obj) = body.as_object_mut().filter(|_| is_openai) {
+        if let Some(obj) = body.as_object_mut().filter(|_| self.is_openai()) {
             if let Some(budget) = obj.remove("max_tokens") {
                 obj.insert("max_completion_tokens".into(), budget);
             }
@@ -806,7 +820,7 @@ pub async fn try_proxy_openai_responses(
         return Ok(None);
     }
     match proxy_openai_responses(base_url, api_key, &route.named(body), stream).await {
-        Err(ApiError(e)) if has_no_responses_api(&e) => {
+        Err(ApiError(e)) if route.has_no_responses_api(&e) => {
             tracing::info!(
                 provider = %route.provider.name,
                 "The provider has no /responses: asking it by /chat/completions"
@@ -828,8 +842,9 @@ const NO_RESPONSES_API_HOLDS: std::time::Duration = std::time::Duration::from_se
 /// Whether a provider's refusal of `/responses` says it has no such address,
 /// so the request can be put to it by `/chat/completions` instead (#676).
 /// NVIDIA answers `404 page not found` and Cerebras an empty 404 (asked
-/// 2026-12-22). A 404 about a model or an earlier reply comes from a provider
-/// that has it, and is the caller's to read. Decided by the answer, as
+/// 2026-12-22). A 404 about a model, an earlier reply or another object named by
+/// its id comes from a provider that has it, and is the caller's to read. Asked
+/// through [`CloudRoute::has_no_responses_api`]. Decided by the answer, as
 /// mozilla-ai/otari does, never by a table of providers: most of them added
 /// the address within a year.
 fn has_no_responses_api(refusal: &crate::error::SwarmError) -> bool {
@@ -838,7 +853,7 @@ fn has_no_responses_api(refusal: &crate::error::SwarmError) -> bool {
     };
     let about_something_it_has = || {
         let body = body.to_lowercase();
-        ["model", "previous response", "resp_", "item with"]
+        ["model", "previous response", "resp_", "with id"]
             .iter()
             .any(|word| body.contains(word))
     };
@@ -1574,6 +1589,21 @@ mod tests {
             assert_eq!(route(nowhere), None, "{nowhere}");
         }
 
+        // OpenAI has `/responses` whatever its 404 says, named or set up by
+        // address; the same answer from another sends the request to the older API.
+        let gone = crate::error::SwarmError::ProviderError {
+            status: 404,
+            body: "Not Found".into(),
+        };
+        let lacks_it = |model: &str| {
+            cloud_route_in(model, false, &config, &listed)
+                .unwrap()
+                .has_no_responses_api(&gone)
+        };
+        assert!(!lacks_it("openai:gpt-5"));
+        assert!(!lacks_it("home:m"));
+        assert!(lacks_it("cerebras:m"), "control");
+
         // The budget under the field the provider takes, whoever set it up.
         let sent = serde_json::json!({ "model": "x:m", "max_tokens": 7, "messages": [] });
         let body = |model: &str| {
@@ -1620,6 +1650,7 @@ mod tests {
             "The model `m` does not exist or you do not have access to it.",
             "Previous response with id 'resp_1' not found.",
             "Item with id 'rs_1' not found. Items are not persisted when `store` is false.",
+            "Container with id 'cntr_1' not found.",
         ] {
             assert!(!refusal(404, body), "{body:?}");
         }
