@@ -5957,7 +5957,10 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-22** (#664)
+**Closed 2026-12-22** (#664, #666)
+- #666 — A computer with a nearly full disk gave parts back when other programs took space and fetched the same ones
+  again minutes later (30 fetched, 20 given back in 25 h) — CLOSED 2026-12-22, the day it was found
+  (`auto_manage::room_lost`; `docs/invariants/memory.md`).
 - #664 — Requests to current Claude models with an API key were rebuilt and given defaults they refuse (temperature,
   thinking budget, lost thinking signatures, a 32,768 reply cap) — CLOSED 2026-12-22 (`anthropic::proxy::AsSent`).
 

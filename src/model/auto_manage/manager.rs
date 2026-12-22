@@ -353,6 +353,9 @@ pub struct AutoShardManager {
     /// a part the network is short of wants a place here
     /// ([`Self::tell_owner_storage_is_full`], #400).
     pub(super) last_storage_full_notice: std::sync::Mutex<Option<std::time::Instant>>,
+    /// When the log last said that the disk has room parts are not fetched
+    /// into yet ([`Self::say_room_is_not_filled_yet`], #666).
+    pub(super) last_room_not_filled_report: std::sync::Mutex<Option<std::time::Instant>>,
     /// When prune last said why it gave nothing back while a part asked for
     /// room (`prune::KeptBy`).
     pub(super) last_kept_report: std::sync::Mutex<Option<std::time::Instant>>,
@@ -660,6 +663,9 @@ impl AutoShardManager {
             .max(1);
         let download_semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrent));
         let targets_seen = super::target_hold::TargetsSeen::restore(&shared_state.db);
+        // The room the disk last lost, so the restart every release brings is
+        // not followed by fetching back what the disk took (#666).
+        shared_state.models.room_lost.restore(&shared_state.db);
         // The demand an earlier run measured, so a restart does not end the
         // repairs and keeps it had asked for (#491).
         if super::demand_kept::restores() {
@@ -677,6 +683,7 @@ impl AutoShardManager {
             download_semaphore,
             last_over_budget_warning: std::sync::Mutex::new(None),
             last_storage_full_notice: std::sync::Mutex::new(None),
+            last_room_not_filled_report: std::sync::Mutex::new(None),
             last_kept_report: std::sync::Mutex::new(None),
             last_uses_report: std::sync::Mutex::new(None),
             last_room_report: std::sync::Mutex::new(None),
@@ -779,6 +786,42 @@ impl AutoShardManager {
         self.shared_state.emit_activity(
             crate::daemon::state::ActivityEvent::new("model", kind, toast.to_string())
                 .with_toast("info", 12000),
+        );
+    }
+
+    /// Say, at most hourly, that the disk has room parts are not fetched into
+    /// yet: it had less when it last forced a give-back, within the last day
+    /// (`room_lost`, #666). Without it a computer with room and no fetches
+    /// reads as broken — an owner who freed space for it above all.
+    fn say_room_is_not_filled_yet(&self, report: &super::scoring::BudgetReport) {
+        const EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+        const MB: u64 = 1024 * 1024;
+        let kept = report.remaining_into(super::FetchInto::RoomKept);
+        if kept < report.remaining_bytes()
+            && super::prune::due_every(&self.last_room_not_filled_report, EVERY)
+        {
+            tracing::info!(
+                room_now_mb = report.remaining_bytes() / MB,
+                room_filled_mb = kept / MB,
+                "DIAG: the disk has room that parts are not fetched into yet — it was short of it \
+                 within the last day, and parts were given back for that; room that stays a day \
+                 is filled (#666)"
+            );
+        }
+    }
+
+    /// Remember the room the disk had for models as a pass that gave parts
+    /// back for it began (`disk_room`, of a disk of `disk_size` bytes): fetches
+    /// keep to it for a day (`room_lost`, #666). The one writer of
+    /// `state.models.room_lost`.
+    pub(super) fn note_room_lost(&self, disk_room: u64, disk_size: u64) {
+        let lost = &self.shared_state.models.room_lost;
+        lost.note(disk_room, disk_size, chrono::Utc::now().timestamp());
+        lost.persist(&self.shared_state.db);
+        tracing::info!(
+            room_mb = disk_room / (1024 * 1024),
+            "DIAG: parts were given back because the disk ran short of its reserve — for a day, \
+             parts are fetched only into the room it had then (#666)"
         );
     }
 
@@ -1402,6 +1445,9 @@ impl AutoShardManager {
             // DROPPED, not skipped: an entry left in either set keeps this
             // pass, and the evaluation cooldown that is bypassed while
             // `shard_p2p_failed` is non-empty, running for nothing.
+            // Asked of the disk as it stands: a fetch already decided is
+            // finished, the room it was planned into is not weighed twice
+            // (`FetchInto`, #666).
             let pressure_after = super::StorageReading::now(&self.shared_state)
                 .with_added(candidate.shard_size_bytes)
                 .pressure();
@@ -1723,17 +1769,26 @@ impl AutoShardManager {
         let selected = self.select_within_budget(candidates, &report);
         // A part the swarm is short of that this cycle could not fit: the
         // room it lacks is prune's to make (`prune::spare_for_room`).
-        let lacks = super::scoring::room_lacked_after(wanting.as_ref(), &selected, budget);
+        let room_left = report.remaining_into(super::FetchInto::of(
+            wanting.as_ref().and_then(|part| part.asks_room),
+            self.shared_state.parts_short_of_using_the_swarm(),
+        ));
+        let lacks = super::scoring::room_lacked_after(wanting.as_ref(), &selected, room_left);
         self.note_room_wanted(wanting.as_ref().zip(lacks));
+        self.say_room_is_not_filled_yet(&report);
         if let (Some(part), Some(bytes)) = (&wanting, lacks) {
-            self.tell_owner_storage_is_full(&report);
+            // The owner is told where the disk is short NOW: room it has and
+            // does not fill for a day (#666) is no reason to ask for more.
+            if super::scoring::room_lacked_after(wanting.as_ref(), &selected, budget).is_some() {
+                self.tell_owner_storage_is_full(&report);
+            }
             if self.room_report_due(part) {
                 tracing::info!(
                     model = %part.model_id,
                     shard = part.shard_index,
                     holders = part.holder_count,
                     lacks_mb = bytes / (1024 * 1024),
-                    budget_mb = budget / (1024 * 1024),
+                    budget_mb = room_left / (1024 * 1024),
                     why = part.asks_room.map_or("a part", RoomFor::describe),
                     "DIAG: a part the swarm is short of does not fit what storage is left — \
                      prune may give back spare copies to make room"
@@ -3302,6 +3357,148 @@ mod room_wanted {
             "one copy of the model nobody asks for goes, and no more"
         );
         assert_eq!(manager.ceiling_excess_bytes(), 0, "under its limit again");
+    }
+
+    /// Room the disk took a part back for is not filled again when it returns
+    /// (#666): this laptop gave parts 36 and 37 of a 35B back three times and
+    /// fetched them twice in 45 minutes while other programs' files came and
+    /// went (2026-12-21). A part nobody holds still goes into the room there
+    /// is, and other computers are told the room this one will fill.
+    #[tokio::test]
+    async fn room_the_disk_took_a_part_back_for_is_not_filled_again_that_day() {
+        const MIB: u64 = 1024 * 1024;
+        let (state, manager, quiet, asked) = over_its_limit(100_000);
+        let local = state.identity.node_id().clone();
+        // For the disk's reserve, a part's first-ranked holder never gives
+        // its copy (`keeps_the_parts_last_copy`), and this node's id is
+        // random: the other holder of part 0 ranks below it and that of part
+        // 1 above it, so part 1 is the one that may go.
+        for (index, ranks_above) in [(0, false), (1, true)] {
+            let part = ShardId {
+                model_id: quiet.clone(),
+                index,
+            };
+            state
+                .model_registry
+                .remove_shard_holder(&part, &NodeId([30; 32]));
+            let other = peer(&state, a_holder_ranked(&local, &part, ranks_above), 300);
+            holds(&state, &quiet, &other, &[index]);
+        }
+        // A tenth of this disk, 100,000 MB, is always left free.
+        let free_is = |free_mb: u64| {
+            super::super::fixture_disk::set(
+                &state.config.node.data_dir,
+                super::super::DiskSpace {
+                    free_bytes: free_mb * MIB,
+                    total_bytes: 1_000_000 * MIB,
+                },
+            );
+        };
+        free_is(99_700);
+        manager.evaluate_and_prune().await;
+        assert_eq!(
+            (parts_here(&state, &quiet), parts_here(&state, &asked)),
+            (vec![0], vec![0]),
+            "fixture: 300 MB short, the disk takes one part back"
+        );
+        // An origin nobody has validated holds every fetch of its model back,
+        // room or not (`canonical_allows_acquisition`): gone from here on, or
+        // "none is fetched" below would hold without the line.
+        state.models.hf_sources.remove(&quiet);
+        state.models.hf_sources.remove(&asked);
+
+        free_is(102_500);
+        let chosen = |report: &super::super::scoring::BudgetReport| {
+            manager
+                .select_within_budget(manager.gather_candidates(&local, 0), report)
+                .into_iter()
+                .map(|c| (c.model_id, c.shard_index))
+                .collect::<Vec<_>>()
+        };
+        let report = manager.remaining_budget(&local);
+        assert_eq!(
+            report.remaining_bytes(),
+            2_500 * MIB,
+            "fixture: the disk has room for five parts again"
+        );
+        assert_eq!(chosen(&report), vec![], "and none is fetched into it");
+        let mut as_before = report.clone();
+        as_before.reading.lost_room = None;
+        assert!(
+            !chosen(&as_before).is_empty(),
+            "control: without the line, a part is fetched at once"
+        );
+        let told = super::super::storage_room(&state, &report.reading);
+        assert_eq!(
+            told.free_mb(),
+            200,
+            "a plan elsewhere counts on what it fills"
+        );
+
+        let hole = ShardId {
+            model_id: asked.clone(),
+            index: 3,
+        };
+        state
+            .model_registry
+            .remove_shard_holder(&hole, &NodeId([30; 32]));
+        assert_eq!(
+            chosen(&manager.remaining_budget(&local)),
+            vec![(asked, 3)],
+            "a part no computer holds goes into the room there is"
+        );
+    }
+
+    /// A full disk also lowers the target prune sheds against, and a copy over
+    /// it goes before any past the ceiling, paying the same shortfall: the
+    /// room is marked all the same (review 2026-12-22).
+    #[tokio::test]
+    async fn a_copy_a_full_disk_put_over_its_target_marks_the_room_too() {
+        const MIB: u64 = 1024 * 1024;
+        let (state, manager, quiet, _asked) = over_its_limit(100_000);
+        // All ranked above this node, whose id is random: the first two
+        // holders by rank keep theirs over the target too.
+        let local = state.identity.node_id().clone();
+        let part = ShardId {
+            model_id: quiet.clone(),
+            index: 1,
+        };
+        let above = (0u32..1_000_000)
+            .map(|i| NodeId(*blake3::hash(&i.to_le_bytes()).as_bytes()))
+            .filter(|n| super::super::test_support::ranked_above_both_ways(&part, n, &local))
+            .take(4);
+        for id in above {
+            let more = peer(&state, id, 10);
+            holds(&state, &quiet, &more, &[1]);
+        }
+        super::super::fixture_disk::set(
+            &state.config.node.data_dir,
+            super::super::DiskSpace {
+                free_bytes: 99_700 * MIB,
+                total_bytes: 1_000_000 * MIB,
+            },
+        );
+        manager.evaluate_and_prune().await;
+        assert_eq!(parts_here(&state, &quiet), vec![0], "fixture");
+        assert_eq!(
+            super::super::StorageReading::now(&state).lost_room,
+            Some(1_200 * MIB),
+            "the room as the pass began: 1,500 MB held, 300 MB short"
+        );
+    }
+
+    /// A limit the owner set moves by their hand alone: what it takes back
+    /// leaves no line behind, so raising it fills at once.
+    #[tokio::test]
+    async fn a_part_the_owners_limit_took_back_holds_no_fetch() {
+        let (state, manager, quiet, _asked) = over_its_limit(1_200);
+        manager.evaluate_and_prune().await;
+        assert_eq!(parts_here(&state, &quiet).len(), 1, "fixture");
+        assert_eq!(
+            super::super::StorageReading::now(&state).lost_room,
+            None,
+            "the disk was not what was short"
+        );
     }
 
     /// Past the ceiling the owner's own choices stay — "Keep on this computer"

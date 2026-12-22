@@ -1497,6 +1497,54 @@ What a change must keep: no fetch is judged at the exact pressure prune judges b
 `card_ranges::manager_tests::a_run_part_is_fetched_only_a_band_below_where_prune_lets_it_go` (red with
 `SWARMLLM_FETCH_HEADROOM=0`, the A/B).
 
+### Room the disk lost is not filled again the same day (2026-12-22, FUTURE_WORK #666)
+
+A computer whose disk is nearly full holds parts up to a limit that follows the FREE disk (a tenth is always
+left free), and the free disk moves with everything its owner's other programs write. Prune gave copies back
+the moment the disk was short (`copies_past_the_ceiling`, which outranks every keep rule), and the download
+pass fetched them again the moment it was not. The band above is no guard: it is two points of what is HELD
+(~1.3 GB here), it is asked of prune's KEEP question, and the ceiling's path never asks that question.
+
+**Measured on this laptop's log (2026-12-21 02:47Z → 12-22 03:51Z, ~25 h, disk-limited)**: 30 parts of the
+Qwen3.6 35B fetched and 20 given back, ~15 GB fetched. Between 21:05 and 21:47Z parts 36 and 37 were each
+given back three times and fetched back twice: free disk 102.3-103.0 GB against a 103.1 GB reserve, then ~2 GB
+more for a few minutes. The card's planned run of the model moved with it: `[28,40)` all afternoon, then
+33-39, 29-39, 36-39, 38-39, none. The fetches come off other people's home uplinks, whose split replies queue
+behind part uploads (#642). Three of the swarm's seven peers were limited by their free disk that morning.
+
+**The rule**: a pass that gives a copy back while the DISK is short of its reserve — past the ceiling, or
+over the target the pressure of a full disk lowered, which goes first and pays the same shortfall — records the
+room the disk had for models as the pass began (`StorageReading::disk_room`: held + free − reserve, a figure
+this node's own fetches and deletes do not move) in `state.models.room_lost` (`auto_manage::room_lost`, one
+writer `note_room_lost`, kept across restarts). For a day a fetch is planned into the LEAST room so recorded:
+`StorageReading::budget_into(FetchInto)`, the reason REQUIRED — the selection's room and pressure, the room
+asked of prune, what prune measures that room against, and the room advertised to other computers' plans
+(`storage_room`). `FetchInto::RoomNow` stays for a part no computer holds of a model somebody asked for (prune
+never gives the swarm's last copy back for the reserve) and for the parts a computer needs to use the swarm (#518):
+a swinging disk may cost one of those two twice, where waiting for the day would cost its owner the swarm. Prune
+itself, the storage bar and the owner's notices read the disk as it stands. A mark is the disk's it was read on
+(`same_disk`, by its size within a quarter): an owner whose disk ran short moves the data folder to a larger one.
+A carrier's or a chain's part keeps to the line too — the room advertised keeps to it, so a computer without that room
+is not the one elected.
+
+**What a change must keep**: the budget is shaped as a disk under its reserve is — never below what is held,
+with what stands past the line in `short_of_the_reserve` — or prune gives back a spare copy for a part the
+fetch then refuses (#511's shape). Only the disk leaves a line: the owner's own limit moves by their hand
+alone, and raising it fills at once. A dip that cost no copy holds nothing back.
+
+**Prior art**: Kubernetes' HPA acts on the most conservative figure of a window (KEP-853; `target_hold` is the
+same rule for the replica target); the kubelet holds a disk-pressure condition after it clears
+(`eviction-pressure-transition-period`); a CI fleet's npm cache emptied itself 248 times in ten days around a
+100 GiB free-space reserve (vitalyiegorov/tart-runner-fleet#561). Not taken: a hold doubling with each undone
+fetch (BGP route-flap damping, RFC 2439) — the whole disk's room is what flaps, so holding one part back moves
+the fetch to the next. **Accepted knowingly**: an owner who frees space for the node waits up to a day for it to
+be filled; an hourly `DIAG: the disk has room that parts are not fetched into yet` line says so.
+
+A/B `SWARMLLM_ROOM_LOST_HOLD=0`. Tests: `room_the_disk_took_a_part_back_for_is_not_filled_again_that_day` (its
+control, without the line, fetches at once), `a_copy_a_full_disk_put_over_its_target_marks_the_room_too`,
+`a_part_the_owners_limit_took_back_holds_no_fetch`,
+`a_fetch_keeps_to_the_room_the_disk_last_lost`, `room_lost::tests::*` (`another_disk_has_lost_nothing`).
+
 ### A model nobody chose that has its safety training removed is not hosted automatically (2026-10-15)
 
 > **Hosting part lifted 2026-11-01 (#389 (c))** — the owner's words: "dont filter out uncensored -

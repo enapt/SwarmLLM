@@ -13,6 +13,7 @@ pub(crate) mod nvml;
 mod parallax;
 mod prune;
 pub mod quant;
+pub(crate) mod room_lost;
 mod scoring;
 mod target_hold;
 #[cfg(test)]
@@ -105,6 +106,10 @@ pub enum StorageLimit {
     MaxDisk { max_disk_mb: u64 },
     /// The filesystem has less room than the configuration asks for.
     FreeDisk { free_mb: u64, reserve_mb: u64 },
+    /// The disk had less room than it has now when parts were last given back
+    /// for want of it, within the last day ([`room_lost`], #666) — what a
+    /// fetch is planned by ([`FetchInto::RoomKept`]), never what is shown.
+    RoomLost { room_mb: u64 },
     /// Neither `max_storage_mb` nor `max_disk_mb` is set — nothing may be held.
     NothingConfigured,
 }
@@ -133,6 +138,11 @@ impl std::fmt::Display for StorageLimit {
                 "the disk: {free_mb} MB free, and {reserve_mb} MB \
                  ({FREE_DISK_RESERVE_PCT}% of it) is always left free"
             ),
+            Self::RoomLost { room_mb } => write!(
+                f,
+                "the disk: it had room for {room_mb} MB of models when parts were last given \
+                 back for want of it, within the last day"
+            ),
             Self::NothingConfigured => write!(f, "max_disk_mb is 0 — no storage configured"),
         }
     }
@@ -147,7 +157,7 @@ impl StorageLimit {
             Self::Explicit { .. } => Kind::Setting,
             Self::ContributionShare { .. } => Kind::ShareOfDisk,
             Self::MaxDisk { .. } => Kind::DiskLimit,
-            Self::FreeDisk { .. } => Kind::FreeDisk,
+            Self::FreeDisk { .. } | Self::RoomLost { .. } => Kind::FreeDisk,
             Self::NothingConfigured => Kind::NoneSet,
         }
     }
@@ -159,12 +169,14 @@ impl StorageLimit {
 /// the capability: from `reading` (the limit and what is held, read as the
 /// storage budget reads them) and prune's last pass (`PartsKeptReport::
 /// spare_bytes_now`; nothing while prune is off, which gives nothing back).
+/// The limit is the one its own fetches keep ([`FetchInto::RoomKept`], #666):
+/// room it would not fetch into is not offered to a plan.
 pub fn storage_room(
     state: &crate::daemon::SharedState,
     reading: &StorageReading,
 ) -> swarmllm_types::StorageRoom {
     const MB: u64 = 1024 * 1024;
-    let budget = reading.budget();
+    let budget = reading.budget_into(FetchInto::RoomKept);
     let spare_bytes = if state.cfg().auto_manage.prune_enabled {
         state
             .models
@@ -340,6 +352,37 @@ pub struct StorageReading {
     /// all of it when the disk has less free than is coming (it stops at 0), so
     /// [`StorageReading::on_disk`] gives back exactly this (pre-release review).
     coming_from_free: u64,
+    /// The least room the disk had for models when it forced a give-back,
+    /// over the last day ([`room_lost::RoomLost::least`], #666).
+    lost_room: Option<u64>,
+}
+
+/// Which room a part is fetched into — asked by the reason it is fetched, so
+/// that neither the selection nor the room it asks of prune can forget it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FetchInto {
+    /// The room the disk has now: a part no computer holds of a model somebody
+    /// asked for (prune never gives the swarm's last copy back for the disk's
+    /// reserve), and the parts this computer needs to use the swarm (#518) — a
+    /// new computer's first hour, and any hour: a disk that swings may take
+    /// one of those two back and have it fetched again, which costs one small
+    /// part, where waiting for the day would cost its owner the swarm.
+    RoomNow,
+    /// No more than the disk had when it last forced a give-back, within a
+    /// day ([`room_lost`], #666): every other part.
+    RoomKept,
+}
+
+impl FetchInto {
+    /// The room a part goes into that `asks` room for this reason, on a
+    /// computer `short_of_the_swarm` parts of using it.
+    fn of(asks: Option<manager::RoomFor>, short_of_the_swarm: usize) -> Self {
+        if short_of_the_swarm > 0 || asks == Some(manager::RoomFor::Hole) {
+            Self::RoomNow
+        } else {
+            Self::RoomKept
+        }
+    }
 }
 
 impl StorageReading {
@@ -351,14 +394,21 @@ impl StorageReading {
     /// not only what they have written so far. A/B `SWARMLLM_BYTES_TO_COME=0`.
     pub fn now(state: &crate::daemon::SharedState) -> Self {
         let live = state.cfg();
+        let disk = models_disk(&state.config.node.data_dir);
         let on_disk = Self {
             max_storage_mb: live.auto_manage.max_storage_mb,
             max_disk_mb: live.resources.max_disk_mb,
             contribution: state.contribution(),
-            disk: models_disk(&state.config.node.data_dir),
+            disk,
             held_bytes: held_disk_bytes(&state.config.node.data_dir),
             coming_bytes: 0,
             coming_from_free: 0,
+            lost_room: disk
+                .filter(|_| room_lost::held_to_the_room_lost())
+                .and_then(|disk| {
+                    let now = chrono::Utc::now().timestamp();
+                    state.models.room_lost.least(disk.total_bytes, now)
+                }),
         };
         if !counts_bytes_to_come() {
             return on_disk;
@@ -380,10 +430,56 @@ impl StorageReading {
         )
     }
 
+    /// The budget a FETCH is planned by. Into [`FetchInto::RoomKept`] it is no
+    /// more than the disk had room for when it last forced a give-back: room
+    /// that comes and goes with the owner's other programs was filled each time
+    /// it came and given back each time it went (#666). Shaped as a disk under
+    /// its reserve is ([`storage_budget`]) — never below what is held, with
+    /// what stands past the line owed before a give-back makes any room — so a
+    /// room asked of prune is measured against the line the fetch will keep.
+    pub(crate) fn budget_into(&self, into: FetchInto) -> StorageBudget {
+        let mut budget = self.budget();
+        let Some(lost) = self.lost_room.filter(|_| into == FetchInto::RoomKept) else {
+            return budget;
+        };
+        if lost < budget.bytes {
+            budget.bytes = lost.max(self.held_bytes.min(budget.bytes));
+            budget.short_of_the_reserve = budget
+                .short_of_the_reserve
+                .max(self.held_bytes.saturating_sub(lost));
+            budget.limited_by = StorageLimit::RoomLost {
+                room_mb: lost / (1024 * 1024),
+            };
+        }
+        budget
+    }
+
+    /// The room the disk has for models: what is held and what is free, less
+    /// the reserve. A part this node fetches or deletes does not move it, and
+    /// under the reserve it stands below what is held, which
+    /// [`StorageBudget::bytes`] never does. `None` where the disk is unread.
+    pub(crate) fn disk_room(&self) -> Option<u64> {
+        self.disk.map(|disk| {
+            self.held_bytes
+                .saturating_add(disk.free_bytes)
+                .saturating_sub(disk.reserve_bytes())
+        })
+    }
+
+    /// The size of the disk the models are on; `None` where it is unread.
+    pub(crate) fn disk_size(&self) -> Option<u64> {
+        self.disk.map(|disk| disk.total_bytes)
+    }
+
     /// Disk pressure, 0.0-1.0: what is held over the budget. 0 when there is
     /// no budget to measure against — nothing configured is not "full".
     pub fn pressure(&self) -> f64 {
-        let budget = self.budget();
+        self.pressure_into(FetchInto::RoomNow)
+    }
+
+    /// [`Self::pressure`] against the budget a fetch is planned by.
+    pub(crate) fn pressure_into(&self, into: FetchInto) -> f64 {
+        let budget = self.budget_into(into);
         if budget.bytes == 0 {
             return 0.0;
         }
@@ -1270,6 +1366,7 @@ mod tests {
             held_bytes: 0,
             coming_bytes: 0,
             coming_from_free: 0,
+            lost_room: None,
         };
         let mut parts = 0;
         while reading.budget().remaining(reading.held_bytes) >= PART {
@@ -1303,12 +1400,75 @@ mod tests {
             held_bytes: mib(15_000),
             coming_bytes: 0,
             coming_from_free: 0,
+            lost_room: None,
         };
         let before = reading.budget();
         assert!(matches!(before.limited_by, StorageLimit::FreeDisk { .. }));
         let after = reading.with_added(mib(550));
         assert_eq!(after.budget().bytes, before.bytes);
         assert!(after.pressure() > reading.pressure());
+    }
+
+    /// Room the disk lost and has again is not a fetch's to fill (#666): its
+    /// budget is the room of the give-back, what is held past that line is owed
+    /// before a give-back makes room, and a part fetched or deleted moves
+    /// neither. A hole, a newcomer's part, prune and what a person reads keep
+    /// the disk as it is.
+    #[test]
+    fn a_fetch_keeps_to_the_room_the_disk_last_lost() {
+        let reading = |held_mb: u64, free_mb: u64, lost_mb: Option<u64>| StorageReading {
+            max_storage_mb: 500_000,
+            max_disk_mb: 1_000_000,
+            contribution: ContributionMode::Maximum,
+            disk: disk(free_mb, 1_000_000),
+            held_bytes: mib(held_mb),
+            coming_bytes: 0,
+            coming_from_free: 0,
+            lost_room: lost_mb.map(mib),
+        };
+        // 60 GB held, 5 GB over the reserve now; 61 GB when it last ran short.
+        let roomy = reading(60_000, 105_000, Some(61_000));
+        assert_eq!(roomy.disk_room(), Some(mib(65_000)));
+        let now = roomy.budget_into(FetchInto::RoomNow);
+        assert_eq!(now, roomy.budget());
+        assert_eq!(now.remaining(roomy.held_bytes), mib(5_000));
+        let kept = roomy.budget_into(FetchInto::RoomKept);
+        assert_eq!(kept.remaining(roomy.held_bytes), mib(1_000));
+        assert_eq!(kept.limited_by, StorageLimit::RoomLost { room_mb: 61_000 });
+        assert!(roomy.pressure_into(FetchInto::RoomKept) > roomy.pressure());
+        let added = roomy.with_added(mib(500));
+        assert_eq!(added.budget_into(FetchInto::RoomKept).bytes, kept.bytes);
+
+        // Held past the line: nothing is fetched, and a give-back pays the
+        // line before it makes room — else it goes for a part never fetched.
+        let past = reading(60_000, 105_000, Some(58_000)).budget_into(FetchInto::RoomKept);
+        assert_eq!(past.remaining(mib(60_000)), 0);
+        assert_eq!(past.room_a_give_back_makes(mib(2_500)), mib(500));
+
+        // No line, or one above the room there is: the disk as it stands.
+        for lost in [None, Some(70_000)] {
+            let same = reading(60_000, 105_000, lost);
+            assert_eq!(same.budget_into(FetchInto::RoomKept), same.budget());
+        }
+
+        // Under the reserve the disk's room stands below what is held.
+        let short = reading(60_000, 99_700, None);
+        assert_eq!(short.disk_room(), Some(mib(59_700)));
+
+        assert_eq!(
+            [
+                FetchInto::of(Some(manager::RoomFor::Hole), 0),
+                FetchInto::of(None, 1),
+                FetchInto::of(Some(manager::RoomFor::Placed), 0),
+                FetchInto::of(None, 0),
+            ],
+            [
+                FetchInto::RoomNow,
+                FetchInto::RoomNow,
+                FetchInto::RoomKept,
+                FetchInto::RoomKept
+            ]
+        );
     }
 
     /// Plenty of free space must leave the configured budget untouched — this

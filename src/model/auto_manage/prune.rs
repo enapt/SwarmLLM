@@ -572,7 +572,7 @@ fn over_budget_notice(
     limited_by: &super::StorageLimit,
 ) -> (&'static str, &'static str, &'static str) {
     use super::StorageLimit::*;
-    if let FreeDisk { .. } = limited_by {
+    if let FreeDisk { .. } | RoomLost { .. } = limited_by {
         return (
             "storage_disk_full_own_models",
             "This computer's disk is nearly full, and most of the parts SwarmLLM holds on it \
@@ -591,7 +591,7 @@ fn over_budget_notice(
              which one goes"
         }
         MaxDisk { .. } => "raise max_disk_mb, or delete a model yourself to choose which one goes",
-        NothingConfigured | FreeDisk { .. } => {
+        NothingConfigured | FreeDisk { .. } | RoomLost { .. } => {
             "set a storage limit, or delete a model yourself to choose which one goes"
         }
     };
@@ -1252,6 +1252,16 @@ impl AutoShardManager {
         // copies more worth keeping went for the ceiling (review 2026-12-17).
         // A part goes once (`given_back`).
         let mut kept_past_the_ceiling = KeptBy::default();
+        // The room the disk had as this pass began, where the disk is what is
+        // short of it: a copy this pass gives back marks that line (`room_lost`,
+        // #666) — one past the ceiling, or one the pressure of a full disk
+        // lowered the target under: those go first and pay the same shortfall.
+        let short_disk_room = {
+            let reading = super::StorageReading::now(&self.shared_state).on_disk();
+            (reading.budget().short_of_the_reserve_bytes() > 0)
+                .then(|| reading.disk_room().zip(reading.disk_size()))
+                .flatten()
+        };
         let (mut past_the_ceiling_bytes, last_copies_may_go) = self.ceiling_excess();
         if past_the_ceiling_bytes > 0 {
             let past = self.copies_past_the_ceiling(
@@ -1289,7 +1299,14 @@ impl AutoShardManager {
         // complete (`room_this_pass_could_make`).
         // On a disk under its reserve, what goes pays that shortfall first
         // (`StorageBudget::room_a_give_back_makes`, #511).
-        let (storage_budget, _, _) = super::storage_budget_now(&self.shared_state);
+        // Measured against the line the fetch will keep (`FetchInto`, #666): a
+        // room made past it was one the part was then not fetched into.
+        let storage_budget = super::StorageReading::now(&self.shared_state)
+            .on_disk()
+            .budget_into(super::FetchInto::of(
+                room_wanted.as_ref().map(|room| room.why),
+                0,
+            ));
         // And stops where the parts this computer needs to use the swarm begin
         // (#518), as the loop below does, or a room was half made — at urgent
         // pressure too: the loop re-reads the pressure as parts go, so a pass
@@ -1768,6 +1785,10 @@ impl AutoShardManager {
             *pruned_per_model
                 .entry(candidate.model_id.clone())
                 .or_insert(0) += 1;
+        }
+
+        if let Some((room, disk)) = short_disk_room.filter(|_| !given_back.is_empty()) {
+            self.note_room_lost(room, disk);
         }
 
         // Still over the limit once the pass is done: what is left is kept by

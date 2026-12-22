@@ -2,6 +2,7 @@ use crate::types::{ModelId, NodeId, ShardId};
 
 use super::manager::{hash_ring_position, AutoShardManager, RoomFor, ShardCandidate};
 use super::vram::estimate_model_vram_mb;
+use super::FetchInto;
 
 /// Positions each machine takes on the download ring
 /// ([`AutoShardManager::download_ring`]).
@@ -46,6 +47,12 @@ impl BudgetReport {
         self.budget.remaining(self.held_bytes)
     }
 
+    /// [`Self::remaining_bytes`] for a part that goes `into` this room: a part
+    /// the disk would soon give back again is not fetched (#666).
+    pub fn remaining_into(&self, into: FetchInto) -> u64 {
+        self.reading.budget_into(into).remaining(self.held_bytes)
+    }
+
     /// What the owner can do when [`Self::remaining_bytes`] is zero — about
     /// the limit that actually bound. One fixed sentence ("raise the disk
     /// limit or the contribution level in Settings") answered every case, and
@@ -64,7 +71,7 @@ impl BudgetReport {
             StorageLimit::MaxDisk { .. } | StorageLimit::NothingConfigured => {
                 "raise the disk limit in Settings"
             }
-            StorageLimit::FreeDisk { .. } => {
+            StorageLimit::FreeDisk { .. } | StorageLimit::RoomLost { .. } => {
                 "the disk itself is nearly full (a tenth of it is always left free) — free space \
                  on it"
             }
@@ -973,9 +980,8 @@ impl AutoShardManager {
         candidates: Vec<ShardCandidate>,
         report: &BudgetReport,
     ) -> Vec<ShardCandidate> {
-        let mut budget_bytes = report.remaining_bytes();
         // Bytes chosen so far this cycle, so each further part is judged at
-        // the pressure all of them leave behind.
+        // the room and the pressure all of them leave behind.
         let mut chosen_bytes = 0u64;
         let shard_pins = super::manager::read_shard_pins(&self.shared_state);
         let mut selected: Vec<ShardCandidate> = Vec::new();
@@ -1161,6 +1167,11 @@ impl AutoShardManager {
                         if candidate.to_use_the_swarm && short_of_the_swarm == 0 {
                             continue;
                         }
+                        // A hole in a model asked for, and a part this computer
+                        // needs to use the swarm, go into the room the disk has
+                        // now; any other only into room it kept all day (#666).
+                        let into = FetchInto::of(candidate.asks_room, short_of_the_swarm);
+                        let budget_bytes = report.remaining_into(into).saturating_sub(chosen_bytes);
                         if reason == Some(RoomFor::Hole)
                             && candidate.shard_size_bytes > budget_bytes
                             && could_ever_hold(candidate.shard_size_bytes, report)
@@ -1171,7 +1182,7 @@ impl AutoShardManager {
                             let pressure_after = report
                                 .reading
                                 .with_added(chosen_bytes.saturating_add(candidate.shard_size_bytes))
-                                .pressure();
+                                .pressure_into(into);
                             // Past prune's question only where its keep rule
                             // holds (not at urgent pressure): a part prune
                             // could still shed would be fetched again (#795).
@@ -1231,7 +1242,6 @@ impl AutoShardManager {
                                      enough to use the swarm"
                                 );
                             }
-                            budget_bytes -= candidate.shard_size_bytes;
                             chosen_bytes = chosen_bytes.saturating_add(candidate.shard_size_bytes);
                             selected.push(candidate.clone());
                             any_taken = true;
@@ -1499,7 +1509,10 @@ impl AutoShardManager {
                     .is_shard_in_progress(&c.model_id, c.shard_index)
                 && !self.fetch_passes_over(
                     c,
-                    report.reading.with_added(c.shard_size_bytes).pressure(),
+                    report
+                        .reading
+                        .with_added(c.shard_size_bytes)
+                        .pressure_into(FetchInto::of(c.asks_room, short_of_the_swarm)),
                     &shard_pins,
                     short_of_the_swarm,
                 )
@@ -1594,6 +1607,7 @@ mod tests {
             held_bytes: held_mb * MB,
             coming_bytes: 0,
             coming_from_free: 0,
+            lost_room: None,
         };
         super::BudgetReport {
             held_bytes: reading.held_bytes,
@@ -2017,6 +2031,7 @@ mod fetch_what_prune_keeps {
             held_bytes: held_mb * MIB,
             coming_bytes: 0,
             coming_from_free: 0,
+            lost_room: None,
         };
         BudgetReport {
             held_bytes: reading.held_bytes,
@@ -4482,6 +4497,7 @@ mod holes_first {
             held_bytes: 0,
             coming_bytes: 0,
             coming_from_free: 0,
+            lost_room: None,
         };
         let report = BudgetReport {
             held_bytes: 0,
@@ -4591,6 +4607,7 @@ mod holes_first {
             held_bytes: 700 * MIB,
             coming_bytes: 0,
             coming_from_free: 0,
+            lost_room: None,
         };
         let report = BudgetReport {
             held_bytes: reading.held_bytes,
@@ -4701,6 +4718,7 @@ mod holes_first {
             held_bytes: 700 * MIB,
             coming_bytes: 0,
             coming_from_free: 0,
+            lost_room: None,
         };
         let report = BudgetReport {
             held_bytes: reading.held_bytes,

@@ -341,6 +341,7 @@ pub(super) fn fetched_with_pool_vram(
         held_bytes: 0,
         coming_bytes: 0,
         coming_from_free: 0,
+        lost_room: None,
     };
     let report = BudgetReport {
         held_bytes: 0,

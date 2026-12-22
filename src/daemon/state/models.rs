@@ -407,6 +407,11 @@ pub struct ModelMgmt {
     /// [`ModelMgmt::promise_parts`], whose guard takes them back; read only by
     /// `auto_manage::bytes_still_to_come`.
     pub parts_promised: Arc<dashmap::DashMap<crate::types::ShardId, u64>>,
+    /// The room this computer's disk had for models at each give-back it
+    /// forced, over the last day (#666). Written only by prune
+    /// (`AutoShardManager::note_room_lost`), read only by
+    /// `auto_manage::StorageReading::now`; kept across restarts.
+    pub(crate) room_lost: crate::model::auto_manage::room_lost::RoomLost,
     /// R111: latest computed Wishlist snapshot. ArcSwap so the dashboard +
     /// REST + future HfWatcher all read a lock-free snapshot. Refreshed on
     /// every WS stats build (cheap pass over the model registry) and on
@@ -1596,6 +1601,7 @@ mod tests {
             stated_room: Default::default(),
             shard_download_claims: Arc::new(dashmap::DashSet::new()),
             parts_promised: Arc::new(dashmap::DashMap::new()),
+            room_lost: Default::default(),
             wishlist: arc_swap::ArcSwap::from_pointee(
                 crate::model::auto_manage::wishlist::Wishlist::default(),
             ),
