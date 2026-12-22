@@ -227,6 +227,7 @@ scored against llama.cpp, and asserts the mechanism (the `DIAG:` verdict line) a
   - a 27B with the home server at ceiling 15 plans no nearby processor chain over layers cards cover to the target;
   - Gemma 4 12B keeps the laptop's card run;
   - a far processor chain under half the near one's non-shared cost wins.
+  - (12-22, #667) a far chain with fewer layers on processors wins at three quarters.
 - **K2** — Qwen3-14B three ways (laptop + AU cards flowing; laptop card + home server processor; laptop alone). 5 code
   and 5 prose prompts, min-of-3.
 - **K3** — per-layer processor times for a 14B and a 27B on both computers, at the production thread count and at

@@ -6197,6 +6197,18 @@ rendezvous order — and fetches its own segment's missing parts:
   between_processors_the_faster_by_twice_wins_on_what_is_not_shared, a_changed_verdict_waits_out_its_hold,
   a_near_chain_on_processors_gives_way_to_a_card_in_reach_after_its_hold}` — each red with its mechanism
   off (12-07). A/B `SWARMLLM_NEAR_VS_FAR=0`.
+- **Fewer layers on processors: three quarters is enough** (#667, 2026-12-22). The factor of two was asked of
+  every far alternative, one wholly on cards included; the design meant it between chains that both run on
+  processors, whose stated speeds it allows for. This laptop's log (12-21 10:25Z, 12-22 03:54Z): the 27B split
+  over this laptop's card and Australia's, held whole, was priced 214 ms a token with no layer on a processor
+  (Australia's machine alone: 237) and lost to 392 ms of this laptop and its home server with 37 of 64 layers on
+  processors, so the near chain was planned — layers 11-64 here, eighteen parts to fetch — while that split was
+  answering at 7.7-14.1 tokens a second (392 ms a token is 2.6 before any guess). A price for cards errs the
+  other way: they are stated 1.7-3x slow on large layers (K3). Now a far alternative running FEWER layers on
+  processors wins at `MOVE_AT_MOST` (3/4), the margin `worth_moving` already moves a chain onto cards at; any
+  other still has to cost under half. The log line names `far_processor_layers`. The replica-target rule above
+  could not help: at a target of 4, three cards never hold every layer to it. Test
+  `a_split_over_far_cards_need_not_be_twice_as_fast_as_processors_nearby`.
 
 **Evidence.** `coverage::near_chain::tests::*` — the reported fleet shape (this node 16 layers,
 the LAN box 20 holding parts 2-6, a far peer holding everything): the chain is this node 0-12 and

@@ -143,7 +143,9 @@ const NEAR_VISIT_US: u64 = 5_000;
 /// 2×, because the speeds placement prices by are STATED, and a stated
 /// processor speed was 1.66× off the measured one (12-07); 4/3 once K3 checks
 /// them. Never on a total: two chains sharing a 130 ms hop could never differ
-/// by a quarter (#318).
+/// by a quarter (#318). Where the far one runs FEWER layers on processors,
+/// [`MOVE_AT_MOST`] is enough (#667): what the factor allows for is a stated
+/// processor speed, and a card's is stated slow, not fast.
 const FASTER_BY: (u64, u64) = (2, 1);
 
 /// How long a changed verdict on a near chain with processor layers must
@@ -486,9 +488,11 @@ enum Planned {
     /// One machine running it whole — beside its processor, or by speeds
     /// nobody states — costs no more than any chain over them: carrying's to
     /// fill, unless a chain over more machines costs less (the far pass).
-    /// `alone_us`: what that run costs.
+    /// `alone_us`: what that run costs, with `processor_layers` of it on the
+    /// machine's processor.
     OneRunsItWhole {
         alone_us: u64,
+        processor_layers: u32,
     },
     /// Their ceilings could not carry it between them, or no chain over them
     /// fits their disks.
@@ -1209,12 +1213,22 @@ fn unshared_us(a: &NearChain, b: &NearChain) -> u64 {
 }
 
 /// Does a far alternative costing `far_us` a token (what it does not share
-/// with the near chain) win against the near chain's `near_us`, by
-/// [`FASTER_BY`]? Never where either is unpriced (0).
-fn far_wins(far_us: u64, near_us: u64) -> bool {
+/// with the near chain) win against the near chain's `near_us`: by
+/// [`FASTER_BY`], or, where it runs `fewer_on_processors`, at
+/// [`MOVE_AT_MOST`] of it — what a chain gives way to one on cards at
+/// ([`worth_moving`])? Never where either is unpriced (0).
+///
+/// Until 2026-12-22 it was twice for every alternative (FUTURE_WORK #667): the
+/// 27B's split over two cards here and in Australia, held whole and writing
+/// 7.7-11.7 tokens a second, was priced 214 ms a token and lost to 392 ms of
+/// this laptop and its home server with 37 of 64 layers on their processors,
+/// which was then planned instead.
+fn far_wins(far_us: u64, near_us: u64, fewer_on_processors: bool) -> bool {
     far_us > 0
         && near_us > 0
-        && far_us.saturating_mul(FASTER_BY.0) < near_us.saturating_mul(FASTER_BY.1)
+        && (far_us.saturating_mul(FASTER_BY.0) < near_us.saturating_mul(FASTER_BY.1)
+            || fewer_on_processors
+                && far_us.saturating_mul(MOVE_AT_MOST.1) <= near_us.saturating_mul(MOVE_AT_MOST.0))
 }
 
 /// What weighing a near chain with processor layers against the cards and
@@ -1224,13 +1238,15 @@ struct Weighed {
     /// The layers it runs on a processor whose card copies fall short of the
     /// replica target: 0, and the cards already give what it would.
     short: u32,
-    /// A far alternative costs a token less by [`FASTER_BY`] on what the two
-    /// do not share.
+    /// A far alternative costs a token enough less on what the two do not
+    /// share ([`far_wins`]).
     faster_far: bool,
     /// What the far pass came to, for the log.
     far_outcome: &'static str,
     /// The far alternative's price a token, ms, for the log.
     far_ms: Option<u64>,
+    /// The layers the far alternative runs on processors.
+    far_processor_layers: Option<u32>,
 }
 
 impl Weighed {
@@ -1255,7 +1271,7 @@ fn weigh(near: &NearChain, far: &Planned, copies: &[u32], target: u32) -> Weighe
         Planned::ACardHoldsItWhole { alone_us } => {
             ("a card holds it whole", *alone_us, near.price.total_us)
         }
-        Planned::OneRunsItWhole { alone_us } => {
+        Planned::OneRunsItWhole { alone_us, .. } => {
             ("one runs it whole", Some(*alone_us), near.price.total_us)
         }
         Planned::CannotCarry => ("cannot carry", None, near.price.total_us),
@@ -1263,14 +1279,26 @@ fn weigh(near: &NearChain, far: &Planned, copies: &[u32], target: u32) -> Weighe
     let far_ms = match far {
         Planned::Chain(chain) => Some(chain.price.total_us / 1000),
         Planned::ACardHoldsItWhole { alone_us } => alone_us.map(|us| us / 1000),
-        Planned::OneRunsItWhole { alone_us } => Some(alone_us / 1000),
+        Planned::OneRunsItWhole { alone_us, .. } => Some(alone_us / 1000),
         Planned::CannotCarry => None,
     };
+    let far_processor_layers = match far {
+        Planned::Chain(chain) => Some(chain.price.processor_layers),
+        Planned::ACardHoldsItWhole { .. } => Some(0),
+        Planned::OneRunsItWhole {
+            processor_layers, ..
+        } => Some(*processor_layers),
+        Planned::CannotCarry => None,
+    };
+    let fewer_on_processors =
+        far_processor_layers.is_some_and(|far| far < near.price.processor_layers);
     Weighed {
         short,
-        faster_far: far_unshared.is_some_and(|far| far_wins(far, near_unshared)),
+        faster_far: far_unshared
+            .is_some_and(|far| far_wins(far, near_unshared, fewer_on_processors)),
         far_outcome,
         far_ms,
+        far_processor_layers,
     }
 }
 
@@ -1631,7 +1659,7 @@ impl AutoShardManager {
     ///   computer takes only what the cards leave short (#532).
     /// - **Then the faster.** Where a far alternative — a far chain, a card
     ///   holding the model whole, one machine running it alone — costs a token
-    ///   less by [`FASTER_BY`] on what the two do not share, it gives way to
+    ///   enough less ([`far_wins`]) on what the two do not share, it gives way to
     ///   that: the far chain, or nothing for a whole run. The far plan is only
     ///   weighed here ([`Leases::Untouched`]); the one adopted is planned again
     ///   with its leases kept.
@@ -1683,6 +1711,7 @@ impl AutoShardManager {
             faster_far,
             far_outcome,
             far_ms,
+            far_processor_layers,
         } = weighed;
         let far_chain = match far {
             Planned::Chain(chain) => Some(chain),
@@ -1702,13 +1731,13 @@ impl AutoShardManager {
         book.near_verdicts.insert(manifest.id.clone(), verdict);
         let reason = match verdict.winner {
             Adopt::Near => {
-                "its processors carry layers the cards leave short, and nothing far is twice as fast"
+                "its processors carry layers the cards leave short, and nothing far is enough faster"
             }
             Adopt::Nothing if short == 0 => {
                 "cards in reach hold every layer it would run on a processor, to the replica target"
             }
             Adopt::Far | Adopt::Nothing => {
-                "a far alternative costs a token less than half of it, on what the two do not share"
+                "a far alternative costs a token enough less, on what the two do not share"
             }
         };
         let winner = match verdict.winner {
@@ -1727,6 +1756,7 @@ impl AutoShardManager {
                 replica_target = target,
                 far_outcome,
                 far_ms = ?far_ms,
+                far_processor_layers = ?far_processor_layers,
                 near_plan = %near.describe(),
                 far_plan = %far_chain.as_ref().map_or_else(|| "none".to_string(), NearChain::describe),
                 "DIAG: nearby machines' processors were weighed against the cards and the far \
@@ -1875,20 +1905,13 @@ impl AutoShardManager {
             };
             // What a machine running it whole by itself costs a token —
             // priced whatever its disk, as carrying chooses who fetches.
-            let alone_us = |m: &Machine| {
-                let alone = Machine {
+            let alone = |m: &Machine| {
+                let lone = Machine {
                     disk_bytes: u64::MAX,
                     ..m.clone()
                 };
-                plan_chain(
-                    layers,
-                    parts,
-                    &[alone],
-                    true,
-                    weights.as_ref(),
-                    hops.clone(),
-                )
-                .map(|c| c.price.total_us)
+                plan_chain(layers, parts, &[lone], true, weights.as_ref(), hops.clone())
+                    .map(|c| c.price)
             };
             if machines
                 .iter()
@@ -1897,7 +1920,8 @@ impl AutoShardManager {
                 let alone_us = machines
                     .iter()
                     .filter(|m| m.card.is_some_and(|card| card >= layers))
-                    .filter_map(alone_us)
+                    .filter_map(alone)
+                    .map(|price| price.total_us)
                     .min();
                 return Planned::ACardHoldsItWhole { alone_us };
             }
@@ -1929,13 +1953,16 @@ impl AutoShardManager {
                 .flatten()
                 .map(|c| c.price.total_us)
                 .min();
-            let whole_us = machines
+            let whole = machines
                 .iter()
                 .filter(|m| m.ceiling >= layers)
-                .filter_map(alone_us)
-                .min();
-            if let Some(alone_us) = whole_us.filter(|&w| chain_us.is_none_or(|c| w <= c)) {
-                return Planned::OneRunsItWhole { alone_us };
+                .filter_map(alone)
+                .min_by_key(|price| price.total_us);
+            if let Some(price) = whole.filter(|w| chain_us.is_none_or(|c| w.total_us <= c)) {
+                return Planned::OneRunsItWhole {
+                    alone_us: price.total_us,
+                    processor_layers: price.processor_layers,
+                };
             }
             // Both chains and the verdict, whichever way it goes: a chain that
             // stays where it is says why as plainly as one that moves (#318).
@@ -3855,6 +3882,14 @@ mod tests {
         NearChain::of(chosen, machines, false, reach)
     }
 
+    /// One machine running the model alone, as the far pass answers it.
+    fn one_runs_it(layers: u32, parts: &[Part], machine: &Machine) -> super::Planned {
+        super::Planned::OneRunsItWhole {
+            alone_us: alone_us(layers, parts, machine),
+            processor_layers: layers - machine.card.unwrap_or(0).min(layers),
+        }
+    }
+
     /// What one machine running the model alone costs a token.
     fn alone_us(layers: u32, parts: &[Part], machine: &Machine) -> u64 {
         plan_chain(
@@ -4040,12 +4075,8 @@ mod tests {
         let none = [0u32; 40];
         let fast = logged(4, 40, None, 0, 3_000, 0..0, 10);
         let slower = logged(5, 40, None, 0, 6_000, 0..0, 10);
-        let fast_alone = super::Planned::OneRunsItWhole {
-            alone_us: alone_us(40, &parts, &fast),
-        };
-        let slower_alone = super::Planned::OneRunsItWhole {
-            alone_us: alone_us(40, &parts, &slower),
-        };
+        let fast_alone = one_runs_it(40, &parts, &fast);
+        let slower_alone = one_runs_it(40, &parts, &slower);
         assert!(super::weigh(&near, &fast_alone, &none, 1).declined());
         assert!(!super::weigh(&near, &slower_alone, &none, 1).declined());
 
@@ -4064,6 +4095,67 @@ mod tests {
         assert_eq!(far.segments[0], near.segments[0], "{far:?} {near:?}");
         let weighed = super::weigh(&near, &super::Planned::Chain(far), &none, 1);
         assert!(weighed.faster_far, "{weighed:?}");
+    }
+
+    /// #667: the 27B on 2026-12-22, by the planner's own line — this laptop
+    /// (27 layers on its card) and its home server carry it at ~392 ms a token
+    /// with 37 layers on processors; its card and Australia's hold it whole at
+    /// ~214 with none, or Australia's machine alone at ~237 with 21-23. Neither
+    /// is under half, so the near chain was planned over a split that was
+    /// answering at 7.7-11.7 tokens a second. Fewer layers on processors at
+    /// three quarters of the price is enough. Controls: a far machine alone as
+    /// cheap, with every layer on its processor, still has to be twice as fast;
+    /// and a split over cards at more than three quarters moves nothing.
+    #[test]
+    fn a_split_over_far_cards_need_not_be_twice_as_fast_as_processors_nearby() {
+        let parts = parts(&[2; 32]);
+        let laptop = logged(1, 50, Some(27), 1_060, 7_845, 0..10, 32);
+        let home_server = logged(2, 14, None, 0, 13_554, 0..7, 32);
+        let au = logged(3, 64, Some(43), 1_319, 8_260, 10..32, 32);
+        let near = planned(
+            64,
+            &parts,
+            &[laptop.clone(), home_server.clone()],
+            lan(1, 2, 1),
+            Reach::Near,
+        );
+        assert!(near.price.processor_layers >= 37, "{near:?}");
+        let machines = [laptop.clone(), home_server.clone(), au.clone()];
+        let copies = super::card_copies_now(&parts, &machines, 64);
+        let over_cards = |hop_us| {
+            let hops = super::Hops::Ring { unknown_us: hop_us };
+            planned(64, &parts, &machines, hops, Reach::Far)
+        };
+        let two_cards = over_cards(68_000);
+        assert_eq!(two_cards.price.processor_layers, 0, "{two_cards:?}");
+        let alone = one_runs_it(64, &parts, &au);
+        for far in [super::Planned::Chain(two_cards), alone] {
+            let weighed = super::weigh(&near, &far, &copies, 4);
+            let far_ms = weighed.far_ms.expect("priced");
+            assert!(
+                far_ms * 2 > near.price.total_us / 1000,
+                "fixture: not twice as fast ({weighed:?}, {near:?})"
+            );
+            assert!(weighed.short > 0 && weighed.faster_far, "{weighed:?}");
+        }
+
+        let on_its_processor = super::Planned::OneRunsItWhole {
+            alone_us: 214_000,
+            processor_layers: 64,
+        };
+        assert!(!super::weigh(&near, &on_its_processor, &copies, 4).declined());
+        // Australia with its card alone, or at this distance it runs the
+        // model whole and no split is planned.
+        let au_card = logged(3, 43, Some(43), 1_319, 8_260, 10..32, 32);
+        let cards = [laptop, home_server, au_card];
+        let hops = super::Hops::Ring {
+            unknown_us: 130_000,
+        };
+        let far_apart = planned(64, &parts, &cards, hops, Reach::Far);
+        assert_eq!(far_apart.price.processor_layers, 0, "{far_apart:?}");
+        assert!(far_apart.price.total_us < near.price.total_us);
+        let weighed = super::weigh(&near, &super::Planned::Chain(far_apart), &copies, 4);
+        assert!(!weighed.declined(), "{weighed:?}");
     }
 
     /// § 3.6: the first verdict is acted on at once; a changed one only after

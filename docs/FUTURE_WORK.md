@@ -1395,7 +1395,8 @@ weighed` line) — read from a build of main run as the live node (`main_live.sh
 release that carries it (releases go out about twice a day, so the check fits one cycle, not 48 h); (2) K3 — the
 processor half's source is fixed (#493, closed 12-07: card nodes re-measure, the probe times the decode kernel, the
 Ryzen and the i5 now stated 0.94 and 0.91 of what they decode); re-read `examples/hop_speeds_vs_stated.py` after the
-release carries it, then move the margin 2× → 4/3; the Mac's ~22 ms a visit is #561, a card's stated speed
+release carries it, then move the margin 2× → 4/3 between processor chains too (a far alternative with FEWER layers on
+processors wins at 3/4 since 12-22, #667); the Mac's ~22 ms a visit is #561, a card's stated speed
 #563; (3) the admin route preview of the verdict (no placement preview endpoint exists; the log line is the
 answer until one does); (4) phases 3-7 of the plan.
 **Prior art**: Petals' client routes a request by a shortest path over each server's measured latency and throughput
@@ -5957,7 +5958,10 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-22** (#664, #666)
+**Closed 2026-12-22** (#664, #666, #667)
+- #667 — Placement planned a 27B onto two nearby computers' processors (392 ms a token) over the split it was answering
+  on, two cards at 214 ms: every far alternative had to cost under half — CLOSED 2026-12-22, the day it was found
+  (`near_chain::far_wins`; `docs/invariants/memory.md` § Nearby machines).
 - #666 — A computer with a nearly full disk gave parts back when other programs took space and fetched the same ones
   again minutes later (30 fetched, 20 given back in 25 h) — CLOSED 2026-12-22, the day it was found
   (`auto_manage::room_lost`; `docs/invariants/memory.md`).
