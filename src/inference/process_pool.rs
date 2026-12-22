@@ -17628,6 +17628,34 @@ impl ModelProcessPool {
         }
     }
 
+    /// Unload `model_id`'s worker once nothing uses it, where it was spawned
+    /// before `read_before`: a file its layers load by landed then (a model's
+    /// RoPE factors, #672), and the next request loads the parts with it. Waits
+    /// as long as the worker is in use; one spawned since is left alone.
+    pub async fn unload_once_unused(&self, model_id: &ModelId, read_before: std::time::Instant) {
+        /// How often a worker in use is looked at again.
+        const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(5);
+        loop {
+            let window = self.conversation_window();
+            let in_use = match self.workers.get(model_id) {
+                Some(h) if h.spawned_at < read_before => {
+                    h.in_use(window) || h.awaits_a_first_step()
+                }
+                _ => return,
+            };
+            if !in_use {
+                tracing::info!(
+                    model_id = %model_id,
+                    "This model was loaded before a file its layers load by was here: unloaded, \
+                     and the next request loads it again"
+                );
+                self.unload_model(model_id).await;
+                return;
+            }
+            tokio::time::sleep(LOOK_AGAIN).await;
+        }
+    }
+
     /// Unload a model and clear its shard window so next spawn uses defaults.
     pub async fn unload_and_clear_window(&self, model_id: &ModelId) {
         self.unload_model(model_id).await;
@@ -25546,6 +25574,34 @@ mod tests {
             pool.is_cpu_pinned(&pinned),
             "no worker existed, so nothing was actually freed and the pin stands"
         );
+    }
+
+    /// FUTURE_WORK #672: a worker that read its model before the RoPE factors
+    /// landed goes once nothing uses it — never under a reply — and one spawned
+    /// since, which read them, stays.
+    #[tokio::test]
+    async fn a_worker_that_read_its_model_too_early_goes_once_unused() {
+        let pool = test_pool();
+        let model = ModelId("factors-came-late".into());
+        let spawned = std::time::Instant::now();
+        let handle = fake_worker_handle_spawned(false, None, false, spawned).await;
+        pool.workers.insert(model.clone(), handle.clone());
+
+        pool.unload_once_unused(&model, spawned).await;
+        assert!(pool.is_loaded(&model), "it read the file: left alone");
+
+        let landed = spawned + std::time::Duration::from_nanos(1);
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (reply, _) = handle.register_response(Uuid::new_v4(), tx, false, Requester::Owner);
+        let soon = std::time::Duration::from_millis(50);
+        let waited = tokio::time::timeout(soon, pool.unload_once_unused(&model, landed)).await;
+        assert!(waited.is_err(), "a reply under way is waited for");
+        assert!(pool.is_loaded(&model));
+
+        drop(reply);
+        drop(handle);
+        pool.unload_once_unused(&model, landed).await;
+        assert!(!pool.is_loaded(&model), "unused: the next request loads it");
     }
 
     /// Unloading a model that was ITSELF pinned to the CPU frees no GPU memory,

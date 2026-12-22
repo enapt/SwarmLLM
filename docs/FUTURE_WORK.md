@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #672**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #674**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -2934,6 +2934,19 @@ Gemma 4 31B live once Denmark holds it whole.
   ~580 ms chain where Australia whole ran 2.5-2.9 tok/s; a `PromptPasses` figure keeps the vertex's round trip.
 - Prior art: Petals / exo / llama.cpp RPC first pass done (RPC slowed 20.4 -> 15.2 tok/s at 4 machines); how each one
   PLACES a 30B is still unread.
+
+#### #673 — A model whose word table is its output head: the last part from another computer cannot run, and every other part brings that head along
+`P2` · placement / first hour · **OPEN** — 2026-12-22 · found reading #672's side files; related: #672, #517
+
+**What** (read in the code, not yet seen in the field). Gemma, Llama 3.2 and the small Qwens ship no `output.weight`; the
+head is `token_embd.weight`, in part 0, and a computer without part 0 reads a copy, `tied_output_weight.bin` (331 MB for
+Qwen3 1.7B, 826 MB for Gemma 4 12B). (1) Only the HuggingFace paths write that copy (`download_sidecar_tensors`), so a
+computer that got the LAST part from another computer has none, and the load fails (`Failed to load output head`,
+`split/loader/mod.rs`): a holder the swarm counts and nobody can use. (2) Those paths write it beside ANY part, so a
+computer holding only a middle part of Gemma 4 12B downloads and keeps 826 MB it never reads.
+**Direction**: one answer to "which side files do the parts held here need" (the head: the last layer's part without part
+0; the RoPE factors: any part without part 0, #672), asked by every producer and before a load beside
+`rope_factors_for_a_load`; a head no held part needs is given back. Measure first how many holders of a last part lack it.
 
 #### #669 — A full disk keeps models nobody asks for, and popular ones it gave back never return until someone is refused
 `P1` · placement / the models between · **OPEN** (design chosen) — 2026-12-22 · found by #427's tier read; related: #668, #537, #638, #637
@@ -5919,7 +5932,10 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-22** (#618, #657, #664, #666, #667, #668, #670, #671)
+**Closed 2026-12-22** (#618, #657, #664, #666, #667, #668, #670, #671, #672)
+- #672 — Every reply of a Gemma 4 split between computers was garbage on v0.3.356 and .357: 5-bit rotated rows and plain
+  RoPE — FIXED 2026-12-22 (`quant::rotated::MEASURED_ON`, `rope::rope_freqs_here`; `docs/invariants/network.md` §
+  "Rows cross rotated only of a family it was measured on").
 - #671 — A split's far computers dropped their layers two minutes after a reply and read them back while the next one
   waited (the 70B: first tokens 165 / 19 / 65 s on one route) — FIXED 2026-12-22, field read owed
   (`near_chain::loaded_outside_near_segment`; `docs/invariants/memory.md` § Nearby machines).

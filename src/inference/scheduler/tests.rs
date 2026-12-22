@@ -11196,6 +11196,14 @@ fn a_prompt_crossing_to_a_peer_that_reads_rotated_rows_is_charged_its_narrow_byt
         8_704.0,
         "a peer that does not read them, Q8_0"
     );
+    // Gemma 4's rows never cross rotated (#672), so they are charged Q8_0 to a
+    // reader too: the price is of the bytes that cross.
+    let priced_as = |architecture: &str| {
+        state.gguf_meta.get_mut(&model).unwrap().architecture = architecture.into();
+        super::PromptRowWidth::of(&state, &model).bytes_per_token_to(&state, Some(&b))
+    };
+    assert_eq!(priced_as("gemma4"), 8_704.0);
+    assert_eq!(priced_as("llama"), 5_632.0);
     let mut uncompressed = (**state.cfg()).clone();
     uncompressed.inference.activation_compression = false;
     state.apply_live_config(uncompressed);

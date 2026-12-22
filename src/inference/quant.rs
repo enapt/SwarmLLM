@@ -132,6 +132,41 @@ pub mod rotated {
     /// A row stays Q8_0 when its largest value stands this many times above
     /// the median row's (the probe's Llama-3.1-8B: 322 against 1.4).
     pub const OUTLIER_FACTOR: f32 = 8.0;
+    /// The architectures (`general.architecture`) whose hidden rows this
+    /// encoding was MEASURED on; every other family's cross as Q8_0
+    /// (FUTURE_WORK #672).
+    ///
+    /// Rotating a block spreads its rounding error evenly over its 32
+    /// channels, the quiet ones too. A layer reads its input over the row's
+    /// RMS TIMES a learned weight a channel, and Gemma 4 holds ~1% of its
+    /// channels near silence (0.001 where the median one is 1.6) under weights
+    /// up to 480 against a median 0.21: at 5 bits the error after the next
+    /// norm was 4.2 times the signal and every split reply was garbage, on
+    /// v0.3.356 and .357. The other nine architectures weigh their channels
+    /// within ~5x of each other and read the same rows within 1-9%.
+    ///
+    /// A family joins only with `examples/activation_width_probe.rs` run on it
+    /// (`SWARM_AW_ROWS=1` for the rows, the KL for the reply): that the codec
+    /// held on another family says nothing of it.
+    const MEASURED_ON: [&str; 10] = [
+        "gemma2",
+        "glm4",
+        "gpt-oss",
+        "llama",
+        "phi3",
+        "qwen2",
+        "qwen3",
+        "qwen35",
+        "qwen35moe",
+        "qwen3moe",
+    ];
+
+    /// May rows of a model of `architecture` cross in this encoding
+    /// ([`MEASURED_ON`])?
+    pub fn measured_on(architecture: &str) -> bool {
+        MEASURED_ON.contains(&architecture)
+    }
+
     /// The widths this encoding carries; 8 is the rotated 8-bit form.
     pub const BITS: std::ops::RangeInclusive<u8> = 4..=8;
 

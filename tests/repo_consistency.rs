@@ -2201,7 +2201,9 @@ fn the_model_geometry_is_read_through_one_accessor() {
                 .unwrap_or(&p)
                 .to_string_lossy()
                 .replace('\\', "/");
-            // The accessor itself lives here, and is the only legitimate read.
+            // The accessor itself lives here, and is the only legitimate read
+            // — beside `architecture_known_to_be`, the network loop's, which
+            // may not wait for a disk and answers "not known" as no.
             if rel == "src/daemon/state/mod.rs" {
                 continue;
             }
@@ -10375,6 +10377,7 @@ const WORKER_MAP_READERS_THAT_SEND_NO_WORK: &[&str] = &[
     "sibling_sits_on_the_processor",
     "charge_what_its_guessers_hold",
     "block_drafter_of_live_worker",
+    "unload_once_unused",
 ];
 
 /// How far below the read a hand-out's stamp may sit: `live_worker` reaches it

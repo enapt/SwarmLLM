@@ -849,6 +849,7 @@ impl PipelineExecutor {
         let activations = crate::network::pipeline_stream::rows_as_read_by_off_thread(
             activations,
             segment.layer_range.0 > 0,
+            &segment.shard_id.model_id,
             &segment.node_id,
             &self.shared_state,
         )

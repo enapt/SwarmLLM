@@ -679,6 +679,9 @@ pub(crate) fn experts_share_for(state: &SharedState, model_id: &ModelId) -> f32 
 pub(crate) struct PromptRowWidth {
     /// Values a token's row carries; `None` prices the nominal figure.
     values: Option<usize>,
+    /// Whether the model's rows may cross rotated
+    /// (`pipeline_stream::rows_may_rotate`, #672).
+    rotates: bool,
 }
 
 impl PromptRowWidth {
@@ -687,13 +690,19 @@ impl PromptRowWidth {
         if *NOMINAL_ONLY
             .get_or_init(|| std::env::var("SWARMLLM_TRANSFER_BYTES").is_ok_and(|v| v == "nominal"))
         {
-            return Self { values: None };
+            return Self {
+                values: None,
+                rotates: false,
+            };
         }
+        // The header first: whether the rows rotate is answered from memory.
+        let values = state
+            .gguf_meta_for(model_id)
+            .map(|meta| meta.embedding_length)
+            .filter(|&width| (64..=65_536).contains(&width));
         Self {
-            values: state
-                .gguf_meta_for(model_id)
-                .map(|meta| meta.embedding_length)
-                .filter(|&width| (64..=65_536).contains(&width)),
+            values,
+            rotates: crate::network::pipeline_stream::rows_may_rotate(model_id, state),
         }
     }
 
@@ -706,7 +715,7 @@ impl PromptRowWidth {
         let bytes_a_value = if !state.cfg().inference.activation_compression {
             4.0
         } else {
-            crate::network::pipeline_stream::prompt_rows_bits_to(peer, state).map_or(
+            crate::network::pipeline_stream::prompt_rows_bits_to(peer, self.rotates, state).map_or(
                 34.0 / 32.0,
                 crate::inference::quant::rotated::bytes_per_value,
             )
@@ -4186,6 +4195,8 @@ impl PipelineScheduler {
     /// refactor for a step the one real caller can take first.
     pub(crate) async fn ensure_model_geometry(&self, model_id: &ModelId) {
         self.shared_state.ensure_model_geometry(model_id).await;
+        // This node's own segment loads by them, where it holds one (#672).
+        self.shared_state.rope_factors_for_a_load(model_id).await;
     }
 
     /// Say what prompt privacy is costing this request, when it is material.

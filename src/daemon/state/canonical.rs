@@ -4,6 +4,9 @@
 //! `model::auto_manage::canonical`. These are the only writers of
 //! `origin_claims`, `canonical_builds` and `hf_sources`.
 
+use std::sync::Arc;
+
+use super::models::RopeFactorsFetch;
 use super::{HfSource, SharedState};
 use crate::model::canonical::{self, CanonicalBuild, Holding};
 use crate::types::ModelId;
@@ -329,6 +332,161 @@ impl SharedState {
         Ok((path, source))
     }
 
+    /// The RoPE frequency factors of `model_id` before a request here loads its
+    /// parts, where this node lacks them (`rope_factors_lacked`): a part that
+    /// comes from another computer brings no side file, and a Llama 3's layers
+    /// were then served with plain RoPE — words that drift as the conversation
+    /// grows (#124, #672).
+    ///
+    /// Waits for the fetch (`rope_factors_asked_for`) only until
+    /// [`super::GEOMETRY_PROBE_BUDGET`] past its START, the header's own rule
+    /// (`model_header_here`), and only where no worker holds the model yet: one
+    /// that does has read its parts already. Nor once a fetch has failed: a
+    /// computer that cannot reach HuggingFace would wait on every hold-off's
+    /// end. A request that goes on without them is served as before, which says
+    /// so (`split::rope::rope_freqs_here`).
+    pub async fn rope_factors_for_a_load(self: &Arc<Self>, model_id: &ModelId) {
+        let Some(fetch) = self.rope_factors_asked_for(model_id) else {
+            return;
+        };
+        let failed_before = fetch.not_before.lock().is_some();
+        if failed_before || self.model_process_pool.is_loaded(model_id) {
+            return;
+        }
+        let started = *fetch.started.lock();
+        if let Some(deadline) = started.map(|at| at + super::GEOMETRY_PROBE_BUDGET) {
+            let _ = tokio::time::timeout_at(deadline, fetch.running.lock()).await;
+        }
+    }
+
+    /// Start the fetch of the factors `model_id`'s parts here lack, in a task of
+    /// its own — one at a time a model, and none for
+    /// [`super::GEOMETRY_PROBE_COOLDOWN`] after one failed — and never wait for
+    /// it. `None` where nothing is lacked, or no source is known to ask yet.
+    /// Asked wherever a part here may load: as it lands (through
+    /// `header_for_a_load`), and by a request or a load ahead of one
+    /// ([`Self::rope_factors_for_a_load`]), which finds a failed fetch due again.
+    pub(super) fn rope_factors_asked_for(
+        self: &Arc<Self>,
+        model_id: &ModelId,
+    ) -> Option<Arc<RopeFactorsFetch>> {
+        let lacked = self.rope_factors_lacked(model_id)?;
+        if self
+            .model_registry
+            .local_shard_indices(model_id, self.identity.node_id())
+            .is_empty()
+        {
+            return None;
+        }
+        // Known a moment after a start, and no failure of HuggingFace's: the
+        // next to ask finds it.
+        let source = self.models.hf_sources.get(model_id).map(|s| s.clone())?;
+        let fetch = self
+            .models
+            .rope_factors_fetches
+            .entry(model_id.clone())
+            .or_default()
+            .clone();
+        let now = tokio::time::Instant::now();
+        let held_off = fetch.not_before.lock().is_some_and(|until| now < until);
+        if held_off {
+            return Some(fetch);
+        }
+        let Ok(running) = fetch.running.clone().try_lock_owned() else {
+            return Some(fetch);
+        };
+        *fetch.started.lock() = Some(now);
+        let (state, model, this) = (self.clone(), model_id.clone(), fetch.clone());
+        tokio::spawn(async move {
+            let fetched = state.fetch_rope_factors(&model, &source, lacked).await;
+            if let Err(why) = &fetched {
+                let hold = super::GEOMETRY_PROBE_COOLDOWN;
+                *this.not_before.lock() = Some(tokio::time::Instant::now() + hold);
+                tracing::warn!(
+                    model = %model,
+                    why = %why,
+                    retry_in_secs = hold.as_secs(),
+                    "Could not fetch this model's RoPE factors: its layers here are served with \
+                     plain RoPE until they are"
+                );
+            }
+            drop(running);
+            if fetched.is_ok() {
+                tracing::info!(model = %model, "Fetched this model's RoPE factors");
+                // A worker that read the model before them turns by plain RoPE,
+                // and its caches are written so.
+                let landed = std::time::Instant::now();
+                let pool = &state.model_process_pool;
+                pool.unload_once_unused(&model, landed).await;
+            }
+        });
+        Some(fetch)
+    }
+
+    /// Where `model_id`'s RoPE factors lie in its upload — `(offset, bytes)` —
+    /// if a load here would do without them: its header names them, neither
+    /// part 0 nor `rope_freqs.bin` is here, and they are not the one set its
+    /// family ships (Gemma 4's are made at the load, `split::rope`).
+    fn rope_factors_lacked(&self, model_id: &ModelId) -> Option<(u64, u64)> {
+        use crate::inference::split::ROPE_FREQS_FILENAME;
+        let dir = self.model_dir(&model_id.0);
+        if dir.join(ROPE_FREQS_FILENAME).exists()
+            || dir.join(crate::model::shard::shard_filename(0)).exists()
+        {
+            return None;
+        }
+        let meta = self.gguf_meta_for(model_id)?;
+        if meta.architecture == "gemma4" {
+            return None;
+        }
+        let spec = meta
+            .sidecar_tensors()
+            .into_iter()
+            .find(|spec| spec.filename == ROPE_FREQS_FILENAME)?;
+        // An f32 a rotated pair; any other size is no such list, and is not
+        // asked for.
+        let bytes = meta.rope_dim as u64 / 2 * 4;
+        let offset = meta.tensor_data_offset.checked_add(spec.location.offset)?;
+        (bytes > 0 && spec.location.size == bytes).then_some((offset, bytes))
+    }
+
+    /// Read them from the model's `source` and keep them. Bytes of ANOTHER
+    /// upload at that offset are weights, not a list of positive divisors:
+    /// `check_rope_freqs` refuses them, so nothing else is probed first.
+    async fn fetch_rope_factors(
+        &self,
+        model_id: &ModelId,
+        source: &HfSource,
+        (offset, len): (u64, u64),
+    ) -> Result<(), String> {
+        let (repo, file) = (&source.repo_id, &source.filename);
+        let bytes = crate::model::huggingface::read_public_range(repo, file, offset, len).await?;
+        self.keep_rope_factors(model_id, &bytes)
+    }
+
+    fn keep_rope_factors(&self, model_id: &ModelId, bytes: &[u8]) -> Result<(), String> {
+        let factors: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        crate::inference::split::check_rope_freqs(&factors, bytes.len() / 2)?;
+        let dir = self.model_dir(&model_id.0);
+        let staged = dir.join(format!("rope_freqs.{}.tmp", uuid::Uuid::new_v4()));
+        std::fs::write(&staged, bytes)
+            .and_then(|()| {
+                std::fs::rename(
+                    &staged,
+                    dir.join(crate::inference::split::ROPE_FREQS_FILENAME),
+                )
+            })
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&staged);
+                e.to_string()
+            })
+    }
+
     /// `hf_sources` in memory, then in the DB and — once canonical —
     /// `hf_source.json` beside the model's parts, which startup reads back.
     ///
@@ -397,6 +555,170 @@ mod tests {
             None,
         );
         state
+    }
+
+    /// FUTURE_WORK #672: a computer whose parts came from other computers has
+    /// no `rope_freqs.bin`, and served a Llama 3 with plain RoPE. It is told
+    /// where the factors lie, exactly while it lacks them; another upload's
+    /// bytes at that place are never kept.
+    #[test]
+    fn a_computer_without_part_0_is_told_where_its_models_rope_factors_lie() {
+        let state = test_state();
+        let model_of = |architecture: &str, factors: u64| {
+            let model = ModelId(format!("m-{architecture}-{factors}"));
+            std::fs::create_dir_all(state.model_dir(&model.0)).unwrap();
+            let meta = serde_json::from_value(serde_json::json!({
+                "tensors": {
+                    "output.weight": { "offset": 4096, "size": 1024 },
+                    "rope_freqs.weight": { "offset": 32, "size": factors * 4 },
+                },
+                "tensor_data_offset": 1000, "model_name": null,
+                "head_count": 8, "head_count_kv": 8, "block_count": 2,
+                "embedding_length": 64, "rope_dim": 128, "rope_freq_base": 500000.0,
+                "rms_norm_eps": 1e-5, "architecture": architecture,
+            }))
+            .unwrap();
+            state.gguf_meta.insert(model.clone(), meta);
+            model
+        };
+        let llama = model_of("llama", 64);
+        assert_eq!(state.rope_factors_lacked(&llama), Some((1032, 256)));
+        assert_eq!(state.rope_factors_lacked(&model_of("gemma4", 64)), None);
+        assert_eq!(state.rope_factors_lacked(&model_of("llama", 1 << 40)), None);
+        assert_eq!(state.rope_factors_lacked(&ModelId("unknown".into())), None);
+
+        let weights: Vec<u8> = (0..=255).collect();
+        assert!(state.keep_rope_factors(&llama, &weights).is_err());
+        assert!(state.rope_factors_lacked(&llama).is_some());
+        let factors: Vec<u8> = [8.0f32; 64].iter().flat_map(|f| f.to_le_bytes()).collect();
+        state.keep_rope_factors(&llama, &factors).unwrap();
+        assert_eq!(state.rope_factors_lacked(&llama), None, "it has them now");
+
+        let holds_part_0 = model_of("llama3", 64);
+        let part = state.model_dir(&holds_part_0.0).join("shard_000.bin");
+        std::fs::write(part, b"part 0").unwrap();
+        assert_eq!(state.rope_factors_lacked(&holds_part_0), None);
+    }
+
+    /// A two-part Llama whose part 1 came here from another computer: its
+    /// header here naming the factors, which lie in the part 0 it lacks. Its
+    /// source names no repository, so a fetch fails at once and off the network.
+    fn holds_part_1_of_a_llama_3(state: &SharedState, id: &str) -> ModelId {
+        let model = ModelId(id.into());
+        let dir = state.model_dir(&model.0);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(crate::model::shard::HEADER_FILENAME), b"GGUF").unwrap();
+        std::fs::write(dir.join("shard_001.bin"), [0u8; 8]).unwrap();
+        let part = |index: u32| crate::types::ShardInfo {
+            index,
+            layer_range: (index, index + 1),
+            size_bytes: 8,
+            hash: [index as u8 + 1; 32],
+            tensors: vec![],
+        };
+        state
+            .model_registry
+            .register_manifest(crate::types::ModelManifest {
+                id: model.clone(),
+                name: id.into(),
+                architecture: crate::types::ModelArchitecture::Llama,
+                num_layers: 2,
+                num_params_billions: 0.001,
+                quantization: crate::types::Quantization::Q4KM,
+                total_size_bytes: 16,
+                shard_count: 2,
+                shards: vec![part(0), part(1)],
+                tokenizer_hash: [0; 32],
+                manifest_hash: [0; 32],
+                publisher: crate::types::NodeId([0; 32]),
+                publish_date: chrono::Utc::now(),
+                license: String::new(),
+                mmproj: None,
+                context_length: None,
+                header: None,
+            });
+        let meta = serde_json::from_value(serde_json::json!({
+            "tensors": { "rope_freqs.weight": { "offset": 32, "size": 256 } },
+            "tensor_data_offset": 1000, "model_name": null,
+            "head_count": 8, "head_count_kv": 8, "block_count": 2,
+            "embedding_length": 64, "rope_dim": 128, "rope_freq_base": 500000.0,
+            "rms_norm_eps": 1e-5, "architecture": "llama",
+        }))
+        .unwrap();
+        state.gguf_meta.insert(model.clone(), meta);
+        let nowhere = src("no repository", "x.gguf");
+        state.models.hf_sources.insert(model.clone(), nowhere);
+        model
+    }
+
+    /// FUTURE_WORK #672: the factors are asked for as a part lands, by the path
+    /// every landing takes, and again by a request once a failed fetch is due:
+    /// the landing alone asked, and a computer that held all its parts never
+    /// asked again. A model held in no part here is never asked about.
+    #[tokio::test(start_paused = true)]
+    async fn a_landing_part_asks_for_its_models_rope_factors_and_a_request_asks_again() {
+        let state = test_state();
+        let model = holds_part_1_of_a_llama_3(&state, "llama-3-in-parts");
+        assert!(
+            state.rope_factors_asked_for(&model).is_none(),
+            "no part of it is here yet"
+        );
+        state.model_registry.record_shard_holder(
+            crate::types::ShardId {
+                model_id: model.clone(),
+                index: 1,
+            },
+            state.identity.node_id().clone(),
+        );
+
+        crate::model::auto_manage::check_and_load_model(&state, &model, None).await;
+        let fetch = state
+            .models
+            .rope_factors_fetches
+            .get(&model)
+            .map(|f| f.clone())
+            .expect("the landing asked");
+        drop(fetch.running.lock().await);
+        let first = fetch.started.lock().expect("started");
+        assert!(fetch.not_before.lock().is_some(), "and is held off");
+
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        state.rope_factors_for_a_load(&model).await;
+        assert_eq!(*fetch.started.lock(), Some(first), "not asked again yet");
+        tokio::time::advance(super::super::GEOMETRY_PROBE_COOLDOWN).await;
+        let asked = tokio::time::Instant::now();
+        state.rope_factors_for_a_load(&model).await;
+        assert_eq!(*fetch.started.lock(), Some(asked), "a request asks again");
+        assert_eq!(asked.elapsed(), std::time::Duration::ZERO, "and goes on");
+    }
+
+    /// FUTURE_WORK #672: a request about to load the model waits for a fetch
+    /// under way, once, up to the budget past its start — offline it would
+    /// otherwise wait out every retry, on every request.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_waits_for_its_models_rope_factors_only_up_to_the_budget() {
+        let state = test_state();
+        let model = holds_part_1_of_a_llama_3(&state, "llama-3-slow-link");
+        state.model_registry.record_shard_holder(
+            crate::types::ShardId {
+                model_id: model.clone(),
+                index: 1,
+            },
+            state.identity.node_id().clone(),
+        );
+        let fetch = state
+            .models
+            .rope_factors_fetches
+            .entry(model.clone())
+            .or_default()
+            .clone();
+        let _running = fetch.running.clone().try_lock_owned().unwrap();
+        *fetch.started.lock() = Some(tokio::time::Instant::now());
+        let waited = tokio::time::Instant::now();
+        state.rope_factors_for_a_load(&model).await;
+        assert_eq!(waited.elapsed(), super::super::GEOMETRY_PROBE_BUDGET);
+        state.rope_factors_for_a_load(&model).await;
+        assert_eq!(waited.elapsed(), super::super::GEOMETRY_PROBE_BUDGET);
     }
 
     /// #580: a header on disk is the answer as it is; with none and no source

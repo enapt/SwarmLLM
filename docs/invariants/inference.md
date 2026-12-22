@@ -5824,6 +5824,43 @@ virtual GGUF so the loader's read is unchanged. A node with neither shard 0 nor
 `rope_freqs.bin` serves with plain RoPE and logs a warning — the behaviour of
 every earlier release — rather than refusing layers a request may need.
 
+**A part from another computer brings no side file (2026-12-22, #672).** All three
+producers above are HuggingFace or part-0 paths, so a node whose parts came from
+peers served every such model with plain RoPE. For Llama 3 that is the drift of
+the table above. **For Gemma 4 it is another model**: its factors are 1.0 for the
+first quarter of a global head's pairs and 1e30 for the rest — "do not turn these"
+— so plain RoPE turned three quarters of every global head that must stay still.
+Two answers, both before the load:
+
+- `split::rope::rope_freqs_here` makes Gemma 4's where they cannot be read: the
+  family ships one set (llama.cpp's `conversion/gemma.py` writes
+  `[1.0] * n_rot + [1e30] * n_unrot` from `partial_rotary_factor` 0.25; the 12B's
+  and the 26B's files match it exactly).
+- `SharedState::rope_factors_asked_for` reads any other family's few hundred bytes
+  by range from the model's source, in a task of its own, one at a time a model.
+  Another upload's bytes at that place are weights, not positive divisors:
+  `check_rope_freqs` refuses them, so no 16 MB probe comes first. (Checked on the
+  seven real headers here that name the tensor: its size is one f32 a rotated pair
+  in each, and the 70B's 256 bytes read by range equal its side file.) Asked wherever a
+  part here may load: by `header_for_a_load` (a landing part, a peer's forward),
+  which never waits, and by a request about to load the model
+  (`rope_factors_for_a_load`: a peer's first forward, this node's own before it
+  routes, and a load ahead of either — a peer's room ask, a route warmed while its
+  owner types), which waits up to 8 s past the fetch's START, once. A fetch that
+  failed is held off 10 min and due again at the next request — a node that holds
+  all its parts sees no other landing — and no request waits after a failure, or a
+  node offline would stall one every ten minutes. A worker that read the model
+  before the factors landed goes at the first moment nothing uses it
+  (`ModelProcessPool::unload_once_unused`). Prior art: the header's own fetch
+  (`model_header_here`, after Go's `singleflight.DoChan`).
+
+Plain RoPE with a warning remains only while neither works (offline, no known
+source). Tests: `a_gemma_4_segment_without_the_factors_file_turns_as_the_model_does`,
+`a_computer_without_part_0_is_told_where_its_models_rope_factors_lie`,
+`a_landing_part_asks_for_its_models_rope_factors_and_a_request_asks_again`,
+`a_request_waits_for_its_models_rope_factors_only_up_to_the_budget`,
+`a_worker_that_read_its_model_too_early_goes_once_unused`.
+
 **What a change must keep.** A new shard-0 tensor a later layer needs is added to
 `sidecar_tensors`, never given its own producer. When checking an architecture,
 diff the GGUF's tensor names against what the loader reads: a tensor we ignore

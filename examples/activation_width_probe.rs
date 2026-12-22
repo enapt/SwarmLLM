@@ -75,7 +75,8 @@ fn load_segment(
         .collect();
     shard_files.sort_by_key(|(i, _)| *i);
     anyhow::ensure!(
-        shard_files.len() == manifest.shards.len(),
+        shard_files.len() == manifest.shards.len()
+            || std::env::var("SWARM_AW_ROWS_ONLY").as_deref() == Ok("1"),
         "need every shard of {}: have {} of {}",
         model_dir.display(),
         shard_files.len(),
@@ -273,6 +274,57 @@ fn round_trip(h: &Tensor, codec: Codec, outlier_factor: f32) -> anyhow::Result<(
             Ok((Tensor::from_vec(v, dims, &Device::Cpu)?, exempt))
         }
     }
+}
+
+/// `SWARM_AW_ROWS=1`: each prompt row's shape and what a codec does to it. A
+/// family norms its rows before every layer, so what a layer reads is a row
+/// over its own RMS: `rest` is that RMS with the largest channels left out,
+/// and the errors are over IT — a codec that is exact to a hundredth of the
+/// row can still drown everything but the row's few largest channels
+/// (FUTURE_WORK #672).
+fn describe_rows(h: &Tensor, outlier_factor: f32) -> anyhow::Result<()> {
+    const LEFT_OUT: usize = 8;
+    let width = *h.dims().last().unwrap();
+    let v: Vec<f32> = h.flatten_all()?.to_vec1()?;
+    let arms = [Codec::Q8, Codec::Wire(8), Codec::Wire(5)];
+    let mut read = Vec::new();
+    for codec in arms {
+        let (t, _) = round_trip(h, codec, outlier_factor)?;
+        read.push(t.flatten_all()?.to_vec1::<f32>()?);
+    }
+    if let Ok(path) = std::env::var("SWARM_AW_DUMP") {
+        let raw: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        std::fs::write(shellexpand(&path), raw)?;
+    }
+    println!("row  largest (channel: value) x4                          rms     rest   err/rest q8  w8r  w5r");
+    for (r, row) in v.chunks(width).enumerate().take(40) {
+        let mut by: Vec<usize> = (0..width).collect();
+        by.sort_by(|&a, &b| row[b].abs().total_cmp(&row[a].abs()));
+        let rms = |of: &mut dyn Iterator<Item = f32>| {
+            let (n, s) = of.fold((0usize, 0f64), |(n, s), x| (n + 1, s + (x as f64).powi(2)));
+            (s / n.max(1) as f64).sqrt()
+        };
+        let whole = rms(&mut row.iter().copied());
+        let rest = rms(&mut by[LEFT_OUT..].iter().map(|&c| row[c]));
+        let errs: Vec<String> = read
+            .iter()
+            .map(|got| {
+                let got = &got[r * width..(r + 1) * width];
+                let e = rms(&mut by[LEFT_OUT..].iter().map(|&c| got[c] - row[c]));
+                format!("{:.4}", e / rest.max(1e-12))
+            })
+            .collect();
+        let top: Vec<String> = by[..4]
+            .iter()
+            .map(|&c| format!("{c}: {:.1}", row[c]))
+            .collect();
+        println!(
+            "{r:>3}  {:<52} {whole:>7.2} {rest:>7.3}   {}",
+            top.join("  "),
+            errs.join("  ")
+        );
+    }
+    Ok(())
 }
 
 /// The decode step's rows as production sends them: Q8_0, f32 in the
@@ -582,7 +634,6 @@ fn main() -> anyhow::Result<()> {
     let k = ((n as f64 * split) as usize).clamp(1, n - 1);
 
     let mut a = load_segment(&model_dir, 0, k, true, false)?;
-    let mut b = load_segment(&model_dir, k, n, false, true)?;
     let tokens: Vec<i64> = a
         .tokenizer()
         .ok_or_else(|| anyhow::anyhow!("no tokenizer in the header"))?
@@ -625,6 +676,14 @@ fn main() -> anyhow::Result<()> {
             &amax[..6.min(amax.len())]
         );
     }
+
+    if std::env::var("SWARM_AW_ROWS").as_deref() == Ok("1") {
+        describe_rows(&h_prompt, outlier_factor)?;
+    }
+    if std::env::var("SWARM_AW_ROWS_ONLY").as_deref() == Ok("1") {
+        return Ok(());
+    }
+    let mut b = load_segment(&model_dir, k, n, false, true)?;
 
     // The reference arm, interleaved with segment A: its greedy tokens are the
     // continuation every arm is read along, and A's rows for them are kept.

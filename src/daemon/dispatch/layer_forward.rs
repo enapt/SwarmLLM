@@ -417,6 +417,8 @@ pub(super) async fn handle_layer_forward(
     // proven against that part's hash. One `exists()` once it is here.
     if sequence_num == 0 {
         shared_state.header_for_a_load(&model_id).await;
+        // And the RoPE factors a part from another computer did not bring (#672).
+        shared_state.rope_factors_for_a_load(&model_id).await;
     }
     // A request a peer asked of this node, counted once — at its prompt pass's
     // first forward — toward the demand this node gossips (#389 (a)). The
@@ -590,6 +592,11 @@ pub(super) async fn handle_layer_forward(
     }
     result.answers_step = Some(answering);
 
+    // Whether this model's rows may cross rotated is answered from memory
+    // (`pipeline_stream::rows_may_rotate`, #672): its header is read in here,
+    // before the first of them leaves, onward or back.
+    let _ = shared_state.gguf_meta_for(&model_id);
+
     // Direct peer chaining: hand our output to the next segment instead of
     // returning it to the coordinator.
     //
@@ -639,6 +646,7 @@ pub(super) async fn handle_layer_forward(
                                 arrived_narrowed,
                                 false,
                             ),
+                            &model_id,
                             Some(&next.node_id),
                             &shared_state,
                         )
@@ -861,6 +869,7 @@ pub(super) async fn handle_layer_forward(
     if let Some(bits) = crate::network::pipeline_stream::rotated_rows_width_for(
         &result.activations,
         rows,
+        &model_id,
         coordinator.as_ref(),
         &shared_state,
     ) {

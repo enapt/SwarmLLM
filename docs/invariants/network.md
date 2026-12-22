@@ -7374,7 +7374,8 @@ From the rules file (moved 2026-11-29):
 ## A prompt pass's rows cross rotated to a peer that reads them (2026-12-20, #647)
 
 **The rule**: a PROMPT PASS's hidden-state rows go to a peer advertising `features::ROTATED_ROWS` (bit 61, in `ALL`)
-as dtype tag 2 (`inference::quant::rotated`): each 32-value block turned by an orthonormal Walsh-Hadamard transform and
+— of a model whose family the encoding was MEASURED on (`quant::rotated::measured_on`, § "… only of a family it was
+measured on" below) — as dtype tag 2 (`inference::quant::rotated`): each 32-value block turned by an orthonormal Walsh-Hadamard transform and
 kept at 5 bits with an f16 scale; the first row, and any whose largest value stands 8× above the median row's, kept
 Q8_0. **`network::pipeline_stream::rotated_rows_for`** is the one answer, asked at the sender-side forward gate
 (`as_this_peer_reads_it`, through `rows_as_read_by`) and before a served result leaves (`dispatch::layer_forward`,
@@ -7427,6 +7428,68 @@ appear for training (AQ-SGD 2206.01299 sends deltas; direct quantization did not
 (Dong et al. 2411.07942: Int4 with the largest features kept in BF16). A rotation inside 32-value blocks helps INT4 at
 group 32 (2509.23202); a whole-row rotation (QuaRot) would smear a massive activation over every block — so the row
 carrying one is kept Q8_0 instead.
+
+## Rows cross rotated only of a family it was measured on (2026-12-22, #672)
+
+**The rule**: `pipeline_stream::rows_may_rotate(model)` — the model's `general.architecture` is on
+`quant::rotated::MEASURED_ON` — is part of the one decision (`prompt_rows_bits_to`), so the forward gate, a served
+result, a check and the planner's price (`scheduler::PromptRowWidth`) all answer alike. Any other family's rows, and a
+model this node knows no header of, cross as Q8_0. Answered from memory (`gguf_meta`), because the network loop's gate
+asks it; whoever decides first off the loop reads the header in (`gguf_meta_for`).
+
+**What it replaced.** v0.3.356 and v0.3.357 narrowed every model's rows, on the word of two (Llama 3.1 and Qwen 3.5).
+Every reply of a Gemma 4 split between computers was garbage: gemma-4-12b-it over Thailand's processor `[0,9)` and
+this laptop `[9,48)` answered in broken words, and correctly with `SWARMLLM_ROTATED_ROWS=0` on the sender alone —
+the one switch between a right reply and a broken one. The probe on that 25-token prompt, cut at layer 9 (KL to exact rows; the exact reply's
+word ranked first, of 13):
+
+| | Q8_0 | 6 bits | 4 bits | 6 bits rotated | 5 bits rotated (shipped) |
+|---|---|---|---|---|---|
+| KL | 1.7e-2 | 1.8e-2 | 1.3e-2 | 6.2 | 9.3 (7.7 with the first row whole) |
+| top word kept | 13 | 12 | 13 | 3 | 1 |
+
+So it is the ROTATION, not the size of the error: 4 bits unrotated are fine.
+
+**Why.** A rotation spreads a block's rounding error evenly over its 32 channels. The next layer reads its input over
+the row's RMS TIMES a learned weight a channel (`attn_norm.weight`). Gemma 4 holds ~1% of its channels near silence —
+RMS 0.001-0.003 where the median channel has 1.6 — under weights up to 480 against a median 0.21, so exactly the
+channels that carry almost nothing are multiplied two thousand times, and with them the error the rotation put there.
+Unrotated, a quiet channel's error is small wherever its block is quiet. The error after that norm, as a share of the
+signal (the first segment's real rows of a 73-82-token English prompt, the 12B's cut 9 on the 25-token one; the worst of the cuts tried, 1-4 a model):
+
+| family | file | Q8_0 | 5 bits rotated |
+|---|---|---|---|
+| gemma4 | 12B (cuts 2, 9, 20, 38, 47) | 0.22 | **4.19** (0.37 at the last cut) |
+| gemma4 | 26B-A4B (5, 9) | 0.26 | **2.21** |
+| glm4 | GLM-4 9B (1, 10, 38) | 0.032 | 0.087 |
+| gpt-oss | 20B (2, 12) | 0.025 | 0.066 |
+| qwen35 | 4B, 27B (1, 10, 30; 2, 20) | 0.027 | 0.057 |
+| qwen2 | 3B (12, 34) | 0.019 | 0.056 |
+| qwen3 | 1.7B, 14B (1, 9, 26; 14) | 0.017 | 0.054 |
+| gemma2 | 2B (1, 8, 24) | 0.012 | 0.046 |
+| qwen3moe | 30B-A3B (2, 24) | 0.011 | 0.046 |
+| llama | 3.1 8B, 3.2 3B, 3.3 70B, Mistral 7B | 0.010 | 0.043 |
+| phi3 | Phi-3.5, Phi-4 mini (1, 10; 10) | 0.014 | 0.043 |
+| qwen35moe | 35B-A3B (1, 3) | 0.012 | 0.038 |
+
+The 35B's parts past its fourth were not read; its norm weights were, all 41: the largest is 1.3-2.9 times the median.
+Gemma 3 and Llama 4 have not been measured and keep Q8_0.
+
+**Adding a family**: `SWARM_AW_ROWS=1` on `examples/activation_width_probe.rs` prints the quiet channels and
+the rows' error, `SWARM_AW_ROWS_ONLY=1` needs only the parts before the cut, and the KL needs the whole model. Take cuts
+near the start, the middle and the end, then add the name. **Not chosen**: a check of the rows themselves at the sender
+(it does not hold the next layer's norm weights, and quiet channels alone are not the fault), and unrotated 4-6 bits for
+Gemma 4 (fine here, unmeasured on longer prompts; the bytes saved are ~35% of a prompt pass).
+
+**Released nodes** (v0.3.356/.357) still narrow a Gemma 4's rows to anyone advertising the bit; a chain through one is
+wrong until it updates. **Decided**: left to the update, not closed from the receiver. A receiver could stop that only
+by advertising another bit in place of 61, and 63 is the last of the 64; computers update themselves within minutes of a
+release, and the one after it cuts these two off (`cut_off_for`). Tests: `a_prompt_pass_s_rows_cross_narrowed_only_to_a_peer_that_reads_them`,
+`a_prompt_crossing_to_a_peer_that_reads_rotated_rows_is_charged_its_narrow_bytes`.
+
+**Prior art**: SmoothQuant (2211.10438) and AWQ (2306.00978) both move per-channel scale between an activation and the
+weight reading it because the two must be judged together; QuaRot (2404.00456) rotates activations AND folds the
+rotation into the weights and norms that read them — we rotate for the wire alone, so the norm sees the raw channels.
 
 ## A check's rows cross rotated where nothing learns from them (2026-12-20, #652)
 

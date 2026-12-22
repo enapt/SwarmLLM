@@ -141,6 +141,58 @@ pub(super) fn load_rope_freqs<R: std::io::Read + std::io::Seek>(
     Ok(Some(factors))
 }
 
+/// [`load_rope_freqs`] on a node that may hold neither part 0 nor
+/// `rope_freqs.bin` — a part that comes from another computer brings no side
+/// file. `None` is plain RoPE.
+///
+/// **Gemma 4's are the family's** ([`gemma4_rope_freqs`]) and made here. Served
+/// with plain RoPE, as every model was until 2026-12-22, its global layers
+/// turned the three quarters of each head that must stay still: not a drift
+/// but another model (FUTURE_WORK #672).
+///
+/// Any other family's cannot be told from its header (Llama 3.1's slow pairs
+/// turn 8x slower, 3.2's 32x). Those are served with plain RoPE and said so,
+/// rather than refuse layers a request may need: that drift is gradual (98 ->
+/// 93 of 100 top-1 by 1,000 positions on llama-3.2-3b), a refusal is total.
+pub(super) fn rope_freqs_here<R: std::io::Read + std::io::Seek>(
+    ct: &gguf_file::Content,
+    reader: &mut R,
+    arch: &str,
+    rope_dim: usize,
+) -> Option<Vec<f32>> {
+    match load_rope_freqs(ct, reader, rope_dim) {
+        Ok(factors) => factors,
+        Err(e) if arch == "gemma4" => {
+            tracing::info!(
+                reason = %e,
+                "This model's RoPE frequency factors are not in the parts here (no shard 0, no \
+                 rope_freqs.bin) — made from its family, which ships one set (#672)"
+            );
+            Some(gemma4_rope_freqs(rope_dim))
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "This model's RoPE frequency factors are not readable here (no shard 0, no \
+                 rope_freqs.bin) — serving with plain RoPE, which drifts from the model on \
+                 long conversations. Any shard fetched from HuggingFace brings the sidecar."
+            );
+            None
+        }
+    }
+}
+
+/// The factors every Gemma 4 file carries: the first quarter of a global
+/// head's pairs turn, the rest are held still. llama.cpp's converter writes
+/// them from `partial_rotary_factor` 0.25 (`conversion/gemma.py`,
+/// `Gemma4Model.generate_extra_tensors`: `[1.0] * n_rot + [1e30] * n_unrot`).
+fn gemma4_rope_freqs(rope_dim: usize) -> Vec<f32> {
+    let pairs = rope_dim / 2;
+    (0..pairs)
+        .map(|pair| if pair < pairs / 4 { 1.0 } else { 1e30 })
+        .collect()
+}
+
 use super::gguf_meta::ROPE_FREQS_TENSOR;
 use super::SlidingWindow;
 
@@ -708,6 +760,55 @@ mod tests {
                 "sin at {p}, pair {pair}"
             );
         }
+    }
+
+    /// FUTURE_WORK #672: a part that came from another computer brings no
+    /// `rope_freqs.bin`, and a Gemma 4 segment without it turned the three
+    /// quarters of each global head that must stay still. The family's factors
+    /// are made here, equal to what every file carries; a family whose factors
+    /// its header cannot tell keeps plain RoPE; a file that has no such tensor
+    /// is no such case.
+    #[test]
+    fn a_gemma_4_segment_without_the_factors_file_turns_as_the_model_does() {
+        use candle_core::quantized::{gguf_file, GgmlDType};
+        let names_the_factors = |listed: bool| gguf_file::Content {
+            magic: gguf_file::VersionedMagic::GgufV3,
+            metadata: Default::default(),
+            tensor_infos: listed
+                .then(|| {
+                    (
+                        ROPE_FREQS_TENSOR.to_string(),
+                        gguf_file::TensorInfo {
+                            ggml_dtype: GgmlDType::F32,
+                            shape: candle_core::Shape::from(256),
+                            offset: 0,
+                        },
+                    )
+                })
+                .into_iter()
+                .collect(),
+            tensor_data_offset: 64,
+        };
+        // The bytes of a node without part 0: nothing where the tensor lies.
+        let read = |listed: bool, arch: &str| {
+            let mut nothing_there = std::io::Cursor::new(vec![0u8; 64]);
+            rope_freqs_here(&names_the_factors(listed), &mut nothing_there, arch, 512)
+        };
+        let made = read(true, "gemma4").expect("the family's own");
+        assert!(check_rope_freqs(&made, 512).is_ok());
+        assert_eq!(made[..64], [1.0f32; 64], "the first quarter turns");
+        assert_eq!(made[64..], [1e30f32; 192], "the rest is held still");
+        assert_eq!(read(true, "llama"), None);
+        assert_eq!(read(false, "gemma4"), None);
+
+        // Read from the file where it can be, whatever the family.
+        let mut file = vec![0u8; 64];
+        file.extend([2.0f32; 256].iter().flat_map(|x| x.to_le_bytes()));
+        let mut reader = std::io::Cursor::new(file);
+        assert_eq!(
+            rope_freqs_here(&names_the_factors(true), &mut reader, "gemma4", 512),
+            Some(vec![2.0; 256])
+        );
     }
 
     #[test]

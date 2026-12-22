@@ -1858,6 +1858,7 @@ impl SharedState {
                 shard_download_backoff: DashMap::new(),
                 header_fetch_retry_after: DashMap::new(),
                 header_fetches: DashMap::new(),
+                rope_factors_fetches: DashMap::new(),
                 header_used_at: DashMap::new(),
                 pending_header_fetches: DashMap::new(),
                 header_asks: std::sync::OnceLock::new(),
@@ -3678,6 +3679,21 @@ impl SharedState {
             }
         }
         self.gguf_meta.get(model_id)
+    }
+
+    /// Is `model_id`'s architecture, as already read in, one `is_one` accepts?
+    /// Never waits for a disk (#314): for the network loop, and only where "not
+    /// known" may be answered no. Everyone else asks [`Self::gguf_meta_for`],
+    /// which reads the header on a miss — and whoever decides the same thing
+    /// off the loop calls that first, so the loop finds it here.
+    pub fn architecture_known_to_be(
+        &self,
+        model_id: &crate::types::ModelId,
+        is_one: fn(&str) -> bool,
+    ) -> bool {
+        self.gguf_meta
+            .get(model_id)
+            .is_some_and(|meta| is_one(&meta.architecture))
     }
 
     /// The longest conversation `node` serves for `model_id`, when it has said.

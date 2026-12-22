@@ -332,17 +332,24 @@ impl SharedState {
     /// (`check_and_load_model`) and a peer's forward — so a node that cannot
     /// reach HuggingFace serves the parts it holds. Holding part 0 alone is no
     /// answer: a part cut at its layers' tensors holds no header.
+    ///
+    /// With the header here, the RoPE factors it names are asked for where this
+    /// node lacks them (#672), and not waited for: a request that loads the
+    /// model waits (`rope_factors_for_a_load`).
     pub async fn header_for_a_load(self: &Arc<Self>, model_id: &ModelId) -> bool {
         let dir = self.model_dir(&model_id.0);
-        if dir.join(crate::model::shard::HEADER_FILENAME).exists() {
-            return true;
+        let here = dir.join(crate::model::shard::HEADER_FILENAME).exists() || {
+            let cut = tokio::task::spawn_blocking(move || {
+                crate::inference::split::ensure_gguf_header(&dir).is_ok()
+            })
+            .await
+            .unwrap_or(false);
+            cut || self.model_header_here(model_id).await.is_some()
+        };
+        if here {
+            let _ = self.rope_factors_asked_for(model_id);
         }
-        let cut = tokio::task::spawn_blocking(move || {
-            crate::inference::split::ensure_gguf_header(&dir).is_ok()
-        })
-        .await
-        .unwrap_or(false);
-        cut || self.model_header_here(model_id).await.is_some()
+        here
     }
 
     /// Ask `holder` for the header in pieces, check the whole against

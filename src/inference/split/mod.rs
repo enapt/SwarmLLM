@@ -98,6 +98,7 @@ pub use self::prefix_cache::{
     LetGo, PrefixCache, Saved, Segmenting, SnapshotHome, SnapshotRoom, SnapshotSegment,
     KV_SNAPSHOT_MAGIC, KV_SNAPSHOT_VERSION,
 };
+pub(crate) use self::rope::check_rope_freqs;
 pub use self::shard_reader::{resolve_sidecars, SidecarTensor};
 #[cfg(test)]
 pub(crate) use self::sibling_drafter::SIBLING_LEAVES_CONTEXT_OVER;

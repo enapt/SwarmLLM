@@ -927,6 +927,7 @@ pub(crate) fn rows_as_read_by(
     activations_as_read_by(
         &forward.activations,
         HiddenRows::of_a_forward(forward, shared_state),
+        &forward.model_id,
         peer,
         shared_state,
     )
@@ -937,10 +938,11 @@ pub(crate) fn rows_as_read_by(
 fn activations_as_read_by(
     activations: &[u8],
     rows: HiddenRows,
+    model: &crate::types::ModelId,
     peer: Option<&crate::types::NodeId>,
     shared_state: &SharedState,
 ) -> Option<Vec<u8>> {
-    rotated_rows_for(activations, rows, peer, shared_state).or_else(|| {
+    rotated_rows_for(activations, rows, model, peer, shared_state).or_else(|| {
         let reads = peer.is_some_and(|n| {
             shared_state.peer_advertises_feature(n, swarmllm_types::node::features::ROTATED_ROWS)
         });
@@ -960,15 +962,20 @@ fn activations_as_read_by(
 pub(crate) async fn rows_as_read_by_off_thread(
     activations: Vec<u8>,
     prompt_rows: bool,
+    model: &crate::types::ModelId,
     peer: &crate::types::NodeId,
     shared_state: &Arc<SharedState>,
 ) -> Result<Vec<u8>, SwarmError> {
     if !prompt_rows {
         return Ok(activations);
     }
-    let (state, peer) = (shared_state.clone(), peer.clone());
+    let (state, model, peer) = (shared_state.clone(), model.clone(), peer.clone());
     tokio::task::spawn_blocking(move || {
-        activations_as_read_by(&activations, HiddenRows::OfAPromptPass, Some(&peer), &state)
+        // Read in here if it is not known yet: the decision itself asks no
+        // disk ([`rows_may_rotate`]).
+        let _ = state.gguf_meta_for(&model);
+        let rows = HiddenRows::OfAPromptPass;
+        activations_as_read_by(&activations, rows, &model, Some(&peer), &state)
             .unwrap_or(activations)
     })
     .await
@@ -983,17 +990,19 @@ pub(crate) async fn rows_as_read_by_off_thread(
 /// ([`HiddenRows`]). A payload of one row never narrows: the encoding keeps
 /// its first row at Q8_0, so a plain decode step goes as before.
 ///
-/// Only for a peer advertising `features::ROTATED_ROWS`, only while
+/// Only for a peer advertising `features::ROTATED_ROWS`, only a `model` of a
+/// family the encoding was measured on ([`rows_may_rotate`], #672), only while
 /// `inference.activation_compression` is on (off asks for exact rows), at
 /// [`rotated_rows_bits`]. A prompt pass on a far split is bound by its bytes
 /// (the 27B's crossed ~11 MB each way and spent ~8 of ~10 s on the link).
 pub(crate) fn rotated_rows_for(
     activations: &[u8],
     rows: HiddenRows,
+    model: &crate::types::ModelId,
     peer: Option<&crate::types::NodeId>,
     shared_state: &SharedState,
 ) -> Option<Vec<u8>> {
-    let bits = rotated_rows_width_for(activations, rows, peer, shared_state)?;
+    let bits = rotated_rows_width_for(activations, rows, model, peer, shared_state)?;
     crate::inference::tensor_util::rotated_for_the_wire(activations, bits)
 }
 
@@ -1002,6 +1011,7 @@ pub(crate) fn rotated_rows_for(
 pub(crate) fn rotated_rows_width_for(
     activations: &[u8],
     rows: HiddenRows,
+    model: &crate::types::ModelId,
     peer: Option<&crate::types::NodeId>,
     shared_state: &SharedState,
 ) -> Option<u8> {
@@ -1015,7 +1025,19 @@ pub(crate) fn rotated_rows_width_for(
     {
         return None;
     }
-    prompt_rows_bits_to(peer, shared_state)
+    prompt_rows_bits_to(peer, rows_may_rotate(model, shared_state), shared_state)
+}
+
+/// Is `model` of a family whose rows were measured in the rotated encoding
+/// (`quant::rotated::measured_on`, FUTURE_WORK #672)? Not where this node knows
+/// no header to say: Q8_0 costs bytes, a family it breaks costs the reply.
+///
+/// Answered from MEMORY alone, as the network loop's gate asks it and that loop
+/// never waits for a disk (#314). Whoever decides first off the loop has the
+/// header read in (`SharedState::gguf_meta_for`): the planner's price, the
+/// coordinator's narrowing thread, a serving node before its result leaves.
+pub(crate) fn rows_may_rotate(model: &crate::types::ModelId, shared_state: &SharedState) -> bool {
+    shared_state.architecture_known_to_be(model, crate::inference::quant::rotated::measured_on)
 }
 
 /// A check's rows narrow like a prompt pass's (#652) unless
@@ -1028,16 +1050,18 @@ pub(crate) fn check_rows_narrow() -> bool {
 
 /// The bits a value a prompt pass's rows cross to `peer` in, rotated — `None`
 /// where they cross as Q8_0: a peer that does not advertise
-/// `features::ROTATED_ROWS`, `inference.activation_compression` off, or the
-/// A/B switch ([`rotated_rows_bits`]). The one answer for what is SENT
+/// `features::ROTATED_ROWS`, a model whose rows may not (`rotates`,
+/// [`rows_may_rotate`]), `inference.activation_compression` off, or the A/B
+/// switch ([`rotated_rows_bits`]). The one answer for what is SENT
 /// ([`rotated_rows_width_for`]) and for what the planner CHARGES the crossing
 /// (`scheduler::PromptRowWidth`), so a price never describes bytes that do not
 /// cross.
 pub(crate) fn prompt_rows_bits_to(
     peer: Option<&crate::types::NodeId>,
+    rotates: bool,
     shared_state: &SharedState,
 ) -> Option<u8> {
-    let bits = rotated_rows_bits()?;
+    let bits = rotated_rows_bits().filter(|_| rotates)?;
     let reads = peer.is_some_and(|n| {
         shared_state.peer_advertises_feature(n, swarmllm_types::node::features::ROTATED_ROWS)
     });
@@ -1665,7 +1689,9 @@ mod tests {
     /// ids — and what arrives decodes to the rows within the width's error.
     #[test]
     fn a_prompt_pass_s_rows_cross_narrowed_only_to_a_peer_that_reads_them() {
+        let data = tempfile::tempdir().unwrap();
         let mut config = crate::config::Config::default();
+        config.node.data_dir = data.path().to_path_buf();
         config.network.enable_encryption = false;
         let (state, _, _) = SharedState::new(
             config,
@@ -1706,6 +1732,19 @@ mod tests {
         let (older, _) = insert(
             swarmllm_types::node::features::ALL & !swarmllm_types::node::features::ROTATED_ROWS,
         );
+        let model_of = |architecture: &str| {
+            let model = crate::types::ModelId(format!("rows-of-{architecture}"));
+            let meta = serde_json::from_value(serde_json::json!({
+                "tensors": {}, "tensor_data_offset": 0, "model_name": null,
+                "head_count": 8, "head_count_kv": 8, "block_count": 32,
+                "embedding_length": 128, "rope_dim": 16, "rope_freq_base": 10000.0,
+                "rms_norm_eps": 1e-5, "architecture": architecture,
+            }))
+            .unwrap();
+            state.gguf_meta.insert(model.clone(), meta);
+            model
+        };
+        let measured = model_of("llama");
         let values: Vec<f32> = (0..24 * 128)
             .map(|i| ((i * 37 % 101) as f32 / 50.0 - 1.0) * if i == 5 { 300.0 } else { 1.0 })
             .collect();
@@ -1714,6 +1753,7 @@ mod tests {
                 .unwrap();
         let q8 = crate::inference::tensor_util::tensor_to_bytes_q8_0(&rows).unwrap();
         let mut forward = base_layer_forward(q8.clone());
+        forward.model_id = measured.clone();
         forward.sequence_num = 0;
         forward.layer_range = (10, 20);
         let sent = |f: &LayerForward, peer: &PeerId| {
@@ -1747,6 +1787,23 @@ mod tests {
         ));
 
         assert_eq!(sent(&forward, &older), q8, "an older peer is sent Q8_0");
+        // #672: only a family the encoding was measured on. Gemma 4's rows,
+        // rotated, came out of the next layer's norm as noise.
+        for unmeasured in [model_of("gemma4"), crate::types::ModelId("unknown".into())] {
+            let gemma = LayerForward {
+                model_id: unmeasured.clone(),
+                ..forward.clone()
+            };
+            assert_eq!(sent(&gemma, &reads), q8, "{unmeasured:?} keeps Q8_0");
+            if check_rows_narrow() {
+                let check = LayerForward {
+                    sequence_num: 4,
+                    ..gemma
+                };
+                let _marked = state.narrowing_checks(check.request_id);
+                assert_eq!(sent(&check, &reads), q8, "and so do its checks");
+            }
+        }
         let mut step = forward.clone();
         step.sequence_num = 4;
         assert_eq!(
@@ -1817,11 +1874,44 @@ mod tests {
             .block_on(rows_as_read_by_off_thread(
                 q8.clone(),
                 true,
+                &measured,
                 &reads_node,
                 &state,
             ))
             .unwrap();
         assert_eq!(off_thread, narrow);
+
+        // A computer that has not read the model's header yet reads it here,
+        // or the first reply after a start would cross as Q8_0 for good
+        // (#672): the gate itself asks memory alone.
+        use candle_core::quantized::gguf_file::{self, Value};
+        let on_disk = crate::types::ModelId("header-only-on-disk".into());
+        let says: Vec<(&str, Value)> = vec![
+            ("general.architecture", Value::String("llama".into())),
+            ("llama.attention.head_count", Value::U32(8)),
+            ("llama.attention.head_count_kv", Value::U32(8)),
+            ("llama.block_count", Value::U32(32)),
+            ("llama.embedding_length", Value::U32(128)),
+            ("llama.attention.layer_norm_rms_epsilon", Value::F32(1e-5)),
+        ];
+        let says: Vec<(&str, &Value)> = says.iter().map(|(k, v)| (*k, v)).collect();
+        let dir = state.model_dir(&on_disk.0);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut header =
+            std::fs::File::create(dir.join(crate::model::shard::HEADER_FILENAME)).unwrap();
+        gguf_file::write(&mut header, &says, &[]).unwrap();
+        drop(header);
+        assert!(!rows_may_rotate(&on_disk, &state), "control: not read yet");
+        let first_reply = runtime
+            .block_on(rows_as_read_by_off_thread(
+                q8.clone(),
+                true,
+                &on_disk,
+                &reads_node,
+                &state,
+            ))
+            .unwrap();
+        assert_eq!(first_reply, narrow);
         let ready = LayerForward {
             activations: off_thread,
             ..forward.clone()
@@ -1831,6 +1921,7 @@ mod tests {
             .block_on(rows_as_read_by_off_thread(
                 q8.clone(),
                 false,
+                &measured,
                 &reads_node,
                 &state,
             ))
