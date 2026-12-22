@@ -3,8 +3,7 @@
 ## Research EVERY task before touching code (user rule, reaffirmed 2026-09-12)
 
 Not only the unfamiliar or non-trivial ones — every task, every time, before
-the first edit. `.claude/rules/diagnosis.md` § 0 gives the method and the
-evidence; this is the scope: **there is no task small enough to skip it.**
+the first edit. The method is below: **there is no task small enough to skip it.**
 
 What "research" means here, in order:
 
@@ -41,17 +40,10 @@ the work went worse; both times it was done, it changed the implementation.
 
 ## What the hooks enforce (2026-09-16)
 
-Five `PreToolUse` hooks gate MUTATIONS only — reading is never blocked, and each denial says what to
-read or do; follow it, then retry. `research-gate.sh`: a file's `arch-*.md` must have loaded (Read the
-file or its rules first), a file is read before it is changed, the task consulted what the repo knows,
-and PRODUCT code (`src/`, `crates/`, `vendor/`, `frontend/`) needs a look outside the repo or a
-`Prior art: <what>` line in a TOOL CALL (never only in reply text, gotcha #1045); no code is edited
-while a `git push` runs (#1262). `commit-gate.sh` runs
-`repo_consistency` before a commit touching restated figures. `release-window-gate.sh` refuses product
-code while a tagged release is unpublished (`SWARMLLM_RECUT=1` re-cuts). `running-script-gate.sh` refuses
-rewriting a running script in place (write a temp file, `mv` it). `self-match-gate.sh` refuses a
-`pgrep -f`/`pkill -f` that matches its own shell. All fail OPEN; a hook is verified by its OUTPUT, never
-its exit code. Full behaviour, probes and Code Mode notes: `.claude/scripts/README.md`.
+Five `PreToolUse` hooks gate MUTATIONS only; reading is never blocked. Each denial says what to do: do it, then retry
+(a long refused command is kept in a file to run). A `Prior art: <what>` line counts only in a TOOL CALL, never in
+reply text (#1045). No code is edited while a `git push` runs (#1262). What each one checks:
+`.claude/scripts/README.md`; a hook is verified by its OUTPUT, never its exit code.
 
 ## I do the mechanics. The user does what needs their hands. (2026-09-22)
 
@@ -83,17 +75,18 @@ mine. Ask only where their answer changes what gets built — and then ask once.
 
 ## Commit and Push After Each Task
 
-This project requires `git push` after every logical unit of work — don't batch to end of session. Long sessions and compactions can lose uncommitted work.
+This project requires `git push` after every logical unit of work — don't batch to end of session. Long sessions and compactions can lose track of uncommitted work.
 
-Sequence (always run together, in this order):
+Commit, then push on its own in the background (a foreground Bash call stops at 10 minutes; a push after a version
+bump can take 20, because the hook rebuilds the test binary, #698):
 ```
-cargo fmt && cargo lint && git add -A && git commit -m "..." && git push origin main
+cargo fmt && cargo lint && git add -A && git commit -m "..."        # Bash timeout 600000
+git push origin main > <log> 2>&1; echo "push-exit=$?" >> <log>     # run_in_background: true
 ```
 
 `cargo fmt` applies formatting (not `--check`); `cargo lint` is clippy on the one
 local feature set with `-D warnings`. The commit gate and pre-push hook reuse
-that build, so nothing compiles twice. Give `git push` up to 20 minutes after a
-version bump — the hook rebuilds the test binary (#698).
+that build, so nothing compiles twice.
 
 ## Pushes are public-facing (2026-07-22)
 
@@ -134,6 +127,5 @@ Compaction never touches the disk; `post-compact-status.sh` (SessionStart, match
 is still uncommitted afterwards. CLAUDE.md § "Compact instructions" says what a
 summary must keep.
 
-Before ~70% context, update `memory/MEMORY.md` with anything worth carrying
-forward. After a compaction, first read `MEMORY.md`, `git log --oneline -10` and
+Update memory when a task ends, not at a context level. After a compaction, run `git log --oneline -10` and
 `git diff HEAD~3 --stat`; don't re-do committed work.

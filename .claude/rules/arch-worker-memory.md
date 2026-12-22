@@ -4,18 +4,18 @@ paths:
   - "src/inference/model_worker.rs"
   - "src/inference/worker_ipc.rs"
   - "src/inference/cuda_pool.rs"
-  - "src/inference/card_pace.rs"
+  - "src/inference/*pace.rs"
   - "src/inference/slot_table.rs"
-  - "src/inference/split/kv_cache.rs"
-  - "src/inference/split/kv_budget.rs"
+  - "src/inference/split/kv_*.rs"
   - "src/model/auto_manage/**"
   - "src/daemon/shard_loader.rs"
   - "src/daemon/gpu_support.rs"
+  - "src/daemon/machine_memory.rs"
 ---
 
 # Worker memory: graphics, RAM and the KV cache
 
-Heading = rule, text = what to do; read the linked invariants before changing it.
+Heading = rule, text = what to do; read the linked section before changing it.
 
 ## What a task took, a task gives back by being dropped — an abort is not a return
 

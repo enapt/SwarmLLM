@@ -27,7 +27,7 @@ where minijinja's differ (`none is iterable`) are part of the contract.
 Drop either and every tool schema reaches the model alphabetised. Guard
 `a_tool_schema_reaches_the_model_in_the_order_its_author_wrote_it`.
 
-## Three crates are vendored for patches; a newer upstream can leave a `[patch]` unused with only a warning
+## Six crates are vendored for patches; a newer upstream can leave a `[patch]` unused with only a warning
 
 - **`libp2p-gossipsub`** — a DIRECT dependency for its `metrics` feature (drift from libp2p's pin builds two
   copies and the traffic split reads as absent) and VENDORED for two patches: a peer reconnecting beside an
@@ -39,5 +39,12 @@ Drop either and every tool schema reaches the model alphabetised. Guard
   far split's 12.9 MB prompt died there (#429). A `quinn` / `libp2p-quic` needing a newer quinn-proto leaves
   the patch unused. Guard `quic_runs_on_the_vendored_quinn_proto_that_keeps_a_lossy_stream`.
 
-Candle is vendored and patched too (`vendor/candle*`, rules in `arch-inference.md`); Dependabot ignores
+- **`libp2p-quic`** — `Config::congestion`, so QUIC runs quinn's BBR and a split's bursts are paced by the link; the
+  build fails without it.
+- **`libp2p-upnp`** — igd-next 0.18 (a router that lists an absolute control URL), the external port is chosen from
+  the router's own table, no panic on an interface flap. Guard
+  `upnp_reaches_a_router_that_lists_an_absolute_control_url`.
+- **`libp2p-request-response`** — `arch-network.md` names what it changes.
+
+Each `[patch]` line's comment in `Cargo.toml` says why in full. Candle is vendored and patched too (`vendor/candle*`, rules in `arch-inference.md`); Dependabot ignores
 `candle-*` and every semver-major bump.

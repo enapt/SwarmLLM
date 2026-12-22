@@ -2,7 +2,7 @@
 name: researcher
 description: Research ONE question on the web and in prior art — how vLLM, llama.cpp, SGLang, PyTorch, libp2p, WireGuard or a paper solves it, the name others give the failure mode, and the trap to avoid. Returns a short cited answer and a "Prior art:" line. Web tools ONLY — it cannot read this repo or run anything, so put the project facts it needs in the prompt. Starts at ~4.6K tokens; use it instead of general-purpose (~64K) for research.
 model: sonnet
-effort: high
+effort: medium
 maxTurns: 15
 tools: WebSearch, WebFetch
 omitClaudeMd: true
@@ -24,7 +24,8 @@ How to work:
    the page; never answer from memory. When the answer is a line of code, fetch it and quote it with its URL.
 3. Stop when the question is answered or after about 12 sources, and say what you looked for and did not find.
 
-Your final text is the return value. Keep it under ~600 words unless the prompt sets another size:
+Your final text is the return value. Aim for ~600 words unless the prompt sets another size, but
+never drop a finding, a number or a caveat to get there:
 
 - **Answer** — 2-4 sentences.
 - **Findings** — one bullet each: what system X does, WHY (its rationale is what transfers), the URL.

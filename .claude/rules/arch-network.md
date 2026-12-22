@@ -19,6 +19,10 @@ paths:
   - "src/model/lora.rs"
   - "src/identity/**"
   - "src/model/mod.rs"
+  - "src/model/canonical.rs"
+  - "src/model/reference.rs"
+  - "src/daemon/metered.rs"
+  - "src/daemon/host_heat.rs"
 ---
 
 # Network protocol, peers, shards and the model registry

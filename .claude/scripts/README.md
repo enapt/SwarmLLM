@@ -17,6 +17,8 @@ reading something. `research-gate.sh` refuses a change to a file when:
    Read the file, or its rules file, first. A rules
    file created mid-session is not auto-loaded until the next session — Read it
    directly (#778). `i18n.md` is not gated (only `arch-*.md`).
+   (All that is missing is said in one refusal, and a Bash command over 600 characters is kept under
+   `.claude/logs/denied/` to run from there, judged by its contents; a commit, push, tag or publish never is.)
 2. **the file exists and this session never looked at it** — read-before-edit
    for the Bash path. A subagent's own reads count (#688).
 3. **the task consulted nothing this repo already knows** — per task
@@ -35,7 +37,7 @@ reading something. `research-gate.sh` refuses a change to a file when:
    WORKING TREE, so an edit made while it runs is what it judges (gotcha #1262:
    written down 12-07, broken again 12-15). A push is a process whose program is
    `git` with `push` among its first arguments (`/proc`); docs and memory are
-   never refused. Probe switch `RG_TEST_PUSHING=1|0`.
+   never refused, but `repo_consistency` reads CLAUDE.md, README.md, `docs/` and `.claude/rules/`, so leave those too. Probe switch `RG_TEST_PUSHING=1|0`.
 
 ⚠ It reads any path NAMED in a mutating Bash command as a target, heredoc
 bodies included. For a multi-file edit script, write it to the scratchpad and

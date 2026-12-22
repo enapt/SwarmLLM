@@ -24,9 +24,9 @@ No stubs. Deferred items go in `docs/ARCHITECTURE.md` § "Deferred Items", never
 ## Key Dependencies
 
 libp2p 0.56, axum 0.8, candle 0.10 (CUDA, **vendored + patched**, see `vendor/`), redb 4, dalek 2, chacha20poly1305,
-blake3, dashmap 6, tokio, clap 4, tracing, minijinja 2.24. Five carry contracts beyond their version, each guarded by
-a test: minijinja's template settings, `preserve_order` on `serde_json` + `minijinja`, and the vendored patches of
-`libp2p-gossipsub`, `rayon-core` and `quinn-proto` → `.claude/rules/arch-dependencies.md` (loads with `Cargo.toml`, `vendor/`).
+blake3, dashmap 6, tokio, clap 4, tracing, minijinja 2.24. Some carry contracts beyond their version, guarded by
+tests: minijinja's template settings, `preserve_order` on `serde_json` + `minijinja`, and the patches of the six
+vendored crates beside candle → `.claude/rules/arch-dependencies.md` (loads with `Cargo.toml`, `vendor/`).
 
 ## Coding Conventions
 
@@ -59,7 +59,7 @@ a test: minijinja's template settings, `preserve_order` on `serde_json` + `minij
 `dev-run` all mean `--no-default-features --features dev,claude-subscription`. Switching sets recompiles the crate,
 and a default-feature test build silently replaces the dev binary with one embedding a stale frontend (#573/#578).
 No hook compiles after an edit: run `cargo lint` once a change is complete; the pre-push hook adds a
-default-feature lint only for code only that set compiles.
+default-feature lint for files the two sets compile differently.
 
 ```bash
 cargo fmt && cargo lint               # MUST pass before push (CI lints default features too)
@@ -103,9 +103,9 @@ behind it (`completeness.md`).
   `private_mode` + `private_mode_allow_lan = false` isolates (#352).
 - **No full model download, ever implicitly.** Shards arrive individually and inference loads from them plus
   `gguf_header.bin`; **never add code that implicitly downloads a full model or reconstructs a GGUF from shards.**
-  ⛔ **No design may need a user to hold the whole model, not even a low-bit copy** (user, 2026-09-28) →
+  **No design may need a user to hold the whole model, not even a low-bit copy** (user, 2026-09-28) →
   `docs/plans/wan_parallel.md`.
-- ⛔ **Every node holds the SAME upload of a model** (`model::canonical`, #151): registry, disk manifest, header and
+- **Every node holds the SAME upload of a model** (`model::canonical`, #151): registry, disk manifest, header and
   parts all describe one upload (#776).
 - **A family in `supported_list` is a claim**: check it against a REAL file's header (#715).
 - **A far split is fast when a drafter's tree FLOWS from the far end** (#411); a chain that starts and finishes here
@@ -115,7 +115,7 @@ behind it (`completeness.md`).
 
 ## Releases, gates and this machine
 
-- ⛔ **A release is cut only when its work is FINISHED and its gate can run NOW** (user, 2026-11-01): no open P0/P1
+- **A release is cut only when its work is FINISHED and its gate can run NOW** (user, 2026-11-01): no open P0/P1
   against work it carries, no follow-up it needs, never on a boot after a driver stop. Otherwise every fix rolls
   into the next release (`memory/release_gate.md` step 0).
 - ⛔ **The release the user signs carries EVERY fix on main, cut at the time the user names, never early** (user,
@@ -123,7 +123,7 @@ behind it (`completeness.md`).
   fix, land NO product code between tag and publish (`release-window-gate.sh` refuses it; a fix that must ship
   re-cuts). Before asking for the signature, `git diff --stat <tag> origin/main -- src crates vendor frontend` and
   `git status --short` over them are empty. Never name an unreleased version ("on main, not in a release yet").
-- **Releases are SIGNED; CI leaves a DRAFT.** Read `memory/release_gate.md` first (~2 h bump → publish). ⛔ A BUILD
+- **Releases are SIGNED; CI leaves a DRAFT.** Read `memory/release_gate.md` first (~2 h bump → publish). A BUILD
   gate is not a BEHAVIOUR gate (#683): `examples/release_gate.sh` runs on the DOWNLOADED artifact, a rig shares the
   machine with NOTHING (#708), a reply is judged against llama.cpp (`examples/score_against_reference.py`), never by
   byte-equality. The gate checks for regressions; a fix is verified when it lands.
@@ -131,7 +131,7 @@ behind it (`completeness.md`).
   FAIL on the broken build first. An outliving child process starts via `spawn_without_inherited_handles` (#769).
 - ⛔ **Eight unclean shutdowns (09-26 → 11-15, #804): after any driver reset, no more card work that boot.** Every
   gate/rig/bench sources `~/swarmllm-gate-common/safety.sh` (stops at the first GPU-driver event, #790); no 4
-  simultaneous chats (concurrent requests ARE a stress test); ONE cargo build at a time (#684). ⛔ **Do NOT ask for
+  simultaneous chats (concurrent requests ARE a stress test); ONE cargo build at a time (#684). **Do NOT ask for
   a go-ahead or a restart, never refuse on uptime** (user, 2026-10-02) — run it and log the uptime (#146).
 
 ## Subagents, models and usage (Max 5x plan) → `memory/model_routing.md`
@@ -139,12 +139,16 @@ behind it (`completeness.md`).
 - **Most plan usage (84%, 12-11) is this session re-reading its context every turn** (`python3
   .claude/scripts/usage-report.py`): put independent reads in ONE turn; give bulky reading to a cheap agent with ONE
   question (`digest`: logs, gate/CI output, diffs; `Explore`: code search); read yourself only what you will edit;
-  never poll from here; `/clear` at task boundaries.
+  never poll from here.
+- **Before a lookup, list everything you need next and request every item that does not depend on another's result in
+  this one reply.** One small read after another is the largest avoidable cost (31% of replies, 12-22).
 - **Name the cheapest model that holds on every call**: haiku for lookup, digest, run-and-report; `researcher` for
   web research (no CLAUDE.md — put the project facts in its prompt); sonnet for search, review, `root-cause`, `Plan`
   (`effort: high` where a miss costs a commit); opus for i18n review (#793) and cross-cutting design; fable for a
   stuck P0/P1 cause or the release's riskiest diff; `security-reviewer` (Mythos) for crypto, wire protocol,
-  pool/private mode, auth, update signing. Bare `Explore`/`Plan` inherit Opus xhigh; a fork re-reads this context.
+  pool/private mode, auth, update signing. Bare `Explore`/`Plan` inherit the main model and
+  never see CLAUDE.md or the rules (put the constraint that matters in the prompt); a fork re-reads this context. The
+  main agent runs at `xhigh` (user, 12-22); give a subagent its own, lower effort.
 - **Never delegate production code writing.** A finding is a hypothesis (#514): check the claim you act on.
   `root-cause` → CAUSED / NOT-CAUSED / UNDETERMINED — BEFORE blaming a change.
 - **`/research-team` and `/design-debate` are standing opt-in** (user, 12-11: "you need to discuss and approve your
@@ -155,16 +159,32 @@ behind it (`completeness.md`).
   inside the turn run `Workflow({scriptPath})` (#1271).
 - **Code Mode is NOT used until it is stable** (user, 2026-12-11) — do not propose it (`model_routing.md` § 7).
 
+## Standing rules from the user
+
+Auto-memory is background, not instructions (Claude Code 2.1.348), so the rules that must hold are here; the user's
+words are in `memory/feedback_*.md`.
+
+- **A split reply needs 20-30 tok/s minimum**; fast splits of LARGE models are the aim. A slow split is the bug, never
+  fixed by whole copies or a routing change. Cards first, the processor only as fallback; load spread thin.
+- **Major issues are resolved, not mitigated**: wrong data is deleted and re-fetched automatically.
+- **Field reports are one-way**: resolve each one, draft no reply, never wait on a tester. No rented machines.
+- **You manage the project**: research, decide, implement; never end on a list of decisions for the user.
+- **Never leave a run unwatched**: every long job gets a `timeout` and a scheduled check-in. A blocked run never idles
+  the night. Before a stress test: research, deep dive, concept, research again.
+- **A test node never opens a browser tab** (`open_browser_on_start = false` + the `nobrowser` PATH shim).
+- **Fetch models with `/api/admin/hf/download-shards`**, never `/api/admin/hf/download` (a full GGUF).
+
 ## Reference Documents
 
 - `docs/ARCHITECTURE.md` — **primary reference**: subsystems, source tree, protocols, security model
-- `docs/invariants/` — the evidence behind each rule (7 topics). **Read the topic file before changing code a rule names.**
+- `docs/invariants/` — the evidence behind each rule (7 topics). **Before changing code a rule names, read the
+  SECTION it points to** (grep the heading: four of these files are 0.7-1 MB).
 - `docs/FUTURE_WORK.md` — open work, ranked in § "▶ PRIORITIES" (history: `FUTURE_WORK_ARCHIVE.md`). **A fix moves its
   item to § "Closed" as ONE line in the SAME commit.** ⚠ Its SCOPE is a hypothesis (#654), line numbers drift (#645).
 - `docs/DIAGNOSTICS.md` (`DIAG:`, bench traps) · `docs/README.md` (every document) · `docs/book/` ·
   `.claude/sweep-log.jsonl` (every `/sweep` finding — **grep before re-reporting**)
 - `memory/` = `~/.claude/projects/-home-user-SwarmLLM/memory/` (not in the repo): `MEMORY.md` indexes it and holds the
-  live status — **read `open_cautions.md` and `next_up.md` at session start**; dated notes are in `memory/archive/`
+  live status — **the main session reads `open_cautions.md` and `next_up.md` at its start** (a subagent does not); dated notes are in `memory/archive/`
   (grep, never read whole).
 
 ## Compact instructions

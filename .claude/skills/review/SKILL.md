@@ -25,4 +25,5 @@ Scope: `$ARGUMENTS` if given, otherwise everything in `git diff` and `git diff -
    - **A DashMap guard across `.await`**, a fixed timeout on variable-size work, i18n for user-visible text.
    - **Tests**: does each new test fail without the fix (diagnosis rule 5)?
 3. Report each finding as BLOCKER / WARNING / NOTE with `file:line`, the concrete failure, and the rule it
-   breaks. Only findings you would bet on; "Clean." when there are none.
+   breaks. Report every defect that could cause wrong behaviour, a failed test or a broken rule, each
+   with your confidence; leave out style nits. "Clean." when there are none.

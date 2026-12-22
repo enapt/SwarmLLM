@@ -6,8 +6,9 @@
 Reads the session transcripts (~/.claude/projects/<project>/*.jsonl, subagents under
 <session>/subagents/) and `.claude/logs/instructions-loaded.jsonl`. Usage is de-duplicated
 by message id (one reply is logged as several lines carrying the same usage) and weighted
-at list price per million tokens, the weights memory/model_routing.md section 1 used on
-2026-10-10, so the two runs compare. Read-only; prints ~15 lines.
+at list price per million tokens (platform.claude.com pricing, read 2026-12-22). Runs before
+that date used one price per family, with cache reads too dear for Sonnet, Fable and Mythos:
+their shares do not compare. Read-only; prints ~15 lines.
 """
 import collections
 import glob
@@ -22,9 +23,15 @@ DAYS = float(sys.argv[1]) if len(sys.argv) > 1 else 14
 CUT = time.time() - DAYS * 86400
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 ROOT = os.path.expanduser('~/.claude/projects/' + REPO.replace('/', '-'))
-# input, output, cache read; a 1 h cache write costs 2x input, a 5 min one 1.25x
-PRICE = {'opus': (4, 20, 0.20), 'sonnet': (2, 10, 0.20), 'haiku': (0.10, 0.50, 0.01),
+# input, output, cache read; a 1 h cache write costs 2x input, a 5 min one 1.25x. The first
+# key found in the model id wins, so a version stands before its family's current price.
+PRICE = {'opus-5-5': (4, 20, 0.20), 'opus-5-6': (4, 20, 0.20), 'opus': (5, 25, 0.50),
+         'sonnet-5-5': (2, 10, 0.10), 'sonnet-5-6': (2, 10, 0.10), 'sonnet': (2, 10, 0.20),
+         'haiku': (0.10, 0.50, 0.01),
+         'fable-5-2': (8, 40, 0.20), 'mythos-5-2': (8, 40, 0.20),
+         'fable-5-1': (10, 50, 0.25), 'mythos-5-1': (10, 50, 0.25),
          'fable': (10, 50, 1.0), 'mythos': (10, 50, 1.0)}
+HAIKU_STEP = 100_000  # a Haiku 5.5 prompt over this pays five times every rate
 
 # A Bash call is classified by its FIRST command word (after any leading `cd …&&`, `timeout N`, `VAR=…`), never
 # by a word anywhere in it: `grep -rn sleep src/` is a read, not a wait (2026-12-11 review).
@@ -40,11 +47,16 @@ def family(model):
     return next((k for k in PRICE if k in (model or '')), None)
 
 
+def rates(model, u):
+    i, o, cr = PRICE[family(model)]
+    step = 5 if 'haiku' in model and context(u) > HAIKU_STEP else 1
+    return i * step, o * step, cr * step
+
+
 def cost(model, u):
-    f = family(model)
-    if not f:
+    if not family(model):
         return 0.0
-    i, o, cr = PRICE[f]
+    i, o, cr = rates(model, u)
     cc = u.get('cache_creation') or {}
     w1h = cc.get('ephemeral_1h_input_tokens', 0)
     w5m = cc.get('ephemeral_5m_input_tokens', u.get('cache_creation_input_tokens', 0) - w1h)
@@ -144,7 +156,7 @@ for f in glob.glob(ROOT + '/*.jsonl'):
         ctx.append(context(u))
         fam = family(model)
         if fam:
-            i, o, cr = PRICE[fam]
+            i, o, cr = rates(model, u)
             by_kind['cache read'] += u.get('cache_read_input_tokens', 0) * cr / 1e6
             by_kind['output'] += u.get('output_tokens', 0) * o / 1e6
         by_tool[kind(tools)] += c

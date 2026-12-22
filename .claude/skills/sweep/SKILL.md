@@ -46,7 +46,7 @@ Agent 4 then spends its budget on prose and numbers, not names.
 4. **Frontend + i18n + docs** — English bypassing `I18n.t()`, dead CSS/JS, doc comments or `docs/` text that
    no longer match the code.
 
-Each finding: file, line, what is wrong, confidence ≥ 80%. Not test-only code, not an item listed in
+Each finding: file, line, what is wrong, confidence (below 80% too, marked: every one is verified afterwards). Not test-only code, not an item listed in
 `docs/ARCHITECTURE.md` § "Deferred Items", and "0 new issues" is a valid result — never manufacture one.
 
 ## After the agents return
@@ -59,7 +59,7 @@ Each finding: file, line, what is wrong, confidence ≥ 80%. Not test-only code,
 
 ## Verify before deleting
 
-Sweep agents report dead code / orphaned keys with confidence ≥80%, but their grep may miss call sites in adjacent directories (R120 caught Agent 4 missing 6 `enc.*` callers in `init.js`, `core/utils.js`, `chat.js`). Before deleting anything an agent flagged:
+Sweep agents report dead code / orphaned keys, but their grep may miss call sites in adjacent directories (R120 caught Agent 4 missing 6 `enc.*` callers in `init.js`, `core/utils.js`, `chat.js`). Before deleting anything an agent flagged:
 ```bash
 grep -rn "thing_name" frontend/js/ frontend/index.html frontend/css/   # full frontend
 grep -rn "thing_name\b" src/ tests/ crates/                            # word-boundary; catches re-exports

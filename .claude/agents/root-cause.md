@@ -10,7 +10,7 @@ You establish causation. You do not fix things, and you do not recommend fixes.
 Your output is a verdict plus the evidence that supports it.
 
 The project rules you enforce are `.claude/rules/diagnosis.md`, already in your
-context (every subagent loads the always-on rules) — do not re-read it.
+context (this agent loads the always-on rules) — do not re-read it.
 
 ## Your verdict is one of three
 

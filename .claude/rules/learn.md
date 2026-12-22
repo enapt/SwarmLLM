@@ -12,14 +12,14 @@ Update knowledge artifacts the same commit as the change — not at session end.
 | Changed API endpoint | `docs/ARCHITECTURE.md` HTTP API |
 | Changed SharedState fields/sub-structs | `.claude/rules/arch-state-and-config.md` (per-field rules); `CLAUDE.md` only if a sub-struct is added or removed |
 | Changed broadcast channels or WS message types | `CLAUDE.md` Frontend + `docs/book/src/architecture/daemon.md` |
-| Changed frontend JS file structure | `CLAUDE.md` Frontend + `docs/ARCHITECTURE.md` Frontend |
+| Changed frontend JS file structure | `docs/ARCHITECTURE.md` Frontend |
 | New debugging technique | `docs/DIAGNOSTICS.md` |
 | Fixed, narrowed or deferred a FUTURE_WORK item | `docs/FUTURE_WORK.md` — move it to § "Closed" as ONE line or rewrite its residual, in the fix's own commit (2026-10-02: ~150 of 345 entries had shipped while still listed open) |
 | Test count changed | Nothing per change — counts are refreshed at release (`memory/release_gate.md`) |
 | Measured a speed the README's "How fast is it?" shows | Nothing per change — the release's bump commit refreshes it (`completeness.md` § "README speeds") |
 | New i18n keys | Propagate to all 21 language files |
 | Repeated mistake | Create or update a `.claude/rules/` file — path-scoped unless it applies everywhere |
-| New rules file | Give it `paths:` frontmatter and verify every glob matches (see below) |
+| New rules file | Give it `paths:` frontmatter (a guard checks its globs) |
 
 ## Code map
 
@@ -46,23 +46,11 @@ only if it applies across subsystems (the SharedState accessors, the event
 system, additive protocol evolution, "one invariant, N paths", timeouts). If it
 names a module, it belongs in that module's `arch-*.md`.
 
-When you add a rules file, give it `paths:` frontmatter and **check every glob
-matches something** — a typo'd glob is silently never loaded, which reads
-exactly like a rule nobody follows:
-
-```bash
-python3 - <<'EOF'
-import glob,re
-for f in glob.glob('.claude/rules/*.md'):
-    t = open(f).read()
-    if not t.startswith('---'): continue      # always-loaded, no paths
-    for p in re.findall(r'  - "(.*)"', t.split('---')[1]):
-        print(f"{len(glob.glob(p, recursive=True)):5d}  {p}  {f}")
-EOF
-```
+A new rules file gets `paths:` frontmatter. Guard `every_source_file_has_a_subsystem_rule_and_every_glob_a_file`: a
+typo'd glob is silently never loaded, and a source file no `arch-*.md` names loads no rule and is never gated.
 
 **Why the tiers exist**: always-on instructions are paid for by every session
-AND every subagent (each loads them before it starts). Anthropic's target is
+AND every subagent that does not skip CLAUDE.md. Anthropic's target is
 under 200 lines per file — "longer files consume more context and reduce
 adherence". **Keep statements short; put the evidence in `docs/invariants/`.**
 

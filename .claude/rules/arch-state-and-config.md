@@ -17,6 +17,10 @@ paths:
   - "src/update.rs"
   - "src/update_restart.rs"
   - "src/bin/launcher.rs"
+  - "src/update_signature.rs"
+  - "src/inference/owner_replies.rs"
+  - "src/logging.rs"
+  - "src/test_log.rs"
 ---
 
 
@@ -24,7 +28,7 @@ paths:
 
 Invariants this codebase has paid to learn. Each heading is the rule; the text
 under it is what to do. The evidence lives in `docs/invariants/`. This file loads
-only when you touch the code it governs; read the linked topic file before
+only when you touch the code it governs; read the linked section before
 changing code a rule names.
 
 ## SharedState Sub-Structs

@@ -12,6 +12,7 @@ background: false
 # Module Test Runner
 
 Argument: `$ARGUMENTS`. Every command uses the one local feature set via the `cargo dev-test` alias.
+Give it Bash `timeout: 600000`; no output is a failure, not a pass.
 
 - A module name or path (`network`, `src/inference/split/…`) → `cargo dev-test --lib <module path as a filter>`
 - `integration`, `integration_phase10_11` → `cargo dev-test --test <name> -- --test-threads=1`

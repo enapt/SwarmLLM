@@ -8,7 +8,7 @@
 # the session already compiled instead of recompiling the crate for another set
 # (measured 2026-10-02: ~50 s of the ~140 s an edit cost before the switch).
 # CI still lints default features; this hook adds that pass only when the push
-# touches code that ONLY default features compile (below).
+# touches a file the two feature sets compile differently (below).
 # Tracked in .githooks/ and activated by `git config core.hooksPath .githooks`
 # (see CONTRIBUTING.md). It used to live only in .git/hooks, which is not
 # version controlled, so no contributor ever received it.
@@ -86,7 +86,9 @@ done <<< "$PUSH_REFS"
 DEFAULT_ONLY=$(for f in $PUSHED; do
     case "$f" in
         crates/swarmllm-frontend/*|Cargo.toml|Cargo.lock) echo "$f" ;;
-        *.rs) [ -f "$f" ] && grep -l 'not(feature = "claude-subscription")' "$f" ;;
+        # Any `cfg` on the feature, not only `not(..)`: a variable read only inside
+        # a `cfg(feature = ..)` block is unused in the other set (2026-12-22).
+        *.rs) [ -f "$f" ] && grep -l 'feature = "claude-subscription"' "$f" ;;
     esac
 done | sort -u)
 if [ -n "$DEFAULT_ONLY" ]; then

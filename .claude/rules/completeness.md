@@ -34,12 +34,6 @@ The headline above the downloads quotes that section (user, 2026-12-13): each of
 section's visible text, so it leaves with its table (`the_readme_headline_figures_come_from_its_speed_section`).
 The full procedure is in `memory/release_gate.md` § "README speeds — the full procedure".
 
-## Error types
-
-**Never choose an error type at a call site** — `classify_error` is the single
-answer. The variant → status contract and the rules for a new variant are in
-`.claude/rules/arch-errors.md`, which loads with any file under `src/`.
-
 ## Re-exports and visibility downgrades
 
 Before downgrading a `pub` symbol to `pub(super)` or private, check if it's re-exported via `pub use` in any `mod.rs`. Downgrading without removing the re-export is inconsistent; downgrading and removing the re-export can break consumers (notably test modules using `use super::*`). Always re-grep for the symbol after the change and run `cargo lint` (it covers `--all-targets`) — R120 hit a test-only breakage on `coalesce_byte_ranges` exactly this way.

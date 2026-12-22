@@ -50,7 +50,7 @@
 set -uo pipefail
 
 HOOK_INPUT="$(cat)" PROJECT_DIR="${CLAUDE_PROJECT_DIR:-$(pwd)}" python3 <<'PY'
-import json, os, re, sys, glob
+import hashlib, json, os, re, sys, glob
 
 try:
     d = json.loads(os.environ.get("HOOK_INPUT", ""))
@@ -75,6 +75,35 @@ def deny(reason):
     }}))
     sys.exit(0)
 
+# A refused command is output thrown away: 771 refusals in the 14 days to
+# 2026-12-22 discarded 1.7M characters, most of them long edit scripts typed
+# again word for word. So everything missing is said in ONE refusal (`missing`),
+# and a long Bash command is kept in a file to run once it is resolved. Running
+# that file is judged by its CONTENTS, below. A command another gate or a
+# permission rule judges by its text (a commit, a push, a publish, `.env`) is
+# never kept: run from a file, they would not see it.
+DENIED_DIR = os.path.join(ROOT, ".claude", "logs", "denied")
+KEPT = re.compile(r"[^\s'\"]*\.claude/logs/denied/([0-9a-f]{12})\.sh")
+JUDGED_ELSEWHERE = re.compile(r"\bgit\b[^|;&\n]*\b(?:commit|push|tag)\b|\bpublish\b|\.env\b|\bp(?:grep|kill)\b")
+missing = []
+
+def deny_all():
+    kept = ""
+    cmd = ti.get("command", "") if tool == "Bash" else ""
+    if len(cmd) > 600 and not KEPT.search(cmd) and not JUDGED_ELSEWHERE.search(cmd):
+        try:
+            os.makedirs(DENIED_DIR, mode=0o700, exist_ok=True)
+            for old in sorted(glob.glob(os.path.join(DENIED_DIR, "*.sh")), key=os.path.getmtime)[:-20]:
+                os.remove(old)
+            path = os.path.join(DENIED_DIR, hashlib.sha256(cmd.encode()).hexdigest()[:12] + ".sh")
+            with open(path, "w") as fh:
+                fh.write(cmd + "\n")
+            kept = (f"\n\nNothing ran. The command is kept: once the above is done, run `bash {path}` "
+                    "instead of typing it again (it is checked again then).")
+        except Exception:
+            pass
+    deny("\n\n----\n\n".join(missing) + kept)
+
 # ---------------------------------------------------------------- target paths
 def rel(p, base=None):
     if not p:
@@ -89,6 +118,12 @@ if tool in ("Edit", "Write", "NotebookEdit"):
     targets = [rel(ti.get("file_path") or ti.get("notebook_path"))]
 elif tool == "Bash":
     cmd = ti.get("command", "") or ""
+    for name in KEPT.findall(cmd):
+        try:
+            with open(os.path.join(DENIED_DIR, name + ".sh")) as fh:
+                cmd = fh.read() + "\n" + cmd
+        except Exception:
+            pass
     # Where this command's relative paths point: the shell's folder (the payload's
     # `cwd` — a `cd` carries between Bash calls), or the folder a leading `cd`
     # names. Code Mode sends a script's shell call made in a folder as
@@ -196,7 +231,8 @@ if code and a_push_runs():
     deny(
         f"A `git push` is running, and its pre-push hook builds the WORKING TREE: editing {code[0]} now "
         "changes what it judges (gotcha #1262). Wait for the push to finish (its log's `push-exit=` line), "
-        "then make this edit. Docs and memory may be edited meanwhile."
+        "then make this edit. Memory may be edited meanwhile; the files `repo_consistency` reads "
+        "(CLAUDE.md, README.md, docs/, .claude/rules/) should wait too."
     )
 
 # ------------------------------------------------- what has this session done?
@@ -210,6 +246,7 @@ if code and a_push_runs():
 #               network rules have loaded", and check 1 never fired.
 read_tool, seen, searched_web, knowledge = set(), set(), False, False
 wrote = {}   # tool_use id -> (path, in this task) of a Write/Edit awaiting its result
+named = {}   # tool_use id -> (paths, in this task) of a Bash/Grep/Glob awaiting its result
 # "docs/FUTURE_WORK" covers the live list AND its frozen history
 # (FUTURE_WORK_ARCHIVE.md, split off 2026-10-02) — both are what the repo knows.
 KNOWLEDGE = ("docs/invariants/", "docs/FUTURE_WORK", "gotchas.md",
@@ -267,6 +304,13 @@ try:
                 # transcript too, with `is_error`, and must not open the file.
                 if isinstance(b, dict) and b.get("type") == "tool_result":
                     wp = wrote.pop(b.get("tool_use_id"), None)
+                    # Likewise a command a hook REFUSED showed nobody the files it
+                    # names; until 2026-12-22 trying twice was enough to pass.
+                    np = named.pop(b.get("tool_use_id"), None)
+                    if np and not (b.get("is_error") and "hook error" in json.dumps(b.get("content"))[:300]):
+                        seen |= np[0]
+                        if np[1]:
+                            this_task_seen |= np[0]
                     if wp and not b.get("is_error"):
                         seen.add(wp[0])
                         if wp[1]:
@@ -306,12 +350,8 @@ try:
                         if in_task:
                             this_task_seen.add(p)
                 if name in ("Grep", "Glob", "Bash"):
-                    for p in re.findall(r"[A-Za-z0-9_./-]+\.[A-Za-z0-9]+", blob):
-                        rp = rel(p)
-                        if rp:
-                            seen.add(rp)
-                            if in_task:
-                                this_task_seen.add(rp)
+                    found = {rel(p) for p in re.findall(r"[A-Za-z0-9_./-]+\.[A-Za-z0-9]+", blob)}
+                    named[b.get("id")] = (found - {None}, in_task)
                 if any(k in blob for k in KNOWLEDGE):
                     knowledge = True
                     if in_task:
@@ -352,12 +392,14 @@ try:
 except Exception:
     pass
 
+said = set()
 for t in watched:
     for rf, regexes in rules.items():
         if any(rx.match(t) for rx in regexes):
-            if os.path.basename(rf) in loaded or rf in read_tool:
+            if os.path.basename(rf) in loaded or rf in read_tool or rf in said:
                 continue
-            deny(
+            said.add(rf)
+            missing.append(
                 f"{t} is governed by {rf}, which has NOT loaded in this session.\n\n"
                 f"Those rules load on Read/Write/Edit of a governed file, or a "
                 f"single-file cat/head/sed -n/grep with no pipe or redirect; "
@@ -367,13 +409,11 @@ for t in watched:
             )
 
 # ------------------------------------------------------ 2. look before you cut
-for t in watched:
-    if not os.path.exists(os.path.join(ROOT, t)):
-        continue          # creating a new file: nothing to have read
-    if t in seen:
-        continue
-    deny(
-        f"{t} already exists and this session has not looked at it.\n\n"
+unseen = [t for t in dict.fromkeys(watched)
+          if t not in seen and os.path.exists(os.path.join(ROOT, t))]   # a new file has nothing to read
+if unseen:
+    missing.append(
+        f"{', '.join(unseen)} already exists and this session has not looked at it.\n\n"
         f"Read it (or cat/sed it) before overwriting. Claude Code enforces "
         f"read-before-edit for the Edit tool; a Bash redirect or `sed -i` "
         f"bypasses that, which is the hole this check closes."
@@ -388,7 +428,7 @@ if any(t.startswith(GOVERNED) for t in watched):
     scoped = this_task_knowledge or this_task_web if prompt_seen_in_transcript \
         else knowledge or searched_web
     if not scoped:
-        deny(
+        missing.append(
             "First code change of this task, and nothing in it has consulted what "
             "this repo already knows.\n\n"
             ".claude/rules/workflow.md § \"Research EVERY task before touching "
@@ -410,7 +450,7 @@ if any(t.startswith(PRODUCT) for t in watched):
     looked_out = (this_task_web or this_task_outward or this_task_declared) \
         if prompt_seen_in_transcript else (searched_web or outward or declared)
     if not looked_out:
-        deny(
+        missing.append(
             "First change to product code in this task, and nothing in it looked "
             "OUTSIDE this repo for prior art.\n\n"
             ".claude/rules/workflow.md § \"Research EVERY task before touching code\" "
@@ -431,6 +471,8 @@ if any(t.startswith(PRODUCT) for t in watched):
             "Then retry."
         )
 
+if missing:
+    deny_all()
 allow()
 PY
 exit 0

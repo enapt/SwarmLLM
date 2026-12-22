@@ -11,7 +11,7 @@ under it is what to do. The evidence — what the rule replaced, what it was
 measured at, and what a change must keep — lives in `docs/invariants/`.
 
 **This file loads only when you touch the code it governs.** Read the linked
-`docs/invariants/` topic file before changing code a rule names.
+`docs/invariants/` section before changing code a rule names.
 
 ## The app shell never page-scrolls, and on iOS that needs both halves
 
@@ -251,7 +251,7 @@ A doubled sub-struct path (`.events.events.`) and console output in
 `frontend/js/` are guards in `tests/repo_consistency.rs` since 2026-10-02.
 What is still by hand, after touching frontend JS:
 ```
-for f in frontend/js/**/*.js; do node -c "$f"; done     # JS syntax
+find frontend/js -name '*.js' -exec node -c {} \;         # JS syntax
 node examples/frontend_load_check.js                     # JS actually LOADS
 ```
 

@@ -26,6 +26,7 @@ this file does not trip the live gate when the repo itself is being edited.
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -80,7 +81,12 @@ MUST_ALLOW = [
 ]
 
 
-def run(cmd, transcript, tool="Bash", tool_input=None, cwd=None, pushing=False):
+def run(*args, **kwargs):
+    return bool(refusal(*args, **kwargs))
+
+
+def refusal(cmd, transcript, tool="Bash", tool_input=None, cwd=None, pushing=False):
+    """What the gate answered: its reason, or nothing when it allowed the call."""
     payload = {
         "tool_name": tool,
         "tool_input": tool_input or {"command": cmd},
@@ -96,7 +102,7 @@ def run(cmd, transcript, tool="Bash", tool_input=None, cwd=None, pushing=False):
         # A real push running beside the probe must not decide its answers.
         env={**os.environ, "CLAUDE_PROJECT_DIR": ROOT, "RG_TEST_PUSHING": "1" if pushing else "0"},
     )
-    return bool(r.stdout.strip())
+    return json.loads(r.stdout)["hookSpecificOutput"]["permissionDecisionReason"] if r.stdout.strip() else ""
 
 
 def transcript_with(records):
@@ -129,11 +135,21 @@ def write_then_result(is_error):
             {"promptId": "PROBE-PROMPT", "message": {"role": "user", "content": [res]}}]
 
 
+def bash_then_result(content, is_error):
+    use = {"type": "tool_use", "id": "probe-b1", "name": "Bash", "input": {"command": f"sed -n 1,5p {SEEN_TARGET}"}}
+    res = {"type": "tool_result", "tool_use_id": "probe-b1", "content": content, "is_error": is_error}
+    return [{"promptId": "PROBE-PROMPT", "message": {"role": "assistant", "content": [use]}},
+            {"promptId": "PROBE-PROMPT", "message": {"role": "user", "content": [res]}}]
+
+
 SEEN_CASES = [
     # (description, transcript records, must be denied)
     ("unseen file, empty transcript", [], True),
     ("a successful Write opens it", write_then_result(False), False),
     ("a DENIED Write does not", write_then_result(True), True),
+    ("a Bash read that ran opens it", bash_then_result("text", False), False),
+    ("a Bash command a hook refused does not",
+     bash_then_result("<error>PreToolUse:Bash hook error: x</error>", True), True),
 ]
 
 
@@ -294,6 +310,24 @@ def main():
             print(f"  {('denied' if denied else 'allowed') if ok else ('DENIED' if denied else 'ALLOWED'):<12} {desc}")
             if not ok:
                 failures.append(f"push: {desc}")
+
+        print("\na refused command is kept, said once, and judged again when run from its file:")
+        long_edit = f"cat > {TARGET} <<'EOF'\n" + "x\n" * 400 + "EOF"
+        reason = refusal(long_edit, tf.name)
+        kept = re.search(r"bash (\S+/denied/[0-9a-f]{12}\.sh)", reason)
+        checks = [
+            ("one refusal names the rules, the file, the notes and the prior art",
+             all(s in reason for s in ("NOT loaded", "not looked at it", "already knows", "OUTSIDE this repo"))),
+            ("the command is kept whole", bool(kept) and open(kept.group(1)).read() == long_edit + "\n"),
+            ("running the kept file unread is still refused", bool(kept) and run(f"bash {kept.group(1)}", tf.name)),
+            ("a commit is never kept", "/denied/" not in refusal(long_edit + "\ngit commit -m x", tf.name)),
+        ]
+        if kept:
+            os.unlink(kept.group(1))
+        for desc, ok in checks:
+            print(f"  {'ok' if ok else 'FAILED':<12} {desc}")
+            if not ok:
+                failures.append(desc)
 
         # A probe that cannot fire proves nothing (gotcha #502/#525). If the
         # gate were inert every line above would read "allowed", which the

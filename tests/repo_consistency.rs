@@ -3152,6 +3152,121 @@ fn frontend_components_bind_the_utils_alias_they_use() {
 
 /// The frontend payload has a budget, and it is measured rather than hoped for.
 ///
+/// `*` stays inside one folder, `**` crosses them: the two forms a rules file's
+/// `paths:` use (code.claude.com/docs/en/memory).
+fn rule_glob_matches(pattern: &[u8], path: &[u8]) -> bool {
+    if let Some(rest) = pattern.strip_prefix(b"**") {
+        return (0..=path.len()).any(|i| rule_glob_matches(rest, &path[i..]));
+    }
+    match pattern.split_first() {
+        None => path.is_empty(),
+        Some((b'*', rest)) => (0..=path.len())
+            .take_while(|&i| !path[..i].contains(&b'/'))
+            .any(|i| rule_glob_matches(rest, &path[i..])),
+        Some((c, rest)) => path
+            .split_first()
+            .is_some_and(|(p, tail)| p == c && rule_glob_matches(rest, tail)),
+    }
+}
+
+/// A rules file loads when a file its `paths:` name is opened, and
+/// `research-gate.sh` asks the same globs. A source file only `arch-errors.md`
+/// names loads no subsystem rule and is never gated: 17 files stood so on
+/// 2026-12-22, `model/canonical.rs` among them, each added after the globs were
+/// written. The reverse is as quiet: a glob that matches nothing never loads.
+#[test]
+fn every_source_file_has_a_subsystem_rule_and_every_glob_a_file() {
+    for (pattern, path, want) in [
+        ("src/a/**", "src/a/b/c.rs", true),
+        ("src/a/*_x.rs", "src/a/b_x.rs", true),
+        ("src/a/*.rs", "src/a/b/c.rs", false),
+        ("vendor/candle*/**", "vendor/candle-core/x.rs", true),
+        ("src/ab.rs", "src/a.rs", false),
+    ] {
+        let got = rule_glob_matches(pattern.as_bytes(), path.as_bytes());
+        assert_eq!(got, want, "{pattern} on {path}");
+    }
+
+    fn walk(dir: &std::path::Path, visit: &mut dyn FnMut(&std::path::Path)) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if !p.is_dir() {
+                visit(&p);
+            } else if !matches!(
+                p.file_name().and_then(|n| n.to_str()),
+                Some("target" | "node_modules")
+            ) {
+                walk(&p, visit);
+            }
+        }
+    }
+    let root = repo_root();
+    let relative = |p: &std::path::Path| -> String {
+        let p = p.strip_prefix(&root).expect("under the root");
+        p.to_string_lossy().replace('\\', "/")
+    };
+
+    // (rules file, glob)
+    let mut globs: Vec<(String, String)> = Vec::new();
+    for e in std::fs::read_dir(root.join(".claude/rules")).expect(".claude/rules") {
+        let p = e.expect("dir entry").path();
+        let text = std::fs::read_to_string(&p).expect("rules file");
+        let Some((frontmatter, _)) = text
+            .strip_prefix("---\n")
+            .and_then(|r| r.split_once("\n---"))
+        else {
+            continue;
+        };
+        for line in frontmatter.lines() {
+            if let Some(g) = line
+                .trim()
+                .strip_prefix("- \"")
+                .and_then(|g| g.strip_suffix('"'))
+            {
+                globs.push((relative(&p), g.to_string()));
+            }
+        }
+    }
+    assert!(globs.len() > 80, "only {} globs read", globs.len());
+
+    let mut dead = Vec::new();
+    for (rule, glob) in &globs {
+        let fixed = &glob[..glob.find('*').unwrap_or(glob.len())];
+        let from = root.join(&fixed[..fixed.rfind('/').map_or(0, |i| i + 1)]);
+        let mut hit = false;
+        walk(&from, &mut |p| {
+            hit = hit || rule_glob_matches(glob.as_bytes(), relative(p).as_bytes());
+        });
+        if !hit {
+            dead.push(format!("{rule}: {glob}"));
+        }
+    }
+    assert!(
+        dead.is_empty(),
+        "globs that match no file, so never load:\n{}",
+        dead.join("\n")
+    );
+
+    let mut ungoverned = Vec::new();
+    walk(&root.join("src"), &mut |p| {
+        let path = relative(p);
+        let governed = globs.iter().any(|(rule, g)| {
+            rule.contains("/arch-")
+                && !rule.ends_with("arch-errors.md")
+                && rule_glob_matches(g.as_bytes(), path.as_bytes())
+        });
+        if path.ends_with(".rs") && !governed {
+            ungoverned.push(path);
+        }
+    });
+    assert!(
+        ungoverned.is_empty(),
+        "no subsystem rule loads for these: add each to the `paths:` of the \
+         .claude/rules/arch-*.md that names it (or its neighbours):\n{}",
+        ungoverned.join("\n")
+    );
+}
+
 /// `CLAUDE.md` carried "Total frontend size target: < 200KB" for a long time
 /// while the real figure was ~1044 KB — 5.6x out, and nothing ever compared the
 /// two. A number nobody checks stops being a budget and becomes decoration.
