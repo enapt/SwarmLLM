@@ -629,7 +629,17 @@ impl UploadPacer {
     /// hold that begins frees the timeline — every share booked before it is
     /// answered busy at its release ([`uploads_yield`] again), so it must not
     /// keep the requests after the hold waiting behind bytes never sent.
-    pub(super) fn note_yield(&mut self, now: Instant, yielding: Yield) -> Option<HoldNews> {
+    ///
+    /// Asked only as a request comes in, so a hold's end is NOTED at the first
+    /// request after it, however late: `quiet_for`, how long since inference
+    /// last crossed, says when it ended (2026-12-22: a hold read as 68 minutes
+    /// long, the time until the next downloader asked).
+    pub(super) fn note_yield(
+        &mut self,
+        now: Instant,
+        yielding: Yield,
+        quiet_for: Option<Duration>,
+    ) -> Option<HoldNews> {
         match (yielding, self.held.is_some()) {
             (Yield::Held, true) => None,
             (Yield::Held, false) => {
@@ -639,7 +649,11 @@ impl UploadPacer {
                 Some(HoldNews::Began)
             }
             (_, true) => self.held.take().map(|hold| HoldNews::Ended {
-                held_for: now.saturating_duration_since(hold.since),
+                held_for: now.saturating_duration_since(hold.since).saturating_sub(
+                    quiet_for
+                        .unwrap_or_default()
+                        .saturating_sub(HELD_AFTER_INFERENCE),
+                ),
                 busy_answers: hold.busy_answers,
                 small_answers: hold.small_answers,
             }),
@@ -651,7 +665,7 @@ impl UploadPacer {
     /// ([`turned_busy_at_release`]): counted on the hold, as a busy answer at a
     /// request is.
     fn count_turned_busy(&mut self, now: Instant) -> Option<HoldNews> {
-        let news = self.note_yield(now, Yield::Held);
+        let news = self.note_yield(now, Yield::Held, None);
         if let Some(hold) = self.held.as_mut() {
             hold.busy_answers = hold.busy_answers.saturating_add(1);
         }
@@ -688,8 +702,12 @@ impl super::NetworkManager {
     /// now ([`uploads_yield`]), for an upload about to be booked — noted on the
     /// timeline, a hold's start and end logged once each.
     pub(super) fn uploads_yield_now(&mut self) -> Yield {
-        let yielding = uploads_yield(&self.shared_state.metrics.inference);
-        let news = self.upload_pacer.note_yield(Instant::now(), yielding);
+        let traffic = &self.shared_state.metrics.inference;
+        let yielding = uploads_yield(traffic);
+        let quiet_for = traffic.quiet_for();
+        let news = self
+            .upload_pacer
+            .note_yield(Instant::now(), yielding, quiet_for);
         log_hold_news(news);
         yielding
     }
@@ -1083,9 +1101,12 @@ mod tests {
         for _ in 0..4 {
             served(pacer.reserve(now, CHUNK, 10, None, Yield::None)); // up to 16 s out
         }
-        assert_eq!(pacer.note_yield(now, Yield::Held), Some(HoldNews::Began));
-        assert_eq!(pacer.note_yield(now, Yield::Held), None, "said once");
-        assert_eq!(pacer.note_yield(now, Yield::Held), None);
+        assert_eq!(
+            pacer.note_yield(now, Yield::Held, None),
+            Some(HoldNews::Began)
+        );
+        assert_eq!(pacer.note_yield(now, Yield::Held, None), None, "said once");
+        assert_eq!(pacer.note_yield(now, Yield::Held, None), None);
         served(pacer.reserve(now, CHUNK, 10, None, Yield::Held)); // the floor's piece
         for _ in 0..2 {
             assert!(matches!(
@@ -1094,16 +1115,22 @@ mod tests {
             ));
         }
         assert_eq!(pacer.count_turned_busy(now), None);
-        let later = now + Duration::from_secs(5);
+        // The next request comes an hour on; inference last crossed 2 s in.
+        let later = now + Duration::from_secs(3600);
+        let quiet_for = Some(Duration::from_secs(3598));
         assert_eq!(
-            pacer.note_yield(later, Yield::Small),
+            pacer.note_yield(later, Yield::None, quiet_for),
             Some(HoldNews::Ended {
                 held_for: Duration::from_secs(5),
                 busy_answers: 3,
                 small_answers: 1
             })
         );
-        assert_eq!(pacer.note_yield(later, Yield::None), None, "said once");
+        assert_eq!(
+            pacer.note_yield(later, Yield::None, quiet_for),
+            None,
+            "said once"
+        );
         let (_, release) = served(pacer.reserve(later, CHUNK, 10, None, Yield::None));
         assert_eq!(
             release.duration_since(later),
@@ -1123,7 +1150,10 @@ mod tests {
         let t0 = Instant::now();
         let at = |secs: u64| t0 + Duration::from_secs(secs);
         let mut pacer = UploadPacer::default();
-        assert_eq!(pacer.note_yield(t0, Yield::Held), Some(HoldNews::Began));
+        assert_eq!(
+            pacer.note_yield(t0, Yield::Held, None),
+            Some(HoldNews::Began)
+        );
         let piece =
             |g: Grant| matches!(g, Grant::Serve { bytes, .. } if bytes == HELD_TRICKLE_BYTES);
         assert!(piece(pacer.reserve(at(0), CHUNK, 10, a, Yield::Held)));

@@ -8642,7 +8642,9 @@ at release without its bytes: `DeliverShardResponse::held`, `HeaderAnswer::Busy`
 ~0.26 s of queue at 8 Mbit/s). So the first round of a resumed conversation finds at most one small piece ahead
 of it. A hold clears the timeline, because a held answer's booked slot would otherwise delay the resume. It is
 logged once each way: `DIAG: part uploads held while a reply crosses this computer (#642)` and `… resumed …`,
-with `held_ms`, `busy_answers` and `small_answers`. A/B: `SWARMLLM_PARTS_YIELD=0`.
+with `held_ms`, `busy_answers` and `small_answers` — the second at the first request AFTER the hold, however
+late, its `held_ms` ending with the hold (v0.3.357 counts to that request: it read 68 minutes on 2026-12-22,
+with no question asked here for the last 65). A/B: `SWARMLLM_PARTS_YIELD=0`.
 
 **A hold has a floor.** Each downloader's network still gets one `HELD_TRICKLE_BYTES` (128 KiB) piece every
 `HELD_TRICKLE_PER_NETWORK` (20 s), and no two pieces go within `HELD_TRICKLE_SPACING` (2 s) of each other. A
