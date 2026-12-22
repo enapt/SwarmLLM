@@ -1530,7 +1530,8 @@ planner, so it would call itself). The parts come through the ordinary room ask,
 - *Only a model the download pass may take parts of* (`may_adopt_unasked`: not switched off, no part deleted by its
   owner, trusted, a family this build runs): any other would spend the day and hold the room for parts that never come.
 - *Kept across restarts* (`measured_here/outside_runs`), so a release does not reopen the day; a run ends once its model
-  has been off the reading for 7 days, and a day without a reading says nothing.
+  has been off the reading for 7 days, and a day without a reading says nothing. Runs are let go before the question
+  "does this computer take runs": a card that stopped working kept them for good (#678).
 
 A/B `SWARMLLM_OUTSIDE_RUNS=0`. Tests: `outside_runs::tests`. **Not measured on the fleet yet**: the effect expected is
 that a popular model runs at all (an estimate of 14-16 tok/s on code over two cards), read from the big card's

@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #675**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #679**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -5878,12 +5878,17 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-22** (#618, #657, #664, #665, #666, #667, #668, #670, #671, #672, #673, #674, #675, #676)
+**Closed 2026-12-22** (#618, #657, #664, #665, #666, #667, #668, #670, #671, #672, #673, #674, #675, #676, #677, #678)
 - #675 — With a cloud provider's key saved, a question for a model of the swarm could go to that provider because their
   names look alike: always on `/v1/responses`, elsewhere while a part was out of reach — FIXED 2026-12-22, the day it was
   found (`providers::cloud_route`; `docs/invariants/api-surfaces.md` § "A provider is sent what the caller sent").
 - #676 — Codex-style requests to a provider without `/responses` (NVIDIA, Cerebras) failed as "not found" — FIXED
   2026-12-22 (`providers::has_no_responses_api`; same section).
+- #677 — A model nobody runs could lose its first part before its last, which was then kept without the output head it
+  reads from it — FIXED 2026-12-22, found by review, not seen on a computer (`prune::room_order`;
+  `docs/invariants/inference.md` § "A side file is kept only for the parts read with it").
+- #678 — A computer whose card had stopped working never let go of the runs it took for people outside the swarm — FIXED
+  2026-12-22, found by review before any release carried it (`outside_runs::choose_an_outside_run`).
 - #665 — OpenAI's reasoning models were sent a reply budget under a name they refuse and a temperature nobody chose, and
   Compare could not reach a model known only from its provider's list — FIXED 2026-12-22, not tried against a live key
   (`providers::cloud_route`; `docs/invariants/api-surfaces.md` § "A provider is sent what the caller sent").

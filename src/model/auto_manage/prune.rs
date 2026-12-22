@@ -1557,9 +1557,11 @@ impl AutoShardManager {
             let shard_path = shard_store.shard_path(&candidate.model_id, candidate.shard_index);
             if shard_path.exists() {
                 let sp = shard_path.clone();
-                // The parts that stay may read what part 0 carries (#673); none
-                // stays of a model nobody runs.
-                let part_0_of = (candidate.shard_index == 0 && !candidate.nobody_runs)
+                // The parts that stay may read what part 0 carries (#673) — of
+                // a model nobody runs too, where a rule above kept one. Part 0
+                // goes last of its model (`room_order`), so nothing is cut out
+                // for parts that are about to go.
+                let part_0_of = (candidate.shard_index == 0)
                     .then(|| (self.shared_state.clone(), candidate.model_id.clone()));
                 let result = tokio::task::spawn_blocking(move || {
                     if let Some((state, model)) = part_0_of {
@@ -3938,10 +3940,21 @@ pub(super) fn room_this_pass_could_make(
 /// kubelet frees images least recently used first); then the copies the
 /// replica count keeps, which go for room only past the room's floor; and
 /// last the copies past the storage ceiling, in [`ceiling_order`].
+///
+/// **Where a model's parts go together, its part 0 goes last** (#677): the
+/// others read their side files from it (the tied output head, the RoPE
+/// factors), so given back first it left either a last part that could not
+/// load, or up to a gigabyte cut out for parts deleted a moment later. As
+/// containerd removes a snapshot only once no child reads it
+/// (`core/snapshots/storage/bolt.go`, "cannot remove snapshot with child").
 pub(super) fn room_order(a: &PruneCandidate, b: &PruneCandidate) -> std::cmp::Ordering {
+    let part_0_last = |c: &PruneCandidate| (c.shard_index == 0, c.shard_index);
     let group = |c: &PruneCandidate| match (c.past_the_ceiling, c.to_make_room, c.cooled) {
         (Some(_), _, _) => (3u8, 0i64),
-        (None, false, _) => (0, 0),
+        (None, false, cooled) => {
+            let all_go = c.nobody_runs || cooled.is_some();
+            (0, i64::from(all_go && c.shard_index == 0))
+        }
         (None, true, Some(CooledCopy::Kept { quiet_since })) => (1, quiet_since),
         (None, true, _) => (2, 0),
     };
@@ -3950,12 +3963,12 @@ pub(super) fn room_order(a: &PruneCandidate, b: &PruneCandidate) -> std::cmp::Or
         if let (Some(va), Some(vb)) = (a.past_the_ceiling, b.past_the_ceiling) {
             ceiling_order(&va, &vb)
                 .then_with(|| a.model_id.0.cmp(&b.model_id.0))
-                .then(a.shard_index.cmp(&b.shard_index))
+                .then(part_0_last(a).cmp(&part_0_last(b)))
         } else if ga.0 == 1 {
             a.model_id
                 .0
                 .cmp(&b.model_id.0)
-                .then(a.shard_index.cmp(&b.shard_index))
+                .then(part_0_last(a).cmp(&part_0_last(b)))
         } else {
             std::cmp::Ordering::Equal
         }
@@ -4868,6 +4881,63 @@ mod room_all_or_nothing_tests {
         );
     }
 
+    /// #677: a model given back whole loses its part 0 last, in every group of
+    /// the order; a copy over its target keeps the place its score gave it.
+    #[test]
+    fn part_0_goes_after_the_parts_that_read_from_it() {
+        use crate::model::auto_manage::manager::{CooledCopy, CopyValue};
+        let value = CopyValue {
+            use_rank: 1,
+            last_copy: false,
+            no_origin: false,
+            use_value: 0.0,
+            holders: 2,
+            unrun: false,
+        };
+        let of = |model: &str, index| PruneCandidate {
+            to_make_room: false,
+            ..copy(model, index, 100, 2)
+        };
+        let unused = |index| PruneCandidate {
+            nobody_runs: true,
+            ..of("unused", index)
+        };
+        let kept = |index| PruneCandidate {
+            cooled: Some(CooledCopy::Kept { quiet_since: 5 }),
+            ..copy("cooled", index, 100, 1)
+        };
+        let past = |index| PruneCandidate {
+            past_the_ceiling: Some(value),
+            ..of("past", index)
+        };
+        let mut order = [
+            past(0),
+            kept(0),
+            unused(0),
+            of("over-target", 0),
+            past(2),
+            kept(2),
+            unused(2),
+        ];
+        order.sort_by(super::room_order);
+        let order: Vec<(&str, u32)> = order
+            .iter()
+            .map(|c| (c.model_id.0.as_str(), c.shard_index))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                ("over-target", 0),
+                ("unused", 2),
+                ("unused", 0),
+                ("cooled", 2),
+                ("cooled", 0),
+                ("past", 2),
+                ("past", 0),
+            ]
+        );
+    }
+
     /// A cooled model's copies count toward the room with no floor and no
     /// per-model limit (2026-11-15), and prune gives them back in the order
     /// `room_order` gives: what goes anyway first, then the copies cooled
@@ -4929,10 +4999,10 @@ mod room_all_or_nothing_tests {
             order,
             [
                 ("cool-extra", 0),
-                ("long-ago", 0),
                 ("long-ago", 1),
-                ("lately", 0),
+                ("long-ago", 0),
                 ("lately", 1),
+                ("lately", 0),
                 ("spare", 0),
             ]
         );

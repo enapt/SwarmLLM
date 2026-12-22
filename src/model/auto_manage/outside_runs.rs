@@ -261,10 +261,12 @@ impl AutoShardManager {
             .collect()
     }
 
-    /// Once a download pass, on a computer with a card: let go of runs whose
-    /// models people stopped running, and take one more where the day allows.
+    /// Once a download pass: let go of runs whose models people stopped
+    /// running, and on a computer with a card take one more where the day
+    /// allows. Let go FIRST (#678): a computer whose card had stopped running
+    /// models kept every run it had taken, whoever stopped running them.
     pub(super) async fn choose_an_outside_run(&self) {
-        if !self.takes_outside_runs() {
+        if !outside_runs_on() {
             return;
         }
         let state = &self.shared_state;
@@ -275,7 +277,7 @@ impl AutoShardManager {
         {
             self.outside_runs.persist(&state.db);
         }
-        if !self.outside_runs.may_take_another(now) {
+        if !self.takes_outside_runs() || !self.outside_runs.may_take_another(now) {
             return;
         }
         let mut wanted = self.models_an_outside_run_would_help();
@@ -745,6 +747,29 @@ mod tests {
             !s.manager.has_an_outside_run(&s.popular),
             "no room prune would make: no run taken, and the day stays open"
         );
+    }
+
+    /// #678: a run is let go once people stop running its model, on a computer
+    /// whose card no longer runs models too — which takes no new one.
+    #[tokio::test]
+    async fn a_run_is_let_go_where_the_card_no_longer_runs_models() {
+        let s = scene(true);
+        let days_ago = chrono::Utc::now().timestamp() - 8 * DAY_SECS;
+        s.manager.outside_runs.take(&s.popular, days_ago);
+        s.state
+            .local_capability
+            .store(Some(Arc::new(capability(Some(0), 100_000))));
+        assert!(!s.manager.takes_outside_runs(), "fixture: its card is gone");
+        s.manager.choose_an_outside_run().await;
+        assert!(
+            s.manager.has_an_outside_run(&s.popular),
+            "control: people still run it"
+        );
+        s.manager.outside_runs.take(&s.popular, days_ago);
+        s.people_run(&[&s.quiet]);
+        s.manager.choose_an_outside_run().await;
+        assert!(!s.manager.has_an_outside_run(&s.popular));
+        assert!(!s.manager.has_an_outside_run(&s.quiet), "none taken");
     }
 
     /// A model of the swarm's own worth more takes the run's place, as it

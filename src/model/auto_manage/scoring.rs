@@ -3681,17 +3681,23 @@ mod fetch_what_prune_keeps {
         write_sparse_shards(&state, &mid, indices.iter().copied(), PART);
         state.announces_parts_for_the_swarm_use_gate(indices.len());
         manager.evaluate_and_prune().await;
-        let left = indices
+        let left: Vec<u32> = indices
             .iter()
-            .filter(|&&index| {
+            .copied()
+            .filter(|&index| {
                 crate::model::shard::model_dir(&state.config.node.data_dir, &mid.0)
                     .join(crate::model::shard::shard_filename(index))
                     .exists()
             })
-            .count();
+            .collect();
         assert_eq!(
-            left, PARTS_TO_USE_THE_SWARM,
+            left.len(),
+            PARTS_TO_USE_THE_SWARM,
             "three parts of a model nobody runs: one given back, the rest kept"
+        );
+        assert!(
+            left.contains(&0),
+            "the parts that stay read their side files from part 0 (#677): {left:?}"
         );
     }
 

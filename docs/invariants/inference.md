@@ -2369,7 +2369,9 @@ paths, before the parts: a part counts as held the moment it lands);
 `side_files_asked_for` as a part's download from another computer starts, as a part
 lands and before a load (§ "A model's RoPE frequency factors are applied"); the
 canonical swap (`stage_side_files`); `daemon::manifest::keep_what_part_0_carries`,
-which cuts them out of a part 0 that prune or the owner is about to delete;
+which cuts them out of a part 0 that prune or the owner is about to delete (prune gives a model's part 0 back LAST,
+`prune::room_order`, #677: sent first, it left the last part of a model nobody runs without a head, or cut one for parts
+deleted a moment later);
 `side_files_no_part_reads`, by which prune gives back one nothing reads, an hour
 after its write and never during a download of the model. One fetch a model at a
 time across all of them (`ModelMgmt::side_file_fetches`).
