@@ -306,27 +306,12 @@ async fn tool_compare(
         .unwrap_or(1024)
         .min(DEFAULT_MAX_TOKENS as u64) as u32;
 
-    // Build the Anthropic Messages API request body for each model
-    let mut messages = Vec::new();
-    if let Some(ref sys) = system {
-        messages.push(json!({"role": "system", "content": sys}));
-    }
-    messages.push(json!({"role": "user", "content": prompt}));
-
     // Fire all model requests concurrently using the internal /v1/messages endpoint
-    let client = crate::api::providers::get_provider_client();
-    let port = state.config.node.listen_port;
-    let base = format!("http://127.0.0.1:{port}");
-
-    // Get the auth token for self-requests
-    let api_key = state.shared_state.api_key.clone();
 
     let mut handles = Vec::new();
     for model_id in &models {
         handles.push(spawn_model_call_task(
-            client.clone(),
-            &base,
-            api_key.clone(),
+            state.clone(),
             model_id.clone(),
             prompt.clone(),
             system.clone(),
@@ -457,17 +442,11 @@ async fn tool_research(
     }
 
     // Reuse the compare infrastructure but with research-focused framing
-    let client = crate::api::providers::get_provider_client();
-    let port = state.config.node.listen_port;
-    let base = format!("http://127.0.0.1:{port}");
-    let api_key = state.shared_state.api_key.clone();
 
     let mut handles = Vec::new();
     for model_id in &models {
         handles.push(spawn_model_call_task(
-            client.clone(),
-            &base,
-            api_key.clone(),
+            state.clone(),
             model_id.clone(),
             question.clone(),
             system.clone(),
@@ -539,11 +518,6 @@ async fn tool_batch_prompts(
     if tasks.len() > 20 {
         return invalid_input(id, "Maximum 20 tasks per batch");
     }
-
-    let client = crate::api::providers::get_provider_client();
-    let port = state.config.node.listen_port;
-    let base = format!("http://127.0.0.1:{port}");
-    let api_key = state.shared_state.api_key.clone();
 
     let mut handles = Vec::new();
     for task in &tasks {
@@ -643,9 +617,7 @@ async fn tool_batch_prompts(
 
         let task_id_for_shape = task_id.clone();
         handles.push(spawn_model_call_task(
-            client.clone(),
-            &base,
-            api_key.clone(),
+            state.clone(),
             model_id,
             prompt,
             system,
@@ -861,16 +833,8 @@ async fn tool_delegate(
         }
     };
 
-    // Route through our own /v1/messages endpoint
-    let client = crate::api::providers::get_provider_client();
-    let port = state.config.node.listen_port;
-    let url = format!("http://127.0.0.1:{port}/v1/messages");
-    let api_key = state.shared_state.api_key.clone();
-
     let call = dispatch_model_call(
-        client,
-        &url,
-        &api_key,
+        state,
         &model_id,
         &prompt,
         system.as_deref(),

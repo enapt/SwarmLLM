@@ -31,7 +31,7 @@ Claude Code's experimental **Code Mode** (`CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`
 |---|---|---|---|
 | `model` | string | yes | Model name (local GGUF, network model, or cloud model like `gpt-4o`) |
 | `messages` | array | yes | Chat messages with `role` + `content` |
-| `max_tokens` | integer | yes | Maximum tokens to generate; outside 1–32768 it is refused (400), never clamped. A Claude model has its own limit |
+| `max_tokens` | integer | yes | Maximum tokens to generate; outside 1–32768 it is refused (400), never clamped. A cloud model has its provider's own limit |
 | `system` | string or array | no | System prompt (supports `cache_control` blocks) |
 | `stream` | boolean | no | Enable SSE streaming |
 | `temperature` | float | no | Sampling temperature. Leave it out for a current Claude model, which refuses it |

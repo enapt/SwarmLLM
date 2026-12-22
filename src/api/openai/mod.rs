@@ -210,13 +210,13 @@ fn validate_chat_request(
     // An ABSENT max_tokens is NOT a value to range-check — it means the caller
     // named no budget, and the serving node picks one against the model's real
     // context window. Only a value the caller actually sent is validated here.
-    if let Some(n) = req.max_tokens {
-        if n == 0 || n > super::DEFAULT_MAX_TOKENS {
-            return Err(ApiError(crate::error::SwarmError::Validation(format!(
-                "max_tokens must be 1..={}",
-                super::DEFAULT_MAX_TOKENS
-            ))));
-        }
+    // The upper end is a limit of the models WE run, so it is held where one
+    // of them is chosen (`reject_unsupported_local_options`): a cloud model's
+    // own limit is its provider's to state (#665).
+    if req.max_tokens == Some(0) {
+        return Err(ApiError(crate::error::SwarmError::Validation(
+            "max_tokens must be at least 1".into(),
+        )));
     }
 
     // Say so when an option cannot be honoured, rather than accepting it and
@@ -422,7 +422,7 @@ async fn try_cloud_proxy(
             "serialize request for proxy: {e}"
         )))
     })?;
-    crate::api::providers::try_proxy_openai(state, &body, req.stream).await
+    crate::api::providers::try_proxy_openai(state, body, req.stream).await
 }
 
 /// Options a request may legitimately ask for that a model running on THIS
@@ -448,6 +448,15 @@ pub(super) fn reject_unsupported_local_options(
     req: &ChatCompletionRequest,
 ) -> Option<crate::error::SwarmError> {
     use crate::error::SwarmError::Validation;
+    if req
+        .max_tokens
+        .is_some_and(|n| n > super::DEFAULT_MAX_TOKENS)
+    {
+        return Some(Validation(format!(
+            "max_tokens must be 1..={} for a model that is not a cloud provider's",
+            super::DEFAULT_MAX_TOKENS
+        )));
+    }
     if req.logprobs {
         return Some(Validation(
             "logprobs are not available from a model running on this machine — \
@@ -1576,6 +1585,46 @@ mod tests {
         assert!(forwarded.get("top_p").is_none());
         let here = req.to_sampling_params();
         assert_eq!((here.temperature, here.top_p), (0.7, 0.9));
+        // Nor any other field the caller left out: only what was sent (#665).
+        let keys = |req: &ChatCompletionRequest| {
+            let sent = serde_json::to_value(req).unwrap();
+            let mut keys: Vec<String> = sent.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(keys(&parse("")), ["messages", "model", "stream"]);
+        let chosen = r#","logprobs":true,"presence_penalty":0.5,"stop":"x","max_tokens":9"#;
+        assert_eq!(
+            keys(&parse(chosen)),
+            [
+                "logprobs",
+                "max_tokens",
+                "messages",
+                "model",
+                "presence_penalty",
+                "stop",
+                "stream"
+            ]
+        );
+    }
+
+    /// Our own ceiling on a reply is for the models we run: a cloud model's is
+    /// its provider's to state, so the door lets a larger budget through and
+    /// every local path refuses it (#665). Zero is no budget for anyone.
+    #[test]
+    fn a_reply_budget_over_ours_is_refused_only_by_a_model_run_here() {
+        let none = axum::http::HeaderMap::new();
+        let over = crate::api::DEFAULT_MAX_TOKENS + 1;
+        for field in ["max_tokens", "max_completion_tokens"] {
+            let mut req = chat_json(serde_json::json!({ field: over }));
+            assert!(validate_chat_request(&mut req, &none).is_ok());
+            let err = reject_unsupported_local_options(&req).expect("refused here");
+            assert!(err.to_string().contains("max_tokens"), "{err}");
+            let mut req = chat_json(serde_json::json!({ field: 0 }));
+            assert!(validate_chat_request(&mut req, &none).is_err());
+        }
+        let req = chat_json(serde_json::json!({ "max_tokens": over - 1 }));
+        assert!(reject_unsupported_local_options(&req).is_none());
     }
 
     /// A LoRA adapter id is a plain name — it names a file under the adapter

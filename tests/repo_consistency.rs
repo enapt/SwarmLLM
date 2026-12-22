@@ -9776,7 +9776,8 @@ fn every_cloud_path_asks_whether_the_model_is_kept_here() {
         "try_get_claude_subscription(",
         "try_proxy_openai(",
         "proxy_to_anthropic(",
-        "resolve_provider(",
+        "cloud_route(",
+        "claude_provider(",
         "provider_model_map",
     ];
     let entry_points = [
@@ -9829,7 +9830,10 @@ fn every_cloud_path_asks_whether_the_model_is_kept_here() {
             continue;
         };
         for (line, text) in statements(&src) {
-            if text.contains("resolve_provider(") {
+            if ["cloud_route(", "claude_provider(", "resolve_provider("]
+                .iter()
+                .any(|call| text.contains(call))
+            {
                 strangers.push(format!("{rel}:{line}: {}", text.trim()));
             }
         }

@@ -441,13 +441,13 @@ pub(crate) fn first_builtin_tool(tools: &[ToolDef]) -> Option<&'static str> {
 /// `POST /v1/responses`.
 ///
 /// Routing order:
-/// 1. Cloud proxy: if the model resolves to an OpenAI-compatible provider,
-///    proxy the request body verbatim to the upstream `/responses`
-///    endpoint. Built-in tools, streaming, background, reasoning effort,
-///    text.verbosity, include[], previous_response_id, and any future
+/// 1. Cloud proxy: a Claude model goes through the Anthropic bridge; if the
+///    model resolves to an OpenAI-compatible provider, proxy the request body
+///    to the upstream `/responses` endpoint, only the model's name changed to
+///    the provider's own. Built-in tools, streaming, background, reasoning
+///    effort, text.verbosity, include[], previous_response_id, and any future
 ///    field all round-trip via `#[serde(flatten)] extras` and the upstream
-///    handles them. Anthropic / subprocess providers return a clear 400
-///    pointing the caller at `/v1/messages`.
+///    handles them.
 /// 2. Local inference: built-in-tool gate, M6/M8/M9 stubs, then translate
 ///    to Chat Completions and run the local model.
 pub async fn create_response(
@@ -469,7 +469,24 @@ pub async fn create_response(
     // requests_made=2 after a single call). The cloud-proxy branches below
     // return before reaching that handler and are counted at their own exit.
 
-    // ---- 1a. Cloud proxy passthrough (M5 / V3). ----
+    // ---- 1a. Anthropic-translated passthrough (V3). ----
+    // When the model resolves to an Anthropic provider (or the
+    // claude-subscription subprocess), translate the Responses request
+    // to an Anthropic Messages request, forward, and translate back.
+    // `try_proxy_anthropic_responses` returns Ok(None) when the model
+    // isn't Anthropic, letting us fall through. Asked first: another
+    // provider's list may name a Claude model too (`providers::cloud_route`).
+    if let Some(response) =
+        anthropic_bridge::try_proxy_anthropic_responses(&state, &headers, &req, keep).await?
+    {
+        // Counted here rather than at the top: this branch returns without ever
+        // reaching `chat_completions`, which is where a local request is
+        // counted. Counting at the top instead double-counts every local one.
+        crate::api::increment_requests_made(&state.shared_state);
+        return Ok(response);
+    }
+
+    // ---- 1b. Cloud proxy passthrough (M5 / V3). ----
     // Serialize the request struct back to JSON so flatten-extras and any
     // unmodeled OpenAI knobs reach the upstream verbatim.
     let body_value = serde_json::to_value(&req).map_err(|e| {
@@ -480,23 +497,7 @@ pub async fn create_response(
     })?;
     let stream = req.stream.unwrap_or(false);
     if let Some(response) =
-        crate::api::providers::try_proxy_openai_responses(&state, &body_value, stream, keep).await?
-    {
-        // Counted here rather than at the top: this branch returns without ever
-        // reaching `chat_completions`, which is where a local request is
-        // counted. Counting at the top instead double-counts every local one.
-        crate::api::increment_requests_made(&state.shared_state);
-        return Ok(response);
-    }
-
-    // ---- 1b. Anthropic-translated passthrough (V3). ----
-    // When the model resolves to an Anthropic provider (or the
-    // claude-subscription subprocess), translate the Responses request
-    // to an Anthropic Messages request, forward, and translate back.
-    // `try_proxy_anthropic_responses` returns Ok(None) when the model
-    // isn't Anthropic, letting us fall through to local inference.
-    if let Some(response) =
-        anthropic_bridge::try_proxy_anthropic_responses(&state, &headers, &req, keep).await?
+        crate::api::providers::try_proxy_openai_responses(&state, body_value, stream, keep).await?
     {
         // Same reasoning as the branch above: returns without reaching
         // `chat_completions`.

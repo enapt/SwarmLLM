@@ -857,37 +857,26 @@ pub async fn provider_model_status(
     State(state): State<AppState>,
     JsonBody(body): JsonBody<ModelStatusRequest>,
 ) -> Json<serde_json::Value> {
-    let config = state.shared_state.metrics.providers_config.read().await;
-    let models: Vec<String> = body.models.into_iter().take(20).collect();
-
-    // Resolve provider for each model
-    let mut probes: Vec<(String, String, String)> = Vec::new(); // (model_id, base_url, api_key)
-    for model_id in &models {
-        if let Some(p) = crate::api::providers::resolve_provider(model_id, &config) {
-            if !p.is_anthropic {
-                probes.push((model_id.clone(), p.base_url.clone(), p.api_key.clone()));
-            }
-        } else if let Some(entry) = state
-            .shared_state
-            .metrics
-            .provider_model_map
-            .get(model_id.as_str())
-        {
-            let pname = entry.value().clone();
-            if let Some(p) = crate::api::providers::resolve_by_name(&pname, &config) {
-                if !p.is_anthropic {
-                    probes.push((model_id.clone(), p.base_url.clone(), p.api_key.clone()));
-                }
-            }
+    // Each model by the route its request would take.
+    let mut probes = Vec::new();
+    for model_id in body.models.into_iter().take(20) {
+        if let Some(route) = crate::api::providers::cloud_route(&state, &model_id).await {
+            probes.push((model_id, route));
         }
     }
-    drop(config);
 
     let client = HEALTH_CLIENT.clone();
 
-    let futures = probes.into_iter().map(|(model_id, base_url, api_key)| {
+    let futures = probes.into_iter().map(|(model_id, route)| {
         let client = client.clone();
         async move {
+            let crate::api::providers::CloudRoute {
+                provider:
+                    crate::api::providers::ProviderInfo {
+                        base_url, api_key, ..
+                    },
+                model: upstream_model,
+            } = route;
             // SEC: Validate provider URL to prevent SSRF via custom providers
             if let Err(e) = super::providers::validate_provider_url(&base_url).await {
                 return serde_json::json!({
@@ -923,7 +912,7 @@ pub async fn provider_model_status(
             // Probe via GET /models/{id} — O(1) cost, no rate-limit hit, works for
             // all model types (DALL-E, Whisper, embeddings too). Measures real network
             // latency to the provider's API.
-            let url = format!("{}/models/{}", base_url, model_id);
+            let url = format!("{}/models/{}", base_url, upstream_model);
             let start = std::time::Instant::now();
             let result = client
                 .get(&url)

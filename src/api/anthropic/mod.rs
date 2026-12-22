@@ -28,7 +28,7 @@ use types::{AnthropicContent, ContentBlock, MessagesRequest};
 /// Hard cap on `max_tokens`. Matches the local sampling-params clamp ceiling
 /// (`build_sampling_params` clamps to DEFAULT_MAX_TOKENS=32768). Anything
 /// larger is a clean 400 for a model run here instead of a silent clamp; a
-/// Claude model's own limit is Anthropic's to state (`options_held_here`).
+/// cloud model's own limit is its provider's to state (`budget_held_here`).
 const MAX_TOKENS_HARD_CAP: u32 = 32768;
 
 /// Largest error body this layer will buffer before giving up and passing the
@@ -210,12 +210,10 @@ fn options_held_here(req: &MessagesRequest) -> Result<(), crate::error::SwarmErr
         1.0,
     )
     .map_err(|e| e.0)?;
-    // The cap the local sampling clamp uses (`build_sampling_params`), as a
-    // clean 400 instead of a silent clamp.
-    if req.max_tokens == 0 || req.max_tokens > MAX_TOKENS_HARD_CAP {
-        return Err(crate::error::SwarmError::Validation(format!(
-            "max_tokens must be 1..={MAX_TOKENS_HARD_CAP}"
-        )));
+    if req.max_tokens == 0 {
+        return Err(crate::error::SwarmError::Validation(
+            "max_tokens must be at least 1".into(),
+        ));
     }
     // Anthropic has no presence/frequency penalties or top_logprobs, so only
     // top_p applies.
@@ -236,6 +234,19 @@ fn options_held_here(req: &MessagesRequest) -> Result<(), crate::error::SwarmErr
         .map_err(|e| e.0)?;
     }
     validate_anthropic_options(req)
+}
+
+/// The largest reply a model run on this computer or the swarm writes: the cap
+/// the sampling clamp uses (`build_sampling_params`), as a clean 400 instead of
+/// a silent clamp. No cloud provider's model is held to it (#665).
+fn budget_held_here(req: &MessagesRequest) -> Result<(), crate::error::SwarmError> {
+    if req.max_tokens > MAX_TOKENS_HARD_CAP {
+        return Err(crate::error::SwarmError::Validation(format!(
+            "max_tokens must be 1..={MAX_TOKENS_HARD_CAP} for a model that is not a cloud \
+             provider's"
+        )));
+    }
+    Ok(())
 }
 
 /// POST /v1/messages — Anthropic Messages API endpoint.
@@ -272,12 +283,13 @@ pub async fn messages(
     // What this computer's own limits refuse. For a Claude model they are only
     // asked where a path that would run it HERE begins (with `converted`): its
     // limits are Anthropic's to state, and ours refused Claude Code's 64,000
-    // and 128,000 reply budgets (2026-12-22).
+    // and 128,000 reply budgets (2026-12-22). The reply budget alone is held
+    // that way for every model: which provider's it is, is not known yet.
     let upstream_model = route_model(&req.model).0;
     let for_claude = names_a_claude_model(&req.model);
     let held = match options_held_here(&req) {
         Err(e) if !for_claude => return Err(ApiError(e)),
-        held => held,
+        held => held.and_then(|()| budget_held_here(&req)),
     };
 
     // SEC: Cap individual message content size and total prompt size
@@ -579,26 +591,13 @@ pub async fn messages(
     }
 
     // Non-Claude models → translate Anthropic format to OpenAI and proxy through cloud providers
-    {
-        let config = state.shared_state.metrics.providers_config.read().await;
-        if let Some(provider) = providers::resolve_provider(&req.model, &config) {
-            let provider_name = provider.name.clone();
-            let provider_url = provider.base_url.clone();
-            let provider_key = provider.api_key.clone();
-            drop(config);
-            tracing::info!(
-                model = %upstream_model,
-                provider = %provider_name,
-                "DIAG: anthropic→openai translation proxy to cloud provider"
-            );
-            return handlers::anthropic_to_openai_proxy(
-                &req,
-                upstream_model,
-                &provider_url,
-                &provider_key,
-            )
-            .await;
-        }
+    if let Some(route) = providers::cloud_route(&state, &req.model).await {
+        tracing::info!(
+            model = %route.model,
+            provider = %route.provider.name,
+            "DIAG: anthropic→openai translation proxy to cloud provider"
+        );
+        return handlers::anthropic_to_openai_proxy(&req, &route).await;
     }
 
     // Nothing local and no cloud provider matched.
@@ -1425,7 +1424,7 @@ mod tests {
         assert!(body.get("temperature").is_none());
 
         // The same conversation is refused, not half-read, by a model here.
-        assert!(options_held_here(&req).is_err(), "128,000 is over our cap");
+        assert!(budget_held_here(&req).is_err(), "128,000 is over our cap");
         let err = to_internal_messages(&req).expect_err("a block nobody here reads");
         assert!(err.to_string().contains("choose a Claude model"), "{err}");
         // A malformed body is told which field is wrong.

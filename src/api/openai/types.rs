@@ -31,15 +31,23 @@ pub struct ChatCompletionRequest {
     /// constant against the model's window is what refused every non-empty
     /// prompt on every 2048-context model (report #001). The resolution happens
     /// on the serving node, which is the only place the real window is known.
-    #[serde(default, alias = "max_completion_tokens")]
+    ///
+    /// Not serialized when unset, like every field below that a provider would
+    /// read as the caller's choice (#665): OpenAI's reasoning models refuse a
+    /// penalty or `logprobs` by name, whatever its value.
+    #[serde(
+        default,
+        alias = "max_completion_tokens",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_tokens: Option<u32>,
     #[serde(default)]
     pub stream: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop: Option<StopSequence>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_unset")]
     pub frequency_penalty: f32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_unset")]
     pub presence_penalty: f32,
     /// Tool definitions for function calling (OpenAI-compatible).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -48,7 +56,7 @@ pub struct ChatCompletionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<serde_json::Value>,
     /// Whether to return log probabilities for output tokens.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_unset")]
     pub logprobs: bool,
     /// Number of top log probabilities to return per token (0-20). Requires logprobs=true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -126,6 +134,12 @@ pub struct ChatCompletionRequest {
     /// anything unknown to our struct.
     #[serde(flatten)]
     pub extras: std::collections::HashMap<String, serde_json::Value>,
+}
+
+/// A field at the value it has when a caller leaves it out, so sending it on
+/// would say something the caller did not.
+fn is_unset<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 /// Cache control hints for prefix caching (Anthropic-compatible).

@@ -135,7 +135,10 @@ pub struct ProviderInfo {
 /// Supports two routing modes:
 /// 1. Model prefix: `claude-*` → Anthropic, `gpt-*` → OpenAI, `deepseek-*` → DeepSeek, etc.
 /// 2. Explicit syntax: `provider:model` (e.g. `openai:gpt-4o`)
-pub fn resolve_provider(model: &str, config: &ProvidersConfig) -> Option<ProviderInfo> {
+///
+/// Private: a request asks [`cloud_route`] or [`claude_provider`], which also
+/// know the providers' own lists and what the model is called there.
+fn resolve_provider(model: &str, config: &ProvidersConfig) -> Option<ProviderInfo> {
     let result = resolve_provider_inner(model, config);
     tracing::debug!(
         model_id = model,
@@ -243,7 +246,7 @@ fn make_provider(name: &str, entry: &ProviderEntry, is_anthropic: bool) -> Optio
     })
 }
 
-pub fn resolve_by_name(name: &str, config: &ProvidersConfig) -> Option<ProviderInfo> {
+fn resolve_by_name(name: &str, config: &ProvidersConfig) -> Option<ProviderInfo> {
     match name {
         "anthropic" => config
             .anthropic
@@ -490,76 +493,129 @@ fn cloud_refusal(
     }
 }
 
+/// Where a model name goes among the providers that speak OpenAI's API, and
+/// what the model is called there: the ONE answer `/v1/chat/completions`,
+/// `/v1/responses`, `/v1/messages` and the provider health check route by.
+/// Each had its own until 2026-12-22 (#665), so `/v1/messages` could not reach
+/// a model known only from its provider's list and `/v1/responses` sent the
+/// provider our `openai:` prefix.
+pub(crate) struct CloudRoute {
+    pub provider: ProviderInfo,
+    /// The provider's own name for the model. Only a prefix that CHOSE the
+    /// provider comes off: `llama3:8b` or `x/y:free` out of a provider's list
+    /// is a name with a colon of its own.
+    pub model: String,
+}
+
+/// [`CloudRoute`] for `model`, or `None` where no provider that speaks
+/// OpenAI's API is configured for it (Claude's go to Anthropic).
+pub(crate) async fn cloud_route(state: &AppState, model: &str) -> Option<CloudRoute> {
+    let metrics = &state.shared_state.metrics;
+    let config = metrics.providers_config.read().await;
+    cloud_route_in(model, &config, &metrics.provider_model_map)
+}
+
+fn cloud_route_in(
+    model: &str,
+    config: &ProvidersConfig,
+    listed: &dashmap::DashMap<String, String>,
+) -> Option<CloudRoute> {
+    let by_name = resolve_provider(model, config)
+        .filter(|p| !p.is_anthropic)
+        .map(|p| (p, crate::api::strip_provider_prefix(model)));
+    let (provider, name) = by_name.or_else(|| {
+        // A provider's own model list (`list_provider_models`) names it.
+        let provider = listed.get(model).map(|e| e.value().clone())?;
+        let provider = resolve_by_name(&provider, config).filter(|p| !p.is_anthropic)?;
+        Some((provider, model))
+    })?;
+    Some(CloudRoute {
+        model: name.to_string(),
+        provider,
+    })
+}
+
+/// Who answers a Claude model asked for by `model`: Anthropic's API or the
+/// owner's subscription. `None` for any other model, and with neither set up.
+pub(crate) fn claude_provider(model: &str, config: &ProvidersConfig) -> Option<ProviderInfo> {
+    resolve_provider(model, config).filter(|p| p.is_anthropic)
+}
+
+/// Whether `model` would be answered by a cloud provider: one is configured
+/// for the name, or it is a Claude model, and no computer here or in the swarm
+/// has such a model. A setting of OURS is for the models we run; a provider's
+/// model is left to its provider's own (#664, #665).
+pub(crate) async fn names_a_cloud_model(state: &AppState, model: &str) -> bool {
+    let of_the_swarm = state
+        .shared_state
+        .model_registry
+        .get_manifest(&crate::types::ModelId(model.to_string()))
+        .is_some();
+    !of_the_swarm
+        && (crate::api::anthropic::names_a_claude_model(model)
+            || cloud_route(state, model).await.is_some())
+}
+
+impl CloudRoute {
+    /// `body` with the model named as the provider names it.
+    fn named(&self, mut body: serde_json::Value) -> serde_json::Value {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("model".into(), self.model.clone().into());
+        }
+        body
+    }
+
+    /// A chat-completions `body` as this provider reads it: the model by its
+    /// own name, and the reply budget under the field it takes. OpenAI's
+    /// reasoning models refuse `max_tokens` ("Use 'max_completion_tokens'
+    /// instead") and all its chat models take the newer field; the other
+    /// providers read `max_tokens`. Decided by provider, never by a table of
+    /// models: LiteLLM's went stale with each new one (its issue 33171).
+    pub(crate) fn chat_body(&self, body: serde_json::Value) -> serde_json::Value {
+        let mut body = self.named(body);
+        let is_openai = self.provider.name == "openai"
+            || self.provider.base_url.starts_with("https://api.openai.com");
+        if let Some(obj) = body.as_object_mut().filter(|_| is_openai) {
+            if let Some(budget) = obj.remove("max_tokens") {
+                obj.insert("max_completion_tokens".into(), budget);
+            }
+        }
+        body
+    }
+}
+
 /// Proxy an OpenAI-compatible chat completion request to a cloud provider.
 /// Called from openai.rs as a fallback when no local model matches.
 pub async fn try_proxy_openai(
     state: &AppState,
-    body: &serde_json::Value,
+    body: serde_json::Value,
     stream: bool,
 ) -> Result<Option<axum::response::Response>, ApiError> {
     let model = body
         .get("model")
         .and_then(|v| v.as_str())
         .unwrap_or_default();
-
-    let config = state.shared_state.metrics.providers_config.read().await;
-    let provider = match resolve_provider(model, &config) {
-        Some(p) if !p.is_anthropic => p,
-        _ => {
-            // Fallback: check provider_model_map (populated by list_provider_models).
-            // The name is cloned out: the proxied request below runs for as long
-            // as the provider takes to answer, and a `Ref` held across it blocks
-            // the catalog refresh's writes to that shard (clippy.toml).
-            let mapped = state
-                .shared_state
-                .metrics
-                .provider_model_map
-                .get(model)
-                .map(|e| e.value().clone());
-            if let Some(provider_name) = mapped {
-                match resolve_by_name(&provider_name, &config) {
-                    Some(p) if !p.is_anthropic => {
-                        drop(config);
-                        tracing::info!(
-                            provider = %p.name,
-                            model = %model,
-                            "Proxying OpenAI-compatible request to cloud provider (model map fallback)"
-                        );
-                        let response =
-                            proxy_openai_compatible(&p.base_url, &p.api_key, body, stream).await?;
-                        return Ok(Some(response));
-                    }
-                    _ => return Ok(None),
-                }
-            }
-            return Ok(None);
-        }
+    let Some(route) = cloud_route(state, model).await else {
+        return Ok(None);
     };
-    drop(config);
-
     tracing::info!(
-        provider = %provider.name,
+        provider = %route.provider.name,
         model = %model,
         "Proxying OpenAI-compatible request to cloud provider"
     );
-
-    // `provider:model` selects the provider HERE; the provider itself has never
-    // heard of the prefix, so it must not travel upstream. DeepSeek rejects
-    // `deepseek:deepseek-v4-flash` with "the supported API model names are
-    // deepseek-v4-pro or deepseek-v4-flash" (external report 2026-07-26).
-    // The Anthropic surface already stripped it via `strip_provider_prefix`;
-    // this one forwarded the body verbatim.
-    let body = strip_prefix_in_body(body);
-
+    let ProviderInfo {
+        base_url, api_key, ..
+    } = &route.provider;
     let response =
-        proxy_openai_compatible(&provider.base_url, &provider.api_key, &body, stream).await?;
+        proxy_openai_compatible(base_url, api_key, &route.chat_body(body), stream).await?;
     Ok(Some(response))
 }
 
 /// Return `body` with any `provider:` prefix removed from its `model` field.
 ///
-/// **Applied at every send boundary, not by callers.** `provider:model` selects
-/// the provider locally; the provider has never heard of the prefix and rejects
+/// **Applied at Anthropic's send boundaries, not by callers** (the providers
+/// that speak OpenAI's API: [`CloudRoute`]). `provider:model` selects the
+/// provider locally; the provider has never heard of the prefix and rejects
 /// it. Doing this in the handlers instead meant each new proxy path had to
 /// remember — and the Anthropic surface did not, so `/v1/messages` shipped the
 /// prefix upstream for a release after the OpenAI path was fixed. Stripping
@@ -689,14 +745,13 @@ fn is_private_ip(ip: std::net::IpAddr) -> bool {
 /// Returns:
 /// - `Ok(Some(response))` when an OpenAI-compatible provider matched and
 ///   the request was proxied (provider's response, including non-2xx).
-/// - `Err(_)` when an Anthropic / subprocess provider matched (those don't
-///   speak the OpenAI Responses API — caller should surface the message
-///   instead of falling through), or when the upstream request errored.
-/// - `Ok(None)` when no cloud provider matches the model — caller should
-///   continue with local inference.
+/// - `Err(_)` when the upstream request errored.
+/// - `Ok(None)` when no provider that speaks OpenAI's API matches the model —
+///   caller should continue with local inference. Claude's models do not come
+///   here: the caller asks the Anthropic bridge first.
 pub async fn try_proxy_openai_responses(
     state: &AppState,
-    body: &serde_json::Value,
+    body: serde_json::Value,
     stream: bool,
     asked: crate::types::KeepAsked,
 ) -> Result<Option<axum::response::Response>, ApiError> {
@@ -710,37 +765,20 @@ pub async fn try_proxy_openai_responses(
         return Ok(None);
     }
 
-    let config = state.shared_state.metrics.providers_config.read().await;
-    let provider = match resolve_provider(model, &config).or_else(|| {
-        // Same model_map fallback try_proxy_openai uses.
-        state
-            .shared_state
-            .metrics
-            .provider_model_map
-            .get(model)
-            .and_then(|e| resolve_by_name(&e.value().clone(), &config))
-    }) {
-        Some(p) => p,
-        None => return Ok(None),
-    };
-    drop(config);
-
-    if provider.is_subprocess || provider.is_anthropic {
-        // V3 (responses_api_v2): Anthropic providers used to 400 here
-        // ("use /v1/messages"). The caller now tries the Anthropic
-        // Responses bridge next — we signal "not mine" instead of
-        // erroring so the fallthrough path can translate.
+    let Some(route) = cloud_route(state, model).await else {
         return Ok(None);
-    }
+    };
 
     tracing::info!(
-        provider = %provider.name,
+        provider = %route.provider.name,
         model = %model,
         "Proxying /v1/responses request to cloud provider"
     );
 
-    let response =
-        proxy_openai_responses(&provider.base_url, &provider.api_key, body, stream).await?;
+    let ProviderInfo {
+        base_url, api_key, ..
+    } = &route.provider;
+    let response = proxy_openai_responses(base_url, api_key, &route.named(body), stream).await?;
     Ok(Some(response))
 }
 
@@ -1375,6 +1413,76 @@ mod tests {
             let out = strip_prefix_in_body(&body);
             assert_eq!(out["model"], want, "input {sent:?}");
         }
+    }
+
+    /// **Every surface asks one route which provider a model goes to, and what
+    /// it is called there** (#665): a prefix that chose the provider comes
+    /// off, a colon in a listed model's own name stays, and Claude's models
+    /// are never on it.
+    #[test]
+    fn a_cloud_model_is_routed_and_named_as_its_provider_knows_it() {
+        let key = || ProviderEntry {
+            api_key: "k".into(),
+            default_model: None,
+        };
+        let config = ProvidersConfig {
+            openai: Some(key()),
+            cerebras: Some(key()),
+            anthropic: Some(key()),
+            custom: vec![CustomProvider {
+                name: "home".into(),
+                base_url: "https://api.openai.com/v1".into(),
+                api_key: "k".into(),
+                default_model: None,
+            }],
+            ..Default::default()
+        };
+        let listed = dashmap::DashMap::new();
+        for (model, provider) in [
+            ("llama3.1-8b", "cerebras"),
+            ("qwen3:8b", "cerebras"),
+            ("claude-opus-5-6", "anthropic"),
+            ("gone", "groq"),
+        ] {
+            listed.insert(model.to_string(), provider.to_string());
+        }
+        let route = |model: &str| {
+            cloud_route_in(model, &config, &listed).map(|r| (r.provider.name, r.model))
+        };
+        let to = |provider: &str, model: &str| Some((provider.to_string(), model.to_string()));
+        assert_eq!(route("gpt-5"), to("openai", "gpt-5"));
+        assert_eq!(route("openai:gpt-5"), to("openai", "gpt-5"));
+        assert_eq!(route("llama3.1-8b"), to("cerebras", "llama3.1-8b"));
+        assert_eq!(route("qwen3:8b"), to("cerebras", "qwen3:8b"));
+        for nowhere in [
+            "claude-opus-5-6",
+            "anthropic:claude-opus-5-6",
+            "gone",
+            "tinyllama",
+        ] {
+            assert_eq!(route(nowhere), None, "{nowhere}");
+        }
+
+        // The budget under the field the provider takes, whoever set it up.
+        let sent = serde_json::json!({ "model": "x:m", "max_tokens": 7, "messages": [] });
+        let body = |model: &str| {
+            cloud_route_in(model, &config, &listed)
+                .unwrap()
+                .chat_body(sent.clone())
+        };
+        for openai in ["openai:m", "home:m"] {
+            let body = body(openai);
+            assert_eq!(body["model"], "m");
+            assert_eq!(body["max_completion_tokens"], 7, "{openai}");
+            assert!(body.get("max_tokens").is_none(), "{openai}");
+        }
+        assert_eq!(body("cerebras:m")["max_tokens"], 7);
+        assert!(body("cerebras:m").get("max_completion_tokens").is_none());
+        // A budget nobody named is not made up.
+        let unset = cloud_route_in("gpt-5", &config, &listed)
+            .unwrap()
+            .chat_body(serde_json::json!({ "model": "gpt-5" }));
+        assert_eq!(unset, serde_json::json!({ "model": "gpt-5" }));
     }
 
     /// A bare name is passed through untouched and without cloning.

@@ -30,7 +30,7 @@ use serde_json::{json, Value};
 
 use super::store;
 use super::types::*;
-use crate::api::providers::{proxy_to_anthropic, resolve_provider};
+use crate::api::providers::{claude_provider, proxy_to_anthropic};
 use crate::api::server::AppState;
 use crate::error::{ApiError, SwarmError};
 
@@ -716,9 +716,8 @@ pub async fn try_proxy_anthropic_responses(
     }
 
     let config = state.shared_state.metrics.providers_config.read().await;
-    let provider = match resolve_provider(&req.model, &config) {
-        Some(p) if p.is_anthropic || p.is_subprocess => p,
-        _ => return Ok(None),
+    let Some(provider) = claude_provider(&req.model, &config) else {
+        return Ok(None);
     };
     // Snapshot the subscription config for subprocess routing before we
     // drop the read lock.

@@ -3021,6 +3021,27 @@ behaviour and the bodies we sent were read from the code, not observed on the wi
 EXPLICIT temperature to a Claude model still travels, so the caller reads Anthropic's own refusal instead of having a
 setting dropped. The Claude subscription path runs the CLI and takes no sampling, so none of this showed there.
 
+**The other providers, the same day (#665).** Read in the code against the providers' documentation; no key was at hand,
+so no refusal was seen live.
+
+- `max_completion_tokens`, the field OpenAI's current libraries send, was read into `max_tokens` and sent on under that
+  name, which OpenAI's reasoning models refuse ("Use 'max_completion_tokens' instead"). `/v1/messages`, so also Compare
+  and the MCP fan-out tools, sent every provider `max_tokens`. An unset budget, stop list, penalty and `logprobs` went as
+  `null`, `0.0` and `false`.
+- Compare and the MCP fan-out tools sent a temperature of 0.7 nobody chose; those models take only the default.
+- A reply budget over 32,768 was refused before anyone asked whose model it was.
+- **Three surfaces resolved the provider three ways.** `/v1/messages` never asked the providers' own model lists, so a
+  model known only from one (Cerebras's `llama3.1-8b`) was "not available" in Compare; `/v1/responses` sent the provider
+  our `openai:` prefix. `providers::cloud_route` is the one answer now, and `resolve_provider` is private.
+
+**What a change must keep.** Only a prefix that CHOSE the provider comes off: `qwen3:8b` out of a provider's list is a
+name with a colon of its own. The budget's field is decided by provider, never by a table of models: LiteLLM keeps one
+and it goes stale with each new model (its issue 33171); OpenRouter omits what the caller left out, as we do. A model the
+swarm has a manifest for still gets our temperature even where a cloud provider ends up answering: it is an open model,
+and its providers take one. The 1,024-token budget of Compare and the MCP tools stays: it is shown or documented, it
+bounds what a comparison costs, and an answer it leaves empty is reported as empty. The guard
+`every_cloud_path_asks_whether_the_model_is_kept_here` knows both route functions by name.
+
 ## Single-source-of-truth helpers — API surfaces, errors and streaming
 
 Each names the ONE place a decision is made. A second implementation of any of

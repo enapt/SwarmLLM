@@ -61,7 +61,7 @@ No default system prompt, ever — HF's `apply_chat_template`, llama.cpp, vLLM a
 
 ## Chat templates render on minijinja, and its settings are part of the contract
 
-`minijinja` + `minijinja-contrib` `pycompat`, never a hand-rolled subset. Keep `trim_blocks`, `lstrip_blocks`, `keep_trailing_newline`, the `pycompat` callback and every Jinja feature jinja2 has (`macros` — Qwen 3.5's template did not PARSE without it, #798); `raise_exception` fails the render, a bad `strftime_now` does not. Where minijinja answers a test differently from jinja2, ours answers as jinja2 does, in the one environment (`is iterable`: `none` is not — Granite 4's template failed whole on it, 2026-11-02), each pinned by a test. A template is untrusted input AND a program: output, instructions and source are bounded.
+`minijinja` + `minijinja-contrib` `pycompat`, never a hand-rolled subset. Keep `trim_blocks`, `lstrip_blocks`, `keep_trailing_newline`, the `pycompat` callback and every Jinja feature jinja2 has (`macros` — Qwen 3.5's template did not PARSE without it, #798); `raise_exception` fails the render, a bad `strftime_now` does not. Where minijinja answers a test differently from jinja2, ours answers as jinja2 does, in the one environment (`is iterable`: `none` is not), each pinned by a test. A template is untrusted input AND a program: output, instructions and source are bounded.
 
 → `docs/invariants/api-surfaces.md` § "Chat templates render on minijinja, not on a subset of our own"
 
@@ -115,7 +115,7 @@ Anything that removes a shard file or model MUST first check `active_pipelines` 
 
 ## A reply says which computers served it, in every form (#251 (3))
 
-**`TraceSnapshot::route_summary`** is the one reading, for the `x-swarm-*` headers (not streamed) AND `swarmllm.route` in the body: a streamed chat reply's FINISH chunk (`StreamEvent::Finish`, route REQUIRED), Anthropic's `message_delta` (`send_sse_epilogue_with_stop`'s REQUIRED `route`), both non-streamed bodies, the Responses object (copied from the chat reply, `reply_extras_from_chat`), MCP `_meta["com.swarmllm/route"]` / each fan-out result's `route`. A stream reads it when it FINISHES, from the trace the router attached to its sender (`StreamingTokenRx::route`); the local fast path bypasses the router and records its own BEFORE generating (`mark_served_here`, inside `spawn_split_stream`; .243's streamed local replies said `segments: 0`, #306) — never by holding headers until planning (the dashboard's queued/planning status rides the open stream), never as a chunk of its own (`choices: []` breaks clients). **A re-planned request names every computer it reached** (#302): the trace keeps the union of every route it was given (`mark_assembled`, and `RequestTrace::retake` for a takeover, installed only by `PipelineExecutor::install_takeover`; each standby tried, before it is sent anything, by `note_request_reached`) as `attempts` / `all_nodes` / `all_peers` beside the final route — a new way to move a request onto another computer records it the same way.
+**`TraceSnapshot::route_summary`** is the one reading, for the `x-swarm-*` headers (not streamed) AND `swarmllm.route` in the body: a streamed chat reply's FINISH chunk (`StreamEvent::Finish`, route REQUIRED), Anthropic's `message_delta` (`send_sse_epilogue_with_stop`'s REQUIRED `route`), both non-streamed bodies, the Responses object (copied from the chat reply, `reply_extras_from_chat`), MCP `_meta["com.swarmllm/route"]` / each fan-out result's `route`. A stream reads it when it FINISHES, from the trace the router attached to its sender (`StreamingTokenRx::route`); the local fast path bypasses the router and records its own BEFORE generating (`mark_served_here`, inside `spawn_split_stream`, #306) — never by holding headers until planning (the dashboard's queued/planning status rides the open stream), never as a chunk of its own (`choices: []` breaks clients). **A re-planned request names every computer it reached** (#302): the trace keeps the union of every route it was given (`mark_assembled`, and `RequestTrace::retake` for a takeover, installed only by `PipelineExecutor::install_takeover`; each standby tried, before it is sent anything, by `note_request_reached`) as `attempts` / `all_nodes` / `all_peers` beside the final route — a new way to move a request onto another computer records it the same way.
 
 → `docs/invariants/api-surfaces.md` § "A reply says which computers served it, in every form it can take"
 
@@ -145,7 +145,7 @@ Anything that removes a shard file or model MUST first check `active_pipelines` 
 
 ## A provider is sent what the caller sent, never our defaults (2026-12-22)
 
-A Claude model gets the caller's own JSON (**`anthropic::proxy::AsSent`** + `body_for_anthropic`), never a body rebuilt from our types; `options_held_here` limits only what runs here. An unset `temperature` / `top_p` stays `None` until `to_sampling_params`. Responses effort goes through `insert_effort`, a stop reason through `status_of`.
+A Claude model gets the caller's own JSON (**`anthropic::proxy::AsSent`** + `body_for_anthropic`), never a body rebuilt from our types; `options_held_here` limits only what runs here. An unset field is not serialized; our defaults and our reply ceiling are applied where a model here is chosen, never to a `names_a_cloud_model` (#665). Another provider and its name for the model: **`providers::cloud_route`**, on every surface; `CloudRoute::chat_body` names the budget as it reads it. Responses effort goes through `insert_effort`, a stop reason through `status_of`.
 
 → `docs/invariants/api-surfaces.md` § "A provider is sent what the caller sent"
 
@@ -205,12 +205,10 @@ A second implementation of any of these is this codebase's most-repeated defect 
 - **`api::openai::max_model_len_for`** — a model's context on `/v1/models`: declared, capped by what its reachable holders serve (`context_reachable_holders_serve` over `scheduler::served_context`: per part the best holder, over parts the least; 2026-12-11, #590), lowered to what this node holds (`ModelProcessPool::context_fits`) only while no connected holder in scope could take part (`context_served_here`, #252 (1)); never raised. → § "A model's context on `/v1/models` is what this node holds".
 - **`inference::trace::TraceSnapshot::route_summary`** — which computers served a request, in every reply form (headers, `swarmllm.route`, MCP `_meta`).
 - **`api::mcp::dispatch::spawn_model_call_task`** — whether a fan-out call **answered**, and its route.
-- **`inference::model_worker::resolve_max_new_tokens`** — a reply's token budget.
 - **`crate::error::reclassify_flattened_error`** — an error's CLASS after a boundary.
 - **`crate::error::classify_error`** — `(StatusCode, message, error type)`.
 - **`crate::error::failure_log_level` + `log_failure!`** — log loudness.
 - **`crate::error::error_hint_with_key`** — the hint as `(key, english)`.
-- **`AnthropicSseEvent::Error`** — the ONLY Anthropic streaming failure.
 - **`responses::types::raw_tool_kind_or_unknown`**, **`cli::bail_if_no_api_key`**, **`cli::exit_daemon_unreachable`** — error wording (evidence: `invariants/network.md` § "Centralised Wire-Format Helpers").
 
 → `docs/invariants/api-surfaces.md` § "Single-source-of-truth helpers — API surfaces, errors and streaming"

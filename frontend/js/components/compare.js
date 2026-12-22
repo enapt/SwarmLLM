@@ -145,7 +145,8 @@
       var system = (document.getElementById('compare-system') || {}).value || '';
       var tempInput = document.getElementById('compare-temp') || {};
       var temperature = parseFloat(tempInput.value) || 0.7;
-      // Claude models refuse a temperature, so they get only one the user set.
+      // A cloud model gets only a creativity the user set: the newer ones
+      // refuse one, and each has a default of its own (#665).
       var temperatureChosen = tempInput.value !== tempInput.defaultValue;
       var maxTokens = parseInt((document.getElementById('compare-max-tokens') || {}).value) || 1024;
 
@@ -190,7 +191,8 @@
           // least while they were produced (report #026).
           stream: true,
         };
-        if (temperatureChosen || !/^(anthropic:)?(claude|(opus|sonnet|haiku|fable)$)/i.test(modelId)) body.temperature = temperature;
+        var isCloud = App.compare.models.some(function(m) { return m.id === modelId && m.type === 'cloud'; });
+        if (temperatureChosen || !isCloud) body.temperature = temperature;
         if (system.trim()) body.system = system.trim();
 
         var start = performance.now();

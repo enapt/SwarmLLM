@@ -924,15 +924,16 @@ fn stream_usage_from_result(
 /// tool_result, images, and system messages survive the round-trip; the
 /// upstream's `tool_calls` come back as `tool_use` content blocks (and
 /// `stop_reason: "tool_use"`) so multi-turn function-calling flows work.
-/// `upstream_model` is the model name to send on — the caller has already
-/// stripped any `provider:` prefix, which selects the provider locally and is
-/// meaningless (and rejected) upstream.
+/// `route` names the provider and what it calls the model
+/// (`providers::cloud_route`).
 pub(super) async fn anthropic_to_openai_proxy(
     req: &MessagesRequest,
-    upstream_model: &str,
-    base_url: &str,
-    api_key: &str,
+    route: &providers::CloudRoute,
 ) -> Result<axum::response::Response, ApiError> {
+    let upstream_model = route.model.as_str();
+    let providers::ProviderInfo {
+        base_url, api_key, ..
+    } = &route.provider;
     if let Some(ref tools) = req.tools {
         for tool in tools {
             let kind = tool.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -946,7 +947,7 @@ pub(super) async fn anthropic_to_openai_proxy(
         }
     }
 
-    let body = build_openai_request_body(req, upstream_model)?;
+    let body = route.chat_body(build_openai_request_body(req, upstream_model)?);
 
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let client = providers::get_provider_client();
@@ -2047,10 +2048,29 @@ mod tests {
             role: "user".into(),
             content: AnthropicContent::Text("hi".into()),
         }];
-        let upstream = crate::api::strip_provider_prefix(&req.model);
-        let body = build_openai_request_body(&req, upstream)
-            .unwrap_or_else(|_| panic!("translation failed"));
+        let route = |name: &str, model: &str| providers::CloudRoute {
+            provider: providers::ProviderInfo {
+                name: name.into(),
+                base_url: String::new(),
+                api_key: String::new(),
+                is_anthropic: false,
+                is_subprocess: false,
+            },
+            model: model.into(),
+        };
+        let sent = |route: providers::CloudRoute| {
+            let body = build_openai_request_body(&req, &route.model)
+                .unwrap_or_else(|_| panic!("translation failed"));
+            route.chat_body(body)
+        };
+        let body = sent(route("deepseek", "deepseek-v4-flash"));
         assert_eq!(body["model"], "deepseek-v4-flash");
+        assert_eq!(body["max_tokens"], 100);
+        // And OpenAI's own models are given the budget under the field they
+        // take (#665).
+        let body = sent(route("openai", "gpt-5"));
+        assert_eq!(body["max_completion_tokens"], 100);
+        assert!(body.get("max_tokens").is_none());
     }
 }
 

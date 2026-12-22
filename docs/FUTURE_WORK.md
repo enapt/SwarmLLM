@@ -2012,15 +2012,6 @@ identify-push, which is how they reach the DHT; libp2p relay v2 reservations las
 
 ### Speed on one computer
 
-#### #665 — Compare and the MCP fan-out tools send cloud reasoning models a creativity and a small reply budget
-`P3` · api · **OPEN** — 2026-12-22 · related: #664
-
-**Now.** Since #664 a Claude model gets no temperature nobody chose. Another provider's reasoning model still gets 0.7
-from Compare (`compare.js`) and from `mcp::dispatch::dispatch_model_call`. Both also ask for 1,024 tokens by default,
-and a model that always thinks counts its thinking against that, so a hard question can come back empty.
-**Next.** Check each provider's current rule first. The caller of `/v1/messages` cannot tell a cloud model from a local
-one, so the default belongs in the handler where the route is known; let an unset budget reach the model as unset.
-
 #### #663 — The 30B mixture-of-experts on card and processor decodes 22-35 tok/s from run to run on one idle machine
 `P3` · perf-local · **OPEN** (measure first) — 2026-12-22 · related: gotchas #1024 (decode width luck), #1042 (warm-up slope), #1086
 
@@ -5887,7 +5878,10 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-22** (#618, #657, #664, #666, #667, #668, #670, #671, #672, #673, #674)
+**Closed 2026-12-22** (#618, #657, #664, #665, #666, #667, #668, #670, #671, #672, #673, #674)
+- #665 — OpenAI's reasoning models were sent a reply budget under a name they refuse and a temperature nobody chose, and
+  Compare could not reach a model known only from its provider's list — FIXED 2026-12-22, not tried against a live key
+  (`providers::cloud_route`; `docs/invariants/api-surfaces.md` § "A provider is sent what the caller sent").
 - #673 — A last part from another computer had no output head and could not load, and every other part brought one: 826 MB,
   twice at once, in a new computer's first minute — FIXED 2026-12-22 (`GgufTensorMeta::side_files_for`;
   `docs/invariants/inference.md` § "A side file is kept only for the parts read with it").

@@ -91,7 +91,7 @@ pub(super) fn handle_tools_list(id: Option<Value>) -> JsonRpcResponse {
                             },
                             "temperature": {
                                 "type": "number",
-                                "description": "Sampling temperature (0.0-2.0, default 0.7; current Claude models refuse one)"
+                                "description": "Sampling temperature (0.0-2.0, default 0.7 for a model of the swarm; a cloud model uses its own default, and newer ones refuse one)"
                             },
                             "max_tokens": {
                                 "type": "integer",
@@ -180,7 +180,7 @@ pub(super) fn handle_tools_list(id: Option<Value>) -> JsonRpcResponse {
                                         },
                                         "temperature": {
                                             "type": "number",
-                                            "description": "Temperature for this task (default 0.7)"
+                                            "description": "Temperature for this task (default 0.7 for a model of the swarm; a cloud model uses its own)"
                                         }
                                     },
                                     "required": ["id", "model", "prompt"]

@@ -6,6 +6,8 @@
 
 use serde_json::json;
 
+use crate::api::server::AppState;
+
 /// Per-task timeout for MCP multi-model calls (matches tool_chat's 120s).
 pub(super) const MCP_TASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -127,17 +129,41 @@ pub(super) struct ModelCallResult {
     pub route: Option<crate::inference::trace::RouteSummary>,
 }
 
-/// Send a prompt to a model endpoint and return the parsed result.
-///
-/// What a fan-out call samples with when the caller named no temperature.
+/// What a model WE run samples a fan-out call with when the caller named no
+/// temperature. Never a cloud provider's model (`names_a_cloud_model`): its
+/// reasoning models refuse one, and the others have a default of their own.
 const DEFAULT_TEMPERATURE: f32 = 0.7;
 
-/// Shared core for tool_compare, tool_research, and tool_batch_prompts.
+/// The `/v1/messages` body of one fan-out call.
+fn fan_out_body(
+    model_id: &str,
+    prompt: &str,
+    system: Option<&str>,
+    temperature: Option<f32>,
+    max_tokens: u32,
+    of_the_cloud: bool,
+) -> serde_json::Value {
+    let mut body = json!({
+        "model": model_id,
+        "max_tokens": max_tokens,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": false,
+    });
+    if let Some(t) = temperature.or((!of_the_cloud).then_some(DEFAULT_TEMPERATURE)) {
+        body["temperature"] = json!(t);
+    }
+    if let Some(sys) = system {
+        body["system"] = json!(sys);
+    }
+    body
+}
+
+/// Send a prompt to a model through this node's own `/v1/messages` and return
+/// the parsed result. Shared core for tool_compare, tool_research,
+/// tool_batch_prompts and tool_delegate.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn dispatch_model_call(
-    client: &reqwest::Client,
-    url: &str,
-    api_key: &str,
+    state: &AppState,
     model_id: &str,
     prompt: &str,
     system: Option<&str>,
@@ -150,25 +176,20 @@ pub(super) async fn dispatch_model_call(
 ) -> ModelCallResult {
     let start = std::time::Instant::now();
 
-    let mut body = json!({
-        "model": model_id,
-        "max_tokens": max_tokens,
-        "messages": [{"role": "user", "content": prompt}],
-        "stream": false,
-    });
-    // Our default only for a model that takes one: current Claude models refuse
-    // a temperature, so there only the caller's own is sent.
-    let default =
-        (!crate::api::anthropic::names_a_claude_model(model_id)).then_some(DEFAULT_TEMPERATURE);
-    if let Some(t) = temperature.or(default) {
-        body["temperature"] = json!(t);
-    }
-    if let Some(sys) = system {
-        body["system"] = json!(sys);
-    }
+    let of_the_cloud = crate::api::providers::names_a_cloud_model(state, model_id).await;
+    let body = fan_out_body(
+        model_id,
+        prompt,
+        system,
+        temperature,
+        max_tokens,
+        of_the_cloud,
+    );
 
-    let mut request = client
-        .post(url)
+    let port = state.config.node.listen_port;
+    let api_key = &state.shared_state.api_key;
+    let mut request = crate::api::providers::get_provider_client()
+        .post(format!("http://127.0.0.1:{port}/v1/messages"))
         .header("Authorization", format!("Bearer {api_key}"))
         .header("Content-Type", "application/json");
     if keep.is_kept() {
@@ -224,9 +245,7 @@ pub(super) async fn dispatch_model_call(
 /// output keys (`content` vs `response`, with or without `task_id`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_model_call_task<F>(
-    client: reqwest::Client,
-    base_url: &str,
-    api_key: String,
+    state: AppState,
     model_id: String,
     prompt: String,
     system: Option<String>,
@@ -238,12 +257,9 @@ pub(super) fn spawn_model_call_task<F>(
 where
     F: FnOnce(&str, ModelCallResult) -> serde_json::Value + Send + 'static,
 {
-    let url = format!("{base_url}/v1/messages");
     tokio::spawn(async move {
         let r = dispatch_model_call(
-            &client,
-            &url,
-            &api_key,
+            &state,
             &model_id,
             &prompt,
             system.as_deref(),
@@ -352,6 +368,18 @@ mod tests {
         let mut v = shape(text);
         stamp_blank_answer(&mut v, text.trim().is_empty());
         v
+    }
+
+    /// Our own temperature is for the models we run. A cloud provider's
+    /// reasoning models refuse one ("Only the default (1) value is
+    /// supported"), so there only the caller's own travels (#665).
+    #[test]
+    fn a_fan_out_call_sends_a_cloud_model_no_temperature_of_ours() {
+        let body = |t, cloud| fan_out_body("m", "hi", Some("be brief"), t, 64, cloud);
+        assert_eq!(body(None, false)["temperature"], json!(DEFAULT_TEMPERATURE));
+        assert!(body(None, true).get("temperature").is_none());
+        assert_eq!(body(Some(0.5), true)["temperature"], json!(0.5));
+        assert_eq!(body(None, true)["system"], json!("be brief"));
     }
 
     #[test]
