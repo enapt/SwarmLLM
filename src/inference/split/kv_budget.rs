@@ -584,8 +584,45 @@ pub(crate) fn mla_kv_elems(
 /// (`fit_context_to_budget`, removed in f7c3010b, 2026-08-08). It is now the
 /// RUNTIME budget: the loader records it on the model and every forward checks
 /// against it before claiming another growth quantum.
-pub(crate) fn kv_headroom_bytes(weight_bytes: u64, free_vram_bytes: u64) -> u64 {
-    weights_and_caches_room(free_vram_bytes).saturating_sub(weight_bytes)
+pub(crate) fn kv_headroom_bytes(weight_bytes: u64, free_vram_bytes: u64, holds: CardHolds) -> u64 {
+    weights_and_caches_room(free_vram_bytes, holds).saturating_sub(weight_bytes)
+}
+
+/// What a load puts on the card: every layer of its run, or a part of them
+/// with the rest (or its experts) in the machine's memory. REQUIRED wherever
+/// the line is asked for ([`weights_and_caches_room`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CardHolds {
+    EveryLayer,
+    APart,
+}
+
+/// The least a run wholly on the card leaves free beside its weights and
+/// caches, whatever the card's size ([`weights_and_caches_room`]).
+pub(crate) const WHOLE_RUN_KEEPS_BYTES: u64 = 1 << 30;
+
+/// What a load of `holds` keeps free of `free_vram_bytes`.
+fn kept_free(free_vram_bytes: u64, holds: CardHolds, by_share: bool) -> u64 {
+    let share = free_vram_bytes - free_vram_bytes / 100 * VRAM_HEADROOM_PCT;
+    if by_share || holds == CardHolds::APart {
+        return share;
+    }
+    // Never less than what the running card must keep free
+    // ([`device_free_margin_bytes`]) and a forward's buffers: read off the
+    // free memory, a little under the card's own size.
+    share.min(
+        WHOLE_RUN_KEEPS_BYTES.max(
+            device_free_margin_bytes(free_vram_bytes)
+                .saturating_add(super::hybrid::FORWARD_BUFFER_RESERVE_BYTES),
+        ),
+    )
+}
+
+/// `SWARMLLM_CARD_KEEPS=share`: every load keeps [`VRAM_HEADROOM_PCT`]'s share,
+/// the rule before 2026-12-22, for A/B inside one binary.
+fn kept_by_share() -> bool {
+    static BY_SHARE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BY_SHARE.get_or_init(|| std::env::var("SWARMLLM_CARD_KEEPS").as_deref() == Ok("share"))
 }
 
 /// What a load lets a model's weights and conversation caches take of
@@ -599,8 +636,40 @@ pub(crate) fn kv_headroom_bytes(weight_bytes: u64, free_vram_bytes: u64) -> u64 
 /// was given 9,912 MB of weights where the load allowed weights and caches
 /// 9,676 MB of 11,384 free, and the whole model went to the processor, where
 /// it did not fit (field report, v0.3.258).
-pub(crate) fn weights_and_caches_room(free_vram_bytes: u64) -> u64 {
-    free_vram_bytes / 100 * VRAM_HEADROOM_PCT
+///
+/// **A run wholly on the card keeps 1 GiB, not a share of the card** (#681,
+/// 2026-12-22). What is kept absorbs a forward's buffers, and those follow
+/// the prompt chunk and the model, not the card: a 2,023-token prompt of a 27B
+/// needed ~330 MB on an 8 GB card that keeps 1.1 GB. The share made a 12 GB
+/// card keep 1.8 GB and a 24 GB one 3.5. Qwen3.8-27B's last 43 layers and
+/// output head weigh 10,447 MB; an RTX 3060 with 12,040 MB free let weights and
+/// caches take 10,234, so two layers went to its processor and a split's check
+/// took 60-125 ms there, where 42 layers all on that card took a flat 38-42.
+/// Kept 1 GiB, all 43 fit with ~10,000 tokens of conversation beside them.
+/// Prior art: llama.cpp's fitting leaves 1 GiB a card (`common/fit.cpp`,
+/// `fit_params_target`), Ollama ~457 MiB plus overhead.
+///
+/// A PART on the card keeps the share: there a prompt also copies each
+/// processor-held weight through what is free (`Mlp::copied_block_tokens`).
+pub(crate) fn weights_and_caches_room(free_vram_bytes: u64, holds: CardHolds) -> u64 {
+    free_vram_bytes.saturating_sub(kept_free(free_vram_bytes, holds, kept_by_share()))
+}
+
+/// The least free memory whose line for a load of `holds`
+/// ([`weights_and_caches_room`]) holds `needs` bytes, to a megabyte.
+pub(crate) fn free_that_holds(needs: u64, holds: CardHolds) -> u64 {
+    // The line never falls as the free memory grows: the share's answer
+    // always holds, and the least that does is found below it.
+    let (mut short, mut enough) = (needs, needs.div_ceil(VRAM_HEADROOM_PCT).saturating_mul(100));
+    while enough.saturating_sub(short) > 1 << 20 {
+        let mid = short + (enough - short) / 2;
+        if weights_and_caches_room(mid, holds) >= needs {
+            enough = mid;
+        } else {
+            short = mid;
+        }
+    }
+    enough
 }
 
 /// What the card keeps free beyond the KV cache when the budget is reconciled
@@ -1414,7 +1483,7 @@ mod tests {
         let per_token = kv_bytes_per_token(16, k, v, KvStorage::F32);
         let free = 7_000u64 * 1024 * 1024;
         let weights = 1_300u64 * 1024 * 1024;
-        let budget = kv_headroom_bytes(weights, free);
+        let budget = kv_headroom_bytes(weights, free, CardHolds::EveryLayer);
         let affordable = budget / per_token;
         assert!(affordable > 0, "the card must afford SOME conversation");
         assert!(
@@ -1422,14 +1491,52 @@ mod tests {
             "a 128K conversation must not fit: affordable {affordable}"
         );
         // And the budget must respect the headroom margin.
-        assert!(budget + weights <= free / 100 * VRAM_HEADROOM_PCT + weights);
+        assert!(budget + weights <= free - WHOLE_RUN_KEEPS_BYTES);
+    }
+
+    /// A run wholly on its card keeps 1 GiB free on a mid-sized card, never
+    /// more than the share a small one keeps, and on a big one what the running
+    /// card's own margin and a forward ask; a part keeps the share. The 27B's
+    /// far end — 43 layers and the output head, 10,447 MB, with a typical
+    /// conversation — fits the 12 GB card that kept two of them on its
+    /// processor.
+    #[test]
+    fn a_run_wholly_on_its_card_keeps_a_gibibyte_and_not_a_share() {
+        const MB: u64 = 1 << 20;
+        let kept = |free: u64, holds| (free - weights_and_caches_room(free, holds)) / MB;
+        use CardHolds::{APart, EveryLayer};
+        assert_eq!(kept(12_040 * MB, EveryLayer), 1_024);
+        assert!(kept(12_040 * MB, APart) >= 1_806);
+        assert_eq!(
+            kept(5_500 * MB, EveryLayer),
+            kept(5_500 * MB, APart),
+            "a small card keeps what it kept"
+        );
+        let big = 23_500 * MB;
+        assert!(
+            kept(big, EveryLayer) * MB
+                >= device_free_margin_bytes(big)
+                    + super::super::hybrid::FORWARD_BUFFER_RESERVE_BYTES
+        );
+        assert!(kept(big, EveryLayer) < kept(big, APart) / 2);
+        // 4,096 tokens over 11 attention layers (4 KV heads of 256, halves)
+        // and 32 recurrent states.
+        let needs = 10_447 * MB + 4_096 * 11 * 4_096 + 32 * 3_268_608;
+        assert!(needs <= weights_and_caches_room(12_040 * MB, EveryLayer));
+        assert!(needs > weights_and_caches_room(12_040 * MB, APart));
+        // The least free memory that holds it, to a megabyte.
+        let least = free_that_holds(needs, EveryLayer);
+        assert!(weights_and_caches_room(least, EveryLayer) >= needs);
+        assert!(weights_and_caches_room(least - 2 * MB, EveryLayer) < needs);
     }
 
     /// Weights that already exceed the headroom leave a zero budget rather
     /// than wrapping around to an enormous one.
     #[test]
     fn weights_larger_than_the_card_give_a_zero_budget() {
-        assert_eq!(kv_headroom_bytes(8 << 30, 4 << 30), 0);
+        for holds in [CardHolds::EveryLayer, CardHolds::APart] {
+            assert_eq!(kv_headroom_bytes(8 << 30, 4 << 30, holds), 0);
+        }
     }
 
     /// Growth is claimed exactly when the buffer is outgrown and nowhere else —

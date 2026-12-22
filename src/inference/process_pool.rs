@@ -5286,15 +5286,17 @@ fn card_kv_bytes_of_split(inputs: &crate::model::auto_manage::vram::VramFootprin
 /// the card — the ends' tables up front, each layer by its own weights
 /// (`layer_weights`), the cache priced as a split's
 /// (`card_kv_bytes_of_split`) at that context — so the whole placement and
-/// the split placed in its stead are weighed by one arithmetic.
+/// the split placed in its stead are weighed by one arithmetic. `holds`: the
+/// line that load will draw (`ModelProcessPool::a_whole_placement_holds`).
 fn whole_placement_short_by_bytes(
     inputs: &crate::model::auto_manage::vram::VramFootprintInputs,
     layer_weights: &[u64],
     positions: u64,
     load_reads_free_bytes: u64,
+    holds: crate::inference::split::kv_budget::CardHolds,
     one_long_prompt: bool,
 ) -> u64 {
-    use crate::inference::split::kv_budget::{weights_and_caches_room, VRAM_HEADROOM_PCT};
+    use crate::inference::split::kv_budget::{free_that_holds, weights_and_caches_room};
     let at_positions = crate::model::auto_manage::vram::VramFootprintInputs {
         effective_context: inputs.effective_context.min(positions),
         planned_context: inputs.effective_context.min(positions),
@@ -5315,14 +5317,11 @@ fn whole_placement_short_by_bytes(
         .max(laid.saturating_add(inputs.head_bytes))
         .saturating_add(card_kv_bytes_of_split(&at_positions))
         .saturating_add(forward);
-    if needs <= weights_and_caches_room(load_reads_free_bytes) {
+    if needs <= weights_and_caches_room(load_reads_free_bytes, holds) {
         return 0;
     }
     // The free memory whose line holds `needs`, less what the load read.
-    needs
-        .div_ceil(VRAM_HEADROOM_PCT)
-        .saturating_mul(100)
-        .saturating_sub(load_reads_free_bytes)
+    free_that_holds(needs, holds).saturating_sub(load_reads_free_bytes)
 }
 
 /// Whose memory a placement by use must keep every routed expert of a
@@ -6900,6 +6899,22 @@ impl ModelProcessPool {
     pub fn set_gpu_layers(&self, gpu_layers: i32) {
         self.gpu_layers
             .store(gpu_layers, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// What a load of `layers` layers the pool placed whole puts on the card:
+    /// every one, unless the owner's `inference.gpu_layers` names fewer — the
+    /// loader then runs the rest on the processor and draws a part's line
+    /// (`kv_budget::CardHolds`).
+    fn a_whole_placement_holds(
+        &self,
+        layers: usize,
+    ) -> crate::inference::split::kv_budget::CardHolds {
+        use crate::inference::split::kv_budget::CardHolds;
+        let named = self.gpu_layers.load(std::sync::atomic::Ordering::Relaxed);
+        match usize::try_from(named) {
+            Ok(named) if named < layers => CardHolds::APart,
+            _ => CardHolds::EveryLayer,
+        }
     }
 
     /// What a card/processor split of `segment` puts on the card, by the
@@ -10695,6 +10710,7 @@ impl ModelProcessPool {
             &layers.weights,
             positions,
             load_reads_free_bytes,
+            self.a_whole_placement_holds(inputs.segment_layers as usize),
             one_long_prompt,
         );
         if short_by == 0 {
@@ -26708,7 +26724,7 @@ mod tests {
     #[test]
     fn a_part_of_a_recurrent_model_leaves_its_flows_room_on_the_card() {
         use crate::inference::split::hybrid::RunPlace;
-        use crate::inference::split::kv_budget::{kv_headroom_bytes, KvPrice};
+        use crate::inference::split::kv_budget::{kv_headroom_bytes, CardHolds, KvPrice};
         const MIB: u64 = 1024 * 1024;
         // The 27B's far end in Australia (#530, 12-01): layers 9-64, ~258 MB
         // each, on a card its load read 9,686 MB free of; 41 of the 55 are
@@ -26740,7 +26756,7 @@ mod tests {
         );
         // What the load then leaves holds the card layers' caches AND their
         // share of the flows' room.
-        let budget = kv_headroom_bytes(weights[..reserved].iter().sum(), free);
+        let budget = kv_headroom_bytes(weights[..reserved].iter().sum(), free, CardHolds::APart);
         let needs = (card_kv_bytes_of_split(&part) + part.kv.flow_room) / 55 * reserved as u64;
         assert!(
             budget >= needs,
@@ -26783,7 +26799,7 @@ mod tests {
     /// layers are the first and last eight and every third between.
     #[test]
     fn a_card_split_leaves_the_card_what_its_load_keeps_back() {
-        use crate::inference::split::kv_budget::kv_headroom_bytes;
+        use crate::inference::split::kv_budget::{kv_headroom_bytes, CardHolds};
         const MIB: u64 = 1024 * 1024;
         let layer = |i: usize| {
             if !(10..70).contains(&i) || i.is_multiple_of(3) {
@@ -26818,7 +26834,7 @@ mod tests {
         let cache = per_layer_cache * on_card as u64;
         // The load's verdict, on the least free memory it can read: the
         // room, which is the free memory less the pool's reserve.
-        let budget = kv_headroom_bytes(card_weights, room);
+        let budget = kv_headroom_bytes(card_weights, room, CardHolds::APart);
         assert!(
             budget >= cache,
             "{on_card} layers, {} MB of weights: the load leaves {} MB of the {} MB a full \
@@ -26830,7 +26846,7 @@ mod tests {
         // And not one layer short of what the load would take.
         let one_more = card_weights + weights[on_card];
         assert!(
-            kv_headroom_bytes(one_more, room) < cache + per_layer_cache,
+            kv_headroom_bytes(one_more, room, CardHolds::APart) < cache + per_layer_cache,
             "{on_card} layers leave room for another"
         );
     }
@@ -29556,13 +29572,19 @@ mod admission_tests {
     /// the context comes down first, as llama.cpp's fitting does.
     #[tokio::test]
     async fn a_whole_placement_its_load_leaves_no_room_for_a_conversation_is_split_first() {
-        use crate::inference::split::RangePlacement;
+        use crate::inference::split::{kv_budget::CardHolds::EveryLayer, RangePlacement};
         let (p, m, mut h, mut worker_end, charged) =
             fourteen_b_spawned_whole("fourteen-b-whole", 100_000).await;
         let segment = (0, 48);
         let (inputs, layers) = p.segment_geometry(&m, Some(segment)).unwrap();
-        let short =
-            whole_placement_short_by_bytes(&inputs, &layers.weights, 4_096, 10_400 * MIB, false);
+        let short = whole_placement_short_by_bytes(
+            &inputs,
+            &layers.weights,
+            4_096,
+            10_400 * MIB,
+            EveryLayer,
+            false,
+        );
         assert!(
             short > 0,
             "fixture: the load's line cannot hold 4,096 tokens beside it"
@@ -29680,6 +29702,53 @@ mod admission_tests {
         }
     }
 
+    /// **The pool weighs a whole placement on the line its load will draw**
+    /// (#681): at the least free memory it keeps the 14B whole for, the
+    /// loader's own budget for a run wholly on the card holds the planned
+    /// 4,096-token cache, and 100 MB less does not — where the 15% a part keeps
+    /// free would have left it short. An owner who names fewer card layers
+    /// gets a load with a processor run, and the part's line.
+    #[tokio::test]
+    async fn a_whole_placement_is_weighed_on_the_line_its_load_draws() {
+        use crate::inference::split::kv_budget::{kv_headroom_bytes, CardHolds};
+        let (p, m, ..) = fourteen_b_spawned_whole("fourteen-b-line", 100_000).await;
+        let (inputs, layers) = p.segment_geometry(&m, Some((0, 48))).unwrap();
+        let holds = p.a_whole_placement_holds(48);
+        assert_eq!(holds, CardHolds::EveryLayer);
+        let least = |holds| {
+            (8_000..16_000)
+                .step_by(50)
+                .find(|&mb| {
+                    whole_placement_short_by_bytes(
+                        &inputs,
+                        &layers.weights,
+                        4_096,
+                        mb * MIB,
+                        holds,
+                        false,
+                    ) == 0
+                })
+                .expect("fixture: some reading holds it")
+        };
+        let read = least(holds);
+        let at_4096 = crate::model::auto_manage::vram::VramFootprintInputs {
+            effective_context: 4_096,
+            planned_context: 4_096,
+            ..inputs
+        };
+        let cache = card_kv_bytes_of_split(&at_4096);
+        let budget =
+            |mb: u64, holds| kv_headroom_bytes(inputs.card_weight_bytes(), mb * MIB, holds);
+        assert!(budget(read, holds) >= cache, "at {read} MB");
+        assert!(budget(read - 100, holds) < cache, "at {read} MB less 100");
+        assert!(budget(read, CardHolds::APart) < cache);
+        p.set_gpu_layers(47);
+        assert_eq!(p.a_whole_placement_holds(48), CardHolds::APart);
+        assert!(least(CardHolds::APart) > read + 300);
+        p.set_gpu_layers(48);
+        assert_eq!(p.a_whole_placement_holds(48), CardHolds::EveryLayer);
+    }
+
     /// **A load fitted to a long prompt keeps room for it** (#454). A reading
     /// that leaves the 14B room for a typical 4,096-token conversation keeps
     /// it whole on the card, and a prompt of 8,000 tokens is then refused
@@ -29689,6 +29758,7 @@ mod admission_tests {
     /// 8,192, and the charges follow what moved.
     #[tokio::test]
     async fn a_whole_placement_fitted_to_a_long_prompt_keeps_room_for_it() {
+        use crate::inference::split::kv_budget::CardHolds::EveryLayer;
         let (p, m, mut h, mut worker_end, charged) =
             fourteen_b_spawned_whole("fourteen-b-long-prompt", 100_000).await;
         let segment = (0, 48);
@@ -29697,13 +29767,25 @@ mod admission_tests {
         let read_mb = (10_000..16_000)
             .step_by(50)
             .find(|&mb| {
-                whole_placement_short_by_bytes(&inputs, &layers.weights, 4_096, mb * MIB, false)
-                    == 0
+                whole_placement_short_by_bytes(
+                    &inputs,
+                    &layers.weights,
+                    4_096,
+                    mb * MIB,
+                    EveryLayer,
+                    false,
+                ) == 0
             })
             .expect("fixture: some reading keeps room for a typical conversation");
         assert!(
-            whole_placement_short_by_bytes(&inputs, &layers.weights, 8_192, read_mb * MIB, false)
-                > 0,
+            whole_placement_short_by_bytes(
+                &inputs,
+                &layers.weights,
+                8_192,
+                read_mb * MIB,
+                EveryLayer,
+                false
+            ) > 0,
             "fixture: ...and not for 8,192 positions"
         );
         // Typical: whole, as before.

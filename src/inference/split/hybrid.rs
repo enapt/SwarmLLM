@@ -156,7 +156,8 @@ impl SplitCard {
 /// (`common/fit.cpp`, `fit_params_target`).
 pub(crate) fn split_room_bytes(card: SplitCard) -> u64 {
     let load_reads = card.load_reads_free_bytes.unwrap_or(card.room_bytes);
-    let line = super::kv_budget::weights_and_caches_room(load_reads);
+    let line =
+        super::kv_budget::weights_and_caches_room(load_reads, super::kv_budget::CardHolds::APart);
     let line = if card.sized_to_one_prompt {
         line.saturating_sub(FORWARD_BUFFER_RESERVE_BYTES)
     } else {
@@ -947,7 +948,8 @@ mod tests {
     fn a_split_sized_to_one_long_prompt_keeps_its_forward_beneath_the_line() {
         let room = 7_060 * MB;
         let read = SplitCard::read_by_the_load(room, 7_730 * MB);
-        let line = super::super::kv_budget::weights_and_caches_room(7_730 * MB);
+        use super::super::kv_budget::CardHolds::APart;
+        let line = super::super::kv_budget::weights_and_caches_room(7_730 * MB, APart);
         assert_eq!(split_room_bytes(read), line, "every other split: the line");
         assert_eq!(
             split_room_bytes(read.for_one_long_prompt()),
@@ -958,7 +960,7 @@ mod tests {
         assert_eq!(
             split_room_bytes(unasked.for_one_long_prompt()),
             split_room_bytes(unasked).min(
-                super::super::kv_budget::weights_and_caches_room(2 * GB)
+                super::super::kv_budget::weights_and_caches_room(2 * GB, APart)
                     - FORWARD_BUFFER_RESERVE_BYTES
             ),
         );

@@ -8361,6 +8361,31 @@ a model is admitted whole and left short only if its weights and 4,096-token cac
 onto a live card worker (`grow_worker`) is still weighed on the room — the worker's reader owns its
 connection by then (FUTURE_WORK #322's residual). A/B `SWARMLLM_WHOLE_READS_CARD=0`.
 
+**A run wholly on the card keeps 1 GiB free, not 15% of the card (2026-12-22, FUTURE_WORK #681).** The line held every
+load to 85% of the free memory it read. What is kept absorbs a forward's buffers, and those follow the prompt chunk and
+the model, not the card: a 2,023-token prompt of a 27B took ~330 MB on an 8 GB card that keeps 1.1 GB, while a 12 GB
+card kept 1.8 GB and a 24 GB one 3.5. Qwen3.8-27B's last 43 layers and its output head weigh 10,447 MB (the file's
+header); Australia's RTX 3060 read 12,040 MB free, so the line was 10,234 and two layers went to its processor. The
+whole check waited for them: 41 or 42 layers all on that card took a flat 37-42 ms a check at 3 to 9 rows (12-20, 12-21,
+58 replies), the 43 with two on the processor 60-125 ms at the same widths (12-22), of a ~300 ms round.
+**`kv_budget::CardHolds`** (REQUIRED by `weights_and_caches_room` and `kv_headroom_bytes`) says which line is asked for.
+`EveryLayer` keeps the smaller of the 15% and 1 GiB, and never less than what the running card must keep free
+(`device_free_margin_bytes`, 5%) with a forward's reserve (384 MB): 1,024 MB on 12 GB, ~1.5 GB on 24 GB, unchanged under
+~6.8 GB free. `APart` keeps the 15%: there a prompt also copies each processor-held weight through what is free
+(`Mlp::copied_block_tokens`), 410 MB of it on a 12 GB card at 1 GiB kept against 683 on an 8 GB one today, and that is
+not measured. Pool and loader draw the same line: `whole_placement_short_by_bytes` weighs a whole placement on the one
+its load will draw (`ModelProcessPool::a_whole_placement_holds`: a part's where the owner's `gpu_layers` names fewer
+layers; `free_that_holds` is its inverse), and the loader picks it by what it is about to leave to the machine
+(`processor_run` empty, no experts in RAM). Test `a_whole_placement_is_weighed_on_the_line_its_load_draws`. Prior art: llama.cpp's fitting leaves 1 GiB a card whatever its size
+(`common/fit.cpp`, `fit_params_target`); Ollama ~457 MiB plus overhead; TabbyAPI 96-512 MiB. On an 8 GB card the two
+rules differ by ~70 MB, so 1 GiB kept is what the 8 GB cards have run with since v0.3.149. ⚠ The reading is the card's
+total less what is used and does not take off the driver's own share (174 MB of 8 GB, ~377 of 12): at the line a 12 GB
+card has ~650 MB really free, of which `budget_reconciled_with_device` keeps 595 out of the caches' reach. That is why a
+conversation longer than the placement planned for is refused there and refitted (#454), never spilled. After the 27B's
+weights Australia has ~1,220 MB really free, what GLM-4-9B whole leaves on an 8 GB card. A/B
+`SWARMLLM_CARD_KEEPS=share`. Test `a_run_wholly_on_its_card_keeps_a_gibibyte_and_not_a_share`. Not yet seen on a 12 GB
+card: the read after the release is Australia's `card_layers` (43 of 43) and its milliseconds a check.
+
 **The planning curve keeps the tables spread (decided 2026-10-25, #343).** `cost_curve_of` gives
 every layer 1/L of both tables (17 MiB on the 70B), so a first or last run held wholly on a card
 is offered up to a layer more than its spawn places (the spawn splits it, priced a little slow),

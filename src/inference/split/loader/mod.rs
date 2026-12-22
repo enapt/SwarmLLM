@@ -2188,7 +2188,14 @@ impl SplitModel {
             // (`card_free_for_a_load`, #365).
             if let Some(free_bytes) = card_free_bytes(&device) {
                 let free_mb = free_bytes / (1024 * 1024);
-                let budget = super::kv_budget::kv_headroom_bytes(weight_bytes, free_bytes);
+                // The line a run wholly on the card is held to, or a part's
+                // (`kv_budget::CardHolds`): as the pool that placed it read it.
+                let holds = if processor_run.is_empty() && experts_in_ram_bytes == 0 {
+                    super::kv_budget::CardHolds::EveryLayer
+                } else {
+                    super::kv_budget::CardHolds::APart
+                };
+                let budget = super::kv_budget::kv_headroom_bytes(weight_bytes, free_bytes, holds);
                 kv_budget_bytes = Some(budget);
                 kv_growth = growth;
                 // How far the budget stretches, stated in the units a user
