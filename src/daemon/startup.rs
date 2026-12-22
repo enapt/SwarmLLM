@@ -207,8 +207,21 @@ pub(super) async fn restore_persistent_state(
             let mut registered_manifests = std::collections::HashSet::new();
             let mut model_shard_counts: std::collections::HashMap<crate::types::ModelId, u32> =
                 std::collections::HashMap::new();
+            // Folders named as a backup copy (`<model>.FULLBACKUP`, `.old`),
+            // by the bytes their parts take.
+            let mut backup_copies: std::collections::BTreeMap<String, u64> =
+                std::collections::BTreeMap::new();
 
             for (model_id, shard_info) in &shards {
+                // Left alone whole: not registered, its parts not claimed, no
+                // file in it written. The manifest alone was skipped until
+                // 2026-12-22, and its parts were claimed all the same (#679).
+                // Never adopted under the model's real name either — it is
+                // somebody's backup, and prune deletes parts it may give back.
+                if crate::model::manifest::is_backup_artifact_id(&model_id.0) {
+                    *backup_copies.entry(model_id.0.clone()).or_default() += shard_info.size_bytes;
+                    continue;
+                }
                 // `inference.shard_range` says which shard indices this node
                 // claims. It was applied ONLY to the manifests restored from the
                 // database a few hundred lines above, and not here — where a
@@ -270,18 +283,6 @@ pub(super) async fn restore_persistent_state(
                                  manifest's own id. Rename the directory to match \
                                  if this is a real model; a copy kept as a backup \
                                  is being ignored on purpose."
-                            );
-                            false
-                        } else if crate::model::manifest::is_backup_artifact_id(&manifest.id.0) {
-                            // The dir name and the manifest id agree — but both
-                            // are a backup-copy name (an older build regenerated
-                            // the manifest from the copied folder). Skip so it is
-                            // neither registered nor persisted and re-gossiped.
-                            tracing::warn!(
-                                dir = %model_id,
-                                "Skipping model: name looks like a local backup copy \
-                                 (`.FULLBACKUP`, `.old`, …), not a real model. Rename \
-                                 to the real model id if this is genuine."
                             );
                             false
                         } else if manifest.verify_hash().is_ok() {
@@ -356,6 +357,32 @@ pub(super) async fn restore_persistent_state(
                 *model_shard_counts.entry(model_id.clone()).or_insert(0) += 1;
             }
 
+            // Said to the owner, who can rename or delete it: its bytes count
+            // against the room this computer has for models all the same.
+            for (folder, bytes) in &backup_copies {
+                let size = format!("{:.1} GB", *bytes as f64 / 1e9);
+                tracing::warn!(
+                    dir = %folder,
+                    %size,
+                    "Skipping model: name looks like a local backup copy \
+                     (`.FULLBACKUP`, `.old`, …), not a real model. Rename \
+                     to the real model id if this is genuine."
+                );
+                shared_state.emit_activity(
+                    crate::daemon::state::ActivityEvent::new(
+                        "model",
+                        "backup_copy_not_used",
+                        format!(
+                            "The model folder {folder} ({size}) is named as a backup copy, so it \
+                             is not used or shared. To use it, rename it to the model's own name \
+                             and restart SwarmLLM. To free the space, delete it."
+                        ),
+                    )
+                    .with_model(folder.clone())
+                    .with_detail_str(size),
+                );
+            }
+
             // Emit startup activity events so the dashboard shows them
             for (mid, count) in &model_shard_counts {
                 let name = shared_state
@@ -394,8 +421,10 @@ pub(super) async fn restore_persistent_state(
                         continue;
                     }
                     let mmproj_path = entry.path().join(crate::model::shard::MMPROJ_FILENAME);
-                    if mmproj_path.exists() {
-                        let model_id_str = entry.file_name().to_string_lossy().to_string();
+                    let model_id_str = entry.file_name().to_string_lossy().to_string();
+                    if mmproj_path.exists()
+                        && !crate::model::manifest::is_backup_artifact_id(&model_id_str)
+                    {
                         let model_id = crate::types::ModelId(model_id_str.clone());
                         let mmproj_sid = ShardId::mmproj_for(model_id);
                         shared_state
@@ -516,5 +545,126 @@ pub(super) async fn restore_persistent_state(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::state::swarm_use::PARTS_TO_USE_THE_SWARM;
+    use crate::types::{ModelArchitecture, ModelId, ModelManifest, Quantization, ShardInfo};
+
+    /// A model folder as a node leaves one: its manifest, and `parts` parts of
+    /// four bytes each. The manifest's hash is left for the scan to compute.
+    fn folder_with_parts(data_dir: &std::path::Path, name: &str, parts: u32) {
+        let dir = crate::model::shard::model_dir(data_dir, name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = ModelManifest {
+            id: ModelId(name.into()),
+            name: name.into(),
+            architecture: ModelArchitecture::Llama,
+            num_layers: parts,
+            num_params_billions: 0.001,
+            quantization: Quantization::Q4KM,
+            total_size_bytes: u64::from(parts) * 4,
+            shard_count: parts,
+            shards: (0..parts)
+                .map(|index| ShardInfo {
+                    index,
+                    hash: [index as u8 + 1; 32],
+                    size_bytes: 4,
+                    layer_range: (index, index + 1),
+                    tensors: Vec::new(),
+                })
+                .collect(),
+            tokenizer_hash: [0; 32],
+            manifest_hash: [0; 32],
+            publisher: crate::types::NodeId([7; 32]),
+            publish_date: chrono::Utc::now(),
+            license: String::new(),
+            mmproj: None,
+            context_length: None,
+            header: None,
+        };
+        manifest.save_to_dir(&dir).unwrap();
+        for index in 0..parts {
+            std::fs::write(dir.join(format!("shard_{index:03}.bin")), b"part").unwrap();
+        }
+    }
+
+    /// **A folder named as a backup copy is left alone whole** (#679). Its
+    /// manifest was skipped and its parts were claimed all the same: a computer
+    /// with nine such parts told the swarm of them for a minute at every start,
+    /// and counted them as parts it shares, while every peer read none and
+    /// refused its requests. Its owner was told "Loaded 9 parts".
+    #[tokio::test]
+    async fn a_backup_copys_parts_are_not_claimed_and_its_owner_is_told() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.node.data_dir = temp.path().to_path_buf();
+        let backup = "meta-llama-3.1-8b-instruct-q4-k-m.FULLBACKUP";
+        folder_with_parts(temp.path(), backup, 9);
+        folder_with_parts(temp.path(), "real-model-q4-k-m", 1);
+
+        let db = Database::open(temp.path()).unwrap();
+        let (state, _, _) = SharedState::new(
+            config.clone(),
+            crate::identity::Identity::generate(),
+            db.clone(),
+            Arc::new(tokio::sync::Mutex::new(
+                crate::inference::executor::ModelExecutor::new(),
+            )),
+            None,
+        );
+        restore_persistent_state(&state, &config, &db).await;
+
+        let me = state.identity.node_id();
+        let claimed: Vec<String> = state
+            .model_registry
+            .shards_for_node(me)
+            .into_iter()
+            .map(|part| part.model_id.0)
+            .collect();
+        assert_eq!(
+            claimed,
+            vec!["real-model-q4-k-m".to_string()],
+            "the real model beside it is claimed, the control; the copy is not"
+        );
+        assert_eq!(
+            state.parts_short_of_using_the_swarm(),
+            PARTS_TO_USE_THE_SWARM - 1,
+            "parts no peer credits do not count as shared"
+        );
+
+        let events = state.events.activity_history.lock();
+        let about_the_copy: Vec<_> = events
+            .iter()
+            .filter(|e| e.model_id.as_deref() == Some(backup))
+            .collect();
+        assert_eq!(about_the_copy.len(), 1, "said once, for the folder");
+        assert_eq!(about_the_copy[0].kind, "backup_copy_not_used");
+        drop(events);
+
+        // Somebody's backup: every file is as they left it.
+        let dir = crate::model::shard::model_dir(temp.path(), backup);
+        for index in 0..9 {
+            let part = dir.join(format!("shard_{index:03}.bin"));
+            assert_eq!(std::fs::read(part).unwrap(), b"part");
+        }
+    }
+
+    /// The registry's own net, for a path that does not ask first: no computer
+    /// is credited with a part of a copied folder, whoever says so.
+    #[test]
+    fn no_computer_is_credited_with_a_backup_copys_part() {
+        let registry = crate::model::registry::ModelRegistry::new();
+        let part = |model: &str| ShardId {
+            model_id: ModelId(model.into()),
+            index: 0,
+        };
+        let peer = crate::types::NodeId([9; 32]);
+        assert!(registry.record_shard_holder(part("m"), peer.clone()));
+        assert!(!registry.record_shard_holder(part("m.old"), peer.clone()));
+        assert_eq!(registry.shards_for_node(&peer), vec![part("m")]);
     }
 }

@@ -15,6 +15,7 @@
   "actions.save_settings": "Lưu cài đặt",
   "actions.saving": "Đang lưu...",
   "actions.unlock": "Mở khóa",
+  "activity.backup_copy_not_used": "Thư mục mô hình {model} ({detail}) có tên của một bản sao lưu, nên không được dùng hay chia sẻ. Để dùng thư mục này, hãy đổi tên thành tên của chính mô hình rồi khởi động lại SwarmLLM. Để giải phóng dung lượng, hãy xóa thư mục.",
   "activity.card_slow_restart_windows": "Card đồ họa của bạn đã trở nên chậm khi cấp phát bộ nhớ ({detail} giây, bình thường chỉ vài phần nghìn giây). Tình trạng này tăng dần khi Windows chạy lâu mà không khởi động lại. Hãy khởi động lại Windows để lấy lại tốc độ và độ ổn định.",
   "activity.card_stalled_restart_windows": "Card đồ họa của bạn bắt đầu bị khựng tới {detail} giây khi đang làm việc (bình thường chỉ mất vài phần trăm giây). Tình trạng này tăng dần khi Windows chạy lâu mà không khởi động lại. Hãy khởi động lại Windows để lấy lại tốc độ và độ ổn định.",
   "activity.card_unresponsive_paused": "Card đồ họa của bạn đã ngừng phản hồi, nên công việc cho các máy tính khác tạm dừng cho đến khi nó phản hồi trở lại.",

@@ -15,6 +15,7 @@
   "actions.save_settings": "Instellingen opslaan",
   "actions.saving": "Opslaan...",
   "actions.unlock": "Ontgrendelen",
+  "activity.backup_copy_not_used": "De modelmap {model} ({detail}) heeft de naam van een reservekopie en wordt daarom niet gebruikt of gedeeld. Wil je hem gebruiken, geef hem dan de naam van het model en start SwarmLLM opnieuw. Wil je de ruimte vrijmaken, verwijder hem dan.",
   "activity.card_slow_restart_windows": "Je videokaart is traag geworden bij het reserveren van geheugen ({detail} s, normaal een paar duizendsten van een seconde). Dit wordt erger naarmate Windows langer draait zonder herstart. Start Windows opnieuw op voor volle snelheid en stabiliteit.",
   "activity.card_stalled_restart_windows": "Je videokaart is tijdens het werk tot {detail} s gaan haperen (normaal reageert hij binnen een paar honderdsten van een seconde). Dit wordt erger naarmate Windows langer draait zonder herstart. Start Windows opnieuw op voor volle snelheid en stabiliteit.",
   "activity.card_unresponsive_paused": "Je grafische kaart reageert niet meer, dus werk voor andere computers is gepauzeerd tot hij weer reageert.",

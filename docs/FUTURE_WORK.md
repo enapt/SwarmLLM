@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #679**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #681**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -5878,7 +5878,13 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-22** (#618, #657, #664, #665, #666, #667, #668, #670, #671, #672, #673, #674, #675, #676, #677, #678)
+**Closed 2026-12-22** (#618, #657, #664, #665, #666, #667, #668, #670, #671, #672, #673, #674, #675, #676, #677, #678,
+#679, #680)
+- #679 — A backup copy of a model in the models folder (`<model>.FULLBACKUP`) counted as shared here and nowhere else, so
+  its owner was not told that their computer shares too little — FIXED 2026-12-22, field read owed on the one computer
+  seen (`ModelRegistry::record_holder`; `docs/invariants/network.md` § `model::manifest::is_backup_artifact_id`).
+- #680 — A part repaired from HuggingFace first (#670) was asked of a file since replaced there on every pass, never of
+  the computers holding it — FIXED 2026-12-22, found by review before any release carried it (`auto_manage/download.rs`).
 - #675 — With a cloud provider's key saved, a question for a model of the swarm could go to that provider because their
   names look alike: always on `/v1/responses`, elsewhere while a part was out of reach — FIXED 2026-12-22, the day it was
   found (`providers::cloud_route`; `docs/invariants/api-surfaces.md` § "A provider is sent what the caller sent").

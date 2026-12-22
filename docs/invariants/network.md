@@ -1466,6 +1466,29 @@ dots from its source filename (`tinyllama-1.1b-chat-v1.0.q4-k-m`) is
 never caught. The v0.3.10 disk-scan-only guard was insufficient because
 a peer on an older build re-gossips the name straight back in.
 
+**Its parts are refused at the registry too** (2026-12-22, #679): `ModelRegistry::record_holder`, the one writer of a
+holder record, credits nobody with a part under such a name. Until then only the MANIFEST had a net. The startup scan
+skipped a backup folder's manifest and, 80 lines on, recorded this node as holding its parts. Three readers trusted that:
+
+- the first announcement (5 s after a start) listed them; the health round, which filters the name, did not. Every restart
+  of the one computer seen read 35 → 44 → 35 parts on its peers, from 2026-12-15 at the latest;
+- `parts_toward_using_the_swarm` counted nine shared parts where its peers counted none (`too_few_parts`), so its own
+  dashboard had no reason to say that it shares too little, prune's floor of the parts a computer needs to use the swarm
+  (#518) stood nine too high, and the download pass saw nothing missing (read from the code, not from that computer);
+- its owner was told "Loaded 9 parts".
+
+**It did not cost that computer its last real model** (34 parts of a 30B, given back 2026-12-19): the floor stands aside
+above `PRESSURE_URGENT`, and its disk is at its reserve (`limited_by: free_disk`, 4,695 MB of room for 4,696 held), filled
+by something that is not ours. The full disk is why it holds nothing else; the copy is why nobody was told.
+
+The startup scan now leaves such a folder alone whole and says so to the owner (`backup_copy_not_used`): what it is, how
+to use it, how to free the space — its bytes still count as held, because they are on the disk. It is never adopted under
+the real id, though that computer had no other copy: it is somebody's backup, and prune deletes parts it may give back.
+The folder's name is INFERRED: nine parts and 4,696 MB are Llama 3.1 8B Q4_K_M's, and a peer drops such a name
+unread. **Prior art**: apt skips a `.bak` in `sources.list.d` whole and says "Ignoring file … as it has an invalid
+filename extension". Tests: `a_backup_copys_parts_are_not_claimed_and_its_owner_is_told`,
+`no_computer_is_credited_with_a_backup_copys_part`.
+
 ## A holder claim means VERIFIED, not transferred
 
 **Rule:** `.claude/rules/arch-network.md` § "A holder claim means VERIFIED, not

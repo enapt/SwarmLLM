@@ -672,12 +672,27 @@ impl AutoShardManager {
                             })
                     });
                     if !cut_from_this_upload {
+                        // A failed ask of the origin like any other, so the
+                        // next pass goes to the computers holding the part
+                        // (`origin_before_peers`). Unrecorded, a part repaired
+                        // from the origin first (#670) was asked of this same
+                        // file on every pass, and never of them (pre-release
+                        // review, 2026-12-22).
+                        let (fails, delay) =
+                            shared
+                                .models
+                                .record_shard_download_failure(&crate::types::ShardId {
+                                    model_id: model_id.clone(),
+                                    index: shard_idx,
+                                });
                         tracing::warn!(
                             model = %model_id,
                             shard = shard_idx,
                             repo = %repo_id,
                             source_bytes = info.total_size,
                             manifest = ?expected_part,
+                            fails,
+                            backoff_secs = delay,
                             "Not fetching — this source is another upload than the manifest describes"
                         );
                         if let Some(mut entry) =

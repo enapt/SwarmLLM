@@ -1053,6 +1053,15 @@ impl ModelRegistry {
         checked: Option<bool>,
         first_hand: bool,
     ) -> bool {
+        // The net [`Self::register`] casts for a manifest, cast for its parts:
+        // no computer is credited with parts of a copied folder. Refused at
+        // the callers alone, a start recorded this node as holding the parts
+        // of a folder whose manifest it had just skipped (#679): peers were
+        // told of nine that came and went, and the count that keeps a
+        // computer's last shared parts read nine where its peers read none.
+        if crate::model::manifest::is_backup_artifact_id(&shard_id.model_id.0) {
+            return false;
+        }
         // Read before any guard on `shard_holders` is taken.
         if Some(&node_id) != self.local_node_id.as_ref()
             && self

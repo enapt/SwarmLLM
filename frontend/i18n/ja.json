@@ -15,6 +15,7 @@
   "actions.save_settings": "設定を保存",
   "actions.saving": "保存中...",
   "actions.unlock": "ロック解除",
+  "activity.backup_copy_not_used": "モデルフォルダー {model}（{detail}）はバックアップコピーの名前になっているため、使用も共有もされません。使用するには、モデル本来の名前に変更して SwarmLLM を再起動してください。空き容量を増やすには、削除してください。",
   "activity.card_slow_restart_windows": "グラフィックカードのメモリ確保が遅くなっています（{detail} 秒、通常は数ミリ秒）。Windows を再起動せずに長く使うほど悪化します。Windows を再起動すると、本来の速度と安定性が戻ります。",
   "activity.card_stalled_restart_windows": "グラフィックカードが処理中に最大 {detail} 秒止まるようになっています（通常は数十ミリ秒で応答します）。Windows を再起動せずに長く使うほど悪化します。Windows を再起動すると、本来の速度と安定性が戻ります。",
   "activity.card_unresponsive_paused": "グラフィックカードが応答しなくなったため、再び応答するまで他のコンピューターのための処理を一時停止しています。",

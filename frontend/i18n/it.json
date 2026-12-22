@@ -15,6 +15,7 @@
   "actions.save_settings": "Salva impostazioni",
   "actions.saving": "Salvataggio...",
   "actions.unlock": "Sblocca",
+  "activity.backup_copy_not_used": "La cartella del modello {model} ({detail}) ha il nome di una copia di backup, quindi non viene usata né condivisa. Per usarla, rinominala con il nome del modello e riavvia SwarmLLM. Per liberare lo spazio, eliminala.",
   "activity.card_slow_restart_windows": "La scheda grafica è diventata lenta nel riservare memoria ({detail} s, di norma pochi millesimi di secondo). Il rallentamento cresce quanto più a lungo Windows resta acceso senza riavvio. Riavvia Windows per ripristinare piena velocità e stabilità.",
   "activity.card_stalled_restart_windows": "La scheda grafica ha iniziato a fermarsi fino a {detail} s mentre lavora (di norma risponde in pochi centesimi di secondo). Il rallentamento cresce quanto più a lungo Windows resta acceso senza riavvio. Riavvia Windows per ripristinare piena velocità e stabilità.",
   "activity.card_unresponsive_paused": "La tua scheda grafica ha smesso di rispondere, quindi il lavoro per altri computer è in pausa finché non risponde di nuovo.",

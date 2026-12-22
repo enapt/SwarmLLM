@@ -15,6 +15,7 @@
   "actions.save_settings": "Save Settings",
   "actions.saving": "Saving...",
   "actions.unlock": "Unlock",
+  "activity.backup_copy_not_used": "The model folder {model} ({detail}) is named as a backup copy, so it is not used or shared. To use it, rename it to the model's own name and restart SwarmLLM. To free the space, delete it.",
   "activity.card_slow_restart_windows": "Your graphics card has become slow to set aside memory ({detail} s — normally a few thousandths of a second). This builds up the longer Windows runs without a restart. Restart Windows to bring back full speed and stability.",
   "activity.card_stalled_restart_windows": "Your graphics card has started pausing for up to {detail} s while it works (normally it answers in a few hundredths of a second). This builds up the longer Windows runs without a restart. Restart Windows to bring back full speed and stability.",
   "activity.card_unresponsive_paused": "Your graphics card has stopped responding, so work for other computers is paused until it responds again.",

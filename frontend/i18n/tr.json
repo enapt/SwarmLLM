@@ -15,6 +15,7 @@
   "actions.save_settings": "Ayarları Kaydet",
   "actions.saving": "Kaydediliyor...",
   "actions.unlock": "Kilidi aç",
+  "activity.backup_copy_not_used": "{model} model klasörünün ({detail}) adı bir yedek kopya adı, bu yüzden kullanılmıyor ve paylaşılmıyor. Kullanmak için adını modelin kendi adıyla değiştirip SwarmLLM'i yeniden başlatın. Yer açmak için silin.",
   "activity.card_slow_restart_windows": "Ekran kartınız bellek ayırmakta yavaşladı ({detail} sn; normalde saniyenin birkaç binde biri). Windows yeniden başlatılmadan ne kadar uzun çalışırsa bu o kadar artar. Tam hız ve kararlılık için Windows'u yeniden başlatın.",
   "activity.card_stalled_restart_windows": "Ekran kartınız çalışırken {detail} sn'ye kadar duraklamaya başladı (normalde saniyenin birkaç yüzde birinde yanıt verir). Windows yeniden başlatılmadan ne kadar uzun çalışırsa bu o kadar artar. Tam hız ve kararlılık için Windows'u yeniden başlatın.",
   "activity.card_unresponsive_paused": "Ekran kartınız yanıt vermeyi bıraktı, bu yüzden yeniden yanıt verene kadar diğer bilgisayarlar için yapılan işler duraklatıldı.",

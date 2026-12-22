@@ -15,6 +15,7 @@
   "actions.save_settings": "Salvar Configurações",
   "actions.saving": "Salvando...",
   "actions.unlock": "Desbloquear",
+  "activity.backup_copy_not_used": "A pasta de modelo {model} ({detail}) tem nome de cópia de segurança, por isso não é usada nem partilhada. Para a usar, mude o nome para o do próprio modelo e reinicie o SwarmLLM. Para libertar o espaço, elimine-a.",
   "activity.card_slow_restart_windows": "A sua placa gráfica está demorando para reservar memória ({detail} s; o normal são alguns milésimos de segundo). Isso piora quanto mais tempo o Windows fica ligado sem reiniciar. Reinicie o Windows para recuperar toda a velocidade e a estabilidade.",
   "activity.card_stalled_restart_windows": "A sua placa gráfica começou a travar por até {detail} s enquanto trabalha (o normal é responder em alguns centésimos de segundo). Isso piora quanto mais tempo o Windows fica ligado sem reiniciar. Reinicie o Windows para recuperar toda a velocidade e a estabilidade.",
   "activity.card_unresponsive_paused": "Sua placa de vídeo parou de responder, então o trabalho para outros computadores está pausado até ela voltar a responder.",

@@ -15,6 +15,7 @@
   "actions.save_settings": "Simpan Pengaturan",
   "actions.saving": "Menyimpan...",
   "actions.unlock": "Buka kunci",
+  "activity.backup_copy_not_used": "Folder model {model} ({detail}) bernama seperti salinan cadangan, jadi tidak digunakan atau dibagikan. Untuk menggunakannya, ganti namanya menjadi nama model itu sendiri lalu mulai ulang SwarmLLM. Untuk mengosongkan ruang, hapus folder ini.",
   "activity.card_slow_restart_windows": "Kartu grafis Anda menjadi lambat saat menyediakan memori ({detail} dtk, biasanya hanya beberapa milidetik). Ini makin parah semakin lama Windows berjalan tanpa dimulai ulang. Mulai ulang Windows untuk mengembalikan kecepatan penuh dan kestabilan.",
   "activity.card_stalled_restart_windows": "Kartu grafis Anda mulai terhenti hingga {detail} dtk saat bekerja (biasanya merespons dalam beberapa perseratus detik). Ini makin parah semakin lama Windows berjalan tanpa dimulai ulang. Mulai ulang Windows untuk mengembalikan kecepatan penuh dan kestabilan.",
   "activity.card_unresponsive_paused": "Kartu grafis Anda berhenti merespons, jadi pekerjaan untuk komputer lain dijeda sampai kartu itu merespons lagi.",

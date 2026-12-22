@@ -15,6 +15,7 @@
   "actions.save_settings": "설정 저장",
   "actions.saving": "저장 중...",
   "actions.unlock": "잠금 해제",
+  "activity.backup_copy_not_used": "모델 폴더 {model}({detail})은(는) 백업 사본으로 보이는 이름이라 사용되거나 공유되지 않습니다. 사용하려면 모델의 원래 이름으로 바꾸고 SwarmLLM을 다시 시작하세요. 공간을 확보하려면 삭제하세요.",
   "activity.card_slow_restart_windows": "그래픽 카드의 메모리 할당이 느려졌습니다({detail}초, 평소에는 수 밀리초). Windows를 재시작하지 않고 오래 실행할수록 심해집니다. Windows를 재시작하면 원래 속도와 안정성을 되찾습니다.",
   "activity.card_stalled_restart_windows": "그래픽 카드가 작업 중 최대 {detail}초씩 멈추기 시작했습니다(평소에는 수십 밀리초 안에 응답합니다). Windows를 재시작하지 않고 오래 실행할수록 심해집니다. Windows를 재시작하면 원래 속도와 안정성을 되찾습니다.",
   "activity.card_unresponsive_paused": "그래픽 카드가 응답하지 않아 다시 응답할 때까지 다른 컴퓨터를 위한 작업이 일시 중지됩니다.",

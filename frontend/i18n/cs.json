@@ -15,6 +15,7 @@
   "actions.save_settings": "Uložit nastavení",
   "actions.saving": "Ukládání...",
   "actions.unlock": "Odemknout",
+  "activity.backup_copy_not_used": "Složka modelu {model} ({detail}) má název záložní kopie, takže se nepoužívá ani nesdílí. Chcete-li ji použít, přejmenujte ji na vlastní název modelu a restartujte SwarmLLM. Chcete-li uvolnit místo, smažte ji.",
   "activity.card_slow_restart_windows": "Grafická karta začala pomalu přidělovat paměť ({detail} s, obvykle několik tisícin sekundy). Zhoršuje se to, čím déle Windows běží bez restartu. Restartujte Windows, abyste obnovili plnou rychlost a stabilitu.",
   "activity.card_stalled_restart_windows": "Grafická karta se při práci začala zastavovat až na {detail} s (obvykle odpoví za několik setin sekundy). Zhoršuje se to, čím déle Windows běží bez restartu. Restartujte Windows, abyste obnovili plnou rychlost a stabilitu.",
   "activity.card_unresponsive_paused": "Vaše grafická karta přestala reagovat, proto je práce pro ostatní počítače pozastavená, dokud znovu nezačne reagovat.",
