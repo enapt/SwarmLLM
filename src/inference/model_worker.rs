@@ -6813,6 +6813,69 @@ struct MtpGuesses {
     /// check was abroad.
     served_ahead: u64,
     steps_ahead: u64,
+    /// Which of a sampled reply's two picks its guesses take.
+    picks: GuessPicks,
+}
+
+/// Which word a sampled reply's guesses take: the one drawn with the check's
+/// noise (#612, #686) or the head's likeliest (#690). The first is kept as
+/// often as head and model agree on the whole distribution, the second as often
+/// as the model draws its own top word — so a head close to the model wins by
+/// drawing (code), one far from it may not (prose at a temperature). Both come
+/// off one scoring, so each check judges both at the same places, whichever
+/// was sent.
+#[derive(Default)]
+struct GuessPicks {
+    /// The last fresh draft: the place before its first guess, and each
+    /// guess's two picks.
+    last: Option<(usize, Vec<crate::inference::split::GuessPick>)>,
+    sent_likeliest: bool,
+    judged: u64,
+    drawn: u64,
+    likeliest: u64,
+}
+
+impl GuessPicks {
+    /// How many more of the likeliest must have been right before a reply's
+    /// guesses take them: a short run of luck does not turn it.
+    const LEAD: u64 = 3;
+
+    /// Do the next guesses take the likeliest word? A/B
+    /// `SWARMLLM_GUESS_PICK=drawn` (read once): never, as before.
+    fn takes_the_likeliest(&self) -> bool {
+        static CHOOSES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *CHOOSES.get_or_init(|| std::env::var("SWARMLLM_GUESS_PICK").as_deref() != Ok("drawn"))
+            && self.likeliest >= self.drawn + Self::LEAD
+    }
+
+    fn sent(&self, pick: crate::inference::split::GuessPick) -> u32 {
+        if self.sent_likeliest {
+            pick.likeliest
+        } else {
+            pick.drawn
+        }
+    }
+
+    /// `committed` stand from `from`, `next` after them: judge the last draft
+    /// at every place its own guesses led to — up to and with the first one
+    /// that missed, where `next` stands.
+    fn judge(&mut self, from: usize, committed: &[u32], next: u32) {
+        let Some((at, picks)) = self.last.take() else {
+            return;
+        };
+        let Some(first) = (at + 1).checked_sub(from) else {
+            return;
+        };
+        let stands = committed.iter().chain([&next]).skip(first);
+        for (pick, &word) in picks.iter().zip(stands) {
+            self.judged += 1;
+            self.drawn += u64::from(pick.drawn == word);
+            self.likeliest += u64::from(pick.likeliest == word);
+            if self.sent(*pick) != word {
+                break;
+            }
+        }
+    }
 }
 
 /// The words a reply's guesses read where the head guesses on the processor
@@ -6845,6 +6908,36 @@ impl DraftWords {
     const REBUILD_AFTER: usize = 8;
     /// Words a reply commits before it is judged.
     const JUDGE_AFTER: u64 = 48;
+    /// A reply reads every word once more than one in this many was new past
+    /// the hot rows: a guess over them costs a third of a whole one, so that
+    /// is where they stop paying.
+    const ONE_IN: u64 = 6;
+    /// The same where they are on the card and the whole head is not
+    /// (`SplitModel::short_word_list_on_the_card`): a guess over them costs a
+    /// sixteenth. A round of the 27B's split takes ~270 ms beside its guesses;
+    /// five of them add 8 ms or 140, so they pay down to about half the kept
+    /// guesses — one new word in three, the prompt's own line
+    /// ([`Self::reading`]). At one in six, seven of twelve sampled prose replies
+    /// left them and wrote 7.3 tok/s against 8.3 (2026-12-22, #689).
+    const ONE_IN_ON_THE_CARD: u64 = 3;
+
+    /// The share of new words past the hot rows at which `model`'s guesses
+    /// read every word. A/B `SWARMLLM_GUESS_WORDS_LEAVE=6` (read once): one in
+    /// six on the card too, as before.
+    fn one_in(model: &crate::inference::split::SplitModel) -> u64 {
+        static ON_THE_CARD: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        if model.short_word_list_on_the_card() {
+            *ON_THE_CARD.get_or_init(|| {
+                std::env::var("SWARMLLM_GUESS_WORDS_LEAVE")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|&n| n > 0)
+                    .unwrap_or(Self::ONE_IN_ON_THE_CARD)
+            })
+        } else {
+            Self::ONE_IN
+        }
+    }
 
     /// The words `model`'s guesses read past its first `hot` rows for a
     /// reply to `prompt` — the one way every guess path builds them, so none
@@ -6905,10 +6998,9 @@ impl DraftWords {
     }
 
     /// The reply's newly committed words. Every word is read from here on
-    /// once more than one in six was new past the hot rows — a guess costs
-    /// a third of a whole one, so that is where the hot rows stop paying —
-    /// or the own words outgrow `DRAFT_MOST_OWN_WORDS`.
-    fn note(&mut self, tokens: &[u32]) {
+    /// once more than one in `one_in` ([`Self::one_in`]) was new past the hot
+    /// rows, or the own words outgrow `DRAFT_MOST_OWN_WORDS`.
+    fn note(&mut self, tokens: &[u32], one_in: u64) {
         for &t in tokens {
             self.committed += 1;
             if self.learn(t) {
@@ -6916,7 +7008,7 @@ impl DraftWords {
             }
         }
         if self.own() > crate::inference::split::DRAFT_MOST_OWN_WORDS
-            || (self.committed >= Self::JUDGE_AFTER && self.outside * 6 > self.committed)
+            || (self.committed >= Self::JUDGE_AFTER && self.outside * one_in > self.committed)
         {
             self.whole = true;
             self.rows = None;
@@ -7024,6 +7116,7 @@ impl MtpGuesses {
             drawn_with: None,
             served_ahead: 0,
             steps_ahead: 0,
+            picks: Default::default(),
         }
     }
 
@@ -7078,12 +7171,16 @@ impl MtpGuesses {
     }
 
     /// A round's committed positions — `tokens` at `index_pos..` — with the
-    /// rows its forward kept (`caught`, every position it read).
+    /// rows its forward kept (`caught`, every position it read), and `next`,
+    /// the word its check wrote after them: what stands where a guess first
+    /// missed. Judged without it a guess is only ever judged where it was
+    /// right, and the other pick can never win (#690, the review's finding).
     fn take_the_round(
         &mut self,
         model: &crate::inference::split::SplitModel,
         index_pos: usize,
         tokens: &[u32],
+        next: u32,
         caught: Option<&HashMap<usize, candle_core::Tensor>>,
     ) -> Result<(), SwarmError> {
         let committed = tokens.len();
@@ -7116,8 +7213,9 @@ impl MtpGuesses {
         );
         self.next_pos = index_pos + committed;
         if let Some(words) = self.words.as_mut() {
-            words.note(tokens);
+            words.note(tokens, DraftWords::one_in(model));
         }
+        self.picks.judge(index_pos, tokens, next);
         Ok(())
     }
 
@@ -7266,15 +7364,21 @@ impl MtpGuesses {
         let held = self.cache.len();
         self.real_len = held;
         let mut guessed = Vec::with_capacity(gamma);
+        self.picks.sent_likeliest = self.picks.takes_the_likeliest();
+        let mut picks = Vec::new();
         loop {
             let guess = match coupled {
-                Some(c) => model.mtp_coupled_guess(
-                    &last_row,
-                    over,
-                    c.noise,
-                    c.sampling,
-                    c.place + guessed.len() as u64,
-                )?,
+                Some(c) => {
+                    let pick = model.mtp_coupled_guess(
+                        &last_row,
+                        over,
+                        c.noise,
+                        c.sampling,
+                        c.place + guessed.len() as u64,
+                    )?;
+                    picks.push(pick);
+                    self.picks.sent(pick)
+                }
                 None => model.mtp_guess(&last_row, over)?,
             };
             if guessed.is_empty() {
@@ -7296,6 +7400,7 @@ impl MtpGuesses {
                 self.for_the_owner,
             )?;
         }
+        self.picks.last = (!picks.is_empty()).then_some((index_pos, picks));
         if self.ahead && !guessed.is_empty() {
             self.chain = Some(HeadChain::kept(index_pos, &guessed, rows_out, last_row));
         } else {
@@ -7362,6 +7467,7 @@ impl MtpGuesses {
             words,
             drawn_with,
             steps_ahead,
+            picks,
             ..
         } = self;
         let Some(c) = chain.as_mut().filter(|c| c.armed) else {
@@ -7430,13 +7536,13 @@ impl MtpGuesses {
                     .ok_or_else(|| internal("no row to guess from"))?;
                 // Drawn as a fresh draft that deep would draw it.
                 let guess = match drawn_with.as_ref() {
-                    Some(d) => model.mtp_coupled_guess(
+                    Some(d) => picks.sent(model.mtp_coupled_guess(
                         l,
                         over,
                         &d.noise(),
                         &d.sampling,
                         (c.from_pos + c.tokens.len()) as u64,
-                    )?,
+                    )?),
                     None => model.mtp_guess(l, over)?,
                 };
                 c.tokens.push(guess);
@@ -7994,10 +8100,13 @@ impl SplitHead {
                 self.g
                     .take_the_prompt(model, &self.tokens[..upto], kept, start)?
             }
-            Some(_) => {
-                self.g
-                    .take_the_round(model, start, &self.tokens[start..upto], Some(&kept))?
-            }
+            Some(_) => self.g.take_the_round(
+                model,
+                start,
+                &self.tokens[start..upto],
+                self.tokens[upto],
+                Some(&kept),
+            )?,
         }
         self.rows_upto = upto;
         Ok(())
@@ -8033,6 +8142,11 @@ impl SplitBlockDrafts {
                 steps_ahead = h.g.steps_ahead,
                 on_card = h.g.cache.on_card(),
                 reads_hot_rows = g.words.as_ref().is_some_and(|w| !w.whole),
+                new_past_hot = ?g.words.as_ref().map(|w| (w.outside, w.committed)),
+                picks_judged = h.g.picks.judged,
+                drawn_right = h.g.picks.drawn,
+                likeliest_right = h.g.picks.likeliest,
+                takes_the_likeliest = h.g.picks.takes_the_likeliest(),
                 stopped = h.g.stopped.as_deref().unwrap_or(""),
                 "DIAG: split guess head complete"
             );
@@ -8363,7 +8477,7 @@ async fn handle_block_draft(
         };
         g.used = std::time::Instant::now();
         if let Some(words) = g.words.as_mut().filter(|_| !created) {
-            words.note(&d.words);
+            words.note(&d.words, DraftWords::one_in(model));
         }
         // A block the coordinator asks nothing more of goes before the rows:
         // they no longer carry its layers, and reading them was a failure.
@@ -9865,7 +9979,10 @@ impl LocalSpec {
                     w.outside,
                     w.committed,
                     if w.whole { " then all" } else { "" }
-                )),
+                )) + &format!(
+                    " picks {} drawn {} likeliest {}",
+                    m.picks.judged, m.picks.drawn, m.picks.likeliest
+                ),
                 m.stopped
                     .as_ref()
                     .map_or(String::new(), |why| format!(" stopped ({why})")),
@@ -10420,15 +10537,21 @@ impl LocalSpec {
             sibling.settle(round.accepted);
         }
         if let Some(mtp) = self.mtp.as_mut().filter(|m| m.active()) {
-            if let Err(e) = mtp.take_the_round(model, *index_pos, &committed, round.caught.as_ref())
-            {
+            let taken = round
+                .produced
+                .last()
+                .ok_or_else(|| SwarmError::Internal("a round wrote no word".into()))
+                .and_then(|&next| {
+                    mtp.take_the_round(model, *index_pos, &committed, next, round.caught.as_ref())
+                });
+            if let Err(e) = taken {
                 mtp.stop(e.to_string());
             }
         }
         let mut shadow_kept = None;
         if let Some(block) = self.block.as_mut().filter(|b| b.active()) {
             if let Some(words) = block.words.as_mut() {
-                words.note(&committed);
+                words.note(&committed, DraftWords::one_in(model));
             }
             let decided = block.shadow.as_mut().and_then(|s| {
                 s.follow(*index_pos, &committed)
@@ -17989,16 +18112,62 @@ mod local_speculation_tests {
             DraftWords::reading(100, &[], &[1, 2, 3, 150, 150, 4, 5]).expect("mostly hot");
         assert_eq!(words.ids, vec![150], "each own word once");
         // A word already known is no miss, however often it comes.
-        words.note(&[150; 60]);
+        words.note(&[150; 60], DraftWords::ONE_IN);
         assert!(!words.whole);
         assert_eq!((words.committed, words.outside), (60, 0));
         // Ten new words in seventy: under one in six.
-        words.note(&(200..210).collect::<Vec<u32>>());
+        words.note(&(200..210).collect::<Vec<u32>>(), DraftWords::ONE_IN);
         assert!(!words.whole, "{} new of {}", words.outside, words.committed);
         // Five more in seventy-five: over one in six.
-        words.note(&(300..305).collect::<Vec<u32>>());
+        words.note(&(300..305).collect::<Vec<u32>>(), DraftWords::ONE_IN);
         assert!(words.whole, "{} new of {}", words.outside, words.committed);
         assert_eq!(words.ids.len(), 16);
+        // On the card, with the whole head in the machine's memory, a reply
+        // stays with them to one in three.
+        let mut near = DraftWords::reading(100, &[], &[1, 2, 3]).expect("all hot");
+        let one_in = DraftWords::ONE_IN_ON_THE_CARD;
+        near.note(&[1; 40], one_in);
+        near.note(&(200..220).collect::<Vec<u32>>(), one_in);
+        assert!(!near.whole, "{} new of {}", near.outside, near.committed);
+        near.note(&(300..311).collect::<Vec<u32>>(), one_in);
+        assert!(near.whole, "{} new of {}", near.outside, near.committed);
+    }
+
+    /// #690: both of a sampled guess's picks are judged at every place the
+    /// draft's own words led to, whichever was sent, and a reply goes over to
+    /// the likeliest once it leads by [`GuessPicks::LEAD`] — and back.
+    #[test]
+    fn a_reply_guesses_by_whichever_pick_its_checks_kept_more() {
+        use crate::inference::split::GuessPick;
+        let pick = |drawn, likeliest| GuessPick { drawn, likeliest };
+        // Place 10 holds the round's first word; the guesses stand from 11.
+        // The second drawn word misses: the third was guessed after a word
+        // the reply does not hold, so it is not judged.
+        let mut p = GuessPicks {
+            last: Some((10, vec![pick(1, 1), pick(2, 7), pick(3, 3)])),
+            ..Default::default()
+        };
+        p.judge(10, &[9, 1], 7);
+        assert_eq!((p.judged, p.drawn, p.likeliest), (2, 1, 2));
+        assert!(!p.takes_the_likeliest(), "one more is luck");
+        // A check that ends before the draft does, and rows that start later.
+        p.last = Some((20, vec![pick(4, 5)]));
+        p.judge(18, &[9, 9], 9);
+        p.last = Some((20, vec![pick(4, 5)]));
+        p.judge(22, &[5, 5], 5);
+        assert_eq!(p.judged, 2, "nothing stood at its places");
+        for _ in 0..2 {
+            p.last = Some((30, vec![pick(4, 5)]));
+            p.judge(30, &[9], 5);
+        }
+        assert_eq!((p.drawn, p.likeliest), (1, 4));
+        assert!(p.takes_the_likeliest());
+        p.sent_likeliest = true;
+        // Sent by the likeliest, the drawn word is judged beside it still.
+        p.last = Some((40, vec![pick(6, 8), pick(7, 2)]));
+        p.judge(40, &[9], 6);
+        assert_eq!((p.judged, p.drawn, p.likeliest), (5, 2, 4));
+        assert!(!p.takes_the_likeliest());
     }
 
     /// The vocabulary's alphabet past the hot rows is read from a reply's
@@ -18017,7 +18186,7 @@ mod local_speculation_tests {
         let mut words = DraftWords::reading(100, &alphabet, &prompt).expect("the alphabet read");
         assert_eq!(words.ids, vec![200, 201, 150], "the alphabet first");
         assert_eq!(words.own(), 1);
-        words.note(&[200, 201, 2, 3].repeat(15));
+        words.note(&[200, 201, 2, 3].repeat(15), DraftWords::ONE_IN);
         assert_eq!((words.committed, words.outside), (60, 0));
         assert!(!words.whole);
     }
@@ -21037,7 +21206,7 @@ mod up_front_admission_tests {
         assert!(admit(&mut model, long), "admitted in the copy's room");
         assert_eq!(lent(&model), 0, "given back");
         let caught: HashMap<usize, Tensor> = [(layer, trunk_rows(2))].into();
-        g.take_the_round(&model, 4, &[5, guessed[0]], Some(&caught))
+        g.take_the_round(&model, 4, &[5, guessed[0]], 6, Some(&caught))
             .unwrap();
         let guessed = g.guesses(&model, 6, 6, 3, None).unwrap();
         assert_eq!(guessed.len(), 3, "the reply goes on guessing");
@@ -21097,6 +21266,49 @@ mod up_front_admission_tests {
         assert_eq!(words(Some(drawn(7)), 2, 8), fresh);
         assert_ne!(words(Some(drawn(8)), 8, 8), fresh, "control: other noise");
         assert_ne!(words(None, 8, 8), fresh, "control: its likeliest words");
+    }
+
+    /// **A round tells the head's picks what stood where a guess missed**
+    /// (#690): the first guess misses, so the round commits only its first
+    /// word, and the check's own next word is what judges both picks. Before,
+    /// a round handed on its committed words alone — a drawn guess was judged
+    /// only where it was right, and no reply could ever turn to its likeliest.
+    #[test]
+    fn a_missed_guess_is_judged_by_the_word_the_check_wrote_instead() {
+        use crate::inference::split::tests::guess_head_copy::{
+            first_segment_that_guesses, trunk_rows,
+        };
+        let model = first_segment_that_guesses(1000, 1 << 30);
+        let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+        let layer = model.split_head_reads_layer().unwrap();
+        let sampling = crate::types::SamplingParams {
+            temperature: 8.0,
+            top_p: 1.0,
+            top_k: 0,
+            ..Default::default()
+        };
+        let noise = crate::inference::coupled_noise::CoupledNoise::new(7);
+        let mut g = MtpGuesses::for_split(&model, &kv, "reply").expect("a split's guess head");
+        g.take_the_prompt(&model, &[1, 2, 3, 4], &trunk_rows(4), 0)
+            .unwrap();
+        let coupled = crate::inference::split::CoupledGuessing {
+            noise: &noise,
+            sampling: &sampling,
+            place: 5,
+            history: &[],
+        };
+        g.guesses(&model, 5, 4, 3, Some(coupled)).unwrap();
+        let first = g.picks.last.as_ref().expect("both picks kept").1[0];
+        let instead = (0..).find(|w| ![first.drawn, first.likeliest].contains(w));
+        let caught: HashMap<usize, Tensor> = [(layer, trunk_rows(1))].into();
+        g.take_the_round(&model, 4, &[5], instead.unwrap(), Some(&caught))
+            .unwrap();
+        let p = &g.picks;
+        assert_eq!(
+            (p.judged, p.drawn, p.likeliest),
+            (1, 0, 0),
+            "judged where it missed"
+        );
     }
 
     /// **A guess the card had no room for stops that reply's guesses, and

@@ -338,6 +338,22 @@ model's does. A/B `SWARMLLM_SPLIT_COUPLING=0`; the reply's closing line says `co
 `a_chain_guessed_on_past_its_check_draws_each_place_with_its_own_noise`,
 `a_guess_through_a_far_run_is_the_two_ends_read_step_by_step`.
 
+On the 27B split at temperature 0.7 (this laptop and Australia, 131 ms, one binary, two arms a side, six replies of a kind
+each): code 15.6 tok/s against 14.3, its first guess kept in 84.7% of rounds against 80.9%; prose 7.9 against 7.6, its
+first guess kept in 65.5% against 70.7% (±2.8) — not told apart by that session.
+
+**Which of the two picks a reply sends is judged as it goes (2026-12-22, #690; `model_worker::GuessPicks`).** A drawn
+guess is kept as often as head and model agree on the whole distribution (at least (1-TV)/(1+TV), Daliri et al.), the
+likeliest word as often as the model draws its own top word, so neither wins everywhere. One scoring gives both
+(`SplitModel::mtp_coupled_guess` → `GuessPick`), each check judges both at every place the draft's own words led to, and a
+reply goes over to the likeliest once that was right three times more (`LEAD`), and back when the lead is gone. The word
+the check wrote where a guess missed is part of the judgement, so `take_the_round` REQUIRES it (`next`): handed the
+committed words alone, a drawn guess was only ever judged where it was right, and no reply could turn (review, before any
+release; test `a_missed_guess_is_judged_by_the_word_the_check_wrote_instead`). No round is
+spent on trying the other arm, unlike a bandit over drafter settings (BanditSpec, arXiv 2505.15141). A split's block
+drafter and the stand-in for a far run keep theirs. A/B `SWARMLLM_GUESS_PICK=drawn`; the closing line says `picks_judged`,
+`drawn_right`, `likeliest_right`. Test `a_reply_guesses_by_whichever_pick_its_checks_kept_more`.
+
 Measured at temperature 1.0, no seed, arms alternating (`out/cp14_*`, `cpm5_*`,
 `cpu3_*`): the 14B's stand-in kept 63.3% of its guesses against 52.4% (replies
 13.6 against 12.6 tok/s, processor-bound and noisy); Qwen3.5-4B's head alone
@@ -9326,6 +9342,11 @@ rows (a copied name is the head's surest guess), rebuilt once 8 new ones wait.
 third past, own words past `DRAFT_MOST_OWN_WORDS` (8,192), or a reply whose
 new words past them pass one in six after 48 — a guess over the hot rows
 costs about a third of a whole one, so there the hot rows stop paying.
+**One in three where the hot rows are on the card and the whole head is not** (a split's head with its
+copy there, #481 (3c); `DraftWords::one_in`, `SplitModel::short_word_list_on_the_card`; 2026-12-22, #689): a guess then
+takes 1.7 ms against 25-33. On the 27B split at temperature 0.7, seven of twelve prose replies passed one in six and
+wrote 7.3 tok/s (332-348 ms a round) where the others wrote 8.3 (264-278 ms). A/B `SWARMLLM_GUESS_WORDS_LEAVE=6`; the reply's
+closing line says `reads_hot_rows` and `new_past_hot=(new, committed)`.
 (4) The rows are byte copies of the head's (`mtp::head_rows`), so a word
 scores exactly as the whole head scores it (the file's suppressed words
 included), and a guess differs from the whole head's only where its best word

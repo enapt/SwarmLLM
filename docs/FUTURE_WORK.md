@@ -5919,9 +5919,15 @@ retired before the 2026-09-09 index existed. The whole entry as it was written h
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
 **Closed 2026-12-22** (#618, #657, #664, #665, #666, #667, #668, #670, #671, #672, #673, #674, #675, #676, #677, #678,
-#679, #680, #684, #685, #686, #687, #688, #691)
+#679, #680, #684, #685, #686, #687, #688, #689, #690, #691)
 - #691 — In private mode a part held only by computers outside the pool was asked of nobody, HuggingFace neither — FIXED
   2026-12-22: it is its origin's (`SharedState::a_holder_may_be_asked_for`; same section as #687).
+- #690 — A sampled reply's guess head always guessed by the check's noise, though where it predicts poorly (prose) its
+  likeliest word may be right as often or more — FIXED 2026-12-22: each check judges both, the reply sends the better
+  (`model_worker::GuessPicks`; `docs/invariants/inference.md`, "Which of the two picks").
+- #689 — A split's guesses went over to the whole vocabulary, read from system memory at 16 times the cost, once one new
+  word in six was a rare one: seven of twelve prose replies at temperature 0.7 — FIXED 2026-12-22: one in three where the
+  common words are on the card (`DraftWords::one_in`; `docs/invariants/inference.md`, FR-Spec section).
 - #687 — A part whose peers failed once and whose HuggingFace file was then replaced was asked of that file on every pass
   and of the computers holding it never again before a restart — FIXED 2026-12-22: another turn an hour into the
   failures (`manager::pending_turn`; `docs/invariants/state-and-config.md` § `shards_needing_repair`).

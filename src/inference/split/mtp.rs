@@ -761,6 +761,14 @@ pub(crate) enum GuessOver<'a> {
 /// (`SplitModel::mtp_score_table`).
 type ScoreTable<'w> = (Vec<Vec<f32>>, Option<(usize, &'w [u32])>);
 
+/// A sampled reply's two ways to guess one place, off the same scores: the
+/// word drawn with the noise its check draws with, and the likeliest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GuessPick {
+    pub drawn: u32,
+    pub likeliest: u32,
+}
+
 /// What [`SplitModel::mtp_coupled_guess`] draws among, and its `k`: a row's
 /// likeliest words by raw score, each word once at its better place (as
 /// `mtp_ranked`), at most the request's top k (else [`COUPLED_GUESS_WORDS`]) and
@@ -846,6 +854,14 @@ impl SplitModel {
     pub(crate) fn guess_head_runs_on_a_card(&self) -> bool {
         self.guess_head_on_the_card().is_some()
             || self.mtp.as_ref().is_some_and(|h| h.device.is_cuda())
+    }
+
+    /// Are the words a guess reads by default on the card, and the rest of the
+    /// output head in the machine's memory? Then a guess over every word takes
+    /// ~16 times as long (the 27B on an RTX 3070: 25-33 ms against 1.7), where
+    /// on a processor it takes three times as long.
+    pub(crate) fn short_word_list_on_the_card(&self) -> bool {
+        self.guess_head_on_the_card().is_some()
     }
 
     /// The device the head's next forward runs on; `None` without a head.
@@ -1126,6 +1142,9 @@ impl SplitModel {
     /// The draw reads raw scores: no log-probability is made, which over a
     /// 248K-word row cost 1.1 ms a guess (4.0 against 2.9 ms on Qwen3.5-4B, an
     /// RTX 3070, 2026-12-19) and lost more than the extra kept words won.
+    ///
+    /// Its likeliest word comes with it, off the same scores, for the reply to
+    /// judge the two by (`model_worker::GuessPicks`, #690).
     pub(crate) fn mtp_coupled_guess(
         &self,
         row: &Tensor,
@@ -1133,7 +1152,7 @@ impl SplitModel {
         noise: &crate::inference::coupled_noise::CoupledNoise,
         sampling: &crate::types::SamplingParams,
         position: u64,
-    ) -> Result<u32, SwarmError> {
+    ) -> Result<GuessPick, SwarmError> {
         use crate::inference::sampling::{self, SamplingContext};
         let (scores, past) = self.mtp_score_table(row, over)?;
         let Some(scores) = scores.first() else {
@@ -1143,9 +1162,13 @@ impl SplitModel {
         };
         let (likeliest, k) = coupled_candidates(scores, past, sampling)?;
         let mut ctx = SamplingContext::new(0);
-        Ok(sampling::sample_coupled_from_top_k(
-            &likeliest, sampling, &mut ctx, noise, position, k,
-        ))
+        let first = likeliest.first().map(|t| t.token);
+        let drawn =
+            sampling::sample_coupled_from_top_k(&likeliest, sampling, &mut ctx, noise, position, k);
+        Ok(GuessPick {
+            drawn,
+            likeliest: first.unwrap_or(drawn),
+        })
     }
 
     /// The best word for each of `rows` (normed, `[.., hidden]`, one guess

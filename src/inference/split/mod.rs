@@ -88,7 +88,7 @@ pub(crate) use self::loader::{
 pub use self::model::SplitModel;
 pub(crate) use self::mtp::{head_in_shape, mtp_on, split_guess_head_on};
 pub(crate) use self::mtp::{
-    GuessOver, MtpCache, DRAFT_MOST_OWN_WORDS, MTP_CATCH_UP_CHUNK, MTP_MOST_POSITIONS,
+    GuessOver, GuessPick, MtpCache, DRAFT_MOST_OWN_WORDS, MTP_CATCH_UP_CHUNK, MTP_MOST_POSITIONS,
     MTP_PROMPT_ROWS,
 };
 pub(crate) use self::per_layer::PerLayerInputs;
