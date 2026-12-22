@@ -76,7 +76,7 @@ Send the same prompt to multiple models concurrently and get side-by-side result
     "name": "compare",
     "arguments": {
       "prompt": "Write a function to check if a number is prime",
-      "models": ["qwen2.5-coder-7b", "gpt-4o", "claude-sonnet-4-20250514"],
+      "models": ["qwen2.5-coder-7b", "gpt-4o", "claude-sonnet-5-6"],
       "system": "Write clean, efficient code.",
       "max_tokens": 1024
     }

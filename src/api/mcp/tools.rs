@@ -299,8 +299,7 @@ async fn tool_compare(
     let temperature = args
         .get("temperature")
         .and_then(|v| v.as_f64())
-        .unwrap_or(0.7)
-        .clamp(0.0, 2.0) as f32;
+        .map(|t| t.clamp(0.0, 2.0) as f32);
     let max_tokens = args
         .get("max_tokens")
         .and_then(|v| v.as_u64())
@@ -472,7 +471,7 @@ async fn tool_research(
             model_id.clone(),
             question.clone(),
             system.clone(),
-            0.7,
+            None,
             max_tokens,
             keep,
             |mid, r| match r.error {
@@ -640,8 +639,7 @@ async fn tool_batch_prompts(
         let temperature = task
             .get("temperature")
             .and_then(|v| v.as_f64())
-            .unwrap_or(0.7)
-            .clamp(0.0, 2.0) as f32;
+            .map(|t| t.clamp(0.0, 2.0) as f32);
 
         let task_id_for_shape = task_id.clone();
         handles.push(spawn_model_call_task(
@@ -876,7 +874,7 @@ async fn tool_delegate(
         &model_id,
         &prompt,
         system.as_deref(),
-        0.7,
+        None,
         max_tokens,
         keep,
     )

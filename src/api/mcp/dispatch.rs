@@ -129,6 +129,9 @@ pub(super) struct ModelCallResult {
 
 /// Send a prompt to a model endpoint and return the parsed result.
 ///
+/// What a fan-out call samples with when the caller named no temperature.
+const DEFAULT_TEMPERATURE: f32 = 0.7;
+
 /// Shared core for tool_compare, tool_research, and tool_batch_prompts.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn dispatch_model_call(
@@ -138,7 +141,7 @@ pub(super) async fn dispatch_model_call(
     model_id: &str,
     prompt: &str,
     system: Option<&str>,
-    temperature: f32,
+    temperature: Option<f32>,
     max_tokens: u32,
     // The MCP caller's instruction to keep the call on this computer (#251
     // (2b)), passed on to the node's own API as its header — every fan-out
@@ -150,10 +153,16 @@ pub(super) async fn dispatch_model_call(
     let mut body = json!({
         "model": model_id,
         "max_tokens": max_tokens,
-        "temperature": temperature,
         "messages": [{"role": "user", "content": prompt}],
         "stream": false,
     });
+    // Our default only for a model that takes one: current Claude models refuse
+    // a temperature, so there only the caller's own is sent.
+    let default =
+        (!crate::api::anthropic::names_a_claude_model(model_id)).then_some(DEFAULT_TEMPERATURE);
+    if let Some(t) = temperature.or(default) {
+        body["temperature"] = json!(t);
+    }
     if let Some(sys) = system {
         body["system"] = json!(sys);
     }
@@ -221,7 +230,7 @@ pub(super) fn spawn_model_call_task<F>(
     model_id: String,
     prompt: String,
     system: Option<String>,
-    temperature: f32,
+    temperature: Option<f32>,
     max_tokens: u32,
     keep: crate::types::KeepAsked,
     shape: F,

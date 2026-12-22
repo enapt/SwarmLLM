@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #663**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #666**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -2109,6 +2109,15 @@ addresses to its connected peers by
 identify-push, which is how they reach the DHT; libp2p relay v2 reservations last 1 h by default.
 
 ### Speed on one computer
+
+#### #665 — Compare and the MCP fan-out tools send cloud reasoning models a creativity and a small reply budget
+`P3` · api · **OPEN** — 2026-12-22 · related: #664
+
+**Now.** Since #664 a Claude model gets no temperature nobody chose. Another provider's reasoning model still gets 0.7
+from Compare (`compare.js`) and from `mcp::dispatch::dispatch_model_call`. Both also ask for 1,024 tokens by default,
+and a model that always thinks counts its thinking against that, so a hard question can come back empty.
+**Next.** Check each provider's current rule first. The caller of `/v1/messages` cannot tell a cloud model from a local
+one, so the default belongs in the handler where the route is known; let an unset budget reach the model as unset.
 
 #### #663 — The 30B mixture-of-experts on card and processor decodes 22-35 tok/s from run to run on one idle machine
 `P3` · perf-local · **OPEN** (measure first) — 2026-12-22 · related: gotchas #1024 (decode width luck), #1042 (warm-up slope), #1086
@@ -5947,6 +5956,10 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, one line each: what closed it and when. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
+
+**Closed 2026-12-22** (#664)
+- #664 — Requests to current Claude models with an API key were rebuilt and given defaults they refuse (temperature,
+  thinking budget, lost thinking signatures, a 32,768 reply cap) — CLOSED 2026-12-22 (`anthropic::proxy::AsSent`).
 
 **Closed 2026-12-21** (#661, #662)
 - #662 — A model asked in a restart's first seconds was answered 404 "not found" before the peers' lists naming it had

@@ -6,6 +6,19 @@ use serde::Deserialize;
 use crate::api::server::AppState;
 use crate::error::ApiError;
 
+/// The Claude models the pickers offer, through an Anthropic key or a Claude
+/// subscription: `(id, name, context in tokens)`. Opus 5.5 stays beside 5.6,
+/// which an account under zero data retention cannot use.
+/// `convert::resolve_model`'s aliases name models from this list.
+pub(crate) const CLAUDE_MODELS: [(&str, &str, u64); 6] = [
+    ("claude-opus-5-6", "Claude Opus 5.6", 1_000_000),
+    ("claude-sonnet-5-6", "Claude Sonnet 5.6", 1_000_000),
+    ("claude-haiku-5-5", "Claude Haiku 5.5", 1_000_000),
+    ("claude-fable-5-2", "Claude Fable 5.2", 1_000_000),
+    ("claude-opus-5-5", "Claude Opus 5.5", 1_000_000),
+    ("claude-sonnet-5-5", "Claude Sonnet 5.5", 1_000_000),
+];
+
 /// Timeout for fetching model lists from provider APIs.
 const PROVIDER_LIST_TIMEOUT_SECS: u64 = 5;
 /// Total timeout for model availability probes (includes inference).
@@ -439,12 +452,7 @@ pub(crate) async fn fetch_provider_models_inner(
 
     // Anthropic has no /models endpoint — use static list
     if config.anthropic.is_some() {
-        for (id, name) in [
-            ("claude-opus-5-5", "Claude Opus 5.5"),
-            ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
-            ("claude-haiku-5-5", "Claude Haiku 5.5"),
-            ("claude-fable-5-2", "Claude Fable 5.2"),
-        ] {
+        for (id, name, _) in CLAUDE_MODELS {
             models.push(serde_json::json!({
                 "id": id, "name": name, "provider": "anthropic"
             }));
@@ -490,12 +498,7 @@ pub(crate) async fn fetch_provider_models_inner(
             // Context in TOKENS, a number like every provider's: the pickers
             // format it (`U.contextLength`), and a "1M" string read as no
             // context at all there.
-            for (id, name, ctx) in [
-                ("claude-opus-5-5", "Claude Opus 5.5", 1_000_000u64),
-                ("claude-sonnet-5-5", "Claude Sonnet 5.5", 1_000_000),
-                ("claude-haiku-5-5", "Claude Haiku 5.5", 1_000_000),
-                ("claude-fable-5-2", "Claude Fable 5.2", 1_000_000),
-            ] {
+            for (id, name, ctx) in CLAUDE_MODELS {
                 // Don't duplicate if already present from Anthropic API key
                 if !models
                     .iter()

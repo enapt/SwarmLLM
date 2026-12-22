@@ -86,12 +86,12 @@ pub(super) fn handle_tools_list(id: Option<Value>) -> JsonRpcResponse {
                             },
                             "models": {
                                 "type": "array",
-                                "description": "Array of model IDs to compare (e.g. [\"qwen2.5-coder-7b\", \"gpt-5.4\", \"claude-sonnet-5-5\"])",
+                                "description": "Array of model IDs to compare (e.g. [\"qwen2.5-coder-7b\", \"gpt-5.4\", \"claude-sonnet-5-6\"])",
                                 "items": { "type": "string" }
                             },
                             "temperature": {
                                 "type": "number",
-                                "description": "Sampling temperature (0.0-2.0, default 0.7)"
+                                "description": "Sampling temperature (0.0-2.0, default 0.7; current Claude models refuse one)"
                             },
                             "max_tokens": {
                                 "type": "integer",

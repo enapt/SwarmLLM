@@ -2881,7 +2881,7 @@ OpenAI-compatible Responses endpoint — the 2026 default API for o-series / gpt
 Full Anthropic Messages API compatibility for use as a Claude Code backend:
 - **Request fields:** `tools`, `tool_choice`, `metadata`, `thinking` (extended thinking), `cache_control` on system blocks
 - **Content blocks:** `text`, `image`, `tool_use`, `tool_result`, `thinking`, `redacted_thinking`
-- **Routing:** Claude models → Anthropic cloud (full pass-through); non-Claude models → Anthropic→OpenAI translation proxy (supports streaming — SSE events translated in real time); local GGUF models → earlier `tool_use` / `tool_result` blocks reach the template as tool turns (`ChatMessage::tool`, `chat_template::tool_turns`, #283), `thinking` as text
+- **Routing:** Claude models → Anthropic cloud, the body exactly as sent but for the model name and our `swarmllm` options (`proxy::AsSent`); non-Claude models → Anthropic→OpenAI translation proxy (supports streaming — SSE events translated in real time); local GGUF models → earlier `tool_use` / `tool_result` blocks reach the template as tool turns (`ChatMessage::tool`, `chat_template::tool_turns`, #283), `thinking` as text
 - **Total prompt cap:** 4MB (raised from 64KB for Claude Code compatibility — tool results and long-context prompts can exceed the old limit)
 - **Claude Code usage:** `ANTHROPIC_BASE_URL=http://localhost:8800 claude --model qwen2.5-coder-7b`
 - **Failure reporting (2026-08-12):** a failure is an `event: error` SSE frame —

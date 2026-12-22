@@ -248,8 +248,8 @@ pub fn request_to_chat(
     Ok(ChatCompletionRequest {
         model: req.model.clone(),
         messages,
-        temperature: req.temperature.unwrap_or(DEFAULT_TEMPERATURE),
-        top_p: req.top_p.unwrap_or(DEFAULT_TOP_P),
+        temperature: req.temperature,
+        top_p: req.top_p,
         // Pass the caller's absence THROUGH rather than resolving it to a
         // constant here: an absent `max_output_tokens` means the same on this
         // surface as an absent `max_tokens` does on the chat one, and only the
@@ -1836,8 +1836,8 @@ mod tests {
         req.presence_penalty = Some(-0.2);
         req.stop = Some(StopField::Many(vec!["END".into(), "STOP".into()]));
         let chat = request_to_chat(&req, None).unwrap();
-        assert_eq!(chat.temperature, 0.3);
-        assert_eq!(chat.top_p, 0.5);
+        assert_eq!(chat.temperature, Some(0.3));
+        assert_eq!(chat.top_p, Some(0.5));
         assert_eq!(chat.max_tokens, Some(100));
         assert_eq!(chat.frequency_penalty, 0.1);
         assert_eq!(chat.presence_penalty, -0.2);

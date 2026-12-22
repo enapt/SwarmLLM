@@ -7,7 +7,7 @@ pub async fn run_chat(
     access: &super::DaemonAccess,
     model_override: Option<String>,
     max_tokens: u32,
-    temperature: f32,
+    temperature: Option<f32>,
 ) -> anyhow::Result<()> {
     use std::io::{BufRead, Write};
 
@@ -46,15 +46,18 @@ pub async fn run_chat(
 
         messages.push(serde_json::json!({"role": "user", "content": input}));
 
+        let mut body = serde_json::json!({
+            "model": &model,
+            "messages": &messages,
+            "max_tokens": max_tokens,
+        });
+        if let Some(t) = temperature {
+            body["temperature"] = t.into();
+        }
         let http = client
             .post(format!("{base}/v1/chat/completions"))
             .header("Authorization", format!("Bearer {api_key}"))
-            .json(&serde_json::json!({
-                "model": &model,
-                "messages": &messages,
-                "max_tokens": max_tokens,
-                "temperature": temperature,
-            }))
+            .json(&body)
             .send()
             .await?;
         // A rejected key would otherwise surface as the daemon's raw

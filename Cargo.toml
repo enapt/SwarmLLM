@@ -115,6 +115,8 @@ serde = { version = "1", features = ["derive"] }
 # from `<tools>` to `<xml>` at temperature 0 (docs/FUTURE_WORK.md item 46). The
 # same feature on `minijinja` below keeps the order through the render.
 serde_json = { version = "1", features = ["preserve_order"] }
+# Names the field a request got wrong; axum's `Json` already builds it.
+serde_path_to_error = "0.1"
 # Chat-template rendering. A model's template is a Jinja program, and this is
 # the same engine HuggingFace's own Rust inference server (TGI) and SGLang use
 # for the job, with the `pycompat` shim that gives templates the Python string

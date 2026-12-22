@@ -11,7 +11,9 @@ pub struct MessagesRequest {
     pub system: Option<SystemContent>,
     #[serde(default)]
     pub stream: bool,
-    #[serde(default = "default_temperature")]
+    /// As sent: a default filled in here would be told to a provider as the
+    /// caller's choice. The local default is `convert::to_sampling_params`'s.
+    #[serde(default)]
     pub temperature: Option<f32>,
     #[serde(default)]
     pub top_p: Option<f32>,
@@ -25,9 +27,6 @@ pub struct MessagesRequest {
     /// Tool choice: "auto", "any", "none", or {"type":"tool","name":"..."}
     #[serde(default)]
     pub tool_choice: Option<serde_json::Value>,
-    /// Request metadata (e.g. user_id for abuse tracking).
-    #[serde(default)]
-    pub metadata: Option<serde_json::Value>,
     /// Extended thinking configuration: {"type":"enabled","budget_tokens":N}
     #[serde(default)]
     pub thinking: Option<serde_json::Value>,
@@ -37,16 +36,11 @@ pub struct MessagesRequest {
     #[serde(default)]
     pub swarmllm: Option<crate::api::keep_here::SwarmllmOptions>,
     /// Catch-all for Anthropic request fields we don't explicitly model
-    /// (`service_tier`, `container`, future extensions). `#[serde(flatten)]`
-    /// preserves them verbatim so the proxy round-trip
-    /// (mod.rs → ProxyMessagesRequest → upstream) forwards the original
-    /// caller's knobs instead of silently dropping anything new.
+    /// (`service_tier`, `container`, future extensions), so the local path can
+    /// refuse by name what it cannot do. Anthropic gets the body as it was sent
+    /// (`proxy::AsSent`), not this struct.
     #[serde(flatten)]
     pub extras: std::collections::HashMap<String, serde_json::Value>,
-}
-
-fn default_temperature() -> Option<f32> {
-    Some(1.0)
 }
 
 /// System content: either a plain string or an array of blocks.
@@ -74,13 +68,8 @@ impl SystemContent {
 
 #[derive(Debug, Deserialize)]
 pub struct SystemBlock {
-    #[serde(rename = "type")]
-    pub block_type: String,
     #[serde(default)]
     pub text: Option<String>,
-    /// Cache control hint (Anthropic prompt caching).
-    #[serde(default)]
-    pub cache_control: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -101,11 +90,10 @@ pub enum AnthropicContent {
 ///
 /// The blocks SwarmLLM reasons about locally (text, image, tool_use,
 /// tool_result, thinking, redacted_thinking) are modeled explicitly.
-/// Server-tool variants and any future type are accepted as `Unknown`,
-/// storing the raw JSON for verbatim proxy forwarding and treating them
-/// as empty content on the local-inference path. Without this fallback,
-/// echoing a Claude-server-tool conversation history back through
-/// `/v1/messages` would fail deserialization at the `JsonBody` extractor.
+/// Any other type is `Unknown`: a Claude model is sent the block as it came
+/// (`proxy::AsSent`), and a local one refuses it
+/// (`convert::to_internal_messages`). A KNOWN type with a field missing still
+/// fails to parse.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
 pub enum ContentBlock {
@@ -126,8 +114,6 @@ pub enum ContentBlock {
         tool_use_id: String,
         #[serde(default)]
         content: Option<serde_json::Value>,
-        #[serde(default)]
-        is_error: Option<bool>,
     },
     /// Thinking block (extended thinking / chain-of-thought).
     #[serde(rename = "thinking")]
@@ -152,25 +138,21 @@ pub enum ContentBlock {
     /// `ServerToolResultKind`.
     #[serde(rename = "web_search_tool_result")]
     WebSearchToolResult {
-        tool_use_id: String,
         #[serde(default)]
         content: serde_json::Value,
     },
     #[serde(rename = "code_execution_tool_result")]
     CodeExecutionToolResult {
-        tool_use_id: String,
         #[serde(default)]
         content: serde_json::Value,
     },
     #[serde(rename = "bash_tool_result")]
     BashToolResult {
-        tool_use_id: String,
         #[serde(default)]
         content: serde_json::Value,
     },
     #[serde(rename = "text_editor_tool_result")]
     TextEditorToolResult {
-        tool_use_id: String,
         #[serde(default)]
         content: serde_json::Value,
     },
@@ -199,6 +181,10 @@ pub enum ContentBlock {
         #[serde(default)]
         citations: Option<serde_json::Value>,
     },
+    /// A type this build has no name for (`fallback`, `compaction`, a newer
+    /// server tool's result).
+    #[serde(other)]
+    Unknown,
 }
 
 // ---- Response types ----

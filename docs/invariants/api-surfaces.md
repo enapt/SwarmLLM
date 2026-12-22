@@ -2999,6 +2999,28 @@ tries; a stream is peeked at its start for the same refusal). A reasoning model'
 `response.reasoning_text.delta` at output index 0, the message item after it) — a summary is not written,
 which the empty list says.
 
+## A provider is sent what the caller sent, never our defaults (2026-12-22)
+
+**What it replaced.** Found by reading Anthropic's Claude Opus 5.6 / Sonnet 5.6 migration guides against our
+forwarding code, not by a report. No Anthropic API key was at hand, so the refusals below are Anthropic's documented
+behaviour and the bodies we sent were read from the code, not observed on the wire.
+
+- `/v1/messages` parsed the request into our types and rebuilt it for Anthropic (`ProxyMessagesRequest`, ~200 lines of
+  hand-written serializers). A thinking block lost its `signature`, a text block its `cache_control`, a tool call its
+  `caller`; a block type we had no variant for was a 400. Models from 5.5 on always think (Sonnet 5.5 excepted) and
+  want their thinking blocks back unchanged, so an agent's second turn could not work.
+- A caller who set no temperature was given 1.0 there, and 0.7 with `top_p` 0.9 on `/v1/chat/completions`, and both
+  went upstream. Current Claude models refuse them; API version `2026-10-21` refuses the parameters on every model.
+  The dashboard's chat, its Compare screen and the MCP fan-out tools sent 0.7 of their own.
+- `max_tokens` above 32,768 — a local clamp's figure — was refused for Claude too.
+- `/v1/responses` turned `reasoning.effort` into `budget_tokens`, refused from 4.7 on, and for an older model larger
+  than the default `max_tokens` of 2,048. A streamed refusal was reported `completed`, an unstreamed one `failed`.
+
+**What a change must keep.** The body goes as text the caller would recognise, key order included
+(`a_claude_request_is_forwarded_as_it_was_sent`); an unknown block is refused by a model HERE, never skipped; an
+EXPLICIT temperature to a Claude model still travels, so the caller reads Anthropic's own refusal instead of having a
+setting dropped. The Claude subscription path runs the CLI and takes no sampling, so none of this showed there.
+
 ## Single-source-of-truth helpers — API surfaces, errors and streaming
 
 Each names the ONE place a decision is made. A second implementation of any of

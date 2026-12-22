@@ -5061,6 +5061,7 @@ dependencies = [
  "safetensors 0.7.0",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "sha2",
  "socket2 0.5.10",
  "swarmllm-frontend",

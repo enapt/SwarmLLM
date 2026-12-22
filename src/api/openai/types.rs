@@ -10,10 +10,14 @@ use super::DEFAULT_TOP_K;
 pub struct ChatCompletionRequest {
     pub model: String,
     pub messages: Vec<ApiChatMessage>,
-    #[serde(default = "default_temperature")]
-    pub temperature: f32,
-    #[serde(default = "default_top_p")]
-    pub top_p: f32,
+    /// As sent, like `top_p`: this struct is what a cloud provider receives, and
+    /// a default written into it reads there as the caller's choice, which
+    /// current Claude models refuse. The defaults for a model run here are
+    /// `to_sampling_params`'s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f32>,
     /// Upper bound on generated tokens. Accept either `max_tokens` (legacy)
     /// or `max_completion_tokens` (the spelling current OpenAI SDKs default to
     /// for o-series / gpt-5 reasoning models). Without this alias, a caller
@@ -495,8 +499,8 @@ impl ChatCompletionRequest {
         };
         let settled = &self.settled_sampling;
         let mut params = crate::api::build_sampling_params(
-            self.temperature,
-            self.top_p,
+            self.temperature.unwrap_or(DEFAULT_TEMPERATURE),
+            self.top_p.unwrap_or(DEFAULT_TOP_P),
             settled.top_k.unwrap_or(DEFAULT_TOP_K),
             self.max_tokens,
             stop,
@@ -666,12 +670,9 @@ pub enum StopSequence {
     Multiple(Vec<String>),
 }
 
-fn default_temperature() -> f32 {
-    0.7
-}
-fn default_top_p() -> f32 {
-    0.9
-}
+/// What a model run here samples with when the caller named neither.
+const DEFAULT_TEMPERATURE: f32 = 0.7;
+const DEFAULT_TOP_P: f32 = 0.9;
 // ---- Response types (OpenAI-compatible) ----
 
 #[derive(Debug, Serialize)]

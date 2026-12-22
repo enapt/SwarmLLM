@@ -254,6 +254,16 @@ pub(super) fn for_local_inference(req: &MessagesRequest) -> Result<Vec<ChatMessa
     to_internal_messages(req)
 }
 
+/// A block no type here models, met on the way to anything but Anthropic: said,
+/// never dropped, or the model answers a question with a part missing.
+pub(super) fn block_only_anthropic_reads() -> SwarmError {
+    SwarmError::Validation(
+        "a message holds a content block of a type only Anthropic's own API reads — remove it, \
+         or choose a Claude model"
+            .into(),
+    )
+}
+
 /// Convert Anthropic messages to internal ChatMessage format.
 ///
 /// A user's image blocks become images at their place in the text
@@ -339,11 +349,12 @@ pub(super) fn to_internal_messages(req: &MessagesRequest) -> Result<Vec<ChatMess
                             texts.push(Some(format!("<thinking>{thinking}</thinking>")));
                         }
                         ContentBlock::RedactedThinking { .. } => {}
+                        ContentBlock::Unknown => return Err(block_only_anthropic_reads()),
                         // Server-tool & citation blocks: the local-inference path
                         // doesn't execute server tools, so flatten them to text
                         // hints that preserve conversational continuity. The
-                        // proxy path never takes this branch (it re-serializes
-                        // the raw request before forwarding).
+                        // proxy path never takes this branch (it forwards the
+                        // request as it was sent).
                         ContentBlock::ServerToolUse { name, input, .. } => {
                             texts.push(Some(format!("[Server tool call: {name}({input})]")));
                         }
@@ -486,7 +497,7 @@ pub(super) fn map_finish_reason_with_match(
 /// full IDs.
 ///
 /// Claude Code + the official SDK often send the full model ID (e.g.
-/// `claude-opus-5-5`), but users / `.claude/settings.json` configs
+/// `claude-opus-5-6`), but users / `.claude/settings.json` configs
 /// sometimes use the shorthand — and Claude Code 2.1's default is now the
 /// bare `sonnet` alias (the current Sonnet). Without alias expansion the router
 /// at mod.rs:241 (`.starts_with("claude")`) drops the bare alias to the
@@ -495,8 +506,8 @@ pub(super) fn map_finish_reason_with_match(
 pub(super) fn resolve_model(model: &str) -> &str {
     let stripped = crate::api::strip_provider_prefix(model);
     match stripped {
-        "opus" => "claude-opus-5-5",
-        "sonnet" => "claude-sonnet-5-5",
+        "opus" => "claude-opus-5-6",
+        "sonnet" => "claude-sonnet-5-6",
         "haiku" => "claude-haiku-5-5",
         "fable" => "claude-fable-5-2",
         _ => stripped,

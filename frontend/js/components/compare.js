@@ -143,7 +143,10 @@
       }
 
       var system = (document.getElementById('compare-system') || {}).value || '';
-      var temperature = parseFloat((document.getElementById('compare-temp') || {}).value) || 0.7;
+      var tempInput = document.getElementById('compare-temp') || {};
+      var temperature = parseFloat(tempInput.value) || 0.7;
+      // Claude models refuse a temperature, so they get only one the user set.
+      var temperatureChosen = tempInput.value !== tempInput.defaultValue;
       var maxTokens = parseInt((document.getElementById('compare-max-tokens') || {}).value) || 1024;
 
       App.compare.running = true;
@@ -177,7 +180,6 @@
         var body = {
           model: modelId,
           max_tokens: maxTokens,
-          temperature: temperature,
           messages: [{ role: 'user', content: prompt.trim() }],
           // Streamed, like the chat tab, and for a reason specific to THIS
           // screen: a comparison exists to tell models apart, and the one
@@ -188,6 +190,7 @@
           // least while they were produced (report #026).
           stream: true,
         };
+        if (temperatureChosen || !/^(anthropic:)?(claude|(opus|sonnet|haiku|fable)$)/i.test(modelId)) body.temperature = temperature;
         if (system.trim()) body.system = system.trim();
 
         var start = performance.now();

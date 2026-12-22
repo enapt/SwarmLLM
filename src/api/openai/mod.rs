@@ -190,11 +190,11 @@ fn validate_chat_request(
     super::validate_common_params(
         req.model.len(),
         req.messages.len(),
-        req.temperature.into(),
+        req.temperature.unwrap_or(1.0).into(),
         2.0,
     )?;
     super::validate_optional_sampling(
-        Some(req.top_p as f64),
+        req.top_p.map(f64::from),
         req.top_logprobs,
         Some(req.presence_penalty as f64),
         Some(req.frequency_penalty as f64),
@@ -1570,6 +1570,12 @@ mod tests {
         assert_eq!(forwarded["top_k"], 20);
         assert_eq!(forwarded["seed"], 7);
         assert!(forwarded.get("settled_sampling").is_none());
+        // Nor with a choice the caller did not make (2026-12-22): current
+        // Claude models refuse our 0.7 and 0.9.
+        assert!(forwarded.get("temperature").is_none());
+        assert!(forwarded.get("top_p").is_none());
+        let here = req.to_sampling_params();
+        assert_eq!((here.temperature, here.top_p), (0.7, 0.9));
     }
 
     /// A LoRA adapter id is a plain name — it names a file under the adapter
@@ -2179,8 +2185,8 @@ mod tests {
         let mut req = ChatCompletionRequest {
             model: "m".into(),
             messages: vec![],
-            temperature: 0.7,
-            top_p: 1.0,
+            temperature: None,
+            top_p: None,
             max_tokens: Some(16),
             stream: false,
             stop: None,

@@ -27,8 +27,8 @@ use types::{AnthropicContent, ContentBlock, MessagesRequest};
 
 /// Hard cap on `max_tokens`. Matches the local sampling-params clamp ceiling
 /// (`build_sampling_params` clamps to DEFAULT_MAX_TOKENS=32768). Anything
-/// larger lands as a clean 400 at ingress instead of being silently clamped
-/// for local inference and forwarded raw to upstream proxies.
+/// larger is a clean 400 for a model run here instead of a silent clamp; a
+/// Claude model's own limit is Anthropic's to state (`options_held_here`).
 const MAX_TOKENS_HARD_CAP: u32 = 32768;
 
 /// Largest error body this layer will buffer before giving up and passing the
@@ -199,11 +199,52 @@ fn validate_anthropic_options(req: &MessagesRequest) -> Result<(), crate::error:
     Ok(())
 }
 
+/// The limits a request run on this computer or the swarm is held to.
+fn options_held_here(req: &MessagesRequest) -> Result<(), crate::error::SwarmError> {
+    super::validate_common_params(
+        req.model.len(),
+        req.messages.len(),
+        req.temperature.unwrap_or(1.0).into(),
+        // Anthropic's range: OpenAI's 0 to 2 let 1.5 sample hotter here than
+        // Anthropic's API would (field report 2026-12-18).
+        1.0,
+    )
+    .map_err(|e| e.0)?;
+    // The cap the local sampling clamp uses (`build_sampling_params`), as a
+    // clean 400 instead of a silent clamp.
+    if req.max_tokens == 0 || req.max_tokens > MAX_TOKENS_HARD_CAP {
+        return Err(crate::error::SwarmError::Validation(format!(
+            "max_tokens must be 1..={MAX_TOKENS_HARD_CAP}"
+        )));
+    }
+    // Anthropic has no presence/frequency penalties or top_logprobs, so only
+    // top_p applies.
+    super::validate_optional_sampling(req.top_p.map(|t| t as f64), None, None, None)
+        .map_err(|e| e.0)?;
+    if let Some(ref stops) = req.stop_sequences {
+        super::validate_stop_sequences(stops).map_err(|e| e.0)?;
+    }
+    if let Some(ref tools) = req.tools {
+        super::validate_tools(
+            tools,
+            // Every tool a model here can be offered has a name: a missing one
+            // is refused as an empty one.
+            |t| Some(t.get("name").and_then(|v| v.as_str()).unwrap_or_default()),
+            |t| t.get("description").and_then(|v| v.as_str()),
+            |t| t.get("input_schema"),
+        )
+        .map_err(|e| e.0)?;
+    }
+    validate_anthropic_options(req)
+}
+
 /// POST /v1/messages — Anthropic Messages API endpoint.
 pub async fn messages(
     State(state): State<AppState>,
     headers: HeaderMap,
-    crate::api::server::JsonBody(req): crate::api::server::JsonBody<MessagesRequest>,
+    crate::api::server::JsonBody(proxy::AsSent { raw, req }): crate::api::server::JsonBody<
+        proxy::AsSent,
+    >,
 ) -> Result<axum::response::Response, ApiError> {
     // Capture Anthropic beta/version headers for forwarding on the proxy path.
     // `anthropic-beta` is the big one: Claude Code + SDK users enable features
@@ -218,14 +259,8 @@ pub async fn messages(
         .get("anthropic-version")
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    super::validate_common_params(
-        req.model.len(),
-        req.messages.len(),
-        req.temperature.unwrap_or(1.0).into(),
-        // Anthropic's range: OpenAI's 0 to 2 let 1.5 sample hotter here than
-        // Anthropic's API would (field report 2026-12-18).
-        1.0,
-    )?;
+    // Name length and message count, whoever answers.
+    super::validate_common_params(req.model.len(), req.messages.len(), 1.0, 1.0)?;
     // The caller's instruction to keep this request on this computer (#251
     // (2b)) — the header (Claude Code sends it through
     // `ANTHROPIC_CUSTOM_HEADERS`) or the body's `swarmllm` object, the
@@ -234,41 +269,16 @@ pub async fn messages(
     // Who asked (#337): the owner unless a pool member forwarded it.
     let requested_by = crate::api::requested_by(&headers);
 
-    // Cap max_tokens at the same upper bound the local sampling clamp uses
-    // (`build_sampling_params` clamps to DEFAULT_MAX_TOKENS=32768). Without
-    // this, callers can send max_tokens=u32::MAX which (a) confuses upstream
-    // proxy targets with a value larger than the model context, and
-    // (b) lands raw in our DIAG log fields. The clamp still protects local
-    // inference; this just produces a clean 400 at ingress.
-    if req.max_tokens == 0 || req.max_tokens > MAX_TOKENS_HARD_CAP {
-        return Err(ApiError(crate::error::SwarmError::Validation(format!(
-            "max_tokens must be 1..={MAX_TOKENS_HARD_CAP}"
-        ))));
-    }
-
-    // R108: validate top_p range parity with the OpenAI handler (which calls
-    // `validate_optional_sampling`). Without this, top_p out of [0,1] was
-    // silently clamped by `build_sampling_params`, hiding client bugs.
-    // Anthropic doesn't expose presence/frequency penalties or top_logprobs,
-    // so only top_p applies here.
-    super::validate_optional_sampling(req.top_p.map(|t| t as f64), None, None, None)?;
-
-    if let Some(ref stops) = req.stop_sequences {
-        super::validate_stop_sequences(stops)?;
-    }
-
-    if let Some(ref tools) = req.tools {
-        super::validate_tools(
-            tools,
-            // Every Anthropic tool has a name, server tools too: a missing
-            // one is refused as an empty one.
-            |t| Some(t.get("name").and_then(|v| v.as_str()).unwrap_or_default()),
-            |t| t.get("description").and_then(|v| v.as_str()),
-            |t| t.get("input_schema"),
-        )?;
-    }
-
-    validate_anthropic_options(&req).map_err(ApiError)?;
+    // What this computer's own limits refuse. For a Claude model they are only
+    // asked where a path that would run it HERE begins (with `converted`): its
+    // limits are Anthropic's to state, and ours refused Claude Code's 64,000
+    // and 128,000 reply budgets (2026-12-22).
+    let upstream_model = route_model(&req.model).0;
+    let for_claude = names_a_claude_model(&req.model);
+    let held = match options_held_here(&req) {
+        Err(e) if !for_claude => return Err(ApiError(e)),
+        held => held,
+    };
 
     // SEC: Cap individual message content size and total prompt size
     super::validate_content_size(req.messages.iter().map(|msg| {
@@ -287,6 +297,9 @@ pub async fn messages(
                     }
                     ContentBlock::Thinking { thinking } => thinking.len(),
                     ContentBlock::RedactedThinking { data } => data.len(),
+                    // Bounded by the body limit; refused where a model here
+                    // would read it.
+                    ContentBlock::Unknown => 0,
                     // Server-tool variants contribute their serialized size —
                     // approximates the echo-back weight of a multi-turn
                     // Claude Code conversation with server-tool results.
@@ -350,7 +363,7 @@ pub async fn messages(
     // document as a PDF, an image it cannot decode) or do (a server tool, an
     // MCP server) is refused where a path that would run it HERE begins — the
     // cloud branches below read the raw request, and a cloud model reads it.
-    let converted = convert::for_local_inference(&req);
+    let converted = held.and_then(|()| convert::for_local_inference(&req));
     let sampling_params = to_sampling_params(&req);
     // The caller's `thinking`, as the template's `enable_thinking` (#391):
     // settled once, here, and handed to every path below.
@@ -517,8 +530,6 @@ pub async fn messages(
     if let Some(refusal) = providers::cloud_refused_for(&state, &model, keep).await {
         return Err(ApiError(refusal));
     }
-    let (upstream_model, anthropic_allowed) = route_model(&req.model);
-    let lower_model = upstream_model.to_lowercase();
 
     // Claude subscription: proxy through local CLI subprocess (higher priority than API key).
     // SEC: pass `is_forwarded` so peer-forwarded requests don't burn the
@@ -529,7 +540,7 @@ pub async fn messages(
     // path: `openai:claude-x` names OpenAI, whatever the model is called. The
     // empty name matches no provider, so the lookup declines.
     #[cfg(feature = "claude-subscription")]
-    let subscription_candidate = if anthropic_allowed {
+    let subscription_candidate = if route_model(&req.model).1 {
         upstream_model
     } else {
         ""
@@ -543,67 +554,19 @@ pub async fn messages(
     .await
     {
         tracing::info!(model = %upstream_model, "DIAG: anthropic proxying via claude subscription subprocess");
-        // Use the same ProxyMessagesRequest serializer as the cloud path so
-        // tool_use / tool_result / thinking blocks survive the subprocess
-        // hop. The previous hand-serialization replaced every non-text
-        // ContentBlock with a "[non-text content]" placeholder, which broke
-        // multi-turn function-calling conversations because the assistant's
-        // tool_use blocks (and the user's tool_result blocks) were stripped
-        // before the subprocess ever saw them.
-        let body = serde_json::to_value(&proxy::ProxyMessagesRequest {
-            model: upstream_model,
-            max_tokens: req.max_tokens,
-            messages: &req.messages,
-            system: &req.system,
-            stream: req.stream,
-            temperature: req.temperature,
-            top_p: req.top_p,
-            top_k: req.top_k,
-            stop_sequences: &req.stop_sequences,
-            tools: &req.tools,
-            tool_choice: &req.tool_choice,
-            metadata: &req.metadata,
-            thinking: &req.thinking,
-            extras: &req.extras,
-        })
-        .map_err(|e| {
-            ApiError(crate::error::SwarmError::Internal(format!(
-                "serialize request for proxy: {e}"
-            )))
-        })?;
+        let body = proxy::body_for_anthropic(raw, upstream_model);
         return crate::api::claude_sub::proxy_via_subprocess_anthropic(&sub_config, &body).await;
     }
 
     // Claude models → Anthropic cloud API (full pass-through, preserves tools/thinking)
-    if anthropic_allowed && lower_model.starts_with("claude") {
+    if for_claude {
         let config = state.shared_state.metrics.providers_config.read().await;
         if let Some(ref entry) = config.anthropic {
             let api_key = entry.api_key.clone();
             drop(config);
 
             tracing::debug!(model = %upstream_model, "DIAG: anthropic proxying to cloud API");
-            let body = serde_json::to_value(&proxy::ProxyMessagesRequest {
-                model: upstream_model,
-                max_tokens: req.max_tokens,
-                messages: &req.messages,
-                system: &req.system,
-                stream: req.stream,
-                temperature: req.temperature,
-                top_p: req.top_p,
-                top_k: req.top_k,
-                stop_sequences: &req.stop_sequences,
-                tools: &req.tools,
-                tool_choice: &req.tool_choice,
-                metadata: &req.metadata,
-                thinking: &req.thinking,
-                extras: &req.extras,
-            })
-            .map_err(|e| {
-                ApiError(crate::error::SwarmError::Internal(format!(
-                    "serialize request for proxy: {e}"
-                )))
-            })?;
-
+            let body = proxy::body_for_anthropic(raw, upstream_model);
             return providers::proxy_to_anthropic(
                 &api_key,
                 &body,
@@ -680,6 +643,13 @@ pub async fn messages(
 /// citing this routing test as the reason it exists — meaning Claude Code
 /// 2.1's default bare `sonnet` was neither routed to Anthropic nor sent as a
 /// name any provider recognises.
+/// Whether a requested name is a Claude model at Anthropic: by its id, a family
+/// alias (`opus`), or either behind `anthropic:`.
+pub(crate) fn names_a_claude_model(model: &str) -> bool {
+    let (name, anthropic_allowed) = route_model(model);
+    anthropic_allowed && name.to_lowercase().starts_with("claude")
+}
+
 fn route_model(model: &str) -> (&str, bool) {
     let anthropic_allowed = match model.split_once(':') {
         Some((provider, _)) => provider.eq_ignore_ascii_case("anthropic"),
@@ -876,7 +846,6 @@ mod tests {
             stop_sequences: None,
             tools: None,
             tool_choice: None,
-            metadata: None,
             thinking: None,
             swarmllm: None,
             extras: std::collections::HashMap::new(),
@@ -969,14 +938,10 @@ mod tests {
             messages: vec![],
             system: Some(SystemContent::Blocks(vec![
                 SystemBlock {
-                    block_type: "text".into(),
                     text: Some("Line 1".into()),
-                    cache_control: None,
                 },
                 SystemBlock {
-                    block_type: "text".into(),
                     text: Some("Line 2".into()),
-                    cache_control: None,
                 },
             ])),
             stream: false,
@@ -986,7 +951,6 @@ mod tests {
             stop_sequences: None,
             tools: None,
             tool_choice: None,
-            metadata: None,
             thinking: None,
             swarmllm: None,
             extras: std::collections::HashMap::new(),
@@ -1013,7 +977,6 @@ mod tests {
             stop_sequences: None,
             tools: None,
             tool_choice: None,
-            metadata: None,
             thinking: None,
             swarmllm: None,
             extras: std::collections::HashMap::new(),
@@ -1058,7 +1021,6 @@ mod tests {
             stop_sequences: None,
             tools: None,
             tool_choice: None,
-            metadata: None,
             thinking: None,
             swarmllm: None,
             extras: std::collections::HashMap::new(),
@@ -1080,7 +1042,6 @@ mod tests {
             stop_sequences: None,
             tools: None,
             tool_choice: None,
-            metadata: None,
             thinking: None,
             swarmllm: None,
             extras: std::collections::HashMap::new(),
@@ -1102,7 +1063,6 @@ mod tests {
             stop_sequences: Some(vec!["STOP".into()]),
             tools: None,
             tool_choice: None,
-            metadata: None,
             thinking: None,
             swarmllm: None,
             extras: std::collections::HashMap::new(),
@@ -1348,7 +1308,6 @@ mod tests {
                         ContentBlock::ToolResult {
                             tool_use_id: "t1".into(),
                             content: Some(serde_json::json!([{"type": "text", "text": "hello"}])),
-                            is_error: None,
                         },
                         ContentBlock::Text {
                             text: "Now summarise it.".into(),
@@ -1360,7 +1319,6 @@ mod tests {
                     content: AnthropicContent::Blocks(vec![ContentBlock::ToolResult {
                         tool_use_id: "t2".into(),
                         content: Some(serde_json::json!("done")),
-                        is_error: None,
                     }]),
                 },
             ],
@@ -1372,7 +1330,6 @@ mod tests {
             stop_sequences: None,
             tools: None,
             tool_choice: None,
-            metadata: None,
             thinking: None,
             swarmllm: None,
             extras: std::collections::HashMap::new(),
@@ -1432,45 +1389,60 @@ mod tests {
         assert!(msgs[1].images.is_empty());
     }
 
+    /// **A Claude model is sent the conversation exactly as the caller sent it**
+    /// (2026-12-22): only the model's name changes and our own options leave.
+    /// Rebuilt from our types it lost a thinking block's `signature`, without
+    /// which Anthropic refuses the turn, and gained a `temperature` that current
+    /// models refuse.
     #[test]
-    fn unknown_anthropic_fields_preserved_for_proxy() {
-        // Caller-supplied fields our struct doesn't model (service_tier,
-        // container, hypothetical future knob) must round-trip through the
-        // ProxyMessagesRequest serializer verbatim. Regression for the audit
-        // finding that these were silently dropped.
-        let json = r#"{
-            "model": "claude-opus-4-8",
-            "max_tokens": 128,
-            "messages": [{"role": "user", "content": "Hi"}],
-            "service_tier": "standard_only",
-            "container": "container_abc123",
-            "extra_future_field": {"nested": true}
-        }"#;
-        let req: MessagesRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(req.extras.get("service_tier").unwrap(), "standard_only");
-        assert_eq!(req.extras.get("container").unwrap(), "container_abc123");
-        assert!(req.extras.contains_key("extra_future_field"));
+    fn a_claude_request_is_forwarded_as_it_was_sent() {
+        let sent = serde_json::json!({
+            "model": "anthropic:opus",
+            "max_tokens": 128_000,
+            "swarmllm": {},
+            "output_config": {"effort": "medium"},
+            "extra_future_field": {"nested": true},
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "Hi", "cache_control": {"type": "ephemeral"}}]},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "", "signature": "c2ln"},
+                    {"type": "fallback", "from": {"model": "a"}, "to": {"model": "b"}},
+                    {"type": "tool_use", "id": "t1", "name": "ls", "input": {"z": 1, "a": 2},
+                     "caller": {"type": "direct"}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}
+            ]
+        });
+        let proxy::AsSent { raw, req } = serde_json::from_str(&sent.to_string()).unwrap();
+        let body = proxy::body_for_anthropic(raw, route_model(&req.model).0);
 
-        let proxy = proxy::ProxyMessagesRequest {
-            model: &req.model,
-            max_tokens: req.max_tokens,
-            messages: &req.messages,
-            system: &req.system,
-            stream: false,
-            temperature: req.temperature,
-            top_p: req.top_p,
-            top_k: req.top_k,
-            stop_sequences: &req.stop_sequences,
-            tools: &req.tools,
-            tool_choice: &req.tool_choice,
-            metadata: &req.metadata,
-            thinking: &req.thinking,
-            extras: &req.extras,
-        };
-        let v = serde_json::to_value(&proxy).unwrap();
-        assert_eq!(v["service_tier"], "standard_only");
-        assert_eq!(v["container"], "container_abc123");
-        assert_eq!(v["extra_future_field"]["nested"], true);
+        let mut expected = sent;
+        expected["model"] = "claude-opus-5-6".into();
+        expected.as_object_mut().unwrap().shift_remove("swarmllm");
+        // As text: the order of the keys is part of "unchanged".
+        assert_eq!(body.to_string(), expected.to_string());
+        assert!(body.get("temperature").is_none());
+
+        // The same conversation is refused, not half-read, by a model here.
+        assert!(options_held_here(&req).is_err(), "128,000 is over our cap");
+        let err = to_internal_messages(&req).expect_err("a block nobody here reads");
+        assert!(err.to_string().contains("choose a Claude model"), "{err}");
+        // A malformed body is told which field is wrong.
+        let err = serde_json::from_str::<proxy::AsSent>(
+            r#"{"model":"m","max_tokens":4,"messages":[{"role":"user","content":"a"},{"role":7,"content":"b"}]}"#,
+        )
+        .err()
+        .expect("a role is a string");
+        assert!(err.to_string().contains("messages[1].role"), "{err}");
+        // A known block with a field missing is still a parse error.
+        assert!(
+            serde_json::from_value::<MessagesRequest>(serde_json::json!({
+                "model": "m", "max_tokens": 4,
+                "messages": [{"role": "user", "content": [{"type": "text"}]}]
+            }))
+            .is_err()
+        );
     }
 
     /// `provider:model` picks the provider locally and must not travel
@@ -1502,8 +1474,16 @@ mod tests {
 
         // Bare family aliases expand — Claude Code 2.1 sends `sonnet` by
         // default, and the cloud paths used to forward it verbatim.
-        assert_eq!(route_model("sonnet"), ("claude-sonnet-5-5", true));
-        assert_eq!(route_model("anthropic:opus"), ("claude-opus-5-5", true));
+        assert_eq!(route_model("sonnet"), ("claude-sonnet-5-6", true));
+        assert_eq!(route_model("anthropic:opus"), ("claude-opus-5-6", true));
+        for alias in ["opus", "sonnet", "haiku", "fable"] {
+            assert!(
+                crate::api::admin_providers::CLAUDE_MODELS
+                    .iter()
+                    .any(|(id, _, _)| *id == resolve_model(alias)),
+                "`{alias}` names a model the pickers do not offer"
+            );
+        }
     }
 }
 

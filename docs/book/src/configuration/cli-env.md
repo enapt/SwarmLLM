@@ -40,7 +40,7 @@
 |---|---|---|
 | `--model <ID>` | first available | Model to chat with |
 | `--max-tokens <N>` | `1024` | Maximum tokens per reply |
-| `--temperature <F>` | `0.7` | Sampling temperature |
+| `--temperature <F>` | unset | Sampling temperature: unset is `0.7` for a model run on the swarm; current Claude models refuse one |
 
 ### `bench` Options
 

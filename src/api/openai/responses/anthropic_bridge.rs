@@ -36,9 +36,12 @@ use crate::error::{ApiError, SwarmError};
 
 use super::MAX_UPSTREAM_BODY_BYTES;
 
-/// Anthropic's `max_tokens` is a required field. Mirror the shared
-/// Responses default if the caller didn't set `max_output_tokens`.
-const DEFAULT_MAX_TOKENS: u32 = super::DEFAULT_MAX_OUTPUT_TOKENS;
+/// `max_tokens` when the caller set no `max_output_tokens`; Anthropic requires
+/// one. Not the shared Responses default of 2,048: current Claude models always
+/// think and their thinking counts against it, so a small one ends a reply
+/// before its first word. 16,000 is Anthropic's figure for a request that does
+/// not stream.
+const DEFAULT_MAX_TOKENS: u32 = 16_000;
 
 // ============================================================================
 // Request: Responses → Messages
@@ -103,20 +106,12 @@ pub fn responses_to_messages(req: &ResponsesRequest, stream: bool) -> Result<Val
         obj.insert("tool_choice".into(), translate_tool_choice(tc));
     }
 
-    // reasoning.effort → thinking { type: enabled, budget_tokens }
+    // reasoning.effort → effort with adaptive thinking, or a budget on a model
+    // from before effort.
     if let Some(reasoning) = req.reasoning.as_ref() {
         if let Some(effort) = reasoning.effort.as_deref() {
-            let budget = match effort {
-                "minimal" => 1024,
-                "low" => 2048,
-                "medium" => 8192,
-                "high" => 16384,
-                _ => 8192, // Unknown efforts default to medium — conservative.
-            };
-            obj.insert(
-                "thinking".into(),
-                json!({ "type": "enabled", "budget_tokens": budget }),
-            );
+            let summarize = reasoning.summary.is_some() || reasoning.generate_summary.is_some();
+            insert_effort(&mut obj, &req.model, effort, summarize);
         }
     }
 
@@ -125,6 +120,90 @@ pub fn responses_to_messages(req: &ResponsesRequest, stream: bool) -> Result<Val
     }
 
     Ok(Value::Object(obj))
+}
+
+/// A Claude model's version, `(major, minor)`, or `None` for a name without one:
+/// `claude-opus-5-6` → (5, 6), `claude-sonnet-4-20250514` → (4, 0),
+/// `claude-3-5-sonnet-…` → (3, 5).
+fn claude_version(model: &str) -> Option<(u32, u32)> {
+    let mut numbers = crate::api::strip_provider_prefix(model)
+        .split('-')
+        .skip_while(|part| part.parse::<u32>().is_err())
+        // A part of more than two digits is a release date.
+        .map_while(|part| part.parse().ok().filter(|_| part.len() <= 2));
+    Some((numbers.next()?, numbers.next().unwrap_or(0)))
+}
+
+/// Ask for `effort` the way this Claude model takes it.
+///
+/// From 4.6 on it is `output_config.effort` beside adaptive thinking; every
+/// model from 4.7 refuses the `budget_tokens` this used to send (Anthropic's
+/// migration guides, 2026-12-22). An older model takes only the budget, which
+/// must stay below `max_tokens`. A name with no version is read as current.
+fn insert_effort(
+    obj: &mut serde_json::Map<String, Value>,
+    model: &str,
+    effort: &str,
+    summarize: bool,
+) {
+    let version = claude_version(model).unwrap_or((u32::MAX, 0));
+    if version < (4, 6) {
+        let budget: u64 = match effort {
+            "none" => return,
+            "minimal" => 1024,
+            "low" => 2048,
+            "high" | "xhigh" | "max" => 16_384,
+            _ => 8192,
+        };
+        let max_tokens = obj.get("max_tokens").and_then(Value::as_u64).unwrap_or(0);
+        let budget = budget.min(max_tokens.saturating_sub(1));
+        // Anthropic's floor for a budget: under it there is room only for the reply.
+        if budget >= 1024 {
+            obj.insert(
+                "thinking".into(),
+                json!({ "type": "enabled", "budget_tokens": budget }),
+            );
+        }
+        return;
+    }
+    let level = match effort {
+        // Current models always think; `low` is the least they can be asked for.
+        "none" | "minimal" | "low" => "low",
+        "high" => "high",
+        // 4.6 has no `xhigh`.
+        "xhigh" if version == (4, 6) => "high",
+        "xhigh" => "xhigh",
+        "max" => "max",
+        _ => "medium",
+    };
+    obj.insert("output_config".into(), json!({ "effort": level }));
+    let mut thinking = json!({ "type": "adaptive" });
+    if summarize {
+        // Current models send the thinking text empty unless it is asked for.
+        thinking["display"] = json!("summarized");
+    }
+    obj.insert("thinking".into(), thinking);
+}
+
+/// How an Anthropic reply's `stop_reason` reads as a Responses status — one
+/// answer for a streamed reply and a whole one. A refusal, and output that
+/// never met its schema (`schema_enforcement_failed`, Claude 5.6), are not
+/// replies the caller may use.
+fn status_of(stop_reason: Option<&str>) -> (ResponseStatus, Option<IncompleteDetails>) {
+    match stop_reason {
+        Some("max_tokens") => (
+            ResponseStatus::Incomplete,
+            Some(IncompleteDetails {
+                reason: "max_output_tokens".into(),
+                extras: HashMap::new(),
+            }),
+        ),
+        Some("model_context_window_exceeded") => (ResponseStatus::Incomplete, None),
+        // "error": our own mark for a stream that broke.
+        Some("refusal" | "schema_enforcement_failed" | "error") => (ResponseStatus::Failed, None),
+        // end_turn | tool_use | stop_sequence | pause_turn → completed.
+        Some(_) | None => (ResponseStatus::Completed, None),
+    }
 }
 
 /// Convert Responses `input` into an Anthropic `messages` array. Each
@@ -421,18 +500,7 @@ pub fn messages_to_responses(
         .to_string();
 
     let stop_reason = msg.get("stop_reason").and_then(|v| v.as_str());
-    let (status, incomplete_details) = match stop_reason {
-        Some("max_tokens") => (
-            ResponseStatus::Incomplete,
-            Some(IncompleteDetails {
-                reason: "max_output_tokens".into(),
-                extras: HashMap::new(),
-            }),
-        ),
-        Some("refusal") => (ResponseStatus::Failed, None),
-        // end_turn | tool_use | stop_sequence | pause_turn → completed.
-        Some(_) | None => (ResponseStatus::Completed, None),
-    };
+    let (status, incomplete_details) = status_of(stop_reason);
 
     let content = msg
         .get("content")
@@ -1215,20 +1283,20 @@ fn stream_anthropic_to_responses(
                     "message_stop" => {
                         break 'outer;
                     }
+                    // Anthropic can fail after the reply began (`overloaded_error`).
+                    "error" => {
+                        tracing::warn!(error = %evt["error"], "anthropic_bridge: upstream failed mid-reply");
+                        stop_reason = Some("error".into());
+                        break 'outer;
+                    }
                     _ => {}
                 }
             }
         }
 
         // Build final response + terminal event.
-        let (status, incomplete_details) = match stop_reason.as_deref() {
-            Some("max_tokens") => (ResponseStatus::Incomplete, Some(IncompleteDetails {
-                reason: "max_output_tokens".into(),
-                extras: HashMap::new(),
-            })),
-            Some("error") => (ResponseStatus::Failed, None),
-            _ => (ResponseStatus::Completed, None),
-        };
+        // A whole reply always names its stop reason; one that ended without it was cut off.
+        let (status, incomplete_details) = status_of(stop_reason.as_deref().or(Some("error")));
 
         let final_response = ResponsesResponse {
             id: response_id.clone(),
@@ -1347,7 +1415,7 @@ mod tests {
         let req = base_req();
         let body = responses_to_messages(&req, false).unwrap();
         assert_eq!(body["model"], "claude-sonnet-5");
-        assert_eq!(body["max_tokens"], 2048);
+        assert_eq!(body["max_tokens"], 16_000);
         let messages = body["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0]["role"], "user");
@@ -1383,18 +1451,94 @@ mod tests {
         assert_eq!(body["stop_sequences"], json!(["a", "b"]));
     }
 
+    /// **Effort reaches each Claude model in the form it accepts** (2026-12-22):
+    /// every model from 4.7 refuses `budget_tokens`, and one before 4.6 takes
+    /// nothing else — with the budget below `max_tokens`.
     #[test]
-    fn reasoning_effort_maps_to_thinking_budget() {
-        let mut req = base_req();
-        req.reasoning = Some(ReasoningOpts {
-            effort: Some("high".into()),
-            summary: None,
-            generate_summary: None,
-            extras: HashMap::new(),
-        });
-        let body = responses_to_messages(&req, false).unwrap();
-        assert_eq!(body["thinking"]["type"], "enabled");
-        assert!(body["thinking"]["budget_tokens"].as_u64().unwrap() >= 2048);
+    fn reasoning_effort_reaches_each_claude_model_in_its_own_form() {
+        let body = |model: &str, effort: &str, summary: Option<&str>, max: Option<u32>| {
+            let mut req = base_req();
+            req.model = model.into();
+            req.max_output_tokens = max;
+            req.reasoning = Some(ReasoningOpts {
+                effort: Some(effort.into()),
+                summary: summary.map(Into::into),
+                generate_summary: None,
+                extras: HashMap::new(),
+            });
+            responses_to_messages(&req, false).unwrap()
+        };
+        for model in ["claude-opus-5-6", "anthropic:claude-sonnet-5", "sonnet"] {
+            let b = body(model, "xhigh", None, None);
+            assert_eq!(b["output_config"], json!({"effort": "xhigh"}), "{model}");
+            assert_eq!(b["thinking"], json!({"type": "adaptive"}), "{model}");
+        }
+        let b = body("claude-opus-5-6", "minimal", Some("auto"), None);
+        assert_eq!(b["output_config"]["effort"], "low");
+        assert_eq!(b["thinking"]["display"], "summarized");
+        assert_eq!(
+            body("claude-sonnet-4-6", "xhigh", None, None)["output_config"]["effort"],
+            "high"
+        );
+        for model in [
+            "claude-haiku-4-5",
+            "claude-sonnet-4-20250514",
+            "claude-3-5-sonnet-20241022",
+        ] {
+            let b = body(model, "high", None, None);
+            assert!(b.get("output_config").is_none(), "{model}");
+            assert_eq!(b["thinking"]["budget_tokens"], 15_999, "{model}");
+            assert!(body(model, "high", None, Some(512))
+                .get("thinking")
+                .is_none());
+        }
+    }
+
+    /// A streamed reply and a whole one end alike: a streamed refusal used to be
+    /// reported as completed.
+    #[test]
+    fn a_reply_the_caller_cannot_use_is_failed_in_both_forms() {
+        for stop in ["refusal", "schema_enforcement_failed", "error"] {
+            assert!(
+                matches!(status_of(Some(stop)).0, ResponseStatus::Failed),
+                "{stop}"
+            );
+        }
+        assert!(matches!(
+            status_of(Some("end_turn")).0,
+            ResponseStatus::Completed
+        ));
+        assert!(matches!(
+            status_of(Some("max_tokens")).0,
+            ResponseStatus::Incomplete
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_broke_is_not_reported_as_completed() {
+        use axum::response::IntoResponse;
+        let start =
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-6\"}}\n\n";
+        let done =
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n\
+                    data: {\"type\":\"message_stop\"}\n\n";
+        let error = "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n";
+        for (tail, last) in [
+            (done, "response.completed"),
+            (error, "response.failed"),
+            ("", "response.failed"),
+        ] {
+            let req = serde_json::from_value(json!({"model": "claude-opus-5-6", "input": "hi"}))
+                .expect("a request");
+            let upstream = format!("{start}{tail}").into_response();
+            let events = stream_anthropic_to_responses(upstream, req, "resp_1".into(), 0);
+            let body = axum::response::sse::Sse::new(events)
+                .into_response()
+                .into_body();
+            let bytes = axum::body::to_bytes(body, 1 << 20).await.expect("a body");
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(text.contains(&format!("event: {last}")), "{last}: {text}");
+        }
     }
 
     #[test]

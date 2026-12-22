@@ -1065,6 +1065,9 @@ fn anthropic_messages_to_openai(req: &MessagesRequest) -> Result<Vec<Value>, Api
                 out.push(json!({"role": role, "content": s}));
             }
             AnthropicContent::Blocks(blocks) => {
+                if blocks.iter().any(|b| matches!(b, ContentBlock::Unknown)) {
+                    return Err(ApiError(super::convert::block_only_anthropic_reads()));
+                }
                 out.extend(translate_block_message(role, blocks));
             }
         }
@@ -1154,7 +1157,6 @@ fn translate_block_message(role: &str, blocks: &[ContentBlock]) -> Vec<Value> {
             ContentBlock::ToolResult {
                 tool_use_id,
                 content,
-                is_error: _,
             } => {
                 // Flush any pending user content first so message ordering
                 // matches Anthropic's intent.
@@ -1702,7 +1704,6 @@ mod tests {
             stop_sequences: None,
             tools: None,
             tool_choice: None,
-            metadata: None,
             thinking: None,
             swarmllm: None,
             extras: std::collections::HashMap::new(),
@@ -1725,6 +1726,22 @@ mod tests {
         assert_eq!(messages[0]["content"], "Be terse.");
         assert_eq!(messages[1]["role"], "user");
         assert_eq!(messages[1]["content"], "hi");
+    }
+
+    /// A 200 for a question whose content was thrown away is worse than a 400.
+    #[test]
+    fn a_block_the_provider_cannot_be_sent_is_refused_not_dropped() {
+        for role in ["user", "assistant"] {
+            let mut req = base_req();
+            req.messages = vec![AnthropicMessage {
+                role: role.into(),
+                content: AnthropicContent::Blocks(vec![ContentBlock::Unknown]),
+            }];
+            assert!(
+                build_openai_request_body(&req, &req.model).is_err(),
+                "{role}"
+            );
+        }
     }
 
     #[test]
@@ -1793,7 +1810,6 @@ mod tests {
                 ContentBlock::ToolResult {
                     tool_use_id: "tu_1".into(),
                     content: Some(json!("result-text")),
-                    is_error: None,
                 },
                 ContentBlock::Text {
                     text: "now answer".into(),
@@ -1822,7 +1838,6 @@ mod tests {
                     {"type": "text", "text": "line1"},
                     {"type": "text", "text": "line2"},
                 ])),
-                is_error: None,
             }]),
         }];
         let body = build_openai_request_body(&req, &req.model)

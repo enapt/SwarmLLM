@@ -101,9 +101,10 @@ enum Commands {
         /// Maximum tokens per response
         #[arg(long, default_value = "1024")]
         max_tokens: u32,
-        /// Sampling temperature
-        #[arg(long, default_value = "0.7")]
-        temperature: f32,
+        /// Sampling temperature (the model's own default if omitted; current
+        /// Claude models refuse one)
+        #[arg(long)]
+        temperature: Option<f32>,
     },
     /// List connected peers with latency and trust scores
     Peers {

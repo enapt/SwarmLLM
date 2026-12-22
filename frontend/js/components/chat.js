@@ -701,7 +701,6 @@
       var body = {
         model: model,
         messages: recentMessages,
-        temperature: 0.7,
         stream: true,
         stream_options: { include_usage: true },
       };
