@@ -675,77 +675,122 @@ where
     Ok(dest)
 }
 
-/// Fetch every sidecar tensor this model has (`GgufTensorMeta::sidecar_tensors`:
-/// the tied output head, the RoPE frequency factors) by byte range, so a node
-/// that holds no part of shard 0 can still load its layers. Each is its own
-/// ranged GET into its own file, written atomically; one already on disk is
-/// skipped.
+/// Fetch the side files the parts `held` of this model read
+/// (`GgufTensorMeta::side_files_for`: the tied output head, the RoPE frequency
+/// factors) by byte range, so a node that holds no part 0 can still load its
+/// layers. Each is its own ranged GET into its own file, written atomically;
+/// one already on disk is skipped. `upload_bytes` is the size of the file the
+/// tensor table describes.
 ///
-/// `Ok` names the files written; a model with none of these tensors writes
-/// nothing. One failure does not stop the others; every failure is in the `Err`.
+/// `held` is REQUIRED, the parts about to land with it: a caller that did not
+/// say fetched an 826 MB output head beside every middle part (#673).
+///
+/// One failure does not stop the others; every failure is in the `Err`.
 pub async fn download_sidecar_tensors(
     repo_id: &str,
     filename: &str,
     dest_dir: &std::path::Path,
     tensor_meta: &crate::inference::split::GgufTensorMeta,
-) -> Result<Vec<std::path::PathBuf>, String> {
-    let client = &*HF_DOWNLOAD_CLIENT;
-    let url = download_url(repo_id, filename)?;
-    let mut written = Vec::new();
+    held: crate::inference::split::HeldParts,
+    upload_bytes: u64,
+) -> Result<(), String> {
     let mut failures = Vec::new();
-    for spec in tensor_meta.sidecar_tensors() {
+    for spec in tensor_meta.side_files_for(held) {
         // Already here: the tied head can be hundreds of MB, and a restart
         // must not fetch it again because the OTHER sidecar was missing.
         if dest_dir.join(spec.filename).exists() {
             continue;
         }
-        let abs_offset = tensor_meta.tensor_data_offset + spec.location.offset;
-        let size = spec.location.size;
-        if size == 0 {
-            failures.push(format!("{} has zero size", spec.what));
-            continue;
-        }
-        tracing::info!(
-            repo = %repo_id,
-            size_kb = size / 1024,
-            what = spec.what,
-            "Downloading a sidecar tensor by byte range"
+        let at = (
+            tensor_meta
+                .tensor_data_offset
+                .checked_add(spec.location.offset),
+            spec.location.size,
         );
-        let Some(range_end) = abs_offset.checked_add(size - 1) else {
-            failures.push(format!("{} lies past any file", spec.what));
-            continue;
+        let fetched = match at {
+            (Some(offset), size) if size > 0 => {
+                let source = (repo_id, filename, upload_bytes);
+                download_side_file(source, dest_dir, spec.filename, (offset, size)).await
+            }
+            _ => Err("its place in the file makes no sense".to_string()),
         };
-        let fetched = async {
-            let resp = hf_headers(client.get(&url))
-                .header("Range", format!("bytes={abs_offset}-{range_end}"))
-                .send()
-                .await
-                .map_err(|e| format!("download failed: {e}"))?;
-            if resp.status().as_u16() != 206 && !resp.status().is_success() {
-                return Err(format!("download returned {}", resp.status()));
-            }
-            stream_to_file_atomically(resp.bytes_stream(), dest_dir, spec.filename, size).await
-        }
-        .await;
-        match fetched {
-            Ok(path) => {
-                tracing::info!(path = %path.display(), what = spec.what, "Downloaded a sidecar tensor from HuggingFace");
-                written.push(path);
-            }
-            Err(e) => failures.push(format!("{}: {e}", spec.what)),
+        if let Err(e) = fetched {
+            failures.push(format!("{}: {e}", spec.what));
         }
     }
     if failures.is_empty() {
-        Ok(written)
+        Ok(())
     } else {
         Err(failures.join("; "))
     }
+}
+
+/// One side file: the `size` bytes at `offset` of `source` — the repository,
+/// its file and that file's size — into `dest_dir/name`.
+///
+/// A source of ANOTHER size is another upload, whose bytes there are other
+/// weights, and is refused before a byte is kept: the size is read off the
+/// ranged answer itself (`Content-Range`), so no probe comes first.
+pub(crate) async fn download_side_file(
+    (repo_id, filename, upload_bytes): (&str, &str, u64),
+    dest_dir: &std::path::Path,
+    name: &str,
+    (offset, size): (u64, u64),
+) -> Result<(), String> {
+    let end = size
+        .checked_sub(1)
+        .and_then(|last| offset.checked_add(last))
+        .ok_or("it lies past any file")?;
+    let url = download_url(repo_id, filename)?;
+    tracing::info!(
+        repo = %repo_id,
+        file = name,
+        size_kb = size / 1024,
+        "Downloading a sidecar tensor by byte range"
+    );
+    let resp = hf_headers(HF_DOWNLOAD_CLIENT.get(&url))
+        .header("Range", format!("bytes={offset}-{end}"))
+        .send()
+        .await
+        .map_err(|e| format!("download failed: {e}"))?;
+    if resp.status().as_u16() != 206 {
+        return Err(format!("download returned {}", resp.status()));
+    }
+    let of = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(content_range_total);
+    if of.is_some_and(|total| total != upload_bytes) {
+        return Err(format!(
+            "it is another upload than the parts here ({} bytes, not {upload_bytes})",
+            of.unwrap_or_default()
+        ));
+    }
+    let path = stream_to_file_atomically(resp.bytes_stream(), dest_dir, name, size).await?;
+    tracing::info!(path = %path.display(), "Downloaded a sidecar tensor from HuggingFace");
+    Ok(())
+}
+
+/// The whole file's size, off a ranged answer's `bytes 0-99/1234`. `None`
+/// where the server does not say (`*`).
+fn content_range_total(value: &str) -> Option<u64> {
+    value.rsplit_once('/')?.1.trim().parse().ok()
 }
 
 #[cfg(test)]
 mod parts_probe_tests {
     use super::*;
     use std::sync::Arc;
+
+    /// The size of the whole file is read off the ranged answer, so a side file
+    /// of another upload is refused before a byte of it is kept (#673).
+    #[test]
+    fn the_whole_files_size_is_read_off_a_ranged_answer() {
+        assert_eq!(content_range_total("bytes 0-99/1234"), Some(1234));
+        assert_eq!(content_range_total("bytes 0-99/*"), None);
+        assert_eq!(content_range_total("bytes"), None);
+    }
 
     fn probe_of(total_size: u64) -> Arc<PartsProbe> {
         let tensor_meta = serde_json::from_value(serde_json::json!({

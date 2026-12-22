@@ -74,9 +74,9 @@ pub struct HeaderFetch {
     pub started: parking_lot::Mutex<Option<tokio::time::Instant>>,
 }
 
-/// A model's RoPE factors fetch (`SharedState::rope_factors_for_a_load`, #672).
+/// A model's side files fetch (`SharedState::side_files_for_a_load`, #672, #673).
 #[derive(Default)]
-pub struct RopeFactorsFetch {
+pub struct SideFilesFetch {
     /// Held by the fetch's own task for as long as it runs; a request about to
     /// load the model waits on it.
     pub running: std::sync::Arc<tokio::sync::Mutex<()>>,
@@ -255,10 +255,11 @@ pub struct ModelMgmt {
     /// the model's name meanwhile. Taken only by `model_header_here`; one
     /// entry per model asked for.
     pub header_fetches: DashMap<crate::types::ModelId, std::sync::Arc<HeaderFetch>>,
-    /// One fetch per model of the RoPE factors a node without part 0 lacks
-    /// (#672). Taken and written only by `SharedState::rope_factors_asked_for`;
-    /// an entry only for a model whose parts here load without them.
-    pub rope_factors_fetches: DashMap<crate::types::ModelId, std::sync::Arc<RopeFactorsFetch>>,
+    /// One fetch per model at a time of the side files a node without part 0
+    /// lacks (#672, #673). Taken and written only by
+    /// `SharedState::side_files_asked_for` and `side_files_before_a_download`;
+    /// an entry only for a model whose parts here read one.
+    pub side_file_fetches: DashMap<crate::types::ModelId, std::sync::Arc<SideFilesFetch>>,
     /// #659: when each model's header was last read for a request here
     /// (`SharedState::model_header_here`) or, failing that, first seen by
     /// prune's sweep since this node started — kept in memory, as kubelet
@@ -1611,7 +1612,7 @@ mod tests {
             shard_download_backoff: DashMap::new(),
             header_fetch_retry_after: DashMap::new(),
             header_fetches: DashMap::new(),
-            rope_factors_fetches: DashMap::new(),
+            side_file_fetches: DashMap::new(),
             header_used_at: DashMap::new(),
             pending_header_fetches: DashMap::new(),
             header_asks: std::sync::OnceLock::new(),

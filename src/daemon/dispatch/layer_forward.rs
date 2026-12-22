@@ -417,8 +417,8 @@ pub(super) async fn handle_layer_forward(
     // proven against that part's hash. One `exists()` once it is here.
     if sequence_num == 0 {
         shared_state.header_for_a_load(&model_id).await;
-        // And the RoPE factors a part from another computer did not bring (#672).
-        shared_state.rope_factors_for_a_load(&model_id).await;
+        // And the side files a part from another computer did not bring (#672, #673).
+        shared_state.side_files_for_a_load(&model_id).await;
     }
     // A request a peer asked of this node, counted once — at its prompt pass's
     // first forward — toward the demand this node gossips (#389 (a)). The

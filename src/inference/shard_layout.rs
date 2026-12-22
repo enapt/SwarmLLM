@@ -246,22 +246,89 @@ pub fn head_part(shard_count: u32) -> u32 {
 /// request, and nothing kept part 30 (2026-11-05, #408). Ornith-1.5 is cut the
 /// same way. Every "does this node hold the end" asks this.
 pub fn parts_that_finish(manifest: &crate::types::ModelManifest) -> Vec<u32> {
-    let n = manifest.num_layers;
-    let head = head_part(manifest.shard_count);
-    let mut parts: Vec<u32> = manifest
+    let parts = manifest
         .shards
         .iter()
         .filter(|s| s.index != crate::types::MMPROJ_SHARD_INDEX)
-        .filter(|s| part_serves_layers(s.layer_range, n.saturating_sub(1), n, n))
-        .map(|s| s.index)
+        .map(|s| (s.index, s.layer_range));
+    parts_that_finish_of(parts, manifest.num_layers, manifest.shard_count)
+}
+
+/// [`parts_that_finish`] over any list of parts and the layers in each.
+fn parts_that_finish_of(
+    parts: impl Iterator<Item = (u32, (u32, u32))>,
+    num_layers: u32,
+    shard_count: u32,
+) -> Vec<u32> {
+    let n = num_layers;
+    let mut parts: Vec<u32> = parts
+        .filter(|&(_, layers)| part_serves_layers(layers, n.saturating_sub(1), n, n))
+        .map(|(index, _)| index)
         .collect();
     // The head's part always, listed or not: a manifest that leaves it out
     // (malformed, a peer's) must read as "this node lacks the head", never as
     // a model whose last layer is enough (security review, 2026-11-05).
-    parts.push(head);
+    parts.push(head_part(shard_count));
     parts.sort_unstable();
     parts.dedup();
     parts
+}
+
+/// What a computer holds of one model, as far as the tensors of part 0 go that
+/// ANOTHER part's layers read: every layer turns by the RoPE factors, and a run
+/// that finishes a weight-tied model reads the token table as its output head.
+/// [`GgufTensorMeta::side_files_for`] answers which of them a computer keeps in
+/// a file of their own; every place that fetches, cuts or gives one back asks
+/// it (#673).
+///
+/// Prior art: vLLM's `LlamaModel` builds the token table on the first rank, or
+/// on the last where `tie_word_embeddings`, and on no rank between.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeldParts {
+    /// Any part of the model's text layers.
+    any: bool,
+    /// Part 0, which carries every one of those tensors itself.
+    first: bool,
+    /// A part a run that finishes the model reads ([`parts_that_finish`]).
+    finishing: bool,
+}
+
+impl HeldParts {
+    /// The parts `held` of the model `manifest` describes.
+    pub fn of(manifest: &crate::types::ModelManifest, held: &[u32]) -> Self {
+        Self::among(&parts_that_finish(manifest), held)
+    }
+
+    /// The parts `held` of a file cut as `layouts`, `num_layers` of its layers
+    /// run: for a download that has its probe and no manifest yet.
+    pub fn of_layouts(layouts: &[LayerShardLayout], num_layers: u32, held: &[u32]) -> Self {
+        let parts = layouts
+            .iter()
+            .map(|l| (l.index, (l.layer_start, l.layer_end)));
+        let finishing = parts_that_finish_of(parts, num_layers, layouts.len() as u32);
+        Self::among(&finishing, held)
+    }
+
+    fn among(finishing: &[u32], held: &[u32]) -> Self {
+        let held = || {
+            held.iter()
+                .filter(|&&index| index != crate::types::MMPROJ_SHARD_INDEX)
+        };
+        Self {
+            any: held().next().is_some(),
+            first: held().any(|&index| index == 0),
+            finishing: held().any(|index| finishing.contains(index)),
+        }
+    }
+
+    /// A part past the first is held, and not the first.
+    pub(super) fn reads_part_0_from_a_file(&self) -> bool {
+        self.any && !self.first
+    }
+
+    pub(super) fn finishes(&self) -> bool {
+        self.finishing
+    }
 }
 
 /// The parts that must be on THIS node for a reply to start and finish here —
@@ -584,6 +651,68 @@ mod tests {
             tensors: Vec::new(),
         });
         assert_eq!(parts_that_finish(&with_vision), vec![7]);
+    }
+
+    /// #673: which side files the parts held are read with. Part 0 carries
+    /// them, so nothing beside it; the tied output head only with a part that
+    /// finishes the model — for the 27B's cut, either of the two. Fetched with
+    /// ANY part until 2026-12-22, 826 MB beside a middle part of Gemma 4 12B.
+    #[test]
+    fn a_side_file_is_kept_only_for_the_parts_read_with_it() {
+        use crate::inference::split::{
+            ROPE_FREQS_FILENAME as FACTORS, TIED_OUTPUT_FILENAME as HEAD,
+        };
+        let model = |architecture: &str, tensors: &[&str]| -> GgufTensorMeta {
+            let at = serde_json::json!({ "offset": 0, "size": 256 });
+            let tensors: serde_json::Map<_, _> = tensors
+                .iter()
+                .map(|name| (name.to_string(), at.clone()))
+                .collect();
+            serde_json::from_value(serde_json::json!({
+                "tensors": tensors, "tensor_data_offset": 0, "model_name": null,
+                "head_count": 8, "head_count_kv": 8, "block_count": 64,
+                "embedding_length": 64, "rope_dim": 128, "rope_freq_base": 1e6,
+                "rms_norm_eps": 1e-6, "architecture": architecture,
+            }))
+            .unwrap()
+        };
+        let tied = model("llama", &["token_embd.weight", "rope_freqs.weight"]);
+        let cut = manifest_cut_as_the_27b_is();
+        let files = |of: &GgufTensorMeta, held: &[u32]| -> Vec<&'static str> {
+            let layouts: Vec<LayerShardLayout> = cut
+                .shards
+                .iter()
+                .map(|s| LayerShardLayout {
+                    index: s.index,
+                    layer_start: s.layer_range.0,
+                    layer_end: s.layer_range.1,
+                    tensors: Vec::new(),
+                    size_bytes: s.size_bytes,
+                })
+                .collect();
+            let parts = HeldParts::of(&cut, held);
+            assert_eq!(
+                parts,
+                HeldParts::of_layouts(&layouts, cut.num_layers, held),
+                "a probe and a manifest of one cut agree"
+            );
+            of.side_files_for(parts)
+                .iter()
+                .map(|spec| spec.filename)
+                .collect()
+        };
+        assert_eq!(files(&tied, &[]), [""; 0], "held in no part");
+        assert_eq!(files(&tied, &[crate::types::MMPROJ_SHARD_INDEX]), [""; 0]);
+        assert_eq!(files(&tied, &[7]), [FACTORS], "a middle part");
+        assert_eq!(files(&tied, &[30]), [HEAD, FACTORS], "the last layer's");
+        assert_eq!(files(&tied, &[7, 31]), [HEAD, FACTORS], "the head's");
+        assert_eq!(files(&tied, &[0, 31]), [""; 0], "part 0 carries both");
+
+        let untied = ["token_embd.weight", "output.weight", "rope_freqs.weight"];
+        assert_eq!(files(&model("llama", &untied), &[31]), [FACTORS]);
+        let gemma = model("gemma4", &["token_embd.weight", "rope_freqs.weight"]);
+        assert_eq!(files(&gemma, &[31]), [HEAD], "its factors are made here");
+        assert_eq!(files(&gemma, &[7]), [""; 0]);
     }
 
     /// A manifest that does not list the head's part (malformed, a peer's)

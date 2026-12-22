@@ -1385,10 +1385,10 @@ async fn replace_parts(
         state.model_registry.remove_manifest(model);
         register_for_fetching(state, model, build).await;
     }
-    // The side files are cut from part 0: when it goes, or the whole layout
-    // does, the upload's own replace them. With no origin to ask they are
-    // deleted instead — a node holding part 0 never reads them, and startup
-    // cuts them again from the part 0 that comes back.
+    // The side files are part 0's bytes: when it goes, or the whole layout
+    // does, the upload's own replace those the parts kept are read with. With
+    // no origin to ask they are deleted instead: none is read beside the part 0
+    // that comes back.
     if !same_shape || doomed.contains(&0) {
         match build {
             Some(build) => {
@@ -1805,8 +1805,8 @@ async fn ensure_header(state: &Arc<SharedState>, model: &ModelId, build: &Canoni
     crate::model::auto_manage::spawn_check_and_load(state.clone(), model.clone());
 }
 
-/// Fetch the canonical upload's side files (`side_files`) into staging, from
-/// the upload itself, as its `header` lists them.
+/// Fetch into staging the side files (`side_files`) that the parts kept here
+/// read, from the canonical upload itself, as its `header` lists them.
 async fn stage_side_files(
     state: &SharedState,
     model: &ModelId,
@@ -1816,6 +1816,14 @@ async fn stage_side_files(
     let staging = staging_dir(state, model);
     let meta = crate::inference::split::GgufTensorMeta::from_gguf_file(header)
         .map_err(|e| format!("the canonical header does not parse: {e}"))?;
+    let layouts = build
+        .layouts_from_header(header)
+        .ok_or("the header does not reproduce the upload's parts")?;
+    let kept = state
+        .model_registry
+        .local_shard_indices(model, state.identity.node_id());
+    let held =
+        crate::inference::split::HeldParts::of_layouts(&layouts, meta.block_count as u32, &kept);
     for side in side_files() {
         let _ = std::fs::remove_file(staging.join(side));
     }
@@ -1824,9 +1832,10 @@ async fn stage_side_files(
         &build.source.filename,
         &staging,
         &meta,
+        held,
+        build.total_size,
     )
     .await
-    .map(|_| ())
 }
 
 /// Replace the model directory's side files with the staged ones — an old one

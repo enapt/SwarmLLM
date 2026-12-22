@@ -505,16 +505,6 @@ pub(crate) async fn register_without_parts(
     )
     .await
     .map_err(Failed)?;
-    if let Err(e) = super::download_sidecar_tensors(
-        &source.repo_id,
-        &source.filename,
-        &dest_dir,
-        &info.tensor_meta,
-    )
-    .await
-    {
-        tracing::warn!(model = %mid, error = %e, "A model people run: its tied output weights were not fetched (non-fatal)");
-    }
     crate::model::manifest::generate_manifest_from_header(
         &crate::model::manifest::ManifestGenParams {
             header_path: &dest_dir.join(crate::model::shard::HEADER_FILENAME),

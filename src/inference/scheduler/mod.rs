@@ -4196,7 +4196,7 @@ impl PipelineScheduler {
     pub(crate) async fn ensure_model_geometry(&self, model_id: &ModelId) {
         self.shared_state.ensure_model_geometry(model_id).await;
         // This node's own segment loads by them, where it holds one (#672).
-        self.shared_state.rope_factors_for_a_load(model_id).await;
+        self.shared_state.side_files_for_a_load(model_id).await;
     }
 
     /// Say what prompt privacy is costing this request, when it is material.

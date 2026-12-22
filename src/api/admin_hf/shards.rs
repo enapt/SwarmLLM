@@ -650,15 +650,15 @@ pub async fn hf_download_shards(
             return;
         }
 
-        // Download tied output weight if model is weight-tied (no output.weight tensor).
-        // This is needed by the last node in distributed inference for logit projection.
-        if let Err(e) = crate::model::huggingface::download_sidecar_tensors(
-            &repo_id,
-            &filename,
-            &dest_dir,
-            &info.tensor_meta,
-        )
-        .await
+        // What the parts asked for are read with and part 0 carries: nothing
+        // where part 0 comes too, as in a whole model's download (#673).
+        let source = crate::daemon::HfSource {
+            repo_id: repo_id.clone(),
+            filename: filename.clone(),
+        };
+        if let Err(e) = download_shared
+            .side_files_before_a_download(&download_mid, &source, &info, &shard_indices)
+            .await
         {
             tracing::warn!(error = %e, "Sidecar tensor download failed (non-fatal)");
         }

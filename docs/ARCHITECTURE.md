@@ -2736,8 +2736,9 @@ not hold shard 0.
 `tied_output_weight.bin` carries the raw tensor bytes so the head can be loaded
 without shard 0. Since 2026-09-27 it is one of a LIST of such sidecars —
 `GgufTensorMeta::sidecar_tensors` (the tied head and the RoPE frequency factors,
-#124) — produced by `extract_sidecar_tensors` (local GGUF) and
-`download_sidecar_tensors` (HF byte-range), and consumed by
+#124) — produced by `extract_sidecar_tensors` (cut from a part 0 about to go) and
+`download_sidecar_tensors` (HF byte-range), only for the parts that read them
+(`GgufTensorMeta::side_files_for`, #673), and consumed by
 `shard_reader::resolve_sidecars` → `ShardReader::new`, which maps each over its
 tensor's gguf byte range. Reads resolve through the ordinary tensor map, so
 `ct.tensor(&mut reader, "token_embd.weight", …)` works unchanged. When the node

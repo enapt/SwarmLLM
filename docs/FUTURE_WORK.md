@@ -2936,19 +2936,6 @@ Gemma 4 31B live once Denmark holds it whole.
 - Prior art: Petals / exo / llama.cpp RPC first pass done (RPC slowed 20.4 -> 15.2 tok/s at 4 machines); how each one
   PLACES a 30B is still unread.
 
-#### #673 — A model whose word table is its output head: the last part from another computer cannot run, and every other part brings that head along
-`P2` · placement / first hour · **OPEN** — 2026-12-22 · found reading #672's side files; related: #672, #517
-
-**What** (read in the code, not yet seen in the field). Gemma, Llama 3.2 and the small Qwens ship no `output.weight`; the
-head is `token_embd.weight`, in part 0, and a computer without part 0 reads a copy, `tied_output_weight.bin` (331 MB for
-Qwen3 1.7B, 826 MB for Gemma 4 12B). (1) Only the HuggingFace paths write that copy (`download_sidecar_tensors`), so a
-computer that got the LAST part from another computer has none, and the load fails (`Failed to load output head`,
-`split/loader/mod.rs`): a holder the swarm counts and nobody can use. (2) Those paths write it beside ANY part, so a
-computer holding only a middle part of Gemma 4 12B downloads and keeps 826 MB it never reads.
-**Direction**: one answer to "which side files do the parts held here need" (the head: the last layer's part without part
-0; the RoPE factors: any part without part 0, #672), asked by every producer and before a load beside
-`rope_factors_for_a_load`; a head no held part needs is given back. Measure first how many holders of a last part lack it.
-
 #### #669 — A full disk keeps models nobody asks for, and popular ones it gave back never return until someone is refused
 `P1` · placement / the models between · **PARTIAL** (built 2026-12-22; residual: read it on the fleet) — 2026-12-22 · found by #427's tier read; related: #668, #537, #638, #637
 
@@ -5900,7 +5887,10 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-22** (#618, #657, #664, #666, #667, #668, #670, #671, #672, #674)
+**Closed 2026-12-22** (#618, #657, #664, #666, #667, #668, #670, #671, #672, #673, #674)
+- #673 — A last part from another computer had no output head and could not load, and every other part brought one: 826 MB,
+  twice at once, in a new computer's first minute — FIXED 2026-12-22 (`GgufTensorMeta::side_files_for`;
+  `docs/invariants/inference.md` § "A side file is kept only for the parts read with it").
 - #674 — Owners of computers with a correct clock were told it ran up to 176 seconds fast: read off a release list GitHub
   had kept for minutes under its old date — CLOSED 2026-12-22, the day it was found (`update::CLOCK_URL`;
   `docs/invariants/network.md` § "A peer's clock may run minutes fast").

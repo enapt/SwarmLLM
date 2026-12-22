@@ -12,7 +12,7 @@ use crate::model::manifest::ModelManifestExt;
 use crate::storage::db::Database;
 use crate::types::ShardId;
 
-use super::manifest::{extract_sidecar_tensors, regenerate_manifest_from_header};
+use super::manifest::regenerate_manifest_from_header;
 use super::state::{HfSource, SharedState};
 
 /// Rehydrate SharedState from on-disk artifacts: DB-persisted manifests,
@@ -340,54 +340,6 @@ pub(super) async fn restore_persistent_state(
                         }
                     }
 
-                    // Cut the sidecar tensors (tied output head, RoPE frequency
-                    // factors) out of shard 0 for later loads without it. Each is
-                    // skipped when already on disk.
-                    {
-                        let shard0_path = model_dir.join("shard_000.bin");
-                        if shard0_path.exists() {
-                            // Cloned out: the geometry map's guard must not be held
-                            // across the file I/O below (clippy.toml).
-                            let meta = shared_state.gguf_meta_for(model_id).map(|m| m.clone());
-                            // Shard 0's own tensor table: the manifest's, or rebuilt
-                            // from the header and checked against the published
-                            // sizes when the manifest carries none.
-                            let shard0_entries = shared_state
-                                .model_registry
-                                .get_manifest(model_id)
-                                .and_then(|manifest| {
-                                    manifest
-                                        .shards
-                                        .iter()
-                                        .find(|s| s.index == 0)
-                                        .map(|s| s.tensors.clone())
-                                        .filter(|t| !t.is_empty())
-                                        .or_else(|| {
-                                            crate::daemon::shard_loader::derive_tensor_entries(
-                                                &model_dir,
-                                                &manifest,
-                                                &[(0, shard0_path.clone())],
-                                            )
-                                            .and_then(|mut v| (!v.is_empty()).then(|| v.remove(0)))
-                                        })
-                                })
-                                .unwrap_or_default();
-                            if let Some(meta) = meta {
-                                if let Err(e) = extract_sidecar_tensors(
-                                    &shard0_path,
-                                    &shard0_entries,
-                                    &model_dir,
-                                    &meta,
-                                ) {
-                                    tracing::warn!(
-                                        model = %model_id,
-                                        error = %e,
-                                        "Failed to extract sidecar tensors from shard_000"
-                                    );
-                                }
-                            }
-                        }
-                    }
                     // Prompt privacy's embedder is loaded when a request first
                     // asks (`local_embedder::local_embedder_for`), not here: a
                     // model fetched after startup never had one (#316).
@@ -536,7 +488,7 @@ pub(super) async fn restore_persistent_state(
                     // (`fetch_model_header`): a header from another upload
                     // would describe other bytes.
                     match shared_state.fetch_model_header(&mid).await {
-                        Ok((hp, hf_src)) => {
+                        Ok((hp, _)) => {
                             tracing::info!(
                                 model = %model_id_str,
                                 path = %hp.display(),
@@ -550,23 +502,6 @@ pub(super) async fn restore_persistent_state(
                                     model_dir.join(crate::model::shard::MANIFEST_FILENAME);
                                 if !manifest_path.exists() {
                                     regenerate_manifest_from_header(&mid, &model_dir, &meta);
-                                }
-                                // The shard-0 tensors a node without shard 0
-                                // still needs; each one already on disk is
-                                // skipped.
-                                if let Err(e) = crate::model::huggingface::download_sidecar_tensors(
-                                    &hf_src.repo_id,
-                                    &hf_src.filename,
-                                    &model_dir,
-                                    &meta,
-                                )
-                                .await
-                                {
-                                    tracing::warn!(
-                                        model = %model_id_str,
-                                        error = %e,
-                                        "Failed to download sidecar tensors"
-                                    );
                                 }
                             }
                         }

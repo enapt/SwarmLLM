@@ -746,14 +746,14 @@ impl AutoShardManager {
                         );
                     }
 
-                    // Download tied output weight for weight-tied models
-                    if let Err(e) = crate::model::huggingface::download_sidecar_tensors(
-                        &repo_id,
-                        &filename,
-                        &dest,
-                        &info.tensor_meta,
-                    )
-                    .await
+                    // What this part is read with and part 0 carries (#673)
+                    let source = crate::daemon::HfSource {
+                        repo_id: repo_id.clone(),
+                        filename: filename.clone(),
+                    };
+                    if let Err(e) = shared
+                        .side_files_before_a_download(&model_id, &source, info, &[shard_idx])
+                        .await
                     {
                         tracing::warn!(error = %e, "Sidecar tensor download failed (non-fatal)");
                         shared.emit_activity(
@@ -1220,6 +1220,12 @@ impl AutoShardManager {
                             source: Some(target.clone()),
                         },
                     );
+                    // A holder sends the part alone. What it is read with and
+                    // part 0 carries — a last part's output head — is fetched
+                    // while it travels, to be here when it lands (#673).
+                    let _ = self
+                        .shared_state
+                        .side_files_asked_for(&candidate.model_id, Some(candidate.shard_index));
                     let cmd = NetworkCommand::SendShardRequest {
                         target_peer_bytes: bytes,
                         request,

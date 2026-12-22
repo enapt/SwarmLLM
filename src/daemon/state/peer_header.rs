@@ -333,9 +333,9 @@ impl SharedState {
     /// reach HuggingFace serves the parts it holds. Holding part 0 alone is no
     /// answer: a part cut at its layers' tensors holds no header.
     ///
-    /// With the header here, the RoPE factors it names are asked for where this
-    /// node lacks them (#672), and not waited for: a request that loads the
-    /// model waits (`rope_factors_for_a_load`).
+    /// With the header here, the side files the parts here are read with are
+    /// asked for where this node lacks them (#672, #673), and not waited for: a
+    /// request that loads the model waits (`side_files_for_a_load`).
     pub async fn header_for_a_load(self: &Arc<Self>, model_id: &ModelId) -> bool {
         let dir = self.model_dir(&model_id.0);
         let here = dir.join(crate::model::shard::HEADER_FILENAME).exists() || {
@@ -347,7 +347,7 @@ impl SharedState {
             cut || self.model_header_here(model_id).await.is_some()
         };
         if here {
-            let _ = self.rope_factors_asked_for(model_id);
+            let _ = self.side_files_asked_for(model_id, None);
         }
         here
     }

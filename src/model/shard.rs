@@ -851,10 +851,9 @@ pub const HEADER_KEPT_AFTER_USE: std::time::Duration = std::time::Duration::from
 /// its limit shed shards forever chasing a floor it can never reach.
 ///
 /// Losing them is cheap where it is not free. `tied_output_weight.bin` — 95% of
-/// the gap measured on the live node — is extracted from `shard_000.bin` by
-/// `daemon::manifest::extract_sidecar_tensors` and re-extracted automatically
-/// at startup, so for any model whose shard 0 comes back it costs nothing; the
-/// header is ~6 MB and fetched again by the next request that needs it
+/// the gap measured on the live node — is read only by a last part held without
+/// part 0, whose load asks for it again (`SharedState::side_files_asked_for`);
+/// the header is ~6 MB and fetched again by the next request that needs it
 /// (`SharedState::model_header_here`). Until #580 nothing did: the geometry
 /// stayed in memory, so the fetch before routing skipped it, and every prompt
 /// on this computer was rendered from the model's name.
@@ -918,11 +917,7 @@ pub fn cleanup_orphaned_model_files(
         {
             // A derived file written just now means a writer is at work in this
             // directory: leave all of it, as a shard file does.
-            let written = file.metadata().and_then(|m| m.modified()).ok();
-            let old_enough = written
-                .and_then(|t| now.duration_since(t).ok())
-                .is_some_and(|age| age >= DERIVED_FILES_KEPT_FOR);
-            if !old_enough {
+            if !file.metadata().is_ok_and(|m| written_long_ago(&m, now)) {
                 return 0;
             }
             if keep_header && name == HEADER_FILENAME {
@@ -945,6 +940,44 @@ pub fn cleanup_orphaned_model_files(
         }
     }
     reclaimed
+}
+
+/// Remove the side files `unread` of a model held in part — those no part here
+/// is read with (`SharedState::side_files_no_part_reads`, #673) — and report
+/// the bytes given back. One written within [`DERIVED_FILES_KEPT_FOR`] stays:
+/// it may be there for a part about to land.
+pub fn reclaim_unread_side_files(
+    dir: &std::path::Path,
+    model_id: &ModelId,
+    unread: &[&str],
+    now: std::time::SystemTime,
+) -> u64 {
+    let mut reclaimed = 0u64;
+    for path in unread.iter().map(|name| dir.join(name)) {
+        let Ok(file) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !written_long_ago(&file, now) || std::fs::remove_file(&path).is_err() {
+            continue;
+        }
+        reclaimed = reclaimed.saturating_add(file.len());
+        tracing::info!(
+            model = %model_id,
+            path = %path.display(),
+            bytes = file.len(),
+            "Reclaimed a side file no part of this model here is read with"
+        );
+    }
+    reclaimed
+}
+
+/// Was this derived file written longer than [`DERIVED_FILES_KEPT_FOR`] ago? An
+/// age that cannot be read counts as new.
+fn written_long_ago(file: &std::fs::Metadata, now: std::time::SystemTime) -> bool {
+    file.modified()
+        .ok()
+        .and_then(|t| now.duration_since(t).ok())
+        .is_some_and(|age| age >= DERIVED_FILES_KEPT_FOR)
 }
 
 /// Remove the leftover `.tmp` files of a model's shards that NOTHING is
@@ -1045,7 +1078,8 @@ fn claim_index_from_tmp_name(name: &str) -> Option<u32> {
 #[cfg(test)]
 mod orphaned_model_file_tests {
     use super::{
-        cleanup_orphaned_model_files, DERIVED_FILES_KEPT_FOR, HEADER_FILENAME, MANIFEST_FILENAME,
+        cleanup_orphaned_model_files, reclaim_unread_side_files, DERIVED_FILES_KEPT_FOR,
+        HEADER_FILENAME, MANIFEST_FILENAME,
     };
     use crate::inference::split::TIED_OUTPUT_FILENAME;
     use crate::types::ModelId;
@@ -1177,6 +1211,22 @@ mod orphaned_model_file_tests {
 
         assert_eq!(freed, 0);
         assert!(dir.path().join(TIED_OUTPUT_FILENAME).exists());
+    }
+
+    /// #673: of a model held in part, only the file named as read by no part
+    /// goes, and not within the hour it may be waiting for its part to land.
+    #[test]
+    fn a_side_file_no_part_reads_goes_an_hour_after_it_was_written() {
+        let dir = orphaned_dir();
+        let sweep = |now| {
+            let unread = [TIED_OUTPUT_FILENAME, "not_here.bin"];
+            reclaim_unread_side_files(dir.path(), &model_id(), &unread, now)
+        };
+        assert_eq!(sweep(SystemTime::now()), 0, "written moments ago");
+        assert!(dir.path().join(TIED_OUTPUT_FILENAME).exists());
+        assert_eq!(sweep(later()), 8192);
+        assert!(!dir.path().join(TIED_OUTPUT_FILENAME).exists());
+        assert!(dir.path().join(HEADER_FILENAME).exists(), "never named");
     }
 }
 

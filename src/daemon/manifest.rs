@@ -358,9 +358,59 @@ pub(super) fn regenerate_manifest_from_header(
     Some(manifest)
 }
 
-/// Cut every sidecar tensor this model has (`GgufTensorMeta::sidecar_tensors`:
-/// the tied output head, the RoPE frequency factors) out of a local
-/// `shard_000.bin`, so a later load without shard 0 can still read them.
+/// Part 0 of `model_id` is about to be deleted here: first keep what the parts
+/// that stay are read with and it carries (`GgufTensorMeta::side_files_for` —
+/// a last part's tied output head, the RoPE factors), cut out of it rather
+/// than fetched again from HuggingFace. Blocking: it copies up to a gigabyte.
+///
+/// Cut here and not at every start, beside a part 0 that stays: nothing reads
+/// a side file while part 0 is here, and one laptop held 1.6 GB of them over
+/// three models (2026-12-22, #673). What could not be cut is fetched by the
+/// next load (`SharedState::side_files_asked_for`).
+pub(crate) fn keep_what_part_0_carries(state: &SharedState, model_id: &crate::types::ModelId) {
+    let Some(manifest) = state.model_registry.get_manifest(model_id) else {
+        return;
+    };
+    let mut staying = state
+        .model_registry
+        .local_shard_indices_in(&manifest, state.identity.node_id());
+    staying.retain(|&index| index != 0);
+    let held = crate::inference::split::HeldParts::of(&manifest, &staying);
+    // Cloned out: the geometry map's guard must not be held across file I/O.
+    let Some(meta) = state.gguf_meta_for(model_id).map(|m| m.clone()) else {
+        return;
+    };
+    let model_dir = state.model_dir(&model_id.0);
+    let part_0 = model_dir.join(crate::model::shard::shard_filename(0));
+    if meta.side_files_for(held).is_empty() || !part_0.exists() {
+        return;
+    }
+    // Part 0's own tensor table: the manifest's, or rebuilt from the header and
+    // checked against the published sizes when the manifest carries none.
+    let table = manifest
+        .shards
+        .iter()
+        .find(|s| s.index == 0)
+        .map(|s| s.tensors.clone())
+        .filter(|t| !t.is_empty())
+        .or_else(|| {
+            let part = [(0, part_0.clone())];
+            super::shard_loader::derive_tensor_entries(&model_dir, &manifest, &part)
+                .and_then(|mut v| (!v.is_empty()).then(|| v.remove(0)))
+        })
+        .unwrap_or_default();
+    if let Err(e) = extract_sidecar_tensors(&part_0, &table, &model_dir, &meta, held) {
+        tracing::warn!(
+            model = %model_id,
+            error = %e,
+            "Could not keep what this model's other parts read of its first part — fetched again when they load"
+        );
+    }
+}
+
+/// Cut the side files the parts `held` are read with
+/// (`GgufTensorMeta::side_files_for`: the tied output head, the RoPE frequency
+/// factors) out of a local `shard_000.bin`, for the loads after it is gone.
 ///
 /// Skips a sidecar already on disk. **The tensor is found through shard 0's OWN
 /// tensor table** (`shard0_entries`, from the manifest), never at its GGUF
@@ -384,16 +434,17 @@ pub(super) fn regenerate_manifest_from_header(
 /// the whole tensor and caps nothing, trusting its own input; its TODO asks for
 /// `copy_file_range`, which `std::io::copy` over `Take<File>` → `File` already
 /// uses on Linux.
-pub(super) fn extract_sidecar_tensors(
+fn extract_sidecar_tensors(
     shard0_path: &std::path::Path,
     shard0_entries: &[crate::types::ShardTensorEntry],
     model_dir: &std::path::Path,
     meta: &crate::inference::split::GgufTensorMeta,
+    held: crate::inference::split::HeldParts,
 ) -> Result<(), String> {
     use std::io::{Read, Seek, SeekFrom};
 
     let mut failures = Vec::new();
-    for spec in meta.sidecar_tensors() {
+    for spec in meta.side_files_for(held) {
         let dest_path = model_dir.join(spec.filename);
         if dest_path.exists() {
             continue;
@@ -468,7 +519,9 @@ pub(super) fn extract_sidecar_tensors(
 #[cfg(test)]
 mod sidecar_extraction_tests {
     use super::extract_sidecar_tensors;
-    use crate::inference::split::{GgufTensorMeta, ROPE_FREQS_FILENAME};
+    use crate::inference::split::{
+        GgufTensorMeta, HeldParts, LayerShardLayout, ROPE_FREQS_FILENAME,
+    };
 
     const HEADER_LEN: u64 = 4096;
 
@@ -489,6 +542,19 @@ mod sidecar_extraction_tests {
             "rope_freq_base": 500000.0, "rms_norm_eps": 1e-5,
         }))
         .unwrap()
+    }
+
+    /// The second of the two parts these models are cut into, alone: read with
+    /// everything part 0 carries.
+    fn the_last_part() -> HeldParts {
+        let part = |index: u32| LayerShardLayout {
+            index,
+            layer_start: index,
+            layer_end: index + 1,
+            tensors: Vec::new(),
+            size_bytes: 0,
+        };
+        HeldParts::of_layouts(&[part(0), part(1)], 2, &[1])
     }
 
     fn entry(
@@ -522,7 +588,7 @@ mod sidecar_extraction_tests {
             entry("rope_freqs.weight", HEADER_LEN, 0, 256),
             entry("token_embd.weight", HEADER_LEN + 256, 256, 1024),
         ];
-        extract_sidecar_tensors(&shard0, &entries, dir.path(), &meta()).unwrap();
+        extract_sidecar_tensors(&shard0, &entries, dir.path(), &meta(), the_last_part()).unwrap();
         let got = std::fs::read(dir.path().join(ROPE_FREQS_FILENAME)).unwrap();
         assert_eq!(
             got,
@@ -537,7 +603,8 @@ mod sidecar_extraction_tests {
         let dir = tempfile::tempdir().unwrap();
         let shard0 = dir.path().join("shard_000.bin");
         std::fs::write(&shard0, vec![0x3Fu8; 8192]).unwrap();
-        let err = extract_sidecar_tensors(&shard0, &[], dir.path(), &meta()).unwrap_err();
+        let err = extract_sidecar_tensors(&shard0, &[], dir.path(), &meta(), the_last_part())
+            .unwrap_err();
         assert!(err.contains("not in shard 0's tensor table"), "{err}");
         assert!(!dir.path().join(ROPE_FREQS_FILENAME).exists());
     }
@@ -575,7 +642,14 @@ mod sidecar_extraction_tests {
         f.write_all(b"TAIL").unwrap();
         drop(f);
         let entries = vec![entry("token_embd.weight", HEADER_LEN, AT, SIZE)];
-        extract_sidecar_tensors(&shard0, &entries, dir.path(), &tied_meta(SIZE)).unwrap();
+        extract_sidecar_tensors(
+            &shard0,
+            &entries,
+            dir.path(),
+            &tied_meta(SIZE),
+            the_last_part(),
+        )
+        .unwrap();
         let out = dir.path().join(TIED_OUTPUT_FILENAME);
         assert_eq!(std::fs::metadata(&out).unwrap().len(), SIZE);
         let mut got = std::fs::File::open(&out).unwrap();
@@ -601,7 +675,8 @@ mod sidecar_extraction_tests {
         let shard0 = dir.path().join("shard_000.bin");
         std::fs::write(&shard0, vec![0x3Fu8; 8192]).unwrap();
         let entries = vec![entry("rope_freqs.weight", HEADER_LEN, u64::MAX - 8, 256)];
-        let err = extract_sidecar_tensors(&shard0, &entries, dir.path(), &meta()).unwrap_err();
+        let err = extract_sidecar_tensors(&shard0, &entries, dir.path(), &meta(), the_last_part())
+            .unwrap_err();
         assert!(err.contains("extends beyond shard_000.bin"), "{err}");
         assert!(!dir.path().join(ROPE_FREQS_FILENAME).exists());
     }

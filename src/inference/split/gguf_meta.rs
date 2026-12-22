@@ -1260,11 +1260,12 @@ impl GgufTensorMeta {
 
     /// Every shard-0 tensor this model has that a node WITHOUT shard 0 still
     /// needs: the output head of a weight-tied model, and the RoPE frequency
-    /// factors of a model that ships them. **The single list** the producers
-    /// (`extract_sidecar_tensors`, `download_sidecar_tensors`) and the reader
-    /// (`resolve_sidecars`) all walk, so adding one here reaches all three — the
-    /// tied head was the only one until 2026-09-27, and the factors' absence
-    /// cost every Llama 3 model its long-context accuracy (#124).
+    /// factors of a model that ships them. **The single list**: the producers
+    /// (`extract_sidecar_tensors`, `download_sidecar_tensors`, a load's own
+    /// fetch) walk what the parts held need of it ([`Self::side_files_for`]),
+    /// the reader (`resolve_sidecars`) all of it, so adding one here reaches
+    /// them all — the tied head was the only one until 2026-09-27, and the
+    /// factors' absence cost every Llama 3 model its long-context accuracy (#124).
     pub fn sidecar_tensors(&self) -> Vec<SidecarSpec<'_>> {
         let mut out = Vec::new();
         if let Some(location) = self.tied_output_location() {
@@ -1284,6 +1285,31 @@ impl GgufTensorMeta {
             });
         }
         out
+    }
+
+    /// Which of [`Self::sidecar_tensors`] a computer holding `held` reads from
+    /// a file of their own — **the one answer** for everything that fetches,
+    /// cuts or gives back a side file (#673).
+    ///
+    /// None beside part 0, which carries them, nor for a model held in no part.
+    /// The tied head only beside a part that finishes the model: until
+    /// 2026-12-22 it was fetched with ANY part, 826 MB of Gemma 4 12B beside a
+    /// middle part that never reads it. Gemma 4's RoPE factors are made at the
+    /// load (`split::rope::rope_freqs_here`).
+    pub fn side_files_for(&self, held: crate::inference::split::HeldParts) -> Vec<SidecarSpec<'_>> {
+        if !held.reads_part_0_from_a_file() {
+            return Vec::new();
+        }
+        self.sidecar_tensors()
+            .into_iter()
+            .filter(|spec| {
+                if spec.filename == TIED_OUTPUT_FILENAME {
+                    held.finishes()
+                } else {
+                    self.architecture != "gemma4"
+                }
+            })
+            .collect()
     }
 
     /// Extract tensor metadata from a GGUF file header on disk.

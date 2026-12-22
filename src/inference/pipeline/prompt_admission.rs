@@ -165,7 +165,7 @@ pub(crate) fn warm_the_route_ahead(
         let ranges = here.clone();
         tokio::spawn(async move {
             // As a request's own load would (#672).
-            shared.rope_factors_for_a_load(&model_id).await;
+            shared.side_files_for_a_load(&model_id).await;
             shared
                 .model_process_pool
                 .load_ahead_for_the_owner(&model_id, &ranges)

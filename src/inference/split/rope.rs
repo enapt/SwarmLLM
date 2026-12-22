@@ -175,7 +175,7 @@ pub(super) fn rope_freqs_here<R: std::io::Read + std::io::Seek>(
                 error = %e,
                 "This model's RoPE frequency factors are not readable here (no shard 0, no \
                  rope_freqs.bin) — serving with plain RoPE, which drifts from the model on \
-                 long conversations. Any shard fetched from HuggingFace brings the sidecar."
+                 long conversations, until this computer has fetched them from HuggingFace"
             );
             None
         }

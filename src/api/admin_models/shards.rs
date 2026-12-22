@@ -251,14 +251,21 @@ pub async fn delete_shard(
 
     if shard_path.exists() {
         let sp = shard_path.clone();
-        tokio::task::spawn_blocking(move || std::fs::remove_file(&sp))
-            .await
-            .map_err(|e| {
-                ApiError(crate::error::SwarmError::Internal(format!(
-                    "spawn_blocking join: {e}"
-                )))
-            })?
-            .map_err(|e| ApiError(crate::error::SwarmError::Io(e)))?;
+        // The parts that stay may read what part 0 carries (#673).
+        let part_0_of = (shard_index == 0).then(|| (shared.clone(), mid.clone()));
+        tokio::task::spawn_blocking(move || {
+            if let Some((state, model)) = part_0_of {
+                crate::daemon::manifest::keep_what_part_0_carries(&state, &model);
+            }
+            std::fs::remove_file(&sp)
+        })
+        .await
+        .map_err(|e| {
+            ApiError(crate::error::SwarmError::Internal(format!(
+                "spawn_blocking join: {e}"
+            )))
+        })?
+        .map_err(|e| ApiError(crate::error::SwarmError::Io(e)))?;
     }
 
     // Remove self from shard_holders

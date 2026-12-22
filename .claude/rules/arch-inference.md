@@ -35,7 +35,7 @@ paths:
 
 # Inference kernels, caches and the tokenizer
 
-Heading = rule, text = what to do; read the named section of `docs/invariants/inference.md` before changing code a rule names.
+Heading = rule, text = what to do; read the named section before changing code a rule names.
 
 ## A context that will not fit is shrunk, not refused
 
@@ -173,9 +173,9 @@ The single answer to "may this request be speculated?" (admission AND the loop);
 
 ## A GGUF tensor the loader ignores is a feature silently missing
 
-Shard-0 tensors a later-layer node needs are ONE list, **`GgufTensorMeta::sidecar_tensors`**; add to it, never a new producer. Diff a new architecture's tensor names against what the loader reads.
+Shard-0 tensors a later-layer node needs are ONE list, **`GgufTensorMeta::sidecar_tensors`**: add to it, no new producer; kept here: **`side_files_for`** (#673). Diff a new family's tensor names against the loader's.
 
-→ `docs/invariants/inference.md` § "A model's RoPE frequency factors are applied — and reach a node without shard 0"
+→ `docs/invariants/inference.md` § "A model's RoPE frequency factors are applied", § "A side file is kept only for the parts read with it"
 
 ## A recurrent state is taken back into its last check by replaying the rows it kept, or not speculated (#228 (5))
 

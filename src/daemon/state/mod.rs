@@ -1858,7 +1858,7 @@ impl SharedState {
                 shard_download_backoff: DashMap::new(),
                 header_fetch_retry_after: DashMap::new(),
                 header_fetches: DashMap::new(),
-                rope_factors_fetches: DashMap::new(),
+                side_file_fetches: DashMap::new(),
                 header_used_at: DashMap::new(),
                 pending_header_fetches: DashMap::new(),
                 header_asks: std::sync::OnceLock::new(),

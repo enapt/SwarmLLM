@@ -1557,7 +1557,14 @@ impl AutoShardManager {
             let shard_path = shard_store.shard_path(&candidate.model_id, candidate.shard_index);
             if shard_path.exists() {
                 let sp = shard_path.clone();
+                // The parts that stay may read what part 0 carries (#673); none
+                // stays of a model nobody runs.
+                let part_0_of = (candidate.shard_index == 0 && !candidate.nobody_runs)
+                    .then(|| (self.shared_state.clone(), candidate.model_id.clone()));
                 let result = tokio::task::spawn_blocking(move || {
+                    if let Some((state, model)) = part_0_of {
+                        crate::daemon::manifest::keep_what_part_0_carries(&state, &model);
+                    }
                     let bytes = std::fs::metadata(&sp).map_or(0, |meta| meta.len());
                     std::fs::remove_file(&sp).map(|()| bytes)
                 })
@@ -1914,7 +1921,9 @@ impl AutoShardManager {
     }
 
     /// Give back the derived files of every model this node no longer holds a
-    /// part of, and report what that freed.
+    /// part of, and the side files of the others that no part here is read with
+    /// (`SharedState::side_files_no_part_reads`, #673), and report what that
+    /// freed.
     ///
     /// This is the other half of charging for them. `held_disk_bytes` counts
     /// `gguf_header.bin`, `tied_output_weight.bin` and `mmproj.gguf` because
@@ -1945,11 +1954,21 @@ impl AutoShardManager {
         let mut total = 0u64;
         for manifest in registry.models() {
             let held = held_per_model.get(&manifest.id).copied().unwrap_or(0);
-            if held > 0 {
-                continue;
-            }
             let dir = crate::model::shard::model_dir(&data_dir, &manifest.id.0);
             let model_id = manifest.id.clone();
+            if held > 0 {
+                let unread = self.shared_state.side_files_no_part_reads(&manifest);
+                if !unread.is_empty() {
+                    let freed = tokio::task::spawn_blocking(move || {
+                        let now = std::time::SystemTime::now();
+                        crate::model::shard::reclaim_unread_side_files(
+                            &dir, &model_id, &unread, now,
+                        )
+                    });
+                    total = total.saturating_add(freed.await.unwrap_or(0));
+                }
+                continue;
+            }
             // Claims alone miss a download before its first part, when it has
             // fetched the header it will load from (2026-11-17).
             let download_under_way = self.shared_state.models.model_download_under_way(&model_id);
@@ -1977,7 +1996,7 @@ impl AutoShardManager {
         if total > 0 {
             tracing::info!(
                 freed_mb = total / (1024 * 1024),
-                "Reclaimed derived files of models this node holds no part of"
+                "Reclaimed derived files no part here is read with"
             );
         }
     }

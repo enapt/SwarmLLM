@@ -122,7 +122,7 @@ pub(super) fn on_ask(
         if load_ahead {
             // The worker reads the parts now, so what they lack is waited for
             // here, not at the forward that finds it loaded (#672).
-            shared_state.rope_factors_for_a_load(&model_id).await;
+            shared_state.side_files_for_a_load(&model_id).await;
             shared_state
                 .model_process_pool
                 .load_ahead_for_a_peer(&model_id, &ranges, asked_by)

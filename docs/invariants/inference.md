@@ -2342,6 +2342,55 @@ once `tied_output`) with no convenience wrapper — for three releases the sidec
 zero readers, and every weight-tied model was unservable on any node lacking
 shard 0 (gotcha #178).
 
+### A side file is kept only for the parts read with it (2026-12-22, #673)
+
+**`GgufTensorMeta::side_files_for(HeldParts)` is the one answer to "which side
+files does this computer need"**: none beside part 0, which carries them; the RoPE
+factors with any other part (Gemma 4's are made at the load); the tied head only
+with a part that FINISHES the model (`parts_that_finish`). `HeldParts` is built
+from a manifest (`of`) or from a probe's cut (`of_layouts`), the parts on their way
+counted with those held.
+
+**What it replaced.** Every HuggingFace path fetched every side file beside ANY part,
+and startup cut both out of a part 0 that stayed. Measured 2026-12-21/22:
+- a fresh computer whose first two parts were middle ones of Gemma 4 12B fetched its
+  826 MB head TWICE at once (17:36:03.04 and .60; each part's download fetched its
+  own), before either part began: 1.6 GB and 14 s of a first minute, for nothing;
+- an owner's download of the WHOLE model fetched it too, before part 0;
+- a popular model registered with no part at all fetched it, and gave it back an hour later;
+- one laptop held 1.6 GB over three models, all three with part 0 here.
+
+And the one computer that needs it had no way to get it: a LAST part that came from
+another computer brought no head, and its load failed (`Failed to load output
+head`) — a holder the swarm counted and nobody could use.
+
+**Who asks.** `SharedState::side_files_before_a_download` (both HuggingFace download
+paths, before the parts: a part counts as held the moment it lands);
+`side_files_asked_for` as a part's download from another computer starts, as a part
+lands and before a load (§ "A model's RoPE frequency factors are applied"); the
+canonical swap (`stage_side_files`); `daemon::manifest::keep_what_part_0_carries`,
+which cuts them out of a part 0 that prune or the owner is about to delete;
+`side_files_no_part_reads`, by which prune gives back one nothing reads, an hour
+after its write and never during a download of the model. One fetch a model at a
+time across all of them (`ModelMgmt::side_file_fetches`).
+
+**What a change must keep.** `download_sidecar_tensors` takes the `HeldParts` as a
+REQUIRED argument. A head is refused where the ranged answer's `Content-Range` names
+a file of another size: it is another upload's. No load starts the head's download on
+a metered connection.
+
+Checked on real files (2026-12-22, `~/swarmllm-gate/n1222/side673/run.sh`, Qwen3 1.7B Q8_0, one node off the swarm):
+holding the last part alone, v0.3.357 never got a head; this rule fetched its 330,612,736 bytes in 4.8 s, byte for byte
+those of part 0. A middle part fetched nothing, and an old copy beside part 0 was given back at the first prune pass.
+
+Prior art: vLLM's `LlamaModel` builds `embed_tokens` on the first pipeline rank, or on
+the last where `tie_word_embeddings`, and on no rank between.
+
+Tests: `a_side_file_is_kept_only_for_the_parts_read_with_it`,
+`a_computer_without_part_0_is_told_which_side_files_its_parts_lack`,
+`a_side_file_no_part_here_reads_is_given_back`,
+`what_part_0_carries_for_the_parts_that_stay_is_kept_as_it_goes`.
+
 ## A model's turn-ender is found in its vocabulary, not taken from its declared EOS
 
 **Rule:** `.claude/rules/arch-inference.md` § "A model's turn-ender is found in its
@@ -5815,10 +5864,10 @@ No drift with position remains; what is left is llama.cpp's own KV-precision noi
 prefix shard. `GgufTensorMeta::sidecar_tensors` is now the ONE list of shard-0
 tensors a later-layer node needs — the tied output head and these factors — and
 all three consumers walk it: `extract_sidecar_tensors` (cut from a local
-`shard_000.bin` at startup — located through shard 0's OWN tensor table, since a shard
+`shard_000.bin` — at startup until 2026-12-22, now as that part goes, #673 — located through shard 0's OWN tensor table, since a shard
 file is packed data and the tensor's GGUF offset is not its offset there; found at
 the gate when the GGUF offset read garbage), `download_sidecar_tensors` (a ranged GET per tensor
-on every HuggingFace path, skipping files already present), and
+on the HuggingFace paths, for the parts that read them, skipping files already present), and
 `ShardReader::new(.., resolve_sidecars(..))`, which maps each file into the
 virtual GGUF so the loader's read is unchanged. A node with neither shard 0 nor
 `rope_freqs.bin` serves with plain RoPE and logs a warning — the behaviour of
@@ -5836,7 +5885,7 @@ Two answers, both before the load:
   family ships one set (llama.cpp's `conversion/gemma.py` writes
   `[1.0] * n_rot + [1e30] * n_unrot` from `partial_rotary_factor` 0.25; the 12B's
   and the 26B's files match it exactly).
-- `SharedState::rope_factors_asked_for` reads any other family's few hundred bytes
+- `SharedState::side_files_asked_for` reads any other family's few hundred bytes
   by range from the model's source, in a task of its own, one at a time a model.
   Another upload's bytes at that place are weights, not positive divisors:
   `check_rope_freqs` refuses them, so no 16 MB probe comes first. (Checked on the
@@ -5844,7 +5893,7 @@ Two answers, both before the load:
   in each, and the 70B's 256 bytes read by range equal its side file.) Asked wherever a
   part here may load: by `header_for_a_load` (a landing part, a peer's forward),
   which never waits, and by a request about to load the model
-  (`rope_factors_for_a_load`: a peer's first forward, this node's own before it
+  (`side_files_for_a_load`: a peer's first forward, this node's own before it
   routes, and a load ahead of either — a peer's room ask, a route warmed while its
   owner types), which waits up to 8 s past the fetch's START, once. A fetch that
   failed is held off 10 min and due again at the next request — a node that holds
@@ -5856,7 +5905,7 @@ Two answers, both before the load:
 
 Plain RoPE with a warning remains only while neither works (offline, no known
 source). Tests: `a_gemma_4_segment_without_the_factors_file_turns_as_the_model_does`,
-`a_computer_without_part_0_is_told_where_its_models_rope_factors_lie`,
+`a_computer_without_part_0_is_told_which_side_files_its_parts_lack`,
 `a_landing_part_asks_for_its_models_rope_factors_and_a_request_asks_again`,
 `a_request_waits_for_its_models_rope_factors_only_up_to_the_budget`,
 `a_worker_that_read_its_model_too_early_goes_once_unused`.

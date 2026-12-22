@@ -11,6 +11,7 @@ pub(crate) mod vision_encoder;
 pub mod watcher;
 
 pub use download::{download_model, download_url};
+pub(crate) use probe::download_side_file;
 pub use probe::{
     download_gguf_header, download_sidecar_tensors, ensure_gguf_header, file_hashes_to,
     hf_failure_log_level, probe_failure, probe_failure_is_user_fixable, probe_for_parts,
