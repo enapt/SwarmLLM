@@ -31964,3 +31964,113 @@ the top track (`docs/plans/large_model_splits.md`).
 
 Everything else is ranked in its own entry. **P3** is narrow or cosmetic, **P4** is process,
 maintenance or an idea with no user waiting on it.
+
+## Entry bodies closed 2026-12-22
+
+#### #657 — A split's near card holds the model's head beside its own run, so a third of its run reads on the processor
+`P1` · split speed / placement (the models between) · **PARTIAL** — 2026-12-21 (measured; the plan's end built the same day, in v0.3.357) · related: #637, #574, #481, #559
+
+**Now:** The 27B split TH `[0,21)` → AU `[21,62)` → TH `[62,64)`: the card ranges plan (`225e6fe7:0-21
+aa3d1e66:21-62`, `least=0`) leaves the model's last two layers and its head (part 31, 1.28 GB) on no card. AU is
+settled where it holds most, so its 41-layer window keeps `[21,62)` against `[23,64)`. The router runs the tail where
+its parts are: here. This node's worker then leaves 1,620 MB for the tail (#481 (5)) and puts 13 of its 21 layers on
+the card and 8 on the processor. **Field (12-21, v0.3.356, a quiet 300-token reply):** 464 ms a round. AU's segment took
+273 ms of it (served 40, link 233), and this node ~190 ms (130-300, growing with the rows checked). The
+block drafter's guess costs 12 ms of that. **Bench** (`prefill_bench` on this card, live node stopped, `n1221/rowcost/`,
+2,000 positions deep, min of pairs, two rounds): the segment checking 2 / 4 / 8 / 12 rows took 71.8-83.3 / 78.3-94.6
+/ 122.5-154.5 / 177.1-199.9 ms with 8 layers on the processor, against 20.9-21.5 / 21.2 / 22.3 / 24.9 with all 21
+on the card. One decoded token took 94.4 against 22.0 ms, and a 2,000-token prompt 6.50 against 1.31 s. The processor's
+8 layers cost ~48 ms plus ~13 ms a row, ~230 GMAC/s, near this laptop's ceiling (thermal zone 88 C). The kernel is
+not the lever.
+**Room:** about 19 GB is needed (64 layers, the head, the drafter ~0.5 GB, caches) against about 17 GB of card (this
+card 6.0 GB; AU 12 GB, which loaded `[21,64)` with 39 of 43 on its card on 12-16). So at least ~4 layers run on some
+processor. Today 8 do, on the hottest computer, and AU returns hidden rows for the tail rather than tokens.
+
+**Built 2026-12-21 (in v0.3.357):** the card ranges plan weighs the model's end as its head
+(`card_ranges::end_weight`: the parts past the last layer, in layers by bytes). A settled card moves to end a model
+whose end no card planned before it holds, while the new window still holds half its card's width. A/B
+`SWARMLLM_CARD_END_WEIGHED=0`. Replayed on 12-21's holdings, AU moves to `[24,64)` (it holds 38 of those 40 layers)
+and this node keeps `[0,21)`. Test `a_settled_card_moves_to_end_a_model_whose_end_no_card_holds`, red without the
+weight. Evidence: `docs/invariants/memory.md` § Card ranges (**The model's end weighs as its head**).
+
+**Next:** Field read once AU runs a release carrying it. AU's plan line should read `aa3d1e66…:24-64` and AU fetch
+parts 29-31. The 27B's route should end at AU, and this node's worker should hold its run with at most ~1 layer on
+the processor (`placing N of 21 layers there`). Then time a quiet 300-token reply against today's 464 ms a round.
+Expected: this node's processor layers fall from 8 to ~1, AU's rise from 0 to ~4, ~50-70 ms less a round, and AU walks
+the checks (tokens back). If the router still ends the route here, price the tail's squeeze: this node's run placed
+beside a tail it holds.
+
+**Keep:**
+- Not taken: repacking the processor layers beside a card (#559: checks of 4-8 rows −22-24%). A card/processor split
+  copies those layers to the card for every prompt chunk (`layers::weight_on`), so each chunk would un-interleave
+  ~2.2 GB. That is ~+1-1.6 s on a 2,000-token prompt, about what it saves over a 300-token reply.
+- Not taken: the head kept on the processor in place of layers (llama.cpp's order: the output layer is offloaded
+  last, as `n_layer + 1`). Per byte of card a layer offloads ~1.4x the head's arithmetic for each checked row, which
+  is ~10-15% on this slope at most.
+- The check-cost fit is floored at the 140 ms round trip, so its 34 ms a row stands for everything above the trip.
+  A row's own cost is ~13 ms here, ~1 ms at AU and ~5 ms on the link. The guess count is chosen against that line;
+  not acted on.
+- Streams and flows stay off for this reply: a recurrent model streams no checks (`dsd.rs`, `!recurrent`), and its
+  flow was refused for card room on 12-19 (#574).
+
+#### #618 — A large holder lists only ~10 parts of each model for 1.5-2 hours after every restart
+`P2` · placement / registry · **BUILT on main 2026-12-17 (likely cause reproduced; the Mac's own setting unread) — field check: the Mac's first list after its restart into the next release names all its parts** — 2026-12-17 · related: #550, #477, #91, gotchas #275, #306, #1325
+
+**Closed 2026-12-22 by its field check:** the Mac left at 02:29:55Z for its restart into v0.3.357 and was back at
+02:30:05 with its whole list, 489 + 389 = 878 parts, the 878 it had named before (506 + 372), every list since the same.
+
+**Likely cause (2026-12-17 16:2xZ): a part range set with no model run by hand.** Proxmox's log of the 11:56:17
+retraction kept EXACTLY 10 parts of every model of more than ten (`retained=10` for 22 models of 11-61 parts), 11 for
+the two vision models — the mmproj sentinel is credited by its own start-up loop, which never asks the range. That
+is `inference.shard_range = (0, 9)`: both start-up loops credit only `claims_shard` parts, while fetching favours
+in-range parts ×100 but still takes others (holes, carrying, asked models), and the acquisition credits what it
+lands — so after a restart the rest comes back at the fetch cadence (~3 a minute), the file already on disk. The
+same setting explains #550's first shape: prune keeps every in-range part as "the configured --shards range", so a
+full computer kept parts 0-9 of fifty models and gave back the rest. A `--shards A-B` flag is saved in the database
+and restored at every start (`cli::run::resolve_shard_range`), so one run with the flag sets it for good.
+**Reproduced** (an isolated node, Gemma 2 2B's four parts, `--shards 0-1`, no `--model`): v0.3.350 announces
+`shards=2` on every start from the saved range; the fix announces `shards=4` with the flag and from the saved range.
+**Fix**: a range binds only a computer that runs a model by hand (`inference.model_path`); otherwise it is ignored
+with a start-up warning, the saved value kept (`--shards all` still clears it). Test
+`a_range_with_no_model_run_by_hand_binds_nothing`, red with the rule off. **Not established**: that the Mac has
+the setting — nothing on the wire carries it. If its first list after the next release's restart still drops to
+~10 a model, this was not it.
+
+**Field read 2026-12-21** (this node's `node.log`, the Mac on v0.3.356): its catch-up after each of two restarts HERE
+named 878 parts in two pieces (506 + 372) — not ~10 a model, so the fix's signal reads as held, pending the Mac's own
+restart. But the pieces landed late: 0.8 s and 14.9 s after its connection at 18:54Z, 15.3 s and 17.2 s at 19:38Z,
+while every other peer's list came within 0.3 s (one piece each). The Mac reaches this node by dialling in (inbound TCP;
+this node's circuit dial formed no connection). Not a bulk-window hold here (`ShardAnnounce` is not bulk) and no 15 s
+timeout on either side matches; the sender's log is what tells a lost piece re-sent from a slow first send. Code read
+(22:4xZ): both pieces are queued in one event-loop turn (`tensors.rs` `pieces_if_too_long` loop), no pacer, no ACK wait;
+the only seconds-scale path is an OutboundFailure, then the whole list re-sent after `CATCH_UP_RESEND_DELAY` (3 s) —
+grep the Mac's log for it. What it cost is fixed on the asking side (#661, #662); the delivery itself is open.
+
+**Seen 2026-12-17** (receivers' logs only: this node's `node.log`, Proxmox's `swarmllm.log`). Peer `99aafc41`
+(an Apple M4, 776 parts of 65 models, 750 GB limit, 735 GB held) announced its parts in two pieces (~505 + 281)
+until it restarted into v0.3.350 at 11:55:36Z. Its first list after the restart (11:55:48) carried **443** parts, and
+named every model complete, so every receiver retracted the rest: "Peer retracted shards it no longer hosts …
+model=ornith-1.5-397b-q4-k-m dropped=48 retained=10", "qwen3-14b-q4-k-m dropped=6 retained=10", "gemma-4-26b-a4b-it-ud
+dropped=3 retained=11" — the first ~10 part indices of each model kept. Each list after that (every 30-60 s) added
+~2-4 parts back, ACROSS models in roughly ascending index (index 10 and 11 of many models first), 443 → 776 by
+~13:39 — ~3 parts a minute, ~25-33 MB/s of ~500 MB parts. On Proxmox that is ~400 "DIAG: a holder claim this peer had
+withdrawn was reinstated" lines a day, all at the announce handler (`daemon/dispatch/mod.rs` ~1883). **The same
+shape at its two earlier restarts** (12-16 ~20:15Z, 12-17 ~09:10Z, on .349). For those hours the swarm reads ~330 of
+its parts as held by nobody: planners route around them, and every fetch pass sees holes.
+
+**Ruled out (code read 2026-12-17, and an Explore pass over the same paths)**: start-up credits every held part
+(`daemon/startup.rs`: both loops call `record_shard_holder`, size-checked) before the first list; the announce
+builder (`health/monitor.rs::shard_announce_round`) drops only missing/quarantined files, backup ids and withheld
+models (a whole model, never a prefix); the start-up check pass (`daemon/background.rs::check_held_parts`, paced at
+32 MiB/s) removes a holder only on a failed check, logged; `into_pieces` keeps each model whole; `MOST_PARTS_A_HOLDER`
+(4096) exempts the local node. A Linux node with 118 parts (this one) and Proxmox (77) listed everything at once after
+their restarts, and neither has ever moved a part aside for size ("Shard size does not match the manifest" 0 in both
+logs). So 443 parts were credited on the sender at its first round — the rest were not on disk, were set aside at
+load, or were removed between start-up and the round — and they came back at a download's or a paced read's rate.
+
+**Next**: the sender's own lines from one restart, in order: `DIAG: load_all_local complete` (`total_shards`,
+`rejected_count`), `Broadcasting initial shard announcement` (`shards=`), `Shard size does not match the manifest`,
+`No longer claiming a shard to the swarm`, `Background shard verification failed`, and what lands parts at ~3 a
+minute (`P2P shard download complete`, `Starting shard download`). Peers' facts reach us only over the wire, so
+until a report arrives the way to see it is a node of ours holding many models across many parts — or a capability
+field saying how many parts start-up credited against how many it found.

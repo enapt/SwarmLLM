@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #666**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #672**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -40,7 +40,7 @@ residual).
 
 ## ▶ PRIORITIES — read this first
 
-**Ranked 2026-12-21, after v0.3.356.** ONE list, rewritten in place when the order changes; the text it replaces goes
+**Ranked 2026-12-22, after v0.3.357.** ONE list, rewritten in place when the order changes; the text it replaces goes
 to the archive's § "PRIORITIES as they stood". The order follows the user's standing directions: fast splits of the
 models between (~14B, 27-35B, 70B) at 20-30 tok/s are THE aim, cards first, the load spread thin, new users first,
 and a model-independent speed lever every night that reaches processors and the Mac.
@@ -51,25 +51,27 @@ entry closes on a confirming read; a closed one (#644, #647, #652) is reopened o
   (`resumed_from=1984` at a second conversation's opening), #644 (`resumed_from=2048`). Owed now that v0.3.357 is out
   (published 12-22 02:19Z): #642's rounds to Australia while it serves parts (uploads yield), the 10 s QUIC lines on a
   bad hour; #661/#662 (a restart's first-seconds DIAG lines in this node's log); #517 (D)/(E) on a real newcomer's log.
-- Older, still unread: #618 (the Mac's first parts list after its restart), #541 (a
-  sibling beside a hand-off), #490, #453 (a widening gate arm), #557 (the Intel Mac `765dcbaf`, offline since 12-07).
+- Older, still unread: #541 (a sibling beside a hand-off), #490, #453 (a widening gate arm), #557 (the Intel Mac
+  `765dcbaf`, offline since 12-07).
   Read 12-21: #452 (a) on another node (its body), #550's carrier delivered (its body), #572 closed, #620 (a third
-  loop shape, fixed as #660). Owed from v0.3.357 too: #660, #637's tail, #656, #658, #657.
+  loop shape, fixed as #660). Owed from v0.3.357 too: #660, #637's tail, #656, #658 (#657 and #618 read and
+  closed 12-22).
 
 **1. Split speed of the models between** (the aim):
-1. **#642** — far split rounds queued behind part uploads (measured 12-21; v0.3.357: uploads yield to a reply, answers
-   sized by their delay): the field read now; loss only if a bad hour's QUIC lines show it.
+1. **#481 (3c)** — a 27B's guess head runs on this computer's processor beside an idle card: ~77 of a code round's
+   373 ms (12-22). Its block and hot rows on the card, the room given back to a conversation that needs it.
 2. **#428 → #437, #436, #435** — a block drafter at the split's far end, 4-5 tokens a round trip on every popular
    model: stage 2's all-card chain once the US card is not held for heat.
-3. **#637** — holdings fragment across far machines: premise read 12-21 (the 35B at 0.65 tok/s over four machines,
+3. **#669** — two of the most-run models between (Gemma 4 26B, gpt-oss-20b) are refused or run at 2-3 tok/s while the
+   largest card's disk keeps ~40 GB of models nobody asks for. Design chosen 12-22: free the room, then plan.
+4. **#637** — holdings fragment across far machines: premise read 12-21 (the 35B at 0.65 tok/s over four machines,
    AU's 47 GB unplanned); a card machine's processor now carries the layers no card holds beside its run (v0.3.357):
    field read after the release. The cluster count stays open.
-4. **#577** — the 70B's first plan leaves a slice loaded that every later plan needs: field check of (a), then (b).
-5. **#657** — the 27B's head sat on no card in the plan, so this node's run read 8 of its 21 layers on the
-   processor (~100-150 ms of a 464 ms round, measured 12-21). The plan's end is weighed in v0.3.357: field read once
-   the far computer runs it.
-6. **#481 (3c)**, **#492 (1)** — price guesses by where they run; a head whose slice fills its card gets drafter room.
-7. **#427** — re-read the tier table on the next release; fix by the tier a fix makes usable (27-35B, then the 70B).
+5. **#577** — the 70B's first plan leaves a slice loaded that every later plan needs: field check of (a), then (b).
+6. **#642** — far split rounds queued behind part uploads (v0.3.357: uploads yield to a reply): a quiet hour read
+   clean on 12-22 (no round's link over 259 ms); a bad hour is left.
+7. **#492 (1)** — a head whose slice fills its card gets drafter room.
+8. **#427** — re-read the tier table on the next release; fix by the tier a fix makes usable (27-35B, then the 70B).
 
 **2. Agents' long conversations** (OpenClaw, Claude Code: 6-40K-token turns, served mostly by processors): #639's
 split room plan (its saves copy only what is new since 12-21), #609 processor attention at depth, #606's ARM residual, #10, #337.
@@ -492,66 +494,6 @@ frame, then add a receipt ACK or a per-frame read deadline mirroring request-res
 § 4 item 7); with V1Lazy (#136) request-response is as fast, so there is no speed reason to.
 
 ### Routing and placement
-
-#### #618 — A large holder lists only ~10 parts of each model for 1.5-2 hours after every restart
-`P2` · placement / registry · **BUILT on main 2026-12-17 (likely cause reproduced; the Mac's own setting unread) — field check: the Mac's first list after its restart into the next release names all its parts** — 2026-12-17 · related: #550, #477, #91, gotchas #275, #306, #1325
-
-**Likely cause (2026-12-17 16:2xZ): a part range set with no model run by hand.** Proxmox's log of the 11:56:17
-retraction kept EXACTLY 10 parts of every model of more than ten (`retained=10` for 22 models of 11-61 parts), 11 for
-the two vision models — the mmproj sentinel is credited by its own start-up loop, which never asks the range. That
-is `inference.shard_range = (0, 9)`: both start-up loops credit only `claims_shard` parts, while fetching favours
-in-range parts ×100 but still takes others (holes, carrying, asked models), and the acquisition credits what it
-lands — so after a restart the rest comes back at the fetch cadence (~3 a minute), the file already on disk. The
-same setting explains #550's first shape: prune keeps every in-range part as "the configured --shards range", so a
-full computer kept parts 0-9 of fifty models and gave back the rest. A `--shards A-B` flag is saved in the database
-and restored at every start (`cli::run::resolve_shard_range`), so one run with the flag sets it for good.
-**Reproduced** (an isolated node, Gemma 2 2B's four parts, `--shards 0-1`, no `--model`): v0.3.350 announces
-`shards=2` on every start from the saved range; the fix announces `shards=4` with the flag and from the saved range.
-**Fix**: a range binds only a computer that runs a model by hand (`inference.model_path`); otherwise it is ignored
-with a start-up warning, the saved value kept (`--shards all` still clears it). Test
-`a_range_with_no_model_run_by_hand_binds_nothing`, red with the rule off. **Not established**: that the Mac has
-the setting — nothing on the wire carries it. If its first list after the next release's restart still drops to
-~10 a model, this was not it.
-
-**Field read 2026-12-21** (this node's `node.log`, the Mac on v0.3.356): its catch-up after each of two restarts HERE
-named 878 parts in two pieces (506 + 372) — not ~10 a model, so the fix's signal reads as held, pending the Mac's own
-restart. But the pieces landed late: 0.8 s and 14.9 s after its connection at 18:54Z, 15.3 s and 17.2 s at 19:38Z,
-while every other peer's list came within 0.3 s (one piece each). The Mac reaches this node by dialling in (inbound TCP;
-this node's circuit dial formed no connection). Not a bulk-window hold here (`ShardAnnounce` is not bulk) and no 15 s
-timeout on either side matches; the sender's log is what tells a lost piece re-sent from a slow first send. Code read
-(22:4xZ): both pieces are queued in one event-loop turn (`tensors.rs` `pieces_if_too_long` loop), no pacer, no ACK wait;
-the only seconds-scale path is an OutboundFailure, then the whole list re-sent after `CATCH_UP_RESEND_DELAY` (3 s) —
-grep the Mac's log for it. What it cost is fixed on the asking side (#661, #662); the delivery itself is open.
-
-**Seen 2026-12-17** (receivers' logs only: this node's `node.log`, Proxmox's `swarmllm.log`). Peer `99aafc41`
-(an Apple M4, 776 parts of 65 models, 750 GB limit, 735 GB held) announced its parts in two pieces (~505 + 281)
-until it restarted into v0.3.350 at 11:55:36Z. Its first list after the restart (11:55:48) carried **443** parts, and
-named every model complete, so every receiver retracted the rest: "Peer retracted shards it no longer hosts …
-model=ornith-1.5-397b-q4-k-m dropped=48 retained=10", "qwen3-14b-q4-k-m dropped=6 retained=10", "gemma-4-26b-a4b-it-ud
-dropped=3 retained=11" — the first ~10 part indices of each model kept. Each list after that (every 30-60 s) added
-~2-4 parts back, ACROSS models in roughly ascending index (index 10 and 11 of many models first), 443 → 776 by
-~13:39 — ~3 parts a minute, ~25-33 MB/s of ~500 MB parts. On Proxmox that is ~400 "DIAG: a holder claim this peer had
-withdrawn was reinstated" lines a day, all at the announce handler (`daemon/dispatch/mod.rs` ~1883). **The same
-shape at its two earlier restarts** (12-16 ~20:15Z, 12-17 ~09:10Z, on .349). For those hours the swarm reads ~330 of
-its parts as held by nobody: planners route around them, and every fetch pass sees holes.
-
-**Ruled out (code read 2026-12-17, and an Explore pass over the same paths)**: start-up credits every held part
-(`daemon/startup.rs`: both loops call `record_shard_holder`, size-checked) before the first list; the announce
-builder (`health/monitor.rs::shard_announce_round`) drops only missing/quarantined files, backup ids and withheld
-models (a whole model, never a prefix); the start-up check pass (`daemon/background.rs::check_held_parts`, paced at
-32 MiB/s) removes a holder only on a failed check, logged; `into_pieces` keeps each model whole; `MOST_PARTS_A_HOLDER`
-(4096) exempts the local node. A Linux node with 118 parts (this one) and Proxmox (77) listed everything at once after
-their restarts, and neither has ever moved a part aside for size ("Shard size does not match the manifest" 0 in both
-logs). So 443 parts were credited on the sender at its first round — the rest were not on disk, were set aside at
-load, or were removed between start-up and the round — and they came back at a download's or a paced read's rate.
-
-**Next**: the sender's own lines from one restart, in order: `DIAG: load_all_local complete` (`total_shards`,
-`rejected_count`), `Broadcasting initial shard announcement` (`shards=`), `Shard size does not match the manifest`,
-`No longer claiming a shard to the swarm`, `Background shard verification failed`, and what lands parts at ~3 a
-minute (`P2P shard download complete`, `Starting shard download`). Peers' facts reach us only over the wire, so
-until a report arrives the way to see it is a node of ours holding many models across many parts — or a capability
-field saying how many parts start-up credited against how many it found.
-
 
 #### #577 — A 70B request fails when its first plan leaves a slice loaded on the computer every later plan needs
 `P1` · split / the models between (70B) · **PARTIAL** — 2026-12-10 (measured); (a) built 2026-12-11 · history: `docs/FUTURE_WORK_ARCHIVE.md` § "Entry bodies to 2026-12-21" #577 · related: #574, #484, #461, #252
@@ -1086,7 +1028,7 @@ first range still refuses the tail's growth.
 
 **Now:** Three shapes found on the live swarm, the Mac mini holding exactly parts 0-9 of ~50 models, a roomless Linux
 node holding the only servable copies, and elected carriers whose own prune gives no room. The first shape's likely
-cause was a part range of 0-9 that prune kept as an operator's choice (#618, ignored from the next release). Built:
+cause was a part range of 0-9 that prune kept as an operator's choice (#618, ignored since v0.3.351). Built:
 carrying counts a holder by the room it published (`NodeCapability::ram_room_stood_mb`, v0.3.347); the planner's
 ceiling is held to room had lately (v0.3.348; verified on the live node); card ranges and near chains use the same
 rule; a carrier's part asks room as `RoomFor::Carried` and takes every copy the advertisement counted (12-18, built;
@@ -1590,8 +1532,12 @@ into the hold (median 207, p90 215, max 425 ms, 165.1 s).
 Loss (the other half of the 12-20 hypothesis): none in decode time on 12-20's reading; prompt passes lose 27-61% of
 a window's packets under BBR v1 at no time cost (A/B BBR vs Cubic, 12-20) — a cost to the person's other traffic only.
 
-**Next:** (1) After the next release, the 27B's rounds with AU on it: spikes while AU serves parts (its own log
-says `DIAG: part uploads held …`; on our end the rounds' `link_ms` and `/api/admin/peers` for AU's upload). (2) If a
+**Field read 2026-12-22 (v0.3.357 on both, 04:00-04:07Z, `~/swarmllm-gate/n1222/field/`, this node fetching parts at
+~1.5 MB/s throughout):** six replies of the 27B, link median 153-182 ms a round and never over 259 ms, where 12-21's
+long-prompt replies on .356 read 175-233 with single rounds to 1,669 ms. One quiet hour: it shows no spike, not that
+none can come. Whether AU held an upload in it is not known (its log is not read here).
+
+**Next:** (1) The same read in a bad hour, AU's log beside it (`DIAG: part uploads held …`). (2) If a
 bad hour shows decode-time loss in the 10 s QUIC lines (`DIAG: a QUIC connection lost packets`), send a decode
 message's tail again at ~1.1-1.5 RTT or mark its last packet `IMMEDIATE_ACK` — a vendored `quinn-proto` patch, both
 ends ours. (3) Residual: bound BBR's in-flight by the loss it sees (BBRv2's `inflight_hi`, cut at ~2% loss).
@@ -1604,52 +1550,6 @@ cannot be recalled: a whole 8 MiB chunk is ~10 s of a 7 Mbit/s uplink, which is 
 rounds run ~140 ms over their ping on the MEDIAN, not in spikes (`served_ms` starts at the decode; a late network
 loop counts as link). **Prior art**: RFC 8985 (RACK-TLP), RFC 9002 § 6.2, draft-ietf-quic-ack-frequency, "The Tail
 at Scale", RFC 6817 (LEDBAT; its two-packet floor), libtorrent uTP, Windows BITS / Delivery Optimization, TCP-LP.
-
-#### #657 — A split's near card holds the model's head beside its own run, so a third of its run reads on the processor
-`P1` · split speed / placement (the models between) · **PARTIAL** — 2026-12-21 (measured; the plan's end built the same day, in v0.3.357) · related: #637, #574, #481, #559
-
-**Now:** The 27B split TH `[0,21)` → AU `[21,62)` → TH `[62,64)`: the card ranges plan (`225e6fe7:0-21
-aa3d1e66:21-62`, `least=0`) leaves the model's last two layers and its head (part 31, 1.28 GB) on no card. AU is
-settled where it holds most, so its 41-layer window keeps `[21,62)` against `[23,64)`. The router runs the tail where
-its parts are: here. This node's worker then leaves 1,620 MB for the tail (#481 (5)) and puts 13 of its 21 layers on
-the card and 8 on the processor. **Field (12-21, v0.3.356, a quiet 300-token reply):** 464 ms a round. AU's segment took
-273 ms of it (served 40, link 233), and this node ~190 ms (130-300, growing with the rows checked). The
-block drafter's guess costs 12 ms of that. **Bench** (`prefill_bench` on this card, live node stopped, `n1221/rowcost/`,
-2,000 positions deep, min of pairs, two rounds): the segment checking 2 / 4 / 8 / 12 rows took 71.8-83.3 / 78.3-94.6
-/ 122.5-154.5 / 177.1-199.9 ms with 8 layers on the processor, against 20.9-21.5 / 21.2 / 22.3 / 24.9 with all 21
-on the card. One decoded token took 94.4 against 22.0 ms, and a 2,000-token prompt 6.50 against 1.31 s. The processor's
-8 layers cost ~48 ms plus ~13 ms a row, ~230 GMAC/s, near this laptop's ceiling (thermal zone 88 C). The kernel is
-not the lever.
-**Room:** about 19 GB is needed (64 layers, the head, the drafter ~0.5 GB, caches) against about 17 GB of card (this
-card 6.0 GB; AU 12 GB, which loaded `[21,64)` with 39 of 43 on its card on 12-16). So at least ~4 layers run on some
-processor. Today 8 do, on the hottest computer, and AU returns hidden rows for the tail rather than tokens.
-
-**Built 2026-12-21 (in v0.3.357):** the card ranges plan weighs the model's end as its head
-(`card_ranges::end_weight`: the parts past the last layer, in layers by bytes). A settled card moves to end a model
-whose end no card planned before it holds, while the new window still holds half its card's width. A/B
-`SWARMLLM_CARD_END_WEIGHED=0`. Replayed on 12-21's holdings, AU moves to `[24,64)` (it holds 38 of those 40 layers)
-and this node keeps `[0,21)`. Test `a_settled_card_moves_to_end_a_model_whose_end_no_card_holds`, red without the
-weight. Evidence: `docs/invariants/memory.md` § Card ranges (**The model's end weighs as its head**).
-
-**Next:** Field read once AU runs a release carrying it. AU's plan line should read `aa3d1e66…:24-64` and AU fetch
-parts 29-31. The 27B's route should end at AU, and this node's worker should hold its run with at most ~1 layer on
-the processor (`placing N of 21 layers there`). Then time a quiet 300-token reply against today's 464 ms a round.
-Expected: this node's processor layers fall from 8 to ~1, AU's rise from 0 to ~4, ~50-70 ms less a round, and AU walks
-the checks (tokens back). If the router still ends the route here, price the tail's squeeze: this node's run placed
-beside a tail it holds.
-
-**Keep:**
-- Not taken: repacking the processor layers beside a card (#559: checks of 4-8 rows −22-24%). A card/processor split
-  copies those layers to the card for every prompt chunk (`layers::weight_on`), so each chunk would un-interleave
-  ~2.2 GB. That is ~+1-1.6 s on a 2,000-token prompt, about what it saves over a 300-token reply.
-- Not taken: the head kept on the processor in place of layers (llama.cpp's order: the output layer is offloaded
-  last, as `n_layer + 1`). Per byte of card a layer offloads ~1.4x the head's arithmetic for each checked row, which
-  is ~10-15% on this slope at most.
-- The check-cost fit is floored at the 140 ms round trip, so its 34 ms a row stands for everything above the trip.
-  A row's own cost is ~13 ms here, ~1 ms at AU and ~5 ms on the link. The guess count is chosen against that line;
-  not acted on.
-- Streams and flows stay off for this reply: a recurrent model streams no checks (`dsd.rs`, `!recurrent`), and its
-  flow was refused for card room on 12-19 (#574).
 
 #### #620 — Every holder over the target gave its copy back at once, and the part was fetched again
 `P2` · auto-manage / storage · **BUILT on main 2026-12-17; its v0.3.353 field check found a second loop, fixed
@@ -3011,12 +2911,13 @@ the US measurement (prose 0.87x, code 1.6x at 308 ms).
 #### #427 — The models between (~14B, ~27-35B) and 70B: what a user gets from each is unmeasured
 `P1` · perf-split · **OPEN** (measure first) — 2026-11-08 · history: `docs/FUTURE_WORK_ARCHIVE.md` § "Entry bodies to 2026-12-21" #427; user direction 2026-11-08; #318 (the 70B)
 
-**Now:** The usable bar is ~20 tok/s. Latest table, v0.3.350 on 12-17 (every peer on it): Qwen3-30B-A3B whole on
-Australia code 49.8 / prose 57.0, Qwen3-14B whole 62.7 / 39.1; Qwen3.6 35B-A3B answers (503 on 12-15) over five hops
-at 1.13-1.19; Qwen3.8-27B 10.4 / 4.8 (here -> Australia); gpt-oss-20b four segments 1.3; Gemma 4 26B-A4B FELL from
-45.1 / 51.1 to 5.8 / 2.2 and the 70B is 503 on every ask, both because Australia gave parts back for disk (#550). On
-v0.3.332 (12-06): 14Bs 28-30, 27B 11.9 / 4.9 (thinking off), 70B 3.9 / 1.9 on three computers (#484). Usable where ONE
-computer with room holds a model whole; a split of a large model runs at 2-5 tok/s.
+**Now:** The usable bar is ~20 tok/s. Latest table, v0.3.357 on 12-22 04Z (every peer on it, one ask at a time, code /
+prose): Qwen3-30B-A3B whole on Australia 58 / 79, Qwen3-14B whole 59 / 36; Qwen3.8-27B 11.7-14.1 / 7.7 (here ->
+Australia); gpt-oss-20b 2.9 / 2.3 (here -> Italy -> Thailand, on processors past this card); Qwen3.6 35B-A3B 1.12 / 1.13
+(six segments); the 70B 0.83 / 0.78 (four segments, first token 19-65 s, 165 s cold); Gemma 4 26B-A4B refused (#668, #669).
+v0.3.350 on 12-17: 49.8 / 57.0, 62.7 / 39.1, 10.4 / 4.8, gpt-oss 1.3, 35B 1.13-1.19, 70B 503, Gemma 5.8 / 2.2 — it ran
+at 45.1 / 51.1 while Australia held it whole; Australia gave its parts, and gpt-oss's, back for disk (#669). On v0.3.332
+(12-06): the 70B 3.9 / 1.9 on three computers (#484). Usable where ONE computer with room holds a model whole.
 
 **Next:** Re-read the table on the next release, one ask at a time (`~/swarmllm-gate/n1217/tiers/run.sh`); fix by
 which tier a fix makes usable (27-35B first, then the 70B; models below the line: the 27B, the 70B, the 30B-A3B at Q4
@@ -3033,6 +2934,56 @@ Gemma 4 31B live once Denmark holds it whole.
   ~580 ms chain where Australia whole ran 2.5-2.9 tok/s; a `PromptPasses` figure keeps the vertex's round trip.
 - Prior art: Petals / exo / llama.cpp RPC first pass done (RPC slowed 20.4 -> 15.2 tok/s at 4 machines); how each one
   PLACES a 30B is still unread.
+
+#### #669 — A full disk keeps models nobody asks for, and popular ones it gave back never return until someone is refused
+`P1` · placement / the models between · **OPEN** (design chosen) — 2026-12-22 · found by #427's tier read; related: #668, #537, #638, #637
+
+**Seen 12-22 04:55Z** (this node's `/api/admin/models` and `/api/admin/peers`): Australia, the swarm's largest card, holds
+144.5 GB, all its disk allows. About 40 GB of it is models no computer asked for in days, most with two or three complete
+copies: Qwen3-30B-A3B's Q2_K build beside its Q4_K_M (11.3 GB, last served 12-12), Qwen2.5 14B (9.0, 12-19), GLM-4 9B
+(6.2, 12-12), Llama 3.1 8B (4.9, 12-14), Qwen2.5-Coder 7B (4.7, never), Mistral 7B (4.4, 12-13). Of Gemma 4 26B-A4B it
+holds 6 parts of 30 and of gpt-oss-20b 3 of 21, both named by the day's reading of what people run (`HfWatcher: what
+people run, read`). Asked, they were refused and ran at 2-3 tok/s on processors; Gemma ran at 45-51 tok/s there on 12-06.
+
+**Why.** `wanted_on_cards` plans an unasked model's card run only while it is served within the quiet window or "worth
+trying" — popular outside and NOT YET TRIED by the swarm. Tried once and quiet for a day, it is cooled for good. A cooled
+model keeps two copies wherever they are, popular or not, so the disk stays with whatever was there; and an unasked run
+takes FREE room alone (`RoomTaken::FreeOnly`, #537), which a full disk never has. `model_value` already ranks the two
+(outside popularity counts 1, the seven above 0), but only an ASKED model's room ask reads it.
+
+**Design chosen 2026-12-22** (design debate: Fable and Opus drafts, one critique, Opus judge; its line references are
+hypotheses until read): **free the room first, then plan; no wire change.**
+- *Who takes what*: a card computer, for its OWN planned run of a model worth 1 (`model_value`), from its own copies
+  worth 0 — never an owner's choice, a loaded or used model. The victim must stand complete on another settled computer
+  **that can run it** and have an origin. For this ask alone #638's cards-first keep (`keeps_the_first_cooled_copy`) steps
+  aside; the hash-first keep stays, which every release honours, so two versions never both let go.
+- *Advertising*: nothing new. The full computer plans as if its takeable room were free; if that gives it a run it frees
+  the run's whole shortfall or nothing, and its ordinary `free_mb` rises for every planner to read (#537 avoided).
+- *Churn*: one run a computer a day, kept across restarts; a tie keeps the incumbent; the outside list with hysteresis
+  (in on 3 of 7 days, out after 7 absent). A second, lower build of a model complete elsewhere in a better one goes first.
+- *First step*: "run outside, and the cards could run it" passes `kept_on_the_cards`, the veto in `wanted_on_cards` and
+  prune's refusal to fetch a cooled part, for parts inside the planned run; the run outlives the 7-day judgement; the
+  swap. A/B `SWARMLLM_OUTSIDE_RUNS=0|log`, shipped in `log` first (planned run, victims, bytes, the rule keeping each
+  refused copy): whether Australia's quiet models are takeable at all is not known here — its owner may have chosen them,
+  and copies last served 12-12 to 12-14 are past the 7 days, so some rule keeps them.
+- *Read in the code 12-22 (plan, before any of it is built)*: the freed room must be charged as HELD, not shown as
+  `free_mb` — peers would plan this computer runs, ring places and carrying it would refuse; every peer counts as not
+  following such a run (both releases refuse them) unless it already holds it; the keep must come before the use rule at
+  any pressure (a card run is kept only below 0.95, and a fetch must land under 0.93); a pass with `budget == 0` returns
+  before it learns headers or selects; the outside list keeps only its latest reading, so "3 of 7 days" needs a history
+  first. Commits: (1) history, switch, dry plan and the `log` line; (2) `on` into free room; (3) the hold; (4) the swap.
+- *Also its job (from #668)*: a popular model a few GB short of running anywhere, before somebody is refused it — a carrier
+  elected for that fetches nothing today, because the use rule refuses a cooled model's parts (`copy_kept_for_its_own_reading`).
+- *Tests*: a tried popular model is planned, fetched and kept past 7 days; a swap frees the whole shortfall or nothing;
+  the hash-first copy never goes, in any mix of releases; a full disk with nothing takeable plans nothing; a restart does
+  not reopen the day.
+- *Expected* (ESTIMATE): Gemma's run 11-30 lacks 7-10 GB, one victim's worth; from refused to ~14-16 tok/s on code and
+  8-9 on prose over two cards, by the 35B's measured split (13.8-16.2 / 7.8-9.0 at 126 ms): availability, not yet the
+  20-30 bar. gpt-oss needs a second swap and has no pinned drafter.
+- *Not built*: a second advertised figure (it reads what this owner runs, #389 (a)), whole-model restores, eviction to no
+  holder, a global rebalancer.
+- *Risks*: the freed room taken by the owner's other programs mid-swap (#666 holds the line); two full cards swapping for
+  overlapping runs at once.
 
 #### #479 — A model refused as too big for the swarm a minute before it ran
 `P2` · inference-routing · **PARTIAL** (the advice fixed 2026-11-18; residual: wait for the room and plan again) — 2026-11-18 · history: #427 (measured), #447, #218
@@ -3157,6 +3108,16 @@ grows with positions (a decode step 43.9 ms, 8 positions 223 ms) and it was no f
 **Next:** Stage 2's all-card chain (this card, AU [8..20), US RTX 5080 [20..60)), once US is not held for heat;
 measure gpt-oss only on a card holding it whole (>= 16 GB) before any pin. Prose lever across a split is a tree of
 guesses (#437).
+
+**Ready-made drafters (survey 2026-12-22; authors' tokens a check on code / chat unless said):** gpt-oss-20b: z-lab
+DFlash 4.3 / 4.2, confirmed twice, falling to 3.0-3.8 past 4,096 tokens. **Gemma 4 26B-A4B on a Q4_K_M target: Google's
+own 4-layer MTP head (`gemma-4-26B-A4B-it-assistant`, 0.4B) kept 3.22 on chat where the DFlash kept 2.65** — one report,
+to be measured here beside stage 4's. Llama 3.3 70B: no block drafter; best is Nebius's one-layer EAGLE-3 (5.08 / 3.89,
+unconfirmed; it reads the target's top layers, so it drafts at the far end). Qwen3-14B: DeepSeek's DSpark (5.43 / 3.70,
+non-thinking), none pinned here. Qwen3-30B-A3B-2507: Red Hat's DFlash (~4.2 code, ~2.2 questions). Qwen3.8-27B: Red
+Hat's DFlash 2 (4.49 / 3.87) beside the pinned one's 4.39 / 4.10. No published figure for 16-64 guesses a check over
+100 ms or more. gpt-oss and Gemma split over TWO CARDS (#669's runs) are where a drafter pays first: the check there
+wakes no expert on a processor, which is what made gpt-oss no faster on 8 GB.
 
 **Keep:**
 - Off switches / A/B: `SWARMLLM_BLOCK_DRAFTER=0` (`=processor` forces attach there),
@@ -4865,7 +4826,7 @@ from HuggingFace lands in ~7 s: its first pass (~16 s) found every upload unsett
 150 s, the cooldown held the download pass to ~80 s, and that pass took a 35B's parts (tier `Placed`) from holders
 ADVERTISING room whose uploads stepped aside for replies (#642) — unfinished after 160 s. Now, while a computer is
 short: only a MEASURED holder is weighed against the origin (`most_upload_to_spare_kbps`), the parts the origin
-serves now are taken first (`download::newcomers_part_from_the_origin`, BitTorrent's "random first piece"), uploads
+serves now are taken first (`download::awaited_part_from_the_origin`, BitTorrent's "random first piece"), uploads
 settle from 15 s every 20 s, the reference models first, and a notified pass waits 10 s instead of 60 — both short
 paces only in the first 15 minutes (re-measured: 50 s / 42 s). A/B
 `SWARMLLM_NEWCOMER_TRUSTS_ADVERTISED=1`, `…_FIRST_PARTS_FAST=0`, `…_SHORT_CANONICAL_PASS=0`, `…_NEWCOMER_PASS_NOW=0`.
@@ -5958,10 +5919,19 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-22** (#664, #666, #667, #668, #670)
+**Closed 2026-12-22** (#618, #657, #664, #666, #667, #668, #670, #671)
+- #671 — A split's far computers dropped their layers two minutes after a reply and read them back while the next one
+  waited (the 70B: first tokens 165 / 19 / 65 s on one route) — FIXED 2026-12-22, field read owed
+  (`near_chain::loaded_outside_near_segment`; `docs/invariants/memory.md` § Nearby machines).
 - #670 — A model somebody was refused was repaired at 13-17 minutes a part, from home uplinks stepping aside for replies,
   where HuggingFace sent one in 7 s (Gemma 4 26B-A4B) — FIXED 2026-12-22, field read owed (`download::a_reply_waits_for`;
   `docs/invariants/network.md` § "A part is asked of the holder with the most upload to spare for it").
+- #618 — A large holder listed only ~10 parts of each model for 1.5-2 hours after every restart: a `--shards` range set
+  with no model run by hand — CLOSED 2026-12-22 by its field check: the Mac's first list after restarting into v0.3.357
+  named all 878 of its parts within 10 s (`a_range_with_no_model_run_by_hand_binds_nothing`).
+- #657 — A split's near card held the model's head beside its run, so a third of the run read on the processor —
+  CONFIRMED in the field 2026-12-22 (v0.3.357): the 27B's code rounds, here `[0,21)` → Australia, fell from 464 ms to a
+  median of 278-373 (11.7-14.1 tok/s). What is left here a round is the guess head on the processor (#481 (3c)).
 - #668 — A computer holding layers that others ran was counted as having no memory for the ones nobody could run (Gemma
   4 26B-A4B, refused 2026-12-22 with 34 GB free here) — FIXED 2026-12-22, field read owed (`coverage::parts_to_carry`;
   `docs/invariants/memory.md` § #231). Repairing a popular model BEFORE somebody is refused it is #669's.

@@ -6273,6 +6273,15 @@ read complete with a PEER's parts in flight, and `peer_shard_downloads` is only 
 any near machine could have this node give its layers back at 120 s instead of the idle window,
 and no router plans a part still on its way either. Test
 `a_peer_segment_still_being_fetched_keeps_what_is_loaded` (red with the old check).
+**Never for a FAR chain (2026-12-22, FUTURE_WORK #671).** The rule makes room for a NEAR split; what a far chain's
+segment would replace is another route over the same far machines. Llama 3.3 70B was asked three times in 11 minutes on
+one route (here → Australia → a processor `[65,70)` → a Mac `[70,80)`): first tokens at 165, 19.3 and 65.2 s. That
+processor had read its slice in 159 s, gave it back at 04:44:59Z after 125 s idle
+(`outside_near_chain_segment=true held_off_mins=Some(30)`) and read it again (14.9 s) inside the next request's 18.4.
+Each computer of a route pays once per hold, so a person waits up to once per computer. The sixteen undone give-backs of
+12-02 were a far chain's too. `Reach::Far` now keeps what is loaded for the ordinary idle window. Prior art: a Petals
+server moves only where the swarm gains (`should_choose_other_blocks`); Ollama's `keep_alive` is 5 min. Test
+`a_far_chains_segment_takes_no_loaded_layers_back`; A/B `SWARMLLM_OFF_SEGMENT_FAR=1`.
 
 **End to end** (`examples/near_chain_rig.sh`, 2026-10-21; TinyLlama capped at 735 of its 980 MB on
 every holder; two far holders 200 ms away by netem on their QUIC ports — with ONE, a single request

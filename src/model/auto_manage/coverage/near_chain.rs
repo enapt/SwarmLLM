@@ -258,6 +258,13 @@ impl OffSegmentRelease {
     }
 }
 
+/// The A/B switch for #671: `SWARMLLM_OFF_SEGMENT_FAR=1` has a far chain's
+/// segment take back what is loaded outside it, as a near chain's does.
+fn far_chains_take_layers_back() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_OFF_SEGMENT_FAR").as_deref() == Ok("1"))
+}
+
 /// What the near chain remembers between passes. Each entry is a DEADLINE,
 /// so nothing needs a clock set in the past.
 #[derive(Default)]
@@ -2186,6 +2193,19 @@ impl AutoShardManager {
     /// the idle window never came and the chain never formed. A Petals server
     /// serves only the span it chose, and clients route over what is served;
     /// here the routers price the cold load the chain then costs.
+    ///
+    /// **Never for a FAR chain** ([`Reach::Far`], #671): what its segment would
+    /// replace is another route over the same far machines, so there is no
+    /// near split to make room for, and the router took the old range again
+    /// every time. Llama 3.3 70B, three asks in 11 minutes on one route
+    /// (2026-12-22): a computer that had read its slice in 159 s gave it back
+    /// 125 s after the reply and read it again for the next one; on 2026-12-02
+    /// sixteen of sixteen such give-backs were undone. Its layers stay for the
+    /// idle window, as any model's do. Prior art: a Petals server moves only
+    /// where the swarm's throughput gains by it
+    /// (`block_selection.py::should_choose_other_blocks`); Ollama keeps a model
+    /// 5 minutes (`keep_alive`). A/B `SWARMLLM_OFF_SEGMENT_FAR=1` gives a far
+    /// chain's back too, as before.
     pub(in crate::model::auto_manage) fn loaded_outside_near_segment(
         &self,
         model_id: &ModelId,
@@ -2222,6 +2242,9 @@ impl AutoShardManager {
         let Some(chain) = self.near_chain(&manifest) else {
             return false;
         };
+        if chain.reach == Reach::Far && !far_chains_take_layers_back() {
+            return false;
+        }
         let Some(segment) = chain.segment_of(local) else {
             return false;
         };
@@ -2371,8 +2394,9 @@ mod tests {
     };
     use super::super::super::AutoShardManager;
     use super::{
-        plan_chain, worth_moving, ChainPrice, Machine, NearChain, NetworkCoord, OffSegmentRelease,
-        Part, RangeWeights, Reach, Step, NEAR_VISIT_US, OFF_SEGMENT_RELEASE_HOLD_MOST,
+        parts_touching, plan_chain, worth_moving, ChainPrice, Machine, NearChain, NetworkCoord,
+        OffSegmentRelease, Part, RangeWeights, Reach, Step, NEAR_VISIT_US,
+        OFF_SEGMENT_RELEASE_HOLD_MOST,
     };
     use crate::config::Config;
     use crate::daemon::SharedState;
@@ -2718,6 +2742,32 @@ mod tests {
         assert!(
             !s.manager.held_outside_near_segment(&s.mid, &[(12, 20)]),
             "loaded again after a release: the ordinary idle rule, for the hold"
+        );
+    }
+
+    /// A FAR chain's segment takes back nothing that is loaded (#671): every
+    /// machine of it holds its segment, this one has layers loaded outside its
+    /// own, and they stay for the idle window — the route in use is another
+    /// far one, and the next request asks for the same layers.
+    #[test]
+    fn a_far_chains_segment_takes_no_loaded_layers_back() {
+        let s = apart();
+        let manifest = s.state.model_registry.get_manifest(&s.mid).unwrap();
+        for (node, segment) in s.chain().expect("a far chain").segments {
+            holds(&s.state, &s.mid, &node, &parts_touching(&manifest, segment));
+        }
+        s.later();
+        let chain = s.chain().expect("a far chain");
+        assert_eq!(chain.reach, Reach::Far);
+        assert!(
+            s.manager.chain_held_by_its_machines(&manifest, &chain),
+            "fixture: only the reach is left to decide"
+        );
+        let (start, end) = chain.segment_of(&s.local()).expect("a segment here");
+        assert!(
+            !s.manager
+                .held_outside_near_segment(&s.mid, &[(start, end + 1)]),
+            "{start}-{end} is this computer's of a far chain"
         );
     }
 
