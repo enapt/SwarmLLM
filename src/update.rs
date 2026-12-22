@@ -74,23 +74,48 @@ static UPDATE_DOWNLOAD_CLIENT: std::sync::LazyLock<reqwest::Client> =
 /// — no peer can move it — and only where updates are checked at all.
 const CLOCK_OFF_TELL_SECS: i64 = 20;
 
+/// Whose `Date` the clock is read against (#674): GitHub's answer about the
+/// caller's own request quota, which no cache may keep (`cache-control:
+/// no-cache`) and which costs none of that quota. It was read off the release
+/// list, which GitHub answers from a cache for a minute or more under the
+/// OLD date and with no `Age` header: owners of computers with a correct clock
+/// were told it ran 38-176 seconds fast (2026-12-22: the list 58.7 s behind
+/// this address in the same second).
+///
+/// Prior art: `htpdate` asks with `Cache-Control: no-cache`, which GitHub's
+/// cache ignores (measured), as RFC 9111 § 5.2.1 lets it; Chromium's network
+/// time tracker has a time service of its own. So the ADDRESS is the one that
+/// is never kept, and [`clock_ahead_of`] reads no other.
+const CLOCK_URL: &str = "https://api.github.com/rate_limit";
+
 /// How many seconds this computer's clock is AHEAD of the server that answered,
 /// from its `Date` header (`now` read as the answer arrived) — negative when it
-/// runs slow; `None` when the header is missing or unreadable. A cache that
-/// answered from its copy says how old the copy is in `Age`, and the server's
-/// time now is `Date` plus that (RFC 9111 § 4.2.3) — without it, a correct
-/// clock behind such a cache would read as fast.
+/// runs slow; `None` when the header is missing or unreadable, or the answer
+/// may be a cache's copy: a copy keeps the date it was made with, and a correct
+/// clock then reads as fast. Such an answer says how long it may be kept, or
+/// carries an `Age` (RFC 9111 § 4, § 5.2.2); only one saying `no-cache` or
+/// `no-store` is read.
 fn clock_ahead_of(
     headers: &reqwest::header::HeaderMap,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<i64> {
+    let never_kept = headers
+        .get_all(reqwest::header::CACHE_CONTROL)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|d| {
+            matches!(
+                d.trim().to_ascii_lowercase().as_str(),
+                "no-cache" | "no-store"
+            )
+        });
+    if !never_kept || headers.contains_key(reqwest::header::AGE) {
+        return None;
+    }
     let date = headers.get(reqwest::header::DATE)?.to_str().ok()?;
     let server = chrono::DateTime::parse_from_rfc2822(date).ok()?;
-    let age = headers
-        .get(reqwest::header::AGE)
-        .and_then(|v| v.to_str().ok()?.trim().parse::<u32>().ok())
-        .unwrap_or(0);
-    Some(now.timestamp() - server.timestamp() - i64::from(age))
+    Some(now.timestamp() - server.timestamp())
 }
 
 /// The longest request trip a clock reading is taken from. The server stamped
@@ -117,6 +142,20 @@ fn clock_ahead_over_trip(
         headers,
         asked_at + chrono::Duration::from_std(trip / 2).ok()?,
     )
+}
+
+/// This computer's clock against GitHub's now, seconds ahead ([`CLOCK_URL`]).
+/// `None`: no answer within [`CLOCK_READ_MAX_TRIP`], or none to read it from.
+async fn clock_ahead_now() -> Option<i64> {
+    let asked_at = chrono::Utc::now();
+    let asked = std::time::Instant::now();
+    let answer = UPDATE_CHECK_CLIENT
+        .get(CLOCK_URL)
+        .timeout(CLOCK_READ_MAX_TRIP)
+        .send()
+        .await
+        .ok()?;
+    clock_ahead_over_trip(answer.headers(), asked_at, asked.elapsed())
 }
 
 /// What a clock reading tells the owner: only that the clock has just gone
@@ -935,7 +974,7 @@ impl UpdateChecker {
             .ok_or_else(|| SwarmError::Network("no stargazers_count in response".into()))
     }
 
-    /// Keep the clock reading a release check took, and tell the owner when it
+    /// Keep the clock reading taken beside a release check, and tell the owner when it
     /// has just gone [`CLOCK_OFF_TELL_SECS`] or more off GitHub's (#416): a
     /// computer whose clock is off has what it says ignored by its peers, or
     /// ignores theirs, without a word anywhere else.
@@ -995,21 +1034,16 @@ impl UpdateChecker {
             self.repo
         );
 
-        let asked_at = chrono::Utc::now();
-        let asked = std::time::Instant::now();
-        let resp = UPDATE_CHECK_CLIENT
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| SwarmError::Network(format!("GitHub API request failed: {e}")))?;
-        let trip = asked.elapsed();
+        // Beside the list, so the check waits for the slower of the two.
+        let (resp, clock) = tokio::join!(UPDATE_CHECK_CLIENT.get(&url).send(), clock_ahead_now());
+        self.note_clock(clock).await;
+        let resp =
+            resp.map_err(|e| SwarmError::Network(format!("GitHub API request failed: {e}")))?;
 
         if !resp.status().is_success() {
             let status = resp.status();
             return Err(SwarmError::Network(format!("GitHub API returned {status}")));
         }
-        self.note_clock(clock_ahead_over_trip(resp.headers(), asked_at, trip))
-            .await;
 
         let releases: Vec<GitHubRelease> = resp
             .json()
@@ -3264,6 +3298,50 @@ mod tests {
         );
     }
 
+    /// #674: a correct clock was called up to 176 s fast, read off an answer a
+    /// cache had kept. Only one that is never kept is read: the headers GitHub
+    /// sent on 2026-12-22 for the release list, for its quota answer, and the
+    /// same with an `Age` a cache added.
+    #[test]
+    fn the_clock_is_never_read_from_an_answer_a_cache_may_have_kept() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-22T08:44:59Z")
+            .unwrap()
+            .to_utc();
+        let answer = |of: &[(&'static str, &'static str)]| {
+            let mut headers = reqwest::header::HeaderMap::new();
+            for (name, value) in of {
+                headers.append(*name, value.parse().unwrap());
+            }
+            clock_ahead_of(&headers, now)
+        };
+        let kept = ("date", "Tue, 22 Dec 2026 08:44:00 GMT");
+        let fresh = ("date", "Tue, 22 Dec 2026 08:44:58 GMT");
+        assert_eq!(
+            answer(&[kept, ("cache-control", "public, max-age=60, s-maxage=60")]),
+            None,
+            "the release list, a minute old and without an Age"
+        );
+        assert_eq!(answer(&[kept]), None, "it does not say");
+        assert_eq!(
+            answer(&[kept, ("cache-control", "no-cache"), ("age", "59")]),
+            None
+        );
+        assert_eq!(answer(&[fresh, ("cache-control", "no-cache")]), Some(1));
+        assert_eq!(
+            answer(&[fresh, ("cache-control", "private, No-Store")]),
+            Some(1)
+        );
+    }
+
+    /// Where the clock is read still answers with a date no cache kept. Asks
+    /// GitHub, so not part of a normal run.
+    #[tokio::test]
+    #[ignore = "asks api.github.com"]
+    async fn githubs_quota_answer_gives_a_clock_reading() {
+        let ahead = clock_ahead_now().await.expect("a reading");
+        assert!(ahead.abs() < CLOCK_OFF_TELL_SECS, "{ahead} s");
+    }
+
     /// #416: the clock is read off the answer's `Date` header — fast is positive,
     /// slow negative, no header nothing — and the owner hears of it once, when
     /// it goes off, not at every check while it stays off.
@@ -3274,6 +3352,7 @@ mod tests {
             reqwest::header::DATE,
             "Fri, 06 Nov 2026 12:23:07 GMT".parse().unwrap(),
         );
+        headers.insert(reqwest::header::CACHE_CONTROL, "no-cache".parse().unwrap());
         let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().to_utc();
         assert_eq!(
             clock_ahead_of(&headers, at("2026-11-06T12:23:40Z")),
@@ -3290,15 +3369,6 @@ mod tests {
             ),
             None
         );
-        // A cached answer 40 s old: the server's time is Date + Age, so the
-        // clock 33 s past Date is 7 s slow, not 33 s fast.
-        headers.insert(reqwest::header::AGE, "40".parse().unwrap());
-        assert_eq!(
-            clock_ahead_of(&headers, at("2026-11-06T12:23:40Z")),
-            Some(-7)
-        );
-        headers.remove(reqwest::header::AGE);
-
         // Read at the trip's midpoint: asked at :38, a 4 s trip, the server's
         // :07 — 33 s ahead, not the 35 s the arrival alone would read. A trip
         // longer than CLOCK_READ_MAX_TRIP is not read at all.

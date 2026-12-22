@@ -9892,17 +9892,23 @@ signed replay window), nicknames (30 s, timestamp-wins per node), demand gossip 
 `RelayReplayGuard`, whose memory a wider window lengthens). Each is weighed on its own
 (`docs/FUTURE_WORK.md` #416), never by raising one shared constant.
 
-**The owner is told, from one reading no peer can move.** The release check reads its HTTPS answer's
-`Date` header (plus `Age`, RFC 9111 § 4.2.3, so a cached answer is not read as a fast clock) against
-the request's MIDPOINT, and skips an answer that took over 5 s (`update::clock_ahead_over_trip`,
-NTP's midpoint and long-delay discard — read at arrival, a slow answer read a correct clock fast):
+**The owner is told, from one reading no peer can move.** Beside each release check, `update::clock_ahead_now` reads the
+`Date` of GitHub's answer about the caller's own request quota (`update::CLOCK_URL`) against the request's MIDPOINT, and
+skips an answer that took over 5 s (`update::clock_ahead_over_trip`, NTP's midpoint and long-delay discard — read at
+arrival, a slow answer read a correct clock fast). **Only an answer no cache may keep is read** (`update::clock_ahead_of`:
+`no-cache` or `no-store`, no `Age`; 2026-12-22, #674): it was read off the release list, which GitHub answers from a
+cache for a minute or more under the old date and with no `Age` (against RFC 9111 § 4), so this node called its correct
+clock 38-176 s fast at 44 starts and checks on 12-21 alone, and every owner's dashboard could. Measured in the same
+seconds: the list 58.7 s behind, `/zen` 37.5, github.com 23.1, `/rate_limit` within 1.5 s ten times of ten and none of
+the quota used; asking with `Cache-Control: no-cache`, as `htpdate` does, changes nothing. A clock
 20 s or more off (`update::CLOCK_OFF_TELL_SECS`) puts `activity.clock_fast` / `activity.clock_slow`
 on the dashboard, once each time the clock goes off (`update::clock_news`, `UpdateChecker::note_clock`).
 20, not 30, so the owner hears before the 30 s checks above — and older releases' gossip gate — drop
 anything. Bitcoin Core reads its outbound peers' median offset for the same warning
 (`node/timeoffsets.cpp`; PR #28956 made it warn-only); peers' stamps here would need five connected
-computers and could be moved by them. A node with update checks off reads nothing. Test
-`a_clock_off_githubs_is_read_from_the_date_header_and_told_once`.
+computers and could be moved by them. A node with update checks off reads nothing. Tests
+`a_clock_off_githubs_is_read_from_the_date_header_and_told_once`,
+`the_clock_is_never_read_from_an_answer_a_cache_may_have_kept`.
 
 **Nicknames: one check of the stamp, in the type** (2026-11-06). The message loop checked a nickname
 record at 30 s ahead in front of `NicknameRecordExt::verify`, which allows 5 min ahead and 24 h old —

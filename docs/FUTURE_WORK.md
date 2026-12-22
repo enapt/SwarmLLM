@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #674**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #675**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -5932,7 +5932,10 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-22** (#618, #657, #664, #666, #667, #668, #670, #671, #672)
+**Closed 2026-12-22** (#618, #657, #664, #666, #667, #668, #670, #671, #672, #674)
+- #674 — Owners of computers with a correct clock were told it ran up to 176 seconds fast: read off a release list GitHub
+  had kept for minutes under its old date — CLOSED 2026-12-22, the day it was found (`update::CLOCK_URL`;
+  `docs/invariants/network.md` § "A peer's clock may run minutes fast").
 - #672 — Every reply of a Gemma 4 split between computers was garbage on v0.3.356 and .357: 5-bit rotated rows and plain
   RoPE — FIXED 2026-12-22 (`quant::rotated::MEASURED_ON`, `rope::rope_freqs_here`; `docs/invariants/network.md` §
   "Rows cross rotated only of a family it was measured on").
