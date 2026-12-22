@@ -6416,6 +6416,18 @@ impl PipelineScheduler {
                     "DIAG: a split of this model is priced from the few splits of this kind of \
                      reply beside every kind's figure (split_rounds::ReplyKind)"
                 );
+            } else if let Some(y) = split_yield
+                .filter(|y| y.from == crate::daemon::state::split_rounds::YieldFrom::OtherKind)
+            {
+                route_info!(purpose,
+                    model = %manifest.id,
+                    tail = ?tail,
+                    reply_kind = ?prompt.reply_kind,
+                    split_tokens_per_round = y.tokens_per_round,
+                    split_yield_from = ?y.from,
+                    "DIAG: no split of this kind of reply has run here — priced from the other \
+                     kind's splits (split_rounds::CODE_OVER_PROSE)"
+                );
             } else if let Some(y) = split_yield.filter(|y| !y.from.measured()) {
                 if prior == crate::daemon::state::split_rounds::YieldPrior::Explore {
                     route_info!(purpose,

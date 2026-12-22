@@ -2896,7 +2896,14 @@ a quarter of a prior reply: one 160-token prose split at 1.3 beside a code blend
 at 1.3-1.5). The tail stays the bandit's arm: an `Explore` request reads the tail's figure whatever its kind.
 `recent_by_model::MAX_MODELS` rose 256 → 1,024 keys (eight a model). Prior art: SmartSpec/TurboSpec (arXiv 2406.14066)
 steer by ONE global acceptance average — the weakness this fixes; BanditSpec (2505.15141) keeps means per request;
-acceptance differs by task type (2604.14682). No published system plans per request from a predicted kind. Tests:
+acceptance differs by task type (2604.14682). No published system plans per request from a predicted kind.
+**A kind that has not run is priced from the other at their measured ratio** (`split_rounds::CODE_OVER_PROSE`, 1.8, the
+smaller of two models': 27B 1.8, 14B 2.4; 2026-12-22, FUTURE_WORK #696), only in `tokens_per_round` (a drafter beside this
+node's first layers), only between code and prose, and only until the kind's own first split. Taken as it was, one prose
+reply priced the code questions after it at 2.08 tokens a round where code yields ~5: 13.7 s against 12.3 for the whole
+hand-off, so none was split and none was measured (`~/swarmllm-gate/deep/fr/real_link_n1223z1fix`). An exploration never
+loses optimism by it. A/B `SWARMLLM_OTHER_KINDS_YIELD=shared`. Prior art: partial pooling with a known group effect
+(Gelman & Hill 2007, ch. 12). Test `a_kind_that_has_not_run_is_priced_from_the_other_at_their_ratio`. Tests:
 `each_kind_of_reply_is_priced_by_its_own_splits`, `one_split_of_a_kind_outweighs_the_blend_it_starts_beside`,
 `a_requests_kind_of_reply_is_read_from_what_it_asks`, the scheduler's
 `a_split_whose_rounds_carry_three_tokens_is_priced_for_a_third_of_the_rounds` (each red with the kind read off).

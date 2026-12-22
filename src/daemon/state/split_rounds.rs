@@ -108,6 +108,8 @@
 //! and at record time); a kind's splits are trusted at [`BEFORE_TRUSTED`],
 //! and before then join the every-kind figure counted as
 //! [`KIND_PRIOR_TOKENS`]. A kind is not explored apart — the tail is the arm.
+//! Code and prose with no split of their own are priced from the other's, moved
+//! by the ratio the two have measured ([`CODE_OVER_PROSE`], #696).
 //!
 //! **And a split ANOTHER computer leads is counted apart** (FUTURE_WORK #492,
 //! 2026-11-29): a delegated split (#143) — a plan none of which is held here,
@@ -364,6 +366,27 @@ impl ReplyKind {
 /// the code replies around it.
 pub const KIND_PRIOR_TOKENS: f64 = 16.0;
 
+/// How many tokens a round a code reply's split yields for each one a prose
+/// reply's does, where a drafter guesses beside this computer's first layers:
+/// the smaller of the two models measured (Qwen3.8 27B 1.8, Qwen2.5 14B 2.4:
+/// 5.1-5.3 a round against 2.1-2.2, 2026-12-22). What prices the kind that has
+/// not run from the one that has (#696), so each errs toward the other.
+///
+/// Prior art: a partially pooled estimate — a group with no data of its own
+/// takes the pool's figure moved by the group's known effect (Gelman & Hill
+/// 2007, ch. 12) — and is dropped at the kind's first split.
+pub const CODE_OVER_PROSE: f64 = 1.8;
+
+/// `SWARMLLM_OTHER_KINDS_YIELD=shared` prices a kind of reply that has not run
+/// at the other's yield as it is, as before #696 — an A/B inside one binary.
+/// Read once.
+fn the_other_kinds_yield_is_shared() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SWARMLLM_OTHER_KINDS_YIELD").is_ok_and(|v| v.trim() == "shared")
+    })
+}
+
 /// The rounds a reply whose forwards overlap waited: its decode time over the
 /// least time any of its forwards took to be answered, at most the forwards it
 /// sent — `0` until one has been answered (none then waited a round).
@@ -586,6 +609,8 @@ pub enum YieldFrom {
     /// The kind's few splits beside every kind's figure at
     /// [`KIND_PRIOR_TOKENS`] (#469).
     KindAndModel,
+    /// No split of the kind: the other kind's, at [`CODE_OVER_PROSE`] (#696).
+    OtherKind,
 }
 
 impl YieldFrom {
@@ -735,8 +760,9 @@ impl SplitRounds {
     /// For a request predicted to get a `kind` of reply (#469): the kind's own
     /// splits once trusted; before then its splits beside the tail's figure
     /// of every kind counted as [`KIND_PRIOR_TOKENS`]; with none of the kind,
-    /// the tail's figure as it is. An exploration's optimism stays on the
-    /// tail's figure — a kind is not explored apart.
+    /// the other's moved by their ratio (`yield_by_the_other_kind`), else the
+    /// tail's figure as it is. An exploration's optimism stays on the tail's
+    /// figure — a kind is not explored apart.
     pub fn tokens_per_round(
         &self,
         model: &str,
@@ -744,7 +770,54 @@ impl SplitRounds {
         kind: ReplyKind,
         prior: YieldPrior,
     ) -> Option<SplitYield> {
-        self.yield_of(&tail.key(model), tail.kind_key(model, kind), prior)
+        self.yield_by_the_other_kind(&tail.key(model), kind, prior)
+            .or_else(|| self.yield_of(&tail.key(model), tail.kind_key(model, kind), prior))
+    }
+
+    /// The figure under `key` for a `kind` of reply no split has run of, where
+    /// the OTHER kind's have: those splits' rounds moved by
+    /// [`CODE_OVER_PROSE`], the prior and any other split beside them as they
+    /// are. `None` where the kind has a split of its own, where neither has,
+    /// and where it would take from an exploration's optimism.
+    ///
+    /// Taken as it was, one prose reply priced every code question after it at
+    /// 2.08 tokens a round where code yields about 5: 13.7 s against 12.3 for
+    /// handing the model over whole, so no code reply was split, and none was
+    /// ever measured (Qwen2.5 14B, Thailand to Australia, 2026-12-22, #696).
+    fn yield_by_the_other_kind(
+        &self,
+        key: &str,
+        kind: ReplyKind,
+        prior: YieldPrior,
+    ) -> Option<SplitYield> {
+        let (other, rounds_for_one_of_its) = match kind {
+            ReplyKind::Code => (ReplyKind::Prose, 1.0 / CODE_OVER_PROSE),
+            ReplyKind::Prose => (ReplyKind::Code, CODE_OVER_PROSE),
+            ReplyKind::Structured | ReplyKind::Unsure => return None,
+        };
+        if the_other_kinds_yield_is_shared() {
+            return None;
+        }
+        let splits_of = |kind| {
+            self.recent
+                .with_any(&kind_key_of(key.to_string(), kind)?, sums)
+        };
+        if splits_of(kind).is_some() {
+            return None;
+        }
+        let (_, others_rounds) = splits_of(other)?;
+        let (tokens, rounds, _) = self.sums_of_every_kind(key, prior)?;
+        // Each kind keeps its own last few, so the other's may reach further
+        // back than the figure of every kind does.
+        let moved = (others_rounds as f64).min(rounds);
+        let figure = at_least_one(tokens, rounds - moved + moved * rounds_for_one_of_its);
+        if prior == YieldPrior::Explore && figure < at_least_one(tokens, rounds) {
+            return None;
+        }
+        Some(SplitYield {
+            tokens_per_round: figure,
+            from: YieldFrom::OtherKind,
+        })
     }
 
     /// A split of `model` ANOTHER computer led (#492) — a delegated split,
@@ -1006,26 +1079,29 @@ impl SplitRounds {
     /// [`Self::tokens_per_round`] over every kind of reply: the splits kept
     /// under `key` once trusted, else the prior beside them.
     fn tokens_per_round_of_every_kind(&self, key: &str, prior: YieldPrior) -> Option<SplitYield> {
-        let model = key;
-        if let Some((tokens, rounds)) = self.recent.with_trusted(model, sums) {
-            return Some(SplitYield {
-                tokens_per_round: at_least_one(tokens as f64, rounds as f64),
-                from: YieldFrom::Splits,
-            });
+        let (tokens, rounds, from) = self.sums_of_every_kind(key, prior)?;
+        Some(SplitYield {
+            tokens_per_round: at_least_one(tokens, rounds),
+            from,
+        })
+    }
+
+    /// The tokens and rounds [`Self::tokens_per_round_of_every_kind`] divides.
+    fn sums_of_every_kind(&self, key: &str, prior: YieldPrior) -> Option<(f64, f64, YieldFrom)> {
+        if let Some((tokens, rounds)) = self.recent.with_trusted(key, sums) {
+            return Some((tokens as f64, rounds as f64, YieldFrom::Splits));
         }
         let (prior_tokens, prior_rounds) = prior.pseudo_reply()?;
-        let (tokens, rounds) = self.recent.with_any(model, sums).unwrap_or((0, 0));
-        Some(SplitYield {
-            tokens_per_round: at_least_one(
-                prior_tokens + tokens as f64,
-                prior_rounds + rounds as f64,
-            ),
-            from: if rounds == 0 {
+        let (tokens, rounds) = self.recent.with_any(key, sums).unwrap_or((0, 0));
+        Some((
+            prior_tokens + tokens as f64,
+            prior_rounds + rounds as f64,
+            if rounds == 0 {
                 YieldFrom::Prior
             } else {
                 YieldFrom::PriorAndSplits
             },
-        })
+        ))
     }
 
     /// The splits an earlier run stored (`recent_by_model`).
@@ -1674,6 +1750,64 @@ mod tests {
             (1.3..1.5).contains(&y.tokens_per_round),
             "one prose split at 1.3 beside a code blend near 5.9: {}",
             y.tokens_per_round
+        );
+    }
+
+    /// The session that asked for this (2026-12-22, #696): one prose reply of
+    /// 160 tokens in 77 rounds, then a code question, priced at prose's 2.08
+    /// where code yields about 5, so it was never split and never measured.
+    /// The kind that has not run is priced from the other at their ratio, each
+    /// way, until its own first split.
+    #[test]
+    fn a_kind_that_has_not_run_is_priced_from_the_other_at_their_ratio() {
+        use ReplyKind::{Code, Prose, Structured};
+        let rounds = SplitRounds::default();
+        let read = |kind, prior| {
+            let y = rounds.tokens_per_round("m", Far, kind, prior).unwrap();
+            (y.tokens_per_round, y.from)
+        };
+        let near = |a: f32, b: f64| (f64::from(a) - b).abs() < 0.02;
+        let drafter = YieldPrior::Drafter;
+        assert_eq!(read(Code, drafter).1, YieldFrom::Prior, "neither has run");
+
+        rounds.record("m", Far, Prose, 160, 77);
+        let (blend, _) = read(Unsure, drafter);
+        assert!(near(blend, 2.11), "{blend}");
+        let (code, from) = read(Code, drafter);
+        assert_eq!(from, YieldFrom::OtherKind);
+        assert!(near(code, 224.0 / (29.22 + 77.0 / 1.8)), "{code}");
+        assert_eq!(read(Structured, drafter).0, blend, "no ratio measured");
+        // Trying a split costs nothing of its optimism, and gains by it.
+        let (tried, _) = read(Code, YieldPrior::Explore);
+        assert!(tried > read(Unsure, YieldPrior::Explore).0, "{tried}");
+
+        // Its own first split is what prices it from then on.
+        rounds.record("m", Far, Code, 160, 31);
+        let (code, from) = read(Code, drafter);
+        assert_eq!(from, YieldFrom::KindAndModel);
+        assert!((4.2..5.2).contains(&code), "{code}");
+
+        // The other way round: prose after code alone, trusted and not.
+        for _ in 0..4 {
+            rounds.record("n", Far, Code, 160, 32);
+        }
+        let prose = rounds
+            .tokens_per_round("n", Far, Prose, YieldPrior::None)
+            .unwrap();
+        assert!(near(prose.tokens_per_round, 5.0 / 1.8), "{prose:?}");
+        assert!(!prose.from.measured());
+        // An exploration keeps the tail's optimism.
+        rounds.record("o", Far, Code, 160, 31);
+        let explore = |kind| {
+            rounds
+                .tokens_per_round("o", Far, kind, YieldPrior::Explore)
+                .unwrap()
+                .tokens_per_round
+        };
+        assert_eq!(explore(Prose), explore(Unsure));
+        assert_eq!(
+            rounds.tokens_per_round("n", Here, Prose, YieldPrior::None),
+            None
         );
     }
 

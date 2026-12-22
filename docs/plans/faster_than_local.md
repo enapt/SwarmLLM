@@ -888,7 +888,7 @@ share, a drafter on its card, and, when the head holds both ends, the flow (sinc
 one binary: prose 6.69 against 6.88 tok/s, code 18.52 against 17.20).
 
 **Do users get it? The planner choosing between two computers, 2026-12-22** (Qwen2.5 14B, held whole here and in Australia,
-the swarm's six other computers left out (`real_link.sh`) but in the last session, a 1.5B drafter, 131 ms, nine questions of 160 tokens a session,
+the swarm's six other computers left out (`real_link.sh`) but in the last two sessions, a 1.5B drafter, 131 ms, nine questions of 160 tokens a session,
 `n1223/ab692.sh`). Most replies beat this laptop alone (code 14.5-17.2, prose 13.2-16.6 tok/s); a copy placed badly and a
 session's first reply did not, and what ran was not always the split:
 
@@ -901,11 +901,13 @@ session's first reply did not, and what ran was not always the split:
 | `n1223x1fix`, with #695 as well, first six | the split | 13.3 (the first, cold), then 19.3-24.0 | 34.7-46.7 |
 | `n1223x1fix`, last three | prose whole in Australia, code "start and finish here" | 20.9-23.2 | 27.6 |
 | `n1223y1fix`, the whole swarm open | prose whole in Australia; code split twice, then whole, then "start and finish here" | 21.7-25.7 | 28.3-35.7 split, 23.5 whole, 26.2 |
+| `n1223z1fix`, open, with #698 and #700 | the first prose split, then all eight whole in Australia | 12.2 split, then 21.3-24.9 | 23.1-29.9 |
 
 So a whole copy on a 12 GB card is the better way to write prose there, the split the better way to write code, and what
 turned a session slow was the far computer placing its copy badly (FUTURE_WORK #694, fixed; it reaches Australia with the
 release). With the far computer's load priced too (#695), one session: six questions split, then prose went whole there
-and came out as fast. A code question is priced like the prose before it until one has been measured (#696, open).
+and came out as fast. In `n1223z1fix` a code question was priced like the prose before it, so code never split (#696:
+fixed for a far computer that must still load the model, open for one that holds it loaded).
 
 **A second far card, 2026-11-16: the US RTX 3080 Ti (`a661155f`, least round trip 308 ms, 2.4× the
 Australian link's).** Released v0.3.293 at both ends, this laptop's card idle, one sitting, arms alternating

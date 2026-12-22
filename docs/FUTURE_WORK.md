@@ -497,7 +497,7 @@ frame, then add a receipt ACK or a per-frame read deadline mirroring request-res
 ### Routing and placement
 
 #### #696 — After one prose reply a code question's split is priced at the prose yield, and the trial that would correct it cannot win
-`P2` · routing · **OPEN** — 2026-12-22 · history: `~/swarmllm-gate/deep/fr/real_link_n1223w1fix`, `…w2kept` · related: #469, #692, #695
+`P2` · routing · **PARTIAL** — 2026-12-22 · history: `~/swarmllm-gate/deep/fr/real_link_n1223w1fix`, `…w2kept` · related: #469, #692, #695
 
 **Now:** Seen with the 14B held whole here (8 GB card) and whole, LOADED, in Australia (43 of 48 layers on a 12 GB card),
 the planner free. Arm `w1fix`: the session's one split was prose, 158 tokens in 72 rounds (2.19 a round). Every code
@@ -506,11 +506,14 @@ a code split read 12.0-15.0 s against the hand-off's 6.1-7.3 s and none ran: cod
 exploration fell on a code question before any split had been recorded, measured 5.1-5.3 a round, and every code question
 after it split: 29.6-37.1 tok/s, 4.9-6.1 s against 6.6-7.2 s. Prose is right to go whole there (22-27 tok/s, a split ~20).
 Two causes:
-- a kind with no split of its own takes the figure of a DIFFERENT kind; code yields ~2x prose on the 14B, ~1.8x on the 27B;
+- a kind with no split of its own took the figure of a DIFFERENT kind — FIXED 2026-12-22: it is priced from the other's at
+  their measured ratio (`split_rounds::CODE_OVER_PROSE`, 1.8). Enough where the far computer must still load the model
+  (`n1223z1fix`: split 13.7 s against 12.3 s at prose's figure), NOT where it holds it whole and loaded (`w1fix`: about
+  8-10 s against 6-7 s);
 - `YieldPrior::Explore` counts as ONE 64-token reply at 8 a round beside the recorded splits, so after a 158-token prose
   reply the "optimistic" figure is 2.8, and the schedule (3rd, then 6th, 12th request) is spent on whichever kind comes.
 
-**Next:** Three small changes in `split_rounds.rs`, together (the first two alone would not have helped `w1fix`):
+**Next:** For the loaded copy, three small changes in `split_rounds.rs`, together (the first two alone would not have helped `w1fix`):
 - (a) `yield_of`: an exploring request whose kind has NO split of its own on that tail reads the undiluted
   `EXPLORED_TOKENS_A_ROUND`, not 64 tokens at it beside another kind's splits;
 - (b) `prior_for_request` takes the request's kind; a due exploration whose tail has splits of this kind and none of the
