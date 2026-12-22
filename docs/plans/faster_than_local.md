@@ -888,7 +888,7 @@ share, a drafter on its card, and, when the head holds both ends, the flow (sinc
 one binary: prose 6.69 against 6.88 tok/s, code 18.52 against 17.20).
 
 **Do users get it? The planner choosing between two computers, 2026-12-22** (Qwen2.5 14B, held whole here and in Australia,
-the swarm's six other computers left out (`real_link.sh`) but in the last two sessions, a 1.5B drafter, 131 ms, nine questions of 160 tokens a session,
+the swarm's six other computers left out (`real_link.sh`) but in the last four sessions, a 1.5B drafter, 131 ms, nine questions of 160 tokens a session,
 `n1223/ab692.sh`). Most replies beat this laptop alone (code 14.5-17.2, prose 13.2-16.6 tok/s); a copy placed badly and a
 session's first reply did not, and what ran was not always the split:
 
@@ -902,12 +902,18 @@ session's first reply did not, and what ran was not always the split:
 | `n1223x1fix`, last three | prose whole in Australia, code "start and finish here" | 20.9-23.2 | 27.6 |
 | `n1223y1fix`, the whole swarm open | prose whole in Australia; code split twice, then whole, then "start and finish here" | 21.7-25.7 | 28.3-35.7 split, 23.5 whole, 26.2 |
 | `n1223z1fix`, open, with #698 and #700 | the first prose split, then all eight whole in Australia | 12.2 split, then 21.3-24.9 | 23.1-29.9 |
+| `n1223q1fix`, open, with #696 in part | code split every time; prose twice starting in Australia and ending here, then the split or whole | 12.0, 14.4, then 21.6-23.4 | 30.7-47.6 |
+| `n1223q2fix`, the same | the first prose split, then whole; code split every time, the last over three parts | 13.2, then 21.4-26.6 | 24.3-50.1, then 18.7 |
 
 So a whole copy on a 12 GB card is the better way to write prose there, the split the better way to write code, and what
 turned a session slow was the far computer placing its copy badly (FUTURE_WORK #694, fixed; it reaches Australia with the
 release). With the far computer's load priced too (#695), one session: six questions split, then prose went whole there
 and came out as fast. In `n1223z1fix` a code question was priced like the prose before it, so code never split (#696:
-fixed for a far computer that must still load the model, open for one that holds it loaded).
+fixed for a far computer that must still load the model, open for one that holds it loaded). With that part in, the first
+code question after a prose reply was split in both sessions, at 47.6 and 50.1 tok/s, and all eight code replies beat this
+laptop alone. The three-part code reply was a trial of a shape not yet measured (`YieldPrior::Explore`), once a session
+here. What stays slow is a session's first prose, on layers 0-36 in Australia and 36-48 here, the shape the warm-up left
+loaded: planned at 7.8 s, it took 13.9.
 
 **A second far card, 2026-11-16: the US RTX 3080 Ti (`a661155f`, least round trip 308 ms, 2.4× the
 Australian link's).** Released v0.3.293 at both ends, this laptop's card idle, one sitting, arms alternating

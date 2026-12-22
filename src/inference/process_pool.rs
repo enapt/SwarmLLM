@@ -29759,6 +29759,11 @@ mod admission_tests {
     /// the promotion, and tells the worker before anything loads. Fewer leave
     /// the card than a split sized for the full 8,192 tokens would move —
     /// the context comes down first, as llama.cpp's fitting does.
+    ///
+    /// Read at 10,000 MB here: since #681 a run wholly on the card keeps 1 GiB,
+    /// not 15%, and a card build's caches are halves, so at the tester's 10,400
+    /// the 14B holds its 4,096 tokens whole (9,338 MB in 9,376). The other
+    /// build, with caches twice the size, is short at both.
     #[tokio::test]
     async fn a_whole_placement_its_load_leaves_no_room_for_a_conversation_is_split_first() {
         use crate::inference::split::{kv_budget::CardHolds::EveryLayer, RangePlacement};
@@ -29770,7 +29775,7 @@ mod admission_tests {
             &inputs,
             &layers.weights,
             4_096,
-            10_400 * MIB,
+            10_000 * MIB,
             EveryLayer,
             false,
         );
@@ -29780,7 +29785,7 @@ mod admission_tests {
         );
 
         let (card_mb, machine_mb) = p
-            .fit_whole_placement_to_the_load(&m, segment, &mut h, whole_refit(10_400), charged)
+            .fit_whole_placement_to_the_load(&m, segment, &mut h, whole_refit(10_000), charged)
             .await;
         let Some(CardSplit::Layers { on_card, total: 48 }) = h.card_split else {
             panic!("split by whole layers: {:?}", h.card_split);
@@ -29820,7 +29825,7 @@ mod admission_tests {
         let Some(CardSplit::Layers {
             on_card: at_full_context,
             ..
-        }) = split_in_room(&inputs, layers, 10_500, Some(10_400 * MIB), false)
+        }) = split_in_room(&inputs, layers, 10_500, Some(10_000 * MIB), false)
         else {
             panic!("a split at the full context");
         };
@@ -29841,7 +29846,7 @@ mod admission_tests {
     async fn a_whole_placement_stays_whole_where_its_load_reads_enough_or_the_machine_refuses() {
         for (name, ram_budget_mb, read_mb) in [
             ("fourteen-b-reads-enough", 100_000, 12_000),
-            ("fourteen-b-machine-full", 100, 10_400),
+            ("fourteen-b-machine-full", 100, 10_000),
         ] {
             let (p, m, mut h, mut worker_end, charged) =
                 fourteen_b_spawned_whole(name, ram_budget_mb).await;
@@ -29875,7 +29880,7 @@ mod admission_tests {
     #[tokio::test]
     async fn a_model_placed_short_of_the_card_says_what_other_programs_held() {
         for (name, read_mb, expected) in [
-            ("fourteen-b-others-split", 10_400, Some(1_200)),
+            ("fourteen-b-others-split", 10_000, Some(1_200)),
             ("fourteen-b-others-whole", 12_000, None),
         ] {
             let (p, m, mut h, _worker_end, charged) = fourteen_b_spawned_whole(name, 100_000).await;

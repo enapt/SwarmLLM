@@ -513,7 +513,14 @@ Two causes:
 - `YieldPrior::Explore` counts as ONE 64-token reply at 8 a round beside the recorded splits, so after a 158-token prose
   reply the "optimistic" figure is 2.8, and the schedule (3rd, then 6th, 12th request) is spent on whichever kind comes.
 
-**Next:** For the loaded copy, three small changes in `split_rounds.rs`, together (the first two alone would not have helped `w1fix`):
+**Next:** Three edges of the fix, from its review (none seen live):
+- a kind's 1-3 own splits still join the every-kind figure UNMOVED: after four prose splits a code reply of 8 tokens in 3
+  rounds prices the next at 2.24 where 3.3 is meant. Move the other kind's rounds there too (`yield_of`);
+- a model whose drafter is given up for the reply records under the figure without the drafter, so the converted figure is
+  never replaced;
+- old splits of the other kind can outlive the every-kind record and move rounds that are tool calls'.
+
+For the loaded copy, three small changes in `split_rounds.rs`, together (the first two alone would not have helped `w1fix`):
 - (a) `yield_of`: an exploring request whose kind has NO split of its own on that tail reads the undiluted
   `EXPLORED_TOKENS_A_ROUND`, not 64 tokens at it beside another kind's splits;
 - (b) `prior_for_request` takes the request's kind; a due exploration whose tail has splits of this kind and none of the

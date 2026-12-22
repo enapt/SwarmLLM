@@ -2901,7 +2901,8 @@ acceptance differs by task type (2604.14682). No published system plans per requ
 smaller of two models': 27B 1.8, 14B 2.4; 2026-12-22, FUTURE_WORK #696), only in `tokens_per_round` (a drafter beside this
 node's first layers), only between code and prose, and only until the kind's own first split. Taken as it was, one prose
 reply priced the code questions after it at 2.08 tokens a round where code yields ~5: 13.7 s against 12.3 for the whole
-hand-off, so none was split and none was measured (`~/swarmllm-gate/deep/fr/real_link_n1223z1fix`). An exploration never
+hand-off, so none was split and none was measured (`~/swarmllm-gate/deep/fr/real_link_n1223z1fix`). With it, the next two
+sessions split the first code question after a prose reply, at 47.6 and 50.1 tok/s (`…n1223q1fix`, `…n1223q2fix`). An exploration never
 loses optimism by it. A/B `SWARMLLM_OTHER_KINDS_YIELD=shared`. Prior art: partial pooling with a known group effect
 (Gelman & Hill 2007, ch. 12). Test `a_kind_that_has_not_run_is_priced_from_the_other_at_their_ratio`. Tests:
 `each_kind_of_reply_is_priced_by_its_own_splits`, `one_split_of_a_kind_outweighs_the_blend_it_starts_beside`,
@@ -6212,7 +6213,8 @@ node's layers are used: seven questions later it stood at 2.5. The planner answe
 that takes 43, and an agent's 2,000-token prompt would have been charged ~39 s for six layers here. Now the pass says
 whether its layers were loaded BEFORE it began, a REQUIRED argument of `record_peer_segment_latency`: of this node its
 process pool answers (`holds_segment`), of a peer the layers this node's last reply ran there, beside the model's mark.
-Such a pass still sizes timeouts. All three paths ask: a whole pass here, a peer's (every hop of a chained run), a prompt
+Such a pass still sizes timeouts. Live (`…real_link_n1223q1fix`): `[0,7)` loaded inside a 62-token prompt, 1,257 ms, and
+this card's price stayed unset until the next pass. All three paths ask: a whole pass here, a peer's (every hop of a chained run), a prompt
 read in pieces. Prior art: Ollama and llama.cpp report load time apart from prompt evaluation; Karn's algorithm (RFC 6298)
 takes no sample from a segment that was sent twice. Tests `a_pass_that_loaded_its_layers_prices_no_prompt`,
 `layers_are_loaded_there_only_where_they_ran`.
