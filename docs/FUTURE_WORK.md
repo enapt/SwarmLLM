@@ -58,8 +58,8 @@ entry closes on a confirming read; a closed one (#644, #647, #652) is reopened o
   closed 12-22).
 
 **1. Split speed of the models between** (the aim):
-1. **#481 (3c)** — a 27B's guess head runs on this computer's processor beside an idle card: ~77 of a code round's
-   373 ms (12-22). Its block and hot rows on the card, the room given back to a conversation that needs it.
+1. **#681** — a 27B's far card runs 8 of its 43 layers on its processor (12-22: 71-101 ms a check against 39 all on
+   the card). Two layers moved to this card, or a line that keeps less of a big card free.
 2. **#428 → #437, #436, #435** — a block drafter at the split's far end, 4-5 tokens a round trip on every popular
    model: stage 2's all-card chain once the US card is not held for heat.
 3. **#669** — two of the most-run models between (Gemma 4 26B, gpt-oss-20b) are refused or run at 2-3 tok/s while the
@@ -1006,13 +1006,13 @@ layer priced by its experts' share, 0.281; Australia whole then delivered 33.9-3
 whole); (3a) in 0.3.301 (room beside the card for the BLOCK drafter); (5) in 0.3.301 plus the same-night residuals (a
 split's other ranges kept room at the spawn; growth priced at the mean layer, head charged once; pool's reusable bytes
 counted: rig run 2, 4 of 4 answered, 5.3-9.0 tok/s). (4) diagnosable: `NodeCapability::inference_held_because`. Open:
-(2) set aside, (3b) thinking-on reply vs prior, (3c) guess head gets no room.
+(2) set aside, (3b) thinking-on reply vs prior.
 
-**Next:** (3c): block + hot rows on the card (~360 MB), a reservation of that size, and a plan price that counts the
-guesses' time by where they run (a card guess ~1-2 ms vs ~11.6 ms on the processor; ~10% of a 27B round, ~25% in a
-short ring of cards). Then (3b): measure once (3a) has run. Left in (5): the refit (#365) eats the guesser's room; a
+**Next:** (3b): measure once (3a) has run. Left in (5): the refit (#365) eats the guesser's room; a
 hold set by up-front admission alone is not released (needs the ATTEMPT told apart); a worker resident whole for the
-first range still refuses the tail's growth.
+first range still refuses the tail's growth. (3c) is on main (12-22): the guess head's block and hot rows sit on the
+card in room that stands free, and a guess costs 1.9-2.5 ms there against 11-15 ms in system memory; field read after
+the release. Its price in the plan is still one figure wherever it runs.
 
 **Keep:**
 - Dropped: ski-rental credit for Australia's load (the whole vertex never reached the search; not shipped). Dropped:
@@ -1023,6 +1023,26 @@ first range still refuses the tail's growth.
   (`a_split_whose_worker_refused_its_guessers_is_priced_at_a_round_a_token`).
 - Prior art: SmartSpec (arXiv 2406.14066) prices no speculation as plain decode; Fiddler (arXiv 2402.07033) prices an
   expert in system memory as the processor reading its weights once a token.
+
+#### #681 — A 27B's far card leaves its last layers to its processor, and every check waits for them
+`P1` · split speed · **PARTIAL** — 2026-12-22 · #481, #365, #628
+
+**Now:** Australia's 12 GB card runs 35 of the 43 layers it loads of Qwen3.8-27B (its own report, 12-22 15:28Z), eight
+on its processor at 4-7 ms each: 71-101 ms a check against 39 ms for `[21..62)` all on the card (12-21), of a
+296-390 ms round. The plan did not see it: a loaded copy was priced at its card layers plus the card's free room (45,
+so "all on the card"). On main since 12-22: a copy is priced by the layers it HAS on the card, range by range
+(`HeldRange::card_layers`, `ResidentLayerRange::card_layers`).
+
+**Next:** (1) this card takes two more layers (it holds parts 0-9 of the 27B, so `[0..21)` is all it can be given): part
+10 fetched because a far card spills, room kept for the guess head's copy (weights 5,707 + caches 180 + copy 359 MB of
+6,237). (2) The load's line: it keeps 15% of the free memory, 1.6 GB on a 12 GB card where a 2,023-token prompt's
+forward needed ~330 MB (measured here, 12-22). One GiB kept is +2.5 layers there, nothing on 8 GB, 2.4 GB on 24 GB.
+
+**Keep:** the line is also what a prompt copies processor-held weights into (`Mlp::copied_block_tokens` reads what is
+free above the runtime margin, 5% of the card): at 1 GiB kept a 12 GB card has 410 MB for it against 683 on 8 GB, so
+measure a long prompt on a part WITH processor layers before moving it. Prior art: llama.cpp keeps measured compute
+buffers plus 1 GiB (`--fit-target`), Ollama ~457 MiB plus overhead, TabbyAPI 96-512 MiB; Windows and WSL spill to
+system memory silently past the end (794 → 61 tok/s).
 
 #### #550 — A full computer holds the first ten parts of twenty models, and the swarm can run none of them
 `P2` · placement · **BUILT — field check left** — 2026-12-05 · history: `docs/FUTURE_WORK_ARCHIVE.md` § "Entry bodies to 2026-12-21" #550; #618 (the first shape's likely cause); #427, #389 (a)

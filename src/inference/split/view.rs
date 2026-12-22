@@ -326,6 +326,7 @@ impl SplitModel {
             },
             stand_in_prior: None,
             grammar_vocab: Default::default(),
+            guess_copy: self.guess_copy.clone(),
             viewed_from: Some(ViewOf {
                 root: self
                     .viewed_from()

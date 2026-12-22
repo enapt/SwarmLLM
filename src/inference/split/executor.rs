@@ -14,7 +14,7 @@ use crate::error::SwarmError;
 use crate::model::lora::LoraAdapter;
 
 use super::entry::BatchItem;
-use super::kv_cache::{KvCacheStore, KvHome};
+use super::kv_cache::KvCacheStore;
 use super::model::SplitModel;
 use super::token_embedding::TokenEmbedding;
 use super::{FfnVariant, LayerVariant, SsmState};
@@ -1123,10 +1123,10 @@ impl SplitModel {
     /// [`crate::inference::cpu_pools`] for the measurements.
     ///
     /// **And the one place a forward the card ran out of memory for is run
-    /// once more** (FUTURE_WORK #367 (d), fix (3b)): the card's saved prompts
-    /// are let go first ([`KvCacheStore::let_saved_prompts_go`]) — a cache,
-    /// where the conversation is not — and only where the request's caches
-    /// stand where the forward began (the layer loop's error arm cuts them
+    /// once more** (FUTURE_WORK #367 (d), fix (3b)): the room the card lends is
+    /// let go first ([`Self::let_lent_room_go`]: a guess head's copy, then the
+    /// saved prompts) — caches, where the conversation is not — and only where
+    /// the request's caches stand where the forward began (the layer loop's error arm cuts them
     /// back; an error after the write-back leaves them advanced, and a
     /// recurrent state that could not be rewound is dropped), so the second
     /// run reads exactly what the first did. The allocator has already asked
@@ -1216,7 +1216,7 @@ impl SplitModel {
                     skip_mask,
                 )
             };
-        let e = match first {
+        let mut e = match first {
             Err(e)
                 if worth_running_again(
                     &e,
@@ -1237,33 +1237,62 @@ impl SplitModel {
             }
             ok => return ok,
         };
-        let freed = kv_cache_store.let_saved_prompts_go(KvHome::of(&self.device));
-        if freed == 0 {
-            return Err(self.a_flows_step_without_room(e, kv_cache_store, request_id, held_before));
+        while let Some((let_go, freed)) = self.let_lent_room_go(kv_cache_store) {
+            let again = self.forward_once(
+                input,
+                index_pos,
+                kv_cache_store,
+                request_id,
+                lora_adapter,
+                capture_layers,
+                skip_embedding,
+                all_positions,
+                skip_mask,
+            );
+            tracing::info!(
+                request_id,
+                index_pos,
+                positions = input.dim(1).unwrap_or(1),
+                let_go,
+                let_go_mb = freed >> 20,
+                ran_again = again.is_ok(),
+                first_error = %e,
+                "The graphics card ran out of memory in a forward; room it lends was let go and \
+                 the forward run again"
+            );
+            match again {
+                Err(still) => {
+                    let held = kv_cache_store.positions_in_place(
+                        &self.kv_model_key,
+                        request_id,
+                        num_layers,
+                    );
+                    let once_more =
+                        worth_running_again(&still, self.device.is_cuda(), held_before, held);
+                    e = still;
+                    if !once_more {
+                        break;
+                    }
+                }
+                ok => return ok,
+            }
         }
-        let again = self.forward_once(
-            input,
-            index_pos,
-            kv_cache_store,
-            request_id,
-            lora_adapter,
-            capture_layers,
-            skip_embedding,
-            all_positions,
-            skip_mask,
-        );
-        tracing::info!(
-            request_id,
-            index_pos,
-            positions = input.dim(1).unwrap_or(1),
-            saved_prompts_let_go_mb = freed >> 20,
-            ran_again = again.is_ok(),
-            first_error = %e,
-            "The graphics card ran out of memory in a forward; its saved prompts were let go and \
-             the forward run again"
-        );
-        again
-            .map_err(|e| self.a_flows_step_without_room(e, kv_cache_store, request_id, held_before))
+        Err(self.a_flows_step_without_room(e, kv_cache_store, request_id, held_before))
+    }
+
+    /// Give back room this model's card lends, for a step it ran out of memory
+    /// for: a guess head's copy first (#481 (3c)) — guesses go on without it —
+    /// and every saved prompt once there is none. What went and its bytes;
+    /// `None` once nothing is left, so a step runs again at most twice.
+    pub(crate) fn let_lent_room_go(
+        &self,
+        kv_cache_store: &KvCacheStore,
+    ) -> Option<(&'static str, u64)> {
+        if let Some(bytes) = self.give_back_the_guess_copy() {
+            return Some(("the guess head's copy", bytes));
+        }
+        let freed = kv_cache_store.let_saved_prompts_go(self.kv_home());
+        (freed > 0).then_some(("the saved prompts", freed))
     }
 
     /// `e`, or — where `e` is the card running out of memory in a step of a
@@ -2200,6 +2229,24 @@ impl SplitModel {
                 // Live caches PLUS the prefix cache's snapshots: the same
                 // device memory, and charged nowhere until gotcha #440 —
                 // and evictable, which `claim_room` does before refusing.
+                // The room a guess head's copy on the card holds (#481 (3c)) is
+                // this reply's before a saved prompt goes for it, and after
+                // conversations that are over: `claim_room` frees both, and
+                // would take the prompts while the copy stood.
+                if self.guess_copy_lent_in(home) > 0
+                    && kv_cache_store.short_of_room(home, budget, claim)
+                {
+                    kv_cache_store.release_finished_conversations(
+                        super::kv_cache::FINISHED_CONVERSATION_AFTER,
+                        request_id,
+                    );
+                    if kv_cache_store.short_of_room(home, budget, claim)
+                        && self.give_back_the_guess_copy().is_some()
+                    {
+                        budget = budget_now();
+                        fresh = true;
+                    }
+                }
                 let mut claimed = kv_cache_store.claim_room(home, budget, claim, request_id);
                 if claimed.is_err() && !fresh {
                     budget = budget_now();
@@ -3284,28 +3331,26 @@ impl SplitModel {
                 .zip(held_now)
                 .all(|(&before, now)| worth_running_again(e, on_card, before, now))
         };
-        let e = match self.forward_batch_once(items, kv_cache_store) {
+        let mut e = match self.forward_batch_once(items, kv_cache_store) {
             Err(e) if worth_it(&e, positions_held(kv_cache_store)) => e,
             other => return other,
         };
-        let freed = kv_cache_store.let_saved_prompts_go(KvHome::of(&self.device));
-        let e = if freed > 0 {
+        while let Some((let_go, freed)) = self.let_lent_room_go(kv_cache_store) {
             let again = self.forward_batch_once(items, kv_cache_store);
             tracing::info!(
                 batch_size = items.len(),
-                saved_prompts_let_go_mb = freed >> 20,
+                let_go,
+                let_go_mb = freed >> 20,
                 ran_again = again.is_ok(),
                 first_error = %e,
-                "The graphics card ran out of memory in a batched step; its saved prompts were let \
-                 go and the step run again"
+                "The graphics card ran out of memory in a batched step; room it lends was let go \
+                 and the step run again"
             );
-            match again {
-                Err(e) if worth_it(&e, positions_held(kv_cache_store)) => e,
+            e = match again {
+                Err(still) if worth_it(&still, positions_held(kv_cache_store)) => still,
                 other => return other,
-            }
-        } else {
-            e
-        };
+            };
+        }
         tracing::info!(
             batch_size = items.len(),
             first_error = %e,

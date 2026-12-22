@@ -5717,8 +5717,9 @@ card/processor split a copy the card can refuse. It returned with `?`, dropping 
 the entry read `None` — but no rerun and the conversation gone); it now runs inside the layers' closure,
 so it shares their put-back, as the batched path's `stepped` closure did. Unreachable on the processor
 and by the fault switch (it refuses only a first ask), so no red test. Nothing kept beside the live caches (WSL2 keeps them in host RAM) → no
-rerun. INFO "The graphics card ran out of memory in a forward; its saved prompts were let go and the
-forward run again" (`saved_prompts_let_go_mb`, `ran_again`, `first_error`).
+rerun, but for a guess head's copy, let go before any saved prompt (`SplitModel::let_lent_room_go`, #481 (3c)). INFO
+"The graphics card ran out of memory in a forward; room it lends was let go and the forward run again" (`let_go`,
+`let_go_mb`, `ran_again`, `first_error`).
 
 **Not covered.** The batched step (`forward_batch`) — covered since (3c), the next section. An
 allocation outside a forward: the worker's token uploads (`tokenize`, `token_tensor`,
@@ -5775,10 +5776,10 @@ through the output head), each item's caches go back cut to where the step began
 a recurrent state that cannot rewind or a cache slid past the step's start is left out (the entry
 stays empty — `positions_in_place` reads `None`, so `worth_running_again` fails and the error
 stands), and an emptied item refuses the batch before anything is taken. `forward_batch` then, where `worth_running_again` holds
-for EVERY item: lets the saved prompts go and runs the step once more (`forward_batch_once`); still
+for EVERY item: lets the room the card lends go (`let_lent_room_go`) and runs the step once more (`forward_batch_once`); still
 refused or nothing let go, runs it as two halves, each half by the same rule — a half of one is a
 single forward, with (3b)'s own rerun. INFO "The graphics card ran out of memory in a batched step;
-its saved prompts were let go and the step run again" (`batch_size`, `saved_prompts_let_go_mb`,
+room it lends was let go and the step run again" (`batch_size`, `let_go`, `let_go_mb`,
 `ran_again`, `first_error`) and "…; it is run again as two halves".
 
 **Measured.** As (3b)'s, with two conversations at once so decode steps batch (`CHATS=2`), the fault

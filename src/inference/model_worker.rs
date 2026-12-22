@@ -529,8 +529,7 @@ pub async fn run_worker(
         std::env::var_os(crate::inference::worker_ipc::DAEMON_READS_CARD_BESIDE).as_deref(),
     );
     // The `WorkerMsg::CardBeside` figures last sent (`None` = never sent).
-    let mut card_beside_sent: Option<(u64, u64, u64, u64, swarmllm_types::BlockDrafterState)> =
-        None;
+    let mut card_beside_sent = None;
     // The `WorkerMsg::ContextFits` figure last sent (`None` = never sent), the
     // loaded ranges it was read for, and when.
     let mut context_fits_sent: Option<Option<u32>> = None;
@@ -858,6 +857,7 @@ pub async fn run_worker(
                         machine_guessers_bytes: beside.2,
                         sibling_room_bytes: beside.3,
                         block_drafter: beside.4,
+                        lent_bytes: beside.5,
                     };
                     match send_worker(&mut writer, &msg, &[]).await {
                         Ok(()) => card_beside_sent = Some(beside),
@@ -1055,14 +1055,17 @@ fn give_back_what_the_load_freed(device: &candle_core::Device) {
 /// a later range ending the model would borrow — the one
 /// `split::OutputHeadLent::of` lends, held by a single-rank range
 /// (`SplitModel::output_head_card_bytes`); then the block drafter's word for
-/// the range from layer 0 ([`first_range_block_drafter`]).
+/// the range from layer 0 ([`first_range_block_drafter`]); and last what of
+/// the first figure is only lent ([`guess_copy_on_the_card`]).
 fn card_beside(
     models: &HashMap<(usize, usize, usize, usize), SplitModel>,
-) -> (u64, u64, u64, u64, swarmllm_types::BlockDrafterState) {
+) -> (u64, u64, u64, u64, swarmllm_types::BlockDrafterState, u64) {
+    let lent = guess_copy_on_the_card(models);
     let guessers = models
         .values()
         .map(SplitModel::guessers_card_bytes)
-        .fold(0, u64::saturating_add);
+        .fold(0, u64::saturating_add)
+        .saturating_add(lent);
     let machine = models
         .values()
         .map(SplitModel::guessers_machine_bytes)
@@ -1084,7 +1087,18 @@ fn card_beside(
         machine,
         sibling_room,
         first_range_block_drafter(models),
+        lent,
     )
+}
+
+/// What a guess head's copy holds of the card (#481 (3c)): one for every range
+/// held here, let go before another loads (`ensure_model_loaded`).
+fn guess_copy_on_the_card(models: &HashMap<(usize, usize, usize, usize), SplitModel>) -> u64 {
+    models
+        .values()
+        .map(|m| m.guess_copy_lent_in(KvHome::Card))
+        .max()
+        .unwrap_or(0)
 }
 
 /// Whether a block drafter sits beside a single-rank range this worker holds
@@ -1567,6 +1581,20 @@ fn drop_views_of(
     held: (usize, usize),
 ) {
     models.retain(|_, m| m.viewed_from() != Some(held));
+}
+
+/// With the range that guesses unloaded, the copy of its guess head on the card
+/// (#481 (3c), one for every range held here) serves nobody: let go, so the
+/// ranges that stay have its room. A range that guesses loaded later makes its
+/// own.
+fn let_go_of_a_copy_nobody_guesses_from(
+    models: &HashMap<(usize, usize, usize, usize), SplitModel>,
+) {
+    if !models.values().any(|m| m.guess_head_device().is_some()) {
+        if let Some(held) = models.values().next() {
+            held.guess_copy_cell().set_aside();
+        }
+    }
 }
 
 /// `message` with what the card held when the step ran out of its memory
@@ -2413,6 +2441,14 @@ fn ensure_model_loaded(
         total_layers,
     );
 
+    // The guess head's copy on the card is one for every range held here
+    // (`CardCopyCell`, #481 (3c)), and steps aside while this load reads what
+    // the card has free.
+    let guess_copy = models.values().next().map(SplitModel::guess_copy_cell);
+    if let Some(cell) = &guess_copy {
+        cell.set_aside();
+    }
+
     // Sampled before the load so the delta is attributable to it.
     let vram_before_mb = current_vram_used_mb();
     // A measure left by an earlier load is not this one's (`load_rate_sample`).
@@ -2432,6 +2468,9 @@ fn ensure_model_loaded(
 
     // The load itself, before anything attaches a second model to it.
     let loaded_in = load_started.elapsed();
+    if let Some(cell) = guess_copy {
+        model.share_the_guess_copy(cell);
+    }
     // Apply TP weight splitting if this is a TP variant (tp_size > 1)
     if tp_size > 1 {
         model.pre_split_for_tp(tp_rank, tp_size)?;
@@ -2441,6 +2480,10 @@ fn ensure_model_loaded(
         model.attach_block_drafter(&model_dir);
     }
     give_back_what_the_load_freed(model.device());
+    // Weighed again beside the new range, for the one here that guesses.
+    for held in models.values() {
+        held.copy_the_guess_head_to_its_card(kv_store);
+    }
 
     // Report what this load ACTUALLY cost on the GPU, not what we guessed.
     //
@@ -6923,6 +6966,9 @@ impl MtpGuesses {
         req_id_str: &str,
     ) -> Option<Self> {
         let mut head = Self::reading(model.split_head_reads_layer()?, kv_store, req_id_str);
+        // A copy on the card given back to an earlier conversation, where
+        // there is room for one again (#481 (3c)).
+        model.copy_the_guess_head_to_its_card(kv_store);
         head.ahead = ahead_on();
         Some(head)
     }
@@ -7074,7 +7120,10 @@ impl MtpGuesses {
         // to be read in and the guesses — where the head is on the card too.
         let step = crate::inference::pace::Step::begin(crate::inference::pace::CardStep::of(
             self.tokens.len() + 1 + gamma,
-            model.runs_entirely_on_card() && !model.guess_head_in_system_memory(),
+            model.runs_entirely_on_card()
+                && (!model.guess_head_in_system_memory()
+                    || (model.guess_head_runs_on_a_card()
+                        && self.words.as_ref().is_some_and(|w| !w.whole))),
         ));
         let out = self.guesses_unpaced(model, next_token, index_pos, gamma, coupled);
         step.end(
@@ -7083,7 +7132,58 @@ impl MtpGuesses {
             },
             || false,
         );
-        out
+        out.map_err(|e| Self::unless_lent_room_ran_out(model, e))
+    }
+
+    /// `e`, or — where it is the card running out of memory while the head's
+    /// copy is held there (#481 (3c)) — the copy given back and an error that
+    /// stops this reply's guesses alone. The copy and the cache it writes are
+    /// lent room: a guess that finds none is no broken card, and sent as one it
+    /// had the daemon end the worker and hold the model on the processor
+    /// (`worker_error_is_fatal`, `CpuPins`).
+    fn unless_lent_room_ran_out(
+        model: &crate::inference::split::SplitModel,
+        e: SwarmError,
+    ) -> SwarmError {
+        use crate::inference::worker_ipc::{permanent_gpu_failure, PermanentGpuFailure};
+        if permanent_gpu_failure(&e.to_string()) != Some(PermanentGpuFailure::OutOfMemory)
+            || model.give_back_the_guess_copy().is_none()
+        {
+            return e;
+        }
+        tracing::info!(
+            error = %e,
+            "guess head: its copy on the card had no room to guess in; given back, and this \
+             reply goes on without the head's guesses"
+        );
+        SwarmError::Inference("the guess head's copy on the card found no room to guess in".into())
+    }
+
+    /// Start the head's cache again where its next forward runs on another
+    /// device than wrote it: the head's copy on the card gave its room to a
+    /// conversation (`SplitModel::give_back_the_guess_copy`), and it
+    /// guesses on from the machine's memory. It reads what follows; a head
+    /// that starts mid-reply attends as one that read from there (`MtpCache`).
+    /// A chain not yet rebuilt from the waiting rows had its own in that cache.
+    /// The rows waiting go where it runs now: a round's are joined into one.
+    fn follow_the_head(
+        &mut self,
+        model: &crate::inference::split::SplitModel,
+    ) -> Result<(), SwarmError> {
+        let Some(device) = model.guess_head_device() else {
+            return Ok(());
+        };
+        for rows in self.hidden.iter_mut().chain(self.last_h.as_mut()) {
+            if !rows.device().same_device(&device) {
+                *rows = rows.to_device(&device).map_err(SwarmError::internal)?;
+            }
+        }
+        if self.cache.len() > 0 && self.cache.on_card() != model.guess_head_runs_on_a_card() {
+            self.cache = Default::default();
+            self.real_len = 0;
+            self.chain = self.chain.take().filter(|c| c.rebase);
+        }
+        Ok(())
     }
 
     fn guesses_unpaced(
@@ -7103,6 +7203,7 @@ impl MtpGuesses {
         // A fresh draft replaces any chain kept past the last check, whose
         // rows go before the waiting ones are read in.
         self.chain = None;
+        self.follow_the_head(model)?;
         self.cache.truncate(self.real_len);
         let started = std::time::Instant::now();
         let before = self
@@ -7225,6 +7326,7 @@ impl MtpGuesses {
         model: &crate::inference::split::SplitModel,
         keep_going: &dyn Fn() -> bool,
     ) -> Result<u64, SwarmError> {
+        self.follow_the_head(model)?;
         let Self {
             chain,
             cache,
@@ -7893,6 +7995,7 @@ impl SplitBlockDrafts {
                 kv_reserve = h.g.kv_reserve,
                 served_ahead = h.g.served_ahead,
                 steps_ahead = h.g.steps_ahead,
+                on_card = h.g.cache.on_card(),
                 reads_hot_rows = g.words.as_ref().is_some_and(|w| !w.whole),
                 stopped = h.g.stopped.as_deref().unwrap_or(""),
                 "DIAG: split guess head complete"
@@ -7952,7 +8055,9 @@ impl SplitBlockDrafts {
             g.words = h.g.words.take();
             match ran {
                 Ok(steps) => any |= steps > 0,
-                Err(e) => h.g.stop(e.to_string()),
+                Err(e) => {
+                    h.g.stop(MtpGuesses::unless_lent_room_ran_out(model, e).to_string())
+                }
             }
         }
         any
@@ -8242,7 +8347,7 @@ async fn handle_block_draft(
                 h.tokens.extend_from_slice(&d.words);
             }
             if let Err(e) = h.take_rows(model, &d.rows, payload, upto) {
-                h.g.stop(e.to_string());
+                h.g.stop(MtpGuesses::unless_lent_room_ran_out(model, e).to_string());
             }
         }
         let block_active = g.block.as_ref().is_some_and(BlockGuesses::active);
@@ -11511,7 +11616,7 @@ fn room_beside_live(
     // Against the card as it stands, not the budget predicted at load: a
     // snapshot is a device allocation the size of the prompt, taken on a card
     // that may hold tenants the load-time figure never saw.
-    let (Some(budget), growth) = model.kv_budget_now(home, allocated, cached) else {
+    let (Some(mut budget), growth) = model.kv_budget_now(home, allocated, cached) else {
         return unbounded;
     };
     if growth.per_position() == 0 {
@@ -11526,13 +11631,27 @@ fn room_beside_live(
         growth.bytes_between(prompt_tokens, prompt_tokens + reply.reserve_positions()),
     );
     let staying = cached.saturating_sub(letting_go);
-    let plan = crate::inference::split::kv_budget::plan_snapshot(
-        budget,
-        live,
-        staying,
-        growth,
-        prompt_tokens,
-    );
+    let plan_in = |budget: u64| {
+        crate::inference::split::kv_budget::plan_snapshot(
+            budget,
+            live,
+            staying,
+            growth,
+            prompt_tokens,
+        )
+    };
+    let mut plan = plan_in(budget);
+    // A save cut short although every older saved prompt goes for it takes the
+    // room a guess head's copy on the card lends (#481 (3c)). One that only
+    // turns the oldest over leaves the copy: a full cache does that at the end
+    // of every reply, and a copy given back so could not return while the
+    // saved prompts filled its room (review 2026-12-22).
+    if plan.positions < prompt_tokens {
+        if let Some(given_back) = model.give_back_the_guess_copy() {
+            budget = budget.saturating_add(given_back);
+            plan = plan_in(budget);
+        }
+    }
     if plan.positions < prompt_tokens {
         tracing::info!(
             prompt_tokens,
@@ -12038,13 +12157,20 @@ fn admit_prompt_in(
         }
     }
     let growth = growth.widened_to(forward_width);
-    let Some(budget) = budget else {
+    let Some(mut budget) = budget else {
         return Ok(Room::Unbudgeted);
     };
     if growth.per_position() == 0 {
         return Ok(Room::Unbudgeted);
     }
-    let load_time_budget = load_time_budget.unwrap_or(budget);
+    let mut load_time_budget = load_time_budget.unwrap_or(budget);
+    // What a guess head's copy on the card holds of it: one copy, whatever
+    // ranges of this worker the prompt crosses (#481 (3c)).
+    let copy = ranges
+        .iter()
+        .map(|(m, _)| m.guess_copy_lent_in(home))
+        .max()
+        .unwrap_or(0);
     let mb = |b: u64| b / (1024 * 1024);
     use crate::inference::split::kv_budget::{admit_prompt, PromptAdmission};
     // What the prompt's caches will hold — a sliding window's no more than its
@@ -12062,8 +12188,9 @@ fn admit_prompt_in(
             // sibling drafter lends, which this node's own admission takes
             // back for the pass (#541 (c), `admit_this_prompt`).
             // The lent room is not in `live` (the sibling's charge came off
-            // the budget), so it is given back to the budget.
-            let lent = lent_once(ranges.iter().map(|(m, _)| *m), home);
+            // the budget), so it is given back to the budget. A guess head's
+            // copy on the card is lent the same way (#481 (3c)).
+            let lent = lent_once(ranges.iter().map(|(m, _)| *m), home).saturating_add(copy);
             let would_free = kv_store.finished_conversations_bytes_in(home, idle, request_id);
             if would_free > 0 || lent > 0 {
                 live = live.saturating_sub(would_free);
@@ -12077,6 +12204,20 @@ fn admit_prompt_in(
                 .saturating_add(kv_store.outstanding_admission_bytes(home))
                 .saturating_sub(replaced);
             verdict = admit_prompt(budget, live, cached, claim);
+        }
+        // Then the room a guess head's copy on the card lends (#481 (3c)):
+        // before a saved prompt goes for this one, and only where this prompt
+        // then fits — one too long even so is refused by the whole room, and
+        // leaves the copy to the next reply.
+        if admitting.writes() && copy > 0 && !matches!(verdict, PromptAdmission::Fits) {
+            budget = budget.saturating_add(copy);
+            load_time_budget = load_time_budget.saturating_add(copy);
+            verdict = admit_prompt(budget, live, cached, claim);
+            if !matches!(verdict, PromptAdmission::Refuse { .. }) {
+                if let Some((model, _)) = ranges.first() {
+                    model.give_back_the_guess_copy();
+                }
+            }
         }
     }
     // What this prompt is promised here, recorded by the caller once every
@@ -16388,6 +16529,7 @@ async fn handle_daemon_msg(
         } => {
             models.retain(|&(ls, le, _, _), _| !(ls == layer_start && le == layer_end));
             drop_views_of(models, (layer_start, layer_end));
+            let_go_of_a_copy_nobody_guesses_from(models);
             tracing::info!(layer_start, layer_end, "model-worker: unloaded shard range");
         }
         DaemonMsg::PlaceRange {
@@ -16408,9 +16550,11 @@ async fn handle_daemon_msg(
             // Before anything loads: the spawn of a card/processor split sizes
             // it by what the load will read (#365). And before a growth: what
             // this worker's pool holds freed is room the range loads into
-            // (#481 (5)).
+            // (#481 (5)), and so is what a guess head's copy holds, let go
+            // before the range is read ((3c)).
             let free_bytes = crate::inference::split::card_free_for_a_load();
-            let reusable_bytes = crate::inference::split::card_pool_reusable_for_a_load();
+            let reusable_bytes = crate::inference::split::card_pool_reusable_for_a_load()
+                .map(|pool| pool.saturating_add(guess_copy_on_the_card(models)));
             tracing::info!(
                 free_mb = free_bytes.map(|b| b / (1024 * 1024)),
                 reusable_mb = reusable_bytes.map(|b| b / (1024 * 1024)),
@@ -17969,8 +18113,9 @@ mod local_speculation_tests {
         model.attach_block_drafter(&dir);
         let hot = model.mtp_hot_rows();
         eprintln!(
-            "split guess head kept: {}, hot rows {hot:?}",
-            model.split_head_reads_layer().is_some()
+            "split guess head kept: {}, hot rows {hot:?}, its copy on the card {} MB",
+            model.split_head_reads_layer().is_some(),
+            model.guess_copy_lent_in(model.kv_home()) >> 20
         );
         let over = if hot.is_some() {
             GuessOver::HotAnd(None)
@@ -20464,6 +20609,235 @@ mod up_front_admission_tests {
             model.sibling_drafter_id().is_some(),
             "a hopeless prompt keeps it"
         );
+    }
+
+    /// **A prompt that needs the room a guess head's copy on the card holds gets
+    /// it, and the reply's guesses go on from the head itself** (#481 (3c)): the
+    /// admission takes the copy back, and a reply that had been guessing from it
+    /// reads its rows in again where the head is, instead of failing on a cache
+    /// another device wrote. Controls: a prompt that fits beside the copy keeps
+    /// it; one too long even without it is refused and keeps it too.
+    #[test]
+    fn a_prompt_takes_back_a_guess_heads_copy_and_the_guesses_go_on() {
+        use crate::inference::split::tests::guess_head_copy::{
+            first_segment_that_guesses, trunk_rows,
+        };
+        let per_position = 1000;
+        let copy = {
+            let model = first_segment_that_guesses(per_position, 0);
+            model.put_a_guess_head_copy_on(&Device::Cpu).unwrap();
+            model.guess_copy_lent_in(model.kv_home())
+        };
+        let positions = |prompt: usize| {
+            per_position
+                * crate::inference::layers::kv_cache_reservation(prompt + REPLY_RESERVE_POSITIONS)
+                    as u64
+        };
+        let (short, long) = (1000, 5000);
+        // Room for the long prompt, but not beside the copy.
+        let budget = positions(long) + copy / 2;
+        assert!(positions(short) + copy <= budget, "fixture");
+        let mut model = first_segment_that_guesses(per_position, budget);
+        model.put_a_guess_head_copy_on(&Device::Cpu).unwrap();
+        let admit = |model: &mut SplitModel, prompt: usize| {
+            let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+            let pc = PrefixCache::new(true, 8, 0, 4, 8192, 0);
+            admit_this_prompt(model, &kv, &pc, "r", prompt, REPLY_RESERVE_POSITIONS, 0).is_ok()
+        };
+        assert!(admit(&mut model, short));
+        assert!(!admit(&mut model, 8000), "too long whatever is given back");
+        let lent = |model: &SplitModel| model.guess_copy_lent_in(model.kv_home());
+        assert_eq!(lent(&model), copy, "both leave it");
+
+        // A reply under way, guessing from the copy.
+        let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+        let mut g = MtpGuesses::for_split(&model, &kv, "reply").expect("a split's guess head");
+        let layer = model.split_head_reads_layer().unwrap();
+        let prompt = [1u32, 2, 3, 4];
+        g.take_the_prompt(&model, &prompt, &trunk_rows(4), 0)
+            .unwrap();
+        let guessed = g.guesses(&model, 5, 4, 3, None).unwrap();
+        assert_eq!(guessed.len(), 3);
+        assert!(g.cache.on_card(), "from the copy");
+
+        assert!(admit(&mut model, long), "admitted in the copy's room");
+        assert_eq!(lent(&model), 0, "given back");
+        let caught: HashMap<usize, Tensor> = [(layer, trunk_rows(2))].into();
+        g.take_the_round(&model, 4, &[5, guessed[0]], Some(&caught))
+            .unwrap();
+        let guessed = g.guesses(&model, 6, 6, 3, None).unwrap();
+        assert_eq!(guessed.len(), 3, "the reply goes on guessing");
+        assert!(!g.cache.on_card(), "from the head itself");
+    }
+
+    /// **A guess the card had no room for stops that reply's guesses, and
+    /// nothing else** (#481 (3c)): the copy gives its room back and the error is
+    /// no broken card, or the daemon would end the worker and hold the model on
+    /// the processor. Controls: with no copy held a card out of memory keeps
+    /// its error, and any other failure leaves the copy.
+    #[test]
+    fn a_guess_without_room_on_the_card_ends_no_worker() {
+        use crate::inference::split::tests::guess_head_copy::first_segment_that_guesses;
+        use crate::inference::worker_ipc::worker_error_is_fatal;
+        let model = first_segment_that_guesses(1, 1 << 30);
+        model.put_a_guess_head_copy_on(&Device::Cpu).unwrap();
+        let home = model.kv_home();
+        let said = |text: &str| {
+            MtpGuesses::unless_lent_room_ran_out(&model, SwarmError::Inference(text.into()))
+                .to_string()
+        };
+        let other = said("shape mismatch");
+        assert!(other.contains("shape mismatch"));
+        assert!(model.guess_copy_lent_in(home) > 0, "it stays");
+        let ran_out = "DriverError(CUDA_ERROR_OUT_OF_MEMORY, \"out of memory\")";
+        let stopped = said(ran_out);
+        assert!(!worker_error_is_fatal(&stopped), "{stopped}");
+        assert_eq!(model.guess_copy_lent_in(home), 0, "given back");
+        assert!(worker_error_is_fatal(&said(ran_out)), "control: no copy");
+    }
+
+    /// **A guess head's copy on the card goes before a saved prompt does**
+    /// (#481 (3c)): a prompt that fits beside the saved prompts once the copy is
+    /// gone takes the copy's room and leaves them; a peer's question counts the
+    /// room and gives nothing back. Control: with no copy held, the same room
+    /// short evicts a saved prompt.
+    #[test]
+    fn a_guess_heads_copy_gives_way_before_a_saved_prompt() {
+        use crate::inference::split::tests::guess_head_copy::first_segment_that_guesses;
+        let (per_position, prompt) = (1000, 100);
+        let claim = per_position
+            * crate::inference::layers::kv_cache_reservation(prompt + REPLY_RESERVE_POSITIONS)
+                as u64;
+        let room = |saved: u64, copy: u64| claim + saved + copy / 2;
+        // Admitted, the copy still held, the saved prompts all left.
+        let admit = |with_copy: bool, with_saved: bool, admitting: Admitting| {
+            let copy = {
+                let model = first_segment_that_guesses(per_position, 0);
+                model.put_a_guess_head_copy_on(&Device::Cpu).unwrap();
+                model.guess_copy_lent_in(model.kv_home())
+            };
+            let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+            let pc = PrefixCache::new(true, 8, 0, 4, 8192, 0);
+            let saved = if with_saved {
+                saved_prompt(&kv, &pc, 128) as u64
+            } else {
+                0
+            };
+            assert!(
+                saved > copy || !with_saved,
+                "fixture: a saved prompt covers the shortfall"
+            );
+            // Half a copy short beside the copy; as short with none held.
+            let budget = room(saved, copy) - if with_copy { 0 } else { copy };
+            let model = first_segment_that_guesses(per_position, budget);
+            let home = model.kv_home();
+            if with_copy {
+                model.put_a_guess_head_copy_on(&Device::Cpu).unwrap();
+            }
+            let width = (model.layer_end - model.layer_start) as u32;
+            let admitted = admit_prompt_over(
+                &[(&model, width)],
+                KvGrowth::default(),
+                &kv,
+                &pc,
+                "r",
+                prompt,
+                REPLY_RESERVE_POSITIONS,
+                0,
+                admitting,
+            )
+            .is_ok();
+            let left = pc.bytes_in(SnapshotHome::BesideLive) as u64;
+            (admitted, model.guess_copy_lent_in(home) > 0, left == saved)
+        };
+        assert_eq!(
+            admit(true, true, Admitting::Record),
+            (true, false, true),
+            "the copy went, the saved prompt stayed"
+        );
+        assert_eq!(
+            admit(true, true, Admitting::OnlyWeigh),
+            (true, true, true),
+            "a question: nothing given back"
+        );
+        assert_eq!(
+            admit(true, false, Admitting::OnlyWeigh),
+            (true, true, true),
+            "a question only the copy's room answers: it would fit"
+        );
+        assert_eq!(
+            admit(false, false, Admitting::OnlyWeigh),
+            (false, false, true),
+            "control: with no copy lending it, it would not"
+        );
+        assert_eq!(
+            admit(false, true, Admitting::Record),
+            (true, false, false),
+            "control: no copy to give, the saved prompt goes"
+        );
+    }
+
+    /// A save that only turns the oldest saved prompt over leaves a guess
+    /// head's copy on the card; one that would be cut short with every saved
+    /// prompt gone takes its room (#481 (3c)).
+    #[test]
+    fn a_save_takes_a_guess_heads_copy_only_where_it_would_be_cut_short() {
+        use crate::inference::split::tests::guess_head_copy::first_segment_that_guesses;
+        let (per_position, prompt) = (1000, 100);
+        let needed = KvGrowth::flat(per_position).bytes_for(prompt);
+        // What the save may hold, whether a saved prompt goes for it, and
+        // whether the copy stays.
+        let save = |with_saved: bool, beside: &dyn Fn(u64, u64) -> u64| {
+            let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+            let pc = PrefixCache::new(true, 8, 0, 4, 8192, 0);
+            let saved = if with_saved {
+                saved_prompt(&kv, &pc, 128) as u64
+            } else {
+                0
+            };
+            let mut model = first_segment_that_guesses(per_position, 0);
+            model.put_a_guess_head_copy_on(&Device::Cpu).unwrap();
+            let home = model.kv_home();
+            let copy = model.guess_copy_lent_in(home);
+            model.a_card_of(beside(saved, copy) + copy);
+            let room = room_beside_live(&model, &kv, &pc, prompt, ReplyAhead::Done, 0);
+            let stays = model.guess_copy_lent_in(home) > 0;
+            (room.max_positions, room.evict_bytes > 0, stays)
+        };
+        assert_eq!(
+            save(true, &|saved, _| saved + needed / 2),
+            (prompt, true, true),
+            "half its room is the oldest saved prompt's: turned over, the copy stays"
+        );
+        assert_eq!(
+            save(false, &|_, copy| needed - copy / 2),
+            (prompt, false, false),
+            "no saved prompt left to go: the copy's room, or a shorter save"
+        );
+    }
+
+    /// The range that guesses unloaded, its head's copy goes with it; while it
+    /// stays, another range's unload leaves the copy.
+    #[test]
+    fn a_guess_heads_copy_goes_with_the_range_that_guesses() {
+        use crate::inference::split::tests::guess_head_copy::first_segment_that_guesses;
+        let mut models = HashMap::new();
+        let guesses = first_segment_that_guesses(1, 1 << 30);
+        let mut beside = first_segment_that_guesses(1, 1 << 30);
+        beside.guesses_nothing();
+        beside.share_the_guess_copy(guesses.guess_copy_cell());
+        guesses.put_a_guess_head_copy_on(&Device::Cpu).unwrap();
+        let home = guesses.kv_home();
+        models.insert((0, 2, 0, 1), guesses);
+        models.insert((2, 4, 0, 1), beside);
+        let_go_of_a_copy_nobody_guesses_from(&models);
+        assert!(
+            models[&(2, 4, 0, 1)].guess_copy_lent_in(home) > 0,
+            "it guesses"
+        );
+        models.remove(&(0, 2, 0, 1));
+        let_go_of_a_copy_nobody_guesses_from(&models);
+        assert_eq!(models[&(2, 4, 0, 1)].guess_copy_lent_in(home), 0);
     }
 
     /// **Up front, a holder's lent room is given back; a peer's question

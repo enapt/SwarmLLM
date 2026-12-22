@@ -6,6 +6,7 @@
 //!   model_arch, MLP activations, and decode/prefill bench timings
 //! - `gqa` — GQA attention behavior (Llama 3 / MQA / Qwen 2 ratios) plus KV cache shapes
 //! - `gemma2` — Gemma-2 specific behavior (gelu, attn softcap) and real-GGUF cross-checks
+//! - `guess_head_copy` — a split's guess head lending its guesses a copy on the card
 //! - `moe_mla` — MoE / shared-expert / MLA / DeepSeek mixed-layer + meta parsing
 //! - `llama4_glm4` — Llama 4 + GLM4 specifics: partial RoPE, NoPE skip, iRoPE, MoE
 //! - `per_layer_and_shared_kv` — Gemma 4 E2B/E4B: shared-KV layers, per-layer inputs
@@ -18,6 +19,7 @@ mod draft_trees;
 mod drafting;
 pub(crate) mod gemma2;
 mod gqa;
+pub(crate) mod guess_head_copy;
 mod image_spans;
 mod kv_refresh;
 mod llama4_glm4;

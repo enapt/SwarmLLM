@@ -2704,6 +2704,15 @@ impl KvCacheStore {
         })
     }
 
+    /// Would `claim` more bytes in `home` pass `budget_bytes`, live caches and
+    /// saved prompts counted — so that [`Self::claim_room`] would have to free
+    /// something first?
+    pub(crate) fn short_of_room(&self, home: KvHome, budget_bytes: u64, claim: u64) -> bool {
+        let occ = self.occupancy();
+        let in_use = occ.allocated_in(home).saturating_add(occ.external_in(home));
+        super::kv_budget::claim_exceeds_headroom(budget_bytes, in_use, claim)
+    }
+
     /// Let every saved prompt kept beside the live caches go — the worker's
     /// evictor asked for all of it — and return the bytes freed; 0 where none
     /// is kept here or no evictor is installed. For a forward the card ran out

@@ -193,6 +193,10 @@ pub struct SplitModel {
     /// was built, where it is a view of it (`split::view`, #449); `None` for an
     /// instance that loaded its own.
     pub(super) viewed_from: Option<super::view::ViewOf>,
+    /// The guess head's copy on the card, one for every range and run of this
+    /// model the process holds (`mtp::CardCopyCell`, #481 (3c)) — with a guess
+    /// head or without: each one's room is short of it while it is held.
+    pub(super) guess_copy: super::mtp::CardCopyCell,
     /// Gemma 2 final logit soft-capping value (e.g. 30.0).
     pub(super) final_logit_softcap: Option<f32>,
     /// What the head adds to every row of logits so the tokens the model file
@@ -504,7 +508,9 @@ impl SplitModel {
     /// it after a load (`WorkerMsg::CardBeside`) and its charge follows (#481
     /// (5)): Qwen3.8-27B's first range kept a 994 MB head on an 8 GB card that
     /// its 4,732 MB charge never counted (2026-11-19). 0 on the processor and
-    /// for a view, whose guessers are the loaded instance's (`view_of`).
+    /// for a view, whose guessers are the loaded instance's (`view_of`). A guess
+    /// head's copy on the card is the process's, not a range's: the worker adds
+    /// it once (`model_worker::card_beside`).
     pub(crate) fn guessers_card_bytes(&self) -> u64 {
         if self.viewed_from().is_some() {
             return 0;
@@ -1329,6 +1335,10 @@ impl SplitModel {
         } else {
             (None, KvGrowth::default())
         };
+        // Less what a guess head's copy on the card holds NOW: lent room, here
+        // again the moment it is given back (#481 (3c)).
+        let lent = self.guess_copy_lent_in(home);
+        let budget = budget.map(|b| b.saturating_sub(lent));
         if growth.has_window() {
             (budget, growth.widened_to(self.widest_prompt_forward()))
         } else {

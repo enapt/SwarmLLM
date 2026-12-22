@@ -4122,6 +4122,7 @@ impl SplitModel {
             kv_model_key: format!("{layer_start}-{layer_end}-{block_count}"),
             kv_layout: Some(std::sync::Arc::new(kv_layout)),
             viewed_from: None,
+            guess_copy: Default::default(),
             final_logit_softcap,
             suppressed_logits,
             batch_calls: 0,

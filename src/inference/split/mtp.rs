@@ -22,6 +22,8 @@
 //! away, and the first draft step rides on the same forward.
 
 use std::borrow::Cow;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use candle_core::quantized::{QStorage, QTensor};
 use candle_core::{DType, Device, IndexOp, Tensor, D};
@@ -29,7 +31,7 @@ use candle_nn::Module;
 
 use super::kv_cache::LayerKv;
 use super::model::SplitModel;
-use super::{FfnVariant, QMatMul, Qwen35AttnWeights};
+use super::{FfnVariant, Mlp, QMatMul, Qwen35AttnWeights};
 use crate::error::SwarmError;
 use crate::inference::residual_norm::{Residual, RmsNorm};
 
@@ -154,6 +156,207 @@ pub(crate) struct MtpHead {
     pub(super) device: Device,
 }
 
+/// A guess head's block and hot rows on the card, beside the head itself in
+/// the machine's memory (#481 (3c)): what a guess READS — 227 MB of block and
+/// 131 MB of rows for Qwen3.8-27B, where the whole head its replies may still
+/// need is another 994 MB.
+///
+/// Why: a split's guesses ran at the machine's memory speed, 11.6 ms each, six
+/// or seven a round beside a card idle while the check was abroad. On the real
+/// link (2026-12-22, this laptop's [0,21) and Australia's [21,64)) a code
+/// round took 373 ms with 108 of them here, and 278 with 23 here where an
+/// earlier reply's words were guessed instead of the head's.
+///
+/// The room is LENT, never kept from a conversation: the budget reads less by
+/// what the copy holds now ([`SplitModel::kv_budget`]), and a prompt, a growing
+/// reply or a step the card has no room for takes it back
+/// ([`SplitModel::give_back_the_guess_copy`]) — after conversations that are
+/// over, before any saved prompt goes — as does a save that would be cut short
+/// without it, and the head in the machine's memory goes on guessing. Not
+/// counted: the block's own cache of the reply, up to 64 MB, which goes with it
+/// at the reply's next guess; a guess the card then has no room for gives the
+/// copy back and ends that reply's guesses alone
+/// (`model_worker::MtpGuesses::unless_lent_room_ran_out`). A prompt's pieces are
+/// sized beside the copy: it is made only where a whole planned conversation
+/// still fits, and a longer piece saves less than ten minutes without it cost. Prior art: Nightjar (arXiv 2512.22420) moves a draft model
+/// to the processor when conversations run short of card and back when they no
+/// longer do; llama.cpp places one on devices of its own
+/// (`--spec-draft-device`); a small sibling lends its room the same way
+/// (#541 (c)).
+pub(crate) struct CardCopy {
+    head: MtpHead,
+    bytes: u64,
+    /// The memory it takes the room of: its model's main device's.
+    home: super::KvHome,
+}
+
+/// The one place a guess head's [`CardCopy`] is held, shared by every range and
+/// run of the model this process holds ([`SplitModel::share_the_guess_copy`],
+/// `view_of`): given back once, it is gone for them all, and each one's budget
+/// reads the room again. A run without the head must see it too — it could
+/// neither ask for that room nor know it was taken.
+#[derive(Clone, Default)]
+pub(crate) struct CardCopyCell(Arc<Mutex<CardCopySlot>>);
+
+#[derive(Default)]
+struct CardCopySlot {
+    held: Option<Arc<CardCopy>>,
+    /// When room was last asked for a copy and there was none, or a copy's was
+    /// taken back: none is weighed again for [`WEIGHED_AGAIN_AFTER`].
+    no_room_at: Option<Instant>,
+}
+
+/// How long a guess head goes without its copy on the card before a reply's
+/// start weighs one again: the copy costs a few hundred megabytes over the bus,
+/// and a conversation that needed the room usually goes on needing it.
+const WEIGHED_AGAIN_AFTER: Duration = Duration::from_secs(600);
+
+impl CardCopyCell {
+    fn slot(&self) -> std::sync::MutexGuard<'_, CardCopySlot> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn held(&self) -> Option<Arc<CardCopy>> {
+        self.slot().held.clone()
+    }
+
+    fn bytes_in(&self, home: super::KvHome) -> u64 {
+        self.slot()
+            .held
+            .as_ref()
+            .filter(|copy| copy.home == home)
+            .map_or(0, |copy| copy.bytes)
+    }
+
+    /// Let the copy go while another range of the model loads, whose loader
+    /// reads what the card has free; weighed again right after.
+    pub(crate) fn set_aside(&self) {
+        self.slot().held = None;
+    }
+
+    fn put(&self, copy: CardCopy) {
+        *self.slot() = CardCopySlot {
+            held: Some(Arc::new(copy)),
+            no_room_at: None,
+        };
+    }
+
+    fn give_back(&self) -> Option<u64> {
+        let mut slot = self.slot();
+        let copy = slot.held.take()?;
+        slot.no_room_at = Some(Instant::now());
+        Some(copy.bytes)
+    }
+
+    /// Is a copy worth weighing now — none held, and none refused lately?
+    fn may_be_weighed(&self) -> bool {
+        let slot = self.slot();
+        slot.held.is_none()
+            && slot
+                .no_room_at
+                .is_none_or(|at| at.elapsed() >= WEIGHED_AGAIN_AFTER)
+    }
+
+    fn note_no_room(&self) {
+        self.slot().no_room_at = Some(Instant::now());
+    }
+}
+
+/// `SWARMLLM_GUESS_HEAD_CARD_COPY=0`: a guess head in the machine's memory
+/// guesses there whatever room its card has, as before #481 (3c) — for A/B
+/// inside one binary.
+fn card_copy_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_GUESS_HEAD_CARD_COPY").as_deref() != Ok("0"))
+}
+
+impl MtpHead {
+    /// The weights a [`CardCopy`] holds beside the small norms: the block's
+    /// projections and the hot rows. `None` where there is nothing to copy — a
+    /// mixture-of-experts block (its experts are most of it, and stay in the
+    /// machine's memory), or a head that reads every word.
+    fn copied_weights(&self) -> Option<[&QMatMul; 8]> {
+        let FfnVariant::Dense(ffn) = &self.ffn else {
+            return None;
+        };
+        Some([
+            &self.eh_proj,
+            &self.attn.wq_gate,
+            &self.attn.wk,
+            &self.attn.wv,
+            &self.attn.wo,
+            &ffn.ffn_down,
+            &ffn.ffn_up,
+            self.hot.as_ref()?,
+        ])
+    }
+
+    /// What a [`CardCopy`] of this head would take, off its weights' sizes.
+    fn card_copy_bytes(&self) -> Option<u64> {
+        let gate = match &self.ffn {
+            FfnVariant::Dense(ffn) => ffn.ffn_gate.as_ref(),
+            FfnVariant::MoE(_) => None,
+        };
+        Some(
+            self.copied_weights()?
+                .into_iter()
+                .chain(gate)
+                .map(QMatMul::weight_bytes)
+                .fold(0, u64::saturating_add),
+        )
+    }
+
+    /// This head's block and hot rows on `device`.
+    fn copied_to(&self, device: &Device, home: super::KvHome) -> candle_core::Result<CardCopy> {
+        let (FfnVariant::Dense(ffn), Some(_)) = (&self.ffn, self.copied_weights()) else {
+            candle_core::bail!("a guess head with nothing to copy");
+        };
+        let mut bytes = 0u64;
+        let mut copy = |w: &QMatMul| {
+            w.copy_on(device).map(|(w, takes)| {
+                bytes = bytes.saturating_add(takes);
+                w
+            })
+        };
+        let head = MtpHead {
+            eh_proj: copy(&self.eh_proj)?,
+            enorm: self.enorm.on_device(device)?,
+            hnorm: self.hnorm.on_device(device)?,
+            head_norm: self.head_norm.on_device(device)?,
+            attn: Qwen35AttnWeights {
+                wq_gate: copy(&self.attn.wq_gate)?,
+                wk: copy(&self.attn.wk)?,
+                wv: copy(&self.attn.wv)?,
+                wo: copy(&self.attn.wo)?,
+                q_norm: self.attn.q_norm.on_device(device)?,
+                k_norm: self.attn.k_norm.on_device(device)?,
+                n_head: self.attn.n_head,
+                n_kv_head: self.attn.n_kv_head,
+                head_dim: self.attn.head_dim,
+                cos: self.attn.cos.to_device(device)?,
+                sin: self.attn.sin.to_device(device)?,
+                rope_dim: self.attn.rope_dim,
+            },
+            ffn: FfnVariant::Dense(Mlp {
+                ffn_gate: ffn.ffn_gate.as_ref().map(&mut copy).transpose()?,
+                ffn_down: copy(&ffn.ffn_down)?,
+                ffn_up: copy(&ffn.ffn_up)?,
+                activation: ffn.activation,
+            }),
+            attention_norm: self.attention_norm.on_device(device)?,
+            post_attention_norm: self.post_attention_norm.on_device(device)?,
+            hot: self.hot.as_ref().map(&mut copy).transpose()?,
+            trunk_norm: self
+                .trunk_norm
+                .as_ref()
+                .map(|n| n.on_device(device))
+                .transpose()?,
+            device: device.clone(),
+        };
+        Ok(CardCopy { head, bytes, home })
+    }
+}
+
 /// One request's cache of the head's attention layer. Its positions count
 /// from the first row it took in — RoPE is relative, so a head that starts
 /// mid-prompt attends exactly as one that started at 0 would over the same
@@ -162,12 +365,19 @@ pub(crate) struct MtpHead {
 pub(crate) struct MtpCache {
     kv: Option<LayerKv>,
     len: usize,
+    /// Its rows were written on a card.
+    on_card: bool,
 }
 
 impl MtpCache {
     /// Rows held — the head's next position.
     pub(crate) fn len(&self) -> usize {
         self.len
+    }
+
+    /// Were its rows written on a card?
+    pub(crate) fn on_card(&self) -> bool {
+        self.on_card
     }
 
     /// Keep the first `len` rows: a draft's own rows go once it is checked.
@@ -605,6 +815,139 @@ fn word_at(i: usize, past: Option<(usize, &[u32])>) -> Result<u32, SwarmError> {
 }
 
 impl SplitModel {
+    /// The guess head's copy on the card, where one is held now and this range
+    /// guesses.
+    fn guess_head_on_the_card(&self) -> Option<Arc<CardCopy>> {
+        self.mtp.as_ref().and_then(|_| self.guess_copy.held())
+    }
+
+    /// The room of `home` the guess head's copy holds now and gives back when a
+    /// conversation needs it ([`Self::give_back_the_guess_copy`]) — off every
+    /// range's conversation budget there while it stands ([`Self::kv_budget`]),
+    /// and counted as free by a peer's question. One copy a process: never
+    /// summed over ranges.
+    pub(crate) fn guess_copy_lent_in(&self, home: super::KvHome) -> u64 {
+        self.guess_copy.bytes_in(home)
+    }
+
+    /// The cell the copy is held in, for another range this process loads
+    /// ([`Self::share_the_guess_copy`]).
+    pub(crate) fn guess_copy_cell(&self) -> CardCopyCell {
+        self.guess_copy.clone()
+    }
+
+    /// Hold the copy where the process's other ranges of this model do.
+    pub(crate) fn share_the_guess_copy(&mut self, cell: CardCopyCell) {
+        self.guess_copy = cell;
+    }
+
+    /// Does the head's next forward run on a card — its copy there, or the
+    /// head itself?
+    pub(crate) fn guess_head_runs_on_a_card(&self) -> bool {
+        self.guess_head_on_the_card().is_some()
+            || self.mtp.as_ref().is_some_and(|h| h.device.is_cuda())
+    }
+
+    /// The device the head's next forward runs on; `None` without a head.
+    pub(crate) fn guess_head_device(&self) -> Option<Device> {
+        let head = self.mtp.as_ref()?;
+        let copy = self.guess_head_on_the_card();
+        Some(copy.map_or_else(|| head.device.clone(), |c| c.head.device.clone()))
+    }
+
+    /// [`Self::copy_the_guess_head_beside`] what `kv` holds in this model's
+    /// memory now — a prompt admitted and not read yet counted with the live
+    /// caches, or the copy would take the room it was promised and give it
+    /// back at that prompt's first claim.
+    pub(crate) fn copy_the_guess_head_to_its_card(&self, kv: &super::KvCacheStore) {
+        let (occ, home) = (kv.occupancy(), self.kv_home());
+        self.copy_the_guess_head_beside(
+            occ.allocated_in(home),
+            kv.outstanding_admission_bytes(home),
+            occ.external_in(home),
+        );
+    }
+
+    /// Copy the block and hot rows of a guess head in the machine's memory
+    /// onto this model's card ([`CardCopy`], #481 (3c)), where the budget as
+    /// the card can honour it NOW still leaves beside them one conversation of
+    /// the planned context, or what conversations and saved prompts hold there
+    /// (`live`, `cached`) or were `promised` where that is more — the rule every guesser on the
+    /// card is held to (`block_drafter::fits_beside_one_conversation`). Asked
+    /// after a load, once the block drafter's place is settled, and at a
+    /// reply's start, where a copy given back is made again
+    /// ([`WEIGHED_AGAIN_AFTER`]). `live` is what is ALLOCATED: the budget adds
+    /// it to what the card has free, and a promise nothing holds yet is in
+    /// that free room already.
+    pub(crate) fn copy_the_guess_head_beside(&self, live: u64, promised: u64, cached: u64) {
+        if !card_copy_on()
+            || !self.guess_copy.may_be_weighed()
+            || !self.guess_head_in_system_memory()
+            || !self.split_head_reads_from_system_memory()
+        {
+            return;
+        }
+        let Some(needs) = self.mtp.as_ref().and_then(MtpHead::card_copy_bytes) else {
+            return;
+        };
+        let (budget, _) = self.kv_budget_now(self.kv_home(), live, cached);
+        let one_conversation = self.kv_growth.bytes_for(self.planned_seq_len());
+        // An unknown budget admits everything a conversation asks; a copy only
+        // spends room that is known.
+        let fits = budget.is_some()
+            && super::block_drafter::fits_beside_one_conversation(
+                budget,
+                needs,
+                one_conversation.max(live.saturating_add(promised).saturating_add(cached)),
+            );
+        let copied = fits.then(|| self.put_a_guess_head_copy_on(&self.device));
+        if let Some(Err(e)) = &copied {
+            tracing::warn!(error = %e, "guess head: its copy on the card could not be made");
+        }
+        if !matches!(copied, Some(Ok(()))) {
+            self.guess_copy.note_no_room();
+        }
+        tracing::info!(
+            needs_mb = needs >> 20,
+            card_budget_mb = ?budget.map(|b| b >> 20),
+            one_conversation_mb = one_conversation >> 20,
+            on_the_card = matches!(copied, Some(Ok(()))),
+            "DIAG: guess head beside the split's first segment: a copy on its card for the \
+             guesses, its room given back when a conversation needs it (#481 (3c))"
+        );
+    }
+
+    /// [`Self::copy_the_guess_head_beside`]'s copy, on `device`. The
+    /// buffers outlive every forward, so they come from the pool such buffers
+    /// have (`cuda_pool`, #367 (d)).
+    pub(crate) fn put_a_guess_head_copy_on(&self, device: &Device) -> candle_core::Result<()> {
+        let Some(head) = self.mtp.as_ref() else {
+            candle_core::bail!("no guess head to copy");
+        };
+        let home = self.kv_home();
+        let copy = candle_core::long_lived::allocating_long_lived(|| head.copied_to(device, home))?;
+        self.guess_copy.put(copy);
+        Ok(())
+    }
+
+    /// Give the room the guess head's copy holds on the card back to this
+    /// model's conversations, and how much; `None` where none is held. The
+    /// guesses go on from the head in the machine's memory, a reply under way
+    /// reading its rows in again (`model_worker::MtpGuesses::follow_the_head`);
+    /// a later reply weighs a copy again
+    /// ([`Self::copy_the_guess_head_to_its_card`]). Asked wherever a
+    /// conversation is short of room, before a saved prompt goes for it: a
+    /// prompt's admission, a growing reply's claim, a save.
+    pub(crate) fn give_back_the_guess_copy(&self) -> Option<u64> {
+        let bytes = self.guess_copy.give_back()?;
+        tracing::info!(
+            mb = bytes >> 20,
+            "DIAG: the guess head's copy on the card gave its room to a conversation; \
+             guesses go on from the machine's memory (#481 (3c))"
+        );
+        Some(bytes)
+    }
+
     /// The layer a forward keeps for the head: the trunk's last (absolute) —
     /// only where this model ends the trunk; a head beside a split's first
     /// segment reads that layer's rows off the split instead
@@ -683,9 +1026,11 @@ impl SplitModel {
                 .and_then(|k| norm.forward(&k))
                 .map_err(err);
         }
-        let (norm, device) = self
-            .mtp
+        let copy = self.guess_head_on_the_card();
+        let (norm, device) = copy
             .as_ref()
+            .map(|c| &c.head)
+            .or(self.mtp.as_ref())
             .and_then(|h| h.trunk_norm.as_ref().map(|n| (n, &h.device)))
             .ok_or_else(|| SwarmError::Internal("next-token head: no output norm".into()))?;
         kept.to_device(device)
@@ -872,19 +1217,28 @@ impl SplitModel {
             }
         };
         let hidden = rows.dim(D::Minus1).map_err(err("rows"))?;
-        let rows = rows
-            .to_device(&self.guess_scoring_device())
-            .and_then(|r| r.reshape(((), hidden)))
-            .map_err(err("to the output head"))?;
+        let rows_on = |device: &Device| {
+            rows.to_device(device)
+                .and_then(|r| r.reshape(((), hidden)))
+                .map_err(err("to the output head"))
+        };
         let table = |t: Tensor| t.to_dtype(DType::F32).and_then(|t| t.to_vec2::<f32>());
         let GuessOver::HotAnd(words) = over else {
-            let logits = self.guess_logits(&rows)?;
+            let logits = self.guess_logits(&rows_on(&self.guess_scoring_device())?)?;
             return Ok((table(logits).map_err(err("logits"))?, None));
         };
-        let hot = self
-            .hot_head()
-            .ok_or_else(|| SwarmError::Internal("next-token head: no hot rows".into()))?;
-        let mut logits = hot.forward(&rows).map_err(err("hot rows"))?;
+        // The hot rows of the head's copy on the card where one is held
+        // (#481 (3c)): scored there, beside the block that made the row.
+        let copy = self.guess_head_on_the_card();
+        let (hot, device) = match copy.as_ref().and_then(|c| Some((c, c.head.hot.as_ref()?))) {
+            Some((c, hot)) => (hot, c.head.device.clone()),
+            None => (
+                self.hot_head()
+                    .ok_or_else(|| SwarmError::Internal("next-token head: no hot rows".into()))?,
+                self.guess_scoring_device(),
+            ),
+        };
+        let mut logits = hot.forward(&rows_on(&device)?).map_err(err("hot rows"))?;
         let n = logits.dim(D::Minus1).map_err(err("hot rows"))?;
         if let Some(s) = &self.suppressed_logits {
             logits = s
@@ -896,7 +1250,14 @@ impl SplitModel {
         }
         let mut scores = table(logits).map_err(err("hot rows"))?;
         if let Some((own_rows, ids)) = words {
-            let mut own = own_rows.forward(&rows).map_err(err("own words"))?;
+            // A reply's own words are few, and their rows stay beside the
+            // whole head ([`Self::mtp_rows_of`]).
+            let beside = own_rows
+                .quantized_weight()
+                .map_or_else(|| self.guess_scoring_device(), |w| w.device());
+            let mut own = own_rows
+                .forward(&rows_on(&beside)?)
+                .map_err(err("own words"))?;
             if let Some(s) = &self.suppressed_logits {
                 own = Tensor::new(ids, s.device())
                     .and_then(|i| s.index_select(&i, 0))
@@ -925,10 +1286,19 @@ impl SplitModel {
         kv_reserve: usize,
         for_the_owner: bool,
     ) -> Result<(Tensor, Tensor), SwarmError> {
-        let head = self
-            .mtp
+        let copy = self.guess_head_on_the_card();
+        let head = copy
             .as_ref()
+            .map(|c| &c.head)
+            .or(self.mtp.as_ref())
             .ok_or_else(|| SwarmError::Internal("no next-token head".into()))?;
+        let on_card = copy.is_some() || head.device.is_cuda();
+        if cache.len > 0 && cache.on_card != on_card {
+            return Err(SwarmError::Internal(
+                "next-token head: its cache was written on another device".into(),
+            ));
+        }
+        cache.on_card = on_card;
         let n = tokens.len();
         if n == 0 || hidden.dim(1).ok() != Some(n) {
             return Err(SwarmError::Internal(format!(
@@ -1013,6 +1383,24 @@ impl SplitModel {
 mod tests {
     use super::*;
     use candle_core::quantized::GgmlDType;
+
+    /// #481 (3c): a guess head's copy whose room a conversation took is not
+    /// weighed again for [`WEIGHED_AGAIN_AFTER`]; one only set aside for a
+    /// range's load is weighed right after it.
+    #[test]
+    fn a_guess_heads_copy_given_back_waits_and_one_set_aside_does_not() {
+        let cell = CardCopyCell::default();
+        assert!(cell.may_be_weighed());
+        cell.set_aside();
+        assert!(cell.may_be_weighed(), "set aside for a load");
+        cell.note_no_room();
+        assert!(!cell.may_be_weighed(), "no room a moment ago");
+        let Some(then) = Instant::now().checked_sub(WEIGHED_AGAIN_AFTER) else {
+            return; // a machine up for less than the hold
+        };
+        cell.slot().no_room_at = Some(then);
+        assert!(cell.may_be_weighed());
+    }
 
     /// A coupled head guess draws among at most the row's words whatever
     /// `top_k` the request names — a `top_k` of four billion once sized three

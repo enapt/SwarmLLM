@@ -476,6 +476,10 @@ pub enum WorkerMsg {
         sibling_room_bytes: u64,
         #[serde(default)]
         block_drafter: swarmllm_types::BlockDrafterState,
+        /// What of `guessers_bytes` a new range gets back: a guess head's copy
+        /// (#481 (3c)), let go before the range loads.
+        #[serde(default)]
+        lent_bytes: u64,
     },
     /// Error for a specific request.
     ///
@@ -1834,6 +1838,7 @@ mod tests {
                 machine_guessers_bytes: 644 << 20,
                 sibling_room_bytes: 512 << 20,
                 block_drafter: swarmllm_types::BlockDrafterState::NoRoom,
+                lent_bytes: 358 << 20,
             },
             WorkerMsg::Drafted {
                 request_id: Uuid::nil(),

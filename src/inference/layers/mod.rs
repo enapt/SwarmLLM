@@ -90,6 +90,51 @@ impl QMatMul {
         marked
     }
 
+    /// Bytes this projection's weight takes where it is held.
+    pub(crate) fn weight_bytes(&self) -> u64 {
+        use candle_core::quantized::QMatMul as Q;
+        let m = match &self.inner {
+            QMatMulInner::Standard(m) => m,
+            QMatMulInner::FusedSlice { fused, .. } => fused.as_ref(),
+        };
+        match m {
+            Q::QTensor(q) => q.storage_size_in_bytes() as u64,
+            Q::Tensor(t) | Q::TensorF16(t) => (t.elem_count() * t.dtype().size_in_bytes()) as u64,
+        }
+    }
+
+    /// This projection's weight copied onto `device`, and the bytes the copy
+    /// takes there. The file's own rows (`QTensor::rows_bytes`: a processor
+    /// weight repacked four rows at a time, #559, is copied out in the file's
+    /// layout), so the copy scores what this weight scores. For a weight a
+    /// GUESSER reads (`split::mtp`, #481 (3c)), so a slice of a joined weight is
+    /// refused. A weight whose products a card sums in f32
+    /// ([`Self::accumulate_in_f32`]) is summed so in the copy too.
+    pub(crate) fn copy_on(&self, device: &Device) -> CandleResult<(Self, u64)> {
+        use candle_core::quantized::{QMatMul as Q, QStorage};
+        let mut copy = match &self.inner {
+            QMatMulInner::Standard(Q::QTensor(q)) => {
+                let rows: Vec<usize> = (0..q.shape().dims2()?.0).collect();
+                let storage = QStorage::from_data(q.rows_bytes(&rows)?.into(), device, q.dtype())?;
+                Self::from_qtensor(QTensor::new(storage, q.shape().clone())?)?
+            }
+            QMatMulInner::Standard(Q::Tensor(t)) => {
+                Self::wrap(QMatMulInner::Standard(Q::Tensor(t.to_device(device)?)))
+            }
+            QMatMulInner::Standard(Q::TensorF16(t)) => {
+                Self::wrap(QMatMulInner::Standard(Q::TensorF16(t.to_device(device)?)))
+            }
+            QMatMulInner::FusedSlice { .. } => {
+                candle_core::bail!("a slice of a joined weight is not copied on its own")
+            }
+        };
+        if self.card_accumulates_f32 {
+            copy.accumulate_in_f32();
+        }
+        let takes = copy.weight_bytes();
+        Ok((copy, takes))
+    }
+
     /// Is the weight held in host memory — a processor layer's?
     pub(crate) fn weight_is_on_the_processor(&self) -> bool {
         use candle_core::quantized::QMatMul as Q;

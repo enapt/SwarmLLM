@@ -284,6 +284,7 @@ fn qwen2_forward_with_biases() {
         tokenizer: None,
         kv_layout: None,
         viewed_from: None,
+        guess_copy: Default::default(),
         eos_tokens: vec![2],
         chat_template: None,
         bos_token: String::new(),

@@ -1871,6 +1871,8 @@ impl SplitModel {
 
     pub(crate) fn attach_block_drafter(&mut self, dir: &Path) {
         self.block_drafter_state = self.try_attach_block_drafter(dir);
+        // Weighed last, in the room every other guesser left.
+        self.copy_the_guess_head_beside(0, 0, 0);
     }
 
     /// Whether a block drafter sits beside these layers, and if not, why —

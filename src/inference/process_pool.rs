@@ -2373,9 +2373,11 @@ async fn reader_actor(
                     machine_guessers_bytes,
                     sibling_room_bytes,
                     block_drafter,
+                    lent_bytes,
                 } = msg
                 {
                     card_beside.note_report(guessers_bytes, lends_head_bytes);
+                    card_beside.note_lent(lent_bytes);
                     card_beside.note_machine(machine_guessers_bytes);
                     card_beside.note_sibling_room(sibling_room_bytes);
                     card_beside.note_block_drafter(block_drafter);
@@ -4318,6 +4320,9 @@ fn keeps_the_card(by: ReplacementCardBy, kept_held: u32, run_on_card: u32, copy:
 pub(crate) struct CardBeside {
     reported_mb: AtomicU64,
     lends_head_mb: AtomicU64,
+    /// What of `reported_mb` a new range gets back before it loads
+    /// (`WorkerMsg::CardBeside::lent_bytes`).
+    lent_mb: AtomicU64,
     charged_mb: AtomicU64,
     /// What its guessers keep in the MACHINE's memory — a sibling drafter
     /// beside a whole model on the processor (#541), or beside one split
@@ -4359,6 +4364,15 @@ impl CardBeside {
         // Rounded down: a growth is never priced below what it loads.
         self.lends_head_mb
             .store(lends_head_bytes / MIB, Ordering::Release);
+    }
+
+    /// Rounded down: a growth is never admitted into room that is not there.
+    fn note_lent(&self, bytes: u64) {
+        self.lent_mb.store(bytes >> 20, Ordering::Release);
+    }
+
+    fn lent_mb(&self) -> u64 {
+        self.lent_mb.load(Ordering::Acquire)
     }
 
     fn note_machine(&self, machine_guessers_bytes: u64) {
@@ -10076,6 +10090,9 @@ impl ModelProcessPool {
         };
         let net_mb = delta_mb.saturating_sub(subsumed_mb);
         if handle.holds_gpu_memory() {
+            // The room the worker lends is this range's first, as the charge
+            // reads it off the worker (`pool_reusable_mb`).
+            let net_mb = net_mb.saturating_sub(handle.card_beside.lent_mb());
             !matches!(self.card_verdict(net_mb), Verdict::Refused { .. })
         } else {
             !matches!(self.ram_verdict(net_mb, requester), Verdict::Refused { .. })
@@ -26291,6 +26308,7 @@ mod tests {
                 machine_guessers_bytes: 0,
                 sibling_room_bytes: 0,
                 block_drafter: swarmllm_types::BlockDrafterState::NoRoom,
+                lent_bytes: (358 << 20) + 5,
             },
             &[],
         )
@@ -26304,6 +26322,7 @@ mod tests {
         }
         assert_eq!(card_beside.reported_mb.load(Ordering::Acquire), 994);
         assert_eq!(card_beside.lends_head_mb(), 994);
+        assert_eq!(card_beside.lent_mb(), 358);
         // The block drafter's word rides the same report: a coordinator asks
         // no peer for rows the drafter refused at load would read.
         assert_eq!(
@@ -26423,6 +26442,7 @@ mod tests {
             machine_guessers_bytes: 0,
             sibling_room_bytes: 0,
             block_drafter: swarmllm_types::BlockDrafterState::Unknown,
+            lent_bytes: 0,
         };
         send_worker(&mut worker_end, &marker, &[])
             .await
