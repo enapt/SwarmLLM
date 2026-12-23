@@ -65,8 +65,8 @@ entry closes on a confirming read; a closed one (#644, #647, #652) is reopened o
 **1. Split speed of the models between** (the aim):
 1. **#703** — the largest card's full disk trades parts between runs until none is whole; the 27B's fast split went that way.
    Built 12-23; read Australia's `part_moves` on the fleet after the next release.
-   **#702, then #696** — the planner picks split shapes that write slower than no split at all, and a loaded copy far away
-   wins without a trial: code once more at 23 tok/s where the split writes 30-50. The next speed fix every user gets.
+   **#702 with #696** — the planner picked split shapes that write slower than no split at all. Built 12-23; the
+   free-planner run on the real link decides whether both close.
    **#681** (12 GB cards keep 1 GiB; v0.3.358): read the 27B's 43 layers on Australia's card once it has updated.
 2. **#428 → #437, #436, #435** — a block drafter at the split's far end, 4-5 tokens a round trip on every popular
    model: stage 2's all-card chain once the US card is not held for heat.
@@ -505,46 +505,15 @@ frame, then add a receipt ACK or a per-frame read deadline mirroring request-res
 ### Routing and placement
 
 #### #696 — After one prose reply a code question's split is priced at the prose yield, and the trial that would correct it cannot win
-`P2` · routing · **PARTIAL** — 2026-12-22 · history: `~/swarmllm-gate/deep/fr/real_link_n1223w1fix`, `…w2kept` · related: #469, #692, #695
+`P2` · routing · **PARTIAL** — 2026-12-23 · history: `~/swarmllm-gate/deep/fr/real_link_n1223w1fix`, `…w2kept` · related: #469, #692, #695, #702
 
-**Now:** Seen with the 14B held whole here (8 GB card) and whole, LOADED, in Australia (43 of 48 layers on a 12 GB card),
-the planner free. Arm `w1fix`: the session's one split was prose, 158 tokens in 72 rounds (2.19 a round). Every code
-question after it was priced at 2.19 too (`SplitRounds::yield_of`: with none of the kind, the tail's figure as it is), so
-a code split read 12.0-15.0 s against the hand-off's 6.1-7.3 s and none ran: code 23.5-31.7 tok/s. Arm `w2kept`: the
-exploration fell on a code question before any split had been recorded, measured 5.1-5.3 a round, and every code question
-after it split: 29.6-37.1 tok/s, 4.9-6.1 s against 6.6-7.2 s. Prose is right to go whole there (22-27 tok/s, a split ~20).
-Two causes:
-- a kind with no split of its own took the figure of a DIFFERENT kind — FIXED 2026-12-22: it is priced from the other's at
-  their measured ratio (`split_rounds::CODE_OVER_PROSE`, 1.8). Enough where the far computer must still load the model
-  (`n1223z1fix`: split 13.7 s against 12.3 s at prose's figure), NOT where it holds it whole and loaded (`w1fix`: about
-  8-10 s against 6-7 s);
-- `YieldPrior::Explore` counts as ONE 64-token reply at 8 a round beside the recorded splits, so after a 158-token prose
-  reply the "optimistic" figure is 2.8, and the schedule (3rd, then 6th, 12th request) is spent on whichever kind comes.
+**Now:** Both causes are fixed: a kind is priced from the other's splits at their ratio (12-22), and an exploration belongs to
+one kind and reads the best its shape has measured, not that beside another kind's splits (12-23,
+`Shape::explored_tokens_a_round`, `Schedule`). Its three small changes (a)-(c) became one: with every untried shape priced at its own
+best there is no aim to hand back.
 
-**Next:** Three edges of the fix, from its review (none seen live):
-- a kind's 1-3 own splits still join the every-kind figure UNMOVED: after four prose splits a code reply of 8 tokens in 3
-  rounds prices the next at 2.24 where 3.3 is meant. Move the other kind's rounds there too (`yield_of`);
-- a model whose drafter is given up for the reply records under the figure without the drafter, so the converted figure is
-  never replaced;
-- old splits of the other kind can outlive the every-kind record and move rounds that are tool calls'.
-
-For the loaded copy, three small changes in `split_rounds.rs`, together (the first two alone would not have helped `w1fix`):
-- (a) `yield_of`: an exploring request whose kind has NO split of its own on that tail reads the undiluted
-  `EXPLORED_TOKENS_A_ROUND`, not 64 tokens at it beside another kind's splits;
-- (b) `prior_for_request` takes the request's kind; a due exploration whose tail has splits of this kind and none of the
-  other waits for a request of the other, a few requests at most;
-- (c) an exploration that came out whole (`assemble_pipeline_for`'s second planning) tried nothing: hand it back ONCE, so the
-  next request may try the other tail, instead of doubling the wait. Bounded, or a split that can never win is planned twice
-  on every request, and one with a waived load is run more often than the schedule means.
-Replayed on `w1fix` by hand: question 3 (prose) explores the near tail, comes out whole, is handed back; question 4 (code)
-explores the far tail at 8 a round and splits. Tests on the two arms' numbers, then the free-planner run
-(`n1223/ab692.sh`): code must split by the 2nd code question in either order of prompts, and a first-hour run
-(a node with nothing loaded) must not load more often than before.
-
-**Keep:** An exploration's optimism may stay on the tail for a kind that HAS splits
-(`an_explored_request_is_priced_at_the_tails_optimism_whatever_its_kind`). Since #692-#695 a fresh session keeps its
-split past the first questions, so code is measured early there; this is left for a peer that already holds the model whole.
-Prior art to check first: contextual bandits (one arm's estimate per context), e.g. LinUCB (Li et al. 2010).
+**Next:** The free-planner run of #702 closes this too. One edge is left, not seen live: a model whose drafter is given up for
+the reply records under the figure without the drafter, so the figure converted from the other kind is never replaced.
 
 #### #699 — A short prompt's fixed cost is charged again for every token of a long one
 `P2` · routing · **OPEN** — 2026-12-22 · history: `~/swarmllm-gate/deep/fr/real_link_n1223v1fix` · related: #698, #287
@@ -566,24 +535,22 @@ where the fixed part is small.
 **Keep:** A computer that has read only short prompts still needs a price for long ones.
 
 #### #702 — Two shapes of a split the planner picks write slower than not splitting, and one easy reply is enough to pick them
-`P1` · routing · **OPEN** — 2026-12-23 · history: `~/swarmllm-gate/deep/fr/real_link_n1223{q1,q2,z1}fix`, `~/swarmllm-gate/n1223/shrink.py` · related: #696, #573, #469
+`P1` · routing · **PARTIAL** — 2026-12-23 · history: `~/swarmllm-gate/deep/fr/real_link_n1223shapes`, `…n1223{q1,q2,z1}fix`, `~/swarmllm-gate/n1223day/replay702.py` · related: #696, #573, #469
 
-**Now:** Every live session of the 14B in the night of 12-22 (Thailand to Australia, 131 ms), tok/s, median: starting here
-and ending there, code 30.6 (28 replies), prose 18.7 (22); starting THERE and ending here, prose 11.8 (8, 10.4-12.8); three
-parts, here-there-here, code 23.6 (6), prose 11.4 (4); whole there 22.4, whole here 14.3 (kinds mixed). Builds and settings
-differ between the sessions: a lead, not an A/B. A split that starts far away has no tree of guesses to send ahead (a plain
-stream, 3 guesses a round trip), and three parts cross the link twice a round.
-Both sessions' first measured prose reply took the far start: it was priced at 2.74 and 3.29 tokens a round and made 2.08
-and 2.25. The figure is the ONE reply before it exactly (160 tokens in 58 and 48 rounds): `KIND_PRIOR_TOKENS` lets a prior
-count for 16 tokens beside a whole reply. At 2.2 the plan is ~9.4 s and the whole hand-off's 8.4 s wins.
+**Now:** Measured on one build with the plan pinned (14B, Thailand to Australia, 6 replies a kind, whole here 3; table in
+`docs/invariants/scheduling.md`, "An exploration prices every shape"), prose / code tok/s: whole there 36.7 / 41.5, starting
+here 21.0 / 37.4, starting THERE 14.8 / 26.8, whole here 13.3 / 16.4, three parts 6.6 / 10.7. Built 12-23 with #696: an
+exploration prices every untried shape at its OWN best (three parts 5.3 / 2.4 tokens a round, a flow 8 / 4.3), each kind of
+reply on its own schedule; a code reply opens at 3.94, prose at 2.19; one finished reply counts beside one reply's worth of
+the prior, not beside a quarter of one.
 
-**Next:** (1) A/B the shapes on one build with the planner pinned, both kinds, 6 replies an arm. (2) If it holds: a far start
-is priced at what it yields (its own prior, 2.2 for prose) and an exploration is not spent on three parts. (3) One reply is
-one draw: the prior counts as a reply until `BEFORE_TRUSTED`. Replayed over 68 splits this takes the typical miss from
-x1.30 to x1.22 (prose, 15 cases) and x1.32 to x1.26 (code, 17): small, on few cases. Take (3) with #696 (a)-(c).
+**Next:** The planner free on the real link once a card build carries this (`~/swarmllm-gate/n1223day/free702.sh`, both
+orders of the questions): code splits by its second question where the far copy is not loaded, and no reply goes to three parts or to
+a far start while a faster shape is open. Then close.
 
-**Keep:** A far start is right where this computer cannot hold the first layers. A whole hand-off's price is already right
-once it was timed (6.8-7.1 s planned, 6.0-7.5 real).
+**Keep:** A far start is right where this computer cannot hold the first layers. Where the whole model is loaded and fits
+the far card, its price is already right (4.07 s planned, 4.36 real) and only a flow on some code beats it (47.9 against
+41.4 on one question of three).
 
 #### #703 — A full computer trades parts of its runs one at a time, and every run ends up broken
 `P1` · placement · **PARTIAL** (built, field check owed) — 2026-12-23 · history: `~/swarmllm-gate/n1223day/` (`live_before.log`, `plans.txt`) · related: #534, #620, #637, #669, #682
@@ -3019,8 +2986,8 @@ or two marks of code in it → Code; any other turn of 12 characters or more →
 at plan time (`PromptPlan::with_guessing_ahead`'s REQUIRED `kind`) and by `note_split_rounds` at record time, the same
 scoring of the same request. `SplitRounds::record` keeps each split under its tail's every-kind figure (unchanged:
 exploration and Unsure read it; `ROUNDS_COUNTED_AS` stays 2) AND its kind's; `tokens_per_round` (kind REQUIRED) reads
-the kind's own once four are trusted, before then its splits beside the every-kind figure counted as 16 tokens
-(`KIND_PRIOR_TOKENS`). An exploration stays on the tail. The trace line prints `reply_kind=` beside
+the kind's own once four are trusted, before then its splits beside one reply at what the other kinds' say (#702). Each
+kind is explored on its own (#696). The trace line prints `reply_kind=` beside
 `assumed_tokens_per_round`; a DIAG names a kind priced from few splits. Tests:
 `each_kind_of_reply_is_priced_by_its_own_splits`, `one_split_of_a_kind_outweighs_the_blend_it_starts_beside` (both red
 with the kind read off), `a_requests_kind_of_reply_is_read_from_what_it_asks`, and the scheduler's

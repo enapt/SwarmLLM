@@ -8273,11 +8273,7 @@ fn a_split_whose_rounds_carry_three_tokens_is_priced_for_a_third_of_the_rounds()
     let optimistic = explored
         .assumed_tokens_per_round
         .expect("an explored split is priced from the optimistic prior");
-    assert!(
-        (f64::from(optimistic) - crate::daemon::state::split_rounds::EXPLORED_TOKENS_A_ROUND).abs()
-            < 0.01,
-        "{optimistic}"
-    );
+    assert!(optimistic > 2.0 * prior, "{optimistic} against {prior}");
     assert_eq!(
         explored.predicted_terms.unwrap().cold_load_ms,
         0,

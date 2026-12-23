@@ -1931,6 +1931,7 @@ pub(crate) fn split_yield_prior(
     state: &SharedState,
     model_id: &ModelId,
     request_id: uuid::Uuid,
+    kind: crate::daemon::state::split_rounds::ReplyKind,
 ) -> crate::daemon::state::split_rounds::YieldPriors {
     use crate::daemon::state::split_rounds::{YieldPrior, YieldPriors};
     static NONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1952,10 +1953,12 @@ pub(crate) fn split_yield_prior(
     {
         YieldPriors::both(YieldPrior::Drafter)
     } else {
-        state
-            .metrics
-            .split_rounds
-            .prior_for_request(&model_id.0, request_id, YieldPrior::Drafter)
+        state.metrics.split_rounds.prior_for_request(
+            &model_id.0,
+            request_id,
+            kind,
+            YieldPrior::Drafter,
+        )
     };
     // A split starting on another computer is guessed for by an engine
     // drafter's stream alone: the file's guess head sits beside a first
@@ -5588,12 +5591,13 @@ mod tests {
     /// `None` for this model whatever is held).
     #[test]
     fn a_split_guessed_by_the_files_own_head_is_priced_from_the_drafters_prior() {
-        use crate::daemon::state::split_rounds::YieldPrior;
+        use crate::daemon::state::split_rounds::{ReplyKind, YieldPrior};
         let state = make_test_state();
         let mid = ModelId("qwen3.8-27b-q4-k-m".into());
         a_27b_with_its_own_guess_head(&state, &mid);
         let hold = |index: u32| hold_here(&state, &mid, index);
-        let prior = || split_yield_prior(&state, &mid, uuid::Uuid::new_v4()).here;
+        let prior =
+            || split_yield_prior(&state, &mid, uuid::Uuid::new_v4(), ReplyKind::Unsure).here;
         assert!(!split_guess_head_here(&state, &mid), "nothing held");
         hold(3);
         assert!(
@@ -5620,13 +5624,14 @@ mod tests {
     /// `split_yield_prior`'s gate.
     #[tokio::test]
     async fn a_split_whose_worker_refused_its_guessers_is_priced_at_a_round_a_token() {
-        use crate::daemon::state::split_rounds::YieldPrior;
+        use crate::daemon::state::split_rounds::{ReplyKind, YieldPrior};
         let state = make_test_state();
         // Its own id: the refusals are one map for the process.
         let mid = ModelId("qwen3.8-27b-refused-guessers".into());
         a_27b_with_its_own_guess_head(&state, &mid);
         assert!(hold_here(&state, &mid, 0) && hold_here(&state, &mid, 3));
-        let prior = || split_yield_prior(&state, &mid, uuid::Uuid::new_v4()).here;
+        let prior =
+            || split_yield_prior(&state, &mid, uuid::Uuid::new_v4(), ReplyKind::Unsure).here;
         let before = std::time::Instant::now()
             .checked_sub(std::time::Duration::from_secs(1))
             .expect("a second back");

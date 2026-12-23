@@ -346,7 +346,8 @@ plan{…}: … DIAG: a split of this model is priced from the drafter's prior �
         (WHICH END RAN ITS LAST LAYERS? #3 (j5), 2026-11-14: a split's yield is
          kept per tail — Far, a split ending on another computer (its tree can
          flow there), or Here (the stream). One line per tail not yet trusted;
-         "priced OPTIMISTICALLY" names the ONE tail an exploration tries. The
+         "priced OPTIMISTICALLY" names each tail an exploration tries, at the
+         best its shape has measured for this kind of reply (#702). The
          candidate lines carry both figures (`split_tokens_per_round`,
          `split_tokens_per_round_far_tail`); a plan that ends on a peer was
          priced with the second)

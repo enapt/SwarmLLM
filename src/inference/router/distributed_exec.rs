@@ -1353,6 +1353,7 @@ pub(super) async fn execute_request(
                         &shared_state,
                         model_id,
                         request.id,
+                        reply_kind,
                     )
                 } else {
                     crate::daemon::state::split_rounds::YieldPriors::both(

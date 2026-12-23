@@ -6414,7 +6414,8 @@ impl PipelineScheduler {
                     split_tokens_per_round = y.tokens_per_round,
                     split_yield_from = ?y.from,
                     "DIAG: a split of this model is priced from the few splits of this kind of \
-                     reply beside every kind's figure (split_rounds::ReplyKind)"
+                     reply beside one reply of what the kind is believed to yield \
+                     (split_rounds::ReplyKind)"
                 );
             } else if let Some(y) = split_yield
                 .filter(|y| y.from == crate::daemon::state::split_rounds::YieldFrom::OtherKind)

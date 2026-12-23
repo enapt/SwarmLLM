@@ -61,22 +61,21 @@
 //! requests on a fresh node over Thailand ↔ Australia, the prior on, all went
 //! to a whole hand-off (15.6-20 tok/s) beside a split measured at 34-37 on code
 //! (`real_link.sh` arms `flowall`). [`SplitRounds::prior_for_request`] prices
-//! the third request priced from the prior, then the sixth after it, the
-//! twelfth, … at most every [`MOST_EXPLORE_AFTER`]th, at
-//! [`EXPLORED_TOKENS_A_ROUND`] ([`YieldPrior::Explore`]) — every candidate,
-//! every gate and the logged prediction reading the one figure, so the plan is
-//! simply the one that would win were the split that good. A split that
-//! finishes starts the count again; four that have finished are trusted, and
-//! the prior — the optimistic one with it — is gone. What an exploration can
-//! cost is bounded twice: it is taken only where the split would then win,
-//! and a split that runs is measured, so the next price is its own. Prior art:
-//! optimism in the face of uncertainty (UCB — an arm not yet pulled is priced
-//! at what it might be, Auer et al. 2002), with forced exploration on a
-//! doubling schedule as ParetoBandit starts a new arm and as this crate's
-//! `model_worker::Probing` and `SpecBackoff` probe a declined guesser; Envoy's
-//! slow start and gRPC's weighted round robin keep an unmeasured endpoint in
-//! rotation for the same reason — one never tried is never measured (#178's
-//! ratchet, at the scale of a whole split).
+//! the third request, then the sixth after it, the twelfth, … at most every
+//! [`MOST_EXPLORE_AFTER`]th, at the best each shape has measured for that kind
+//! of reply ([`YieldPrior::Explore`]) — every candidate, every gate and the
+//! logged prediction reading the one figure, so the plan is simply the one
+//! that would win were the split that good. Four of a kind that have finished
+//! are trusted, and the prior — the optimistic one with it — is gone. What an
+//! exploration can cost is bounded twice: it is taken only where the split
+//! would then win, and a split that runs is measured, so the next price is its
+//! own. Prior art: optimism in the face of uncertainty (UCB — an arm not yet
+//! pulled is priced at what it might be, Auer et al. 2002), with forced
+//! exploration on a doubling schedule as ParetoBandit starts a new arm and as
+//! this crate's `model_worker::Probing` and `SpecBackoff` probe a declined
+//! guesser; Envoy's slow start and gRPC's weighted round robin keep an
+//! unmeasured endpoint in rotation for the same reason — one never tried is
+//! never measured (#178's ratchet, at the scale of a whole split).
 //!
 //! **Each shape of a split is counted apart: its tail here, or on another
 //! computer** ([`SplitTail`], FUTURE_WORK #3 (j5), 2026-11-14). Which machine
@@ -91,10 +90,11 @@
 //! decided — and they lean to the shape that cannot flow: the one split the
 //! real link explored ran peer-first. Each tail is now its own arm, measured,
 //! trusted and explored on its own (the planner prices each,
-//! `parallax::route_shortest_path`); an exploration tries the shape measured
-//! least, the flow's first on a tie — every arm pulled before any is trusted,
-//! as UCB starts (Auer et al. 2002), since an estimate pooled over two arms
-//! hides the better one.
+//! `parallax::route_shortest_path`), since an estimate pooled over two arms
+//! hides the better one. An exploration prices every tail not yet trusted at
+//! that shape's own best and the plan takes the one that then wins, as UCB
+//! pulls the arm of the highest index: with one figure for both it had to aim
+//! at one tail, and a tail no route could form took every other turn.
 //!
 //! **And each kind of reply is priced by its own splits** ([`ReplyKind`],
 //! FUTURE_WORK #469, 2026-11-17). A guess-check split's yield is its drafter's
@@ -103,13 +103,18 @@
 //! here alone, prose at 11.7-11.8 against 13.5-13.6 (2026-11-16) — one figure
 //! across both priced a prose reply near code after code-heavy use, onto a
 //! split slower than local. Every split is recorded under its tail's figure of
-//! every kind (unchanged: exploration and an `Unsure` request read it) AND its
-//! predicted kind's (`pipeline::reply_kind`, the one scoring, asked at plan
-//! and at record time); a kind's splits are trusted at [`BEFORE_TRUSTED`],
-//! and before then join the every-kind figure counted as
-//! [`KIND_PRIOR_TOKENS`]. A kind is not explored apart — the tail is the arm.
-//! Code and prose with no split of their own are priced from the other's, moved
-//! by the ratio the two have measured ([`CODE_OVER_PROSE`], #696).
+//! every kind (what an `Unsure` request reads) AND its predicted kind's
+//! (`pipeline::reply_kind`, the one scoring, asked at plan and at record
+//! time); a kind's splits are trusted at [`BEFORE_TRUSTED`], and before then
+//! stand beside ONE reply's worth of what the kind is believed to yield: the
+//! prior, and the other kinds' splits — code's and prose's moved by the ratio
+//! the two have measured ([`CODE_OVER_PROSE`], #696). One reply is one draw:
+//! counted for a quarter of that, the belief let the 14B's first prose reply
+//! alone (2.74 and 3.29 tokens a round) plan the next one onto a split that
+//! made 2.08 and 2.25 and lost to the whole hand-off (2026-12-22, #702).
+//! **A kind is explored on its own** (#696): one prose split beside the
+//! optimism priced a code question at 2.8 a round where code yields 5, and the
+//! exploration that would have shown it was spent on prose.
 //!
 //! **And a split ANOTHER computer leads is counted apart** (FUTURE_WORK #492,
 //! 2026-11-29): a delegated split (#143) — a plan none of which is held here,
@@ -168,8 +173,7 @@ pub enum SplitTail {
 }
 
 impl SplitTail {
-    /// Both, in the order an exploration breaks a tie: the flow's shape first —
-    /// the one the hop charges alone would never try (#3 (j5)).
+    /// Both.
     pub const BOTH: [SplitTail; 2] = [SplitTail::Far, SplitTail::Here];
 
     /// The tail of a plan whose last segment runs on `last`.
@@ -187,12 +191,6 @@ impl SplitTail {
             Self::Here => format!("{model}\u{1f}here"),
             Self::Far => format!("{model}\u{1f}far"),
         }
-    }
-
-    /// The key one KIND of reply's figures are kept under (#469); `None` for
-    /// [`ReplyKind::Unsure`], which reads the tail's figure of every kind.
-    fn kind_key(self, model: &str, kind: ReplyKind) -> Option<String> {
-        kind_key_of(self.key(model), kind)
     }
 }
 
@@ -303,8 +301,9 @@ impl SplitTail {
     }
 }
 
-/// The key one KIND of reply's figures are kept under beside `key`'s (#469).
-fn kind_key_of(key: String, kind: ReplyKind) -> Option<String> {
+/// The key one KIND of reply's figures are kept under beside `key`'s (#469);
+/// `None` for [`ReplyKind::Unsure`], which reads the figure of every kind.
+fn kind_key_of(key: &str, kind: ReplyKind) -> Option<String> {
     kind.word().map(|word| format!("{key}\u{1f}{word}"))
 }
 
@@ -340,6 +339,9 @@ pub enum ReplyKind {
 }
 
 impl ReplyKind {
+    /// How many there are: one exploration schedule each ([`Exploring`]).
+    const KINDS: usize = Self::Unsure as usize + 1;
+
     /// The word its figures are kept under; `None` for [`Self::Unsure`].
     fn word(self) -> Option<&'static str> {
         match self {
@@ -359,26 +361,20 @@ impl ReplyKind {
     }
 }
 
-/// The tokens the tail's figure of every kind counts for beside a kind's own
-/// splits until they are trusted (#469): a quarter of a prior reply
-/// ([`PRIOR_REPLY_TOKENS`]), so one finished split of the kind already
-/// outweighs it — the kind's first prose reply is what prices the next, not
-/// the code replies around it.
-pub const KIND_PRIOR_TOKENS: f64 = 16.0;
-
 /// How many tokens a round a code reply's split yields for each one a prose
 /// reply's does, where a drafter guesses beside this computer's first layers:
 /// the smaller of the two models measured (Qwen3.8 27B 1.8, Qwen2.5 14B 2.4:
-/// 5.1-5.3 a round against 2.1-2.2, 2026-12-22). What prices the kind that has
-/// not run from the one that has (#696), so each errs toward the other.
+/// 5.1-5.3 a round against 2.1-2.2, 2026-12-22). What prices a kind from the
+/// other's splits (#696), so each errs toward the other, and a code reply from
+/// the drafter's prior, which is prose's.
 ///
-/// Prior art: a partially pooled estimate — a group with no data of its own
-/// takes the pool's figure moved by the group's known effect (Gelman & Hill
-/// 2007, ch. 12) — and is dropped at the kind's first split.
+/// Prior art: a partially pooled estimate — a group with little data of its
+/// own leans on the pool's figure moved by the group's known effect (Gelman &
+/// Hill 2007, ch. 12) — and is dropped once the kind's own are trusted.
 pub const CODE_OVER_PROSE: f64 = 1.8;
 
-/// `SWARMLLM_OTHER_KINDS_YIELD=shared` prices a kind of reply that has not run
-/// at the other's yield as it is, as before #696 — an A/B inside one binary.
+/// `SWARMLLM_OTHER_KINDS_YIELD=shared` prices a kind of reply from the other's
+/// yield as it is, as before #696 — an A/B inside one binary.
 /// Read once.
 fn the_other_kinds_yield_is_shared() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -422,7 +418,7 @@ pub fn round_trips_waited(decode_ms: f64, least_answer_ms: Option<f64>, forwards
 pub struct SplitRounds {
     /// (tokens, rounds) of each recent split, oldest first.
     recent: RecentByModel<(u32, u32)>,
-    /// Each model's exploration schedule ([`Self::prior_for_request`]);
+    /// Each model's exploration schedules ([`Self::prior_for_request`]);
     /// memory only — a restart starts it over.
     exploring: dashmap::DashMap<String, Exploring>,
     /// The same for the arm without the drafter
@@ -432,10 +428,9 @@ pub struct SplitRounds {
 
 /// When a model's split guessed without its drafter is next priced at
 /// [`YieldPrior::Explore`] — [`Exploring`]'s schedule for one arm.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct ExploringWithout {
-    since: u32,
-    after: u32,
+    schedule: Schedule,
     last: Option<(uuid::Uuid, YieldPrior)>,
 }
 
@@ -455,8 +450,9 @@ pub enum YieldPrior {
     /// tree flowed (2026-10-29) — so it lets a split run, never oversells one.
     Drafter,
     /// [`Self::Drafter`] for the request [`SplitRounds::prior_for_request`]
-    /// explores with: one reply at [`EXPLORED_TOKENS_A_ROUND`], so a split
-    /// that would win at that yield is planned, run and measured.
+    /// explores with: one reply at the best the split's shape has measured
+    /// ([`Shape::explored_tokens_a_round`]), so a split that would win at that
+    /// yield is planned, run and measured.
     Explore,
     /// Nothing guesses but the n-gram loop's copies, or the plan has no
     /// request behind it: one round a token until measured, as before.
@@ -464,13 +460,65 @@ pub enum YieldPrior {
     None,
 }
 
-/// The tokens a round an explored split is priced at: the low end of the
-/// code replies measured where a tree flowed to a card far away (7.7-10.3 a
-/// round trip waited, 14B over Thailand ↔ Australia, 2026-10-29) — above
-/// every prose figure (3.2-4.3) and every chain's (1.6-2.2), which is the
-/// point: an arm not yet pulled is priced at what it might be. A split that
-/// cannot win even there is not tried.
-pub const EXPLORED_TOKENS_A_ROUND: f64 = 8.0;
+/// How a split's guesses reach the computer that checks them, which sets how
+/// many tokens a round trip can carry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    /// The first layers here and the last far away: the drafter's tree goes on
+    /// growing there while the answers come back (`pipeline::dsd_flow`).
+    Flows,
+    /// Any other split the drafter guesses for from here: a stream of a few
+    /// guesses a round trip (`pipeline::dsd_stream`).
+    Streams,
+    /// Led by another computer, or guessed without the drafter: what guesses,
+    /// if anything does, is not this node's to know, so nothing of the
+    /// drafter's is assumed for it.
+    Unknown,
+}
+
+impl Shape {
+    /// The shape of a split driven from here that starts here, ending at `tail`.
+    fn of(tail: SplitTail) -> Self {
+        match tail {
+            SplitTail::Far => Self::Flows,
+            SplitTail::Here => Self::Streams,
+        }
+    }
+
+    /// The tokens a round an explored split is priced at: the best its shape
+    /// has measured for that kind of reply, the 14B's over Thailand ↔
+    /// Australia. An arm not yet pulled is priced at what it might be, and one
+    /// that cannot win even there is not tried.
+    ///
+    /// A flow made 7.7-10.3 a round trip waited on code and 3.2-4.3 on prose
+    /// (2026-10-29), and at most 7.6 and 3.8 in 64 splits of December. A stream
+    /// is three parts, here-there-here, the one shape that starts and ends here:
+    /// at most 5.3 on code, 2.4 on prose (10 splits). Without the drafter, the
+    /// 27B's loop made 3.1 on prose (2026-12-17).
+    fn explored_tokens_a_round(self, kind: ReplyKind) -> f64 {
+        match (self, kind) {
+            (Self::Flows, ReplyKind::Prose) => 4.3,
+            (Self::Flows, _) => 8.0,
+            (Self::Streams, ReplyKind::Prose) => 2.4,
+            (Self::Unknown, ReplyKind::Prose) => 3.1,
+            (Self::Streams | Self::Unknown, _) => 5.3,
+        }
+    }
+
+    /// The kind whose splits also tell something of `kind`'s, and the rounds
+    /// each of its rounds counts for there ([`CODE_OVER_PROSE`]); `None` where
+    /// no ratio was measured.
+    fn told_by(self, kind: ReplyKind) -> Option<(ReplyKind, f64)> {
+        if self == Self::Unknown || the_other_kinds_yield_is_shared() {
+            return None;
+        }
+        match kind {
+            ReplyKind::Code => Some((ReplyKind::Prose, 1.0 / CODE_OVER_PROSE)),
+            ReplyKind::Prose => Some((ReplyKind::Code, CODE_OVER_PROSE)),
+            ReplyKind::Structured | ReplyKind::Unsure => None,
+        }
+    }
+}
 
 /// Requests priced from the prior before the first is explored: the third.
 /// The first two are priced honestly — a newcomer's first replies are not an
@@ -483,57 +531,89 @@ pub const FIRST_EXPLORE_AFTER: u32 = 3;
 /// less often, never never.
 pub const MOST_EXPLORE_AFTER: u32 = 64;
 
-/// When a model's split is next priced at [`YieldPrior::Explore`].
-#[derive(Clone, Copy, Debug)]
+/// When a model's splits are next priced at [`YieldPrior::Explore`].
+#[derive(Clone, Copy, Debug, Default)]
 struct Exploring {
-    /// Requests priced from the prior since a split of the tail the next
-    /// exploration would try finished here, or since the last exploration.
-    since: u32,
-    /// How many of them the next exploration waits for.
-    after: u32,
+    /// One a [`ReplyKind`]: each is measured by its own splits, so one's
+    /// exploration tells the other little (LinUCB keeps the bonus per arm and
+    /// context, Li et al. 2010). Every request of the model counts in all of
+    /// them, so a kind first asked for late is explored at once.
+    by_kind: [Schedule; ReplyKind::KINDS],
     /// The last request answered, and its answer: a re-plan of the same
     /// request (`router::another_replan_is_due`) is answered the same and
     /// moves nothing.
     last: Option<(uuid::Uuid, YieldPriors)>,
-    /// The tail the last exploration aimed at, until a split of it is
-    /// recorded. An aim nothing came of passes the next exploration to the
-    /// other untrusted tail: a tail no route here can form (a peer holding
-    /// only the first layers cannot run the last) had the fewest splits for
-    /// ever, so every exploration aimed at it and the tail that CAN run was
-    /// never explored (pre-release review 2026-11-14). A bandit counts a pull
-    /// whether or not it paid.
-    fruitless: Option<SplitTail>,
 }
 
-/// The tokens one reply of the prior counts for: the planner's assumed reply
-/// (`parallax::ASSUMED_FORWARD_PASSES`), so a first split of a typical
-/// length already moves the figure as far as the prior holds it.
+/// The [`FIRST_EXPLORE_AFTER`]th request, then twice as many after each
+/// exploration, up to [`MOST_EXPLORE_AFTER`].
+#[derive(Clone, Copy, Debug)]
+struct Schedule {
+    /// Requests since the last exploration.
+    since: u32,
+    /// How many of them the next one waits for.
+    after: u32,
+}
+
+impl Default for Schedule {
+    fn default() -> Self {
+        Self {
+            since: 0,
+            after: FIRST_EXPLORE_AFTER,
+        }
+    }
+}
+
+impl Schedule {
+    /// One more request.
+    fn count(&mut self) {
+        self.since = self.since.saturating_add(1);
+    }
+
+    /// Does the request just counted explore? Taken where it does.
+    fn take(&mut self) -> bool {
+        let due = self.since >= self.after;
+        if due {
+            self.since = 0;
+            self.after = self.after.saturating_mul(2).min(MOST_EXPLORE_AFTER);
+        }
+        due
+    }
+}
+
+/// The tokens the belief a split starts from counts for beside those that have
+/// run: one reply of the planner's assumed length
+/// (`parallax::ASSUMED_FORWARD_PASSES`), so a first split of a typical length
+/// already moves the figure as far as the belief holds it.
 pub const PRIOR_REPLY_TOKENS: f64 = 64.0;
 
 impl YieldPrior {
-    /// The prior as one pseudo-reply, (tokens, rounds); `None` for no prior.
-    fn pseudo_reply(self) -> Option<(f64, f64)> {
+    /// The tokens a round a split is priced at before any has run; `None` for
+    /// no prior. The drafter's opening figures are prose's: a code reply's are
+    /// those at [`CODE_OVER_PROSE`].
+    fn opening(self, shape: Shape, kind: ReplyKind) -> Option<f64> {
         match self {
             Self::Drafter => {
                 let alpha = crate::inference::dsd_controller::AcceptanceEstimate::new().alpha();
-                let per_round = crate::inference::dsd_controller::expected_tokens_per_round(
+                let of_prose = crate::inference::dsd_controller::expected_tokens_per_round(
                     alpha,
                     crate::inference::dsd_controller::GAMMA_STEP,
                 );
-                Some((PRIOR_REPLY_TOKENS, PRIOR_REPLY_TOKENS / per_round))
+                Some(match shape.told_by(kind) {
+                    Some((ReplyKind::Prose, rounds_for_one)) => of_prose / rounds_for_one,
+                    _ => of_prose,
+                })
             }
-            Self::Explore => Some((
-                PRIOR_REPLY_TOKENS,
-                PRIOR_REPLY_TOKENS / EXPLORED_TOKENS_A_ROUND,
-            )),
+            Self::Explore => Some(shape.explored_tokens_a_round(kind)),
             Self::None => None,
         }
     }
 }
 
 /// The prior each tail of a split is priced from (#3 (j5)): the same for both,
-/// but where [`SplitRounds::prior_for_request`] explores one of them — and
-/// the prior of a split whose first layers run on another computer (#573).
+/// but where [`SplitRounds::prior_for_request`] explores one that is not yet
+/// trusted beside one that is — and the prior of a split whose first layers
+/// run on another computer (#573).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct YieldPriors {
     pub here: YieldPrior,
@@ -606,8 +686,8 @@ pub enum YieldFrom {
     Splits,
     /// This node's own recent splits of the request's KIND of reply (#469).
     KindSplits,
-    /// The kind's few splits beside every kind's figure at
-    /// [`KIND_PRIOR_TOKENS`] (#469).
+    /// The kind's few splits beside one reply's worth of what the kind is
+    /// believed to yield (#469, `SplitRounds::believed_of`).
     KindAndModel,
     /// No split of the kind: the other kind's, at [`CODE_OVER_PROSE`] (#696).
     OtherKind,
@@ -641,128 +721,82 @@ impl Default for SplitRounds {
 impl SplitRounds {
     /// A split of `model` this node drove, its last segment at `tail`, for a
     /// request predicted to get a `kind` of reply, produced `tokens` in
-    /// `rounds`, the prompt pass included. Either at zero tells nothing and is
-    /// not recorded. Kept under the tail's figure of every kind (what an
-    /// [`ReplyKind::Unsure`] request and an exploration read, unchanged in
-    /// meaning, so a record from before #469 still restores) AND the kind's.
+    /// `rounds`, the prompt pass included.
     pub fn record(&self, model: &str, tail: SplitTail, kind: ReplyKind, tokens: u32, rounds: u32) {
+        self.note(&tail.key(model), kind, tokens, rounds);
+    }
+
+    /// Keep one finished split under `key`: with those of every kind (what an
+    /// [`ReplyKind::Unsure`] request reads, so a record from before #469 still
+    /// restores) AND its kind's. Either count at zero tells nothing.
+    fn note(&self, key: &str, kind: ReplyKind, tokens: u32, rounds: u32) {
         if usable(&(tokens, rounds)) {
-            if let Some(key) = tail.kind_key(model, kind) {
-                self.recent.push(&key, (tokens, rounds));
+            if let Some(of_kind) = kind_key_of(key, kind) {
+                self.recent.push(&of_kind, (tokens, rounds));
             }
-            // A split of the tail the next exploration would try has measured
-            // it: the count to that exploration starts again. A split of the
-            // OTHER tail measures nothing about it — counted so, a model whose
-            // every request ran a split here-last never tried the far tail
-            // (the real link's second arm, 2026-11-13: five streams at
-            // ~10 tok/s, the flow that ran 16.7 never priced off the prior).
-            // UCB keeps a count per arm for the same reason.
-            let measures_the_next = self.tail_to_explore(model) == Some(tail);
-            self.recent.push(&tail.key(model), (tokens, rounds));
-            if let Some(mut e) = self.exploring.get_mut(model) {
-                if measures_the_next {
-                    e.since = 0;
-                }
-                if e.fruitless == Some(tail) {
-                    e.fruitless = None;
-                }
-            }
+            self.recent.push(key, (tokens, rounds));
         }
     }
 
-    /// The tail an exploration of `model` would try now: the untrusted one
-    /// with the fewest splits recorded, [`SplitTail::BOTH`]'s order on a tie;
-    /// `None` once both are trusted.
-    fn tail_to_explore(&self, model: &str) -> Option<SplitTail> {
-        SplitTail::BOTH
-            .into_iter()
-            .filter(|&tail| !self.trusted(model, tail))
-            .min_by_key(|tail| {
-                self.recent
-                    .with_any(&tail.key(model), |r| r.len())
-                    .unwrap_or(0)
-            })
+    /// Are `model`'s splits with `tail` for a `kind` of reply trusted alone?
+    fn trusted(&self, model: &str, tail: SplitTail, kind: ReplyKind) -> bool {
+        let key = tail.key(model);
+        let own = kind_key_of(&key, kind).unwrap_or(key);
+        self.recent.with_trusted(&own, |_| ()).is_some()
     }
 
-    /// Are `model`'s splits with `tail` trusted alone?
-    fn trusted(&self, model: &str, tail: SplitTail) -> bool {
-        self.recent.with_trusted(&tail.key(model), |_| ()).is_some()
-    }
-
-    /// The priors `request` for `model` is priced with: `prior` for both
-    /// tails, but [`YieldPrior::Explore`] for ONE where `prior` is the
-    /// drafter's, a tail's splits are not yet trusted, and this is the
-    /// [`FIRST_EXPLORE_AFTER`]th request so priced since a split of the tail
-    /// it would explore finished here — then twice as many after each exploration, up to
-    /// [`MOST_EXPLORE_AFTER`]. The tail explored is the untrusted one with the
-    /// fewest splits recorded, [`SplitTail::BOTH`]'s order on a tie (#3 (j5)) —
-    /// or the other untrusted tail where the last exploration aimed there and
-    /// no split of it has been recorded since (`Exploring::fruitless`).
+    /// The priors `request` for `model`, predicted to get a `kind` of reply,
+    /// is priced with: `prior` for both tails, but [`YieldPrior::Explore`] for
+    /// each whose splits of the kind are not yet trusted where `prior` is the
+    /// drafter's and the kind's [`Schedule`] has come round. Each is then
+    /// priced at its own shape's best, and the plan takes the one that wins.
     /// Asked once a planning attempt (`pipeline::split_yield_prior`); the same
     /// request asked again gets the same answer.
     pub fn prior_for_request(
         &self,
         model: &str,
         request: uuid::Uuid,
+        kind: ReplyKind,
         prior: YieldPrior,
     ) -> YieldPriors {
-        let untried = self.tail_to_explore(model);
-        let (YieldPrior::Drafter, Some(untried)) = (prior, untried) else {
+        if prior != YieldPrior::Drafter {
             return YieldPriors::both(prior);
+        }
+        let tried = |tail| match self.trusted(model, tail, kind) {
+            true => prior,
+            false => YieldPrior::Explore,
         };
-        let mut e = self
-            .exploring
-            .entry(model.to_string())
-            .or_insert(Exploring {
-                since: 0,
-                after: FIRST_EXPLORE_AFTER,
-                last: None,
-                fruitless: None,
-            });
+        let explored = YieldPriors {
+            here: tried(SplitTail::Here),
+            far: tried(SplitTail::Far),
+            ..YieldPriors::both(prior)
+        };
+        let mut e = self.exploring.entry(model.to_string()).or_default();
         if let Some((asked, answer)) = e.last {
             if asked == request {
                 return answer;
             }
         }
-        e.since += 1;
-        let mut answer = YieldPriors::both(YieldPrior::Drafter);
-        if e.since >= e.after {
-            e.since = 0;
-            e.after = e.after.saturating_mul(2).min(MOST_EXPLORE_AFTER);
-            let other = match untried {
-                SplitTail::Here => SplitTail::Far,
-                SplitTail::Far => SplitTail::Here,
-            };
-            let aim = if e.fruitless == Some(untried) && !self.trusted(model, other) {
-                other
-            } else {
-                untried
-            };
-            e.fruitless = Some(aim);
-            match aim {
-                SplitTail::Here => answer.here = YieldPrior::Explore,
-                SplitTail::Far => answer.far = YieldPrior::Explore,
-            }
-        }
+        e.by_kind.iter_mut().for_each(Schedule::count);
+        let answer = if explored.explores() && e.by_kind[kind as usize].take() {
+            explored
+        } else {
+            YieldPriors::both(prior)
+        };
         e.last = Some((request, answer));
         answer
     }
 
-    /// The tokens a round of `model`'s recent splits with `tail` yielded, once
-    /// [`BEFORE_TRUSTED`](super::recent_by_model::BEFORE_TRUSTED) have
-    /// finished — measured, never derived. Before then the `prior`'s
-    /// pseudo-reply joins whatever splits there are in the same ratio of sums,
-    /// or `None` where there is no prior. Never below one: a round that
-    /// yielded nothing (a stream's chunk sent on guesses that were then
-    /// refused) overlapped another, and must not price a split above the one
-    /// round a token it was priced at before.
-    ///
-    /// For a request predicted to get a `kind` of reply (#469): the kind's own
-    /// splits once trusted; before then its splits beside the tail's figure
-    /// of every kind counted as [`KIND_PRIOR_TOKENS`]; with none of the kind,
-    /// the other's moved by their ratio (`yield_by_the_other_kind`), else the
-    /// tail's figure as it is. An exploration's optimism stays on the tail's
-    /// figure — a kind is not explored apart.
+    /// The tokens a round of `model`'s recent splits with `tail` yields for a
+    /// request predicted to get a `kind` of reply (#469): the kind's own
+    /// splits, once [`BEFORE_TRUSTED`](super::recent_by_model::BEFORE_TRUSTED)
+    /// have finished — measured, never derived. Before then whatever there are
+    /// of them beside one reply at what the kind is believed to yield
+    /// (`believed_of`), or `None` where there is no prior and too few splits
+    /// of any kind. Never below one: a round that yielded nothing (a stream's
+    /// chunk sent on guesses that were then refused) overlapped another, and
+    /// must not price a split above the one round a token it was priced at
+    /// before.
     pub fn tokens_per_round(
         &self,
         model: &str,
@@ -770,54 +804,7 @@ impl SplitRounds {
         kind: ReplyKind,
         prior: YieldPrior,
     ) -> Option<SplitYield> {
-        self.yield_by_the_other_kind(&tail.key(model), kind, prior)
-            .or_else(|| self.yield_of(&tail.key(model), tail.kind_key(model, kind), prior))
-    }
-
-    /// The figure under `key` for a `kind` of reply no split has run of, where
-    /// the OTHER kind's have: those splits' rounds moved by
-    /// [`CODE_OVER_PROSE`], the prior and any other split beside them as they
-    /// are. `None` where the kind has a split of its own, where neither has,
-    /// and where it would take from an exploration's optimism.
-    ///
-    /// Taken as it was, one prose reply priced every code question after it at
-    /// 2.08 tokens a round where code yields about 5: 13.7 s against 12.3 for
-    /// handing the model over whole, so no code reply was split, and none was
-    /// ever measured (Qwen2.5 14B, Thailand to Australia, 2026-12-22, #696).
-    fn yield_by_the_other_kind(
-        &self,
-        key: &str,
-        kind: ReplyKind,
-        prior: YieldPrior,
-    ) -> Option<SplitYield> {
-        let (other, rounds_for_one_of_its) = match kind {
-            ReplyKind::Code => (ReplyKind::Prose, 1.0 / CODE_OVER_PROSE),
-            ReplyKind::Prose => (ReplyKind::Code, CODE_OVER_PROSE),
-            ReplyKind::Structured | ReplyKind::Unsure => return None,
-        };
-        if the_other_kinds_yield_is_shared() {
-            return None;
-        }
-        let splits_of = |kind| {
-            self.recent
-                .with_any(&kind_key_of(key.to_string(), kind)?, sums)
-        };
-        if splits_of(kind).is_some() {
-            return None;
-        }
-        let (_, others_rounds) = splits_of(other)?;
-        let (tokens, rounds, _) = self.sums_of_every_kind(key, prior)?;
-        // Each kind keeps its own last few, so the other's may reach further
-        // back than the figure of every kind does.
-        let moved = (others_rounds as f64).min(rounds);
-        let figure = at_least_one(tokens, rounds - moved + moved * rounds_for_one_of_its);
-        if prior == YieldPrior::Explore && figure < at_least_one(tokens, rounds) {
-            return None;
-        }
-        Some(SplitYield {
-            tokens_per_round: figure,
-            from: YieldFrom::OtherKind,
-        })
+        self.yield_of(&tail.key(model), Shape::of(tail), kind, prior)
     }
 
     /// A split of `model` ANOTHER computer led (#492) — a delegated split,
@@ -827,12 +814,7 @@ impl SplitRounds {
     /// the price of one pass, the prompt pass included). Kept apart from both
     /// tails of a split driven from here, of every kind and of its kind.
     pub fn record_led(&self, model: &str, kind: ReplyKind, tokens: u32, rounds: u32) {
-        if usable(&(tokens, rounds)) {
-            if let Some(key) = kind_key_of(led_key(model), kind) {
-                self.recent.push(&key, (tokens, rounds));
-            }
-            self.recent.push(&led_key(model), (tokens, rounds));
-        }
+        self.note(&led_key(model), kind, tokens, rounds);
     }
 
     /// The tokens a pass of `model`'s chains led by their head yielded, as
@@ -841,11 +823,7 @@ impl SplitRounds {
     /// [`BEFORE_TRUSTED`](super::recent_by_model::BEFORE_TRUSTED) have
     /// finished, and a led chain keeps one pass a token.
     pub fn led_tokens_per_round(&self, model: &str, kind: ReplyKind) -> Option<SplitYield> {
-        self.yield_of(
-            &led_key(model),
-            kind_key_of(led_key(model), kind),
-            YieldPrior::None,
-        )
+        self.yield_of(&led_key(model), Shape::Unknown, kind, YieldPrior::None)
     }
 
     /// A split of `model` this node drove with its first layers on ANOTHER
@@ -879,17 +857,12 @@ impl SplitRounds {
         kept_apart: bool,
     ) {
         if guesser == SplitGuesser::WithoutTheDrafter && SplitGuesser::kept_apart() {
-            if usable(&(tokens, rounds)) {
-                let key = without_the_drafter_key(if kept_apart && head == SplitHead::Far {
-                    tail.far_head_key(model)
-                } else {
-                    tail.key(model)
-                });
-                if let Some(kind_key) = kind_key_of(key.clone(), kind) {
-                    self.recent.push(&kind_key, (tokens, rounds));
-                }
-                self.recent.push(&key, (tokens, rounds));
-            }
+            let key = without_the_drafter_key(if kept_apart && head == SplitHead::Far {
+                tail.far_head_key(model)
+            } else {
+                tail.key(model)
+            });
+            self.note(&key, kind, tokens, rounds);
             return;
         }
         if kept_apart && head == SplitHead::Far {
@@ -907,13 +880,7 @@ impl SplitRounds {
         tokens: u32,
         rounds: u32,
     ) {
-        if usable(&(tokens, rounds)) {
-            if let Some(key) = kind_key_of(tail.far_head_key(model), kind) {
-                self.recent.push(&key, (tokens, rounds));
-            }
-            self.recent
-                .push(&tail.far_head_key(model), (tokens, rounds));
-        }
+        self.note(&tail.far_head_key(model), kind, tokens, rounds);
     }
 
     /// The tokens a round `model`'s splits of this `head` and `tail` yielded
@@ -949,8 +916,7 @@ impl SplitRounds {
             YieldPrior::Explore if !far_head => YieldPrior::Explore,
             _ => YieldPrior::None,
         };
-        let kind_key = kind_key_of(key.clone(), kind);
-        self.yield_of(&key, kind_key, prior)
+        self.yield_of(&key, Shape::Unknown, kind, prior)
     }
 
     /// The prior a plain plan of `model` leaving its drafter no room is priced
@@ -974,23 +940,14 @@ impl SplitRounds {
         if !SplitGuesser::kept_apart() || self.without_the_drafter_trusted(model) {
             return YieldPrior::None;
         }
-        let mut e = self
-            .exploring_without
-            .entry(model.to_string())
-            .or_insert(ExploringWithout {
-                since: 0,
-                after: FIRST_EXPLORE_AFTER,
-                last: None,
-            });
+        let mut e = self.exploring_without.entry(model.to_string()).or_default();
         if let Some((asked, answer)) = e.last {
             if asked == request {
                 return answer;
             }
         }
-        e.since += 1;
-        let answer = if e.since >= e.after {
-            e.since = 0;
-            e.after = e.after.saturating_mul(2).min(MOST_EXPLORE_AFTER);
+        e.schedule.count();
+        let answer = if e.schedule.take() {
             YieldPrior::Explore
         } else {
             YieldPrior::None
@@ -1035,73 +992,95 @@ impl SplitRounds {
             YieldPrior::Explore => YieldPrior::Drafter,
             prior => prior,
         };
-        self.yield_of(
-            &tail.far_head_key(model),
-            kind_key_of(tail.far_head_key(model), kind),
-            prior,
-        )
+        self.yield_of(&tail.far_head_key(model), Shape::Streams, kind, prior)
     }
 
-    /// [`Self::tokens_per_round`] for the figures kept under `every_kind`
-    /// and, for a request of one kind, `kind_key`.
+    /// [`Self::tokens_per_round`] for the splits of one `shape` kept under
+    /// `key`.
     fn yield_of(
         &self,
-        every_kind: &str,
-        kind_key: Option<String>,
+        key: &str,
+        shape: Shape,
+        kind: ReplyKind,
         prior: YieldPrior,
     ) -> Option<SplitYield> {
-        let every_kind = self.tokens_per_round_of_every_kind(every_kind, prior)?;
-        if prior == YieldPrior::Explore {
-            return Some(every_kind);
-        }
-        let Some(key) = kind_key else {
-            return Some(every_kind);
-        };
-        if let Some((tokens, rounds)) = self.recent.with_trusted(&key, sums) {
+        let of_kind = kind_key_of(key, kind);
+        let own_key = of_kind.as_deref().unwrap_or(key);
+        if let Some((tokens, rounds)) = self.recent.with_trusted(own_key, sums) {
             return Some(SplitYield {
-                tokens_per_round: at_least_one(tokens as f64, rounds as f64),
-                from: YieldFrom::KindSplits,
+                tokens_per_round: at_least_one(tokens, rounds),
+                from: match kind {
+                    ReplyKind::Unsure => YieldFrom::Splits,
+                    _ => YieldFrom::KindSplits,
+                },
             });
         }
-        let Some((tokens, rounds)) = self.recent.with_any(&key, sums) else {
-            return Some(every_kind);
+        let own = self.recent.with_any(own_key, sums).unwrap_or((0.0, 0.0));
+        // An exploration's optimism is never undone by another kind's splits:
+        // one prose reply took it from 8 a round to 2.8 for the code question
+        // after it, and the split it was to try lost again (#696).
+        let believed_from_others = kind != ReplyKind::Unsure && prior != YieldPrior::Explore;
+        let (believed, from) = if believed_from_others {
+            self.believed_of(key, shape, kind, own, prior)?
+        } else {
+            (prior.opening(shape, kind)?, YieldFrom::Prior)
         };
-        let prior_rounds = KIND_PRIOR_TOKENS / f64::from(every_kind.tokens_per_round);
         Some(SplitYield {
             tokens_per_round: at_least_one(
-                KIND_PRIOR_TOKENS + tokens as f64,
-                prior_rounds + rounds as f64,
+                PRIOR_REPLY_TOKENS + own.0,
+                PRIOR_REPLY_TOKENS / believed + own.1,
             ),
-            from: YieldFrom::KindAndModel,
-        })
-    }
-
-    /// [`Self::tokens_per_round`] over every kind of reply: the splits kept
-    /// under `key` once trusted, else the prior beside them.
-    fn tokens_per_round_of_every_kind(&self, key: &str, prior: YieldPrior) -> Option<SplitYield> {
-        let (tokens, rounds, from) = self.sums_of_every_kind(key, prior)?;
-        Some(SplitYield {
-            tokens_per_round: at_least_one(tokens, rounds),
-            from,
-        })
-    }
-
-    /// The tokens and rounds [`Self::tokens_per_round_of_every_kind`] divides.
-    fn sums_of_every_kind(&self, key: &str, prior: YieldPrior) -> Option<(f64, f64, YieldFrom)> {
-        if let Some((tokens, rounds)) = self.recent.with_trusted(key, sums) {
-            return Some((tokens as f64, rounds as f64, YieldFrom::Splits));
-        }
-        let (prior_tokens, prior_rounds) = prior.pseudo_reply()?;
-        let (tokens, rounds) = self.recent.with_any(key, sums).unwrap_or((0, 0));
-        Some((
-            prior_tokens + tokens as f64,
-            prior_rounds + rounds as f64,
-            if rounds == 0 {
-                YieldFrom::Prior
-            } else {
-                YieldFrom::PriorAndSplits
+            from: match (own.1 > 0.0, believed_from_others) {
+                (false, _) => from,
+                (true, true) => YieldFrom::KindAndModel,
+                (true, false) => YieldFrom::PriorAndSplits,
             },
-        ))
+        })
+    }
+
+    /// What a round of a reply of `kind` is believed to yield, its `own` few
+    /// splits left out: the splits of every other kind kept under `key` —
+    /// code's and prose's moved to this kind by the ratio the two have
+    /// measured — beside the `prior`'s one reply until there are enough to
+    /// trust. `None` where that needs a prior and there is none.
+    ///
+    /// Taken as it was, one prose reply priced every code question after it at
+    /// 2.08 tokens a round where code yields about 5: 13.7 s against 12.3 for
+    /// handing the model over whole, so no code reply was split, and none was
+    /// ever measured (Qwen2.5 14B, Thailand to Australia, 2026-12-22, #696).
+    fn believed_of(
+        &self,
+        key: &str,
+        shape: Shape,
+        kind: ReplyKind,
+        own: (f64, f64),
+        prior: YieldPrior,
+    ) -> Option<(f64, YieldFrom)> {
+        let all = self.recent.with_any(key, sums).unwrap_or((0.0, 0.0));
+        let mut tokens = (all.0 - own.0).max(0.0);
+        let mut rounds = (all.1 - own.1).max(0.0);
+        let mut from = YieldFrom::Splits;
+        let told_by = shape.told_by(kind).and_then(|(other, rounds_for_one)| {
+            let (_, others) = self.recent.with_any(&kind_key_of(key, other)?, sums)?;
+            Some((others, rounds_for_one))
+        });
+        if let Some((others, rounds_for_one)) = told_by {
+            // Each kind keeps its own last few, so the other's may reach
+            // further back than those of every kind do.
+            rounds += others.min(rounds) * (rounds_for_one - 1.0);
+            from = YieldFrom::OtherKind;
+        }
+        let trusted = self.recent.with_trusted(key, |_| ()).is_some();
+        if !trusted || rounds <= 0.0 {
+            from = match from {
+                _ if rounds <= 0.0 => YieldFrom::Prior,
+                YieldFrom::OtherKind => YieldFrom::OtherKind,
+                _ => YieldFrom::PriorAndSplits,
+            };
+            tokens += PRIOR_REPLY_TOKENS;
+            rounds += PRIOR_REPLY_TOKENS / prior.opening(shape, kind)?;
+        }
+        Some((f64::from(at_least_one(tokens, rounds)), from))
     }
 
     /// The splits an earlier run stored (`recent_by_model`).
@@ -1122,12 +1101,10 @@ fn usable(&(tokens, rounds): &(u32, u32)) -> bool {
 
 /// The tokens and rounds of `recent` splits, summed: a ratio of sums, never a
 /// mean of ratios (module doc).
-fn sums(recent: &std::collections::VecDeque<(u32, u32)>) -> (u64, u64) {
-    recent
-        .iter()
-        .fold((0u64, 0u64), |(t, r), &(tokens, rounds)| {
-            (t + u64::from(tokens), r + u64::from(rounds))
-        })
+fn sums(recent: &std::collections::VecDeque<(u32, u32)>) -> (f64, f64) {
+    recent.iter().fold((0.0, 0.0), |(t, r), &(tokens, rounds)| {
+        (t + f64::from(tokens), r + f64::from(rounds))
+    })
 }
 
 /// Tokens over rounds, never below one a round (`tokens_per_round`).
@@ -1253,12 +1230,11 @@ mod tests {
                 .tokens_per_round
                 > drafter.tokens_per_round
         );
-        // A split starting elsewhere moves no exploration's count.
-        assert_eq!(fresh.tail_to_explore("m"), Some(Far));
+        // A split starting elsewhere measures neither tail explored.
         for _ in 0..BEFORE_TRUSTED {
             fresh.record_far_head("m", Far, Unsure, 300, 30);
         }
-        assert_eq!(fresh.tail_to_explore("m"), Some(Far));
+        assert!(!fresh.trusted("m", Far, Unsure));
     }
 
     /// `SWARMLLM_YIELD_BY_HEAD=0` is the build before #573 on BOTH halves: a
@@ -1338,9 +1314,11 @@ mod tests {
             ),
             None
         );
-        // And it moves no exploration: counted, the far tail would hold one
-        // split to the near tail's none, and the near tail be explored next.
-        assert_eq!(fresh.tail_to_explore("m"), Some(Far));
+        // And it measures no tail: the drafter's figure still has none.
+        assert!(!r.trusted("n", Far, Unsure));
+        r.record_finished("n", HereHead, Far, WithoutTheDrafter, Unsure, 160, 52, true);
+        let drafters = r.tokens_per_round("n", Far, Unsure, YieldPrior::Drafter);
+        assert_eq!(drafters.map(|y| y.from), Some(YieldFrom::Prior));
     }
 
     /// **The arm without the drafter is explored while it is untried**
@@ -1489,198 +1467,127 @@ mod tests {
         assert_eq!(measured(&rounds, "good"), Some(4.0));
     }
 
+    /// The priors each of `n` fresh requests of `kind` is given.
+    fn priors(rounds: &SplitRounds, kind: ReplyKind, n: usize) -> Vec<YieldPriors> {
+        let ask =
+            |_| rounds.prior_for_request("m", uuid::Uuid::new_v4(), kind, YieldPrior::Drafter);
+        (0..n).map(ask).collect()
+    }
+
     /// **An untried split is priced optimistically now and then** (#3 (j)):
-    /// the third request priced from the drafter's prior explores, then the
-    /// sixth after it, doubling to the cap; a re-plan of one request keeps its
-    /// answer; a split of the tail it would explore starts the count again, a
-    /// split of the other tail does not; four finished of each end it, and no
-    /// other prior is ever explored.
+    /// the third request, then the sixth after it, doubling to the cap; a
+    /// re-plan of one request keeps its answer; splits trusted alone end it,
+    /// and no other prior is ever explored.
     #[test]
     fn an_untried_split_is_explored_on_a_doubling_schedule() {
         let rounds = SplitRounds::default();
-        let ask = |model: &str| {
-            rounds.prior_for_request(model, uuid::Uuid::new_v4(), YieldPrior::Drafter)
+        let explores = |rounds: &SplitRounds, n| -> Vec<usize> {
+            let asked = priors(rounds, Unsure, n);
+            (1..=n).filter(|&i| asked[i - 1].explores()).collect()
         };
-        let answers: Vec<_> = (0..9).map(|_| ask("m")).collect();
-        use YieldPrior::{Drafter as D, Explore as X};
-        let dd = YieldPriors::both(D);
-        // Nothing measured: the flow's tail first (#3 (j5)), then — nothing
-        // having come of it — the stream's.
-        let xf = YieldPriors {
-            far: X,
-            ..YieldPriors::both(D)
-        };
-        let xh = YieldPriors {
-            here: X,
-            ..YieldPriors::both(D)
-        };
-        assert_eq!(
-            answers,
-            [dd, dd, xf, dd, dd, dd, dd, dd, xh],
-            "3rd, then 6 later"
-        );
-
-        // Priced at the optimistic yield, beside nothing measured.
-        let explored = rounds.tokens_per_round("m", Here, Unsure, X).unwrap();
-        assert!((f64::from(explored.tokens_per_round) - EXPLORED_TOKENS_A_ROUND).abs() < 1e-4);
+        assert_eq!(explores(&rounds, 400)[..6], [3, 9, 21, 45, 93, 157]);
+        assert_eq!(explores(&rounds, 200).len(), 3, "every 64th from then on");
 
         // A re-plan of the same request is answered the same, and moves nothing.
         let fresh = SplitRounds::default();
-        let first = uuid::Uuid::new_v4();
-        let second = uuid::Uuid::new_v4();
+        priors(&fresh, Unsure, 2);
         let third = uuid::Uuid::new_v4();
-        assert_eq!(fresh.prior_for_request("m", first, D), dd);
-        assert_eq!(fresh.prior_for_request("m", second, D), dd);
-        assert_eq!(fresh.prior_for_request("m", second, D), dd, "a re-plan");
-        assert_eq!(fresh.prior_for_request("m", third, D), xf);
-        assert_eq!(
-            fresh.prior_for_request("m", third, D),
-            xf,
-            "the re-plan explores too"
-        );
+        let ask = || fresh.prior_for_request("m", third, Unsure, YieldPrior::Drafter);
+        assert!(ask().explores());
+        assert_eq!(ask(), ask(), "the re-plan explores too");
+        assert!(ask().explores());
 
-        // A split of the OTHER tail does not start the count again: the
-        // real link's second arm ran a stream (tail here) on every request and
-        // the far tail was never tried.
-        let ran = SplitRounds::default();
-        ran.prior_for_request("m", uuid::Uuid::new_v4(), D);
-        ran.prior_for_request("m", uuid::Uuid::new_v4(), D);
-        ran.record("m", Here, Unsure, 160, 40);
-        // The tail with fewer splits is the one explored, on time.
-        assert_eq!(ran.prior_for_request("m", uuid::Uuid::new_v4(), D), xf);
-        ran.record("m", Here, Unsure, 160, 40);
-        ran.record("m", Here, Unsure, 160, 40);
-        // (The wait has doubled to six, and splits here-last never move it.)
-        for _ in 0..5 {
-            assert_eq!(ran.prior_for_request("m", uuid::Uuid::new_v4(), D), dd);
-            ran.record("m", Here, Unsure, 160, 40);
-        }
-        assert_eq!(ran.prior_for_request("m", uuid::Uuid::new_v4(), D), xf);
-        // A split of the tail it would explore does start it again.
-        ran.record("m", Far, Unsure, 160, 40);
-        for _ in 0..11 {
-            assert_eq!(ran.prior_for_request("m", uuid::Uuid::new_v4(), D), dd);
-        }
-        assert_eq!(ran.prior_for_request("m", uuid::Uuid::new_v4(), D), xf);
-        // The tail with fewer splits is the one explored, Here too.
-        let other = SplitRounds::default();
-        other.record("m", Far, Unsure, 160, 40);
-        assert_eq!(other.prior_for_request("m", uuid::Uuid::new_v4(), D), dd);
-        assert_eq!(other.prior_for_request("m", uuid::Uuid::new_v4(), D), dd);
-        assert_eq!(other.prior_for_request("m", uuid::Uuid::new_v4(), D), xh);
-
-        // Both trusted: no prior, nothing explored.
-        for _ in 1..BEFORE_TRUSTED {
-            ran.record("m", Here, Unsure, 160, 40);
-            ran.record("m", Far, Unsure, 160, 40);
-        }
-        for _ in 0..2 * MOST_EXPLORE_AFTER {
-            assert_eq!(ran.prior_for_request("m", uuid::Uuid::new_v4(), D), dd);
-        }
-        // No drafter, no prior to explore.
-        for _ in 0..2 * MOST_EXPLORE_AFTER {
-            assert_eq!(
-                rounds.prior_for_request("n", uuid::Uuid::new_v4(), YieldPrior::None),
-                YieldPriors::both(YieldPrior::None)
-            );
-        }
-
-        // The wait doubles to the cap and stays there.
-        let long = SplitRounds::default();
-        let mut gaps = Vec::new();
-        let mut since = 0;
-        for _ in 0..400 {
-            since += 1;
-            if long
-                .prior_for_request("m", uuid::Uuid::new_v4(), D)
-                .explores()
-            {
-                gaps.push(since);
-                since = 0;
+        for tail in SplitTail::BOTH {
+            for _ in 0..BEFORE_TRUSTED {
+                fresh.record("m", tail, Unsure, 160, 40);
             }
         }
-        assert_eq!(gaps[..6], [3, 6, 12, 24, 48, 64]);
-        assert!(gaps[6..].iter().all(|&g| g == MOST_EXPLORE_AFTER));
+        assert!(explores(&fresh, 200).is_empty(), "both trusted");
+        for _ in 0..200 {
+            let none =
+                rounds.prior_for_request("n", uuid::Uuid::new_v4(), Unsure, YieldPrior::None);
+            assert_eq!(none, YieldPriors::both(YieldPrior::None), "no drafter");
+        }
     }
 
-    /// **Each tail is its own arm** (#3 (j5)): a split whose last layers run
-    /// here and one whose last layers run far away are measured, trusted and
-    /// explored apart — on the real link the flow (tail far) ran 1.1-1.4x the
-    /// stream (tail here) and one figure for both priced them alike.
+    /// **An exploration tries every shape not yet trusted, each at its own
+    /// best** (#702): the plan takes the one that then wins. With one figure for
+    /// both it aimed at one tail a turn, and a tail no route here can form took
+    /// every other turn; the plain stream, priced at the flow's 8 a round, ran
+    /// where the flow would have written twice as fast.
     #[test]
-    fn each_tail_of_a_split_is_measured_and_explored_apart() {
+    fn an_exploration_tries_every_shape_not_yet_trusted_at_its_own_best() {
+        use ReplyKind::{Code, Prose};
         let rounds = SplitRounds::default();
+        let explored = priors(&rounds, Code, 3)[2];
+        assert_eq!(
+            (explored.here, explored.far),
+            (YieldPrior::Explore, YieldPrior::Explore)
+        );
+        assert_eq!(
+            explored.far_head,
+            YieldPrior::Drafter,
+            "never one starting elsewhere"
+        );
+        let at = |tail, kind| {
+            let y = rounds.tokens_per_round("m", tail, kind, YieldPrior::Explore);
+            y.unwrap().tokens_per_round
+        };
+        for kind in [Code, Prose, Unsure] {
+            assert!(
+                at(Far, kind) > at(Here, kind),
+                "a flow carries more a round trip"
+            );
+        }
+        assert!(at(Far, Code) > at(Far, Prose));
+
+        // Trusted, a tail keeps its own figure while the other is explored.
         for _ in 0..BEFORE_TRUSTED {
-            rounds.record("m", Here, Unsure, 160, 40);
+            rounds.record("m", Far, Code, 160, 32);
         }
-        let here = rounds
-            .tokens_per_round("m", Here, Unsure, YieldPrior::Drafter)
-            .unwrap();
-        assert_eq!((here.tokens_per_round, here.from), (4.0, YieldFrom::Splits));
-        let far = rounds
-            .tokens_per_round("m", Far, Unsure, YieldPrior::Drafter)
-            .unwrap();
-        assert_eq!(far.from, YieldFrom::Prior, "the other tail has not run");
-        assert!((far.tokens_per_round - 2.19).abs() < 0.005, "{far:?}");
-        // Only the untrusted tail is ever explored.
-        let mut explored = 0;
-        for _ in 0..200 {
-            let p = rounds.prior_for_request("m", uuid::Uuid::new_v4(), YieldPrior::Drafter);
-            assert_eq!(p.here, YieldPrior::Drafter, "{p:?}");
-            explored += usize::from(p.far == YieldPrior::Explore);
-        }
-        assert!(explored >= 3, "{explored}");
+        let explored = priors(&rounds, Code, 6)[5];
+        assert_eq!(
+            (explored.here, explored.far),
+            (YieldPrior::Explore, YieldPrior::Drafter)
+        );
         // A plan's tail is its last segment's machine.
         let (a, b) = (crate::types::NodeId([1; 32]), crate::types::NodeId([2; 32]));
         assert_eq!(SplitTail::of(&a, &a), Here);
         assert_eq!(SplitTail::of(&b, &a), Far);
     }
 
-    /// **A tail no route can form does not take every exploration** (pre-release
-    /// review 2026-11-14): this node holds the whole model and the only peer
-    /// the first layers, so no plan has its last layers far away. The far tail
-    /// has the fewest splits for ever; aimed at alone, the tail that CAN run
-    /// was priced at the plain prior every time, and where that lost to the
-    /// whole run here it was never tried.
+    /// **A kind of reply is explored on its own** (#696): prose and code asked in
+    /// turn, whichever comes first, both are explored by their second question —
+    /// where one schedule for both was spent on whichever came third, and the
+    /// other waited six more.
     #[test]
-    fn an_exploration_nothing_came_of_passes_to_the_other_tail() {
-        let rounds = SplitRounds::default();
-        let mut aimed = Vec::new();
-        for _ in 0..400 {
-            let p = rounds.prior_for_request("m", uuid::Uuid::new_v4(), YieldPrior::Drafter);
-            if p.far == YieldPrior::Explore {
-                aimed.push(Far);
-            }
-            if p.here == YieldPrior::Explore {
-                aimed.push(Here);
-                // The explored split here-last runs and is measured.
-                rounds.record("m", Here, Unsure, 160, 40);
-            }
+    fn each_kind_of_reply_is_explored_by_its_second_question() {
+        use ReplyKind::{Code, Prose};
+        for order in [[Prose, Code], [Code, Prose]] {
+            let rounds = SplitRounds::default();
+            let asked: Vec<bool> = (0..4)
+                .map(|i| priors(&rounds, order[i % 2], 1)[0].explores())
+                .collect();
+            assert_eq!(asked, [false, false, true, true], "{order:?}");
         }
-        assert_eq!(aimed[..2], [Far, Here], "{aimed:?}");
-        // Once the far aim came to nothing, the tail that runs is explored
-        // until it is trusted; then only the far tail is left to aim at.
-        let here = aimed.iter().filter(|&&t| t == Here).count();
-        assert_eq!(here, BEFORE_TRUSTED, "{aimed:?}");
-        assert!(rounds.trusted("m", Here));
+    }
 
-        // A far aim that DID come to something is not passed on: with two
-        // splits here-last already, the far tail stays the one with fewer.
-        let far = SplitRounds::default();
-        far.record("m", Here, Unsure, 160, 40);
-        far.record("m", Here, Unsure, 160, 40);
-        let mut aims = Vec::new();
-        for _ in 0..40 {
-            let p = far.prior_for_request("m", uuid::Uuid::new_v4(), YieldPrior::Drafter);
-            if p.far == YieldPrior::Explore {
-                aims.push(Far);
-                far.record("m", Far, Unsure, 160, 40);
-            }
-            if p.here == YieldPrior::Explore {
-                aims.push(Here);
-            }
+    /// A split measures the tail and the kind it ran, and nothing of another
+    /// (#3 (j5)): on the real link the flow (tail far) ran 1.1-1.4x the stream
+    /// (tail here), and one figure for both priced them alike.
+    #[test]
+    fn each_tail_of_a_split_is_measured_apart() {
+        let rounds = SplitRounds::default();
+        for _ in 0..BEFORE_TRUSTED {
+            rounds.record("m", Here, Unsure, 160, 40);
         }
-        assert_eq!(aims[..2], [Far, Far], "{aims:?}");
+        let at = |tail| {
+            let y = rounds.tokens_per_round("m", tail, Unsure, YieldPrior::Drafter);
+            y.map(|y| (y.tokens_per_round, y.from)).unwrap()
+        };
+        assert_eq!(at(Here), (4.0, YieldFrom::Splits));
+        assert_eq!(at(Far).1, YieldFrom::Prior, "the other tail has not run");
+        assert!((at(Far).0 - 2.19).abs() < 0.005, "{:?}", at(Far));
     }
 
     #[test]
@@ -1731,9 +1638,9 @@ mod tests {
         );
     }
 
-    /// A kind's FIRST split already outweighs the blend it starts beside
-    /// ([`KIND_PRIOR_TOKENS`]): one prose reply after eight code ones prices
-    /// the next prose reply near its own yield, not near code's.
+    /// A kind's FIRST split of a usual length already outweighs what the kind
+    /// is believed to yield beside it: one prose reply after eight code ones
+    /// prices the next prose reply near its own yield, not near code's.
     #[test]
     fn one_split_of_a_kind_outweighs_the_blend_it_starts_beside() {
         use ReplyKind::{Code, Prose};
@@ -1747,19 +1654,41 @@ mod tests {
             .unwrap();
         assert_eq!(y.from, YieldFrom::KindAndModel);
         assert!(
-            (1.3..1.5).contains(&y.tokens_per_round),
-            "one prose split at 1.3 beside a code blend near 5.9: {}",
+            (1.4..1.7).contains(&y.tokens_per_round),
+            "one prose split at 1.3 beside code's 6 a round: {}",
             y.tokens_per_round
         );
+    }
+
+    /// **One reply is one draw** (#702). Two sessions of 2026-12-22: the 14B's
+    /// first prose reply split with its first layers far away made 2.74 and 3.29
+    /// tokens a round, the next was priced at that, planned onto the same split
+    /// and made 2.08 and 2.25, slower than the whole hand-off. The first counts
+    /// beside a reply's worth of the prior, so the next is priced between.
+    #[test]
+    fn a_first_reply_that_went_well_does_not_price_the_next_alone() {
+        use ReplyKind::Prose;
+        for (rounds_of_it, came_next) in [(58, 2.08), (48, 2.25)] {
+            let rounds = SplitRounds::default();
+            rounds.record_far_head("m", Here, Prose, 160, rounds_of_it);
+            let y = rounds
+                .far_head_tokens_per_round("m", Here, Prose, YieldPrior::Drafter)
+                .unwrap();
+            let (priced, made) = (y.tokens_per_round, 160.0 / rounds_of_it as f32);
+            assert!(
+                priced < made - 0.15 && priced > came_next,
+                "{priced} of {made}"
+            );
+        }
     }
 
     /// The session that asked for this (2026-12-22, #696): one prose reply of
     /// 160 tokens in 77 rounds, then a code question, priced at prose's 2.08
     /// where code yields about 5, so it was never split and never measured.
-    /// The kind that has not run is priced from the other at their ratio, each
-    /// way, until its own first split.
+    /// A kind is priced from the other's splits at their ratio, each way, until
+    /// it has enough of its own.
     #[test]
-    fn a_kind_that_has_not_run_is_priced_from_the_other_at_their_ratio() {
+    fn a_kind_is_priced_from_the_others_splits_at_their_ratio() {
         use ReplyKind::{Code, Prose, Structured};
         let rounds = SplitRounds::default();
         let read = |kind, prior| {
@@ -1768,26 +1697,34 @@ mod tests {
         };
         let near = |a: f32, b: f64| (f64::from(a) - b).abs() < 0.02;
         let drafter = YieldPrior::Drafter;
-        assert_eq!(read(Code, drafter).1, YieldFrom::Prior, "neither has run");
+        // Before any has run: the drafter's opening figures, which are prose's.
+        assert_eq!(read(Code, drafter).1, YieldFrom::Prior);
+        assert!(near(read(Prose, drafter).0, 2.19));
+        assert!(near(read(Code, drafter).0, 2.19 * 1.8));
 
         rounds.record("m", Far, Prose, 160, 77);
         let (blend, _) = read(Unsure, drafter);
         assert!(near(blend, 2.11), "{blend}");
         let (code, from) = read(Code, drafter);
         assert_eq!(from, YieldFrom::OtherKind);
-        assert!(near(code, 224.0 / (29.22 + 77.0 / 1.8)), "{code}");
+        assert!(near(code, 2.11 * 1.8), "{code}");
         assert_eq!(read(Structured, drafter).0, blend, "no ratio measured");
-        // Trying a split costs nothing of its optimism, and gains by it.
-        let (tried, _) = read(Code, YieldPrior::Explore);
-        assert!(tried > read(Unsure, YieldPrior::Explore).0, "{tried}");
 
-        // Its own first split is what prices it from then on.
+        // Its own first split counts for more than what it was believed to be,
+        // and one much shorter than a reply for less (#696: eight tokens in
+        // three rounds priced the next code reply at 2.24).
         rounds.record("m", Far, Code, 160, 31);
         let (code, from) = read(Code, drafter);
         assert_eq!(from, YieldFrom::KindAndModel);
-        assert!((4.2..5.2).contains(&code), "{code}");
+        assert!((4.4..5.0).contains(&code), "{code}");
+        for _ in 0..4 {
+            rounds.record("s", Far, Prose, 160, 77);
+        }
+        rounds.record("s", Far, Code, 8, 3);
+        let y = rounds.tokens_per_round("s", Far, Code, drafter).unwrap();
+        assert!((3.4..3.8).contains(&y.tokens_per_round), "{y:?}");
 
-        // The other way round: prose after code alone, trusted and not.
+        // The other way round: prose after code alone.
         for _ in 0..4 {
             rounds.record("n", Far, Code, 160, 32);
         }
@@ -1796,37 +1733,49 @@ mod tests {
             .unwrap();
         assert!(near(prose.tokens_per_round, 5.0 / 1.8), "{prose:?}");
         assert!(!prose.from.measured());
-        // An exploration keeps the tail's optimism.
-        rounds.record("o", Far, Code, 160, 31);
-        let explore = |kind| {
-            rounds
-                .tokens_per_round("o", Far, kind, YieldPrior::Explore)
-                .unwrap()
-                .tokens_per_round
-        };
-        assert_eq!(explore(Prose), explore(Unsure));
         assert_eq!(
             rounds.tokens_per_round("n", Here, Prose, YieldPrior::None),
             None
         );
     }
 
-    /// An exploration's optimism is never undone by a kind's figure: the arm
-    /// it pulls is the tail's.
+    /// The ratio is the drafter's: a split led by another computer, or guessed
+    /// without the drafter, may have nothing guessing at all, and code is then
+    /// a token a round as prose is.
     #[test]
-    fn an_explored_request_is_priced_at_the_tails_optimism_whatever_its_kind() {
+    fn a_split_with_no_drafter_of_ours_is_priced_at_no_ratio() {
+        use ReplyKind::{Code, Prose};
         let rounds = SplitRounds::default();
-        rounds.record("m", Here, ReplyKind::Prose, 130, 100);
-        let y = rounds
-            .tokens_per_round("m", Here, ReplyKind::Prose, YieldPrior::Explore)
-            .unwrap();
-        assert_eq!(y.from, YieldFrom::PriorAndSplits);
-        // The explored pseudo-reply (64 tokens at 8 a round) beside the one
-        // split — the tail's figure, never the prose split's own.
+        for _ in 0..BEFORE_TRUSTED {
+            rounds.record_led("m", Prose, 160, 160);
+        }
+        let led = rounds.led_tokens_per_round("m", Code).unwrap();
+        assert_eq!(led.tokens_per_round, 1.0, "{led:?}");
+    }
+
+    /// An exploration's optimism is never undone by another kind's splits
+    /// (#696): the code question after one prose reply was tried at 2.8 a round,
+    /// lost to the whole hand-off once more and stayed unmeasured. A split of
+    /// the kind itself does count beside it.
+    #[test]
+    fn an_explored_request_is_priced_at_its_shapes_best_whatever_other_kinds_made() {
+        use ReplyKind::{Code, Prose};
+        let rounds = SplitRounds::default();
+        let explored = |kind| {
+            let y = rounds.tokens_per_round("m", Far, kind, YieldPrior::Explore);
+            y.map(|y| (f64::from(y.tokens_per_round), y.from)).unwrap()
+        };
+        let fresh = explored(Code);
+        assert_eq!(fresh.1, YieldFrom::Prior);
+        rounds.record("m", Far, Prose, 158, 72);
+        assert_eq!(explored(Code), fresh);
+        assert_eq!(explored(Prose).1, YieldFrom::PriorAndSplits);
+        rounds.record("m", Far, Code, 160, 40);
+        let (code, from) = explored(Code);
+        assert_eq!(from, YieldFrom::PriorAndSplits);
         assert!(
-            (y.tokens_per_round - 194.0 / 108.0).abs() < 1e-3,
-            "{}",
-            y.tokens_per_round
+            (code - 224.0 / (64.0 / fresh.0 + 40.0)).abs() < 1e-3,
+            "{code}"
         );
     }
 }

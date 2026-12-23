@@ -2775,11 +2775,10 @@ same day. Two halves:
   Test `a_split_guessed_by_the_files_own_head_is_priced_from_the_drafters_prior` (red with the
   head dropped from the gate, and with layer 0's part not held).
 - **Bounded exploration** (`SplitRounds::prior_for_request`, the one schedule, asked with the
-  request id so a re-plan keeps its answer): the 3rd request priced from the drafter's prior since
-  a split of the model finished here is priced at `EXPLORED_TOKENS_A_ROUND` (8, the low end of code
-  flows — `YieldPrior::Explore`), then the 6th after it, the 12th, … at most every 64th; trusted,
-  never. Every candidate, gate and the logged prediction read the one figure, so the plan is the
-  one that would win were the split that good, and an exploration costs only where the split then
+  request id so a re-plan keeps its answer): the 3rd request is priced at the best its shape has
+  measured (`YieldPrior::Explore`; one figure for all, 8 a round, until #702), then the 6th after
+  it, the 12th, … at most every 64th; trusted, never. Every candidate, gate and the logged
+  prediction read the one figure, so the plan is the one that would win were the split that good, and an exploration costs only where the split then
   wins — and a split that runs is measured, so the next price is its own. An explored request
   compares the routes as they run once LOADED (no cold load charged, `gather_candidates`): a load
   is paid once and a route's speed on every request after it, so the question an exploration asks
@@ -2801,7 +2800,7 @@ the exploration is bounded by a schedule that doubles and by the plan's own comp
 figures are measured only. Tests: `a_split_with_a_drafter_starts_from_the_prior_until_its_own_are_trusted`,
 `an_untried_split_is_explored_on_a_doubling_schedule` (`split_rounds`), and the `Drafter` /
 `Explore` arms of `a_split_whose_rounds_carry_three_tokens_is_priced_for_a_third_of_the_rounds`
-(compute ÷ the prior; the explored plan at 8 a round with no load charged).
+(compute ÷ the prior; the explored plan at its shape's best with no load charged).
 
 **Each tail of a split is its own arm** (2026-11-14, FUTURE_WORK #3 (j5)). Which computer runs a
 split's LAST layers decides how its guesses travel: a tail on a card far away draws the flowing tree
@@ -2821,10 +2820,9 @@ both alike, so the hop charges chose — and they lean to the tail here: the pro
 states are charged only where a PEER receives them (`vertex_cost`'s `transfer_ms`). The one split
 the real link explored (`real_link_j1drafter`, 11-13 16:38Z) ran peer-first (`aa3d1e66:0-24`, then
 this node `24-48`). Now: `SplitTail` keys the figures (`record` / `tokens_per_round` REQUIRE it;
-`counted_as` 2 drops the pooled figures), `YieldPriors` carries one prior per tail and an
-exploration prices ONE tail optimistically — the untrusted one measured least, the far tail first on
-a tie (`SplitTail::BOTH`) — and `parallax::route_each_tail` searches once per tail where the two
-figures differ: each pass holds a split's tail to its side and prices every vertex with that side's
+`counted_as` 2 drops the pooled figures), `YieldPriors` carries one prior per tail (an exploration
+aimed at ONE of them until #702, below), and `parallax::route_each_tail` searches once per tail
+where the two figures differ: each pass holds a split's tail to its side and prices every vertex with that side's
 figure (`priced_for_tail`; the head of a split does not know its tail, so no vertex can be priced for
 it alone), whole-model vertices in both, the cheaper plan kept. `chain_cost_terms` and
 `chain_tokens_per_round` price a plan by its own tail, so the logged prediction, the privacy price
@@ -2834,28 +2832,42 @@ Prior art: per-arm statistics — a bandit keeps one estimate per arm and pulls 
 before trusting any (UCB, Auer et al. 2002), since an estimate pooled over two arms hides the better
 one; PipeSpec (arXiv 2505.01572) and SpecPipe/PipeDec (2504.04104) arrange drafts across pipeline
 stages but do not choose an orientation.
-**The count to an exploration is the explored tail's, too** (2026-11-14, #3 (j9)). `record` once
-restarted the count whenever ANY split of the model finished. On the real link's second free arm
-(`real_link.sh` `TAG=j5`, 18:16-18:20Z) both tails started at the prior 2.19, the stream (tail here)
-won the tie and ran on every request after — five streams at 9.7-12.5 tok/s, each restarting the
-count — so the flow (tail far), which had run 16.7 prose in the arm before, was never priced off the
-prior. Now only a split of the tail the next exploration would try (`tail_to_explore`, the one
-answer `prior_for_request` asks too) restarts it: UCB's count is per arm, and pulling one arm says
-nothing about another.
-**And an aim nothing came of passes to the other tail** (pre-release review 2026-11-14). The tail
-measured least is the one aimed at, but a tail NO route here can form is measured least for ever: this
-node holding the whole model and the only peer the first layers, no plan ends far away, so every
-exploration priced the far tail at 8.0 and the split that CAN run (tail here) stayed at the prior 2.19
-— where that lost to the whole run here, it was never tried, though the one pooled figure before
-#3 (j5) did explore it. `Exploring::fruitless` holds the tail the last exploration aimed at until a
-split of it is recorded; while it does, the next exploration goes to the other untrusted tail. A
-bandit counts a pull whether or not it paid; a memory of one aim, not a count, so a tail out of reach
-for a long time is not owed explorations once it can run. Test
-`an_exploration_nothing_came_of_passes_to_the_other_tail` (red with either half off).
-What a change must keep: a split's yield is measured, trusted, explored and priced for its tail;
-the two passes together offer every route one search would; a plan's price reads its own tail; a
-split of one tail never delays the other's exploration; a tail no route can form never takes every
-exploration.
+**An exploration prices every shape not yet trusted at its own best, for each kind of reply apart** (2026-12-23,
+FUTURE_WORK #702, #696). One optimistic figure, 8 tokens a round, stood for every shape and kind, so the hop charges chose
+among them and the exploration had to AIM: at the tail measured least, restarted only by a split of that tail (#3 (j9)),
+passed to the other where nothing came of it (`Exploring::fruitless`, a tail no route here can form). Three things went
+wrong with it on the real link (Thailand ↔ Australia, 2026-12-22): a turn went to three parts, here-there-here, the slowest
+shape there is; the turn was spent on whichever kind of reply came third, and the other kind waited six more; and it
+counted as one 64-token reply at 8 beside the other kind's splits, so after one 158-token prose reply the "optimistic"
+figure for code was 2.8, where code yields 5, and lost again. Now `Shape::explored_tokens_a_round(kind)` is what each shape
+has measured at its best, an exploration gives EVERY untrusted tail its own and the plan takes the one that then wins (UCB
+pulls the arm of the highest index), so no aim, no restart and no memory of one that failed; each `ReplyKind` has its own
+`Schedule`, counted by every request of the model, so prose and code asked in turn are both explored by their second
+question; and an exploring request reads its own kind's splits beside the optimism, never another's.
+
+The shapes measured on one build with the plan pinned (v0.3.358 on both ends, Qwen2.5-14B Q4_K_M, 131-142 ms, 160-token
+replies, three prose and three code questions an arm, mirrored order, `~/swarmllm-gate/deep/fr/real_link_n1223shapes`,
+2026-12-23), decode tok/s, median (all replies):
+
+| Shape | Prose | Code |
+|---|---|---|
+| whole on Australia's 12 GB card, loaded | 36.7 (36.2-38.7) | 41.5 (39.0-42.4) |
+| starts here, ends there (the tree flows) | 21.0 (19.6-23.0) | 37.4 (33.8-49.0) |
+| starts there, ends here (a stream) | 14.8 (13.4-17.4) | 26.8 (23.9-30.6) |
+| whole here (8 GB card) | 13.3 (13.0-15.9) | 16.4 (14.2-17.3) |
+| three parts, here-there-here | 6.6 (5.8-7.3) | 10.7 (10.1-13.1) |
+
+The three-part arm held 22 layers here, which left the drafter no room on the card: it guessed from the processor. Planned
+freely, with the drafter's room kept, three parts made 23.6 on code (6 replies) and 11.4 on prose (4) in the sessions
+before: better, and still behind the flow's 30.6 and 18.7 there. "Whole here" ran once a question, every other row twice. A
+whole hand-off was priced right (4,070 ms against 4,359 real); where that copy is loaded and fits the far card, only the
+flow comes near it: ahead on one code question of three (47.9 against 41.4), behind on the other two and on all prose.
+Prior art: UCB (Auer et al. 2002); one estimate and one bonus per arm AND context (LinUCB, Li et al. 2010).
+What a change must keep: a split's yield is measured, trusted, explored and priced for its tail and its kind; the two
+passes together offer every route one search would; a plan's price reads its own tail; a split of one tail or kind never
+delays the other's exploration; a tail no route can form never takes a turn from one that can. Tests
+`an_exploration_tries_every_shape_not_yet_trusted_at_its_own_best`, `each_kind_of_reply_is_explored_by_its_second_question`,
+`an_explored_request_is_priced_at_its_shapes_best_whatever_other_kinds_made`.
 
 **A split whose first segment's worker refused its guessers is priced at a token a round (2026-11-20, FUTURE_WORK
 #481 (1)).** `pipeline::split_yield_prior` asked config, the header and the parts on disk — never what the first
@@ -2876,8 +2888,7 @@ the coordinator already hears the refusal per reply. Tests `a_split_whose_worker
 (red with `a_guesser_may_answer` dropped from the gate), `a_refusal_stands_only_while_the_worker_that_gave_it_lives`
 (red with the spawn condition dropped).
 Tests: `a_split_is_planned_and_priced_for_the_tail_it_ends_on` (parallax — red with one search
-for both), `each_tail_of_a_split_is_measured_and_explored_apart` and the per-tail arms of
-`an_untried_split_is_explored_on_a_doubling_schedule` (`split_rounds`),
+for both), `each_tail_of_a_split_is_measured_apart` (`split_rounds`),
 `a_finished_split_is_recorded_at_its_tokens_a_round_only_where_it_is_priced_so` (pipeline).
 
 **Moved from `arch-scheduling.md` § "A split is priced for the rounds it takes (2026-10-19, #3 (d))" (rules-file trim):** **Before four splits of a model have run, one a drafter would guess for starts from a PRIOR** (#3 (j), 2026-11-13): `split_rounds::YieldPrior::Drafter` — one 64-token pseudo-reply at Leviathan's 2.19 a round (`AcceptanceEstimate::new`'s α, `GAMMA_STEP`), in the same ratio of sums as the splits that have run, dropped at `BEFORE_TRUSTED` (the trusted figure stays measured only); chosen ONLY by **`pipeline::split_yield_prior`** (a drafter may guess — the predicate `request_may_guess_ahead` shares — AND `drafter_to_leave_room_for` names one held; or the file's own guess head would, beside a first segment from layer 0 here — **`pipeline::split_guess_head_here`**, 2026-11-15: Qwen 3.5's families take no separate drafter, and their splits were priced at a round a token), carried by `PromptPlan::with_guessing_ahead(may, prior)`, the two always set together; a REQUIRED argument of `SplitRounds::tokens_per_round`. Priced as one, the 14B's real link planned peer-first, which ran 0.7-0.9x here-first.
@@ -2889,22 +2900,29 @@ prose 11.7-11.8 against 13.5-13.6. One figure across kinds priced a prose reply 
 **`pipeline::reply_kind` is the one scoring** (Structured / Code / Prose / Unsure, from the request alone), asked by
 the router (`PromptPlan::with_guessing_ahead`'s REQUIRED `kind`) and by `note_split_rounds` — so a kind's figure
 describes the requests it prices, and a misjudged request is learned under the kind it was PREDICTED as. Every split
-is recorded under its tail's every-kind key (what Unsure and an exploration read, unchanged in meaning, so a record
+is recorded under its tail's every-kind key (what Unsure reads, unchanged in meaning, so a record
 from before restores) AND `<tail key>\u{1f}<kind>`; `SplitRounds::tokens_per_round`'s `kind` is REQUIRED; a kind's own
-splits are trusted at `BEFORE_TRUSTED`, and before then join the every-kind figure counted as `KIND_PRIOR_TOKENS` (16,
-a quarter of a prior reply: one 160-token prose split at 1.3 beside a code blend near 5.9 prices the next prose reply
-at 1.3-1.5). The tail stays the bandit's arm: an `Explore` request reads the tail's figure whatever its kind.
+splits are trusted at `BEFORE_TRUSTED`, and before then stand beside one reply (`PRIOR_REPLY_TOKENS`, 64 tokens) at what
+the kind is believed to yield (`believed_of`: the drafter's prior and the OTHER kinds' splits, its own left out). Until #702
+the belief counted for 16 tokens and held the kind's own splits as well, so ONE reply priced the next: the 14B's first prose
+reply starting far away made 2.74 and 3.29 tokens a round in two sessions, the next was planned onto the same split at that
+figure and made 2.08 and 2.25, slower than the whole hand-off (2026-12-22). Replayed over 96 live splits of 21 sessions (`~/swarmllm-gate/n1223day/replay702.py`, each
+split priced from those before it): the typical miss on a kind with no split of its own goes from x2.09 to x1.35 on code
+(x1.37 either way on prose), and on a kind with one to three from x1.27 to x1.20 on prose (x1.37 either way on code).
 `recent_by_model::MAX_MODELS` rose 256 → 1,024 keys (eight a model). Prior art: SmartSpec/TurboSpec (arXiv 2406.14066)
 steer by ONE global acceptance average — the weakness this fixes; BanditSpec (2505.15141) keeps means per request;
 acceptance differs by task type (2604.14682). No published system plans per request from a predicted kind.
-**A kind that has not run is priced from the other at their measured ratio** (`split_rounds::CODE_OVER_PROSE`, 1.8, the
-smaller of two models': 27B 1.8, 14B 2.4; 2026-12-22, FUTURE_WORK #696), only in `tokens_per_round` (a drafter beside this
-node's first layers), only between code and prose, and only until the kind's own first split. Taken as it was, one prose
+**A kind is priced from the other's splits at their measured ratio** (`split_rounds::CODE_OVER_PROSE`, 1.8, the
+smaller of two models': 27B 1.8, 14B 2.4; 2026-12-22, FUTURE_WORK #696), only where this node's drafter guesses
+(`Shape::told_by`: a chain led elsewhere, or a split without the drafter, may have nothing guessing and is a token a round
+for both), only between code and prose, and until the kind's own splits are trusted. The drafter's prior is prose's too: a
+code reply opens at 3.94, not 2.19. Taken as it was, one prose
 reply priced the code questions after it at 2.08 tokens a round where code yields ~5: 13.7 s against 12.3 for the whole
 hand-off, so none was split and none was measured (`~/swarmllm-gate/deep/fr/real_link_n1223z1fix`). With it, the next two
-sessions split the first code question after a prose reply, at 47.6 and 50.1 tok/s (`…n1223q1fix`, `…n1223q2fix`). An exploration never
-loses optimism by it. A/B `SWARMLLM_OTHER_KINDS_YIELD=shared`. Prior art: partial pooling with a known group effect
-(Gelman & Hill 2007, ch. 12). Test `a_kind_that_has_not_run_is_priced_from_the_other_at_their_ratio`. Tests:
+sessions split the first code question after a prose reply, at 47.6 and 50.1 tok/s (`…n1223q1fix`, `…n1223q2fix`).
+A/B `SWARMLLM_OTHER_KINDS_YIELD=shared`. Prior art: partial pooling with a known group effect
+(Gelman & Hill 2007, ch. 12). Tests `a_kind_is_priced_from_the_others_splits_at_their_ratio`,
+`a_split_with_no_drafter_of_ours_is_priced_at_no_ratio`, `a_first_reply_that_went_well_does_not_price_the_next_alone`,
 `each_kind_of_reply_is_priced_by_its_own_splits`, `one_split_of_a_kind_outweighs_the_blend_it_starts_beside`,
 `a_requests_kind_of_reply_is_read_from_what_it_asks`, the scheduler's
 `a_split_whose_rounds_carry_three_tokens_is_priced_for_a_third_of_the_rounds` (each red with the kind read off).
@@ -2913,9 +2931,9 @@ From the rules file (moved 2026-11-29):
 
 - Rounds are counted where each LEAVES (`RequestTrace::note_decode_round`), recorded ONLY by `PipelineExecutor::execute`; a path whose forwards OVERLAP counts the round trips it WAITED (**`split_rounds::round_trips_waited`**).
 - **A peer's `latency_ms` is a ROUND trip** (`PeerInfo::round_trip_ms`), charged ONCE per pass (#3 (h)) → `docs/invariants/scheduling.md` § "An unmeasured peer is charged one round trip a pass".
-- **Every figure is kept per TAIL** (#3 (j5)): `split_rounds::SplitTail` REQUIRED in `record` and `tokens_per_round`; exploration takes ONE tail (`SplitTail::BOTH`), restarted only by a split of THAT tail (`SplitRounds::tail_to_explore`, #3 (j9); `Exploring::fruitless`).
+- **Every figure is kept per TAIL** (#3 (j5)): `split_rounds::SplitTail` REQUIRED in `record` and `tokens_per_round`; an exploration prices every untrusted tail at its shape's best (#702).
 - **`parallax::route_each_tail`** searches once per tail where `split_tokens_per_round` and `split_tokens_per_round_far_tail` differ (**`parallax::priced_for_tail`** is the one reader of the far figure), keeping the cheaper — `route_shortest_path`, its held-range fallback and `cheapest_split` all through it; `chain_cost_terms` / `chain_tokens_per_round` price a plan by its own tail; greedy reads the near figure.
-- **And per KIND of reply** (#469): **`pipeline::reply_kind`** is the one scoring, asked at plan time (`with_guessing_ahead`'s REQUIRED `kind`) and at record time; `ReplyKind` REQUIRED in `record` and `tokens_per_round`; an `Explore` request reads the tail's figure whatever its kind.
+- **And per KIND of reply** (#469): **`pipeline::reply_kind`** is the one scoring, asked at plan time (`with_guessing_ahead`'s REQUIRED `kind`) and at record time; `ReplyKind` REQUIRED in `record`, `tokens_per_round` and `prior_for_request`.
 - **And per HEAD** (FUTURE_WORK #573, 2026-12-10): a split driven from here whose FIRST layers run on another computer (`split_rounds::SplitHead::Far`) is recorded apart, per tail (`SplitRounds::record_far_head`, decided in `PipelineExecutor::note_split_rounds`), and priced from its own figure (`far_head_tokens_per_round` → `NodeCandidate::split_tokens_per_round_far_head{,_far_tail}`), whose prior is `YieldPriors::far_head`: the drafter's only where an ENGINE drafter guesses (its stream needs no layer here), `None` where only the file's guess head would (it sits beside a first segment from layer 0 HERE, `split_guess_head_here`); never explored. **`parallax::route_each_tail`** adds a pass per head where the figures differ (`cheaper_head`; `SplitEnds { head, tail }` is the restriction `route_over` takes), **`parallax::priced_for_head`** is the one reader of the far-head figures, and a plan is priced and reported at its own head and tail (`priced_for_split`, read by `chain_cost_terms` and `chain_tokens_per_round`). **Why**: Qwen3.8-27B, 160-token replies, this laptop's card on layers 0-21 against Australia's 3060 on 0-63 (2026-12-10, `~/swarmllm-gate/ab27_1210`): the split starting here took 57-63 decode rounds (2.5-2.8 tokens a round, the block drafter guessing beside layer 0), the one starting in Australia 159 (one a pass — no guesser here reaches it, and the n-gram loop's payoff gate held it plain); recorded together, both were priced at 1.34-1.45. Prior art: pipeline-parallel speculation fixes where its drafter sits (PPSD and SPD on the first stage, arXiv 2605.30852; SpecPipe on a card of its own, arXiv 2504.04104; PipeDec inside the pipeline), so its reported yield belongs to one configuration — none plans across shapes with and without a guesser; a shape is a bandit arm priced by what it paid (UCB). A/B `SWARMLLM_YIELD_BY_HEAD=0` (`SplitHead::kept_apart`, read by BOTH the planner and `SplitRounds::record_finished`: off, every head is pooled into its tail's figure as before #573 — the first build kept records apart with the switch off, so its control arm priced from a pooled figure no far-head split entered; found by the .339 pre-release review, test `switched_off_a_split_starting_elsewhere_is_pooled_as_before`). `ROUNDS_COUNTED_AS` 3, so a mixed figure of 2 is never priced. Tests: `a_split_is_priced_by_the_guessers_its_first_layers_reach` (red with the switch off), `a_split_starting_elsewhere_is_counted_apart_per_tail`, `a_finished_split_is_recorded_at_its_tokens_a_round_only_where_it_is_priced_so`.
   **Live, 2026-12-10 17:47-17:54Z** (`~/swarmllm-gate/ab573_1210/`, `c76ead8ce` CUDA, arms on/off/on
   by restart, each shaping AU `[0..63)` + here `[63..64)`, then here `[0..21)` → AU `[21..63)` → here,
