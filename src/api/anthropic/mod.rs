@@ -379,7 +379,10 @@ pub async fn messages(
     let sampling_params = to_sampling_params(&req);
     // The caller's `thinking`, as the template's `enable_thinking` (#391):
     // settled once, here, and handed to every path below.
-    let template_vars = chat_template::vars::from_anthropic(req.thinking.as_ref());
+    let mut template_vars = chat_template::vars::from_anthropic(req.thinking.as_ref());
+    if convert::tool_definitions_for_template(&req).must_call {
+        chat_template::vars::ask_for_a_call(&mut template_vars);
+    }
 
     // Resolve model alias (display name → registry ID, "auto" → `resolve_auto`).
     let model = crate::api::openai::resolve_model_for_inference(&state, &model, keep).await;

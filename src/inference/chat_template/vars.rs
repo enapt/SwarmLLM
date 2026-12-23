@@ -36,6 +36,29 @@ pub const ENABLE_THINKING: &str = "enable_thinking";
 /// low / medium / high" in its system turn; medium when unset).
 pub const REASONING_EFFORT: &str = "reasoning_effort";
 
+/// What the caller's `tool_choice` asks, for the texts that tell a model about
+/// its tools: [`REQUIRED`] where the reply must be a call. Set only by
+/// [`ask_for_a_call`].
+pub const TOOL_CHOICE: &str = "tool_choice";
+
+/// [`TOOL_CHOICE`]'s one value here, OpenAI's word for it.
+const REQUIRED: &str = "required";
+
+/// Note at an API's door that the settled `tool_choice` asks for a call
+/// (`ToolChoice::must_call`): the prompt then does not say that a message may
+/// be answered without one. It travels with the other variables, so a split's
+/// head writes the same prompt.
+pub fn ask_for_a_call(vars: &mut Option<TemplateVars>) {
+    vars.get_or_insert_with(Default::default)
+        .0
+        .insert(TOOL_CHOICE.into(), REQUIRED.into());
+}
+
+/// Whether the reply must be a call ([`ask_for_a_call`]).
+pub(super) fn a_call_is_required(vars: Option<&TemplateVars>) -> bool {
+    vars.is_some_and(|vars| vars.0.get(TOOL_CHOICE).and_then(Value::as_str) == Some(REQUIRED))
+}
+
 /// The renderer's own variables and the functions it gives every template: a
 /// caller's variable of the same name is left out, so no request replaces the
 /// conversation, its tools or the model's turn markers. `context!` would keep

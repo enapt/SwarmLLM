@@ -30,6 +30,8 @@ pub(super) struct ToolTurnSupport {
     pub calls: bool,
     /// It renders a `tool` turn's content.
     pub responses: bool,
+    /// It renders every call of a turn that makes several.
+    pub several: bool,
 }
 
 impl ToolTurnSupport {
@@ -38,11 +40,14 @@ impl ToolTurnSupport {
     pub(super) const FALLBACK: Self = Self {
         calls: false,
         responses: true,
+        several: true,
     };
 }
 
 /// An argument KEY only a rendered call can put in the prompt.
 const ARGUMENT_NEEDLE: &str = "argument_needle";
+/// The same, of a turn's second call.
+const SECOND_NEEDLE: &str = "second_needle";
 /// A tool answer only a rendered tool turn can put in the prompt.
 const RESPONSE_NEEDLE: &str = "response_needle";
 /// Templates whose answer is kept; a node serves a handful of models.
@@ -74,21 +79,29 @@ fn probe(template: &str) -> ToolTurnSupport {
         tool,
     };
     let user = turn(Role::User, "Hey", ToolTurn::default());
-    let call = turn(
-        Role::Assistant,
-        "",
-        ToolTurn {
-            tool_calls: vec![ToolCallTurn {
-                id: "call_1___".to_string(),
-                kind: "function".to_string(),
-                function: ToolCallFunction {
-                    name: "ipython".to_string(),
-                    arguments: serde_json::json!({ ARGUMENT_NEEDLE: "print('Hello, World!')" }),
-                },
-            }],
-            ..ToolTurn::default()
+    let one = |id: &str, needle: &str| ToolCallTurn {
+        id: id.to_string(),
+        kind: "function".to_string(),
+        function: ToolCallFunction {
+            name: "ipython".to_string(),
+            arguments: serde_json::json!({ needle: "print('Hello, World!')" }),
         },
-    );
+    };
+    let calling = |tool_calls: Vec<ToolCallTurn>| {
+        turn(
+            Role::Assistant,
+            "",
+            ToolTurn {
+                tool_calls,
+                ..ToolTurn::default()
+            },
+        )
+    };
+    let call = calling(vec![one("call_1___", ARGUMENT_NEEDLE)]);
+    let two_calls = calling(vec![
+        one("call_1___", ARGUMENT_NEEDLE),
+        one("call_2___", SECOND_NEEDLE),
+    ]);
     let answer = turn(
         Role::Tool,
         RESPONSE_NEEDLE,
@@ -105,6 +118,7 @@ fn probe(template: &str) -> ToolTurnSupport {
     };
     ToolTurnSupport {
         calls: renders(&[user.clone(), call.clone()], ARGUMENT_NEEDLE),
+        several: renders(&[user.clone(), two_calls], SECOND_NEEDLE),
         responses: renders(&[user, call, answer], RESPONSE_NEEDLE),
     }
 }
@@ -132,6 +146,9 @@ pub(super) fn for_renderer(
             let id = named[i].tool.tool_call_id.clone();
             named[i].tool.name = id.and_then(|id| name_of_call(&named[..i], &id));
         }
+    }
+    if support.calls && !support.several {
+        named = one_call_a_turn(named);
     }
     let mut out: Vec<ChatMessage> = Vec::with_capacity(named.len());
     // Whether `out`'s last turn is an answer this function made a user turn.
@@ -162,6 +179,45 @@ pub(super) fn for_renderer(
         last_was_converted = converted || (joins && last_was_converted);
     }
     Some(out)
+}
+
+/// A turn that makes several calls as several turns that make one, each followed
+/// by its own answer.
+///
+/// Llama 3's template raises on two ("This model only supports single
+/// tool-calls at once!"), and a render that fails costs the model its own format
+/// for the whole conversation. Its model writes two all the same, and since
+/// 2026-12-23 both are read (`tool_parse::try_llama3`).
+fn one_call_a_turn(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    let mut out = Vec::with_capacity(messages.len());
+    let mut rest = messages.into_iter().peekable();
+    while let Some(mut turn) = rest.next() {
+        if turn.tool.tool_calls.len() < 2 {
+            out.push(turn);
+            continue;
+        }
+        let calls = std::mem::take(&mut turn.tool.tool_calls);
+        let mut answers = Vec::new();
+        while let Some(answer) = rest.next_if(|m| matches!(m.role, Role::Tool)) {
+            answers.push(answer);
+        }
+        for call in calls {
+            // By its id; one that names no call answers them in their order.
+            let at = answers
+                .iter()
+                .position(|a| a.tool.tool_call_id.as_deref() == Some(call.id.as_str()))
+                .or_else(|| answers.iter().position(|a| a.tool.tool_call_id.is_none()));
+            let mut one = turn.clone();
+            one.tool.tool_calls = vec![call];
+            out.push(one);
+            out.extend(at.map(|at| answers.remove(at)));
+            // What the turn said besides is said once.
+            turn.content.clear();
+            turn.images.clear();
+        }
+        out.extend(answers);
+    }
+    out
 }
 
 /// The tool an earlier call with this id named.

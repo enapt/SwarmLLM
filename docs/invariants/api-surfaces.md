@@ -486,6 +486,40 @@ format it had never seen. Reported from the field against v0.3.170 on Qwen3-8B,
 where the model emitted repeated malformed special tokens and made no call at
 all, through two independent clients.
 
+**The description in prose says what a nested argument is made of (2026-12-23, #718).** `describe_arguments` named the
+top-level arguments and their types only: `reminder (object, required)`, `file_type (string, required)`. A model
+whose template cannot render tools (Mistral 7B, Phi-4-mini, Gemma 2 and 3) was therefore never told the fields inside an
+object or a list's entries, nor the values a choice allows, and made them up: eleven of Mistral 7B's 24 calls carried
+`old_content` for `old_text`, `minutes` for `minutes_before` or `Rust` for `rs`. The example object and the lines under it now
+go down to every field (five levels, a definition may name itself), follow `$ref` and `Optional`, and list a choice's
+values. A template that renders tools itself always showed the whole schema.
+
+**A model is told when NOT to call a tool (2026-12-23, #718).** Asked with six tools offered, temperature 0.3
+(`arms.py` / `prose.py`: 12 requests that need a tool, 6 whole round trips with a known answer, 8 messages that need
+none), every small model called a tool for nearly everything: "Hi! How are you today?" made Llama 3.2 3B ask to run
+`echo Hello World!`.
+
+| Model, how it is told | right calls /12 | answered from the result /6 | no tool where none is needed /8 |
+|---|---|---|---|
+| Llama 3.2 3B, its template as it is | 11 | 2 | 0 |
+| … tools in the system turn only (`tools_in_user_message: false`) | 10 | 1 | 1 |
+| … vLLM's sentence in the system turn only | 12 | 2 | 0 |
+| … the rule put before the user's question | 11 | 2 | 0 |
+| **… both of the first two** | 11 | 5 | 7 |
+| Llama 3.1 8B, as it is / the sentence / **both** | 10 / 11 / 11 | 1 / 1 / 5 | 0 / 2 / 6 |
+| Mistral 7B, prose as it was | 11 | 5 | 1 |
+| … the rule after the list / before it | 11 / 10 | 5 / 5 | 3 / 7 |
+| **… before it, and one line after** | 11 | 5 | 8 |
+
+Llama 3's template opens the USER's turn with "Given the following functions, please respond with a JSON for a function
+call"; the model obeys, whatever was asked and also after a result. `llama_tools_in_the_system_turn` sets the template's own
+switch and puts vLLM's sentences (`tool_chat_template_llama3.2_json.jinja`) before the caller's system text; vLLM adds them
+only where the caller sent none, which no agent does, and keeps the switch as it was for 3.1, which the 8B here did
+worse with. Ollama leaves the tools out once a result is the last message: a chain of calls would lose them, not taken.
+`format_tool_prompt` says the rule before the list and repeats it after, right before the question. Neither is said
+where the caller's `tool_choice` requires a call (`vars::ask_for_a_call`, set at both doors, carried with the other
+template variables so a split's head writes the same prompt).
+
 Three things a change here must keep:
 
 - **`tools` is a REQUIRED parameter of `build_prompt` and of
@@ -1054,6 +1088,23 @@ and one test per surface (`a_qwen_xml_call_is_a_tool_call_typed_by_its_schema`,
 `a_qwen_xml_call_is_a_tool_use_block_typed_by_its_schema` — an integer argument arrives as a
 number); with the reader removed nine go red. The real request on main is in the commit.
 
+
+**A call's arguments get the types its tool asks for, in every format (2026-12-23, #718).** 24 asks of a coding
+agent, six tools, `tool_choice` left to the model, temperature 0.7 (`toolrate.py`, every call checked against its
+tool's own schema): Qwen2.5-Coder-7B and Qwen3.5-4B wrote 24 usable replies, Mistral 7B 12 and **Llama 3.2 3B, the
+model a new user is offered first, 7**. Sixteen of its 17 failures were three habits (the last is not JSON). Twelve wrote a number, a flag or a list as
+a string (`"max_results": "50"`, `"attendees": "[]"`), which the tool's own validation refuses: `typed_by` reads such
+a string as the value it spells, at any depth and through a `$ref` or an optional, ONLY where the schema allows no
+string, and keeps the original where it spells none; a choice in other capitals (`Celsius`) gets the schema's spelling.
+Two wrote `{…}; {…}`, Llama 3's own form of several calls, and two left out the last brace: `try_llama3` reads one
+object after another (never split on `;`, which a string may hold) and closes the last where only braces are missing.
+Two more habits, read the same day: Qwen2.5-Coder-7B wrote `<function name="read_file" arguments='{…}' />` in 4 of 10
+replies to two tools (`try_function_element`, only for a tool the request defines), and Llama 3.1 8B Python's
+`"background": False` in 3 of 24 calls, so a reply no reader takes is read once more as Python spells it (`pythons_json`).
+Applied in `calls_in`, the one reading every surface takes, streamed or not, so a split's and a peer's replies have it
+too. Prior art: vLLM's `coerce_to_schema_type` (which tries a string last and so turns a valid `"123"` under
+`["string", "integer"]` into a number; not copied) and its `llama_json` parser's `raw_decode` loop, SGLang's
+`Llama32Detector`, Ajv's `coerceTypes`; llama.cpp constrains the call while it is drawn instead.
 
 **`tool_choice` and how many calls (2026-12-13, #595).** A field report forced `calculator` with
 `get_weather` also offered and got `get_weather` on three families and both OpenAI surfaces; a name not
@@ -1786,6 +1837,10 @@ template in hand sees them:
   `{"tool_calls":[{name, arguments}]}` text in the turn (the shape the prose tool
   description asks for), each answer a user turn `{"tool_response":{tool,
   content}}`, joined to a neighbouring user turn so strict alternation renders.
+- **A turn with several calls goes to a template that refuses two one call at a time**, each followed by its own
+  answer (`one_call_a_turn`, 2026-12-23). Llama 3's raises ("This model only supports single tool-calls at once!"), and
+  the failed render cost the model its own format for the whole conversation; found by the probe (`several`), as
+  minja's `supports_parallel_tool_calls` is.
 - **A tool turn missing its tool's name gets it from the call it answers**
   (`name_of_call`) — Anthropic results carry none, and Gemma 4's template prints
   `unknown` without one.
@@ -1801,8 +1856,9 @@ answer, temperature 0, both surfaces):
 258 is the token count of jinja2's render of the 3B's own template (transformers'
 `tojson`) under llama.cpp's tokenizer, and the two surfaces now build ONE prompt.
 **The 3B still calls `get_weather` again — and so does llama.cpp (llama-cpp-python
-0.3.16) given the identical 258-token prompt**: that is the model, not the
-prompt. Gemma 4 12B (no shards here; the bytes are pinned by
+0.3.16) given the identical 258-token prompt.** This section said "that is the model, not the
+prompt" until 2026-12-23; it is the prompt, the same one in both: told differently, it answers 5 of 6
+(§ "A model is told about its tools the way it was trained to be"). Gemma 4 12B (no shards here; the bytes are pinned by
 `a_tool_conversation_reaches_gemma_4_as_jinja2_renders_it`): llama.cpp master
 answers our prompt "The current weather in Paris is 17.3°C with light rain and a
 north-west wind of 13 km/h." after an empty thought channel (#282 strips it).

@@ -774,6 +774,7 @@ pub fn template_renders_tools(template: &str) -> bool {
 fn describe_tools_in_prose(
     messages: &[ChatMessage],
     tools: &[serde_json::Value],
+    call_required: bool,
 ) -> Vec<ChatMessage> {
     let specs: Vec<(String, Option<String>, Option<String>)> = tools
         .iter()
@@ -794,12 +795,63 @@ fn describe_tools_in_prose(
     let mut out = Vec::with_capacity(messages.len() + 1);
     out.push(ChatMessage {
         role: Role::System,
-        content: crate::api::tool_parse::format_tool_prompt(&specs),
+        content: crate::api::tool_parse::format_tool_prompt(&specs, call_required),
         images: Vec::new(),
         tool: Default::default(),
     });
     out.extend_from_slice(messages);
     out
+}
+
+/// Llama 3's own switch for where its template writes the tools, and what it is
+/// set to here: the system turn, with the rule for when to call one.
+///
+/// Left alone, the template opens the USER's turn with "Given the following
+/// functions, please respond with a JSON for a function call", so that is what
+/// Llama 3.2 3B did with everything: "Hi! How are you today?" asked to run
+/// `echo Hello World!`, 8 of 8 messages that needed no tool got a call, and a
+/// tool's result was answered with "This JSON represents a function call to…"
+/// (2 of 6 answered from it). With the switch and the text below: 1 of 8, and 5
+/// of 6, its calls as good as before (11 of 12). Either half alone changes
+/// nothing (2026-12-23).
+///
+/// Both are vLLM's, word for word (`tool_chat_template_llama3.2_json.jinja`),
+/// which writes the text only where the caller sent no system turn; an agent
+/// always sends one, so here it goes before the caller's. A caller who set the
+/// variable keeps what it set.
+fn llama_tools_in_the_system_turn(
+    template: &str,
+    messages: &[ChatMessage],
+    vars: Option<&TemplateVars>,
+) -> Option<(Vec<ChatMessage>, TemplateVars)> {
+    const SWITCH: &str = "tools_in_user_message";
+    const WHEN_TO_CALL: &str = "You are a helpful assistant with tool calling capabilities. \
+         Only reply with a tool call if the function exists in the library provided by the user. \
+         If it doesn't exist, just reply directly in natural language. When you receive a tool \
+         call response, use the output to format an answer to the original user question.";
+    if !template.contains(SWITCH) || vars.is_some_and(|vars| vars.0.contains_key(SWITCH)) {
+        return None;
+    }
+    let mut vars = vars.cloned().unwrap_or_default();
+    vars.0.insert(SWITCH.into(), false.into());
+    let mut messages = messages.to_vec();
+    match messages.first_mut() {
+        Some(first) if matches!(first.role, Role::System) => {
+            first.content = format!("{WHEN_TO_CALL}\n\n{}", first.content)
+                .trim_end()
+                .to_string();
+        }
+        _ => messages.insert(
+            0,
+            ChatMessage {
+                role: Role::System,
+                content: WHEN_TO_CALL.to_string(),
+                images: Vec::new(),
+                tool: Default::default(),
+            },
+        ),
+    }
+    Some((messages, vars))
 }
 
 /// A render that was HANDED tools and did not put them in the prompt is a
@@ -887,11 +939,22 @@ fn build_prompt_attempt(
     // never seen while its own `{%- if tools %}` branch sat unreachable.
     let renders_tools =
         !force_prose && template.is_some_and(template_renders_tools) && tools.is_some();
+    let call_required = vars::a_call_is_required(vars);
     let described = match tools {
-        Some(t) if !renders_tools => Some(describe_tools_in_prose(messages, t)),
+        Some(t) if !renders_tools => Some(describe_tools_in_prose(messages, t, call_required)),
         _ => None,
     };
     let messages: &[ChatMessage] = described.as_deref().unwrap_or(messages);
+    let told = match template {
+        Some(template) if renders_tools && !call_required => {
+            llama_tools_in_the_system_turn(template, messages, vars)
+        }
+        _ => None,
+    };
+    let (messages, vars) = match &told {
+        Some((messages, vars)) => (messages.as_slice(), Some(vars)),
+        None => (messages, vars),
+    };
     let tools_for_render = if renders_tools { tools } else { None };
 
     let kept = without_blank_system_turns(messages);

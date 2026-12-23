@@ -384,6 +384,9 @@ fn validate_chat_request(
         req.extras.get("reasoning_effort"),
     )
     .map_err(ApiError)?;
+    if req.offered_tools().must_call {
+        crate::inference::chat_template::vars::ask_for_a_call(&mut req.template_vars);
+    }
 
     Ok(())
 }

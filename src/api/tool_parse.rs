@@ -76,16 +76,38 @@ use crate::inference::{
 ///
 /// `tools` is `(name, description, schema)` so each endpoint can map its own
 /// wire shape — OpenAI nests under `function`, Anthropic uses `input_schema`.
-pub fn format_tool_prompt(tools: &[(String, Option<String>, Option<String>)]) -> String {
-    let mut prompt = String::from(
-        "You have access to the following tools. To call a tool, respond with a JSON object \
-         in the following format:\n\
+///
+/// Says when NOT to call one, before the list and again after it, right before
+/// the question: told only how to call, Mistral 7B called a tool for 7 of 8
+/// messages that needed none ("Write a haiku about autumn" searched the code).
+/// With both it answered all 8, and its calls and the answers it built on their
+/// results stayed as they were (11 of 12, 5 of 6); said after the list alone, 3
+/// of 8 (2026-12-23). `call_required` — the caller's `tool_choice` leaves no
+/// such freedom — asks for the call instead.
+pub fn format_tool_prompt(
+    tools: &[(String, Option<String>, Option<String>)],
+    call_required: bool,
+) -> String {
+    const FORMAT: &str = "respond with only a JSON object in the following format:\n\
          {\"tool_calls\": [{\"name\": \"<function_name>\", \"arguments\": {…}}]}\n\n\
          `arguments` is a JSON object whose keys are the argument names listed below. \
          Do not quote it as a string, and do not wrap it in `properties`, `parameters`, \
-         or a type declaration.\n\n\
-         Available tools:\n",
-    );
+         or a type declaration.\n\n";
+    let mut prompt = if call_required {
+        format!(
+            "You have access to the tools listed below. This message must be answered with a \
+             call to one of them: {FORMAT}Available tools:\n"
+        )
+    } else {
+        format!(
+            "You have access to the tools listed below. Most messages need none of them: a \
+             greeting, a question you can answer yourself or a piece of writing is answered in \
+             plain words, without a tool.\n\n\
+             When a request does need a tool, {FORMAT}\
+             Once a tool's result is in the conversation, answer from it in plain words.\n\n\
+             Available tools:\n"
+        )
+    };
     for (name, description, schema) in tools {
         prompt.push_str(&format!("- {name}"));
         if let Some(desc) = description {
@@ -101,6 +123,9 @@ pub fn format_tool_prompt(tools: &[(String, Option<String>, Option<String>)]) ->
             }
         }
     }
+    if !call_required {
+        prompt.push_str("\nIf the message needs none of these tools, answer it in plain words.\n");
+    }
     prompt
 }
 
@@ -115,46 +140,132 @@ pub fn format_tool_prompt(tools: &[(String, Option<String>, Option<String>)]) ->
 /// cannot read, so `args.city` is silently undefined.
 ///
 /// Emits a concrete example object plus one line per argument, and never uses
-/// the word `properties`. Returns `None` for anything that is not a plain
-/// object-with-properties schema (nested objects, `$ref`, unusual shapes), so
-/// the caller keeps the raw schema instead of a lossy paraphrase.
+/// the word `properties`. What an argument is made of is said at every depth —
+/// the fields of an object, the entries of a list, the values a choice allows:
+/// until 2026-12-23 a nested argument read `reminder (object, required)` and a
+/// choice `unit (string, required)`, and Mistral 7B made up both, eleven of 24
+/// calls (`old_content` for `old_text`, `Rust` for `rs`). Returns `None` for
+/// anything that is not an object with properties, so the caller keeps the raw
+/// schema instead of a lossy paraphrase.
 fn describe_arguments(schema: &str) -> Option<String> {
-    let v: Value = serde_json::from_str(schema).ok()?;
-    let props = v.get("properties")?.as_object()?;
-    if props.is_empty() {
+    let root: Value = serde_json::from_str(schema).ok()?;
+    if root.get("properties")?.as_object()?.is_empty() {
         return None;
     }
-    let required: Vec<&str> = v
-        .get("required")
-        .and_then(|r| r.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
-        .unwrap_or_default();
+    let mut out = format!("  arguments: {}\n", argument_shape(&root, &root, 0));
+    describe_fields(&root, &root, 0, &mut out);
+    Some(out)
+}
 
-    // Example object: {"city": <string>} — shows the exact key placement.
-    let example = props
-        .iter()
-        .map(|(k, spec)| {
-            let ty = spec.get("type").and_then(|t| t.as_str()).unwrap_or("value");
-            format!("\"{k}\": <{ty}>")
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut out = format!("  arguments: {{{example}}}\n");
+/// How deep a tool's arguments are described: a definition may refer to itself.
+const MOST_DESCRIBED_DEPTH: usize = 5;
 
-    for (k, spec) in props {
-        let ty = spec.get("type").and_then(|t| t.as_str()).unwrap_or("value");
-        let req = if required.contains(&k.as_str()) {
-            ", required"
-        } else {
-            ", optional"
-        };
-        out.push_str(&format!("    {k} ({ty}{req})"));
-        if let Some(d) = spec.get("description").and_then(|d| d.as_str()) {
-            out.push_str(&format!(": {d}"));
+/// An argument's shape with a `<type>` where each value goes:
+/// `{"path": <string>, "edits": [{"old_text": <string>}]}`.
+fn argument_shape(schema: &Value, root: &Value, depth: usize) -> String {
+    let Some(schema) = shown_as(schema, root) else {
+        return "<value>".into();
+    };
+    if depth < MOST_DESCRIBED_DEPTH {
+        if let Some(fields) = fields_of(schema) {
+            let fields: Vec<String> = fields
+                .iter()
+                .map(|(name, field)| {
+                    format!("\"{name}\": {}", argument_shape(field, root, depth + 1))
+                })
+                .collect();
+            return format!("{{{}}}", fields.join(", "));
+        }
+        if let Some(entry) = schema.get("items").filter(|s| s.is_object()) {
+            return format!("[{}]", argument_shape(entry, root, depth + 1));
+        }
+    }
+    format!("<{}>", type_in_words(schema, root))
+}
+
+/// One line for each field of `schema`, those of a field after it, further in.
+fn describe_fields(schema: &Value, root: &Value, depth: usize, out: &mut String) {
+    let Some(fields) = fields_of(schema).filter(|_| depth < MOST_DESCRIBED_DEPTH) else {
+        return;
+    };
+    let required = |name: &str| {
+        schema
+            .get("required")
+            .and_then(Value::as_array)
+            .is_some_and(|names| names.iter().any(|n| n == name))
+    };
+    for (name, field) in fields {
+        let meant = shown_as(field, root).unwrap_or(field);
+        out.push_str(&format!(
+            "{:indent$}{name} ({}, {})",
+            "",
+            type_in_words(meant, root),
+            if required(name) {
+                "required"
+            } else {
+                "optional"
+            },
+            indent = 4 + 2 * depth,
+        ));
+        let said = |s: &Value| Some(s.get("description")?.as_str()?.to_string());
+        if let Some(description) = said(field).or_else(|| said(meant)) {
+            out.push_str(&format!(": {description}"));
         }
         out.push('\n');
+        // A list's entries are described as the list's own fields.
+        let inner = match meant.get("items") {
+            Some(entry) => shown_as(entry, root),
+            None => Some(meant),
+        };
+        if let Some(inner) = inner {
+            describe_fields(inner, root, depth + 1, out);
+        }
     }
-    Some(out)
+}
+
+/// An object schema's named fields, where it has any.
+fn fields_of(schema: &Value) -> Option<&serde_json::Map<String, Value>> {
+    schema
+        .get("properties")?
+        .as_object()
+        .filter(|fields| !fields.is_empty())
+}
+
+/// The schema a model is shown for `schema`: the definition it refers to, and
+/// of a choice between one shape and nothing (`Optional[…]`) the shape.
+fn shown_as<'a>(schema: &'a Value, root: &'a Value) -> Option<&'a Value> {
+    let schema = meant_by(schema, root)?;
+    let Some(members) = members_of(schema) else {
+        return Some(schema);
+    };
+    let mut shapes = members
+        .iter()
+        .filter_map(|member| meant_by(member, root))
+        .filter(|member| schema_types(member) != ["null"]);
+    match (shapes.next(), shapes.next()) {
+        (Some(only), None) => Some(only),
+        _ => Some(schema),
+    }
+}
+
+/// What an argument may be, as a reader is told it: `integer`, `string or
+/// null`, or the values themselves where only a few are allowed.
+fn type_in_words(schema: &Value, root: &Value) -> String {
+    let values = match (schema.get("enum"), schema.get("const")) {
+        (Some(Value::Array(values)), _) if !values.is_empty() => Some(values.iter().collect()),
+        (_, Some(value)) => Some(vec![value]),
+        _ => None,
+    };
+    if let Some(values) = values {
+        let values: Vec<String> = values.into_iter().map(Value::to_string).collect();
+        return values.join(" or ");
+    }
+    let mut types = types_allowed(schema, root);
+    types.dedup();
+    if types.is_empty() {
+        return "value".into();
+    }
+    types.join(" or ")
 }
 
 /// What a request's `tool_choice` lets its reply call, settled ONCE at the
@@ -533,6 +644,21 @@ impl RequestTools {
         self.schemas.contains_key(name)
     }
 
+    /// Write `call`'s arguments with the types its tool's schema gives them
+    /// ([`typed_by`]); a call that has them already is left as written.
+    fn type_the_arguments(&self, call: &mut ParsedToolCall) {
+        let Some(schema) = self.schemas.get(&call.name).filter(|s| s.is_object()) else {
+            return;
+        };
+        let Ok(written) = serde_json::from_str::<Value>(&call.arguments) else {
+            return;
+        };
+        let typed = typed_by(&written, schema, schema);
+        if typed != written {
+            call.arguments = typed.to_string();
+        }
+    }
+
     /// The schema of `tool`'s argument `name`, where the request gives one.
     fn argument_schema(&self, tool: &str, name: &str) -> Option<&Value> {
         self.schemas.get(tool)?.get("properties")?.get(name)
@@ -727,13 +853,15 @@ fn calls_in(text: &str, tools: &RequestTools) -> Option<Vec<ParsedToolCall>> {
     // running four parsers over normal chat output.
     let looks_like_tool_call = trimmed.contains("tool_call")
         || trimmed.contains(QWEN_XML_FUNCTION)
+        || trimmed.contains(FUNCTION_ELEMENT)
         || trimmed.contains("[TOOL_CALLS]")
         || trimmed.contains("<|python_tag|>")
         || trimmed.contains("functools")
         // Not `starts_with('{')`: a model often prefixes prose before the
         // object, and requiring the object to be first re-introduces the bug
         // `parse_embedded_json` exists to fix.
-        || (trimmed.contains('{') && trimmed.contains("\"name\""));
+        || (trimmed.contains('{')
+            && (trimmed.contains("\"name\"") || trimmed.contains("'name'")));
     if !looks_like_tool_call {
         return None;
     }
@@ -741,20 +869,30 @@ fn calls_in(text: &str, tools: &RequestTools) -> Option<Vec<ParsedToolCall>> {
     // Qwen's XML before every JSON reader: an argument may itself be JSON
     // carrying a `"name"`, which the generic and Llama readers would take for
     // the call.
-    try_gemma4(trimmed)
-        .or_else(|| try_qwen_xml(trimmed, tools))
-        .or_else(|| try_generic(trimmed))
-        .or_else(|| try_hermes(trimmed))
-        .or_else(|| try_mistral(trimmed))
-        .or_else(|| try_phi(trimmed))
-        .or_else(|| try_llama3(trimmed))
-        .or_else(|| try_invented_wrapper(trimmed))
-        .or_else(|| try_template_doubled_braces(trimmed))
-        .filter(|calls| !calls.is_empty())
+    let read = |text: &str| {
+        try_gemma4(text)
+            .or_else(|| try_qwen_xml(text, tools))
+            .or_else(|| try_function_element(text, tools))
+            .or_else(|| try_generic(text))
+            .or_else(|| try_hermes(text))
+            .or_else(|| try_mistral(text))
+            .or_else(|| try_phi(text))
+            .or_else(|| try_llama3(text))
+            .or_else(|| try_invented_wrapper(text))
+            .or_else(|| try_template_doubled_braces(text))
+            .filter(|calls| !calls.is_empty())
+    };
+    // A call no reader takes as JSON may be Python's: Llama 3.1 8B wrote
+    // `"background": False` in 3 of 24 calls (2026-12-23).
+    read(trimmed)
+        .or_else(|| read(&pythons_json(trimmed)?))
         .map(|mut calls| {
             // A caller that turned parallel calls off gets the first (#595).
             if let Some(most) = tools.most_calls {
                 calls.truncate(most);
+            }
+            for call in &mut calls {
+                tools.type_the_arguments(call);
             }
             calls
         })
@@ -770,7 +908,7 @@ fn calls_in(text: &str, tools: &RequestTools) -> Option<Vec<ParsedToolCall>> {
 /// needs an object, so the brace is reached first or the text cannot parse as
 /// a call at all. Leaving it out lets prose that merely mentions tool calls
 /// keep streaming.
-const CALL_MARKERS: [&str; 8] = [
+const CALL_MARKERS: [&str; 9] = [
     FRAMED_CALL_MARKERS[0],
     FRAMED_CALL_MARKERS[1],
     FRAMED_CALL_MARKERS[2],
@@ -778,6 +916,7 @@ const CALL_MARKERS: [&str; 8] = [
     FRAMED_CALL_MARKERS[4],
     FRAMED_CALL_MARKERS[5],
     FRAMED_CALL_MARKERS[6],
+    FRAMED_CALL_MARKERS[7],
     "{",
 ];
 
@@ -786,7 +925,7 @@ const CALL_MARKERS: [&str; 8] = [
 /// (`StreamingToolText::take_reasoning`): a brace is everywhere in a model
 /// thinking about code, and stopping at it would silence exactly the
 /// scratchpads that run longest.
-const FRAMED_CALL_MARKERS: [&str; 7] = [
+const FRAMED_CALL_MARKERS: [&str; 8] = [
     "<tool_call>",
     "[TOOL_CALLS]",
     "<|python_tag|>",
@@ -800,6 +939,8 @@ const FRAMED_CALL_MARKERS: [&str; 7] = [
     "<|tool_call>",
     // Qwen3-Coder's call when it leaves out `<tool_call>` ([`try_qwen_xml`]).
     QWEN_XML_FUNCTION,
+    // Qwen2.5-Coder's made-up element ([`try_function_element`]).
+    FUNCTION_ELEMENT,
 ];
 
 /// How many bytes at the END of `text` could be the beginning of `marker`.
@@ -1859,30 +2000,40 @@ fn close_open_delimiters(slice: &str) -> Option<String> {
 fn repair_unbalanced_close(slice: &str) -> Option<String> {
     /// Beyond a couple of corrections this stops being a near miss.
     const MAX_REPAIRS: usize = 4;
-    let mut out = String::with_capacity(slice.len() + MAX_REPAIRS);
+    // Bytes, as they came: pushed one at a time as characters, every letter past
+    // ASCII in a repaired call was garbled (`é` became `Ã©`).
+    let mut out = Vec::with_capacity(slice.len() + MAX_REPAIRS);
     let mut stack: Vec<u8> = Vec::new();
     let mut in_string = false;
     let mut escaped = false;
     let mut repairs = 0usize;
 
-    for &b in slice.as_bytes() {
+    for (at, &b) in slice.as_bytes().iter().enumerate() {
+        // Whole already, once put right: closers left over close nothing.
+        let only_closers = |rest: &[u8]| {
+            rest.iter()
+                .all(|c| matches!(c, b'}' | b']') || c.is_ascii_whitespace())
+        };
+        if repairs > 0 && stack.is_empty() && only_closers(&slice.as_bytes()[at..]) {
+            break;
+        }
         if escaped {
             escaped = false;
-            out.push(b as char);
+            out.push(b);
             continue;
         }
         match b {
             b'\\' if in_string => {
                 escaped = true;
-                out.push(b as char);
+                out.push(b);
             }
             b'"' => {
                 in_string = !in_string;
-                out.push('"');
+                out.push(b);
             }
             b'{' | b'[' if !in_string => {
                 stack.push(b);
-                out.push(b as char);
+                out.push(b);
             }
             b'}' | b']' if !in_string => {
                 let want = if b == b'}' { b'{' } else { b'[' };
@@ -1896,12 +2047,12 @@ fn repair_unbalanced_close(slice: &str) -> Option<String> {
                         return None;
                     }
                     stack.pop();
-                    out.push(if top == b'[' { ']' } else { '}' });
+                    out.push(if top == b'[' { b']' } else { b'}' });
                 }
                 stack.pop()?;
-                out.push(b as char);
+                out.push(b);
             }
-            _ => out.push(b as char),
+            _ => out.push(b),
         }
     }
     // Anything still open was never closed at all; that is truncation, which
@@ -1909,7 +2060,7 @@ fn repair_unbalanced_close(slice: &str) -> Option<String> {
     if !stack.is_empty() || repairs == 0 {
         return None;
     }
-    Some(out)
+    String::from_utf8(out).ok()
 }
 
 /// Is this entry a tool CALL, or a tool DEFINITION the model echoed back?
@@ -2168,23 +2319,48 @@ fn try_mistral(text: &str) -> Option<Vec<ParsedToolCall>> {
 /// A bare `{"name": ..., "parameters": {...}}`, optionally behind
 /// `<|python_tag|>` — Llama 3.x. Tried last because it is the loosest pattern
 /// and would otherwise shadow the more specific formats.
+///
+/// Several calls come one after another, `{…}; {…}`, as Llama 3 was trained to
+/// write them; vLLM's `Llama3JsonToolParser` reads them the same way. The last
+/// one is read without the closing brace the model left out
+/// ([`close_open_delimiters`]). Until 2026-12-23 either came back as the
+/// reply's text: 4 of 24 replies of Llama 3.2 3B to an agent's six tools.
+///
+/// The whole reply must be calls: an object that is none, or prose around them,
+/// leaves it text.
 fn try_llama3(text: &str) -> Option<Vec<ParsedToolCall>> {
-    let body = text
-        .split("<|python_tag|>")
-        .nth(1)
-        .map(str::trim)
-        .unwrap_or(text);
-    let v: Value = serde_json::from_str(body).ok()?;
-    // A single object, or a list of them.
-    if let Some(arr) = v.as_array() {
-        return Some(
-            arr.iter()
-                .enumerate()
-                .filter_map(|(i, e)| single_value_call(e, i))
-                .collect(),
-        );
+    const TAG: &str = "<|python_tag|>";
+    // Prose may stand before the tag; a call before it is one of the calls.
+    let mut rest = match text.split_once(TAG) {
+        Some((before, body)) if !before.trim_start().starts_with(['{', '[']) => body.trim(),
+        _ => text.trim(),
+    };
+    let mut calls = Vec::new();
+    while !rest.is_empty() {
+        let mut values = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+        let (value, read) = match values.next()? {
+            Ok(value) => (value, values.byte_offset()),
+            // Only a closing brace: every value the model began is whole.
+            Err(_) if !rest.ends_with('}') => return None,
+            Err(_) => {
+                let closed = close_open_delimiters(rest)?;
+                (serde_json::from_str(&closed).ok()?, rest.len())
+            }
+        };
+        match value.as_array() {
+            // A list of them.
+            Some(list) => {
+                for entry in list {
+                    calls.extend(single_value_call(entry, calls.len()));
+                }
+            }
+            None => calls.push(single_value_call(&value, calls.len())?),
+        }
+        rest = rest[read..].trim_start();
+        rest = rest.strip_prefix([';', ',']).unwrap_or(rest).trim_start();
+        rest = rest.strip_prefix(TAG).unwrap_or(rest).trim_start();
     }
-    single_value_call(&v, 0).map(|c| vec![c])
+    Some(calls)
 }
 
 /// Phi-4 — `functools[{"name", "arguments"}, …]`, or the same array wrapped in
@@ -2460,6 +2636,68 @@ fn synth_id(index: usize) -> String {
     format!("call_{}", index + 1)
 }
 
+/// What opens the call [`try_function_element`] reads.
+const FUNCTION_ELEMENT: &str = "<function name=";
+
+/// A call as an element of its own, `<function name="read_file" …>`, with its
+/// arguments as a JSON object in an attribute or as its body:
+///
+/// ```text
+/// <function name="read_file" arguments='{"path": "a.py"}' />
+/// <function name="read_file">{"path": "a.py"}</function>
+/// ```
+///
+/// Qwen2.5-Coder-7B wrote the first in 4 of 10 replies to an agent's two tools,
+/// alone or inside `<response>`, always in an ```` ```xml ```` fence, and once
+/// with `}` where the tag should close (2026-12-23); each came back as text.
+/// llama.cpp's Hermes parser reads the second (`<function name="([^"]+)">`).
+///
+/// Only for a tool the request defines, like a bare `<function=…>`: the element
+/// alone could be anything. An object that never closed was cut off, and is no
+/// call, as everywhere here.
+fn try_function_element(text: &str, tools: &RequestTools) -> Option<Vec<ParsedToolCall>> {
+    let mut calls = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(FUNCTION_ELEMENT) {
+        rest = &rest[at + FUNCTION_ELEMENT.len()..];
+        let Some((name, arguments, read)) = function_element(rest) else {
+            continue;
+        };
+        if !tools.defines(name) {
+            continue;
+        }
+        calls.push(ParsedToolCall {
+            id: synth_id(calls.len()),
+            name: name.to_string(),
+            arguments: Value::Object(arguments).to_string(),
+        });
+        // Past the arguments: a value may spell the element itself.
+        rest = &rest[read..];
+    }
+    (!calls.is_empty()).then_some(calls)
+}
+
+/// A function element from its name on: the name, the arguments, and how much of
+/// `text` they took.
+fn function_element(text: &str) -> Option<(&str, serde_json::Map<String, Value>, usize)> {
+    let quote = text.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let (name, after) = text[1..].split_once(quote)?;
+    let after = after.trim_start();
+    let body = match after.strip_prefix('>') {
+        Some(body) => body,
+        None => after
+            .strip_prefix("arguments=")
+            .or_else(|| after.strip_prefix("parameters="))?
+            .strip_prefix(['"', '\''])?,
+    };
+    let mut values = serde_json::Deserializer::from_str(body).into_iter::<Value>();
+    let Value::Object(arguments) = values.next()?.ok()? else {
+        return None;
+    };
+    let read = text.len() - body.len() + values.byte_offset();
+    Some((name, arguments, read))
+}
+
 /// Where Qwen's XML call names its function ([`try_qwen_xml`]).
 const QWEN_XML_FUNCTION: &str = "<function=";
 
@@ -2603,6 +2841,178 @@ fn typed_argument(raw: &str, schema: Option<&Value>) -> Value {
         Some(value) if !value.is_string() && allows(json_type(&value)) => value,
         _ => text(),
     }
+}
+
+/// `value` with the types `schema` gives it: a string where the schema allows
+/// none is read as the value it spells — `"50"` for an integer, `"[]"` for a
+/// list — at any depth; everything else stays as the model wrote it.
+///
+/// A client hands the arguments to the tool's own validation, which refuses
+/// `"max_results": "50"`, and the agent's turn is lost. Llama 3.2 3B, the model
+/// a new user is offered first, wrote 12 of 24 calls so (2026-12-23, six tools,
+/// temperature 0.7); Qwen's models write the types they are shown.
+///
+/// Prior art: vLLM's `coerce_to_schema_type` and Ajv's `coerceTypes`, which
+/// convert only what the schema does not take as it is and keep the original
+/// where it does not convert; vLLM tries a string LAST, which turns a valid
+/// `"123"` under `["string", "integer"]` into a number, so ours never touches a
+/// value that may be a string. llama.cpp constrains the call as it is drawn.
+///
+/// `root` is the tool's whole schema, where a `$ref` looks.
+fn typed_by(value: &Value, schema: &Value, root: &Value) -> Value {
+    let Some(schema) = meant_by(schema, root) else {
+        return value.clone();
+    };
+    let types = types_allowed(schema, root);
+    let spelled = value
+        .as_str()
+        .filter(|_| !types.is_empty() && !types.contains(&"string"))
+        .and_then(|text| spelled_in(text, &types));
+    let value = spelled.as_ref().unwrap_or(value);
+    if let Some(choice) = the_choice_meant(value, schema) {
+        return choice.clone();
+    }
+    // Of several shapes, the first that takes a value of this type.
+    let schema = members_of(schema)
+        .into_iter()
+        .flatten()
+        .filter_map(|member| meant_by(member, root))
+        .find(|member| takes(&types_allowed(member, root), json_type(value)))
+        .unwrap_or(schema);
+    match value {
+        Value::Object(members) => {
+            let named = schema.get("properties");
+            let any_other = schema.get("additionalProperties").filter(|s| s.is_object());
+            Value::Object(
+                members
+                    .iter()
+                    .map(|(name, member)| {
+                        let typed = named
+                            .and_then(|p| p.get(name))
+                            .or(any_other)
+                            .map_or_else(|| member.clone(), |s| typed_by(member, s, root));
+                        (name.clone(), typed)
+                    })
+                    .collect(),
+            )
+        }
+        Value::Array(items) => match schema.get("items") {
+            Some(item) => items.iter().map(|v| typed_by(v, item, root)).collect(),
+            None => value.clone(),
+        },
+        _ => value.clone(),
+    }
+}
+
+/// The one value of a choice that `value` names in other capitals (`Celsius`
+/// for `celsius`), where it is none of them itself.
+fn the_choice_meant<'a>(value: &Value, schema: &'a Value) -> Option<&'a Value> {
+    let (written, choices) = (value.as_str()?, schema.get("enum")?.as_array()?);
+    if choices.contains(value) {
+        return None;
+    }
+    let mut meant = choices.iter().filter(|choice| {
+        choice
+            .as_str()
+            .is_some_and(|c| c.eq_ignore_ascii_case(written))
+    });
+    match (meant.next(), meant.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    }
+}
+
+/// The schema `schema` stands for: itself, or the definition of `root` its
+/// `$ref` names. `None` where that leads nowhere, or in a circle.
+fn meant_by<'a>(schema: &'a Value, root: &'a Value) -> Option<&'a Value> {
+    const MOST_STEPS: usize = 8;
+    let mut meant = schema;
+    for _ in 0..MOST_STEPS {
+        let Some(to) = meant.get("$ref") else {
+            return Some(meant);
+        };
+        meant = root.pointer(to.as_str()?.strip_prefix('#')?)?;
+    }
+    None
+}
+
+/// A schema's alternatives, where it is a choice of several.
+fn members_of(schema: &Value) -> Option<&Vec<Value>> {
+    ["anyOf", "oneOf"]
+        .into_iter()
+        .find_map(|key| schema.get(key)?.as_array())
+}
+
+/// [`schema_types`], a choice's alternatives looked up in `root` first. Empty,
+/// which allows anything, as soon as one of them says nothing.
+fn types_allowed<'a>(schema: &'a Value, root: &'a Value) -> Vec<&'a str> {
+    let Some(members) = members_of(schema).filter(|_| schema.get("type").is_none()) else {
+        return schema_types(schema);
+    };
+    let mut types = Vec::new();
+    for member in members {
+        let theirs = meant_by(member, root).map_or_else(Vec::new, schema_types);
+        if theirs.is_empty() {
+            return theirs;
+        }
+        types.extend(theirs);
+    }
+    types
+}
+
+/// Does a schema allowing `types` take a value of the type `of`? A whole number
+/// is a `number` too.
+fn takes(types: &[&str], of: &str) -> bool {
+    types.is_empty() || types.contains(&of) || (of == "integer" && types.contains(&"number"))
+}
+
+/// The value of one of `types` that `text` spells, in JSON or as Python writes
+/// it (`True`, `['a', 'b']`); `None` where it spells none.
+fn spelled_in(text: &str, types: &[&str]) -> Option<Value> {
+    let fits = |value: &Value| takes(types, json_type(value));
+    let json = |text: &str| serde_json::from_str::<Value>(text).ok().filter(fits);
+    let text = text.trim();
+    json(text).or_else(|| json(&pythons_json(text)?))
+}
+
+/// A Python literal as JSON: its single-quoted strings double-quoted, `True`,
+/// `False` and `None` as JSON names them. `None` for an unfinished string.
+fn pythons_json(text: &str) -> Option<String> {
+    let mut json = String::with_capacity(text.len() + 8);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' | '"' => {
+                json.push('"');
+                loop {
+                    match chars.next()? {
+                        end if end == c => break,
+                        '"' => json.push_str("\\\""),
+                        '\\' => match chars.next()? {
+                            '\'' => json.push('\''),
+                            escaped => json.extend(['\\', escaped]),
+                        },
+                        other => json.push(other),
+                    }
+                }
+                json.push('"');
+            }
+            c if c.is_ascii_alphabetic() => {
+                let mut word = String::from(c);
+                while let Some(next) = chars.next_if(char::is_ascii_alphabetic) {
+                    word.push(next);
+                }
+                json.push_str(match word.as_str() {
+                    "True" | "TRUE" => "true",
+                    "False" | "FALSE" => "false",
+                    "None" | "NULL" | "Null" => "null",
+                    other => other,
+                });
+            }
+            other => json.push(other),
+        }
+    }
+    Some(json)
 }
 
 /// The JSON Schema type of a value, as a schema's `type` names it.
@@ -3554,7 +3964,7 @@ mod tests {
         // The prompt and the parser must not drift apart: what we ask a model for
         // has to be something we can read back.
         assert!(
-            format_tool_prompt(&[("get_weather".to_string(), None, None)])
+            format_tool_prompt(&[("get_weather".to_string(), None, None)], false)
                 .contains(r#"{"tool_calls": [{"name": "<function_name>", "arguments": {…}}]}"#),
             "the requested shape changed without this test"
         );
@@ -3620,6 +4030,143 @@ mod tests {
         assert_eq!(parse_untyped(tagged).unwrap()[0].name, "get_weather");
     }
 
+    /// The tools of the field measurement below, as an agent sends them: an
+    /// integer, an optional one, a list, a list of objects behind a `$ref`.
+    fn an_agents_tools() -> super::RequestTools {
+        let tool = |name: &str, parameters: serde_json::Value| serde_json::json!({"type": "function", "function": {"name": name, "parameters": parameters}});
+        super::RequestTools::from_definitions(
+            Some(&[
+                tool(
+                    "search_code",
+                    serde_json::json!({"type": "object", "properties": {
+                        "pattern": {"type": "string"},
+                        "max_results": {"type": "integer"},
+                        "whole_words": {"type": "boolean"},
+                        "context": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+                        "weight": {"type": "number"},
+                        "id": {"type": ["string", "integer"]},
+                        "order": {"type": "string", "enum": ["newest", "oldest"]},
+                    }}),
+                ),
+                tool(
+                    "create_event",
+                    serde_json::json!({"type": "object", "properties": {
+                        "title": {"type": "string"},
+                        "attendees": {"type": "array", "items": {"type": "string"}},
+                        "reminder": {"type": "object", "properties": {"minutes_before": {"type": "integer"}}},
+                    }}),
+                ),
+                tool(
+                    "edit_file",
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": {"edits": {"type": "array", "items": {"$ref": "#/$defs/Edit"}}},
+                        "$defs": {"Edit": {"type": "object", "properties": {
+                            "line": {"type": "integer"}, "text": {"type": "string"},
+                        }}},
+                    }),
+                ),
+            ]),
+            None,
+            false,
+        )
+    }
+
+    /// Llama 3.2 3B's own replies to an agent's tools (2026-12-23): numbers,
+    /// lists and flags written as strings, which the tool's own validation
+    /// refuses. Read as the values they spell, wherever the schema allows no
+    /// string.
+    #[test]
+    fn an_argument_written_as_a_string_gets_the_type_its_tool_asks_for() {
+        let tools = an_agents_tools();
+        let arguments = |text: &str| {
+            let calls = super::parse_tool_calls(text, &tools).unwrap().unwrap();
+            assert_eq!(calls.len(), 1, "{calls:?}");
+            calls[0].arguments.clone()
+        };
+        assert_eq!(
+            arguments(
+                r#"{"name": "search_code", "parameters": {"pattern": "class .*Error", "max_results": "50", "whole_words": "true"}}"#
+            ),
+            r#"{"pattern":"class .*Error","max_results":50,"whole_words":true}"#
+        );
+        assert_eq!(
+            arguments(
+                r#"{"name": "create_event", "parameters": {"title": "7", "attendees": "[]", "reminder": {"minutes_before": "60"}}}"#
+            ),
+            r#"{"title":"7","attendees":[],"reminder":{"minutes_before":60}}"#,
+            "a string where the tool wants one stays one"
+        );
+        // Python's quoting, and the brace the model left out.
+        assert_eq!(
+            arguments(
+                r#"{"name": "create_event", "parameters": {"title": "Design review", "attendees": "['ana@x.org', 'bo@x.org']", "reminder": {"minutes_before": "30"}}"#
+            ),
+            r#"{"title":"Design review","attendees":["ana@x.org","bo@x.org"],"reminder":{"minutes_before":30}}"#
+        );
+        // Every format, at any depth, through a definition.
+        assert_eq!(
+            arguments("<tool_call>\n{\"name\": \"edit_file\", \"arguments\": {\"edits\": \"[{\\\"line\\\": \\\"3\\\", \\\"text\\\": \\\"4\\\"}]\"}}\n</tool_call>"),
+            r#"{"edits":[{"line":3,"text":"4"}]}"#
+        );
+        // An optional number; one that may be either; what spells no value of its type.
+        assert_eq!(
+            arguments(
+                r#"{"name": "search_code", "parameters": {"context": "None", "id": "50", "max_results": "all", "weight": "2"}}"#
+            ),
+            r#"{"context":null,"id":"50","max_results":"all","weight":2}"#
+        );
+        assert_eq!(
+            arguments(
+                r#"{"name": "search_code", "parameters": {"order": "Newest", "pattern": "Newest"}}"#
+            ),
+            r#"{"order":"newest","pattern":"Newest"}"#
+        );
+    }
+
+    /// Llama 3 writes several calls one after another; each is a call. Anything
+    /// that is none among them, and the reply is the text it was.
+    #[test]
+    fn llamas_calls_one_after_another_are_all_read() {
+        let two = r#"{"name": "a", "parameters": {"x": "1"}}; {"name": "b", "parameters": {}}"#;
+        let names = |text: &str| -> Option<Vec<String>> {
+            Some(parse_untyped(text)?.into_iter().map(|c| c.name).collect())
+        };
+        let a_and_b = Some(vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(names(two), a_and_b);
+        assert_eq!(names(&two.replace("; ", "\n")), a_and_b);
+        assert_eq!(names(&format!("<|python_tag|>{two}")), a_and_b);
+        assert_eq!(names(&two.replace("; ", "; <|python_tag|>")), a_and_b);
+        let calls = parse_untyped(two).unwrap();
+        assert_ne!(calls[0].id, calls[1].id);
+        assert_eq!(
+            names(r#"{"name": "a", "parameters": {}}; {"age": 3}"#),
+            None
+        );
+        assert_eq!(
+            names(r#"{"name": "a", "parameters": {}} and then some"#),
+            None
+        );
+    }
+
+    /// Llama 3.1 8B's own replies (2026-12-23): Python's constants in a call,
+    /// and two calls that each say they are a function.
+    #[test]
+    fn a_call_written_with_pythons_constants_is_read() {
+        let python = r#"{"name": "run_command", "parameters": {"command": "echo 'it''s'", "timeout_seconds": 120, "background": False}}"#;
+        let calls = parse_untyped(python).expect("a call");
+        assert_eq!(
+            calls[0].arguments,
+            r#"{"command":"echo 'it''s'","timeout_seconds":120,"background":false}"#
+        );
+        let single = parse_untyped("{'name': 'a', 'arguments': {'x': None}}").expect("a call");
+        assert_eq!(single[0].arguments, r#"{"x":null}"#);
+        let two = r#"{"type": "function", "name": "get_weather", "parameters": {"city": "Rome"}}; {"type": "function", "name": "get_weather", "parameters": {"city": "Cairo"}}"#;
+        assert_eq!(parse_untyped(two).expect("two calls").len(), 2);
+        // Cut off, it is no call in either spelling.
+        assert_eq!(parse_untyped("{'name': 'a', 'arguments': {'x': 'hal"), None);
+    }
+
     /// Truncated output must stay text. Fabricating a call from half an object
     /// would have a client act on arguments the model never finished stating.
     #[test]
@@ -3659,6 +4206,23 @@ mod tests {
         let calls = parse_untyped(tricky).expect("should parse past the inner brace");
         assert_eq!(calls[0].name, "echo");
         assert!(calls[0].arguments.contains("a } brace"));
+    }
+
+    /// Phi-4-mini closed a list's entry, its list and then the call and ITS
+    /// list with `}]}]}]}`: one `}` short, one `]}` over (3 of 24 calls,
+    /// 2026-12-23). Put right, the leftover closes nothing.
+    #[test]
+    fn closers_left_over_after_a_repair_do_not_lose_the_call() {
+        let reply = r#"{"tool_calls": [{"name": "edit_file", "arguments": {"path": "README.md", "edits": [{"old_text": "Helo", "new_text": "Hello"}]}]}]}"#;
+        let calls = parse_untyped(reply).expect("the call is whole");
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(
+            calls[0].arguments,
+            r#"{"path":"README.md","edits":[{"old_text":"Helo","new_text":"Hello"}]}"#
+        );
+        // What was repaired is as it was written, letters past ASCII too.
+        let calls = parse_untyped(&reply.replace("Hello", "Café ไทย")).expect("whole");
+        assert!(calls[0].arguments.contains("Café ไทย"), "{calls:?}");
     }
 
     /// Truncation must still be refused even with the looser extraction — an
@@ -3765,7 +4329,7 @@ mod schema_echo_tests {
                     .to_string(),
             ),
         )];
-        let p = format_tool_prompt(&tools);
+        let p = format_tool_prompt(&tools, false);
         assert!(p.contains(r#"arguments: {"city": <string>}"#), "got:\n{p}");
         assert!(
             p.contains("city (string, required): City name"),
@@ -3777,6 +4341,36 @@ mod schema_echo_tests {
         );
     }
 
+    /// What an argument is made of is said at every depth: the fields of a
+    /// list's entries, those behind a `$ref` and inside an optional one, and the
+    /// values a choice allows. Told only `edits (array, required)`, Mistral 7B
+    /// made the names up.
+    #[test]
+    fn a_nested_argument_is_described_down_to_its_fields_and_choices() {
+        let schema = r##"{"type":"object","required":["edits","unit"],
+            "properties":{
+                "edits":{"type":"array","description":"What to change","items":{"$ref":"#/$defs/Edit"}},
+                "unit":{"type":"string","enum":["celsius","fahrenheit"]},
+                "reminder":{"anyOf":[{"type":"object","properties":{"minutes":{"type":["integer","null"]}}},{"type":"null"}]},
+                "tags":{"type":"array","items":{"type":"string"}}},
+            "$defs":{"Edit":{"type":"object","required":["old_text"],"properties":{
+                "old_text":{"type":"string"},"inside":{"$ref":"#/$defs/Edit"}}}}}"##;
+        let p = format_tool_prompt(
+            &[("edit".to_string(), None, Some(schema.to_string()))],
+            false,
+        );
+        for said in [
+            r#"arguments: {"edits": [{"old_text": <string>, "inside": {"old_text": <string>, "#,
+            r#""unit": <"celsius" or "fahrenheit">, "reminder": {"minutes": <integer or null>}, "tags": [<string>]}"#,
+            "\n    edits (array, required): What to change\n      old_text (string, required)\n",
+            "\n    unit (\"celsius\" or \"fahrenheit\", required)\n",
+            "\n    reminder (object, optional)\n      minutes (integer or null, optional)\n",
+        ] {
+            assert!(p.contains(said), "missing {said:?} in:\n{p}");
+        }
+        assert!(p.len() < 2_000, "a definition naming itself ends:\n{p}");
+    }
+
     /// An exotic schema keeps its raw form rather than a lossy paraphrase.
     #[test]
     fn unrenderable_schema_falls_back_to_raw() {
@@ -3785,7 +4379,7 @@ mod schema_echo_tests {
             None,
             Some(r##"{"$ref":"#/defs/Thing"}"##.to_string()),
         )];
-        let p = format_tool_prompt(&tools);
+        let p = format_tool_prompt(&tools, false);
         assert!(p.contains("Parameters: {\"$ref\""), "got:\n{p}");
     }
 }
@@ -5199,6 +5793,47 @@ mod qwen_xml_tests {
 
     fn arguments(call: &ParsedToolCall) -> Value {
         serde_json::from_str(&call.arguments).expect("arguments are JSON")
+    }
+
+    /// Qwen2.5-Coder-7B's replies to an agent's tools on the live node
+    /// (2026-12-23): the call as an element of its own, its arguments in an
+    /// attribute. Four of ten reached the client as text.
+    #[test]
+    fn a_call_written_as_a_function_element_is_read_on_and_off_a_stream() {
+        let tools = weather_tools();
+        for reply in [
+            "```xml\n<function name=\"get_weather\" arguments='{\"city\": \"Paris\", \"days\": \"3\"}' />\n```",
+            "```xml\n<function name=\"get_weather\" arguments='{\"city\": \"Paris\", \"days\": 3}'}\n```",
+            "```xml\n<response>\n  <function name=\"get_weather\" arguments='{\"city\": \"Paris\", \"days\": 3}' />\n</response>\n```",
+            "<function name=\"get_weather\">\n{\"city\": \"Paris\", \"days\": 3}\n</function>",
+        ] {
+            let calls = calls_in(reply, &tools).unwrap_or_else(|| panic!("no call in {reply}"));
+            assert_eq!(calls.len(), 1, "{reply}");
+            assert_eq!(calls[0].name, "get_weather");
+            assert_eq!(arguments(&calls[0]), json!({"city": "Paris", "days": 3}), "{reply}");
+
+            // Nothing of it is shown as the reply's text, whole or streamed.
+            assert_eq!(super::leading_content(reply), None, "{reply}");
+            let mut stream = StreamingToolText::new(
+                tools.clone(),
+                ReasoningOut::Separate,
+                Default::default(),
+                &[],
+            );
+            for piece in reply.split_inclusive([' ', '<', '\n']) {
+                assert_eq!(stream.push(piece), None, "{piece:?} of {reply}");
+            }
+        }
+        let two = "<function name=\"get_weather\" arguments='{\"city\": \"Rome\"}' />\n<function name=\"get_weather\" arguments='{\"city\": \"Oslo\"}' />";
+        assert_eq!(calls_in(two, &tools).expect("both").len(), 2);
+        for not_a_call in [
+            // Another tool's name, a call cut off, and prose about the form.
+            "<function name=\"send_mail\" arguments='{\"to\": \"a\"}' />",
+            "<function name=\"get_weather\" arguments='{\"city\": \"Pa",
+            "Write <function name=\"get_weather\"> and then its arguments.",
+        ] {
+            assert!(calls_in(not_a_call, &tools).is_none(), "{not_a_call}");
+        }
     }
 
     /// The reply Qwen3.5-4B wrote on the live node (v0.3.266, 2026-11-01) to

@@ -2366,7 +2366,7 @@ fn qwen3_renders_its_own_tool_framing() {
 
     // And NOT the prose fallback, which is what it used to get.
     assert!(
-        !prompt.contains("You have access to the following tools"),
+        !prompt.contains("You have access to the tools listed below"),
         "a template that renders tools must not also be handed the prose form: {prompt}"
     );
     assert!(
@@ -2392,7 +2392,7 @@ fn a_template_without_tool_support_still_gets_the_prose_description() {
     let prompt = build_prompt(&msgs, Some(tmpl), "", "", Some("some-model"), Some(&tools));
 
     assert!(
-        prompt.contains("You have access to the following tools"),
+        prompt.contains("You have access to the tools listed below"),
         "a model whose template cannot render tools must be told in prose: {prompt}"
     );
     assert!(
@@ -2434,7 +2434,7 @@ fn no_tools_means_no_tool_framing_of_either_kind() {
     for prompt in [&with_none, &with_empty] {
         assert!(!prompt.contains("# Tools"), "unasked-for tools: {prompt}");
         assert!(
-            !prompt.contains("You have access to the following tools"),
+            !prompt.contains("You have access to the tools listed below"),
             "unasked-for prose: {prompt}"
         );
     }
@@ -2527,7 +2527,7 @@ fn the_glm4_template_renders_its_own_tool_section() {
         "GLM-4's turn markers are missing: {prompt}"
     );
     assert!(
-        !prompt.contains("You have access to the following tools"),
+        !prompt.contains("You have access to the tools listed below"),
         "a template that renders tools must not also be handed the prose form: {prompt}"
     );
     assert!(
@@ -2943,6 +2943,130 @@ fn a_template_without_tool_turns_is_shown_them_in_turns_it_accepts() {
     );
 }
 
+/// Llama 3's template is told to write its tools in the system turn, after the
+/// rule for when to call one: in the user's turn it asks for a call whatever the
+/// user said, and Llama 3.2 3B ran a command to answer "Hi!" (2026-12-23).
+#[test]
+fn llama_is_told_its_tools_in_the_system_turn_and_when_to_use_them() {
+    let say = |role: Role, content: &str| ChatMessage {
+        role,
+        content: content.to_string(),
+        images: Vec::new(),
+        tool: Default::default(),
+    };
+    let tools = [weather_tool()];
+    let render = |messages: &[ChatMessage], vars: Option<&TemplateVars>| {
+        super::build_prompt_with_model(
+            messages,
+            Some(LLAMA3_OFFICIAL),
+            "<bos>",
+            "<eos>",
+            Some("llama-3.2-3b"),
+            Some(&tools),
+            vars,
+        )
+    };
+    let users_turn = "<|start_header_id|>user<|end_header_id|>\n\nHi! How are you today?<|eot_id|>";
+    let ask = "please respond with a JSON for a function call";
+
+    let prompt = render(&[say(Role::User, "Hi! How are you today?")], None);
+    let (system, rest) = prompt.split_once("<|eot_id|>").expect("a system turn");
+    assert!(system.contains("get_weather"), "{prompt}");
+    assert!(system.contains("just reply directly in natural language"));
+    assert!(system.contains("use the output to format an answer"));
+    assert!(rest.starts_with(users_turn), "{prompt}");
+
+    // The caller's own system text is kept, after it.
+    let with_system = [
+        say(Role::System, "You are a coding agent."),
+        say(Role::User, "Hi! How are you today?"),
+    ];
+    let prompt = render(&with_system, None);
+    let (system, rest) = prompt.split_once("<|eot_id|>").expect("a system turn");
+    assert!(system.ends_with("original user question.\n\nYou are a coding agent."));
+    assert!(rest.starts_with(users_turn), "{prompt}");
+
+    // A reply that must be a call is asked for one, as the template asks.
+    let mut required = None;
+    vars::ask_for_a_call(&mut required);
+    let prompt = render(&with_system, required.as_ref());
+    assert!(prompt.contains(ask), "{prompt}");
+    assert!(!prompt.contains("natural language"), "{prompt}");
+    // So is a caller's who set the template's switch.
+    let mut theirs = TemplateVars::default();
+    theirs.0.insert("tools_in_user_message".into(), true.into());
+    assert!(render(&with_system, Some(&theirs)).contains(ask));
+}
+
+/// The prose description says when to answer without a tool, unless the reply
+/// must be a call.
+#[test]
+fn the_prose_description_says_when_no_tool_is_needed() {
+    let tmpl = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}<|im_start|>assistant\n";
+    let messages = [ChatMessage {
+        role: Role::User,
+        content: "Hi!".to_string(),
+        images: Vec::new(),
+        tool: Default::default(),
+    }];
+    let tools = [weather_tool()];
+    let render = |vars: Option<&TemplateVars>| {
+        super::build_prompt_with_model(&messages, Some(tmpl), "", "", None, Some(&tools), vars)
+    };
+    let free = render(None);
+    let list = free.find("get_weather").expect("the tool");
+    assert!(free
+        .find("Most messages need none of them")
+        .is_some_and(|at| at < list));
+    assert!(free.find("none of these tools").is_some_and(|at| at > list));
+    let mut required = None;
+    vars::ask_for_a_call(&mut required);
+    let required = render(required.as_ref());
+    assert!(
+        required.contains("must be answered with a call"),
+        "{required}"
+    );
+    assert!(!required.contains("plain words"), "{required}");
+}
+
+/// Llama 3's template refuses a turn with two calls, and its model writes them:
+/// the next question's prompt shows them one a turn, each with its own answer,
+/// in the model's own format.
+#[test]
+fn two_calls_in_a_turn_reach_llamas_template_one_at_a_time() {
+    let (mut messages, tools) = weather_tool_conversation();
+    let mut rome = messages[1].tool.tool_calls[0].clone();
+    rome.id = "call_rome".into();
+    rome.function.arguments = serde_json::json!({"city": "Rome"});
+    messages[1].tool.tool_calls.push(rome);
+    let mut answer = messages[2].clone();
+    answer.content = "sunny in Rome".into();
+    answer.tool.tool_call_id = Some("call_rome".into());
+    // Answered in the other order: each still follows its own call.
+    messages.insert(2, answer);
+    let prompt = build_prompt(
+        &messages,
+        Some(LLAMA3_OFFICIAL),
+        "<bos>",
+        "<eos>",
+        Some("llama-3.2-3b"),
+        Some(&tools),
+    );
+    let mut from = 0;
+    for next in [
+        r#"{"name": "get_weather", "parameters": {"city": "Paris""#,
+        "<|start_header_id|>ipython<|end_header_id|>",
+        "light rain",
+        r#"{"name": "get_weather", "parameters": {"city": "Rome"}}"#,
+        "<|start_header_id|>ipython<|end_header_id|>",
+        "sunny in Rome",
+    ] {
+        let at = prompt[from..].find(next);
+        from += at.unwrap_or_else(|| panic!("{next:?} missing or out of order:\n{prompt}"));
+        from += next.len();
+    }
+}
+
 /// Which templates render calls and answers is found by rendering, once per
 /// template — never by reading its text.
 #[test]
@@ -2951,6 +3075,7 @@ fn the_probe_finds_what_each_template_renders() {
     let both = ToolTurnSupport {
         calls: true,
         responses: true,
+        several: true,
     };
     assert_eq!(
         support_of(include_str!("fixtures/gemma4_gguf_shipped.jinja")),
@@ -2959,14 +3084,18 @@ fn the_probe_finds_what_each_template_renders() {
     assert_eq!(support_of(QWEN3_GGUF_SHIPPED), both);
     assert_eq!(
         support_of(include_str!("fixtures/llama3_official.jinja")),
-        both
+        ToolTurnSupport {
+            several: false,
+            ..both
+        }
     );
     let chatml = "{% for message in messages %}{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>' + '\n'}}{% endfor %}";
     assert_eq!(
         support_of(chatml),
         ToolTurnSupport {
             calls: false,
-            responses: true
+            responses: true,
+            several: false
         }
     );
     let gemma2 = "{% for message in messages %}{% if (message['role'] == 'user') != (loop.index0 % 2 == 0) %}{{ raise_exception('roles must alternate') }}{% endif %}{{ message['content'] }}{% endfor %}";
@@ -2974,7 +3103,8 @@ fn the_probe_finds_what_each_template_renders() {
         support_of(gemma2),
         ToolTurnSupport {
             calls: false,
-            responses: false
+            responses: false,
+            several: false
         }
     );
 }

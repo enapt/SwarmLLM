@@ -36,31 +36,31 @@ Each heading is the rule; read the linked section before changing code a rule na
 
 ## A model is told about its tools the way it was trained to be
 
-**`chat_template::build_prompt` is the ONE place that decides how a model learns its tools** (`template_renders_tools`, else `describe_tools_in_prose`); `tools` is a REQUIRED parameter, never flattened into a system message at the API edge. `tojson` is OURS (`chat_template::tojson`); `serde_json` and `minijinja` keep `preserve_order`.
+**`chat_template::build_prompt` is the ONE place that decides how a model learns its tools** (`template_renders_tools`, else `describe_tools_in_prose`); `tools` is a REQUIRED parameter, never flattened into a system message at the API edge. It also says when NOT to call one, unless `tool_choice` requires a call (`vars::ask_for_a_call`): `format_tool_prompt`; Llama 3's own switch, `llama_tools_in_the_system_turn` (#718). `tojson` is OURS (`chat_template::tojson`); `serde_json` and `minijinja` keep `preserve_order`.
 
 → `docs/invariants/api-surfaces.md` § "A model is told about its tools the way it was trained to be"
 
 ## A conversation's tool turns reach the template as structure (#283)
 
-Every surface carries an assistant turn's calls and a tool turn's call id as **`ChatMessage::tool`** (`ToolTurn`, HuggingFace's chat format; arguments as an OBJECT, `ToolCallTurn::function`) — never as made-up text, never dropped. **`chat_template::tool_turns`** is the one place that decides how a template sees them, inside `build_prompt_attempt`: as is where a probe render finds them (`support_of`, cached per template), else minja's polyfills (`for_renderer`). A new surface fills `tool`.
+Every surface carries an assistant turn's calls and a tool turn's call id as **`ChatMessage::tool`** (`ToolTurn`, HuggingFace's chat format; arguments as an OBJECT, `ToolCallTurn::function`) — never as made-up text, never dropped. **`chat_template::tool_turns`** is the one place that decides how a template sees them, inside `build_prompt_attempt`: as is where a probe render finds them (`support_of`), else minja's polyfills (`for_renderer`). A new surface fills `tool`.
 
 → `docs/invariants/api-surfaces.md` § "A conversation's tool turns reach the template as structure"
 
 ## A template that refuses a system role is still told what the system turn said
 
-**`chat_template::fold_system_into_first_user`** retries a render a template declined for a system turn (Gemma, Mistral) with the system text moved into the first user turn; a template that renders a system turn is untouched.
+**`chat_template::fold_system_into_first_user`** retries a render a template declined for a system turn (Gemma, Mistral) with the system text moved into the first user turn.
 
 → `docs/invariants/api-surfaces.md` § "A template that refuses a system role is still told what the system turn said"
 
 ## A model is shown no system turn the caller did not send (#284)
 
-No default system prompt, ever — HF's `apply_chat_template`, llama.cpp, vLLM and Ollama add none; a template's own default is the template's decision. **`chat_template::without_blank_system_turns`** only drops a BLANK caller system message. A reply judged against llama.cpp must be scored with the prompt it was asked.
+No default system prompt, ever (tools offered: the section above); a template's own default is its decision. **`chat_template::without_blank_system_turns`** only drops a BLANK caller system message. A reply judged against llama.cpp must be scored with the prompt it was asked.
 
 → `docs/invariants/api-surfaces.md` § "A model is shown no system turn the caller did not send"
 
 ## Chat templates render on minijinja, and its settings are part of the contract
 
-`minijinja` + `minijinja-contrib` `pycompat`, never a hand-rolled subset. Keep `trim_blocks`, `lstrip_blocks`, `keep_trailing_newline`, the `pycompat` callback and every Jinja feature jinja2 has (`macros` — Qwen 3.5's template did not PARSE without it, #798); `raise_exception` fails the render, a bad `strftime_now` does not. Where minijinja answers a test differently from jinja2, ours answers as jinja2 does, in the one environment (`is iterable`: `none` is not), each pinned by a test. A template is untrusted input AND a program: output, instructions and source are bounded.
+`minijinja` + `minijinja-contrib` `pycompat`, never a hand-rolled subset. Keep `trim_blocks`, `lstrip_blocks`, `keep_trailing_newline`, the `pycompat` callback and every Jinja feature jinja2 has (`macros` — Qwen 3.5's template did not PARSE without it, #798); `raise_exception` fails the render, a bad `strftime_now` does not. Where minijinja answers a test differently from jinja2, ours answers as jinja2 does (`is iterable`: `none` is not). A template is untrusted input AND a program: output, instructions and source are bounded.
 
 → `docs/invariants/api-surfaces.md` § "Chat templates render on minijinja, not on a subset of our own"
 
@@ -72,7 +72,7 @@ No default system prompt, ever — HF's `apply_chat_template`, llama.cpp, vLLM a
 
 ## A reply is read against the tools the prompt carried (#395)
 
-**`tool_parse::RequestTools`** is the one answer to what a reply is read against — whether to look for a call, and each tool's argument schema — built by `RequestTools::from_definitions` from the SAME definitions the prompt was built from (`tool_definitions()` on OpenAI, so `tool_choice: "none"` reads text), and REQUIRED by `parse_tool_calls` and `StreamingToolText::new` (`parsed_calls` at a stream's end). Never a `bool` beside the definitions: Qwen's XML calls (`try_qwen_xml`) carry arguments as text, typed by the schema as llama.cpp types them (`typed_argument`). `tool_choice` is settled once, on every surface, by **`tool_parse::ToolChoice::settle`** (a named tool is the only one described, `described`), and how many calls a reply keeps by **`tool_parse::calls_allowed`** (`RequestTools::most_calls`; `OfferedTools` carries both and `must_call`; a call outside the choice is never a call, `RequestTools::allowed`). A REQUIRED call is held where a worker runs the model whole: `OfferedTools::held_call` (#710).
+**`tool_parse::RequestTools`** is the one answer to what a reply is read against — whether to look for a call, and each tool's argument schema — built by `RequestTools::from_definitions` from the SAME definitions the prompt was built from (`tool_definitions()` on OpenAI, so `tool_choice: "none"` reads text), and REQUIRED by `parse_tool_calls` and `StreamingToolText::new` (`parsed_calls` at a stream's end). Never a `bool` beside the definitions: they give a call's arguments their types, in every format (`tool_parse::typed_by`, Qwen's XML `typed_argument`; #718). `tool_choice` is settled once, on every surface, by **`tool_parse::ToolChoice::settle`** (a named tool is the only one described, `described`), and how many calls a reply keeps by **`tool_parse::calls_allowed`** (`RequestTools::most_calls`; `OfferedTools` carries both and `must_call`; a call outside the choice is never a call, `RequestTools::allowed`). A REQUIRED call is held where a worker runs the model whole: `OfferedTools::held_call` (#710).
 
 → `docs/invariants/api-surfaces.md` § "A reply is read against the tools the prompt carried"
 
