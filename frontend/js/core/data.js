@@ -195,17 +195,23 @@
     });
   }
 
-  // The models a request sent now would be refused for ({id: error object}),
-  // kept a minute: the daemon plans every model to answer.
-  var _cannotRun = { at: 0, models: {} };
-  function loadCannotRun() {
-    if (Date.now() - _cannotRun.at < 60000) return Promise.resolve(_cannotRun.models);
-    return dedupe('cannotRun', async function() {
+  // What a request sent now would meet, by model id: `refused` (the error) or
+  // `about_tok_per_sec`; `startWith` is the model for a reader who picked none.
+  // Kept a minute: the daemon plans every model to answer.
+  var _outlook = { at: 0, models: {}, startWith: null };
+  function loadOutlook() {
+    // Nothing planned yet (a new computer's first seconds): asked again soon.
+    var keptFor = Object.keys(_outlook.models).length ? 60000 : 5000;
+    if (Date.now() - _outlook.at < keptFor) return Promise.resolve(_outlook);
+    return dedupe('outlook', async function() {
       try {
-        var r = await authFetch('/api/admin/models/cannot-run');
-        if (r.ok) _cannotRun = { at: Date.now(), models: (await r.json()).models || {} };
+        var r = await authFetch('/api/admin/models/outlook');
+        if (r.ok) {
+          var said = await r.json();
+          _outlook = { at: Date.now(), models: said.models || {}, startWith: said.start_with || null };
+        }
       } catch (e) {}
-      return _cannotRun.models;
+      return _outlook;
     });
   }
 
@@ -230,7 +236,7 @@
     loadPeers: loadPeers,
     loadProviders: loadProviders,
     loadPipelinePlan: loadPipelinePlan,
-    loadCannotRun: loadCannotRun,
+    loadOutlook: loadOutlook,
     loadClaudeSubStatus: loadClaudeSubStatus,
     invalidateDedup: invalidateDedup,
     loadReachedDaemon: loadReachedDaemon,

@@ -26,7 +26,7 @@ curl http://localhost:8800/v1/chat/completions \
 
 | Field | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `model` | string | yes | — | Model name, or `"auto"`: the `inference.default_model` setting if set, else the model `auto` answered with last time, else one this node holds completely, else one the network can serve |
+| `model` | string | yes | — | Model name, or `"auto"`: the `inference.default_model` setting if set, else the model `auto` answered with in the last 30 minutes, else the most capable one that would answer quickly now, one this node holds completely before the network's |
 | `messages` | array | yes | — | Chat messages (`role` + `content`). Roles: `system`, `user`, `assistant`, `tool` |
 | `stream` | boolean | no | `false` | Enable SSE streaming |
 | `max_tokens` | integer | no | what the model's context window leaves, up to `32768` | Max tokens to generate. A value you send is honoured exactly or refused with the budget that fits; outside 1–32768 it is refused (400), never clamped. A cloud model has its provider's own limit, and OpenAI's are sent it as `max_completion_tokens` |

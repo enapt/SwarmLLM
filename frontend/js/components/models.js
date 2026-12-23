@@ -91,10 +91,9 @@
     factsLine: function(m) {
       var facts = [];
       if (m.status === 'loaded') facts.push(I18n.t('models.already_loaded'));
-      // Measured on the last replies here, never an estimate.
-      if (m.wrote_tok_per_sec) {
-        facts.push('~' + Math.max(1, Math.round(m.wrote_tok_per_sec)) + ' ' + I18n.t('compare.tok_per_sec'));
-      }
+      // Measured on the last replies here; `showOutlook` adds an estimate to a
+      // model that has none.
+      if (m.wrote_tok_per_sec) facts.push(App.models.pace(m.wrote_tok_per_sec));
       if (m.total_size_bytes) facts.push(U.formatBytes(m.total_size_bytes));
       var ctx = U.contextLength(m);
       if (ctx) facts.push(I18n.t('models.context_k_abbr', { n: Math.round(ctx / 1024) }));
@@ -104,6 +103,12 @@
       var left = name.split(' ').filter(function(w) { return plain.split(' ').indexOf(w) === -1; });
       if (left.length) facts.push(left.join(' '));
       return facts.join(' \u00b7 ');
+    },
+
+    // A writing speed, no finer than it is known.
+    pace: function(tokPerSec) {
+      var n = tokPerSec >= 20 ? Math.round(tokPerSec / 5) * 5 : Math.round(tokPerSec);
+      return (n < 1 ? '<1' : '~' + n) + ' ' + I18n.t('compare.tok_per_sec');
     },
 
     load: async function() {
@@ -148,8 +153,12 @@
           var swarmItems = [];
           readyModels.forEach(function(choice) {
             var m = choice.model;
-            var item = { id: m.id, name: choice.name, facts: App.models.factsLine(m), group: choice.group, encrypted: !!m.encrypted_pipeline, neverDefault: !!m.never_default, readsPictures: m.pictures === 'now' || m.pictures === 'after_a_fetch' };
+            var item = { id: m.id, name: choice.name, facts: App.models.factsLine(m), group: choice.group, encrypted: !!m.encrypted_pipeline, neverDefault: !!m.never_default, timed: !!m.wrote_tok_per_sec, readsPictures: m.pictures === 'now' || m.pictures === 'after_a_fetch' };
             if (choice.group === 'swarm') { swarmItems.push(item); } else { localItems.push(item); }
+          });
+          // By name, numbers as numbers: the daemon lists them in no order.
+          [localItems, swarmItems].forEach(function(items) {
+            items.sort(function(a, b) { return a.name.localeCompare(b.name, undefined, { numeric: true }); });
           });
           if (localItems.length > 0) {
             groups.push({ key: 'local', label: I18n.t('models.group_local'), items: localItems });
@@ -199,12 +208,13 @@
           var neverDefault = {};
           S._modelDropdownData.forEach(function(m) { if (m.neverDefault) neverDefault[m.id] = true; });
           if (savedModel && neverDefault[savedModel] && savedModel !== S._readerPickedModel) savedModel = null;
-          var preferred = sessionModel || savedModel;
+          var preferred = sessionModel || savedModel || S._startWith;
           var found = preferred && allIds.indexOf(preferred) !== -1;
           var firstDefault = S._modelDropdownData.filter(function(m) { return !m.neverDefault; })[0];
           var pick = found ? preferred : (firstDefault && firstDefault.id);
           if (pick) {
-            App.models.selectDropdown(pick, { silent: true });
+            App.models.selectDropdown(pick, { silent: true, byDefault: !sessionModel && !savedModel });
+            if (!sessionModel && !savedModel && !S._startWithSettled) App.models.startWithTheBest(pick);
           } else {
             S.currentModel = '';
             updateModelDropdownLabel(I18n.t('models.select_model'));
@@ -271,6 +281,7 @@
           el.className = 'model-dropdown-item';
           el.setAttribute('data-value', item.id);
           el.setAttribute('data-search', searchable(item.name + ' ' + item.id));
+          if (item.timed) el.setAttribute('data-timed', '1');
           var nameSpan = document.createElement('span');
           nameSpan.textContent = item.facts ? U.formatModelDisplayName(item.id, { hideQuant: true }) : item.name;
           if (item.id !== item.name) el.setAttribute('title', item.id);
@@ -329,27 +340,54 @@
         list.appendChild(groupEl);
       });
       var dd = document.getElementById('model-dropdown');
-      if (dd && dd.classList.contains('open')) App.models.markThoseThatCannotRun();
+      if (dd && dd.classList.contains('open')) App.models.showOutlook();
     },
 
-    // Say which of the swarm's models a question sent now would be refused
-    // for, and put them last: every part of a model can be in reach while the
-    // computers holding them have no room to run it. Asked when the picker
-    // opens. They stay pickable: the swarm changes (#711).
-    markThoseThatCannotRun: async function() {
-      var refused = await App.data.loadCannotRun();
-      var rows = document.querySelector('#model-dropdown-list [data-group="swarm"] .model-dropdown-group-items');
-      if (!rows) return;
-      Array.prototype.slice.call(rows.children).forEach(function(el) {
-        var why = refused[el.getAttribute('data-value')];
-        if (!why || el.classList.contains('cannot-run')) return;
+    // For a reader who has picked no model: the one the daemon would name (`auto`),
+    // a good one that answers quickly, in place of `placeholder`, the first of the
+    // list. Never over a choice made while the daemon was thinking.
+    startWithTheBest: async function(placeholder) {
+      var said = await App.data.loadOutlook();
+      var id = said.startWith;
+      if (!id || S.currentModel !== placeholder || S._readerPickedModel || !U.dropdownModel(id)) return;
+      S._startWith = id;
+      S._startWithSettled = Object.keys(said.models).length > 0;
+      if (id === placeholder) return;
+      App.models.selectDropdown(id, { silent: true, byDefault: true });
+      App.models.syncMobile();
+      if (App.chat && App.chat.updateChatHeader) App.chat.updateChatHeader();
+    },
+
+    // What a question sent now would meet, on each model here and in the swarm:
+    // about how fast it would be answered, where that is not yet measured here,
+    // or that it would be refused. The one to start with comes first, the
+    // refused ones last: every part of a model can be in reach while the
+    // computers holding them have no room to run it. They stay pickable, since
+    // the swarm changes (#711). Asked when the picker opens.
+    showOutlook: async function() {
+      var said = await App.data.loadOutlook();
+      document.querySelectorAll('#model-dropdown-list .model-dropdown-item:not([data-outlook])').forEach(function(el) {
+        var facts = el.querySelector('.model-dropdown-facts');
+        if (!facts) return;
+        el.setAttribute('data-outlook', '1');
+        var id = el.getAttribute('data-value');
+        var meets = said.models[id] || {};
+        var rows = el.parentNode;
+        var why = meets.refused;
+        if (!why) {
+          if (meets.about_tok_per_sec && !el.hasAttribute('data-timed')) {
+            facts.textContent = App.models.pace(meets.about_tok_per_sec) + ' \u00b7 ' + facts.textContent;
+          }
+          if (id === said.startWith) {
+            facts.textContent = I18n.t('enc.recommended') + ' \u00b7 ' + facts.textContent;
+            rows.insertBefore(el, rows.firstChild);
+          }
+          return;
+        }
         el.classList.add('cannot-run');
         el.title = U.translatedHint(why.hint_key) || why.message || '';
-        var facts = el.querySelector('.model-dropdown-facts');
-        if (facts) {
-          facts.textContent = I18n.t(why.hint_key === 'swarm_short_of_memory'
-            ? 'models.too_large_now' : 'models.cannot_run_now') + ' \u00b7 ' + facts.textContent;
-        }
+        facts.textContent = I18n.t(why.hint_key === 'swarm_short_of_memory'
+          ? 'models.too_large_now' : 'models.cannot_run_now') + ' \u00b7 ' + facts.textContent;
         rows.appendChild(el);
       });
     },
@@ -378,7 +416,9 @@
       // while the chat's own model answered (report #007).
       var mobile = document.getElementById('mobile-model-select');
       if (mobile) mobile.value = modelId;
-      try { localStorage.setItem(App.CURRENT_MODEL_KEY, modelId); } catch (e) {}
+      // A default is not a choice: remembered, the first model of the first visit
+      // stayed for good, whatever the swarm held by then (#711).
+      if (!opts.byDefault) { try { localStorage.setItem(App.CURRENT_MODEL_KEY, modelId); } catch (e) {} }
 
       var item = U.dropdownModel(modelId);
       updateModelDropdownLabel(item ? item.name : modelId);
@@ -433,7 +473,7 @@
         if (dd.classList.contains('open') && search) {
           search.value = '';
           App.models.filterDropdown('');
-          App.models.markThoseThatCannotRun();
+          App.models.showOutlook();
           setTimeout(function() { search.focus(); }, 50);
         }
       });

@@ -4761,8 +4761,11 @@ chunk, without breaking the OpenAI/Anthropic wire shapes.
 **Done 2026-12-23:** a readable name; under it whether it is already loaded, how fast it wrote here lately (measured, so
 only once it has answered since the start: `writing_speeds`), its size, context and quantisation; a mark
 on models that read pictures; a search by words in any order and spelling ("qwen 35"); a model that cannot run now says
-so and comes last, with the reason as its tooltip (`GET /api/admin/models/cannot-run`; a 397B was listed as ready).
-**Left:** which model is recommended, and how fast one not asked yet would be; the narrow-screen list's same marks;
+so and comes last, with the reason as its tooltip, and one not asked yet says about how fast it would be where one
+computer runs it whole (`GET /api/admin/models/outlook`; a 397B was listed as ready); one model is recommended, comes
+first and is where the page and `auto` start: the most capable one that would answer quickly (it was the first name).
+**Left:** a split's expected speed (its estimate is 0.33-1.55 of the truth); the
+narrow-screen list's same marks;
 one row per model with its variants inside; filters.
 
 #### #578 — The dashboard's Activity and Network logs are a flood of near-identical lines, and they show little of what the node knows

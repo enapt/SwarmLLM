@@ -322,7 +322,12 @@ pub async fn load_model(
     Path(model_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     validate_model_id(&model_id)?;
-    let resolved = crate::api::openai::resolve_model_for_inference(&state, &model_id).await;
+    let resolved = crate::api::openai::resolve_model_for_inference(
+        &state,
+        &model_id,
+        crate::types::KeepAsked::Unasked,
+    )
+    .await;
     let mid = crate::types::ModelId(resolved.clone());
     let shared = &state.shared_state;
     if shared.model_registry.get_manifest(&mid).is_none() {
@@ -363,7 +368,12 @@ pub async fn expect_prompt(
     Path(model_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     validate_model_id(&model_id)?;
-    let resolved = crate::api::openai::resolve_model_for_inference(&state, &model_id).await;
+    let resolved = crate::api::openai::resolve_model_for_inference(
+        &state,
+        &model_id,
+        crate::types::KeepAsked::Unasked,
+    )
+    .await;
     let mid = crate::types::ModelId(resolved.clone());
     let awake = state
         .shared_state

@@ -108,12 +108,13 @@ pub struct ModelMgmt {
     pub local_models_registered: tokio::sync::watch::Sender<bool>,
     pub auto_manage_enabled: std::sync::atomic::AtomicBool,
     pub auto_manage_default_model_cap: AtomicU32,
-    /// The model `auto` last resolved to. Read and written ONLY by
-    /// `api::openai::resolver::resolve_auto`, which keeps answering with it while
-    /// it can still be served — so a conversation held on `auto` stays on one
+    /// The model `auto` last resolved to, and until when it stays that. Read
+    /// and written ONLY by `api::openai::resolver`, which keeps answering with it
+    /// while it can still be served and its conversation may go on
+    /// (`AUTO_STAYS_FOR`) — so a conversation held on `auto` stays on one
     /// model (and its prefix cache) instead of following whichever model a
     /// shard scan registered last.
-    pub auto_model: parking_lot::Mutex<Option<crate::types::ModelId>>,
+    pub auto_model: parking_lot::Mutex<Option<(crate::types::ModelId, std::time::Instant)>>,
     pub model_auto_manage_policies:
         DashMap<crate::types::ModelId, crate::config::ModelAutoManagePolicy>,
     pub hf_probe_cache: DashMap<crate::types::ModelId, HfProbeInfo>,

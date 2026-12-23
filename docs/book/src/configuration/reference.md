@@ -90,7 +90,7 @@ value it booted with.
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `default_model` | string | `""` | The model a request for `"auto"` gets. Empty = the model `auto` answered with last time (so a conversation stays on one model), else one this node holds whole, else one the swarm can serve; ties go alphabetically. Applies from v0.3.209 — earlier releases ignored it |
+| `default_model` | string | `""` | The model a request for `"auto"` gets. Empty = the model `auto` answered with in the last 30 minutes (so a conversation stays on one model), else the most capable one that would answer quickly now, one this node holds whole before the swarm's. Applies from v0.3.209 — earlier releases ignored it |
 | `session_timeout_seconds` | integer | `600` | Chat session memory lifetime (10 min) |
 | `max_concurrent_requests` | integer | `10` | Request concurrency budget: half of it (5 by default) of this node's own requests run at once, the rest queue |
 | `model_path` | path | none | Path to a GGUF model file |

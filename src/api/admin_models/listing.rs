@@ -1512,30 +1512,39 @@ fn no_route_is_the_answer(err: &crate::error::SwarmError) -> bool {
     }
 }
 
-/// The route a request for `model_id` would take now, or why it has none —
+/// The route a request for `model_id` would take now, with the speed it should
+/// be written at where one computer runs the whole model
+/// (`PipelineScheduler::expected_whole_pace`), or why it has none —
 /// `Preview`, not `Route`: the plan is identical either way, and its routing
 /// lines, asked once per model card and per picker, came to 61% of an idle
-/// node's log (`scheduler::Purpose`). A preview of a request that carries no
-/// instruction of its own.
-fn preview_route(
+/// node's log (`scheduler::Purpose`). `keep` is the instruction the request
+/// carries (`Unasked` for the dashboard's own previews).
+pub(crate) fn preview_route(
     shared: &std::sync::Arc<crate::daemon::SharedState>,
     model_id: &crate::types::ModelId,
-) -> Result<crate::types::PipelineAssignment, crate::error::SwarmError> {
-    crate::inference::scheduler::PipelineScheduler::new(shared.clone()).assemble_pipeline_for(
+    keep: crate::types::KeepAsked,
+) -> Result<(crate::types::PipelineAssignment, Option<f32>), crate::error::SwarmError> {
+    let scheduler = crate::inference::scheduler::PipelineScheduler::new(shared.clone());
+    let plan = scheduler.assemble_pipeline_for(
         model_id,
         shared.identity.node_id(),
         uuid::Uuid::new_v4(),
         crate::inference::scheduler::Purpose::Preview,
         None,
-        crate::types::KeepAsked::Unasked,
-    )
+        keep,
+    )?;
+    Ok((plan, scheduler.expected_whole_pace()))
 }
 
-/// GET /api/admin/models/cannot-run — the models whose every part is in reach
-/// but which a request sent now would be refused for, each with the error it
-/// would get (`{models: {id: {message, type, hint, hint_key}}}`). For the model
-/// picker (#711), which listed a 397B like any other model: every part of it
-/// was in reach, on one computer with room for one of its layers.
+/// GET /api/admin/models/outlook — what a request sent now would meet, for each
+/// model whose every part is in reach: `refused`, the error it would get
+/// (`{message, type, hint, hint_key}`), or `about_tok_per_sec`, how fast its
+/// reply should be written where one computer runs the whole model (left out
+/// for a split, whose estimate is too rough to show). Beside them `start_with`:
+/// the model `auto` would name now, which the chat page opens on for a reader
+/// who has picked none (`resolver::model_to_start_with`). For the model picker
+/// (#711), which listed a 397B like any other model: every part of it was in
+/// reach, on one computer with room for one of its layers.
 ///
 /// Every model is planned to answer it (69 in 0.3 s on a laptop), so it is
 /// asked when a picker opens, never on a timer. Empty while this computer may
@@ -1545,31 +1554,37 @@ fn preview_route(
 ///
 /// Prior art: LM Studio marks a model "likely too large for this machine" in
 /// its list and still lets it be picked; here the machine is the swarm.
-pub async fn models_that_cannot_run(
+pub async fn models_outlook(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let shared = state.shared_state.clone();
+    let start_with = crate::api::openai::model_to_start_with(&shared).await;
     // Off the runtime: a plan can read a model's header from disk.
     let models = tokio::task::spawn_blocking(move || {
-        let mut refused = serde_json::Map::new();
+        let mut outlook = serde_json::Map::new();
         if !shared.swarm_use_here().is_allowed() {
-            return refused;
+            return outlook;
         }
         for model in shared.model_registry.models() {
             if !shared.model_registry.model_is_servable(&model.id) {
                 continue;
             }
-            if let Err(e) = preview_route(&shared, &model.id) {
-                if no_route_is_the_answer(&e) {
-                    refused.insert(model.id.0, crate::error::error_body(&e)["error"].take());
+            let meets = match preview_route(&shared, &model.id, crate::types::KeepAsked::Unasked) {
+                Ok((_, Some(pace))) => serde_json::json!({ "about_tok_per_sec": pace }),
+                Err(e) if no_route_is_the_answer(&e) => {
+                    serde_json::json!({ "refused": crate::error::error_body(&e)["error"] })
                 }
-            }
+                _ => continue,
+            };
+            outlook.insert(model.id.0, meets);
         }
-        refused
+        outlook
     })
     .await
     .map_err(|e| ApiError(crate::error::SwarmError::Internal(e.to_string())))?;
-    Ok(Json(serde_json::json!({ "models": models })))
+    Ok(Json(
+        serde_json::json!({ "models": models, "start_with": start_with }),
+    ))
 }
 
 /// GET /api/admin/models/:id/pipeline-plan — Return the pipeline the scheduler
@@ -1591,26 +1606,27 @@ pub async fn pipeline_plan(
     validate_model_id(&model_id)?;
     let mid = crate::types::ModelId(model_id.clone());
     let local_node_id = state.shared_state.identity.node_id().clone();
-    let assignment = match preview_route(&state.shared_state, &mid) {
-        Ok(a) => a,
-        Err(e) if no_route_is_the_answer(&e) => {
-            // Not a failure, so not logged as one — but still worth a line,
-            // because "the dashboard shows no route for this model" is a
-            // question people ask and the answer is otherwise only in a
-            // response body nobody kept.
-            tracing::debug!(model_id = %model_id, reason = %e, "pipeline preview: no route");
-            return Ok(Json(serde_json::json!({
-                "model_id": model_id,
-                "local_node_id": format!("{}", local_node_id),
-                "local_region": state.shared_state.effective_region_sync(),
-                "segments": [],
-                "standbys": [],
-                "routable": false,
-                "reason": crate::error::error_body(&e),
-            })));
-        }
-        Err(e) => return Err(ApiError(e)),
-    };
+    let assignment =
+        match preview_route(&state.shared_state, &mid, crate::types::KeepAsked::Unasked) {
+            Ok((plan, _)) => plan,
+            Err(e) if no_route_is_the_answer(&e) => {
+                // Not a failure, so not logged as one — but still worth a line,
+                // because "the dashboard shows no route for this model" is a
+                // question people ask and the answer is otherwise only in a
+                // response body nobody kept.
+                tracing::debug!(model_id = %model_id, reason = %e, "pipeline preview: no route");
+                return Ok(Json(serde_json::json!({
+                    "model_id": model_id,
+                    "local_node_id": format!("{}", local_node_id),
+                    "local_region": state.shared_state.effective_region_sync(),
+                    "segments": [],
+                    "standbys": [],
+                    "routable": false,
+                    "reason": crate::error::error_body(&e),
+                })));
+            }
+            Err(e) => return Err(ApiError(e)),
+        };
 
     // Map segment layer range → full list of shard indices so the UI can
     // highlight every cell the segment covers, not just the anchor shard.

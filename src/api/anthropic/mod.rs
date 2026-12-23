@@ -382,7 +382,7 @@ pub async fn messages(
     let template_vars = chat_template::vars::from_anthropic(req.thinking.as_ref());
 
     // Resolve model alias (display name → registry ID, "auto" → `resolve_auto`).
-    let model = crate::api::openai::resolve_model_for_inference(&state, &model).await;
+    let model = crate::api::openai::resolve_model_for_inference(&state, &model, keep).await;
 
     // Check if network has all shards for this model
     let network_available = crate::api::openai::all_shards_available(&state, &model);

@@ -15,9 +15,10 @@ pub use lifecycle::{
     set_model_keep_on_this_computer, unload_model, EncryptedPipelineUpdate,
     KeepOnThisComputerUpdate, ModelAutoManageUpdate,
 };
+pub(crate) use listing::preview_route;
 pub use listing::{
     add_model_interest, download_queue, list_models, model_acquisition_status, model_metadata,
-    models_that_cannot_run, pipeline_plan, prune_history, shard_storage,
+    models_outlook, pipeline_plan, prune_history, shard_storage,
 };
 pub use shards::{
     delete_shard, download_shard, load_shard, lock_shard, unload_shard, ShardLockUpdate,

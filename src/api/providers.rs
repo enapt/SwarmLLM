@@ -425,7 +425,7 @@ pub async fn cloud_refused_for(
     {
         return None;
     }
-    let resolved = crate::api::openai::resolve_model_for_inference(state, model).await;
+    let resolved = crate::api::openai::resolve_model_for_inference(state, model, asked).await;
     // `openai:<id>` names a provider explicitly, and the provider is sent the
     // name after the colon — so that name is asked too.
     cloud_refusal(shared, model, &resolved, asked)
@@ -519,7 +519,12 @@ pub(crate) async fn cloud_route(state: &AppState, model: &str) -> Option<CloudRo
 /// Whether a computer here or in the swarm has a model of this name, whole or
 /// not. `provider:model` names a provider's, whatever the model is called.
 async fn is_a_model_of_the_swarm(state: &AppState, model: &str) -> bool {
-    let id = crate::api::openai::resolve_model_for_inference(state, model).await;
+    let id = crate::api::openai::resolve_model_for_inference(
+        state,
+        model,
+        crate::types::KeepAsked::Unasked,
+    )
+    .await;
     state
         .shared_state
         .model_registry

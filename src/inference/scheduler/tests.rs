@@ -10426,6 +10426,30 @@ fn a_ceiling_is_held_to_the_room_a_peer_has_had_lately() {
     assert_eq!(held(None, None, Some(0)), None, "no ceiling: as before");
 }
 
+/// The speed a reader is told to expect (#711): of a plan that gives the whole
+/// model to one computer, and of no other.
+#[test]
+fn a_whole_hand_off_says_how_fast_it_should_be_written() {
+    let (state, local, _b, _c, model) = two_whole_model_card_peers();
+    let scheduler = PipelineScheduler::new(state.clone());
+    assert_eq!(scheduler.expected_whole_pace(), None, "nothing planned yet");
+    let plan = |model: &ModelId| {
+        scheduler.assemble_pipeline_for(
+            model,
+            &local,
+            uuid::Uuid::new_v4(),
+            super::Purpose::Preview,
+            None,
+            crate::types::KeepAsked::Unasked,
+        )
+    };
+    assert_eq!(plan(&model).unwrap().segments.len(), 1);
+    let pace = scheduler
+        .expected_whole_pace()
+        .expect("one computer runs it");
+    assert!(pace > 0.0 && pace.is_finite(), "{pace}");
+}
+
 /// A model whose header is not here is weighed by its parts list, never as
 /// "unknown": the route preview gave a 244 GB model whole to a computer with
 /// 5 GB for models, and the picker offered it as ready (#711). A peer that

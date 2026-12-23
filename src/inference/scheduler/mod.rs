@@ -115,6 +115,8 @@ impl LeftOut {
 #[derive(Clone)]
 pub struct PipelineScheduler {
     shared_state: Arc<SharedState>,
+    /// [`Self::expected_whole_pace`] of the last plan this scheduler priced.
+    whole_pace: Arc<std::sync::Mutex<Option<f32>>>,
     /// What THIS node's processor would manage on a 7B, pinned by a test.
     ///
     /// The real figure is measured on the machine the code runs on — which in
@@ -4428,9 +4430,32 @@ impl PipelineScheduler {
         );
     }
 
+    /// How fast the last plan's reply should be written, in tokens a second,
+    /// where that plan gave the whole model to ONE computer; `None` for a split
+    /// and before a plan. For telling a reader what to expect of a model nobody
+    /// has asked here (`api::admin_models::models_outlook`): over the 1,438
+    /// replies in this node's log on 2026-12-23 such a hand-off wrote at 0.84 to
+    /// 1.24 times this figure (the middle reply of each of ten models), a split
+    /// at 0.33 to 1.55, which is no figure to give anybody.
+    pub(crate) fn expected_whole_pace(&self) -> Option<f32> {
+        *self.whole_pace.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn note_whole_pace(
+        &self,
+        segments: &[PipelineSegment],
+        terms: &parallax::VertexCost,
+        passes: f32,
+    ) {
+        let writing_ms = terms.network_ms + terms.compute_ms;
+        *self.whole_pace.lock().unwrap_or_else(|e| e.into_inner()) =
+            (segments.len() == 1 && writing_ms > 0.0).then(|| passes * 1000.0 / writing_ms);
+    }
+
     pub fn new(shared_state: Arc<SharedState>) -> Self {
         Self {
             shared_state,
+            whole_pace: Arc::default(),
             #[cfg(test)]
             local_processor_tokens_per_sec: None,
             #[cfg(test)]
@@ -4470,6 +4495,7 @@ impl PipelineScheduler {
     ) -> Self {
         Self {
             shared_state,
+            whole_pace: Arc::default(),
             local_processor_tokens_per_sec: Some(tokens_per_sec),
             delegation_footprint_mb: None,
             fresh_ask: false,
@@ -4494,6 +4520,7 @@ impl PipelineScheduler {
     ) -> Self {
         Self {
             shared_state,
+            whole_pace: Arc::default(),
             local_processor_tokens_per_sec: Some(tokens_per_sec),
             delegation_footprint_mb: Some(model_vram_mb),
             fresh_ask: false,
@@ -4629,6 +4656,7 @@ impl PipelineScheduler {
             parallax::ASSUMED_FORWARD_PASSES,
             NodeCandidate::forward_passes,
         );
+        self.note_whole_pace(segments, &terms, passes);
         self.shared_state.note_predicted_route_cost(
             request_id,
             terms.total() as u32,
@@ -4973,7 +5001,7 @@ impl PipelineScheduler {
                 model = %model_id,
                 "Runs only whole, and starts and finishes on this computer — single local segment"
             );
-            return Ok(Self::local_only_assignment(
+            return Ok(self.local_only_assignment(
                 request_id,
                 local_node_id,
                 local_cand,
@@ -5310,7 +5338,7 @@ impl PipelineScheduler {
                 parallax_routing = self.shared_state.cfg().inference.parallax_routing,
                 "Local node has full layer coverage — single local segment"
             );
-            return Ok(Self::local_only_assignment(
+            return Ok(self.local_only_assignment(
                 request_id,
                 local_node_id,
                 local_cand,
@@ -5825,7 +5853,7 @@ impl PipelineScheduler {
                                 "This node holds the whole model and runs it on its \
                                  processor: {reason}"
                             );
-                            return Ok(Self::local_only_assignment(
+                            return Ok(self.local_only_assignment(
                                 request_id,
                                 local_node_id,
                                 local_cand,
@@ -5893,7 +5921,7 @@ impl PipelineScheduler {
                             "DIAG: parallax routing unavailable — this node holds the whole \
                              model, so it runs here"
                         );
-                        return Ok(Self::local_only_assignment(
+                        return Ok(self.local_only_assignment(
                             request_id,
                             local_node_id,
                             local_cand,
@@ -9026,19 +9054,29 @@ impl PipelineScheduler {
     /// AllReduce timeout, even though this node could have answered alone. No
     /// standby for the same reason: there is no remote segment to fail over.
     fn local_only_assignment(
+        &self,
         request_id: uuid::Uuid,
         local_node_id: &NodeId,
         local_cand: &NodeCandidate,
         num_layers: u32,
     ) -> PipelineAssignment {
+        let segments = vec![PipelineSegment {
+            node_id: local_node_id.clone(),
+            shard_id: local_cand.shard_id.clone(),
+            layer_range: (0, num_layers),
+            fresh_slice: false,
+        }];
+        let terms = parallax::chain_cost_terms(
+            &segments,
+            std::slice::from_ref(local_cand),
+            local_node_id,
+            num_layers,
+            None,
+        );
+        self.note_whole_pace(&segments, &terms, local_cand.forward_passes());
         PipelineAssignment {
             request_id,
-            segments: vec![PipelineSegment {
-                node_id: local_node_id.clone(),
-                shard_id: local_cand.shard_id.clone(),
-                layer_range: (0, num_layers),
-                fresh_slice: false,
-            }],
+            segments,
             standbys: vec![],
             tp_groups: vec![],
             supports_speculative: true,

@@ -49,6 +49,10 @@ window.App = {
     _modelStatusPending: {},
     pendingImages: [],
     _modelDropdownData: [],
+    // The model a reader who picked none was given (`models.startWithTheBest`).
+    _startWith: null,
+    // False while that was a guess: a new computer cannot plan yet.
+    _startWithSettled: false,
     metadataCache: {},
     inputEl: null,
   },

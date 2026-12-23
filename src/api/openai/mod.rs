@@ -13,6 +13,7 @@ mod schema_check;
 mod streaming;
 mod types;
 
+pub(crate) use resolver::model_to_start_with;
 pub use resolver::{
     all_shards_available, get_split_model_meta, model_matches_loaded,
     resolve_loaded_model_registry_id, resolve_model_for_inference, resolve_model_name,
@@ -603,7 +604,7 @@ async fn routed(
 
     // Resolve "auto" alias and display-name → registry-ID mapping.
     {
-        let resolved = resolve_model_for_inference(&state, &req.model).await;
+        let resolved = resolve_model_for_inference(&state, &req.model, req.keep_asked()).await;
         if resolved != req.model {
             tracing::info!(original = %req.model, resolved_model = %resolved, "Resolved model alias");
             req.model = resolved;

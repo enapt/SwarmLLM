@@ -2353,10 +2353,28 @@ could move `auto` to another model between two turns of one conversation.
    config reference existed ("Default model. Empty = first available") and read
    by nothing;
 2. a `-m` whole-file model (`model_loaded`), which is also an owner's choice;
-3. `state.models.auto_model` — what `auto` answered last — while still servable;
-4. a model held whole here (`has_complete_split_model`, files checked on disk);
-5. a model the swarm can serve from here — every part held by a computer this node is connected to (`ModelRegistry::model_is_servable`, 2026-12-12);
-6. anything listed. Ties by model id: never map order.
+3. `state.models.auto_model` — what `auto` answered last — while still servable and asked for in the last 30 minutes
+   (`AUTO_STAYS_FOR`, 2026-12-23: a choice made seconds after a start, with few computers in reach, held until the next);
+4. the best model to start with (`best_to_start_with` → `best_offer`, 2026-12-23, #711): every model held whole here or
+   servable by the swarm is planned as a request sent now would be, so one without room is never it. In order: 2 GB and up
+   writing 15 tok/s and up (this computer's own first, then the largest); 2 GB and up at 4 tok/s and up, the fastest; a
+   smaller one that is quick; the smallest of the rest. The speed is the one measured here, else
+   `PipelineScheduler::expected_whole_pace`; a split nobody asked yet has none. A new computer may not use the swarm for its
+   first ~30 s, so nothing out there can be planned and only the drafter it just fetched could: until then the model most
+   computers in reach hold whole (`held_by_most`), as its owner's question is held until it may (#517);
+5. where nothing could be planned: a model held whole here (`has_complete_split_model`, files checked on disk), one the
+   swarm can serve from here (`ModelRegistry::model_is_servable`, 2026-12-12), anything listed. Ties by model id: never map order.
+
+A request its caller keeps on this computer is offered in steps 3-4 only what is held whole here. The chat page opens on the
+same answer (`GET /api/admin/models/outlook`, `start_with`) for a reader who has picked nothing, and does not remember it as
+their pick.
+
+**What step 4 replaced**: the first name in the alphabet, held whole here before the swarm's; the chat page took the first in
+map order. On 2026-12-23 that was a 0.5B drafter for a computer that held one, and Gemma 2 2B for one that held nothing,
+beside a 30B another computer wrote at 58 tok/s. Prior art: LM Studio's first launch offers one starter model and marks what
+will not fit; OpenRouter's Auto Router pins its choice for a session and falls back to a fixed set when it cannot rank. Not
+taken from either: a list of names kept by hand, which this swarm outgrows in weeks. Test
+`a_reader_who_named_no_model_gets_a_good_quick_one`.
 
 **Deliberately NOT changed**: what the scan writes into `loaded_model_info`. It
 has a dozen readers (templates, MCP status, listings), each matching it against

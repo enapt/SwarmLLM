@@ -9643,7 +9643,15 @@ const KEEP_UNASKED_IS_THE_ANSWER: &[(&str, &str)] = &[
     // `/v1/models`' context figure, described to every caller alike (2026-12-12).
     ("src/api/openai/mod.rs", "context_reachable_holders_serve"),
     ("src/api/admin_models/listing.rs", "list_models"),
-    ("src/api/admin_models/listing.rs", "preview_route"),
+    // The dashboard's previews and the model a page opens on: no request yet.
+    ("src/api/admin_models/listing.rs", "models_outlook"),
+    ("src/api/admin_models/listing.rs", "pipeline_plan"),
+    ("src/api/openai/resolver.rs", "model_to_start_with"),
+    // Is there a model of this name at all, for choosing a provider; and a load
+    // or a wake-up the owner's page asks for.
+    ("src/api/providers.rs", "is_a_model_of_the_swarm"),
+    ("src/api/admin_models/lifecycle.rs", "load_model"),
+    ("src/api/admin_models/lifecycle.rs", "expect_prompt"),
     // Whether a computer that reads pictures is in reach at all, asked for the
     // model list and before a reader is fetched; the request that sends one is
     // held to its own instruction (`request_scope`, 2026-12-23).

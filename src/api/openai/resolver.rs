@@ -1,5 +1,8 @@
+use std::sync::Arc;
+
 use crate::api::server::AppState;
-use crate::types::ModelId;
+use crate::daemon::SharedState;
+use crate::types::{KeepAsked, ModelId};
 
 use super::peer_forward::{peer_http_url, Reach};
 
@@ -158,12 +161,12 @@ fn all_shards_available_inner(state: &AppState, model_name: &str) -> bool {
 
 /// Resolve a model name for inference: handles "auto" alias and display-name → registry-ID mapping.
 ///
-/// 1. `"auto"` → [`resolve_auto`].
+/// 1. `"auto"` → [`resolve_auto`], among the models `keep` leaves the request.
 /// 2. The loaded model's display name or registry ID → its registry ID.
 /// 3. Otherwise the original model name, unchanged.
-pub async fn resolve_model_for_inference(state: &AppState, model: &str) -> String {
+pub async fn resolve_model_for_inference(state: &AppState, model: &str, keep: KeepAsked) -> String {
     if model == "auto" {
-        return resolve_auto(state)
+        return resolve_auto(state, keep)
             .await
             .unwrap_or_else(|| model.to_string());
     }
@@ -186,17 +189,24 @@ pub async fn resolve_model_for_inference(state: &AppState, model: &str) -> Strin
 ///    knows (documented as "Default model. Empty = first available", and read by
 ///    nothing until 2026-09-26);
 /// 2. a whole model file this node was started with (`-m`), an owner's choice too;
-/// 3. the model `auto` answered with last time, while it can still be served —
-///    so a conversation held on `auto` stays on one model, and on its prefix cache;
-/// 4. a model this node holds whole;
-/// 5. a model the swarm can serve (every shard has a holder);
-/// 6. anything listed.
+/// 3. the model `auto` answered with last time, while it can still be served and
+///    was asked for in the last [`AUTO_STAYS_FOR`] — so a conversation held on
+///    `auto` stays on one model, and on its prefix cache;
+/// 4. the best model to start with ([`best_to_start_with`]): one a request sent
+///    now would really run, quick and large enough to answer well;
+///    (for a computer too new to use the swarm yet, [`held_by_most`]);
+/// 5. where nothing could be planned: a model this node holds whole, else one
+///    the swarm can serve (every shard has a holder), else anything listed.
 ///
-/// Steps 3-6 skip a model that cannot write replies (`refused_model`) and one
+/// A request its caller keeps on this computer is offered only what is held
+/// whole here (steps 3-5). Steps 3-5 skip a model that cannot write replies (`refused_model`) and one
 /// with its safety training removed that the owner did not choose
 /// (`unchosen_uncensored_model`): nobody named either.
 ///
 /// Ties go by model id, so the answer never depends on a map's iteration order.
+/// Until 2026-12-23 that was the whole of the choice: the first name in the
+/// alphabet, so a drafter of 0.5B held whole here answered for a computer whose
+/// swarm had a 30B writing 58 tokens a second (#711).
 ///
 /// **What it replaced** (#120): `auto` took `loaded_model_info`, which the shard
 /// scan overwrites with EVERY model it registers — partial holdings included —
@@ -205,12 +215,127 @@ pub async fn resolve_model_for_inference(state: &AppState, model: &str) -> Strin
 /// the request was handed to two peers in turn, both of which refused it for
 /// memory. The same overwrite could switch `auto` to another model between two
 /// turns of one conversation whenever a scan ran.
-pub async fn resolve_auto(state: &AppState) -> Option<String> {
-    auto_model_for(&state.shared_state).await
+pub async fn resolve_auto(state: &AppState, keep: KeepAsked) -> Option<String> {
+    let model = auto_model_for(&state.shared_state, keep).await?;
+    *state.shared_state.models.auto_model.lock() = Some((
+        ModelId(model.clone()),
+        std::time::Instant::now() + AUTO_STAYS_FOR,
+    ));
+    Some(model)
 }
 
-/// [`resolve_auto`] on the node's state alone, so it can be tested without a server.
-pub(crate) async fn auto_model_for(ss: &crate::daemon::SharedState) -> Option<String> {
+/// What `auto` would name now, for a page to open on: asking changes nothing.
+pub(crate) async fn model_to_start_with(ss: &Arc<SharedState>) -> Option<String> {
+    auto_model_for(ss, KeepAsked::Unasked).await
+}
+
+/// How long after its last request `auto` still names the same model. Past it
+/// the conversation is over and its prompt is no longer kept anywhere, and a
+/// choice made in the first seconds after a start, with few computers in reach,
+/// would otherwise hold until the next one.
+const AUTO_STAYS_FOR: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// A model of this size and up answers a general question well enough to be
+/// somebody's first impression: a 3B at four bits is 2.0 GB, and what is under
+/// it is mostly drafters, kept to guess for a larger model.
+const ANSWERS_WELL_FROM_BYTES: u64 = 2_000_000_000;
+/// Tokens a second a reader does not wait for, with room for an estimate being
+/// a quarter too high (`PipelineScheduler::expected_whole_pace`).
+const QUICK_FROM: f32 = 15.0;
+/// Tokens a second about as fast as people read.
+const READABLE_FROM: f32 = 4.0;
+
+/// A model `auto` could name: what a request for it would meet now.
+#[derive(Debug, Clone, PartialEq)]
+struct Offer {
+    id: ModelId,
+    bytes: u64,
+    /// Every layer of it would run on this computer.
+    here: bool,
+    /// Its writing speed: measured on its last replies here, else expected of
+    /// the one computer that would run it; `None` for a split not asked yet.
+    pace: Option<f32>,
+}
+
+/// The offer to start with. In order: a model that answers well and quickly,
+/// one of this computer's own before the swarm's, then the largest; one that
+/// answers well at reading speed, the fastest; a small one that is quick; the
+/// smallest of the rest.
+fn best_offer(offers: Vec<Offer>) -> Option<ModelId> {
+    let rank = |o: &Offer| {
+        let pace = o.pace.unwrap_or(0.0);
+        let well = o.bytes >= ANSWERS_WELL_FROM_BYTES;
+        // The class, this computer first, then what decides within the class.
+        match (well, pace) {
+            (true, p) if p >= QUICK_FROM => (3, o.here, o.bytes as f64),
+            (true, p) if p >= READABLE_FROM => (2, false, f64::from(p)),
+            (false, p) if p >= QUICK_FROM => (1, o.here, o.bytes as f64),
+            _ => (0, o.here, -(o.bytes as f64)),
+        }
+    };
+    offers
+        .into_iter()
+        .max_by(|a, b| {
+            let ((ca, ha, wa), (cb, hb, wb)) = (rank(a), rank(b));
+            (ca, ha)
+                .cmp(&(cb, hb))
+                .then(wa.total_cmp(&wb))
+                // The first name in the alphabet wins a tie.
+                .then_with(|| b.id.0.cmp(&a.id.0))
+        })
+        .map(|o| o.id)
+}
+
+/// The best of `ids` for somebody who named no model: each is planned as a
+/// request sent now would be (69 models in 0.3 s), so one no computers have room
+/// for is never it. `None` where nothing could be planned.
+fn best_to_start_with(ss: &Arc<SharedState>, ids: &[ModelId], keep: KeepAsked) -> Option<ModelId> {
+    let measured = ss.writing_speeds();
+    let me = ss.identity.node_id();
+    let offers = ids
+        .iter()
+        .filter_map(|id| {
+            let (plan, expected) = crate::api::admin_models::preview_route(ss, id, keep).ok()?;
+            Some(Offer {
+                id: id.clone(),
+                bytes: ss.model_registry.get_manifest(id)?.total_size_bytes,
+                here: plan.segments.iter().all(|s| s.node_id == *me),
+                pace: measured.get(&id.0).map(|p| *p as f32).or(expected),
+            })
+        })
+        .collect();
+    best_offer(offers)
+}
+
+/// The model most of the computers in reach hold whole, the larger of two, and
+/// never one too small to answer well. For a new computer's first ~30 s: until it
+/// shares its own parts it may not use the swarm (`daemon::state::swarm_use`), so
+/// nothing out there can be planned, while its owner's first question is held
+/// until it may (`distributed_exec::hold_for_own_parts`).
+fn held_by_most(ss: &SharedState, ids: &[ModelId]) -> Option<ModelId> {
+    let in_reach: Vec<_> = ss.connected_node_ids.iter().map(|n| n.clone()).collect();
+    let mut holders: std::collections::HashMap<ModelId, usize> = Default::default();
+    for node in &in_reach {
+        for model in ss.model_registry.models_held_whole_by(node) {
+            *holders.entry(model).or_default() += 1;
+        }
+    }
+    ids.iter()
+        .filter_map(|id| {
+            let bytes = ss.model_registry.get_manifest(id)?.total_size_bytes;
+            (bytes >= ANSWERS_WELL_FROM_BYTES).then_some((*holders.get(id)?, bytes, id))
+        })
+        .max_by(|a, b| {
+            (a.0, a.1)
+                .cmp(&(b.0, b.1))
+                .then_with(|| b.2 .0.cmp(&a.2 .0))
+        })
+        .map(|(_, _, id)| id.clone())
+}
+
+/// [`resolve_auto`] on the node's state alone, so it can be tested without a
+/// server; what it answers is not remembered here.
+async fn auto_model_for(ss: &Arc<SharedState>, keep: KeepAsked) -> Option<String> {
     let default = ss.cfg().inference.default_model.clone();
     if !default.is_empty()
         && ss
@@ -235,9 +360,10 @@ pub(crate) async fn auto_model_for(ss: &crate::daemon::SharedState) -> Option<St
     let may_answer = |id: &crate::types::ModelId| {
         ss.refused_model(id).is_none() && !ss.unchosen_uncensored_model(id)
     };
+    let can_be_asked = |id: &ModelId| whole_here(id) || (!keep.is_kept() && swarm_serves(id));
     let previous = ss.models.auto_model.lock().clone();
-    if let Some(prev) = previous {
-        if (whole_here(&prev) || swarm_serves(&prev)) && may_answer(&prev) {
+    if let Some((prev, until)) = previous {
+        if std::time::Instant::now() < until && can_be_asked(&prev) && may_answer(&prev) {
             return Some(prev.0);
         }
     }
@@ -249,14 +375,43 @@ pub(crate) async fn auto_model_for(ss: &crate::daemon::SharedState) -> Option<St
         .filter(|id| may_answer(id))
         .collect();
     ids.sort_by(|a, b| a.0.cmp(&b.0));
-    let choice = ids
-        .iter()
-        .find(|id| whole_here(id))
-        .or_else(|| ids.iter().find(|id| swarm_serves(id)))
-        .or_else(|| ids.first())?
-        .clone();
-    *ss.models.auto_model.lock() = Some(choice.clone());
-    Some(choice.0)
+    let in_reach: Vec<ModelId> = ids.iter().filter(|id| can_be_asked(id)).cloned().collect();
+    // Off the runtime: a plan can read a model's header from disk.
+    let shared = ss.clone();
+    // New here: the swarm's own models cannot be planned yet, but will be by the
+    // time a question is answered.
+    let new_here = !keep.is_kept()
+        && matches!(
+            ss.swarm_use_here(),
+            crate::daemon::state::swarm_use::SwarmUse::TooFewParts { .. }
+        )
+        && ss
+            .models
+            .auto_manage_enabled
+            .load(std::sync::atomic::Ordering::Relaxed);
+    let best = tokio::task::spawn_blocking(move || {
+        let best = best_to_start_with(&shared, &in_reach, keep);
+        let answers_well = best
+            .as_ref()
+            .and_then(|id| shared.model_registry.get_manifest(id))
+            .is_some_and(|m| m.total_size_bytes >= ANSWERS_WELL_FROM_BYTES);
+        if new_here && !answers_well {
+            held_by_most(&shared, &in_reach).or(best)
+        } else {
+            best
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+    best.or_else(|| {
+        ids.iter()
+            .find(|id| whole_here(id))
+            .or_else(|| ids.iter().find(|id| swarm_serves(id)))
+            .or_else(|| ids.first())
+            .cloned()
+    })
+    .map(|id| id.0)
 }
 
 /// Resolve a loaded model's display name to its registry ID.
@@ -514,10 +669,12 @@ mod tests {
     }
 
     /// How much of a model a test node holds.
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, PartialEq)]
     enum Held {
         /// Every shard here, registered whole — what the scan makes of it.
         WholeHere,
+        /// The same, a model of one part — a small helper model.
+        WholeInOnePart,
         /// Shard 0 here, the rest on a peer: servable by the swarm, not here.
         PartHere,
         /// Every shard on a peer.
@@ -527,8 +684,21 @@ mod tests {
     }
 
     fn add_model(state: &crate::daemon::SharedState, id: &str, held: Held) -> ModelId {
+        add_model_of(state, id, held, 2)
+    }
+
+    fn add_model_of(
+        state: &crate::daemon::SharedState,
+        id: &str,
+        held: Held,
+        total_size_bytes: u64,
+    ) -> ModelId {
         let mid = ModelId(id.into());
-        let shards = 2u32;
+        let shards = if held == Held::WholeInOnePart {
+            1
+        } else {
+            2u32
+        };
         state
             .model_registry
             .register_manifest(crate::types::ModelManifest {
@@ -538,12 +708,12 @@ mod tests {
                 num_layers: 4,
                 num_params_billions: 1.0,
                 quantization: crate::types::Quantization::Q4KM,
-                total_size_bytes: 2,
+                total_size_bytes,
                 shard_count: shards,
                 shards: (0..shards)
                     .map(|i| swarmllm_types::ShardInfo {
                         index: i,
-                        layer_range: (i * 2, i * 2 + 2),
+                        layer_range: (i * 4 / shards, (i + 1) * 4 / shards),
                         size_bytes: 1,
                         hash: [0u8; 32],
                         tensors: Vec::new(),
@@ -566,7 +736,9 @@ mod tests {
                 index: i,
             };
             let holder = match (held, i) {
-                (Held::WholeHere, _) | (Held::PartHere, 0) => Some(me.clone()),
+                (Held::WholeHere | Held::WholeInOnePart, _) | (Held::PartHere, 0) => {
+                    Some(me.clone())
+                }
                 (Held::PartHere, _) | (Held::OnPeer, _) | (Held::Unservable, 0) => {
                     Some(peer.clone())
                 }
@@ -582,7 +754,7 @@ mod tests {
             }
         }
         match held {
-            Held::WholeHere => {
+            Held::WholeHere | Held::WholeInOnePart => {
                 state
                     .split_models
                     .insert((mid.clone(), 0, 4), entry(0, 4, true));
@@ -614,7 +786,10 @@ mod tests {
             bos_token: String::new(),
             eos_token: String::new(),
         });
-        assert_eq!(auto_model_for(&state).await.as_deref(), Some("zzz-whole"));
+        assert_eq!(
+            auto_model_for(&state, KeepAsked::Unasked).await.as_deref(),
+            Some("zzz-whole")
+        );
     }
 
     /// A conversation held on `auto` stays on one model: a model that becomes
@@ -624,12 +799,132 @@ mod tests {
         let state = node_with(|_| {});
         add_model(&state, "bbb", Held::WholeHere);
         add_model(&state, "ccc", Held::WholeHere);
-        assert_eq!(auto_model_for(&state).await.as_deref(), Some("bbb"));
+        assert_eq!(
+            auto_model_for(&state, KeepAsked::Unasked).await.as_deref(),
+            Some("bbb")
+        );
+        let stays_for = |time: std::time::Duration| {
+            *state.models.auto_model.lock() =
+                Some((ModelId("bbb".into()), std::time::Instant::now() + time));
+        };
+        stays_for(AUTO_STAYS_FOR);
         add_model(&state, "aaa", Held::WholeHere);
         assert_eq!(
-            auto_model_for(&state).await.as_deref(),
+            auto_model_for(&state, KeepAsked::Unasked).await.as_deref(),
             Some("bbb"),
             "the next turn must not switch model"
+        );
+        stays_for(std::time::Duration::ZERO);
+        assert_eq!(
+            auto_model_for(&state, KeepAsked::Unasked).await.as_deref(),
+            Some("aaa"),
+            "the conversation is over: chosen anew"
+        );
+    }
+
+    /// The model somebody who named none is given (#711): never a drafter where
+    /// the swarm has a model that answers well and quickly, never one that
+    /// takes minutes because its name comes first.
+    #[test]
+    fn a_reader_who_named_no_model_gets_a_good_quick_one() {
+        let offer = |id: &str, gb: f64, here: bool, pace: Option<f32>| Offer {
+            id: ModelId(id.into()),
+            bytes: (gb * 1e9) as u64,
+            here,
+            pace,
+        };
+        let best = |offers: &[Offer]| best_offer(offers.to_vec()).unwrap().0;
+        let drafter = offer("a-0.5b", 0.5, true, Some(90.0));
+        let split_70b = offer("b-70b", 42.5, false, Some(0.8));
+        let unasked_split = offer("c-122b", 75.8, false, None);
+        let swarm_30b = offer("d-30b", 18.6, false, Some(58.0));
+        let swarm_4b = offer("e-4b", 2.7, false, Some(40.0));
+        let mut all = vec![
+            drafter.clone(),
+            split_70b.clone(),
+            unasked_split.clone(),
+            swarm_4b,
+            swarm_30b,
+        ];
+        assert_eq!(best(&all), "d-30b", "the largest that answers quickly");
+        all.push(offer("f-9b", 5.7, true, Some(45.0)));
+        assert_eq!(best(&all), "f-9b", "this computer's own before the swarm's");
+        let slow_7b = offer("g-7b", 4.7, true, Some(6.0));
+        assert_eq!(
+            best(&[drafter.clone(), slow_7b, split_70b.clone()]),
+            "g-7b",
+            "a real model at reading speed before a quick drafter"
+        );
+        assert_eq!(
+            best(&[drafter, split_70b, unasked_split.clone()]),
+            "a-0.5b",
+            "and a quick drafter before one nobody would wait for"
+        );
+        let smaller = offer("h-35b", 22.3, false, None);
+        assert_eq!(best(&[unasked_split, smaller]), "h-35b", "speeds unknown");
+        assert_eq!(best_offer(vec![]), None);
+    }
+
+    /// A computer's first seconds (#711): it may not use the swarm yet, so none
+    /// of the swarm's models can be planned, and the drafter it has just fetched
+    /// is the only one that can. Its owner's question waits for the swarm, so it
+    /// is asked of a model most computers hold.
+    #[tokio::test]
+    async fn a_new_computer_starts_on_a_model_most_computers_hold() {
+        let state = node_with(|_| {});
+        for (id, gb) in [("aaa-tiny", 1), ("bbb-4b", 3), ("ccc-14b", 9)] {
+            add_model_of(&state, id, Held::OnPeer, gb * 1_000_000_000);
+        }
+        add_model(&state, "ddd-drafter", Held::WholeInOnePart);
+        state
+            .connected_node_ids
+            .insert(crate::types::NodeId([9u8; 32]));
+        assert!(
+            !state.swarm_use_here().is_allowed(),
+            "fixture: shares one part"
+        );
+        let manage = |on| {
+            state
+                .models
+                .auto_manage_enabled
+                .store(on, std::sync::atomic::Ordering::Relaxed)
+        };
+        manage(true);
+        let auto = || auto_model_for(&state, KeepAsked::Unasked);
+        assert_eq!(auto().await.as_deref(), Some("ccc-14b"));
+        manage(false);
+        assert_eq!(
+            auto().await.as_deref(),
+            Some("ddd-drafter"),
+            "one that will never share is offered what it can run itself"
+        );
+    }
+
+    /// A request its caller keeps on this computer is answered by a model held
+    /// here, not refused for the swarm's better one.
+    #[tokio::test]
+    async fn a_kept_request_for_auto_is_offered_what_is_held_here() {
+        let state = node_with(|_| {});
+        add_model(&state, "aaa-on-peer", Held::OnPeer);
+        add_model(&state, "bbb-whole", Held::WholeHere);
+        state
+            .connected_node_ids
+            .insert(crate::types::NodeId([9u8; 32]));
+        *state.models.auto_model.lock() = Some((
+            ModelId("aaa-on-peer".into()),
+            std::time::Instant::now() + AUTO_STAYS_FOR,
+        ));
+        let asked = |keep| {
+            let state = state.clone();
+            async move { auto_model_for(&state, keep).await }
+        };
+        assert_eq!(
+            asked(KeepAsked::Unasked).await.as_deref(),
+            Some("aaa-on-peer")
+        );
+        assert_eq!(
+            asked(KeepAsked::OnThisComputer).await.as_deref(),
+            Some("bbb-whole")
         );
     }
 
@@ -639,7 +934,10 @@ mod tests {
         let state = node_with(|c| c.inference.default_model = "ccc".into());
         add_model(&state, "bbb", Held::WholeHere);
         add_model(&state, "ccc", Held::OnPeer);
-        assert_eq!(auto_model_for(&state).await.as_deref(), Some("ccc"));
+        assert_eq!(
+            auto_model_for(&state, KeepAsked::Unasked).await.as_deref(),
+            Some("ccc")
+        );
     }
 
     /// With nothing held whole here, a model the swarm can serve beats one it
@@ -653,7 +951,10 @@ mod tests {
         state
             .connected_node_ids
             .insert(crate::types::NodeId([9u8; 32]));
-        assert_eq!(auto_model_for(&state).await.as_deref(), Some("bbb-on-peer"));
+        assert_eq!(
+            auto_model_for(&state, KeepAsked::Unasked).await.as_deref(),
+            Some("bbb-on-peer")
+        );
     }
 
     /// `auto` is a model nobody named, so never one with its safety training
@@ -666,7 +967,7 @@ mod tests {
         let marked = add_model(&state, "aaa-coder-abliterated-q4", Held::WholeHere);
         add_model(&state, "bbb-coder-q4", Held::OnPeer);
         assert_eq!(
-            auto_model_for(&state).await.as_deref(),
+            auto_model_for(&state, KeepAsked::Unasked).await.as_deref(),
             Some("bbb-coder-q4")
         );
 
@@ -676,7 +977,7 @@ mod tests {
             .model_trust
             .insert(marked, crate::types::ModelTrustInfo::new_pinned());
         assert_eq!(
-            auto_model_for(&state).await.as_deref(),
+            auto_model_for(&state, KeepAsked::Unasked).await.as_deref(),
             Some("aaa-coder-abliterated-q4"),
             "the owner pinned it: held whole, it is the answer like any other"
         );
