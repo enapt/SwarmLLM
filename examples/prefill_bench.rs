@@ -24,7 +24,9 @@
 //! `SWARM_BENCH_RESERVE=0` grows it a quantum at a time instead.
 //! `SWARM_BENCH_SPEC_WIDTHS=1,2,4,8` prices a K-row forward against a 1-row
 //! one at the same cache depth; `SWARM_BENCH_SPEC_ALL_ROWS=1` makes it a
-//! check's forward (logits at every row, as a draft tree's growth reads).
+//! check's forward (logits at every row, as a draft tree's growth reads), and
+//! `SWARM_BENCH_SPEC_IDS=mixed` gives every row a token of its own: a model of
+//! experts reads other experts for each row, and rows all of one token hide it.
 //! `SWARM_BENCH_SPEC_ROUND=1` times a check ROUND's parts apart — the forward,
 //! the kept rows' logits read back and picked on the host, the cache taken
 //! back to `SWARM_BENCH_SPEC_KEEP` rows (default 1; a recurrent model replays
@@ -731,7 +733,7 @@ fn spec_width_sweep(
     let tree_arm = std::env::var("SWARM_BENCH_SPEC_TREE").as_deref() == Ok("1");
     let one_forward =
         |model: &mut SplitModel, pos: &mut usize, k: usize, as_tree: bool| -> anyhow::Result<f64> {
-            let step = Tensor::from_vec(vec![7i64; k], &[1, k], &Device::Cpu)?;
+            let step = Tensor::from_vec(spec_row_ids(*pos, k), &[1, k], &Device::Cpu)?;
             let tree = as_tree
                 .then(|| {
                     let parents = (0..k)
@@ -822,6 +824,17 @@ fn spec_width_sweep(
     Ok(())
 }
 
+/// The `k` tokens a sweep's forward reads at `pos`: all one token, or with
+/// `SWARM_BENCH_SPEC_IDS=mixed` one of its own for each row and position.
+fn spec_row_ids(pos: usize, k: usize) -> Vec<i64> {
+    if std::env::var("SWARM_BENCH_SPEC_IDS").as_deref() != Ok("mixed") {
+        return vec![7; k];
+    }
+    (pos..pos + k)
+        .map(|at| ((at * 7919) % 20_000) as i64 + 100)
+        .collect()
+}
+
 /// `SWARM_BENCH_SPEC_ROUND=1`: a check round's three parts — forward, the
 /// kept rows read back and picked on the host, the cache taken back — each
 /// synced and timed alone, min of N, a plain step interleaved beside it.
@@ -851,7 +864,7 @@ fn spec_round_sweep(
     };
     // (forward, read-back, take-back) seconds of one round of `k` rows.
     let mut round = |model: &mut SplitModel, k: usize| -> anyhow::Result<(f64, f64, f64)> {
-        let step = Tensor::from_vec(vec![7i64; k], &[1, k], &Device::Cpu)?;
+        let step = Tensor::from_vec(spec_row_ids(pos, k), &[1, k], &Device::Cpu)?;
         let t = Instant::now();
         let out = if k > 1 {
             model.forward_verify_all_positions(&step, pos, store, req)

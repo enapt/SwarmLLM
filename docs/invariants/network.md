@@ -7127,6 +7127,13 @@ a privacy boundary — private mode admits LAN peers) and the coordinate
 
 ## A split keeps its conversation's prompt between turns (2026-10-09, FUTURE_WORK #10)
 
+> **A worker gone is believed to hold nothing (2026-12-23, #715).** The openings a segment keeps live in its worker's
+> memory. This node's own were still believed after five idle minutes had unloaded the worker: the plan priced a second
+> turn's prompt at 51 ms, the pass was refused (`PromptCacheMiss`), the whole prompt was read again, and the first word took
+> 2.5 s. `ModelProcessPool::set_worker_gone_hook` → `split_prompt_cache::forget_what_a_node_held`, said wherever a worker
+> ends (`after_worker_gone_charge`). A PEER's worker that went is still learned from its refusal: one more round trip,
+> beside a load that takes seconds. Test `a_worker_gone_is_believed_to_hold_nothing`.
+
 `pipeline::split_prompt_cache` is the coordinator's half; the plan is
 `docs/plans/split_prompt_cache.md`. A prompt pass of a split — two or more
 segments, every remote one advertising `features::SPLIT_PROMPT_CACHE` (bit 20),
@@ -10027,6 +10034,24 @@ never `AcceptUnchecked` (any GGUF a peer sent would become the model's image rea
 From the rules file (moved 2026-11-29):
 
 **A vision encoder is fetched only by its own origin, and pinned (#422):** `model::huggingface::vision_encoder::fetch_from_origin`, from this node's own HuggingFace downloads only (never a peer's manifest or gossip, #421); llama.cpp's file (`best_encoder_for`) or the pinned one by HuggingFace's listed SHA-256 (`listed_with_sha256`, never a name). The pin (`ModelManifest::mmproj`, wire `vision_encoder`: v0.3.276 acts on a `mmproj` key) is kept like a part's hash (`manifest::keep_known_vision_encoder`; `MAX_VISION_ENCODER_BYTES`); a peer's copy is checked (`manifest::expected_part`) or refused (`P2pShardAcceptance::Refuse`). → `docs/invariants/network.md` § "A vision encoder is fetched by its own origin, and pinned"
+
+**Fetched for the first picture too (2026-12-23, #709).** On the real swarm nobody held a reader: only a node downloading the
+model from HuggingFace took it along, and most parts come from peers. A picture sent to Gemma 3 4B was refused 2-9 s in, after
+the plan, with one text for two causes ("does not read pictures" and "nobody has the part that does"). Now
+`SharedState::picture_support` is the ONE answer — `Now`, `AfterAFetch`, `NoReader`, `TextOnly` — read by `/v1/models`
+(`architecture.input_modalities`), the admin list (`pictures`), the dashboard and `router::picture_reader::settle`, which asks
+before a plan is made. `AfterAFetch` needs a computer that fetches parts itself: automatic, online, no metered hold, the
+model's upload known, 1 GiB of its storage room. It runs `fetch_from_origin` in a task of its own, so the file lands even if
+the asker leaves, and holds the request at most 180 s (851 MB at 5 MB/s). A peer's word that it holds a reader counts only for
+a model whose reader this build loads: releases before 0.3.359 announce any kind.
+
+Three faults on the way there, each invisible because no picture had ever crossed:
+- **The rows lost their header.** A picture read on another computer reached the model without the 8 bytes (rows, width) its
+  reader needs, so every such request failed. The asker writes them (`vision::wire_payload`), from the answer's own two
+  counts, so the wire does not change. Test `a_picture_read_on_another_computer_is_readable_by_the_model`.
+- **A refusal was silent.** The holder logged why and answered nothing; the asker waited 120 s. It answers with no rows
+  (`dispatch::vision::refuse`), and the asker tries the next connected holder.
+- **A holder that had left was waited on** for the same 120 s: only connected ones are asked.
 
 ## A block drafter's rows come back with the answer (2026-11-08, FUTURE_WORK #428 stage 3)
 

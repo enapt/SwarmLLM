@@ -1542,6 +1542,15 @@ impl AutoShardManager {
         }
     }
 
+    /// The hold on this node's tail of `model` ended now.
+    #[cfg(test)]
+    pub(in crate::model::auto_manage) fn plan_a_tail_again(&self, model: &ModelId) {
+        let local = self.shared_state.identity.node_id().clone();
+        self.card_range_book
+            .tail_passed_over_until
+            .remove(&(model.clone(), local));
+    }
+
     /// `node`'s lease on `model`'s card range lapsed now.
     #[cfg(test)]
     pub(in crate::model::auto_manage) fn pass_over_for_card_range(
@@ -1615,6 +1624,35 @@ impl AutoShardManager {
         let local = self.shared_state.identity.node_id();
         let run = plan.run_of(local)?;
         Some(parts_touching(manifest, run).into_iter().collect())
+    }
+
+    /// The parts of this node's card's WINDOW, where its planned run carries a
+    /// tail past it on the processor (`processor_tails`); `None` without one.
+    pub(in crate::model::auto_manage) fn this_nodes_card_window(
+        &self,
+        manifest: &ModelManifest,
+    ) -> Option<Vec<u32>> {
+        let plan = self.card_ranges(manifest)?;
+        let local = self.shared_state.identity.node_id();
+        let (_, window) = plan.windows.iter().find(|(node, _)| node == local)?;
+        Some(parts_touching(manifest, *window))
+    }
+
+    /// Plan this node no tail of `model` for [`PASSED_OVER_FOR`], as if the
+    /// tail's lease had lapsed ([`Self::tail_keeps_its_place`]): its disk has
+    /// room for its card's window and not for the tail too. The next question
+    /// computes the plan again; the last one is kept as what it goes by
+    /// (`Card::before`).
+    pub(in crate::model::auto_manage) fn plan_no_tail_here(&self, model: &ModelId) {
+        let key = (model.clone(), self.shared_state.identity.node_id().clone());
+        let book = &self.card_range_book;
+        let now = Instant::now();
+        book.tail_leases.remove(&key);
+        book.tail_passed_over_until
+            .insert(key, now + PASSED_OVER_FOR);
+        if let Some(mut plan) = book.plans.get_mut(model) {
+            plan.0 = now;
+        }
     }
 
     /// What this node's copy of `shard_id` is to its model's card ranges —

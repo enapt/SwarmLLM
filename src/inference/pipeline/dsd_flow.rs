@@ -1720,6 +1720,9 @@ fn far_skips_rows(state: &SharedState, shape: &StreamShape, draws_repeat: bool) 
 /// of them answered: none where it drew none; else its live rows padded to
 /// one shape (`draft_tree::LIVE_ROWS_WIDTH`), or the forward whole where it is
 /// no wider. Live rows it left undrawn for a lost path are rare and not seen.
+/// A far whose steps are not recorded runs exactly its live ones since v0.3.359
+/// (`draft_tree::live_rows_width`) and does not say so: its few-row forwards
+/// are all read as that one shape, whose price is then theirs.
 fn rows_the_far_ran(rows: usize, drawn: usize) -> usize {
     use crate::inference::draft_tree::LIVE_ROWS_WIDTH;
     match drawn {

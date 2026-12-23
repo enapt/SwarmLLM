@@ -390,7 +390,8 @@ fn follows_or_is(tree: &DraftTree, row: usize, at: usize) -> bool {
 /// so one captured shape (a dense far captures up to
 /// `cuda_graph::MAX_POSITIONS` rows; a first shape costs a capture inside a
 /// reply) — or every row where the forward is no wider than that; past
-/// `width` live, exactly the live rows.
+/// `width` live, exactly the live rows — and always those where `width` is 0
+/// ([`live_rows_width`]).
 pub(crate) fn rows_to_serve(
     live: &[usize],
     rows: std::ops::Range<usize>,
@@ -431,6 +432,28 @@ pub(crate) fn live_rows_on() -> bool {
 /// widest a dense far captures as one graph (`cuda_graph::MAX_POSITIONS`), so
 /// a level of 1-8 live rows runs as one recorded step whatever its count.
 pub(crate) const LIVE_ROWS_WIDTH: usize = crate::inference::cuda_graph::MAX_POSITIONS;
+
+/// The width a far end pads a few live rows to: [`LIVE_ROWS_WIDTH`] where its
+/// steps are `recorded` (`SplitModel::records_a_flowing_trees_steps`), so every
+/// count shares one recorded step; 0, exactly the live rows, where none is. A
+/// segment with layers on the processor, or experts in the machine's memory,
+/// runs op by op, and there a padding row is work for nothing: a row off the
+/// walk is never reached again, and a mixture of experts reads ITS experts for
+/// it. `SWARMLLM_FLOW_PAD_ROWS=always` pads everywhere, as before 2026-12-23.
+///
+/// Prior art: none found for a tree's rows; padding to a bucket pays only
+/// where the bucket's graph is captured (vLLM pads to its
+/// `cudagraph_capture_sizes` and runs the exact size outside them).
+pub(crate) fn live_rows_width(recorded: bool) -> usize {
+    static ALWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let always =
+        *ALWAYS.get_or_init(|| std::env::var("SWARMLLM_FLOW_PAD_ROWS").as_deref() == Ok("always"));
+    if recorded || always {
+        LIVE_ROWS_WIDTH
+    } else {
+        0
+    }
+}
 
 /// A far segment's answer for a row it did not draw (#510): no token has this
 /// id, so a requester that agreed to skipped rows
@@ -1472,6 +1495,11 @@ mod tests {
         );
         // None live: none run.
         assert!(rows_to_serve(&[], 0..24, 8).is_empty());
+        // Where no step is recorded nothing is padded, a short forward neither.
+        let exact = live_rows_width(false);
+        assert_eq!(rows_to_serve(&[3, 5], 0..24, exact), vec![3, 5]);
+        assert_eq!(rows_to_serve(&[2], 0..6, exact), vec![2]);
+        assert!(rows_to_serve(&[], 0..6, exact).is_empty());
         // A forward no wider than the shape runs whole.
         assert_eq!(rows_to_serve(&[2], 0..6, 8), vec![0, 1, 2, 3, 4, 5]);
         // More live than the shape holds: exactly those.

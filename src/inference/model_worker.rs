@@ -3784,7 +3784,8 @@ async fn handle_forward(
     // A FAR end of a tree that flows, whose requester takes rows answered "not
     // drawn" (#510), runs only the rows its own draws leave on the walk — 86-90%
     // of a far's rows were already off it as it served them (TH→AU, the 14B,
-    // 2026-11-27) — padded to one captured shape, its cache holding only the
+    // 2026-11-27) — padded to one captured shape where its steps are recorded
+    // (`draft_tree::live_rows_width`), its cache holding only the
     // rows it ran (`draft_tree::LiveRows`). Recurrent layers too (#535): they
     // read the rows run as their tree, and keep their checkpoint at the walk's
     // row among them (`ServeRows::local_walk`, below). A far of v0.3.323 or
@@ -3800,6 +3801,9 @@ async fn handle_forward(
                 && tp_meta.is_none()
                 && crate::inference::draft_tree::live_rows_on() =>
         {
+            let width = crate::inference::draft_tree::live_rows_width(
+                model.records_a_flowing_trees_steps(),
+            );
             Some(
                 crate::inference::draft_tree::LiveRows::plan(
                     kv_store.live_rows(&model_key, &req_id_str),

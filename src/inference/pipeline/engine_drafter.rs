@@ -315,7 +315,7 @@ fn spec_for(
     drafter: ModelId,
     using: DrafterUse,
 ) -> Option<DrafterSpec> {
-    if !state.has_complete_split_model(&drafter) {
+    if !state.holds_whole_here(&drafter) {
         return None;
     }
     could_draft(state, target, drafter, using)
@@ -628,7 +628,7 @@ fn likely_drafters(
                 && std::mem::discriminant(&m.architecture) == family
                 && m.total_size_bytes <= target_manifest.total_size_bytes
                 && m.total_size_bytes <= MOST_DRAFTER_BYTES_TO_FETCH
-                && !state.has_complete_split_model(&m.id)
+                && !state.holds_whole_here(&m.id)
                 && may_fetch(m)
         })
         .collect();
@@ -727,20 +727,24 @@ fn chosen(
     )
 }
 
-/// Every model held whole here, with what choosing a drafter weighs of it
-/// ([`size_proxy`]), in name order.
+/// Every model held whole here by the registry's record, with what choosing a
+/// drafter weighs of it ([`size_proxy`]), in name order; its files are looked at
+/// once it is chosen ([`spec_for`]).
+///
+/// What is on the DISK, not what is registered to run (`split_models`). A model
+/// is registered as its last part lands and only where the graphics budget has
+/// room for it then (`auto_manage::scan`), so by that code a drafter fetched
+/// while its split's own layers fill the card is never registered; not seen in
+/// a log. An unload took one off the list as well, and that was seen: with the
+/// 1.7B unloaded, a 30B split of [0..5) here had 4 GB of the card free and ran
+/// without a drafter (2026-12-23, `~/swarmllm-gate/n1224/moe30b.out`,
+/// FUTURE_WORK #717). Prior art: `ollama list` names what is saved on the
+/// machine, `ollama ps` what is loaded; two questions, two answers.
 fn held_whole_sized(state: &SharedState) -> Vec<(DrafterSize, ModelId)> {
-    // Collected first: `spec_for` reads the same map, and a read nested inside
-    // an iteration of a DashMap can wait on a writer queued between the two.
-    let mut held: Vec<ModelId> = state
-        .split_models
-        .iter()
-        .filter(|e| e.value().is_complete)
-        .map(|e| e.key().0.clone())
-        .collect();
-    held.sort_by(|a, b| a.0.cmp(&b.0));
-    held.dedup();
-    held.into_iter()
+    state
+        .model_registry
+        .models_held_whole_by(state.identity.node_id())
+        .into_iter()
         .filter_map(|m| size_proxy(state, &m).map(|size| (size, m)))
         .collect()
 }
@@ -2685,6 +2689,113 @@ mod tests {
             small_drafter_fraction(&state),
             drafter_max_fraction(),
             "a card in play"
+        );
+    }
+
+    /// **A drafter is a model whose every part is on this disk, registered to
+    /// run or not** (#717). One that lands while the card is full is registered
+    /// nowhere, and an unload takes one off that list; splits then guessed with
+    /// nothing. A model short of a part is still none.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_drafter_on_the_disk_needs_no_registration() {
+        const PART: u64 = 4;
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.node.data_dir = temp.path().join("data");
+        let (state, _, _) = SharedState::new(
+            config,
+            crate::identity::Identity::generate(),
+            crate::storage::db::Database::open(temp.path()).unwrap(),
+            std::sync::Arc::new(tokio::sync::Mutex::new(
+                crate::inference::executor::ModelExecutor::new(),
+            )),
+            None,
+        );
+        let me = state.identity.node_id().clone();
+        let store = state.shard_store();
+        for (name, held) in [("whole", 2u32), ("short-a-part", 1)] {
+            let model = ModelId(name.into());
+            state
+                .model_registry
+                .register_manifest(crate::types::ModelManifest {
+                    id: model.clone(),
+                    name: name.into(),
+                    architecture: crate::types::ModelArchitecture::Llama,
+                    num_layers: 22,
+                    num_params_billions: 1.1,
+                    quantization: crate::types::Quantization::Q8_0,
+                    total_size_bytes: 2 * PART,
+                    shard_count: 2,
+                    shards: (0..2)
+                        .map(|index| crate::types::ShardInfo {
+                            index,
+                            layer_range: (index * 11, index * 11 + 11),
+                            size_bytes: PART,
+                            hash: [9u8; 32],
+                            tensors: vec![],
+                        })
+                        .collect(),
+                    tokenizer_hash: [0u8; 32],
+                    manifest_hash: [0u8; 32],
+                    publisher: crate::types::NodeId([0u8; 32]),
+                    publish_date: chrono::Utc::now(),
+                    license: "MIT".into(),
+                    mmproj: None,
+                    context_length: None,
+                    header: None,
+                });
+            state.gguf_meta.insert(
+                model.clone(),
+                crate::inference::split::GgufTensorMeta {
+                    tensors: Default::default(),
+                    tensor_data_offset: 0,
+                    model_name: None,
+                    head_count: 32,
+                    head_count_kv: 4,
+                    block_count: 22,
+                    embedding_length: 2048,
+                    head_dim: 64,
+                    rope_dim: 64,
+                    rope_freq_base: 10_000.0,
+                    rms_norm_eps: 1e-5,
+                    expert_count: 0,
+                    expert_used_count: 0,
+                    architecture: "llama".into(),
+                    context_length: 2048,
+                    pooling_type: 0,
+                    kv_layout: None,
+                    unbuilt_part: None,
+                    shared_kv_layers: 0,
+                },
+            );
+            for index in 0..held {
+                let path = store.shard_path(&model, index);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, vec![0u8; PART as usize]).unwrap();
+                state.model_registry.record_shard_holder(
+                    crate::types::ShardId {
+                        model_id: model.clone(),
+                        index,
+                    },
+                    me.clone(),
+                );
+            }
+        }
+        let whole = ModelId("whole".into());
+        assert!(
+            !state.has_complete_split_model(&whole),
+            "fixture: registered nowhere"
+        );
+        let listed: Vec<ModelId> = held_whole_sized(&state)
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect();
+        assert_eq!(listed, vec![whole.clone()]);
+        assert!(state.holds_whole_here(&whole));
+        std::fs::remove_file(store.shard_path(&whole, 1)).unwrap();
+        assert!(
+            !state.holds_whole_here(&whole),
+            "a part whose file is gone is not held"
         );
     }
 

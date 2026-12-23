@@ -1692,14 +1692,17 @@ pub struct ResidentModelLayers {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card_free_at_load_mb: Option<u64>,
     /// Why this model's worker runs every layer on the processor, as the
-    /// worker's own placement recorded it — `Some` only for a worker placed
-    /// wholly off the card, and diagnostic only: nothing plans on it. Without
+    /// worker's own placement recorded it — `Some` for a worker placed wholly
+    /// off the card, and since v0.3.359 for one split between card and
+    /// processor (a 14B with 10 of its 48 layers on Australia's processor and
+    /// 12,040 MB of card free at its load, 2026-12-23, said nothing of why);
+    /// diagnostic only: nothing plans on it. Without
     /// it a far computer's `card_layers: 0` beside a card with 10 GB free said
     /// nothing a coordinator could act on (Qwen3.8-27B, the Australian
     /// computer, 47 layers on its processor at 6.6 ms a layer, 2026-11-23,
     /// FUTURE_WORK #498). Fixed words only ([`OnProcessorBecause`]); a word
     /// this build does not know reads as `Unknown`, never a refused capability.
-    /// `None` from an older node, from a worker with any layer on the card,
+    /// `None` from an older node, from a worker wholly on the card,
     /// and on a computer with no card this build can use — nothing was moved
     /// off one ([`NodeCapability::gpu`] tells that case apart).
     /// Prior art: a Kubernetes condition carries a machine-readable `reason`
@@ -1751,10 +1754,11 @@ impl ExpertBanks {
     }
 }
 
-/// Why a worker runs wholly on the processor — see
+/// Why a worker runs layers on the processor beside a card — see
 /// [`ResidentModelLayers::on_processor_because`]. The words are the node's
-/// own placement reasons (`process_pool::CpuReason::as_str`), stated by the
-/// node about itself.
+/// own placement reasons (`process_pool::CpuReason::as_str` for a worker wholly
+/// off the card, `WorkerHandle::why_short_of_the_card` for a split), stated by
+/// the node about itself.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum OnProcessorBecause {
@@ -1772,6 +1776,12 @@ pub enum OnProcessorBecause {
     CudaLibrariesMissing,
     /// The model's weights are in a format only the processor reads here.
     WeightFormatNeedsTheProcessor,
+    /// Split: a prompt too long for the room beside the whole model came
+    /// lately, and layers moved off the card to keep room for the next.
+    RoomForALongPrompt,
+    /// Split: the card would have held the whole model, with too little left
+    /// beside it for an ordinary conversation.
+    RoomForAConversation,
     /// A word this build does not know — a newer node's.
     #[serde(other)]
     Unknown,

@@ -1494,11 +1494,28 @@ impl SplitModel {
     /// off the host per call (`DeltaNetWeights::causal_conv_along`), which a capture
     /// would not see.
     fn tree_steps_may_be_captured(&self) -> bool {
+        self.a_trees_steps_may_be_captured(self.flow_walk.is_some())
+    }
+
+    /// Are the steps of a tree that FLOWS sent to this segment recorded, so
+    /// that a few rows gain by all having ONE shape? What a far end that skips
+    /// rows asks before it pads them (`draft_tree::live_rows_width`): a segment
+    /// with a layer, or a layer's experts, on the processor records nothing
+    /// ([`Self::decode_graph_ineligibility`]), nor does one whose recording
+    /// gave up.
+    pub(crate) fn records_a_flowing_trees_steps(&mut self) -> bool {
+        self.settle_decode_graph();
+        matches!(
+            self.decode_graph,
+            crate::inference::cuda_graph::DecodeGraphSlot::On(_)
+        ) && self.a_trees_steps_may_be_captured(true)
+    }
+
+    fn a_trees_steps_may_be_captured(&self, flows: bool) -> bool {
         use crate::inference::decode_attn::card_kernel_covers;
         // Qwen 3.5's layers only in a tree that FLOWS: its recurrent layers'
         // tables are staged before the capture (`layers::stage_flowing_states`);
         // a tree check that does not flow uploads its parents inside.
-        let flows = self.flow_walk.is_some();
         crate::inference::cuda_graph::tree_steps_requested()
             && crate::inference::decode_attn::tree_kernel_enabled()
             && self.device.is_cuda()

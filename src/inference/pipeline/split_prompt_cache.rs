@@ -450,6 +450,22 @@ pub(super) fn forget(segment: &PipelineSegment) {
     openings().remove(&belief_key(segment));
 }
 
+/// `node`'s worker of `model` is gone, and every opening it kept with it (a
+/// split's stay in the worker's memory; only the owner's own chats go to
+/// disk, #605): believe none of them. Kept, the plan priced a prompt warm that
+/// was then read whole — after five idle minutes a second turn priced at 51 ms
+/// waited 2.5 s for its first word, one pass refused and one from the start
+/// (2026-12-23, #715). Said of THIS node by its pool
+/// (`ModelProcessPool::set_worker_gone_hook`); a peer's worker that went is
+/// learned from its refusal ([`forget`]). Prior art: NVIDIA Dynamo's KV router
+/// (router design, v0.9): "When a worker is removed, the router removes all its
+/// blocks from the global radix tree."
+pub(crate) fn forget_what_a_node_held(node: &NodeId, model: &ModelId) {
+    let others = |key: &BeliefKey| key.0 != *node || key.1 != *model;
+    beliefs().retain(|key, _| others(key));
+    openings().retain(|key, _| others(key));
+}
+
 /// The ids, packed as a first segment reads a multi-position input (i64 LE).
 pub(super) fn pack_ids(ids: &[u32]) -> Vec<u8> {
     super::pack_verify_tokens_to_le_bytes(ids)
@@ -1012,6 +1028,26 @@ mod tests {
             !may_keep_the_prompt(0, false, false, 2, true),
             "tensor-parallel"
         );
+    }
+
+    /// A worker gone takes the openings it kept with it, and only them: not
+    /// another computer's, nor this one's of another model.
+    #[test]
+    fn a_worker_gone_is_believed_to_hold_nothing() {
+        let mine = seg(231, (0, 9));
+        let theirs = seg(232, (9, 48));
+        let mut other_model = seg(231, (0, 9));
+        other_model.shard_id.model_id = ModelId("split-prompt-cache-test-2".into());
+        let ids: Vec<u32> = (0..512).map(|i| i + 715_000).collect();
+        let keys = chain_keys(&ids, BLOCK_TOKENS);
+        for s in [&mine, &theirs, &other_model] {
+            note_stored_keys(s, &keys, 4);
+            note_opening_stored(s, &keys, 3);
+        }
+        let held = |s: &PipelineSegment| chains_of(&belief_key(s)).len();
+        assert_eq!((held(&mine), held(&theirs), held(&other_model)), (2, 2, 2));
+        forget_what_a_node_held(&mine.node_id, &mine.shard_id.model_id);
+        assert_eq!((held(&mine), held(&theirs), held(&other_model)), (0, 2, 2));
     }
 
     /// A key names the whole prompt up to its block: two prompts that differ

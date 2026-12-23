@@ -1170,6 +1170,14 @@ fn promotion_may_retire(
     promotion_keeps_what_it_holds(held, asked) || (a_processor_slice && promote_processor_slices)
 }
 
+/// `SWARMLLM_DRAFTER_PROMOTION=0` leaves a drafter loaded on the processor
+/// there for as long as it is loaded — the rule before 2026-12-23 (#713), for
+/// A/B inside one binary.
+fn guests_move_to_the_card() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_DRAFTER_PROMOTION").as_deref() != Ok("0"))
+}
+
 /// `SWARMLLM_PROCESSOR_SLICE_PROMOTION=0` keeps a processor worker of several
 /// ranges where it is until a request asks for all of them — the rule before
 /// #571, for A/B inside one binary.
@@ -3726,6 +3734,24 @@ impl WorkerHandle {
             || self.card_split.is_some_and(CardSplit::is_short_of_the_card)
     }
 
+    /// Why this worker's split leaves layers on the processor, as its peers are
+    /// told it (`ResidentModelLayers::on_processor_because`); `None` for a
+    /// worker with none there. A split is admission's (the card had no room for
+    /// the whole model) or its own load's, which keeps room for a conversation
+    /// ([`Self::split_by_the_load`]) or for the long prompt refused lately
+    /// ([`Self::room_sized_for`], #454).
+    fn why_short_of_the_card(&self) -> Option<swarmllm_types::OnProcessorBecause> {
+        use swarmllm_types::OnProcessorBecause as Wire;
+        if !self.card_split.is_some_and(CardSplit::is_short_of_the_card) {
+            return None;
+        }
+        Some(match (self.split_by_the_load, self.room_sized_for) {
+            (None, _) => Wire::NotEnoughVram,
+            (Some(_), Some(KvCharge::LongPrompt(_))) => Wire::RoomForALongPrompt,
+            (Some(_), _) => Wire::RoomForAConversation,
+        })
+    }
+
     /// Card memory this worker holds and gives back when it is retired: a
     /// split's charge, which is against the card. 0 for a worker charged
     /// against RAM (the processor) or wholly on the card (never promoted).
@@ -5889,8 +5915,9 @@ enum Tenancy {
     Tenant,
     /// Serves another model's request — the split drafter
     /// (`ModelProcessPool::draft`). It takes only memory that is free as it
-    /// stands: no reclaim, no card/processor split, no promotion, no growth,
-    /// and no dashboard notice. Loaded as a tenant it evicted the very model it
+    /// stands: no reclaim, no card/processor split, no growth, no dashboard
+    /// notice, and a move from the processor only into card memory that stands
+    /// free (`ModelProcessPool::guest_moves_to_the_card`). Loaded as a tenant it evicted the very model it
     /// was guessing for — idle between turns after `VRAM_MAKE_ROOM_MIN_IDLE_SECS`
     /// — whose next prompt pass then reloaded it beside the drafter, on the
     /// processor if the card was full, and the two could swap on every turn.
@@ -6256,6 +6283,12 @@ pub struct ModelProcessPool {
     ram_budget_provider: std::sync::OnceLock<
         Box<dyn Fn() -> Option<crate::model::auto_manage::vram::RamBudget> + Send + Sync>,
     >,
+    /// Told the model of every worker whose process is gone, whichever way it
+    /// went ([`Self::after_worker_gone_charge`]): what this node believed of
+    /// that worker's memory is no longer so. Installed once, by
+    /// `SharedState::new`.
+    #[allow(clippy::type_complexity)]
+    worker_gone_hook: std::sync::OnceLock<Box<dyn Fn(&ModelId) + Send + Sync>>,
     /// Whether this node detected a GPU at startup (`SharedState::gpu_info`).
     /// Defaults to `true` so nothing changes for a pool nobody told; the daemon
     /// sets it once. See `charges_ram`. A TEST's pool starts with none: every
@@ -6589,6 +6622,7 @@ impl ModelProcessPool {
             vram_reserved_mb: dashmap::DashMap::new(),
             ram_budget_mb: std::sync::atomic::AtomicU64::new(0),
             ram_budget_provider: std::sync::OnceLock::new(),
+            worker_gone_hook: std::sync::OnceLock::new(),
             gpu_detected: std::sync::atomic::AtomicBool::new(!cfg!(test)),
             cpu_kv_budget_bytes: dashmap::DashMap::new(),
             ram_budget_note: std::sync::Mutex::new(String::new()),
@@ -9208,6 +9242,88 @@ impl ModelProcessPool {
         moves
     }
 
+    /// May the live worker `handle` of a drafter be loaded again on the card,
+    /// room there aside (#713)? One placed on the processor for want of the
+    /// card, that nothing is using and that would keep every layer it holds, of
+    /// a model a spawn may put on the card. Its room is
+    /// [`Self::guest_fits_the_card`]'s question, asked of what stands FREE: a
+    /// drafter that moves takes nothing from anyone, as a guest never may.
+    ///
+    /// A drafter was never moved at all, so one loaded while another model
+    /// filled the card guessed from the processor for as long as it stayed
+    /// loaded, whatever became of the card, and no plan left it room there: a
+    /// 30B over TH-AU with 9 layers here and 4 GB of the card free
+    /// guessed at 45 ms a token, and its tree could not flow (2026-12-23).
+    ///
+    /// Prior art: Ollama never moves a loaded runner (it waits for its
+    /// keep-alive to end); llama.cpp places its draft model once, at start
+    /// (`-ngld`). Neither changes what the card holds between two replies, as
+    /// a split's plans do here.
+    fn guest_may_move_to_the_card(
+        &self,
+        model_id: &ModelId,
+        handle: &WorkerHandle,
+        segment: (u32, u32),
+    ) -> bool {
+        let keeps_its_layers = || {
+            handle
+                .charged_segments
+                .lock()
+                .map(|v| v.iter().map(|c| c.range).collect::<Vec<_>>())
+                .is_ok_and(|held| promotion_keeps_what_it_holds(&held, segment))
+        };
+        guests_move_to_the_card()
+            && handle.placed_on_cpu_because.is_some()
+            && !handle.promotion_missed
+            && !handle.in_use(self.conversation_window())
+            && keeps_its_layers()
+            && self.spawn_may_take_the_card(model_id)
+    }
+
+    /// Does the drafter `handle` runs move to the card NOW: it may
+    /// ([`Self::guest_may_move_to_the_card`]), and the card has the room its
+    /// spawn will ask for, `leaves_mb` left beside it?
+    fn guest_moves_to_the_card(
+        &self,
+        model_id: &ModelId,
+        handle: &WorkerHandle,
+        segment: (u32, u32),
+        kv: KvCharge,
+        leaves_mb: u64,
+    ) -> bool {
+        self.guest_may_move_to_the_card(model_id, handle, segment)
+            && self.guest_fits_the_card(
+                self.estimate_gpu_footprint_mb(model_id, Some(segment), kv),
+                leaves_mb,
+            )
+    }
+
+    /// Whether `get_or_spawn` hands `handle` out as it stands or retires it to
+    /// load on the card again: a drafter's answer
+    /// ([`Self::guest_moves_to_the_card`]) or a tenant's
+    /// ([`Self::worker_should_return_to_gpu`]).
+    fn worker_moves_to_the_card(
+        &self,
+        model_id: &ModelId,
+        handle: &WorkerHandle,
+        segment: (u32, u32),
+        tenancy: Tenancy,
+        requester: Requester,
+    ) -> bool {
+        match tenancy {
+            Tenancy::Guest { leaves_mb, .. } => self.guest_moves_to_the_card(
+                model_id,
+                handle,
+                segment,
+                tenancy.kv_charge(),
+                leaves_mb,
+            ),
+            Tenancy::Tenant => {
+                self.worker_should_return_to_gpu(model_id, handle, segment, requester)
+            }
+        }
+    }
+
     /// [`Self::worker_should_return_to_gpu`] past its device questions, which
     /// a test cannot answer on a build without CUDA.
     ///
@@ -9516,6 +9632,12 @@ impl ModelProcessPool {
             .store(budget_mb, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Install what is told of each worker gone ([`Self::worker_gone_hook`]).
+    /// Installed once; later calls are ignored.
+    pub fn set_worker_gone_hook(&self, hook: Box<dyn Fn(&ModelId) + Send + Sync>) {
+        let _ = self.worker_gone_hook.set(hook);
+    }
+
     /// Install the live budget source. Installed once; later calls are ignored.
     #[allow(clippy::type_complexity)]
     pub fn set_ram_budget_provider(
@@ -9739,7 +9861,8 @@ impl ModelProcessPool {
     /// processor (`engine_drafter::admitted` holds such a drafter to what a
     /// guess there may read, #373). A live worker is where it runs
     /// ([`Self::runs_whole_on_the_card`], the reading `dsd` logs as
-    /// `drafter_on_card`).
+    /// `drafter_on_card`), or the card where its next reply moves it there
+    /// ([`Self::guest_moves_to_the_card`], #713).
     ///
     /// `beside` is the model it guesses for, whose conversation room on the
     /// card it leaves standing ([`Self::room_a_guest_leaves_mb`]) as its spawn
@@ -9755,7 +9878,15 @@ impl ModelProcessPool {
         if let Some(handle) = self.live_worker(model_id) {
             return if !handle.serves_segment(segment, RunShape::Plain) {
                 GuestFit::Refused
-            } else if self.runs_whole_on_the_card(model_id) {
+            } else if self.runs_whole_on_the_card(model_id)
+                || self.guest_moves_to_the_card(
+                    model_id,
+                    &handle,
+                    segment,
+                    kv,
+                    self.room_a_guest_leaves_mb(beside),
+                )
+            {
                 GuestFit::OnCard
             } else {
                 GuestFit::InSystemMemory
@@ -9859,13 +9990,16 @@ impl ModelProcessPool {
         guest_range: (u32, u32),
         kv: KvCharge,
     ) -> Option<u32> {
-        if self
-            .live_worker(guest)
-            .is_some_and(|h| h.serves_segment(guest_range, RunShape::Plain))
-        {
+        let on_card = self.planning_on_card(model_id, requester);
+        // One on the processor that may move is left room on the card as one
+        // not loaded is (#713): without it no plan ever made that room.
+        if self.live_worker(guest).is_some_and(|h| {
+            h.serves_segment(guest_range, RunShape::Plain)
+                && !(on_card && self.guest_may_move_to_the_card(guest, &h, guest_range))
+        }) {
             return None;
         }
-        if self.planning_on_card(model_id, requester) {
+        if on_card {
             if !self.spawn_may_take_the_card(guest) {
                 return None;
             }
@@ -9988,8 +10122,13 @@ impl ModelProcessPool {
         requester: Requester,
     ) -> GuestFit {
         let now = self.guest_fit(guest, guest_range, kv, requester, target);
-        // Refused now, or admitted and already loaded: its memory is charged.
-        if now == GuestFit::Refused || self.live_worker(guest).is_some() {
+        // Refused now, or admitted and already loaded where it stays: its
+        // memory is charged.
+        let live = self.live_worker(guest);
+        let may_move = live
+            .as_ref()
+            .is_some_and(|h| self.guest_may_move_to_the_card(guest, h, guest_range));
+        if now == GuestFit::Refused || (live.is_some() && !may_move) {
             return now;
         }
         let held = self.held_layer_ranges_for_planning(target, requester);
@@ -10011,6 +10150,10 @@ impl ModelProcessPool {
         // next replies loaded beside the same layers fitted.
         let in_ram_beside_a_card_plan = self.planning_on_card(target, requester)
             && (!self.spawn_may_take_the_card(guest) || room.is_some_and(|room| adds > room));
+        // Loaded there already, its memory charged: it guesses from where it is.
+        if in_ram_beside_a_card_plan && live.is_some() {
+            return GuestFit::InSystemMemory;
+        }
         if in_ram_beside_a_card_plan {
             let plan_mb = self.machine_mb_a_plan_adds(target, ranges, &held, requester);
             let in_ram = !matches!(
@@ -11971,10 +12114,12 @@ impl ModelProcessPool {
                     gives_way: giving_way.get(&model_id).copied(),
                     // What its load read of the card (#3 (j13), diagnostic).
                     card_free_at_load_mb: handle.card_free_at_load_mb,
-                    // Why it runs wholly on the processor, if it does (#498,
-                    // diagnostic): a split is not a processor placement, and
-                    // records no reason.
-                    on_processor_because: handle.placed_on_cpu_because.map(CpuReason::for_peers),
+                    // Why the processor runs all or part of it, if it does
+                    // (#498, diagnostic).
+                    on_processor_because: handle
+                        .placed_on_cpu_because
+                        .map(CpuReason::for_peers)
+                        .or_else(|| handle.why_short_of_the_card()),
                     // Its expert banks, if it keeps any (#366 (5), diagnostic):
                     // the worker's last report, in coarse shares.
                     expert_banks: handle
@@ -14093,11 +14238,8 @@ impl ModelProcessPool {
                      failing the request"
                 );
                 self.retire_dead_worker(model_id).await;
-            } else if guest
-                || !self.worker_should_return_to_gpu(model_id, &handle, segment, requester)
+            } else if !self.worker_moves_to_the_card(model_id, &handle, segment, tenancy, requester)
             {
-                // A guest is never promoted: moving it to the card means
-                // taking memory, which it may not do (`Tenancy::Guest`).
                 if handle.serves_segment(segment, shape) {
                     return Ok(Some(handle));
                 }
@@ -14158,8 +14300,7 @@ impl ModelProcessPool {
             Some(handle) => {
                 handle.note_handed_out();
                 card_layers_retired = handle.split_card_layers().map(|(now, _)| now);
-                if guest || !self.worker_should_return_to_gpu(model_id, &handle, segment, requester)
-                {
+                if !self.worker_moves_to_the_card(model_id, &handle, segment, tenancy, requester) {
                     // Another task spawned it while this one waited. Hand it
                     // back only if it holds THIS range: returned uncharged, the
                     // worker loads whatever a forward names, and memory the pool
@@ -14754,7 +14895,16 @@ impl ModelProcessPool {
                 // demoted to the processor, so they are told when it comes
                 // back — and if admission refused it a second time they were
                 // told that instead, above, rather than this.
-                if retire_for_gpu && !going_to_cpu {
+                // A drafter's move is no news to the owner, as its load is not.
+                if guest && retire_for_gpu {
+                    tracing::info!(
+                        model = %model_id,
+                        on_the_card = !going_to_cpu,
+                        off_switch = "SWARMLLM_DRAFTER_PROMOTION=0",
+                        "DIAG: a guessing model was loaded again for the free graphics memory (#713)"
+                    );
+                }
+                if retire_for_gpu && !going_to_cpu && !guest {
                     if let Some(tx) = self.activity_tx.get() {
                         let _ = tx.send(
                             crate::daemon::state::ActivityEvent::new(
@@ -17725,6 +17875,9 @@ impl ModelProcessPool {
         } = departed;
         self.worker_ends
             .note(model_id, how, ran_secs, chrono::Utc::now().timestamp());
+        if let Some(gone) = self.worker_gone_hook.get() {
+            gone(model_id);
+        }
         // Exactly what THIS worker was charged, not the model's whole entry: a
         // replacement can already have been admitted under the same key while
         // this one was dying, and it must keep its own charge.
@@ -21081,6 +21234,97 @@ mod tests {
                 "the guest is charged only its own figure — the room stays the target's"
             );
         }
+    }
+
+    /// **A drafter loaded on the processor moves to the card once the card has
+    /// room for it** (#713): loaded there while another model filled the card,
+    /// it stayed for as long as it was loaded, and no plan left it room. It
+    /// moves into free memory only, never while a reply uses it, never twice
+    /// after a move that landed on the processor again — and a plan is told so
+    /// before it loads anything.
+    #[tokio::test]
+    async fn a_drafter_on_the_processor_moves_to_a_card_with_room_for_it() {
+        let target = ModelId("qwen3-30b-a3b".into());
+        let drafter = ModelId("qwen3-1.7b-q8-0".into());
+        let range = (0, 28);
+        let kv = KvCharge::Conversation(600);
+        let guest = Tenancy::Guest {
+            conversation: 600,
+            leaves_mb: 0,
+        };
+        let pool = |dir: &str| {
+            let p = ModelProcessPool::new(std::path::PathBuf::from(dir));
+            p.test_card_in_play.store(true, Ordering::Relaxed);
+            p.set_gpu_layers(-1);
+            p.set_ram_budget_mb(32_000);
+            p.test_cost_curve.insert(target.clone(), (300, 249));
+            p.test_footprint_inputs
+                .insert(drafter.clone(), qwen3_1_7b());
+            p
+        };
+        let on_the_processor = |p: &ModelProcessPool, missed: bool| {
+            assert!(p.admit_to_cpu(&drafter, 2_000, Requester::Swarm(None)));
+            let drafter = drafter.clone();
+            async move {
+                let mut h =
+                    fake_worker_handle_on(false, Some(CpuReason::NotEnoughVram), true).await;
+                Arc::get_mut(&mut h).unwrap().promotion_missed = missed;
+                h.charged_mb.store(2_000, Ordering::Release);
+                h.record_charged_segment(range, 0);
+                (drafter, h)
+            }
+        };
+        let fit = |p: &ModelProcessPool| {
+            p.guest_fit(&drafter, range, kv, Requester::Swarm(None), &target)
+        };
+        let moves = |p: &ModelProcessPool, h: &WorkerHandle| {
+            p.worker_moves_to_the_card(&drafter, h, range, guest, Requester::Swarm(None))
+        };
+
+        let p = pool("/tmp/swarmllm-713-moves");
+        let (m, h) = on_the_processor(&p, false).await;
+        p.workers.insert(m, h.clone());
+        let guest_mb = p.estimate_gpu_footprint_mb(&drafter, Some(range), kv);
+        p.set_vram_budget_mb(guest_mb - 1);
+        assert!(!moves(&p, &h), "the card is a megabyte short");
+        assert_eq!(fit(&p), GuestFit::InSystemMemory);
+        p.set_vram_budget_mb(guest_mb);
+        assert!(moves(&p, &h), "the card has its room free");
+        assert_eq!(fit(&p), GuestFit::OnCard, "and a plan is told so");
+
+        // A plan leaves it that room, and past the room it stays where it is.
+        p.set_vram_budget_mb(7_000);
+        let room = p
+            .max_hostable_layers_beside_guest(&target, Requester::Swarm(None), &drafter, range, kv)
+            .expect("room is left for a drafter that may move");
+        for (layers, place) in [
+            (room, GuestFit::OnCard),
+            (room + 1, GuestFit::InSystemMemory),
+        ] {
+            assert_eq!(
+                p.guest_fit_beside(
+                    &drafter,
+                    range,
+                    kv,
+                    &target,
+                    &[(0, layers)],
+                    Requester::Swarm(None)
+                ),
+                place,
+                "beside {layers} layers of the plan"
+            );
+        }
+
+        // In a reply's use it stays: its cache is the reply's.
+        h.note_conversation(uuid::Uuid::new_v4(), HoldStamp::OpensAPass);
+        assert!(!moves(&p, &h), "a reply is guessing with it");
+        assert_eq!(fit(&p), GuestFit::InSystemMemory);
+
+        let p = pool("/tmp/swarmllm-713-missed");
+        p.set_vram_budget_mb(7_000);
+        let (m, h) = on_the_processor(&p, true).await;
+        p.workers.insert(m, h.clone());
+        assert!(!moves(&p, &h), "a move that missed is not tried again");
     }
 
     /// The room is the CARD's share of the target: a target in system memory
@@ -25004,6 +25248,47 @@ mod tests {
             None,
             "a worker placed on the card states no processor reason"
         );
+
+        // A split says what moved its layers off the card (2026-12-23: 10 of
+        // a 14B's 48 on a 12 GB card's processor, 12,040 MB free at its load).
+        use swarmllm_types::OnProcessorBecause as Wire;
+        let by_the_load = Some(SplitByTheLoad {
+            short_by_mb: 900,
+            budget_at_split_mb: 11_000,
+        });
+        for (split, sized_for, said) in [
+            (None, None, Wire::NotEnoughVram),
+            (
+                by_the_load,
+                Some(KvCharge::Typical),
+                Wire::RoomForAConversation,
+            ),
+            (
+                by_the_load,
+                Some(KvCharge::LongPrompt(12_288)),
+                Wire::RoomForALongPrompt,
+            ),
+        ] {
+            let s = test_pool();
+            let Ok(mut h) = Arc::try_unwrap(
+                fake_worker_handle_spawned(false, None, false, std::time::Instant::now()).await,
+            ) else {
+                panic!("a fresh handle has one owner");
+            };
+            h.card_split = Some(CardSplit::Layers {
+                on_card: 38,
+                total: 48,
+            });
+            h.split_by_the_load = split;
+            h.room_sized_for = sized_for;
+            let h = Arc::new(h);
+            h.record_segment_placed_as_spawned((0, 48));
+            s.workers.insert(m.clone(), h);
+            assert_eq!(
+                s.resident_model_layers()[0].on_processor_because,
+                Some(said)
+            );
+        }
     }
 
     /// Every reason a worker is placed on the processor reaches peers as the

@@ -49,7 +49,7 @@ The worker's IPC writer is the main loop's; **`IpcWriter::second_handle`** exist
 
 ## A subprocess you are waiting for can die instead, and the graphics stack can go mid-run
 
-A wait on a subprocess handles its death (`spawn_worker`). **`daemon::gpu_support::gpu_runtime_has_failed`** answers "has the graphics stack stopped working?"; never tell the owner the processor takes over. Guard: `both_inference_outages_withdraw_through_one_predicate`.
+A wait on a subprocess handles its death. **`daemon::gpu_support::gpu_runtime_has_failed`** answers "has the graphics stack stopped?"; never say the processor takes over. Guard: `both_inference_outages_withdraw_through_one_predicate`.
 
 → `docs/invariants/memory.md` § "A worker that dies is not a worker that is slow, and the graphics stack can go mid-run"
 
@@ -103,13 +103,13 @@ Idle starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHandle:
 
 ## A far end that skips rows holds only those it ran (#510)
 
-**`KvCacheStore::local_position`** is the ONE translation of a requester's position into a cache skipping dead rows (`draft_tree::LiveRows`); a position already the cache's own is cut with `truncate_request_to_local`, never translated twice. **`ServeRows::local_walk`** translates its walk row for recurrent layers (#535): computed AND sound, never past a skipped row. `NOT_DRAWN` is never a word at the requester. A/B `SWARMLLM_FLOW_LIVE_ROWS=0`.
+**`KvCacheStore::local_position`** is the ONE translation of a requester's position into a cache skipping dead rows (`draft_tree::LiveRows`); a position already the cache's own is cut with `truncate_request_to_local`, never translated twice. **`ServeRows::local_walk`** translates its walk row for recurrent layers (#535): computed AND sound, never past a skipped row. Rows are padded only where steps are recorded (`live_rows_width`). `NOT_DRAWN` is never a word at the requester. A/B `SWARMLLM_FLOW_LIVE_ROWS=0`.
 
 → `docs/invariants/memory.md` § "A far end that skips rows holds only those it ran"
 
 ## A split's stored prompt lives in the worker's prefix cache (#10)
 
-Chain-keyed entries in the worker's `PrefixCache`, no second store (#440). In `handle_forward`: look up BEFORE admission, hydrate AFTER; copy once the answer is SENT (`plan_chain_insert`, `finish_chain_insert`). A/B `SWARMLLM_SPLIT_PROMPT_SAVE=before-answer`. A split's DRAFTER keeps its own in RAM (`drafter_keeps_its_prompt`, #705).
+Chain-keyed entries in the worker's `PrefixCache`, no second store (#440). In `handle_forward`: look up BEFORE admission, hydrate AFTER; copy once the answer is SENT (`plan_chain_insert`, `finish_chain_insert`). A/B `SWARMLLM_SPLIT_PROMPT_SAVE=before-answer`. A split's DRAFTER keeps its own in RAM (#705). A gone worker: none (#715).
 
 → `docs/invariants/memory.md` § "A split's stored prompt lives in the worker's prefix cache"
 
@@ -127,7 +127,7 @@ In `handle_forward` only the FIRST piece of a `prompt_span` is admitted, for the
 
 ## A model loaded for ANOTHER model's request is a guest
 
-**`process_pool::Tenancy` is a REQUIRED argument of `get_or_spawn`.** A `Guest` (the drafter) takes only memory that stands free: no reclaim, split, promotion, growth or notice. Whether it would load is asked without loading, through `ModelProcessPool::guest_fit`; `guest_fits_the_card` is the ONE card check. A/B `SWARMLLM_DRAFTER_ROOM_FIRST=average`.
+**`process_pool::Tenancy` is a REQUIRED argument of `get_or_spawn`.** A `Guest` (the drafter) takes only memory that stands free: no reclaim, split, growth or notice; from the processor it moves into FREE card memory between replies (`guest_moves_to_the_card`, #713; A/B `SWARMLLM_DRAFTER_PROMOTION=0`). Whether it would load: `ModelProcessPool::guest_fit`; `guest_fits_the_card` is the ONE card check. A/B `SWARMLLM_DRAFTER_ROOM_FIRST=average`.
 
 → `docs/invariants/memory.md` § "A model loaded for another model's request is a guest"
 
@@ -169,7 +169,7 @@ The loader records the card's KV budget with or without `inference.max_seq_len_o
 
 ## The daemon holds no CUDA context — only workers do
 
-**`gpu_support::describe_local_gpu`** (driver API) is how the daemon learns its card. Never llama.cpp's device list or `Device::cuda_if_available` there.
+**`gpu_support::describe_local_gpu`** (driver API) is how the daemon learns its card. Never `Device::cuda_if_available` there.
 
 → `docs/invariants/memory.md` § "The daemon holds no CUDA context"
 
@@ -187,7 +187,7 @@ Prune's soft-unload narrows only the largest idle model, by its own charge, only
 
 ## A memory pin ends, and it ends in `cpu_reason`
 
-**`process_pool::CpuPins`**: a card that FAILED a model holds it on the processor for a doubling hold (`PIN_HOLD_FIRST`), then `cpu_reason` stops reporting it. Never end a pin in one path, nor wait for a worker to leave. `ArchitectureTooOld` never ends.
+**`process_pool::CpuPins`**: a card that FAILED a model holds it on the processor for a doubling hold (`PIN_HOLD_FIRST`), then `cpu_reason` stops reporting it. `ArchitectureTooOld` never ends.
 
 → `docs/invariants/memory.md` § "Graphics memory has ONE owner" (**A memory pin ENDS**)
 
@@ -237,7 +237,7 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 
 ## The owner is told when fresh card memory has become slow
 
-**`cuda_pool::probe_once`** times fresh allocations once per worker at `load_device`, never per request. `pace::Step::begin`'s `CardStep` is REQUIRED at every forward entry point; a step waiting on other computers is `NotJudged`. To see it fire: `SWARMLLM_CARD_STALL_MS=0` (every step a stall).
+**`cuda_pool::probe_once`** times fresh allocations once per worker at `load_device`, never per request. `pace::Step::begin`'s `CardStep` is REQUIRED at every forward entry point; a step waiting on other computers is `NotJudged`.
 
 → `docs/invariants/memory.md` § "The owner is told when the card has become slow to hand out memory", § "… and when its short steps stall (#146 (4))"
 
@@ -253,7 +253,7 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 
 - Prune sheds a HELD copy over target by rank (`kept_over_the_target_by_rank`), counting a returning holder after `HOLDER_SETTLES_AFTER` (#660).
 - A room ask takes a copy only through **`prune::not_spare_for_room`** (`copy_floor`, `model_value`, rank); a PLACED copy only for a placed part worth MORE (#534), else steps aside 30 min (`note_placed_room_unmet`); a CARRIER's takes what the advertised room counts (`spare_in_the_advertisement`, #550).
-- **A card's run is taken whole or not at all** (`whole_runs`, #703): `runs_worth_fetching` offers one only where its whole rest fits, nearest first, one at a time; `run_kept_from` answers a room ask; the count never takes a run's part. A/B `SWARMLLM_WHOLE_RUNS=0`.
+- **A card's run is taken whole or not at all** (`whole_runs`, #703): `runs_worth_fetching` offers one only where its whole rest fits, nearest first, one at a time, a roomless tail given up (#714); `run_kept_from` answers a room ask; the count never takes a part. A/B `SWARMLLM_WHOLE_RUNS=0`.
 - **The limit is a ceiling** (`copies_past_the_ceiling`): all but the owner's choices and work in hand go, least used first (`ceiling_order`); a part's last copy (`keeps_the_parts_last_copy`) last, never if no origin or for the reserve.
 - `room_to_fetch_bytes` is the ONE disk reading a part is planned by (never `disk_available_mb`); `NodeCapability::storage` is built ONLY by `auto_manage::storage_room`.
 - An unused model: `unused_verdict` (`unused::models_served`; `ServedHeard` outlives a peer's drop, #631); a cooled part keeps its cards' two (`OnCards`, #638). Never leave a HOLE in a popular model (`popular_models_last_copy_kept_because`); a hole fills free room ≤ `HOLE_REPAIR_BYTES_A_DAY`, #491. The completer completes only what **`someone_runs`** (A/B `SWARMLLM_COMPLETE_ONLY_RUN=0`).

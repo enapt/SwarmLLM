@@ -35,7 +35,7 @@ paths:
 
 # Inference kernels, caches and the tokenizer
 
-Heading = rule, text = what to do; read the named section before changing code a rule names.
+Heading = rule; read the named section before changing code a rule names.
 
 ## A context that will not fit is shrunk, not refused
 
@@ -137,7 +137,7 @@ Never re-derive a decision from `q_len == 1`; ask **`layers::flash_handles_offse
 
 ## A row's attention on the processor is ONE arithmetic, whatever forward carries it (#179)
 
-**`inference::attn_rows`** computes a row for both processor kernels, `key_origin` REQUIRED. A new path calls it; a faster kernel joins `the_vector_kernels_are_the_portable_arithmetic_exactly`. Guard `a_row_s_attention_does_not_depend_on_the_forward_it_is_in`. The matmul paths and every card are NOT invariant. Decode sums values blocked like a prompt, six-row tiles (A/B `SWARMLLM_DECODE_PV=keys`, `…_QK_ROWS=4`, `…_PV_ROWS=4`).
+**`inference::attn_rows`** computes a row for both processor kernels, `key_origin` REQUIRED. A faster kernel joins `the_vector_kernels_are_the_portable_arithmetic_exactly`. Guard `a_row_s_attention_does_not_depend_on_the_forward_it_is_in`. The matmul paths and every card are NOT invariant. Decode sums values blocked like a prompt, six-row tiles (A/B `SWARMLLM_DECODE_PV=keys`, `…_QK_ROWS=4`, `…_PV_ROWS=4`).
 
 → `docs/invariants/inference.md` § "A row's attention on the processor does not depend on the forward it is in"
 
@@ -221,13 +221,13 @@ Each takes committed positions only; a failure stops it, never the reply; a head
 
 ## A RoPE layout is read off llama.cpp, per architecture
 
-**`ModelArch::use_rope_contiguous` is llama.cpp's `llama_model_rope_type`.** A new arch gets its row in `model_arch_properties` from llama.cpp's list. Byte-identical replies across releases prove no regression, not correctness.
+**`ModelArch::use_rope_contiguous` is llama.cpp's `llama_model_rope_type`.** A new arch gets its row in `model_arch_properties` from llama.cpp's list. Byte-identical replies prove no regression, not correctness.
 
 → `docs/invariants/inference.md`
 
 ## An adapter meets the model in the model's row order
 
-**`lora::QkRowOrder`** is the one answer to the q/k row order an adapter meets (a REQUIRED argument); **`lora::check_fits`** refuses what the executor would silently skip. Verify with `score_against_reference.py --lora`, B not zero.
+**`lora::QkRowOrder`** is the one answer to the q/k row order an adapter meets (a REQUIRED argument); **`lora::check_fits`** refuses what the executor would silently skip. Verify: `score_against_reference.py --lora`, B not zero.
 
 → `docs/invariants/inference.md` § "An adapter meets the model in the model's row order"
 
@@ -245,19 +245,19 @@ Every surface writes **`vision::MEDIA_MARKER`**; **`vision::splice_image_rows`**
 
 ## A picture whose rows attend both ways is read whole, by every segment (#115 (2b))
 
-**`vision::rows_attend_both_ways`** names the families; **`PipelineExecutor::image_spans_for`** is the one answer to what a send carries; the worker takes spans only via `model_worker::image_spans_to_apply`. Such a forward is never graphed, batched or tensor-parallel.
+**`vision::rows_attend_both_ways`** names the families; **`PipelineExecutor::image_spans_for`** is the one answer to what a send carries; the worker takes spans only via `model_worker::image_spans_to_apply`. Never graphed, batched or tensor-parallel.
 
 → `docs/invariants/inference.md` § "A picture's rows attend both ways"
 
 ## An image reader is read off its file, and LLaVA's is judged by exact arithmetic (#310)
 
-**`vision::load_from_mmproj_gguf`** reads what llama.cpp's `clip.cpp` reads. LLaVA's rows are judged against `examples/llava_reader_reference.py` (float64), not llama.cpp.
+**`vision::load_from_mmproj_gguf`** reads what `clip.cpp` reads. LLaVA's: judged against `examples/llava_reader_reference.py` (float64), not it. What a picture meets: **`SharedState::picture_support`**, settled before planning (#709); the ASKER writes a peer's rows' header (`vision::wire_payload`).
 
 → `docs/invariants/inference.md` § "LLaVA's image reader is checked against exact arithmetic"
 
 ## A vocabulary piece becomes token ids in exactly one place
 
-**`inference::tokenizer::BpeTokenizer::push_piece_ids`** is the only way a merged piece becomes ids on the BPE path (never `.unwrap_or(0)`, `<unk>`).
+**`BpeTokenizer::push_piece_ids`** alone turns a merged piece into ids (never `.unwrap_or(0)`, `<unk>`).
 
 → `docs/invariants/inference.md`
 

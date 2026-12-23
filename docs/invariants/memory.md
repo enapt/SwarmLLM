@@ -1669,7 +1669,18 @@ plan of NOW (`run_planned_here`) but kept for an hour past its last plan (`RUN_K
 that card twice for 14 minutes. A computer whose lease lapsed is planned what it HOLDS (`Card::fetches_nothing`), where
 it was left out of the plan and its half-run became copies for the count. The ADVERTISED room is unchanged: whether a run
 is in use here follows this owner's own requests (#389 (a)); a peer that plans a run into room this computer then
-refuses sees the lease lapse, as before.
+refuses sees the lease lapse, as before. (A review before v0.3.359 raised it again: a full computer advertises a whole run
+that answered today as room, and a run planned into it is fetched only once it goes quiet. Kept: hiding the run would tell
+every peer, by the figure dropping, which model this owner had just asked for.)
+
+**A tail without room never costs the card its window (2026-12-23, #714).** A run is the card's window and the layers its
+processor carries past it (`processor_tails`, #637), and `runs_worth_fetching` took or refused the two together: with room
+for the window and not the tail nothing was fetched, both leases ran out, the window's first, and two hours later the same
+run was planned again. Found by the pre-release review, from the code. Now where the whole has no room and the window has,
+the tail is given up for a while, as if its lease had lapsed (`give_up_a_tail_without_room` → `plan_no_tail_here`), and the
+next pass fetches the window. And a window held whole IS a whole run (`run_of_the_copy`): a tail planned anew past it made
+it half a run, any other's for the taking. Prior art: Volcano's `minAvailable` — the members a gang needs are placed without
+those it may have. Test `a_tail_without_room_never_costs_the_card_its_window`.
 
 **The cost, chosen**: a full computer whose runs are all used daily takes no new one. That is the trap of every gang
 scheduler, a big newcomer that never gets in; here a run nobody used for a day is anybody's, a hole still takes a part,
@@ -5328,6 +5339,19 @@ loaded. Otherwise the first round reads the prompt, as it did before the
 read-ahead existed. Two contiguous local segments that the loader merged into
 one run read as "not loaded" and lose only the overlap.
 
+**A drafter on the processor moves into free card memory (2026-12-23, #713).** "Promotion is skipped" went too far: a
+promotion takes memory from others, but a drafter can also move into memory that stands FREE. One loaded while another
+model filled the card stayed on the processor for as long as it was loaded (5 idle minutes), whatever the card held by
+then, and `max_hostable_layers_beside_guest` answered "already loaded, nothing to leave", so no plan made it room either.
+Seen on TH-AU: a 14B's split left the 1.7B on the processor; the next model, a 30B with 9 layers here and 4 GB of the card
+free, guessed at 45 ms a token and its tree could not flow (`drafter_on_card=false`, `~/swarmllm-gate/n1224/moe30.out`).
+Now `get_or_spawn` asks **`worker_moves_to_the_card`** for guest and tenant alike; a guest's answer is
+`guest_moves_to_the_card`: placed there for want of the card, in no reply's use, keeping every layer it holds, and
+`guest_fits_the_card` as its spawn asks it. A move that lands on the processor again is not repeated (`promotion_missed`).
+The planner is told before anything loads: `guest_fit`, `guest_fit_beside` and `max_hostable_layers_beside_guest` count
+such a drafter as one not loaded yet. A/B `SWARMLLM_DRAFTER_PROMOTION=0`. Prior art: Ollama never moves a loaded runner;
+llama.cpp places its draft model once, at start. Test `a_drafter_on_the_processor_moves_to_a_card_with_room_for_it`.
+
 ### What a change must keep
 
 - Every load names its tenancy; the parameter is required so a new caller
@@ -8671,6 +8695,11 @@ red with the rebase's second draws kept (the next forward runs nothing where the
 **The requester's half verified on the real link** (t510fix, 2026-11-28 06:36-07:07Z, AU still on v0.3.317, here
 [0,12)): 0 of 24 flows ended, 8 partings rebased and went on; `redrawn_otherwise` read 0-11 a reply in skipping AND
 non-skipping arms — a card's re-draw differs from its first draw in nearly every reply.
+
+**Padded only where a step is recorded (2026-12-23).** The one shape exists for the card's recorded graph. A segment with
+a layer or a layer's experts on the processor records nothing (`decode_graph_ineligibility`), so its padding rows were work
+for nothing — and a mixture of experts reads each row's OWN experts. `draft_tree::live_rows_width` answers 8 where
+`SplitModel::records_a_flowing_trees_steps`, else 0: exactly the live rows. A/B `SWARMLLM_FLOW_PAD_ROWS=always`.
 
 **A tree's first forward runs whole** — a rebase's leads with the path the walk took, rows BEFORE the walk's row
 that every kept row reads; skipping them as "not on the walk" would leave every kept row unsound.

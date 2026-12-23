@@ -9332,7 +9332,8 @@ floor test.
 
 ## A request after a start waits for the models held here (2026-11-15, FUTURE_WORK #460)
 
-A split's drafter is chosen only from models in `split_models` (`engine_drafter::chosen`, `is_complete`),
+A split's drafter was chosen only from models in `split_models` (`engine_drafter::chosen`, `is_complete`; from what is on
+the disk since #717, below),
 and the startup pass (`background::spawn_model_autoload`) fills that map 2 s after the daemon starts, one
 `check_and_load_model` a model. A request asked before then was planned as if this computer held nothing:
 the 14B split to Australia found no drafter and wrote its whole reply a token a round. Every arm of `line292`
@@ -9347,6 +9348,17 @@ before any plan or drafter choice, at most `LOCAL_MODELS_REGISTERED_WAIT` (10 s)
 before, with a warning. An anchor runs no pass and marks nothing; tests and tools start registered. Same rig,
 fixed binary (`f460new`, 20:45Z): "DIAG: request waited for the startup pass to register this computer's
 models" `waited_ms=2283`, no "no drafter" line, the warm-up guessed with the drafter.
+
+**And since 2026-12-23 (#717) a drafter is what is on the DISK, registered or not.** `split_models` is filled by
+`check_and_load_model`, which registers a model only where the graphics budget has room for it as its last part lands. By
+that code a drafter fetched while its split's own layers fill the card is registered nowhere until the next start; this half
+is read from the code, not seen in a log. An unload (the Models page, a deleted part) takes one off the list as well, and
+that was seen: [0..5) of a 30B here, 4 GB of the card free, the 1.7B on the disk, and no drafter (`~/swarmllm-gate/n1224/moe30b.out`). This node's log holds ~9,000 lines of
+"VRAM budget full — skipping auto-load" over its life; whether any split ran unguessed for it is not known. Now the choice
+lists `ModelRegistry::models_held_whole_by` and checks the files of the one it takes (`SharedState::holds_whole_here`, the
+request gate's own count, `parts_missing_here`), and the download pass asks the same before it fetches one. The wait above
+stays: the registry is filled by the same startup pass. Never ask `has_complete_split_model` whether a model is HERE; it
+answers whether one is registered to run whole. Test `a_drafter_on_the_disk_needs_no_registration`.
 
 **The pass asks the card only for a model it loads.** It ran `compute_vram_budget` — an `nvidia-smi` run,
 30-60 ms on WSL — for every model the registry names, and the registry holds every model the network has
@@ -9728,6 +9740,11 @@ timed behind it.
 card's figure read 10.35 ms a layer after 7 steps that alone average 6.0; a gossiped seed of ~60 fits the excess
 (worked out, not logged). It had looked like the mixture-of-experts prompt ratio (#3 (g)); once this node had timed a
 prompt there, the next five were priced 1.07-1.51x of their first word.
+
+**Read on the live node (2026-12-23, TH-AU, the 14B, each figure read every 3 s, nothing asked meanwhile).** New build,
+690 s: neither computer's figure moved, and both expired between 600 and 646 s after the last step (17 own steps each).
+Old build, 640 s: nothing moved either — no computer on the swarm timed one of these two in that window — so this shows
+the new rule holding, not the old fault coming back (`~/swarmllm-gate/n1223eve/watch708.out`).
 
 **Prior art.** CONFIDANT (Buchegger & Le Boudec, EPFL IC/2003/50): only first-hand observations are published; ratings
 built from others' reports are never disseminated. Petals' client pings the servers it routes over itself.

@@ -2137,6 +2137,16 @@ impl SharedState {
                         .and_then(|s| crate::model::auto_manage::vram::ram_budget_now(&s))
                 }));
         }
+        // A worker's saved prompts go with it, so this node no longer holds
+        // the openings of a split it was asked to keep (#715).
+        {
+            let local = state.identity.node_id().clone();
+            state
+                .model_process_pool
+                .set_worker_gone_hook(Box::new(move |model| {
+                    crate::inference::pipeline::forget_what_a_node_held(&local, model);
+                }));
+        }
         // Where a holder stands, for the registry's full lists and its age-out
         // (#339). `Weak`, as below; a state already gone answers "connected,
         // from a network of its own" for everyone (the rule before).
@@ -5597,6 +5607,18 @@ impl SharedState {
             .map(|s| s.index)
             .filter(|index| !servable.contains(index))
             .collect()
+    }
+
+    /// Does this computer hold every part of `model_id` on its disk, ready to
+    /// load ([`Self::parts_missing_here`])? False for a model with no manifest
+    /// here. Never [`Self::has_complete_split_model`] for "do I have it": that
+    /// one also asks that the model be registered, which a full graphics card
+    /// or an unload takes away while every part is still here (#717).
+    pub fn holds_whole_here(&self, model_id: &crate::types::ModelId) -> bool {
+        self.model_registry
+            .get_manifest(model_id)
+            .is_some_and(|m| m.num_layers > 0 && !m.shards.is_empty())
+            && self.parts_missing_here(model_id).is_empty()
     }
 
     /// The parts of `manifest` this node can serve from its own disk NOW,

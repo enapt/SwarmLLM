@@ -2075,6 +2075,34 @@ impl ModelRegistry {
         self.every_part_held(model_id, |_| true)
     }
 
+    /// The models `node` holds every part of, in name order.
+    pub fn models_held_whole_by(&self, node: &NodeId) -> Vec<ModelId> {
+        // Collected first: a holder's record is read beside the manifest it is
+        // of, and a read nested inside an iteration of the same map can wait on
+        // a writer queued between the two.
+        let models: Vec<(ModelId, Vec<u32>)> = self
+            .manifests
+            .iter()
+            .filter(|m| m.num_layers > 0 && !m.shards.is_empty())
+            .map(|m| (m.id.clone(), m.shards.iter().map(|s| s.index).collect()))
+            .collect();
+        let mut whole: Vec<ModelId> = models
+            .into_iter()
+            .filter(|(model_id, parts)| {
+                parts.iter().all(|&index| {
+                    self.shard_holders(&ShardId {
+                        model_id: model_id.clone(),
+                        index,
+                    })
+                    .contains(node)
+                })
+            })
+            .map(|(model_id, _)| model_id)
+            .collect();
+        whole.sort_by(|a, b| a.0.cmp(&b.0));
+        whole
+    }
+
     fn every_part_held(&self, model_id: &ModelId, counts: impl Fn(&NodeId) -> bool) -> bool {
         let Some(manifest) = self.get_manifest(model_id) else {
             return false;

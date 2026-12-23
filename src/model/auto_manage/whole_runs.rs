@@ -172,6 +172,26 @@ impl AutoShardManager {
         self.lacking_of(model, &parts)
     }
 
+    /// Its card's window alone, where the run planned now carries a tail past
+    /// it on the processor.
+    fn window_planned_here(&self, model: &ModelId) -> Option<(Vec<u32>, RunHere)> {
+        let manifest = self.shared_state.model_registry.get_manifest(model)?;
+        let parts = self.this_nodes_card_window(&manifest)?;
+        let window = self.lacking_of(model, &parts)?;
+        Some((parts, window))
+    }
+
+    /// The run a copy held here is judged in: its card's window where that is
+    /// whole, else all of its model's run. A tail the processor lacks yet, or
+    /// this disk will not take, makes no whole window half a run: planned one
+    /// anew, the window was any other run's for the taking.
+    fn run_of_the_copy(&self, shard_id: &ShardId) -> Option<RunHere> {
+        self.window_planned_here(&shard_id.model_id)
+            .filter(|(parts, window)| window.lacks == 0 && parts.contains(&shard_id.index))
+            .map(|(_, window)| window)
+            .or_else(|| self.run_here(&shard_id.model_id))
+    }
+
     /// How far from whole a part of `model`'s planned run asks for room as:
     /// 0 for the run prune makes room for ([`RunsHere::makes_room_for`]).
     pub(super) fn run_short_asking(&self, model: &ModelId) -> Option<u32> {
@@ -234,7 +254,7 @@ impl AutoShardManager {
         whole_runs_on()
             && self.in_a_run_here(shard_id)
             && self
-                .run_here(&shard_id.model_id)
+                .run_of_the_copy(shard_id)
                 .is_some_and(|run| run.lacks == 0)
             && self.in_use_here(&shard_id.model_id)
     }
@@ -246,7 +266,7 @@ impl AutoShardManager {
         shard_id: &ShardId,
         room: &RoomAsk<'_>,
     ) -> Option<&'static str> {
-        let run = self.run_here(&shard_id.model_id)?;
+        let run = self.run_of_the_copy(shard_id)?;
         if run.lacks == 0 && !room.fills_a_hole && self.in_use_here(&shard_id.model_id) {
             return Some(KEPT_A_WHOLE_RUN_IN_USE);
         }
@@ -322,15 +342,18 @@ impl AutoShardManager {
             } else if run.lacks <= free {
                 free -= run.lacks;
                 true
-            } else if !one_unfinished
-                && run.lacks
-                    <= free.saturating_add(self.room_given_back_for(model, *why, *run, report))
-            {
-                asks_prune = Some(model.clone());
-                free = 0;
-                true
-            } else {
+            } else if one_unfinished {
                 false
+            } else {
+                let room = free.saturating_add(self.room_given_back_for(model, *why, *run, report));
+                if run.lacks <= room {
+                    asks_prune = Some(model.clone());
+                    free = 0;
+                    true
+                } else {
+                    self.give_up_a_tail_without_room(model, *run, room);
+                    false
+                }
             };
             one_unfinished |= (taken || waits) && run.lacks > 0;
             let place = order.len();
@@ -354,6 +377,32 @@ impl AutoShardManager {
             (std::cmp::Reverse(c.asks_room), place.unwrap_or(usize::MAX))
         });
         offered
+    }
+
+    /// `model`'s run has no room here even with what prune would give back. Its
+    /// card's window may: then the tail its processor was to carry is given up
+    /// for a while ([`Self::plan_no_tail_here`]), and the next pass fetches the
+    /// window. Judged only together, neither was ever begun; the window's lease
+    /// lapsed first and took the tail with it, and two hours later the same run
+    /// was planned again (review, 2026-12-23, FUTURE_WORK #714). Volcano's
+    /// `minAvailable` is this: the members a gang needs are placed without
+    /// those it may have.
+    fn give_up_a_tail_without_room(&self, model: &ModelId, run: RunHere, room: u64) {
+        let Some((_, window)) = self
+            .window_planned_here(model)
+            .filter(|(_, window)| window.lacks <= room)
+        else {
+            return;
+        };
+        tracing::info!(
+            model = %model,
+            run_lacks_mb = run.lacks / (1024 * 1024),
+            window_lacks_mb = window.lacks / (1024 * 1024),
+            room_mb = room / (1024 * 1024),
+            "DIAG: no room for the layers this computer's processor was to carry past its card's \
+             run — taking the card's run without them (#714)"
+        );
+        self.plan_no_tail_here(model);
     }
 
     /// Is a part of `model`'s run held back a while ([`Self::gave_back_lately`],
@@ -875,6 +924,56 @@ mod tests {
             (true, 0),
             "two parts short of the second: not begun"
         );
+    }
+
+    /// A run whose processor's tail has no room is taken without it (#714):
+    /// refused together, the card's window was never fetched. And a window
+    /// held whole is a whole run, whatever tail is planned past it.
+    #[tokio::test]
+    async fn a_tail_without_room_never_costs_the_card_its_window() {
+        // Room for the window's three parts and not for five.
+        let f = full(4, &["mine", "other"]);
+        let (mine, other) = (&f.models[0], &f.models[1]);
+        f.state.region_demand.retain(|(model, _), _| model != other);
+        let mut own = (**f.state.local_capability.load().as_ref().unwrap()).clone();
+        own.processor_tokens_per_sec_7b = Some(20.0);
+        f.state.local_capability.store(Some(Arc::new(own)));
+        let manifest = f.state.model_registry.get_manifest(mine).unwrap();
+        let run = f.run(mine);
+        let window = f
+            .manager
+            .this_nodes_card_window(&manifest)
+            .expect("fixture: a tail is planned past the card's window");
+        assert_eq!((window.len(), run.len()), (3, 5), "{window:?} of {run:?}");
+        let offered = || {
+            let local = f.state.identity.node_id().clone();
+            let report = f.manager.remaining_budget(&local);
+            let mut parts: Vec<u32> = f
+                .manager
+                .runs_worth_fetching(f.manager.gather_candidates(&local, 0), &report)
+                .iter()
+                .filter(|c| c.model_id == *mine && c.asks_room == Some(RoomFor::Placed))
+                .map(|c| c.shard_index)
+                .collect();
+            parts.sort_unstable();
+            parts
+        };
+        assert_eq!(offered(), Vec::<u32>::new(), "no room for all five");
+        assert_eq!(offered(), window, "the next pass takes the card's own");
+
+        // Held whole and used today, with the tail planned again.
+        f.takes(mine, &window);
+        f.used(mine, 3600);
+        f.manager.forget_card_ranges();
+        f.manager.plan_a_tail_again(mine);
+        assert_eq!(f.run(mine), run, "the tail is planned again");
+        let kept = |index: u32| {
+            let ask = asking(other, 1e9, Some(0));
+            f.manager
+                .not_spare_for_room(&f.part(mine, index), &f.holders(mine, index), &ask)
+        };
+        assert_eq!(kept(window[0]), Some(KEPT_A_WHOLE_RUN_IN_USE));
+        assert!(f.manager.in_a_whole_run_in_use(&f.part(mine, window[0])));
     }
 
     /// A run being finished in the free room is not broken into by the next
