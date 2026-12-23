@@ -211,7 +211,7 @@ const MAX_AUTO_PROMOTION_FAILURES: u32 = 4;
 /// Internal `poll_once` error type — separated so the run loop can
 /// honour HF's `Retry-After` on 429 responses instead of applying the
 /// generic exponential back-off.
-enum PollError {
+pub(super) enum PollError {
     RateLimited { retry_after_secs: u64 },
     Other(SwarmError),
 }
@@ -513,7 +513,7 @@ impl HfWatcher {
                 tracing::debug!(repo_id = %m.repo_id, "HfWatcher: skipping malformed repo_id");
                 continue;
             }
-            let task_tags = infer_task_tags(&m.tags, m.pipeline_tag.as_deref());
+            let task_tags = infer_task_tags(&m.repo_id, &m.tags, m.pipeline_tag.as_deref());
             let created_at_secs = m.created_at_secs();
             entries.push(HfTrendingEntry {
                 repo_id: m.repo_id.clone(),
@@ -754,7 +754,7 @@ impl HfWatcher {
 /// GET `url`, its body capped at `most` bytes as it arrives — a server
 /// answering more is refused before more is read. A 429 is `RateLimited`
 /// with HuggingFace's `Retry-After`.
-async fn get_capped(
+pub(super) async fn get_capped(
     client: &reqwest::Client,
     url: &str,
     most: usize,
@@ -826,10 +826,21 @@ fn keep_trusted(state: &SharedState, model_id: &crate::types::ModelId) -> bool {
 
 /// Infer a small set of capability tags from HF metadata. Stable tokens
 /// the frontend can localise via `wishlist.task.<tag>` keys (added with
-/// the rest of the wishlist i18n; this returns the bare token).
-fn infer_task_tags(tags: &[String], pipeline_tag: Option<&str>) -> Vec<String> {
+/// the rest of the wishlist i18n; this returns the bare token). `vision` only
+/// for a model whose pictures this build reads: HuggingFace files every Qwen 3.5
+/// under pictures, and here it is read as text only.
+pub(super) fn infer_task_tags(
+    repo_id: &str,
+    tags: &[String],
+    pipeline_tag: Option<&str>,
+) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    let lower: Vec<String> = tags.iter().map(|t| t.to_lowercase()).collect();
+    // A repo's name says as much as its tags, and an upload may carry none.
+    let lower: Vec<String> = tags
+        .iter()
+        .map(|t| t.to_lowercase())
+        .chain(std::iter::once(repo_id.to_lowercase()))
+        .collect();
     let pl = pipeline_tag.unwrap_or("").to_lowercase();
 
     let has = |needles: &[&str]| -> bool {
@@ -843,7 +854,7 @@ fn infer_task_tags(tags: &[String], pipeline_tag: Option<&str>) -> Vec<String> {
     if has(&["code", "coder", "starcoder", "deepseek-coder"]) {
         out.push("code".to_string());
     }
-    if has(&["vision", "vlm", "multimodal", "image-text"]) {
+    if crate::daemon::state::pictures::reads_pictures_by_name(repo_id) {
         out.push("vision".to_string());
     }
     if has(&["multilingual", "translation"]) {
@@ -1123,29 +1134,34 @@ mod tests {
     #[test]
     fn task_tag_inference_basics() {
         let tags = vec!["text-generation".into(), "instruct".into()];
-        let out = infer_task_tags(&tags, Some("text-generation"));
+        let out = infer_task_tags("someone/model-GGUF", &tags, Some("text-generation"));
         assert!(out.contains(&"chat".to_string()));
     }
 
     #[test]
     fn task_tag_code_detection() {
         let tags = vec!["code".into(), "starcoder".into()];
-        let out = infer_task_tags(&tags, Some("text-generation"));
+        let out = infer_task_tags("someone/model-GGUF", &tags, Some("text-generation"));
         assert!(out.contains(&"code".to_string()));
     }
 
     #[test]
     fn task_tag_default_fallback() {
         let tags: Vec<String> = vec![];
-        let out = infer_task_tags(&tags, Some("text-generation"));
+        let out = infer_task_tags("someone/model-GGUF", &tags, Some("text-generation"));
         assert!(out.contains(&"chat".to_string()));
     }
 
     #[test]
-    fn task_tag_vision_detection() {
+    fn a_model_is_tagged_vision_only_where_its_pictures_are_read_here() {
         let tags = vec!["multimodal".into(), "image-text".into()];
-        let out = infer_task_tags(&tags, Some("text-generation"));
-        assert!(out.contains(&"vision".to_string()));
+        for (repo, reads) in [
+            ("ggml-org/gemma-3-4b-it-GGUF", true),
+            ("unsloth/Qwen3.5-9B-GGUF", false),
+        ] {
+            let out = infer_task_tags(repo, &tags, Some("image-text-to-text"));
+            assert_eq!(out.contains(&"vision".to_string()), reads, "{repo}");
+        }
     }
 
     #[test]

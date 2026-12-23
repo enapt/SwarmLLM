@@ -151,7 +151,6 @@
   "browse.trending_empty": "トレンドデータは1時間ごとに更新されます。今すぐモデルを探すには上の検索ボックスを使ってください。",
   "browse.trending_loading": "トレンドモデルを読み込み中…",
   "browse.trending_title": "今週のトレンド",
-  "browse.trending_updated": "{mins} 分前に更新",
   "browse.usecase_chat": "チャット & アシスタント",
   "browse.usecase_chat_sub": "日常会話",
   "browse.usecase_code": "コードを書く",

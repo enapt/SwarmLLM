@@ -209,6 +209,29 @@ impl PopularSnapshot {
         self.fetched_at > 0 && now.saturating_sub(self.fetched_at) <= MOST_SNAPSHOT_AGE_SECS
     }
 
+    /// The reading as the page's "trending" strip lists models, most downloaded
+    /// first — never one with its safety training removed, which is not
+    /// SUGGESTED to anyone (`SharedState::unchosen_uncensored_model`).
+    pub fn as_trending(&self) -> super::HfTrendingSnapshot {
+        let entries = self
+            .bases
+            .iter()
+            .filter(|b| !super::is_uncensored_model(&b.repo_id, &[]))
+            .map(|b| super::HfTrendingEntry {
+                repo_id: b.repo_id.clone(),
+                downloads: b.downloads,
+                likes: 0,
+                task_tags: super::watcher::infer_task_tags(&b.repo_id, &[], None),
+                created_at_secs: 0,
+                offered_quant: super::extract_quant_tag(&b.filename),
+            })
+            .collect();
+        super::HfTrendingSnapshot {
+            entries,
+            fetched_at: self.fetched_at,
+        }
+    }
+
     /// Is `model_id` the copy the swarm holds of a base people run?
     pub fn names_model(&self, model_id: &str) -> bool {
         self.bases.iter().any(|b| b.model_id == model_id)
@@ -887,6 +910,39 @@ mod tests {
             2,
             "this build's verdict replaced the older one"
         );
+    }
+
+    /// The strip above the model search suggests what people run, and a model
+    /// with its safety training removed to nobody.
+    #[test]
+    fn the_strip_lists_what_people_run_and_suggests_no_uncensored_model() {
+        let base = |repo_id: &str, downloads| PopularBase {
+            repo_id: repo_id.into(),
+            filename: "m-Q4_K_M.gguf".into(),
+            downloads,
+            ..Default::default()
+        };
+        let snapshot = PopularSnapshot {
+            bases: vec![
+                base("unsloth/Qwen3.8-27B-GGUF", 21_598_000),
+                base("someone/Qwen3.8-27B-Heretic-GGUF", 5_797_000),
+                base("bartowski/Qwen2.5-Coder-7B-GGUF", 811_000),
+            ],
+            fetched_at: 7,
+            ..Default::default()
+        };
+        let strip = snapshot.as_trending();
+        let ids: Vec<&str> = strip.entries.iter().map(|e| e.repo_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "unsloth/Qwen3.8-27B-GGUF",
+                "bartowski/Qwen2.5-Coder-7B-GGUF"
+            ]
+        );
+        assert_eq!(strip.fetched_at, 7);
+        assert_eq!(strip.entries[0].offered_quant.as_deref(), Some("Q4_K_M"));
+        assert_eq!(strip.entries[1].task_tags, ["code"]);
     }
 
     #[test]

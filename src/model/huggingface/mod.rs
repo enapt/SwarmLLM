@@ -5,6 +5,7 @@ mod download;
 pub(crate) mod popular;
 mod private_types;
 mod probe;
+pub(crate) mod purpose;
 mod search;
 mod shards;
 pub(crate) mod vision_encoder;
@@ -171,8 +172,9 @@ pub fn offered_quant<'a>(filenames: impl IntoIterator<Item = &'a str>) -> Option
 
 /// What a model's name carries when its safety training was removed —
 /// "abliterated" (the refusal direction ablated out of the weights),
-/// "uncensored" — or when it is marked as adult content.
-const UNCENSORED_MARKS: &[&str] = &["abliterat", "uncensored", "nsfw"];
+/// "uncensored", "heretic" (the tool that ablates it by itself) — or when it is
+/// marked as adult content.
+const UNCENSORED_MARKS: &[&str] = &["abliterat", "uncensored", "heretic", "nsfw"];
 
 /// HuggingFace's own mark for such a repo. The Hub shows a warning a person
 /// clicks through before the model card: a choice they make, not a ban.

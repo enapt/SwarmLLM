@@ -151,7 +151,6 @@
   "browse.trending_empty": "Trend verileri saat başı yenilenir. Şimdi bir model bulmak için yukarıdaki arama kutusunu kullanın.",
   "browse.trending_loading": "Trend modeller yükleniyor…",
   "browse.trending_title": "Bu hafta trend",
-  "browse.trending_updated": "{mins} dk önce güncellendi",
   "browse.usecase_chat": "Sohbet ve asistan",
   "browse.usecase_chat_sub": "Genel konuşma",
   "browse.usecase_code": "Kod yaz",

@@ -151,7 +151,6 @@
   "browse.trending_empty": "트렌드 데이터는 1시간마다 새로 고쳐집니다. 위쪽 검색창에서 지금 바로 모델을 찾아보세요.",
   "browse.trending_loading": "트렌드 모델 불러오는 중…",
   "browse.trending_title": "이번 주 인기",
-  "browse.trending_updated": "{mins}분 전 업데이트됨",
   "browse.usecase_chat": "채팅 & 어시스턴트",
   "browse.usecase_chat_sub": "일상 대화",
   "browse.usecase_code": "코드 작성",

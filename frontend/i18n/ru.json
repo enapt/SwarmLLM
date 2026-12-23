@@ -151,7 +151,6 @@
   "browse.trending_empty": "Данные о популярных моделях обновляются раз в час. Воспользуйтесь поиском выше, чтобы найти модель прямо сейчас.",
   "browse.trending_loading": "Загрузка популярных моделей…",
   "browse.trending_title": "Популярное на этой неделе",
-  "browse.trending_updated": "обновлено {mins}м назад",
   "browse.usecase_chat": "Чат и ассистент",
   "browse.usecase_chat_sub": "Обычное общение",
   "browse.usecase_code": "Написать код",

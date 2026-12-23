@@ -151,7 +151,6 @@
   "browse.trending_empty": "Os dados de tendências são atualizados a cada hora. Use a busca acima para encontrar um modelo agora.",
   "browse.trending_loading": "Carregando modelos em alta…",
   "browse.trending_title": "Em alta esta semana",
-  "browse.trending_updated": "atualizado há {mins}m",
   "browse.usecase_chat": "Chat e assistente",
   "browse.usecase_chat_sub": "Conversa geral",
   "browse.usecase_code": "Escrever código",

@@ -22,7 +22,8 @@ pub struct HfSearchParams {
     /// R114: optional task filter — comma-separated tokens
     /// (chat / code / vision / multilingual / reasoning). Results that
     /// don't match any of the requested tokens are dropped. Empty/missing
-    /// = no filter (returns everything).
+    /// = no filter (returns everything). Without `q`: the models people run for
+    /// that purpose (`huggingface::purpose`).
     #[serde(default)]
     pub tasks: Option<String>,
 }
@@ -32,9 +33,6 @@ pub async fn hf_search(
     axum::extract::Query(params): axum::extract::Query<HfSearchParams>,
 ) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
     let query = params.query.unwrap_or_default();
-    if query.is_empty() {
-        return Ok(Json(vec![]));
-    }
     // chars().count() so non-ASCII queries don't get rejected by byte
     // counting when the user-facing limit is character-count (R93/R94
     // pool-name pattern).
@@ -43,18 +41,6 @@ pub async fn hf_search(
             "Search query too long (max 256 chars)".into(),
         )));
     }
-
-    let results = crate::model::huggingface::search_gguf_models(&query)
-        .await
-        .map_err(|e| {
-            // Upstream HuggingFace failure → ProviderError, NOT
-            // ServiceUnavailable (which is for local-server outages).
-            // Matches R93's probe.rs fix; same error-contract rule.
-            ApiError(crate::error::SwarmError::ProviderError {
-                status: 502,
-                body: crate::api::scrub_truncate_error(&e),
-            })
-        })?;
 
     // R114: task-filter parsing. Tokens are case-insensitive; unknown
     // tokens are silently ignored so a future filter chip the backend
@@ -72,6 +58,44 @@ pub async fn hf_search(
             .filter(|t| !t.is_empty())
             .collect()
     });
+
+    // Upstream HuggingFace failure → ProviderError, NOT ServiceUnavailable
+    // (which is for local-server outages). Matches R93's probe.rs fix; same
+    // error-contract rule.
+    let hf_failed = |e: String| {
+        ApiError(crate::error::SwarmError::ProviderError {
+            status: 502,
+            body: crate::api::scrub_truncate_error(&e),
+        })
+    };
+    // A purpose with nothing typed is a question of its own, not a filter over
+    // an empty search: all five of the page's tiles answered "No results".
+    let purpose = task_filter
+        .iter()
+        .flatten()
+        .find_map(|token| crate::model::huggingface::purpose::Purpose::parse(token))
+        .filter(|_| query.trim().is_empty());
+    let results = match purpose {
+        Some(purpose) => {
+            let models = &state.shared_state.models;
+            let held = models
+                .hf_sources
+                .iter()
+                .map(|s| s.value().repo_id.to_ascii_lowercase())
+                .collect();
+            let what_people_run = models.hf_popular.load_full();
+            crate::model::huggingface::purpose::models_for(purpose, &what_people_run, &held)
+                .await
+                .map_err(hf_failed)?
+                .to_vec()
+        }
+        None if query.trim().is_empty() => return Ok(Json(vec![])),
+        None => crate::model::huggingface::search_gguf_models(&query)
+            .await
+            .map_err(hf_failed)?,
+    };
+    // Chosen for the purpose already; the tags below go by a repo's name.
+    let task_filter = task_filter.filter(|_| purpose.is_none());
 
     // Map repo_id → task tags from the HfWatcher's trending cache. For
     // non-trending repos we infer tags from the repo name (best-effort
@@ -124,6 +148,8 @@ pub async fn hf_search(
             let embedding = files.iter().any(|f| f.embedding);
             let task_tags: Vec<String> = if embedding {
                 vec!["embedding".to_string()]
+            } else if let Some(purpose) = purpose {
+                vec![purpose.token().to_string()]
             } else {
                 tags_by_repo
                     .get(&repo_id)
@@ -348,11 +374,7 @@ fn infer_task_tags_from_repo_name(repo_id: &str) -> Vec<String> {
     {
         tags.push("code".to_string());
     }
-    if lower.contains("vision")
-        || lower.contains("vlm")
-        || lower.contains("llava")
-        || lower.contains("multimodal")
-    {
+    if crate::daemon::state::pictures::reads_pictures_by_name(repo_id) {
         tags.push("vision".to_string());
     }
     if lower.contains("math")

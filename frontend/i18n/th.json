@@ -151,7 +151,6 @@
   "browse.trending_empty": "ข้อมูลโมเดลยอดนิยมจะอัปเดตทุกชั่วโมง ใช้ช่องค้นหาด้านบนเพื่อหาโมเดลตอนนี้",
   "browse.trending_loading": "กำลังโหลดโมเดลยอดนิยม…",
   "browse.trending_title": "กำลังมาแรงสัปดาห์นี้",
-  "browse.trending_updated": "อัปเดตเมื่อ {mins} นาทีที่แล้ว",
   "browse.usecase_chat": "แชทและผู้ช่วย",
   "browse.usecase_chat_sub": "สนทนาทั่วไป",
   "browse.usecase_code": "เขียนโค้ด",

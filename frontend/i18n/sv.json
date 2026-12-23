@@ -151,7 +151,6 @@
   "browse.trending_empty": "Trenddata uppdateras varje timme. Använd sökrutan ovan för att hitta en modell nu.",
   "browse.trending_loading": "Laddar trendande modeller…",
   "browse.trending_title": "Trendande den här veckan",
-  "browse.trending_updated": "uppdaterad {mins}m sedan",
   "browse.usecase_chat": "Chatt & assistent",
   "browse.usecase_chat_sub": "Allmänt samtal",
   "browse.usecase_code": "Skriv kod",

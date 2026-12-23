@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #732**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #739**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -1894,6 +1894,26 @@ score at the default (`docs/invariants/network.md` § "The network loop never wa
 A request-response stall line now names its message (`swarm_event:RequestResponse:in:<kind>`), so
 the next one is attributable. Next: the running count on .268 (field and live node), read by kind.
 
+#### #736 — A conversation with a picture, split over several computers, reads its whole prompt again on every turn
+`P3` · speed · **PARTIAL** — 2026-12-24 · history: #115 (2a), #730
+
+**Now:** where this computer runs the whole model, a follow-up question resumes past the pictures (`split_prompt_cache::WithPictures`,
+`ids_naming_the_pictures`: the keys name a picture by a hash of its rows). A split with another computer still reads everything again.
+**Next:** the same for a split. Its first segment reads the input beside a `PromptCacheHint` as token ids
+(`model_worker::first_segment_input_is_text`), and a peer of a release before 0.3.359 does so for a picture's prompt too, so it needs a
+feature bit (one is left, bit 63) or the version cut-off two releases on. Then `may_keep_the_prompt` asks it of the first segment.
+**Keep:** a pass resumes only past the LAST picture, or a part of a picture would have to be sent; the reply after a picture is not kept.
+
+#### #737 — What the picture reviews left (2026-12-24)
+`P3` · security · **OPEN** — 2026-12-24 · history: #733
+
+(a) Rows another computer computed cannot be checked, and are kept 30 minutes; a reply that failed on them (a shape or a value the
+model refuses) should drop them, so that a retry asks someone else. (b) A computer asked to write a reply can end it early and is not
+counted as unreliable for it. (c) "Trusted with what the user writes" is a trust of 0.5, where every newcomer starts: it keeps out only
+computers that have failed before, for a picture as for a prompt. Earned standing (`verified_transaction_count`) would be the next bar.
+(d) Pictures waiting for their turn each hold a forward slot, so two computers sending many small ones can fill a small node's slots for
+a minute: one waiting picture a computer, and the slot taken with the turn.
+
 #### #422 — A vision encoder's second copy reaches a node only by hand
 `P3` · models · **OPEN** — 2026-11-07 · history: #421
 
@@ -2293,6 +2313,9 @@ since processor-only TP needs the owner to hold every layer) admitted by a measu
 plan: the slice's ceiling at 512 and 4K depth, the home server's memory, a 10 KB echo over today's request-response);
 predicted +20-35% on a processor share, never the 20-30 tok/s bar. This entry's one-line fix still applies if the old
 path is kept.
+**Also (2026-12-24, by arithmetic, not run):** a group's partial sums travel as JSON (`TpAllReduceRequest::partial_data`, `TpRingChunk`),
+which writes a byte as 3.6 characters under a 4 MB cap: at 4,096 wide about 75 positions, and a group reads its prompt whole. So a longer
+prompt's sum never leaves its computer. A kept path needs the tensor frame, as a picture's rows got in #738.
 
 #### #543 — A card's step recordings carry their own memory allocations, so enough of them run the card out of address room
 `P2` · perf-card · **OPEN (designed, not built)** — 2026-12-03 · history: gotcha #1235, `docs/invariants/inference.md`
@@ -3788,7 +3811,7 @@ search recommends only a file it passes (`admin_hf::search::recommended_file`), 
 pick shares it. The browser shows why per file and offers nothing for such a repo. A family this
 build has no loader for is said too (`family_unsupported`: `gguf.architecture` from the same
 file-list reply, `ModelArch::is_supported`; the reporter's model was `qwen4exp`, #390 (4)). The
-"Trending this week" strip still lists such repos — a click runs this search, which says why. The
+"Trending this week" strip lists only what a computer here can take since 2026-12-24 (#732). The
 header probe is still the real check (#394: a K-quant name can hide IQ4_NL tensors). **Since the
 same day's .271 report**: a vision projector (`mmproj`) or a multi-token-prediction head (`mtp-`) is
 never listed, recommended or offered as the model — `model::huggingface::is_the_model_file`, the one
@@ -5967,7 +5990,7 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-23** (#701, #702, #696, #699, #704, #705, #706, #707, #708, #709, #710, #712, #713, #714, #715, #716, #717, #718, #719, #720, #721, #722, #723, #724, #725, #726, #727, #728, #729, #730, #731)
+**Closed 2026-12-23** (#701, #702, #696, #699, #704, #705, #706, #707, #708, #709, #710, #712, #713, #714, #715, #716, #717, #718, #719, #720, #721, #722, #723, #724, #725, #726, #727, #728, #729, #730, #731, #732, #733, #734, #735, #738)
 - #718 — A small model called a tool for "Hi!" (Llama 3.2 3B: 0 of 8 plain messages answered) and its calls came back as text or with
   arguments the tool refuses — FIXED 2026-12-23: told when not to call (`llama_tools_in_the_system_turn`, `format_tool_prompt`),
   calls read as the model writes them and typed by the schema (`tool_parse::typed_by`).
@@ -5975,6 +5998,17 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
   for this computer unless its owner sets `rate_limit_rpm`, 600 for others, and `retry-after` is the real wait.
 - #720 — A reply never said how much of its prompt was already in memory, so an agent showed a cache that never worked —
   FIXED 2026-12-24: `router::PromptCounts` from the worker, a peer's last frame or a split's resumed pass, to all three APIs.
+- #738 — A picture read by another computer never came back: its rows went as JSON, 4.3 MB (Gemma 3 4B) to 16 MB (LLaVA) against a
+  limit of 4, and a photo over 1 MB never got there — FIXED 2026-12-24: `protocol::picture_rows`, asked for by the asker's own request
+  (`takes_binary_rows`), and `vision::jpeg_for_the_wire`. Both computers need v0.3.359.
+- #735 — A streamed reply whose worker failed part-way ended as if the model had finished (`stop`), and a tool call it had half
+  written was closed and handed to the client to run — FIXED 2026-12-24: `streaming::what_broke_it_off`, on both streamed surfaces.
+- #734 — The chat refused a phone's 50-megapixel photo, WebP and GIF; Regenerate after a reload asked about a picture it no longer
+  sent; the model picker lost its search on every refresh — FIXED 2026-12-24 (`pictureToSend`, `saveSessions`, `filterDropdown`).
+- #733 — A picture handed to another computer was decoded before its size, the reader or the trust between the two was looked at —
+  FIXED 2026-12-24 before any release carried it: `vision::decode_picture`, `may_be_sent_a_picture`, one stranger's at a time.
+- #732 — Every "I want to…" tile of the model search answered "No results", and the strip above it opened with five models nobody
+  here can run — FIXED 2026-12-24: `huggingface::purpose`, `PopularSnapshot::as_trending`.
 - #731 — On a phone the Models, Dashboard, Network and My Devices pages ran off the side: half of the Models tabs, the Private Mode
   switch and a panel's fold arrow were out of reach, and the computers' list was three screens wide — FIXED 2026-12-24: a panel's
   header takes the lines it needs, and a computer's figures stand under its name, each with its column's name.

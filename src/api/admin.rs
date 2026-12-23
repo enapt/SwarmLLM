@@ -1787,13 +1787,23 @@ pub fn foreign_pool_catalog_json(
     })
 }
 
-/// GET /api/admin/hf/trending — latest HuggingFace trending-GGUF snapshot
-/// captured by the background HfWatcher (R112). Surfaces the same data the
-/// wishlist scorer consumes so the frontend can render a "trending now"
-/// view without re-querying HF.
+/// GET /api/admin/hf/trending — what people run now, for the strip above the
+/// model search: the daily reading of it (`popular::PopularSnapshot`, each base
+/// model as the one upload this swarm holds), else the hourly most-downloaded
+/// list the wishlist reads. Only models a computer here could hold: the raw list
+/// opened with five that none can (a family this build has no loader for,
+/// weights that are no GGUF), and pressing one said "No models fit".
 pub async fn hf_trending(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let snap = state.shared_state.models.hf_trending_cache.load_full();
-    Json(serde_json::to_value(&*snap).unwrap_or_else(|_| serde_json::json!({})))
+    let models = &state.shared_state.models;
+    let popular = models.hf_popular.load_full();
+    let snap = if popular.fresh(chrono::Utc::now().timestamp()) && !popular.bases.is_empty() {
+        popular.as_trending()
+    } else {
+        let mut snap = (*models.hf_trending_cache.load_full()).clone();
+        snap.entries.retain(|e| e.offered_quant.is_some());
+        snap
+    };
+    Json(serde_json::to_value(&snap).unwrap_or_else(|_| serde_json::json!({})))
 }
 
 /// GET /api/admin/swarm/capacity-plan — what-if scenarios.

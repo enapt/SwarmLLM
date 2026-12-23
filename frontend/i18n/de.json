@@ -151,7 +151,6 @@
   "browse.trending_empty": "Die Trend-Daten werden stündlich aktualisiert. Verwenden Sie das Suchfeld oben, um jetzt ein Modell zu finden.",
   "browse.trending_loading": "Trending-Modelle werden geladen…",
   "browse.trending_title": "Trends dieser Woche",
-  "browse.trending_updated": "vor {mins}m aktualisiert",
   "browse.usecase_chat": "Chat & Assistent",
   "browse.usecase_chat_sub": "Allgemeine Unterhaltung",
   "browse.usecase_code": "Code schreiben",

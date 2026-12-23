@@ -635,8 +635,7 @@
       card.appendChild(name);
       var meta2 = document.createElement('div');
       meta2.className = 'browse-trending-meta';
-      var dl = entry.downloads || 0;
-      meta2.textContent = dl >= 1000 ? (dl / 1000).toFixed(0) + 'k ' + I18n.t('browse.downloads_short') : dl + ' ' + I18n.t('browse.downloads_short');
+      meta2.textContent = U.formatCount(entry.downloads || 0) + ' ' + I18n.t('browse.downloads_short');
       card.appendChild(meta2);
       if ((entry.task_tags || []).length > 0) {
         var tags = document.createElement('div');
@@ -652,18 +651,20 @@
       }
       card.addEventListener('click', function () {
         var input = document.getElementById('browse-search-input');
-        if (input) {
-          input.value = entry.repo_id;
-          _browseState.query = entry.repo_id;
-        }
+        if (input) input.value = entry.repo_id;
         _browseSearch();
       });
       strip.appendChild(card);
     });
-    if (meta && snap.fetched_at) {
-      var ageMin = Math.max(0, Math.floor((Date.now() / 1000 - snap.fetched_at) / 60));
-      meta.textContent = I18n.t('browse.trending_updated', { mins: ageMin });
-    }
+    if (meta && snap.fetched_at) meta.textContent = U.timeAgo(snap.fetched_at * 1000);
+  }
+
+  // A purpose and a name are two ways to ask. A tile pressed with a name still in
+  // the box, or a name searched with a tile still lit, filtered the one by the
+  // other, which mostly left nothing.
+  function _browseClearPurpose() {
+    _browseState.tasks = [];
+    document.querySelectorAll('.usecase-card').forEach(function (c) { c.classList.remove('active'); });
   }
 
   // Only the LATEST search may paint. A HuggingFace search can take seconds,
@@ -676,6 +677,7 @@
     var input = document.getElementById('browse-search-input');
     var query = (input && input.value || '').trim();
     _browseState.query = query;
+    if (query) _browseClearPurpose();
     var section = document.getElementById('browse-results-section');
     var loading = document.getElementById('browse-loading');
     var list = document.getElementById('browse-results-list');
@@ -987,12 +989,12 @@
       card.addEventListener('click', function () {
         var uc = card.dataset.usecase;
         var alreadyActive = card.classList.contains('active');
-        document.querySelectorAll('.usecase-card').forEach(function (c) { c.classList.remove('active'); });
-        if (alreadyActive) {
-          _browseState.tasks = [];
-        } else {
+        _browseClearPurpose();
+        if (!alreadyActive) {
           card.classList.add('active');
           _browseState.tasks = [uc];
+          var box = document.getElementById('browse-search-input');
+          if (box) box.value = '';
         }
         _browseSearch();
       });

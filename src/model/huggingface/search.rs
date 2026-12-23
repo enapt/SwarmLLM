@@ -1,3 +1,5 @@
+use futures::StreamExt;
+
 use super::private_types::{HfFileInfo, HfModelDetail, HfRepoInfo};
 use super::urlencoding;
 use super::{hf_headers, validate_hf_repo_id, HfModelResult, HF_META_CLIENT};
@@ -278,34 +280,26 @@ pub async fn search_gguf_models(query: &str) -> Result<Vec<HfModelResult>, Strin
         .await
         .map_err(|e| format!("Failed to parse HF response: {e}"))?;
 
-    let mut results = Vec::new();
-
-    // For each repo, look up the file tree to find GGUF files
-    for repo in repos.iter().take(10) {
-        let embedding = super::is_embedding_repo(repo.pipeline_tag.as_deref(), &repo.tags);
-        match fetch_gguf_files(client, &repo.id).await {
-            Ok((files, architecture)) => {
-                for file in files {
-                    results.push(HfModelResult {
-                        repo_id: repo.id.clone(),
-                        filename: file.rfilename.clone(),
-                        size_bytes: file.size.unwrap_or(0),
-                        downloads: repo.downloads.unwrap_or(0),
-                        likes: repo.likes.unwrap_or(0),
-                        embedding,
-                        architecture: architecture.clone(),
-                    });
-                }
-            }
-            Err(e) => {
+    // Each repo's files, several repos at a time: one after another, ten took
+    // 3 to 6 seconds of a search. The order stays HuggingFace's.
+    let repos_count = repos.len();
+    let results: Vec<HfModelResult> = futures::stream::iter(repos.into_iter().take(10))
+        .map(|repo| async move {
+            files_of_repo(&repo.id).await.unwrap_or_else(|e| {
                 tracing::debug!(repo = %repo.id, error = %e, "Failed to list files for repo");
-            }
-        }
-    }
+                Vec::new()
+            })
+        })
+        .buffered(LISTED_AT_ONCE)
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
 
     tracing::debug!(
         query,
-        repos_count = repos.len(),
+        repos_count,
         gguf_files_found = results.len(),
         "DIAG: search_gguf_models complete"
     );
@@ -317,12 +311,9 @@ pub async fn search_gguf_models(query: &str) -> Result<Vec<HfModelResult>, Strin
 /// the status code ([`file_for_quant`] reads it back).
 const LISTING_REFUSED: &str = "File list returned ";
 
-/// Fetch the list of GGUF files in a HuggingFace repo, and the model family
-/// HuggingFace read off its header (`gguf.architecture`, in the same reply).
-async fn fetch_gguf_files(
-    client: &reqwest::Client,
-    repo_id: &str,
-) -> Result<(Vec<HfFileInfo>, Option<String>), String> {
+/// A HuggingFace repo's own page: its files with their sizes, and what it says
+/// of itself.
+async fn fetch_detail(client: &reqwest::Client, repo_id: &str) -> Result<HfModelDetail, String> {
     validate_hf_repo_id(repo_id)?;
     let url = format!("https://huggingface.co/api/models/{repo_id}?blobs=true");
 
@@ -335,10 +326,43 @@ async fn fetch_gguf_files(
         return Err(format!("{LISTING_REFUSED}{}", resp.status().as_u16()));
     }
 
-    let detail: HfModelDetail = resp
-        .json()
+    resp.json()
         .await
-        .map_err(|e| format!("Failed to parse file list: {e}"))?;
+        .map_err(|e| format!("Failed to parse file list: {e}"))
+}
+
+/// Repos asked for their files at once by one search.
+const LISTED_AT_ONCE: usize = 5;
+
+/// Everything a search row says about `repo_id`, off its own page: the model
+/// files it offers, one entry each. The one reading behind the search and the
+/// suggestions ([`super::purpose`]).
+pub(super) async fn files_of_repo(repo_id: &str) -> Result<Vec<HfModelResult>, String> {
+    let detail = fetch_detail(&HF_META_CLIENT, repo_id).await?;
+    let embedding = super::is_embedding_repo(detail.pipeline_tag.as_deref(), &detail.tags);
+    let architecture = detail.gguf.and_then(|g| g.architecture);
+    let (downloads, likes) = (detail.downloads.unwrap_or(0), detail.likes.unwrap_or(0));
+    Ok(model_files(detail.siblings.unwrap_or_default())
+        .into_iter()
+        .map(|file| HfModelResult {
+            repo_id: repo_id.to_string(),
+            size_bytes: file.size.unwrap_or(0),
+            filename: file.rfilename,
+            downloads,
+            likes,
+            embedding,
+            architecture: architecture.clone(),
+        })
+        .collect())
+}
+
+/// Fetch the list of GGUF files in a HuggingFace repo, and the model family
+/// HuggingFace read off its header (`gguf.architecture`, in the same reply).
+async fn fetch_gguf_files(
+    client: &reqwest::Client,
+    repo_id: &str,
+) -> Result<(Vec<HfFileInfo>, Option<String>), String> {
+    let detail = fetch_detail(client, repo_id).await?;
 
     let gguf_files = model_files(detail.siblings.unwrap_or_default());
     let architecture = detail.gguf.and_then(|g| g.architecture);

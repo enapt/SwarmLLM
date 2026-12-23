@@ -151,7 +151,6 @@
   "browse.trending_empty": "Data o oblíbených modelech se aktualizují každou hodinu. Pro okamžité vyhledání modelu použijte pole nahoře.",
   "browse.trending_loading": "Načítám populární modely…",
   "browse.trending_title": "Trendy tento týden",
-  "browse.trending_updated": "aktualizováno před {mins}m",
   "browse.usecase_chat": "Chat & asistent",
   "browse.usecase_chat_sub": "Obecný rozhovor",
   "browse.usecase_code": "Psát kód",

@@ -263,7 +263,7 @@ Resource schedule management.
 ## HuggingFace Integration
 
 ### GET /api/admin/hf/search?q=...
-Search HuggingFace for GGUF models. The parameter is `q` — `query` is ignored, and a missing or empty `q` returns `[]`. Optional `tasks=chat,code,vision,multilingual,reasoning` narrows the results. Returns results grouped by repository with quantization variants, recommended variant, and VRAM fitness indicator.
+Search HuggingFace for GGUF models. The parameter is `q` — `query` is ignored. Optional `tasks=chat,code,vision,multilingual,reasoning` narrows the results; `tasks` without `q` lists what people run for that purpose (the first one named), kept for an hour. Neither returns `[]`. Returns results grouped by repository with quantization variants, recommended variant, and VRAM fitness indicator.
 
 Response format:
 ```json
@@ -515,8 +515,10 @@ with real model_ids. See [Wishlist architecture](https://github.com/enapt/SwarmL
 for the score formula and trust-promotion path.
 
 ### GET /api/admin/hf/trending
-R112 — most recent HF trending GGUF snapshot from the background
-HfWatcher (refreshed hourly). Response shape mirrors `HfTrendingSnapshot`
+What people run now, most downloaded first: the daily reading of HuggingFace,
+each base model as the one upload this swarm holds, or the hourly
+most-downloaded list until that reading exists. Only models with a file a
+computer here can take. Response shape mirrors `HfTrendingSnapshot`
 with `entries: [{ repo_id, downloads, likes, task_tags, created_at_secs }]`
 and `fetched_at: <unix-secs>`. Empty `entries` means the watcher hasn't
 completed its first poll yet (30s startup delay) OR the daemon is

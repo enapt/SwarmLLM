@@ -151,7 +151,6 @@
   "browse.trending_empty": "Trending data refreshes every hour. Use the search box above to find a model now.",
   "browse.trending_loading": "Loading trending models…",
   "browse.trending_title": "Trending this week",
-  "browse.trending_updated": "updated {mins}m ago",
   "browse.usecase_chat": "Chat & assistant",
   "browse.usecase_chat_sub": "General conversation",
   "browse.usecase_code": "Write code",

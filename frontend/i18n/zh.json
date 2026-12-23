@@ -151,7 +151,6 @@
   "browse.trending_empty": "热门数据每小时更新一次。使用上方搜索框立即查找模型。",
   "browse.trending_loading": "正在加载热门模型…",
   "browse.trending_title": "本周热门",
-  "browse.trending_updated": "{mins} 分钟前更新",
   "browse.usecase_chat": "对话助手",
   "browse.usecase_chat_sub": "日常闲聊",
   "browse.usecase_code": "写代码",

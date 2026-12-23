@@ -151,7 +151,6 @@
   "browse.trending_empty": "Dane o popularnych modelach odświeżają się co godzinę. Skorzystaj z wyszukiwarki powyżej, aby znaleźć model teraz.",
   "browse.trending_loading": "Ładowanie popularnych modeli…",
   "browse.trending_title": "W trendzie w tym tygodniu",
-  "browse.trending_updated": "zaktualizowano {mins}m temu",
   "browse.usecase_chat": "Czat & asystent",
   "browse.usecase_chat_sub": "Ogólna rozmowa",
   "browse.usecase_code": "Pisz kod",

@@ -151,7 +151,6 @@
   "browse.trending_empty": "Dữ liệu xu hướng được làm mới mỗi giờ. Dùng ô tìm kiếm phía trên để tìm mô hình ngay bây giờ.",
   "browse.trending_loading": "Đang tải các mô hình xu hướng…",
   "browse.trending_title": "Thịnh hành tuần này",
-  "browse.trending_updated": "cập nhật {mins} phút trước",
   "browse.usecase_chat": "Chat & trợ lý",
   "browse.usecase_chat_sub": "Trò chuyện thông thường",
   "browse.usecase_code": "Viết code",
