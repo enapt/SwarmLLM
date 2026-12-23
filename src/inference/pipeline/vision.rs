@@ -3,15 +3,17 @@
 //! offloading to a remote peer that holds the mmproj shard.
 
 use crate::error::SwarmError;
-use crate::types::{NetworkCommand, SwarmMessage};
+use crate::types::{NetworkCommand, NodeId, SwarmMessage};
 
 use super::remote_generate::first_token_deadline_after;
 use super::PipelineExecutor;
 use crate::daemon::state::pictures::{PictureWait, PICTURE_PHASE};
+use crate::daemon::state::pictures_read::PictureKey;
 use crate::daemon::state::prompt_progress::ProgressSeen;
 use crate::inference::router::picture_reader;
 use crate::inference::trace::RequestTrace;
 use std::sync::Arc;
+use std::time::Instant;
 
 impl PipelineExecutor {
     /// The picture spans a forward starting at `index_pos` carries: all of
@@ -104,33 +106,76 @@ impl PipelineExecutor {
         spans
     }
 
-    /// T14: Pre-compute vision embeddings before the text pipeline.
-    /// Encodes images locally if this node has mmproj, otherwise sends to a remote node.
-    /// Returns zstd-compressed FP16 bytes, or None if no images / no encoder available.
+    /// The rows of every picture of the request, as the first segment reads them
+    /// (`vision::wire_payload`), or `None` for a request without one. Each picture
+    /// is read once, here or on a computer that holds the reader, and kept for the
+    /// conversation's next question (`Pictures`, #730).
     pub(super) async fn precompute_vision_embeddings(&self) -> Result<Option<Vec<u8>>, SwarmError> {
-        let images: Vec<crate::types::ImageData> =
-            crate::inference::vision::collect_images(&self.request.messages)
-                .into_iter()
-                .cloned()
-                .collect();
-        if images.is_empty() {
+        let pictures = crate::inference::vision::collect_images(&self.request.messages);
+        if pictures.is_empty() {
             return Ok(None);
         }
-
         let model_id = &self.request.model_id;
-
-        if self.shared_state.reads_pictures_itself(model_id) {
-            return self.read_here(&images).map(Some);
+        let state = &self.shared_state;
+        let mut payloads = Vec::with_capacity(pictures.len());
+        // Whom to ask, once a picture is neither kept nor read here.
+        let mut readers: Option<Vec<NodeId>> = None;
+        for (nth, picture) in pictures.iter().enumerate() {
+            crate::inference::cancel::bail_if_cancelled(self.request.cancel.as_ref())?;
+            let key = PictureKey::of(model_id, picture);
+            if let Some(kept) = state.pictures.rows_of(&key, Instant::now()) {
+                payloads.push(kept);
+                continue;
+            }
+            let mut read = None;
+            if !state.reads_pictures_itself(model_id) {
+                let asked = match readers.take() {
+                    Some(asked) => asked,
+                    None => self.readers_to_ask()?,
+                };
+                let (rows, still_reading) = self.read_elsewhere(picture, asked).await?;
+                readers = Some(still_reading);
+                read = rows;
+                // Everyone who said it could read it declined, or said nothing:
+                // this computer fetches the reader and reads it itself (#725).
+                if read.is_none()
+                    && !picture_reader::fetch_it_here(
+                        state,
+                        &self.network_tx,
+                        &self.request,
+                        self.trace().as_deref(),
+                    )
+                    .await
+                {
+                    return Err(SwarmError::VisionEncoderUnavailable(model_id.clone()));
+                }
+            }
+            let payload = match read {
+                Some(payload) => payload,
+                None => self.read_here(picture, nth, pictures.len())?,
+            };
+            let kept = state
+                .pictures
+                .keep_rows(key, model_id, payload, Instant::now());
+            payloads.push(kept);
         }
-        let mmproj_holders = self.shared_state.model_registry.mmproj_holders(model_id);
+        crate::inference::vision::joined_payloads(&payloads).map(Some)
+    }
 
-        // No local mmproj — a computer connected here that holds one. A holder
-        // that has left would be waited on for the whole limit (#709).
-        let mmproj_holders: Vec<crate::types::NodeId> = mmproj_holders
+    /// The computers a picture of this request may be sent to, in the order they
+    /// are asked: connected ones that hold the model's reader (one that has left
+    /// would be waited on for the whole limit, #709), the first segment's own
+    /// first — its rows go there anyway.
+    fn readers_to_ask(&self) -> Result<Vec<NodeId>, SwarmError> {
+        let model_id = &self.request.model_id;
+        let holders: Vec<NodeId> = self
+            .shared_state
+            .model_registry
+            .mmproj_holders(model_id)
             .into_iter()
             .filter(|h| self.shared_state.connected_node_ids.contains(h))
             .collect();
-        if mmproj_holders.is_empty() {
+        if holders.is_empty() {
             return Err(SwarmError::VisionEncoderUnavailable(model_id.clone()));
         }
         // The image goes only where this request may go
@@ -138,12 +183,12 @@ impl PipelineExecutor {
         // Until 2026-10-12 this picked ANY holder when the plan's first node
         // had no encoder, so a private-mode node could hand the user's image
         // to a computer outside its pool.
-        let mmproj_holders = in_request_scope(
-            mmproj_holders,
+        let mut asked = in_request_scope(
+            holders,
             crate::pool::scope::request_scope(&self.shared_state, model_id, self.request.keep)
                 .as_ref(),
         );
-        if mmproj_holders.is_empty() {
+        if asked.is_empty() {
             if let Some(kept) =
                 crate::pool::scope::kept_here(&self.shared_state, model_id, self.request.keep)
             {
@@ -155,43 +200,30 @@ impl PipelineExecutor {
                 .unwrap_or(crate::pool::scope::HomeScope::Private)
                 .refusal(model_id.0.clone(), vec![crate::types::MMPROJ_SHARD_INDEX]));
         }
-
-        // Remote vision encoding only supports single images — multi-image requires local mmproj
-        if images.len() > 1 {
-            return Err(SwarmError::Validation(
-                "Multi-image VLM requires local mmproj — remote encoding only supports single images"
-                    .into(),
-            ));
-        }
-        // Compress image as JPEG for wire transfer
-        let jpeg_bytes = self.compress_image_jpeg(&images[0])?;
-
-        // The first segment's node first (its rows go there anyway), then every
-        // other holder: one that says it cannot is passed over at once.
-        let mut asked = mmproj_holders;
         if let Some(first) = self.assignment.segments.first().map(|s| &s.node_id) {
             asked.sort_by_key(|h| h != first);
         }
-        for holder in &asked {
-            if let Some(payload) = self.encoded_by(holder, jpeg_bytes.clone()).await? {
-                return Ok(Some(payload));
+        Ok(asked)
+    }
+
+    /// Have one of `asked` read a picture: its rows, and who is left to ask about
+    /// the next one. One that says it cannot, or says nothing, is passed over.
+    async fn read_elsewhere(
+        &self,
+        picture: &crate::types::ImageData,
+        mut asked: Vec<NodeId>,
+    ) -> Result<(Option<Vec<u8>>, Vec<NodeId>), SwarmError> {
+        // Compressed as JPEG for the wire.
+        let jpeg_bytes = self.compress_image_jpeg(picture)?;
+        while let Some(holder) = asked.first().cloned() {
+            if let Some(payload) = self.encoded_by(&holder, jpeg_bytes.clone()).await? {
+                return Ok((Some(payload), asked));
             }
             self.shared_state
-                .note_a_picture_went_unread(model_id, holder);
+                .note_a_picture_went_unread(&self.request.model_id, &holder);
+            asked.remove(0);
         }
-        // Everyone who said it could read it declined, or said nothing: this
-        // computer fetches the reader and reads the picture itself (#725).
-        if picture_reader::fetch_it_here(
-            &self.shared_state,
-            &self.network_tx,
-            &self.request,
-            self.trace().as_deref(),
-        )
-        .await
-        {
-            return self.read_here(&images).map(Some);
-        }
-        Err(SwarmError::VisionEncoderUnavailable(model_id.clone()))
+        Ok((None, asked))
     }
 
     fn trace(&self) -> Option<Arc<RequestTrace>> {
@@ -201,48 +233,39 @@ impl PipelineExecutor {
             .map(|t| Arc::clone(t.value()))
     }
 
-    /// Read the request's pictures with this computer's own reader.
-    fn read_here(&self, images: &[crate::types::ImageData]) -> Result<Vec<u8>, SwarmError> {
-        let started = std::time::Instant::now();
+    /// Read picture `nth` of the request's `of` with this computer's own reader.
+    fn read_here(
+        &self,
+        picture: &crate::types::ImageData,
+        nth: usize,
+        of: usize,
+    ) -> Result<Vec<u8>, SwarmError> {
+        let started = Instant::now();
         let trace = self.trace();
-        let embeddings = tokio::task::block_in_place(|| {
-            self.reader_here()?.encode_images(images, &|done, total| {
-                if let Some(trace) = &trace {
-                    trace.set_progress(PICTURE_PHASE, done, total);
-                }
-            })
+        let read = tokio::task::block_in_place(|| {
+            let model_id = &self.request.model_id;
+            self.shared_state
+                .read_a_picture(model_id, picture, &|done, total| {
+                    if let Some(trace) = &trace {
+                        let (nth, of) = (nth as u32, of as u32);
+                        trace.set_progress(PICTURE_PHASE, nth * total + done, of * total);
+                    }
+                })
         });
         if let Some(trace) = &trace {
             trace.clear_progress_in(PICTURE_PHASE);
         }
-        let (rows, hidden, zstd) = crate::inference::vision::rows_for_the_wire(&embeddings?)?;
-        let compressed = crate::inference::vision::wire_payload(rows, hidden, &zstd);
+        let (rows, hidden, zstd) = read?;
+        let payload = crate::inference::vision::wire_payload(rows, hidden, &zstd);
         tracing::info!(
             request_id = %self.request.id,
-            image_count = images.len(),
-            compressed_bytes = compressed.len(),
+            picture = nth + 1,
+            pictures = of,
+            compressed_bytes = payload.len(),
             took_ms = started.elapsed().as_millis() as u64,
             "DIAG: precompute_vision_embeddings local"
         );
-        Ok(compressed)
-    }
-
-    /// This computer's own image reader for the request's model, loaded once.
-    fn reader_here(&self) -> Result<Arc<crate::inference::vision::VisionModule>, SwarmError> {
-        let model_id = &self.request.model_id;
-        if let Some(held) = self.shared_state.vision_modules.get(model_id) {
-            return Ok(held.value().clone());
-        }
-        let model_dir =
-            crate::model::shard::model_dir(&self.shared_state.config.node.data_dir, &model_id.0);
-        let module = Arc::new(crate::inference::vision::load_from_mmproj_gguf(
-            &model_dir.join(crate::model::shard::MMPROJ_FILENAME),
-            &candle_core::Device::Cpu,
-        )?);
-        self.shared_state
-            .vision_modules
-            .insert(model_id.clone(), module.clone());
-        Ok(module)
+        Ok(payload)
     }
 
     /// Have `remote_node` read this request's picture. `None` when it says it
@@ -315,11 +338,34 @@ impl PipelineExecutor {
                     took_ms,
                     "Received VisionEncodeResponse from remote node"
                 );
-                Ok(Some(crate::inference::vision::wire_payload(
+                let payload = crate::inference::vision::wire_payload(
                     resp.num_tokens,
                     resp.hidden_dim,
                     &resp.embeddings,
-                )))
+                );
+                // Kept for the whole conversation, so rows this model cannot
+                // take are that computer's failure now, not every question's
+                // later.
+                let width = self
+                    .shared_state
+                    .gguf_meta_for(&self.request.model_id)
+                    .map(|m| m.embedding_length);
+                let read = crate::inference::vision::decode_wire_embeddings(&payload);
+                let fits = |rows: &candle_core::Tensor| {
+                    width.is_none_or(|width| rows.dims().last() == Some(&width))
+                };
+                if read.as_ref().is_ok_and(fits) {
+                    return Ok(Some(payload));
+                }
+                tracing::warn!(
+                    request_id = %self.request.id,
+                    remote_node = %remote_node,
+                    rows_wide = resp.hidden_dim,
+                    model_width = ?width,
+                    error = read.err().map(|e| e.to_string()),
+                    "A picture's rows came back unusable"
+                );
+                Ok(None)
             }
             declined => {
                 tracing::warn!(

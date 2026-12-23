@@ -43,6 +43,7 @@ pub(crate) mod peer_speed;
 pub(crate) mod peer_worker_use;
 mod perf_history;
 pub mod pictures;
+pub mod pictures_read;
 pub(crate) mod prompt_admission;
 pub(crate) mod prompt_progress;
 pub(crate) mod recent_by_model;
@@ -985,7 +986,8 @@ pub struct SharedState {
     pub pending_tp_partials: DashMap<(uuid::Uuid, u32), TpAllReduceCollector>,
     pub allreduce_registry: Arc<crate::inference::allreduce::AllReduceRegistry>,
     pub ring_chunk_registry: Arc<crate::inference::allreduce::RingChunkRegistry>,
-    pub vision_modules: DashMap<crate::types::ModelId, Arc<crate::inference::vision::VisionModule>>,
+    /// Image readers in memory and the pictures they read (`pictures_read`).
+    pub pictures: pictures_read::Pictures,
     pub encrypted_pipeline_models: DashMap<crate::types::ModelId, bool>,
     pub local_embedders:
         DashMap<crate::types::ModelId, Arc<crate::inference::local_embedder::LocalEmbedder>>,
@@ -2011,7 +2013,7 @@ impl SharedState {
             route_plan_overrides: DashMap::new(),
             salvaged_replies: DashMap::new(),
             peer_vram_commitments: DashMap::new(),
-            vision_modules: DashMap::new(),
+            pictures: pictures_read::Pictures::default(),
             encrypted_pipeline_models: {
                 let map = DashMap::new();
                 if let Ok(pairs) = db.get_all_json::<bool>("encrypted_pipeline_models") {

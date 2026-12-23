@@ -10068,6 +10068,24 @@ reader again (`note_a_picture_went_unread`), the next holder is asked, and with 
 reads the picture itself (`picture_reader::fetch_it_here`) where it may: before, every later picture went to the same computers.
 Tests `a_picture_is_waited_for_while_its_reader_says_it_moves`, `a_reader_reports_its_layers_and_not_each_one`.
 
+**A picture is read once (2026-12-24, #730).** The OpenAI and Anthropic APIs keep no state, so a conversation sends its pictures
+again with every question, and each was read again from the start: 23 s of eight cores for every follow-up, minutes on a volunteer's
+older processor. Three faults in one place, `precompute_vision_embeddings`:
+1. Nothing kept the rows. **`SharedState::pictures`** keeps them as a wire carries them (1.3 MB a picture for Gemma 3) under a hash
+   of the model's id and the PIXELS, whoever read them, up to 64 MB and half an hour, the longest unused out first. llama.cpp's server,
+   vLLM and SGLang key a picture the same way. Only the ASKING side keeps them: a picture can partly be made out from its rows, and
+   a store shared between askers would tell one, by how fast it answers, what another had sent (vLLM salts its caches for that).
+2. The request's pictures were read as ONE batch, and a computer without the reader refused two or more ("remote encoding only
+   supports single images"). They are read one at a time, here or far away, and put together (`vision::joined_payloads`); the test
+   `pictures_read_one_at_a_time_are_the_rows_of_all` holds that to the batch's rows.
+3. A reader once loaded stayed until the program ended: 1.7 GB for Gemma 3's 851 MB of f16, on every computer that ever read one
+   picture. It goes after `auto_manage.idle_unload_secs` without a picture, never while a read holds it. Two places loaded it, neither
+   guarded against two pictures at once; **`SharedState::read_a_picture`** is the one road now. A computer without the memory for the
+   reader and 1 GB beside it declines another computer's picture (`has_room_to_read_a_picture`), and the asker goes on to the next.
+
+Rows from a peer are decoded and held to the model's width before they are kept: unusable ones would otherwise fail every later
+question of the conversation, not one. Tests `a_pictures_rows_are_kept_and_its_reader_is_let_go`, `read_pictures_take_a_bounded_share_of_memory`.
+
 ## A block drafter's rows come back with the answer (2026-11-08, FUTURE_WORK #428 stage 3)
 
 **Why.** A DFlash drafter guesses a block from the target's own hidden states at

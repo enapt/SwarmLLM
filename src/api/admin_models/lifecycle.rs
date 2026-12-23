@@ -146,7 +146,7 @@ pub async fn delete_model(
     let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(staging)).await;
 
     // Free vision encoder (mmproj) and local embedder caches
-    shared.vision_modules.remove(&mid);
+    shared.pictures.forget(&mid);
     shared.local_embedders.remove(&mid);
 
     // Evict cached segments and kill worker subprocess
@@ -236,7 +236,7 @@ pub async fn unload_model(
     shared.gguf_meta.remove(&mid);
 
     // Free vision encoder (mmproj) and local embedder caches
-    shared.vision_modules.remove(&mid);
+    shared.pictures.forget(&mid);
     shared.local_embedders.remove(&mid);
 
     // Notify dashboard

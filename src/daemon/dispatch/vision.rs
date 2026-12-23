@@ -159,43 +159,6 @@ fn read_the_picture(
         "Handling VisionEncodeRequest"
     );
 
-    // Load or get the vision module
-    let vision_module = if let Some(entry) = shared_state.vision_modules.get(model_id) {
-        entry.value().clone()
-    } else {
-        // Try to load mmproj on-demand
-        let model_dir = shared_state.model_dir(&model_id.0);
-        let mmproj_path = model_dir.join(crate::model::shard::MMPROJ_FILENAME);
-        if !mmproj_path.exists() {
-            tracing::warn!(
-                request_id = %req.request_id,
-                model = %model_id,
-                "VisionEncodeRequest received but no mmproj.gguf found"
-            );
-            return None;
-        }
-        match crate::inference::vision::load_from_mmproj_gguf(
-            &mmproj_path,
-            &candle_core::Device::Cpu,
-        ) {
-            Ok(module) => {
-                let module = Arc::new(module);
-                shared_state
-                    .vision_modules
-                    .insert(model_id.clone(), module.clone());
-                module
-            }
-            Err(e) => {
-                tracing::warn!(
-                    request_id = %req.request_id,
-                    error = %e,
-                    "Failed to load mmproj for VisionEncodeRequest"
-                );
-                return None;
-            }
-        }
-    };
-
     // Decode JPEG image into ImageData. (The image_data byte cap was checked
     // at the top of this function — req.image_data is immutable, so a
     // re-check here would be unreachable.)
@@ -219,13 +182,20 @@ fn read_the_picture(
         }
     };
 
-    // Encode image to vision embeddings (CPU-bound)
-    let read = tokio::task::block_in_place(|| vision_module.encode_images(&[img], moved))
-        .and_then(|rows| crate::inference::vision::rows_for_the_wire(&rows));
-    read.map_err(|e| {
-        tracing::warn!(request_id = %req.request_id, error = %e, "Vision encoding failed");
-    })
-    .ok()
+    if !shared_state.has_room_to_read_a_picture(model_id) {
+        tracing::warn!(
+            request_id = %req.request_id,
+            model = %model_id,
+            "Too little memory free to load the image reader for another computer's picture"
+        );
+        return None;
+    }
+    // Processor-bound, for seconds.
+    tokio::task::block_in_place(|| shared_state.read_a_picture(model_id, &img, moved))
+        .map_err(|e| {
+            tracing::warn!(request_id = %req.request_id, error = %e, "Vision encoding failed");
+        })
+        .ok()
 }
 
 #[cfg(test)]

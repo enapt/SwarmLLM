@@ -127,7 +127,7 @@ impl SharedState {
 
     /// Does this computer hold `model_id`'s image reader?
     pub(crate) fn reads_pictures_itself(&self, model_id: &ModelId) -> bool {
-        self.vision_modules.contains_key(model_id)
+        self.pictures.has_reader(model_id)
             || self
                 .model_registry
                 .mmproj_holders(model_id)
@@ -202,10 +202,10 @@ impl SharedState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::daemon::state) mod tests {
     use super::*;
 
-    fn test_state() -> std::sync::Arc<SharedState> {
+    pub(in crate::daemon::state) fn test_state() -> std::sync::Arc<SharedState> {
         let dir = tempfile::tempdir().unwrap().keep();
         let mut config = crate::config::Config::default();
         config.node.data_dir = dir.clone();

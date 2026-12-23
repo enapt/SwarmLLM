@@ -15,6 +15,7 @@
 use candle_core::{Device, IndexOp, Tensor};
 use candle_nn::{Linear, Module};
 
+use super::vision_rows;
 use crate::error::SwarmError;
 use crate::types::{ImageData, VisionConfig};
 
@@ -1725,7 +1726,7 @@ fn encoder_depth(
 // ── Tests ──
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use candle_core::DType;
 
@@ -2271,7 +2272,7 @@ mod tests {
     /// A tiny LLaVA-shaped mmproj: an 8-pixel square of 4-pixel patches (four
     /// patches and a CLS), width 4, three blocks, the legacy FFN naming, no
     /// `v.post_ln` unless asked — written to a file the loader opens.
-    fn tiny_llava_mmproj(
+    pub(crate) fn tiny_llava_mmproj(
         meta: &[(&str, candle_core::quantized::gguf_file::Value)],
         post_ln: bool,
     ) -> tempfile::NamedTempFile {
@@ -2341,6 +2342,59 @@ mod tests {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         gguf_file::write(file.as_file_mut(), &meta_refs, &tensor_refs).unwrap();
         file
+    }
+
+    /// A block's passes on every core are the block candle's ops compute, for
+    /// each activation a file names, two pictures at once and rows that do not
+    /// fill a task.
+    #[test]
+    fn a_block_read_on_every_core_is_the_composed_block() {
+        let (images, patches, hidden, ff, heads) = (2usize, 37usize, 32usize, 72usize, 4usize);
+        let dev = Device::Cpu;
+        let mut seed = 7u32;
+        let mut t = |shape: &[usize], size: f32| {
+            let n: usize = shape.iter().product();
+            let vals: Vec<f32> = (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    (((seed >> 16) % 2000) as f32 / 1000.0 - 1.0) * size
+                })
+                .collect();
+            Tensor::from_vec(vals, shape, &dev).unwrap()
+        };
+        let mut linear =
+            |out: usize, width: usize| Linear::new(t(&[out, width], 0.4), Some(t(&[out], 0.5)));
+        let (qkv, proj) = (linear(3 * hidden, hidden), linear(hidden, hidden));
+        let (fc1, fc2) = (linear(ff, hidden), linear(hidden, ff));
+        let mut norm = || candle_nn::LayerNorm::new(t(&[hidden], 1.5), t(&[hidden], 0.5), 1e-6);
+        let mut block =
+            VisionTransformerBlock::new(norm(), qkv, proj, norm(), fc1, fc2, heads, hidden);
+        let x = t(&[images, patches, hidden], 3.0);
+        for act in [
+            EncoderActivation::GeluTanh,
+            EncoderActivation::GeluQuick,
+            EncoderActivation::Silu,
+        ] {
+            block = block.with_activation(act);
+            let ours = block.forward_on_every_core(&x).unwrap();
+            let ours = ours.expect("the processor's rows are read on every core");
+            let composed = block.forward_composed(&x).unwrap();
+            assert_eq!(ours.dims(), composed.dims());
+            let apart = (&ours - &composed).unwrap().abs().unwrap();
+            let apart: f32 = apart.max_all().unwrap().to_scalar().unwrap();
+            let size: f32 = composed
+                .abs()
+                .unwrap()
+                .max_all()
+                .unwrap()
+                .to_scalar()
+                .unwrap();
+            assert!(apart < size * 2e-6, "{act:?}: {apart} of {size}");
+        }
+        // The form no file names has no kernel here, and is still computed.
+        block = block.with_activation(EncoderActivation::GeluErf);
+        assert!(block.forward_on_every_core(&x).unwrap().is_none());
+        assert_eq!(block.forward(&x).unwrap().dims(), x.dims());
     }
 
     /// LLaVA's file names no activation, no feature layer and no post-norm:

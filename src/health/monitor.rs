@@ -1060,6 +1060,7 @@ impl HealthMonitor {
                     self.cleanup_acquisition_progress();
                     self.cleanup_stale_peer_shard_downloads();
                     self.cleanup_stale_channels();
+                    self.shared_state.let_go_of_idle_picture_readers();
                     self.cleanup_stale_peer_id_map();
                     self.shared_state.forget_round_trips_of_departed_peers();
                     // Holder records of keys that never became peers, gone

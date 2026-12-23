@@ -39,6 +39,8 @@ The full per-field notes are in the evidence file's "SharedState fields" section
 
 Sub-struct placement (use `state.events.*` / `credits.*` / `models.*` / `metrics.*`, never the bare root name): `activity_tx`, `dashboard_tx`, `credit_balance`, `pool_state`, `acquisition_progress`, `node_stats`, `providers_config`.
 
+- `state.pictures` — `Pictures` (#730): image readers in memory and the rows of pictures read; a picture is read here ONLY through `SharedState::read_a_picture` (one load), its rows kept by the ASKING side alone (`keep_rows`: another computer's picture is never kept); `let_go_of_the_idle` each health tick. → `docs/invariants/network.md` § "A picture is read once"
+
 Models (`state.models.*`):
 - `wishlist` / `hf_trending_cache` / `quant_recommendations` — ArcSwap snapshots; refresh via `auto_manage::refresh_wishlist(state)` / `quant::refresh_quant_recommendations(state)`; `hf_trending_cache` is written by `HfWatcher` only.
 - `foreign_wishlist` — peers' wishlist scores, capped (`MAX_FOREIGN_WISHLIST_ENTRIES`), 2h fresh; written only by `apply_wishlist_announcement`.
