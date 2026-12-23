@@ -15839,6 +15839,96 @@ async fn try_register_generate_slot(
     Ok(())
 }
 
+/// What one request got from a step it shared with others ([`step_each`]).
+enum Stepped {
+    Scores(candle_core::Tensor),
+    /// Its reader left while the step ran: the next cancel sweep
+    /// (`apply_cancels`) takes its slot, before another step.
+    Cancelled,
+    /// Its own step failed, for this reason.
+    Failed(String),
+}
+
+/// Run one step for `items` together, and where it fails find out for WHOM: each
+/// request whose caches are where the step began is stepped again by itself, and
+/// only one that fails alone has failed.
+///
+/// A step stopped because its request was cancelled comes back as an error too
+/// (`CANCELLED_MID_FORWARD`), and an error ended every request in the table:
+/// one person leaving (or a computer giving up on a slow reply) ended the
+/// others' replies with a 500 "cancelled by the client", those still reading
+/// their prompts included (a processor shared by several chats, 2026-12-23).
+///
+/// `Err` only where the device is lost (`worker_error_is_fatal`): nothing here
+/// runs again, and the caller ends them all.
+///
+/// Prior art: llama.cpp's server retries a failed decode in smaller batches and
+/// ends a slot only for a batch it cannot make smaller (`update_slots`).
+fn step_each(
+    model: &mut SplitModel,
+    kv_store: &KvCacheStore,
+    items: &[BatchItem<'_>],
+    force_standard_attn: bool,
+) -> Result<Vec<Stepped>, SwarmError> {
+    let run = |model: &mut SplitModel, items: &[BatchItem<'_>]| {
+        let outs = tokio::task::block_in_place(|| {
+            let _g =
+                crate::inference::attn_kernel::ForceStandardAttnGuard::new(force_standard_attn);
+            model.forward_batch(items, kv_store)
+        })?;
+        if outs.len() == items.len() {
+            Ok(outs)
+        } else {
+            Err(SwarmError::Internal(format!(
+                "forward_batch returned {} outputs for {} requests",
+                outs.len(),
+                items.len()
+            )))
+        }
+    };
+    let model_key = model.kv_model_key().to_string();
+    let layers = model.layer_end - model.layer_start;
+    let held =
+        |item: &BatchItem<'_>| kv_store.positions_in_place(&model_key, item.request_id, layers);
+    let held_before: Vec<Option<usize>> = items.iter().map(held).collect();
+    let failure = match run(model, items) {
+        Ok(outs) => return Ok(outs.into_iter().map(Stepped::Scores).collect()),
+        Err(e) => e,
+    };
+    let lost = |e: &SwarmError| crate::inference::worker_ipc::worker_error_is_fatal(&e.to_string());
+    if lost(&failure) {
+        return Err(failure);
+    }
+    let mut stepped = Vec::with_capacity(items.len());
+    for (item, before) in items.iter().zip(held_before) {
+        stepped.push(if kv_store.request_cancelled(item.request_id) {
+            Stepped::Cancelled
+        } else if items.len() == 1 || before.is_none() || held(item) != before {
+            Stepped::Failed(failure.to_string())
+        } else {
+            match run(model, std::slice::from_ref(item)) {
+                Ok(mut alone) => alone
+                    .pop()
+                    .map_or_else(|| Stepped::Failed(failure.to_string()), Stepped::Scores),
+                Err(e) if lost(&e) => return Err(e),
+                Err(e) if crate::inference::split::kv_cache::forward_was_cancelled(&e) => {
+                    Stepped::Cancelled
+                }
+                Err(e) => Stepped::Failed(e.to_string()),
+            }
+        });
+    }
+    if items.len() > 1 {
+        tracing::warn!(
+            batch_size = items.len(),
+            failed = stepped.iter().filter(|s| matches!(s, Stepped::Failed(_))).count(),
+            first_error = %failure,
+            "A step shared by several requests failed; each was stepped again by itself"
+        );
+    }
+    Ok(stepped)
+}
+
 /// One decode tick across every active slot in the table.
 ///
 /// **Phase A — Sarathi-style chunked prefill.** Every `Prefilling` slot
@@ -15882,9 +15972,8 @@ async fn step_decode_pool(
     // index_pos + remaining_after). Steps sharing `(chunk_len, index_pos)`
     // are fused into one `forward_batch` call; singletons fall through to
     // sequential `forward`. Per-slot error containment: tensor build failure
-    // marks THAT slot; a batched-forward failure errors every slot in the
-    // group (strict fall-back would duplicate work and rarely helps in
-    // practice — catastrophic OOM / kernel failures apply to every slot).
+    // marks THAT slot; a batched forward that fails is run again one request
+    // at a time, and errors those that fail alone (`step_each`).
     {
         struct PrefillStep {
             slot_idx: usize,
@@ -16007,35 +16096,25 @@ async fn step_decode_pool(
                             request_id: steps[i].req_id_str.as_str(),
                         })
                         .collect();
-                    let forward_result = tokio::task::block_in_place(|| {
-                        let _g = crate::inference::attn_kernel::ForceStandardAttnGuard::new(
-                            force_standard_attn,
-                        );
-                        model.forward_batch(&items, kv_store)
-                    });
-                    match forward_result {
-                        Ok(outs) if outs.len() == indices.len() => {
+                    match step_each(model, kv_store, &items, force_standard_attn) {
+                        Ok(outs) => {
                             tracing::debug!(
                                 batch_size = indices.len(),
                                 chunk_tokens = chunk_len,
                                 index_pos = pos,
                                 "DIAG: BatchGenerate prefill chunk fused"
                             );
-                            for (j, &i) in indices.iter().enumerate() {
-                                logits_per_step[i] = Some(outs[j].clone());
-                            }
-                        }
-                        Ok(outs) => {
-                            let err = format!(
-                                "forward_batch returned {} outputs for {} prefill chunks",
-                                outs.len(),
-                                indices.len()
-                            );
-                            for &i in &indices {
-                                let slot_idx = steps[i].slot_idx;
-                                let request_id = steps[i].request_id;
-                                tracing::warn!(%request_id, %err, "DIAG: BatchGenerate fused prefill output mismatch — slot errored");
-                                active[slot_idx].finish_error(err.clone());
+                            for (&i, stepped) in indices.iter().zip(outs) {
+                                match stepped {
+                                    Stepped::Scores(logits) => logits_per_step[i] = Some(logits),
+                                    Stepped::Cancelled => {}
+                                    Stepped::Failed(e) => {
+                                        let request_id = steps[i].request_id;
+                                        tracing::warn!(%request_id, error = %e, "DIAG: BatchGenerate prefill chunk forward failed — slot errored");
+                                        active[steps[i].slot_idx]
+                                            .finish_error(format!("prefill forward: {e}"));
+                                    }
+                                }
                             }
                         }
                         Err(e) => {
@@ -16319,27 +16398,25 @@ async fn step_decode_pool(
         })
         .collect();
 
-    let outputs: Vec<candle_core::Tensor> = tokio::task::block_in_place(|| {
-        let _g = crate::inference::attn_kernel::ForceStandardAttnGuard::new(force_standard_attn);
-        model.forward_batch(&items, kv_store)
-    })?;
+    let outputs = step_each(model, kv_store, &items, force_standard_attn)?;
 
-    if outputs.len() != still_active_indices.len() {
-        return Err(SwarmError::Internal(format!(
-            "forward_batch returned {} outputs for {} active slots",
-            outputs.len(),
-            still_active_indices.len()
-        )));
-    }
-
-    for (j, &i) in still_active_indices.iter().enumerate() {
+    for (&i, stepped) in still_active_indices.iter().zip(outputs) {
         let slot = &mut active[i];
+        let logits = match stepped {
+            Stepped::Scores(logits) => logits,
+            Stepped::Cancelled => continue,
+            Stepped::Failed(e) => {
+                tracing::warn!(request_id = %slot.request_id, error = %e, "DIAG: BatchGenerate decode forward failed — slot errored");
+                slot.finish_error(format!("BatchGenerate decode failed: {e}"));
+                continue;
+            }
+        };
         // Pass slot.generated_ids so frequency_penalty / presence_penalty
         // see the completion-so-far for THIS slot (each batch slot has
         // its own decoded history).
         let (next_tok, next_logprob) =
             match crate::inference::tensor_util::sample_token_with_logprob_history(
-                &outputs[j],
+                &logits,
                 &slot.sampling,
                 &slot.generated_ids,
                 slot.held.as_mut(),
@@ -20002,6 +20079,64 @@ mod local_speculation_tests {
             spec.rounds,
             spec.accepted
         );
+    }
+
+    /// `rows` positions of made-up hidden states, `width` wide.
+    fn hidden_rows(rows: usize, width: usize) -> candle_core::Tensor {
+        let values: Vec<f32> = (0..rows * width).map(|i| (i % 7) as f32 * 0.1).collect();
+        candle_core::Tensor::from_vec(values, (1, rows, width), &candle_core::Device::Cpu).unwrap()
+    }
+
+    /// #722: a reply whose reader left mid-step is that reply's end alone. The
+    /// step came back as an error and ended every request in the table: on
+    /// 2026-12-23 a computer gave up on a slow reply, and another person's,
+    /// still reading its prompt, ended in a 500 "cancelled by the client".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_step_stopped_for_the_reader_who_left_is_no_failure() {
+        let mut model = crate::inference::split::tests::plain_test_model(2, 64);
+        let kv = crate::inference::split::KvCacheStore::new(std::time::Duration::from_secs(600));
+        kv.set_cancel_oracle(Box::new(|id: &str| id == "left"));
+        let input = hidden_rows(1, 64);
+        let item = |request_id| BatchItem {
+            input: &input,
+            index_pos: 0,
+            request_id,
+        };
+        let stepped = step_each(&mut model, &kv, &[item("left")], false).unwrap();
+        assert!(matches!(stepped[..], [Stepped::Cancelled]));
+        // Control: the same step for a reader who stayed.
+        let stepped = step_each(&mut model, &kv, &[item("stayed")], false).unwrap();
+        assert!(matches!(stepped[..], [Stepped::Scores(_)]));
+    }
+
+    /// #722: a shared step that fails is one request's failure where the others
+    /// can still be stepped — with the scores they get alone, from caches the
+    /// failed step left where it began.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shared_step_that_fails_ends_only_the_request_it_fails_for() {
+        let mut model = crate::inference::split::tests::plain_test_model(2, 64);
+        let kv = crate::inference::split::KvCacheStore::new(std::time::Duration::from_secs(600));
+        let prompt = hidden_rows(4, 64);
+        for request in ["whole", "broken", "alone"] {
+            model.forward(&prompt, 0, &kv, request).unwrap();
+        }
+        let (good, bad) = (hidden_rows(1, 64), hidden_rows(1, 32));
+        let item = |input, request_id| BatchItem {
+            input,
+            index_pos: 4,
+            request_id,
+        };
+        let both = [item(&good, "whole"), item(&bad, "broken")];
+        let together = tokio::task::block_in_place(|| model.forward_batch(&both, &kv));
+        assert!(together.is_err(), "precondition: the shared step fails");
+
+        let stepped = step_each(&mut model, &kv, &both, false).unwrap();
+        let [Stepped::Scores(got), Stepped::Failed(_)] = &stepped[..] else {
+            panic!("only the broken one fails");
+        };
+        let alone = model.forward(&good, 4, &kv, "alone").unwrap();
+        let values = |t: &candle_core::Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+        assert_eq!(values(got), values(&alone));
     }
 
     fn guessed_reply_reading(

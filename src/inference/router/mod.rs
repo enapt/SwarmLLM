@@ -1795,6 +1795,18 @@ impl InferenceRouter {
                     "DIAG: the reply's machine failed mid-stream — continuing it on a fresh route \
                      from what the reader has received"
                 );
+                // Kept as a refusal is above: where nobody else can go on with
+                // the reply, its reader hears why it stopped. They were told
+                // "the peer that held that piece has gone" of a computer still
+                // there, too busy to answer within a minute (#722).
+                if first_refusal.is_none()
+                    && output.as_ref().is_err_and(|e| {
+                        a_refusal_the_caller_should_hear(e, trace.snapshot().remote_segments() > 0)
+                    })
+                {
+                    offered_when_refused = shared_state.planned_past_offered_memory(request.id);
+                    first_refusal = output.err();
+                }
                 let mut continued = request.clone();
                 continued.sampling_params.max_tokens = request
                     .sampling_params

@@ -7102,6 +7102,29 @@ From the rules file (moved 2026-11-29):
 **And when its short steps STALL (2026-11-21, #146 (4))** — the probe read 7-8 ms through 0.45-5 s stalls (gotcha #1151). `pace::Step::begin`'s **`CardStep` is REQUIRED** at every forward entry point: only an OUTERMOST step of ≤ `SHORT_STEP_ROWS` (64) rows on a model wholly on the card is judged (`cuda_pool::note_card_step`), by the time its thread was BLOCKED (wall − `CLOCK_THREAD_CPUTIME_ID`: a kernel compile keeps the thread busy, the stall sleeps in the driver; off Linux nothing is judged) ≥ `CARD_STEP_STALL` (0.5 s). The worker sends its longest once per drain (`WorkerMsg::CardStepStalled`, gated `DAEMON_READS_CARD_STALL`); the owner is told (`card_stalled_restart_windows`) once `STALLED_PROCESSES_TO_TELL` (2) processes stalled within 6 h, on the same 12 h cadence. A new entry point states its `CardStep`; a step that waits on other computers is `NotJudged`. End to end on a healthy card: `SWARMLLM_CARD_STALL_MS=0`.
 
 
+## A shared step that fails ends only the request it fails for (2026-12-24, FUTURE_WORK #722)
+
+**What it replaced.** `step_decode_pool` ran the batch's forward with `?`, and its caller ended EVERY slot of the table on
+an error: those in the step, those still reading their prompts, those already finished. A step stopped because its reader had
+left is an error too (`CANCELLED_MID_FORWARD`, § "A prompt pass asks between layers whether its request was cancelled"), and
+a lone decoding slot goes through `SplitModel::forward`, which asks. So one person closing a chat ended every other reply that
+computer was preparing, as a 500 "BatchGenerate decode failed: … cancelled by the client before the forward pass finished".
+
+**Seen** 2026-12-23 17:01Z on a volunteer's processor (v0.3.358) shared by several requests from this node: one had written
+nothing for 60 s, this node gave up on it and cancelled it, and 12 s later another, still reading its prompt and cancelled by
+nobody, came back with that error.
+
+**The rule.** `model_worker::step_each` runs the step (a decode step or fused prompt chunks) and says per request what came of
+it: scores, cancelled (its slot goes at the next `apply_cancels`, before another step), or failed. A step that fails for several is
+run again one request at a time, for each request whose caches are where the step began
+(`KvCacheStore::positions_in_place`, before and after); only one that fails alone has failed. `Err` is kept for a lost device
+(`worker_error_is_fatal`), where nothing can run again and the caller still ends them all. Tests
+`a_step_stopped_for_the_reader_who_left_is_no_failure`, `a_shared_step_that_fails_ends_only_the_request_it_fails_for`.
+
+**Prior art.** llama.cpp's server retries a failed `llama_decode` in smaller batches and ends a slot only where the batch
+cannot be made smaller (`server-context.cpp`, `update_slots`); vLLM processes aborts between engine steps, never as a step's
+failure.
+
 ## A lone decode stream is never held for a batch (2026-09-29)
 
 **What it replaced.** `process_pool::batch_scheduler_loop` — which every decode forward a node

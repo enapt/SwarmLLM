@@ -3818,6 +3818,25 @@ mod salvage_tests {
         );
     }
 
+    /// #722: a whole reply another computer writes is kept as it arrives too. A
+    /// peer that went silent 272 tokens in left a caller who was not streaming
+    /// with a bare error.
+    #[tokio::test]
+    async fn a_hand_off_that_fails_part_way_hands_back_what_arrived() {
+        let state = crate::inference::pipeline::tests::make_test_state();
+        let exec = executor(state.clone());
+        exec.partial_reply.note_prompt_tokens(9);
+        for (token, text) in [(5, "Half "), (6, "an answer")] {
+            exec.partial_reply.note_written_elsewhere(token, text);
+        }
+        let silent = SwarmError::PeerUnresponsive("no token for a minute".into());
+        let out = exec.keeping_the_partial(Err(silent), None).await;
+        assert!(matches!(out, Err(SwarmError::PeerUnresponsive(_))));
+        let salvaged = state.take_salvaged_reply(exec.request.id).expect("kept");
+        assert_eq!(salvaged.content, "Half an answer");
+        assert_eq!((salvaged.prompt_tokens, salvaged.completion_tokens), (9, 2));
+    }
+
     /// The default distributed path reaches the window and FINISHES.
     ///
     /// All five alternative coordinators funnel through here, and none of them

@@ -133,7 +133,7 @@ In `handle_forward` only the FIRST piece of a `prompt_span` is admitted, for the
 
 ## A fan-out to every worker is bounded, and the two waits mean different things
 
-**`ModelProcessPool::notify_every_worker` is the one fire-and-forget fan-out** (`cancel_request`, `release_request_kv`), awaited inline from the dispatch loop (#74). The writer LOCK timing out stands down at `debug!`; the SEND timing out marks the worker `dead`.
+**`ModelProcessPool::notify_every_worker` is the one fire-and-forget fan-out** (`cancel_request`, `release_request_kv`) (#74). A writer LOCK timeout stands down; a SEND timeout marks the worker `dead`.
 
 → `docs/invariants/memory.md` § "`ModelProcessPool::notify_every_worker` — a fan-out to every worker is bounded"
 
@@ -199,13 +199,13 @@ Prune's soft-unload narrows only the largest idle model, by its own charge, only
 
 ## A hot computer's own work is slowed, never refused (#440 step 4)
 
-**`inference::pace::Step`** is the one place a worker's work is paced, opened at the top of each forward entry point; only the OUTERMOST on a thread pauses. A new entry point opens a `Step`; a timer judging a step reads `pace::Stopwatch::worked()`. Never fewer threads.
+**`inference::pace::Step`** is the one place a worker's work is paced, opened at the top of each forward entry point; only the OUTERMOST on a thread pauses; a timer judging a step reads `pace::Stopwatch::worked()`. Never fewer threads.
 
 → `docs/invariants/memory.md` § "A hot computer's own work is slowed, never refused"
 
 ## Machine memory is read in one place, under the cgroup's limit
 
-**`daemon::machine_memory::machine_memory()`** is the only reading of how much memory this process may use. Guard: `machine_memory_is_read_in_one_place`.
+**`daemon::machine_memory::machine_memory()`** is the only reading of the memory this process may use. Guard: `machine_memory_is_read_in_one_place`.
 
 → `docs/invariants/memory.md` § "Machine memory is read in one place, and a container's limit counts"
 
@@ -219,7 +219,7 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 
 ## The owner's saved prompts outlive their worker, on disk (#605)
 
-**`split::saved_prompts::DiskTier`** on `PrefixCache`: `save_prompt_opening` (`model_id` REQUIRED) notes the OWNER's saves, written at a 30 s pause, read by `restore_saved_prompt`, only where `InferenceConfig::writes_saved_prompts_to_disk`. A/B `SWARMLLM_SAVED_PROMPTS=0`.
+**`split::saved_prompts::DiskTier`**: `save_prompt_opening` notes the OWNER's saves, written at a 30 s pause, read by `restore_saved_prompt`, only where `InferenceConfig::writes_saved_prompts_to_disk`. A/B `SWARMLLM_SAVED_PROMPTS=0`.
 
 → `docs/invariants/memory.md` § "The owner's saved prompts outlive their worker, on disk"
 
@@ -243,9 +243,9 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 
 ## A lone decode stream is never held for a batch
 
-**`process_pool::collection_target`** waits for a batch only when ANOTHER request is decoding on the same model (`ActiveStreams`).
+**`process_pool::collection_target`** waits for a batch only when ANOTHER request is decoding on the same model (`ActiveStreams`). A failed or cancelled shared step ends only its own request: `model_worker::step_each` (#722).
 
-→ `docs/invariants/memory.md` § "A lone decode stream is never held for a batch"
+→ `docs/invariants/memory.md` § "A lone decode stream is never held for a batch", § "A shared step that fails…"
 
 ## The download pass fetches only what prune would keep
 

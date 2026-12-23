@@ -1272,6 +1272,15 @@ impl PartialReply {
         shown
     }
 
+    /// The next token of a reply another computer writes, with the text it sent
+    /// for it: what a hand-off that fails part-way hands back (#722). Its
+    /// stops, its carry and its end are that computer's.
+    fn note_written_elsewhere(&self, token: u32, text: &str) {
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        state.ids.push(token);
+        state.text.push_str(text);
+    }
+
     /// The stop the reply ended at, if one did — what a coordinator's finish
     /// event names (`emit_finish`), so a surface drops the stop's leading
     /// pieces it held back (#542) and Anthropic's reports `stop_sequence`.

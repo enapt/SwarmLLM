@@ -3369,6 +3369,13 @@ penalty, the trust update and the error broadcast in `execute_request` all fire
 exactly as before, and nothing here can make a lost peer look healthy. The only
 thing that changes is what the caller is handed at the very end.
 
+**A whole reply another computer writes is kept as well (2026-12-24, #722).** `try_remote_generate_fastpath` was wrapped in
+`keeping_the_partial` and never recorded a token, so the default hand-off lost everything when its peer went silent. It
+records each piece as it arrives (`PartialReply::note_written_elsewhere`). And a STREAMED reply whose machine went silent
+part-way, with nobody else to go on with it, is reported as that: the continuation's own "no reachable node holds layers
+0-1 … the peer that held that piece has gone" was told of a computer still connected (the rule of #430 (c), which only the
+re-plan before the first word kept).
+
 **It is the last resort, never the first.** A retry that produces a COMPLETE
 answer beats a truncated one, so `may_salvage` only records; the taking happens
 after `should_retry_after` has had its turn. Reversing that order would trade a

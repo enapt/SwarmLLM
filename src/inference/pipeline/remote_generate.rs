@@ -1332,6 +1332,10 @@ impl PipelineExecutor {
             HandOff::DelegatedSplit => MeasuredRead::Unknown,
         };
         let first_token_budget = first_token_timeout(prompt_tokens_est, load, measured_read);
+        if let Some(ids) = prompt_ids.as_deref() {
+            // For the usage of a reply handed back part-way.
+            self.partial_reply.note_prompt_tokens(ids.len() as u32);
+        }
         // May this wait time the peer's prompt (#430, `whole_prompt_floor`)? A
         // whole model, a prompt counted by the model's own tokenizer, a peer
         // that need not load first, and none of the prompt believed held there
@@ -2029,6 +2033,8 @@ impl PipelineExecutor {
                 }
                 self.hand_off_emitted += 1;
                 content.push_str(&t.text);
+                self.partial_reply
+                    .note_written_elsewhere(t.token_id, &t.text);
                 if let Some(ref tx) = token_tx {
                     if tx
                         .send(StreamingTokenEvent {
@@ -2282,12 +2288,15 @@ impl PipelineExecutor {
             crate::inference::ReplyEnded::Otherwise,
         );
 
-        crate::inference::report_short_reply(
-            &request_id,
-            completion_tokens,
-            self.request.sampling_params.max_tokens,
-            matched_stop_seq.as_deref(),
-        );
+        // One its reader stopped is short for that reason, not the prompt's.
+        if !self.request.is_cancelled() {
+            crate::inference::report_short_reply(
+                &request_id,
+                completion_tokens,
+                self.request.sampling_params.max_tokens,
+                matched_stop_seq.as_deref(),
+            );
+        }
         Ok(Some(InferenceOutput {
             request_id,
             content,
