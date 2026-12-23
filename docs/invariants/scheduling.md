@@ -6345,7 +6345,10 @@ only as far as the sample's tolerance asks; BBR's app-limited samples, above.
 for a long one; a slow computer's short prompt still does. Tests
 `a_cards_wake_up_is_not_charged_for_every_token`,
 `a_slow_computers_short_prompt_still_prices_a_long_one`,
-`a_rate_follows_a_computer_that_changed`.
+`a_rate_follows_a_computer_that_changed`. Confirmed on the real link the same evening
+(`~/swarmllm-gate/n1223eve/long_*.out`, the 14B over this laptop and Australia, six questions of
+~60 tokens and then ~1,950): the prompt was priced at 10.0 and 7.5 s before, 1.9 and 2.3 after,
+and its pass took 2.6-2.9 s in all four.
 
 **Per token, never per byte (2026-11-12).** The figure was ms per (layer ×
 activation byte) of the forward's RESULT, priced at a nominal 16,384 bytes a
@@ -7001,9 +7004,10 @@ PROJECTION, unmeasured: this boot barred two processes on one card. **Owed befor
 that carries it: a card head with its drafter on the card, against the stream, at 160 and 400
 tokens; if trees do not win there, the default goes off.** ⚠ Correction (the same day,
 6057274f said otherwise): a card head's drafter is on the card only where the target's layers
-leave the card room — a CARD plan is never cut to make it some
-(`max_hostable_layers_beside_guest` returns `None` under `planning_on_card`, #275 (4)) — so with a
-large model filling the head's card it runs on the processor, and that reply takes the stream.
+leave the card room. That day a CARD plan was never cut to make it some, so a large model filling
+the head's card sent the drafter to the processor and its reply took the stream. Since 2026-10-22
+it is cut (#275 (4), § "A split leaves room for the model that guesses for it"); what is left is a
+segment ALREADY loaded, which keeps its layers until its next cold load.
 
 **A missed seed is regrown only as deep as pays, and trees are the default only over a long
 link (2026-10-21, #134 (a)).** The schedule model (`examples/tree_schedule_sim.py`, Sequoia's
@@ -7146,6 +7150,47 @@ From the rules file (moved 2026-11-29):
 
 - **`pipeline::tree_check_possible` is the one answer to "may this check carry a tree"** — every peer segment advertises `features::DRAFT_TREES` (bit 29, in `ALL`) and the tail walks; asked before growing one and by `forward_verify_through_segments` before sending one.
 - **On only where every segment AND the drafter run whole on a card AND the farthest peer segment is a measured `TREES_LEAST_ROUND_TRIP_MS` (300) or more away — `FLOW_LEAST_ROUND_TRIP_MS` (110, #411) where the tree would FLOW from the far end**; a tree drawn HERE keeps 300 (`dsd_tree::FlowDraws`, `dsd_tree::least_round_trip_ms`; the loop asks `flow_possible` BEFORE the line) via `pipeline::every_segment_runs_on_a_card` + the drafter's worker + `pipeline::farthest_segment_round_trip_ms` (least measured, never smoothed; unknown is not far) → `dsd_tree::trees_wanted`; this node by **`ModelProcessPool::runs_whole_on_the_card_for_a_plan`** (its LIVE worker, for the plan's RANGES — a slice of a card/processor split clear of its processor run counts, `worker_runs_ranges_on_the_card`, #508; with none yet, the plan's layers here within the planner's card bound — a recurrent target asks before anything loads, 2026-11-23; `EngineDrafter::read_up_to_the_last` reads the prompt first, #3 (j1); A/B `SWARMLLM_DRAFTER_READ_FIRST=0`), a peer by `NodeCapability::models_run_on_card`; `examples/tree_schedule_sim.py`.
+
+## A reply never waits for its drafter (2026-12-23, #704)
+
+**What it replaced.** The drafter's prompt read runs beside the target's prompt pass (`engine_drafter::read_ahead`), and
+the reply waited for it to end before its first token went out. A drafter on the processor reads slower than cards on
+two computers do. Qwen3-14B over this laptop and Australia (parts 0-8 and 9-15, pinned, so the 1.7B drafter had no room
+on the card): the target's pass over ~1,950 tokens took 2.6-2.9 s, the drafter's read of the same prompt ~12 s (~163
+tokens a second), and the first word came after 11.4-16.4 s in seven of seven asks (`~/swarmllm-gate/n1223eve/long_*.out`,
+`late704.out`). On a node's first split since a start the drafter's load was waited for as well.
+
+**The rule.** The first token goes out the moment the prompt pass answers.
+`PipelineExecutor::write_on_while_the_drafter_reads` then writes the reply on, one token a round with nothing guessed,
+until the read has ended or the reply is over. On a cold start the read begins there, once the target's own segments are
+loaded (the drafter is a guest). Only then is the reply's shape chosen, from where the drafter really runs, and the flow,
+the stream or the rounds go on from the last token written.
+
+**What a change must keep.**
+- `EngineDrafter::prompt_read` comes before the written tokens are pushed: pushed first, they would be called read.
+- The checks that hand a reply to another loop (`Ok(None)`: a prompt of another length) stay ahead of the first token, or
+  it would be sent twice. llama.cpp's own drafter prefills under its lock before the first token for that reason.
+- A reply over before its drafter joined tells the read to stop (`ReadAhead`'s drop), records no yield, remembers no
+  verdict on guessing, and never aborts a load part-way (gotcha #459).
+- The rounds written beside the read are left out of the split's yield (`rounds_beside_the_read`): a cold drafter's load
+  would price this split's next replies as if each round were worth less.
+
+**Measured** (`late704.out`, the same split, the build before and after, a fresh start each, ~2,000-token prompts):
+first word 13.8, 16.4 and 16.2 s before, 2.8, 3.0 and 2.9 after, 67-83 tokens written before the drafter joined; the whole
+160-token reply 46-49 s before and 29-34 after, of which some is the hour: short questions, where the change writes one
+round at most, took 28-31 s before and 23-24 after. With the drafter on the card it was ready before the prompt pass in five
+of five warm asks (first word 3.3-3.4 s before, 3.2-3.5 after), and the first ask since a start wrote 10 tokens while it loaded
+and then flowed as a tree. A recurrent target does the same: Qwen3.5-9B from a fresh start wrote 16 tokens while its 2B
+drafter loaded, then flowed with 100 guesses kept.
+
+A/B inside one binary: `SWARMLLM_WRITE_BESIDE_DRAFTER_READ=0` stands still until the read has ended (the first token goes
+out either way). Log line: `docs/DIAGNOSTICS.md` § "A drafter that joins late". Tests
+`a_reply_is_written_on_while_its_drafter_reads_the_prompt`, `a_reply_that_ends_first_does_not_wait_for_the_read`,
+`the_first_token_goes_out_before_anything_waits_for_the_drafter`.
+
+**Prior art.** None found where a drafter joins a reply late. llama.cpp's server has its draft context read each batch
+before the target samples; vllm-metal #482, SGLang PR 46784 and exo PR 2576 (first token 0.79 s to 5.73 with a drafter)
+pay the read in line and make it smaller. Taken from them: a read in chunks that can be stopped.
 
 ## A tree that flows (2026-10-22, #134 (b))
 

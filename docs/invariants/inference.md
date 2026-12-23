@@ -13418,6 +13418,9 @@ splits, ~35 ms where the asker's card was awake, over a second where the asker h
 network. Prior art: none found that wakes a card on a request's way in; the known answers are a keep-alive probe or a
 dummy request (arXiv 2605.23918, "The Model Parking Tax"; NVIDIA's forum, "First batch after idle"). **What a change must
 keep**: typing costs no load and no message to another computer; a card at work is not told.
+Confirmed on the live node the same evening (`~/swarmllm-gate/n1223eve/type699.out`, Qwen3-1.7B whole here, 12 s after the
+last question, 8 a cell, median ms to the first word): 60 tokens 215 cold, 27 after typing; 1,000 tokens 378 and 201, no
+overlap in either; the clock at the ask 210 MHz and 330, the card's draw 14.4 W and 17.5.
 
 From the rules file (moved 2026-11-29):
 

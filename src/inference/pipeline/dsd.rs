@@ -147,7 +147,7 @@ fn eligible(exec: &PipelineExecutor) -> bool {
 }
 
 /// Whether the drafter reads the prompt before the reply's shape is chosen
-/// on a start with no read-ahead (`EngineDrafter::read_up_to_the_last`).
+/// on a start with no read-ahead before the prompt pass (one starts after it).
 /// `SWARMLLM_DRAFTER_READ_FIRST=0` leaves it to the first round, as before,
 /// for an A/B inside one binary. Read once.
 fn drafter_reads_before_the_shape_is_chosen() -> bool {
@@ -155,7 +155,119 @@ fn drafter_reads_before_the_shape_is_chosen() -> bool {
     *ON.get_or_init(|| std::env::var("SWARMLLM_DRAFTER_READ_FIRST").as_deref() != Ok("0"))
 }
 
+/// Whether a reply writes on, a token a round, while its drafter still reads
+/// the prompt (`PipelineExecutor::write_on_while_the_drafter_reads`, #704).
+/// `SWARMLLM_WRITE_BESIDE_DRAFTER_READ=0` stands still until it has, for an A/B
+/// inside one binary; the first token goes out at once either way. Read once.
+fn writes_beside_the_drafters_read() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_WRITE_BESIDE_DRAFTER_READ").as_deref() != Ok("0"))
+}
+
 impl PipelineExecutor {
+    /// Write the reply on, one token a round and no guesses, until its drafter
+    /// has read the prompt or the reply is over. Answers the rounds it wrote.
+    ///
+    /// **A drafter is there to make a reply faster, so the reply never waits
+    /// for one** (#704). It reads the prompt beside the target's own pass, and
+    /// a drafter on the processor reads slower than cards on two computers do:
+    /// Qwen3-1.7B took 12 s over 1,970 tokens (~163 a second) where the 14B it
+    /// guesses for took 2.6-2.9 s across Thailand and Australia. The reply's
+    /// first word, known by then, waited for it: 11.4 s instead of ~2.9
+    /// (2026-12-23, `~/swarmllm-gate/n1223eve/long_*.out`).
+    ///
+    /// A plain round is the rounds' own step with nothing guessed, so nothing
+    /// is left to cut back: the stream, the flow or the rounds go on from the
+    /// token this ends at, and the drafter reads what was written meanwhile
+    /// with its next call. Its time teaches `CheckCost` nothing: the drafter
+    /// is at work on this computer beside it.
+    ///
+    /// Prior art: none found that lets a drafter join late. llama.cpp's server
+    /// has its draft context read each batch before the target samples
+    /// (`server-context.cpp`, `decode`); vllm-metal #482, SGLang PR 46784 and
+    /// exo PR 2576 pay the read in line and make it smaller.
+    pub(super) async fn write_on_while_the_drafter_reads(
+        &mut self,
+        read: &super::engine_drafter::ReadAhead,
+        prompt_len: usize,
+        io: &super::dsd_stream::StreamIo<'_>,
+        generated: &mut Vec<u32>,
+        finish_reason: &mut String,
+    ) -> Result<u32, SwarmError> {
+        let mut rounds = 0u32;
+        while finish_reason.is_empty() {
+            // Before the read is asked: a reply at its length is over whether
+            // or not the drafter is ready, and starts no flow with no room.
+            if generated.len() as u32 >= io.max_tokens {
+                *finish_reason = "length".to_string();
+                break;
+            }
+            if read.is_finished() {
+                break;
+            }
+            if self.request.is_cancelled() {
+                *finish_reason = "stop".to_string();
+                break;
+            }
+            let last = *generated
+                .last()
+                .expect("a reply holds its first token before any round");
+            // Where `last` is written: every cache holds the prompt and the
+            // reply up to it.
+            let at = prompt_len + generated.len() - 1;
+            let reply = super::forward_verify_through_segments(
+                &self.shared_state,
+                &self.network_tx,
+                self.request.id,
+                at as u32,
+                &self.assignment.segments,
+                &[last],
+                None,
+                Some(super::TailWalk {
+                    drafts: &[],
+                    sampling: &self.request.sampling_params,
+                    generated,
+                    coupling: io.noise.map(|n| n.seed()),
+                    parents: &[],
+                }),
+                super::worker_requester(&self.request),
+                self.verify_may_chain(),
+                &mut self.chaining_disabled,
+                None,
+            )
+            .await?;
+            let (_, next, _) = reply.accept(
+                &[],
+                &self.request.sampling_params,
+                generated,
+                io.noise.as_ref().map(|n| (n, at as u64 + 1)),
+            )?;
+            rounds += 1;
+            self.rounds_beside_the_read += 1;
+            let mut emitted = super::round_tokens_for_reply(
+                &[],
+                next,
+                io.eos,
+                (io.max_tokens as usize).saturating_sub(generated.len()),
+            );
+            super::emit_streaming_batch(
+                &self.partial_reply,
+                io.token_tx,
+                io.decoder,
+                &mut emitted,
+                io.eos,
+                io.stops,
+                generated,
+                finish_reason,
+            )
+            .await;
+            if finish_reason.is_empty() && io.eos.contains(&next) {
+                *finish_reason = "stop".to_string();
+            }
+        }
+        Ok(rounds)
+    }
+
     /// Try the distributed multi-segment DSD path. Returns `Ok(None)` if any
     /// runtime precondition fails; caller falls back to standard
     /// `execute_distributed`.
@@ -374,7 +486,7 @@ impl PipelineExecutor {
         // segments are about to be loaded into. Loaded first, it would push
         // them onto the processor; waiting, it takes what they leave. It then
         // reads the prompt once the target's prompt pass has loaded them,
-        // before the reply asks where it runs (`read_up_to_the_last`, below).
+        // before the reply asks where it runs, which it writes on beside (below).
         let target_segments_loaded = {
             let me = self.shared_state.identity.node_id();
             let pool = &self.shared_state.model_process_pool;
@@ -420,9 +532,9 @@ impl PipelineExecutor {
         let (prompt_token_count, eos_tokens, decoder) = self.extract_model_cache(&prompt, 0).await;
         let eos_set: std::collections::HashSet<u32> = eos_tokens.into_iter().collect();
 
-        // Phase 2: the drafter reads the prompt. llama.cpp re-acquires its lock
-        // for the rest of the request and prefills now; our engine's drafter
-        // reads it with its first round, together with the first reply token.
+        // Phase 2: the drafter. llama.cpp re-acquires its lock for the rest of
+        // the request and prefills now; our engine's may still be reading the
+        // prompt, and the reply does not wait for it (below).
         let (mut drafter, prompt_tokens) = match engine {
             Some((spec, ids)) => {
                 if ids.len() != prompt_token_count {
@@ -436,33 +548,13 @@ impl PipelineExecutor {
                     );
                     return Ok(None);
                 }
-                let mut e = EngineDrafter::new(
+                let e = EngineDrafter::new(
                     spec,
                     draft_key,
                     ids.clone(),
                     super::engine_drafter::release_of(self.shared_state.clone(), draft_key),
                     super::worker_requester(&self.request),
                 );
-                if let Some(h) = read_ahead {
-                    // On failure the first round reads the prompt instead; a
-                    // drafter that cannot read at all is caught there, with
-                    // the fallback.
-                    match h.finish().await {
-                        None => {}
-                        Some(Ok(Ok(_))) => e.prompt_read(),
-                        Some(Ok(Err(err))) => tracing::debug!(
-                            %request_id,
-                            error = %err,
-                            "DSD: the drafter's read-ahead failed — the first round reads the prompt"
-                        ),
-                        Some(Err(err)) => tracing::debug!(
-                            %request_id,
-                            error = %err,
-                            "DSD: the drafter's read-ahead task ended — the first round reads the prompt"
-                        ),
-                    }
-                }
-                e.push(&[first_token]);
                 (Drafter::Engine(e), ids)
             }
             None => {
@@ -487,7 +579,7 @@ impl PipelineExecutor {
 
         // From the first token on: the reply's pace, kept for a recurrent
         // run's choice between the flow and the loop (`dsd_flow::note_recurrent_pace`).
-        let decode_started = std::time::Instant::now();
+        let mut decode_started = std::time::Instant::now();
         let mut generated: Vec<u32> = vec![first_token];
         let mut current_pos = prompt_token_count;
         let mut last_token = first_token;
@@ -549,6 +641,110 @@ impl PipelineExecutor {
             finish_reason = "stop".to_string();
         }
 
+        // The reply writes on while the drafter reads the prompt (#704): the
+        // first token is out, and a drafter on the processor may need seconds
+        // more. On a cold start no read-ahead ran (above) and one starts now,
+        // the target's segments loaded.
+        //
+        // Only then is the shape chosen: where the drafter runs is read from
+        // its LIVE worker, so the answer is a fact, never "not on the card"
+        // for a drafter about to load there. Asked before any read, each
+        // start's first split ran `drafter_on_card=false` and streamed where
+        // its tree would have flowed (2026-10-23 `flowmech`; 2026-11-13 the
+        // real link, #3 (j1)). A/B `SWARMLLM_DRAFTER_READ_FIRST=0`.
+        let seen_beside_the_read = self.exposure_of_a_check().seen;
+        if let Drafter::Engine(e) = &mut drafter {
+            let mut reading = read_ahead;
+            if finish_reason.is_empty() {
+                if reading.is_none() && drafter_reads_before_the_shape_is_chosen() {
+                    reading = Some(e.read_ahead(
+                        self.shared_state.clone(),
+                        &self.request.sampling_params,
+                        self.request.cancel.clone(),
+                    ));
+                }
+                if let Some(read) = reading
+                    .as_ref()
+                    .filter(|_| writes_beside_the_drafters_read())
+                {
+                    let rounds = self
+                        .write_on_while_the_drafter_reads(
+                            read,
+                            prompt_token_count,
+                            &super::dsd_stream::StreamIo {
+                                token_tx: &token_tx,
+                                decoder: &decoder,
+                                eos: &eos_set,
+                                stops: &stops,
+                                noise,
+                                max_tokens,
+                            },
+                            &mut generated,
+                            &mut finish_reason,
+                        )
+                        .await?;
+                    if rounds > 0 {
+                        tracing::info!(
+                            %request_id,
+                            drafter = %drafter_name,
+                            prompt_tokens = prompt_token_count,
+                            rounds,
+                            wrote_ms = decode_started.elapsed().as_millis() as u64,
+                            drafter_ready = read.is_finished(),
+                            "DIAG: the reply wrote on while its drafter read the prompt"
+                        );
+                    }
+                }
+            }
+            // A reply that is over leaves the read: dropped, it is told to stop.
+            if finish_reason.is_empty() {
+                if let Some(read) = reading {
+                    // On failure the next call reads the prompt instead; a
+                    // drafter that cannot read at all is caught there.
+                    match read.finish().await {
+                        None => {}
+                        Some(Ok(Ok(_))) => e.prompt_read(),
+                        Some(Ok(Err(err))) => tracing::debug!(
+                            %request_id,
+                            error = %err,
+                            "DSD: the drafter's read-ahead failed — its next call reads the prompt"
+                        ),
+                        Some(Err(err)) => tracing::debug!(
+                            %request_id,
+                            error = %err,
+                            "DSD: the drafter's read-ahead task ended — its next call reads the prompt"
+                        ),
+                    }
+                }
+            }
+            // After `prompt_read`: the read held none of the reply.
+            e.push(&generated);
+            // What was written meanwhile, and the prompt where its read failed.
+            if finish_reason.is_empty() && drafter_reads_before_the_shape_is_chosen() {
+                if let Err(err) = e
+                    .read_up_to_the_last(
+                        &self.shared_state,
+                        &self.request.sampling_params,
+                        self.request.cancel.clone(),
+                    )
+                    .await
+                {
+                    tracing::debug!(
+                        %request_id,
+                        error = %err,
+                        "DSD: the drafter could not read the prompt — the first round reads it"
+                    );
+                }
+            }
+            last_token = *generated.last().expect("the prompt pass's token");
+            current_pos = prompt_token_count + generated.len() - 1;
+            expected_kv_len = current_pos as u32;
+            // The guessing's pace is counted from here, not the plain rounds'.
+            decode_started = std::time::Instant::now();
+        }
+        let paced_from = generated.len();
+        // A reply over by now was guessed for by nobody.
+        let drafter_joined = finish_reason.is_empty();
         // Trees of guesses (#134, `dsd_tree`): where every segment reads one
         // and the tail walks it, each round checks a tree from our own drafter
         // instead of a chain — the longest run along whichever branch the
@@ -566,33 +762,6 @@ impl PipelineExecutor {
                     .reads_draft_trees()
             })
         };
-        // Where the drafter runs is read from its LIVE worker. On a cold start
-        // no read-ahead ran (above), so the worker does not exist yet: read the
-        // prompt now — the first round would have, at the same cost, and the
-        // first token is already out — so the answer is a fact, never "not on
-        // the card" for a drafter about to load there. A read-ahead leaves
-        // nothing to read; one that failed is tried once more. Asked before
-        // any read, each start's first split ran `drafter_on_card=false` and
-        // streamed where its tree would have flowed (2026-10-23 `flowmech`;
-        // 2026-11-13 the real link, #3 (j1)). A/B `SWARMLLM_DRAFTER_READ_FIRST=0`.
-        if let Drafter::Engine(e) = &mut drafter {
-            if finish_reason.is_empty() && drafter_reads_before_the_shape_is_chosen() {
-                if let Err(err) = e
-                    .read_up_to_the_last(
-                        &self.shared_state,
-                        &self.request.sampling_params,
-                        self.request.cancel.clone(),
-                    )
-                    .await
-                {
-                    tracing::debug!(
-                        %request_id,
-                        error = %err,
-                        "DSD: the drafter could not read the prompt — the first round reads it"
-                    );
-                }
-            }
-        }
         let drafter_on_card = matches!(&drafter, Drafter::Engine(e)
             if self.shared_state.model_process_pool.runs_whole_on_the_card(e.model_id()));
         let farthest_round_trip_ms =
@@ -886,8 +1055,15 @@ impl PipelineExecutor {
             .models
             .owner_replies
             .for_the_owner(&self.request);
-        let rounds_from = generated.len();
         let seen_at_start = self.exposure_of_a_check().seen;
+        // With what was written beside the drafter's read (#704), where no
+        // stream or flow came between and the same peers saw it.
+        let rounds_from = if generated.len() == paced_from && seen_beside_the_read == seen_at_start
+        {
+            1
+        } else {
+            generated.len()
+        };
         let mut peers_changed = false;
         let mut earlier_rounds = 0u32;
 
@@ -1428,22 +1604,27 @@ impl PipelineExecutor {
             super::dsd_flow::note_recurrent_pace(
                 super::dsd_flow::run_key(self),
                 super::dsd_flow::RecurrentGuessing::Flow,
-                generated.len().saturating_sub(1),
+                generated.len().saturating_sub(paced_from),
                 decode_started.elapsed(),
                 std::time::Instant::now(),
             );
         }
-        crate::inference::dsd_controller::remember(
-            learned_key,
-            crate::inference::dsd_controller::Learned {
-                acceptance: acceptance.clone(),
-                check: check.clone(),
-                draft_ms_each: draft_cost.median(),
-                far_pace,
-                gamma: gamma_now,
-                at: std::time::Instant::now(),
-            },
-        );
+        // A reply that ended before its drafter joined taught nothing, and a
+        // verdict kept again as new would hold guessing off for another
+        // `REPROBE_AFTER` untried.
+        if drafter_joined {
+            crate::inference::dsd_controller::remember(
+                learned_key,
+                crate::inference::dsd_controller::Learned {
+                    acceptance: acceptance.clone(),
+                    check: check.clone(),
+                    draft_ms_each: draft_cost.median(),
+                    far_pace,
+                    gamma: gamma_now,
+                    at: std::time::Instant::now(),
+                },
+            );
+        }
         tracing::info!(
             %request_id,
             segments = self.assignment.segments.len(),

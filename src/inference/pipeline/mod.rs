@@ -2166,6 +2166,11 @@ pub struct PipelineExecutor {
     /// each attempt starts. The arm [`Self::note_split_rounds`] records under
     /// (`split_rounds::SplitGuesser`, gotcha #1323).
     pub(super) drafter_guessed: bool,
+    /// Rounds this attempt's reply was written in, a token each, while its
+    /// drafter still read the prompt (`write_on_while_the_drafter_reads`,
+    /// #704), cleared as each attempt starts. They say how long that read took,
+    /// not what guessing yields: [`Self::note_split_rounds`] leaves them out.
+    pub(super) rounds_beside_the_read: u32,
     /// While a split's prompt pass keeps the prompt between turns
     /// (`split_prompt_cache`, FUTURE_WORK #10): what every segment's forward of
     /// that pass carries. Set and cleared around the pass by
@@ -2219,6 +2224,7 @@ impl PipelineExecutor {
             hand_off_emitted: 0,
             led_elsewhere: false,
             drafter_guessed: false,
+            rounds_beside_the_read: 0,
             prompt_cache_hint: None,
             kept_prompt_ids: None,
             reply_ids: None,
@@ -2432,6 +2438,7 @@ impl PipelineExecutor {
         }
         let started = std::time::Instant::now();
         self.drafter_guessed = false;
+        self.rounds_beside_the_read = 0;
         // This node's use of every peer's worker the attempt runs on, in
         // flight until it ends (#484): the planner reads a peer's room past
         // its capability by it (`SharedState::own_use_of_peer_worker`).
@@ -2498,7 +2505,11 @@ impl PipelineExecutor {
         let Some(after) = self.shared_state.decode_rounds_of(self.request.id) else {
             return;
         };
-        let rounds = after.saturating_sub(rounds_before);
+        // Without the rounds written before the drafter joined (#704): a cold
+        // drafter's load would price this split's next replies as if each
+        // round were worth less. A reply over before it joined records nothing.
+        let beside = self.rounds_beside_the_read;
+        let rounds = after.saturating_sub(rounds_before).saturating_sub(beside);
         if rounds == 0
             || self.assignment.segments.len() < 2
             || !request_may_guess_ahead(&self.shared_state, &self.request)
@@ -2540,7 +2551,7 @@ impl PipelineExecutor {
             // The kind the plan was priced for (#469): the same scoring of
             // the same request.
             reply_kind(&self.request),
-            out.completion_tokens,
+            out.completion_tokens.saturating_sub(beside),
             rounds.saturating_add(1),
             SplitHead::kept_apart(),
         );
@@ -5110,6 +5121,16 @@ mod tests {
             finish(&executor_for(make_test_request(&state), split()), 9, 30);
         }
         assert_eq!(per_round(Far), Some(3.0));
+        // #704: 20 more rounds of a token each, written while the drafter was
+        // still reading the prompt, leave that figure where it was — and a
+        // reply that ended before the drafter joined says nothing of guessing.
+        for _ in 0..crate::daemon::state::recent_by_model::BEFORE_TRUSTED {
+            let mut waited = executor_for(make_test_request(&state), split());
+            waited.rounds_beside_the_read = 20;
+            finish(&waited, 20 + 9, 20 + 30);
+            finish(&waited, 20, 21);
+        }
+        assert_eq!(per_round(Far), Some(3.0));
         // Recorded by its tail (#3 (j5)): this split's last layers ran on a peer.
         assert_eq!(per_round(Here), None);
         // One that ends here is counted apart.
@@ -5220,6 +5241,173 @@ mod tests {
             .await
             .expect("task joined")
             .expect("verify round must succeed");
+    }
+
+    /// A reply of `max_tokens` whose first token (7) is out, written on by
+    /// `write_on_while_the_drafter_reads` beside a read that ends once the far
+    /// computer has been asked `reads_for` rounds (`None`: never). The far
+    /// computer draws 100, 101, … and end-of-turn at round `eos_at`.
+    ///
+    /// Answers the rounds, the reply, why it ended, each forward's
+    /// `(position, token, cut)`, and whether the read was told to stop.
+    #[allow(clippy::type_complexity)]
+    async fn write_on(
+        max_tokens: u32,
+        reads_for: Option<usize>,
+        eos_at: Option<usize>,
+    ) -> (u32, Vec<u32>, String, Vec<(u32, i64, Option<u32>)>, bool) {
+        const PROMPT: usize = 40;
+        const EOS: u32 = 2;
+        let state = make_test_state();
+        let far = NodeId([0xD4; 32]);
+        state.peer_id_map.insert(far.clone(), vec![0xD4]);
+        let (tx, mut rx) = mpsc::channel::<NetworkCommand>(8);
+        let mut request = make_test_request(&state);
+        request.sampling_params.temperature = 0.0;
+        let request_id = request.id;
+        let assignment = PipelineAssignment {
+            request_id,
+            segments: vec![remote_segment(&far, (0, 32))],
+            standbys: vec![],
+            tp_groups: vec![],
+            supports_speculative: true,
+        };
+        let mut executor = PipelineExecutor::new(state.clone(), tx, request, assignment);
+
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        let mut go = Some(go);
+        if reads_for == Some(0) {
+            go.take().unwrap().send(()).unwrap();
+        }
+        let handle = tokio::spawn(async move {
+            // Dropped unsent, the read never ends: a drafter still at work.
+            if wait.await.is_err() {
+                std::future::pending::<()>().await;
+            }
+            Ok(Vec::new())
+        });
+        while reads_for == Some(0) && !handle.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let read =
+            engine_drafter::ReadAhead::new(handle, stop.clone(), Box::new(|| Box::pin(async {})));
+
+        let peer = tokio::spawn({
+            let state = state.clone();
+            async move {
+                let mut asked = Vec::new();
+                while let Some(cmd) = rx.recv().await {
+                    let NetworkCommand::SendTensor { forward, .. } = cmd else {
+                        panic!("only forwards leave here");
+                    };
+                    let token = i64::from_le_bytes(forward.activations[..8].try_into().unwrap());
+                    assert_eq!(forward.activations.len(), 8, "one token, no guesses");
+                    asked.push((forward.index_pos, token, forward.truncate_kv_to));
+                    if Some(asked.len()) == reads_for {
+                        go.take().unwrap().send(()).unwrap();
+                        // The read's own task runs before this round is answered.
+                        for _ in 0..20 {
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                    let draws = if Some(asked.len()) == eos_at {
+                        EOS as usize
+                    } else {
+                        99 + asked.len()
+                    };
+                    let mut row = vec![0.0f32; 256];
+                    row[draws] = 9.0;
+                    let mut reply = LayerResult::error(request_id, "unused");
+                    reply.finish_reason = None;
+                    reply.spec_logits = vec![row];
+                    assert!(state.resolve_pending_layer_result(Some(&far), reply));
+                }
+                asked
+            }
+        });
+
+        let mut generated = vec![7u32];
+        let mut finish_reason = String::new();
+        let decoder = super::prompt::decoder_tests::byte_fallback_decoder();
+        let rounds = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            executor.write_on_while_the_drafter_reads(
+                &read,
+                PROMPT,
+                &dsd_stream::StreamIo {
+                    token_tx: &None,
+                    decoder: &decoder,
+                    eos: &std::collections::HashSet::from([EOS]),
+                    stops: &[],
+                    noise: None,
+                    max_tokens,
+                },
+                &mut generated,
+                &mut finish_reason,
+            ),
+        )
+        .await
+        .expect("a reply never waits for its drafter")
+        .expect("every round was answered");
+        drop(read);
+        drop(executor);
+        let asked = peer.await.unwrap();
+        let told = stop.load(std::sync::atomic::Ordering::SeqCst);
+        (rounds, generated, finish_reason, asked, told)
+    }
+
+    /// #704: a drafter on the processor read a 1,970-token prompt for 12 s
+    /// while the reply, its first word known after 2.9, stood still. It is
+    /// written on instead, a token a round, from where the prompt pass left
+    /// every cache and with nothing to cut back, until the read is done.
+    #[tokio::test]
+    async fn a_reply_is_written_on_while_its_drafter_reads_the_prompt() {
+        let (rounds, reply, why, asked, _) = write_on(100, Some(3), None).await;
+        assert_eq!(rounds, 3);
+        assert_eq!(reply, vec![7, 100, 101, 102]);
+        assert_eq!(why, "", "the guesses take the reply from here");
+        assert_eq!(
+            asked,
+            vec![(40, 7, None), (41, 100, None), (42, 101, None)],
+            "each round reads the last token, one place further"
+        );
+        // A drafter that was done first — on a card, nearly always — costs the
+        // reply no round.
+        let (rounds, reply, _, asked, _) = write_on(100, Some(0), None).await;
+        assert_eq!((rounds, reply.len(), asked.len()), (0, 1, 0));
+    }
+
+    /// #704: a reply that is over before its drafter has read the prompt ends
+    /// there — at its length or its end of turn — and the read is told to stop.
+    #[tokio::test]
+    async fn a_reply_that_ends_first_does_not_wait_for_the_read() {
+        let (rounds, reply, why, _, told_to_stop) = write_on(3, None, None).await;
+        assert_eq!((rounds, reply), (2, vec![7, 100, 101]));
+        assert_eq!(why, "length");
+        assert!(told_to_stop);
+        // The read done in the very round that spends the length: still over.
+        let (_, reply, why, _, _) = write_on(3, Some(2), None).await;
+        assert_eq!((reply.len(), why.as_str()), (3, "length"));
+        let (rounds, _, why, _, told_to_stop) = write_on(100, None, Some(2)).await;
+        assert_eq!((rounds, why.as_str()), (2, "stop"));
+        assert!(told_to_stop);
+    }
+
+    /// #704: nothing in the reply's path waits for the drafter before the first
+    /// token is out, and the read is marked done before the reply is pushed.
+    #[test]
+    fn the_first_token_goes_out_before_anything_waits_for_the_drafter() {
+        let dsd = include_str!("dsd.rs");
+        let at = |what: &str| {
+            assert_eq!(dsd.matches(what).count(), 1, "{what}");
+            dsd.find(what).unwrap()
+        };
+        let out = at("super::emit_first_streaming_token(");
+        let waits = at("read.finish().await");
+        assert!(out < waits && out < at(".read_up_to_the_last("));
+        assert!(waits < at("e.prompt_read()"));
+        assert!(at("e.prompt_read()") < at("e.push(&generated);"));
     }
 
     /// A single-token verify must teach the scheduler what that peer cost.

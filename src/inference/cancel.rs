@@ -105,6 +105,32 @@ pub(crate) fn bail_if_cancelled(cancel: Option<&Arc<AtomicBool>>) -> Result<(), 
     }
 }
 
+/// Await `fut`, which watches `stop` itself, and set `stop` once `cancel` reads
+/// true: two reasons to end one call whose callee takes one flag. `fut` is
+/// never dropped here — it may be loading a model ([`bail_if_cancelled`]).
+pub(crate) async fn stopped_by_either<T, F>(
+    fut: F,
+    cancel: Option<&Arc<AtomicBool>>,
+    stop: &AtomicBool,
+) -> T
+where
+    F: Future<Output = T>,
+{
+    let pass_it_on = async {
+        if let Some(cancel) = cancel {
+            while !cancel.load(Ordering::Acquire) {
+                tokio::time::sleep(CANCEL_POLL).await;
+            }
+            stop.store(true, Ordering::Release);
+        }
+        std::future::pending::<std::convert::Infallible>().await
+    };
+    tokio::select! {
+        answer = fut => answer,
+        never = pass_it_on => match never {},
+    }
+}
+
 /// Await `fut`, but stop — dropping it — the moment `cancel` reads true.
 ///
 /// With no flag this is `fut.await`, exactly as before. With one, the flag is
@@ -168,6 +194,40 @@ mod tests {
             "must notice within a few polls, took {:?}",
             started.elapsed()
         );
+    }
+
+    /// #704: a call with two reasons to stop hears either through its one flag,
+    /// and is always left to end itself — it may be loading a model.
+    #[tokio::test]
+    async fn a_call_with_two_reasons_to_stop_hears_either_and_ends_itself() {
+        for client_left in [true, false] {
+            let (cancel, stop) = (flag(false), flag(false));
+            let raised = if client_left { &cancel } else { &stop }.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                raised.store(true, Ordering::Release);
+            });
+            let told = stop.clone();
+            let call = async move {
+                while !told.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                "ended itself"
+            };
+            let ended = tokio::time::timeout(
+                Duration::from_secs(3),
+                stopped_by_either(call, Some(&cancel), &stop),
+            );
+            assert_eq!(ended.await.expect("told to stop"), "ended itself");
+        }
+        // A call nobody stops answers, with a cancel to watch or none.
+        let stop = flag(false);
+        assert_eq!(stopped_by_either(async { 7 }, None, &stop).await, 7);
+        assert_eq!(
+            stopped_by_either(async { 7 }, Some(&flag(false)), &stop).await,
+            7
+        );
+        assert!(!stop.load(Ordering::Acquire));
     }
 
     /// A cancel that landed BEFORE the wait costs nothing: the future is never

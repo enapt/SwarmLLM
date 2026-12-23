@@ -31,6 +31,12 @@ Plan with the bound cut to leave the drafter room (**`PipelineScheduler::candida
 
 → `docs/invariants/scheduling.md` § "A split leaves room for the model that guesses for it"
 
+## A reply never waits for its drafter (#704)
+
+**`PipelineExecutor::write_on_while_the_drafter_reads`**.
+
+→ `docs/invariants/scheduling.md` § "A reply never waits for its drafter"
+
 ## A layer is priced as the model it belongs to (#250)
 
 **`NodeCandidate::prior_ms_per_layer`** is the one prior from a stated speed; a measured figure is kept per (peer, model) (`peer_speed::ModelSpeed`); a peer's own timing is a floor, never a discount.
@@ -41,13 +47,13 @@ Plan with the bound cut to leave the drafter room (**`PipelineScheduler::candida
 
 **`remote_generate::eligible` is the single answer to "does the hand-off take this plan"**; the n-gram loop stands aside for every plan it accepts.
 
-→ `docs/invariants/scheduling.md` § "A whole model on one peer is handed over, never driven token by token (2026-09-27)"
+→ `docs/invariants/scheduling.md` § "A whole model on one peer is handed over, never driven token by token"
 
 ## A node is ranked on warm work only — including this node
 
 Rank on `PeerSpeed::ranking_ms_per_layer` only, ours too; hold a prompt's price to **`ModelSpeed::prompt_rate`**, a range per token, no pass that loaded (`layers_were_loaded`); a hop's own report (`SharedState::note_hop_report`) never enters the ranking.
 
-→ `docs/invariants/scheduling.md` § "A node is ranked on warm work only — including this node (2026-09-27)", § "A prompt is priced from warm forwards that carried enough to measure a rate", § "This node's whole run is priced from what it delivered"
+→ `docs/invariants/scheduling.md` § "A node is ranked on warm work only — including this node", § "A prompt is priced from warm forwards that carried enough to measure a rate", § "This node's whole run is priced from what it delivered"
 
 ## Room for more layers is not room for the layers already held
 
@@ -71,7 +77,7 @@ Never count layers at the file's average: **`process_pool::RangeWeights::excess_
 
 **`scheduler::cached_prefix::plan_prompt`** prices a prompt warm; both routers read `NodeCandidate::prompt_tokens_held`. Use `NodeCapability::models_run_on_card`, never `gpu.is_some()`.
 
-→ `docs/invariants/scheduling.md` § "A warm prompt is priced warm (2026-09-26)"
+→ `docs/invariants/scheduling.md` § "A warm prompt is priced warm"
 
 ## The hand-off gate proposes; the priced search decides
 
@@ -165,7 +171,7 @@ Price a peer's whole-model vertex with no delegated figure by **`NodeCandidate::
 
 ## A forward the peer could not OPEN goes to it again, once the link is re-keyed
 
-**`pipeline::local::wait_for_result` takes a REQUIRED `ResendOnRefusal`**; a chained forward passes `Never`, no second resend.
+**`pipeline::local::wait_for_result` takes a REQUIRED `ResendOnRefusal`**; a chained forward passes `Never`.
 
 → `docs/invariants/scheduling.md` § "A forward the peer could not open goes to it again, once the link is re-keyed"
 
@@ -185,7 +191,7 @@ Price a peer's whole-model vertex with no delegated figure by **`NodeCandidate::
 
 E.g. `engine_drafter::draft_key` (#749).
 
-→ `docs/invariants/scheduling.md` § "State that belongs to an attempt is keyed by the attempt, never by the request id (2026-09-28)"
+→ `docs/invariants/scheduling.md` § "State that belongs to an attempt is keyed by the attempt, never by the request id"
 
 ## Speculation that does not pay steps aside — γ = 0 is an answer
 
@@ -279,13 +285,13 @@ Ask `scheduler::standby_covers` (the one predicate behind `segments_without_stan
 
 ## Inference Router Queue
 
-**Every `active_count.fetch_sub(1)` on completion MUST also `queue_notify.notify_one()`**; a path that skips it stalls the queue (gotcha #85).
+**Every `active_count.fetch_sub(1)` on completion MUST also `queue_notify.notify_one()`**; a path that skips it stalls the queue.
 
 → `docs/invariants/scheduling.md` § "Inference Router Queue"
 
 ## Scheduler Liveness Oracle
 
-`gather_candidates` filters on `connected_node_ids`, not `peer_registry`; tests inserting into `peer_registry` MUST also insert into `connected_node_ids` (gotcha #86).
+`gather_candidates` filters on `connected_node_ids`, not `peer_registry`; tests inserting into `peer_registry` MUST also insert into `connected_node_ids`.
 
 → `docs/invariants/scheduling.md` § "Scheduler Liveness Oracle"
 
@@ -323,13 +329,13 @@ One place per decision (`.claude/rules/architecture.md` § "One invariant, N pat
 
 **`daemon::state::peer_outliers`**: two failures in a row (fed only by `record_peer_delivery`) eject a peer per model for a while; refusals are not failures.
 
-→ `docs/invariants/scheduling.md` § "A peer that fails a model on every request is left out of its plans for a while (2026-10-02)"
+→ `docs/invariants/scheduling.md` § "A peer that fails a model on every request is left out of its plans for a while"
 
 ## A split none of which is ours is LED by its head
 
 **`remote_generate::delegation_eligible` is the single answer**; local work uses `pipeline::worker_requester`, never a hardcoded `Requester::Owner`. A head's decline is a fact about the head (`SharedState::peer_may_lead`).
 
-→ `docs/invariants/scheduling.md` § "A split none of which is ours is LED by its head, never driven from here (2026-10-02)"
+→ `docs/invariants/scheduling.md` § "A split none of which is ours is LED by its head, never driven from here"
 
 A requester guesses only where **`SharedState::head_takes_requester_guesses`** says so — the head advertises `features::REQUESTER_GUESSES` (bit 28, not in `ALL`) and its last reply of this model did not begin without ids (`declined_guesses`, A/B `SWARMLLM_GUESS_DECLINES=0`); a carried `swarm_route` needs `features::CARRIED_ROUTE` (bit 30); `remote_generate::features_a_head_needs` is the one answer.
 
@@ -349,7 +355,7 @@ A block drafter's tree needs `features::BLOCK_TREES` (bit 46) of every peer.
 
 **`pipeline::dsd_flow::flow_possible`** is the one answer to "may this reply's tree flow" (every peer advertises `features::DRAFT_TREE_FLOW`, bit 31). A far computer's own time: only `dsd_flow::believed_served_ms`. A recurrent target guesses only in a flow (`dsd_flow::flows_with_the_walk`); a flow of one that FAILED holds its run (`dsd_flow::run_key`) off the flow for 10 min (`note_recurrent_flow_failed`, read by `why_a_recurrent_flow_may_not_start`; A/B `SWARMLLM_FAILED_FLOW_HOLD=0`, #529). A refusal for ROOM halves the run's live rows first (`dsd_flow::note_flow_refused_for_room`, read off `error::refused_room_to_continue`; the hold only at `LIVE_LEAST`). A/B `SWARMLLM_FLOW_ROOM_CUT=0`, #530. A recurrent run keeps whichever of the flow and the n-gram loop WROTE faster on it (`dsd_flow::note_recurrent_pace` from both paths, `the_loop_takes_this_reply` asked LAST); a losing flow is re-tried after `flow_retried_after`; A/B `SWARMLLM_FLOW_BY_PACE=0`.
 
-→ `docs/invariants/scheduling.md` § "A tree that flows" (On the REAL link: the knob sweep and the drafter table)
+→ `docs/invariants/scheduling.md` § "A tree that flows"
 
 ## A flowing split is cut where its flows balanced (#504)
 
@@ -367,6 +373,6 @@ A block drafter's tree needs `features::BLOCK_TREES` (bit 46) of every peer.
 
 **`parallax::chain_is_led_by_its_head` is the single answer to "is this chain priced as led by its head"**; `chain_cost_terms` prices the same way.
 
-**A led chain is credited only the yield such chains were TIMED at here** (2026-11-29, #492): `NodeCandidate::led_passes` (← `SplitRounds::led_tokens_per_round`, measured only, no prior) for its compute and `led_hop_ms`; the asker times each delegated split's decode on ITS clock against `parallax::led_pass_ms` (`remote_generate::note_a_led_split`), never the head's report.
+**A led chain is credited only the yield such chains were TIMED at here** (#492): `NodeCandidate::led_passes` (← `SplitRounds::led_tokens_per_round`, measured only, no prior) for its compute and `led_hop_ms`; the asker times each delegated split's decode on ITS clock against `parallax::led_pass_ms` (`remote_generate::note_a_led_split`), never the head's report.
 
 → `docs/invariants/scheduling.md` § "A chain its head will lead is priced as its head leading it"

@@ -1341,14 +1341,18 @@ pub(super) fn read_ahead(
     };
     let release = release_of(state.clone(), key);
     let target = spec.guesses_for.clone();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let told = stop.clone();
     ReadAhead::new(
         tokio::spawn(async move {
-            state
+            let read = state
                 .model_process_pool
-                .draft(d, &target, cancel)
+                .draft(d, &target, Some(told.clone()));
+            crate::inference::cancel::stopped_by_either(read, cancel.as_ref(), &told)
                 .await
                 .map(|drafted| drafted.tokens)
         }),
+        stop,
         release,
     )
 }
@@ -1378,7 +1382,10 @@ pub(super) fn release_of(state: std::sync::Arc<SharedState>, key: uuid::Uuid) ->
 }
 
 /// What a dropped [`ReadAhead`] runs once its call has finished.
-type Release = Box<dyn FnOnce() -> futures::future::BoxFuture<'static, ()> + Send>;
+///
+/// `Sync` too: a reply asks its [`ReadAhead`] whether it is done between rounds
+/// it awaits, so the borrow crosses them.
+type Release = Box<dyn FnOnce() -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
 
 /// A [`read_ahead`] in flight, owned by the attempt that started it.
 ///
@@ -1387,27 +1394,41 @@ type Release = Box<dyn FnOnce() -> futures::future::BoxFuture<'static, ()> + Sen
 /// failing, a fallback to another loop — it is dropped, and a dropped
 /// `JoinHandle` detaches its task (gotcha #146): the call runs on and leaves a
 /// cache on the drafter's worker that nothing else will release. So dropping
-/// this lets the call finish — not an abort, which part-way through the
-/// drafter's load would abandon a spawning worker (gotcha #459) — and then
-/// releases that cache, under the attempt's own key ([`draft_key`]). A type
-/// whose `Drop` runs, not a statement after an `.await` (gotcha #593).
+/// this tells the call to stop (`stop`: a reply can end before a drafter on the
+/// processor has read a long prompt, #704), lets it end — not an abort, which
+/// part-way through the drafter's load would abandon a spawning worker (gotcha
+/// #459) — and then releases that cache, under the attempt's own key
+/// ([`draft_key`]). A type whose `Drop` runs, not a statement after an `.await`
+/// (gotcha #593).
 pub(super) struct ReadAhead {
     handle: Option<tokio::task::JoinHandle<Result<Vec<u32>, SwarmError>>>,
+    /// Read by the call itself (`ModelProcessPool::draft`): set, it ends
+    /// between two chunks of the prompt, or before it starts.
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     release: Option<Release>,
 }
 
 impl ReadAhead {
-    fn new(
+    pub(super) fn new(
         handle: tokio::task::JoinHandle<Result<Vec<u32>, SwarmError>>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
         release: Release,
     ) -> Self {
         Self {
             handle: Some(handle),
+            stop,
             release: Some(release),
         }
     }
 
+    /// Has the call ended, so that [`Self::finish`] would not wait?
+    pub(super) fn is_finished(&self) -> bool {
+        self.handle.as_ref().is_none_or(|h| h.is_finished())
+    }
+
     /// Wait for the read-ahead: `None` only if it has already been taken.
+    /// A reply asks [`Self::is_finished`] first and writes on until it is
+    /// (`PipelineExecutor::write_on_while_the_drafter_reads`, #704).
     pub(super) async fn finish(
         mut self,
     ) -> Option<Result<Result<Vec<u32>, SwarmError>, tokio::task::JoinError>> {
@@ -1423,6 +1444,7 @@ impl Drop for ReadAhead {
         let (Some(h), Some(release)) = (self.handle.take(), self.release.take()) else {
             return;
         };
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move {
                 let _ = h.await;
@@ -1558,9 +1580,31 @@ impl EngineDrafter {
         self.seq.extend_from_slice(tokens);
     }
 
+    /// [`read_ahead`] for this attempt's drafter, started once its reply has
+    /// begun: on a cold start the target's own segments load first. Before any
+    /// [`Self::push`], while the sequence is the prompt alone.
+    pub(super) fn read_ahead(
+        &self,
+        state: std::sync::Arc<SharedState>,
+        sampling: &SamplingParams,
+        cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> ReadAhead {
+        let prompt = self.seq.clone();
+        read_ahead(
+            state,
+            &self.spec,
+            self.key,
+            prompt,
+            sampling,
+            cancel,
+            self.requester,
+        )
+    }
+
     /// The drafter's worker has read the whole prompt ([`read_ahead`]): its
     /// cache holds every token of `seq` so far, and the first round reads only
-    /// what follows.
+    /// what follows. Said BEFORE the reply's tokens are pushed: the read held
+    /// none of them, however many were written beside it (#704).
     pub(super) fn prompt_read(&mut self) {
         self.valid = self.seq.len();
     }
@@ -1575,9 +1619,9 @@ impl EngineDrafter {
     }
 
     /// Read NOW, with no guesses, every token before the last that the
-    /// drafter's worker does not hold — on a cold start the prompt, which no
-    /// [`read_ahead`] read (`dsd` starts one only once the target's own
-    /// segments are loaded, as the drafter is a guest). The worker is then
+    /// drafter's worker does not hold: what the reply wrote while its
+    /// [`read_ahead`] ran (#704), and the prompt where that failed. The worker
+    /// is then
     /// live, so where it runs is a FACT the reply's shape is chosen from
     /// (`ModelProcessPool::runs_whole_on_the_card` → `drafter_on_card`), and
     /// the first round reads only the last token, as after a read-ahead. The
@@ -1594,6 +1638,7 @@ impl EngineDrafter {
         let Some((keep, append)) = self.unread_before_the_last() else {
             return Ok(());
         };
+        self.has_rows_for(&append)?;
         let read_to = keep as usize + append.len();
         let d = IpcDraft {
             request_id: self.key,
@@ -1730,7 +1775,13 @@ impl EngineDrafter {
                 "drafting with nothing new to read — the sequence was not advanced".into(),
             ));
         }
-        if self.seq[self.valid..].iter().any(|&t| t >= self.spec.reads) {
+        self.has_rows_for(&self.seq[self.valid..])
+    }
+
+    /// Refuses `tokens` where the drafter's vocabulary lacks one: asked before
+    /// every read of what the TARGET wrote, whose table may be longer.
+    fn has_rows_for(&self, tokens: &[u32]) -> Result<(), SwarmError> {
+        if tokens.iter().any(|&t| t >= self.spec.reads) {
             return Err(SwarmError::Inference(
                 "the reply holds a token the drafter's vocabulary has no row for".into(),
             ));
@@ -3008,6 +3059,22 @@ mod tests {
         assert_eq!(ahead.unread_before_the_last(), None);
         assert_eq!(drafter(&[]).unread_before_the_last(), None);
     }
+
+    /// #704: a reply written on beside the read leaves the drafter exactly the
+    /// tokens written meanwhile, all but the last — and marking the read AFTER
+    /// they were pushed would have called them read, so its next guesses would
+    /// follow a reply it never saw.
+    #[test]
+    fn what_was_written_beside_the_read_is_what_the_drafter_reads_next() {
+        let mut d = drafter(&[1, 2, 3, 4]);
+        d.prompt_read();
+        d.push(&[9, 8, 7]);
+        assert_eq!(d.unread_before_the_last(), Some((4, vec![9, 8])));
+        // And only what its vocabulary has a row for: the target's may be longer.
+        assert!(d.has_rows_for(&[9, 8]).is_ok());
+        assert!(d.has_rows_for(&[9, d.spec.reads]).is_err());
+    }
+
     fn flagged_release(flag: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Release {
         Box::new(move || {
             Box::pin(async move { flag.store(true, std::sync::atomic::Ordering::SeqCst) })
@@ -3025,6 +3092,7 @@ mod tests {
         use std::sync::Arc;
         let released = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
         let (go, wait) = tokio::sync::oneshot::channel::<()>();
         let done = finished.clone();
         let ra = ReadAhead::new(
@@ -3033,9 +3101,15 @@ mod tests {
                 done.store(true, SeqCst);
                 Ok(Vec::new())
             }),
+            stop.clone(),
             flagged_release(released.clone()),
         );
+        assert!(!stop.load(SeqCst));
         drop(ra);
+        assert!(
+            stop.load(SeqCst),
+            "a read nobody waits for is told to stop (#704)"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert!(
             !released.load(SeqCst),
@@ -3063,6 +3137,7 @@ mod tests {
         let released = std::sync::Arc::new(AtomicBool::new(false));
         let ra = ReadAhead::new(
             tokio::spawn(async { Ok(vec![7]) }),
+            Default::default(),
             flagged_release(released.clone()),
         );
         assert!(matches!(ra.finish().await, Some(Ok(Ok(ref t))) if t == &vec![7]));

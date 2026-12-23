@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #704**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #706**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -77,8 +77,7 @@ entry closes on a confirming read; a closed one (#644, #647, #652) is reopened o
 5. **#577** — the 70B's first plan leaves a slice loaded that every later plan needs: field check of (a), then (b).
 6. **#642** — far split rounds queued behind part uploads (v0.3.357: uploads yield to a reply): a quiet hour read
    clean on 12-22 (no round's link over 259 ms); a bad hour is left.
-7. **#492 (1)** — a head whose slice fills its card gets drafter room.
-8. **#427** — re-read the tier table on the next release; fix by the tier a fix makes usable (27-35B, then the 70B).
+7. **#427** — re-read the tier table on the next release; fix by the tier a fix makes usable (27-35B, then the 70B).
 
 **2. Agents' long conversations** (OpenClaw, Claude Code: 6-40K-token turns, served mostly by processors): #639's
 split room plan (its saves copy only what is new since 12-21), #609 processor attention at depth, #606's ARM residual, #10, #337.
@@ -502,23 +501,19 @@ frame, then add a receipt ACK or a per-frame read deadline mirroring request-res
 
 ### Routing and placement
 
-#### #699 — A short prompt's fixed cost is charged again for every token of a long one
-`P2` · routing · **PARTIAL** (built, live measurement owed) — 2026-12-23 · history: `~/swarmllm-gate/n1223day/` (`prompt699.out`, `wake/probe.out`) · related: #698, #287, #522
+#### #705 — A split's guessing model reads the whole conversation again at every turn
+`P2` · routing · **OPEN** — 2026-12-23 · related: #704, #10, #541
 
-**Found:** The fixed part is an idle card's wake-up, once a request: 60 tokens took 40 ms to the first word after a 2 s
-pause and 227 after 8 s, 1,000 tokens 300 and 436 (one model whole here). In a split the drafter reads the same prompt
-beside it: a median 167 ms and 740 at the 90th percentile, against 19 on a card still awake.
+**Found:** Each turn is a new attempt under a new key (`engine_drafter::draft_key`), so the drafter starts from nothing while
+the split's own segments resume the prompt (#10). On the processor it reads ~163 tokens a second, so a 4,000-token
+conversation is written without guesses for ~25 s of every reply.
 
-**Built:** A timed prompt now bounds a computer's rate instead of naming it (`PromptRate`: at most the whole time, at least
-that time less what a visit may cost), and the price is the device prior held inside that range. The wake-up itself is
-taken before the prompt: typing in the chat box wakes the card of the model being asked (`…/expect-prompt`), and a split's
-room question wakes the card it asks.
+**Next:** The drafter's worker keeps what it read in its saved prompts and takes it back at the next turn, a read that was
+told to stop included. In memory only, named to no other computer.
 
-**Next:** On a card build: a 60-token question 12 s after the last, asked cold and after typing (`n1223day/type699.py`); and
-a long prompt's `predicted_terms` after a run of short ones.
-
-**Keep:** A computer that has read only short prompts still needs a price for long ones. A question that arrives with no
-typing before it (an API caller) still pays the wake-up: its first forward follows 10-30 ms later, too soon to help.
+**Keep:** Prior art: exo PR 2576 (first token 0.79 s to 5.73 with a drafter, fixed by keeping its cache between turns);
+llama.cpp's server cuts its draft context to the prompt's common prefix; ours beside a whole model,
+`SiblingDrafter::start_a_reply` (#541 (g)). A recurrent drafter is taken back whole or not at all (#228).
 
 #### #703 — A full computer trades parts of its runs one at a time, and every run ends up broken
 `P1` · placement · **PARTIAL** (built, field check owed) — 2026-12-23 · history: `~/swarmllm-gate/n1223day/` (`live_before.log`, `plans.txt`) · related: #534, #620, #637, #669, #682
@@ -2891,9 +2886,11 @@ tok/s median on a 150 ms netns rig. Led-chain pricing built 2026-11-29 (phase 1:
 `parallax::led_pass_ms`, `SplitRounds::record_led`). A bigger drafter lifts prose past 20 tok/s on the real link (14B,
 TH-AU, v0.3.311).
 
-**Next:** Residual (1): a head whose slice fills its card drafts on its processor and no tree flows
-(`dsd_tree::trees_wanted`); give it drafter room. (2) A led arm in `prior_for_request` only if the field shows an
-asker that never measures one; (3) phase 2 (a capability fact from the head) only if phase 1 shows heads that guess.
+**Next:** (1) a head whose slice fills its card: nothing to build (12-23). A plan already leaves the drafter its room on
+the card and prices one that does not as running without it (#275 (4)); in the 12 real-link sessions of 12-22 and 12-23
+other than the one that pinned its shapes, no drafter ran off the card. Only a segment loaded before keeps its layers
+(#275 (3)). (2) A led arm in `prior_for_request` only if the field shows an asker that never measures one; (3) phase 2
+(a capability fact from the head) only if phase 1 shows heads that guess.
 
 **Keep:**
 - Real-link drafter A/B (14B, 118-121 ms, ABBA): prose 0.5B 17.3-18.7, 1.5B Q8_0 21.1-21.6 (+17%), 3B 19.4-21.8; code
@@ -5967,7 +5964,13 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-23** (#701, #702, #696)
+**Closed 2026-12-23** (#701, #702, #696, #699, #704)
+- #704 — A split's first word waited until the model that guesses for it had read the whole prompt — FIXED 2026-12-23: it
+  goes out at once and the reply writes on meanwhile. 14B over TH-AU, ~2,000-token prompts, guesser on the processor:
+  2.8-3.0 s to the first word, was 13.8-16.4; on the card unchanged, 3.2-3.5 (`n1223eve/late704.out`).
+- #699 — An idle card's wake-up was charged again for every token of a long prompt, and paid at every question after a
+  pause — FIXED 2026-12-23, confirmed live: the price of 1,950 tokens after short ones 1.9-2.3 s (was 7.5-10.0; it took
+  2.6-2.9), and the first word 12 s after the last question 215 → 27 ms once its owner typed (`n1223eve/`).
 - #702 — Two shapes of a split the planner picked wrote slower than not splitting, and one easy reply was enough to pick
   them — FIXED 2026-12-23: each untried shape is priced at its own best, one reply counts as one. Free on the real link, no
   reply went to them and 18 of 18 beat this laptop alone (`docs/plans/faster_than_local.md`, `n1223p1fix`, `n1223c1fix`).

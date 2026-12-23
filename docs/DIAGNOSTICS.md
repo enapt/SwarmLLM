@@ -1787,6 +1787,13 @@ models' workers on the processor (`Model will run on the CPU … reason="configu
 a rig's way to keep a drafter off a card that must serve one process, as llama.cpp's
 `--gpu-layers-draft 0`.
 
+**A drafter that joins late** (#704): `DIAG: the reply wrote on while its drafter read the prompt` says the prompt pass
+was over before the drafter had read the prompt, and that `rounds` tokens were written in `wrote_ms`, one a round,
+meanwhile. `drafter_ready=false` is a reply that ended first. No line: the drafter was ready, which is the usual case for
+one on a card. On a node's first split since a start it also covers the drafter's load. `drafter_on_card=false` in the
+same reply's `DSD: request complete` names the slow case. `SWARMLLM_WRITE_BESIDE_DRAFTER_READ=0` stands still until it
+has read, for an A/B; the first word goes out at once either way.
+
 **A tree that flows** (`pipeline::dsd_flow`, #134 (b)) ends with `DSD: a tree that flowed is complete`.
 The guard's fields: `guard_at_start` / `guard_least` / `guard_at_end` (rows a level × live rows),
 `guard_cuts`, `queue_ms_most` (the most a delay stood over the least, the link's window), and since
