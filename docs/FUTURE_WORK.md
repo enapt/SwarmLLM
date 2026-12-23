@@ -563,18 +563,6 @@ where the fixed part is small.
 
 **Keep:** A computer that has read only short prompts still needs a price for long ones.
 
-#### #701 — Each larger request waits for a credit record to reach the disk, though credits gate nothing
-`P3` · request path · **OPEN** — 2026-12-22 · history: `~/swarmllm-gate/deep/fr/real_link_n1223v1fix` · related: #202
-
-**Now:** A request whose `max_tokens` puts its estimated cost over the escrow threshold waits in `EscrowManager::create_escrow`
-for a durable database write before it is planned: 8.4, 12.9 and 9.0 ms on three questions here ("escrow created" to
-"escrow hold"), on an NVMe disk. A spinning disk takes longer; not measured. The end of the reply writes again.
-
-**Next:** Read `docs/CREDITS_DESIGN.md` first. Then either write behind the request, or create none while credits are dormant.
-
-**Keep:** The balance is taken off before the record is written (the crash order in `create_escrow`), and
-`credits_stay_dormant` stays green.
-
 #### #702 — Two shapes of a split the planner picks write slower than not splitting, and one easy reply is enough to pick them
 `P1` · routing · **OPEN** — 2026-12-23 · history: `~/swarmllm-gate/deep/fr/real_link_n1223{q1,q2,z1}fix`, `~/swarmllm-gate/n1223/shrink.py` · related: #696, #573, #469
 
@@ -6016,6 +6004,10 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, one line each: what closed it and when. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
+
+**Closed 2026-12-23** (#701)
+- #701 — A request for a longer reply waited 8-13 ms for a credit record to reach the disk before it was planned — FIXED
+  2026-12-23: the record is written beside the request (`credit::escrow::EscrowHold`).
 
 **Closed 2026-12-22** (#618, #657, #664, #665, #666, #667, #668, #670, #671, #672, #673, #674, #675, #676, #677, #678,
 #679, #680, #684, #685, #686, #687, #688, #689, #690, #691, #692, #693, #694, #695, #697, #698, #700)

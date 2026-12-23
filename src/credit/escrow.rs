@@ -71,6 +71,55 @@ pub struct EscrowManager {
     threshold: i64,
 }
 
+/// A request's reservation, written beside the request (#701).
+///
+/// Each write waits for the disk: a request over the threshold was planned
+/// 8-13 ms later for it on an NVMe disk (2026-12-22), for a record nothing
+/// reads before the reply is settled. Held in a task of its own, the balance
+/// still goes before the record ([`EscrowManager::create_escrow`]'s order), and
+/// a request that ends without settling leaves the entry to the expiry sweep,
+/// as one that failed between the two did. Prior art: PostgreSQL's
+/// `synchronous_commit = off` lets a transaction go on while its record is
+/// flushed.
+pub struct EscrowHold(Option<tokio::task::JoinHandle<Option<uuid::Uuid>>>);
+
+impl EscrowHold {
+    /// Begin reserving `amount` for `request_id`, where it is over the
+    /// threshold ([`EscrowManager::needs_escrow`]).
+    pub fn begin(
+        state: &Arc<crate::daemon::SharedState>,
+        request_id: uuid::Uuid,
+        amount: i64,
+        from_node: &NodeId,
+    ) -> Self {
+        if !state.credits.escrow_manager.needs_escrow(amount) {
+            return Self(None);
+        }
+        let (state, from_node) = (state.clone(), from_node.clone());
+        Self(Some(tokio::spawn(async move {
+            let credits = &state.credits;
+            let held = credits
+                .escrow_manager
+                .create_escrow(request_id, amount, &from_node, &credits.credit_balance)
+                .await;
+            held.inspect_err(|e| {
+                tracing::warn!(
+                    request_id = %request_id,
+                    error = %e,
+                    "Failed to create escrow — proceeding without"
+                );
+            })
+            .ok()
+        })))
+    }
+
+    /// The entry to settle, once it is written; `None` where none was needed
+    /// or it could not be written. Asked when the request is over.
+    pub async fn written(self) -> Option<uuid::Uuid> {
+        self.0?.await.ok().flatten()
+    }
+}
+
 impl EscrowManager {
     pub fn new(db: Database, threshold: i64) -> Self {
         let entries = DashMap::new();
@@ -983,5 +1032,36 @@ mod tests {
         assert!(handed_to_subsystem
             .put_json(TREE_ESCROW, "probe", &3i64)
             .is_ok());
+    }
+
+    /// #701: a request goes on while its reservation is being written, and
+    /// settles the entry once it is: the balance cannot move while this test
+    /// holds it, so a request that waited for the write would stop at `begin`.
+    #[tokio::test]
+    async fn a_request_does_not_wait_for_its_reservation() {
+        let identity = crate::identity::Identity::generate();
+        let executor = crate::inference::executor::ModelExecutor::new();
+        let (state, _, _) = crate::daemon::SharedState::new(
+            crate::config::Config::default(),
+            identity,
+            Database::open_temp().unwrap(),
+            Arc::new(tokio::sync::Mutex::new(executor)),
+            None,
+        );
+        let credits = &state.credits;
+        let from = state.identity.node_id().clone();
+        let before = credits.credit_balance.read().await.balance;
+        let request = uuid::Uuid::new_v4();
+        let held = credits.credit_balance.write().await;
+        let escrow = EscrowHold::begin(&state, request, 500, &from);
+        assert_eq!(credits.escrow_manager.pending_count(), 0, "still waiting");
+        drop(held);
+        let id = escrow.written().await.expect("written");
+        assert_eq!(credits.credit_balance.read().await.balance, before - 500);
+        let entry = credits.escrow_manager.get_escrow(&id).expect("held");
+        assert_eq!((entry.request_id, entry.amount), (request, 500));
+        // At or under the threshold nothing is reserved.
+        let small = EscrowHold::begin(&state, request, DEFAULT_ESCROW_THRESHOLD, &from);
+        assert_eq!(small.written().await, None);
     }
 }

@@ -2567,7 +2567,7 @@ described signed capability/shard records under per-node keys
 ## Credit Escrow
 
 - `EscrowManager` in `src/credit/escrow.rs` holds credits for large requests (> threshold)
-- Lifecycle: `create_escrow()` → `release_escrow()` (success) or `refund_escrow()` (failure)
+- Lifecycle: `create_escrow()` → `release_escrow()` (success) or `refund_escrow()` (failure); reserved beside the request, which never waits for the write (`EscrowHold`)
 - Entries expire after 10 minutes with automatic refund
 - Persisted in redb `escrow` table
 

@@ -1597,46 +1597,16 @@ impl InferenceRouter {
                 "DIAG: dispatch_single starting inference"
             );
 
-            // Create escrow for large requests (estimated cost > threshold)
+            // A large request's estimated cost is reserved in escrow, written
+            // beside the request, which never waits for it (#701).
             let estimated_cost = crate::credit::ledger::RATE_INFERENCE_CONSUME
                 * request.sampling_params.max_tokens as i64;
-            let escrow_id = if shared_state
-                .credits
-                .escrow_manager
-                .needs_escrow(estimated_cost)
-            {
-                match shared_state
-                    .credits
-                    .escrow_manager
-                    .create_escrow(
-                        request.id,
-                        estimated_cost,
-                        &request.requester,
-                        &shared_state.credits.credit_balance,
-                    )
-                    .await
-                {
-                    Ok(id) => {
-                        tracing::debug!(
-                            request_id = %request.id,
-                            escrow_id = %id,
-                            amount = estimated_cost,
-                            "Credit escrow created"
-                        );
-                        Some(id)
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            request_id = %request.id,
-                            error = %e,
-                            "Failed to create escrow — proceeding without"
-                        );
-                        None
-                    }
-                }
-            } else {
-                None
-            };
+            let escrow = crate::credit::escrow::EscrowHold::begin(
+                &shared_state,
+                request.id,
+                estimated_cost,
+                &request.requester,
+            );
 
             // Re-plan on transient remote failures (silent rr drops or
             // mid-flight peer disconnects). Each attempt runs the scheduler,
@@ -1938,6 +1908,7 @@ impl InferenceRouter {
                 }
             }
 
+            let escrow_id = escrow.written().await;
             finalize_request(
                 &shared_state,
                 Some(&network_tx),
