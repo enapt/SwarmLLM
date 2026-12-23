@@ -1794,6 +1794,10 @@ one on a card. On a node's first split since a start it also covers the drafter'
 same reply's `DSD: request complete` names the slow case. `SWARMLLM_WRITE_BESIDE_DRAFTER_READ=0` stands still until it
 has read, for an A/B; the first word goes out at once either way.
 
+**A drafter that kept its prompt** (#705): `DIAG: a split's drafter takes back what it read of this conversation` names
+`held` of `total_tokens`, the part of this turn's prompt it did not read again. Absent on a conversation's first turn, with
+the drafter on a card (it keeps nothing there), and under `SWARMLLM_DRAFTER_KEEPS_PROMPT=0`.
+
 **A tree that flows** (`pipeline::dsd_flow`, #134 (b)) ends with `DSD: a tree that flowed is complete`.
 The guard's fields: `guard_at_start` / `guard_least` / `guard_at_end` (rows a level × live rows),
 `guard_cuts`, `queue_ms_most` (the most a delay stood over the least, the link's window), and since

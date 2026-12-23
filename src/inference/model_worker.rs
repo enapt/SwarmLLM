@@ -4851,6 +4851,32 @@ fn reserve_beside_live(kv_store: &KvCacheStore, prefix_cache: &PrefixCache) {
 /// starving decode on peers that never respond.
 const PREFIX_FETCH_TIMEOUT_MS: u64 = 3000;
 
+/// Start a request's caches from the saved prompt its lookup `matched`, once
+/// the prompt is admitted: the positions they then hold, always short of the
+/// prompt's last ([`reconcile_hydrated_prefix`]). Every reader of a whole
+/// prompt goes through it: both generate paths and a split's drafter (#705).
+fn take_back_a_saved_prompt(
+    model: &SplitModel,
+    kv_store: &Arc<KvCacheStore>,
+    prefix_cache: &PrefixCache,
+    req_id: &str,
+    matched: Option<Arc<crate::inference::split::KvSnapshot>>,
+    prompt_tokens: usize,
+) -> usize {
+    let held = matched.map_or(0, |snap| {
+        prefix_cache
+            .hydrate_request_from_snapshot(
+                kv_store,
+                model.kv_model_key(),
+                req_id,
+                snap,
+                &model.cache_layouts(),
+            )
+            .unwrap_or(0)
+    });
+    reconcile_hydrated_prefix(kv_store, model.kv_model_key(), req_id, held, prompt_tokens)
+}
+
 /// Clamp a hydrated prefix to leave one token for the forward, and truncate the
 /// KV cache so it holds exactly that many positions.
 ///
@@ -11486,6 +11512,41 @@ fn save_prompt_opening(
     // pass's prompt ends (#639) — required, so no save site can forget which.
     saved: Saved,
 ) -> Vec<crate::types::PrefixBlockEntry> {
+    let manifest = save_opening_in_memory(
+        model,
+        kv_store,
+        prefix_cache,
+        model_key,
+        req_id,
+        tokens,
+        keep,
+        reply,
+        saved,
+    );
+    // The owner's conversation goes to disk too, once it pauses (#605); a
+    // prompt read for someone else never does.
+    if let Some(disk) = prefix_cache.disk_tier() {
+        if kv_store.serves_the_owner(req_id) {
+            disk.note_owner_save(&model_id.0, model_key, tokens);
+        }
+    }
+    manifest
+}
+
+/// [`save_prompt_opening`] in this worker's memory alone: the whole of it for
+/// a split's drafter (#705), whose copy only saves its own next read.
+#[allow(clippy::too_many_arguments)]
+fn save_opening_in_memory(
+    model: &SplitModel,
+    kv_store: &KvCacheStore,
+    prefix_cache: &PrefixCache,
+    model_key: &str,
+    req_id: &str,
+    tokens: &[u32],
+    keep: KeepAsked,
+    reply: ReplyAhead,
+    saved: Saved,
+) -> Vec<crate::types::PrefixBlockEntry> {
     let room = |let_go| snapshot_room(model, kv_store, prefix_cache, tokens.len(), reply, let_go);
     let segmenting =
         Segmenting::for_model(model.any_cache_slides(), model.carries_recurrent_state());
@@ -11499,13 +11560,6 @@ fn save_prompt_opening(
     // A snapshot kept beside the live cache is device memory the head-room
     // guard must see.
     reserve_beside_live(kv_store, prefix_cache);
-    // The owner's conversation goes to disk too, once it pauses (#605); a
-    // prompt read for someone else never does.
-    if let Some(disk) = prefix_cache.disk_tier() {
-        if kv_store.serves_the_owner(req_id) {
-            disk.note_owner_save(&model_id.0, model_key, tokens);
-        }
-    }
     manifest
 }
 
@@ -13624,25 +13678,14 @@ async fn handle_generate(
         return Err(refused.error);
     }
     // The match takes the snapshot: it is let go once copied (#367).
-    let mut prefix_len = match matched {
-        Some(snap) => prefix_cache
-            .hydrate_request_from_snapshot(
-                kv_store,
-                &model_key_string,
-                &req_id_str,
-                snap,
-                &model.cache_layouts(),
-            )
-            .unwrap_or(0),
-        None => 0,
-    };
     // Clamp to keep at least one token for the forward pass, and make the KV
     // cache AGREE with the clamp — see `reconcile_hydrated_prefix`.
-    prefix_len = reconcile_hydrated_prefix(
+    let mut prefix_len = take_back_a_saved_prompt(
+        model,
         kv_store,
-        model.kv_model_key(),
+        prefix_cache,
         &req_id_str,
-        prefix_len,
+        matched,
         prompt_tokens,
     );
     if prefix_len == 0 {
@@ -14323,6 +14366,117 @@ async fn handle_generate(
     Ok(ReplyEnd::Done)
 }
 
+/// Whether a split's drafter keeps the prompt it read for the conversation's
+/// next turn (#705): only where its cache is in the machine's memory. A
+/// drafter is the card's guest, so it claims no graphics memory for saved
+/// prompts, and one there reads a prompt before the split's own pass ends.
+/// `SWARMLLM_DRAFTER_KEEPS_PROMPT=0` reads every turn afresh, for an A/B
+/// inside one binary; read once.
+fn drafter_keeps_its_prompt(model: &SplitModel) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_DRAFTER_KEEPS_PROMPT").as_deref() != Ok("0"))
+        && model.kv_homes().all(|home| home == KvHome::Host)
+}
+
+/// Ready a drafter's cache for a reply over `prompt`, its first call: what an
+/// earlier turn left of it is taken back, and the prompt admitted as one, with
+/// room for `reply_positions`. Answers the positions held, which the call does
+/// not read again (#705): each turn is a new attempt under a new key, so a
+/// drafter on the processor read the whole conversation again (~163 tokens a
+/// second) while the split's own segments resumed (#10), and the reply was
+/// written without guesses meanwhile (#704).
+///
+/// A recurrent drafter is read to its save point and saved there for
+/// the next turn: its state is taken back whole or not at all (#228).
+#[allow(clippy::too_many_arguments)]
+fn begin_a_drafters_reply(
+    model: &mut SplitModel,
+    kv_store: &Arc<KvCacheStore>,
+    prefix_cache: &PrefixCache,
+    req: &str,
+    prompt: &[u32],
+    reply_positions: usize,
+    keeps: bool,
+    prefill_chunk_tokens: usize,
+) -> Result<usize, SwarmError> {
+    // Looked up before admission, which may let saved prompts go; taken back
+    // after it, as every prompt is.
+    let matched = keeps
+        .then(|| prefix_cache.lookup(model.kv_model_key(), prompt))
+        .flatten();
+    ensure_room_for_prompt(
+        model,
+        kv_store,
+        prefix_cache,
+        req,
+        prompt.len(),
+        reply_positions,
+        0,
+    )?;
+    let held = take_back_a_saved_prompt(model, kv_store, prefix_cache, req, matched, prompt.len());
+    let save_at = PrefixCache::save_point(prompt.len(), model.carries_recurrent_state());
+    if !keeps || !model.carries_recurrent_state() || save_at <= held {
+        return Ok(held);
+    }
+    model.draft_chain(
+        kv_store,
+        req,
+        held,
+        &prompt[held..save_at],
+        0,
+        &crate::types::SamplingParams::default(),
+        &[],
+        None,
+        prefill_chunk_tokens,
+        None,
+        None,
+    )?;
+    keep_a_drafters_prompt(model, kv_store, prefix_cache, req, &prompt[..save_at]);
+    Ok(save_at)
+}
+
+/// Keep `read`, all a drafter's cache holds, for the conversation's next turn
+/// (#705): in this worker's memory, named to no other computer and never on
+/// disk — reading it again costs guesses, never the reply.
+fn keep_a_drafters_prompt(
+    model: &SplitModel,
+    kv_store: &KvCacheStore,
+    prefix_cache: &PrefixCache,
+    req: &str,
+    read: &[u32],
+) {
+    save_opening_in_memory(
+        model,
+        kv_store,
+        prefix_cache,
+        model.kv_model_key(),
+        req,
+        read,
+        KeepAsked::OnThisComputer,
+        ReplyAhead::ToDecode,
+        Saved::End,
+    );
+}
+
+/// [`keep_a_drafters_prompt`] of a read told to stop: the whole chunks of
+/// `prompt` read before it. The chunk it stopped in is gone from every layer
+/// (`executor::put_back_where_the_step_began`), so a read of one chunk leaves
+/// nothing.
+fn keep_what_a_stopped_read_left(
+    model: &SplitModel,
+    kv_store: &KvCacheStore,
+    prefix_cache: &PrefixCache,
+    req: &str,
+    prompt: &[u32],
+) {
+    let read = kv_store
+        .request_positions(model.kv_model_key(), req)
+        .min(prompt.len());
+    if read >= prefix_cache.min_tokens() {
+        keep_a_drafters_prompt(model, kv_store, prefix_cache, req, &prompt[..read]);
+    }
+}
+
 /// Guess `gamma` tokens with this model for a bigger one's request
 /// (`DaemonMsg::Draft`) — the drafter of speculation across computers, run in
 /// this engine from the model's shards instead of in llama.cpp from a whole
@@ -14410,45 +14564,63 @@ async fn handle_draft(
     if d.for_the_owner {
         kv_store.mark_owner_request(&req);
     }
-    let keep = d.keep as usize;
     let gamma = d.gamma as usize;
-    if keep == 0 {
-        // The first call reads the whole prompt: admit it as a prompt, with
-        // room for the reply's guesses, before any memory is claimed. A later
-        // call is cut back to `keep` by `draft_after`, which refuses a cache
-        // holding less.
-        ensure_room_for_prompt(
-            model,
-            kv_store,
-            prefix_cache,
-            &req,
-            d.append.len(),
-            // A tree's guesses sit in the cache while it grows, a chain's
-            // after the call.
-            reply_reserve_positions(
-                d.sampling.max_tokens,
-                gamma
-                    .max(
-                        d.tree
-                            .as_ref()
-                            .map_or(0, |t| (t.rows as usize).saturating_add(t.seed.tokens.len())),
-                    )
-                    .saturating_add(1),
-            ),
-            0,
-        )?;
+    // The first call reads the whole prompt: admitted as a prompt, with room
+    // for the reply's guesses, before any memory is claimed. A later call is
+    // cut back to `keep` by `draft_after`, which refuses a cache holding less.
+    let first_call = d.keep == 0;
+    // The read ahead of the reply: only it leaves the prompt and no guess.
+    let reads_the_prompt = first_call && gamma == 0 && d.tree.is_none();
+    let keeps = drafter_keeps_its_prompt(model);
+    let held = if first_call {
+        // A tree's guesses sit in the cache while it grows, a chain's after
+        // the call.
+        let reply_positions = reply_reserve_positions(
+            d.sampling.max_tokens,
+            gamma
+                .max(
+                    d.tree
+                        .as_ref()
+                        .map_or(0, |t| (t.rows as usize).saturating_add(t.seed.tokens.len())),
+                )
+                .saturating_add(1),
+        );
+        tokio::task::block_in_place(|| {
+            begin_a_drafters_reply(
+                model,
+                kv_store,
+                prefix_cache,
+                &req,
+                &d.append,
+                reply_positions,
+                keeps,
+                prefill_chunk_tokens,
+            )
+        })?
+    } else {
+        0
+    };
+    if held > 0 {
+        tracing::info!(
+            request_id = %d.request_id,
+            held,
+            total_tokens = d.append.len(),
+            "DIAG: a split's drafter takes back what it read of this conversation"
+        );
     }
+    let keep = d.keep as usize + held;
+    let append = &d.append[held..];
     let noise = d
         .coupling_seed
         .map(crate::inference::coupled_noise::CoupledNoise::new);
     let mut runner_ups = Vec::new();
-    let (tokens, parents, scores) = tokio::task::block_in_place(|| match &d.tree {
+    let drafted = tokio::task::block_in_place(|| match &d.tree {
         Some(tree) => model
             .draft_tree_after(
                 kv_store,
                 &req,
                 keep,
-                &d.append,
+                append,
                 crate::inference::split::TreeGrowth {
                     seed: &tree.seed.grown(),
                     rows: tree.rows as usize,
@@ -14475,7 +14647,7 @@ async fn handle_draft(
                 kv_store,
                 &req,
                 keep,
-                &d.append,
+                append,
                 gamma,
                 &d.sampling,
                 &d.history,
@@ -14486,7 +14658,16 @@ async fn handle_draft(
                 (d.runner_ups && noise.is_none()).then_some(&mut runner_ups),
             )
             .map(|tokens| (tokens, Vec::new(), Vec::new())),
-    })?;
+    });
+    let keeps = keeps && reads_the_prompt && !model.carries_recurrent_state();
+    // Told to stop part-way: a reply over before the read is no loss to the
+    // next turn, which reads on from here.
+    if keeps && drafted.is_err() && kv_store.request_cancelled(&req) {
+        tokio::task::block_in_place(|| {
+            keep_what_a_stopped_read_left(model, kv_store, prefix_cache, &req, &d.append)
+        });
+    }
+    let (tokens, parents, scores) = drafted?;
     send_worker(
         writer,
         &WorkerMsg::Drafted {
@@ -14500,7 +14681,14 @@ async fn handle_draft(
         &[],
     )
     .await
-    .map_err(|e| SwarmError::Internal(format!("send Drafted: {e}")))
+    .map_err(|e| SwarmError::Internal(format!("send Drafted: {e}")))?;
+    // Copied once the answer is out; a recurrent one was, short of its end.
+    if keeps {
+        tokio::task::block_in_place(|| {
+            keep_a_drafters_prompt(model, kv_store, prefix_cache, &req, &d.append)
+        });
+    }
+    Ok(())
 }
 
 /// The drafter's trees that flow (#134 (b), `SplitModel::grow_flow`), each
@@ -15508,26 +15696,15 @@ async fn try_register_generate_slot(
         return Err(SlotAdmitError::Fatal(refused.error));
     }
     // The match takes the snapshot: it is let go once copied (#367).
-    let mut prefix_len = match matched {
-        Some(snap) => prefix_cache
-            .hydrate_request_from_snapshot(
-                kv_store,
-                &model_key_string,
-                &req_id_str,
-                snap,
-                &model.cache_layouts(),
-            )
-            .unwrap_or(0),
-        None => 0,
-    };
     // Always leave at least one prompt token for the first chunk's forward —
     // we need that forward to produce logits for the first sample — and make
     // the KV cache agree with that count. See `reconcile_hydrated_prefix`.
-    prefix_len = reconcile_hydrated_prefix(
+    let mut prefix_len = take_back_a_saved_prompt(
+        model,
         kv_store,
-        model.kv_model_key(),
+        prefix_cache,
         &req_id_str,
-        prefix_len,
+        matched,
         prompt_tokens,
     );
     admission_done(card_pace);
@@ -22084,5 +22261,165 @@ mod sibling_round_tests {
             Some(0),
             "a drafted check that computes every expert is not worth a guess"
         );
+    }
+}
+
+#[cfg(test)]
+mod a_splits_drafter_keeps_its_prompt {
+    use super::*;
+    use crate::inference::split::tests::drafting::whole_model;
+    use crate::types::SamplingParams;
+
+    /// One turn as the coordinator drives it: the read-ahead of `prompt` under
+    /// the turn's own key, kept, then four guesses after the reply's first
+    /// token. Answers the positions the turn did not read again and the guesses.
+    fn turn(
+        model: &mut SplitModel,
+        kv: &Arc<KvCacheStore>,
+        cache: &PrefixCache,
+        key: &str,
+        prompt: &[u32],
+        keeps: bool,
+    ) -> (usize, Vec<u32>) {
+        let greedy = SamplingParams {
+            temperature: 0.0,
+            ..Default::default()
+        };
+        let held = begin_a_drafters_reply(model, kv, cache, key, prompt, 8, keeps, 0).unwrap();
+        model
+            .draft_after(
+                kv,
+                key,
+                held,
+                &prompt[held..],
+                0,
+                &greedy,
+                &[],
+                None,
+                0,
+                None,
+            )
+            .unwrap();
+        if keeps && !model.carries_recurrent_state() {
+            keep_a_drafters_prompt(model, kv, cache, key, prompt);
+        }
+        let guesses = model
+            .draft_after(kv, key, prompt.len(), &[7], 4, &greedy, &[], None, 0, None)
+            .unwrap();
+        // The attempt ends, and its cache with it (`ReleaseRequestKv`).
+        kv.clear_request(model.kv_model_key(), key);
+        (held, guesses)
+    }
+
+    /// #705: the second turn of a conversation reads only what is new of it,
+    /// and guesses exactly what a drafter that read it all would.
+    #[test]
+    fn the_next_turn_reads_only_what_is_new_and_guesses_the_same() {
+        let mut model = whole_model();
+        let kv = Arc::new(KvCacheStore::new(std::time::Duration::from_secs(60)));
+        let cache = PrefixCache::new(true, 8, 8, 16, 10_000, 1 << 30);
+        let first: Vec<u32> = (0..64u32).map(|i| (i * 37 + 11) % 250).collect();
+        let mut second = first.clone();
+        second.extend((0..40u32).map(|i| (i * 53 + 5) % 250));
+
+        assert_eq!(turn(&mut model, &kv, &cache, "one", &first, true).0, 0);
+        let (held, guesses) = turn(&mut model, &kv, &cache, "two", &second, true);
+        assert_eq!(held, 64, "all of the first turn's prompt");
+        let none = PrefixCache::new(true, 8, 8, 16, 10_000, 1 << 30);
+        let (afresh, expected) = turn(&mut model, &kv, &none, "afresh", &second, false);
+        assert_eq!(afresh, 0);
+        assert_eq!(guesses, expected);
+
+        // The same prompt asked again leaves its last token to read; another
+        // conversation takes nothing.
+        assert_eq!(turn(&mut model, &kv, &cache, "again", &second, true).0, 103);
+        let other: Vec<u32> = (0..64u32).map(|i| (i * 41 + 3) % 250).collect();
+        assert_eq!(turn(&mut model, &kv, &cache, "other", &other, true).0, 0);
+    }
+
+    /// #705: a reply over before the read is done tells it to stop, and the
+    /// next turn reads on from there, to the same guesses.
+    #[test]
+    fn a_read_told_to_stop_leaves_the_next_turn_what_it_read() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let mut model = whole_model();
+        let kv = Arc::new(KvCacheStore::new(std::time::Duration::from_secs(60)));
+        let cache = PrefixCache::new(true, 8, 8, 16, 10_000, 1 << 30);
+        let prompt: Vec<u32> = (0..96u32).map(|i| (i * 37 + 11) % 250).collect();
+        // Told to stop in the third chunk of 16, before its last layer.
+        let asked = Arc::new(AtomicUsize::new(0));
+        let seen = asked.clone();
+        kv.set_cancel_oracle(Box::new(move |id: &str| {
+            id == "stopped" && seen.fetch_add(1, SeqCst) >= 7
+        }));
+        let greedy = SamplingParams::default();
+        let held = begin_a_drafters_reply(&mut model, &kv, &cache, "stopped", &prompt, 8, true, 16)
+            .unwrap();
+        let read = model.draft_after(
+            &kv,
+            "stopped",
+            held,
+            &prompt,
+            0,
+            &greedy,
+            &[],
+            None,
+            16,
+            None,
+        );
+        assert!(read.is_err() && kv.request_cancelled("stopped"));
+        let left = kv.request_positions(model.kv_model_key(), "stopped");
+        assert_eq!(left, 32, "the two chunks read whole");
+        keep_what_a_stopped_read_left(&model, &kv, &cache, "stopped", &prompt);
+        kv.clear_request(model.kv_model_key(), "stopped");
+
+        let (held, guesses) = turn(&mut model, &kv, &cache, "next", &prompt, true);
+        assert_eq!(held, left);
+        let none = PrefixCache::new(true, 8, 8, 16, 10_000, 1 << 30);
+        assert_eq!(
+            guesses,
+            turn(&mut model, &kv, &none, "afresh", &prompt, false).1
+        );
+    }
+
+    /// #705 with a RECURRENT drafter: its state is taken back whole or not at
+    /// all (#228), so the first turn is saved short of its end, where the next
+    /// turn's text still agrees, and the guesses are those of a full read.
+    ///
+    /// Needs a real file: `SWARMLLM_GUESS_TEST_GGUF=~/swarmllm-ref/qwen35/Qwen3.5-0.8B-Q8_0.gguf
+    /// cargo dev-test --lib a_recurrent_drafter_takes_back -- --ignored`.
+    #[test]
+    #[ignore = "needs a GGUF in SWARMLLM_GUESS_TEST_GGUF"]
+    fn a_recurrent_drafter_takes_back_what_it_read_last_turn() {
+        let Ok(path) = std::env::var("SWARMLLM_GUESS_TEST_GGUF") else {
+            eprintln!("SWARMLLM_GUESS_TEST_GGUF not set — skipped");
+            return;
+        };
+        let mut model =
+            SplitModel::load_from_gguf(std::path::Path::new(&path), 0, 999, true, true, true)
+                .expect("load the file");
+        assert!(model.carries_recurrent_state(), "the file is not recurrent");
+        let kv = Arc::new(KvCacheStore::new(std::time::Duration::from_secs(60)));
+        let cache = PrefixCache::new(true, 8, 8, 16, 10_000, 1 << 30);
+        let story = "The tide came in over the flats while the gulls argued about the boats. ";
+        let first = model.encode_ids(&story.repeat(12));
+        let mut second = first.clone();
+        second.extend(model.encode_ids("Then the harbor master rang the bell twice and"));
+
+        assert_eq!(turn(&mut model, &kv, &cache, "one", &first, true).0, {
+            PrefixCache::save_point(first.len(), true)
+        });
+        let matched = cache
+            .lookup(model.kv_model_key(), &second)
+            .expect("the first turn was kept");
+        assert_eq!(
+            matched.token_count,
+            PrefixCache::save_point(first.len(), true)
+        );
+        let (_, guesses) = turn(&mut model, &kv, &cache, "two", &second, true);
+        let none = PrefixCache::new(true, 8, 8, 16, 10_000, 1 << 30);
+        let (afresh, expected) = turn(&mut model, &kv, &none, "afresh", &second, false);
+        assert_eq!(afresh, 0);
+        assert_eq!(guesses, expected);
     }
 }

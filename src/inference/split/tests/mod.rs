@@ -16,7 +16,7 @@
 mod common;
 mod core;
 mod draft_trees;
-mod drafting;
+pub(crate) mod drafting;
 pub(crate) mod gemma2;
 mod gqa;
 pub(crate) mod guess_head_copy;

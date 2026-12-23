@@ -14,7 +14,7 @@ const VOCAB: usize = 256;
 /// A whole model — embedding, 3 dense layers, final norm, output head — with
 /// random weights and logits spread wide enough that a batched and a
 /// one-position pass agree on every argmax.
-fn whole_model() -> SplitModel {
+pub(crate) fn whole_model() -> SplitModel {
     let hidden = 128;
     let mut m = make_test_split_model(3, hidden);
     let table = Tensor::randn(0f32, 1.0, (VOCAB, hidden), &Device::Cpu).unwrap();

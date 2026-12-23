@@ -109,7 +109,7 @@ Idle starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHandle:
 
 ## A split's stored prompt lives in the worker's prefix cache (#10)
 
-Chain-keyed entries in the worker's `PrefixCache`, never a second store (#440). In `handle_forward`: look up BEFORE admission, hydrate AFTER; copy only once the answer is SENT (`plan_chain_insert`, `finish_chain_insert`). A/B `SWARMLLM_SPLIT_PROMPT_SAVE=before-answer`.
+Chain-keyed entries in the worker's `PrefixCache`, no second store (#440). In `handle_forward`: look up BEFORE admission, hydrate AFTER; copy once the answer is SENT (`plan_chain_insert`, `finish_chain_insert`). A/B `SWARMLLM_SPLIT_PROMPT_SAVE=before-answer`. A split's DRAFTER keeps its own in RAM (`drafter_keeps_its_prompt`, #705).
 
 → `docs/invariants/memory.md` § "A split's stored prompt lives in the worker's prefix cache"
 
@@ -219,13 +219,13 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 
 ## The owner's saved prompts outlive their worker, on disk (#605)
 
-**`split::saved_prompts::DiskTier`** on `PrefixCache`: `save_prompt_opening` (`model_id` REQUIRED) notes the OWNER's saves, written at a 30 s pause, read by `restore_saved_prompt`; never at a worker's end (killed). On only where `InferenceConfig::writes_saved_prompts_to_disk` (`privacy_mode` off). A/B `SWARMLLM_SAVED_PROMPTS=0`.
+**`split::saved_prompts::DiskTier`** on `PrefixCache`: `save_prompt_opening` (`model_id` REQUIRED) notes the OWNER's saves, written at a 30 s pause, read by `restore_saved_prompt`, only where `InferenceConfig::writes_saved_prompts_to_disk`. A/B `SWARMLLM_SAVED_PROMPTS=0`.
 
 → `docs/invariants/memory.md` § "The owner's saved prompts outlive their worker, on disk"
 
 ## Under WSL2 a card's saved prompts live in host RAM
 
-**`prefix_cache::SnapshotHome::for_device`** is the one answer to where a snapshot is kept; `model_worker::snapshot_room` is REQUIRED by both inserts; the card's budget and `release` see only `BesideLive`. A/B `SWARMLLM_PREFIX_CACHE_HOME=card|host`.
+**`prefix_cache::SnapshotHome::for_device`** alone answers where a snapshot is kept; `model_worker::snapshot_room` is REQUIRED by both inserts; the card's budget and `release` see only `BesideLive`. A/B `SWARMLLM_PREFIX_CACHE_HOME=card|host`.
 
 → `docs/invariants/memory.md` § "Under WSL2 a card's saved prompts live in host RAM"
 

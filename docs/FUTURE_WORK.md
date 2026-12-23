@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #706**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #707**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -501,19 +501,18 @@ frame, then add a receipt ACK or a per-frame read deadline mirroring request-res
 
 ### Routing and placement
 
-#### #705 — A split's guessing model reads the whole conversation again at every turn
-`P2` · routing · **OPEN** — 2026-12-23 · related: #704, #10, #541
+#### #706 — While its guessing model still reads a long prompt, a split's reply is written a word a round trip
+`P2` · routing · **OPEN** — 2026-12-23 · related: #704, #437, #337
 
-**Found:** Each turn is a new attempt under a new key (`engine_drafter::draft_key`), so the drafter starts from nothing while
-the split's own segments resume the prompt (#10). On the processor it reads ~163 tokens a second, so a 4,000-token
-conversation is written without guesses for ~25 s of every reply.
+**Found:** #704 lets the reply start at once, but writes it without a guess until the drafter has read: 67-83 tokens over
+12-14 s on a 2,000-token first question with the drafter on the processor. An agent's first reply often repeats its prompt
+(code to give back, names, a quoted passage), which can be guessed from the text alone.
 
-**Next:** The drafter's worker keeps what it read in its saved prompts and takes it back at the next turn, a read that was
-told to stop included. In memory only, named to no other computer.
+**Next:** Those rounds copy from the conversation and the owner's earlier replies (`ngram_lookup_drafts`).
 
-**Keep:** Prior art: exo PR 2576 (first token 0.79 s to 5.73 with a drafter, fixed by keeping its cache between turns);
-llama.cpp's server cuts its draft context to the prompt's common prefix; ours beside a whole model,
-`SiblingDrafter::start_a_reply` (#541 (g)). A recurrent drafter is taken back whole or not at all (#228).
+**Keep:** Prior art: prompt-lookup decoding (HF `prompt_lookup_num_tokens`; PROMTEC, ACL 2025: 2.4-4.2x where the output
+repeats the input); none found that uses it while a drafter still reads. A refused copy is cut from every cache by the next
+round (gotcha #134) and never sent to a recurrent target.
 
 #### #703 — A full computer trades parts of its runs one at a time, and every run ends up broken
 `P1` · placement · **PARTIAL** (built, field check owed) — 2026-12-23 · history: `~/swarmllm-gate/n1223day/` (`live_before.log`, `plans.txt`) · related: #534, #620, #637, #669, #682
@@ -5964,7 +5963,10 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-23** (#701, #702, #696, #699, #704)
+**Closed 2026-12-23** (#701, #702, #696, #699, #704, #705)
+- #705 — A split's guessing model read the whole conversation again at every turn — FIXED 2026-12-23: on the processor it
+  keeps its prompt between turns. 14B over TH-AU, turns 2 and 3 of a 2,000-token conversation: 1.3 and 0.9 s written without
+  guesses, was 14.1 and 15.8 (`n1223eve/turn705.out`). On a card it keeps nothing and was ready in time.
 - #704 — A split's first word waited until the model that guesses for it had read the whole prompt — FIXED 2026-12-23: it
   goes out at once and the reply writes on meanwhile. 14B over TH-AU, ~2,000-token prompts, guesser on the processor:
   2.8-3.0 s to the first word, was 13.8-16.4; on the card unchanged, 3.2-3.5 (`n1223eve/late704.out`).

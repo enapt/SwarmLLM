@@ -7751,6 +7751,46 @@ nothing new (`covered_by_chain`), and the next resumes where it did — on the r
 turn 4 resumed at 2304 like turn 3. The rig's PASS asks exactly that: each turn
 resumes from all its predecessor's whole blocks.
 
+## A split's drafter keeps its prompt between turns, in RAM (2026-12-23, #705)
+
+**What it replaced.** Each turn of a conversation is a new attempt under a new key (`engine_drafter::draft_key`), so the
+model that guesses for a split read the whole conversation again every turn, at ~163 tokens a second on the processor,
+while the split's own segments resumed theirs (#10). Since #704 the reply no longer waits for that read, but it is written
+without guesses until the read ends.
+
+**The rule.** The drafter's first call of a turn looks its prompt up in the worker's `PrefixCache` before admission and
+takes it back after (`model_worker::begin_a_drafters_reply` → `take_back_a_saved_prompt`, the one helper both whole-model
+paths use as well), then reads only what is new. Its read ahead of the reply saves what it read once the answer is out
+(`keep_a_drafters_prompt`); a read told to stop because the reply was over saves the whole chunks it finished
+(`keep_what_a_stopped_read_left` — the chunk it stopped in is cut from every layer by
+`executor::put_back_where_the_step_began`).
+
+**What a change must keep.**
+- **Only where the drafter's cache is in the machine's memory** (`drafter_keeps_its_prompt`). A drafter is the card's guest
+  (`process_pool::Tenancy`), so it claims no graphics memory for prompts it can read again.
+- In memory only: `save_opening_in_memory` is `save_prompt_opening` without the disk tier, and `KeepAsked::OnThisComputer`
+  keeps the entry out of every manifest, so no other computer is told of it.
+- A recurrent drafter is taken back whole or not at all (#228): it is read to `PrefixCache::save_point` and saved there,
+  short of the prompt's end, where the next turn's text still agrees.
+- The copy is weighed against the machine's free memory as it stands (`room_beside_live` → `kv_budget_now`), and older
+  prompts go first. The daemon's admission of the drafter as a guest does not count it, as for every worker's saved prompts.
+
+**Measured** (`~/swarmllm-gate/n1223eve/turn705.py`, `turn705.out`: Qwen3-14B over this laptop and Australia, parts 0-8 and
+9-15, the 1.7B drafter on the processor, ONE CUDA binary, a fresh start an arm, one pass each; three turns, the first
+~2,034 tokens): the second turn took back 1,920 of its 2,119 tokens and the third 2,115 of 2,264. The reply was written
+without the drafter for 1.3 and 0.9 s, against 14.1 and 15.8 with the switch off, and the whole 120 tokens took 17.4 and
+18.4 s against 20.9 and 21.4. The first turn's 60-token reply ended before the read did, and what that stopped read left is
+what the second turn took back. With the drafter on the card (parts 0-4 here) it was ready before the prompt pass on all
+three turns, so nothing is lost by keeping nothing there.
+
+A/B inside one binary: `SWARMLLM_DRAFTER_KEEPS_PROMPT=0`. Tests `the_next_turn_reads_only_what_is_new_and_guesses_the_same`,
+`a_read_told_to_stop_leaves_the_next_turn_what_it_read`, and on a real Qwen 3.5 file (ignored)
+`a_recurrent_drafter_takes_back_what_it_read_last_turn`.
+
+**Prior art.** exo PR 2576 (first token 0.79 s to 5.73 with a drafter, fixed by keeping its cache between turns);
+llama.cpp's server cuts its draft context to the prompt's common prefix; ours beside a whole model,
+`SiblingDrafter::start_a_reply` (#541 (g)).
+
 ## A prompt pass read in pieces is admitted once, for its whole span (2026-10-10, FUTURE_WORK #171)
 
 A forward carrying `LayerForward::prompt_span` is one piece of a prompt pass
