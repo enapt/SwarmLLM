@@ -163,7 +163,16 @@ fn run_one(
         .and_then(|t| t.unsqueeze(0))
         .expect("input tensor");
     let mut logits = model
-        .forward_multimodal(&input, 0, &kv, req, Some(&vision_emb))
+        .forward_multimodal(
+            &input,
+            0,
+            &kv,
+            req,
+            Some((
+                &vision_emb,
+                &vision::RowsOfEach::evenly(vision_emb.dims()[0]),
+            )),
+        )
         .expect("prefill");
     // 1 marker token expands to N vision tokens, so the next position is
     // offset by the expansion, not by ids.len(). Getting this wrong does not

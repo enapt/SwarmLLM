@@ -48,6 +48,12 @@ impl PictureKey {
 /// (`VisionTransformerBlock::attend_in_slices`), 559 MB for Gemma 3's, with some left for what is loaded there.
 const BESIDE_THE_READER_ON_A_CARD_MB: u64 = 768;
 
+/// A reader file smaller than this is read with on the processor whatever card there is: it is done before a program on
+/// the card has started. Gemma 4 12B's, one matrix between three norms (122 MB): 0.1 s here, about a second there, where
+/// its rows also came out not all numbers (2026-12-24; why was not looked for). Every reader with a transformer met so
+/// far is past 590 MB.
+const SMALLEST_READER_FOR_THE_CARD_MB: u64 = 256;
+
 /// How long a picture waits for a model that is loading before the processor reads it.
 const MOST_A_LOAD_IS_WAITED_FOR: Duration = Duration::from_secs(10);
 
@@ -302,8 +308,11 @@ impl SharedState {
             return None;
         }
         let file = self.picture_reader_file(model_id);
-        let needs_mb =
-            std::fs::metadata(&file).ok()?.len() / (1024 * 1024) + BESIDE_THE_READER_ON_A_CARD_MB;
+        let reader_mb = std::fs::metadata(&file).ok()?.len() / (1024 * 1024);
+        if reader_mb < SMALLEST_READER_FOR_THE_CARD_MB {
+            return None;
+        }
+        let needs_mb = reader_mb + BESIDE_THE_READER_ON_A_CARD_MB;
         let has_room = || {
             let free_mb = crate::model::auto_manage::vram::query_gpu_vram_free_mb()?;
             let room_mb = crate::model::auto_manage::vram::node_card_room_mb(self, Some(free_mb))?;

@@ -56,10 +56,13 @@ int main(int argc, char ** argv) {
     img.cpy_buf(std::vector<uint8_t>(px, px + (size_t) w * h * 3));
     stbi_image_free(px);
 
-    // The preprocessor mtmd.cpp chooses for LLaVA without pinpoints and for
-    // Gemma 3: one fixed-size square.
-    mtmd_image_preprocessor_fixed_size pre(ctx);
-    mtmd_image_preproc_out out = pre.preprocess(img);
+    // The preprocessor mtmd.cpp chooses: for LLaVA without pinpoints and for
+    // Gemma 3 one fixed-size square, for Gemma 4 the picture's own shape.
+    const auto kind = clip_get_projector_type(ctx);
+    const bool own_shape = kind == PROJECTOR_TYPE_GEMMA4V || kind == PROJECTOR_TYPE_GEMMA4UV;
+    mtmd_image_preproc_out out = own_shape
+        ? mtmd_image_preprocessor_dyn_size(ctx).preprocess(img)
+        : mtmd_image_preprocessor_fixed_size(ctx).preprocess(img);
     if (out.entries.size() != 1) {
         fprintf(stderr, "expected one preprocessed image, got %zu\n", out.entries.size());
         return 1;

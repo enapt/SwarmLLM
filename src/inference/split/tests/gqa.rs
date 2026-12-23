@@ -264,6 +264,7 @@ fn qwen2_forward_with_biases() {
         layer_devices: Vec::new(),
         tok_embeddings: None,
         per_layer_inputs: None,
+        per_layer_inputs_made: None,
         layers: vec![LayerVariant::Dense(layer)],
         norm: None,
         output: None,

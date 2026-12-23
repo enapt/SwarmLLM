@@ -203,23 +203,7 @@ fn preprocess_image(
     pre: &Preprocess,
     device: &Device,
 ) -> Result<Tensor, SwarmError> {
-    // Reject images that would exhaust memory when decoded to float tensors
-    let pixel_count = image.width as u64 * image.height as u64;
-    if pixel_count > MAX_IMAGE_PIXELS || pixel_count == 0 {
-        return Err(SwarmError::Inference(format!(
-            "Image dimensions {}x{} exceed maximum {} pixels",
-            image.width, image.height, MAX_IMAGE_PIXELS
-        )));
-    }
-
-    // Use the image crate to resize
-    let img_buf = image::ImageBuffer::<image::Rgb<u8>, _>::from_raw(
-        image.width,
-        image.height,
-        image.rgb_bytes.clone(),
-    )
-    .ok_or_else(|| SwarmError::Inference("Invalid image dimensions".into()))?;
-
+    let img_buf = pixels_of(image)?;
     let size = pre.size;
     let resized = {
         let (w, h, x0, y0) = letterbox_geometry(image.width, image.height, size);
@@ -246,6 +230,19 @@ fn preprocess_image(
 
     Tensor::from_vec(data, &[3, h, w], device)
         .map_err(|e| SwarmError::Inference(format!("Image tensor creation failed: {e}")))
+}
+
+/// A picture's pixels, held to a size that cannot exhaust memory as floats.
+fn pixels_of(image: &ImageData) -> Result<image::RgbImage, SwarmError> {
+    let pixel_count = image.width as u64 * image.height as u64;
+    if pixel_count > MAX_IMAGE_PIXELS || pixel_count == 0 {
+        return Err(SwarmError::Inference(format!(
+            "Image dimensions {}x{} exceed maximum {} pixels",
+            image.width, image.height, MAX_IMAGE_PIXELS
+        )));
+    }
+    image::RgbImage::from_raw(image.width, image.height, image.rgb_bytes.clone())
+        .ok_or_else(|| SwarmError::Inference("Invalid image dimensions".into()))
 }
 
 /// Preprocess a batch of images into a single (B, 3, H, W) tensor.
@@ -541,42 +538,11 @@ impl VisionTransformerBlock {
         k: &Tensor,
         v: &Tensor,
     ) -> candle_core::Result<Option<Tensor>> {
-        crate::inference::prefill_attn::gqa_prefill_attention_cpu(
-            q,
-            k,
-            v,
-            None,
-            1.0 / (self.head_dim as f32).sqrt(),
-            None,
-            0,
-            None,
-        )
+        attend_tiled(q, k, v, self.scale())
     }
 
-    /// The same attention through candle's own ops, some of the patches asking
-    /// at a time: Gemma 3's whole score matrix is 512 MB as f16, made again for
-    /// the softmax, on a card that holds the model beside it. The scale goes in
-    /// before the product (f16 ends at 65,504) and the softmax is taken in f32,
-    /// since a sum of 4,096 small f16 values stops growing.
-    fn attend_in_slices(&self, q: &Tensor, k: &Tensor, v: &Tensor) -> candle_core::Result<Tensor> {
-        const PATCHES_ASKING: usize = 256;
-        let q = (q * (1.0 / (self.head_dim as f64).sqrt()))?;
-        let k = k.transpose(2, 3)?.contiguous()?;
-        let patches = q.dim(2)?;
-        let slices = (0..patches)
-            .step_by(PATCHES_ASKING)
-            .map(|at| {
-                let asking = q.narrow(2, at, PATCHES_ASKING.min(patches - at))?;
-                let scores = asking
-                    .contiguous()?
-                    .matmul(&k)?
-                    .to_dtype(candle_core::DType::F32)?;
-                candle_nn::ops::softmax_last_dim(&scores)?
-                    .to_dtype(v.dtype())?
-                    .matmul(v)
-            })
-            .collect::<candle_core::Result<Vec<_>>>()?;
-        Tensor::cat(&slices, 2)
+    fn scale(&self) -> f32 {
+        1.0 / (self.head_dim as f32).sqrt()
     }
 
     /// The block through candle's own ops.
@@ -629,9 +595,9 @@ impl VisionTransformerBlock {
             .map_err(map_err("vit_attn_tiled"))?;
         let attn_output = match tiled {
             Some(out) => out,
-            None => self
-                .attend_in_slices(&q, &k, &v)
-                .map_err(map_err("vit_attn_slices"))?,
+            None => {
+                attend_in_slices(&q, &k, &v, self.scale()).map_err(map_err("vit_attn_slices"))?
+            }
         };
 
         // Reshape back: (B, num_heads, S, head_dim) → (B, S, hidden_dim)
@@ -660,6 +626,55 @@ impl VisionTransformerBlock {
         let ff = self.mlp_fc2.forward(&ff).map_err(map_err("vit_fc2"))?;
 
         (ff + residual).map_err(map_err("vit_residual2"))
+    }
+}
+
+fn attend_tiled(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f32,
+) -> candle_core::Result<Option<Tensor>> {
+    crate::inference::prefill_attn::gqa_prefill_attention_cpu(q, k, v, None, scale, None, 0, None)
+}
+
+/// The same attention through candle's own ops, some of the patches asking
+/// at a time: Gemma 3's whole score matrix is 512 MB as f16, made again for
+/// the softmax, on a card that holds the model beside it. The scale goes in
+/// before the product (f16 ends at 65,504) and the softmax is taken in f32,
+/// since a sum of 4,096 small f16 values stops growing.
+fn attend_in_slices(q: &Tensor, k: &Tensor, v: &Tensor, scale: f32) -> candle_core::Result<Tensor> {
+    const PATCHES_ASKING: usize = 256;
+    let q = (q * f64::from(scale))?;
+    let k = k.transpose(2, 3)?.contiguous()?;
+    let patches = q.dim(2)?;
+    let slices = (0..patches)
+        .step_by(PATCHES_ASKING)
+        .map(|at| {
+            let asking = q.narrow(2, at, PATCHES_ASKING.min(patches - at))?;
+            let scores = asking
+                .contiguous()?
+                .matmul(&k)?
+                .to_dtype(candle_core::DType::F32)?;
+            candle_nn::ops::softmax_last_dim(&scores)?
+                .to_dtype(v.dtype())?
+                .matmul(v)
+        })
+        .collect::<candle_core::Result<Vec<_>>>()?;
+    Tensor::cat(&slices, 2)
+}
+
+/// Every patch attending to every other, `[b, heads, patches, head]`: the
+/// processor's tiled kernel, or some of the patches at a time on a card.
+pub(crate) fn attend(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f32,
+) -> candle_core::Result<Tensor> {
+    match attend_tiled(q, k, v, scale)? {
+        Some(out) => Ok(out),
+        None => attend_in_slices(q, k, v, scale),
     }
 }
 
@@ -897,20 +912,66 @@ impl Projector {
 /// Holds a loaded vision encoder + projection, ready for inference.
 /// Stored in SharedState for reuse across requests.
 pub struct VisionModule {
+    reader: Reader,
+    pub device: Device,
+}
+
+enum Reader {
+    /// LLaVA's and Gemma 3's: every picture is made the encoder's square.
+    Square(SquareReader),
+    Gemma4(super::vision_gemma4::Gemma4Reader),
+}
+
+/// An encoder of square pictures and its projection.
+pub struct SquareReader {
     pub encoder: VisionEncoder,
     pub projection: Projector,
     /// How an image is made the encoder's square.
     pub preprocess: Preprocess,
-    pub device: Device,
 }
 
-impl VisionModule {
+impl SquareReader {
     /// Number of tokens one image becomes in the prompt.
     /// CLIP ViT-L/14 @ 336px (LLaVA): (336/14)^2 = 576; Gemma 3: 256.
     pub fn num_image_tokens(&self) -> usize {
         match &self.projection {
             Projector::Llava(_) => self.encoder.num_vision_tokens(),
             Projector::Gemma3(p) => p.tokens_per_image(self.encoder.patches_per_side()),
+        }
+    }
+
+    /// The pictures' rows, `(B, rows, llm_hidden)`.
+    fn read(
+        &self,
+        images: &[ImageData],
+        device: &Device,
+        moved: LayersRead<'_>,
+    ) -> Result<Tensor, SwarmError> {
+        let pixel_values = preprocess_images(images, &self.preprocess, device)?;
+
+        // (B, 3, H, W) → (B, num_patches, vision_hidden)
+        let vision_features = pixel_values
+            .to_dtype(self.encoder.patch_embed.proj_weight.dtype())
+            .map_err(|e| SwarmError::Inference(format!("Image tensor dtype: {e}")))
+            .and_then(|pixels| self.encoder.forward(&pixels, moved))?
+            .to_device(&Device::Cpu)
+            .and_then(|rows| rows.to_dtype(candle_core::DType::F32))
+            .map_err(|e| SwarmError::Inference(format!("Vision rows: {e}")))?;
+
+        // (B, num_patches, vision_hidden) → (B, num_tokens, llm_hidden)
+        match &self.projection {
+            Projector::Llava(p) => p.forward(&vision_features),
+            Projector::Gemma3(p) => p.forward(&vision_features, self.encoder.patches_per_side()),
+        }
+    }
+}
+
+impl VisionModule {
+    /// The reader of square pictures this is, if it is one (LLaVA's, Gemma 3's).
+    pub fn square(&self) -> Option<&SquareReader> {
+        match &self.reader {
+            Reader::Square(reader) => Some(reader),
+            Reader::Gemma4(_) => None,
         }
     }
 
@@ -932,35 +993,32 @@ impl VisionModule {
         }
 
         let start = std::time::Instant::now();
-        let pixel_values = preprocess_images(images, &self.preprocess, &self.device)?;
-
-        // (B, 3, H, W) → (B, num_patches, vision_hidden)
-        let vision_features = pixel_values
-            .to_dtype(self.encoder.patch_embed.proj_weight.dtype())
-            .map_err(|e| SwarmError::Inference(format!("Image tensor dtype: {e}")))
-            .and_then(|pixels| self.encoder.forward(&pixels, moved))?
-            .to_device(&Device::Cpu)
-            .and_then(|rows| rows.to_dtype(candle_core::DType::F32))
-            .map_err(|e| SwarmError::Inference(format!("Vision rows: {e}")))?;
-
-        // (B, num_patches, vision_hidden) → (B, num_tokens, llm_hidden)
-        let projected = match &self.projection {
-            Projector::Llava(p) => p.forward(&vision_features)?,
-            Projector::Gemma3(p) => p.forward(&vision_features, self.encoder.patches_per_side())?,
+        let result = match &self.reader {
+            // Flatten batch: (B, num_tokens, llm_hidden) → (B * num_tokens, llm_hidden)
+            Reader::Square(reader) => reader
+                .read(images, &self.device, moved)?
+                .flatten(0, 1)
+                .map_err(|e| SwarmError::Inference(format!("Vision output reshape: {e}")))?,
+            // Each at its own size, so each takes its own number of rows.
+            Reader::Gemma4(reader) => {
+                let rows = images
+                    .iter()
+                    .map(|image| {
+                        let pixels = pixels_of(image)?;
+                        reader
+                            .read(&pixels, moved)
+                            .and_then(|rows| rows.to_device(&Device::Cpu))
+                            .map_err(|e| SwarmError::Inference(format!("Vision rows: {e}")))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Tensor::cat(&rows, 0)
+                    .map_err(|e| SwarmError::Inference(format!("Vision rows together: {e}")))?
+            }
         };
-
-        // Flatten batch: (B, num_tokens, llm_hidden) → (B * num_tokens, llm_hidden)
-        let (b, n, h) = projected
-            .dims3()
-            .map_err(|e| SwarmError::Inference(format!("Vision output dims: {e}")))?;
-
-        let result = projected
-            .reshape(&[b * n, h])
-            .map_err(|e| SwarmError::Inference(format!("Vision output reshape: {e}")))?;
 
         tracing::debug!(
             image_count = images.len(),
-            patch_count = b * n,
+            row_count = result.dims()[0],
             elapsed_ms = start.elapsed().as_millis() as u64,
             "DIAG: encode_images complete"
         );
@@ -1023,7 +1081,8 @@ pub fn join_content<'a>(pieces: impl IntoIterator<Item = ContentPiece<'a>>) -> S
 /// A rendered prompt with each image's marker wrapped the way the model's
 /// family was trained to see an image — llama.cpp's `img_beg` / `img_end`
 /// (`mtmd.cpp`): Gemma 3 reads `<start_of_image>` … `<end_of_image>`, both
-/// CONTROL tokens its tokenizer matches whole; LLaVA reads the bare image.
+/// CONTROL tokens its tokenizer matches whole, Gemma 4 `<|image>` … `<image|>`;
+/// LLaVA reads the bare image.
 ///
 /// Called where every path's prompt is built
 /// (`PipelineExecutor::build_prompt_with_header`), so the coordinator's count
@@ -1034,6 +1093,9 @@ pub fn wrap_images_for_family(prompt: String, architecture: Option<&str>) -> Str
             MEDIA_MARKER,
             &format!("<start_of_image>{MEDIA_MARKER}<end_of_image>"),
         ),
+        Some("gemma4") if prompt.contains(MEDIA_MARKER) => {
+            prompt.replace(MEDIA_MARKER, &format!("<|image>{MEDIA_MARKER}<image|>"))
+        }
         _ => prompt,
     }
 }
@@ -1077,11 +1139,57 @@ pub fn positions_with_images(ids: &[i64], image_rows: usize) -> usize {
 /// picture attending to every other row of it, the text around it still in
 /// order. llama.cpp's `mtmd_decode_use_non_causal`: Gemma 3's projector
 /// (`LLAMA_NON_CAUSAL_TYPE_ALL`: every layer, the sliding window still
-/// applied). LLaVA reads them in order. Gemma 4's pictures are refused
-/// before this is asked (#115). The ONE answer, asked where a prompt's
-/// spans are computed ([`image_spans`]).
-pub fn rows_attend_both_ways(architecture: Option<&str>) -> bool {
-    matches!(architecture, Some("gemma3"))
+/// applied); Gemma 4's, in its windowed layers only
+/// ([`ModelArch::reads_a_picture_both_ways_in_windowed_layers_only`]), and not
+/// in the E2B and E4B, the ones with `per_layer_inputs`. LLaVA reads them in
+/// order. The ONE answer, asked where a prompt's spans are computed
+/// ([`image_spans`]).
+///
+/// [`ModelArch::reads_a_picture_both_ways_in_windowed_layers_only`]: crate::inference::model_arch::ModelArch::reads_a_picture_both_ways_in_windowed_layers_only
+pub fn rows_attend_both_ways(architecture: &str, per_layer_inputs: bool) -> bool {
+    match architecture {
+        "gemma3" => true,
+        "gemma4" => !per_layer_inputs,
+        _ => false,
+    }
+}
+
+/// How many rows the pictures of one prompt take: together, and each where the
+/// payload says so. Gemma 3's and LLaVA's all take the same, Gemma 4's as many
+/// as their shape needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowsOfEach {
+    pub together: usize,
+    /// Empty: evenly divided.
+    each: Vec<usize>,
+}
+
+impl RowsOfEach {
+    /// So many rows, divided evenly.
+    pub fn evenly(together: usize) -> Self {
+        let each = Vec::new();
+        Self { together, each }
+    }
+
+    /// What a payload states ([`wire_payload`], [`joined_payloads`]); `None` for
+    /// one too short to have a header. What each takes counts only where it
+    /// comes to what they take together.
+    pub fn stated(payload: &[u8]) -> Option<Self> {
+        let (together, _) = wire_shape(payload)?;
+        let each = rows_named_at_the_end(payload)
+            .filter(|each| each.iter().sum::<usize>() == together)
+            .unwrap_or_default();
+        Some(Self { together, each })
+    }
+
+    /// The rows of each of `markers` pictures; `None` where these are not theirs.
+    fn between(&self, markers: usize) -> Option<Vec<usize>> {
+        if !self.each.is_empty() {
+            return (self.each.len() == markers).then(|| self.each.clone());
+        }
+        (markers > 0 && self.together.is_multiple_of(markers))
+            .then(|| vec![self.together / markers; markers])
+    }
 }
 
 /// The most picture spans one prompt may carry. The vision payload is capped
@@ -1090,23 +1198,23 @@ pub fn rows_attend_both_ways(architecture: Option<&str>) -> bool {
 pub const MAX_IMAGE_SPANS: usize = 256;
 
 /// The positions each picture's rows take in a prompt tokenized with its
-/// markers ([`encode_prompt_with_images`]), counted from position 0:
-/// `image_rows` is every picture's rows together ([`wire_rows`]), split
-/// evenly between the markers as [`splice_image_rows`] splits them. Empty
-/// when there is no marker or the rows do not divide — the splice refuses
-/// that prompt.
-pub fn image_spans(ids: &[i64], image_rows: usize) -> Vec<std::ops::Range<usize>> {
+/// markers ([`encode_prompt_with_images`]), counted from position 0, `rows`
+/// split between the markers as [`splice_image_rows`] splits them. Empty when
+/// there is no marker or the rows are not theirs — the splice refuses that
+/// prompt.
+pub fn image_spans(ids: &[i64], rows: &RowsOfEach) -> Vec<std::ops::Range<usize>> {
     let markers = ids.iter().filter(|&&id| id == IMAGE_TOKEN_ID).count();
-    if markers == 0 || !image_rows.is_multiple_of(markers) {
+    let Some(each) = rows.between(markers) else {
         return Vec::new();
-    }
-    let per_image = image_rows / markers;
+    };
+    let mut each = each.into_iter();
     let mut spans = Vec::with_capacity(markers);
     let mut position = 0usize;
     for &id in ids {
         if id == IMAGE_TOKEN_ID {
-            spans.push(position..position + per_image);
-            position += per_image;
+            let rows = each.next().unwrap_or(0);
+            spans.push(position..position + rows);
+            position += rows;
         } else {
             position += 1;
         }
@@ -1128,8 +1236,8 @@ pub fn spans_are_well_formed(spans: &[std::ops::Range<usize>]) -> bool {
 /// `embed_text` embeds one run of ordinary ids as `(1, n, hidden)`, scaled as
 /// the model scales a token's embedding (Gemma's `sqrt(hidden)`); an image's
 /// rows are NOT scaled — llama.cpp's Gemma 3 graph scales `ubatch.token` input
-/// only. `vision` is `(rows, hidden)`, every image's rows in order, split
-/// evenly between the markers.
+/// only. `vision` is `(rows, hidden)`, every image's rows in order, `each`
+/// saying which are whose.
 ///
 /// The ONE splice, for the first segment (`SplitModel::forward_multimodal`)
 /// and a prompt embedded on this node (`LocalEmbedder::embed_prompt`). A
@@ -1138,6 +1246,7 @@ pub fn spans_are_well_formed(spans: &[std::ops::Range<usize>]) -> bool {
 pub fn splice_image_rows(
     ids: &[i64],
     vision: &Tensor,
+    each: &RowsOfEach,
     mut embed_text: impl FnMut(&[i64]) -> Result<Tensor, SwarmError>,
 ) -> Result<Tensor, SwarmError> {
     let map_err = |msg: &'static str| {
@@ -1145,24 +1254,26 @@ pub fn splice_image_rows(
     };
     let markers = ids.iter().filter(|&&id| id == IMAGE_TOKEN_ID).count();
     let (rows, hidden) = vision.dims2().map_err(map_err("vision_dims"))?;
-    if markers == 0 || !rows.is_multiple_of(markers) {
+    let Some(each) = each.between(markers).filter(|_| each.together == rows) else {
         return Err(SwarmError::Validation(format!(
             "the prompt marks {markers} place(s) for an image, and the image data \
              has {rows} rows, which do not divide between them"
         )));
-    }
-    let per_image = rows / markers;
+    };
+    let mut first_row = 0;
     let mut parts: Vec<Tensor> = Vec::with_capacity(2 * markers + 1);
     // Where the text's embeddings live, which the image rows are moved to.
     let mut text_home: Option<(Device, candle_core::DType)> = None;
     for (i, run) in ids.split(|&id| id == IMAGE_TOKEN_ID).enumerate() {
         if i > 0 {
+            let rows = each[i - 1];
             parts.push(
                 vision
-                    .narrow(0, (i - 1) * per_image, per_image)
-                    .and_then(|t| t.reshape(&[1, per_image, hidden]))
+                    .narrow(0, first_row, rows)
+                    .and_then(|t| t.reshape(&[1, rows, hidden]))
                     .map_err(map_err("vision_rows"))?,
             );
+            first_row += rows;
         }
         if !run.is_empty() {
             let text = embed_text(run)?;
@@ -1181,7 +1292,7 @@ pub fn splice_image_rows(
     let merged = Tensor::cat(&parts, 1).map_err(map_err("vision_text_cat"))?;
     tracing::info!(
         markers,
-        rows_per_image = per_image,
+        rows_per_image = ?each,
         hidden,
         positions = merged.dim(1).unwrap_or(0),
         "DIAG: splice_image_rows"
@@ -1224,6 +1335,39 @@ pub fn wire_payload(rows: u32, hidden: u32, zstd: &[u8]) -> Vec<u8> {
     payload
 }
 
+/// The first four bytes of a zstd frame its readers skip (RFC 8878 § 3.1.2).
+const SKIPPED_FRAME: [u8; 4] = 0x184D_2A5Cu32.to_le_bytes();
+
+/// What each picture's rows number, as the end of a payload whose pictures take
+/// different numbers of them: a frame every reader of the rows skips, holding
+/// the numbers and, last, how many there are.
+fn name_rows_at_the_end(payload: &mut Vec<u8>, each: &[usize]) {
+    payload.extend_from_slice(&SKIPPED_FRAME);
+    payload.extend_from_slice(&(4 * (each.len() as u32 + 1)).to_le_bytes());
+    for rows in each {
+        payload.extend_from_slice(&(*rows as u32).to_le_bytes());
+    }
+    payload.extend_from_slice(&(each.len() as u32).to_le_bytes());
+}
+
+/// [`name_rows_at_the_end`], read back; `None` where a payload ends otherwise.
+fn rows_named_at_the_end(payload: &[u8]) -> Option<Vec<usize>> {
+    let (rest, count) = payload.split_last_chunk::<4>()?;
+    let count = u32::from_le_bytes(*count) as usize;
+    if count == 0 || count > MAX_IMAGE_SPANS {
+        return None;
+    }
+    let (rest, each) = rest.split_at_checked(rest.len().checked_sub(4 * count)?)?;
+    let (rest, length) = rest.split_last_chunk::<4>()?;
+    let (_, magic) = rest.split_last_chunk::<4>()?;
+    (*magic == SKIPPED_FRAME && u32::from_le_bytes(*length) as usize == 4 * (count + 1)).then(
+        || {
+            let each = each.as_chunks::<4>().0.iter();
+            each.map(|n| u32::from_le_bytes(*n) as usize).collect()
+        },
+    )
+}
+
 /// Several pictures' payloads as one, in their order: what the prompt's
 /// markers count on.
 pub fn joined_payloads(payloads: &[std::sync::Arc<Vec<u8>>]) -> Result<Vec<u8>, SwarmError> {
@@ -1234,10 +1378,15 @@ pub fn joined_payloads(payloads: &[std::sync::Arc<Vec<u8>>]) -> Result<Vec<u8>, 
         .iter()
         .map(|p| decode_wire_embeddings(p))
         .collect::<Result<Vec<_>, _>>()?;
+    let each: Vec<usize> = rows.iter().map(|r| r.dims()[0]).collect();
     let rows = Tensor::cat(&rows, 0)
         .map_err(|e| SwarmError::Inference(format!("pictures' rows together: {e}")))?;
     let (count, hidden, zstd) = rows_for_the_wire(&rows)?;
-    Ok(wire_payload(count, hidden, &zstd))
+    let mut payload = wire_payload(count, hidden, &zstd);
+    if each.windows(2).any(|w| w[0] != w[1]) {
+        name_rows_at_the_end(&mut payload, &each);
+    }
+    Ok(payload)
 }
 
 /// The rows a vision payload's header states and how wide they are, read
@@ -1400,11 +1549,6 @@ pub fn load_from_mmproj_gguf(
     let hidden_size = get_u32("clip.vision.embedding_length")? as usize;
     let num_heads = get_u32("clip.vision.attention.head_count")? as usize;
     let num_layers = get_u32("clip.vision.block_count")? as usize;
-    if patch_size == 0 || !image_size.is_multiple_of(patch_size) || num_heads == 0 {
-        return Err(SwarmError::Inference(format!(
-            "mmproj geometry is not usable: image {image_size}, patch {patch_size}, heads {num_heads}"
-        )));
-    }
 
     // The projector decides everything after the encoder (llama.cpp's
     // `clip.projector_type`; a file that names none is LLaVA's `mlp`). One is
@@ -1414,15 +1558,80 @@ pub fn load_from_mmproj_gguf(
     let Some(kind) = projector_kind(&projector_type) else {
         return Err(SwarmError::Validation(format!(
             "This model's image reader (projector type '{projector_type}') is not supported yet. \
-             Supported: mlp (LLaVA), gemma3."
+             Supported: mlp (LLaVA), gemma3, gemma4v, gemma4uv."
         )));
     };
+    // Layer norm epsilon from metadata (default 1e-5)
+    let ln_eps = ct
+        .metadata
+        .get("clip.vision.attention.layer_norm_epsilon")
+        .and_then(|v| v.to_f32().ok())
+        .map(|v| v as f64)
+        .unwrap_or(1e-5);
+    // The encoder: on a card as the file holds it (f16), half the memory of the
+    // processor's f32 and what its products are fast in.
+    let dtype = if device.is_cpu() {
+        DType::F32
+    } else {
+        DType::F16
+    };
+    let mut read = |name: &str, device: &Device, dtype: DType| -> Result<Tensor, SwarmError> {
+        ct.tensor(&mut file, name, &Device::Cpu)
+            .and_then(|held| match (held.dtype(), dtype) {
+                // As the file holds it, in one copy.
+                (GgmlDType::F16, DType::F16) => {
+                    Tensor::from_raw_buffer(&held.data()?, DType::F16, held.shape().dims(), device)
+                }
+                _ => held
+                    .dequantize(&Device::Cpu)?
+                    .to_dtype(dtype)?
+                    .to_device(device),
+            })
+            .map_err(|e| SwarmError::Inference(format!("{name}: {e}")))
+    };
+
+    let kind = match kind {
+        ProjectorKind::Square(kind) => kind,
+        ProjectorKind::Gemma4 { unified } => {
+            let parts = super::vision_gemma4::Parts {
+                hidden: hidden_size,
+                heads: num_heads,
+                blocks: num_layers,
+                patch: patch_size as usize,
+                pool: get_u32("clip.vision.projector.scale_factor")
+                    .ok()
+                    .map(|n| n as usize),
+                eps: ln_eps,
+                tensor: &mut |name, as_f32| {
+                    read(name, device, if as_f32 { DType::F32 } else { dtype })
+                },
+                has: &|name| ct.tensor_infos.contains_key(name),
+            };
+            let reader = super::vision_gemma4::Gemma4Reader::load(parts, unified)?;
+            tracing::info!(
+                projector_type = %projector_type,
+                blocks = reader.depth(),
+                llm_hidden_dim = reader.width(),
+                "Loaded a Gemma 4 image reader"
+            );
+            return Ok(VisionModule {
+                reader: Reader::Gemma4(reader),
+                device: device.clone(),
+            });
+        }
+    };
+
+    if patch_size == 0 || !image_size.is_multiple_of(patch_size) || num_heads == 0 {
+        return Err(SwarmError::Inference(format!(
+            "mmproj geometry is not usable: image {image_size}, patch {patch_size}, heads {num_heads}"
+        )));
+    }
 
     let dim0_of = |name: &str| ct.tensor_infos.get(name).map(|t| t.shape.dims()[0]);
     let dims_of = |name: &str| ct.tensor_infos.get(name).map(|t| t.shape.dims().to_vec());
     let (projection_dim, llm_hidden_dim) = match kind {
         // mm.0's output width; the language model's width is mm.2's output.
-        ProjectorKind::Llava => (
+        SquareKind::Llava => (
             dim0_of("mm.0.weight").unwrap_or(hidden_size),
             dim0_of("mm.2.weight").ok_or_else(|| {
                 SwarmError::Inference(
@@ -1431,7 +1640,7 @@ pub fn load_from_mmproj_gguf(
             })?,
         ),
         // candle order (vision_hidden, llm_hidden): the projection is x @ W.
-        ProjectorKind::Gemma3 => match dims_of("mm.input_projection.weight").as_deref() {
+        SquareKind::Gemma3 => match dims_of("mm.input_projection.weight").as_deref() {
             Some([vision, llm]) if *vision == hidden_size => (*llm, *llm),
             other => {
                 return Err(SwarmError::Inference(format!(
@@ -1460,12 +1669,12 @@ pub fn load_from_mmproj_gguf(
         // resizes bicubic (the default), Gemma 3 pads black and resizes
         // bilinear. LLaVA was stretched and resized bilinear here (#310).
         pad: match kind {
-            ProjectorKind::Llava => mean_as_bytes(mean),
-            ProjectorKind::Gemma3 => [0, 0, 0],
+            SquareKind::Llava => mean_as_bytes(mean),
+            SquareKind::Gemma3 => [0, 0, 0],
         },
         resample: match kind {
-            ProjectorKind::Llava => Resample::Bicubic,
-            ProjectorKind::Gemma3 => Resample::Bilinear,
+            SquareKind::Llava => Resample::Bicubic,
+            SquareKind::Gemma3 => Resample::Bilinear,
         },
     };
     let flag = |key: &str| {
@@ -1511,43 +1720,16 @@ pub fn load_from_mmproj_gguf(
         "Loading mmproj vision encoder"
     );
 
-    // Use a macro to avoid closure borrow issues with &mut file
-    macro_rules! load_onto {
-        ($name:expr, $device:expr, $dtype:expr) => {{
-            ct.tensor(&mut file, $name, &Device::Cpu)
-                .and_then(|held| match (held.dtype(), $dtype) {
-                    // As the file holds it, in one copy.
-                    (GgmlDType::F16, DType::F16) => Tensor::from_raw_buffer(
-                        &held.data()?,
-                        DType::F16,
-                        held.shape().dims(),
-                        $device,
-                    ),
-                    _ => held
-                        .dequantize(&Device::Cpu)?
-                        .to_dtype($dtype)?
-                        .to_device($device),
-                })
-                .map_err(|e| SwarmError::Inference(format!("{}: {e}", $name)))?
-        }};
-    }
-    // The encoder: on a card as the file holds it (f16), half the memory of the
-    // processor's f32 and what its products are fast in.
-    let dtype = if device.is_cpu() {
-        DType::F32
-    } else {
-        DType::F16
-    };
     macro_rules! load {
         ($name:expr) => {
-            load_onto!($name, device, dtype)
+            read($name, device, dtype)?
         };
     }
     // What follows the encoder is one small product over the finished rows, and
     // is done on the processor wherever the encoder runs.
     macro_rules! load_here {
         ($name:expr) => {
-            load_onto!($name, &Device::Cpu, DType::F32)
+            read($name, &Device::Cpu, DType::F32)?
         };
     }
     macro_rules! load_opt {
@@ -1559,14 +1741,6 @@ pub fn load_from_mmproj_gguf(
             }
         }};
     }
-
-    // Layer norm epsilon from metadata (default 1e-5)
-    let ln_eps = ct
-        .metadata
-        .get("clip.vision.attention.layer_norm_epsilon")
-        .and_then(|v| v.to_f32().ok())
-        .map(|v| v as f64)
-        .unwrap_or(1e-5);
 
     // ── Patch embedding ──
     // GGUF stores conv2d weight as [kH, kW, C_in, C_out] but PatchEmbedding
@@ -1750,7 +1924,7 @@ pub fn load_from_mmproj_gguf(
 
     let projection = match kind {
         // ── LLaVA: 2-layer MLP, mm.0 → GELU → mm.2 ──
-        ProjectorKind::Llava => {
+        SquareKind::Llava => {
             let mut bias = |name: &str| -> Result<Option<Tensor>, SwarmError> {
                 Ok(match ct.tensor_infos.contains_key(name) {
                     true => Some(load_here!(name)),
@@ -1765,7 +1939,7 @@ pub fn load_from_mmproj_gguf(
             Projector::Llava(MultimodalProjection::new(proj1, proj2, llm_hidden_dim))
         }
         // ── Gemma 3: 4×4 average pool, RMS norm, linear ──
-        ProjectorKind::Gemma3 => {
+        SquareKind::Gemma3 => {
             let pool = ct
                 .metadata
                 .get("clip.vision.projector.scale_factor")
@@ -1789,9 +1963,11 @@ pub fn load_from_mmproj_gguf(
     tracing::info!(llm_hidden_dim, "VisionModule loaded from mmproj GGUF");
 
     Ok(VisionModule {
-        encoder,
-        projection,
-        preprocess,
+        reader: Reader::Square(SquareReader {
+            encoder,
+            projection,
+            preprocess,
+        }),
         device: device.clone(),
     })
 }
@@ -1799,6 +1975,16 @@ pub fn load_from_mmproj_gguf(
 /// The projector kinds [`load_from_mmproj_gguf`] builds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProjectorKind {
+    Square(SquareKind),
+    /// `gemma4v`, or — `unified` — the 12B's `gemma4uv`.
+    Gemma4 {
+        unified: bool,
+    },
+}
+
+/// The kinds that make every picture a square ([`SquareReader`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SquareKind {
     Llava,
     Gemma3,
 }
@@ -1831,8 +2017,10 @@ pub fn file_is_a_reader_this_build_loads(path: &std::path::Path) -> bool {
 
 fn projector_kind(projector_type: &str) -> Option<ProjectorKind> {
     match projector_type {
-        "mlp" => Some(ProjectorKind::Llava),
-        "gemma3" => Some(ProjectorKind::Gemma3),
+        "mlp" => Some(ProjectorKind::Square(SquareKind::Llava)),
+        "gemma3" => Some(ProjectorKind::Square(SquareKind::Gemma3)),
+        "gemma4v" => Some(ProjectorKind::Gemma4 { unified: false }),
+        "gemma4uv" => Some(ProjectorKind::Gemma4 { unified: true }),
         _ => None,
     }
 }
@@ -1880,12 +2068,12 @@ enum DepthRule {
 /// reading. `DepthRule::LlamaCpp` runs that, for comparison. Gemma 3's SigLIP
 /// runs every block (llama.cpp's `build_vit`).
 fn encoder_depth(
-    kind: ProjectorKind,
+    kind: SquareKind,
     block_count: usize,
     feature_layers: Option<&[i64]>,
     rule: DepthRule,
 ) -> Result<usize, SwarmError> {
-    if kind != ProjectorKind::Llava {
+    if kind != SquareKind::Llava {
         return Ok(block_count);
     }
     match feature_layers {
@@ -2460,7 +2648,7 @@ pub(crate) mod tests {
         let vision = Tensor::new(&[[10f32], [11.], [20.], [21.]], &device).unwrap();
         let ids = [1i64, 2, IMAGE_TOKEN_ID, 3, IMAGE_TOKEN_ID, 4];
         let mut runs = Vec::new();
-        let merged = splice_image_rows(&ids, &vision, |run| {
+        let merged = splice_image_rows(&ids, &vision, &RowsOfEach::evenly(4), |run| {
             runs.push(run.to_vec());
             // "Embed" an id as itself, scaled, so the text is told apart.
             let vals: Vec<f32> = run.iter().map(|&i| i as f32 * 100.0).collect();
@@ -2481,8 +2669,13 @@ pub(crate) mod tests {
         let vision = Tensor::zeros(&[3, 1], DType::F32, &device).unwrap();
         let embed =
             |run: &[i64]| Ok(Tensor::zeros(&[1, run.len(), 1], DType::F32, &Device::Cpu).unwrap());
-        assert!(splice_image_rows(&[1, 2, 3], &vision, embed).is_err());
-        assert!(splice_image_rows(&[1, IMAGE_TOKEN_ID, IMAGE_TOKEN_ID], &vision, embed).is_err());
+        let three = RowsOfEach::evenly(3);
+        assert!(splice_image_rows(&[1, 2, 3], &vision, &three, embed).is_err());
+        let two_places = [1, IMAGE_TOKEN_ID, IMAGE_TOKEN_ID];
+        assert!(splice_image_rows(&two_places, &vision, &three, embed).is_err());
+        // Counts of another payload's rows.
+        let four = RowsOfEach::evenly(4);
+        assert!(splice_image_rows(&two_places, &vision, &four, embed).is_err());
     }
 
     /// llama.cpp's PAD_CEIL letterbox, computed in f32 as it is there: the
@@ -2567,7 +2760,7 @@ pub(crate) mod tests {
             ("clip.vision.projector_type", "gemma4v"),
         ]);
         assert_eq!(gemma4, "gemma4v");
-        assert!(!reads_projector_type(&gemma4));
+        assert!(reads_projector_type(&gemma4));
         let sound = named(&[("clip.audio.projector_type", "ultravox")]);
         assert!(!reads_projector_type(&sound));
     }
@@ -2706,16 +2899,21 @@ pub(crate) mod tests {
         use candle_core::quantized::gguf_file::Value;
         let file = tiny_llava_mmproj(&[("clip.use_gelu", Value::Bool(false))], false);
         let module = load_from_mmproj_gguf(file.path(), &Device::Cpu).unwrap();
-        assert_eq!(module.encoder.depth(), 3);
+        assert_eq!(module.square().unwrap().encoder.depth(), 3);
         assert!(module
+            .square()
+            .unwrap()
             .encoder
             .blocks
             .iter()
             .all(|b| b.activation == EncoderActivation::GeluQuick));
-        assert!(module.encoder.final_ln.is_none());
-        assert_eq!(module.preprocess.pad, [122, 116, 104]);
-        assert_eq!(module.preprocess.resample, Resample::Bicubic);
-        assert_eq!(module.num_image_tokens(), 4);
+        assert!(module.square().unwrap().encoder.final_ln.is_none());
+        assert_eq!(module.square().unwrap().preprocess.pad, [122, 116, 104]);
+        assert_eq!(
+            module.square().unwrap().preprocess.resample,
+            Resample::Bicubic
+        );
+        assert_eq!(module.square().unwrap().num_image_tokens(), 4);
         let image = ImageData {
             rgb_bytes: (0..3 * 12 * 6).map(|i| (i * 7 % 256) as u8).collect(),
             width: 12,
@@ -2797,6 +2995,43 @@ pub(crate) mod tests {
         assert_eq!(joined_payloads(&each[..1]).unwrap(), *each[0]);
     }
 
+    /// Two pictures of different shapes take different numbers of Gemma 4's rows:
+    /// the payload says how many each, every reader still unpacks it, and the
+    /// rows go where each one's marker is.
+    #[test]
+    fn pictures_of_different_sizes_keep_their_own_rows() {
+        let payload_of = |rows: &[f32]| {
+            let rows = Tensor::from_slice(rows, (rows.len(), 1), &Device::Cpu).unwrap();
+            let (count, hidden, zstd) = rows_for_the_wire(&rows).unwrap();
+            std::sync::Arc::new(wire_payload(count, hidden, &zstd))
+        };
+        let each = [payload_of(&[10., 11., 12.]), payload_of(&[20.])];
+        let joined = joined_payloads(&each).unwrap();
+        let rows = decode_wire_embeddings(&joined).unwrap();
+        assert_eq!(rows.dims(), [4, 1]);
+        let stated = RowsOfEach::stated(&joined).unwrap();
+        assert_eq!(stated.between(2), Some(vec![3, 1]));
+        assert_eq!(stated.between(1), None);
+
+        let ids = [1i64, IMAGE_TOKEN_ID, 2, IMAGE_TOKEN_ID];
+        assert_eq!(image_spans(&ids, &stated), [1..4, 5..6]);
+        let merged = splice_image_rows(&ids, &rows, &stated, |run| {
+            let vals: Vec<f32> = run.iter().map(|&i| i as f32).collect();
+            Ok(Tensor::from_vec(vals, &[1, run.len(), 1], &Device::Cpu).unwrap())
+        });
+        let merged: Vec<f32> = merged.unwrap().flatten_all().unwrap().to_vec1().unwrap();
+        assert_eq!(merged, [1., 10., 11., 12., 2., 20.]);
+
+        // Alike, they are as every release before joined them.
+        let alike = joined_payloads(&[each[1].clone(), each[1].clone()]).unwrap();
+        assert_eq!(rows_named_at_the_end(&alike), None);
+        assert_eq!(RowsOfEach::stated(&alike), Some(RowsOfEach::evenly(2)));
+        // Numbers that do not come to the rows are nobody's.
+        let mut wrong = each[0].to_vec();
+        name_rows_at_the_end(&mut wrong, &[3, 1]);
+        assert_eq!(RowsOfEach::stated(&wrong), Some(RowsOfEach::evenly(3)));
+    }
+
     /// The keys llama.cpp reads, when a file sets them: `use_gelu` is the tanh
     /// GELU, a post-norm is applied, a single `feature_layer` is how many
     /// blocks run and several are refused.
@@ -2814,14 +3049,19 @@ pub(crate) mod tests {
             true,
         );
         let module = load_from_mmproj_gguf(file.path(), &Device::Cpu).unwrap();
-        assert_eq!(module.encoder.depth(), 2);
-        assert_eq!(module.encoder.config().vision_num_layers, 2);
+        assert_eq!(module.square().unwrap().encoder.depth(), 2);
+        assert_eq!(
+            module.square().unwrap().encoder.config().vision_num_layers,
+            2
+        );
         assert!(module
+            .square()
+            .unwrap()
             .encoder
             .blocks
             .iter()
             .all(|b| b.activation == EncoderActivation::GeluTanh));
-        assert!(module.encoder.final_ln.is_some());
+        assert!(module.square().unwrap().encoder.final_ln.is_some());
 
         let stacked = tiny_llava_mmproj(
             &[(
@@ -2850,7 +3090,7 @@ pub(crate) mod tests {
     #[test]
     fn a_llava_encoder_runs_every_block_its_file_holds() {
         use DepthRule::{LlamaCpp, Llava};
-        use ProjectorKind as K;
+        use SquareKind as K;
         assert_eq!(encoder_depth(K::Llava, 23, None, Llava).unwrap(), 23);
         assert_eq!(encoder_depth(K::Llava, 23, None, LlamaCpp).unwrap(), 22);
         assert_eq!(encoder_depth(K::Llava, 23, Some(&[]), Llava).unwrap(), 23);

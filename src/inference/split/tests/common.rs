@@ -160,6 +160,7 @@ fn make_test_split_model_impl(
     SplitModel {
         tok_embeddings: None,
         per_layer_inputs: None,
+        per_layer_inputs_made: None,
         layers,
         norm: None,
         output: None,
@@ -280,6 +281,7 @@ pub(super) fn make_gqa_test_model(
     SplitModel {
         tok_embeddings: None,
         per_layer_inputs: None,
+        per_layer_inputs_made: None,
         layers,
         norm: None,
         output: None,
@@ -461,6 +463,7 @@ pub(super) fn make_deepseek_test_model(hidden_dim: usize) -> SplitModel {
     SplitModel {
         tok_embeddings: None,
         per_layer_inputs: None,
+        per_layer_inputs_made: None,
         layers: vec![dense_layer, deepseek_layer],
         norm: None,
         output: None,

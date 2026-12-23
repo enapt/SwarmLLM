@@ -61,20 +61,23 @@ fn vlm_mmproj_load_and_encode() {
     let vision_module = swarmllm::inference::vision::load_from_mmproj_gguf(mmproj_path, &device)
         .expect("Failed to load mmproj");
     eprintln!("Loaded in {:.1}s", start.elapsed().as_secs_f64());
+    let square = vision_module
+        .square()
+        .expect("a LLaVA or Gemma 3 reader: this test asks one for its square");
 
     eprintln!(
         "Config: image_size={}, patch_size={}, hidden_size={}, num_heads={}, num_layers={}, projection_dim={}",
-        vision_module.encoder.config().image_size,
-        vision_module.encoder.config().patch_size,
-        vision_module.encoder.config().vision_hidden_size,
-        vision_module.encoder.config().vision_num_heads,
-        vision_module.encoder.config().vision_num_layers,
-        vision_module.encoder.config().projection_dim,
+        square.encoder.config().image_size,
+        square.encoder.config().patch_size,
+        square.encoder.config().vision_hidden_size,
+        square.encoder.config().vision_num_heads,
+        square.encoder.config().vision_num_layers,
+        square.encoder.config().projection_dim,
     );
-    eprintln!("Tokens per image: {}", vision_module.num_image_tokens());
+    eprintln!("Tokens per image: {}", square.num_image_tokens());
 
     // Create a test image (red square on white background)
-    let size = vision_module.encoder.config().image_size;
+    let size = square.encoder.config().image_size;
     let s = size as usize;
     let mut rgb = vec![255u8; 3 * s * s];
     for y in s / 4..3 * s / 4 {
@@ -104,8 +107,8 @@ fn vlm_mmproj_load_and_encode() {
         embeddings.dims()
     );
 
-    let num_tokens = vision_module.num_image_tokens();
-    let llm_hidden = vision_module.projection.llm_hidden_dim();
+    let num_tokens = square.num_image_tokens();
+    let llm_hidden = square.projection.llm_hidden_dim();
     assert_eq!(
         embeddings.dims(),
         &[num_tokens, llm_hidden],

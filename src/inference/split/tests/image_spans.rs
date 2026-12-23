@@ -154,3 +154,34 @@ fn a_forward_refused_before_its_first_layer_gives_the_caches_back() {
     );
     model.forward(&input, 5, &store, "later").unwrap();
 }
+
+/// Gemma 4 reads a picture both ways only in its windowed layers, whether the
+/// window keeps anything out yet or not; its other layers read it in order
+/// (llama.cpp's `LLAMA_NON_CAUSAL_TYPE_SWA_ONLY`).
+#[test]
+fn gemma_4_reads_a_picture_both_ways_in_its_windowed_layers_only() {
+    use crate::inference::split::LayerVariant;
+    let hidden_dim = 64;
+    let mut model = make_test_split_model(1, hidden_dim);
+    model.arch = crate::inference::model_arch::ModelArch::Gemma4;
+    let input = Tensor::randn(0f32, 1.0, (1, 12, hidden_dim), &Device::Cpu).unwrap();
+    let mut moved_by_the_picture = |window: Option<usize>| {
+        match &mut model.layers[0] {
+            LayerVariant::Dense(lw) => lw.sliding_window = window,
+            _ => unreachable!("the test model is dense"),
+        }
+        let store = KvCacheStore::new(std::time::Duration::from_secs(600));
+        let in_order = model.forward(&input, 0, &store, "in order").unwrap();
+        let both_ways = model
+            .with_image_spans(&[std::ops::Range { start: 3, end: 8 }], |m| {
+                m.forward(&input, 0, &store, "both ways")
+            })
+            .unwrap();
+        (rows(&both_ways, 3..7) - rows(&in_order, 3..7))
+            .and_then(|d| d.abs()?.max_all()?.to_scalar::<f32>())
+            .unwrap()
+    };
+    assert_eq!(moved_by_the_picture(None), 0.0, "a layer without a window");
+    assert!(moved_by_the_picture(Some(64)) > 1e-4, "a window of 64");
+    assert!(moved_by_the_picture(Some(6)) > 1e-4, "one that binds");
+}

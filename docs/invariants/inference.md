@@ -11955,6 +11955,42 @@ From the rules file (moved 2026-11-29):
 
 **`vision::rows_attend_both_ways`** names the families (llama.cpp's `mtmd_decode_use_non_causal`: Gemma 3). **`PipelineExecutor::image_spans_for`** computes the spans once per request from `encode_prompt_with_images` + `wire_rows`; **`image_spans_from(index_pos)`** is the one answer to what a send carries (every forward reaching into a picture, every segment, stand-ins and chained hops too — each must advertise `features::IMAGES_AT_MARKERS`). The worker takes them only through **`model_worker::image_spans_to_apply`** and applies them with **`SplitModel::with_image_spans`**; the mask is **`causal_mask_with_spans`** / `window_mask(.., spans)`, a forward must hold each picture whole (`spans_in_forward`), reads the mask (`ForceStandardAttnGuard`, set INSIDE `forward_inner_body` — `in_phase_pool` may run it on another thread), and is never graphed, batched or tensor-parallel. Check against `llama-mtmd-cli` as shipped.
 
+## Gemma 4's pictures: two readers, rows of any number, read both ways in the windowed layers (2026-12-24, FUTURE_WORK #115 (4))
+
+**Two kinds of reader**, by `clip.vision.projector_type` (`inference::vision_gemma4`, llama.cpp's `gemma4v.cpp` / `gemma4uv.cpp`
+step by step):
+
+| | `gemma4v` (E2B, E4B, 26B, 31B) | `gemma4uv` (the 12B) |
+|---|---|---|
+| Looks at | 16-pixel patches, each 3 x 3 averaged into a row | 48-pixel patches, a row each |
+| With | a transformer: RMS norms around both halves, normed queries, keys and values, attention not divided by the root of the head | no transformer: a matrix between three layer norms |
+| A patch's place | a learned one per column and per row, and turned: the first half of a head by column, the second by row, base 100 | the learned ones |
+| Colours | -1 to 1 | 0 to 1 |
+
+The E2B's and E4B's files hold each product's input and output between limits (`HeldLinear`), one set per layer.
+
+**Measured** (2026-12-24, `image_rows_probe` against llama.cpp's own graphs with master's settings, one 528 x 432 picture that needs no resizing):
+the 26B's rows at cosine 1.000000 median, 0.9999 worst; the 12B's over three pictures 0.99999 median, 0.9998 worst. Scaled pictures of the
+E4B and 26B part further in a few flat patches (E4B 0.9998 median, 0.984 worst): one level of rounding in the scaling, which a transformer spreads.
+A sharp synthetic picture scaled UP takes the 26B to 0.997 median, 0.84 worst. RTX 3070 Laptop: E4B 1.2 s, 26B 2.0 s from
+start to rows, against the processor's rows 0.99997 and 0.9998 worst. The 12B's is never read on the card
+(`SMALLEST_READER_FOR_THE_CARD_MB`): 0.1 s on the processor, and on the card its rows came out not all numbers (refused there, read on
+the processor instead). Why was not looked for; the card holds a reader at half precision, which is the first thing to check.
+
+**A picture keeps its shape** (`size_read_at`, 70 to 280 rows), so two pictures of one prompt take different numbers of rows. Before it
+"rows an image" was one number, `total / images`. **`vision::RowsOfEach`** is the one answer to how many each takes, and every count,
+span and splice takes it. Between computers the numbers travel at the END of the zstd payload in a skippable frame
+(`name_rows_at_the_end`), written only where they differ: every decoder skips such a frame, so an older computer reads the payload as before.
+
+**Read both ways in the windowed layers only** (llama.cpp's `LLAMA_NON_CAUSAL_TYPE_SWA_ONLY`; HF's `create_causal_mask_mapping`): the
+global layers read a picture in order. So a forward with a Gemma 4 picture has two masks that differ in more than their window
+(`ModelArch::reads_a_picture_both_ways_in_windowed_layers_only`). The E2B and E4B read every picture in order
+(`rows_attend_both_ways` takes `per_layer_inputs`), and their per-layer inputs at a picture's rows are the padding token's, id 0:
+the picture's own marker is no token.
+
+**Who may take part.** A release before `GEMMA_4_PICTURES_SINCE` would read the picture both ways in every layer and answer something
+plausible, so it runs no part of such a prompt (`SharedState::places_the_pictures_of`, asked of every computer in the route).
+
 ## LLaVA's image reader is checked against exact arithmetic (2026-10-19, FUTURE_WORK #310)
 
 **Rule.** `vision::load_from_mmproj_gguf` reads an encoder's activation (`EncoderActivation::from_keys`:

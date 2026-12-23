@@ -17,7 +17,7 @@ the differences are less obvious.
 | **Model families verified on real models** | Llama, Qwen 2/3, Qwen 3.5 (dense), Mistral, Gemma 2, Phi-3/4, GLM-4 (checked at every release); Gemma 3 checked against llama.cpp on the 1B and 4B, its picture reading against llama.cpp's own, Gemma 4 (text) on the 12B, the E2B, the E4B and the 26B-A4B mixture of experts. Qwen3-VL and Qwen2.5-VL (text) checked against llama.cpp on the 4B and the 3B, IBM Granite 4.2 on the 3B. Llama 4 and Qwen 3.5's mixture-of-experts models are checked against llama.cpp on small models only; StarCoder2 and DeepSeek are not supported yet | Llama, Mixtral, Falcon, BLOOM | Llama, Mistral, Qwen, DeepSeek, LLaVA | Any (subnet-defined) |
 | **Needs the whole model file?** | No — each computer downloads only its parts | Loads whole blocks | Yes | N/A |
 | **Cloud fallback** | Optional, 12 providers with your own keys | No | No | No |
-| **Images and adapters** | Vision models (LLaVA and Gemma 3 verified) and per-request LoRA on a model held whole | LoRA | Vision experimental | Subnet-specific |
+| **Images and adapters** | Vision models (LLaVA, Gemma 3 and Gemma 4 verified) and per-request LoRA on a model held whole | LoRA | Vision experimental | Subnet-specific |
 | **API** | OpenAI + Anthropic + MCP (works as a Claude Code backend) | PyTorch / Transformers | OpenAI + Claude + Ollama | Subnet-defined |
 | **Built-in app** | Dashboard, chat, setup wizard; 21 languages | Basic chatbot | Dashboard | None |
 | **SDKs** | Python and JavaScript clients in the repo (with LangChain and LlamaIndex adapters); not yet on PyPI/npm | Python | — | Python |

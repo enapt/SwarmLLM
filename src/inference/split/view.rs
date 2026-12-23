@@ -247,6 +247,7 @@ impl SplitModel {
                 None
             },
             per_layer_inputs: None,
+            per_layer_inputs_made: None,
             layers: self.layers.get(from..to)?.to_vec(),
             norm: if ends_model { self.norm.clone() } else { None },
             output: if ends_model {

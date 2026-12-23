@@ -440,6 +440,7 @@ fn test_llama4_moe_layer_forward() {
         layer_devices: Vec::new(),
         tok_embeddings: None,
         per_layer_inputs: None,
+        per_layer_inputs_made: None,
         layers,
         norm: None,
         output: None,

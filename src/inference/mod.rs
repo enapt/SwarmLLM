@@ -57,6 +57,7 @@ pub mod trace;
 pub(crate) mod tree_rank;
 pub mod vision;
 pub mod vision_card;
+pub mod vision_gemma4;
 pub(crate) mod vision_rows;
 pub mod worker_ipc;
 

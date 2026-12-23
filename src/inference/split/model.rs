@@ -41,6 +41,9 @@ pub struct SplitModel {
     /// model. Such a model loads only whole (`GgufTensorMeta::runs_only_whole`),
     /// so this is present exactly where its layers are.
     pub(super) per_layer_inputs: Option<super::PerLayerInputs>,
+    /// Those of the prompt with pictures running now, made where its tokens were
+    /// still known ([`SplitModel::forward_multimodal`]); taken by its forward.
+    pub(super) per_layer_inputs_made: Option<Tensor>,
     /// Transformer layers for this segment's range.
     pub(super) layers: Vec<LayerVariant>,
     /// Final RMSNorm (only loaded by the last segment).

@@ -185,6 +185,13 @@ impl ModelArch {
         )
     }
 
+    /// Whether a picture's rows see each other only in the layers with a
+    /// sliding window, the others reading them in order: Gemma 4 (llama.cpp's
+    /// `LLAMA_NON_CAUSAL_TYPE_SWA_ONLY`). Gemma 3 reads them so in every layer.
+    pub fn reads_a_picture_both_ways_in_windowed_layers_only(&self) -> bool {
+        matches!(self, ModelArch::Gemma4)
+    }
+
     /// Whether this architecture is supported for split inference — what the
     /// loader accepts, what a shard download and auto-manage will fetch.
     ///

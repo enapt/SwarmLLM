@@ -49,8 +49,8 @@ impl PictureWait {
 pub(crate) const PICTURE_PHASE: &str = "picture";
 
 /// Room this computer must have for a model's image reader before it promises
-/// to fetch one: Gemma 3's is 851 MB, LLaVA 1.5's 624 MB.
-const READER_ROOM_BYTES: u64 = 1024 * 1024 * 1024;
+/// to fetch one: Gemma 3's is 851 MB, LLaVA 1.5's 624 MB, Gemma 4 26B's 1,193.
+const READER_ROOM_BYTES: u64 = 1280 * 1024 * 1024;
 
 /// What a picture sent to a model meets now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -75,24 +75,30 @@ impl PictureSupport {
 }
 
 /// Does a model of this family and size come with an image reader this build
-/// reads (`vision::reads_projector_type`: Gemma 3's and LLaVA's)? Its header
-/// decides where it is held; the id only where it is not, or for LLaVA, whose
-/// header says `llama`. Gemma 3's 270M (18 layers) and 1B (26) have none.
+/// reads (`vision::reads_projector_type`: Gemma 3's and 4's and LLaVA's)? Its
+/// header decides where it is held; the id only where it is not, or for LLaVA,
+/// whose header says `llama`. Gemma 3's 270M (18 layers) and 1B (26) have none;
+/// every Gemma 4 has one.
 fn family_has_a_reader(id: &str, header: Option<(&str, usize)>) -> bool {
     if id.contains("llava") {
         return true;
     }
     match header {
-        Some((arch, layers)) => arch == "gemma3" && layers > 26,
-        None => id.contains("gemma-3-") && !["-270m", "-1b"].iter().any(|small| id.contains(small)),
+        Some((arch, layers)) => arch == "gemma4" || arch == "gemma3" && layers > 26,
+        None => {
+            id.contains("gemma-4-")
+                || id.contains("gemma-3-")
+                    && !["-270m", "-1b"].iter().any(|small| id.contains(small))
+        }
     }
 }
 
 /// Does a manifest's pin of an image reader say that this build reads the
 /// model's pictures? Only beside a header of an architecture whose readers it
-/// loads: releases before 0.3.359 took Gemma 4's for LLaVA's and pinned it (#744).
+/// loads: releases before 0.3.359 took every kind they did not know for LLaVA's
+/// and pinned it (#744).
 fn a_pin_counts(header: Option<(&str, usize)>) -> bool {
-    header.is_some_and(|(arch, _)| matches!(arch, "gemma3" | "llama"))
+    header.is_some_and(|(arch, _)| matches!(arch, "gemma3" | "gemma4" | "llama"))
 }
 
 /// Does this build read pictures for the model a HuggingFace repo or file of
@@ -107,6 +113,10 @@ pub(crate) fn reads_pictures_by_name(name: &str) -> bool {
 /// segment on another computer without them (#740). Ends by itself, as
 /// `peer_runs_at_least` says.
 const PICTURES_CROSS_SINCE: &str = "0.3.359";
+
+/// The first release whose layers place Gemma 4's pictures: each its own number
+/// of rows, read both ways in the windowed layers only (#115 (4)).
+const GEMMA_4_PICTURES_SINCE: &str = "0.3.359";
 
 impl SharedState {
     /// What a picture sent to this model meets now.
@@ -204,6 +214,17 @@ impl SharedState {
         crate::network::transport::node_id_to_peer_id(node)
             .and_then(|peer| self.metrics.peer_links.reached(&peer))
             .is_some_and(|how| how == Reached::Direct)
+    }
+
+    /// Would `node`'s layers read `model_id`'s pictures as this computer's do?
+    /// Asked of every computer that runs some of them. A model this computer
+    /// knows no header of may be a Gemma 4.
+    pub(crate) fn places_the_pictures_of(&self, node: &NodeId, model_id: &ModelId) -> bool {
+        node == self.identity.node_id()
+            || self
+                .gguf_meta_for(model_id)
+                .is_some_and(|m| m.architecture != "gemma4")
+            || self.peer_runs_at_least(node, GEMMA_4_PICTURES_SINCE)
     }
 
     /// Does a picture's rows' way to `node`, and back, work
@@ -334,9 +355,42 @@ pub(crate) mod tests {
         assert!(wait.note_report(1, 27, Instant::now()));
     }
 
+    /// A computer whose release reads Gemma 4's pictures in order, or as rows of
+    /// one length, runs no part of a Gemma 4 prompt with one. Every other family
+    /// is as before.
+    #[tokio::test]
+    async fn gemma_4s_pictures_go_only_to_layers_that_place_them() {
+        let state = test_state();
+        let (gemma4, gemma3) = (ModelId("gemma-4-12b".into()), ModelId("gemma-3-4b".into()));
+        let mut header = crate::inference::split::tests::gemma2::gemma4_12b_geometry();
+        state.gguf_meta.insert(gemma4.clone(), header.clone());
+        header.architecture = "gemma3".into();
+        state.gguf_meta.insert(gemma3.clone(), header);
+        let peer = NodeId([7u8; 32]);
+        for (release, places) in [("0.3.358", false), (GEMMA_4_PICTURES_SINCE, true)] {
+            state
+                .peers_own_versions
+                .insert(peer.clone(), format!("{release}-alpha"));
+            assert_eq!(
+                state.places_the_pictures_of(&peer, &gemma4),
+                places,
+                "{release}"
+            );
+            assert!(state.places_the_pictures_of(&peer, &gemma3), "{release}");
+        }
+        let earlier = "0.3.358-alpha".to_string();
+        state.peers_own_versions.insert(peer.clone(), earlier);
+        let unread = ModelId("no-header-here".into());
+        assert!(!state.places_the_pictures_of(&peer, &unread));
+        state.peers_own_versions.remove(&peer);
+        assert!(!state.places_the_pictures_of(&peer, &gemma4), "not known");
+        let me = state.identity.node_id().clone();
+        assert!(state.places_the_pictures_of(&me, &gemma4));
+    }
+
     /// The families whose reader this build loads, by header where it is held
     /// and by name where it is not. Gemma 3's small sizes read no picture, and
-    /// Qwen3-VL and Gemma 4 have readers of kinds this build does not load.
+    /// Qwen3-VL has a reader of a kind this build does not load.
     #[test]
     fn only_a_family_whose_reader_this_build_loads_is_said_to_read_pictures() {
         for (id, header, reads) in [
@@ -348,21 +402,28 @@ pub(crate) mod tests {
             ("gemma-3-270m-it-q8-0", None, false),
             ("gemma-3-1b-it-q8-0", None, false),
             ("gemma-3n-e4b-it-q4-k-m", None, false),
-            ("gemma-4-12b-it-q4-k-m", Some(("gemma4", 48)), false),
+            ("gemma-4-12b-it-q4-k-m", Some(("gemma4", 48)), true),
+            ("nemotron-3.5-bolt-e4b-q4-k-m", Some(("gemma4", 42)), true),
+            ("gemma-4-26b-a4b-it-q4-k-m", None, true),
             ("qwen3-vl-8b-instruct-q4-k-m", Some(("qwen3vl", 36)), false),
             ("qwen2.5-7b-instruct-q4-k-m", None, false),
         ] {
             assert_eq!(family_has_a_reader(id, header), reads, "{id}");
         }
-        for (arch, counts) in [("gemma3", true), ("llama", true), ("gemma4", false)] {
+        for (arch, counts) in [
+            ("gemma3", true),
+            ("llama", true),
+            ("gemma4", true),
+            ("qwen3vl", false),
+        ] {
             assert_eq!(a_pin_counts(Some((arch, 42))), counts, "{arch}");
         }
         assert!(!a_pin_counts(None), "nothing says what the model is");
     }
 
-    /// Seen 2026-12-23: five Gemma 4 models were offered as reading pictures.
-    /// Computers on releases that took a Gemma 4 reader for LLaVA's had fetched
-    /// one, pinned it in the manifest and announced it.
+    /// Seen 2026-12-23: five Gemma 4 models were offered as reading pictures by a
+    /// build that read none of theirs. Computers on releases that took any kind of
+    /// reader for LLaVA's had fetched one, pinned it in the manifest and announced it.
     #[tokio::test]
     async fn a_pinned_reader_this_build_cannot_load_is_not_believed() {
         let state = test_state();

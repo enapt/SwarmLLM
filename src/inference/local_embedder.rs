@@ -131,7 +131,7 @@ impl LocalEmbedder {
     /// `[1, positions, hidden_dim]` and the positions. The output is ready to
     /// be sent as `LayerForward.activations` with `pre_embedded = true`.
     ///
-    /// `vision` is the request's image rows, REQUIRED so no caller can leave
+    /// `vision` is the request's image rows and how many are each picture's, REQUIRED so no caller can leave
     /// them out: before #115 (2) this path tokenized the text alone, and a
     /// request with a picture that took it was answered without the picture.
     /// With rows, the prompt is tokenized with its markers and the rows put
@@ -139,7 +139,7 @@ impl LocalEmbedder {
     pub fn embed_prompt(
         &self,
         prompt: &str,
-        vision: Option<&Tensor>,
+        vision: Option<(&Tensor, &crate::inference::vision::RowsOfEach)>,
     ) -> Result<(Vec<u8>, usize), SwarmError> {
         let emb = self.with_rows(|tokenizer, embed_ids| {
             Self::embed_prompt_with(tokenizer, embed_ids, prompt, vision)
@@ -157,7 +157,7 @@ impl LocalEmbedder {
         tokenizer: Option<&SplitTokenizer>,
         embed_ids: &dyn Fn(&[i64]) -> Result<Tensor, SwarmError>,
         prompt: &str,
-        vision: Option<&Tensor>,
+        vision: Option<(&Tensor, &crate::inference::vision::RowsOfEach)>,
     ) -> Result<Tensor, SwarmError> {
         let token_ids: Vec<i64> = match (tokenizer, vision) {
             (Some(tokenizer), Some(_)) => {
@@ -176,7 +176,9 @@ impl LocalEmbedder {
         };
 
         match vision {
-            Some(rows) => crate::inference::vision::splice_image_rows(&token_ids, rows, embed_ids),
+            Some((rows, each)) => {
+                crate::inference::vision::splice_image_rows(&token_ids, rows, each, embed_ids)
+            }
             None => embed_ids(&token_ids),
         }
     }

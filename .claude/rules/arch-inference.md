@@ -239,19 +239,19 @@ Each takes committed positions only; a failure stops it, never the reply; a head
 
 ## An image sits at its marker, and its rows are counted as positions (#115 (2a))
 
-Every surface writes **`vision::MEDIA_MARKER`**; **`vision::splice_image_rows`** is the one place rows meet text (a mismatch is REFUSED, never prepended); **`vision::positions_with_images`** is the one position count. A kept prompt names a picture by its rows (`split_prompt_cache::ids_naming_the_pictures`), never by its marker.
+Every surface writes **`vision::MEDIA_MARKER`**; **`vision::splice_image_rows`** alone puts rows in text (a mismatch is REFUSED); **`vision::positions_with_images`** is the one position count. A kept prompt names a picture by its rows (`ids_naming_the_pictures`), never by its marker.
 
 → `docs/invariants/inference.md` § "An image sits at its marker"
 
 ## A picture whose rows attend both ways is read whole, by every segment (#115 (2b))
 
-**`vision::rows_attend_both_ways`** names the families; **`PipelineExecutor::image_spans_for`** is the one answer to what a send carries; the worker takes spans only via `model_worker::image_spans_to_apply`. Never graphed, batched or tensor-parallel.
+**`vision::rows_attend_both_ways`** names the families (Gemma 4: windowed layers); **`vision::RowsOfEach`** counts EACH picture's rows, never `total / images`; **`PipelineExecutor::image_spans_for`** is the one answer to what a send carries; the worker takes them via `image_spans_to_apply`. Never graphed, batched or tensor-parallel.
 
-→ `docs/invariants/inference.md` § "A picture's rows attend both ways"
+→ `docs/invariants/inference.md` § "A picture's rows attend both ways", "Gemma 4's pictures"
 
 ## An image reader is read off its file, and LLaVA's is judged by exact arithmetic (#310)
 
-**`vision::load_from_mmproj_gguf`** reads what `clip.cpp` reads. LLaVA's: judged by `examples/llava_reader_reference.py`. A picture meets **`SharedState::picture_support`**, before planning (#709); the ASKER writes a peer's rows' header (`vision::wire_payload`), waits while its read moves (#725).
+**`vision::load_from_mmproj_gguf`** reads what `clip.cpp` reads; LLaVA's: `examples/llava_reader_reference.py`. A picture meets **`SharedState::picture_support`** before planning (#709); the ASKER writes a peer's rows' header (`vision::wire_payload`).
 
 → `docs/invariants/inference.md` § "LLaVA's image reader is checked against exact arithmetic"
 

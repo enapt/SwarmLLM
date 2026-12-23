@@ -524,16 +524,17 @@ pub(super) struct WithPictures {
 /// (`extra_keys`), llama.cpp compares it (`mtmd_bitmap_set_id`).
 fn ids_naming_the_pictures(ids: &[i64], rows: &[u8]) -> Option<(Vec<u32>, u32)> {
     use crate::inference::vision;
-    let spans = vision::image_spans(ids, vision::wire_rows(rows)?);
-    let (per_picture, end) = (spans.first()?.len(), spans.last()?.end);
+    let spans = vision::image_spans(ids, &vision::RowsOfEach::stated(rows)?);
+    let end = spans.last()?.end;
     let mut names = blake3::Hasher::new().update(rows).finalize_xof();
-    let mut named = Vec::with_capacity(ids.len() + spans.len() * per_picture);
+    let mut named = Vec::with_capacity(ids.len() + spans.iter().map(|s| s.len()).sum::<usize>());
+    let mut spans = spans.iter();
     for &id in ids {
         if id != vision::IMAGE_TOKEN_ID {
             named.push(id as u32);
             continue;
         }
-        for _ in 0..per_picture {
+        for _ in 0..spans.next()?.len() {
             let mut name = [0u8; 4];
             names.fill(&mut name);
             // Past every vocabulary's ids.

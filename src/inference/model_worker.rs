@@ -3304,14 +3304,14 @@ fn block_rows_from(
 /// position after this forward's last — none starting before `forward_start`
 /// and ending after it (a picture cut by the forward's start; one wholly
 /// before it is not read), and, where this is the first segment
-/// splicing the rows itself (`first_segment`: its token ids and every
-/// picture's rows together), exactly the spans its own markers give
+/// splicing the rows itself (`first_segment`: its token ids and how many rows
+/// each picture takes), exactly the spans its own markers give
 /// (`vision::image_spans`). Anything else is the coordinator's mistake, a 400.
 fn image_spans_to_apply(
     sent: &[crate::types::PromptSpan],
     forward_start: usize,
     forward_end: usize,
-    first_segment: Option<(&candle_core::Tensor, usize)>,
+    first_segment: Option<(&candle_core::Tensor, &crate::inference::vision::RowsOfEach)>,
 ) -> Result<Vec<std::ops::Range<usize>>, SwarmError> {
     let spans: Vec<std::ops::Range<usize>> = sent
         .iter()
@@ -3665,6 +3665,8 @@ async fn handle_forward(
             &vision_bytes,
         )?)
     };
+    let rows_of_each = crate::inference::vision::RowsOfEach::stated(&vision_bytes)
+        .unwrap_or_else(|| crate::inference::vision::RowsOfEach::evenly(0));
 
     // The LoRA adapter this request asked for, if any — loaded from its
     // registration (`<data_dir>/adapters/<id>.adapter.json`) and cached for
@@ -3766,7 +3768,7 @@ async fn handle_forward(
         fwd.index_pos as usize,
         fwd.index_pos as usize + input_positions,
         match &vision_tensor {
-            Some(rows) if is_first && !pre_embedded => Some((&input_tensor, rows.dims()[0])),
+            Some(_) if is_first && !pre_embedded => Some((&input_tensor, &rows_of_each)),
             _ => None,
         },
     )?;
@@ -4301,7 +4303,7 @@ async fn handle_forward(
                         index_pos,
                         kv_store,
                         &req_id_str,
-                        Some(vis_emb),
+                        Some((vis_emb, &rows_of_each)),
                     )
                     .map_err(|e| format!("Forward multimodal: {e}"))?
             } else if let Some(hint) = prompt_cache
@@ -17415,12 +17417,13 @@ mod image_span_check_tests {
         )
         .unwrap();
         let right = [span(2, 5), span(6, 9)];
+        let six = crate::inference::vision::RowsOfEach::evenly(6);
         assert_eq!(
-            image_spans_to_apply(&right, 0, 9, Some((&ids, 6))).unwrap(),
+            image_spans_to_apply(&right, 0, 9, Some((&ids, &six))).unwrap(),
             vec![2..5, 6..9]
         );
         let shifted = [span(3, 6), span(6, 9)];
-        let err = image_spans_to_apply(&shifted, 0, 9, Some((&ids, 6))).unwrap_err();
+        let err = image_spans_to_apply(&shifted, 0, 9, Some((&ids, &six))).unwrap_err();
         assert!(
             matches!(err, crate::error::SwarmError::Validation(_)),
             "{err}"

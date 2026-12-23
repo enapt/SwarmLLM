@@ -395,7 +395,11 @@ impl SplitModel {
     /// sliding window keeps keys out (#278) — the windowed one beside it.
     /// `spans` are the pictures inside this forward whose rows attend both
     /// ways ([`Self::spans_in_forward`], #115 (2b)): both masks are built
-    /// for them, never taken from the cached causal one.
+    /// for them, never taken from the cached causal one. A family that reads a
+    /// picture both ways in its windowed layers only
+    /// (`ModelArch::reads_a_picture_both_ways_in_windowed_layers_only`) has the
+    /// two masks differ wherever there is a picture, so there the windowed one is
+    /// built whether its window binds or not.
     fn attention_masks(
         &mut self,
         seq_len: usize,
@@ -405,7 +409,11 @@ impl SplitModel {
         if seq_len == 1 {
             return Ok(ForwardMasks::default());
         }
-        let causal = if !spans.is_empty() {
+        let apart = !spans.is_empty()
+            && self
+                .arch
+                .reads_a_picture_both_ways_in_windowed_layers_only();
+        let causal = if !spans.is_empty() && !apart {
             causal_mask_with_spans(seq_len, kv_offset + seq_len, spans, &self.device)?
         } else if kv_offset > 0 {
             // Prefix cache: suffix query attends to (offset + seq_len) key positions
@@ -417,6 +425,7 @@ impl SplitModel {
             .sliding_window()
             .and_then(|w| {
                 crate::inference::layers::window_start(w, kv_offset, seq_len)
+                    .or(apart.then_some(0))
                     .map(|start| window_mask(seq_len, kv_offset, w, start, spans, &self.device))
             })
             .transpose()?;
@@ -2488,9 +2497,14 @@ impl SplitModel {
                 }
             })
         } else {
-            // Non-first segment or pre-embedded: input is already hidden states
-            self.refuse_hidden_states_without_their_tokens()?;
-            (input, None)
+            // Non-first segment or pre-embedded: input is already hidden states,
+            // or a prompt's with its pictures, whose per-layer inputs are made.
+            // Kept: a forward that ran out of card memory runs again on them.
+            let made = self.per_layer_inputs_made.clone();
+            if made.is_none() {
+                self.refuse_hidden_states_without_their_tokens()?;
+            }
+            (input, made)
         };
 
         // Get seq_len for mask
@@ -3047,19 +3061,23 @@ impl SplitModel {
     /// scales a token's embedding, the image rows not), and the merged hidden
     /// states run through the layers. A prompt with no marker is refused.
     ///
-    /// `vision_embeddings` shape: (num_image_tokens, hidden_dim)
+    /// `vision_embeddings`: `(rows, hidden_dim)`, and how many are each picture's.
+    ///
+    /// A model whose layers read per-layer inputs (Gemma 4 E2B/E4B) builds them
+    /// from the prompt's tokens; at a picture's rows they are token 0's, the
+    /// padding (llama.cpp's `build_inp_per_layer`).
     pub fn forward_multimodal(
         &mut self,
         input: &Tensor,
         index_pos: usize,
         kv_cache_store: &KvCacheStore,
         request_id: &str,
-        vision_embeddings: Option<&Tensor>,
+        vision_embeddings: Option<(&Tensor, &crate::inference::vision::RowsOfEach)>,
     ) -> Result<Tensor, SwarmError> {
         let is_first = self.tok_embeddings.is_some();
 
         match (is_first, vision_embeddings) {
-            (true, Some(vision_emb)) => {
+            (true, Some((vision_emb, each))) => {
                 let token_ids: Vec<i64> = input
                     .flatten_all()
                     .and_then(|t| t.to_vec1())
@@ -3072,18 +3090,44 @@ impl SplitModel {
                     // picture on a processor with `attn_norm: unsupported
                     // dtype for rmsnorm F16` — gotcha #241's batch failure
                     // again (2026-10-19, #901).
-                    crate::inference::vision::splice_image_rows(&token_ids, vision_emb, |run| {
-                        let ids = Tensor::new(run, device)
-                            .and_then(|t| t.reshape(&[1, run.len()]))
-                            .map_err(|e| SwarmError::Internal(format!("text ids: {e}")))?;
-                        let mut emb = self.embed_tokens(&ids)?;
-                        if emb.dims().len() == 2 {
-                            emb = emb.unsqueeze(0).map_err(|e| {
-                                SwarmError::Internal(format!("text unsqueeze: {e}"))
-                            })?;
+                    crate::inference::vision::splice_image_rows(
+                        &token_ids,
+                        vision_emb,
+                        each,
+                        |run| {
+                            let ids = Tensor::new(run, device)
+                                .and_then(|t| t.reshape(&[1, run.len()]))
+                                .map_err(|e| SwarmError::Internal(format!("text ids: {e}")))?;
+                            let mut emb = self.embed_tokens(&ids)?;
+                            if emb.dims().len() == 2 {
+                                emb = emb.unsqueeze(0).map_err(|e| {
+                                    SwarmError::Internal(format!("text unsqueeze: {e}"))
+                                })?;
+                            }
+                            Ok(emb)
+                        },
+                    )?
+                };
+
+                self.per_layer_inputs_made = match self.per_layer_inputs.is_some() {
+                    true => {
+                        let mut ids = Vec::with_capacity(merged.dims()[1]);
+                        let mut pictures =
+                            crate::inference::vision::image_spans(&token_ids, each).into_iter();
+                        for &id in &token_ids {
+                            if id == crate::inference::vision::IMAGE_TOKEN_ID {
+                                let rows = pictures.next().map_or(0, |p| p.len());
+                                ids.resize(ids.len() + rows, 0i64);
+                            } else {
+                                ids.push(id);
+                            }
                         }
-                        Ok(emb)
-                    })?
+                        let ids = Tensor::new(ids, &candle_core::Device::Cpu)
+                            .and_then(|t| t.unsqueeze(0))
+                            .map_err(|e| SwarmError::Internal(format!("per-layer ids: {e}")))?;
+                        self.per_layer_inputs_for(&ids, &merged)?
+                    }
+                    false => None,
                 };
 
                 // Run through layers with merged hidden states.
@@ -3091,6 +3135,7 @@ impl SplitModel {
                 let tok_emb = self.tok_embeddings.take();
                 let result = self.forward(&merged, index_pos, kv_cache_store, request_id);
                 self.tok_embeddings = tok_emb;
+                self.per_layer_inputs_made = None;
                 result
             }
             _ => {
@@ -3217,7 +3262,7 @@ impl SplitModel {
     /// Every layer's per-layer input for this forward (`[b, seq, layers,
     /// width]`), built from the tokens `input` and their embedding — `None`
     /// for a model without them.
-    fn per_layer_inputs_for(
+    pub(super) fn per_layer_inputs_for(
         &self,
         input: &Tensor,
         embedded: &Tensor,

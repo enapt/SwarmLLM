@@ -45,6 +45,9 @@ impl PipelineExecutor {
             || self
                 .shared_state
                 .peer_advertises_feature(node, swarmllm_types::node::features::IMAGES_AT_MARKERS)
+                && self
+                    .shared_state
+                    .places_the_pictures_of(node, &self.request.model_id)
     }
 
     /// May `node` hold the first segment of a prompt with a picture: it must read
@@ -66,7 +69,7 @@ impl PipelineExecutor {
     pub(super) fn image_spans_for(
         &self,
         prompt: &str,
-        image_rows: usize,
+        rows: &crate::inference::vision::RowsOfEach,
     ) -> Vec<crate::types::PromptSpan> {
         static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let switched_off = *OFF.get_or_init(|| {
@@ -74,15 +77,14 @@ impl PipelineExecutor {
                 .map(|v| v == "0" || v.eq_ignore_ascii_case("false"))
                 .unwrap_or(false)
         });
-        if image_rows == 0 || switched_off {
+        if rows.together == 0 || switched_off {
             return Vec::new();
         }
         let model_id = &self.request.model_id;
-        let architecture = self
-            .shared_state
-            .gguf_meta_for(model_id)
-            .map(|m| m.architecture.clone());
-        if !crate::inference::vision::rows_attend_both_ways(architecture.as_deref()) {
+        let both_ways = self.shared_state.gguf_meta_for(model_id).is_some_and(|m| {
+            crate::inference::vision::rows_attend_both_ways(&m.architecture, m.runs_only_whole())
+        });
+        if !both_ways {
             return Vec::new();
         }
         let Some(tokenizer) = self.shared_state.standalone_tokenizer(model_id) else {
@@ -96,7 +98,7 @@ impl PipelineExecutor {
         };
         let ids = crate::inference::vision::encode_prompt_with_images(&tokenizer, prompt);
         let spans: Vec<crate::types::PromptSpan> =
-            crate::inference::vision::image_spans(&ids, image_rows)
+            crate::inference::vision::image_spans(&ids, rows)
                 .into_iter()
                 .map(|s| crate::types::PromptSpan {
                     start: s.start as u32,

@@ -218,13 +218,14 @@ impl PipelineExecutor {
         // prompt's markers become, so what its positions count
         // (`vision::positions_with_images`). Read once, before the payload is
         // handed to the first forward.
-        let image_rows = precomputed_vision
+        let rows_of_each = precomputed_vision
             .as_deref()
-            .and_then(crate::inference::vision::wire_rows)
-            .unwrap_or(0);
+            .and_then(crate::inference::vision::RowsOfEach::stated)
+            .unwrap_or_else(|| crate::inference::vision::RowsOfEach::evenly(0));
+        let image_rows = rows_of_each.together;
         // Where each picture's rows sit, for a family that reads them both ways
         // (#115 (2b)): every forward of the prompt pass carries it.
-        self.image_spans = self.image_spans_for(&prompt, image_rows);
+        self.image_spans = self.image_spans_for(&prompt, &rows_of_each);
 
         // Prompt privacy (`inference.local_embedding_privacy`): embed the prompt
         // here when the first segment's input could reach another computer, or
@@ -306,7 +307,8 @@ impl PipelineExecutor {
                         .take()
                         .map(|payload| crate::inference::vision::decode_wire_embeddings(&payload))
                         .transpose()?;
-                    let (bytes, token_count) = embedder.embed_prompt(prompt, vision.as_ref())?;
+                    let (bytes, token_count) = embedder
+                        .embed_prompt(prompt, vision.as_ref().map(|rows| (rows, &rows_of_each)))?;
                     // The prompt pass is read from position 0, like every
                     // other; `index_pos` becomes the prompt's length only once
                     // it has been read (below, as on the path without an

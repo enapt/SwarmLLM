@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #745**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #747**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -3945,19 +3945,53 @@ path. Adding only `llama-cpp-2/metal` would fix the DISPLAY while inference stay
 processor, which is worse. GitHub's macOS runners compile but cannot run Metal; it needs a Mac
 to test on (the swarm's Italian M4 peer belongs to a tester).
 
-#### #115 — Gemma 4's vision projector and its drafters are unsupported
+#### #115 — Gemma 4's drafters are unsupported
 `P2` · model-support · **PARTIAL** — 2026-09-25 · history: archive row #115
 
 Requested for gemma-4-26B-A4B. Order: ~~(1) Gemma 3 text~~, ~~(3) Gemma 4 dense text~~ (the
 12B and 31B), ~~(3b) the 26B-A4B~~ and ~~(3c) the E2B/E4B~~ (closed 2026-10-16/17, § Closed;
 what (3c) left is #294-#296); ~~(2a) the `gemma3` projector and pictures at their place in the
 prompt~~ and ~~(2b) a picture's rows read both ways~~ (both closed 2026-10-19, § Closed);
-**(4) `gemma4v` — next: the most-run models between have pictures nobody can send** (header keys `clip.vision.*`, read since #744); (5) the `-assistant` drafters
-(`gemma4-assistant` in llama.cpp, an unknown family here). Experts carrying a gate/up scale are
+~~(4) its two picture readers, `gemma4v` and `gemma4uv`~~ (closed 2026-12-24, § Closed); **left: (5)** the `-assistant` drafters,
+which are #745. Experts carrying a gate/up scale are
 refused by name (`GgufTensorMeta::unbuilt_gemma4_part`; llama.cpp reads them, no file met so far
 has one). The 31B
 has the 12B's layout (60 layers, 16 / 4 key/value heads) and is unchecked. Gemma 4's reference is llama.cpp MASTER
 (`~/llama.cpp-ref/dump_logits`, `tok_cases`); llama-cpp-python 0.3.16 predates it.
+
+#### #745 — Gemma 4's own helper model reads the big model's memory: no cost on a long prompt, and it belongs at a split's far end
+`P1` · perf-split, perf-local · **OPEN** — 2026-12-24 · history: #115 (5), #428
+
+Google ships a 4-layer helper for every Gemma 4 (`google/gemma-4-{E2B,E4B,12B,26B-A4B,31B}-it-assistant`, Apache 2.0; Q8_0 GGUF ~460 MB
+for the 12B and 26B). Its layers have a QUERY projection and no key or value: they attend the big model's own cache, so it reads no prompt and
+keeps no cache. In a split that cache (the last two layers') and the last hidden state sit on the LAST segment, which also draws the tokens:
+the one place a drafter's guesses cost no trip.
+
+**How it runs** (llama.cpp master `src/models/gemma4-assistant.cpp`, `src/llama-model.cpp` `share`, `common/speculative.cpp`; HF
+`gemma4_assistant`): input = `pre_projection(concat(target_embedding(token) x sqrt(width), hidden))`; four Gemma 4 blocks with normed queries,
+attention scale 1.0, windowed layers reading the big model's layer n-2 and global ones n-1; `output_norm`; logits from its own small table; the
+next `hidden` = `post_projection(that row)`. The first `hidden` is the big model's AFTER its final norm. **The trap: every guess of a round
+stands at the SAME position, the last committed one** (the cache holds nothing for the guesses). The centroid tensors of the E2B's and E4B's
+only shorten the output table: llama.cpp ignores them.
+
+**Published** (others', tok/s without → with): Q4_K_M 12B 40.2 → 79.8, 26B 32.6 → 58.2 (KoboldCpp #2262); 31B 40 → 125 at 8 guesses on an H100,
+code 3.8x, writing 2.0x (Jarvislabs); its llama.cpp author saw no gain on the mixture model at Q8.
+
+**Where it plugs in:** the file beside the parts like `BLOCK_DRAFTER_FILE`; a layer that attends another's cache exists
+(`LayerWeights::kv_source`, the E2B's and E4B's); the round is `model_worker::MtpGuesses`' without its catch-up and its cache.
+
+**Next:** (1) `split::mtp`'s guess head with this shape beside the whole model, judged against llama.cpp's own guesses; (2) the same head on a
+split's last segment, its guesses checked by the next flow round; (3) a pin per Gemma 4 build, fetched as #428's are. The 26B's experts on a
+processor make its checks dear: measure the 12B and a 26B wholly on cards first.
+
+#### #746 — A picture you took out of your message is still read, and the next one waits behind it
+`P3` · ux · **OPEN** — 2026-12-24 · history: #743
+
+Attach the wrong picture, remove it, attach the right one: `chat.js` only drops it from its list, so the first read (up to
+15 s on a processor) runs on under `one_ahead`, the right one queues behind it, and the question waits for both. Never a wrong
+answer. A read that has begun cannot be stopped between layers (`encode_images`).
+
+**Next:** a "picture removed" call that skips reads still queued, and a stop flag looked at between a reader's layers.
 
 #### #294 — Gemma 4's E2B and E4B run only whole on one computer
 `P3` · model-support · **OPEN** — 2026-10-17 · history: #115 (3c)
@@ -5991,6 +6025,8 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
   for this computer unless its owner sets `rate_limit_rpm`, 600 for others, and `retry-after` is the real wait.
 - #720 — A reply never said how much of its prompt was already in memory, so an agent showed a cache that never worked —
   FIXED 2026-12-24: `router::PromptCounts` from the worker, a peer's last frame or a split's resumed pass, to all three APIs.
+- #115 (4) — Gemma 4 models read pictures: `gemma4v` (E2B, E4B, 26B, 31B) and `gemma4uv` (the 12B), each picture at its own number of
+  rows — BUILT 2026-12-24 (`inference::vision_gemma4`, `vision::RowsOfEach`).
 - #744 — Every Gemma 4 was offered as reading pictures, and its reader (~1 GB) fetched for nothing: its file names the reader's kind under
   `clip.vision.projector_type`, we read only `clip.projector_type` and took it for LLaVA's — FIXED 2026-12-24 (`projector_type_named`,
   `a_pin_counts` for pins older releases made). Reading them is #115 (4); files already fetched stay on their disks for it.

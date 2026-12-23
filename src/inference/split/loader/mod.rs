@@ -4087,6 +4087,7 @@ impl SplitModel {
         Ok(Self {
             tok_embeddings,
             per_layer_inputs,
+            per_layer_inputs_made: None,
             // Where each layer actually went. Empty when the segment is on one
             // device, which is what the forward loop checks before it does any
             // per-layer device work at all — an unsplit model pays nothing.

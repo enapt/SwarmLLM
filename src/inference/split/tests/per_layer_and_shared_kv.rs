@@ -297,3 +297,42 @@ fn per_layer_inputs_are_built_as_llama_cpp_builds_them() {
         "got {got:?}, want {want:?}"
     );
 }
+
+/// A picture's rows take the place of its marker, and their per-layer inputs are
+/// the padding token's (id 0), as llama.cpp's `build_inp_per_layer` has them: a
+/// "picture" whose rows ARE token 0's embedding answers as three of that token do.
+#[test]
+fn a_pictures_rows_read_the_padding_tokens_per_layer_input() {
+    use crate::inference::vision::{RowsOfEach, IMAGE_TOKEN_ID};
+    let (layers, width) = (2, 8);
+    let mut model = first_segment(
+        layers,
+        Some((
+            Tensor::randn(0f32, 1.0, (16, layers * width), &Device::Cpu).unwrap(),
+            Tensor::randn(0f32, 0.3, (layers * width, 64), &Device::Cpu).unwrap(),
+        )),
+        width,
+    );
+    let padding = |n: usize| model.embed_ids(&vec![0i64; n]).unwrap().squeeze(0).unwrap();
+    let rows = padding(3);
+    let marked = Tensor::new(&[[5i64, IMAGE_TOKEN_ID, 9]], &Device::Cpu).unwrap();
+    let spelled = Tensor::new(&[[5i64, 0, 0, 0, 9]], &Device::Cpu).unwrap();
+    let picture = Some((&rows, &RowsOfEach::evenly(3)));
+    let shown = model.forward_multimodal(&marked, 0, &store(), "shown", picture);
+    let written = model.forward(&spelled, 0, &store(), "written").unwrap();
+    let gap = largest_gap(&values(&shown.unwrap()), &values(&written));
+    assert!(gap < 1e-5, "{gap}");
+    assert!(
+        model.per_layer_inputs_made.is_none(),
+        "kept for a later pass"
+    );
+    // A forward that found no card memory runs again on the same rows.
+    let merged = model.embed_ids(&[5, 0, 0, 0, 9]).unwrap();
+    model.per_layer_inputs_made = model.per_layer_inputs_for(&spelled, &merged).unwrap();
+    model.tok_embeddings = None;
+    for run in ["first", "again"] {
+        let out = model.forward(&merged, 0, &store(), run).unwrap();
+        let gap = largest_gap(&values(&out), &values(&written));
+        assert!(gap < 1e-5, "{run}: {gap}");
+    }
+}
