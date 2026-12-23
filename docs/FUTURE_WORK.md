@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #709**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #712**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -85,7 +85,8 @@ split room plan (its saves copy only what is new since 12-21), #609 processor at
 **3. Placement that lets the models between run:** #506 (rebalance a settled run), #540 (regional chains; waits on
 storage room), #638 (its residual: a card takes a quiet model's run back), #633.
 
-**4. First hour:** #517 (a new computer's first parts come from one peer), #578 (the dashboard's logs).
+**4. First hour:** #709 (which models read pictures), #517 (a new computer's first parts come from one peer), #711 (the
+model picker), #578 (the dashboard's logs).
 
 **5. Reliability:** #367 (card pool fragmentation: the field read on a native-Linux RTX 3060 first), #617's residual,
 #440 (C) (macOS thermal state), #434.
@@ -4549,6 +4550,14 @@ image-encode refusal stays silent.
 
 ### API surface
 
+#### #710 — A forced tool the model does not call ends as a server error that advises a useless retry
+`P2` · api · **OPEN** — 2026-12-23 (field report, v0.3.358) · related: #595, #336
+
+**Now:** with `tool_choice` naming one tool, a Mistral 7B called an invented one 5 times of 5: refused since #595, but as
+HTTP 500 with "retry", which at temperature 0 fails the same way. A Llama 3.1 8B did call the tool named.
+**Next:** hold the reply to the named tool's schema where one computer runs the model whole (the JSON hold's road, #336);
+elsewhere a refusal of its own class, without the advice to retry unchanged.
+
 #### #624 — Concurrent requests to one remote holder wait end to end
 `P4` · scheduling · **built 2026-12-19**, residual: the across-computer measurement · from a field report's measurements (2026-12-12, v0.3.341)
 
@@ -4753,6 +4762,27 @@ dashboard's final usage event has them. If a client asks: an extra field in the 
 chunk, without breaking the OpenAI/Anthropic wire shapes.
 
 ### Dashboard and first-hour experience
+
+#### #709 — Nothing says which models read pictures until a picture has failed
+`P1` · dashboard, api · **OPEN** — 2026-12-23 (field report, v0.3.358) · related: #422, #115, #711
+
+**Now:** `/v1/models` and the picker say nothing about pictures, the attach button shows for every model, and the refusal
+(`SwarmError::VisionEncoderUnavailable`, 503) gives two reasons at once: no computer has the image reader, OR the model
+cannot read images. This build reads two kinds of image reader, Gemma 3's and LLaVA's (`vision::projector_kind`), so a
+Qwen3-VL, Qwen 3.5 or Gemma 4 answers no picture whoever holds its reader; the report took Qwen3-VL's for a reader
+nobody was serving. A Gemma 3 4B ran into the 120 s limit instead (not looked into).
+**Next:** one answer with three states per model — reads pictures now (a connected computer holds the reader,
+`ModelRegistry::mmproj_holders`), could but nobody connected holds it, text only here — read by `/v1/models`, the picker,
+the attach button and the refusal, which names the one reason that applies and models that do read pictures.
+**Keep:** a new text goes into all 21 languages; check OpenRouter's, Ollama's and llama.cpp's field names at the source.
+
+#### #711 — The model picker is a list of file names
+`P2` · dashboard · **OPEN** — 2026-12-23 (field report, v0.3.358) · related: #709
+
+**Now:** a row does not say which model is recommended, how fast it is, whether it can run now, or what `Q4_K_M` means.
+**Next:** a readable name; its state in plain words before a message is sent (ready here, ready on the network, needs a
+download, cannot run now and why); speed, context and what it can do; the technical name small below. Then one row per
+model with its variants inside, filters, and a search that forgives ("qwen 35"). The node already has most of the data.
 
 #### #578 — The dashboard's Activity and Network logs are a flood of near-identical lines, and they show little of what the node knows
 `P2` · dashboard / first-hour · **PARTIAL** — 2026-12-11 (reported by the owner); 1 and 2 built 2026-12-11 · related: #517
