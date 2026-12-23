@@ -658,6 +658,9 @@
       }
       userHtml += U.escapeHtml(displayText);
       var model = session.model || S.currentModel || 'local';
+      // Retry asks the LAST question again: once another is asked, the button
+      // under an earlier error would throw this one's reply away.
+      document.querySelectorAll('[data-retry-chat]').forEach(function(btn) { btn.remove(); });
       U.appendMessageToDOM('user', userHtml, true, { encrypted: msgEncrypted });
 
       var assistantEl = U.appendMessageToDOM('assistant', '', false, { encrypted: msgEncrypted, model: model });

@@ -14,13 +14,16 @@ const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024; // 20 MB
 /// Tell the asker this computer does not read its picture: an answer with no
 /// rows, so it asks another holder at once. Every refusal was silent, and the
 /// asker waited out its two minutes (#709). A release before 0.3.359 reads the
-/// empty answer as unreadable image data and fails there and then. Never waits:
-/// the dispatch loop calls it.
+/// empty answer as unreadable image data and fails there and then. `busy` when
+/// it would read one at another moment: the asker struck a holder that was only
+/// busy off as a reader until it next announced its parts (pre-release review,
+/// 2026-12-24). Never waits: the dispatch loop calls it.
 pub(super) fn refuse(
     network_tx: &mpsc::Sender<NetworkCommand>,
     req: &crate::types::VisionEncodeRequest,
+    busy: bool,
 ) {
-    if let Some(msg) = answer(req, 0, 0, Vec::new()) {
+    if let Some(msg) = answer(req, 0, 0, Vec::new(), busy) {
         if let Err(e) = network_tx.try_send(msg) {
             tracing::warn!(error = %e, "Failed to send VisionEncodeResponse");
         }
@@ -32,6 +35,7 @@ fn answer(
     num_tokens: u32,
     hidden_dim: u32,
     embeddings: Vec<u8>,
+    busy: bool,
 ) -> Option<NetworkCommand> {
     let Some(target_peer_bytes) = req.sender_peer_bytes.clone() else {
         tracing::warn!(request_id = %req.request_id, "VisionEncodeResponse has no sender — dropping");
@@ -44,6 +48,7 @@ fn answer(
             embeddings,
             num_tokens,
             hidden_dim,
+            busy,
         }),
         delivery_request_id: None,
     })
@@ -55,6 +60,7 @@ pub(super) async fn handle_vision_encode_request(
     asker: &crate::types::NodeId,
     req: crate::types::VisionEncodeRequest,
 ) {
+    let mut busy = false;
     let read = match may_be_read_here(&shared_state, &req) {
         Err(why) => {
             tracing::warn!(request_id = %req.request_id, model = %req.model_id,
@@ -79,6 +85,7 @@ pub(super) async fn handle_vision_encode_request(
                 Err(_) => {
                     tracing::info!(request_id = %req.request_id,
                         "VisionEncodeRequest refused: busy with other computers' pictures");
+                    busy = true;
                     None
                 }
             }
@@ -93,13 +100,13 @@ pub(super) async fn handle_vision_encode_request(
                 compressed_bytes = zstd.len(),
                 "VisionEncodeRequest completed, sending response"
             );
-            if let Some(msg) = answer(&req, num_tokens, hidden_dim, zstd) {
+            if let Some(msg) = answer(&req, num_tokens, hidden_dim, zstd, false) {
                 if let Err(e) = network_tx.send(msg).await {
                     tracing::warn!(error = %e, "Failed to send VisionEncodeResponse");
                 }
             }
         }
-        None => refuse(&network_tx, &req),
+        None => refuse(&network_tx, &req, busy),
     }
 }
 
@@ -246,6 +253,41 @@ mod tests {
             sent.push((p.processed, p.total));
         }
         assert_eq!(sent, [(1, 27), (3, 27)]);
+    }
+
+    /// **Busy is not "reads no pictures"**: a holder that was only busy was
+    /// struck off as a reader until it next announced its parts.
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_that_is_only_busy_says_so() {
+        let state = crate::daemon::state::pictures::tests::test_state();
+        let asker = crate::types::NodeId([5; 32]);
+        let req = crate::types::VisionEncodeRequest {
+            request_id: uuid::Uuid::from_u128(9),
+            model_id: crate::types::ModelId("llava-tiny-q4-k-m".into()),
+            image_data: b"not a picture".to_vec(),
+            takes_binary_rows: true,
+            sender_peer_bytes: Some(vec![1, 2, 3]),
+        };
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut said_busy = || match rx.try_recv() {
+            Ok(NetworkCommand::SendDirectMessage {
+                message: SwarmMessage::VisionEncodeResponse(answer),
+                ..
+            }) => {
+                assert_eq!(answer.num_tokens, 0);
+                answer.busy
+            }
+            other => panic!("an answer without rows, not {other:?}"),
+        };
+        handle_vision_encode_request(state.clone(), tx.clone(), &asker, req.clone()).await;
+        assert!(!said_busy(), "it holds no reader");
+
+        let dir = state.model_dir(&req.model_id.0);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(crate::model::shard::MMPROJ_FILENAME), b"x").unwrap();
+        let _turn = state.pictures.a_turn_for_another_computer().await;
+        handle_vision_encode_request(state.clone(), tx, &asker, req).await;
+        assert!(said_busy(), "another picture was being read");
     }
 
     /// **A computer that reads no pictures says so before it decodes one**: the

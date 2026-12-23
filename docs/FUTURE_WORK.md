@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #739**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #740**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -5990,7 +5990,7 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-23** (#701, #702, #696, #699, #704, #705, #706, #707, #708, #709, #710, #712, #713, #714, #715, #716, #717, #718, #719, #720, #721, #722, #723, #724, #725, #726, #727, #728, #729, #730, #731, #732, #733, #734, #735, #738)
+**Closed 2026-12-23** (#701, #702, #696, #699, #704, #705, #706, #707, #708, #709, #710, #712, #713, #714, #715, #716, #717, #718, #719, #720, #721, #722, #723, #724, #725, #726, #727, #728, #729, #730, #731, #732, #733, #734, #735, #738, #739)
 - #718 — A small model called a tool for "Hi!" (Llama 3.2 3B: 0 of 8 plain messages answered) and its calls came back as text or with
   arguments the tool refuses — FIXED 2026-12-23: told when not to call (`llama_tools_in_the_system_turn`, `format_tool_prompt`),
   calls read as the model writes them and typed by the schema (`tool_parse::typed_by`).
@@ -5998,6 +5998,9 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
   for this computer unless its owner sets `rate_limit_rpm`, 600 for others, and `retry-after` is the real wait.
 - #720 — A reply never said how much of its prompt was already in memory, so an agent showed a cache that never worked —
   FIXED 2026-12-24: `router::PromptCounts` from the worker, a peer's last frame or a split's resumed pass, to all three APIs.
+- #739 — A computer that once lost standing never got a whole request again: its trust came ever nearer the bar (0.5) by 1% of what was
+  left, and never reached it — FIXED 2026-12-24: `credit::trust::TRUST_BACK_AT_DEFAULT`, back in 2.5-4 h. Found on the Australian card,
+  docked twice by a pressed Stop (#724).
 - #738 — A picture read by another computer never came back: its rows went as JSON, 4.3 MB (Gemma 3 4B) to 16 MB (LLaVA) against a
   limit of 4, and a photo over 1 MB never got there — FIXED 2026-12-24: `protocol::picture_rows`, asked for by the asker's own request
   (`takes_binary_rows`), and `vision::jpeg_for_the_wire`. Both computers need v0.3.359.

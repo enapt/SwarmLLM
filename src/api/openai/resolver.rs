@@ -217,11 +217,24 @@ pub async fn resolve_model_for_inference(state: &AppState, model: &str, keep: Ke
 /// turns of one conversation whenever a scan ran.
 pub async fn resolve_auto(state: &AppState, keep: KeepAsked) -> Option<String> {
     let model = auto_model_for(&state.shared_state, keep).await?;
-    *state.shared_state.models.auto_model.lock() = Some((
-        ModelId(model.clone()),
+    remember_auto(&state.shared_state, keep, &model);
+    Some(model)
+}
+
+/// `auto` named `model` for a request kept as `keep`: its conversation stays on
+/// it. A kept one is remembered apart — it may only use what is held here, and
+/// one such request moved every other conversation on `auto` from the swarm's
+/// large model to this computer's own (pre-release review, 2026-12-24).
+fn remember_auto(ss: &SharedState, keep: KeepAsked, model: &str) {
+    let memory = if keep.is_kept() {
+        &ss.models.auto_model_kept_here
+    } else {
+        &ss.models.auto_model
+    };
+    *memory.lock() = Some((
+        ModelId(model.into()),
         std::time::Instant::now() + AUTO_STAYS_FOR,
     ));
-    Some(model)
 }
 
 /// What `auto` would name now, for a page to open on: asking changes nothing.
@@ -361,8 +374,12 @@ async fn auto_model_for(ss: &Arc<SharedState>, keep: KeepAsked) -> Option<String
         ss.refused_model(id).is_none() && !ss.unchosen_uncensored_model(id)
     };
     let can_be_asked = |id: &ModelId| whole_here(id) || (!keep.is_kept() && swarm_serves(id));
-    let previous = ss.models.auto_model.lock().clone();
-    if let Some((prev, until)) = previous {
+    let kept_before = keep
+        .is_kept()
+        .then(|| ss.models.auto_model_kept_here.lock().clone())
+        .flatten();
+    let before = ss.models.auto_model.lock().clone();
+    for (prev, until) in [kept_before, before].into_iter().flatten() {
         if std::time::Instant::now() < until && can_be_asked(&prev) && may_answer(&prev) {
             return Some(prev.0);
         }
@@ -925,6 +942,18 @@ mod tests {
         assert_eq!(
             asked(KeepAsked::OnThisComputer).await.as_deref(),
             Some("bbb-whole")
+        );
+        // And it moves nobody else's conversation off the swarm's model.
+        remember_auto(&state, KeepAsked::OnThisComputer, "bbb-whole");
+        add_model(&state, "aab-whole", Held::WholeHere);
+        assert_eq!(
+            asked(KeepAsked::Unasked).await.as_deref(),
+            Some("aaa-on-peer")
+        );
+        assert_eq!(
+            asked(KeepAsked::OnThisComputer).await.as_deref(),
+            Some("bbb-whole"),
+            "while its own next turn stays where it was"
         );
     }
 

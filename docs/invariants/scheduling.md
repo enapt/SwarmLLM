@@ -5657,6 +5657,15 @@ let the module's name imply more.
   applied, so the log read as though two penalties had landed. Both it and its
   single-variant `PenaltyAction` enum are gone.
 
+### Lost trust comes back (2026-12-24, FUTURE_WORK #739)
+
+Every 30 s a score moves 1% of the way to `DEFAULT_TRUST`, and the bar for a prompt IS that default, so a computer docked once came to
+0.4999 and stayed under the bar until its next credited success, which it could earn only as a later segment of a split. Seen on the
+largest card in the swarm: 0.487, 90 minutes after two replies whose reader had left (#724). `TRUST_BACK_AT_DEFAULT` (0.005) is the line where a score has arrived, as gossipsub's
+`decay_to_zero` is: 2.5 h after one failed reply, 4 h from zero. It gives nobody more than a new identity has at once. Test
+`a_computer_docked_once_is_back_at_the_starting_score_in_hours`. **A bar and the value its score decays to are never the same number
+without a line where the decay ends.**
+
 ### What is still open
 
 The bar this trust feeds is `DELEGATE_MIN_TRUST`, which equals `DEFAULT_TRUST` —

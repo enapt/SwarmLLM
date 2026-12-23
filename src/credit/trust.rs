@@ -30,6 +30,15 @@ const TRUST_SUBNET_CLUSTERING: f32 = -0.03;
 /// Each ping, trust moves 1% toward DEFAULT_TRUST.
 const TRUST_DECAY_RATE: f32 = 0.01;
 
+/// A score this near the default is the default. A step toward it is a share of
+/// what is left, so by itself it never arrives — and the bar for a prompt is the
+/// default itself (`scheduler::DELEGATE_MIN_TRUST`): one lost point kept a
+/// computer from every whole request for good, two hours after it had 0.4999
+/// (#739). At one step each 30 s, one failed reply (-0.1) is over in two and a
+/// half hours, a score of 0 in four. gossipsub's peer score has the same line,
+/// `decay_to_zero`.
+const TRUST_BACK_AT_DEFAULT: f32 = 0.005;
+
 /// Reason for a trust score update, for logging and auditing.
 #[derive(Debug, Clone, Copy)]
 pub enum TrustEvent {
@@ -251,13 +260,16 @@ impl TrustManager {
 /// Move every registered peer's score `TRUST_DECAY_RATE` of the way toward
 /// `DEFAULT_TRUST`; return the ones that moved. It holds the registry's locks
 /// and is handed nothing else — no database — so nothing slow can run while
-/// they are held. A score at the default, or so near it that the step rounds
-/// away, does not move.
+/// they are held. A score at the default does not move, and one within
+/// [`TRUST_BACK_AT_DEFAULT`] of it arrives.
 fn decay_scores(peer_registry: &DashMap<NodeId, crate::types::PeerInfo>) -> Vec<(NodeId, f32)> {
     let mut moved = Vec::new();
     for mut entry in peer_registry.iter_mut() {
         let old = entry.trust_score;
-        let new = old + TRUST_DECAY_RATE * (DEFAULT_TRUST - old);
+        let mut new = old + TRUST_DECAY_RATE * (DEFAULT_TRUST - old);
+        if (DEFAULT_TRUST - new).abs() < TRUST_BACK_AT_DEFAULT {
+            new = DEFAULT_TRUST;
+        }
         if new != old {
             entry.trust_score = new;
             moved.push((entry.node_id.clone(), new));
@@ -457,6 +469,29 @@ mod tests {
         assert_eq!(commits.load(Ordering::SeqCst), 0);
         for id in &ids {
             assert_eq!(registry.get(id).unwrap().trust_score, DEFAULT_TRUST);
+        }
+    }
+
+    /// **A computer that lost standing gets it back**, in hours and not never
+    /// (#739): what it is asked for again needs the starting score itself.
+    #[test]
+    fn a_computer_docked_once_is_back_at_the_starting_score_in_hours() {
+        const PASSES_AN_HOUR: usize = 120;
+        for (docked, hours) in [(0.4, 2..4), (0.0, 3..5), (0.51, 0..1)] {
+            let registry = DashMap::new();
+            let node = NodeId([3; 32]);
+            let mut peer = make_peer(node.clone());
+            peer.trust_score = docked;
+            registry.insert(node.clone(), peer);
+            let passes = (1..100_000).find(|_| {
+                decay_scores(&registry);
+                registry.get(&node).unwrap().trust_score == DEFAULT_TRUST
+            });
+            let took = passes.map(|n| n / PASSES_AN_HOUR);
+            assert!(
+                took.is_some_and(|h| hours.contains(&h)),
+                "{docked}: {took:?}"
+            );
         }
     }
 

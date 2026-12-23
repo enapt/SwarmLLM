@@ -1800,6 +1800,7 @@ impl SharedState {
                 auto_manage_enabled: std::sync::atomic::AtomicBool::new(auto_manage_enabled),
                 auto_manage_default_model_cap: AtomicU32::new(default_model_shard_cap),
                 auto_model: parking_lot::Mutex::new(None),
+                auto_model_kept_here: parking_lot::Mutex::new(None),
                 model_auto_manage_policies,
                 hf_probe_cache: DashMap::new(),
                 peer_shard_downloads: DashMap::new(),

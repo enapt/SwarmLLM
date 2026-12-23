@@ -10533,6 +10533,10 @@ back without a frame. Found by the arithmetic of a security review of something 
   read here" at once, the message every release reads: its rows could not arrive, and reading them took this computer's cores for nothing.
 - A reader of an earlier release is not asked (`ROWS_COME_BACK_SINCE` in `may_be_sent_a_picture`), and is no reader in reach either, so
   this computer fetches its own. By version and not by a feature bit, as `peer_runs_at_least` says: the question ends by itself.
+- The payload comes in the frame that may hold 256 MB, from any peer: nothing of it is copied unless this computer waits for that answer
+  from that peer, and never more than 16 MB (`decode_picture_rows`'s `waited_for`). Rows are kept as written again here, so a payload
+  cannot carry megabytes beside the few it states (security review, 2026-12-24).
+- `VisionEncodeResponse::busy` says "ask me about the next one": without it a holder that was only busy was struck off as a reader.
 - The picture itself goes as JSON, so `vision::jpeg_for_the_wire` holds it to 1 MB: 1,344 pixels a side at first, half as much again as the
   largest reader looks at.
 - Test `a_pictures_rows_cross_the_wire_whatever_the_model` writes the frame and reads it; two nodes: `n1224/two_pictures.sh` (memory).

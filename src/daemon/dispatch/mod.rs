@@ -1606,7 +1606,7 @@ pub(crate) async fn dispatch_network_messages(
                                                 max = per_peer_limit,
                                                 "VisionEncodeRequest rejected — per-peer limit reached"
                                             );
-                                            vision::refuse(&network_tx, &req);
+                                            vision::refuse(&network_tx, &req, true);
                                             continue;
                                         };
                                         if let Err(why) = admits_a_new_request(
@@ -1617,7 +1617,7 @@ pub(crate) async fn dispatch_network_messages(
                                         ) {
                                             drop(peer_slot);
                                             why.log_for("VisionEncodeRequest", &peer_sender, per_peer_limit);
-                                            vision::refuse(&network_tx, &req);
+                                            vision::refuse(&network_tx, &req, true);
                                             continue;
                                         }
                                         let permit = match forward_semaphore.clone().try_acquire_owned() {
@@ -1625,7 +1625,7 @@ pub(crate) async fn dispatch_network_messages(
                                             Err(_) => {
                                                 drop(peer_slot);
                                                 tracing::warn!(sender = %peer_sender, "VisionEncodeRequest rejected — forward semaphore full");
-                                                vision::refuse(&network_tx, &req);
+                                                vision::refuse(&network_tx, &req, true);
                                                 continue;
                                             }
                                         };

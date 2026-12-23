@@ -1065,6 +1065,10 @@ pub struct VisionEncodeResponse {
     pub embeddings: Vec<u8>,
     pub num_tokens: u32,
     pub hidden_dim: u32,
+    /// No rows because this computer is busy now, not because it cannot read
+    /// pictures for the model: it may be asked about the next one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub busy: bool,
 }
 
 /// AllReduce request: a node sends its partial tensor to be reduced.

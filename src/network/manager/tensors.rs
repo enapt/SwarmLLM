@@ -826,14 +826,25 @@ impl NetworkManager {
             // The rows of a picture this computer sent there to be read (#738):
             // the message they are, from here on.
             protocol::TENSOR_TAG_PICTURE_ROWS => {
-                match protocol::decode_picture_rows(payload) {
+                let from = self.peer_to_node_id(&peer);
+                let waited_for = |id: &uuid::Uuid| {
+                    let waiting = &self.shared_state.pending_vision_results;
+                    waiting
+                        .get(id)
+                        .is_some_and(|wait| Some(&wait.reader) == from.as_ref())
+                };
+                match protocol::decode_picture_rows(payload, waited_for) {
                     Some(rows) => {
                         let msg = SwarmMessage::VisionEncodeResponse(rows);
                         if let Err(e) = self.dispatch_authenticated(Some(&peer), msg) {
                             tracing::warn!(%peer, error = %e, "A picture's rows were not taken in");
                         }
                     }
-                    None => tracing::warn!(%peer, "A picture's rows arrived unreadable"),
+                    None => tracing::warn!(
+                        %peer,
+                        payload_len = payload.len(),
+                        "A picture's rows arrived that nothing here waits for, or unreadable"
+                    ),
                 }
                 None
             }

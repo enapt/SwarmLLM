@@ -115,6 +115,10 @@ pub struct ModelMgmt {
     /// model (and its prefix cache) instead of following whichever model a
     /// shard scan registered last.
     pub auto_model: parking_lot::Mutex<Option<(crate::types::ModelId, std::time::Instant)>>,
+    /// The same for requests kept on this computer: what one of those may use
+    /// is no choice for a conversation that may use the swarm.
+    pub auto_model_kept_here:
+        parking_lot::Mutex<Option<(crate::types::ModelId, std::time::Instant)>>,
     pub model_auto_manage_policies:
         DashMap<crate::types::ModelId, crate::config::ModelAutoManagePolicy>,
     pub hf_probe_cache: DashMap<crate::types::ModelId, HfProbeInfo>,
@@ -1634,6 +1638,7 @@ mod tests {
             auto_manage_enabled: AtomicBool::new(false),
             auto_manage_default_model_cap: AtomicU32::new(0),
             auto_model: parking_lot::Mutex::new(None),
+            auto_model_kept_here: parking_lot::Mutex::new(None),
             model_auto_manage_policies: DashMap::new(),
             hf_probe_cache: DashMap::new(),
             peer_shard_downloads: DashMap::new(),

@@ -231,8 +231,6 @@ impl PipelineExecutor {
             if let Some(payload) = self.encoded_by(&holder, jpeg_bytes, until).await? {
                 return Ok((Some(payload), asked));
             }
-            self.shared_state
-                .note_a_picture_went_unread(&self.request.model_id, &holder);
             asked.remove(0);
         }
         Ok((None, asked))
@@ -368,9 +366,15 @@ impl PipelineExecutor {
                     width.is_none_or(|width| rows.dims().last() == Some(&width))
                         && resp.num_tokens <= MOST_ROWS_A_PICTURE_TAKES
                 };
-                if read.as_ref().is_ok_and(fits) {
+                if let Some(rows) = read.as_ref().ok().filter(|rows| fits(rows)) {
+                    // Written again from what was read of them: beside a few rows
+                    // a payload may carry megabytes no reader of it looks at.
+                    let (count, wide, zstd) = crate::inference::vision::rows_for_the_wire(rows)?;
+                    let payload = crate::inference::vision::wire_payload(count, wide, &zstd);
                     return Ok(Some(payload));
                 }
+                self.shared_state
+                    .note_a_picture_went_unread(&self.request.model_id, remote_node);
                 tracing::warn!(
                     request_id = %self.request.id,
                     remote_node = %remote_node,
@@ -382,10 +386,16 @@ impl PipelineExecutor {
                 Ok(None)
             }
             declined => {
+                let busy = declined.as_ref().is_some_and(|answer| answer.busy);
+                if !busy {
+                    self.shared_state
+                        .note_a_picture_went_unread(&self.request.model_id, remote_node);
+                }
                 tracing::warn!(
                     request_id = %self.request.id,
                     remote_node = %remote_node,
                     answered = declined.is_some(),
+                    busy,
                     layers_read = ?waiting.seen.last_advance().map(|l| (l.processed, l.total)),
                     took_ms,
                     "A computer that holds this model's image reader did not read the picture"
@@ -543,6 +553,7 @@ mod wait_tests {
             embeddings: vec![1],
             num_tokens: 256,
             hidden_dim: 2560,
+            busy: false,
         }
     }
 

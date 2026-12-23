@@ -219,7 +219,10 @@ impl Reply {
             State::Body(kind) => {
                 let rest = std::mem::take(&mut self.held);
                 self.write(kind, &rest, &mut out);
-                self.close(kind, false, &mut out);
+                match kind {
+                    Body::Call => self.write_call(true, &mut out),
+                    _ => self.close(kind, false, &mut out),
+                }
             }
         }
         if self.thinking && self.reasoning_ended {
@@ -289,7 +292,7 @@ impl Reply {
     fn close(&mut self, kind: Body, ended: bool, out: &mut String) {
         match kind {
             Body::Reasoning => self.reasoning_ended = ended,
-            Body::Call => self.write_call(out),
+            Body::Call => self.write_call(false, out),
             Body::Content | Body::Unseen => {}
         }
     }
@@ -304,16 +307,34 @@ impl Reply {
     /// The call as Hermes writes one. Arguments that are not JSON (the
     /// header's `<|constrain|>json` makes them JSON) are passed as a string,
     /// so the call still reaches the caller rather than its markup.
-    fn write_call(&mut self, out: &mut String) {
+    ///
+    /// Arguments the REPLY ended inside of (`reply_ended`) are left open, as a
+    /// model writing Hermes itself leaves them: whether that is a call its
+    /// writer finished a bracket short or one cut off is `tool_parse::CutShort`'s
+    /// question, and a closed one never reached it (pre-release review,
+    /// 2026-12-24).
+    fn write_call(&mut self, reply_ended: bool, out: &mut String) {
         let Some((name, args)) = self.call.take() else {
             return;
         };
         let args = args.trim();
+        let name = serde_json::Value::String(name).to_string();
         let arguments = match serde_json::from_str::<serde_json::Value>(args) {
             Ok(_) => args.to_string(),
+            // A call without arguments, or cut before its first: one bracket
+            // short, which is closed only where the model ended its own turn.
+            Err(_) if reply_ended && args.is_empty() => {
+                out.push_str(&format!("{{\"name\": {name}, \"arguments\": {{}}"));
+                return;
+            }
+            Err(_) if reply_ended && args.starts_with('{') => {
+                out.push_str(&format!(
+                    "<tool_call>\n{{\"name\": {name}, \"arguments\": {args}"
+                ));
+                return;
+            }
             Err(_) => serde_json::Value::String(args.to_string()).to_string(),
         };
-        let name = serde_json::Value::String(name).to_string();
         out.push_str(&format!(
             "<tool_call>\n{{\"name\": {name}, \"arguments\": {arguments}}}\n</tool_call>"
         ));
@@ -460,6 +481,11 @@ mod tests {
         assert_eq!(
             both_ways("<|channel|>commentary to=functions.run<|message|>ls -la"),
             "<tool_call>\n{\"name\": \"run\", \"arguments\": \"ls -la\"}\n</tool_call>"
+        );
+        // Cut off inside its arguments, a call stays as open as it was left.
+        assert_eq!(
+            both_ways("<|channel|>commentary to=functions.run<|message|>{\"dir\": \"/tm"),
+            "<tool_call>\n{\"name\": \"run\", \"arguments\": {\"dir\": \"/tm"
         );
     }
 

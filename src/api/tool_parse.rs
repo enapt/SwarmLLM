@@ -152,17 +152,25 @@ fn describe_arguments(schema: &str) -> Option<String> {
     if root.get("properties")?.as_object()?.is_empty() {
         return None;
     }
-    let mut out = format!("  arguments: {}\n", argument_shape(&root, &root, 0));
-    describe_fields(&root, &root, 0, &mut out);
-    Some(out)
+    let mut left = MOST_DESCRIBED_FIELDS;
+    let shape = argument_shape(&root, &root, 0, &mut left);
+    let mut out = format!("  arguments: {shape}\n");
+    describe_fields(&root, &root, 0, &mut left, &mut out);
+    (left > 0).then_some(out)
 }
 
 /// How deep a tool's arguments are described: a definition may refer to itself.
 const MOST_DESCRIBED_DEPTH: usize = 5;
 
+/// How many fields of one tool are described, each counted in the shape and in
+/// its own line; past it the caller's schema is shown as it came. Depth alone
+/// bounds nothing: thirty fields that each refer back to their own definition
+/// are twenty-four million lines five deep, from a few kilobytes of schema.
+const MOST_DESCRIBED_FIELDS: usize = 2_000;
+
 /// An argument's shape with a `<type>` where each value goes:
 /// `{"path": <string>, "edits": [{"old_text": <string>}]}`.
-fn argument_shape(schema: &Value, root: &Value, depth: usize) -> String {
+fn argument_shape(schema: &Value, root: &Value, depth: usize, left: &mut usize) -> String {
     let Some(schema) = shown_as(schema, root) else {
         return "<value>".into();
     };
@@ -170,21 +178,23 @@ fn argument_shape(schema: &Value, root: &Value, depth: usize) -> String {
         if let Some(fields) = fields_of(schema) {
             let fields: Vec<String> = fields
                 .iter()
-                .map(|(name, field)| {
-                    format!("\"{name}\": {}", argument_shape(field, root, depth + 1))
+                .map_while(|(name, field)| {
+                    *left = left.checked_sub(1)?;
+                    let shape = argument_shape(field, root, depth + 1, left);
+                    Some(format!("\"{name}\": {shape}"))
                 })
                 .collect();
             return format!("{{{}}}", fields.join(", "));
         }
         if let Some(entry) = schema.get("items").filter(|s| s.is_object()) {
-            return format!("[{}]", argument_shape(entry, root, depth + 1));
+            return format!("[{}]", argument_shape(entry, root, depth + 1, left));
         }
     }
     format!("<{}>", type_in_words(schema, root))
 }
 
 /// One line for each field of `schema`, those of a field after it, further in.
-fn describe_fields(schema: &Value, root: &Value, depth: usize, out: &mut String) {
+fn describe_fields(schema: &Value, root: &Value, depth: usize, left: &mut usize, out: &mut String) {
     let Some(fields) = fields_of(schema).filter(|_| depth < MOST_DESCRIBED_DEPTH) else {
         return;
     };
@@ -195,6 +205,10 @@ fn describe_fields(schema: &Value, root: &Value, depth: usize, out: &mut String)
             .is_some_and(|names| names.iter().any(|n| n == name))
     };
     for (name, field) in fields {
+        let Some(fewer) = left.checked_sub(1) else {
+            return;
+        };
+        *left = fewer;
         let meant = shown_as(field, root).unwrap_or(field);
         out.push_str(&format!(
             "{:indent$}{name} ({}, {})",
@@ -218,7 +232,7 @@ fn describe_fields(schema: &Value, root: &Value, depth: usize, out: &mut String)
             None => Some(meant),
         };
         if let Some(inner) = inner {
-            describe_fields(inner, root, depth + 1, out);
+            describe_fields(inner, root, depth + 1, left, out);
         }
     }
 }
@@ -3176,6 +3190,24 @@ mod tests {
         assert_eq!(super::CutShort::of("stop"), super::CutShort::No);
     }
 
+    /// **A tool's schema costs a prompt no more than its fields**: one that
+    /// refers to itself in every field is shown as it came, not five deep.
+    #[test]
+    fn a_schema_that_refers_to_itself_everywhere_is_not_written_out() {
+        let fields: Vec<String> = (0..30)
+            .map(|n| format!(r##""f{n}":{{"$ref":"#/$defs/Node"}}"##))
+            .collect();
+        let fields = fields.join(",");
+        let schema = format!(
+            r##"{{"type":"object","properties":{{"root":{{"$ref":"#/$defs/Node"}}}},
+                "$defs":{{"Node":{{"type":"object","properties":{{{fields}}}}}}}}}"##
+        );
+        assert_eq!(super::describe_arguments(&schema), None);
+        let shown = format_tool_prompt(&[("f".into(), None, Some(schema.clone()))], false);
+        assert!(shown.contains(&schema), "shown as it came");
+        assert!(shown.len() < schema.len() + 2_000, "{}", shown.len());
+    }
+
     /// #723: a reply cut short makes only the calls it finished. Closing the
     /// brackets of a cut one gave a runnable call with arguments missing —
     /// `rm -r build` without the `dry_run` the model was about to write.
@@ -3205,6 +3237,22 @@ mod tests {
         }
         let half = r#"{"name": "f", "parameters": {"a": 1}}; {"name": "f", "par"#;
         assert_eq!(read(half, super::CutShort::Yes), 1);
+        // gpt-oss names a call in a header and ends it on a token the text never
+        // shows: its cut call was written out as a finished one.
+        let gpt_oss = |body: &str| {
+            let header = "<|channel|>commentary to=functions.f <|constrain|>json<|message|>";
+            crate::inference::harmony::rewrite(&format!("{header}{body}"))
+        };
+        for (body, cut, ended) in [
+            (r#"{"command": "rm -r build", "dry"#, 0, 0),
+            (r#"{"command": "rm -r build""#, 0, 0),
+            ("", 0, 1),
+            (r#"{"command": "ls"}"#, 1, 1),
+        ] {
+            let text = gpt_oss(body);
+            assert_eq!(read(&text, super::CutShort::Yes), cut, "{text}");
+            assert_eq!(read(&text, super::CutShort::No), ended, "{text}");
+        }
         assert_eq!(
             super::CutShort::of(crate::inference::FINISH_REASON_INTERRUPTED),
             super::CutShort::Yes

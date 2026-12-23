@@ -1276,6 +1276,7 @@ mod tests {
             embeddings: embeddings.clone(),
             num_tokens: 576,
             hidden_dim: 4096,
+            busy: false,
         };
         assert!(
             build_json_frame(&answer, "message").is_err(),
@@ -1298,11 +1299,15 @@ mod tests {
             panic!("a tensor payload");
         };
         assert_eq!(payload[0], TENSOR_TAG_PICTURE_ROWS);
-        let read = decode_picture_rows(&payload).unwrap();
+        let read = decode_picture_rows(&payload, |id| id.as_u128() == 738).unwrap();
         assert_eq!(read.request_id, uuid::Uuid::from_u128(738));
         assert_eq!((read.num_tokens, read.hidden_dim), (576, 4096));
         assert!(read.embeddings == embeddings);
-        assert!(decode_picture_rows(&payload[..20]).is_none(), "cut short");
+        assert!(decode_picture_rows(&payload[..20], |_| true).is_none());
+        assert!(
+            decode_picture_rows(&payload, |_| false).is_none(),
+            "nobody here asked"
+        );
     }
 
     /// The per-kind meter (#91) must name a message by its own variant, count

@@ -31,16 +31,30 @@ pub fn encode_picture_rows(answer: &VisionEncodeResponse) -> Vec<u8> {
     payload
 }
 
-/// `None` for anything that is not such a payload. What the rows claim to be is
-/// checked where they are read (`vision::decode_wire_embeddings`).
-pub fn decode_picture_rows(payload: &[u8]) -> Option<VisionEncodeResponse> {
+/// Larger than any reader's rows (1,024 of them, 8,192 wide, as f16), where the
+/// frame they come in may hold 256 MB.
+const MOST_ROWS_BYTES: usize = 16 << 20;
+
+/// `None` for anything that is not such a payload, or that nobody here waits
+/// for (`waited_for`, by its id) — asked before a byte of it is copied: this
+/// frame is read from any peer. What the rows claim to be is checked where they
+/// are read (`vision::decode_wire_embeddings`).
+pub fn decode_picture_rows(
+    payload: &[u8],
+    waited_for: impl FnOnce(&uuid::Uuid) -> bool,
+) -> Option<VisionEncodeResponse> {
     let (header, rows) = payload.split_at_checked(HEADER)?;
     let word = |at: usize| Some(u32::from_le_bytes(header.get(at..at + 4)?.try_into().ok()?));
-    (header[0] == TENSOR_TAG_PICTURE_ROWS).then_some(())?;
+    let request_id = uuid::Uuid::from_slice(&header[1..17]).ok()?;
+    let taken = header[0] == TENSOR_TAG_PICTURE_ROWS
+        && rows.len() <= MOST_ROWS_BYTES
+        && waited_for(&request_id);
+    taken.then_some(())?;
     Some(VisionEncodeResponse {
-        request_id: uuid::Uuid::from_slice(&header[1..17]).ok()?,
+        request_id,
         num_tokens: word(17)?,
         hidden_dim: word(21)?,
         embeddings: rows.to_vec(),
+        busy: false,
     })
 }

@@ -561,7 +561,11 @@ pub(crate) fn positions_carried(forward: &crate::types::LayerForward) -> u32 {
             forward.index_pos,
             forward.prompt_cache.is_some(),
             forward.prompt_span.is_some(),
-            forward.vision_embeddings.is_some(),
+            // As the worker asks it of the bytes it is handed.
+            forward
+                .vision_embeddings
+                .as_ref()
+                .is_some_and(|rows| !rows.is_empty()),
         ),
     )
 }
