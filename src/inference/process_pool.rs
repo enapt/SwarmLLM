@@ -6435,7 +6435,9 @@ pub struct ModelProcessPool {
     pub(crate) test_refuse_next_generate: std::sync::Mutex<Option<SwarmError>>,
     /// The pieces the next [`Self::generate`] streams to its token sender,
     /// then a `stop` finish, without running — a test of what a surface does
-    /// with a streamed reply, with no worker (#626).
+    /// with a streamed reply, with no worker (#626). With
+    /// [`Self::test_refuse_next_generate`] set too, the worker fails after the
+    /// pieces: no finish, and the refusal is the result (#735).
     #[cfg(test)]
     pub(crate) test_stream_next_generate: std::sync::Mutex<Option<Vec<String>>>,
 }
@@ -16676,15 +16678,6 @@ impl ModelProcessPool {
         if let Some(tx) = &token_tx {
             tx.note_prompt_opened(opened);
         }
-        #[cfg(test)]
-        if let Some(refused) = self
-            .test_refuse_next_generate
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            return Err(refused);
-        }
         // Taken out first: in edition 2021 an `if let` keeps its scrutinee's
         // guard to the block's end, across the sends below — and this future
         // is no longer `Send`.
@@ -16695,11 +16688,24 @@ impl ModelProcessPool {
             .unwrap_or_else(|e| e.into_inner())
             .take();
         #[cfg(test)]
+        let mut refused = self
+            .test_refuse_next_generate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        #[cfg(test)]
+        if scripted.is_none() {
+            if let Some(refused) = refused.take() {
+                return Err(refused);
+            }
+        }
+        #[cfg(test)]
         if let Some(pieces) = scripted {
+            let finish = refused.is_none().then(|| "stop".to_string());
             let events = pieces
                 .iter()
                 .map(|text| (text.clone(), None))
-                .chain(std::iter::once((String::new(), Some("stop".to_string()))));
+                .chain(finish.map(|finish| (String::new(), Some(finish))));
             if let Some(tx) = &token_tx {
                 for (text, finish_reason) in events {
                     let _ = tx
@@ -16710,6 +16716,9 @@ impl ModelProcessPool {
                         })
                         .await;
                 }
+            }
+            if let Some(refused) = refused {
+                return Err(refused);
             }
             return Ok(crate::inference::router::InferenceOutput {
                 request_id,

@@ -197,6 +197,22 @@ impl StreamFailure {
 /// tell the client instead of closing the stream silently.
 pub type SplitStreamFailure = std::sync::Arc<std::sync::Mutex<Option<StreamFailure>>>;
 
+/// What ended a local stream that was never finished: `failure` where no finish
+/// event came (`finished`), however many words had gone out. The one answer for
+/// both streamed surfaces. Only a stream with NO word was asked, so a worker
+/// that died part-way read as a reply the model had ended: `stop`, and a tool
+/// call it had half written was closed and handed out to be run (pre-release
+/// review, 2026-12-24).
+pub(crate) fn what_broke_it_off(
+    finished: bool,
+    failure: &SplitStreamFailure,
+) -> Option<StreamFailure> {
+    if finished {
+        return None;
+    }
+    failure.lock().ok().and_then(|slot| slot.clone())
+}
+
 /// Token counts from a completed local split-model generation.
 ///
 /// The counts come back on the `generate` future, not on the token stream, so
@@ -1611,6 +1627,7 @@ pub(super) async fn split_stream_response(
         // `finish == "error"`: a worker's own "error" finish sends no frame,
         // and keeps its chunk.
         let mut said_it_failed = false;
+        let mut finished = false;
         loop {
             let event = tokio::select! {
                 biased;
@@ -1637,6 +1654,7 @@ pub(super) async fn split_stream_response(
             };
             if let Some(fr) = &event.finish_reason {
                 finish = fr.clone();
+                finished = true;
                 ended_at = event.matched_stop_sequence.clone();
                 // Not `break` yet. The producer writes the token counts to the
                 // usage slot only after its `generate` returns — which is AFTER
@@ -1676,6 +1694,13 @@ pub(super) async fn split_stream_response(
             }
         }
 
+        let broke_off = what_broke_it_off(finished, &failure);
+        if broke_off.is_some() {
+            // Before the flush: a call the worker had half written is cut short,
+            // never completed.
+            finish = crate::inference::FINISH_REASON_INTERRUPTED.to_string();
+        }
+
         // Flush what we withheld for tool inspection: either structured calls,
         // or the text unchanged if it turned out to be an ordinary answer (a
         // model given tools is free to just reply).
@@ -1695,12 +1720,10 @@ pub(super) async fn split_stream_response(
             }
         }
 
-        // Zero tokens plus a recorded failure means generation never started —
-        // tell the client why rather than closing a successful-looking empty
-        // stream and leaving it to guess (external report 2026-07-25).
-        if token_count == 0 {
-            let reason = failure.lock().ok().and_then(|s| s.clone());
-            if let Some(reason) = reason {
+        // Tell the client why, whether nothing came (external report 2026-07-25)
+        // or the reply stops part-way: § "A stream that fails must say so".
+        if !said_it_failed {
+            if let Some(reason) = broke_off {
                 // A proper SSE error frame, not text smuggled into content:
                 // clients can distinguish a failure from a model that chose to
                 // reply with that string.
@@ -2810,6 +2833,64 @@ mod route_in_body_tests {
                 .iter()
                 .all(|f| f["choices"][0]["finish_reason"].is_null()),
             "a finish chunk followed the failure frame: {frames:?}"
+        );
+    }
+
+    /// **A reply whose worker fails part-way ends in the failure**, and the tool
+    /// call it had half written is never closed and handed out to be run: the
+    /// argument that would have made it harmless may be the next one.
+    #[tokio::test]
+    async fn a_reply_cut_off_by_a_failure_says_so_and_runs_no_half_written_call() {
+        let app = test_app();
+        hold_whole_here(&app, &ModelId("m".into()));
+        let pool = &app.state.shared_state.model_process_pool;
+        *pool.test_stream_next_generate.lock().unwrap() = Some(vec![
+            "I will clean up. ".into(),
+            "{\"tool_calls\": [{\"name\": \"run\", \"arguments\": {\"cmd\": \"rm -r build\"".into(),
+        ]);
+        *pool.test_refuse_next_generate.lock().unwrap() = Some(
+            crate::error::SwarmError::ServiceUnavailable("the worker stopped".into()),
+        );
+        let tools = crate::api::tool_parse::OfferedTools {
+            definitions: Some(vec![
+                serde_json::json!({"type": "function", "function": {"name": "run"}}),
+            ]),
+            most_calls: None,
+            must_call: false,
+            names_one_tool: false,
+        };
+        let response = split_stream_response(
+            app.state.clone(),
+            "swarm-half-a-call".into(),
+            0,
+            "m".into(),
+            hi(),
+            SamplingParams::default(),
+            ModelId("m".into()),
+            tools,
+            None,
+            false,
+            crate::types::KeepAsked::Unasked,
+            crate::types::RequestedBy::Owner,
+            None,
+        )
+        .await
+        .into_response();
+        let frames: Vec<serde_json::Value> = sse_payloads(response)
+            .await
+            .into_iter()
+            .filter(|p| p != "[DONE]")
+            .map(|p| serde_json::from_str(&p).unwrap())
+            .collect();
+        let said = |what: &dyn Fn(&serde_json::Value) -> bool| frames.iter().any(what);
+        assert!(said(&|f| f.get("error").is_some()), "{frames:?}");
+        assert!(
+            !said(&|f| f["choices"][0]["delta"].get("tool_calls").is_some()),
+            "a half-written call went out: {frames:?}"
+        );
+        assert!(
+            !said(&|f| f["choices"][0]["finish_reason"].is_string()),
+            "it ended as if finished: {frames:?}"
         );
     }
 

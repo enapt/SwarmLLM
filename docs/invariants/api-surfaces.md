@@ -1554,6 +1554,13 @@ handlers}.rs`. It scanned only the OpenAI one until 2026-09-14; the Anthropic
 sibling was correct by hand-inspection and unguarded, which is how the OpenAI
 one came to need the guard in the first place.
 
+**Part-way is a failure too (2026-12-24, #735).** The local fast path asked for its recorded failure only where NO token had been
+counted, so a worker that died after a sentence left `finish = "stop"`: the reader saw a finished reply, and with tools offered the end of
+the stream closed the call that was half written and sent it out to be run. `streaming::what_broke_it_off(finished, failure)` is the one
+question for both streamed surfaces: no finish event and a recorded failure. It is asked BEFORE the buffer is flushed, so a call is
+`CutShort::Yes`. Tests `a_reply_cut_off_by_a_failure_says_so_and_runs_no_half_written_call`,
+`a_streamed_reply_cut_off_by_a_failure_ends_in_an_error`.
+
 ## A refusal before a stream's first word is answered as an HTTP failure (2026-12-13, #597)
 
 **The rule.** A streamed request is not yet a stream until it has said something: its response head waits for

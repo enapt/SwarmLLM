@@ -102,6 +102,8 @@ pub(super) fn reply_route(
 }
 
 /// Extract text content and token usage from an Anthropic Messages API response body.
+/// The whole prompt is counted: this API names what was still in memory beside
+/// `input_tokens`, not in it (`AnthropicUsage::of`).
 pub(super) fn extract_anthropic_response(body: &serde_json::Value) -> (String, u64, u64) {
     let content = body["content"]
         .as_array()
@@ -112,7 +114,14 @@ pub(super) fn extract_anthropic_response(body: &serde_json::Value) -> (String, u
         })
         .unwrap_or("")
         .to_string();
-    let input_tokens = body["usage"]["input_tokens"].as_u64().unwrap_or(0);
+    let input_tokens = [
+        "input_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+    ]
+    .iter()
+    .filter_map(|part| body["usage"][part].as_u64())
+    .sum();
     let output_tokens = body["usage"]["output_tokens"].as_u64().unwrap_or(0);
     (content, input_tokens, output_tokens)
 }

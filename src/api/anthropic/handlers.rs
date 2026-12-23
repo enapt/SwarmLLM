@@ -705,6 +705,7 @@ pub(super) async fn anthropic_split_stream(
 
         let mut total_output_tokens = 0u32;
         let mut stop_reason = "max_tokens".to_string();
+        let mut finished = false;
         let mut text_block = TextBlock::Open;
         let mut matched_stop_sequence: Option<String> = None;
         let mut buffered = crate::api::tool_parse::StreamingToolText::new(
@@ -742,6 +743,7 @@ pub(super) async fn anthropic_split_stream(
                     event.matched_stop_sequence.as_deref(),
                 )
                 .to_string();
+                finished = true;
                 matched_stop_sequence = event.matched_stop_sequence.clone();
                 // Drain to the channel's close before leaving: the producer
                 // writes the token counts only after its `generate` returns,
@@ -820,8 +822,9 @@ pub(super) async fn anthropic_split_stream(
             }
         }
 
-        // Nothing generated + a recorded failure: say why instead of emitting a
-        // clean-looking empty message (external report 2026-07-25).
+        // Never finished + a recorded failure: say why instead of a clean-looking
+        // empty message (external report 2026-07-25), or a reply that seems to
+        // have reached its token budget (`what_broke_it_off`).
         //
         // As an `error` frame, not as assistant text. Writing the reason into
         // the message body made the model appear to have SAID
@@ -829,33 +832,30 @@ pub(super) async fn anthropic_split_stream(
         // it lands in the conversation history as an assistant turn, and the
         // `stop_reason: "error"` that accompanied it is not a value the API
         // defines. The stream ends here — `error` is terminal, so no epilogue.
-        if total_output_tokens == 0 {
-            let reason = failure.lock().ok().and_then(|s| s.clone());
-            if let Some(reason) = reason {
-                if let TextBlock::Open = text_block {
-                    let _ = crate::api::sse_send_live(
-                        &sse_tx,
-                        AnthropicSseEvent::ContentBlockStop { index: 0 },
-                    )
-                    .await;
-                }
+        if let Some(reason) = crate::api::openai::what_broke_it_off(finished, &failure) {
+            if let TextBlock::Open = text_block {
                 let _ = crate::api::sse_send_live(
                     &sse_tx,
-                    AnthropicSseEvent::Error {
-                        error_type: reason.error_type,
-                        message: reason.message,
-                        status: reason.status,
-                    },
+                    AnthropicSseEvent::ContentBlockStop { index: 0 },
                 )
                 .await;
-                stream_trace.mark_finished(
-                    crate::inference::trace::Outcome::Error("SplitStreamError".into()),
-                    0,
-                    0,
-                );
-                state.shared_state.publish_request_trace(&stream_trace);
-                return;
             }
+            let _ = crate::api::sse_send_live(
+                &sse_tx,
+                AnthropicSseEvent::Error {
+                    error_type: reason.error_type,
+                    message: reason.message,
+                    status: reason.status,
+                },
+            )
+            .await;
+            stream_trace.mark_finished(
+                crate::inference::trace::Outcome::Error("SplitStreamError".into()),
+                0,
+                total_output_tokens,
+            );
+            state.shared_state.publish_request_trace(&stream_trace);
+            return;
         }
 
         // Publish before the terminal frames: a client that has already walked
@@ -1528,6 +1528,58 @@ async fn stream_openai_to_anthropic(
 mod tests {
     use super::super::types::{AnthropicMessage, SystemContent};
     use super::*;
+
+    /// **A streamed reply whose worker fails part-way ends in an `error` event**,
+    /// not in `max_tokens`, which a client reads as its own budget and continues.
+    #[tokio::test]
+    async fn a_streamed_reply_cut_off_by_a_failure_ends_in_an_error() {
+        let app = crate::api::route_test_support::test_app();
+        let model = crate::types::ModelId("m".into());
+        app.state.shared_state.split_models.insert(
+            (model.clone(), 0, 22),
+            crate::inference::split::SplitModelEntry {
+                last_used: std::sync::atomic::AtomicU64::new(0),
+                estimated_vram_mb: 0,
+                is_complete: true,
+                eos_tokens: vec![],
+                eos_token_str: String::new(),
+                bos_token: String::new(),
+                cached_chat_template: None,
+                vocab: None,
+                layer_start: 0,
+                layer_end: 22,
+            },
+        );
+        let pool = &app.state.shared_state.model_process_pool;
+        *pool.test_stream_next_generate.lock().unwrap() = Some(vec!["Half of ".into()]);
+        *pool.test_refuse_next_generate.lock().unwrap() = Some(
+            crate::error::SwarmError::ServiceUnavailable("the worker stopped".into()),
+        );
+        let hi = serde_json::json!({"role": "user", "content": "hi"});
+        let response = anthropic_split_stream(
+            &app.state,
+            vec![serde_json::from_value(hi).unwrap()],
+            SamplingParams::default(),
+            "msg-cut-off".into(),
+            model.0,
+            Default::default(),
+            None,
+            crate::types::KeepAsked::Unasked,
+            crate::types::RequestedBy::Owner,
+        )
+        .await
+        .unwrap_or_else(|_| panic!("answered as a stream"));
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let sent = String::from_utf8(body.to_vec()).unwrap();
+        assert!(sent.contains("Half of"), "{sent}");
+        assert!(sent.contains("event: error"), "{sent}");
+        assert!(
+            !sent.contains("message_stop"),
+            "it ended as finished: {sent}"
+        );
+    }
 
     /// A reply cut short by a failure must not be reported to an Anthropic
     /// client as the model choosing to stop.
