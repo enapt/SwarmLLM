@@ -2862,6 +2862,12 @@ freely, with the drafter's room kept, three parts made 23.6 on code (6 replies) 
 before: better, and still behind the flow's 30.6 and 18.7 there. "Whole here" ran once a question, every other row twice. A
 whole hand-off was priced right (4,070 ms against 4,359 real); where that copy is loaded and fits the far card, only the
 flow comes near it: ahead on one code question of three (47.9 against 41.4), behind on the other two and on all prose.
+
+With the planner free on the same link (`…n1223p1fix` prose first, `…n1223c1fix` code first, main `030190014`): one trial
+split a session, on code, by its second question in either order; no three parts, no far start; every other reply the
+whole hand-off, prose 36.2-38.7 and code 39.1-42.4. Not exercised there: a far computer that must still load the model when
+code is asked (its first request loaded it). Known edge, not seen live: a model whose drafter is given up for the reply
+records under the figure without the drafter, so the figure moved from the other kind is not replaced by it.
 Prior art: UCB (Auer et al. 2002); one estimate and one bonus per arm AND context (LinUCB, Li et al. 2010).
 What a change must keep: a split's yield is measured, trusted, explored and priced for its tail and its kind; the two
 passes together offer every route one search would; a plan's price reads its own tail; a split of one tail or kind never

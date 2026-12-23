@@ -904,6 +904,8 @@ session's first reply did not, and what ran was not always the split:
 | `n1223z1fix`, open, with #698 and #700 | the first prose split, then all eight whole in Australia | 12.2 split, then 21.3-24.9 | 23.1-29.9 |
 | `n1223q1fix`, open, with #696 in part | code split every time; prose twice starting in Australia and ending here, then the split or whole | 12.0, 14.4, then 21.6-23.4 | 30.7-47.6 |
 | `n1223q2fix`, the same | the first prose split, then whole; code split every time, the last over three parts | 13.2, then 21.4-26.6 | 24.3-50.1, then 18.7 |
+| `n1223p1fix`, open, with #702 and #696, Australia on v0.3.358 with 48 of 48 layers on its card | whole there; one trial split, on the first code question | 36.2-38.7 | 29.1 split, then 39.1-42.4 |
+| `n1223c1fix`, the same, code asked first | whole there; one trial split, on the second code question | 36.6-38.7 | 40.9, 25.9 split, then 39.1-42.4 |
 
 So a whole copy on a 12 GB card is the better way to write prose there, the split the better way to write code, and what
 turned a session slow was the far computer placing its copy badly (FUTURE_WORK #694, fixed; it reaches Australia with the
@@ -912,8 +914,16 @@ and came out as fast. In `n1223z1fix` a code question was priced like the prose 
 fixed for a far computer that must still load the model, open for one that holds it loaded). With that part in, the first
 code question after a prose reply was split in both sessions, at 47.6 and 50.1 tok/s, and all eight code replies beat this
 laptop alone. The three-part code reply was a trial of a shape not yet measured (`YieldPrior::Explore`), once a session
-here. What stays slow is a session's first prose, on layers 0-36 in Australia and 36-48 here, the shape the warm-up left
+here. What stayed slow was a session's first prose, on layers 0-36 in Australia and 36-48 here, the shape the warm-up left
 loaded: planned at 7.8 s, it took 13.9.
+
+**Since 2026-12-23 every reply of a session beats this laptop alone, prose too** (the last two rows; alone, the same six
+questions wrote 13.0-15.9 on prose and 14.2-17.3 on code that morning): 16 of 18 more than twice as fast, the two trial
+splits 1.7 and 1.8 times. Two things changed. v0.3.358 keeps 1 GiB of a 12 GB card free where it kept more (#681): an empty
+card in Australia took 43 of the 14B's 48 layers before and takes all 48 now, and writes at 37-42 where it wrote at 22-32.
+And no trial went to three parts or to a far start (#702). A trial costs its reply about 4 s here (8.2 and 9.0 s against
+4.3), 2.8 of them before its first word. Where the far card holds the whole model, handing it over is now the fastest way
+for both kinds; the split is for models no one card holds.
 
 **A second far card, 2026-11-16: the US RTX 3080 Ti (`a661155f`, least round trip 308 ms, 2.4× the
 Australian link's).** Released v0.3.293 at both ends, this laptop's card idle, one sitting, arms alternating

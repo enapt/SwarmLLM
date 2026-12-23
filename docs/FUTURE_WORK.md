@@ -47,8 +47,8 @@ and a model-independent speed lever every night that reaches processors and the 
 
 **0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** An open
 entry closes on a confirming read; a closed one (#644, #647, #652) is reopened only if the read contradicts it.
-- **Owed from v0.3.358** (published 12-23 02:44Z), most once Australia's 12 GB card runs it: #694 (its whole copy of the 14B on 43
-  of 48 card layers in EVERY session), #681/#683 (the 27B: 43 layers on the card, a round of ~300 ms down to ~230 estimated),
+- **Owed from v0.3.358** (published 12-23 02:44Z), most once Australia's 12 GB card runs it (read 12-23: its whole copy of
+  the 14B stands on 48 of 48 card layers, 43 before): #681/#683 (the 27B: 43 layers on the card, a round of ~300 ms down to ~230 estimated),
   #669 (one popular model a day taken there), #672 (a real Gemma 4 split, every computer updated), #671 (a 70B still loaded two
   minutes after a reply). From any computer: `examples/fleet_report.py` shows no part that went round (#682, #666, #687, #688,
   #691, #697), and the owner of a `.FULLBACKUP` folder was told (#679).
@@ -65,8 +65,6 @@ entry closes on a confirming read; a closed one (#644, #647, #652) is reopened o
 **1. Split speed of the models between** (the aim):
 1. **#703** — the largest card's full disk trades parts between runs until none is whole; the 27B's fast split went that way.
    Built 12-23; read Australia's `part_moves` on the fleet after the next release.
-   **#702 with #696** — the planner picked split shapes that write slower than no split at all. Built 12-23; the
-   free-planner run on the real link decides whether both close.
    **#681** (12 GB cards keep 1 GiB; v0.3.358): read the 27B's 43 layers on Australia's card once it has updated.
 2. **#428 → #437, #436, #435** — a block drafter at the split's far end, 4-5 tokens a round trip on every popular
    model: stage 2's all-card chain once the US card is not held for heat.
@@ -504,17 +502,6 @@ frame, then add a receipt ACK or a per-frame read deadline mirroring request-res
 
 ### Routing and placement
 
-#### #696 — After one prose reply a code question's split is priced at the prose yield, and the trial that would correct it cannot win
-`P2` · routing · **PARTIAL** — 2026-12-23 · history: `~/swarmllm-gate/deep/fr/real_link_n1223w1fix`, `…w2kept` · related: #469, #692, #695, #702
-
-**Now:** Both causes are fixed: a kind is priced from the other's splits at their ratio (12-22), and an exploration belongs to
-one kind and reads the best its shape has measured, not that beside another kind's splits (12-23,
-`Shape::explored_tokens_a_round`, `Schedule`). Its three small changes (a)-(c) became one: with every untried shape priced at its own
-best there is no aim to hand back.
-
-**Next:** The free-planner run of #702 closes this too. One edge is left, not seen live: a model whose drafter is given up for
-the reply records under the figure without the drafter, so the figure converted from the other kind is never replaced.
-
 #### #699 — A short prompt's fixed cost is charged again for every token of a long one
 `P2` · routing · **OPEN** — 2026-12-22 · history: `~/swarmllm-gate/deep/fr/real_link_n1223v1fix` · related: #698, #287
 
@@ -533,24 +520,6 @@ take 75-90 ms before the first forward, and a hold's pieces are cheap. Then fit 
 where the fixed part is small.
 
 **Keep:** A computer that has read only short prompts still needs a price for long ones.
-
-#### #702 — Two shapes of a split the planner picks write slower than not splitting, and one easy reply is enough to pick them
-`P1` · routing · **PARTIAL** — 2026-12-23 · history: `~/swarmllm-gate/deep/fr/real_link_n1223shapes`, `…n1223{q1,q2,z1}fix`, `~/swarmllm-gate/n1223day/replay702.py` · related: #696, #573, #469
-
-**Now:** Measured on one build with the plan pinned (14B, Thailand to Australia, 6 replies a kind, whole here 3; table in
-`docs/invariants/scheduling.md`, "An exploration prices every shape"), prose / code tok/s: whole there 36.7 / 41.5, starting
-here 21.0 / 37.4, starting THERE 14.8 / 26.8, whole here 13.3 / 16.4, three parts 6.6 / 10.7. Built 12-23 with #696: an
-exploration prices every untried shape at its OWN best (three parts 5.3 / 2.4 tokens a round, a flow 8 / 4.3), each kind of
-reply on its own schedule; a code reply opens at 3.94, prose at 2.19; one finished reply counts beside one reply's worth of
-the prior, not beside a quarter of one.
-
-**Next:** The planner free on the real link once a card build carries this (`~/swarmllm-gate/n1223day/free702.sh`, both
-orders of the questions): code splits by its second question where the far copy is not loaded, and no reply goes to three parts or to
-a far start while a faster shape is open. Then close.
-
-**Keep:** A far start is right where this computer cannot hold the first layers. Where the whole model is loaded and fits
-the far card, its price is already right (4.07 s planned, 4.36 real) and only a flow on some code beats it (47.9 against
-41.4 on one question of three).
 
 #### #703 — A full computer trades parts of its runs one at a time, and every run ends up broken
 `P1` · placement · **PARTIAL** (built, field check owed) — 2026-12-23 · history: `~/swarmllm-gate/n1223day/` (`live_before.log`, `plans.txt`) · related: #534, #620, #637, #669, #682
@@ -5999,7 +5968,12 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-23** (#701)
+**Closed 2026-12-23** (#701, #702, #696)
+- #702 — Two shapes of a split the planner picked wrote slower than not splitting, and one easy reply was enough to pick
+  them — FIXED 2026-12-23: each untried shape is priced at its own best, one reply counts as one. Free on the real link, no
+  reply went to them and 18 of 18 beat this laptop alone (`docs/plans/faster_than_local.md`, `n1223p1fix`, `n1223c1fix`).
+- #696 — After one prose reply a code question's split was priced at the prose yield, and the trial that would correct it
+  could not win — FIXED 2026-12-23: each kind of reply is explored by itself, at its shape's best (same runs).
 - #701 — A request for a longer reply waited 8-13 ms for a credit record to reach the disk before it was planned — FIXED
   2026-12-23: the record is written beside the request (`credit::escrow::EscrowHold`).
 
