@@ -2170,7 +2170,7 @@ pub struct PipelineExecutor {
     /// drafter still read the prompt (`write_on_while_the_drafter_reads`,
     /// #704), cleared as each attempt starts. They say how long that read took,
     /// not what guessing yields: [`Self::note_split_rounds`] leaves them out.
-    pub(super) rounds_beside_the_read: u32,
+    beside_the_read: dsd::BesideTheRead,
     /// While a split's prompt pass keeps the prompt between turns
     /// (`split_prompt_cache`, FUTURE_WORK #10): what every segment's forward of
     /// that pass carries. Set and cleared around the pass by
@@ -2224,7 +2224,7 @@ impl PipelineExecutor {
             hand_off_emitted: 0,
             led_elsewhere: false,
             drafter_guessed: false,
-            rounds_beside_the_read: 0,
+            beside_the_read: dsd::BesideTheRead::default(),
             prompt_cache_hint: None,
             kept_prompt_ids: None,
             reply_ids: None,
@@ -2438,7 +2438,7 @@ impl PipelineExecutor {
         }
         let started = std::time::Instant::now();
         self.drafter_guessed = false;
-        self.rounds_beside_the_read = 0;
+        self.beside_the_read = dsd::BesideTheRead::default();
         // This node's use of every peer's worker the attempt runs on, in
         // flight until it ends (#484): the planner reads a peer's room past
         // its capability by it (`SharedState::own_use_of_peer_worker`).
@@ -2508,8 +2508,10 @@ impl PipelineExecutor {
         // Without the rounds written before the drafter joined (#704): a cold
         // drafter's load would price this split's next replies as if each
         // round were worth less. A reply over before it joined records nothing.
-        let beside = self.rounds_beside_the_read;
-        let rounds = after.saturating_sub(rounds_before).saturating_sub(beside);
+        let beside = self.beside_the_read;
+        let rounds = after
+            .saturating_sub(rounds_before)
+            .saturating_sub(beside.rounds);
         if rounds == 0
             || self.assignment.segments.len() < 2
             || !request_may_guess_ahead(&self.shared_state, &self.request)
@@ -2551,7 +2553,7 @@ impl PipelineExecutor {
             // The kind the plan was priced for (#469): the same scoring of
             // the same request.
             reply_kind(&self.request),
-            out.completion_tokens.saturating_sub(beside),
+            out.completion_tokens.saturating_sub(beside.tokens),
             rounds.saturating_add(1),
             SplitHead::kept_apart(),
         );
@@ -5121,14 +5123,18 @@ mod tests {
             finish(&executor_for(make_test_request(&state), split()), 9, 30);
         }
         assert_eq!(per_round(Far), Some(3.0));
-        // #704: 20 more rounds of a token each, written while the drafter was
-        // still reading the prompt, leave that figure where it was — and a
+        // #704: 20 more rounds and their 50 tokens (#706), written while the
+        // drafter was still reading the prompt, leave it where it was — and a
         // reply that ended before the drafter joined says nothing of guessing.
         for _ in 0..crate::daemon::state::recent_by_model::BEFORE_TRUSTED {
             let mut waited = executor_for(make_test_request(&state), split());
-            waited.rounds_beside_the_read = 20;
-            finish(&waited, 20 + 9, 20 + 30);
-            finish(&waited, 20, 21);
+            waited.beside_the_read = dsd::BesideTheRead {
+                rounds: 20,
+                tokens: 50,
+                ..Default::default()
+            };
+            finish(&waited, 20 + 9, 50 + 30);
+            finish(&waited, 20, 51);
         }
         assert_eq!(per_round(Far), Some(3.0));
         // Recorded by its tail (#3 (j5)): this split's last layers ran on a peer.
@@ -5243,20 +5249,59 @@ mod tests {
             .expect("verify round must succeed");
     }
 
+    /// Tell `state` which family `model` is, by its header's word for it.
+    fn note_architecture(state: &SharedState, model: &ModelId, architecture: &str) {
+        state.gguf_meta.insert(
+            model.clone(),
+            crate::inference::split::GgufTensorMeta {
+                tensors: std::collections::HashMap::new(),
+                tensor_data_offset: 0,
+                model_name: None,
+                head_count: 24,
+                head_count_kv: 4,
+                block_count: 32,
+                embedding_length: 5120,
+                head_dim: 256,
+                rope_dim: 64,
+                rope_freq_base: 10_000.0,
+                rms_norm_eps: 1e-6,
+                expert_count: 0,
+                expert_used_count: 0,
+                architecture: architecture.into(),
+                context_length: 32_768,
+                pooling_type: 0,
+                kv_layout: None,
+                unbuilt_part: None,
+                shared_kv_layers: 0,
+            },
+        );
+    }
+
     /// A reply of `max_tokens` whose first token (7) is out, written on by
     /// `write_on_while_the_drafter_reads` beside a read that ends once the far
     /// computer has been asked `reads_for` rounds (`None`: never). The far
-    /// computer draws 100, 101, … and end-of-turn at round `eos_at`.
+    /// computer draws 100, 101, … by the place in the reply, whatever was
+    /// guessed there, and end-of-turn as its `eos_at`th token.
     ///
-    /// Answers the rounds, the reply, why it ended, each forward's
-    /// `(position, token, cut)`, and whether the read was told to stop.
+    /// Answers what was written beside the read, the reply, why it ended, each
+    /// forward's `(position, tokens, cut)`, and whether the read was told to
+    /// stop.
     #[allow(clippy::type_complexity)]
-    async fn write_on(
+    async fn write_on_after(
+        prompt: &[u32],
+        architecture: &str,
+        // An earlier reply of the owner's, and whether the far computer saw it.
+        earlier_reply: Option<(&[u32], bool)>,
         max_tokens: u32,
         reads_for: Option<usize>,
         eos_at: Option<usize>,
-    ) -> (u32, Vec<u32>, String, Vec<(u32, i64, Option<u32>)>, bool) {
-        const PROMPT: usize = 40;
+    ) -> (
+        dsd::BesideTheRead,
+        Vec<u32>,
+        String,
+        Vec<(u32, Vec<u32>, Option<u32>)>,
+        bool,
+    ) {
         const EOS: u32 = 2;
         let state = make_test_state();
         let far = NodeId([0xD4; 32]);
@@ -5265,6 +5310,7 @@ mod tests {
         let mut request = make_test_request(&state);
         request.sampling_params.temperature = 0.0;
         let request_id = request.id;
+        note_architecture(&state, &request.model_id, architecture);
         let assignment = PipelineAssignment {
             request_id,
             segments: vec![remote_segment(&far, (0, 32))],
@@ -5272,6 +5318,17 @@ mod tests {
             tp_groups: vec![],
             supports_speculative: true,
         };
+        request.requested_by = RequestedBy::Owner;
+        let earlier = state.models.owner_replies.for_the_owner(&request).unwrap();
+        if let Some((reply, seen_there)) = earlier_reply {
+            use crate::inference::owner_replies::Exposure;
+            let saw = if seen_there {
+                far.clone()
+            } else {
+                NodeId([0xE5; 32])
+            };
+            earlier.keep(reply, &Exposure::new([saw.clone()], [saw]));
+        }
         let mut executor = PipelineExecutor::new(state.clone(), tx, request, assignment);
 
         let (go, wait) = tokio::sync::oneshot::channel::<()>();
@@ -5293,6 +5350,8 @@ mod tests {
         let read =
             engine_drafter::ReadAhead::new(handle, stop.clone(), Box::new(|| Box::pin(async {})));
 
+        let starts_at = prompt.len();
+        let mut cache = prompt.to_vec();
         let peer = tokio::spawn({
             let state = state.clone();
             async move {
@@ -5301,9 +5360,35 @@ mod tests {
                     let NetworkCommand::SendTensor { forward, .. } = cmd else {
                         panic!("only forwards leave here");
                     };
-                    let token = i64::from_le_bytes(forward.activations[..8].try_into().unwrap());
-                    assert_eq!(forward.activations.len(), 8, "one token, no guesses");
-                    asked.push((forward.index_pos, token, forward.truncate_kv_to));
+                    let tokens: Vec<u32> = forward
+                        .activations
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .map(|t| i64::from_le_bytes(*t) as u32)
+                        .collect();
+                    // Its cache as the prompt pass left it: cut where it is
+                    // told to be, and then ending where the round begins.
+                    if let Some(cut) = forward.truncate_kv_to {
+                        assert!((cut as usize) < cache.len(), "a cut takes something away");
+                        cache.truncate(cut as usize);
+                    }
+                    assert_eq!(cache.len(), forward.index_pos as usize, "{asked:?}");
+                    cache.extend(&tokens);
+                    let first = forward.index_pos as usize - starts_at + 1;
+                    let rows = (first..first + tokens.len())
+                        .map(|nth| {
+                            let draws = if Some(nth) == eos_at {
+                                EOS as usize
+                            } else {
+                                99 + nth
+                            };
+                            let mut row = vec![0.0f32; 256];
+                            row[draws] = 9.0;
+                            row
+                        })
+                        .collect();
+                    asked.push((forward.index_pos, tokens, forward.truncate_kv_to));
                     if Some(asked.len()) == reads_for {
                         go.take().unwrap().send(()).unwrap();
                         // The read's own task runs before this round is answered.
@@ -5311,30 +5396,24 @@ mod tests {
                             tokio::task::yield_now().await;
                         }
                     }
-                    let draws = if Some(asked.len()) == eos_at {
-                        EOS as usize
-                    } else {
-                        99 + asked.len()
-                    };
-                    let mut row = vec![0.0f32; 256];
-                    row[draws] = 9.0;
                     let mut reply = LayerResult::error(request_id, "unused");
                     reply.finish_reason = None;
-                    reply.spec_logits = vec![row];
+                    reply.spec_logits = rows;
                     assert!(state.resolve_pending_layer_result(Some(&far), reply));
                 }
-                asked
+                (asked, cache)
             }
         });
 
         let mut generated = vec![7u32];
         let mut finish_reason = String::new();
         let decoder = super::prompt::decoder_tests::byte_fallback_decoder();
-        let rounds = tokio::time::timeout(
+        let wrote = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             executor.write_on_while_the_drafter_reads(
                 &read,
-                PROMPT,
+                prompt,
+                Some(&earlier),
                 &dsd_stream::StreamIo {
                     token_tx: &None,
                     decoder: &decoder,
@@ -5352,9 +5431,38 @@ mod tests {
         .expect("every round was answered");
         drop(read);
         drop(executor);
-        let asked = peer.await.unwrap();
+        let (asked, cache) = peer.await.unwrap();
+        if finish_reason.is_empty() {
+            let mut clean = prompt.to_vec();
+            clean.extend(&generated[..generated.len() - 1]);
+            assert_eq!(
+                cache, clean,
+                "what takes the reply over finds no refused guess"
+            );
+        }
         let told = stop.load(std::sync::atomic::Ordering::SeqCst);
-        (rounds, generated, finish_reason, asked, told)
+        (wrote, generated, finish_reason, asked, told)
+    }
+
+    /// [`write_on_after`] a prompt the reply never repeats: a token a round,
+    /// each forward's one token.
+    async fn write_on(
+        max_tokens: u32,
+        reads_for: Option<usize>,
+        eos_at: Option<usize>,
+    ) -> (u32, Vec<u32>, String, Vec<(u32, u32, Option<u32>)>, bool) {
+        let prompt: Vec<u32> = (200..240).collect();
+        let (wrote, reply, why, asked, told) =
+            write_on_after(&prompt, "llama", None, max_tokens, reads_for, eos_at).await;
+        assert_eq!((wrote.tokens, wrote.copies), (wrote.rounds, 0));
+        let asked = asked
+            .into_iter()
+            .map(|(at, tokens, cut)| {
+                assert_eq!(tokens.len(), 1, "one token, no guesses");
+                (at, tokens[0], cut)
+            })
+            .collect();
+        (wrote.rounds, reply, why, asked, told)
     }
 
     /// #704: a drafter on the processor read a 1,970-token prompt for 12 s
@@ -5378,6 +5486,98 @@ mod tests {
         assert_eq!((rounds, reply.len(), asked.len()), (0, 1, 0));
     }
 
+    /// 40 tokens holding two runs the far computer's reply repeats the start
+    /// of: 7 100 101 102, and 102 103 104 105.
+    fn a_prompt_the_reply_repeats() -> Vec<u32> {
+        let mut prompt: Vec<u32> = (200..226).collect();
+        prompt.extend([7, 100, 101, 102, 55, 56]);
+        prompt.extend([102, 103, 104, 105, 58, 59, 60, 61]);
+        assert_eq!(prompt.len(), 40);
+        prompt
+    }
+
+    /// #706: while its drafter reads, a reply that repeats its prompt is
+    /// copied from there, several tokens a round trip. A refused copy is cut
+    /// from every cache by the next round (gotcha #134; the far computer above
+    /// checks every forward against its own), and one still owed when the
+    /// drafter is ready is carried by a round that guesses nothing.
+    ///
+    /// How many copies a later round checks is priced by these rounds' own
+    /// times, so only the first run's start is pinned here.
+    #[tokio::test]
+    async fn a_reply_that_repeats_its_prompt_is_copied_while_the_drafter_reads() {
+        let prompt = a_prompt_the_reply_repeats();
+        let on =
+            |max, reads_for, eos_at| write_on_after(&prompt, "llama", None, max, reads_for, eos_at);
+        // The read ends in the round whose copies are refused from the third.
+        let (wrote, reply, why, asked, _) = on(100, Some(2), None).await;
+        assert_eq!(asked[0], (40, vec![7], None));
+        assert_eq!((asked[1].0, asked[1].2), (41, None));
+        assert!(asked[1].1.starts_with(&[100, 101, 102, 55]), "{asked:?}");
+        assert_eq!(asked[2..], [(44, vec![103], Some(44))]);
+        assert_eq!(reply, vec![7, 100, 101, 102, 103, 104]);
+        assert_eq!(why, "", "the guesses take the reply from here");
+        let copies = asked[1].1.len() as u32 - 1;
+        assert_eq!(
+            wrote,
+            dsd::BesideTheRead {
+                rounds: 3,
+                tokens: 5,
+                copies,
+                copies_kept: 2,
+                earlier_rounds: 0,
+            }
+        );
+        // However many rounds it takes, the reply is the far computer's own.
+        let (wrote, reply, _, asked, _) = on(100, Some(6), None).await;
+        assert_eq!(reply[0], 7);
+        assert!(reply[1..].iter().copied().eq(100..100 + wrote.tokens));
+        assert_eq!(wrote.rounds as usize, asked.len());
+        assert!(wrote.copies_kept >= 2);
+        // Never past the reply's length, whatever the prompt goes on with.
+        let (_, reply, why, asked, _) = on(4, None, None).await;
+        assert_eq!(reply, vec![7, 100, 101, 102]);
+        assert_eq!((why.as_str(), asked.len()), ("length", 2));
+        assert_eq!(asked[1].1, vec![100, 101, 102]);
+        // The end of turn ends it, a kept copy before it or not.
+        let (_, reply, why, _, _) = on(100, None, Some(3)).await;
+        assert_eq!((reply, why.as_str()), (vec![7, 100, 101, 2], "stop"));
+    }
+
+    /// #706 and #337: with nothing to copy in the conversation, these rounds
+    /// copy from an earlier reply of the owner's — only where every computer
+    /// the round reaches saw that reply.
+    #[tokio::test]
+    async fn an_earlier_reply_is_copied_beside_the_read_only_to_who_saw_it() {
+        let prompt: Vec<u32> = (200..240).collect();
+        let told = [100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111];
+        let (wrote, _, _, _, _) =
+            write_on_after(&prompt, "llama", Some((&told, true)), 100, Some(6), None).await;
+        assert!(
+            wrote.earlier_rounds > 0 && wrote.copies_kept > 0,
+            "{wrote:?}"
+        );
+        let (wrote, _, _, _, _) =
+            write_on_after(&prompt, "llama", Some((&told, false)), 100, Some(6), None).await;
+        assert_eq!(
+            (wrote.rounds, wrote.copies, wrote.earlier_rounds),
+            (6, 0, 0)
+        );
+    }
+
+    /// #706: a recurrent model takes a refused guess back only in a tree that
+    /// flows, so its reply copies nothing here.
+    #[tokio::test]
+    async fn a_recurrent_reply_copies_nothing_while_its_drafter_reads() {
+        let prompt = a_prompt_the_reply_repeats();
+        let (wrote, _, _, asked, _) =
+            write_on_after(&prompt, "qwen35", None, 100, Some(3), None).await;
+        assert_eq!((wrote.rounds, wrote.tokens, wrote.copies), (3, 3, 0));
+        assert!(asked
+            .iter()
+            .all(|(_, tokens, cut)| tokens.len() == 1 && cut.is_none()));
+    }
+
     /// #704: a reply that is over before its drafter has read the prompt ends
     /// there — at its length or its end of turn — and the read is told to stop.
     #[tokio::test]
@@ -5389,8 +5589,9 @@ mod tests {
         // The read done in the very round that spends the length: still over.
         let (_, reply, why, _, _) = write_on(3, Some(2), None).await;
         assert_eq!((reply.len(), why.as_str()), (3, "length"));
-        let (rounds, _, why, _, told_to_stop) = write_on(100, None, Some(2)).await;
-        assert_eq!((rounds, why.as_str()), (2, "stop"));
+        let (rounds, reply, why, _, told_to_stop) = write_on(100, None, Some(2)).await;
+        assert_eq!((rounds, reply), (2, vec![7, 100, 2]));
+        assert_eq!(why, "stop");
         assert!(told_to_stop);
     }
 

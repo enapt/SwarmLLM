@@ -7161,8 +7161,8 @@ tokens a second), and the first word came after 11.4-16.4 s in seven of seven as
 `late704.out`). On a node's first split since a start the drafter's load was waited for as well.
 
 **The rule.** The first token goes out the moment the prompt pass answers.
-`PipelineExecutor::write_on_while_the_drafter_reads` then writes the reply on, one token a round with nothing guessed,
-until the read has ended or the reply is over. On a cold start the read begins there, once the target's own segments are
+`PipelineExecutor::write_on_while_the_drafter_reads` then writes the reply on, a round trip at a time, until the read has
+ended or the reply is over. On a cold start the read begins there, once the target's own segments are
 loaded (the drafter is a guest). Only then is the reply's shape chosen, from where the drafter really runs, and the flow,
 the stream or the rounds go on from the last token written.
 
@@ -7172,8 +7172,23 @@ the stream or the rounds go on from the last token written.
   it would be sent twice. llama.cpp's own drafter prefills under its lock before the first token for that reason.
 - A reply over before its drafter joined tells the read to stop (`ReadAhead`'s drop), records no yield, remembers no
   verdict on guessing, and never aborts a load part-way (gotcha #459).
-- The rounds written beside the read are left out of the split's yield (`rounds_beside_the_read`): a cold drafter's load
-  would price this split's next replies as if each round were worth less.
+- The rounds written beside the read, and their tokens, are left out of the split's yield (`dsd::BesideTheRead`): a cold
+  drafter's load would price this split's next replies as if each round were worth less.
+
+**Those rounds copy what the text itself suggests (#706).** A reply that repeats its prompt is guessed from there, or from
+an earlier reply of the owner's, with no drafter at all (`speculative::ngram_lookup_drafts`, the lookup every other loop
+uses). What a change must keep:
+- The far caches hold every guess sent. The next round cuts them (gotcha #134), and where the drafter is ready while a cut
+  is owed, one more round without guesses carries it: a flow, a stream and the rounds each start from clean caches.
+- Copies are priced by these rounds' own times (`dsd::CopiesBesideTheRead` over `block_draft::copies_alone`, #646): where a
+  row costs — a processor's layers in the split — refused copies stop, and come back once the reply quotes again.
+- Never for a recurrent target, which takes a refused guess back only in a tree that flows.
+- An earlier reply is copied only to computers that saw it (`exposure_of_a_check`, #337).
+
+Measured (`copy706.py`, the split below, one binary, a fresh start an arm, one pass each; a ~1,900-token Python file to
+give back with one function renamed, 200 tokens): 18 round trips carried 199 tokens, 182 of 213 copies kept, and the whole
+reply took 5.4 and 5.6 s against 19.2 and 19.4 with nothing guessed. All 19 whole lines of each reply were the file's own in
+both arms.
 
 **Measured** (`late704.out`, the same split, the build before and after, a fresh start each, ~2,000-token prompts):
 first word 13.8, 16.4 and 16.2 s before, 2.8, 3.0 and 2.9 after, 67-83 tokens written before the drafter joined; the whole
@@ -7184,7 +7199,7 @@ and then flowed as a tree. A recurrent target does the same: Qwen3.5-9B from a f
 drafter loaded, then flowed with 100 guesses kept.
 
 A/B inside one binary: `SWARMLLM_WRITE_BESIDE_DRAFTER_READ=0` stands still until the read has ended (the first token goes
-out either way). Log line: `docs/DIAGNOSTICS.md` § "A drafter that joins late". Tests
+out either way), `SWARMLLM_COPY_BESIDE_DRAFTER_READ=0` guesses nothing meanwhile. Log line: `docs/DIAGNOSTICS.md` § "A drafter that joins late". Tests
 `a_reply_is_written_on_while_its_drafter_reads_the_prompt`, `a_reply_that_ends_first_does_not_wait_for_the_read`,
 `the_first_token_goes_out_before_anything_waits_for_the_drafter`.
 

@@ -501,19 +501,6 @@ frame, then add a receipt ACK or a per-frame read deadline mirroring request-res
 
 ### Routing and placement
 
-#### #706 — While its guessing model still reads a long prompt, a split's reply is written a word a round trip
-`P2` · routing · **OPEN** — 2026-12-23 · related: #704, #437, #337
-
-**Found:** #704 lets the reply start at once, but writes it without a guess until the drafter has read: 67-83 tokens over
-12-14 s on a 2,000-token first question with the drafter on the processor. An agent's first reply often repeats its prompt
-(code to give back, names, a quoted passage), which can be guessed from the text alone.
-
-**Next:** Those rounds copy from the conversation and the owner's earlier replies (`ngram_lookup_drafts`).
-
-**Keep:** Prior art: prompt-lookup decoding (HF `prompt_lookup_num_tokens`; PROMTEC, ACL 2025: 2.4-4.2x where the output
-repeats the input); none found that uses it while a drafter still reads. A refused copy is cut from every cache by the next
-round (gotcha #134) and never sent to a recurrent target.
-
 #### #703 — A full computer trades parts of its runs one at a time, and every run ends up broken
 `P1` · placement · **PARTIAL** (built, field check owed) — 2026-12-23 · history: `~/swarmllm-gate/n1223day/` (`live_before.log`, `plans.txt`) · related: #534, #620, #637, #669, #682
 
@@ -5963,7 +5950,10 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-23** (#701, #702, #696, #699, #704, #705)
+**Closed 2026-12-23** (#701, #702, #696, #699, #704, #705, #706)
+- #706 — While its guessing model still read a long prompt, a split's reply was written a word a round trip — FIXED
+  2026-12-23: it copies what the prompt itself suggests. 14B over TH-AU, a 1,900-token file to give back, 200 tokens: 5.4 and
+  5.6 s, was 19.2 and 19.4 (`n1223eve/copy706.py`). Nothing for a reply that repeats nothing, or a recurrent model.
 - #705 — A split's guessing model read the whole conversation again at every turn — FIXED 2026-12-23: on the processor it
   keeps its prompt between turns. 14B over TH-AU, turns 2 and 3 of a 2,000-token conversation: 1.3 and 0.9 s written without
   guesses, was 14.1 and 15.8 (`n1223eve/turn705.out`). On a card it keeps nothing and was ready in time.

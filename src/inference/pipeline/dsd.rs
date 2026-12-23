@@ -55,6 +55,7 @@
 //! or a systematic drift, not one token in a long reply.
 
 use crate::error::SwarmError;
+use crate::inference::ngram_lookup::NgramHitSource;
 use crate::inference::router::{InferenceOutput, StreamingTokenTx};
 
 use super::engine_drafter::{engine_drafter_for, DrafterUse, EngineDrafter, TargetHere};
@@ -164,9 +165,94 @@ fn writes_beside_the_drafters_read() -> bool {
     *ON.get_or_init(|| std::env::var("SWARMLLM_WRITE_BESIDE_DRAFTER_READ").as_deref() != Ok("0"))
 }
 
+/// Whether those rounds guess from the conversation's own words (#706);
+/// `SWARMLLM_COPY_BESIDE_DRAFTER_READ=0` guesses nothing until the drafter
+/// joins, for an A/B inside one binary. Read once.
+fn copies_beside_the_drafters_read() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_COPY_BESIDE_DRAFTER_READ").as_deref() != Ok("0"))
+}
+
+/// What a reply wrote while its drafter still read the prompt
+/// (`PipelineExecutor::write_on_while_the_drafter_reads`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct BesideTheRead {
+    pub(super) rounds: u32,
+    /// One a round, and the copied guesses kept.
+    pub(super) tokens: u32,
+    /// Guesses copied from the conversation or an earlier reply, checked.
+    pub(super) copies: u32,
+    pub(super) copies_kept: u32,
+    /// Rounds whose copies came from an earlier reply (#337).
+    pub(super) earlier_rounds: u32,
+}
+
+/// Which copies the rounds beside a drafter's read check (#706): those that
+/// write faster than a round of one token, by this reply's own times — the
+/// n-gram loop's price (`block_draft::copies_alone`, #646). None is an answer,
+/// where rows cost more than the copies keep: the run is set aside and judged
+/// by the reply, so copying comes back once the reply turns to it.
+struct CopiesBesideTheRead {
+    copied: super::block_draft::CopiedRuns,
+    step_ms: crate::inference::dsd_controller::RecentMedian,
+    check: crate::inference::dsd_controller::CheckCost,
+}
+
+impl CopiesBesideTheRead {
+    fn over(reach: crate::inference::dsd_controller::CheckReach) -> Self {
+        Self {
+            copied: super::block_draft::CopiedRuns::new(),
+            step_ms: Default::default(),
+            check: crate::inference::dsd_controller::CheckCost::for_a_plan(reach),
+        }
+    }
+
+    /// Whether a round of one token and a check are timed, so a longer run may
+    /// be looked for (`block_draft::most_copies`).
+    fn priced(&self) -> bool {
+        self.step_ms.median().is_some() && self.check.fit().is_some()
+    }
+
+    /// As much of `run`, copied from `source` where the reply had written
+    /// `written` tokens, as pays.
+    fn worth_checking(
+        &mut self,
+        mut run: Vec<u32>,
+        source: NgramHitSource,
+        written: usize,
+    ) -> Vec<u32> {
+        use super::block_draft::Copies;
+        if run.is_empty() || !super::block_draft::copies_weighed() {
+            return run;
+        }
+        match super::block_draft::copies_alone(
+            self.copied.alpha(source),
+            run.len() as u32,
+            self.step_ms.median(),
+            &self.check,
+        ) {
+            Copies::Check(count) => run.truncate(count as usize),
+            Copies::SetAside => {
+                self.copied.set_aside(written, &run, source);
+                run.clear();
+            }
+        }
+        run
+    }
+
+    /// A round of `sent` copies from `source` kept `kept` and took `ms`.
+    fn record(&mut self, source: NgramHitSource, kept: u32, sent: u32, ms: f64) {
+        self.check.record(sent + 1, ms);
+        if sent == 0 {
+            self.step_ms.record(ms);
+        }
+        self.copied.record(source, kept, sent);
+    }
+}
+
 impl PipelineExecutor {
-    /// Write the reply on, one token a round and no guesses, until its drafter
-    /// has read the prompt or the reply is over. Answers the rounds it wrote.
+    /// Write the reply on, a round trip at a time, until its drafter has read
+    /// the prompt or the reply is over. Answers what it wrote.
     ///
     /// **A drafter is there to make a reply faster, so the reply never waits
     /// for one** (#704). It reads the prompt beside the target's own pass, and
@@ -176,11 +262,20 @@ impl PipelineExecutor {
     /// first word, known by then, waited for it: 11.4 s instead of ~2.9
     /// (2026-12-23, `~/swarmllm-gate/n1223eve/long_*.out`).
     ///
-    /// A plain round is the rounds' own step with nothing guessed, so nothing
-    /// is left to cut back: the stream, the flow or the rounds go on from the
-    /// token this ends at, and the drafter reads what was written meanwhile
-    /// with its next call. Its time teaches `CheckCost` nothing: the drafter
-    /// is at work on this computer beside it.
+    /// **What it can guess without a drafter, it does** (#706): a reply that
+    /// repeats its prompt — code, names, a quoted passage — is copied from
+    /// there, or from an `earlier` reply of the owner's, several tokens for
+    /// the same round trip and only while they pay ([`CopiesBesideTheRead`]).
+    /// Never for a recurrent target, which takes a refused guess back only in
+    /// a tree that flows.
+    ///
+    /// The caches hold every guess sent, so the round after a refused one cuts
+    /// them back (gotcha #134), and a cut still owed when the drafter is ready
+    /// is carried by one more round without guesses: the stream, the flow or
+    /// the rounds go on from clean caches at the token this ends at, and the
+    /// drafter reads what was written meanwhile with its next call. The times
+    /// price these rounds alone, never the ones after: the drafter is at work
+    /// on this computer beside them.
     ///
     /// Prior art: none found that lets a drafter join late. llama.cpp's server
     /// has its draft context read each batch before the target samples
@@ -189,12 +284,19 @@ impl PipelineExecutor {
     pub(super) async fn write_on_while_the_drafter_reads(
         &mut self,
         read: &super::engine_drafter::ReadAhead,
-        prompt_len: usize,
+        prompt: &[u32],
+        earlier: Option<&crate::inference::owner_replies::EarlierReplies>,
         io: &super::dsd_stream::StreamIo<'_>,
         generated: &mut Vec<u32>,
         finish_reason: &mut String,
-    ) -> Result<u32, SwarmError> {
-        let mut rounds = 0u32;
+    ) -> Result<BesideTheRead, SwarmError> {
+        let may_guess = copies_beside_the_drafters_read()
+            && !super::dsd_flow::flows_with_the_walk(&self.shared_state, &self.request.model_id);
+        let mut worth = CopiesBesideTheRead::over(super::check_reach(
+            &self.shared_state,
+            &self.assignment.segments,
+        ));
+        let mut cut_to: Option<u32> = None;
         while finish_reason.is_empty() {
             // Before the read is asked: a reply at its length is over whether
             // or not the drafter is ready, and starts no flow with no room.
@@ -202,29 +304,52 @@ impl PipelineExecutor {
                 *finish_reason = "length".to_string();
                 break;
             }
-            if read.is_finished() {
+            let ready = read.is_finished();
+            if ready && cut_to.is_none() {
                 break;
             }
             if self.request.is_cancelled() {
                 *finish_reason = "stop".to_string();
                 break;
             }
+            let room = (io.max_tokens as usize).saturating_sub(generated.len());
+            worth.copied.judge(generated);
+            let (copies, source) = if may_guess && !ready {
+                let exposure = earlier.map(|_| self.exposure_of_a_check());
+                let cfg = self.shared_state.cfg();
+                let most = super::block_draft::most_copies(&cfg.inference, worth.priced())
+                    .min(room as u32);
+                let (run, source) = ngram_lookup_drafts(
+                    &cfg.inference,
+                    prompt,
+                    generated,
+                    most,
+                    earlier.zip(exposure.as_ref().map(|e| &e.shown)),
+                );
+                (worth.worth_checking(run, source, generated.len()), source)
+            } else {
+                (Vec::new(), NgramHitSource::None)
+            };
             let last = *generated
                 .last()
                 .expect("a reply holds its first token before any round");
             // Where `last` is written: every cache holds the prompt and the
             // reply up to it.
-            let at = prompt_len + generated.len() - 1;
+            let at = prompt.len() + generated.len() - 1;
+            let mut checked = Vec::with_capacity(copies.len() + 1);
+            checked.push(last);
+            checked.extend_from_slice(&copies);
+            let asked_at = std::time::Instant::now();
             let reply = super::forward_verify_through_segments(
                 &self.shared_state,
                 &self.network_tx,
                 self.request.id,
                 at as u32,
                 &self.assignment.segments,
-                &[last],
-                None,
+                &checked,
+                cut_to,
                 Some(super::TailWalk {
-                    drafts: &[],
+                    drafts: &copies,
                     sampling: &self.request.sampling_params,
                     generated,
                     coupling: io.noise.map(|n| n.seed()),
@@ -236,20 +361,22 @@ impl PipelineExecutor {
                 None,
             )
             .await?;
-            let (_, next, _) = reply.accept(
-                &[],
+            let (kept, next, _) = reply.accept(
+                &copies,
                 &self.request.sampling_params,
                 generated,
                 io.noise.as_ref().map(|n| (n, at as u64 + 1)),
             )?;
-            rounds += 1;
-            self.rounds_beside_the_read += 1;
-            let mut emitted = super::round_tokens_for_reply(
-                &[],
-                next,
-                io.eos,
-                (io.max_tokens as usize).saturating_sub(generated.len()),
+            worth.record(
+                source,
+                kept.len() as u32,
+                copies.len() as u32,
+                asked_at.elapsed().as_secs_f64() * 1000.0,
             );
+            cut_to = (kept.len() < copies.len()).then_some((at + 1 + kept.len()) as u32);
+            let mut emitted = super::round_tokens_for_reply(&kept, next, io.eos, room);
+            let ends_the_turn = emitted.last().is_some_and(|t| io.eos.contains(t));
+            let before = generated.len();
             super::emit_streaming_batch(
                 &self.partial_reply,
                 io.token_tx,
@@ -261,11 +388,18 @@ impl PipelineExecutor {
                 finish_reason,
             )
             .await;
-            if finish_reason.is_empty() && io.eos.contains(&next) {
+            let beside = &mut self.beside_the_read;
+            beside.rounds += 1;
+            beside.tokens += (generated.len() - before) as u32;
+            beside.copies += copies.len() as u32;
+            beside.copies_kept += kept.len() as u32;
+            beside.earlier_rounds +=
+                u32::from(!copies.is_empty() && source == NgramHitSource::EarlierReply);
+            if finish_reason.is_empty() && ends_the_turn {
                 *finish_reason = "stop".to_string();
             }
         }
-        Ok(rounds)
+        Ok(self.beside_the_read)
     }
 
     /// Try the distributed multi-segment DSD path. Returns `Ok(None)` if any
@@ -653,6 +787,13 @@ impl PipelineExecutor {
         // its tree would have flowed (2026-10-23 `flowmech`; 2026-11-13 the
         // real link, #3 (j1)). A/B `SWARMLLM_DRAFTER_READ_FIRST=0`.
         let seen_beside_the_read = self.exposure_of_a_check().seen;
+        // The owner's earlier replies (#337), for the prompt lookup here and in
+        // the rounds below.
+        let earlier = self
+            .shared_state
+            .models
+            .owner_replies
+            .for_the_owner(&self.request);
         if let Drafter::Engine(e) = &mut drafter {
             let mut reading = read_ahead;
             if finish_reason.is_empty() {
@@ -667,10 +808,11 @@ impl PipelineExecutor {
                     .as_ref()
                     .filter(|_| writes_beside_the_drafters_read())
                 {
-                    let rounds = self
+                    let wrote = self
                         .write_on_while_the_drafter_reads(
                             read,
-                            prompt_token_count,
+                            &prompt_tokens,
+                            earlier.as_ref(),
                             &super::dsd_stream::StreamIo {
                                 token_tx: &token_tx,
                                 decoder: &decoder,
@@ -683,12 +825,15 @@ impl PipelineExecutor {
                             &mut finish_reason,
                         )
                         .await?;
-                    if rounds > 0 {
+                    if wrote.rounds > 0 {
                         tracing::info!(
                             %request_id,
                             drafter = %drafter_name,
                             prompt_tokens = prompt_token_count,
-                            rounds,
+                            rounds = wrote.rounds,
+                            tokens = wrote.tokens,
+                            copies = wrote.copies,
+                            copies_kept = wrote.copies_kept,
                             wrote_ms = decode_started.elapsed().as_millis() as u64,
                             drafter_ready = read.is_finished(),
                             "DIAG: the reply wrote on while its drafter read the prompt"
@@ -1045,16 +1190,11 @@ impl PipelineExecutor {
             }
         }
 
-        // The owner's earlier replies (#337), for the rounds' prompt lookup:
-        // looked in by who a round's guesses reach, and the part of the reply
-        // the rounds write kept as seen by the peers it began with — only if
-        // they are the peers it ends with (a failover's stand-in never saw its
-        // start). A flow keeps its own part; the stream's is not kept.
-        let earlier = self
-            .shared_state
-            .models
-            .owner_replies
-            .for_the_owner(&self.request);
+        // `earlier` is looked in by who a round's guesses reach, and the part
+        // of the reply the rounds write kept as seen by the peers it began
+        // with — only if they are the peers it ends with (a failover's stand-in
+        // never saw its start). A flow keeps its own part; the stream's is not
+        // kept.
         let seen_at_start = self.exposure_of_a_check().seen;
         // With what was written beside the drafter's read (#704), where no
         // stream or flow came between and the same peers saw it.
@@ -1065,7 +1205,7 @@ impl PipelineExecutor {
             generated.len()
         };
         let mut peers_changed = false;
-        let mut earlier_rounds = 0u32;
+        let mut earlier_rounds = self.beside_the_read.earlier_rounds;
 
         // Spec round loop.
         while !streamed && finish_reason.is_empty() && (generated.len() as u32) < max_tokens {
@@ -1694,3 +1834,62 @@ impl PipelineExecutor {
 // forward_verify_through_segments moved to pipeline/mod.rs (R136 Layer 1
 // multi-segment) so it's reachable without the `llama` feature gate.
 // DSD calls super::forward_verify_through_segments now.
+
+// Prior art for the rule under test: SmartSpec (arXiv 2406.14066), as
+// `block_draft::copies_alone` takes it (#646).
+#[cfg(test)]
+mod copies_beside_the_read_tests {
+    use super::*;
+    use crate::inference::dsd_controller::CheckReach;
+
+    const RUN: [u32; 4] = [1, 2, 3, 4];
+
+    fn over_a_link() -> CopiesBesideTheRead {
+        CopiesBesideTheRead::over(CheckReach::Peer {
+            round_trip_ms: Some(40),
+        })
+    }
+
+    /// Rounds whose every copy is refused, each costing `ms` for its
+    /// positions, until none is worth checking: how many it took, at most 20.
+    fn refused_until_none(worth: &mut CopiesBesideTheRead, ms: impl Fn(u32) -> f64) -> u32 {
+        worth.record(NgramHitSource::None, 0, 0, ms(1));
+        for round in 0..20 {
+            let sent = worth
+                .worth_checking(RUN.to_vec(), NgramHitSource::Prompt, 0)
+                .len() as u32;
+            if sent == 0 {
+                return round;
+            }
+            worth.record(NgramHitSource::Prompt, 0, sent, ms(sent + 1));
+        }
+        20
+    }
+
+    /// #706: where every row costs — a processor's layers in the split —
+    /// copies that are refused stop being sent, and come back once the reply
+    /// writes what a run set aside would have said.
+    #[test]
+    fn refused_copies_stop_where_rows_cost_and_return_with_the_reply() {
+        let mut worth = over_a_link();
+        let took = refused_until_none(&mut worth, |rows| 60.0 + 40.0 * f64::from(rows));
+        assert!((1..=6).contains(&took), "{took} rounds of refused copies");
+        let still = |worth: &mut CopiesBesideTheRead| {
+            worth
+                .worth_checking(RUN.to_vec(), NgramHitSource::Prompt, 0)
+                .is_empty()
+        };
+        assert!(still(&mut worth), "nothing has said otherwise yet");
+        let back = (1..=20).find(|_| {
+            worth.copied.judge(&RUN);
+            !still(&mut worth)
+        });
+        assert!(back.is_some(), "a quoting reply brings its copies back");
+    }
+
+    /// Where the round trip is all a check costs, a refused copy costs nothing.
+    #[test]
+    fn copies_go_on_where_a_row_costs_nothing() {
+        assert_eq!(refused_until_none(&mut over_a_link(), |_| 170.0), 20);
+    }
+}
