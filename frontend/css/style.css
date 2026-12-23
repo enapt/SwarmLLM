@@ -270,7 +270,7 @@
   box-shadow: 0 0 0 1px rgba(128,128,128,0.2);
 }
 #setup-lang-btn .lang-flag-img { width: 22px; height: 16px; }
-.lang-dropdown .lang-flag-img { margin-right: 6px; }
+.lang-dropdown .lang-flag-img { margin-inline-end: 6px; }
 
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 /* No font-size here on purpose. It used to be pinned to 14px, which silently
@@ -784,7 +784,9 @@ a:hover { color: var(--accent-hover); }
 .session-meta { font-size: var(--fs-2xs); color: var(--text-muted); display: flex; align-items: center; gap: 6px; }
 .session-enc-lock { font-size: var(--fs-md); line-height: 1; color: var(--green-text); flex-shrink: 0; }
 .session-model-badge {
-  display: inline-flex; align-items: center; gap: 3px;
+  /* A block, not a flex box: a flex box cuts its text without the ellipsis.
+     Left to right, so what is cut is the end of the name in every language. */
+  display: inline-block; direction: ltr;
   font-size: var(--fs-2xs);
   font-weight: 600;
   padding: 0 5px;
@@ -2322,6 +2324,7 @@ input[type="range"]::-webkit-slider-thumb {
   justify-content: center;
   gap: 8px;
   margin-bottom: 24px;
+  clear: both;
 }
 .wizard-step {
   width: 32px; height: 32px; border-radius: 50%;
@@ -3603,9 +3606,12 @@ textarea:focus:not(:focus-visible) {
 .setup-modal { position: relative; padding: 28px 32px 24px; max-width: 660px; }
 
 /* Language picker corner — top-right of the modal, never inside the title row */
+/* The heading's words flow around it: pinned in the corner over them, "Continue
+   in English" covered the title for everyone whose browser is not in English. */
 .setup-lang-corner {
-  position: absolute; top: 14px; right: 16px; z-index: 5;
-  display: flex; align-items: center; gap: 8px;
+  position: relative; float: right; float: inline-end; z-index: 5;
+  margin-block: 0 6px; margin-inline: 12px 0;
+  display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px;
 }
 .setup-lang-btn {
   display: inline-flex; align-items: center; gap: 6px;
@@ -3617,13 +3623,11 @@ textarea:focus:not(:focus-visible) {
 .setup-lang-btn .lang-flag-img { width: 18px; height: 14px; }
 .setup-lang-name { font-size: var(--fs-sm); font-weight: 500; }
 .setup-lang-caret { font-size: var(--fs-2xs); opacity: 0.7; }
-.setup-lang-dropdown { top: calc(100% + 4px); right: 0; min-width: 200px; }
+.setup-lang-dropdown { top: calc(100% + 4px); right: auto; inset-inline-end: 0; min-width: 200px; }
 .setup-lang-english-pill { font-size: var(--fs-sm); padding: 4px 10px; }
 
-/* Header (title + subtitle stacked). The right padding only has to clear the
-   language picker pinned in the corner, so it tracks that button's real width
-   rather than a round number that ate a third of the title line. */
-.setup-header { margin-bottom: 20px; padding-right: 108px; }
+/* Header (title + subtitle stacked). */
+.setup-header { margin-bottom: 20px; }
 .setup-header h2 { font-size: var(--fs-2xl); font-weight: 600; margin: 0 0 4px; color: var(--text-primary); }
 .setup-subtitle { color: var(--text-secondary); font-size: var(--fs-lg); line-height: 1.45; margin: 0; }
 
@@ -3833,9 +3837,8 @@ textarea:focus:not(:focus-visible) {
 
 /* Mobile: stack hardware cards, full-width footer */
 @media (max-width: 480px) {
-  .setup-modal { padding-top: 56px; padding-left: 16px; padding-right: 16px; }
-  .setup-header { padding-right: 0; }
-  .setup-lang-corner { top: 12px; right: 12px; }
+  .setup-modal { padding: 16px; }
+  .setup-lang-corner { float: none; margin-inline: 0; margin-block-end: 12px; }
   .setup-lang-name { display: none; }
   .setup-hw-cards { grid-template-columns: 1fr; }
   .setup-provider-tiles { grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); }
@@ -4461,7 +4464,9 @@ textarea.pool-code-input { min-height: 4.5em; }
 
 /* #6: Wizard step buttons (keyboard accessible) */
 .wizard-step {
-  border: none; cursor: pointer; font-family: var(--font-sans);
+  /* A button brings the browser's own light grey: the steps still to come
+     stood out more than the current one. */
+  background: transparent; padding: 0; cursor: pointer; font-family: var(--font-sans);
 }
 .wizard-step:focus-visible {
   outline: 2px solid var(--accent); outline-offset: 2px;
@@ -4593,9 +4598,22 @@ textarea.pool-code-input { min-height: 4.5em; }
    giving <p> a margin as well doubles every gap. */
 .response-text.md-body { white-space: normal; }
 .md-body > p { margin: 0; }
+/* Words a person or a model wrote read in their own direction, whatever the
+   page's language: a reply takes it from its first words (`dir="auto"`, set
+   where it is drawn), each paragraph, title and typed line from its own. Code
+   always reads left to right. */
+.md-body > p, .md-body > .md-heading, .md-list li,
+.chat-msg.user .msg-content, .reasoning-content, #chat-input {
+  unicode-bidi: plaintext; text-align: start;
+}
+/* A label keeps the side its neighbours are on. */
+.session-title, .chat-session-title, .setup-hw-card-name, .setup-hw-card-spec, .setup-hw-card-badge {
+  unicode-bidi: plaintext; text-align: -webkit-match-parent; text-align: match-parent;
+}
+.md-code { direction: ltr; text-align: left; }
 .md-heading { font-size: var(--fs-lg); font-weight: 600; line-height: 1.3; margin: 12px 0 4px; }
 .md-body > .md-heading:first-child { margin-top: 0; }
-.md-list { margin: 4px 0 4px 20px; padding: 0; list-style: disc; }
+.md-list { margin-block: 4px; margin-inline: 20px 0; padding: 0; list-style: disc; }
 .md-list.md-ol { list-style: decimal; }
 .md-list li { margin: 2px 0; }
 .md-inline-code {
@@ -4612,7 +4630,7 @@ textarea.pool-code-input { min-height: 4.5em; }
 /* `display: block` so a wide table scrolls inside the bubble rather than
    stretching it past the message column. */
 .md-table { border-collapse: collapse; margin: 8px 0; display: block; overflow-x: auto; max-width: 100%; }
-.md-table th, .md-table td { border: 1px solid var(--border); padding: 4px 10px; text-align: left; }
+.md-table th, .md-table td { border: 1px solid var(--border); padding: 4px 10px; text-align: start; }
 .md-table th { background: var(--bg-tertiary); font-weight: 600; }
 
 /* A reply the reader stopped. Not an error — they asked for it. */

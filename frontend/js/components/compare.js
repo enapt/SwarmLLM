@@ -39,6 +39,22 @@
     models: [],
     selected: [],
     running: false,
+    // One per reply of the running comparison, for `stop`.
+    _aborts: [],
+    _stopped: false,
+
+    // The name a model was picked under; its id where it is no longer listed.
+    nameOf: function(modelId) {
+      var m = App.compare.models.filter(function(x) { return x.id === modelId; })[0];
+      return m ? m.name : modelId;
+    },
+
+    // Ends every reply still being written. What each has written stays.
+    stop: function() {
+      if (!App.compare.running) return;
+      App.compare._stopped = true;
+      App.compare._aborts.forEach(function(c) { try { c.abort(); } catch (e) {} });
+    },
 
     loadModels: async function() {
       try {
@@ -70,6 +86,13 @@
           }
         });
 
+        // In the picker's order: this computer's, the network's, the cloud's,
+        // each by name with numbers as numbers. The daemon lists them in none.
+        var place = { local: 0, network: 1, cloud: 2 };
+        App.compare.models.sort(function(a, b) {
+          return place[a.type] - place[b.type] || a.name.localeCompare(b.name, undefined, { numeric: true });
+        });
+
         if (App.compare.models.length === 0) {
           // "Download a model or add a cloud provider" is advice for a node
           // that answered "none" — not for one the page could not ask (#69).
@@ -88,6 +111,11 @@
           var displayName = m.name.length > 35 ? m.name.substring(0, 35) + '...' : m.name;
           var ctxLabel = m.context && m.context > 0 ? ' \u00B7 ' + I18n.t('models.context_k_abbr', { n: Math.round(m.context / 1000) }) : '';
           chip.querySelector('input').value = m.id;
+          // The list is drawn again on every visit: a model chosen before is
+          // still chosen, and shown so.
+          var chosen = App.compare.selected.indexOf(m.id) !== -1;
+          chip.querySelector('input').checked = chosen;
+          chip.classList.toggle('selected', chosen);
           chip.querySelector('.chip-name').textContent = displayName;
           var typeLabel = m.type === 'local'
             ? I18n.t('compare.filter_local')
@@ -101,19 +129,25 @@
           container.appendChild(chip);
         });
 
+        // What is chosen is what the list shows: a model that has left it goes.
+        App.compare.updateSelected();
+
         var filters = document.getElementById('compare-filters');
         if (filters) {
+          var showOnly = function(f) {
+            container.querySelectorAll('.compare-model-chip').forEach(function(chip) {
+              chip.style.display = f === 'all' || chip.classList.contains('type-' + f) ? '' : 'none';
+            });
+          };
+          var active = filters.querySelector('.compare-filter.active');
+          if (active) showOnly(active.getAttribute('data-filter'));
           filters.querySelectorAll('.compare-filter').forEach(function(btn) {
             var fresh = btn.cloneNode(true);
             btn.parentNode.replaceChild(fresh, btn);
             fresh.addEventListener('click', function() {
               filters.querySelectorAll('.compare-filter').forEach(function(b) { b.classList.remove('active'); });
               fresh.classList.add('active');
-              var f = fresh.getAttribute('data-filter');
-              container.querySelectorAll('.compare-model-chip').forEach(function(chip) {
-                if (f === 'all') { chip.style.display = ''; }
-                else { chip.style.display = chip.classList.contains('type-' + f) ? '' : 'none'; }
-              });
+              showOnly(fresh.getAttribute('data-filter'));
             });
           });
         }
@@ -151,20 +185,32 @@
       var maxTokens = parseInt((document.getElementById('compare-max-tokens') || {}).value) || 1024;
 
       App.compare.running = true;
+      App.compare._stopped = false;
+      App.compare._aborts = [];
+      // The models this run asks: the ticks may change while it runs.
+      var asked = App.compare.selected.slice();
       var btn = document.getElementById('btn-compare-run');
+      var stopBtn = document.getElementById('btn-compare-stop');
       if (btn) { btn.disabled = true; btn.textContent = I18n.t('compare.running'); }
+      if (stopBtn) stopBtn.hidden = false;
+      var runEnded = function() {
+        App.compare.running = false;
+        stopElapsedTicker();
+        if (btn) { btn.disabled = false; btn.textContent = I18n.t('compare.run_compare'); }
+        if (stopBtn) stopBtn.hidden = true;
+      };
 
       var resultsDiv = document.getElementById('compare-results');
-      var n = App.compare.selected.length;
+      var n = asked.length;
       var colClass = n <= 2 ? 'cols-2' : n <= 3 ? 'cols-3' : n <= 4 ? 'cols-4' : 'cols-many';
       resultsDiv.className = 'compare-results ' + colClass;
 
       resultsDiv.innerHTML = '';
       var cardTmpl = document.getElementById('tmpl-compare-card');
-      App.compare.selected.forEach(function(modelId) {
+      asked.forEach(function(modelId) {
         var card = cardTmpl.content.cloneNode(true).firstElementChild;
         card.id = 'compare-card-' + U.safeId(modelId);
-        card.querySelector('.compare-card-model').textContent = modelId;
+        card.querySelector('.compare-card-model').textContent = App.compare.nameOf(modelId);
         card.querySelector('.compare-card-model').title = modelId;
         card.querySelector('.compare-card-status').innerHTML = '<span class="spinner" style="width:14px;height:14px"></span>';
         card.querySelector('.compare-card-body').innerHTML = '<div class="compare-spinner"><div class="spinner"></div> ' + U.escapeHtml(I18n.t('compare.waiting')) + ' <span class="compare-elapsed" data-since="' + Date.now() + '">0s</span></div>';
@@ -177,7 +223,7 @@
       var statusDiv = document.getElementById('compare-status');
       if (statusDiv) { statusDiv.style.display = ''; statusDiv.innerHTML = '<span class="text-muted">' + U.escapeHtml(I18n.t('compare.sending', { n: n })) + '</span>'; }
 
-      var promises = App.compare.selected.map(function(modelId) {
+      var promises = asked.map(function(modelId) {
         var body = {
           model: modelId,
           max_tokens: maxTokens,
@@ -204,6 +250,7 @@
           return firstPieceAt === null ? null : Math.round(performance.now() - firstPieceAt);
         };
         var controller = new AbortController();
+        App.compare._aborts.push(controller);
         // Generation gets no deadline of the CLIENT's invention.
         //
         // This was a flat 45 s. A distributed forward for an 8B-14B on a
@@ -245,7 +292,9 @@
         // than sending a confident zero when it does not know it — which is
         // the case on the router path, i.e. exactly a peer-served model — and
         // the card must not turn that silence into a figure.
-        var usage = { input_tokens: null, output_tokens: 0 };
+        // The reply's own count comes with its last event: a reply stopped
+        // before it has none either.
+        var usage = { input_tokens: null, output_tokens: null };
         var streamError = null;
         var streamBody = null;
         var onEvent = function(evt) {
@@ -329,8 +378,12 @@
           }
           // NOT "this model failed": the daemon may well still be working, and
           // on the reported case it had already produced a complete reply.
-          var msg = err.name === 'AbortError' ? I18n.t('compare.no_reply_yet') : U.failureText(err);
-          return { model: modelId, error: msg, ok: false, latency_ms: elapsed };
+          var msg = err.name !== 'AbortError' ? U.failureText(err)
+            : I18n.t(App.compare._stopped ? 'chat.stopped_no_output' : 'compare.no_reply_yet');
+          return {
+            model: modelId, error: msg, ok: false, latency_ms: elapsed,
+            stopped: App.compare._stopped && err.name === 'AbortError',
+          };
         });
       });
 
@@ -342,7 +395,9 @@
           if (statusDiv) {
             statusDiv.innerHTML = '<span class="text-muted">' + U.escapeHtml(I18n.t('compare.progress', { done: completed, total: n })) + '</span>';
             if (completed === n) {
-              statusDiv.innerHTML = '<span style="color:var(--green)">' + U.escapeHtml(I18n.t('compare.all_complete', { n: n })) + '</span>';
+              statusDiv.innerHTML = App.compare._stopped
+                ? '<span class="chat-stopped">' + U.escapeHtml(I18n.t('chat.stopped')) + '</span>'
+                : '<span style="color:var(--green)">' + U.escapeHtml(I18n.t('compare.all_complete', { n: n })) + '</span>';
               setTimeout(function() { statusDiv.style.display = 'none'; }, 3000);
             }
           }
@@ -350,14 +405,12 @@
       });
 
       Promise.all(promises).then(function(results) {
-        App.compare.running = false;
-        stopElapsedTicker();
-        if (btn) { btn.disabled = false; btn.textContent = I18n.t('compare.run_compare'); }
+        runEnded();
         try {
           var history = JSON.parse(localStorage.getItem(App.COMPARE_HISTORY_KEY) || '[]');
           history.unshift({
             prompt: prompt.trim().substring(0, 200),
-            models: App.compare.selected.slice(),
+            models: asked,
             timestamp: Date.now(),
             results: results.map(function(r) {
               var content = '';
@@ -374,7 +427,8 @@
                 writing_ms: typeof r.writing_ms === 'number' ? r.writing_ms : null,
                 pieces: r.pieces || 0,
                 input_tokens: typeof ru.input_tokens === 'number' ? ru.input_tokens : null,
-                output_tokens: ru.output_tokens || 0,
+                output_tokens: typeof ru.output_tokens === 'number' ? ru.output_tokens : null,
+                stopped: !!r.stopped,
               };
             }),
           });
@@ -382,10 +436,7 @@
           localStorage.setItem(App.COMPARE_HISTORY_KEY, JSON.stringify(history));
           App.compare.renderHistory();
         } catch (e) {}
-      }).catch(function() {
-        App.compare.running = false;
-        if (btn) { btn.disabled = false; btn.textContent = I18n.t('compare.run_compare'); }
-      });
+      }).catch(runEnded);
     },
 
     renderHistory: function() {
@@ -425,7 +476,7 @@
         resultsDiv.appendChild(card);
         App.compare.renderCard({
           model: r.model, ok: r.ok, error: r.error,
-          latency_ms: r.latency_ms,
+          latency_ms: r.latency_ms, stopped: r.stopped,
           writing_ms: r.writing_ms, pieces: r.pieces,
           data: {
             content: [{ type: 'text', text: r.content || '' }],
@@ -471,7 +522,7 @@
       var content = '';
       var isError = false;
       var inputTokens = null;
-      var outputTokens = 0;
+      var outputTokens = null;
 
       if (result.error) {
         content = result.error;
@@ -490,20 +541,21 @@
         if (!content) content = I18n.t('compare.empty_response');
         var u = result.data.usage || {};
         inputTokens = typeof u.input_tokens === 'number' ? u.input_tokens : null;
-        outputTokens = u.output_tokens || 0;
+        outputTokens = typeof u.output_tokens === 'number' ? u.output_tokens : null;
       }
 
       var cardContentId = 'compare-content-' + U.safeId(result.model);
 
       var modelEl = card.querySelector('.compare-card-model');
-      modelEl.textContent = result.model;
+      modelEl.textContent = App.compare.nameOf(result.model);
       modelEl.title = result.model;
 
       var statusEl = card.querySelector('.compare-card-status');
       if (isError) {
-        statusEl.style.color = 'var(--red)';
+        // Stopped by the reader is not a failure.
+        statusEl.style.color = result.stopped ? 'var(--text-muted)' : 'var(--red)';
         statusEl.style.fontSize = '0.7rem';
-        statusEl.textContent = I18n.t('compare.status_error');
+        statusEl.textContent = I18n.t(result.stopped ? 'chat.stopped' : 'compare.status_error');
       } else {
         statusEl.style.color = 'var(--green)';
         statusEl.style.fontSize = '0.7rem';
@@ -523,7 +575,7 @@
         bodyEl.classList.remove('md-body');
         bodyEl.textContent = content;
         bodyEl._rawText = content;
-        bodyEl.classList.add('error');
+        bodyEl.classList.toggle('error', !result.stopped);
       } else {
         // `flush` because this is the final render: a tab in the background
         // suspends rAF, so a comparison that finished while the user was
@@ -547,7 +599,9 @@
           inEl.hidden = false;
           inEl.textContent = I18n.t('compare.label_in') + inputTokens;
         }
-        footerEl.querySelector('.ccf-out').textContent = I18n.t('compare.label_out') + outputTokens;
+        var outEl = footerEl.querySelector('.ccf-out');
+        outEl.hidden = outputTokens === null;
+        if (outputTokens !== null) outEl.textContent = I18n.t('compare.label_out') + outputTokens;
         footerEl.querySelector('.ccf-latency').textContent = result.latency_ms + 'ms';
         // The writing speed, from the reply's first piece (`U.writingSpeed`);
         // the wait before it is the latency beside it. A card restored from

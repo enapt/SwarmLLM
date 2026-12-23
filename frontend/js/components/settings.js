@@ -229,7 +229,16 @@
       if (langSelect && typeof I18n !== 'undefined') {
         langSelect.value = I18n.getLang() || 'en';
         langSelect.addEventListener('change', function() {
-          I18n.setLang(this.value);
+          // Most of the page is drawn by script and kept the old language until
+          // its data changed, so load it again — where that loses nothing: a
+          // reload ends a reply being written and drops edits not saved yet.
+          I18n.setLang(this.value, function() {
+            if (Object.keys(S.streaming).length || App.settings.hasUnsavedChanges()) {
+              App.dashboard.loadInitial({ force: true });
+              return;
+            }
+            location.reload();
+          });
         });
       }
 

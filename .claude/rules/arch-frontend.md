@@ -185,7 +185,8 @@ thing it explains can paint (`buildShardLegend`, whose swatches are
 rendered HTML: it adds `md-body`, runs `renderMarkdown`, and keeps the source on
 `el._rawText` so Copy hands back what the model actually wrote rather than the
 markup stripped of its markdown. `chat.js::_renderReply` is now a thin wrapper
-over it.
+over it. It also sets `dir="auto"`: a reply, a title or a typed line reads in its
+OWN direction (`unicode-bidi: plaintext` in the stylesheet), never the page's (#726).
 
 → `docs/invariants/frontend.md`
 

@@ -783,3 +783,41 @@ times with it); Syncthing's events carry rising ids so a reader knows what it ha
 by its stamp, never by its text (two events with the same words are both counted). Test:
 `every_event_carries_when_it_was_made_and_its_place_in_order`.
 
+## Written text reads in its own direction, and a new language reaches the whole page (2026-12-24, #726)
+
+**Why.** Seen on the live dashboard in Arabic. A reply in English was laid out right to left, so every line's full stop stood at
+its left end; an Arabic or Hebrew reply on an English page had the mirror fault. And choosing a language in Settings redrew only the
+text marked `data-i18n`: the dashboard (about sixty of its strings), the chat's header, its counts and every reply's timing line kept the old
+language until their own data changed.
+
+**What it does.** `utils.renderReplyInto` sets `dir="auto"` on every reply it draws, as does the history's markup; a paragraph, a
+heading, a list item, a user's message and the message box take theirs line by line (`unicode-bidi: plaintext`); a label (a chat's
+title, the setup's hardware lines) reads in its own direction and stays on its neighbours' side (`text-align: match-parent`); code
+stays left to right. Settings loads the page again once the new strings are in, unless a reply is being written (`S.streaming`: a
+reload ends it) or a setting is not saved yet (`hasUnsavedChanges`); there, and behind the setup, `dashboard.loadInitial` redraws.
+**`I18n.setLang` answers before the strings are there**: whatever is redrawn goes in its callback. The setup redrew its language
+button at once, so it went on naming the old language.
+
+**Prior art.** HTML's `dir="auto"` is specified for text whose direction is not known beforehand; ChatGPT and Open WebUI put it on
+each message. Redrawing every component from an event was weighed: nine components draw their own text, and one that forgets to
+listen is the same fault again.
+
+## A list drawn again is drawn from the choice, and a reply's line from what was saved (2026-12-24, #727)
+
+**Why.** Compare drew its list afresh on every visit, with no box ticked, while `App.compare.selected` kept the earlier choice: the
+page showed nothing chosen and "Compare" asked two models (reproduced on the live node). The line under a chat reply lost its speed,
+the computer that wrote it and "stopped" when the page was loaded again: only the seconds were kept with the message.
+
+**What it does.** A chip's box is set from `selected`, which is then read back, so a model that has left the list leaves the choice; the
+filter in force is applied to the new list. A run asks `asked`, the choice as it was at the click, and its history entry names those.
+`App.compare.stop` aborts each reply; what a model had written stays, a card with nothing says so and is not an error, and a count
+that never arrived is not shown as 0. `App.chat._timerLine(message)` is the one writer of the line under a reply, live and restored;
+a new fact in it is saved with the message (`told`). A reply without a count of its own (stopped) clears `session.context_used`, so the
+context bar estimates instead of showing the count from before it.
+
+**The chat follows what is written, not each place that writes** (same day). Every writer called `scrollToBottom` itself, before the
+frame its text was drawn in, so the page stood one step behind and never reached a reply's last lines, the line under it, or a
+failure's text (a too-long message's refusal was half hidden). `_bindScrollTracking` now watches the list (`MutationObserver`) and its
+height (`ResizeObserver`) and scrolls while the reader is at the end; a reader who scrolled up is left there. Measured on the live
+node: 0 px from the end at every one of 16 samples of a streamed reply and after it; 1144 px kept over 1.5 s for a reader who had
+scrolled up. Prior art: `use-stick-to-bottom`.

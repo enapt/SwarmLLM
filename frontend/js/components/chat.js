@@ -470,14 +470,14 @@
           el = U.appendMessageToDOM(msg.role, msg.renderedHtml, true, msgOpts);
         } else if (msg.role === 'assistant' && msg.toolHtml) {
           // Legacy: older CC messages with separate toolHtml
-          var legacyHtml = '<div class="response-text">' + U.escapeHtml(msg.content) + '</div>' + msg.toolHtml;
+          var legacyHtml = '<div class="response-text" dir="auto">' + U.escapeHtml(msg.content) + '</div>' + msg.toolHtml;
           el = U.appendMessageToDOM(msg.role, legacyHtml, true, msgOpts);
         } else if (msg.role === 'assistant') {
           // Rendered the same way it was while streaming. Rendering only the
           // live stream would mean a reply that reformats itself into raw
           // markup the moment the session is reopened.
           var mdSrc = String(msg.content || '').replace(/^\n+/, '');
-          var mdHtml = '<div class="response-text md-body">' + U.renderMarkdown(mdSrc) + '</div>';
+          var mdHtml = '<div class="response-text md-body" dir="auto">' + U.renderMarkdown(mdSrc) + '</div>';
           el = U.appendMessageToDOM(msg.role, mdHtml, true, msgOpts);
           var rendered = el && el.querySelector('.response-text');
           if (rendered) rendered._rawText = mdSrc;
@@ -488,11 +488,7 @@
         }
         // Restore response time for assistant messages
         if (el && msg.role === 'assistant' && msg.duration) {
-          var timerEl = document.createElement('div');
-          timerEl.className = 'msg-timer';
-          timerEl.textContent = I18n.t('chat.response_time', { seconds: U.formatDecimal(parseFloat(msg.duration), 2) });
-          var target = el.querySelector('.msg-bubble') || el;
-          target.appendChild(timerEl);
+          (el.querySelector('.msg-bubble') || el).appendChild(App.chat._timerLine(msg));
         }
       });
       App.chat._reattachLiveReply();
@@ -933,44 +929,22 @@
       // Clear avatar animation on completion — pop if successful
       App.chat._markAvatar(live, 'avatar-done');
       var elapsed = ((performance.now() - startTime) / 1000).toFixed(2);
-      var timerEl = document.createElement('div');
-      timerEl.className = 'msg-timer';
-      timerEl.textContent = I18n.t('chat.response_time', { seconds: U.formatDecimal(parseFloat(elapsed), 2) });
-      // Mark a cancelled reply, so a short answer that was cut off is not
-      // mistaken later for one the model chose to end.
-      if (stoppedByUser) timerEl.textContent += ' \u00b7 ' + I18n.t('chat.stopped');
-      // Throughput alongside wall-clock. Elapsed time alone cannot be compared
-      // between a one-word reply and a long one, so it says little about how
-      // the swarm is performing; tokens per second can. Uses the usage figures
-      // the stream already carries, and is simply omitted when a provider
-      // sends none rather than showing a made-up number.
       var outTokens = streamUsage
         ? (streamUsage.completion_tokens || streamUsage.output_tokens || 0)
         : 0;
       var speed = firstPieceAt === null ? null
         : U.writingSpeed(outTokens, performance.now() - firstPieceAt, pieces);
-      if (speed !== null) {
-        timerEl.textContent += ' · ' + U.formatDecimal(speed, 1) + ' ' + I18n.t('compare.tok_per_sec');
-      }
-      // Who answered. "Why was that slow" is the first thing anyone asks, and
-      // until now the dashboard could not say whether a reply came from this
-      // machine, one peer, or a pipeline across the internet. Read off the
-      // x-swarm-* response headers, so this needs no extra request.
-      var routeLabel = U.routeSummary(routeInfo);
-      if (routeLabel) {
-        timerEl.textContent += ' · ' + routeLabel;
-        if (routeInfo && routeInfo.nodes) {
-          timerEl.setAttribute(
-            'data-tooltip',
-            I18n.t('chat.route_detail', { route: routeInfo.route, nodes: routeInfo.nodes })
-          );
-        }
-      }
-      var timerTarget = live.assistantEl.querySelector('.msg-bubble') || live.assistantEl;
-      timerTarget.appendChild(timerEl);
+      // What the line under the reply says, kept with the message: a page
+      // loaded again showed only the seconds.
+      var told = { duration: elapsed };
+      if (stoppedByUser) told.stopped = true;
+      if (speed !== null) told.speed = speed;
+      if (routeInfo) told.route = routeInfo;
+      (live.assistantEl.querySelector('.msg-bubble') || live.assistantEl).appendChild(App.chat._timerLine(told));
 
       if (fullContent) {
-        session.messages.push({ role: 'assistant', content: fullContent.replace(/^\n+/, ''), encrypted: msgEncrypted, duration: elapsed, model: model });
+        session.messages.push(Object.assign(
+          { role: 'assistant', content: fullContent.replace(/^\n+/, ''), encrypted: msgEncrypted, model: model }, told));
         // Accumulate token usage for the session
         if (streamUsage) {
           if (!session.token_usage) session.token_usage = { input: 0, output: 0 };
@@ -983,13 +957,48 @@
             tokens: (streamUsage.prompt_tokens || streamUsage.input_tokens || 0) +
               (streamUsage.completion_tokens || streamUsage.output_tokens || 0),
           };
-          if (session.id === S.currentSessionId) App.chat.refreshContextBar(session);
+        } else {
+          // A stopped reply brings no count, and the last one is from before
+          // it: the bar estimates from the conversation instead.
+          delete session.context_used;
         }
+        if (session.id === S.currentSessionId) App.chat.refreshContextBar(session);
         App.chat.saveSessions();
         App.chat.flashSession(session.id);
       }
 
       App.chat._endStreaming(session.id);
+    },
+
+    // The line under a reply, as it ends and when a saved chat is drawn again:
+    // `m.duration` in seconds, `m.stopped`, `m.speed` in tokens a second,
+    // `m.route` as the reply's headers told it.
+    _timerLine: function(m) {
+      var el = document.createElement('div');
+      el.className = 'msg-timer';
+      var parts = [I18n.t('chat.response_time', { seconds: U.formatDecimal(parseFloat(m.duration), 2) })];
+      // Mark a cancelled reply, so a short answer that was cut off is not
+      // mistaken later for one the model chose to end.
+      if (m.stopped) parts.push(I18n.t('chat.stopped'));
+      // Throughput alongside wall-clock. Elapsed time alone cannot be compared
+      // between a one-word reply and a long one, so it says little about how
+      // the swarm is performing; tokens per second can. Uses the usage figures
+      // the stream already carries, and is simply omitted when a provider
+      // sends none rather than showing a made-up number.
+      if (m.speed) parts.push(U.formatDecimal(m.speed, 1) + ' ' + I18n.t('compare.tok_per_sec'));
+      // Who answered. "Why was that slow" is the first thing anyone asks, and
+      // until now the dashboard could not say whether a reply came from this
+      // machine, one peer, or a pipeline across the internet. Read off the
+      // x-swarm-* response headers, so this needs no extra request.
+      var routeLabel = U.routeSummary(m.route);
+      if (routeLabel) {
+        parts.push(routeLabel);
+        if (m.route.nodes) {
+          el.setAttribute('data-tooltip', I18n.t('chat.route_detail', { route: m.route.route, nodes: m.route.nodes }));
+        }
+      }
+      el.textContent = parts.join(' \u00b7 ');
+      return el;
     },
 
     // The row under the message box: the thinking choice and the context
@@ -1438,6 +1447,15 @@
       container.addEventListener('scroll', function() {
         S.chatStickToBottom = App.chat._atBottom(container);
       }, { passive: true });
+      // Follow what is WRITTEN, not each place that writes: a reply is drawn on
+      // the next frame, after its own `scrollToBottom`, so the page stood a step
+      // behind and never reached the last lines, the line under the reply or a
+      // failure's text. The second is the row under the message box appearing.
+      var follow = function() { App.chat.scrollToBottom(); };
+      if (window.MutationObserver) {
+        new MutationObserver(follow).observe(container, { childList: true, subtree: true, characterData: true });
+      }
+      if (window.ResizeObserver) new ResizeObserver(follow).observe(container);
     },
 
     // `force` is for the moments the reader has just acted — sending a message,

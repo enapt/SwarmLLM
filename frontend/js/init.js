@@ -140,6 +140,18 @@
         var engBtn = document.getElementById('setup-lang-english');
         if (engBtn) engBtn.classList.toggle('hidden', cur === 'en');
       }
+      // Everything below waits for the strings: they arrive after the click, and
+      // the button went on naming the old language, the summary speaking it.
+      function choose(lang) {
+        I18n.setLang(lang, function() {
+          var settingsLang = document.getElementById('settings-language');
+          if (settingsLang) settingsLang.value = I18n.getLang();
+          refreshButton();
+          syncDropdownActive();
+          App.setup.redraw();
+          App.dashboard.loadInitial({ force: true });
+        });
+      }
       LANGS.forEach(function(pair) {
         var b = document.createElement('button');
         b.type = 'button';
@@ -147,15 +159,9 @@
         b.innerHTML = countryFlag(pair[2]) + ' ' + App.utils.escapeHtml(pair[1]);
         b.dataset.lang = pair[0];
         b.addEventListener('click', function() {
-          if (typeof I18n !== 'undefined') I18n.setLang(pair[0]);
-          var settingsLang = document.getElementById('settings-language');
-          if (settingsLang) settingsLang.value = pair[0];
           dropdown.style.display = 'none';
           btn.setAttribute('aria-expanded', 'false');
-          refreshButton();
-          syncDropdownActive();
-          // Re-populate the summary if we're on Step 3 — the previous translation is stale.
-          if (App.setup && App.setup.currentStep === 3) App.setup.populateSummary();
+          choose(pair[0]);
         });
         dropdown.appendChild(b);
       });
@@ -181,12 +187,7 @@
       var engBtn = document.getElementById('setup-lang-english');
       if (engBtn) {
         engBtn.addEventListener('click', function() {
-          if (typeof I18n !== 'undefined') I18n.setLang('en');
-          var settingsLang = document.getElementById('settings-language');
-          if (settingsLang) settingsLang.value = 'en';
-          refreshButton();
-          syncDropdownActive();
-          if (App.setup && App.setup.currentStep === 3) App.setup.populateSummary();
+          choose('en');
         });
       }
       refreshButton();
@@ -370,6 +371,7 @@
 
     // Model Compare
     on('btn-compare-run', 'click', function() { App.compare.run(); });
+    on('btn-compare-stop', 'click', function() { App.compare.stop(); });
 
     // Leaderboard
     on('btn-refresh-leaderboard', 'click', function() { App.identity.loadLeaderboard(); });

@@ -45,11 +45,9 @@
       var done = localStorage.getItem(App.SETUP_DONE_KEY) === 'true';
       App.setup._renderFinishChip();
       if (done) return;
-      // If skipped, don't auto-show — the chip handles re-entry.
-      if (localStorage.getItem(App.SETUP_SKIPPED_KEY) === 'true') return;
-      document.getElementById('setup-modal').classList.remove('hidden');
-      App.setup.detectHardware();
 
+      // Before the skip below: "Finish setup" opens this same dialog later, and
+      // it had no cloud services to choose and an invite button that did nothing.
       App.setup._wireSegmented();
       App.setup._wireProviderTiles();
 
@@ -68,6 +66,11 @@
           }
         });
       });
+
+      // If skipped, don't auto-show — the chip handles re-entry.
+      if (localStorage.getItem(App.SETUP_SKIPPED_KEY) === 'true') return;
+      document.getElementById('setup-modal').classList.remove('hidden');
+      App.setup.detectHardware();
     },
 
     // What the contribution control says beyond its active button: which
@@ -343,6 +346,13 @@
       connectors.forEach(function(c, idx) { c.classList.toggle('done', idx + 1 < App.setup.currentStep); });
       document.getElementById('btn-prev').classList.toggle('hidden', App.setup.currentStep === 1);
       document.getElementById('btn-next').textContent = App.setup.currentStep === App.setup.totalSteps ? I18n.t('setup.start') : I18n.t('setup.continue');
+    },
+
+    // The parts written by script, again: the language has changed.
+    redraw: function() {
+      App.setup.updateUI();
+      App.setup.detectHardware();
+      if (App.setup.currentStep === App.setup.totalSteps) App.setup.populateSummary();
     },
 
     populateSummary: function() {

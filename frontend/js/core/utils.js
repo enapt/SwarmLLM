@@ -1309,6 +1309,8 @@
     var run = function() {
       el._mdQueued = false;
       el.classList.add('md-body');
+      // The reply's own words say which way it reads, not the page's language.
+      el.dir = 'auto';
       var src = el._pendingMd.replace(/^\n+/, '');
       // Keep the source beside the rendering: Copy hands back what the model
       // actually wrote, not the markup stripped of its markdown.
