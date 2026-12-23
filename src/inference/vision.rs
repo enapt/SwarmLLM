@@ -1803,13 +1803,17 @@ enum ProjectorKind {
     Gemma3,
 }
 
-/// The projector type a vision encoder's header names (`clip.projector_type`);
-/// a file naming none is LLaVA's `mlp`.
+/// The projector type a vision encoder's header names: `clip.projector_type`,
+/// or the key for one kind of input, which a file made for pictures AND sound
+/// has instead (llama.cpp's `clip.cpp` reads both). A file naming none is
+/// LLaVA's `mlp`: every Gemma 4 reader was taken for one, fetched and offered
+/// (#744).
 pub fn projector_type_named(
     metadata: &std::collections::HashMap<String, candle_core::quantized::gguf_file::Value>,
 ) -> String {
-    metadata
-        .get("clip.projector_type")
+    ["clip.", "clip.vision.", "clip.audio."]
+        .iter()
+        .find_map(|of| metadata.get(&format!("{of}projector_type")))
         .and_then(|v| v.to_string().ok())
         .cloned()
         .unwrap_or_else(|| "mlp".to_string())
@@ -2542,6 +2546,32 @@ pub(crate) mod tests {
     /// A tiny LLaVA-shaped mmproj: an 8-pixel square of 4-pixel patches (four
     /// patches and a CLS), width 4, three blocks, the legacy FFN naming, no
     /// `v.post_ln` unless asked — written to a file the loader opens.
+    /// A reader of a kind this build does not load is never taken for LLaVA's,
+    /// whichever key its file names the kind under.
+    #[test]
+    fn a_gemma_4_reader_is_not_taken_for_llavas() {
+        use candle_core::quantized::gguf_file::Value;
+        let named = |keys: &[(&str, &str)]| {
+            let keys = keys.iter();
+            projector_type_named(
+                &keys
+                    .map(|(k, v)| (k.to_string(), Value::String(v.to_string())))
+                    .collect(),
+            )
+        };
+        assert_eq!(named(&[("clip.projector_type", "gemma3")]), "gemma3");
+        assert_eq!(named(&[("general.architecture", "clip")]), "mlp");
+        // ggml-org/gemma-4-E4B-it-GGUF, read 2026-12-23.
+        let gemma4 = named(&[
+            ("clip.audio.projector_type", "gemma4a"),
+            ("clip.vision.projector_type", "gemma4v"),
+        ]);
+        assert_eq!(gemma4, "gemma4v");
+        assert!(!reads_projector_type(&gemma4));
+        let sound = named(&[("clip.audio.projector_type", "ultravox")]);
+        assert!(!reads_projector_type(&sound));
+    }
+
     pub(crate) fn tiny_llava_mmproj(
         meta: &[(&str, candle_core::quantized::gguf_file::Value)],
         post_ln: bool,

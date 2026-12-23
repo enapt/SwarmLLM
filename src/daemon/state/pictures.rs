@@ -88,6 +88,13 @@ fn family_has_a_reader(id: &str, header: Option<(&str, usize)>) -> bool {
     }
 }
 
+/// Does a manifest's pin of an image reader say that this build reads the
+/// model's pictures? Only beside a header of an architecture whose readers it
+/// loads: releases before 0.3.359 took Gemma 4's for LLaVA's and pinned it (#744).
+fn a_pin_counts(header: Option<(&str, usize)>) -> bool {
+    header.is_some_and(|(arch, _)| matches!(arch, "gemma3" | "llama"))
+}
+
 /// Does this build read pictures for the model a HuggingFace repo or file of
 /// this name holds? For a model not fetched yet, whose name is all there is.
 pub(crate) fn reads_pictures_by_name(name: &str) -> bool {
@@ -115,17 +122,15 @@ impl SharedState {
         // Its header read only where the name leaves a question: a list of
         // models asks this for every one of them.
         let id = model_id.0.to_ascii_lowercase();
-        let header = id
-            .contains("gemma")
+        let header = (pinned || id.contains("gemma"))
             .then(|| self.gguf_meta_for(model_id))
             .flatten()
             .map(|m| (m.architecture.clone(), m.block_count));
-        let named = family_has_a_reader(
-            &id,
-            header
-                .as_ref()
-                .map(|(arch, layers)| (arch.as_str(), *layers)),
-        );
+        let header = header
+            .as_ref()
+            .map(|(arch, layers)| (arch.as_str(), *layers));
+        let named = family_has_a_reader(&id, header);
+        let pinned = pinned && a_pin_counts(header);
         // A peer's word that it holds a reader counts only for a model whose
         // reader this build loads: releases before 0.3.359 announce any kind.
         if (pinned || named) && self.a_reader_in_reach(model_id, &holders) {
@@ -349,6 +354,52 @@ pub(crate) mod tests {
         ] {
             assert_eq!(family_has_a_reader(id, header), reads, "{id}");
         }
+        for (arch, counts) in [("gemma3", true), ("llama", true), ("gemma4", false)] {
+            assert_eq!(a_pin_counts(Some((arch, 42))), counts, "{arch}");
+        }
+        assert!(!a_pin_counts(None), "nothing says what the model is");
+    }
+
+    /// Seen 2026-12-23: five Gemma 4 models were offered as reading pictures.
+    /// Computers on releases that took a Gemma 4 reader for LLaVA's had fetched
+    /// one, pinned it in the manifest and announced it.
+    #[tokio::test]
+    async fn a_pinned_reader_this_build_cannot_load_is_not_believed() {
+        let state = test_state();
+        let model = ModelId("nemotron-3.5-bolt-e4b-q4-k-m".into());
+        let peer = NodeId([7u8; 32]);
+        state.connected_node_ids.insert(peer.clone());
+        known_at(&state, &peer, 0.5);
+        state
+            .model_registry
+            .register_manifest(crate::types::ModelManifest {
+                id: model.clone(),
+                name: "Nemotron 3.5 Bolt E4B".into(),
+                architecture: crate::types::ModelArchitecture::Llama,
+                num_layers: 42,
+                num_params_billions: 4.0,
+                quantization: crate::types::Quantization::Q4KM,
+                total_size_bytes: 1024,
+                shard_count: 1,
+                shards: vec![],
+                tokenizer_hash: [0u8; 32],
+                manifest_hash: [0u8; 32],
+                publisher: peer.clone(),
+                publish_date: chrono::Utc::now(),
+                license: "MIT".into(),
+                mmproj: Some(crate::types::MmprojInfo {
+                    size_bytes: 1_000_000_000,
+                    hash: [1u8; 32],
+                    sha256: [2u8; 32],
+                }),
+                context_length: None,
+                header: None,
+            });
+        let reader = ShardId::mmproj_for(model.clone());
+        state.model_registry.record_shard_holder(reader, peer);
+        let pinned = state.model_registry.get_manifest(&model).unwrap().mmproj;
+        assert!(pinned.is_some(), "the pin is what misled");
+        assert_eq!(state.picture_support(&model), PictureSupport::TextOnly);
     }
 
     /// A reader held by a computer that has left reads nothing: only one in
