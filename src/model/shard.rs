@@ -835,9 +835,38 @@ pub const DERIVED_FILES_KEPT_FOR: std::time::Duration = std::time::Duration::fro
 /// (#659) — the one derived file a request reads before anything is held, and
 /// the one a plan needs: given back an hour after its write, the first ask
 /// after each restart waited 1-3 s to fetch it again. Prune measures the use
-/// (`prune::header_kept_by_use`) and gives it back first under urgent disk
-/// pressure; it is charged to the node's storage meanwhile, 1-25 MB a model.
+/// (`prune::header_kept_by_use`); it is charged to the node's storage
+/// meanwhile, 1-25 MB a model.
 pub const HEADER_KEPT_AFTER_USE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// The most bytes of such headers kept while the storage given to SwarmLLM is
+/// full (#721): those of the models used last, half of one part in all. Full is
+/// how a node that shares its disk stands every day, and giving every header
+/// back then made each return to a model held by others fetch it again: 69 in
+/// one day on the live node, 1.7-3 s of the question's wait each, on a fast
+/// line.
+pub const HEADERS_KEPT_WHEN_FULL: u64 = 256 * 1024 * 1024;
+
+/// Say on the file itself that `header` was used now, so that a restart does
+/// not forget it. The ACCESS time: the write time tells a sweep that a download
+/// is at work here ([`DERIVED_FILES_KEPT_FOR`]).
+pub fn note_header_used(header: &std::path::Path) {
+    let used = std::fs::FileTimes::new().set_accessed(std::time::SystemTime::now());
+    if let Ok(file) = std::fs::File::options().write(true).open(header) {
+        let _ = file.set_times(used);
+    }
+}
+
+/// How long ago `header` was last used, and its size; `None` where there is no
+/// such file or its time cannot be read. A time ahead of the clock is now.
+pub fn header_last_used(
+    header: &std::path::Path,
+    now: std::time::SystemTime,
+) -> Option<(std::time::Duration, u64)> {
+    let file = std::fs::metadata(header).ok()?;
+    let used = file.accessed().ok()?;
+    Some((now.duration_since(used).unwrap_or_default(), file.len()))
+}
 
 /// Remove the derived files a model leaves behind once none of its parts are
 /// held any more, and report the bytes reclaimed.

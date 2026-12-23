@@ -4105,6 +4105,7 @@ impl SharedState {
             .model_dir(&model_id.0)
             .join(crate::model::shard::HEADER_FILENAME);
         if path.exists() {
+            crate::model::shard::note_header_used(&path);
             return Some(path);
         }
         // The map's guard is dropped at the end of this statement: never held

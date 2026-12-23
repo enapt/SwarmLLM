@@ -1959,6 +1959,11 @@ impl AutoShardManager {
     /// condition that makes a deletion safe lives in
     /// `shard::cleanup_orphaned_model_files`; this only supplies the holdings.
     pub(super) async fn reclaim_orphaned_model_files(&self) {
+        let full = self.disk_pressure() >= PRESSURE_URGENT;
+        self.reclaim_orphaned_model_files_at(full).await;
+    }
+
+    async fn reclaim_orphaned_model_files_at(&self, full: bool) {
         let registry = &self.shared_state.model_registry;
         let local_node_id = self.shared_state.identity.node_id().clone();
         let data_dir = self.shared_state.config.node.data_dir.clone();
@@ -1972,8 +1977,20 @@ impl AutoShardManager {
             counts
         };
 
-        // A header in use stays (#659), but goes first under urgent pressure.
-        let urgent = self.disk_pressure() >= PRESSURE_URGENT;
+        // A header in use stays (#659); with the storage full, those of the
+        // models used last (#721).
+        let kept_when_full = if full {
+            let now = std::time::SystemTime::now();
+            let last_used = registry.models().into_iter().filter_map(|manifest| {
+                let header = crate::model::shard::model_dir(&data_dir, &manifest.id.0)
+                    .join(crate::model::shard::HEADER_FILENAME);
+                let (since, bytes) = crate::model::shard::header_last_used(&header, now)?;
+                (!held_per_model.contains_key(&manifest.id)).then_some((manifest.id, since, bytes))
+            });
+            headers_kept_when_full(last_used.collect())
+        } else {
+            Default::default()
+        };
         let used_at = &self.shared_state.models.header_used_at;
         used_at.retain(|model, _| registry.get_manifest(model).is_some());
         let mut total = 0u64;
@@ -2002,7 +2019,11 @@ impl AutoShardManager {
             let used = *used_at
                 .entry(model_id.clone())
                 .or_insert_with(std::time::Instant::now);
-            let keep_header = !urgent && header_kept_by_use(used.elapsed());
+            let keep_header = if full {
+                kept_when_full.contains(&model_id)
+            } else {
+                header_kept_by_use(used.elapsed())
+            };
             let freed = tokio::task::spawn_blocking(move || {
                 crate::model::shard::cleanup_orphaned_model_files(
                     &dir,
@@ -3819,6 +3840,28 @@ fn header_kept_by_use(since: Duration) -> bool {
         && since < crate::model::shard::HEADER_KEPT_AFTER_USE
 }
 
+/// Which headers of models held in no part stay while this node's storage is
+/// full: `(model, last used so long ago, bytes)`, the ones used last first, to
+/// [`HEADERS_KEPT_WHEN_FULL`] in all, none unused for a day. The kubelet's image
+/// garbage collection is the model: past its threshold it deletes the least
+/// recently used, not all of them.
+///
+/// [`HEADERS_KEPT_WHEN_FULL`]: crate::model::shard::HEADERS_KEPT_WHEN_FULL
+fn headers_kept_when_full(
+    mut headers: Vec<(crate::types::ModelId, Duration, u64)>,
+) -> std::collections::HashSet<crate::types::ModelId> {
+    headers.retain(|(_, since, _)| header_kept_by_use(*since));
+    headers.sort_by_key(|(_, since, _)| *since);
+    let mut room = crate::model::shard::HEADERS_KEPT_WHEN_FULL;
+    headers
+        .into_iter()
+        .map_while(|(model, _, bytes)| {
+            room = room.checked_sub(bytes)?;
+            Some(model)
+        })
+        .collect()
+}
+
 /// Is the over-replication prune ranked ([`AutoShardManager::
 /// kept_over_the_target_by_rank`])? Off (`SWARMLLM_SHED_BY_RANK=0`) every
 /// holder over the target may give its copy back, as before 2026-12-17.
@@ -5518,5 +5561,55 @@ mod reclaim_orphaned_files_tests {
         );
         manager.reclaim_orphaned_model_files().await;
         assert!(!header.exists(), "unused for a day: given back");
+    }
+
+    /// #721: with the storage full, as a node that shares its disk stands every
+    /// day, the header of a model used today stays, a restart in between or
+    /// not, and one unused for a day goes. All of them went, at every sweep, and
+    /// each return to a model held by others waited 1.7-3 s to fetch it again.
+    #[tokio::test]
+    async fn a_full_disk_keeps_the_headers_of_the_models_used_last() {
+        let (state, manager) = make_test_manager();
+        let long_ago = SystemTime::now() - DAY;
+        let mut headers = Vec::new();
+        for name in ["used-today", "used-last-week"] {
+            let mid = register_manifest_with_shards(&state, name, 4, &[(0, 4)]);
+            let dir = model_dir(&state.config.node.data_dir, &mid.0);
+            std::fs::create_dir_all(&dir).unwrap();
+            let header = dir.join(HEADER_FILENAME);
+            std::fs::write(&header, vec![7u8; 4096]).unwrap();
+            let both = std::fs::FileTimes::new()
+                .set_modified(long_ago)
+                .set_accessed(long_ago);
+            let file = std::fs::File::options().write(true).open(&header).unwrap();
+            file.set_times(both).unwrap();
+            headers.push((mid, header));
+        }
+        assert!(state.model_header_here(&headers[0].0).await.is_some());
+        // What this node remembers of the use is gone, as after a restart.
+        state.models.header_used_at.clear();
+
+        manager.reclaim_orphaned_model_files_at(true).await;
+        assert!(headers[0].1.exists(), "used today: kept");
+        assert!(!headers[1].1.exists(), "unused for a day: given back");
+    }
+
+    /// To 256 MB in all, the ones used last first: what stays is charged to the
+    /// node's storage, so it may never cost it more than a part.
+    #[test]
+    fn a_full_disk_keeps_no_more_headers_than_its_room_for_them() {
+        let header = |name: &str, hours: u64, mb: u64| {
+            let model = crate::types::ModelId(name.to_string());
+            (model, Duration::from_secs(hours * 3_600), mb * 1024 * 1024)
+        };
+        let kept = super::headers_kept_when_full(vec![
+            header("third", 5, 100),
+            header("first", 1, 100),
+            header("second", 2, 100),
+            header("yesterday", 25, 1),
+        ]);
+        let mut names: Vec<_> = kept.into_iter().map(|m| m.0).collect();
+        names.sort();
+        assert_eq!(names, ["first", "second"]);
     }
 }

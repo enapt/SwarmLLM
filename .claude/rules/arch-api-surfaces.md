@@ -132,7 +132,7 @@ Anything that removes a shard file or model MUST first check `active_pipelines` 
 
 ## A prompt is rendered from the model's own header, fetched where it is missing (#580)
 
-**`PipelineExecutor::header_data`** is the one read of the template every render, stop set and `PromptOpened` verdict on a pipeline path takes; it fetches a missing header through **`SharedState::model_header_here`** (one fetch per model at a time, cooldown on failure only), as does `ensure_model_geometry`. Prune gives a held-none model's header back after an hour while its geometry stays cached. Guard `a_pipeline_reads_the_model_header_only_through_header_data`.
+**`PipelineExecutor::header_data`** is the one read of the template every render, stop set and `PromptOpened` verdict on a pipeline path takes; it fetches a missing header through **`SharedState::model_header_here`** (one fetch per model at a time, cooldown on failure only), as does `ensure_model_geometry`. Prune keeps the headers in use (#659, #721). Guard `a_pipeline_reads_the_model_header_only_through_header_data`.
 
 → `docs/invariants/api-surfaces.md` § "A prompt is rendered from the model's own header"
 

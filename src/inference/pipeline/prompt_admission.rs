@@ -99,8 +99,10 @@ impl RouteWarmed {
 ///
 /// The plan is the dashboard's route preview (`Purpose::Preview`, no prompt,
 /// `KeepAsked::Unasked`): the scope and the swarm-use rule a question meets,
-/// no commitment booked on any peer, and no header fetched — a model whose
-/// geometry is unknown has no plan, and nothing is warmed. This node's own
+/// no commitment booked on any peer, and none where the model's geometry is
+/// unknown. The header every prompt is rendered from is fetched beside it where
+/// it is not here (#721): the question waited 1.7-3 s for that, and finds it
+/// here or the fetch under way. This node's own
 /// segments load as the owner's, through the question's spawn rules
 /// (`ModelProcessPool::load_ahead_for_the_owner`). Each peer, the pass's FIRST
 /// and a whole hand-off's included, is sent the question #263 asks before a
@@ -137,6 +139,8 @@ pub(crate) fn warm_the_route_ahead(
     {
         return RouteWarmed::default();
     }
+    let (shared, model) = (shared_state.clone(), model_id.clone());
+    tokio::spawn(async move { shared.model_header_here(&model).await });
     let local = shared_state.identity.node_id().clone();
     let plan = crate::inference::scheduler::PipelineScheduler::new(shared_state.clone())
         .assemble_pipeline_for(
@@ -655,6 +659,36 @@ mod tests {
             layer_range: range,
             fresh_slice: false,
         }
+    }
+
+    /// #721: the header a question's prompt is rendered from is asked for while
+    /// its owner types, also where no route can be planned yet (nobody holds
+    /// this model here), and once a minute as the rest of the warm-up is.
+    #[tokio::test]
+    async fn typing_a_question_fetches_the_header_it_will_need() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = crate::storage::db::Database::open(temp.path()).unwrap();
+        let executor = Arc::new(tokio::sync::Mutex::new(
+            crate::inference::executor::ModelExecutor::new(),
+        ));
+        let mut config = crate::config::Config::default();
+        config.node.data_dir = temp.path().to_path_buf();
+        let identity = crate::identity::Identity::generate();
+        let (state, _, _) = SharedState::new(config, identity, db, executor, None);
+        let (network_tx, _network_rx) = mpsc::channel(4);
+        let model = ModelId("held-by-others".into());
+        let asked = |state: &SharedState| state.models.header_fetches.contains_key(&model);
+        assert!(!asked(&state), "precondition: nobody has asked for it");
+
+        let warmed = warm_the_route_ahead(&state, &network_tx, &model);
+        assert!(!warmed.started_anything(), "no route to warm");
+        tokio::task::yield_now().await;
+        assert!(asked(&state), "the header is not being fetched");
+
+        state.models.header_fetches.remove(&model);
+        warm_the_route_ahead(&state, &network_tx, &model);
+        tokio::task::yield_now().await;
+        assert!(!asked(&state), "asked again within the minute");
     }
 
     /// A refusal is noted for the re-plan while its request is live, and not

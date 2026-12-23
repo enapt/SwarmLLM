@@ -3033,6 +3033,16 @@ requests): v0.3.340 — Qwen3 51 tokens and an empty reply, gpt-oss 34 tokens an
 `content`; the fix — 55 and 80 tokens, `content` "To find the average speed…" and "4" with the reasoning apart, and
 "Fetched this model's header — none was on this computer" logged before each.
 
+**A header in use stays on a full disk too (2026-12-23, #721).** #659's day past the last use did not hold where the
+storage given to SwarmLLM was full (`PRESSURE_URGENT`), and a node that shares its disk stands there most of the time:
+the live node gave 69 headers back on 12-23 and fetched 69 again. Of its 173 requests since 11-01 that waited over
+0.7 s before a plan, 52 waited on such a fetch (median 2.8 s, worst 8.5 s), and all but two since 12-16 did. Full, the
+sweep now keeps the headers used last, to `HEADERS_KEPT_WHEN_FULL` (256 MB) in all, none unused for a day
+(`prune::headers_kept_when_full`); the use is noted on the file's ACCESS time (`shard::note_header_used`), so a restart
+does not forget it, and never on its write time, which says a download is at work. A header that is still missing is
+fetched while its owner types (`warm_the_route_ahead`). Prior art: the kubelet's image garbage collection deletes the
+least recently used past its threshold, not all.
+
 **Prior art.** transformers v4.43 removed class-level default chat templates — `apply_chat_template` needs the
 tokenizer's own, because a guessed template silently mis-prompts; llama.cpp's server and vLLM render only from the
 model's own GGUF / `tokenizer_config` template.
