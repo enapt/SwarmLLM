@@ -12021,6 +12021,26 @@ From the rules file (moved 2026-11-29):
 
 **`vision::load_from_mmproj_gguf`** reads what llama.cpp's `clip.cpp` reads: **`EncoderActivation::from_keys`** (`clip.use_gelu` → tanh, `clip.use_silu`, neither → CLIP's quick GELU), `v.post_ln` only where the file has one (`final_ln: Option` — never a weight-1 norm), **`encoder_depth`** (every block the file holds; one `clip.vision.feature_layer` → that many; several refused). **`VisionEncoder::forward`** drops a class row — a LLaVA picture is 576 rows (`TOKENS_PER_IMAGE`). `Preprocess` letterboxes on its projector's `pad` (LLaVA: `mean_as_bytes`, bicubic; Gemma 3: black, bilinear). ⚠ **LLaVA's rows are judged against `examples/llava_reader_reference.py` (float64), not llama.cpp** (A/B `SWARMLLM_LLAVA_DEPTH=llama-cpp`). Probe: `examples/image_rows_probe.rs`.
 
+## An image reader's passes run on every core (2026-12-24, FUTURE_WORK #729)
+
+A read of one picture by Gemma 3's reader took 22.8 s on eight cores of the project laptop and 28.7 s on four (llama.cpp: 24.5 and
+35.7 s), so by `S + P/n` about 17 s of it did not divide among cores at all. The matrix products and the attention do; the
+passes BETWEEN them are candle's elementwise ops, which run on one core. Timed alone at the reader's size (4,096 patches, width
+1,152, feed-forward 4,304), 16 threads, the product each follows taken out:
+
+| pass | candle | `inference::vision_rows` |
+|---|---|---|
+| bias + tanh GELU after `fc1` | 397 ms | 7.9 ms |
+| bias + split into heads after `qkv` | 89 ms | 7.5 ms |
+| bias + residual after `fc2` | 13 ms | 3.8 ms |
+| layer norm | 2.1 ms | 2.1 ms: candle's kept |
+| heads side by side again | 2.5 ms | 3.6 ms: candle's kept |
+
+~0.5 s a block, 27 blocks. Each pass takes the bias with it, so a product is followed by one pass and not two or three; the GELU is the
+text models' own (`fast_math::gelu_mul_into`). Largest difference from candle's rows: 2e-7. **What a change must keep**: a card,
+another dtype and the exact-erf GELU (which no file names) go through candle's ops (`forward_composed`), and
+`a_block_read_on_every_core_is_the_composed_block` holds the two together for each activation. `SWARMLLM_PICTURE_READ=composed` is the A/B.
+
 ## A model that cannot write replies is refused off its header (2026-10-15)
 
 A tester's fresh node offered `Qwen/Qwen3-Embedding-0.6B-GGUF` in the HuggingFace

@@ -16,7 +16,7 @@ paths:
   - "src/model/lora.rs"
   - "src/inference/tensor_util.rs"
   - "src/inference/mem_bandwidth.rs"
-  - "src/inference/vision.rs"
+  - "src/inference/vision*.rs"
   - "src/inference/allreduce.rs"
   - "vendor/candle*/**"
   - "src/inference/clock_hold.rs"

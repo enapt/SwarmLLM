@@ -307,6 +307,17 @@ impl EncoderActivation {
         }
     }
 
+    /// The same on a slice, for [`vision_rows`]; `None` for the form no file
+    /// names, which has no vector kernel.
+    fn on_rows(self) -> Option<vision_rows::Activation> {
+        match self {
+            Self::GeluErf => None,
+            Self::GeluTanh => Some(vision_rows::gelu_tanh),
+            Self::GeluQuick => Some(vision_rows::gelu_quick),
+            Self::Silu => Some(vision_rows::silu),
+        }
+    }
+
     fn apply(self, x: &Tensor) -> candle_core::Result<Tensor> {
         match self {
             Self::GeluErf => x.gelu_erf(),
@@ -315,6 +326,13 @@ impl EncoderActivation {
             Self::Silu => x.silu(),
         }
     }
+}
+
+/// `SWARMLLM_PICTURE_READ=composed` reads a picture through candle's own ops,
+/// one core each: the A/B of [`vision_rows`] inside one binary.
+fn read_as_composed() -> bool {
+    static COMPOSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *COMPOSED.get_or_init(|| std::env::var("SWARMLLM_PICTURE_READ").as_deref() == Ok("composed"))
 }
 
 /// A single ViT transformer block: LayerNorm → Attention → LayerNorm → MLP.
@@ -363,6 +381,73 @@ impl VisionTransformerBlock {
     }
 
     pub fn forward(&self, x: &Tensor) -> Result<Tensor, SwarmError> {
+        if !read_as_composed() {
+            let read = self
+                .forward_on_every_core(x)
+                .map_err(|e| SwarmError::Inference(format!("vit_block: {e}")))?;
+            if let Some(read) = read {
+                return Ok(read);
+            }
+        }
+        self.forward_composed(x)
+    }
+
+    /// The block with each pass between its products on every core
+    /// ([`vision_rows`]). `None` where that is not its case: a card, another
+    /// dtype, an activation no file names.
+    fn forward_on_every_core(&self, x: &Tensor) -> candle_core::Result<Option<Tensor>> {
+        let Some(act) = self.activation.on_rows() else {
+            return Ok(None);
+        };
+        if !vision_rows::reads(x) {
+            return Ok(None);
+        }
+        let (images, patches, hidden) = x.dims3()?;
+        let h = self.ln1.forward(x)?;
+        let qkv = vision_rows::product(&h, self.attn_qkv.weight())?;
+        let [q, k, v] =
+            vision_rows::biased_heads(&qkv, self.attn_qkv.bias(), images, self.num_heads)?;
+        let Some(attended) = self.attend_tiled(&q, &k, &v)? else {
+            return Ok(None);
+        };
+        let attended = attended
+            .transpose(1, 2)?
+            .reshape((images * patches, hidden))?;
+        let attended = vision_rows::product(&attended, self.attn_proj.weight())?;
+        let h = vision_rows::biased_onto(&attended, self.attn_proj.bias(), x)?;
+
+        let ff = self.ln2.forward(&h)?;
+        let ff = vision_rows::product(&ff, self.mlp_fc1.weight())?;
+        let ff = vision_rows::biased_and_activated(&ff, self.mlp_fc1.bias(), act)?;
+        let ff = vision_rows::product(&ff, self.mlp_fc2.weight())?;
+        vision_rows::biased_onto(&ff, self.mlp_fc2.bias(), &h).map(Some)
+    }
+
+    /// Scaled dot-product attention without a mask (a ViT sees every patch).
+    /// On the processor it is the prompt pass's key-tiled kernel, which never
+    /// writes the score matrix: Gemma 3's 4,096 patches × 16 heads would be a
+    /// 1 GB matrix per block, made three times over (scores, scaled, softmax).
+    /// `None` on any other device.
+    fn attend_tiled(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+    ) -> candle_core::Result<Option<Tensor>> {
+        crate::inference::prefill_attn::gqa_prefill_attention_cpu(
+            q,
+            k,
+            v,
+            None,
+            1.0 / (self.head_dim as f32).sqrt(),
+            None,
+            0,
+            None,
+        )
+    }
+
+    /// The block through candle's own ops.
+    fn forward_composed(&self, x: &Tensor) -> Result<Tensor, SwarmError> {
         let map_err = |msg: &'static str| {
             move |e: candle_core::Error| SwarmError::Inference(format!("{msg}: {e}"))
         };
@@ -406,23 +491,9 @@ impl VisionTransformerBlock {
             .contiguous()
             .map_err(map_err("vit_v_contiguous"))?;
 
-        // Scaled dot-product attention (no causal mask — ViT uses full
-        // attention). On the processor it is the prompt pass's key-tiled
-        // kernel, which never writes the score matrix: Gemma 3's 4,096 patches
-        // × 16 heads would be a 1 GB matrix per block, made three times over
-        // (scores, scaled, softmax). The matmul form stays as the fallback and
-        // for any other device.
-        let tiled = crate::inference::prefill_attn::gqa_prefill_attention_cpu(
-            &q,
-            &k,
-            &v,
-            None,
-            1.0 / (self.head_dim as f32).sqrt(),
-            None,
-            0,
-            None,
-        )
-        .map_err(map_err("vit_attn_tiled"))?;
+        let tiled = self
+            .attend_tiled(&q, &k, &v)
+            .map_err(map_err("vit_attn_tiled"))?;
         let attn_output = match tiled {
             Some(out) => out,
             None => {
@@ -1019,6 +1090,22 @@ pub fn wire_payload(rows: u32, hidden: u32, zstd: &[u8]) -> Vec<u8> {
     payload.extend_from_slice(&hidden.to_le_bytes());
     payload.extend_from_slice(zstd);
     payload
+}
+
+/// Several pictures' payloads as one, in their order: what the prompt's
+/// markers count on.
+pub fn joined_payloads(payloads: &[std::sync::Arc<Vec<u8>>]) -> Result<Vec<u8>, SwarmError> {
+    if let [one] = payloads {
+        return Ok(one.to_vec());
+    }
+    let rows = payloads
+        .iter()
+        .map(|p| decode_wire_embeddings(p))
+        .collect::<Result<Vec<_>, _>>()?;
+    let rows = Tensor::cat(&rows, 0)
+        .map_err(|e| SwarmError::Inference(format!("pictures' rows together: {e}")))?;
+    let (count, hidden, zstd) = rows_for_the_wire(&rows)?;
+    Ok(wire_payload(count, hidden, &zstd))
 }
 
 /// The rows a vision payload's header states, or `None` for a payload too
@@ -2288,6 +2375,34 @@ mod tests {
             .unwrap();
         assert_eq!(rows.dims(), &[4, 6]);
         assert_eq!(told.into_inner(), [(1, 3), (2, 3), (3, 3)], "every layer");
+    }
+
+    /// Pictures read one at a time and put together are the rows of all read at
+    /// once, in their order.
+    #[test]
+    fn pictures_read_one_at_a_time_are_the_rows_of_all() {
+        let file = tiny_llava_mmproj(&[], false);
+        let module = load_from_mmproj_gguf(file.path(), &Device::Cpu).unwrap();
+        let picture = |shade: u8| ImageData {
+            rgb_bytes: (0..3 * 12 * 6).map(|i| (i as u8) ^ shade).collect(),
+            width: 12,
+            height: 6,
+        };
+        let both = [picture(3), picture(200)];
+        let payload_of = |pictures: &[ImageData]| {
+            let rows = module.encode_images(pictures, &|_, _| {}).unwrap();
+            let (count, hidden, zstd) = rows_for_the_wire(&rows).unwrap();
+            std::sync::Arc::new(wire_payload(count, hidden, &zstd))
+        };
+        let each = [payload_of(&both[..1]), payload_of(&both[1..])];
+        let joined = decode_wire_embeddings(&joined_payloads(&each).unwrap()).unwrap();
+        let at_once = decode_wire_embeddings(&payload_of(&both)).unwrap();
+        assert_eq!(joined.dims(), [8, 6]);
+        let apart: f32 = (joined - at_once)
+            .and_then(|d| d.abs()?.max_all()?.to_scalar())
+            .unwrap();
+        assert!(apart < 1e-3, "{apart}");
+        assert_eq!(joined_payloads(&each[..1]).unwrap(), *each[0]);
     }
 
     /// The keys llama.cpp reads, when a file sets them: `use_gelu` is the tanh

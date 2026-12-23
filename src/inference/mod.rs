@@ -56,6 +56,7 @@ pub mod trace;
 #[cfg(feature = "candle-cuda")]
 pub(crate) mod tree_rank;
 pub mod vision;
+pub(crate) mod vision_rows;
 pub mod worker_ipc;
 
 /// The `finish_reason` on a reply that was cut short by a failure rather than
