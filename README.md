@@ -17,9 +17,9 @@ Qwen, Gemma, gpt-oss, Mistral and more) on your Windows, Mac or Linux computer.
 - **1.5× the speed of llama.cpp.** On an 8 GB laptop graphics card it writes
   91–99 tokens a second to llama.cpp's 61; on the processor alone it reads a
   document 1.9× as fast. ([The numbers](#how-fast-is-it))
-- **Twice as fast together.** A 14B model shared between a laptop in Thailand
-  and a volunteer's computer in Australia writes code about twice as fast as
-  the laptop can alone.
+- **Faster together.** A 14B model shared between a laptop in Thailand and a
+  volunteer's computer in Australia writes code about 2.7× as fast as the
+  laptop can alone, and prose about 1.5× as fast.
 - **Models bigger than your computer.** Computers that each hold part of a
   model run it together, up to 70B.
 - **A free OpenAI- and Anthropic-compatible API.** Your code, agents and Claude
@@ -237,52 +237,51 @@ For the technically curious — the details are in the
 
 ## How fast is it?
 
-<!-- speeds:begin, reviewed for 0.3.357-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
+<!-- speeds:begin, reviewed for 0.3.358-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
 Speed is in **tokens a second**: a token is a word or part of one, and most
 people read about 5 a second. The figures are from the project's test laptop,
 with an 8 GB NVIDIA RTX 3070 graphics card and an 8-core AMD Ryzen 7 5800H
 processor, on its own or teamed up with volunteers' computers.
 
 <!-- release-check:begin -->
-<!-- from the v0.3.356 release check's speed step, timed again on the published release with the machine idle, the check's own figures set aside -->
+<!-- from the v0.3.357 release check, timed on the downloaded release -->
 **On one computer.** Each model reads a 1,800-token document and writes 128
 tokens about it.
 
 | Model | Runs on | Writing (tokens a second) | Reading (tokens a second) |
 |---|---|---|---|
-| Qwen2.5 Coder 7B | the graphics card | 95–96 | 2,250–2,260 |
-| Qwen2.5 14B | card and processor (too big for the card) | 17.0–17.1 | 780–810 |
-| Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 25–35 | 1,050–1,120 |
-| Llama 3.2 3B | the processor only | 21.2–22.0 | 150–160 |
+| Qwen2.5 Coder 7B | the graphics card | 95–97 | 2,230 |
+| Qwen2.5 14B | card and processor (too big for the card) | 17.0–18.2 | 800 |
+| Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 23.4–29.7 | 1,120–1,130 |
+| Llama 3.2 3B | the processor only | 21.2–21.8 | 160 |
 <!-- release-check:end -->
 
 **Across computers.** The same laptop, in Thailand, asking a volunteer's
-computer in Australia with a 12 GB RTX 3060 card, about 300 ms there and back.
+computer in Australia with a 12 GB RTX 3060 card, about 130 ms there and back.
 When a model is split, a small helper guesses the next few words and the big
 model checks them all at once, so each trip across the long link brings back
 several words.
 
 | Model, and how it is shared | Writing code | Writing prose |
 |---|---|---|
-| Qwen2.5 14B, about a sixth on this laptop and the rest in Australia | 25.9–34.0 | 9.7–15.1 |
-| Qwen2.5 14B, half on each, set to "Start and finish on this computer" | 18.7–20.1 | 6.5–6.7 |
-| Qwen3.5 9B, about half on this laptop and half in Australia, a smaller Qwen 3.5 guessing on this laptop's card | 13.7–15.9 | 10.6 |
-<!-- measured on: every across-computer row main 9adf3f94e's CUDA build on this laptop (the scheduler code v0.3.354 ships; what follows it is docs and the version bump) against the far computer aa3d1e66 in Australia on the published v0.3.353, 12-19 10:02-11:22Z, 296-314 ms minimum round trip as each arm measured it (ICMP ping 293-299 ms), Chrome open on this laptop throughout (since 12-18 11:44Z, as for the published v0.3.353's own figures that morning), ~/swarmllm-gate/deep/fr/real_link.sh (real_link9b.sh for the 9B), 160-token greedy replies after a warm-up, the client's decode_tok_s on the rig's "code" and "prose" prompts: the 14B sixth-and-rest row TAG=ab354g arms 1 and 4 (~/swarmllm-gate/field354/ab354g.sh, 10:02-10:36Z, the owner's reply store off, the 1.5B helper on this card for all 26 replies, every reply flowed: code 25.90 / 29.76 / 30.28 / 33.96 / 32.83 / 29.71, prose 9.70 / 10.71 / 12.27 / 10.96 / 11.11 / 11.56 and prose2/prose3 to 15.07); the laptop-alone 14B figures TAG=readme354 arms locald 1, 3 and 5 (~/swarmllm-gate/field354/readme354.sh, 10:54-11:06Z: code 14.95 / 14.55 / 14.44, prose 11.92 / 11.98 / 12.09), the "start and finish" row TAG=sft354b arms 2 and 3 (~/swarmllm-gate/field354/sft354b.sh, 12-19 14:32-14:51Z, 296-307 ms; the same 9adf3f94e build with SWARMLLM_DRAFT_TREES=0, the checks streamed as v0.3.355 does by default up to a 420 ms round trip, FUTURE_WORK #634; this laptop [0, 12) and the end, the far computer [12, 38) on its card, the 0.5B helper on this card: code 20.14 / 18.73, prose 6.65 / 6.52; arms 1 and 4, trees as v0.3.354 drew them at this link: code 16.78 / 13.69, prose 5.94 / 5.50); its processor-helper figures TAG=readme354h arms 1-2 (11:06-11:12Z, SWARMLLM_PROCESSOR_MODELS=qwen2.5-0.5b-instruct-q8-0, drafter_on_card=false in every reply: code 12.67 / 12.77, prose 5.30 / 5.28); the Qwen3.5 9B row TAG=readme354_9b arms flowc 1-2 (11:12-11:16Z; parts 0-4 [0, 17) here with Qwen3.5-2B Q8_0 guessing on this card, 5-9 and the head on the far computer's card: code 15.86 / 13.69, prose 10.57 / 10.62). The Qwen3.8 27B row left: the far computer now holds only its layers 21-62, and the route the swarm chose (this laptop, Australia and a computer in Italy, ~/swarmllm-gate/field354/r27b.sh, 10:36-10:40Z) wrote 2.8-3.7 tokens a second of code and 2.0-4.6 of prose. -->
+| Qwen2.5 14B, this laptop alone | 14.5–17.2 | 13.2–16.6 |
+| Qwen2.5 14B, about a sixth on this laptop and the rest in Australia | 32.4–57.7 | 18.6–24.3 |
+| Qwen2.5 14B, half on each, set to "Start and finish on this computer" | 27.1–27.2 | 11.9–12.2 |
+| Qwen3.5 9B, about half on this laptop and half in Australia, a smaller Qwen 3.5 guessing on this laptop's card | 27.3–29.5 | 17.3–17.6 |
+| Qwen3.8 27B, a third on this laptop and the rest in Australia (too big for either card) | 14.7–17.4 | 9.1–9.3 |
+<!-- measured on: every across-computer row main e61a6a0bd's CUDA build on this laptop against the far computer aa3d1e66 in Australia on the published v0.3.357, 12-22 19:03-19:29Z, 131-139 ms minimum round trip, greedy replies after a warm-up. The 14B: ~/swarmllm-gate/deep/fr/real_link.sh, 160 tokens, the client's decode_tok_s, alone and split in one sitting, mirrored (TAG=n1223a, arms locald / flowwide / flowwide / locald, three code and three prose prompts, the 1.5B helper on this card in every arm: alone code 16.11 / 15.69 / 16.70 / 17.21 / 14.46 / 16.23, prose 13.55 / 13.24 / 16.07 / 13.99 / 13.99 / 16.58; split code 50.81 / 41.64 / 32.38 / 57.73 / 43.79 / 36.65, prose 22.53 / 24.26 / 18.61 / 23.79 / 23.24 / 22.29); "start and finish" TAG=n1223s dsdwfit x2 (code 27.06 / 27.24, prose 11.91 / 12.16); the 9B real_link9b.sh TAG=n1223_9b flowc x2 (code 27.32 / 29.50, prose 17.57 / 17.25). The 27B: ~/swarmllm-gate/n1223/real/final27.sh, two arms, thinking off, 300 tokens of code and 118 of prose, the ask's own reply_tok_s (code 16.47 / 16.94 / 14.70 / 17.35, prose 9.09 / 9.30, copying a passage 28.22 / 25.59); this laptop holds 13 of its parts, Australia layers 21-63. -->
 
 These replies always take the model's likeliest next word. Many chat apps ask
 for some randomness instead (a "temperature" of 0.7 to 1.0): on the 14B split
 such replies ran a tenth to a quarter slower, since a random pick is harder to
 guess.
 
-On its own this laptop writes the 14B's code at 14.4–15.0 tokens a second and
-its prose at 11.9–12.1, so the two continents together write code about twice
-as fast, and prose about as fast. Code is easier to guess, and the guesses keep
-the long link busy ([how](docs/plans/faster_than_local.md)).
+Together the two continents write the 14B's code about 2.7× as fast as the
+laptop alone, and its prose about 1.5× as fast. Code is easier to guess, and the
+guesses keep the long link busy ([how](docs/plans/faster_than_local.md)).
 "Start and finish on this computer" crosses the long link twice for every
-check, so over this link it writes code only about as fast as the laptop
-alone. With other programs holding a gigabyte of the card, its helper runs on
-the processor and the split writes about 13 tokens a second of code and 5 of
-prose.
+check, so it is slower than the usual split. The 27B is newer to this: its
+guesses come from the model itself, a few at a time.
 
 **Against llama.cpp.** The same laptop and the same 1,800-token document, the
 two programs run one after the other, llama.cpp on its best settings and, on
@@ -534,7 +533,7 @@ SwarmLLM is built by a human developer working with Claude Code, an AI
 programming assistant: the human sets the direction, tests and reviews, and
 Claude writes the code. We say so openly so you can judge the project on its
 merits. Every change is checked by thousands of automated tests
-(5596 lib tests + 80 integration tests) before it ships, and regular
+(5679 lib tests + 80 integration tests) before it ships, and regular
 automated audits are logged in the repository. Scrutiny and contributions are
 welcome.
 

@@ -1,5 +1,158 @@
 # Changelog
 
+## [0.3.358-alpha] — 2026-12-23
+
+**A Gemma 4 split between computers answers correctly again.** On v0.3.356 and v0.3.357 every reply of a Gemma 4 that
+several computers ran together was wrong. A Gemma 4 that runs whole on one computer was never affected, nor was any other
+model family. Since v0.3.356 a prompt's data crosses between computers in a smaller form that spreads its rounding error
+evenly; Gemma 4 keeps about 1% of its channels near silence and then multiplies them, and the error with them, up to
+2,000 times. The smaller form is now used only for the model families it was measured on. A computer that got its parts
+from other computers also lacked a small table of the model: Gemma 4's is made on the spot, and Llama 3's, whose absence
+let long conversations drift, is fetched by itself. Until every computer in a split has updated, one still on v0.3.356 or
+v0.3.357 can spoil a Gemma 4 reply it takes part in. (`13d8754c6`, FUTURE_WORK #672)
+
+**Models split between computers write faster, code most of all:**
+- **The model's own guess head answers from the graphics card.** A split over a distant computer checks several guessed
+  words a round trip, and each guess took 11-15 ms because the small network that makes them ran in system memory. Where
+  the card has room it now runs there, at about 2 ms a guess. (`e898ffc07`, #481)
+- **Up to 16 guesses a round trip instead of 8**, as many as pay: on a 27B split between Thailand and Australia about half
+  of the rounds of a code reply had kept all eight. (#683)
+- **What the far computer sends back for guessing takes about a third of the bytes** (1,760 instead of 5,120 a word on a
+  4B), and the guesses are as good. Both computers need this version.
+  (#683)
+- **Up to 15 words copied from the conversation a round trip instead of 4**, once a reply has timed what they cost.
+  Rewriting or quoting a passage gains most. `SWARMLLM_MOST_COPIES=4` restores the old limit. (#684)
+- **Fresh guesses instead of guesses made on top of guesses.** After a round trip that kept every guess, the next ones came
+  from a chain already sixteen words ahead of what was confirmed, and were kept half as often. The faster of the two now
+  answers. (#685)
+- **A graphics card of 12 GB or more takes more of a model.** Loading kept 15% of the card free, 1.8 GB of 12; a part of a
+  model that fits the card whole now keeps 1 GB. The far card of the 27B split should hold all 43 of its layers, where two
+  had to run on its processor and every round trip waited for them. Not yet seen on such a card.
+  `SWARMLLM_CARD_KEEPS=share` restores the old rule. (#681)
+- **The planner knows how much of a loaded model really sits on a graphics card.** It took Australia's copy of the 27B for
+  "all on the card" while eight of its layers ran on the processor. (#681)
+- **Unusual words no longer slow a split's guesses on a graphics card.** Guesses come from a list of common words plus the
+  conversation's own; once one new word in six was a rare one they read the whole vocabulary from system memory, 25-33 ms a
+  guess against 1.7. It is one in three now. On the 27B split two of six prose replies had gone over and wrote 6.9 tokens a
+  second against 8.7 for the others; now none of six does. (#689)
+- **Replies with a temperature guess the way the reply is drawn.** The guess head draws with the same random numbers as the
+  check that judges it, as replies on one computer have since v0.3.354, and goes over to its likeliest word where a reply
+  shows that one right more often. At this node's default of 0.7 the 27B split gains next to nothing: the two were right at
+  82.6% and 82.0% of the places in code, 61.2% and 59.6% in prose. `SWARMLLM_SPLIT_COUPLING=0` restores the old guesses.
+  (`b2f5d9646`, #686, #690)
+
+- **A computer is free again as soon as its part of a reply is done.** On a fast split the guesses run ahead of the reply,
+  so one can reach the far computer just after the reply has ended. That computer then waited for an answer that would
+  never come, and counted itself as busy until the asking computer disconnected. The next question could be refused there
+  with "not enough memory", or the whole model was loaded with 15 to 20 of its 48 layers on a card that takes 43: a 14B
+  session that began at 18 to 42 tokens a second went on at 9 to 15. A late guess is now answered at once. The computer
+  running the far end needs this release for it to help. `SWARMLLM_LATE_FORWARDS=wait` restores the old behaviour. (#694)
+- **Loading a model is counted in full when a way of running it is chosen.** Three cases counted too little: a question
+  tried as an experiment ignored loading for every option, not only the one it was trying; a computer holding part of a
+  model was charged only for the layers it lacked, though it reads all of them again; and for up to 30 seconds after
+  running one part, a computer was taken to hold the whole model. This is about choosing right, not a measured gain: on
+  the split above, with the far computer's copy placed well, both ways were equally fast. `SWARMLLM_EXPLORED_WHOLE=kept`,
+  `SWARMLLM_WIDER_LOAD_PRICE=added` and `SWARMLLM_WARM_LOAD_PRICE=free` restore the old rules. (#692, #693, #695)
+- **Loading a model is no longer mistaken for slow reading.** When a computer loaded a new part of a model it already ran
+  another part of, the loading time was recorded as the time its card needs to read a prompt. One laptop's card looked
+  about 20 times slower than it is, and for the rest of the session splits were planned around it, giving the other
+  computer more layers than its card holds. `SWARMLLM_LOADS_TIMED=1` restores the old behaviour. (#698)
+- **A code question is no longer judged by the prose reply before it.** Sharing a model speeds code up about twice as much
+  as prose. After one prose reply every code question was still planned at prose's gain, so it often went to one computer
+  whole, and the faster way was never tried. Code and prose that have not run yet are now planned from each other at the
+  ratio measured between them. In two sessions the first code question after a prose reply was then shared, at 47.6 and
+  50.1 tokens a second; the session before had handed it over whole, at 23.1. `SWARMLLM_OTHER_KINDS_YIELD=shared` restores the old rule. (part of #696)
+- **Replies start a little sooner.** For every question the whole header file of the model was read again just to find its
+  chat template: 36-60 ms for a 14B model on one laptop, before the first word. It is now read once and kept until the file
+  changes. `SWARMLLM_HEADER_CACHE=0` restores the old behaviour. (#700)
+
+Measured on that split (Qwen3.8 27B, this laptop's RTX 3070 and an RTX 3060 in Australia, 131 ms apart, the far computer
+still on v0.3.357, two runs a side): code 11.6 to 15.9 tokens a second, prose 7.6 to 9.1, copying a passage 14.8 to 25.2.
+
+**Together against alone, on this version** (Qwen2.5 14B, which is too big for the laptop's 8 GB card; the same six
+questions, two runs a side, alternating): the laptop alone wrote code at 14.5-17.2 tokens a second and prose at 13.2-16.6;
+shared with the computer in Australia, 131 ms away, 32.4-57.7 and 18.6-24.3. That is 2.7 times as fast for code and 1.5
+times for prose. The first word came after 0.6 s instead of 0.9. There the way of sharing was set by hand. Left to choose
+for itself, in two more sessions of nine questions, SwarmLLM shared the model or handed it over whole, and 15 of 18
+replies beat the laptop's best alone: code at 18.7-50.1, most prose at 21-27. The other three were prose at 12.0, 13.2 and
+14.4, among them the first reply of each session.
+
+**Models too large for one computer find the computers that can run them:**
+- **Two fast graphics cards are no longer passed over for slower processors nearby.** The planner looked further away
+  only if that was at least twice as fast: a 27B went to two nearby computers (392 ms a word by its own estimate) while a
+  split over two cards that was already answering cost 214 ms. A split with fewer layers on processors now wins at three
+  quarters of the nearby one's cost. `SWARMLLM_NEAR_VS_FAR=0` restores the old rule. (`384d8bf78`, #667)
+- **A computer with memory to spare is asked for the parts nobody else can run.** Its spare memory was counted as if it
+  had to run every part on its disk, so Gemma 4 26B was refused to everyone while one computer had room for 14 of its
+  layers. (`5c2cab125`, #668)
+- **A model somebody waits for is repaired from HuggingFace** unless a peer was measured sending at 50 Mbit/s or more, or
+  is on the same network: a 508 MB part took 13-17 minutes from home connections, 7 seconds from HuggingFace.
+  `SWARMLLM_REPAIR_ORIGIN_FIRST=0` restores peers first. (`391bcf30f`, #670)
+- **A computer with a graphics card takes on one popular model a day before anybody asks.** Gemma 4 26B was refused and
+  gpt-oss-20b ran at 2-3 tokens a second while the largest card's disk kept about 40 GB of models nobody had asked for in
+  days. The card now takes its share of one such model a day, into free space first, then the space of models worth less
+  to the swarm. An owner's own models, models in use and the last copy of a part stay. Not yet measured in the live
+  swarm. `SWARMLLM_OUTSIDE_RUNS=0` turns it off. (`2ed3295b8`, #669)
+- **A large split no longer reloads between two questions.** Llama 3.3 70B over four computers took 165, 19 and 65 s to
+  start three replies in eleven minutes, in part because one computer unloaded its part two minutes after each reply.
+  Over far computers parts now stay loaded for the usual five minutes. `SWARMLLM_OFF_SEGMENT_FAR=1` restores the early
+  unload. (`47a555fed`, #671)
+
+**Parts no longer go in circles.** A part your computer gave back to save space could be fetched again within the hour when
+two of its rules disagreed; it now waits, up to a day, whichever rules they were. A part nobody else holds, and the
+models you chose, never wait. Every computer now also says which parts it took and gave back and why
+(`/api/admin/peers`, `/api/admin/prune-history`), so the next case is found from any computer.
+`SWARMLLM_GAVE_BACK_HOLD=0` turns the wait off. (#682) Two rarer cases are closed too: a model's plan no longer changes, and
+fetches parts, on a single reading after half an hour of mixed ones (#688); and a part whose file on HuggingFace was
+replaced is asked of the computers holding it again after an hour, where only a restart did that (#687). In private mode a
+part that only computers outside your pool hold now comes from HuggingFace; before, nobody was asked for it (#691). A part you
+delete while it is still being fetched stays deleted.
+
+**A computer fetches a model's large side files only for the parts that read them.** Gemma, Llama 3.2 and the small Qwens
+reuse their word table to produce each next word, and a computer holding the last part without the first needs its own
+copy: 826 MB for Gemma 4 12B. A new computer fetched it twice at once beside two middle parts that never read it, 14
+seconds of its first minute. One that got the last part from another computer never fetched it and could not load that
+part at all. Copies nobody reads are removed after an hour. (`165888041`, #673)
+
+**A computer with a nearly full disk stops fetching parts it gave back an hour ago.** One laptop fetched 30 parts of a
+35B and gave 20 back within 25 hours, about 15 GB, all of it from other people's home connections. A give-back the disk
+forced is now remembered for a day, across restarts. An owner who frees up space waits up to a day for the node to use
+it. Within that day, making room for one part never costs much more than the part itself. `SWARMLLM_ROOM_LOST_HOLD=0`
+turns the memory off. (`9151918f5`, #666, #697)
+
+**A backup copy of a model in the models folder is no longer counted as shared.** A folder named `<model>.FULLBACKUP`,
+`.old` or `… copy` was already ignored, but its parts were still counted: the computer believed it shared enough to use the
+swarm while every other computer saw nothing and refused its requests. Its owner is now told what the folder is, how to use
+it and how to free the space. (#679)
+
+**A question for a model of the swarm no longer goes to a cloud provider because their names look alike.** This concerned
+you only if you had saved a provider's key (Groq, Mistral, DeepSeek, NVIDIA or Moonshot). On `/v1/responses`, the API Codex
+uses, a question for the Gemma on your own computer was sent to Groq; elsewhere it could happen while part of a model was
+out of reach, for example just after a restart. The provider did not know the model, so the answer was an error. Now only
+your own `groq:` prefix, or the provider's own list of models, sends a question there. Private mode and "keep on this
+computer" were not affected. (`7017024cc`, #675)
+
+**Requests to current Claude models are passed on exactly as sent.** With an Anthropic API key, the newest models could
+answer with an error or lose part of the conversation: the node added a temperature nobody chose, dropped the signature on
+earlier thinking, and refused replies over 32,768 tokens. Tested with the full test suite, not yet against Anthropic's live
+service. (`5b0357711`, #664)
+
+**Cloud models are asked the way their provider expects.** With an OpenAI key, a reply limit set by a current OpenAI library
+was renamed to a field its reasoning models refuse, and Compare gave them a creativity setting nobody chose, which they
+refuse too. Now a provider gets only what you set, under the name it reads. Compare and Claude Code can also use a model
+known only from its provider's own list, which was "not available" before; Codex-style requests no longer send the
+provider our `openai:` prefix; replies over 32,768 tokens are the provider's to allow. Checked on the wire against an echo
+service, not yet with a live OpenAI key. (`9234fedc7`, #665)
+
+**Codex-style requests work with NVIDIA and Cerebras keys.** Neither offers the newer API Codex uses, so every request
+failed as "not found". They are now asked through the older one they do offer. (`7017024cc`, #676)
+
+**The dashboard no longer calls a correct clock fast.** The node read the time off GitHub's release list, which GitHub can
+answer from a cache under an old date, so a correct clock was called up to 176 seconds fast. It now reads an answer
+GitHub never caches. (`f1695ad51`, #674)
+
+**A pause in sharing model parts is logged as long as it really was.** One of a few minutes read as 68. (`c1d714282`, #642)
+
 ## [0.3.357-alpha] — 2026-12-22
 
 **Split replies no longer wait behind model parts a computer is uploading.** A computer that runs part of a split
