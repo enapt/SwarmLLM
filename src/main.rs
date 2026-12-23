@@ -309,6 +309,13 @@ enum Commands {
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         batched_prefill_forward: bool,
     },
+    /// [Internal] Read one picture on the graphics card (started by the daemon)
+    #[command(hide = true)]
+    PictureReader {
+        /// The model's image reader (`mmproj.gguf`)
+        #[arg(long)]
+        reader: PathBuf,
+    },
     /// Group your own devices so they serve each other privately
     Pool {
         #[command(subcommand)]
@@ -353,6 +360,11 @@ enum Commands {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+
+    // Before anything is logged: its output is read by the daemon.
+    if let Some(Commands::PictureReader { reader }) = &cli.command {
+        return Ok(swarmllm::inference::vision_card::run_the_reader(reader)?);
+    }
 
     // SEC: Load .env into process environment BEFORE the Tokio runtime spawns
     // worker threads. `std::env::set_var` is unsound in a multi-threaded
@@ -611,6 +623,7 @@ async fn async_main(mut cli: Cli) -> anyhow::Result<()> {
             .await;
             Ok(())
         }
+        Commands::PictureReader { .. } => Ok(()), // answered in `main`
         Commands::Pool { action } => {
             let port = resolve_client_port(cli.port);
             let access = cli::client_access(cli.data_dir.as_deref(), port).await;

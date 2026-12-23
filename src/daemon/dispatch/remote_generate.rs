@@ -1392,8 +1392,24 @@ mod pictures_handed_over {
         assert!(refused(vec![sent(2)], Some(8)), "a turn that is not there");
         assert!(refused(vec![sent(0); MOST_PICTURES_TAKEN + 1], Some(8)));
         assert!(refused(vec![sent(0)], None), "rows nobody here can check");
+    }
 
-        // By its header alone: a few bytes that unpack to 8 MB, three times over.
+    /// **What a hand-off's pictures unpack to is held before one is unpacked**
+    /// (security review, 2026-12-24), by their headers alone: a few bytes here are
+    /// 8 MB each.
+    #[test]
+    fn what_pictures_unpack_to_is_held_before_one_is_unpacked() {
+        use base64::Engine;
+        let conversation = || {
+            vec![crate::types::ChatMessage {
+                role: crate::types::Role::User,
+                content: "<__media__> What is this?".into(),
+                images: vec![],
+                tool: Default::default(),
+            }]
+        };
+        let refused =
+            |pictures, width| put_the_pictures_back(&mut conversation(), pictures, width).is_err();
         let blank = zstd::encode_all(std::io::Cursor::new(vec![0u8; 1024 * 4096 * 2]), 3).unwrap();
         let large = |count: u32| crate::types::PictureRows {
             turn: 0,

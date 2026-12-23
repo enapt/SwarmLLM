@@ -386,6 +386,51 @@ pub async fn expect_prompt(
     })))
 }
 
+/// A picture in a question that is still being written, as the question will
+/// carry it.
+#[derive(Deserialize)]
+pub struct AttachedPicture {
+    image_url: String,
+}
+
+/// POST /api/admin/models/:model_id/expect-picture — The owner attached a
+/// picture to a question for this model (#743): read it while they write.
+///
+/// A processor takes 15 s for Gemma 3's reader, and the question waited for all
+/// of it. Only where this computer holds the model's image reader
+/// (`SharedState::read_a_picture_ahead`); no other computer is told or sent
+/// anything. The question finds the rows kept, or joins the read.
+pub async fn expect_picture(
+    State(state): State<AppState>,
+    Path(model_id): Path<String>,
+    JsonBody(attached): JsonBody<AttachedPicture>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    validate_model_id(&model_id)?;
+    let resolved = crate::api::openai::resolve_model_for_inference(
+        &state,
+        &model_id,
+        crate::types::KeepAsked::Unasked,
+    )
+    .await;
+    let mid = crate::types::ModelId(resolved.clone());
+    let shared = state.shared_state.clone();
+    // Decoding a photo is no work for a thread other requests wait on.
+    let reading = tokio::task::spawn_blocking(move || {
+        if !shared.reads_pictures_itself(&mid) {
+            return Ok(false);
+        }
+        let picture = crate::api::openai::decode_image_url(&attached.image_url)?;
+        Ok(shared.read_a_picture_ahead(&mid, picture))
+    })
+    .await
+    .map_err(|e| ApiError(crate::error::SwarmError::Internal(format!("picture: {e}"))))?
+    .map_err(ApiError)?;
+    Ok(Json(serde_json::json!({
+        "status": if reading { "reading" } else { "not_here" },
+        "model_id": resolved,
+    })))
+}
+
 /// The decision behind [`load_model`], on the node's state alone so it can be
 /// tested without a server: start the owner's load where a question would run
 /// the model whole here, and say what was done.

@@ -553,6 +553,32 @@ impl VisionTransformerBlock {
         )
     }
 
+    /// The same attention through candle's own ops, some of the patches asking
+    /// at a time: Gemma 3's whole score matrix is 512 MB as f16, made again for
+    /// the softmax, on a card that holds the model beside it. The scale goes in
+    /// before the product (f16 ends at 65,504) and the softmax is taken in f32,
+    /// since a sum of 4,096 small f16 values stops growing.
+    fn attend_in_slices(&self, q: &Tensor, k: &Tensor, v: &Tensor) -> candle_core::Result<Tensor> {
+        const PATCHES_ASKING: usize = 256;
+        let q = (q * (1.0 / (self.head_dim as f64).sqrt()))?;
+        let k = k.transpose(2, 3)?.contiguous()?;
+        let patches = q.dim(2)?;
+        let slices = (0..patches)
+            .step_by(PATCHES_ASKING)
+            .map(|at| {
+                let asking = q.narrow(2, at, PATCHES_ASKING.min(patches - at))?;
+                let scores = asking
+                    .contiguous()?
+                    .matmul(&k)?
+                    .to_dtype(candle_core::DType::F32)?;
+                candle_nn::ops::softmax_last_dim(&scores)?
+                    .to_dtype(v.dtype())?
+                    .matmul(v)
+            })
+            .collect::<candle_core::Result<Vec<_>>>()?;
+        Tensor::cat(&slices, 2)
+    }
+
     /// The block through candle's own ops.
     fn forward_composed(&self, x: &Tensor) -> Result<Tensor, SwarmError> {
         let map_err = |msg: &'static str| {
@@ -603,16 +629,9 @@ impl VisionTransformerBlock {
             .map_err(map_err("vit_attn_tiled"))?;
         let attn_output = match tiled {
             Some(out) => out,
-            None => {
-                let scale = (self.head_dim as f64).sqrt();
-                let attn_weights = q
-                    .matmul(&k.t().map_err(map_err("vit_k_t"))?)
-                    .map_err(map_err("vit_attn_matmul"))?;
-                let attn_weights = (attn_weights / scale).map_err(map_err("vit_attn_scale"))?;
-                let attn_weights = candle_nn::ops::softmax_last_dim(&attn_weights)
-                    .map_err(map_err("vit_softmax"))?;
-                attn_weights.matmul(&v).map_err(map_err("vit_attn_v"))?
-            }
+            None => self
+                .attend_in_slices(&q, &k, &v)
+                .map_err(map_err("vit_attn_slices"))?,
         };
 
         // Reshape back: (B, num_heads, S, head_dim) → (B, S, hidden_dim)
@@ -916,7 +935,13 @@ impl VisionModule {
         let pixel_values = preprocess_images(images, &self.preprocess, &self.device)?;
 
         // (B, 3, H, W) → (B, num_patches, vision_hidden)
-        let vision_features = self.encoder.forward(&pixel_values, moved)?;
+        let vision_features = pixel_values
+            .to_dtype(self.encoder.patch_embed.proj_weight.dtype())
+            .map_err(|e| SwarmError::Inference(format!("Image tensor dtype: {e}")))
+            .and_then(|pixels| self.encoder.forward(&pixels, moved))?
+            .to_device(&Device::Cpu)
+            .and_then(|rows| rows.to_dtype(candle_core::DType::F32))
+            .map_err(|e| SwarmError::Inference(format!("Vision rows: {e}")))?;
 
         // (B, num_patches, vision_hidden) → (B, num_tokens, llm_hidden)
         let projected = match &self.projection {
@@ -1350,7 +1375,7 @@ pub fn load_from_mmproj_gguf(
     path: &std::path::Path,
     device: &Device,
 ) -> Result<VisionModule, SwarmError> {
-    use candle_core::DType;
+    use candle_core::{quantized::GgmlDType, DType};
 
     // Buffered: the header walk is thousands of tiny reads and each one is a
     // syscall on a bare `File` (see `split::read_gguf_header`). The reader is
@@ -1487,14 +1512,43 @@ pub fn load_from_mmproj_gguf(
     );
 
     // Use a macro to avoid closure borrow issues with &mut file
-    macro_rules! load {
-        ($name:expr) => {{
-            let qt = ct
-                .tensor(&mut file, $name, device)
-                .map_err(|e| SwarmError::Inference(format!("{}: {e}", $name)))?;
-            qt.dequantize(device)
+    macro_rules! load_onto {
+        ($name:expr, $device:expr, $dtype:expr) => {{
+            ct.tensor(&mut file, $name, &Device::Cpu)
+                .and_then(|held| match (held.dtype(), $dtype) {
+                    // As the file holds it, in one copy.
+                    (GgmlDType::F16, DType::F16) => Tensor::from_raw_buffer(
+                        &held.data()?,
+                        DType::F16,
+                        held.shape().dims(),
+                        $device,
+                    ),
+                    _ => held
+                        .dequantize(&Device::Cpu)?
+                        .to_dtype($dtype)?
+                        .to_device($device),
+                })
                 .map_err(|e| SwarmError::Inference(format!("{}: {e}", $name)))?
         }};
+    }
+    // The encoder: on a card as the file holds it (f16), half the memory of the
+    // processor's f32 and what its products are fast in.
+    let dtype = if device.is_cpu() {
+        DType::F32
+    } else {
+        DType::F16
+    };
+    macro_rules! load {
+        ($name:expr) => {
+            load_onto!($name, device, dtype)
+        };
+    }
+    // What follows the encoder is one small product over the finished rows, and
+    // is done on the processor wherever the encoder runs.
+    macro_rules! load_here {
+        ($name:expr) => {
+            load_onto!($name, &Device::Cpu, DType::F32)
+        };
     }
     macro_rules! load_opt {
         ($name:expr) => {{
@@ -1547,7 +1601,7 @@ pub fn load_from_mmproj_gguf(
             .map_err(|e| SwarmError::Inference(format!("patch_embd reshape: {e}")))?
     };
     let patch_proj_bias = load_opt!("v.patch_embd.bias")
-        .unwrap_or_else(|| Tensor::zeros(&[hidden_size], DType::F32, device).unwrap());
+        .unwrap_or_else(|| Tensor::zeros(&[hidden_size], dtype, device).unwrap());
     // CLIP prepends a class token; SigLIP (Gemma 3's encoder) has none.
     let cls_token = match load_opt!("v.class_embd") {
         Some(t) => Some(
@@ -1697,10 +1751,15 @@ pub fn load_from_mmproj_gguf(
     let projection = match kind {
         // ── LLaVA: 2-layer MLP, mm.0 → GELU → mm.2 ──
         ProjectorKind::Llava => {
-            let mm0_w = load!("mm.0.weight");
-            let mm0_b = load_opt!("mm.0.bias");
-            let mm2_w = load!("mm.2.weight");
-            let mm2_b = load_opt!("mm.2.bias");
+            let mut bias = |name: &str| -> Result<Option<Tensor>, SwarmError> {
+                Ok(match ct.tensor_infos.contains_key(name) {
+                    true => Some(load_here!(name)),
+                    false => None,
+                })
+            };
+            let (mm0_b, mm2_b) = (bias("mm.0.bias")?, bias("mm.2.bias")?);
+            let mm0_w = load_here!("mm.0.weight");
+            let mm2_w = load_here!("mm.2.weight");
             let proj1 = Linear::new(mm0_w, mm0_b);
             let proj2 = Linear::new(mm2_w, mm2_b);
             Projector::Llava(MultimodalProjection::new(proj1, proj2, llm_hidden_dim))
@@ -1719,8 +1778,8 @@ pub fn load_from_mmproj_gguf(
                 )));
             }
             Projector::Gemma3(Gemma3Projection::new(
-                load!("mm.soft_emb_norm.weight"),
-                load!("mm.input_projection.weight"),
+                load_here!("mm.soft_emb_norm.weight"),
+                load_here!("mm.input_projection.weight"),
                 pool,
                 ln_eps,
             ))
@@ -2641,6 +2700,42 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(rows.dims(), &[4, 6]);
         assert_eq!(told.into_inner(), [(1, 3), (2, 3), (3, 3)], "every layer");
+    }
+
+    /// The encoder on a card, in f16 and a slice of the patches at a time, gives
+    /// the processor's rows, and its rows come back on the processor in f32.
+    ///
+    /// ⚠ Gated, so no default build compiles it — run
+    /// `cargo test --features candle-cuda --lib a_picture_read_on_a_card -- --nocapture`
+    /// and look for the SKIPPED line before believing a pass.
+    #[cfg(feature = "candle-cuda")]
+    #[test]
+    fn a_picture_read_on_a_card_is_the_picture_the_processor_reads() {
+        let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+        let card = match Device::new_cuda(0) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("SKIPPED a picture read on a card: no CUDA device ({e})");
+                return;
+            }
+        };
+        let file = tiny_llava_mmproj(&[], true);
+        let picture = ImageData {
+            rgb_bytes: (0..3 * 12 * 6).map(|i| (i * 7 % 256) as u8).collect(),
+            width: 12,
+            height: 6,
+            rows: None,
+        };
+        let read_on = |device: &Device| {
+            load_from_mmproj_gguf(file.path(), device)
+                .and_then(|reader| reader.encode_images(std::slice::from_ref(&picture), &|_, _| {}))
+                .unwrap()
+        };
+        let (there, here) = (read_on(&card), read_on(&Device::Cpu));
+        assert!(there.device().is_cpu() && there.dtype() == here.dtype());
+        let most = |t: &Tensor| -> f32 { t.abs().unwrap().max_all().unwrap().to_scalar().unwrap() };
+        let (apart, size) = (most(&(&there - &here).unwrap()), most(&here));
+        assert!(apart < size * 0.01, "{apart} of {size}");
     }
 
     /// Pictures read one at a time and put together are the rows of all read at

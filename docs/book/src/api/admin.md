@@ -248,6 +248,14 @@ Response (`status` is `waking` or `nothing_to_wake`):
 { "status": "waking", "model_id": "..." }
 ```
 
+### POST /api/admin/models/{id}/expect-picture
+Read a picture while the question about it is still being written. Body: `{"image_url": "data:image/jpeg;base64,..."}`, the same data URI the question will carry. If this computer holds the part of the model that reads pictures, it starts at once and keeps what it read for half an hour; a question that comes earlier waits for the rest of that read instead of starting its own. The picture is sent to no other computer. Bearer auth required.
+
+Response (`status` is `reading` or `not_here`):
+```json
+{ "status": "reading", "model_id": "..." }
+```
+
 ### GET /api/admin/shard-storage
 Per-model storage breakdown, disk and VRAM usage.
 

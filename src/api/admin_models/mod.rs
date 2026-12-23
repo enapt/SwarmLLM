@@ -9,11 +9,11 @@ mod shards;
 pub use adapters::{delete_adapter, list_adapters, register_adapter, RegisterAdapterRequest};
 pub use helpers::serialize_acquisition_to_json;
 pub use lifecycle::{
-    clear_model_encrypted_pipeline, delete_model, enable_model_privacy, expect_prompt,
-    get_model_auto_manage, get_model_encrypted_pipeline, get_model_keep_on_this_computer,
-    let_model_use_decide, load_model, set_model_auto_manage, set_model_encrypted_pipeline,
-    set_model_keep_on_this_computer, unload_model, EncryptedPipelineUpdate,
-    KeepOnThisComputerUpdate, ModelAutoManageUpdate,
+    clear_model_encrypted_pipeline, delete_model, enable_model_privacy, expect_picture,
+    expect_prompt, get_model_auto_manage, get_model_encrypted_pipeline,
+    get_model_keep_on_this_computer, let_model_use_decide, load_model, set_model_auto_manage,
+    set_model_encrypted_pipeline, set_model_keep_on_this_computer, unload_model,
+    EncryptedPipelineUpdate, KeepOnThisComputerUpdate, ModelAutoManageUpdate,
 };
 pub(crate) use listing::preview_route;
 pub use listing::{

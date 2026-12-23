@@ -2642,11 +2642,11 @@ const WORKER_EXIT_POLL: std::time::Duration = std::time::Duration::from_millis(2
 /// How long a stopped card worker's memory is waited for after its process
 /// is gone ([`ModelProcessPool::await_card_memory_back`], #3 (j13)). Ollama's
 /// `waitForRecovery`, 5 s ("typical convergence is 0.5-1.5s").
-const CARD_MEMORY_BACK_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const CARD_MEMORY_BACK_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How often the card is read while that memory is waited for — Ollama's
 /// 250 ms. One `nvidia-smi` reading took 56 ms on the WSL2 laptop.
-const CARD_MEMORY_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+pub(crate) const CARD_MEMORY_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Two readings this close are the same reading: the card's free memory
 /// moves by a few MB with other programs (the desktop, a browser).
@@ -2686,7 +2686,10 @@ enum CardMemoryBack {
 /// Best effort: if the job cannot be made or joined (a host job that forbids
 /// it), the worker runs as before and the failure is logged once per worker.
 #[cfg(windows)]
-fn end_with_this_daemon(child: &tokio::process::Child) {
+pub(crate) fn end_with_this_daemon(
+    process: Option<std::os::windows::io::RawHandle>,
+    pid: Option<u32>,
+) {
     use std::sync::OnceLock;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
@@ -2736,15 +2739,15 @@ fn end_with_this_daemon(child: &tokio::process::Child) {
         }
         Some(Job(handle))
     });
-    let (Some(job), Some(process)) = (job, child.raw_handle()) else {
+    let (Some(job), Some(process)) = (job, process) else {
         return;
     };
-    // SAFETY: the job handle lives for the whole process, and `child` owns the
-    // process handle for the duration of this call.
+    // SAFETY: the job handle lives for the whole process, and the caller's
+    // `Child` owns the process handle for the duration of this call.
     if unsafe { AssignProcessToJobObject(job.0, process as HANDLE) } == 0 {
         tracing::warn!(
             error = %std::io::Error::last_os_error(),
-            pid = child.id(),
+            pid,
             "A model worker could not be tied to this node — if the node stops abruptly, \
              it may hold the node's port until it finishes its work"
         );
@@ -10429,6 +10432,26 @@ impl ModelProcessPool {
         );
     }
 
+    /// Keep every load off the card while a picture is read there (#742): a
+    /// model placed beside the reader would take the reader's memory for
+    /// another program's and leave layers on the processor for as long as it
+    /// stays loaded. `None` where a load is still under way at `until`. Blocks:
+    /// never on a runtime thread outside `block_in_place`.
+    pub(crate) fn keep_loads_off(
+        &self,
+        until: std::time::Instant,
+    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        loop {
+            if let Ok(guard) = self.spawn_lock.try_lock() {
+                return Some(guard);
+            }
+            if std::time::Instant::now() >= until {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
     /// [`Self::charge_what_its_guessers_hold`] for every live worker, so the
     /// ledger follows a report without waiting for the worker's next growth —
     /// the figures the dashboard and a reclaim read. Run from the idle tick,
@@ -15401,7 +15424,7 @@ impl ModelProcessPool {
             }
         }
         #[cfg(windows)]
-        end_with_this_daemon(&child);
+        end_with_this_daemon(child.raw_handle(), child.id());
 
         // Wait for the worker to connect — or for it to die trying.
         //

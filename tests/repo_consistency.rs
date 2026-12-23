@@ -9652,6 +9652,8 @@ const KEEP_UNASKED_IS_THE_ANSWER: &[(&str, &str)] = &[
     ("src/api/providers.rs", "is_a_model_of_the_swarm"),
     ("src/api/admin_models/lifecycle.rs", "load_model"),
     ("src/api/admin_models/lifecycle.rs", "expect_prompt"),
+    // The picture is read by this computer's own reader or not at all (#743).
+    ("src/api/admin_models/lifecycle.rs", "expect_picture"),
     // Whether a computer that reads pictures is in reach at all, asked for the
     // model list and before a reader is fetched; the request that sends one is
     // held to its own instruction (`request_scope`, 2026-12-23).

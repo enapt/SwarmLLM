@@ -18,6 +18,7 @@ use dashmap::DashMap;
 
 use super::SharedState;
 use crate::error::SwarmError;
+use crate::inference::process_pool::{CARD_MEMORY_BACK_WITHIN, CARD_MEMORY_POLL};
 use crate::inference::vision::{self, VisionModule};
 use crate::types::{ImageData, ModelId};
 
@@ -43,6 +44,16 @@ impl PictureKey {
     }
 }
 
+/// What a read takes on a card beside the reader's own weights: the driver's context and one slice of attention
+/// (`VisionTransformerBlock::attend_in_slices`), 559 MB for Gemma 3's, with some left for what is loaded there.
+const BESIDE_THE_READER_ON_A_CARD_MB: u64 = 768;
+
+/// How long a picture waits for a model that is loading before the processor reads it.
+const MOST_A_LOAD_IS_WAITED_FOR: Duration = Duration::from_secs(10);
+
+/// A card that failed a read is not asked again for this long.
+const CARD_LEFT_ALONE_FOR: Duration = Duration::from_secs(10 * 60);
+
 struct KeptRows {
     model_id: ModelId,
     payload: Arc<Vec<u8>>,
@@ -61,6 +72,12 @@ pub(crate) enum ReadBy {
     Another,
 }
 
+/// Pictures read before their question at one time: what the chat takes in one message.
+const MOST_READ_AHEAD: usize = 4;
+
+/// How far a picture's read has come, in layers done of all: `(0, 0)` while it waits its turn, closed when it ended.
+pub(crate) type HowFar = tokio::sync::watch::Receiver<(u32, u32)>;
+
 struct HeldReader {
     module: Arc<VisionModule>,
     used: Instant,
@@ -75,6 +92,12 @@ pub struct Pictures {
     /// Held while another computer's picture is read: one at a time.
     for_another: tokio::sync::Mutex<()>,
     rows: Mutex<HashMap<PictureKey, KeptRows>>,
+    /// Held while a picture is read on the card; when a read there last failed.
+    card: Mutex<Option<Instant>>,
+    /// Pictures whose read began when they were attached (#743), until their rows are kept.
+    ahead: Mutex<HashMap<PictureKey, HowFar>>,
+    /// Held while one of them is read: each takes every core.
+    one_ahead: Mutex<()>,
 }
 
 impl Pictures {
@@ -120,6 +143,19 @@ impl Pictures {
             rows.remove(&oldest);
         }
         payload
+    }
+
+    /// Hold up every read ahead, as one at work does.
+    #[cfg(test)]
+    pub(crate) fn a_turn_ahead(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.one_ahead.lock().unwrap()
+    }
+
+    /// The read of this picture that began before its question, if one is under way. Asked BEFORE
+    /// [`Self::rows_of`]: a read that has ended has kept its rows.
+    pub(crate) fn being_read_ahead(&self, key: &PictureKey) -> Option<HowFar> {
+        let ahead = self.ahead.lock().unwrap_or_else(|e| e.into_inner());
+        ahead.get(key).cloned()
     }
 
     /// Does this computer have `model_id`'s reader in memory?
@@ -178,11 +214,133 @@ impl SharedState {
         picture: &ImageData,
         moved: vision::LayersRead<'_>,
     ) -> Result<(u32, u32, Vec<u8>), SwarmError> {
+        if let Some(read) = self.read_on_the_card(model_id, picture, moved) {
+            return Ok(read);
+        }
         let reader = self.picture_reader(model_id)?;
         let rows = reader.encode_images(std::slice::from_ref(picture), moved)?;
         // The idle time counts from the end of the read, which may outlast it.
         self.pictures.reader(model_id);
         vision::rows_for_the_wire(&rows)
+    }
+
+    /// Read a picture its owner attached while they still write the question (#743), and keep its rows for it. True
+    /// where they are kept, on their way or now begun. Only with this computer's own reader: a picture goes to another
+    /// computer with its question, never before it.
+    pub(crate) fn read_a_picture_ahead(
+        self: &Arc<Self>,
+        model_id: &ModelId,
+        picture: ImageData,
+    ) -> bool {
+        if !self.reads_pictures_itself(model_id) {
+            return false;
+        }
+        let key = PictureKey::of(model_id, &picture);
+        let tell = {
+            let mut ahead = self
+                .pictures
+                .ahead
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if ahead.contains_key(&key) || self.pictures.rows_of(&key, Instant::now()).is_some() {
+                return true;
+            }
+            if ahead.len() >= MOST_READ_AHEAD {
+                return false;
+            }
+            let (tell, how_far) = tokio::sync::watch::channel((0, 0));
+            ahead.insert(key, how_far);
+            tell
+        };
+        let (shared, model_id) = (self.clone(), model_id.clone());
+        tokio::task::spawn_blocking(move || {
+            // Off the list however it ends, and before `tell` closes: whoever waited then looks for the rows.
+            let ended = ReadAheadEnds(shared, key);
+            let shared = &ended.0;
+            let _turn = shared
+                .pictures
+                .one_ahead
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let started = Instant::now();
+            let moved = |done, total| {
+                tell.send_replace((done, total));
+            };
+            match shared.read_a_picture(&model_id, &picture, &moved) {
+                Ok((rows, hidden, zstd)) => {
+                    let payload = vision::wire_payload(rows, hidden, &zstd);
+                    let read_by = ReadBy::ThisComputer;
+                    shared
+                        .pictures
+                        .keep_rows(key, &model_id, payload, read_by, Instant::now());
+                    let took_ms = started.elapsed().as_millis() as u64;
+                    tracing::info!(model = %model_id, took_ms, "Picture read before its question");
+                }
+                Err(e) => {
+                    tracing::warn!(model = %model_id, error = %e, "Could not read a picture ahead")
+                }
+            }
+        });
+        true
+    }
+
+    /// The picture read on this computer's card (`inference::vision_card`), or `None`: no card its models go to, no
+    /// room on it now beside what it holds, or a read there that failed — the processor reads it then.
+    fn read_on_the_card(
+        &self,
+        model_id: &ModelId,
+        picture: &ImageData,
+        moved: vision::LayersRead<'_>,
+    ) -> Option<(u32, u32, Vec<u8>)> {
+        let off = std::env::var("SWARMLLM_PICTURE_CARD").is_ok_and(|v| v == "0");
+        if off || !cfg!(feature = "candle-cuda") {
+            return None;
+        }
+        // One at a time: two would each count the same free memory.
+        let mut failed_at = self.pictures.card.lock().unwrap_or_else(|e| e.into_inner());
+        if failed_at.is_some_and(|at| at.elapsed() < CARD_LEFT_ALONE_FOR) {
+            return None;
+        }
+        let file = self.picture_reader_file(model_id);
+        let needs_mb =
+            std::fs::metadata(&file).ok()?.len() / (1024 * 1024) + BESIDE_THE_READER_ON_A_CARD_MB;
+        let has_room = || {
+            let free_mb = crate::model::auto_manage::vram::query_gpu_vram_free_mb()?;
+            let room_mb = crate::model::auto_manage::vram::node_card_room_mb(self, Some(free_mb))?;
+            let room_mb = room_mb.min(free_mb);
+            if room_mb < needs_mb {
+                tracing::debug!(model = %model_id, room_mb, needs_mb, "DIAG: no room on the card to read a picture");
+            }
+            (room_mb >= needs_mb).then_some(free_mb)
+        };
+        has_room()?;
+        // Asked again under it: a load that was under way has taken its memory by then.
+        let until = Instant::now() + MOST_A_LOAD_IS_WAITED_FOR;
+        let _no_load_meanwhile = self.model_process_pool.keep_loads_off(until)?;
+        let free_before_mb = has_room()?;
+        let started = Instant::now();
+        let read = crate::inference::vision_card::read(&file, picture, moved);
+        // An ended program's memory comes back a moment later, as a worker's does (`await_card_memory_back`), and the
+        // next load reads what is free: three quarters of it, by Ollama's rule.
+        let back_by = Instant::now() + CARD_MEMORY_BACK_WITHIN;
+        let still_out = |free_mb: u64| free_mb + needs_mb / 4 < free_before_mb;
+        while Instant::now() < back_by
+            && crate::model::auto_manage::vram::query_gpu_vram_free_mb().is_some_and(still_out)
+        {
+            std::thread::sleep(CARD_MEMORY_POLL);
+        }
+        match read {
+            Ok(read) => {
+                let took_ms = started.elapsed().as_millis() as u64;
+                tracing::info!(model = %model_id, took_ms, "Picture read on the graphics card");
+                Some(read)
+            }
+            Err(e) => {
+                tracing::warn!(model = %model_id, error = %e, "Reading the picture on the processor instead");
+                *failed_at = Some(Instant::now());
+                None
+            }
+        }
     }
 
     /// Is `model_id`'s image reader on this computer, in memory or on disk?
@@ -253,6 +411,20 @@ impl SharedState {
         let (_, available_mb) = crate::daemon::machine_memory::machine_memory_mb();
         // 0: not known on this system.
         available_mb == 0 || available_mb >= reader_mb + BESIDE_THE_READER_MB
+    }
+}
+
+struct ReadAheadEnds(Arc<SharedState>, PictureKey);
+
+impl Drop for ReadAheadEnds {
+    fn drop(&mut self) {
+        let mut ahead = self
+            .0
+            .pictures
+            .ahead
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ahead.remove(&self.1);
     }
 }
 
@@ -341,6 +513,21 @@ mod tests {
         state.pictures.forget(&model);
         assert!(!state.pictures.has_reader(&model));
         assert!(state.pictures.rows_of(&key, Instant::now()).is_none());
+    }
+
+    /// A picture on the card and a model's load never overlap: each would count the other's memory as another
+    /// program's.
+    #[tokio::test]
+    async fn no_model_loads_while_a_picture_is_on_the_card() {
+        let state = crate::daemon::state::pictures::tests::test_state();
+        let pool = &state.model_process_pool;
+        let on_the_card = pool.keep_loads_off(Instant::now()).expect("no load");
+        assert!(
+            pool.keep_loads_off(Instant::now()).is_none(),
+            "one at a time"
+        );
+        drop(on_the_card);
+        assert!(pool.keep_loads_off(Instant::now()).is_some());
     }
 
     /// **Rows another computer read end half an hour after they came**, however

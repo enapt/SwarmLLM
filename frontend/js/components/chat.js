@@ -62,9 +62,32 @@
         if (S.pendingImages.length >= 4) return;
         S.pendingImages.push({ data_url: dataUrl, name: file.name });
         renderImagePreviews();
+        readAhead(dataUrl);
       });
     };
     reader.readAsDataURL(file);
+  }
+
+  // The model the next question goes to, where this computer or the swarm runs
+  // it; never a cloud provider's.
+  function swarmModel() {
+    var session = S.currentSessionId && S.sessions[S.currentSessionId];
+    var model = (session && session.model) || S.currentModel;
+    var item = model && U.dropdownModel(model);
+    return item && (item.group === 'local' || item.group === 'swarm') ? model : null;
+  }
+
+  // Have this computer read the picture while its question is written (#743):
+  // a processor takes many seconds, and the question waited for all of them.
+  // Only here: it goes to no other computer before the question does.
+  function readAhead(dataUrl) {
+    var model = swarmModel();
+    if (!model) return;
+    App.authFetch(U.modelApiUrl(model, 'expect-picture'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ image_url: dataUrl })
+    }).catch(function() {});
   }
 
   function renderImagePreviews() {
@@ -547,11 +570,8 @@
     _promptExpectedAt: 0,
     loadAheadWhileTyping: function() {
       if (!S.inputEl || !S.inputEl.value.trim()) return;
-      var session = S.currentSessionId && S.sessions[S.currentSessionId];
-      var model = (session && session.model) || S.currentModel;
+      var model = swarmModel();
       if (!model) return;
-      var item = U.dropdownModel(model);
-      if (!item || (item.group !== 'local' && item.group !== 'swarm')) return;
       var now = Date.now();
       if (now - App.chat._promptExpectedAt >= 2500) {
         App.chat._promptExpectedAt = now;

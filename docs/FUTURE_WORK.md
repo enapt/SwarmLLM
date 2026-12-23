@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #742**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #745**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -3952,7 +3952,7 @@ Requested for gemma-4-26B-A4B. Order: ~~(1) Gemma 3 text~~, ~~(3) Gemma 4 dense 
 12B and 31B), ~~(3b) the 26B-A4B~~ and ~~(3c) the E2B/E4B~~ (closed 2026-10-16/17, § Closed;
 what (3c) left is #294-#296); ~~(2a) the `gemma3` projector and pictures at their place in the
 prompt~~ and ~~(2b) a picture's rows read both ways~~ (both closed 2026-10-19, § Closed);
-(4) `gemma4v`; (5) the `-assistant` drafters
+**(4) `gemma4v` — next: the most-run models between have pictures nobody can send** (header keys `clip.vision.*`, read since #744); (5) the `-assistant` drafters
 (`gemma4-assistant` in llama.cpp, an unknown family here). Experts carrying a gate/up scale are
 refused by name (`GgufTensorMeta::unbuilt_gemma4_part`; llama.cpp reads them, no file met so far
 has one). The 31B
@@ -4199,8 +4199,11 @@ copy shape recurs: promotion respawns the narrowest CHARGED range containing the
   up front; a far segment ending the model copies the hidden state up, down and up again (llama.cpp's order copies
   once); a worker IN USE still takes a wider range as a split and the daemon keeps charging the dropped range's base.
 - Seen 2026-12-23 (AU on v0.3.358, Gemma 4 26B `[6..30)`): 2 of 24 layers' experts on the card at load (5.5 GB free), still 2
-  over three later requests with 7.8 GB free. Not known why; the candidate is the "at least HALF its layers" line
-  (`moves_for_a_card_split`), which a range this size may just miss. A guessed round there costs 308 ms against 172 plain.
+  over three later requests with 7.8 GB free. A guessed round there costs 308 ms against 172 plain. Its header allows a bank
+  (`bank_shape`: Q4_K + Q5_1, 8 of 128 picked, 3.7 MB a slot, so 16 slots in each of 24 layers are 1.4 GB), so what is left is the
+  machine's side: by use asks the machine to keep EVERY routed expert (11.4 GB here), by layer only those of the layers it keeps.
+  Not confirmed: that computer's log is unseen. If so, the lever is a MIX: whole layers on the card until the rest's experts fit
+  the machine, a bank in each of the rest. And 9 of 24 layers miss the "at least HALF" line (`moves_for_a_card_split`).
 - Left: a far computer that two shapes use in turn reloads at each switch (2.4 s on the 7B); their union would serve
   both as views, but `view_of` refuses Gemma 4 E2B/E4B.
 - A/B `SWARMLLM_PROCESSOR_RUN_FIRST=0`, `SWARMLLM_REPLACEMENT_KEEPS_CARD=0`,
@@ -5980,7 +5983,7 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-23** (#701, #702, #696, #699, #704, #705, #706, #707, #708, #709, #710, #712, #713, #714, #715, #716, #717, #718, #719, #720, #721, #722, #723, #724, #725, #726, #727, #728, #729, #730, #731, #732, #733, #734, #735, #736, #738, #739, #740, #741)
+**Closed 2026-12-23** (#701, #702, #696, #699, #704, #705, #706, #707, #708, #709, #710, #712, #713, #714, #715, #716, #717, #718, #719, #720, #721, #722, #723, #724, #725, #726, #727, #728, #729, #730, #731, #732, #733, #734, #735, #736, #738, #739, #740, #741, #742, #743, #744)
 - #718 — A small model called a tool for "Hi!" (Llama 3.2 3B: 0 of 8 plain messages answered) and its calls came back as text or with
   arguments the tool refuses — FIXED 2026-12-23: told when not to call (`llama_tools_in_the_system_turn`, `format_tool_prompt`),
   calls read as the model writes them and typed by the schema (`tool_parse::typed_by`).
@@ -5988,6 +5991,13 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
   for this computer unless its owner sets `rate_limit_rpm`, 600 for others, and `retry-after` is the real wait.
 - #720 — A reply never said how much of its prompt was already in memory, so an agent showed a cache that never worked —
   FIXED 2026-12-24: `router::PromptCounts` from the worker, a peer's last frame or a split's resumed pass, to all three APIs.
+- #744 — Every Gemma 4 was offered as reading pictures, and its reader (~1 GB) fetched for nothing: its file names the reader's kind under
+  `clip.vision.projector_type`, we read only `clip.projector_type` and took it for LLaVA's — FIXED 2026-12-24 (`projector_type_named`,
+  `a_pin_counts` for pins older releases made). Reading them is #115 (4); files already fetched stay on their disks for it.
+- #743 — A question waited for its picture to be read from the start (15 s on a processor) — FIXED 2026-12-24: read when it is attached
+  (`read_a_picture_ahead`, `POST …/expect-picture`), on this computer only; the question joins a read under way.
+- #742 — A picture was read on the processor whatever card the computer had (15 s for Gemma 3's reader) — FIXED 2026-12-24: read on the
+  card by a program that ends with it (`inference::vision_card`), on the processor where the card has no room.
 - #741 — A reply about a picture came one word a round trip where the model is wholly on other computers (≤ 7.7 tok/s to Australia) —
   FIXED 2026-12-24: the computer that starts the model writes it, given the pictures' rows with the conversation (`DelegatedSplit::pictures`).
 - #740 — A model whose first part another computer holds was asked about a picture it was never shown: neither wire encoder wrote the

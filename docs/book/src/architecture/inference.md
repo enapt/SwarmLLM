@@ -237,6 +237,12 @@ Image → JPEG compress → VisionEncodeRequest (remote) or encode locally
 
 Key types: `VisionEncodeRequest`, `VisionEncodeResponse`, `LayerForward.vision_embeddings`.
 
+Where this computer holds the reader, the chat has it read a picture as soon as it is attached
+(`POST /api/admin/models/{id}/expect-picture`), and the question joins that read. The read runs on the
+graphics card where the card has room beside the models it holds (`swarmllm picture-reader`, a program that
+ends with the picture), else on the processor. What was read is kept for half an hour, for the
+conversation's next questions.
+
 What a picture meets is settled before the request is planned
 (`SharedState::picture_support`): a computer in reach reads it; or nobody holds the
 reader and this computer fetches it while the request waits; or it cannot, and the API

@@ -56,6 +56,7 @@ pub mod trace;
 #[cfg(feature = "candle-cuda")]
 pub(crate) mod tree_rank;
 pub mod vision;
+pub mod vision_card;
 pub(crate) mod vision_rows;
 pub mod worker_ipc;
 

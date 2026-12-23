@@ -3088,15 +3088,99 @@ mod tests {
             "fixture: it serves the plain request"
         );
         assert!(!state.local_executor_serves(&continued).await);
-        // Nor a conversation with a picture, which it renders as text alone (#741).
-        let mut pictured = plain.clone();
-        pictured.messages[0].images.push(crate::types::ImageData {
+    }
+
+    /// **A question joins the read its picture began when it was attached**
+    /// (#743): it neither starts a second one beside it nor answers without it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_question_joins_the_read_its_picture_began() {
+        use crate::daemon::state::pictures_read::PictureKey;
+        let state = make_test_state();
+        let mut request = make_test_request(&state);
+        request.model_id = ModelId("a-picture-read-ahead-q4".into());
+        let model = request.model_id.clone();
+        let picture = crate::types::ImageData {
+            rgb_bytes: (0..3 * 12 * 6).map(|i| i as u8).collect(),
+            width: 12,
+            height: 6,
+            rows: None,
+        };
+        assert!(
+            !state.read_a_picture_ahead(&model, picture.clone()),
+            "nothing here reads pictures for it"
+        );
+        let dir = state.model_dir(&model.0);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = crate::inference::vision::tests::tiny_llava_mmproj(&[], false);
+        std::fs::copy(file.path(), dir.join(crate::model::shard::MMPROJ_FILENAME)).unwrap();
+        state.read_a_picture(&model, &picture, &|_, _| {}).unwrap();
+
+        let (let_go, until) = std::sync::mpsc::channel::<()>();
+        let (tell, held) = std::sync::mpsc::channel();
+        std::thread::spawn({
+            let state = state.clone();
+            move || {
+                let _turn = state.pictures.a_turn_ahead();
+                tell.send(()).unwrap();
+                let _ = until.recv();
+            }
+        });
+        held.recv().unwrap();
+        assert!(state.read_a_picture_ahead(&model, picture.clone()));
+        assert!(
+            state.read_a_picture_ahead(&model, picture.clone()),
+            "one read"
+        );
+
+        let key = PictureKey::of(&model, &picture);
+        request.messages[0].images.push(picture);
+        let (tx, _rx) = mpsc::channel(8);
+        let plan = PipelineAssignment {
+            request_id: request.id,
+            segments: vec![],
+            standbys: vec![],
+            tp_groups: vec![],
+            supports_speculative: false,
+        };
+        let asker = PipelineExecutor::new(state.clone(), tx, request, plan);
+        let mut asked = tokio::spawn(async move { asker.precompute_vision_embeddings().await });
+        let soon = std::time::Duration::from_millis(400);
+        assert!(
+            tokio::time::timeout(soon, &mut asked).await.is_err(),
+            "it read the picture beside the read under way"
+        );
+        drop(let_go);
+        let rows = asked.await.unwrap().unwrap().expect("a picture's rows");
+        let kept = state.pictures.rows_of(&key, std::time::Instant::now());
+        assert_eq!(*kept.expect("kept by the read ahead"), rows);
+        assert!(state.pictures.being_read_ahead(&key).is_none());
+    }
+
+    /// The executor of a whole file renders a conversation as text alone: it is
+    /// never handed one with a picture, which it would describe unseen (#741).
+    #[tokio::test]
+    async fn a_model_run_from_a_whole_file_is_never_handed_a_picture() {
+        let state = make_test_state();
+        *state.loaded_model_info.write().await = Some(crate::daemon::state::LoadedModelInfo {
+            name: "test".into(),
+            size_bytes: 0,
+            eos_tokens: vec![],
+            chat_template: None,
+            bos_token: String::new(),
+            eos_token: String::new(),
+        });
+        state
+            .model_loaded
+            .store(true, std::sync::atomic::Ordering::Release);
+        let mut request = make_test_request(&state);
+        assert!(state.local_executor_serves(&request).await, "fixture");
+        request.messages[0].images.push(crate::types::ImageData {
             rgb_bytes: vec![0; 3],
             width: 1,
             height: 1,
             rows: None,
         });
-        assert!(!state.local_executor_serves(&pictured).await);
+        assert!(!state.local_executor_serves(&request).await);
     }
 
     /// Every attempt records the peers it ran segments on — as planned and as

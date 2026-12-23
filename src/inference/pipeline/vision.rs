@@ -176,6 +176,8 @@ impl PipelineExecutor {
                 continue;
             }
             let key = PictureKey::of(model_id, picture);
+            self.wait_for_a_read_ahead(&key, nth, pictures.len())
+                .await?;
             if let Some(kept) = state.pictures.rows_of(&key, Instant::now()) {
                 payloads.push(kept);
                 continue;
@@ -294,6 +296,40 @@ impl PipelineExecutor {
             .active_traces
             .get(&self.request.id)
             .map(|t| Arc::clone(t.value()))
+    }
+
+    /// Wait out this picture's read where it began when the picture was attached
+    /// (`SharedState::read_a_picture_ahead`, #743), shown as this request's own:
+    /// a second one beside it would take the same cores and start from nothing.
+    async fn wait_for_a_read_ahead(
+        &self,
+        key: &PictureKey,
+        nth: usize,
+        of: usize,
+    ) -> Result<(), SwarmError> {
+        let Some(mut how_far) = self.shared_state.pictures.being_read_ahead(key) else {
+            return Ok(());
+        };
+        let trace = self.trace();
+        let read = async {
+            loop {
+                let (done, total) = *how_far.borrow_and_update();
+                if let (Some(trace), 1..) = (&trace, total) {
+                    let (nth, of) = (nth as u32, of as u32);
+                    trace.set_progress(PICTURE_PHASE, nth * total + done, of * total);
+                }
+                // Closed: the read has ended, one way or the other.
+                if how_far.changed().await.is_err() {
+                    return Ok(());
+                }
+            }
+        };
+        let cancel = self.request.cancel.as_ref();
+        let waited = crate::inference::cancel::unless_cancelled(read, cancel).await;
+        if let Some(trace) = &trace {
+            trace.clear_progress_in(PICTURE_PHASE);
+        }
+        waited
     }
 
     /// Read picture `nth` of the request's `of` with this computer's own reader.

@@ -410,6 +410,11 @@ pub fn build_router(state: AppState) -> Router {
             "/api/admin/models/{id}/expect-prompt",
             post(admin::expect_prompt),
         )
+        // Read a picture while its question is written (#743)
+        .route(
+            "/api/admin/models/{id}/expect-picture",
+            post(admin::expect_picture),
+        )
         // LoRA adapters
         .route(
             "/api/admin/adapters",

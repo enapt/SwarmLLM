@@ -12054,6 +12054,44 @@ another dtype and the exact-erf GELU (which no file names) go through candle's o
 `SWARMLLM_PICTURE_READ=composed`. What is left is the products: 101 G multiply-adds a block, 2.7 T a picture, about 60% of what these cores
 can do at AVX2. The next lever is fewer or narrower products, not another pass.
 
+## A picture is read on the card by a program that ends with it (2026-12-24, FUTURE_WORK #742)
+
+The reader ran on the processor on every computer: 14 s for Gemma 3's on eight cores, whatever card stood beside them. **Prior art**:
+llama.cpp's `mtmd` puts the encoder on the card by default (`mmproj_use_gpu`) and keeps it there for as long as the server lives.
+Ours is `swarmllm picture-reader` (`inference::vision_card`): the daemon starts it for one picture, hands it the pixels, and takes
+the rows. **The daemon never opens the card itself**: a driver's error there would end every request, and what a program holds on
+a card is given back for certain only when it ends. A follow-up needs no reader (the rows are kept, #730).
+
+- **One road**: `SharedState::read_a_picture`, so a picture another computer sent is read on the card too. The card is used where this
+  computer's models go to one (`models_go_to_the_card`) and `node_card_room_mb` leaves the file's size and
+  `BESIDE_THE_READER_ON_A_CARD_MB` free; one picture at a time.
+- **Any failure is the processor's turn**: no room, no start, an error, 45 s without an end. The card is then left alone for 10 minutes.
+- The encoder runs in f16 there (`load_from_mmproj_gguf`), attention 256 patches at a time (`attend_in_slices`: the whole score matrix is
+  512 MB, twice), the scale before the product and the softmax in f32. What follows the encoder is done on the processor in f32.
+- It is killed and WAITED for on every way out (`Ends`), then its memory is (`CARD_MEMORY_BACK_WITHIN`, as a stopped worker's): the next
+  model's placement reads what is free. On Windows it ends with the daemon (`end_with_this_daemon`, #153): it inherits the node's sockets.
+- **No model is loaded while it runs** (`ModelProcessPool::keep_loads_off`, the lock every load holds): attaching a picture and typing
+  starts both at once, and a model placed beside the reader kept layers on the processor for as long as it stayed loaded. A load already
+  under way is waited for 10 s, then the processor reads the picture.
+
+Measured 2026-12-23 (RTX 3070 Laptop, Gemma 3's reader, 811 MB in f16, 448×336): 2.1-2.3 s from start to rows, 0.86 of them the program's
+start and the load, 0.84 the 27 layers; the processor 13.2-14.3 s. 1,370 MB of the card at most. Against the processor's rows: cosine 0.99998 in
+the median, 0.9962 in the worst of 256, relative error 1.4%.
+Tests `a_card_reader_is_heard_to_its_last_word_and_no_further`, and on a card `a_picture_read_on_a_card_is_the_picture_the_processor_reads`.
+A/B: `SWARMLLM_PICTURE_CARD=0`; `CARD=1` with `examples/image_rows_probe.rs` compares the two on a real file.
+
+## A picture is read while its question is written (2026-12-24, FUTURE_WORK #743)
+
+Most computers have no card, and a picture takes their processor 15 s and more: the question waited for all of it. The chat says so the
+moment one is attached (`chat.js::readAhead` → `POST …/expect-picture` → `SharedState::read_a_picture_ahead`), and the rows are kept as an
+answered picture's are (#730). **Prior art**: ChatGPT's and Claude's chat pages upload and process an attachment when it is chosen.
+**What a change must keep**:
+- **Only on this computer.** A picture leaves with its question, never before it: whoever takes it off again sent it nowhere.
+- **One read for both** (Go's `singleflight`): a question that comes earlier waits for the read under way (`wait_for_a_read_ahead`), shown
+  as its own progress. It asks `being_read_ahead` BEFORE `rows_of`: a read that has ended has kept its rows and is off the list.
+- One at a time, four at most, and off the list however a read ends (`ReadAheadEnds`).
+Test `a_question_joins_the_read_its_picture_began`.
+
 ## A model that cannot write replies is refused off its header (2026-10-15)
 
 A tester's fresh node offered `Qwen/Qwen3-Embedding-0.6B-GGUF` in the HuggingFace

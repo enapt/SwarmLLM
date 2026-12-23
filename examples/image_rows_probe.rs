@@ -15,6 +15,9 @@
 //! is set aside so the rest can still be compared (it is reported). OURS.f32
 //! receives this node's rows in the reference's format, to look at row by row.
 //!
+//! `CARD=1` encodes on the graphics card instead, as `vision_card` does (a build
+//! with `candle-cuda`): the rows it writes against the processor's are the check.
+//!
 //! `SWARMLLM_LLAVA_DEPTH=llama-cpp` reads a LLaVA picture to llama.cpp's depth
 //! (one encoder layer fewer — see `vision::encoder_depth`), which is how the rest
 //! of the reader is checked against llama.cpp on equal terms.
@@ -30,7 +33,10 @@ fn main() {
         );
         std::process::exit(2);
     }
-    let device = candle_core::Device::Cpu;
+    let device = match std::env::var("CARD").as_deref() {
+        Ok("1") => candle_core::Device::new_cuda(0).expect("a graphics card, in a build for one"),
+        _ => candle_core::Device::Cpu,
+    };
     let module = swarmllm::inference::vision::load_from_mmproj_gguf(args[1].as_ref(), &device)
         .unwrap_or_else(|e| panic!("load {}: {e}", args[1]));
     let img = image::open(&args[2])
