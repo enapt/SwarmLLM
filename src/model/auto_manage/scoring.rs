@@ -1071,6 +1071,31 @@ impl AutoShardManager {
                 tier.push(candidate);
             }
         }
+        // A run is finished before the next is begun (#703), so the tiers of
+        // planned parts go one model at a time, in the order they are offered
+        // (`runs_worth_fetching`): taken in turn, every run grew and none was
+        // whole.
+        if super::whole_runs::whole_runs_on() {
+            tiers = tiers
+                .into_iter()
+                .flat_map(|(reason, tier)| {
+                    if !reason.is_some_and(RoomFor::is_placed) {
+                        return vec![(reason, tier)];
+                    }
+                    let mut by_model: Vec<(Option<RoomFor>, Vec<ShardCandidate>)> = Vec::new();
+                    for candidate in tier {
+                        match by_model
+                            .iter_mut()
+                            .find(|(_, parts)| parts[0].model_id == candidate.model_id)
+                        {
+                            Some((_, parts)) => parts.push(candidate),
+                            None => by_model.push((reason, vec![candidate])),
+                        }
+                    }
+                    by_model
+                })
+                .collect();
+        }
         // A computer short of the swarm takes first the parts that come from
         // the origin now (`awaited_part_from_the_origin`), each tier's in its
         // order, ahead of every tier — BitTorrent's "random first piece"
@@ -3269,6 +3294,7 @@ mod fetch_what_prune_keeps {
                 value: demand,
                 why: RoomFor::Scarce,
                 outside_run: false,
+                run_short: None,
                 noted: std::time::Instant::now(),
             });
         };
@@ -3382,6 +3408,7 @@ mod fetch_what_prune_keeps {
             value: 1.0,
             why: RoomFor::Hole,
             outside_run: false,
+            run_short: None,
             noted: std::time::Instant::now(),
         });
         assert!(
@@ -4924,6 +4951,7 @@ mod holes_first {
             value: 1.0,
             why,
             outside_run: false,
+            run_short: None,
             noted: std::time::Instant::now(),
         };
         let now = std::time::Instant::now();

@@ -22,6 +22,7 @@ mod target_hold;
 mod test_support;
 pub(crate) mod unused;
 pub mod vram;
+mod whole_runs;
 pub mod wishlist;
 
 pub mod manager;

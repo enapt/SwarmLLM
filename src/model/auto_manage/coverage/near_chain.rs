@@ -2712,6 +2712,53 @@ mod tests {
         );
     }
 
+    /// #620's residual, seen on v0.3.353 (2026-12-19): prune keeps a part
+    /// placed here only below urgent pressure (0.95), and the download pass
+    /// fetched one wherever it would land just under that line — so a computer
+    /// sitting at it took turns: one part fetched put it over, prune gave a
+    /// sibling back as over-replicated, and that came back next. A part is now
+    /// fetched only where it lands a band below the line
+    /// (`prune::FETCH_HEADROOM`); prune still keeps it up to the line. (Seen
+    /// on a card's run, which since #703 the count takes at no pressure.)
+    #[test]
+    fn a_placed_part_is_fetched_only_a_band_below_where_prune_lets_it_go() {
+        use super::super::super::manager::{RoomFor, ShardCandidate};
+        let s = fleet_ranked_below(4.0, &[1]);
+        let local = s.local();
+        holds(&s.state, &s.mid, &local, &[0, 2]);
+        holds(&s.state, &s.mid, &s.near, &[1, 7]);
+        assert_eq!(
+            s.chain().expect("a near chain").segments[0],
+            (local.clone(), (0, 12)),
+            "fixture: part 1 is in this node's segment"
+        );
+        let three = [s.near.clone(), s.far.clone(), local];
+        assert!(!s.sheds(1, &three, 0.94), "kept below urgent pressure");
+        assert!(
+            s.sheds(1, &three, 0.96),
+            "fixture: past the line the count decides, and this copy is ranked last"
+        );
+        let candidate = ShardCandidate {
+            model_id: s.mid.clone(),
+            model_name: s.mid.0.clone(),
+            shard_index: 1,
+            shard_size_bytes: PART,
+            holder_count: 2,
+            score: 1.0,
+            asks_room: Some(RoomFor::Placed),
+            to_use_the_swarm: false,
+        };
+        let passed_over = |landing| {
+            s.later();
+            s.manager.fetch_passes_over(&candidate, landing, &[], 0)
+        };
+        assert!(!passed_over(0.92), "landing at 0.92: fetched");
+        assert!(
+            passed_over(0.94),
+            "landing at 0.94, within the band below the line: not fetched"
+        );
+    }
+
     /// Memory holding layers outside this node's segment of a COMPLETE chain,
     /// with the segment's parts here, is given back early — once, then the
     /// model is left to the ordinary idle rule for the hold. Layers inside the

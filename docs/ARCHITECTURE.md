@@ -2029,7 +2029,8 @@ highest replica target of the last 24 h, which prune sheds against, #286), `dema
 forced a give-back in the last 24 h, which fetches keep to, #666), `part_moves.rs` (the parts
 this computer's own rules took and gave back in the last week, and why: a part given back is not
 fetched straight back, #682), `outside_runs.rs` (the models
-people run outside the swarm this computer's card took a run of, one a day, #669).
+people run outside the swarm this computer's card took a run of, one a day, #669), `whole_runs.rs`
+(a card's run of layers is fetched whole or not at all, and given up the same way, #703).
 
 ### Scoring Formula
 

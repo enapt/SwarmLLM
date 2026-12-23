@@ -457,6 +457,8 @@ pub struct AutoShardManager {
     /// The models this computer's card took a run of for what people run
     /// outside the swarm, kept across restarts (`outside_runs`, #669).
     pub(super) outside_runs: super::outside_runs::OutsideRuns,
+    /// The runs of layers this computer's plans gave it (`whole_runs`, #703).
+    pub(super) runs_here: super::whole_runs::RunsHere,
     /// When the log last said no such run finds room here.
     pub(super) last_outside_run_report: std::sync::Mutex<Option<std::time::Instant>>,
 }
@@ -534,6 +536,8 @@ pub(super) struct RoomWanted {
     /// It is a part of a run taken for what people run outside the swarm
     /// (`outside_runs`, #669): `prune::RoomAsk::outside_run`.
     pub outside_run: bool,
+    /// How far from whole the run it is a part of asked as: `prune::RoomAsk::run_short`.
+    pub run_short: Option<u32>,
     pub noted: std::time::Instant,
 }
 
@@ -548,6 +552,8 @@ impl RoomWanted {
             placed: self.why.is_placed(),
             carries: self.why == RoomFor::Carried,
             outside_run: self.outside_run,
+            run_short: self.run_short,
+            fills_a_hole: self.why == RoomFor::Hole,
         }
     }
 }
@@ -647,6 +653,9 @@ pub(super) struct PruneCandidate {
     /// for that room down to `prune::FLOOR_FOR_A_MODEL_ASKED_LESS` holders
     /// (`prune::copy_floor`); a cooled model's first copy stays.
     pub asked_less: bool,
+    /// In this computer's run of its model: how far from whole that run is
+    /// (`whole_runs::RunHere::short`). `None`: in no run here.
+    pub run_short: Option<u32>,
     /// Kept by a rule the storage limit outranks, on a computer holding more
     /// than its limit (`AutoShardManager::copies_past_the_ceiling`): given
     /// back, least used first, only while this computer is still over it.
@@ -749,6 +758,7 @@ impl AutoShardManager {
             card_pool_peak: std::sync::Mutex::new(None),
             hole_repairs: Default::default(),
             outside_runs,
+            runs_here: Default::default(),
             last_outside_run_report: std::sync::Mutex::new(None),
             born: std::time::Instant::now(),
         }
@@ -767,6 +777,10 @@ impl AutoShardManager {
                 why,
                 outside_run: why == RoomFor::Placed
                     && self.asks_room_for_an_outside_run(&part.model_id),
+                run_short: why
+                    .is_placed()
+                    .then(|| self.run_short_asking(&part.model_id))
+                    .flatten(),
                 noted: std::time::Instant::now(),
             })
         });
@@ -1799,7 +1813,8 @@ impl AutoShardManager {
             // make by giving back spare copies (`prune::spare_for_room`).
             // Without it a full node never took a part of a model that existed
             // nowhere, nor its own part of a chain (#371).
-            let candidates = self.gather_candidates(&local_node_id, pool_vram);
+            let candidates = self
+                .runs_worth_fetching(self.gather_candidates(&local_node_id, pool_vram), &report);
             let wanting = self.first_part_wanting_room(&candidates, &report);
             let lacks = super::scoring::room_lacked(
                 wanting.map(|c| c.shard_size_bytes),
@@ -1833,7 +1848,8 @@ impl AutoShardManager {
         self.learn_headers_the_cards_need().await;
 
         // 2. Gather candidate shards across all known models (VRAM-aware scoring)
-        let candidates = self.gather_candidates(&local_node_id, pool_vram);
+        let candidates =
+            self.runs_worth_fetching(self.gather_candidates(&local_node_id, pool_vram), &report);
         if candidates.is_empty() {
             self.note_room_wanted(None);
             tracing::info!(
@@ -2800,6 +2816,7 @@ mod tests {
             cooled: None,
             card_surplus: false,
             asked_less: false,
+            run_short: None,
             past_the_ceiling: None,
         };
         let warm_less_redundant = PruneCandidate {
@@ -2815,6 +2832,7 @@ mod tests {
             cooled: None,
             card_surplus: false,
             asked_less: false,
+            run_short: None,
             past_the_ceiling: None,
         };
         assert!(cold_redundant.score > warm_less_redundant.score);
@@ -3741,6 +3759,7 @@ mod room_wanted {
                 value,
                 why: RoomFor::Scarce,
                 outside_run: false,
+                run_short: None,
                 noted: std::time::Instant::now(),
             });
             shape.manager.evaluate_and_prune().await;
@@ -3809,6 +3828,7 @@ mod room_wanted {
             value: 1.0,
             why: RoomFor::Scarce,
             outside_run: false,
+            run_short: None,
             noted: std::time::Instant::now(),
         });
         manager.evaluate_and_prune().await;

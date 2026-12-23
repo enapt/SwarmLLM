@@ -308,6 +308,20 @@ struct Card {
     had_tail: bool,
 }
 
+impl Card {
+    /// Plan it the run it holds and nothing more: it fetched nothing of the
+    /// one it was given ([`run_lease`]). Left out of the plan instead, as until
+    /// #703, a computer that could not finish a run lost the half it held too:
+    /// its parts were in nobody's run, so the count gave them back.
+    fn fetches_nothing(&mut self) {
+        self.disk_bytes = 0;
+        self.fetching.fill(false);
+        self.has.clone_from(&self.held);
+        self.before = None;
+        self.tail = 0;
+    }
+}
+
 /// The layers of `[x, e)` the parts marked in `has` cover.
 fn layers_held(parts: &[Part], has: &[bool], x: u32, e: u32) -> u32 {
     parts
@@ -1107,10 +1121,14 @@ impl AutoShardManager {
             .insert((model.clone(), node.clone()), (lapses, 0));
     }
 
-    /// Forget every computed plan, as a minute passing would.
+    /// Compute every plan afresh when next asked, as a minute passing would:
+    /// the last one still says where each card was before (`Card::before`).
     #[cfg(test)]
     pub(in crate::model::auto_manage) fn forget_card_ranges(&self) {
-        self.card_range_book.plans.clear();
+        let now = Instant::now();
+        for mut plan in self.card_range_book.plans.iter_mut() {
+            plan.0 = now;
+        }
     }
 
     /// `manifest`'s card ranges, computed now. `None`: switched off, the cards
@@ -1196,7 +1214,9 @@ impl AutoShardManager {
         let outside_run = why == OnCardsFor::AnOutsideRun;
         let mut cards = Vec::new();
         for node in self.machines_in_scope() {
-            if self.passed_over_for_card_range(&manifest.id, &node) {
+            // Its lease lapsed: planned what it holds, below.
+            let passed_over = self.passed_over_for_card_range(&manifest.id, &node);
+            if passed_over && !crate::model::auto_manage::whole_runs::whole_runs_on() {
                 continue;
             }
             // Counted as carrying counts it: a processor machine by the room it
@@ -1281,6 +1301,11 @@ impl AutoShardManager {
                 had_tail,
                 has,
             });
+            if passed_over {
+                if let Some(card) = cards.last_mut() {
+                    card.fetches_nothing();
+                }
+            }
         }
         // Processor computers complete a plan the CARDS lead — they take what
         // the cards leave short, never a model no card in reach is weighed
@@ -1322,7 +1347,11 @@ impl AutoShardManager {
                 .then_some(i)
             });
             if let Some(i) = stalled {
-                cards.remove(i);
+                if crate::model::auto_manage::whole_runs::whole_runs_on() {
+                    cards[i].fetches_nothing();
+                } else {
+                    cards.remove(i);
+                }
                 continue;
             }
             // A tail lacking parts keeps its layers only while its machine
@@ -1493,8 +1522,13 @@ impl AutoShardManager {
         }
     }
 
-    /// Is `node` left out of `model`'s card ranges because its lease lapsed?
-    fn passed_over_for_card_range(&self, model: &ModelId, node: &NodeId) -> bool {
+    /// Is `node` planned only what it holds of `model`'s card ranges because
+    /// its lease lapsed?
+    pub(in crate::model::auto_manage) fn passed_over_for_card_range(
+        &self,
+        model: &ModelId,
+        node: &NodeId,
+    ) -> bool {
         let key = (model.clone(), node.clone());
         let book = &self.card_range_book;
         let until = book.passed_over_until.get(&key).map(|u| *u);
@@ -1508,9 +1542,22 @@ impl AutoShardManager {
         }
     }
 
+    /// `node`'s lease on `model`'s card range lapsed now.
+    #[cfg(test)]
+    pub(in crate::model::auto_manage) fn pass_over_for_card_range(
+        &self,
+        model: &ModelId,
+        node: &NodeId,
+    ) {
+        let key = (model.clone(), node.clone());
+        let until = Instant::now() + PASSED_OVER_FOR;
+        self.card_range_book.passed_over_until.insert(key, until);
+    }
+
     /// Does `card`, planned a run it lacks parts of, keep its place? Renewed
     /// while it gains layers or fetches; after [`CARRIER_PATIENCE`] with
-    /// neither it is passed over for [`PASSED_OVER_FOR`] — a machine whose
+    /// neither it is planned only what it holds ([`Card::fetches_nothing`]) for
+    /// [`PASSED_OVER_FOR`] — a machine whose
     /// budget or disk refuses its run says nothing, and would hold its layers
     /// "covered" for ever. A card busy with its OTHER planned runs keeps this
     /// one waiting up to [`RUN_QUEUED_FOR`] ([`run_lease`]).
@@ -1544,8 +1591,8 @@ impl AutoShardManager {
             tracing::info!(
                 model = %model,
                 machine = %card.node,
-                "DIAG: a card planned a run of this model has fetched none of it — planning the \
-                 card ranges without it for a while (#506)"
+                "DIAG: a card planned a run of this model has fetched none of it — planned only \
+                 what it holds of it for a while (#506, #703)"
             );
             book.leases.remove(&key);
             book.passed_over_until.insert(key, now + PASSED_OVER_FOR);
@@ -2447,70 +2494,6 @@ mod manager_tests {
         })
     }
 
-    /// #620's residual, seen on v0.3.353 (Proxmox, 2026-12-19): prune keeps a
-    /// card's run only below urgent pressure (0.95), and the download pass
-    /// fetched a part of it wherever it would land just under that line — so a
-    /// computer sitting at it took turns: one part fetched put it over, prune
-    /// gave a sibling back as over-replicated, and that came back next. A part
-    /// is now fetched only where it lands a band below the line
-    /// (`prune::FETCH_HEADROOM`); prune still keeps it up to the line.
-    #[test]
-    fn a_run_part_is_fetched_only_a_band_below_where_prune_lets_it_go() {
-        use super::super::super::manager::{RoomFor, ShardCandidate};
-        // Two more computers hold the part, both ranked above this one, as the
-        // whole holder is: four copies, this one ranked last. The run is read
-        // after they join: for about one random identity in a thousand it then
-        // moves to layers fewer computers hold (FUTURE_WORK #640, gotcha #1120),
-        // and the part is rightly given back — drawn again.
-        let (f, index, above) = loop {
-            let f = fleet();
-            let index = f.run().expect("this card is weighed")[0];
-            let Some(above) = ids_ranked_above(&f.local(), &[f.part(index)], 2) else {
-                continue;
-            };
-            for id in &above {
-                peer_with_id(&f.state, id.clone(), None, 100_000);
-                holds(&f.state, &f.mid, id, &[index]);
-            }
-            if f.run().is_some_and(|run| run.contains(&index)) {
-                break (f, index, above);
-            }
-        };
-        let mut holders = vec![f.local(), f.whole.clone()];
-        holders.extend(above.iter().cloned());
-        let part = f.part(index);
-        f.manager.forget_card_ranges();
-        assert!(
-            !f.manager.would_shed_copy(&part, &holders, 0.94, &[]),
-            "fixture: prune keeps the run's part below urgent pressure"
-        );
-        f.manager.forget_card_ranges();
-        assert!(
-            f.manager.would_shed_copy(&part, &holders, 0.96, &[]),
-            "fixture: past the line the count decides, and this copy is ranked last"
-        );
-        let candidate = ShardCandidate {
-            model_id: f.mid.clone(),
-            model_name: f.mid.0.clone(),
-            shard_index: index,
-            shard_size_bytes: 500 * MIB,
-            holder_count: 3,
-            score: 1.0,
-            asks_room: Some(RoomFor::Placed),
-            to_use_the_swarm: false,
-        };
-        f.manager.forget_card_ranges();
-        assert!(
-            !f.manager.fetch_passes_over(&candidate, 0.92, &[], 0),
-            "landing at 0.92: fetched"
-        );
-        f.manager.forget_card_ranges();
-        assert!(
-            f.manager.fetch_passes_over(&candidate, 0.94, &[], 0),
-            "landing at 0.94, within the band below the line: not fetched"
-        );
-    }
-
     /// #506: this node's card is planned ONE run of three whole parts, where
     /// the whole copy's run is not, and the download pass offers exactly that
     /// run — where before it offered nothing (every part's one holder met the
@@ -2906,6 +2889,8 @@ mod manager_tests {
                 placed,
                 carries: false,
                 outside_run: false,
+                run_short: None,
+                fills_a_hole: false,
             };
             f.manager.not_spare_for_room(&f.part(index), &holders, &ask)
         };
@@ -2915,7 +2900,7 @@ mod manager_tests {
             "a placed part of a model asked for no more: the run part stays"
         );
         assert_ne!(
-            why(true, f64::INFINITY),
+            why(true, 1e9),
             Some(PLACED_FOR_A_PLACED_ASK),
             "asked for more: it may go"
         );
@@ -2936,6 +2921,8 @@ mod manager_tests {
                     placed: true,
                     carries: false,
                     outside_run: false,
+                    run_short: None,
+                    fills_a_hole: false,
                 }
             ),
             Some(PLACED_FOR_A_PLACED_ASK),
@@ -2974,6 +2961,8 @@ mod manager_tests {
                 placed: true,
                 carries,
                 outside_run: false,
+                run_short: None,
+                fills_a_hole: false,
             }
         }
         let kept = |model: &ModelId, carries: bool| {

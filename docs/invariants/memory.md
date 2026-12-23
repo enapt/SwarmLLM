@@ -1627,6 +1627,67 @@ A/B `SWARMLLM_GAVE_BACK_HOLD=0`. Tests: `a_part_given_back_is_not_fetched_straig
 `a_full_node_gives_back_a_spare_copy_for_a_part_no_computer_holds` (the move told),
 `part_moves_decode_on_either_release_and_a_reader_keeps_them_bounded`, `a_peers_part_moves_are_kept_bounded_at_the_door`.
 
+### A card's run of layers is taken whole or not at all (2026-12-23, FUTURE_WORK #703)
+
+A run (`coverage::card_ranges`) is worth what it runs without a gap. On 2026-12-22 the network's largest card held all 21
+far parts of a 27B at 16:17Z and served them; between 22:25Z and 01:53Z this node's log shows its holdings of three models
+move about fifty times (27B 44 layers to 18; gpt-oss-20b 8-7-9-11-8-6-9-13; Gemma 4 12B 16-13-19-24-28-24-19), and at the
+end none of its runs was whole. v0.3.358's `part_moves` named the rules: `took_its_place` eight times, and a gpt-oss part
+`gave_back_for_room` for a Gemma part. Read in the code, each checked against its holdings:
+
+1. **The count.** A disk at its limit is always at urgent pressure, where `KEPT_IN_CARD_RUN` lapsed and the lowered target
+   decided. Of its Gemma 4 26B run it held exactly the nine parts with one other holder and lacked the six with two (15 of
+   15). Now a copy in this computer's run is kept from the count at any pressure under the limit, and so fetched
+   (`would_shed_copy` is one answer); past the limit it goes as every copy does (`copies_past_the_ceiling`).
+2. **One room, planned three times.** Every model's run was planned into the same free room; each fits alone.
+   `runs_worth_fetching` is the choke point after `gather_candidates`: a run is offered only where the WHOLE rest of it
+   fits, in free room beside the runs before it, or, for one run a pass and none while a run before it is still being
+   finished, with what prune would give back for it.
+3. **Part against part.** #534 weighed a part of one run against a part of another by their models' demand, which a chat
+   multiplies by ten and half an hour halves. `run_kept_from`: a whole run that answered from here within the day, or a
+   part of which was taken within it (`PartMoves::took_within`: a new run has had no day to be used in), goes for no other
+   run and no scarce or carried part, only for a part nobody holds; a quiet whole run goes to a model worth
+   `ASKED_MORE_BY` more; an unfinished run gives way to the ONE being finished, and to any other only where that is nearer
+   whole, which is monotone: each part moved widens the gap. (A scarce part may take of an unfinished run, as of any placed copy; it asks only once no run here
+   does.) Asked at any pressure: kept below urgent, a quiet run held the room of one that is begun only where all fits.
+4. **Every run at once.** Parts were taken in turn across models. Now the run nearest whole first, one model's at a time.
+
+**What a change must keep.** The run prune makes room for is remembered (`RunsHere::makes_room_for`) and asks as if whole:
+a quiet run broken into by its first part is the one nearer whole, and a trade judged afresh at each part stopped there
+with two broken runs (found writing the test, `a_run_begun_on_a_quiet_runs_room_is_finished`). Three more ways a begun
+trade stopped or a run was locked out, found by an independent review before release: prune's 5-minute cooldown on the model
+giving way read as "no room to be had" (the run made room for is exempt, and keeps its room while it waits); the hold on a
+part given back (#682, 3 to 24 h) held back the whole run it belongs to (a run's part is exempt: a run goes and comes whole);
+and a lapsed half-run, planned only what it holds, read as a whole one in use (`run_parts_here` keeps the run it was given).
+And one found by the replay below once its disk was as full as the field's: two runs each a part short of whole kept their
+parts from each other for ever, since a run was weighed as one of several until it was the chosen one and could be chosen
+only by already winning. The first in line is weighed as the one being finished (`room_given_back_for`), and a run that
+needs prune's room waits while one before it lacks parts, or it would take them from that one
+(`a_run_waits_for_the_one_before_it_to_be_finished`).
+A run is fetched by the
+plan of NOW (`run_planned_here`) but kept for an hour past its last plan (`RUN_KEPT_WITHOUT_A_PLAN`): the 27B's plan lost
+that card twice for 14 minutes. A computer whose lease lapsed is planned what it HOLDS (`Card::fetches_nothing`), where
+it was left out of the plan and its half-run became copies for the count. The ADVERTISED room is unchanged: whether a run
+is in use here follows this owner's own requests (#389 (a)); a peer that plans a run into room this computer then
+refuses sees the lease lapse, as before.
+
+**The cost, chosen**: a full computer whose runs are all used daily takes no new one. That is the trap of every gang
+scheduler, a big newcomer that never gets in; here a run nobody used for a day is anybody's, a hole still takes a part,
+and the plan moves to another computer.
+
+**Prior art**: kube-scheduler dry-runs a preemption and rejects a node where the pod would not fit with every victim gone
+(`default_preemption.go`); Volcano commits evictions only once the whole gang is placed (`preempt.go`); Kueue evicts
+whole workloads, and with `waitForPodsReady.blockAdmission` admits none until the last one admitted runs, against two
+half-placed gangs each waiting for the other's room; Denning's working-set control (AFIPS 1968) keeps fewer programs, each with its whole set, instead of
+thrashing. Petals moves a server's span only for a third more throughput (`balance_quality`): a margin alone was not
+taken, since demand here swings by more than any margin.
+
+Tests `whole_runs::tests::*`, red with `SWARMLLM_WHOLE_RUNS=0`. `a_full_computer_ends_an_evening_with_whole_runs` replays
+the evening, and only as it was: a FULL disk, a run whole and in use beside two begun, every second part with one other
+holder. With free room and three holders of every part the rules before #703 passed it too. By them the run in use loses a
+part and none is whole. The band test of #620, whose shape was a run's part at the line, now stands on a near chain's
+part (`a_placed_part_is_fetched_only_a_band_below_where_prune_lets_it_go`).
+
 ### A model nobody chose that has its safety training removed is not hosted automatically (2026-10-15)
 
 > **Hosting part lifted 2026-11-01 (#389 (c))** — the owner's words: "dont filter out uncensored -
@@ -2562,7 +2623,7 @@ bar; nothing weighed the asker against the victim, and nothing kept a part given
 back. **Now** `not_spare_for_room` refuses a copy this computer is placed to hold (`copy_placed_here`: its chain part or
 card run) to a room asked for a `RoomFor::Placed` part (`RoomAsk::placed`) unless the asker's model is asked for MORE
 (`demand_for`) — the comparison the whole-model rule beside it already made (#400). The rule is antisymmetric, so of
-two models only one can take the other's place, and the swap cannot recur until their demand reverses. A hole or a
+two models only one can take the other's place, and the swap cannot recur until their demand reverses (it did, every half hour: since #703 a card's run goes by § "A card's run of layers is taken whole or not at all"). A hole or a
 scarce part still takes such a copy, under its own floor; the count's own shedding at urgent pressure is untouched
 (only the room's taking is). A placed part refused room is not fetched, so its plan lease lapses and the plan moves
 on (`CARRIER_PATIENCE`) — a stall the plan resolves, not a swap that costs a download each way. Prior art: Caffeine's

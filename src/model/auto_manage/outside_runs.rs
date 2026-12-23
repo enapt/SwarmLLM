@@ -800,6 +800,8 @@ mod tests {
                 placed: false,
                 carries: false,
                 outside_run: false,
+                run_short: None,
+                fills_a_hole: false,
             };
             s.manager
                 .copy_kept_because(&part, &holders, 1.0, &[], Some(&ask))

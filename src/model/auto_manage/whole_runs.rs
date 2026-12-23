@@ -1,0 +1,980 @@
+//! A computer's runs of layers are taken whole, one at a time (#703).
+//!
+//! A run (`coverage::card_ranges`) is worth what it can run without a gap, and
+//! a full computer is planned runs of several models, each fitting alone in
+//! the one room they share. Traded part by part, on the models' demand of the
+//! minute, none of them was ever whole: on 2026-12-22 the largest card of the
+//! network made about fifty moves between three models in 3.5 hours, ended
+//! with holes in every run, and the 27B's fast split was gone for everyone.
+//! Now, of the runs planned here:
+//!
+//! - **a run is begun only where the rest of it fits**, in the free room and
+//!   in what prune would give back for it ([`AutoShardManager::runs_worth_fetching`]);
+//! - **the run nearest whole goes first**, and one run at a time asks for room;
+//!   the room of the whole rest having been found, it is given all of it
+//!   ([`RunsHere::makes_room_for`]) and not a part of it;
+//! - **a whole run answered from here, or begun, within the day is not taken**
+//!   for another run nor for a part too few hold — for a part no computer
+//!   holds, it is;
+//! - **an unfinished run gives way to the one being finished**, and to any
+//!   other only where that one is nearer whole. Two runs as far from whole each
+//!   kept its parts from the other, on a full disk for ever: the first in line
+//!   is weighed with all the room the others hold. (A part too few computers
+//!   hold may take of one too, as of any placed copy: it asks only once no run
+//!   here does, so what it takes was waiting.)
+//!
+//! Prior art: gang preemption — kube-scheduler rejects a node where the pod
+//! would not fit with every victim gone (`default_preemption.go`), Volcano
+//! commits its evictions only once the whole gang is placed (`preempt.go`),
+//! Kueue evicts whole workloads, and admits no other until the last one admitted
+//! runs (`waitForPodsReady.blockAdmission`), against two half-placed gangs
+//! waiting for each other; Denning's cure for thrashing (AFIPS 1968) is
+//! to keep fewer working sets, each whole. Petals moves a server's span only
+//! for a third more throughput (`block_selection.py`, `balance_quality`): a
+//! margin alone does not hold here, since a chat multiplies a model's demand
+//! by ten in minutes and it halves in thirty. Their trap is the freeze — a big
+//! newcomer that never gets in: a run nobody used for a day is anybody's, and
+//! a plan this computer cannot take moves to another (`run_lease`).
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use dashmap::DashMap;
+
+use super::coverage::CardRangeCopy;
+use super::manager::{AutoShardManager, RoomFor, RoomWanted, ShardCandidate};
+use super::prune::{RoomAsk, PLACED_FOR_A_PLACED_ASK};
+use super::scoring::BudgetReport;
+use super::FetchInto;
+use crate::types::{ModelId, ShardId};
+
+/// How long a run stays this computer's once no plan names it. A plan is made
+/// anew every few minutes from what computers say at that moment, and one
+/// without this computer in it — its card busy for a minute, a peer's word
+/// late — left the run to the count of copies, which on a full disk gives two
+/// parts back a pass (the 27B's plan lost this card twice on 2026-12-22, for 14
+/// minutes each).
+const RUN_KEPT_WITHOUT_A_PLAN: Duration = Duration::from_secs(3600);
+
+/// How often the log names the run being taken and those waiting.
+const SAID_EVERY: Duration = Duration::from_secs(600);
+
+const KEPT_A_WHOLE_RUN_IN_USE: &str =
+    "this computer's card holds this model's run whole, and it answered or was fetched within the day";
+const KEPT_A_RUN_NEARER_WHOLE: &str =
+    "this copy is in a run of layers nearer whole here than the one asking";
+
+/// What this computer lacks of a run it is planned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RunHere {
+    /// Bytes of the run's parts neither held here nor on their way.
+    pub lacks: u64,
+    /// Bytes of all of them.
+    pub bytes: u64,
+}
+
+impl RunHere {
+    /// How far from whole it is, in thousandths: 0 only for a whole run.
+    pub(super) fn short(self) -> u32 {
+        if self.lacks == 0 {
+            return 0;
+        }
+        let thousandths = u128::from(self.lacks) * 1000 / u128::from(self.bytes.max(1));
+        u32::try_from(thousandths).unwrap_or(1000).clamp(1, 1000)
+    }
+}
+
+/// The runs plans gave this computer, and when one last did.
+#[derive(Default)]
+pub(super) struct RunsHere {
+    planned: DashMap<ModelId, (Instant, Vec<u32>)>,
+    /// The one run prune makes room for: chosen where the whole rest of it
+    /// fits, and preferred to every unfinished run until it is whole or no
+    /// longer fits. Judged afresh at each part instead, a run whose room was a
+    /// quiet run's would stop at the first: that run, broken into, is then the
+    /// one nearer whole.
+    makes_room_for: std::sync::Mutex<Option<ModelId>>,
+    said: std::sync::Mutex<Option<Instant>>,
+}
+
+/// A/B `SWARMLLM_WHOLE_RUNS=0` (read once): runs are traded part by part, as
+/// before.
+pub(super) fn whole_runs_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_WHOLE_RUNS").map_or(true, |v| v != "0"))
+}
+
+impl RunsHere {
+    fn making_room_for(&self) -> Option<ModelId> {
+        self.makes_room_for
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn make_room_for(&self, model: Option<ModelId>) {
+        *self
+            .makes_room_for
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = model;
+    }
+}
+
+impl AutoShardManager {
+    /// The parts of this computer's run of `model`: the plan's, or the last
+    /// plan's for [`RUN_KEPT_WITHOUT_A_PLAN`] — and for as long as its lease
+    /// has lapsed, when the plan names only what it holds of that run
+    /// (`Card::fetches_nothing`): read as the run, a half would be a whole one
+    /// in use, and no other could be finished in its place.
+    fn run_parts_here(&self, model: &ModelId) -> Option<Vec<u32>> {
+        let planned = &self.runs_here.planned;
+        let manifest = self.shared_state.model_registry.get_manifest(model)?;
+        let now_planned = self.this_nodes_card_run(&manifest);
+        let lapsed = self.passed_over_for_card_range(model, self.shared_state.identity.node_id());
+        let last = planned
+            .get(model)
+            .map(|run| run.clone())
+            .filter(|(at, _)| lapsed || at.elapsed() < RUN_KEPT_WITHOUT_A_PLAN)
+            .map(|(_, parts)| parts);
+        let Some(run) = now_planned.filter(|_| !lapsed || last.is_none()) else {
+            return last;
+        };
+        let mut parts: Vec<u32> = run.into_iter().collect();
+        parts.sort_unstable();
+        planned.insert(model.clone(), (Instant::now(), parts.clone()));
+        Some(parts)
+    }
+
+    /// Is `part` in the run planned here now, by the rules of this module?
+    pub(super) fn in_a_run_taken_whole(&self, part: &ShardId) -> bool {
+        whole_runs_on() && self.card_range_copy(part) == CardRangeCopy::InThisRun
+    }
+
+    /// Is `shard_id` in this computer's run of its model?
+    pub(super) fn in_a_run_here(&self, shard_id: &ShardId) -> bool {
+        self.card_range_copy(shard_id) == CardRangeCopy::InThisRun
+            || self
+                .run_parts_here(&shard_id.model_id)
+                .is_some_and(|parts| parts.contains(&shard_id.index))
+    }
+
+    /// What this computer lacks of its run of `model`; `None` without one.
+    pub(super) fn run_here(&self, model: &ModelId) -> Option<RunHere> {
+        self.lacking_of(model, &self.run_parts_here(model)?)
+    }
+
+    /// [`Self::run_here`] of the run planned now, which is what is fetched: a
+    /// model whose plan became a chain (`coverage::near_chain`) is placed by
+    /// that, whatever run it had here before.
+    fn run_planned_here(&self, model: &ModelId) -> Option<RunHere> {
+        let manifest = self.shared_state.model_registry.get_manifest(model)?;
+        let parts: Vec<u32> = self.this_nodes_card_run(&manifest)?.into_iter().collect();
+        self.lacking_of(model, &parts)
+    }
+
+    /// How far from whole a part of `model`'s planned run asks for room as:
+    /// 0 for the run prune makes room for ([`RunsHere::makes_room_for`]).
+    pub(super) fn run_short_asking(&self, model: &ModelId) -> Option<u32> {
+        let run = self.run_planned_here(model)?;
+        Some(self.short_asking(model, run))
+    }
+
+    fn short_asking(&self, model: &ModelId, run: RunHere) -> u32 {
+        if self.runs_here.making_room_for().as_ref() == Some(model) {
+            0
+        } else {
+            run.short()
+        }
+    }
+
+    fn lacking_of(&self, model: &ModelId, parts: &[u32]) -> Option<RunHere> {
+        let state = &self.shared_state;
+        let manifest = state.model_registry.get_manifest(model)?;
+        let local = state.identity.node_id();
+        let mut run = RunHere { lacks: 0, bytes: 0 };
+        for shard in manifest.shards.iter().filter(|s| parts.contains(&s.index)) {
+            run.bytes = run.bytes.saturating_add(shard.size_bytes);
+            let part = ShardId {
+                model_id: model.clone(),
+                index: shard.index,
+            };
+            if !state.model_registry.shard_holders(&part).contains(local)
+                && !state.models.is_shard_in_progress(model, shard.index)
+            {
+                run.lacks = run.lacks.saturating_add(shard.size_bytes);
+            }
+        }
+        Some(run)
+    }
+
+    /// Did `model` answer from here — this computer's owner or another
+    /// computer — within the quiet window of a full disk, or did this computer
+    /// take a part of it for its own rules within it? A run just finished has
+    /// had no day in which to be used.
+    fn in_use_here(&self, model: &ModelId) -> bool {
+        let now = chrono::Utc::now().timestamp();
+        let window = super::unused::PRESSED_QUIET_WINDOW_SECS;
+        let last = self
+            .shared_state
+            .models
+            .model_use
+            .get(model)
+            .map_or(0, |used| used.last_used);
+        (last > 0 && now.saturating_sub(last) < window)
+            || self
+                .shared_state
+                .models
+                .part_moves
+                .took_within(model, now, window)
+    }
+
+    /// Is `shard_id` in a run of layers this computer holds whole and that is
+    /// in use here ([`Self::in_use_here`])?
+    pub(super) fn in_a_whole_run_in_use(&self, shard_id: &ShardId) -> bool {
+        whole_runs_on()
+            && self.in_a_run_here(shard_id)
+            && self
+                .run_here(&shard_id.model_id)
+                .is_some_and(|run| run.lacks == 0)
+            && self.in_use_here(&shard_id.model_id)
+    }
+
+    /// Why a copy in this computer's run ([`Self::in_a_run_here`]) stays when
+    /// `room` asks for its place; `None` where this rule lets it go.
+    pub(super) fn run_kept_from(
+        &self,
+        shard_id: &ShardId,
+        room: &RoomAsk<'_>,
+    ) -> Option<&'static str> {
+        let run = self.run_here(&shard_id.model_id)?;
+        if run.lacks == 0 && !room.fills_a_hole && self.in_use_here(&shard_id.model_id) {
+            return Some(KEPT_A_WHOLE_RUN_IN_USE);
+        }
+        if !room.placed {
+            // A hole, or a part too few hold: judged as of any placed copy.
+            return None;
+        }
+        match room.run_short {
+            Some(asking) if run.lacks > 0 => {
+                (asking >= run.short()).then_some(KEPT_A_RUN_NEARER_WHOLE)
+            }
+            // A whole run nobody used for a day, or a part asked for by
+            // another rule than a run: by the two models' use, as #534, and
+            // by more than what a demand moves between two passes.
+            _ => (!room.worth_more_than(self.model_value(&shard_id.model_id)))
+                .then_some(PLACED_FOR_A_PLACED_ASK),
+        }
+    }
+
+    /// Of the parts the download pass offers, those worth fetching now: a part
+    /// of this computer's run of a model stays only where the whole rest of the
+    /// run fits — in the free room beside the runs before it, or, for one run a
+    /// pass and only once no run before it is still being finished, in what
+    /// prune would give back for it too. The run nearest whole comes first; runs
+    /// as far from whole keep the order offered. A part no
+    /// computer holds is always offered, and parts outside a run are untouched.
+    pub(super) fn runs_worth_fetching(
+        &self,
+        candidates: Vec<ShardCandidate>,
+        report: &BudgetReport,
+    ) -> Vec<ShardCandidate> {
+        if !whole_runs_on() {
+            return candidates;
+        }
+        let mut runs: Vec<(ModelId, RoomFor, RunHere)> = Vec::new();
+        for c in &candidates {
+            let Some(why) = c.asks_room.filter(|why| why.is_placed()) else {
+                continue;
+            };
+            if runs.iter().any(|(model, _, _)| *model == c.model_id) {
+                continue;
+            }
+            if let Some(run) = self.run_planned_here(&c.model_id) {
+                runs.push((c.model_id.clone(), why, run));
+            }
+        }
+        if runs.is_empty() {
+            self.runs_here.make_room_for(None);
+            return candidates;
+        }
+        runs.sort_by_key(|(model, _, run)| self.short_asking(model, *run));
+        let making_room_for = self.runs_here.making_room_for();
+
+        let into = FetchInto::of(Some(RoomFor::Placed), 0);
+        let mut free = report.remaining_into(into);
+        let mut asks_prune: Option<ModelId> = None;
+        // A run before this one is short of parts yet: the room prune makes is
+        // taken from every unfinished run, that one's too.
+        let mut one_unfinished = false;
+        let mut order: HashMap<ModelId, Option<usize>> = HashMap::new();
+        for (model, why, run) in &runs {
+            let waits = self.a_part_waits(model, &candidates);
+            let taken = if waits {
+                if making_room_for.as_ref() == Some(model) {
+                    // The room made for it so far stays its own while it waits
+                    // (a part of the run giving way was at work): the run it
+                    // broke into lacks less, and would take the room back.
+                    // Its lease ends the wait.
+                    asks_prune = Some(model.clone());
+                    free = 0;
+                }
+                false
+            } else if run.lacks <= free {
+                free -= run.lacks;
+                true
+            } else if !one_unfinished
+                && run.lacks
+                    <= free.saturating_add(self.room_given_back_for(model, *why, *run, report))
+            {
+                asks_prune = Some(model.clone());
+                free = 0;
+                true
+            } else {
+                false
+            };
+            one_unfinished |= (taken || waits) && run.lacks > 0;
+            let place = order.len();
+            order.insert(model.clone(), taken.then_some(place));
+        }
+        self.say_which_runs(&runs, &order, asks_prune.as_ref());
+        self.runs_here.make_room_for(asks_prune);
+
+        let mut offered: Vec<ShardCandidate> = candidates
+            .into_iter()
+            .filter(|c| {
+                !c.asks_room.is_some_and(RoomFor::is_placed)
+                    || order.get(&c.model_id).is_none_or(Option::is_some)
+            })
+            .collect();
+        offered.sort_by_key(|c| {
+            let place = c
+                .asks_room
+                .filter(|why| why.is_placed())
+                .and_then(|_| order.get(&c.model_id).copied().flatten());
+            (std::cmp::Reverse(c.asks_room), place.unwrap_or(usize::MAX))
+        });
+        offered
+    }
+
+    /// Is a part of `model`'s run held back a while ([`Self::gave_back_lately`],
+    /// or prune could not make its room, `placed_room_unmet_lately`)? The run
+    /// cannot be finished until it is let through.
+    fn a_part_waits(&self, model: &ModelId, candidates: &[ShardCandidate]) -> bool {
+        let now = Instant::now();
+        candidates
+            .iter()
+            .filter(|c| c.model_id == *model && c.asks_room.is_some_and(RoomFor::is_placed))
+            .any(|c| self.gave_back_lately(c) || self.placed_room_unmet_lately(c, now))
+    }
+
+    /// The room prune would make for the rest of `model`'s run, by the rules it
+    /// gives copies back by, were it the run being finished. Weighed as one of
+    /// several, it had to be nearer whole than another to be the one.
+    fn room_given_back_for(
+        &self,
+        model: &ModelId,
+        why: RoomFor,
+        run: RunHere,
+        report: &BudgetReport,
+    ) -> u64 {
+        let wanted = RoomWanted {
+            bytes: run.lacks,
+            floor: self.floor_for_room(why, 0),
+            model: model.clone(),
+            value: self.model_value(model),
+            why,
+            outside_run: why == RoomFor::Placed && self.asks_room_for_an_outside_run(model),
+            run_short: Some(0),
+            noted: Instant::now(),
+        };
+        let pins = super::manager::read_shard_pins(&self.shared_state);
+        let pressure = report.reading.pressure();
+        let spare = self.held_bytes_where(|part, holders| {
+            self.copy_kept_because(part, holders, pressure, &pins, Some(&wanted.ask()))
+                .is_none()
+        });
+        report
+            .reading
+            .room_giving_back_makes(spare, FetchInto::of(Some(why), 0))
+    }
+
+    /// Say, every [`SAID_EVERY`], which run is being taken and which wait.
+    fn say_which_runs(
+        &self,
+        runs: &[(ModelId, RoomFor, RunHere)],
+        order: &HashMap<ModelId, Option<usize>>,
+        asks_prune: Option<&ModelId>,
+    ) {
+        if !super::prune::due_every(&self.runs_here.said, SAID_EVERY) {
+            return;
+        }
+        let named = |taken: bool| {
+            runs.iter()
+                .filter(|(model, _, _)| order.get(model).is_some_and(|o| o.is_some() == taken))
+                .map(|(model, _, run)| format!("{model}:{}/1000", run.short()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        tracing::info!(
+            taking = %named(true),
+            waiting = %named(false),
+            makes_room_for = %asks_prune.map_or("", |model| model.0.as_str()),
+            "DIAG: this computer's runs of layers are taken whole, the one nearest whole first — \
+             each with how much of it is missing (#703)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::super::manager::{AutoShardManager, RoomFor, ShardCandidate};
+    use super::super::prune::{RoomAsk, PLACED_FOR_A_PLACED_ASK};
+    use super::super::test_support::{
+        capability, holds, ids_ranked_above, make_test_manager_with_config, peer_with_id,
+        register_manifest_with_sized_shards, write_sparse_shards,
+    };
+    use super::super::unused::ModelUse;
+    use super::{RunHere, KEPT_A_RUN_NEARER_WHOLE, KEPT_A_WHOLE_RUN_IN_USE};
+    use crate::config::Config;
+    use crate::daemon::SharedState;
+    use crate::types::{GpuInfo, ModelId, NodeCapability, NodeId, ShardId};
+
+    const MIB: u64 = 1024 * 1024;
+    const PART: u64 = 100 * MIB;
+    const DAY: i64 = 86_400;
+    /// 300 MB + 200 MB a layer.
+    const CURVE: (u64, u64) = (300, 200);
+
+    /// This computer, a card of 12 layers under a storage limit, beside a
+    /// card that holds every part of each model and, for each, two computers
+    /// that hold it whole and rank above this one, so no copy here is kept by
+    /// its rank.
+    struct Full {
+        state: Arc<SharedState>,
+        manager: AutoShardManager,
+        models: Vec<ModelId>,
+    }
+
+    fn room_for(layers: u64) -> u64 {
+        CURVE.0 + CURVE.1 * layers
+    }
+
+    const EVERY_PART: [u32; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+
+    fn full(limit_parts: u64, names: &[&str]) -> Full {
+        full_beside(limit_parts, names, &EVERY_PART)
+    }
+
+    /// [`full`], but the two computers ranked above hold only the parts
+    /// `common` of each model: the others one other computer has.
+    fn full_beside(limit_parts: u64, names: &[&str], common: &[u32]) -> Full {
+        loop {
+            if let Some(full) = drawn(limit_parts, names, common) {
+                return full;
+            }
+        }
+    }
+
+    fn drawn(limit_parts: u64, names: &[&str], common: &[u32]) -> Option<Full> {
+        let mut config = Config::default();
+        config.auto_manage.min_replicas = 1;
+        config.auto_manage.max_storage_mb = limit_parts * 100 + 20;
+        let (state, manager) = make_test_manager_with_config(config);
+        let with_card = |c: &mut NodeCapability| {
+            c.gpu = Some(GpuInfo {
+                name: "card".to_string(),
+                vram_total_mb: room_for(12),
+                vram_available_mb: room_for(12),
+                compute_capability: None,
+                memory_bandwidth_gbps: 0.0,
+            });
+            c.est_tokens_per_sec_7b = 56.0;
+            c.features |= swarmllm_types::node::features::CARD_RANGES;
+        };
+        let mut own = capability(Some(room_for(32)), 100_000);
+        with_card(&mut own);
+        state.local_capability.store(Some(Arc::new(own)));
+        let ranges: Vec<(u32, u32)> = (0..8).map(|i| (i * 4, i * 4 + 4)).collect();
+        let models: Vec<ModelId> = names
+            .iter()
+            .map(|name| register_manifest_with_sized_shards(&state, name, 32, &ranges, PART))
+            .collect();
+        let card = peer_with_id(&state, NodeId([5; 32]), Some(room_for(32)), 100_000);
+        with_card(
+            state
+                .peer_registry
+                .get_mut(&card)
+                .unwrap()
+                .capability
+                .as_mut()
+                .unwrap(),
+        );
+        for model in &models {
+            state
+                .model_process_pool
+                .test_cost_curve
+                .insert(model.clone(), CURVE);
+            let parts: Vec<ShardId> = (0..8)
+                .map(|index| ShardId {
+                    model_id: model.clone(),
+                    index,
+                })
+                .collect();
+            holds(&state, model, &card, &EVERY_PART);
+            for id in ids_ranked_above(state.identity.node_id(), &parts, 2)? {
+                let node = peer_with_id(&state, id, None, 100_000);
+                holds(&state, model, &node, common);
+            }
+            let mut trust = crate::types::ModelTrustInfo::new_discovered();
+            trust.trust_level = crate::types::ModelTrustLevel::DemandVerified;
+            state.models.model_trust.insert(model.clone(), trust);
+        }
+        let full = Full {
+            state,
+            manager,
+            models,
+        };
+        for model in &full.models {
+            full.asked(model, 2.0);
+        }
+        Some(full)
+    }
+
+    impl Full {
+        fn asked(&self, model: &ModelId, demand: f64) {
+            self.state
+                .region_demand
+                .insert((model.clone(), "BE".to_string()), demand);
+        }
+
+        fn part(&self, model: &ModelId, index: u32) -> ShardId {
+            ShardId {
+                model_id: model.clone(),
+                index,
+            }
+        }
+
+        fn takes(&self, model: &ModelId, parts: &[u32]) {
+            write_sparse_shards(&self.state, model, parts.iter().copied(), PART);
+            holds(&self.state, model, self.state.identity.node_id(), parts);
+        }
+
+        fn used(&self, model: &ModelId, ago: i64) {
+            let now = chrono::Utc::now().timestamp();
+            self.state.models.model_use.insert(
+                model.clone(),
+                ModelUse {
+                    watched_since: now - 30 * DAY,
+                    last_used: now - ago,
+                    served_for_others: now - ago,
+                    served_recorded_since: now - 30 * DAY,
+                    ..Default::default()
+                },
+            );
+        }
+
+        /// This computer's planned run of `model`, computed afresh.
+        fn run(&self, model: &ModelId) -> Vec<u32> {
+            self.manager.forget_card_ranges();
+            let manifest = self.state.model_registry.get_manifest(model).unwrap();
+            let mut run: Vec<u32> = self
+                .manager
+                .this_nodes_card_run(&manifest)
+                .expect("planned a run")
+                .into_iter()
+                .collect();
+            run.sort_unstable();
+            run
+        }
+
+        fn held(&self, model: &ModelId) -> Vec<u32> {
+            let local = self.state.identity.node_id();
+            (0..8)
+                .filter(|&index| {
+                    self.state
+                        .model_registry
+                        .shard_holders(&self.part(model, index))
+                        .contains(local)
+                })
+                .collect()
+        }
+
+        fn holders(&self, model: &ModelId, index: u32) -> Vec<NodeId> {
+            self.state
+                .model_registry
+                .shard_holders(&self.part(model, index))
+        }
+
+        /// One round of the two passes: the parts the download pass takes land,
+        /// the room it notes is prune's to make. The parts that came.
+        async fn a_round(&self) -> usize {
+            self.manager.forget_card_ranges();
+            let local = self.state.identity.node_id().clone();
+            let report = self.manager.remaining_budget(&local);
+            let offered = self
+                .manager
+                .runs_worth_fetching(self.manager.gather_candidates(&local, 0), &report);
+            let wanting = self
+                .manager
+                .first_part_wanting_room(&offered, &report)
+                .cloned();
+            let taken = self.manager.select_within_budget(offered, &report);
+            let lacks = super::super::scoring::room_lacked_after(
+                wanting.as_ref(),
+                &taken,
+                report.remaining_bytes(),
+            );
+            self.manager.note_room_wanted(wanting.as_ref().zip(lacks));
+            for part in &taken {
+                self.takes(&part.model_id, &[part.shard_index]);
+                self.state.models.part_moves.note(
+                    &self.part(&part.model_id, part.shard_index),
+                    crate::types::PartMoveKind::TookItsPlace,
+                    chrono::Utc::now().timestamp(),
+                );
+            }
+            self.manager.forget_card_ranges();
+            self.manager.evaluate_and_prune().await;
+            taken.len()
+        }
+
+        /// Let five minutes pass, as between two rounds that both give back:
+        /// a model's cooldown ends and a part given back waits less.
+        async fn five_minutes_pass(&self) {
+            const SECS: i64 = 300;
+            let models = &self.state.models;
+            models.part_moves.age(SECS);
+            for event in models.prune_history.write().await.iter_mut() {
+                event.timestamp -= chrono::Duration::seconds(SECS);
+            }
+        }
+
+        fn whole_runs(&self) -> usize {
+            self.models
+                .iter()
+                .filter(|m| {
+                    let held = self.held(m);
+                    held.windows(3).any(|w| w[2] == w[0] + 2)
+                })
+                .count()
+        }
+    }
+
+    fn candidate(model: &ModelId, index: u32) -> ShardCandidate {
+        ShardCandidate {
+            model_id: model.clone(),
+            model_name: model.0.clone(),
+            shard_index: index,
+            shard_size_bytes: PART,
+            holder_count: 3,
+            score: 1.0,
+            asks_room: Some(RoomFor::Placed),
+            to_use_the_swarm: false,
+        }
+    }
+
+    fn asking<'a>(model: &'a ModelId, value: f64, run_short: Option<u32>) -> RoomAsk<'a> {
+        RoomAsk {
+            model: Some(model),
+            floor: 1,
+            value,
+            advertised: false,
+            placed: true,
+            carries: false,
+            outside_run: false,
+            run_short,
+            fills_a_hole: false,
+        }
+    }
+
+    #[test]
+    fn only_a_whole_run_is_short_of_nothing() {
+        assert_eq!(RunHere { lacks: 0, bytes: 9 }.short(), 0);
+        assert_eq!(
+            RunHere {
+                lacks: 1,
+                bytes: 9_000
+            }
+            .short(),
+            1
+        );
+        assert_eq!(RunHere { lacks: 9, bytes: 9 }.short(), 1000);
+        assert_eq!(RunHere { lacks: 0, bytes: 0 }.short(), 0);
+    }
+
+    /// A run this computer holds whole and answered from within the day is not
+    /// given up for another run, however much more that model is asked for this
+    /// minute, nor to the computer chosen to carry one — but a part no computer
+    /// holds may take a part of it. Unused for a day, it goes by the two
+    /// models' use, as before.
+    #[tokio::test]
+    async fn a_whole_run_in_use_is_not_taken_for_another() {
+        let f = full(9, &["mine", "other"]);
+        let (mine, other) = (&f.models[0], &f.models[1]);
+        let run = f.run(mine);
+        assert_eq!(run.len(), 3, "a 12-layer card, 4-layer parts: {run:?}");
+        f.takes(mine, &run);
+        f.used(mine, 3600);
+        let part = f.part(mine, run[0]);
+        let holders = f.holders(mine, run[0]);
+        let kept = |ask: &RoomAsk<'_>| {
+            f.manager
+                .copy_kept_because(&part, &holders, 1.0, &[], Some(ask))
+        };
+        let why = |ask: &RoomAsk<'_>| f.manager.not_spare_for_room(&part, &holders, ask);
+        assert_eq!(
+            why(&asking(other, 1e9, Some(1))),
+            Some(KEPT_A_WHOLE_RUN_IN_USE)
+        );
+        assert!(kept(&asking(other, 1e9, Some(1))).is_some());
+        let carrier = RoomAsk {
+            carries: true,
+            ..asking(other, 1e9, None)
+        };
+        assert!(kept(&carrier).is_some(), "nor for a carrier's part");
+        let hole = RoomAsk {
+            placed: false,
+            fills_a_hole: true,
+            ..asking(other, 1e9, None)
+        };
+        assert_eq!(kept(&hole), None, "a part nobody holds takes it");
+
+        f.used(mine, 2 * DAY);
+        assert_eq!(why(&asking(other, 1e9, Some(1))), None, "unused for a day");
+        assert_eq!(
+            why(&asking(other, 0.0, Some(1))),
+            Some(PLACED_FOR_A_PLACED_ASK),
+            "and still not for a model worth no more"
+        );
+    }
+
+    /// An unfinished run gives way only to one nearer whole, whatever the two
+    /// models are asked for: each part taken widens the gap, so the trade never
+    /// turns round.
+    #[tokio::test]
+    async fn an_unfinished_run_gives_way_only_to_one_nearer_whole() {
+        let f = full(9, &["mine", "other"]);
+        let (mine, other) = (&f.models[0], &f.models[1]);
+        let run = f.run(mine);
+        f.takes(mine, &run[..2]);
+        f.used(mine, 3600);
+        assert_eq!(f.run(mine), run, "fixture: the plan stands");
+        let part = f.part(mine, run[0]);
+        let holders = f.holders(mine, run[0]);
+        let why = |short| {
+            f.manager
+                .not_spare_for_room(&part, &holders, &asking(other, 1e9, Some(short)))
+        };
+        assert_eq!(why(200), None, "a run lacking a fifth takes it");
+        assert_eq!(
+            why(333),
+            Some(KEPT_A_RUN_NEARER_WHOLE),
+            "as far from whole: what is here stays"
+        );
+        assert_eq!(why(1000), Some(KEPT_A_RUN_NEARER_WHOLE));
+    }
+
+    /// The count of copies takes no part of a run on a full disk, where every
+    /// pass is at urgent pressure, and the download pass fetches one two other
+    /// computers hold. Control: a part outside the run goes by the count.
+    #[tokio::test]
+    async fn a_full_computer_keeps_and_fetches_the_parts_of_its_run() {
+        let f = full(9, &["mine"]);
+        let mine = &f.models[0];
+        let run = f.run(mine);
+        f.takes(mine, &run[..2]);
+        let shed = |index: u32| {
+            f.manager.forget_card_ranges();
+            f.manager
+                .would_shed_copy(&f.part(mine, index), &f.holders(mine, index), 0.99, &[])
+        };
+        assert!(!shed(run[0]), "three copies, and it stays in the run");
+        assert!(
+            !f.manager
+                .fetch_passes_over(&candidate(mine, run[2]), 0.99, &[], 0),
+            "the part its run lacks is fetched"
+        );
+        let outside = (0..8).find(|i| !run.contains(i)).unwrap();
+        f.takes(mine, &[outside]);
+        assert!(shed(outside), "control: outside the run the count decides");
+    }
+
+    /// A quiet run given up for a model asked for more goes until the other is
+    /// whole: broken into, it is the one nearer whole, and judged part by part
+    /// the trade stopped there, with two runs unfinished.
+    #[tokio::test]
+    async fn a_run_begun_on_a_quiet_runs_room_is_finished() {
+        let f = full(3, &["quiet", "asked"]);
+        let (quiet, asked) = (&f.models[0], &f.models[1]);
+        let run = f.run(quiet);
+        f.takes(quiet, &run);
+        f.used(quiet, 2 * DAY);
+        f.asked(asked, 50.0);
+        for _ in 0..8 {
+            f.a_round().await;
+        }
+        assert_eq!(f.held(asked), f.run(asked), "the run asked for is whole");
+        assert_eq!(f.held(quiet), Vec::<u32>::new());
+    }
+
+    /// A run finished within the day is no quiet run: nobody had the time to
+    /// use it.
+    #[tokio::test]
+    async fn a_run_just_finished_is_kept_a_day() {
+        let f = full(3, &["mine", "other"]);
+        let (mine, other) = (&f.models[0], &f.models[1]);
+        let run = f.run(mine);
+        f.takes(mine, &run);
+        let part = f.part(mine, run[0]);
+        let holders = f.holders(mine, run[0]);
+        let why = || {
+            f.manager
+                .not_spare_for_room(&part, &holders, &asking(other, 1e9, Some(1)))
+        };
+        assert_eq!(why(), None, "control: held for long, used by nobody");
+        f.state.models.part_moves.note(
+            &part,
+            crate::types::PartMoveKind::TookItsPlace,
+            chrono::Utc::now().timestamp() - 3600,
+        );
+        assert_eq!(why(), Some(KEPT_A_WHOLE_RUN_IN_USE));
+    }
+
+    /// The run nearest whole is fetched first, and none is begun that cannot be
+    /// finished in the room there is.
+    #[tokio::test]
+    async fn a_run_is_begun_only_where_the_rest_of_it_fits() {
+        let taken = |limit: u64| {
+            let f = full(limit, &["begun", "new"]);
+            let (begun, new) = (f.models[0].clone(), f.models[1].clone());
+            let run = f.run(&begun);
+            f.takes(&begun, &run[..2]);
+            f.used(&begun, 3600);
+            f.asked(&new, 50.0);
+            f.manager.forget_card_ranges();
+            let local = f.state.identity.node_id().clone();
+            let report = f.manager.remaining_budget(&local);
+            let offered = f
+                .manager
+                .runs_worth_fetching(f.manager.gather_candidates(&local, 0), &report);
+            let models: Vec<ModelId> = offered
+                .iter()
+                .filter(|c| c.asks_room == Some(RoomFor::Placed))
+                .map(|c| c.model_id.clone())
+                .collect();
+            (
+                models.first() == Some(&begun),
+                models.iter().filter(|m| **m == new).count(),
+            )
+        };
+        assert_eq!(taken(6), (true, 3), "room for both: the one begun first");
+        assert_eq!(
+            taken(5),
+            (true, 0),
+            "two parts short of the second: not begun"
+        );
+    }
+
+    /// A run being finished in the free room is not broken into by the next
+    /// one, whose last part has room only in what the first holds.
+    #[tokio::test]
+    async fn a_run_waits_for_the_one_before_it_to_be_finished() {
+        let f = full(5, &["one", "two"]);
+        for model in &f.models {
+            f.takes(model, &f.run(model)[..2]);
+        }
+        f.manager.forget_card_ranges();
+        let local = f.state.identity.node_id().clone();
+        let report = f.manager.remaining_budget(&local);
+        let offered = f
+            .manager
+            .runs_worth_fetching(f.manager.gather_candidates(&local, 0), &report);
+        let placed: Vec<&ModelId> = offered
+            .iter()
+            .filter(|c| c.asks_room == Some(RoomFor::Placed))
+            .map(|c| &c.model_id)
+            .collect();
+        assert_eq!(placed.len(), 1, "the last part of one: {placed:?}");
+        assert_eq!(f.manager.runs_here.making_room_for(), None, "nor is prune");
+    }
+
+    /// A computer that fetched nothing of a run for a while is planned what it
+    /// holds of it. That is still half a run: read as a whole one, taken from
+    /// nobody within the day, it kept its room from every run that could be
+    /// finished there.
+    #[tokio::test]
+    async fn a_run_given_up_half_way_is_not_a_whole_one() {
+        let f = full(9, &["mine", "other"]);
+        let (mine, other) = (&f.models[0], &f.models[1]);
+        let run = f.run(mine);
+        f.takes(mine, &run[..2]);
+        f.used(mine, 3600);
+        assert_eq!(f.manager.run_here(mine).map(RunHere::short), Some(333));
+        f.manager
+            .pass_over_for_card_range(mine, f.state.identity.node_id());
+        assert_eq!(f.run(mine), run[..2], "planned what it holds");
+        assert_eq!(f.manager.run_here(mine).map(RunHere::short), Some(333));
+        let holders = f.holders(mine, run[0]);
+        let part = f.part(mine, run[0]);
+        let ask = asking(other, 1e9, Some(0));
+        assert_eq!(f.manager.not_spare_for_room(&part, &holders, &ask), None);
+    }
+
+    /// The part a run lacks is not held back for having been given back: held
+    /// back a day, it held back the whole run. Control: outside the run it is.
+    #[tokio::test]
+    async fn a_part_given_back_does_not_hold_its_run_back() {
+        let f = full(9, &["mine"]);
+        let mine = &f.models[0];
+        let run = f.run(mine);
+        let outside = (0..8).find(|i| !run.contains(i)).unwrap();
+        let held_back = |index: u32| {
+            f.state.models.part_moves.note(
+                &f.part(mine, index),
+                crate::types::PartMoveKind::GaveBackForRoom,
+                chrono::Utc::now().timestamp() - 60,
+            );
+            f.manager.gave_back_lately(&candidate(mine, index))
+        };
+        assert!(!held_back(run[0]));
+        assert!(held_back(outside));
+    }
+
+    /// The Australian card's evening (2026-12-22): three models planned here,
+    /// each asked for in turn, an hour apart, and halving every half hour, on a
+    /// full disk with room for two runs: one whole and in use, two begun. The
+    /// one in use stays whole through all of it, a second is made whole of the
+    /// third's room, and the passes stop moving parts. By the rules before, the
+    /// run in use lost a part to the others and none was whole.
+    #[tokio::test]
+    async fn a_full_computer_ends_an_evening_with_whole_runs() {
+        let f = full_beside(7, &["a", "b", "c"], &[1, 3, 5, 7]);
+        let run = f.run(&f.models[0]);
+        f.takes(&f.models[0], &run);
+        for other in &f.models[1..] {
+            f.takes(other, &f.run(other)[..2]);
+        }
+        let (mut came_late, mut came_before) = (0, 0);
+        for round in 0..108 {
+            f.used(&f.models[0], 3600);
+            for (i, model) in f.models.iter().enumerate() {
+                let since = (round + 36 - 12 * i) % 36;
+                f.asked(model, 40.0 * 0.5f64.powf(since as f64 / 6.0));
+            }
+            let came = f.a_round().await;
+            if round >= 72 {
+                came_late += came;
+            } else {
+                came_before += came;
+            }
+            f.five_minutes_pass().await;
+        }
+        let held: Vec<_> = f.models.iter().map(|m| f.held(m)).collect();
+        let held = (held, came_before, came_late);
+        assert_eq!(held.0[0], run, "the run in use stayed whole: {held:?}");
+        assert_eq!(f.whole_runs(), 2, "{held:?}");
+        assert_eq!(came_late, 0, "and nothing moves any more: {held:?}");
+    }
+}

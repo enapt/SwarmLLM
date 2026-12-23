@@ -486,6 +486,13 @@ pub(super) struct RoomAsk<'a> {
     /// copy kept for a card's sake too (#638) — never the one the hash ranks
     /// first, which every release keeps.
     pub outside_run: bool,
+    /// How far from whole this computer's run of the model asking is
+    /// (`AutoShardManager::run_short_asking`): an unfinished run here gives way
+    /// only to one nearer whole (#703). `None`: the part asking is of no run.
+    pub run_short: Option<u32>,
+    /// No computer holds the part asking (`RoomFor::Hole`): the one ask a whole
+    /// run in use here gives a part to (#703).
+    pub fills_a_hole: bool,
 }
 
 impl RoomAsk<'static> {
@@ -500,6 +507,8 @@ impl RoomAsk<'static> {
             placed: true,
             carries: false,
             outside_run: true,
+            run_short: None,
+            fills_a_hole: false,
         }
     }
 
@@ -514,6 +523,8 @@ impl RoomAsk<'static> {
             placed: false,
             carries: false,
             outside_run: false,
+            run_short: None,
+            fills_a_hole: false,
         }
     }
 }
@@ -749,6 +760,11 @@ impl AutoShardManager {
         // weighed against the same room.
         let room_noted = self.room_wanted_now();
         let room_ask = room_noted.as_ref().map(|r| r.ask());
+        // The run this computer is making room for: the whole of its rest was
+        // found first (`whole_runs`), so its parts are not waited for one
+        // cooldown at a time — and a pass that gave nothing for the wait was
+        // read as "no room to be had", which ended the trade half way.
+        let makes_room_for_a_run = room_noted.as_ref().is_some_and(|r| r.run_short == Some(0));
         let parts_held_here = |manifest: &crate::types::ModelManifest| {
             manifest
                 .shards
@@ -818,7 +834,7 @@ impl AutoShardManager {
                     .signed_duration_since(last_prune)
                     .num_seconds()
                     .max(0) as u64;
-                if elapsed < config.prune_cooldown_secs {
+                if elapsed < config.prune_cooldown_secs && !makes_room_for_a_run {
                     kept.note_parts(
                         "its model gave a part back moments ago",
                         parts_held_here(&manifest),
@@ -1192,6 +1208,11 @@ impl AutoShardManager {
                     asked_less: room_ask
                         .as_ref()
                         .is_some_and(|room| self.asked_less_than(&shard_id, room)),
+                    run_short: self
+                        .in_a_run_here(&shard_id)
+                        .then(|| self.run_here(&manifest.id))
+                        .flatten()
+                        .map(super::whole_runs::RunHere::short),
                     past_the_ceiling: None,
                 });
             }
@@ -1253,6 +1274,7 @@ impl AutoShardManager {
                                 cooled: None,
                                 card_surplus: false,
                                 asked_less: false,
+                                run_short: None,
                                 past_the_ceiling: None,
                             });
                         }
@@ -2310,7 +2332,7 @@ impl AutoShardManager {
 
     /// The bytes of the parts held here that `counts` says yes of, asked with
     /// each part's live holders. A part a download is writing is not counted.
-    fn held_bytes_where(&self, counts: impl Fn(&ShardId, &[NodeId]) -> bool) -> u64 {
+    pub(super) fn held_bytes_where(&self, counts: impl Fn(&ShardId, &[NodeId]) -> bool) -> u64 {
         let local = self.shared_state.identity.node_id().clone();
         let allowed_set = crate::pool::scope::allowed_node_set(&self.shared_state);
         let registry = &self.shared_state.model_registry;
@@ -2483,7 +2505,14 @@ impl AutoShardManager {
         // newcomer replaces a victim only when it is worth more, and a tie
         // keeps the incumbent — so of two models, only one can take the
         // other's place. A hole or a scarce part still may.
-        if room.placed
+        //
+        // A run of layers is traded whole or not at all, never by the demand
+        // of the minute (#703, `whole_runs`).
+        if super::whole_runs::whole_runs_on() && !room.advertised && self.in_a_run_here(shard_id) {
+            if let Some(why) = self.run_kept_from(shard_id, room) {
+                return Some(why);
+            }
+        } else if room.placed
             && self.copy_placed_here(shard_id)
             && self.model_value(&shard_id.model_id) >= room.value
         {
@@ -2732,6 +2761,7 @@ impl AutoShardManager {
                     cooled: None,
                     card_surplus: false,
                     asked_less: false,
+                    run_short: None,
                     past_the_ceiling: Some(super::manager::CopyValue {
                         // A run taken for what people run outside the swarm
                         // (#669) goes as a copy on its trial does.
@@ -2878,6 +2908,7 @@ impl AutoShardManager {
                 if kept.is_some()
                     && ask.carries
                     && ask.model != Some(&shard_id.model_id)
+                    && !self.in_a_whole_run_in_use(shard_id)
                     && self.spare_in_the_advertisement(shard_id, holders, pressure, shard_pins) =>
             {
                 None
@@ -3070,9 +3101,33 @@ impl AutoShardManager {
         // card here runs and the swarm does not need: given back whatever the
         // count says — but never from a model held whole here, the one computer
         // answering it with no hop.
+        //
+        // Room for another placed part is weighed at any pressure, by the
+        // rules of runs (#703): kept here below urgent, a quiet run held the
+        // room of one asked for, which is begun only where all of it fits — and
+        // a trade begun at the limit stopped at its first part, which took the
+        // disk below the line.
+        let by_the_rules_of_runs = super::whole_runs::whole_runs_on();
         match self.card_range_copy(shard_id) {
-            super::coverage::CardRangeCopy::InThisRun if pressure < PRESSURE_URGENT => {
+            super::coverage::CardRangeCopy::InThisRun
+                if pressure < PRESSURE_URGENT
+                    && !(by_the_rules_of_runs && room.is_some_and(|room| room.placed)) =>
+            {
                 return Some(KEPT_IN_CARD_RUN);
+            }
+            // A full disk is always at urgent pressure, and the count of
+            // copies then gave a run back two parts a pass and never fetched a
+            // part two others held: of a Gemma 4 26B run the largest card held
+            // the nine parts one other computer had and lacked the six that
+            // two had (2026-12-23, #703). Past the storage limit a run goes as
+            // every copy does (`copies_past_the_ceiling`); under it only for
+            // room, by the rules of runs.
+            _ if by_the_rules_of_runs && self.in_a_run_here(shard_id) => {
+                return if room.is_some_and(|room| self.spare_for_room(shard_id, holders, room)) {
+                    None
+                } else {
+                    Some(KEPT_IN_CARD_RUN)
+                };
             }
             // Never the last copy in this region, whatever the cards hold.
             super::coverage::CardRangeCopy::Surplus
@@ -3943,7 +3998,8 @@ pub(super) fn room_this_pass_could_make(
 /// (`CooledCopy::Kept`), the model quiet the longest first and one model's
 /// parts together, so a room leaves at most one model partly held (the
 /// kubelet frees images least recently used first); then the copies the
-/// replica count keeps, which go for room only past the room's floor; and
+/// replica count keeps, which go for room only past the room's floor — those in
+/// no run of layers here before those in one, one run's together; and
 /// last the copies past the storage ceiling, in [`ceiling_order`].
 ///
 /// **Where a model's parts go together, its part 0 goes last** (#677): the
@@ -3961,7 +4017,8 @@ pub(super) fn room_order(a: &PruneCandidate, b: &PruneCandidate) -> std::cmp::Or
             (0, i64::from(all_go && c.shard_index == 0))
         }
         (None, true, Some(CooledCopy::Kept { quiet_since })) => (1, quiet_since),
-        (None, true, _) => (2, 0),
+        // Copies in no run first, then the run furthest from whole (#703).
+        (None, true, _) => (2, c.run_short.map_or(0, |short| 1001 - i64::from(short))),
     };
     let (ga, gb) = (group(a), group(b));
     ga.cmp(&gb).then_with(|| {
@@ -3969,7 +4026,7 @@ pub(super) fn room_order(a: &PruneCandidate, b: &PruneCandidate) -> std::cmp::Or
             ceiling_order(&va, &vb)
                 .then_with(|| a.model_id.0.cmp(&b.model_id.0))
                 .then(part_0_last(a).cmp(&part_0_last(b)))
-        } else if ga.0 == 1 {
+        } else if ga.0 == 1 || (ga.0 == 2 && ga.1 > 0) {
             a.model_id
                 .0
                 .cmp(&b.model_id.0)
@@ -4707,6 +4764,7 @@ mod room_all_or_nothing_tests {
             cooled: None,
             card_surplus: false,
             asked_less: false,
+            run_short: None,
             past_the_ceiling: None,
         }
     }
@@ -4844,6 +4902,8 @@ mod room_all_or_nothing_tests {
             placed: false,
             carries: false,
             outside_run: false,
+            run_short: None,
+            fills_a_hole: false,
         };
         assert!(asking(3.0).worth_more_than(2.0));
         assert!(

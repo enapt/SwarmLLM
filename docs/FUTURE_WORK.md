@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #702**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #704**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -63,7 +63,9 @@ entry closes on a confirming read; a closed one (#644, #647, #652) is reopened o
   closed 12-22).
 
 **1. Split speed of the models between** (the aim):
-1. **#702, then #696** — the planner picks split shapes that write slower than no split at all, and a loaded copy far away
+1. **#703** — the largest card's full disk trades parts between runs until none is whole; the 27B's fast split went that way.
+   Built 12-23; read Australia's `part_moves` on the fleet after the next release.
+   **#702, then #696** — the planner picks split shapes that write slower than no split at all, and a loaded copy far away
    wins without a trial: code once more at 23 tok/s where the split writes 30-50. The next speed fix every user gets.
    **#681** (12 GB cards keep 1 GiB; v0.3.358): read the 27B's 43 layers on Australia's card once it has updated.
 2. **#428 → #437, #436, #435** — a block drafter at the split's far end, 4-5 tokens a round trip on every popular
@@ -582,6 +584,31 @@ x1.30 to x1.22 (prose, 15 cases) and x1.32 to x1.26 (code, 17): small, on few ca
 
 **Keep:** A far start is right where this computer cannot hold the first layers. A whole hand-off's price is already right
 once it was timed (6.8-7.1 s planned, 6.0-7.5 real).
+
+#### #703 — A full computer trades parts of its runs one at a time, and every run ends up broken
+`P1` · placement · **PARTIAL** (built, field check owed) — 2026-12-23 · history: `~/swarmllm-gate/n1223day/` (`live_before.log`, `plans.txt`) · related: #534, #620, #637, #669, #682
+
+**Now:** Australia's 12 GB card held all 21 far parts of the 27B at 16:17Z on 12-22 and served them; from 22:26Z to 01:29Z
+it gave back eleven (parts 10-20), one or two at a time, while the layers it held of gpt-oss-20b went 8-7-9-11-8-6-9-13 and
+of Gemma 4 12B 16-13-19-24-28-24-19: about fifty moves in 3.5 h, no run whole at the end, and the 27B's fast split gone for
+everyone. On v0.3.358 it goes on (`part_moves`, 03:27Z: a gpt-oss part given back for a Gemma 4 26B part). Four causes:
+- a full disk is ALWAYS at urgent pressure (0.99), where a card's run is no longer kept from the count of copies: of its
+  Gemma 4 26B run it holds the nine parts one other computer has and lacks the six that two have;
+- each model's run is planned into the same free room, and each fits alone;
+- a part of one run is weighed against a part of another by the two models' demand, which halves in half an hour (#534);
+- the parts of several runs are fetched in turn, so all of them grow at once and none is finished.
+
+**Next:** Built 12-23 (`auto_manage/whole_runs.rs`; A/B `SWARMLLM_WHOLE_RUNS=0`), field check owed after the next release:
+Australia's `part_moves` a few a day, not fifty, and every run it holds without a hole. A run is begun only where the whole
+rest of it fits, the one nearest whole first; the count of copies takes no part of a run; a whole run used or finished
+within the day is given up for no other; an unfinished one gives way to the one being finished, or to a part too few
+computers hold; a computer that fetched nothing of its run is planned what it holds. **Left, by choice:** a full computer
+whose runs are all used daily takes no new run (the freeze below), and a near chain's parts still go by the count at urgent
+pressure.
+
+**Keep:** Prior art: gang preemption evicts for a whole unit only once the whole unit then fits (kube-scheduler's dry run,
+Kueue, Volcano's commit-if-pipelined); Petals moves a server only for a third more throughput; Denning's cure for thrashing
+is to keep fewer working sets, whole. The trap of all of them is the opposite freeze, where nothing new ever gets in.
 
 #### #577 — A 70B request fails when its first plan leaves a slice loaded on the computer every later plan needs
 `P1` · split / the models between (70B) · **PARTIAL** — 2026-12-10 (measured); (a) built 2026-12-11 · history: `docs/FUTURE_WORK_ARCHIVE.md` § "Entry bodies to 2026-12-21" #577 · related: #574, #484, #461, #252

@@ -39,7 +39,7 @@ use swarmllm_types::{PartMove, PartMoveKind};
 
 use super::manager::{AutoShardManager, PruneCandidate, RoomFor, ShardCandidate};
 use crate::storage::db::Database;
-use crate::types::ShardId;
+use crate::types::{ModelId, ShardId};
 
 /// How long a part given back is not fetched again as one more copy.
 const HOLD_SECS: i64 = 24 * 3600;
@@ -108,6 +108,21 @@ impl PartMoves {
         Some((ago, u32::try_from(times).unwrap_or(u32::MAX)))
     }
 
+    /// Did this computer's own rules take a part of `model` within `window`
+    /// seconds of `now`, and keep it?
+    pub(super) fn took_within(&self, model: &ModelId, now: i64, window: i64) -> bool {
+        let moves = self.lock();
+        moves.iter().enumerate().any(|(i, m)| {
+            m.model_id == model.0
+                && !m.how.gave_back()
+                && now.abs_diff(m.at) < window.unsigned_abs()
+                && !moves
+                    .iter()
+                    .skip(i + 1)
+                    .any(|later| later.part == m.part && later.model_id == m.model_id)
+        })
+    }
+
     /// The moves this node tells the swarm at `now`, oldest first: the newest
     /// [`swarmllm_types::MOST_PART_MOVES`] of the last [`SHOWN_FOR_SECS`].
     pub(crate) fn published(&self, now: i64) -> Vec<PartMove> {
@@ -146,6 +161,12 @@ impl PartMoves {
         if let Err(e) = db.put_json(TREE, KEY, &record) {
             tracing::debug!(error = %e, "Could not store which parts moved — a restart forgets it");
         }
+    }
+
+    /// Let `secs` pass: every move was made that much longer ago.
+    #[cfg(test)]
+    pub(super) fn age(&self, secs: i64) {
+        self.lock().iter_mut().for_each(|m| m.at -= secs);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<PartMove>> {
@@ -204,7 +225,10 @@ impl AutoShardManager {
     /// Did this computer's own rules give `candidate` back so lately that
     /// fetching it again is churn? Never of a part nobody holds, nor of a
     /// model the owner chose; the parts a computer needs to use the swarm
-    /// are let through before this is asked (`fetch_passes_over`).
+    /// are let through before this is asked (`fetch_passes_over`). Nor of a
+    /// part of this computer's card run: a run is begun only where all of it
+    /// fits and is given up only whole (#703), and one part held back for a day
+    /// would hold back the run.
     pub(super) fn gave_back_lately(&self, candidate: &ShardCandidate) -> bool {
         if candidate.holder_count == 0
             || candidate.asks_room == Some(RoomFor::Hole)
@@ -217,6 +241,9 @@ impl AutoShardManager {
             model_id: candidate.model_id.clone(),
             index: candidate.shard_index,
         };
+        if candidate.asks_room == Some(RoomFor::Placed) && self.in_a_run_taken_whole(&part) {
+            return false;
+        }
         let now = chrono::Utc::now().timestamp();
         let Some((ago, times)) = self.shared_state.models.part_moves.given_back(&part, now) else {
             return false;
@@ -244,7 +271,6 @@ impl AutoShardManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::ModelId;
 
     const HOUR: i64 = 3600;
 
@@ -253,6 +279,24 @@ mod tests {
             model_id: ModelId("m".into()),
             index,
         }
+    }
+
+    /// A model counts as taken within the day by a part still here: not by one
+    /// given back since, nor by one taken before.
+    #[test]
+    fn a_model_was_taken_lately_by_a_part_kept_since() {
+        let moves = PartMoves::default();
+        let model = part(0).model_id;
+        let took = |now| moves.took_within(&model, now, 24 * HOUR);
+        assert!(!took(0));
+        moves.note(&part(0), PartMoveKind::TookItsPlace, HOUR);
+        assert!(took(2 * HOUR));
+        assert!(!took(26 * HOUR), "a day ago");
+        assert!(!moves.took_within(&ModelId("other".into()), 2 * HOUR, 24 * HOUR));
+        moves.note(&part(0), PartMoveKind::GaveBackForRoom, 3 * HOUR);
+        assert!(!took(4 * HOUR), "given back since");
+        moves.note(&part(1), PartMoveKind::TookAHole, 5 * HOUR);
+        assert!(took(6 * HOUR));
     }
 
     /// A give-back is remembered until the part is taken again; a fetch begun
