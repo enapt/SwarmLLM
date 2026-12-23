@@ -40,7 +40,7 @@ residual).
 
 ## ▶ PRIORITIES — read this first
 
-**Ranked 2026-12-22, after v0.3.357.** ONE list, rewritten in place when the order changes; the text it replaces goes
+**Ranked 2026-12-23, after v0.3.358.** ONE list, rewritten in place when the order changes; the text it replaces goes
 to the archive's § "PRIORITIES as they stood". The order follows the user's standing directions: fast splits of the
 models between (~14B, 27-35B, 70B) at 20-30 tok/s are THE aim, cards first, the load spread thin, new users first,
 and a model-independent speed lever every night that reaches processors and the Mac.
@@ -58,8 +58,9 @@ entry closes on a confirming read; a closed one (#644, #647, #652) is reopened o
   closed 12-22).
 
 **1. Split speed of the models between** (the aim):
-1. **#681** — a 27B's far card runs two of its 43 layers on its processor (12-22: 60-125 ms a check against 37-42 all on
-   the card). Built 12-22: a run wholly on a card keeps 1 GiB free, not 15%. Read it there after the release.
+1. **#702, then #696** — the planner picks split shapes that write slower than no split at all, and a loaded copy far away
+   wins without a trial: code once more at 23 tok/s where the split writes 30-50. The next speed fix every user gets.
+   **#681** (12 GB cards keep 1 GiB; v0.3.358): read the 27B's 43 layers on Australia's card once it has updated.
 2. **#428 → #437, #436, #435** — a block drafter at the split's far end, 4-5 tokens a round trip on every popular
    model: stage 2's all-card chain once the US card is not held for heat.
 3. **#669** — two of the most-run models between (Gemma 4 26B, gpt-oss-20b) are refused or run at 2-3 tok/s while the
@@ -568,6 +569,26 @@ for a durable database write before it is planned: 8.4, 12.9 and 9.0 ms on three
 
 **Keep:** The balance is taken off before the record is written (the crash order in `create_escrow`), and
 `credits_stay_dormant` stays green.
+
+#### #702 — Two shapes of a split the planner picks write slower than not splitting, and one easy reply is enough to pick them
+`P1` · routing · **OPEN** — 2026-12-23 · history: `~/swarmllm-gate/deep/fr/real_link_n1223{q1,q2,z1}fix`, `~/swarmllm-gate/n1223/shrink.py` · related: #696, #573, #469
+
+**Now:** Every live session of the 14B in the night of 12-22 (Thailand to Australia, 131 ms), tok/s, median: starting here
+and ending there, code 30.6 (28 replies), prose 18.7 (22); starting THERE and ending here, prose 11.8 (8, 10.4-12.8); three
+parts, here-there-here, code 23.6 (6), prose 11.4 (4); whole there 22.4, whole here 14.3 (kinds mixed). Builds and settings
+differ between the sessions: a lead, not an A/B. A split that starts far away has no tree of guesses to send ahead (a plain
+stream, 3 guesses a round trip), and three parts cross the link twice a round.
+Both sessions' first measured prose reply took the far start: it was priced at 2.74 and 3.29 tokens a round and made 2.08
+and 2.25. The figure is the ONE reply before it exactly (160 tokens in 58 and 48 rounds): `KIND_PRIOR_TOKENS` lets a prior
+count for 16 tokens beside a whole reply. At 2.2 the plan is ~9.4 s and the whole hand-off's 8.4 s wins.
+
+**Next:** (1) A/B the shapes on one build with the planner pinned, both kinds, 6 replies an arm. (2) If it holds: a far start
+is priced at what it yields (its own prior, 2.2 for prose) and an exploration is not spent on three parts. (3) One reply is
+one draw: the prior counts as a reply until `BEFORE_TRUSTED`. Replayed over 68 splits this takes the typical miss from
+x1.30 to x1.22 (prose, 15 cases) and x1.32 to x1.26 (code, 17): small, on few cases. Take (3) with #696 (a)-(c).
+
+**Keep:** A far start is right where this computer cannot hold the first layers. A whole hand-off's price is already right
+once it was timed (6.8-7.1 s planned, 6.0-7.5 real).
 
 #### #577 — A 70B request fails when its first plan leaves a slice loaded on the computer every later plan needs
 `P1` · split / the models between (70B) · **PARTIAL** — 2026-12-10 (measured); (a) built 2026-12-11 · history: `docs/FUTURE_WORK_ARCHIVE.md` § "Entry bodies to 2026-12-21" #577 · related: #574, #484, #461, #252

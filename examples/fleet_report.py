@@ -59,11 +59,8 @@ def went_round(moves):
 
 
 def loaded(entry):
-    ranges = ",".join(
-        f"[{r['start']}..{r['end']})"
-        + (f"/{r['card_layers']} on card" if r.get("card_layers") is not None else "")
-        for r in entry.get("ranges") or []
-    )
+    # A pair each (`api::admin::resident_entry_json`).
+    ranges = ",".join(f"[{start}..{end})" for start, end in entry.get("ranges") or [])
     card = entry.get("card_layers")
     text = f"{entry['model_id']} {ranges or entry['layers']}"
     if card is not None and card < entry["layers"]:
@@ -73,6 +70,12 @@ def loaded(entry):
     if entry.get("card_free_at_load_mb"):
         text += f", {entry['card_free_at_load_mb']} MB of card free at load"
     return text
+
+
+def says_its_moves(peer):
+    """v0.3.358 is the first that does; an older one's list reads empty, which is not "none"."""
+    number = (peer.get("version") or "0").split("-")[0]
+    return tuple(int(n) for n in number.split(".") if n.isdigit()) >= (0, 3, 358)
 
 
 def moves_lines(moves, now, every):
@@ -116,7 +119,7 @@ def peer_lines(peer, now, every):
         f"  A MODEL WORKER DIED {ago(e['at'], now)} ago: {e['model_id']} ({e['how']}, after {e['ran_secs']} s)"
         for e in ends
     ]
-    return lines + [f"  {line}" for line in moves_lines(peer.get("part_moves"), now, every)]
+    return lines + [f"  {line}" for line in moves_lines(peer.get("part_moves") if says_its_moves(peer) else None, now, every)]
 
 
 def main():
