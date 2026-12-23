@@ -48,6 +48,10 @@ pub(super) enum ResultCheck {
     /// The output is malformed, for the named reason. No peer earns trust
     /// from a request that came back like this.
     Malformed(&'static str),
+    /// The reader stopped it part-way (`cancel::reader_left`). What came back
+    /// is as much as was written by then, so there is nothing to judge: no
+    /// peer is paid for it and none is doubted.
+    StoppedByItsReader,
 }
 
 /// Inspect a completed distributed result for the shapes that mean the
@@ -56,10 +60,17 @@ pub(super) enum ResultCheck {
 /// Pure and synchronous on purpose: it takes no locks and touches no shared
 /// state, because it now runs on the completion path of every distributed
 /// request rather than on one in twenty.
+///
+/// `reader_left` is REQUIRED: a reply its reader stopped looks like a broken
+/// one. A hand-off's token count rides on the peer's last message, which a
+/// stopped reply never gets, so its text came back beside a count of zero and
+/// the volunteer who was writing it lost trust each time someone pressed Stop
+/// (#724, five times in three days on one node).
 pub(super) fn check_distributed_result(
     assignment: &PipelineAssignment,
     local_node_id: &NodeId,
     output: &InferenceOutput,
+    reader_left: bool,
 ) -> ResultCheck {
     if !assignment
         .segments
@@ -67,6 +78,9 @@ pub(super) fn check_distributed_result(
         .any(|s| s.node_id != *local_node_id)
     {
         return ResultCheck::NoRemoteSegments;
+    }
+    if reader_left {
+        return ResultCheck::StoppedByItsReader;
     }
 
     let text = &output.content;
@@ -177,7 +191,7 @@ pub(super) fn settle_participant_trust(
     }
 
     match verdict {
-        ResultCheck::NoRemoteSegments => {}
+        ResultCheck::NoRemoteSegments | ResultCheck::StoppedByItsReader => {}
         ResultCheck::WellFormed => {
             for peer in &peers {
                 trust_manager.update_trust(
@@ -277,7 +291,7 @@ mod tests {
         let me = node(1);
         let a = assignment(std::slice::from_ref(&me));
         assert_eq!(
-            check_distributed_result(&a, &me, &output("hello", 2)),
+            check_distributed_result(&a, &me, &output("hello", 2), false),
             ResultCheck::NoRemoteSegments
         );
     }
@@ -287,7 +301,7 @@ mod tests {
         let me = node(1);
         let a = assignment(&[me.clone(), node(2)]);
         assert_eq!(
-            check_distributed_result(&a, &me, &output("the capital is Paris", 5)),
+            check_distributed_result(&a, &me, &output("the capital is Paris", 5), false),
             ResultCheck::WellFormed
         );
     }
@@ -298,17 +312,48 @@ mod tests {
         let a = assignment(&[me.clone(), node(2)]);
 
         assert!(matches!(
-            check_distributed_result(&a, &me, &output("", 7)),
+            check_distributed_result(&a, &me, &output("", 7), false),
             ResultCheck::Malformed(_)
         ));
         assert!(matches!(
-            check_distributed_result(&a, &me, &output("text", 0)),
+            check_distributed_result(&a, &me, &output("text", 0), false),
             ResultCheck::Malformed(_)
         ));
         assert!(matches!(
-            check_distributed_result(&a, &me, &output(&"x".repeat(40), 20)),
+            check_distributed_result(&a, &me, &output(&"x".repeat(40), 20), false),
             ResultCheck::Malformed(_)
         ));
+    }
+
+    /// Pressing Stop on a reply a volunteer was writing came back as text with
+    /// a count of zero — the second malformed shape above — and the volunteer
+    /// lost trust for it (#724).
+    #[test]
+    fn a_reply_its_reader_stopped_is_neither_paid_nor_doubted() {
+        let me = node(1);
+        let volunteer = node(2);
+        let a = assignment(std::slice::from_ref(&volunteer));
+        for half in [output("The tide comes", 0), output(&"x".repeat(40), 20)] {
+            let verdict = check_distributed_result(&a, &me, &half, true);
+            assert_eq!(verdict, ResultCheck::StoppedByItsReader);
+            let score = trust_after(
+                std::slice::from_ref(&volunteer),
+                &me,
+                &volunteer,
+                verdict,
+                50,
+            );
+            assert!(
+                (score - crate::credit::trust::DEFAULT_TRUST).abs() < f32::EPSILON,
+                "a Stop moved the trust of the computer that was serving to {score}"
+            );
+        }
+        // Nobody's reply but this node's own stays nobody's.
+        let alone = assignment(std::slice::from_ref(&me));
+        assert_eq!(
+            check_distributed_result(&alone, &me, &output("half", 0), true),
+            ResultCheck::NoRemoteSegments
+        );
     }
 
     #[test]
@@ -318,7 +363,7 @@ mod tests {
         let me = node(1);
         let a = assignment(&[me.clone(), node(2)]);
         assert_eq!(
-            check_distributed_result(&a, &me, &output("aaa", 3)),
+            check_distributed_result(&a, &me, &output("aaa", 3), false),
             ResultCheck::WellFormed
         );
     }
@@ -335,7 +380,7 @@ mod tests {
 
         // Every request this peer serves comes back degenerate.
         for _ in 0..1000 {
-            let verdict = check_distributed_result(&a, &me, &output(&"z".repeat(64), 32));
+            let verdict = check_distributed_result(&a, &me, &output(&"z".repeat(64), 32), false);
             assert!(
                 !matches!(verdict, ResultCheck::WellFormed),
                 "a degenerate reply must never be judged well-formed"
@@ -530,8 +575,12 @@ mod degeneration_tests {
     /// left too narrow to see the common case.
     #[test]
     fn a_reply_that_is_one_token_over_and_over_earns_nobody_any_trust() {
-        let verdict =
-            check_distributed_result(&remote_assignment(), &node(1), &reply(DEGENERATE, "length"));
+        let verdict = check_distributed_result(
+            &remote_assignment(),
+            &node(1),
+            &reply(DEGENERATE, "length"),
+            false,
+        );
         assert!(
             matches!(verdict, ResultCheck::Malformed(_)),
             "a reply that is 70% one token and hit the cap is not well-formed, got {verdict:?}"
@@ -547,7 +596,12 @@ mod degeneration_tests {
     fn legitimately_repetitive_output_that_finished_on_its_own_is_well_formed() {
         let zeros = "0 ".repeat(40);
         assert_eq!(
-            check_distributed_result(&remote_assignment(), &node(1), &reply(&zeros, "stop")),
+            check_distributed_result(
+                &remote_assignment(),
+                &node(1),
+                &reply(&zeros, "stop"),
+                false
+            ),
             ResultCheck::WellFormed,
             "the model chose to stop, so this is an answer and not a loop"
         );
@@ -562,7 +616,12 @@ mod degeneration_tests {
                      overlook from dry land, carrying trade and disease and language \
                      between continents long before anyone drew an accurate map of it";
         assert_eq!(
-            check_distributed_result(&remote_assignment(), &node(1), &reply(essay, "length")),
+            check_distributed_result(
+                &remote_assignment(),
+                &node(1),
+                &reply(essay, "length"),
+                false
+            ),
             ResultCheck::WellFormed
         );
     }
@@ -575,7 +634,8 @@ mod degeneration_tests {
             check_distributed_result(
                 &remote_assignment(),
                 &node(1),
-                &reply("yes yes yes", "length")
+                &reply("yes yes yes", "length"),
+                false
             ),
             ResultCheck::WellFormed
         );
@@ -588,7 +648,7 @@ mod degeneration_tests {
         let mut a = remote_assignment();
         a.segments[0].node_id = node(1);
         assert_eq!(
-            check_distributed_result(&a, &node(1), &reply(DEGENERATE, "length")),
+            check_distributed_result(&a, &node(1), &reply(DEGENERATE, "length"), false),
             ResultCheck::NoRemoteSegments
         );
     }

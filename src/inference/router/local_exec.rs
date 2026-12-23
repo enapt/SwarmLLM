@@ -289,7 +289,7 @@ pub(super) async fn execute_local_batch(
             ),
             0,
         );
-        trace.finish_from(&output);
+        trace.finish_from(&request, &output);
         shared_state.publish_request_trace(&trace);
 
         // The in-process executor: nothing of this request reached a peer.

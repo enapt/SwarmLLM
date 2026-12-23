@@ -1192,6 +1192,8 @@ async fn router_inference_stream(
         // Track authoritative token counts for the optional terminal usage chunk.
         let mut prompt_final: Option<crate::inference::router::PromptCounts> = None;
         let mut completion_tokens_final: Option<u32> = None;
+        // Cancels the request on every way out before the reply has ended.
+        let reader = crate::api::CancelOnDisconnect::armed(cancel, traced_id);
 
         // Send initial role delta
         if !send_role_preamble(&sse_tx).await {
@@ -1219,15 +1221,13 @@ async fn router_inference_stream(
                 // Catch it the instant it happens rather than only when the next
                 // token's send fails — for a slow (mostly-CPU) generation that gap
                 // can be tens of seconds of wasted worker compute (external report,
-                // v0.3.15: ~27s late). The `client_disconnected` block below drops
-                // token_rx to signal the pipeline to stop.
+                // v0.3.15: ~27s late).
                 _ = sse_tx.closed() => {
                     tracing::warn!(
                         token_count,
                         elapsed_ms = stream_start.elapsed().as_millis() as u64,
                         "DIAG: SSE client disconnected (connection closed) — cancelling pipeline"
                     );
-                    cancel.store(true, std::sync::atomic::Ordering::Release);
                     client_disconnected = true;
                     break;
                 }
@@ -1301,9 +1301,11 @@ async fn router_inference_stream(
             }
         }
 
-        // Client disconnected: drop token_rx to signal pipeline to stop generating,
-        // and skip the result_rx fallback to avoid blocking on a now-useless pipeline.
+        // Client disconnected: cancel the request — before the channel closes, so
+        // the pipeline that meets the closed channel finds it cancelled — and
+        // skip the result_rx fallback to avoid blocking on a now-useless pipeline.
         if client_disconnected {
+            drop(reader);
             drop(token_rx);
             tracing::info!(
                 token_count,
@@ -1314,6 +1316,7 @@ async fn router_inference_stream(
             let _ = sse_tx.send(StreamEvent::Done).await;
             return;
         }
+        reader.disarm();
 
         // Fallback: if pipeline finished without sending streaming events
         // (e.g., local-only path or error), read the final result.
@@ -1622,6 +1625,9 @@ pub(super) async fn split_stream_response(
                         elapsed_ms = stream_start.elapsed().as_millis() as u64,
                         "DIAG: split stream client disconnected (connection closed) — cancelling decode"
                     );
+                    state
+                        .shared_state
+                        .publish_left_by_its_reader(&stream_trace, token_count as u32);
                     return;
                 }
                 maybe = token_rx.recv() => match maybe {
@@ -1663,6 +1669,9 @@ pub(super) async fn split_stream_response(
                     elapsed_ms = stream_start.elapsed().as_millis() as u64,
                     "DIAG: split stream consumer gone (closed or not reading) — cancelling decode"
                 );
+                state
+                    .shared_state
+                    .publish_left_by_its_reader(&stream_trace, token_count as u32);
                 return;
             }
         }
@@ -2238,6 +2247,35 @@ mod route_in_body_tests {
             1,
             "only the finish chunk carries it: {chunks:?}"
         );
+    }
+
+    /// A reader that closes the connection and one that stops reading it both
+    /// cancel the request before the pipeline meets the closed channel (#724):
+    /// the second did not, and its half reply was settled as a finished one.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_whose_reader_left_is_cancelled_however_it_left() {
+        for stopped_reading in [false, true] {
+            let app = test_app();
+            let (router_tx, cancelled) =
+                crate::api::route_test_support::router_writing_until_nobody_reads();
+            let response = router_inference_stream(
+                &app.state,
+                router_tx,
+                &chat_request(),
+                Vec::new(),
+                "swarm-test".into(),
+                0,
+                None,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.0));
+            let unread = stopped_reading.then_some(response);
+            assert!(
+                cancelled.await.unwrap(),
+                "stopped reading: {stopped_reading} — the request ran on for nobody"
+            );
+            drop(unread);
+        }
     }
 
     /// **A streamed request refused before its first token answers the HTTP

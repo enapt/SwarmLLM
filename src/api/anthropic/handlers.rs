@@ -353,6 +353,8 @@ pub(super) async fn anthropic_stream(
     let model = model.clone();
 
     tokio::spawn(async move {
+        // Cancels the request on every way out before the reply has ended.
+        let reader = crate::api::CancelOnDisconnect::armed(cancel, traced_id);
         send_sse_preamble(&sse_tx, &rid, &model).await;
 
         // Stream tokens — count events as a fallback estimate
@@ -381,7 +383,6 @@ pub(super) async fn anthropic_stream(
                         token_count = streamed_token_count,
                         "Anthropic SSE client disconnected (connection closed) — cancelling pipeline"
                     );
-                    cancel.store(true, std::sync::atomic::Ordering::Release);
                     client_disconnected = true;
                     break;
                 }
@@ -437,20 +438,22 @@ pub(super) async fn anthropic_stream(
                         token_count = streamed_token_count,
                         "Anthropic SSE consumer gone mid-stream (closed or not reading) — cancelling pipeline"
                     );
-                    cancel.store(true, std::sync::atomic::Ordering::Release);
                     client_disconnected = true;
                     break;
                 }
             }
         }
 
-        // Client disconnected: drop token_rx to signal the pipeline to stop
-        // generating, and skip the result_rx await so we don't block on a
-        // now-useless pipeline holding the handler open.
+        // Client disconnected: cancel the request before the channel closes, so
+        // the pipeline that meets the closed channel finds it cancelled, and
+        // skip the result_rx await so we don't block on a now-useless pipeline
+        // holding the handler open.
         if client_disconnected {
+            drop(reader);
             drop(token_rx);
             return;
         }
+        reader.disarm();
 
         // Get authoritative token count from the result when available
         let result = result_rx.await;
@@ -723,6 +726,9 @@ pub(super) async fn anthropic_split_stream(
                         token_count = total_output_tokens,
                         "Anthropic split stream client disconnected (connection closed) — cancelling decode"
                     );
+                    state
+                        .shared_state
+                        .publish_left_by_its_reader(&stream_trace, total_output_tokens);
                     return;
                 }
                 maybe = token_rx.recv() => match maybe {
@@ -771,6 +777,9 @@ pub(super) async fn anthropic_split_stream(
                     token_count = total_output_tokens,
                     "Anthropic split stream consumer gone (closed or not reading) — cancelling decode"
                 );
+                state
+                    .shared_state
+                    .publish_left_by_its_reader(&stream_trace, total_output_tokens);
                 return;
             }
         }
@@ -2124,6 +2133,47 @@ mod route_in_body_tests {
             1,
             "only message_delta carries it: {events:?}"
         );
+    }
+
+    /// The Anthropic stream of
+    /// `a_stream_whose_reader_left_is_cancelled_however_it_left` (#724).
+    #[tokio::test(start_paused = true)]
+    async fn an_anthropic_stream_whose_reader_left_is_cancelled_however_it_left() {
+        for stopped_reading in [false, true] {
+            let app = test_app();
+            let (router_tx, cancelled) =
+                crate::api::route_test_support::router_writing_until_nobody_reads();
+            let response = anthropic_stream(
+                &app.state,
+                router_tx,
+                Vec::new(),
+                crate::api::build_sampling_params(
+                    0.7,
+                    1.0,
+                    0,
+                    Some(8),
+                    Vec::new(),
+                    0.0,
+                    0.0,
+                    false,
+                    0,
+                ),
+                "msg_test".into(),
+                "m".into(),
+                Default::default(),
+                None,
+                crate::types::KeepAsked::Unasked,
+                crate::types::RequestedBy::Owner,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.0));
+            let unread = stopped_reading.then_some(response);
+            assert!(
+                cancelled.await.unwrap(),
+                "stopped reading: {stopped_reading} — the request ran on for nobody"
+            );
+            drop(unread);
+        }
     }
 
     /// **A streamed Anthropic request refused before its first token answers

@@ -58,7 +58,7 @@ pub(crate) fn failure_worth_listing(
     err: &SwarmError,
     elapsed_ms: u64,
 ) -> Option<crate::daemon::state::RequestFailure> {
-    if crate::inference::cancel::is_request_abandoned(err) {
+    if crate::inference::cancel::reader_left(request, Some(err)) {
         return None;
     }
     let me = shared_state.identity.node_id();
@@ -1882,7 +1882,7 @@ impl InferenceRouter {
             // Close the trace, then emit the one greppable completion line and
             // publish it. Every observability surface renders from this single
             // record — see `inference::trace`.
-            trace.finish_from(&output);
+            trace.finish_from(&request, &output);
             shared_state.publish_request_trace(&trace);
             // The finished route reaches the API layer's response headers
             // through `deliver_result`, which every delivery path goes through
@@ -1893,7 +1893,7 @@ impl InferenceRouter {
             // completion path crosses. Recording them here as well would
             // double-count this path.
             if let Err(ref e) = output {
-                if crate::inference::cancel::is_request_abandoned(e) {
+                if crate::inference::cancel::reader_left(&request, Some(e)) {
                     tracing::info!(
                         request_id = %request.id,
                         model = %request.model_id,

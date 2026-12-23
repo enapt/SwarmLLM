@@ -350,18 +350,31 @@ pub(crate) fn attach_route_headers(
 /// Axum drops a handler's future when its client disconnects (hyper ends the
 /// connection on an EOF mid-request unless half-close is on, and it is not
 /// here), so for a non-streaming request this drop guard IS the disconnect
-/// signal. Armed only by [`submit_to_router`], which only a non-streaming
-/// caller awaits: a streaming handler returns as soon as its SSE body is built
-/// and the generation continues afterwards, so a guard there would kill every
-/// stream (the SSE loop watches its own channel instead).
-struct CancelOnDisconnect {
+/// signal ([`submit_to_router`]). A streaming HANDLER holds none: it returns as
+/// soon as its SSE body is built and the generation continues afterwards. The
+/// TASK writing that body holds one from its first line until the reply has
+/// ended, so no way out of it can leave the request running for nobody: two of
+/// the OpenAI stream's three did — a reader that stopped reading, one gone
+/// before the stream began — and the router took such a reply for a finished
+/// one (#724).
+pub(crate) struct CancelOnDisconnect {
     flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     request_id: uuid::Uuid,
 }
 
 impl CancelOnDisconnect {
+    pub(crate) fn armed(
+        flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        request_id: uuid::Uuid,
+    ) -> Self {
+        Self {
+            flag: Some(flag),
+            request_id,
+        }
+    }
+
     /// The request finished — do not cancel on drop.
-    fn disarm(mut self) {
+    pub(crate) fn disarm(mut self) {
         self.flag = None;
     }
 }
@@ -424,10 +437,7 @@ async fn submit(
         .cancel
         .get_or_insert_with(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)))
         .clone();
-    let disconnect_guard = CancelOnDisconnect {
-        flag: Some(flag),
-        request_id: inference_req.id,
-    };
+    let disconnect_guard = CancelOnDisconnect::armed(flag, inference_req.id);
     let (result_tx, result_rx) = tokio::sync::oneshot::channel();
     let command = match continues {
         None => crate::inference::router::RouterCommand::Submit {

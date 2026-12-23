@@ -187,3 +187,36 @@ pub(crate) fn fake_unstreamed_router(
     });
     router_tx
 }
+
+/// A router that writes words until nobody takes them, and then says whether
+/// the request had been cancelled by that moment — what the pipeline sees when
+/// it meets a closed channel.
+pub(crate) fn router_writing_until_nobody_reads() -> (
+    tokio::sync::mpsc::Sender<RouterCommand>,
+    tokio::task::JoinHandle<bool>,
+) {
+    let (router_tx, mut router_rx) = tokio::sync::mpsc::channel::<RouterCommand>(4);
+    let cancelled = tokio::spawn(async move {
+        let Some(RouterCommand::StreamSubmit {
+            request,
+            result_tx: _result_tx,
+            token_tx,
+        }) = router_rx.recv().await
+        else {
+            panic!("a stream reaches the router as a StreamSubmit");
+        };
+        for word in 0..10_000 {
+            let event = StreamingTokenEvent {
+                text: format!("word{word} "),
+                finish_reason: None,
+                matched_stop_sequence: None,
+            };
+            if token_tx.send(event).await.is_err() {
+                return request.is_cancelled();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("ten thousand words, and nobody was reading");
+    });
+    (router_tx, cancelled)
+}

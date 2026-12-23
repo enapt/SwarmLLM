@@ -209,6 +209,27 @@ impl StreamReassembler {
         }
     }
 
+    /// No more of this stream will come: may what arrived stand as the reply?
+    ///
+    /// Only where the peer said it had finished AND there is something to
+    /// show. A channel closed before the peer's last message used to hand the
+    /// half it had carried over as a finished reply (#724); as a failure, the
+    /// router continues it from what its reader saw (`continuation_after`).
+    pub(super) fn may_stand_as_it_is(&self) -> bool {
+        self.done_seen() && self.emitted() > 0
+    }
+
+    /// How many tokens the reply is, given the count on the peer's last
+    /// message: that count rides on the done token, so a reply stopped before
+    /// it — by its reader — is counted by what arrived, never as none.
+    pub(super) fn tokens_written(&self, counted_by_peer: u32) -> u32 {
+        if self.done_seen() {
+            counted_by_peer
+        } else {
+            self.emitted()
+        }
+    }
+
     /// Tokens the peer says it sent that have not been emitted.
     pub(super) fn missing(&self) -> u32 {
         self.expected_total
@@ -1757,9 +1778,9 @@ impl PipelineExecutor {
                 Ok(None) => {
                     // Channel closed by the daemon's ACK-timeout sweep
                     // (libp2p rr silent-drop) or by an OutboundFailure event.
-                    // If nothing was EMITTED, surface as an explicit error so
-                    // the caller can retry; otherwise treat as graceful
-                    // end-of-stream and return what we have.
+                    // Unless what arrived is the whole reply
+                    // (`may_stand_as_it_is`), surface as an explicit error so
+                    // the caller can retry, or the router continue it.
                     //
                     // **Emitted, not "a token arrived".** Since tokens are
                     // reassembled by `token_id`, one can arrive and be BUFFERED
@@ -1772,8 +1793,8 @@ impl PipelineExecutor {
                     // the delay being this loop waiting for a token that never
                     // came. Regression from the reassembly fix (#282), which
                     // made arrival and emission different events.
-                    if stream.emitted() == 0 {
-                        tracing::warn!(%request_id, "remote-generate: token channel closed before any token (likely send failure)");
+                    if !stream.may_stand_as_it_is() {
+                        tracing::warn!(%request_id, emitted = stream.emitted(), "remote-generate: token channel closed before the reply was finished (likely send failure)");
                         // `PeerUnresponsive`, not `PipelineError`: the peer
                         // went quiet, so the caller gets a 503 that invites
                         // the retry that helps, and the peer is eligible for
@@ -1792,9 +1813,16 @@ impl PipelineExecutor {
                         // the plan that starts on it (#617 (b)).
                         self.shared_state
                             .blacklist_holder_for_request(request_id, &segment.node_id);
-                        return Err(SwarmError::PeerUnresponsive(format!(
-                            "remote-generate: peer never acknowledged request_id={request_id} (silent drop or disconnect)"
-                        )));
+                        return Err(SwarmError::PeerUnresponsive(match stream.emitted() {
+                            0 => format!(
+                                "remote-generate: peer never acknowledged request_id={request_id} \
+                                 (silent drop or disconnect)"
+                            ),
+                            written => format!(
+                                "remote-generate: the link to the peer writing this reply closed \
+                                 after {written} tokens"
+                            ),
+                        }));
                     }
                     tracing::warn!(%request_id, "remote-generate: token channel closed mid-stream");
                     break;
@@ -1810,7 +1838,7 @@ impl PipelineExecutor {
                     // at the very start there is no prefix, only an empty reply
                     // that would be returned as a success and charged for. That
                     // is a failed request and must say so.
-                    if stream.done_seen() && stream.emitted() > 0 {
+                    if stream.may_stand_as_it_is() {
                         tracing::warn!(
                             %request_id,
                             peer = %segment.node_id,
@@ -2113,9 +2141,21 @@ impl PipelineExecutor {
         // Clamping down only. A peer under-reporting is its own problem and not
         // one to paper over by inventing usage the caller cannot see.
         let delivered = stream.emitted();
+        // Stopped by its reader: the peer was told to stop writing, so nothing
+        // below may read what came back as the peer's failure or as its pace
+        // (#724). A Stop that landed while a token was being asked for again
+        // was recorded as a failed delivery. The loop ends before the peer's
+        // last message only for a reader who left: the flag, or a caller that
+        // reads no further.
+        let reader_left =
+            crate::inference::cancel::reader_left(&self.request, None) || !stream.done_seen();
+        completion_tokens = stream.tokens_written(completion_tokens);
+        if !stream.done_seen() {
+            prompt_tokens = prompt_ids.as_ref().map_or(0, |ids| ids.len() as u32);
+        }
         // Tokens went missing in transit. Remembered because it also disqualifies
         // this request as a speed measurement — see the sample below.
-        let stream_was_truncated = stream.truncated();
+        let stream_was_truncated = !reader_left && stream.truncated();
         // What the peer says it PUT ON THE WIRE, which is what `delivered` is
         // comparable to. Not `completion_tokens` — see `truncated()`.
         let claimed_by_peer = stream.sent_by_peer();
@@ -2168,12 +2208,14 @@ impl PipelineExecutor {
         // reply survived — a figure built only from intact replies measures
         // nothing. This is what steers traffic away from a lossy link now that
         // truncation no longer (wrongly) does so through the speed EMA.
-        self.shared_state.record_peer_delivery(
-            &segment.node_id,
-            Some(&segment.shard_id.model_id),
-            !stream_was_truncated,
-        );
-        if !stream_was_truncated {
+        if !reader_left {
+            self.shared_state.record_peer_delivery(
+                &segment.node_id,
+                Some(&segment.shard_id.model_id),
+                !stream_was_truncated,
+            );
+        }
+        if !stream_was_truncated && !reader_left {
             // The peer saw this request through: whatever it failed before is
             // forgiven (`peer_outliers`).
             self.shared_state.note_peer_completed_request(
@@ -2211,8 +2253,9 @@ impl PipelineExecutor {
             )));
         }
 
-        // How the far computer guessed ahead — its word, logged only.
-        if whole_model {
+        // How the far computer guessed ahead — its word, logged only, and it
+        // comes with the peer's last message.
+        if whole_model && !reader_left {
             log_how_the_writer_guessed(
                 request_id,
                 &segment.node_id,
@@ -2232,14 +2275,16 @@ impl PipelineExecutor {
                 &self.request.model_id,
                 ttft.duration_since(sent_at),
                 sent_at.elapsed(),
-                completion_tokens,
+                // A stopped reply times its prompt, never its pace: the wait
+                // that noticed the Stop is in the elapsed time.
+                if reader_left { 0 } else { completion_tokens },
                 prompt_floor_tokens,
             );
         }
 
         // ...and kept as what a chain its head leads yields a pass, timed on
         // THIS clock against the price of a pass it was chosen at (#492).
-        if let Some(first) = first_token_at.filter(|_| !whole_model) {
+        if let Some(first) = first_token_at.filter(|_| !whole_model && !reader_left) {
             note_a_led_split(
                 &self.shared_state,
                 &self.request,
@@ -2252,7 +2297,12 @@ impl PipelineExecutor {
         // it in its prefix cache: its next turn there is priced for what is
         // new (#3 (c)). A delegate leads a split, whose segments keep their
         // own (`split_prompt_cache`).
-        if let Some(ids) = prompt_ids.as_deref().filter(|_| whole_model) {
+        // One stopped before its first token may not have been read at all.
+        let prompt_was_read = !reader_left || first_token_at.is_some();
+        if let Some(ids) = prompt_ids
+            .as_deref()
+            .filter(|_| whole_model && prompt_was_read)
+        {
             super::handoff_prompt_cache::note_handed_off(
                 &segment.node_id,
                 &self.request.model_id,
@@ -2291,7 +2341,7 @@ impl PipelineExecutor {
         );
 
         // One its reader stopped is short for that reason, not the prompt's.
-        if !self.request.is_cancelled() {
+        if !reader_left {
             crate::inference::report_short_reply(
                 &request_id,
                 completion_tokens,
@@ -3040,6 +3090,32 @@ mod stream_reassembly_tests {
             5,
             "must report what was SENT, not generated"
         );
+    }
+
+    /// A reply stopped before the peer's last message is counted by what
+    /// arrived, and what a closed channel had carried is not a finished reply
+    /// (#724): five Stops in three days came back as "text with zero tokens",
+    /// each charged to the volunteer who was writing.
+    #[test]
+    fn a_stream_cut_before_its_last_message_is_counted_and_never_finished() {
+        let mut s = StreamReassembler::new(u32::MAX);
+        assert!(!s.may_stand_as_it_is(), "nothing arrived");
+        for (i, t) in ["The", " tide", " comes"].iter().enumerate() {
+            s.push_content(content(i as u32, t));
+        }
+        assert_eq!(s.tokens_written(0), 3, "no count came: what arrived is it");
+        assert!(
+            !s.may_stand_as_it_is(),
+            "three words of a reply the peer was still writing"
+        );
+        // Its last message counts what it GENERATED, which may be more.
+        s.mark_done(3);
+        assert_eq!(s.tokens_written(7), 7);
+        assert!(s.may_stand_as_it_is());
+
+        let mut nothing_to_show = StreamReassembler::new(u32::MAX);
+        nothing_to_show.mark_done(3);
+        assert!(!nothing_to_show.may_stand_as_it_is());
     }
 
     /// The control, and the reason the oracle cannot simply be deleted: a real

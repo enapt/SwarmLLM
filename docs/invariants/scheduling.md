@@ -9619,6 +9619,36 @@ Tests: `a_request_its_reader_left_is_cancelled_with_what_it_was_shown`,
 `a_request_its_reader_left_is_logged_as_information` — each red with its half
 of the fix removed.
 
+**What was left of it (2026-12-24, #724).** Everything above reads the ERROR, and most stopped replies do not end in one:
+eight loops look at the request's flag between two tokens and return what they had written as an `Ok` with `"stop"`. Three
+days of one node's log held five such replies written by a computer elsewhere, and each was read four ways it should not be:
+
+- **The volunteer lost trust.** A hand-off's token count rides on the peer's last message, which a stopped reply never
+  gets, so the text came back beside a count of 0 and `check_distributed_result` called it malformed: -0.1 for the one
+  peer that served it, each time its reader pressed Stop. `ResultCheck::StoppedByItsReader` pays nobody and doubts nobody,
+  and forgives nothing either (`note_peer_completed_request`): that peer finished nothing.
+- **A Stop during a re-send was a failed delivery** (`record_peer_delivery(.., false)` and `ReplyTruncated`).
+- **It was a finished reply in the figures.** `Outcome::Ok` feeds `ReplyLengths`, which prices the model's next split by how
+  long its replies run, and the latency samples.
+- **Stop before the first word said "Inference failed"** to the person who pressed it (`finalize_request`'s notice).
+
+`cancel::reader_left(request, err)` is the one answer, read from the request's FLAG; `RequestTrace::finish_from`,
+`check_distributed_result` and `failure_worth_listing` take the request or the answer as a REQUIRED argument. A local stream
+whose reader left returned without closing its trace at all; it goes through `SharedState::publish_left_by_its_reader`.
+The flag itself had a hole: the OpenAI stream set it for a closed connection and not for a reader that stopped READING one,
+nor for one gone before the stream began. Both surfaces' stream tasks now hold `api::CancelOnDisconnect` until the reply has
+ended, so no way out can forget it (`a_stream_whose_reader_left_is_cancelled_however_it_left` and its Anthropic sibling).
+
+Found beside it: a hand-off whose channel CLOSED after some tokens (its send failed late, no ACK came) was handed over as a
+finished reply. `StreamReassembler::may_stand_as_it_is` is the one answer for it and for the timeout arm; it is now
+`PeerUnresponsive`, so the router continues it. And `inference_requests_total` was raised in `finalize_request` as well as in
+`publish_request_trace`: every request the router answered counted as two, since 2026-07-30.
+
+Prior art: vLLM ends such a request with `FinishReason.ABORT`, apart from its finished ones; BOINC marks no host for a
+workunit the project itself cancelled. Tests: `a_reply_its_reader_stopped_is_neither_paid_nor_doubted`,
+`a_reply_its_reader_stopped_is_not_a_finished_one_nor_a_failure`,
+`a_stream_cut_before_its_last_message_is_counted_and_never_finished`.
+
 ## Moved from arch-scheduling.md (rules-file trim)
 
 **Moved from `arch-scheduling.md` § "A peer advertises the memory it will HONOUR, not the memory it has" (rules-file trim):** **It is asked FOR a model** (REQUIRED `model_id`, #447): the stated room plus what the peer's idle workers of OTHER models give way (`ResidentModelLayers::gives_way`, summed by `NodeCapability::given_way_for`) — on the card, beside it (`processor_beside_card(model_id)`) and in `card_free_for_mb(model_id)`; never the model's own worker. **A card node's machine memory is offered BESIDE its card (2026-10-25)**: `machine_room_beside_card_mb` + `processor_tokens_per_sec_7b`, read only through **`NodeCapability::processor_beside_card`**, added to the card's bound by `scheduler::layers_beside_card` and recorded as `NodeCandidate::card_layers` — for a warm peer, the layers its card RUNS (`ResidentModelLayers::card_layers` ← **`WorkerHandle::layers_on_card`**, range by range as each was placed, the one figure this node's `card_share_for_planning` reads too — a worker holding PART of a model too big for the card, all of it on the card, reads `(its card layers + the card's room for more, the model's)`, never "one device": read so, the layers its card held were priced at the processor's speed after the first split here, 2026-11-13 — and never its held layers alone: growth lands on the card, and read so the first split's 4 layers here priced every later one off the card, #3 (j11)), never every layer it holds, and never more than its whole card holds (an older peer's word; #361). A MEASURED decode figure is that blend already, so its prompt is divided by the range's per-device ratio (`parallax::prompt_speedup_over`), never the card's 40 alone (#430 (a): a 27B's prompt priced 21 s, read for 10 min). **A machine's back-to-back segments are ONE run there** (`merge_contiguous`): each is priced with the run before it ahead on the card, **`parallax::layers_ahead_in_run`** → `vertex_cost_as`'s REQUIRED `ahead`, in the search's DP and `chain_cost_terms` alike — priced per piece, a 14B cut in three read 45 of its 48 layers on a 23-layer card and undercut every split (2026-10-29). **A chain that is ONE machine from layer 0 to the last is its whole-model vertex, never pieces** (`route_over`, every pass, where that vertex is offered): each piece was charged a split's rounds, the vertex every pass, and this node's 14B in two pieces undercut "Start and finish"'s route abroad at 0.78 of its own whole price (2026-11-14). 

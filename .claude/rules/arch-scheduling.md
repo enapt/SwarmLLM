@@ -321,7 +321,7 @@ Ask `scheduler::standby_covers` (the one predicate behind `segments_without_stan
 
 ## Single-source-of-truth helpers — Scheduling, routing and failover
 
-One place per decision (`.claude/rules/architecture.md` § "One invariant, N paths"): `PipelineScheduler::local_speed_off_the_card`, `ModelProcessPool::serves_on_cpu` (→ § "A computer short of its card shares the rest"), `scheduler::weight_bytes_per_layer`, `inference::scheduler::delegation_target`, `inference::router::distributed_exec::failure_is_penalty_worthy`, `RequestTrace::finish_from` and `router::failure_worth_listing` (a reader who left is `Cancelled`; → § "A request its reader stopped is cancelled, not failed"). A peer that went silent is barred from THIS request's retry, and the retry happens.
+One place per decision (`.claude/rules/architecture.md` § "One invariant, N paths"): `PipelineScheduler::local_speed_off_the_card`, `ModelProcessPool::serves_on_cpu` (→ § "A computer short of its card shares the rest"), `scheduler::weight_bytes_per_layer`, `inference::scheduler::delegation_target`, `inference::router::distributed_exec::failure_is_penalty_worthy`, **`cancel::reader_left`** (its flag, not the result: `Cancelled`, nobody paid or blamed, #724; → § "A request its reader stopped is cancelled, not failed"). A peer that went silent is barred from THIS request's retry, and the retry happens.
 
 → `docs/invariants/scheduling.md` § "Single-source-of-truth helpers — Scheduling, routing and failover"
 

@@ -845,22 +845,26 @@ impl RequestTrace {
     /// request whose reader left (`cancel::is_request_abandoned`) is
     /// `Cancelled`, not an error: a tester who pressed Stop after 30 s of
     /// output saw `outcome=error tokens=0` logged for it (field report
-    /// 2026-10-15).
+    /// 2026-10-15). Nor is it `Ok` where the coordinator handed back what it
+    /// had written (`cancel::reader_left`, #724): a finished reply's length
+    /// prices the next one (`ReplyLengths`) and its time enters the latency
+    /// figures.
     pub fn finish_from(
         &self,
+        request: &crate::types::InferenceRequest,
         output: &Result<crate::inference::router::InferenceOutput, crate::error::SwarmError>,
     ) {
+        let left = crate::inference::cancel::reader_left(request, output.as_ref().err());
+        let shown = self.streamed_so_far().tokens;
         match output {
+            Ok(r) if left => self.mark_finished(
+                Outcome::Cancelled,
+                r.prompt_tokens,
+                r.completion_tokens.max(shown),
+            ),
             Ok(r) => self.mark_finished(Outcome::Ok, r.prompt_tokens, r.completion_tokens),
-            Err(e) => {
-                let shown = self.streamed_so_far().tokens;
-                let outcome = if crate::inference::cancel::is_request_abandoned(e) {
-                    Outcome::Cancelled
-                } else {
-                    Outcome::Error(error_kind(e).to_string())
-                };
-                self.mark_finished(outcome, 0, shown);
-            }
+            Err(_) if left => self.mark_finished(Outcome::Cancelled, 0, shown),
+            Err(e) => self.mark_finished(Outcome::Error(error_kind(e).to_string()), 0, shown),
         }
     }
 

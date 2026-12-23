@@ -2,7 +2,7 @@ use std::collections::BinaryHeap;
 
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::types::{QueuedRequest, RouterCommand};
+use super::types::{InferenceOutput, QueuedRequest, RouterCommand};
 use super::InferenceRouter;
 use crate::types::{ChatMessage, InferenceRequest, ModelId, PriorityTier, Role, SamplingParams};
 
@@ -1663,6 +1663,93 @@ async fn an_embedding_model_is_refused_before_it_is_queued() {
     assert_eq!(router.queue.len(), 1, "a chat model is queued as before");
 }
 
+/// A reply its reader stopped part-way comes back from every coordinator as an
+/// `Ok` with what was written so far. Recorded as finished, its length priced
+/// the model's next split and its time went into the latency figures; and Stop
+/// pressed before the first word showed its reader "Inference failed" (#724).
+#[tokio::test]
+async fn a_reply_its_reader_stopped_is_not_a_finished_one_nor_a_failure() {
+    use crate::inference::trace::{Outcome, RequestTrace};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (state, _temp) = make_test_shared_state(crate::config::Config::default());
+    let half = |tokens: u32| -> Result<InferenceOutput, crate::error::SwarmError> {
+        Ok(InferenceOutput {
+            request_id: uuid::Uuid::new_v4(),
+            content: "The tide comes".into(),
+            reasoning: None,
+            prompt_tokens: 9,
+            cached_prompt_tokens: None,
+            completion_tokens: tokens,
+            finish_reason: "stop".into(),
+            session_id: None,
+            token_logprobs: vec![],
+            matched_stop_sequence: None,
+            trace: None,
+        })
+    };
+    let mut events = state.events.activity_tx.subscribe();
+    let mut finish =
+        async |request: &InferenceRequest,
+               output: &Result<InferenceOutput, crate::error::SwarmError>| {
+            let trace = std::sync::Arc::new(RequestTrace::new(request.id, "m", "chat"));
+            trace.finish_from(request, output);
+            state.publish_request_trace(&trace);
+            super::finalize_request(&state, None, request, output, None).await;
+            let mut told = vec![];
+            while let Ok(event) = events.try_recv() {
+                told.push(event.kind);
+            }
+            (trace.snapshot(), told)
+        };
+
+    let mut stopped = make_request(PriorityTier::Bronze);
+    stopped.cancel = Some(std::sync::Arc::new(AtomicBool::new(true)));
+    let (snap, _) = finish(&stopped, &half(3)).await;
+    assert_eq!(snap.outcome, Outcome::Cancelled);
+    assert_eq!(snap.completion_tokens, 3);
+    assert_eq!(
+        state.metrics.reply_lengths.expected("m"),
+        None,
+        "a reply cut at 3 tokens says nothing of how long this model's replies run"
+    );
+    let (snap, told) = finish(
+        &stopped,
+        &Err(crate::inference::cancel::request_abandoned()),
+    )
+    .await;
+    assert_eq!(snap.outcome, Outcome::Cancelled);
+    assert!(
+        !told.contains(&"inference_failed"),
+        "the reader who pressed Stop was told that it failed: {told:?}"
+    );
+
+    // The controls: a finished reply is one, and a failure is announced.
+    let asked = make_request(PriorityTier::Bronze);
+    let before = state
+        .metrics
+        .inference_requests_total
+        .load(Ordering::Relaxed);
+    let (snap, _) = finish(&asked, &half(3)).await;
+    assert_eq!(snap.outcome, Outcome::Ok);
+    assert!(state.metrics.reply_lengths.expected("m").is_some());
+    assert_eq!(
+        state
+            .metrics
+            .inference_requests_total
+            .load(Ordering::Relaxed)
+            - before,
+        1,
+        "one request, counted once"
+    );
+    let (_, told) = finish(
+        &asked,
+        &Err(crate::error::SwarmError::Internal("boom".into())),
+    )
+    .await;
+    assert!(told.contains(&"inference_failed"));
+}
+
 /// Field report 2026-10-15: a tester pressed Stop after 30 s of output. The
 /// node logged `outcome=error tokens=0` and listed the request among its
 /// inference failures as "served peer <this node's own id>".
@@ -1690,7 +1777,8 @@ async fn a_request_its_reader_left_is_cancelled_with_what_it_was_shown() {
     };
 
     let left = shown_three().await;
-    left.finish_from(&Err(crate::inference::cancel::request_abandoned()));
+    let asked = make_request(PriorityTier::Bronze);
+    left.finish_from(&asked, &Err(crate::inference::cancel::request_abandoned()));
     let snap = left.snapshot();
     assert_eq!(
         snap.outcome,
@@ -1700,7 +1788,10 @@ async fn a_request_its_reader_left_is_cancelled_with_what_it_was_shown() {
     assert_eq!(snap.completion_tokens, 3, "the tokens the reader was shown");
 
     let failed = shown_three().await;
-    failed.finish_from(&Err(crate::error::SwarmError::Internal("boom".into())));
+    failed.finish_from(
+        &asked,
+        &Err(crate::error::SwarmError::Internal("boom".into())),
+    );
     let snap = failed.snapshot();
     assert!(matches!(snap.outcome, Outcome::Error(_)));
     assert_eq!(

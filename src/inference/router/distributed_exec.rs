@@ -15,7 +15,7 @@ use crate::inference::pipeline::PipelineExecutor;
 use crate::inference::scheduler::{PipelineScheduler, Purpose};
 use crate::types::{InferenceRequest, NetworkCommand, PipelineAssignment};
 
-use super::spot_check::{check_distributed_result, settle_participant_trust};
+use super::spot_check::{check_distributed_result, settle_participant_trust, ResultCheck};
 use super::types::{deliver_result, InferenceOutput, QueuedRequest, StreamingTokenTx};
 
 const MODEL_LOAD_WAIT_SECS: u64 = 60;
@@ -52,17 +52,21 @@ pub(super) async fn finalize_request(
             error = %e,
             "Inference request failed"
         );
-        // Emit failure activity
-        shared_state.emit_activity(
-            crate::daemon::state::ActivityEvent::new(
-                "inference",
-                "inference_failed",
-                format!("Inference failed: {}", e),
-            )
-            .with_model(request.model_id.0.clone())
-            .with_detail_str(format!("{}", e))
-            .with_toast("warning", 5000),
-        );
+        // Told to the person at the dashboard — unless they are who ended it:
+        // Stop pressed while a model loads or a prompt is read came back as an
+        // "Inference failed" notice (#724).
+        if !crate::inference::cancel::reader_left(request, Some(e)) {
+            shared_state.emit_activity(
+                crate::daemon::state::ActivityEvent::new(
+                    "inference",
+                    "inference_failed",
+                    format!("Inference failed: {}", e),
+                )
+                .with_model(request.model_id.0.clone())
+                .with_detail_str(format!("{}", e))
+                .with_toast("warning", 5000),
+            );
+        }
 
         // Refund the escrow if one was created. Without this, a failed
         // request leaves credits locked until the 5-minute cleanup tick
@@ -122,12 +126,9 @@ pub(super) async fn finalize_request(
         // router's own completion hook and it fires for local API requests too,
         // so counting it made a user's own chat register as "requests your
         // computer handled for others". Serving is recorded at
-        // `SharedState::record_peer_serve`. `inference_requests_total` below is
-        // the all-requests Prometheus counter and correctly includes local ones.
-        shared_state
-            .metrics
-            .inference_requests_total
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // `SharedState::record_peer_serve`. The all-requests total is counted
+        // in `publish_request_trace`, which every path crosses; counted here
+        // as well, each request the router answered was two (#724).
 
         // Emit inference completion activity
         {
@@ -371,7 +372,7 @@ pub(super) async fn execute_distributed_batch(
                 // Same point in the sequence as `dispatch_single`, so both
                 // paths salvage before anything interprets the outcome.
                 let output = super::salvaged_reply_if_lost(&shared_state, request.id, output);
-                trace.finish_from(&output);
+                trace.finish_from(&request, &output);
                 shared_state.publish_request_trace(&trace);
 
                 finalize_request(&shared_state, Some(&network_tx), &request, &output, None).await;
@@ -1529,21 +1530,29 @@ pub(super) async fn execute_request(
             // (+0.01 always against -0.1 on one in twenty), so such a peer
             // climbed the candidate ranking and stayed over the bar that
             // decides who may be handed a plaintext prompt. Issue #21.
+            let verdict = check_distributed_result(
+                &assignment_ref,
+                &local_node_id,
+                output,
+                crate::inference::cancel::reader_left(&request, None),
+            );
             // Every peer in the plan saw this request through, which forgives
             // whatever it failed before (`peer_outliers`): ejection is for a
             // peer that fails a model EVERY time, not one that failed once.
-            for seg in assignment_ref
-                .segments
-                .iter()
-                .filter(|s| s.node_id != local_node_id)
-            {
-                shared_state.note_peer_completed_request(
-                    request.id,
-                    &seg.node_id,
-                    &seg.shard_id.model_id,
-                );
+            // Not where the reader stopped it: that peer finished nothing.
+            if verdict != ResultCheck::StoppedByItsReader {
+                for seg in assignment_ref
+                    .segments
+                    .iter()
+                    .filter(|s| s.node_id != local_node_id)
+                {
+                    shared_state.note_peer_completed_request(
+                        request.id,
+                        &seg.node_id,
+                        &seg.shard_id.model_id,
+                    );
+                }
             }
-            let verdict = check_distributed_result(&assignment_ref, &local_node_id, output);
             settle_participant_trust(
                 &shared_state.credits.trust_manager,
                 &shared_state.peer_registry,

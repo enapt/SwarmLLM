@@ -86,6 +86,22 @@ pub(crate) fn is_request_abandoned(err: &SwarmError) -> bool {
     matches!(err, SwarmError::ServiceUnavailable(m) if m == REQUEST_ABANDONED)
 }
 
+/// Did this request end because its READER left — pressed Stop, closed the
+/// tab — and not on its own?
+///
+/// Read from the request's flag, not from the result: every coordinator that
+/// notices the flag between two tokens hands back what it had written as an
+/// ordinary `Ok` (eight loops do), so a result alone cannot say it. Such a
+/// reply is nobody's work to judge — it was recorded as finished, its length
+/// priced the next split, and the volunteer who was writing it lost trust for
+/// a "malformed" result (#724).
+pub(crate) fn reader_left(
+    request: &crate::types::InferenceRequest,
+    err: Option<&SwarmError>,
+) -> bool {
+    request.is_cancelled() || err.is_some_and(is_request_abandoned)
+}
+
 /// Stop here if the request has already been abandoned.
 ///
 /// The checkpoint form, for work that must NOT be dropped half-done. Loading a

@@ -355,6 +355,18 @@ impl super::SharedState {
             .unwrap_or_default()
     }
 
+    /// Close and publish the trace of a reply streamed HERE whose reader left
+    /// after `shown` tokens. The local streams returned without either, so a
+    /// reply its reader stopped was in no count and no log line (#724).
+    pub fn publish_left_by_its_reader(
+        &self,
+        trace: &crate::inference::trace::RequestTrace,
+        shown: u32,
+    ) {
+        trace.mark_finished(crate::inference::trace::Outcome::Cancelled, 0, shown);
+        self.publish_request_trace(trace);
+    }
+
     /// Emit a completed request's trace to every observability surface.
     ///
     /// Called once, from the router's completion arm. Writes the single
