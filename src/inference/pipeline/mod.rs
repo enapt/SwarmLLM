@@ -2171,6 +2171,10 @@ pub struct PipelineExecutor {
     /// #704), cleared as each attempt starts. They say how long that read took,
     /// not what guessing yields: [`Self::note_split_rounds`] leaves them out.
     beside_the_read: dsd::BesideTheRead,
+    /// What each of those rounds is said to take, for a test whose far
+    /// computer answers at once.
+    #[cfg(test)]
+    rounds_take_ms: Option<f64>,
     /// While a split's prompt pass keeps the prompt between turns
     /// (`split_prompt_cache`, FUTURE_WORK #10): what every segment's forward of
     /// that pass carries. Set and cleared around the pass by
@@ -2225,6 +2229,8 @@ impl PipelineExecutor {
             led_elsewhere: false,
             drafter_guessed: false,
             beside_the_read: dsd::BesideTheRead::default(),
+            #[cfg(test)]
+            rounds_take_ms: None,
             prompt_cache_hint: None,
             kept_prompt_ids: None,
             reply_ids: None,
@@ -5330,6 +5336,7 @@ mod tests {
             earlier.keep(reply, &Exposure::new([saw.clone()], [saw]));
         }
         let mut executor = PipelineExecutor::new(state.clone(), tx, request, assignment);
+        executor.rounds_take_ms = Some(170.0);
 
         let (go, wait) = tokio::sync::oneshot::channel::<()>();
         let mut go = Some(go);

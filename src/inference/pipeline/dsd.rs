@@ -367,12 +367,13 @@ impl PipelineExecutor {
                 generated,
                 io.noise.as_ref().map(|n| (n, at as u64 + 1)),
             )?;
-            worth.record(
-                source,
-                kept.len() as u32,
-                copies.len() as u32,
-                asked_at.elapsed().as_secs_f64() * 1000.0,
-            );
+            let took_ms = asked_at.elapsed().as_secs_f64() * 1000.0;
+            // A test's far computer answers in microseconds, where one wait for
+            // a processor on a busy machine is most of a round: it says what a
+            // round takes instead.
+            #[cfg(test)]
+            let took_ms = self.rounds_take_ms.unwrap_or(took_ms);
+            worth.record(source, kept.len() as u32, copies.len() as u32, took_ms);
             cut_to = (kept.len() < copies.len()).then_some((at + 1 + kept.len()) as u32);
             let mut emitted = super::round_tokens_for_reply(&kept, next, io.eos, room);
             let ends_the_turn = emitted.last().is_some_and(|t| io.eos.contains(t));
@@ -1885,6 +1886,34 @@ mod copies_beside_the_read_tests {
             !still(&mut worth)
         });
         assert!(back.is_some(), "a quoting reply brings its copies back");
+    }
+
+    /// One stalled round among the first makes a check look dear beside the
+    /// median step: the copies wait a few rounds and come back.
+    #[test]
+    fn a_stalled_round_holds_the_copies_back_only_for_a_few_rounds() {
+        let quoted: Vec<u32> = (1..=10).collect();
+        for stall_ms in [500.0, 1_500.0, 5_000.0, 20_000.0] {
+            for stalled in 0..3 {
+                let mut worth = over_a_link();
+                for round in 0..3 {
+                    let ms = if round == stalled { stall_ms } else { 170.0 };
+                    worth.record(NgramHitSource::None, 0, 0, ms);
+                }
+                let back = (0..20).find(|_| {
+                    let sends = !worth
+                        .worth_checking(quoted.clone(), NgramHitSource::Prompt, 0)
+                        .is_empty();
+                    if !sends {
+                        worth.record(NgramHitSource::Prompt, 0, 0, 170.0);
+                        worth.copied.judge(&quoted);
+                    }
+                    sends
+                });
+                eprintln!("stall {stall_ms} ms in round {stalled}: copies after {back:?} rounds");
+                assert!(back.is_some_and(|rounds| rounds <= 8), "{back:?}");
+            }
+        }
     }
 
     /// Where the round trip is all a check costs, a refused copy costs nothing.
