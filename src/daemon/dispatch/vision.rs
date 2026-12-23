@@ -55,15 +55,34 @@ pub(super) async fn handle_vision_encode_request(
     asker: &crate::types::NodeId,
     req: crate::types::VisionEncodeRequest,
 ) {
-    let read = {
-        let reports = shared_state
-            .peer_advertises_feature(asker, crate::types::features::PROMPT_PROGRESS)
-            .then(|| ReportsToTheAsker::new(&network_tx, &req));
-        read_the_picture(&shared_state, &req, &|done, total| {
-            if let Some(reports) = &reports {
-                reports.layers_read(done, total, std::time::Instant::now());
+    let read = match may_be_read_here(&shared_state, &req) {
+        Err(why) => {
+            tracing::warn!(request_id = %req.request_id, model = %req.model_id,
+                bytes = req.image_data.len(), "VisionEncodeRequest refused: {why}");
+            None
+        }
+        // One at a time: a read takes every core for seconds and a picture's
+        // memory, and a computer may have a dozen requests here at once.
+        Ok(()) => {
+            let turn = shared_state.pictures.a_turn_for_another_computer();
+            match tokio::time::timeout(TURN_WAIT, turn).await {
+                Ok(_turn) => {
+                    let reports = shared_state
+                        .peer_advertises_feature(asker, crate::types::features::PROMPT_PROGRESS)
+                        .then(|| ReportsToTheAsker::new(&network_tx, &req));
+                    read_the_picture(&shared_state, &req, &|done, total| {
+                        if let Some(reports) = &reports {
+                            reports.layers_read(done, total, std::time::Instant::now());
+                        }
+                    })
+                }
+                Err(_) => {
+                    tracing::info!(request_id = %req.request_id,
+                        "VisionEncodeRequest refused: busy with other computers' pictures");
+                    None
+                }
             }
-        })
+        }
     };
     match read {
         Some((num_tokens, hidden_dim, zstd)) => {
@@ -133,55 +152,39 @@ impl<'a> ReportsToTheAsker<'a> {
     }
 }
 
+/// How long another computer's picture waits for the one before it: less than
+/// half the silence its asker allows (`pipeline::vision`, two minutes), so it hears
+/// "ask another" and not nothing.
+const TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Is this a picture this computer would read at all? Asked before anything of
+/// it is decoded or waited for: decoding came first, so any computer admitted
+/// here could spend this one's memory on a picture it has no reader for
+/// (pre-release review, 2026-12-24).
+fn may_be_read_here(
+    shared_state: &SharedState,
+    req: &crate::types::VisionEncodeRequest,
+) -> Result<(), &'static str> {
+    if !req.takes_binary_rows {
+        return Err("its release cannot be sent a picture's rows (#738)");
+    }
+    if req.image_data.len() > MAX_IMAGE_BYTES {
+        return Err("the file is too large");
+    }
+    if !shared_state.has_a_picture_reader_here(&req.model_id) {
+        return Err("this computer holds no image reader for the model");
+    }
+    Ok(())
+}
+
 /// The picture's rows (count, width, zstd), or `None` — why is logged — when
-/// this computer cannot read it.
+/// this computer cannot read it. [`may_be_read_here`] first.
 fn read_the_picture(
     shared_state: &SharedState,
     req: &crate::types::VisionEncodeRequest,
     moved: crate::inference::vision::LayersRead<'_>,
 ) -> Option<(u32, u32, Vec<u8>)> {
     let model_id = &req.model_id;
-
-    if req.image_data.len() > MAX_IMAGE_BYTES {
-        tracing::warn!(
-            request_id = %req.request_id,
-            size = req.image_data.len(),
-            max = MAX_IMAGE_BYTES,
-            "VisionEncodeRequest image_data too large — rejecting"
-        );
-        return None;
-    }
-
-    tracing::info!(
-        request_id = %req.request_id,
-        model = %model_id,
-        image_bytes = req.image_data.len(),
-        "Handling VisionEncodeRequest"
-    );
-
-    // Decode JPEG image into ImageData. (The image_data byte cap was checked
-    // at the top of this function — req.image_data is immutable, so a
-    // re-check here would be unreachable.)
-    let img = match image::load_from_memory(&req.image_data) {
-        Ok(dyn_img) => {
-            let rgb = dyn_img.to_rgb8();
-            let (w, h) = rgb.dimensions();
-            crate::types::ImageData {
-                rgb_bytes: rgb.into_raw(),
-                width: w,
-                height: h,
-            }
-        }
-        Err(e) => {
-            tracing::warn!(
-                request_id = %req.request_id,
-                error = %e,
-                "Failed to decode image in VisionEncodeRequest"
-            );
-            return None;
-        }
-    };
-
     if !shared_state.has_room_to_read_a_picture(model_id) {
         tracing::warn!(
             request_id = %req.request_id,
@@ -190,12 +193,23 @@ fn read_the_picture(
         );
         return None;
     }
-    // Processor-bound, for seconds.
-    tokio::task::block_in_place(|| shared_state.read_a_picture(model_id, &img, moved))
-        .map_err(|e| {
-            tracing::warn!(request_id = %req.request_id, error = %e, "Vision encoding failed");
-        })
-        .ok()
+    tracing::info!(
+        request_id = %req.request_id,
+        model = %model_id,
+        image_bytes = req.image_data.len(),
+        "Handling VisionEncodeRequest"
+    );
+    // Processor-bound, for seconds, the decoding too.
+    tokio::task::block_in_place(|| {
+        let most = crate::inference::vision::MAX_IMAGE_PIXELS;
+        let picture = crate::inference::vision::decode_picture(&req.image_data, most)
+            .map_err(crate::error::SwarmError::Inference)?;
+        shared_state.read_a_picture(model_id, &picture, moved)
+    })
+    .map_err(|e| {
+        tracing::warn!(request_id = %req.request_id, error = %e, "Vision encoding failed");
+    })
+    .ok()
 }
 
 #[cfg(test)]
@@ -212,6 +226,7 @@ mod tests {
             request_id: uuid::Uuid::from_u128(7),
             model_id: crate::types::ModelId("gemma-3-4b-it-q4-k-m".into()),
             image_data: Vec::new(),
+            takes_binary_rows: true,
             sender_peer_bytes: Some(vec![1, 2, 3]),
         };
         let reports = ReportsToTheAsker::new(&tx, &req);
@@ -231,5 +246,30 @@ mod tests {
             sent.push((p.processed, p.total));
         }
         assert_eq!(sent, [(1, 27), (3, 27)]);
+    }
+
+    /// **A computer that reads no pictures says so before it decodes one**: the
+    /// file is another computer's word for its size, and decoding it came first.
+    #[test]
+    fn a_picture_is_refused_before_it_is_decoded_where_no_reader_is_held() {
+        let state = crate::daemon::state::pictures::tests::test_state();
+        let mut req = crate::types::VisionEncodeRequest {
+            request_id: uuid::Uuid::from_u128(8),
+            model_id: crate::types::ModelId("llava-tiny-q4-k-m".into()),
+            image_data: b"not a picture".to_vec(),
+            takes_binary_rows: true,
+            sender_peer_bytes: None,
+        };
+        assert!(may_be_read_here(&state, &req).is_err());
+        let dir = state.model_dir(&req.model_id.0);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(crate::model::shard::MMPROJ_FILENAME), b"x").unwrap();
+        assert_eq!(may_be_read_here(&state, &req), Ok(()));
+        // A release that could not be sent the rows is not read for either.
+        req.takes_binary_rows = false;
+        assert!(may_be_read_here(&state, &req).is_err());
+        req.takes_binary_rows = true;
+        req.image_data = vec![0; MAX_IMAGE_BYTES + 1];
+        assert!(may_be_read_here(&state, &req).is_err());
     }
 }

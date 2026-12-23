@@ -823,6 +823,20 @@ impl NetworkManager {
                 }
                 None
             }
+            // The rows of a picture this computer sent there to be read (#738):
+            // the message they are, from here on.
+            protocol::TENSOR_TAG_PICTURE_ROWS => {
+                match protocol::decode_picture_rows(payload) {
+                    Some(rows) => {
+                        let msg = SwarmMessage::VisionEncodeResponse(rows);
+                        if let Err(e) = self.dispatch_authenticated(Some(&peer), msg) {
+                            tracing::warn!(%peer, error = %e, "A picture's rows were not taken in");
+                        }
+                    }
+                    None => tracing::warn!(%peer, "A picture's rows arrived unreadable"),
+                }
+                None
+            }
             protocol::TENSOR_TAG_ENCRYPTED => {
                 tracing::debug!(
                     %peer,

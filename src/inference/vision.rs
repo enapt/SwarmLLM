@@ -84,6 +84,112 @@ fn letterbox_geometry(width: u32, height: u32, size: u32) -> (u32, u32, u32, u32
     (w, h, (size - w) / 2, (size - h) / 2)
 }
 
+/// The most pixels a reader is handed. Every reader scales a picture down to
+/// under a megapixel first, so a larger one only costs memory.
+pub(crate) const MAX_IMAGE_PIXELS: u64 = 4096 * 4096;
+
+/// The most pixels taken from this computer's own user: a phone's 50-megapixel
+/// photo, scaled down to [`MAX_IMAGE_PIXELS`] once decoded.
+pub(crate) const MOST_PIXELS_FROM_THE_OWNER: u64 = 64 * 1024 * 1024;
+
+/// A picture file's pixels, the right way up. The one decoder for a picture
+/// from outside, through the API or from another computer.
+///
+/// Its size is read off the header and held to `most_pixels` BEFORE a pixel is
+/// decoded: a PNG of 100 KB can say it is 22,600 pixels square, and took over a
+/// gigabyte to be told it is too large (pre-release review, 2026-12-24). A
+/// camera stores a portrait photo lying on its side with a mark saying so
+/// (EXIF `Orientation`); HuggingFace's `load_image` turns it
+/// (`ImageOps.exif_transpose`), and unturned its text is read sideways.
+pub(crate) fn decode_picture(file: &[u8], most_pixels: u64) -> Result<ImageData, String> {
+    use image::ImageDecoder;
+    // 16-bit RGBA, the widest a PNG holds, and the decoder's own buffers.
+    let most_bytes = (most_pixels * 8).min(512 * 1024 * 1024) + 16 * 1024 * 1024;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(most_bytes);
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(file))
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+    let (width, height) = decoder.dimensions();
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels == 0 || pixels > most_pixels {
+        return Err(format!(
+            "the picture is {width} x {height} pixels, and at most {} million are taken",
+            most_pixels / 1_000_000
+        ));
+    }
+    let turned = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let picture = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+    // Eight bits a colour first: turning makes a second copy.
+    let mut picture = image::DynamicImage::ImageRgb8(picture.into_rgb8());
+    picture.apply_orientation(turned);
+    let mut rgb = picture.into_rgb8();
+    if pixels > MAX_IMAGE_PIXELS {
+        let scale = (MAX_IMAGE_PIXELS as f64 / pixels as f64).sqrt();
+        let side = |n: u32| ((f64::from(n) * scale) as u32).max(1);
+        let (width, height) = (side(rgb.width()), side(rgb.height()));
+        if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
+            return Err(format!(
+                "the picture is too narrow to read: {width} x {height}"
+            ));
+        }
+        rgb = image::imageops::thumbnail(&rgb, width, height);
+    }
+    let (width, height) = rgb.dimensions();
+    Ok(ImageData {
+        rgb_bytes: rgb.into_raw(),
+        width,
+        height,
+    })
+}
+
+/// The most bytes of a picture sent to another computer: a JSON message is
+/// refused past 4 MB, and writes a byte as 3.6 characters.
+const MOST_JPEG_BYTES: usize = 1_000_000;
+
+/// A picture as another computer is sent it to read: a JPEG no larger than the
+/// readers can use (the largest looks at 896 pixels a side; half as much again
+/// is kept for its own scaling) and always within [`MOST_JPEG_BYTES`]. A photo
+/// went out whole, never left past about a megabyte, and its sender waited two
+/// minutes for each computer it had asked (security review, 2026-12-24).
+pub(crate) fn jpeg_for_the_wire(picture: &ImageData) -> Result<Vec<u8>, SwarmError> {
+    let unreadable = |e: String| SwarmError::Inference(format!("JPEG encode: {e}"));
+    let whole = image::RgbImage::from_raw(picture.width, picture.height, picture.rgb_bytes.clone())
+        .ok_or_else(|| unreadable("the pixels do not fill the picture's size".into()))?;
+    let mut jpeg = Vec::new();
+    // A photo fits at the first; the rest are for noise.
+    for (most_side, quality) in [(1344, 92), (1344, 75), (896, 75), (896, 40)] {
+        let longest = whole.width().max(whole.height());
+        let scaled = if longest > most_side {
+            let side = |n: u32| (u64::from(n) * u64::from(most_side) / u64::from(longest)).max(1);
+            let (width, height) = (side(whole.width()) as u32, side(whole.height()) as u32);
+            std::borrow::Cow::Owned(image::imageops::resize(
+                &whole,
+                width,
+                height,
+                image::imageops::FilterType::Triangle,
+            ))
+        } else {
+            std::borrow::Cow::Borrowed(&whole)
+        };
+        jpeg.clear();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality)
+            .encode_image(scaled.as_ref())
+            .map_err(|e| unreadable(e.to_string()))?;
+        if jpeg.len() <= MOST_JPEG_BYTES {
+            return Ok(jpeg);
+        }
+    }
+    Err(unreadable(format!(
+        "still {} bytes at its smallest",
+        jpeg.len()
+    )))
+}
+
 /// Preprocess an image for the vision encoder.
 ///
 /// 1. Letterbox into `pre.size x pre.size` on `pre.pad`, resized with
@@ -97,7 +203,6 @@ fn preprocess_image(
     device: &Device,
 ) -> Result<Tensor, SwarmError> {
     // Reject images that would exhaust memory when decoded to float tensors
-    const MAX_IMAGE_PIXELS: u64 = 4096 * 4096; // 16M pixels max
     let pixel_count = image.width as u64 * image.height as u64;
     if pixel_count > MAX_IMAGE_PIXELS || pixel_count == 0 {
         return Err(SwarmError::Inference(format!(
@@ -1729,6 +1834,85 @@ fn encoder_depth(
 pub(crate) mod tests {
     use super::*;
     use candle_core::DType;
+
+    /// **A picture's size is read before the picture is**: a file of a few
+    /// kilobytes can say it is 20 million pixels. This computer's own user may
+    /// send a phone's photo that large, and it is scaled down.
+    #[test]
+    fn a_pictures_size_is_judged_before_it_is_decoded() {
+        let mut file = std::io::Cursor::new(Vec::new());
+        let blank = image::GrayImage::new(4_200, 4_800);
+        blank.write_to(&mut file, image::ImageFormat::Png).unwrap();
+        let file = file.into_inner();
+        assert!(file.len() < 200_000, "{} bytes", file.len());
+        let refused = decode_picture(&file, MAX_IMAGE_PIXELS).unwrap_err();
+        assert!(refused.contains("4200 x 4800"), "{refused}");
+        // Cut after its header, so there is nothing to decode: still refused for its size.
+        let refused = decode_picture(&file[..64], MAX_IMAGE_PIXELS).unwrap_err();
+        assert!(refused.contains("4200 x 4800"), "{refused}");
+        let taken = decode_picture(&file, MOST_PIXELS_FROM_THE_OWNER).unwrap();
+        assert!(u64::from(taken.width) * u64::from(taken.height) <= MAX_IMAGE_PIXELS);
+        assert_eq!(taken.rgb_bytes.len() as u32, taken.width * taken.height * 3);
+        assert!(taken.width > 3_700 && taken.height > taken.width);
+    }
+
+    /// **Any picture taken here can be sent to another computer**: pixels that no
+    /// JPEG makes smaller, at the largest size taken, still fit its message.
+    #[test]
+    fn any_picture_fits_the_message_that_sends_it() {
+        let mut noise = blake3::Hasher::new().finalize_xof();
+        let (width, height) = (3000u32, 2000u32);
+        let mut rgb_bytes = vec![0; (width * height * 3) as usize];
+        noise.fill(&mut rgb_bytes);
+        let jpeg = jpeg_for_the_wire(&ImageData {
+            rgb_bytes,
+            width,
+            height,
+        })
+        .unwrap();
+        assert!(jpeg.len() <= MOST_JPEG_BYTES, "{} bytes", jpeg.len());
+        let sent = decode_picture(&jpeg, MAX_IMAGE_PIXELS).unwrap();
+        assert!(sent.width.max(sent.height) >= 896, "{}", sent.width);
+
+        // A picture no larger than a reader looks at goes as it is.
+        let small = ImageData {
+            rgb_bytes: vec![200; 640 * 480 * 3],
+            width: 640,
+            height: 480,
+        };
+        let sent = decode_picture(&jpeg_for_the_wire(&small).unwrap(), MAX_IMAGE_PIXELS).unwrap();
+        assert_eq!((sent.width, sent.height), (640, 480));
+    }
+
+    /// **A photo taken upright is read upright**: a camera stores it on its side
+    /// and says so in the file (EXIF orientation 6: turn a quarter clockwise).
+    #[test]
+    fn a_photo_is_turned_the_right_way_up() {
+        use image::ImageEncoder;
+        // The left half white, the right half black.
+        let stored =
+            image::RgbImage::from_fn(32, 16, |x, _| image::Rgb([if x < 16 { 255 } else { 0 }; 3]));
+        let mark = |orientation: u8| {
+            let mut exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+            exif.extend([orientation, 0, 0, 0, 0, 0, 0, 0]);
+            exif
+        };
+        let read = |orientation| {
+            let mut file = Vec::new();
+            let mut jpeg = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 95);
+            jpeg.set_exif_metadata(mark(orientation)).unwrap();
+            jpeg.write_image(&stored, 32, 16, image::ExtendedColorType::Rgb8)
+                .unwrap();
+            decode_picture(&file, MAX_IMAGE_PIXELS).unwrap()
+        };
+        let plain = read(1);
+        assert_eq!((plain.width, plain.height), (32, 16));
+        let turned = read(6);
+        assert_eq!((turned.width, turned.height), (16, 32));
+        // What was on the left is on top.
+        assert!(turned.rgb_bytes[0] > 200, "top: {}", turned.rgb_bytes[0]);
+        assert!(*turned.rgb_bytes.last().unwrap() < 50, "bottom is dark");
+    }
 
     // ── CLIP FFN naming convention ──
     //

@@ -31,6 +31,12 @@ impl PictureWait {
     /// The reader says it has read `done` of `total` layers. Answers whether it
     /// moved ([`ProgressSeen::note`]).
     pub(crate) fn note_report(&self, done: u32, total: u32, now: Instant) -> bool {
+        // The largest image readers have under 50 layers; a total of thousands
+        // could report itself moving for ever.
+        const MOST_READER_LAYERS: u32 = 128;
+        if total > MOST_READER_LAYERS {
+            return false;
+        }
         let moved = self.seen.note(done, total, now);
         if let (true, Some(trace)) = (moved, self.trace.as_ref()) {
             trace.set_progress(PICTURE_PHASE, done, total);
@@ -81,6 +87,17 @@ fn family_has_a_reader(id: &str, header: Option<(&str, usize)>) -> bool {
         None => id.contains("gemma-3-") && !["-270m", "-1b"].iter().any(|small| id.contains(small)),
     }
 }
+
+/// Does this build read pictures for the model a HuggingFace repo or file of
+/// this name holds? For a model not fetched yet, whose name is all there is.
+pub(crate) fn reads_pictures_by_name(name: &str) -> bool {
+    family_has_a_reader(&name.to_ascii_lowercase(), None)
+}
+
+/// The first release whose readers' answers arrive: before it a picture's rows
+/// went as a JSON message no model's fit in, and whoever had asked waited two
+/// minutes for nothing (#738). Ends by itself, as `peer_runs_at_least` says.
+const ROWS_COME_BACK_SINCE: &str = "0.3.359";
 
 impl SharedState {
     /// What a picture sent to this model meets now.
@@ -149,12 +166,29 @@ impl SharedState {
     /// every picture after the plan.
     pub(crate) fn a_reader_in_reach(&self, model_id: &ModelId, holders: &[NodeId]) -> bool {
         let scope = crate::pool::scope::scope_of_a_picture(self, model_id);
-        let in_scope: Vec<NodeId> = holders
+        let may_be_asked: Vec<NodeId> = holders
             .iter()
-            .filter(|h| scope.as_ref().is_none_or(|scope| scope.contains(h)))
+            .filter(|h| self.may_be_sent_a_picture(h, scope.as_ref()))
             .cloned()
             .collect();
-        self.any_holder_reachable(&in_scope)
+        self.any_holder_reachable(&may_be_asked)
+    }
+
+    /// May `holder` be shown a picture of a request held to `scope`? Of a release
+    /// whose answer arrives ([`ROWS_COME_BACK_SINCE`]), inside the scope, and trusted with what a user writes: a picture went to any
+    /// computer that said it holds the reader, one after another, where the
+    /// words beside it go only past `DELEGATE_MIN_TRUST` (pre-release review,
+    /// 2026-12-24). The one answer for sending a picture, for "is a reader in
+    /// reach" and for fetching one because none is.
+    pub(crate) fn may_be_sent_a_picture(
+        &self,
+        holder: &NodeId,
+        scope: Option<&std::collections::HashSet<NodeId>>,
+    ) -> bool {
+        scope.is_none_or(|scope| scope.contains(holder))
+            && crate::inference::scheduler::peer_may_see_the_prompt(self, holder)
+            && (holder == self.identity.node_id()
+                || self.peer_runs_at_least(holder, ROWS_COME_BACK_SINCE))
     }
 
     /// May this computer fetch a model's image reader because a picture was
@@ -202,10 +236,10 @@ impl SharedState {
 }
 
 #[cfg(test)]
-pub(in crate::daemon::state) mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    pub(in crate::daemon::state) fn test_state() -> std::sync::Arc<SharedState> {
+    pub(crate) fn test_state() -> std::sync::Arc<SharedState> {
         let dir = tempfile::tempdir().unwrap().keep();
         let mut config = crate::config::Config::default();
         config.node.data_dir = dir.clone();
@@ -221,6 +255,62 @@ pub(in crate::daemon::state) mod tests {
             None,
         );
         state
+    }
+
+    /// `node` as this computer knows a peer it has met, trusted at `trust`.
+    pub(crate) fn known_at(state: &SharedState, node: &NodeId, trust: f32) {
+        let peer = crate::types::PeerInfo {
+            node_id: node.clone(),
+            addresses: vec![],
+            capability: None,
+            last_seen: chrono::Utc::now(),
+            latency_ms: None,
+            trust_score: trust,
+            peer_id_bytes: None,
+            ack_srtt_ms: None,
+            active_request_count: 0,
+            first_seen: 0,
+            verified_transaction_count: 0,
+            is_lan_peer: false,
+            goodput_bytes_per_sec: None,
+            goodput_samples: 0,
+        };
+        state.peer_registry.insert(node.clone(), peer);
+        let release = ROWS_COME_BACK_SINCE.to_string();
+        state.peers_own_versions.insert(node.clone(), release);
+    }
+
+    /// **A picture goes only to a computer trusted with what the user writes.**
+    /// One that is not is no reader in reach either, so this computer fetches its
+    /// own; and a report of thousands of layers lengthens no wait.
+    #[tokio::test]
+    async fn a_picture_goes_only_to_a_computer_trusted_with_the_words_beside_it() {
+        let state = test_state();
+        let holder = NodeId([7u8; 32]);
+        assert!(!state.may_be_sent_a_picture(&holder, None), "not heard of");
+        for (trust, may) in [(0.49, false), (0.5, true)] {
+            known_at(&state, &holder, trust);
+            assert_eq!(state.may_be_sent_a_picture(&holder, None), may, "{trust}");
+        }
+        // One whose release loses the rows on their way back is not asked (#738).
+        let earlier = "0.3.358-alpha".to_string();
+        state.peers_own_versions.insert(holder.clone(), earlier);
+        assert!(!state.may_be_sent_a_picture(&holder, None));
+        known_at(&state, &holder, 0.5);
+        let elsewhere = std::collections::HashSet::from([NodeId([8u8; 32])]);
+        assert!(!state.may_be_sent_a_picture(&holder, Some(&elsewhere)));
+        let me = state.identity.node_id().clone();
+        assert!(state.may_be_sent_a_picture(&me, None));
+
+        let (rows, _rx) = tokio::sync::oneshot::channel();
+        let wait = PictureWait {
+            reader: holder,
+            rows,
+            seen: Default::default(),
+            trace: None,
+        };
+        assert!(!wait.note_report(1, 4_000_000, Instant::now()));
+        assert!(wait.note_report(1, 27, Instant::now()));
     }
 
     /// The families whose reader this build loads, by header where it is held
@@ -260,6 +350,7 @@ pub(in crate::daemon::state) mod tests {
             .record_shard_holder(reader, peer.clone());
         assert_eq!(state.picture_support(&model), PictureSupport::NoReader);
         state.connected_node_ids.insert(peer.clone());
+        known_at(&state, &peer, 0.5);
         assert_eq!(
             state.picture_support(&model),
             PictureSupport::Now,

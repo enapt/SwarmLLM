@@ -47,6 +47,18 @@ struct KeptRows {
     model_id: ModelId,
     payload: Arc<Vec<u8>>,
     used: Instant,
+    read_by: ReadBy,
+}
+
+/// Whose reader made a picture's rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadBy {
+    ThisComputer,
+    /// Nothing here can check them beyond their shape, so they go
+    /// [`ROWS_KEPT_FOR`] after they came however often they are asked for: a
+    /// computer that reads pictures wrongly spoils half an hour, not every
+    /// question of a conversation.
+    Another,
 }
 
 struct HeldReader {
@@ -60,15 +72,26 @@ pub struct Pictures {
     readers: DashMap<ModelId, HeldReader>,
     /// Held while a reader loads: two pictures at once would load it twice.
     loading: Mutex<()>,
+    /// Held while another computer's picture is read: one at a time.
+    for_another: tokio::sync::Mutex<()>,
     rows: Mutex<HashMap<PictureKey, KeptRows>>,
 }
 
 impl Pictures {
+    /// Wait for the turn to read a picture for ANOTHER computer.
+    pub(crate) async fn a_turn_for_another_computer(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.for_another.lock().await
+    }
+
     /// The rows of a picture read before, as a wire carries them (`vision::wire_payload`).
     pub(crate) fn rows_of(&self, key: &PictureKey, now: Instant) -> Option<Arc<Vec<u8>>> {
         let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
         let kept = rows.get_mut(key)?;
-        kept.used = now;
+        if kept.read_by == ReadBy::ThisComputer {
+            kept.used = now;
+        } else if now.saturating_duration_since(kept.used) >= ROWS_KEPT_FOR {
+            return None;
+        }
         Some(kept.payload.clone())
     }
 
@@ -78,6 +101,7 @@ impl Pictures {
         key: PictureKey,
         model_id: &ModelId,
         payload: Vec<u8>,
+        read_by: ReadBy,
         now: Instant,
     ) -> Arc<Vec<u8>> {
         let payload = Arc::new(payload);
@@ -85,6 +109,7 @@ impl Pictures {
             model_id: model_id.clone(),
             payload: payload.clone(),
             used: now,
+            read_by,
         };
         let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
         rows.insert(key, kept);
@@ -160,6 +185,16 @@ impl SharedState {
         vision::rows_for_the_wire(&rows)
     }
 
+    /// Is `model_id`'s image reader on this computer, in memory or on disk?
+    pub(crate) fn has_a_picture_reader_here(&self, model_id: &ModelId) -> bool {
+        self.pictures.has_reader(model_id) || self.picture_reader_file(model_id).is_file()
+    }
+
+    fn picture_reader_file(&self, model_id: &ModelId) -> std::path::PathBuf {
+        self.model_dir(&model_id.0)
+            .join(crate::model::shard::MMPROJ_FILENAME)
+    }
+
     /// This computer's own image reader for a model, loaded once.
     fn picture_reader(&self, model_id: &ModelId) -> Result<Arc<VisionModule>, SwarmError> {
         if let Some(held) = self.pictures.reader(model_id) {
@@ -173,9 +208,7 @@ impl SharedState {
         if let Some(held) = self.pictures.reader(model_id) {
             return Ok(held);
         }
-        let file = self
-            .model_dir(&model_id.0)
-            .join(crate::model::shard::MMPROJ_FILENAME);
+        let file = self.picture_reader_file(model_id);
         if !file.exists() {
             return Err(SwarmError::VisionEncoderUnavailable(model_id.clone()));
         }
@@ -215,9 +248,7 @@ impl SharedState {
         if self.pictures.has_reader(model_id) {
             return true;
         }
-        let file = self
-            .model_dir(&model_id.0)
-            .join(crate::model::shard::MMPROJ_FILENAME);
+        let file = self.picture_reader_file(model_id);
         let reader_mb = std::fs::metadata(file).map_or(0, |m| m.len() * 2 / (1024 * 1024));
         let (_, available_mb) = crate::daemon::machine_memory::machine_memory_mb();
         // 0: not known on this system.
@@ -265,9 +296,13 @@ mod tests {
             "a read keeps nothing: it may be another computer's picture"
         );
         let payload = vision::wire_payload(rows, hidden, &zstd);
-        state
-            .pictures
-            .keep_rows(key, &model, payload.clone(), Instant::now());
+        state.pictures.keep_rows(
+            key,
+            &model,
+            payload.clone(),
+            ReadBy::ThisComputer,
+            Instant::now(),
+        );
 
         // Idle: the reader goes, never one at work, and the rows answer the next question without it.
         let five = Some(Duration::from_secs(300));
@@ -301,10 +336,30 @@ mod tests {
         state.read_a_picture(&model, &picture(0), &count).unwrap();
         state
             .pictures
-            .keep_rows(key, &model, payload, Instant::now());
+            .keep_rows(key, &model, payload, ReadBy::ThisComputer, Instant::now());
         state.pictures.forget(&model);
         assert!(!state.pictures.has_reader(&model));
         assert!(state.pictures.rows_of(&key, Instant::now()).is_none());
+    }
+
+    /// **Rows another computer read end half an hour after they came**, however
+    /// often a conversation asks for them; this computer's own stay while asked.
+    #[test]
+    fn rows_another_computer_read_are_not_kept_by_asking_for_them() {
+        for (read_by, stay) in [(ReadBy::ThisComputer, true), (ReadBy::Another, false)] {
+            let (pictures, model) = (Pictures::default(), ModelId("m".into()));
+            let (key, start) = (PictureKey::of(&model, &picture(1)), Instant::now());
+            pictures.keep_rows(key, &model, vec![1], read_by, start);
+            for minutes in [10, 20, 29] {
+                let at = start + Duration::from_secs(minutes * 60);
+                assert!(
+                    pictures.rows_of(&key, at).is_some(),
+                    "{read_by:?} {minutes}"
+                );
+            }
+            let later = start + ROWS_KEPT_FOR + Duration::from_secs(60);
+            assert_eq!(pictures.rows_of(&key, later).is_some(), stay, "{read_by:?}");
+        }
     }
 
     /// The oldest go first once the read pictures take their share of memory.
@@ -318,7 +373,8 @@ mod tests {
             .collect();
         for (i, key) in keys.iter().enumerate() {
             let at = start + Duration::from_secs(i as u64);
-            pictures.keep_rows(*key, &model, vec![0; MOST_ROWS_BYTES / 4], at);
+            let rows = vec![0; MOST_ROWS_BYTES / 4];
+            pictures.keep_rows(*key, &model, rows, ReadBy::ThisComputer, at);
             // The first is asked about all along.
             pictures.rows_of(&keys[0], at);
         }

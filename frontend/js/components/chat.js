@@ -21,6 +21,35 @@
     return true;
   }
 
+  // A picture as it is sent: at most this many pixels a side, as PNG or JPEG.
+  // The picked file itself used to go out, and the daemon refuses a phone's
+  // 50-megapixel photo and every format but those two — WebP, which most
+  // pictures saved from a web page are, GIF, BMP, AVIF. The browser reads them
+  // all and draws them the right way up. The image readers here look at 896
+  // pixels a side or fewer, the cloud models at about 2,000.
+  var MOST_PICTURE_SIDE = 2048;
+
+  function pictureToSend(dataUrl, done) {
+    var img = new Image();
+    img.onload = function() {
+      var w = img.naturalWidth, h = img.naturalHeight;
+      var scale = Math.min(1, MOST_PICTURE_SIDE / Math.max(w, h));
+      if (!w || !h || (scale === 1 && /^data:image\/(png|jpeg);/.test(dataUrl))) { done(dataUrl); return; }
+      var canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(w * scale));
+      canvas.height = Math.max(1, Math.round(h * scale));
+      var ctx = canvas.getContext('2d');
+      // A JPEG has no transparency: what is see-through would come out black.
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      done(canvas.toDataURL('image/jpeg', 0.92));
+    };
+    // Not a picture this browser reads: the daemon says why.
+    img.onerror = function() { done(dataUrl); };
+    img.src = dataUrl;
+  }
+
   function addPendingImage(file) {
     if (!file.type.startsWith('image/') || refusesPictures()) return;
     if (S.pendingImages.length >= 4) {
@@ -29,8 +58,11 @@
     }
     var reader = new FileReader();
     reader.onload = function(e) {
-      S.pendingImages.push({ data_url: e.target.result, name: file.name });
-      renderImagePreviews();
+      pictureToSend(e.target.result, function(dataUrl) {
+        if (S.pendingImages.length >= 4) return;
+        S.pendingImages.push({ data_url: dataUrl, name: file.name });
+        renderImagePreviews();
+      });
     };
     reader.readAsDataURL(file);
   }
@@ -90,6 +122,9 @@
     parts.push({ type: 'text', text: text || I18n.t('chat.default_image_prompt') });
     return parts;
   }
+
+  // Of the 5 million characters a browser keeps for a page (localStorage).
+  var MOST_KEPT_PICTURE_CHARS = 2500000;
 
   // --- Chat Module ---
   App.chat = {
@@ -1487,8 +1522,21 @@
       }
     },
 
-    saveSessions: function() {
+    saveSessions: function(withoutPictures) {
       try {
+        // Pictures are kept as far as they fit, the open conversation's newest
+        // first: without them a question asked after a reload was answered by a
+        // model that had never seen the picture.
+        var room = withoutPictures === true ? 0 : MOST_KEPT_PICTURE_CHARS;
+        var keptPictures = new Set();
+        [S.currentSessionId].concat(Object.keys(S.sessions).reverse()).forEach(function(id) {
+          var s = S.sessions[id];
+          ((s && s.messages) || []).slice().reverse().forEach(function(m) {
+            if (!m.images || !m.images.length || keptPictures.has(m)) return;
+            room -= m.images.join('').length;
+            if (room >= 0) keptPictures.add(m);
+          });
+        });
         var stripped = {};
         Object.keys(S.sessions).forEach(function(id) {
           var s = S.sessions[id];
@@ -1498,10 +1546,10 @@
               // markup (buttons with event wiring, permission prompts) that becomes dead
               // on restore and carries latent XSS risk if any upstream renderer regresses.
               // Chat view falls back to m.content plaintext when renderedHtml is absent.
-              var needsCopy = (m.images && m.images.length > 0) || m.renderedHtml;
+              var needsCopy = (m.images && m.images.length > 0 && !keptPictures.has(m)) || m.renderedHtml;
               if (needsCopy) {
                 var copy = Object.assign({}, m);
-                delete copy.images;
+                if (!keptPictures.has(m)) delete copy.images;
                 delete copy.renderedHtml;
                 return copy;
               }
@@ -1513,6 +1561,8 @@
           localStorage.setItem(App.SESSIONS_KEY, JSON.stringify(stripped));
           if (S.currentSessionId) localStorage.setItem(App.ACTIVE_SESSION_KEY, S.currentSessionId);
         } catch (quotaErr) {
+          // The words before the pictures.
+          if (keptPictures.size) { App.chat.saveSessions(true); return; }
           // QuotaExceededError is the typical cause. Surface it instead of
           // silently dropping the user's chat history. Best-effort only —
           // older sessions are already chronologically last in the JSON, so

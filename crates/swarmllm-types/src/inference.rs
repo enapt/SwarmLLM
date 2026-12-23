@@ -1043,8 +1043,14 @@ pub enum TensorFormat {
 pub struct VisionEncodeRequest {
     pub request_id: uuid::Uuid,
     pub model_id: ModelId,
-    /// JPEG-compressed image bytes (resized to vision encoder input, typically 336x336).
+    /// The picture as a JPEG, small enough for a JSON message
+    /// (`vision::jpeg_for_the_wire`).
     pub image_data: Vec<u8>,
+    /// Its sender reads the rows as one binary payload
+    /// (`protocol::picture_rows`). Absent from a release before 0.3.359, which
+    /// reads only JSON, where no model's rows fit: it is refused (#738).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub takes_binary_rows: bool,
     /// Populated locally after receiving from the network — not serialized over the wire.
     /// Contains the libp2p PeerId bytes of the sender so we can route the response back.
     #[serde(skip)]

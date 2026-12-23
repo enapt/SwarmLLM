@@ -772,17 +772,9 @@
 
       // Chat retry
       if (target.getAttribute('data-retry-chat')) {
-        var errMsg = target.closest('.chat-msg');
-        if (errMsg) errMsg.remove();
-        if (S.currentSessionId && S.sessions[S.currentSessionId]) {
-          var msgs = S.sessions[S.currentSessionId].messages;
-          if (msgs.length > 0 && msgs[msgs.length - 1].role === 'user') {
-            var lastUserMsg = msgs.pop();
-            App.chat.saveSessions();
-            document.getElementById('chat-input').value = lastUserMsg.content;
-            App.chat.send();
-          }
-        }
+        // The question as it was asked, pictures included, and what is in the
+        // message box stays there.
+        App.chat.regenerate();
         return;
       }
 

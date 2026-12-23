@@ -2750,6 +2750,21 @@ fn standby_may_take(
     true
 }
 
+/// May `node` be handed what the user wrote or attached, in the clear? The bar a
+/// plan holds the computer of its first layers to
+/// ([`trusted_with_the_plaintext_prompt`]), for what is sent outside a plan: a
+/// picture, on its way to be read.
+pub(crate) fn peer_may_see_the_prompt(
+    state: &crate::daemon::state::SharedState,
+    node: &NodeId,
+) -> bool {
+    node == state.identity.node_id()
+        || state
+            .peer_registry
+            .get(node)
+            .is_some_and(|p| p.trust_score >= DELEGATE_MIN_TRUST)
+}
+
 fn trusted_with_the_plaintext_prompt(c: &NodeCandidate, local_node_id: &NodeId) -> bool {
     &c.node_id == local_node_id || c.trust_score >= DELEGATE_MIN_TRUST
 }

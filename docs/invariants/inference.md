@@ -11855,7 +11855,16 @@ From the rules file (moved 2026-11-29):
 
 Every surface writes **`vision::MEDIA_MARKER`** where an image was (`vision::join_content`); **`vision::encode_prompt_with_images`** gives each marker one `IMAGE_TOKEN_ID` and the prompt one BOS; **`vision::splice_image_rows`** is the ONE place rows meet text (executor + local embedder) — no marker, or rows the markers do not divide, is REFUSED, never prepended; **`vision::positions_with_images`** is the one position count (rows from `vision::wire_rows`, never a cached module); **`vision::decode_wire_embeddings`** the one payload reader. A failed encode is the request's error. The payload goes only to a first segment advertising `features::IMAGES_AT_MARKERS`. A projector is dispatched on `clip.projector_type` — a new one is read off llama.cpp's `tools/mtmd/models/<type>.cpp`, preprocessing included. Check against `llama-mtmd-cli` (LLaVA: exact arithmetic, § "An image reader is read off its file").
 
-**A prompt carrying a picture is never a prompt-cache key (2026-11-29, before #367 (e)).** Every picture
+**A kept prompt names each picture by its rows (2026-12-24, FUTURE_WORK #736).** A pipeline's keys are a chain over the prompt's ids
+(`split_prompt_cache::chain_keys`). For a prompt with pictures `ids_naming_the_pictures` gives every image position an id of its own, taken
+from a hash of the ROWS the model reads there, past every vocabulary's ids: another picture, or the same one read by another reader, shares
+no key. SGLang does the same with the picture's hash (`MultimodalDataItem.set_pad_value`), vLLM adds the hash to the block's key
+(`extra_keys`), llama.cpp takes a media chunk whole or not at all. The pass resumes only past the LAST picture (`WithPictures::end`), so it
+sends text ids alone; the pass from 0 sends text and rows as before, with the keys beside them, which is why
+`first_segment_input_is_text` asks whether the pass brings pictures. Only where every segment is this computer: a peer of an older release
+would read that text as ids. A/B: `SWARMLLM_SPLIT_PROMPT_CACHE=0`.
+
+**A key made of IDS never holds a picture (2026-11-29, before #367 (e)).** Every picture
 is ONE id (`vision::IMAGE_TOKEN_ID`, -1) in the token ids, and a split's keys are made of the prompt's text
 ids, where it is one `<__media__>` marker: two prompts that differ only in their pictures would share
 every key, and the second would be answered from the first's cache. No path saved one — `Generate`
@@ -12040,6 +12049,10 @@ passes BETWEEN them are candle's elementwise ops, which run on one core. Timed a
 text models' own (`fast_math::gelu_mul_into`). Largest difference from candle's rows: 2e-7. **What a change must keep**: a card,
 another dtype and the exact-erf GELU (which no file names) go through candle's ops (`forward_composed`), and
 `a_block_read_on_every_core_is_the_composed_block` holds the two together for each activation. `SWARMLLM_PICTURE_READ=composed` is the A/B.
+
+**Measured on the finished build** (2026-12-24, `image_rows_probe`, one binary, eight cores of a warm laptop): 14.9-15.3 s, and 25.7 s with
+`SWARMLLM_PICTURE_READ=composed`. What is left is the products: 101 G multiply-adds a block, 2.7 T a picture, about 60% of what these cores
+can do at AVX2. The next lever is fewer or narrower products, not another pass.
 
 ## A model that cannot write replies is refused off its header (2026-10-15)
 

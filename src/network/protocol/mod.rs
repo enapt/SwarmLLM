@@ -569,6 +569,16 @@ pub(super) fn decompress_tensor_payload(buf: Vec<u8>, label: &str) -> io::Result
     Ok(decompressed)
 }
 
+/// The picture's rows in `msg`: only a computer that reads them as bytes is sent
+/// any (`VisionEncodeRequest::takes_binary_rows`). An answer without rows, "not
+/// read here", is the message every release reads.
+fn picture_rows_to_send(msg: &SwarmMessage) -> Option<&crate::types::VisionEncodeResponse> {
+    match msg {
+        SwarmMessage::VisionEncodeResponse(answer) if answer.num_tokens > 0 => Some(answer),
+        _ => None,
+    }
+}
+
 /// Build a JSON wire frame: [WIRE_TAG_JSON][4B BE length][JSON bytes].
 fn build_json_frame<T: serde::Serialize>(msg: &T, label: &str) -> io::Result<Vec<u8>> {
     let data =
@@ -776,6 +786,11 @@ impl request_response::Codec for SwarmCodec {
                 self.compress_threshold,
             ),
             SwarmRequest::RelayedTensor(rt) => build_relayed_tensor_frame(&rt)?,
+            // Compressed already, and too large as JSON (`picture_rows`).
+            SwarmRequest::Message(ref msg) if picture_rows_to_send(msg).is_some() => {
+                let rows = picture_rows_to_send(msg).map(encode_picture_rows);
+                compression::build_tensor_frame(&rows.unwrap_or_default(), false, 0, usize::MAX)
+            }
             other => build_json_frame(&other, "message")?,
         };
         let frame_len = frame.len();
@@ -932,6 +947,7 @@ pub const TENSOR_TAG_ENCRYPTED: u8 = 0x10;
 mod encrypted;
 mod layer_forward;
 mod layer_result;
+mod picture_rows;
 
 pub use encrypted::{
     build_layer_forward_aad, decode_layer_forward_encrypted, encode_layer_forward_encrypted,
@@ -940,6 +956,7 @@ pub(crate) use layer_forward::MOST_BLOCK_ROW_LAYERS;
 pub use layer_forward::{decode_layer_forward, encode_layer_forward};
 pub(crate) use layer_result::MOST_BLOCK_ROW_BYTES;
 pub use layer_result::{decode_layer_result, encode_layer_result};
+pub use picture_rows::{decode_picture_rows, encode_picture_rows, TENSOR_TAG_PICTURE_ROWS};
 
 impl serde::Serialize for SwarmRequest {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -1243,6 +1260,49 @@ mod tests {
             received, sent,
             "the receiver must account for the same bytes the sender did"
         );
+    }
+
+    /// **A picture's rows reach the computer that asked for them**, whatever the
+    /// model: LLaVA's 576 rows are 4.7 MB. As JSON they are refused where they are
+    /// written, so no picture read elsewhere ever came back (#738).
+    #[tokio::test]
+    async fn a_pictures_rows_cross_the_wire_whatever_the_model() {
+        use futures::io::Cursor;
+        let proto = StreamProtocol::new(PROTOCOL_ID);
+        let mut embeddings = vec![0u8; 576 * 4096 * 2];
+        blake3::Hasher::new().finalize_xof().fill(&mut embeddings);
+        let answer = crate::types::VisionEncodeResponse {
+            request_id: uuid::Uuid::from_u128(738),
+            embeddings: embeddings.clone(),
+            num_tokens: 576,
+            hidden_dim: 4096,
+        };
+        assert!(
+            build_json_frame(&answer, "message").is_err(),
+            "too large as JSON"
+        );
+        let mut sink = Cursor::new(Vec::new());
+        let message = SwarmMessage::VisionEncodeResponse(answer);
+        SwarmCodec::default()
+            .write_request(&proto, &mut sink, SwarmRequest::Message(Box::new(message)))
+            .await
+            .unwrap();
+        let wire = sink.into_inner();
+        assert!(wire.len() < embeddings.len() + 64);
+
+        let got = SwarmCodec::default()
+            .read_request(&proto, &mut Cursor::new(wire))
+            .await
+            .unwrap();
+        let SwarmRequest::TensorPayload(payload) = got else {
+            panic!("a tensor payload");
+        };
+        assert_eq!(payload[0], TENSOR_TAG_PICTURE_ROWS);
+        let read = decode_picture_rows(&payload).unwrap();
+        assert_eq!(read.request_id, uuid::Uuid::from_u128(738));
+        assert_eq!((read.num_tokens, read.hidden_dim), (576, 4096));
+        assert!(read.embeddings == embeddings);
+        assert!(decode_picture_rows(&payload[..20]).is_none(), "cut short");
     }
 
     /// The per-kind meter (#91) must name a message by its own variant, count

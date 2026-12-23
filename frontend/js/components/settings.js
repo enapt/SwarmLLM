@@ -231,9 +231,15 @@
         langSelect.addEventListener('change', function() {
           // Most of the page is drawn by script and kept the old language until
           // its data changed, so load it again — where that loses nothing: a
-          // reload ends a reply being written and drops edits not saved yet.
+          // reload ends a reply or a comparison being written, and drops edits
+          // not saved yet and a message or pictures not sent yet.
+          var written = ['chat-input', 'compare-prompt', 'compare-system'].some(function(id) {
+            var box = document.getElementById(id);
+            return !!(box && box.value.trim());
+          });
           I18n.setLang(this.value, function() {
-            if (Object.keys(S.streaming).length || App.settings.hasUnsavedChanges()) {
+            if (written || S.pendingImages.length || App.compare.running ||
+                Object.keys(S.streaming).length || App.settings.hasUnsavedChanges()) {
               App.dashboard.loadInitial({ force: true });
               return;
             }

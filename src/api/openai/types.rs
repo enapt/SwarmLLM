@@ -663,18 +663,11 @@ pub(crate) fn decode_image_url(url: &str) -> Result<ImageData, crate::error::Swa
         )));
     }
 
-    let img = image::load_from_memory(&bytes).map_err(|e| {
-        crate::error::SwarmError::Validation(format!("Failed to decode image: {e}"))
-    })?;
-
-    let rgb = img.to_rgb8();
-    let (width, height) = (rgb.width(), rgb.height());
-
-    Ok(ImageData {
-        rgb_bytes: rgb.into_raw(),
-        width,
-        height,
-    })
+    crate::inference::vision::decode_picture(
+        &bytes,
+        crate::inference::vision::MOST_PIXELS_FROM_THE_OWNER,
+    )
+    .map_err(|e| crate::error::SwarmError::Validation(format!("Failed to decode image: {e}")))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

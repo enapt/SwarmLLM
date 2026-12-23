@@ -339,6 +339,11 @@
         groupEl.appendChild(itemsEl);
         list.appendChild(groupEl);
       });
+      // Drawn again under someone searching it (the list is refreshed while a
+      // model downloads): their search still holds, or Enter picks a model they
+      // had filtered out.
+      var search = document.getElementById('model-dropdown-search');
+      if (search && search.value) App.models.filterDropdown(search.value);
       var dd = document.getElementById('model-dropdown');
       if (dd && dd.classList.contains('open')) App.models.showOutlook();
     },
@@ -517,8 +522,14 @@
       var groups = document.querySelectorAll('#model-dropdown-list .model-dropdown-group');
       groups.forEach(function(g) {
         var visibleItems = g.querySelectorAll('.model-dropdown-item:not(.hidden)');
-        if (q.length) {
-          g.classList.toggle('collapsed', visibleItems.length === 0);
+        // Folded by a search that found nothing in it, and by nothing else: it
+        // opens again when the search is cleared.
+        if (q.length && visibleItems.length === 0) {
+          if (!g.classList.contains('collapsed')) g.setAttribute('data-folded-by-search', '1');
+          g.classList.add('collapsed');
+        } else if (q.length || g.hasAttribute('data-folded-by-search')) {
+          g.removeAttribute('data-folded-by-search');
+          g.classList.remove('collapsed');
         }
       });
     },
@@ -885,6 +896,12 @@
     syncMobile: async function() {
       var mobile = document.getElementById('mobile-model-select');
       if (!mobile) return;
+      // In use: it keeps what it shows, and is filled once it is left. Filled
+      // under an open list, it lost its marks and its order.
+      if (document.activeElement === mobile && mobile.options.length > 1) {
+        mobile.onblur = function() { mobile.onblur = null; App.models.syncMobile(); };
+        return;
+      }
       var fill = function(said) {
         var places = [[], [], []];
         S._modelDropdownData.forEach(function(m) {

@@ -8,7 +8,7 @@ use crate::types::{NetworkCommand, NodeId, SwarmMessage};
 use super::remote_generate::first_token_deadline_after;
 use super::PipelineExecutor;
 use crate::daemon::state::pictures::{PictureWait, PICTURE_PHASE};
-use crate::daemon::state::pictures_read::PictureKey;
+use crate::daemon::state::pictures_read::{PictureKey, ReadBy};
 use crate::daemon::state::prompt_progress::ProgressSeen;
 use crate::inference::router::picture_reader;
 use crate::inference::trace::RequestTrace;
@@ -150,13 +150,16 @@ impl PipelineExecutor {
                     return Err(SwarmError::VisionEncoderUnavailable(model_id.clone()));
                 }
             }
-            let payload = match read {
-                Some(payload) => payload,
-                None => self.read_here(picture, nth, pictures.len())?,
+            let (payload, read_by) = match read {
+                Some(payload) => (payload, ReadBy::Another),
+                None => (
+                    self.read_here(picture, nth, pictures.len())?,
+                    ReadBy::ThisComputer,
+                ),
             };
             let kept = state
                 .pictures
-                .keep_rows(key, model_id, payload, Instant::now());
+                .keep_rows(key, model_id, payload, read_by, Instant::now());
             payloads.push(kept);
         }
         crate::inference::vision::joined_payloads(&payloads).map(Some)
@@ -200,6 +203,9 @@ impl PipelineExecutor {
                 .unwrap_or(crate::pool::scope::HomeScope::Private)
                 .refusal(model_id.0.clone(), vec![crate::types::MMPROJ_SHARD_INDEX]));
         }
+        // Nobody trusted with what the user writes: nobody is asked, and this
+        // computer reads it itself.
+        asked.retain(|h| self.shared_state.may_be_sent_a_picture(h, None));
         if let Some(first) = self.assignment.segments.first().map(|s| &s.node_id) {
             asked.sort_by_key(|h| h != first);
         }
@@ -213,10 +219,16 @@ impl PipelineExecutor {
         picture: &crate::types::ImageData,
         mut asked: Vec<NodeId>,
     ) -> Result<(Option<Vec<u8>>, Vec<NodeId>), SwarmError> {
-        // Compressed as JPEG for the wire.
-        let jpeg_bytes = self.compress_image_jpeg(picture)?;
+        let jpeg_bytes = crate::inference::vision::jpeg_for_the_wire(picture)?;
+        // Over all of them: behind the last one this computer reads it itself.
+        let until = Instant::now() + MOST_READING_ELSEWHERE_TAKES;
         while let Some(holder) = asked.first().cloned() {
-            if let Some(payload) = self.encoded_by(&holder, jpeg_bytes.clone()).await? {
+            if Instant::now() >= until {
+                asked.clear();
+                break;
+            }
+            let jpeg_bytes = jpeg_bytes.clone();
+            if let Some(payload) = self.encoded_by(&holder, jpeg_bytes, until).await? {
                 return Ok((Some(payload), asked));
             }
             self.shared_state
@@ -278,6 +290,7 @@ impl PipelineExecutor {
         &self,
         remote_node: &crate::types::NodeId,
         jpeg_bytes: Vec<u8>,
+        until: Instant,
     ) -> Result<Option<Vec<u8>>, SwarmError> {
         tracing::info!(
             request_id = %self.request.id,
@@ -299,20 +312,20 @@ impl PipelineExecutor {
                 SwarmError::Network(format!("No peer_id_bytes for vision node {}", remote_node))
             })?;
 
-        let (waiting, rows) = WaitingForAPicture::on(
-            &self.shared_state,
-            self.request.id,
-            remote_node,
-            self.trace(),
-        )?;
+        // Named by itself, not by the request: a request asks once a picture and
+        // once a computer, and a late answer to one was taken for the next.
+        let ask = uuid::Uuid::new_v4();
+        let (waiting, rows) =
+            WaitingForAPicture::on(&self.shared_state, ask, remote_node, self.trace())?;
         let sent_at = std::time::Instant::now();
         self.network_tx
             .send(NetworkCommand::SendDirectMessage {
                 target_peer_bytes,
                 message: SwarmMessage::VisionEncodeRequest(crate::types::VisionEncodeRequest {
-                    request_id: self.request.id,
+                    request_id: ask,
                     model_id: self.request.model_id.clone(),
                     image_data: jpeg_bytes,
+                    takes_binary_rows: true,
                     sender_peer_bytes: None,
                 }),
                 delivery_request_id: None,
@@ -323,7 +336,7 @@ impl PipelineExecutor {
         // Watched, not merely bounded: a client gives up long before a slow
         // reader ends (`inference::cancel`).
         let answer = crate::inference::cancel::unless_cancelled(
-            async { Ok(rows_while_it_moves(rows, sent_at, &waiting.seen).await) },
+            async { Ok(rows_while_it_moves(rows, sent_at, until, &waiting.seen).await) },
             self.request.cancel.as_ref(),
         )
         .await?;
@@ -353,6 +366,7 @@ impl PipelineExecutor {
                 let read = crate::inference::vision::decode_wire_embeddings(&payload);
                 let fits = |rows: &candle_core::Tensor| {
                     width.is_none_or(|width| rows.dims().last() == Some(&width))
+                        && resp.num_tokens <= MOST_ROWS_A_PICTURE_TAKES
                 };
                 if read.as_ref().is_ok_and(fits) {
                     return Ok(Some(payload));
@@ -380,30 +394,22 @@ impl PipelineExecutor {
             }
         }
     }
-
-    /// Compress an ImageData to JPEG for wire transfer.
-    fn compress_image_jpeg(&self, img: &crate::types::ImageData) -> Result<Vec<u8>, SwarmError> {
-        use image::ImageEncoder;
-        let rgb_image = image::RgbImage::from_raw(img.width, img.height, img.rgb_bytes.clone())
-            .ok_or_else(|| SwarmError::Inference("Invalid image dimensions".into()))?;
-        let mut buf = Vec::new();
-        let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 85);
-        encoder
-            .write_image(
-                &rgb_image,
-                img.width,
-                img.height,
-                image::ExtendedColorType::Rgb8,
-            )
-            .map_err(|e| SwarmError::Inference(format!("JPEG encode: {e}")))?;
-        Ok(buf)
-    }
 }
 
 /// How long a computer asked to read a picture may say nothing at all before
 /// it is passed over: the load of its reader and its first layer. Once it
 /// reports, the wait is [`first_token_deadline_after`]'s.
 const PICTURE_SILENCE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// The longest a picture is waited for elsewhere, however its readers report and
+/// however many are asked: sixty times what eight cores take for Gemma 3's
+/// reader. Not a prompt's hour: behind them this computer reads it itself.
+const MOST_READING_ELSEWHERE_TAKES: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// More rows than any reader this build loads makes of one picture (Gemma 3's
+/// 256, LLaVA's 576): thousands would push the conversation out of the model's
+/// context.
+const MOST_ROWS_A_PICTURE_TAKES: u32 = 1024;
 
 type RowsRx = tokio::sync::oneshot::Receiver<crate::types::VisionEncodeResponse>;
 
@@ -412,10 +418,13 @@ type RowsRx = tokio::sync::oneshot::Receiver<crate::types::VisionEncodeResponse>
 async fn rows_while_it_moves(
     mut rows: RowsRx,
     sent_at: std::time::Instant,
+    until: std::time::Instant,
     seen: &ProgressSeen,
 ) -> Option<crate::types::VisionEncodeResponse> {
-    let deadline =
-        || first_token_deadline_after(sent_at + PICTURE_SILENCE, sent_at, seen.last_advance());
+    let deadline = || {
+        first_token_deadline_after(sent_at + PICTURE_SILENCE, sent_at, seen.last_advance())
+            .min(until)
+    };
     loop {
         let until = deadline();
         match tokio::time::timeout_at(until.into(), &mut rows).await {
@@ -537,6 +546,31 @@ mod wait_tests {
         }
     }
 
+    /// **A reader that reports for ever is waited for a quarter of an hour**, not
+    /// for a prompt's hour.
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_that_only_reports_is_not_waited_for_for_ever() {
+        let seen = Arc::new(ProgressSeen::default());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let sent_at = tokio::time::Instant::now();
+        let reader = tokio::spawn({
+            let seen = seen.clone();
+            async move {
+                for layer in 1..=127 {
+                    tokio::time::sleep(Duration::from_secs(100)).await;
+                    seen.note(layer, 128, tokio::time::Instant::now().into_std());
+                }
+                drop(tx);
+            }
+        });
+        let until = sent_at.into_std() + MOST_READING_ELSEWHERE_TAKES;
+        assert!(rows_while_it_moves(rx, sent_at.into_std(), until, &seen)
+            .await
+            .is_none());
+        assert_eq!(sent_at.elapsed(), MOST_READING_ELSEWHERE_TAKES);
+        reader.abort();
+    }
+
     /// Seen 2026-12-23: a picture sent to a volunteer's processor failed after
     /// exactly two minutes, however far its read had got. A reader that says it
     /// moves is waited for; one that says nothing is passed over.
@@ -559,7 +593,9 @@ mod wait_tests {
                     let _ = tx.send(rows());
                 }
             });
-            let answer = rows_while_it_moves(rx, sent_at, &seen).await;
+            let answer =
+                rows_while_it_moves(rx, sent_at, sent_at + MOST_READING_ELSEWHERE_TAKES, &seen)
+                    .await;
             assert_eq!(answer.is_some(), reports > 0, "{reports} reports");
             let waited = now().saturating_duration_since(sent_at).as_secs();
             assert_eq!(waited, if reports > 0 { 480 } else { 120 });

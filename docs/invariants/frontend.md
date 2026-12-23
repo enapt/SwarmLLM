@@ -834,3 +834,21 @@ column's own key, and the headings stay as the sort buttons they are.
 **The check, for the next layout change**: at 390 px, in German (the longest words) and Arabic (the other direction), no element that
 scrolls sideways may be wider than itself except the leaderboard's table: `scrollWidth <= clientWidth + 2` over every
 `overflow-x: auto|scroll` element. Skip what `checkVisibility()` says is hidden: a closed `<details>` still has rectangles.
+
+## A picture is sent as the daemon reads it, and a purpose is a question of its own (2026-12-24, #732, #734)
+
+**`pictureToSend` in `chat.js` is the one way a picked, pasted or dropped picture becomes what is sent**: at most 2,048 pixels a side, PNG
+or JPEG. The daemon decodes those two formats and refuses more than 16 megapixels from anyone but its owner; the browser decodes every
+format it can show and applies the orientation, so nothing new is compiled into the daemon. Checked in Chrome: WebP → JPEG, 8064 × 6048 →
+2048 × 1536, a small PNG untouched.
+
+**Pictures are kept with the conversation while they fit** (`MOST_KEPT_PICTURE_CHARS`, the open conversation's newest first) and dropped
+before the words when the browser's store is full. They were always dropped: after a reload "Regenerate" asked about a picture the model
+was never shown.
+
+**The purpose tiles and the search box are two questions, never one filtered by the other.** A tile clears the box, a typed name puts the
+tile out. A tile alone used to be sent as a filter over an empty search, which `hf_search` answered with `[]`: all five said "No results"
+from the day they shipped. Test a control by what it SHOWS, not by the request it sends.
+
+**A list drawn again keeps the search over it** (`renderDropdown` runs `filterDropdown` at its end), and the phone's model list is not
+filled again under an open finger (`syncMobile` waits for `blur`).

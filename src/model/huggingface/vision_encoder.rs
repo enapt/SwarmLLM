@@ -179,13 +179,13 @@ fn reason_not_to_fetch(
     model_dir: &std::path::Path,
 ) -> Option<&'static str> {
     // … and one a picture may be sent to: in private mode a holder outside the
-    // pool reads nothing for this computer (`SharedState::a_reader_in_reach`).
+    // pool reads nothing for this computer (`SharedState::may_be_sent_a_picture`).
     let scope = crate::pool::scope::scope_of_a_picture(state, &sentinel.model_id);
     let held = state
         .model_registry
         .part_has_a_holder_where(sentinel, |holder| {
             state.holder_standing(holder).is_some()
-                && scope.as_ref().is_none_or(|scope| scope.contains(holder))
+                && state.may_be_sent_a_picture(holder, scope.as_ref())
         });
     if held {
         Some("a computer connected here holds it")
@@ -453,7 +453,15 @@ mod tests {
             "a DHT record is the DHT's word, not the holder's"
         );
 
-        state.connected_node_ids.insert(stranger);
+        state.connected_node_ids.insert(stranger.clone());
+        let known_at = crate::daemon::state::pictures::tests::known_at;
+        known_at(&state, &stranger, 0.4);
+        assert_eq!(
+            reason_not_to_fetch(&state, &sentinel, &model_dir),
+            None,
+            "one no picture is sent to keeps nothing unfetched"
+        );
+        known_at(&state, &stranger, 0.5);
         assert_eq!(
             reason_not_to_fetch(&state, &sentinel, &model_dir),
             Some("a computer connected here holds it"),

@@ -10497,3 +10497,43 @@ From the rules file (moved 2026-11-29):
 
 A `CancelInference` stops a hand-off, forwards or a cache here ONLY from the conversation's owner: the coordinator its FIRST admitted forward named (`layer_forward::judged_as`) or a hand-off's originator — `daemon::state::request_owners::RequestOwners` (written at forward admission and `stream_reply_to_requester`), asked through `dispatch::cancel_is_the_owners`. Never act on a request id alone: every computer of a chain sees it. Each sender of forwards holds at most `MOST_A_SENDER` (64) records, a full table gives up the least recently seen — never one shared first-in-first-out bound a peer can flood. A destructive FORWARD from another chain computer is still open (FUTURE_WORK #512).
 
+## A picture another computer asks to have read is judged before it is opened (2026-12-24, FUTURE_WORK #733)
+
+Found by the security review of #725 and #730, before a release carried them. The rules, each with its one place:
+
+- **The size is read off the header first.** `vision::decode_picture` takes the most pixels allowed as an argument, refuses on the
+  header's figures, and gives the decoder a memory limit besides. A PNG of one colour is a thousand times smaller than its pixels:
+  20 million pixels fit in a file under 100 KB, and `image::load_from_memory` made them all before anyone compared a size. PIL does the
+  same (`MAX_IMAGE_PIXELS`). The owner's own photo may be larger and is scaled down; the EXIF orientation is applied, as HuggingFace's
+  `load_image` does, or a photo taken upright is read lying on its side.
+- **What would refuse it is asked first**: the file's size, then whether this computer holds the reader at all
+  (`has_a_picture_reader_here`), then room, and only then is it decoded. One other computer's picture is read at a time
+  (`a_turn_for_another_computer`): each holds a reader's worth of memory.
+- **A picture goes only where the prompt could go**: `SharedState::may_be_sent_a_picture` = the request's scope AND the trust a
+  delegated prompt needs (`scheduler::peer_may_see_the_prompt`). "In reach" asks the same, so an untrusted claimant does not stop
+  this computer from fetching the reader itself.
+- **A report lengthens the wait, not for ever**: `MOST_READING_ELSEWHERE_TAKES` (15 min) over one picture, however many computers are
+  asked and however they report (a cap for each let several made-up holders hold a question for hours); a total above 128 layers is no
+  report, and each ask has an id of its own, so a late answer to an earlier ask is not taken for this one's.
+- **Rows a peer computed cannot be checked**, so they end 30 minutes after they came however often they are asked for
+  (`ReadBy::Another`), where rows read here are renewed by use; and there are at most `MOST_ROWS_A_PICTURE_TAKES`.
+
+**Left**: rows are not dropped when a reply built on them fails (FUTURE_WORK #737).
+
+### A picture's rows cross as bytes, and the picture within a message (2026-12-24, FUTURE_WORK #738)
+
+**No picture read by another computer had ever come back.** `VisionEncodeResponse` went as JSON, which writes a byte as a number, 3.57
+characters on average, and `build_json_frame` refuses a message past 4 MB: 256 rows of Gemma 3 4B are 1.31 MB as f16, 4.3 as JSON; 576 of
+LLaVA's 4.7 and 16.8. The reader logged "completed, sending response", the codec failed the send, and the asker waited two minutes. Two
+fixes of that wait (#709, #725) looked at its two ends and not at the wire between them; every unit test built the answer and read it
+back without a frame. Found by the arithmetic of a security review of something else.
+
+- The asker says in its request that it reads the rows as one payload (`takes_binary_rows`), and the reader answers
+  `TENSOR_TAG_PICTURE_ROWS` in the frame every hidden state uses. An asker that does not say so is of an earlier release and is told "not
+  read here" at once, the message every release reads: its rows could not arrive, and reading them took this computer's cores for nothing.
+- A reader of an earlier release is not asked (`ROWS_COME_BACK_SINCE` in `may_be_sent_a_picture`), and is no reader in reach either, so
+  this computer fetches its own. By version and not by a feature bit, as `peer_runs_at_least` says: the question ends by itself.
+- The picture itself goes as JSON, so `vision::jpeg_for_the_wire` holds it to 1 MB: 1,344 pixels a side at first, half as much again as the
+  largest reader looks at.
+- Test `a_pictures_rows_cross_the_wire_whatever_the_model` writes the frame and reads it; two nodes: `n1224/two_pictures.sh` (memory).
+  **A message with a new body is tested through the codec at its real size.**

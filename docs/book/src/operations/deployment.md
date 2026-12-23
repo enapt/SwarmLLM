@@ -252,7 +252,8 @@ server {
 
 **Do not proxy over `127.0.0.1`.** SwarmLLM treats someone at the machine
 itself as the owner: it hands the dashboard its API key automatically, serves
-`/metrics` without a key, and allows updating and shutting the node down.
+`/metrics` without a key, does not limit how many requests a minute they send,
+and allows updating and shutting the node down.
 Behind a proxy on the same host, every visitor used to arrive from 127.0.0.1 —
 so anyone who could reach the proxy got admin access. Pointing `proxy_pass` at
 the machine's LAN address makes visitors remote, so they must paste the API key.
