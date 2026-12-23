@@ -25,6 +25,8 @@ usage: bench.py MODEL [--reps N] [--max-tokens N] [--prompt TEXT | --prompt-file
 """
 import argparse, json, os, subprocess, sys, time, urllib.request, uuid
 
+import raw_clock
+
 ap = argparse.ArgumentParser()
 ap.add_argument("model")
 ap.add_argument("--reps", type=int, default=3)
@@ -97,7 +99,7 @@ def one(rep):
     req = urllib.request.Request(
         URL, data=body, headers={"Content-Type": "application/json", "Authorization": f"Bearer {KEY}"}
     )
-    t0 = time.perf_counter()
+    t0 = raw_clock.seconds()
     t_first = None
     t_last = None
     n_chunks = 0
@@ -130,7 +132,7 @@ def one(rep):
             delta = ch.get("delta", {})
             c = delta.get("content")
             if c:
-                now = time.perf_counter()
+                now = raw_clock.seconds()
                 if t_first is None:
                     t_first = now
                 t_last = now
@@ -138,7 +140,7 @@ def one(rep):
                 text.append(c)
             if ch.get("finish_reason"):
                 finish = ch["finish_reason"]
-    t_end = time.perf_counter()
+    t_end = raw_clock.seconds()
     wall = t_end - t0
     ct = usage.get("completion_tokens") if usage else None
     pt = usage.get("prompt_tokens") if usage else None

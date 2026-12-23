@@ -18,6 +18,8 @@ peers it routes through (testing_techniques.md § "LIVE swarm's routes").
 """
 import argparse, asyncio, json, os, re, sys, time, urllib.error, urllib.request
 
+import raw_clock
+
 KEY = open(os.path.expanduser("~/.local/share/swarmllm/api_key")).read().strip()
 RESULTS = []
 
@@ -35,13 +37,13 @@ def http(base, method, path, body=None, auth=True, headers=None, timeout=600, ra
     h.update(headers or {})
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(base + path, data=data, headers=h, method=method)
-    t0 = time.perf_counter()
+    t0 = raw_clock.seconds()
     try:
         resp = urllib.request.urlopen(req, timeout=timeout)
         status, hdrs, payload = resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
     except urllib.error.HTTPError as e:
         status, hdrs, payload = e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
-    wall = time.perf_counter() - t0
+    wall = raw_clock.seconds() - t0
     if raw:
         return status, hdrs, payload, wall
     try:

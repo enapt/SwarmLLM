@@ -8,6 +8,8 @@ a multi-byte (Chinese) reply must not be refused as truncated (#416).
 """
 import json, os, sys, time, urllib.request
 
+import raw_clock
+
 KEY = open(os.path.expanduser("~/.local/share/swarmllm/api_key")).read().strip()
 BASE = "http://localhost:8800"
 
@@ -27,15 +29,15 @@ def chat(model, prompt, max_tokens=64, stream=False, timeout=900):
         data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {KEY}"},
     )
-    t0 = time.perf_counter()
+    t0 = raw_clock.seconds()
     try:
         resp = urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.HTTPError as e:
-        return {"error": f"HTTP {e.code}: {e.read().decode(errors='replace')[:400]}", "wall": round(time.perf_counter() - t0, 2)}
+        return {"error": f"HTTP {e.code}: {e.read().decode(errors='replace')[:400]}", "wall": round(raw_clock.seconds() - t0, 2)}
     hdrs = {k.lower(): v for k, v in resp.headers.items() if k.lower().startswith(("x-swarm", "server-timing"))}
     if not stream:
         d = json.loads(resp.read())
-        wall = time.perf_counter() - t0
+        wall = raw_clock.seconds() - t0
         ch = d["choices"][0]
         u = d.get("usage", {})
         ct = u.get("completion_tokens")
@@ -70,12 +72,12 @@ def chat(model, prompt, max_tokens=64, stream=False, timeout=900):
             delta = c.get("delta", {}).get("content")
             if delta:
                 if t_first is None:
-                    t_first = time.perf_counter()
+                    t_first = raw_clock.seconds()
                 text.append(delta)
                 chunks += 1
             if c.get("finish_reason"):
                 finishes.append(c["finish_reason"])
-    wall = time.perf_counter() - t0
+    wall = raw_clock.seconds() - t0
     return {
         "wall": round(wall, 2),
         "ttft": round(t_first - t0, 2) if t_first else None,

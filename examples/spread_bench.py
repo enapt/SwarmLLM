@@ -53,6 +53,8 @@ arXiv 2312.08361). This harness is that shape against our own swarm.
 """
 import argparse, json, os, re, statistics, subprocess, sys, threading, time, urllib.request, uuid
 
+import raw_clock
+
 ap = argparse.ArgumentParser()
 ap.add_argument("model")
 ap.add_argument("--arm", action="append", required=True)
@@ -258,7 +260,7 @@ def one(route, prompt):
     req = urllib.request.Request(BASE + "/v1/chat/completions", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json", "Authorization": f"Bearer {KEY}"})
     rec = {"error": None}
-    t0 = time.perf_counter()
+    t0 = raw_clock.seconds()
     t_first = t_last = None
     text, reasoning, usage, finish, chunks = [], [], None, None, 0
     with GpuSampler() as g:
@@ -299,7 +301,7 @@ def one(route, prompt):
                     # of 64 thinking tokens timed nothing, 2026-11-02).
                     r = delta.get("reasoning_content")
                     if c or r:
-                        now = time.perf_counter()
+                        now = raw_clock.seconds()
                         t_first = t_first or now
                         t_last = now
                         chunks += 1
@@ -308,7 +310,7 @@ def one(route, prompt):
                     if r:
                         reasoning.append(r)
                     finish = ch.get("finish_reason") or finish
-    wall = time.perf_counter() - t0
+    wall = raw_clock.seconds() - t0
     util, mem = g.summary()
     ct = (usage or {}).get("completion_tokens")
     pt = (usage or {}).get("prompt_tokens")
