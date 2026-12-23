@@ -4764,9 +4764,8 @@ on models that read pictures; a search by words in any order and spelling ("qwen
 so and comes last, with the reason as its tooltip, and one not asked yet says about how fast it would be where one
 computer runs it whole (`GET /api/admin/models/outlook`; a 397B was listed as ready); one model is recommended, comes
 first and is where the page and `auto` start: the most capable one that would answer quickly (it was the first name).
-**Left:** a split's expected speed (its estimate is 0.33-1.55 of the truth); the
-narrow-screen list's same marks;
-one row per model with its variants inside; filters.
+The list on a narrow screen has the same order and words (`App.models.standing`, one answer for both).
+**Left:** a split's expected speed (its estimate is 0.33-1.55 of the truth); one row per model with its variants inside; filters.
 
 #### #578 — The dashboard's Activity and Network logs are a flood of near-identical lines, and they show little of what the node knows
 `P2` · dashboard / first-hour · **PARTIAL** — 2026-12-11 (reported by the owner); 1 and 2 built 2026-12-11 · related: #517

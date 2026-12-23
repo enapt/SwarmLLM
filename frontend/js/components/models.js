@@ -153,7 +153,7 @@
           var swarmItems = [];
           readyModels.forEach(function(choice) {
             var m = choice.model;
-            var item = { id: m.id, name: choice.name, facts: App.models.factsLine(m), group: choice.group, encrypted: !!m.encrypted_pipeline, neverDefault: !!m.never_default, timed: !!m.wrote_tok_per_sec, readsPictures: m.pictures === 'now' || m.pictures === 'after_a_fetch' };
+            var item = { id: m.id, name: choice.name, facts: App.models.factsLine(m), group: choice.group, encrypted: !!m.encrypted_pipeline, neverDefault: !!m.never_default, pace: m.wrote_tok_per_sec ? App.models.pace(m.wrote_tok_per_sec) : '', readsPictures: m.pictures === 'now' || m.pictures === 'after_a_fetch' };
             if (choice.group === 'swarm') { swarmItems.push(item); } else { localItems.push(item); }
           });
           // By name, numbers as numbers: the daemon lists them in no order.
@@ -281,7 +281,7 @@
           el.className = 'model-dropdown-item';
           el.setAttribute('data-value', item.id);
           el.setAttribute('data-search', searchable(item.name + ' ' + item.id));
-          if (item.timed) el.setAttribute('data-timed', '1');
+          if (item.pace) el.setAttribute('data-timed', '1');
           var nameSpan = document.createElement('span');
           nameSpan.textContent = item.facts ? U.formatModelDisplayName(item.id, { hideQuant: true }) : item.name;
           if (item.id !== item.name) el.setAttribute('title', item.id);
@@ -358,6 +358,22 @@
       if (App.chat && App.chat.updateChatHeader) App.chat.updateChatHeader();
     },
 
+    // What the daemon's outlook (`said`) says of one model, for both pickers:
+    // its words, and whether it goes `first` (the one to start with) or `last`
+    // (a question sent now would be refused, and `why`).
+    standing: function(id, said, timed) {
+      var meets = said.models[id] || {};
+      if (meets.refused) {
+        var tooLarge = meets.refused.hint_key === 'swarm_short_of_memory';
+        return { last: true, why: meets.refused,
+          words: [I18n.t(tooLarge ? 'models.too_large_now' : 'models.cannot_run_now')] };
+      }
+      var words = [];
+      if (id === said.startWith) words.push(I18n.t('enc.recommended'));
+      if (meets.about_tok_per_sec && !timed) words.push(App.models.pace(meets.about_tok_per_sec));
+      return { first: id === said.startWith, words: words };
+    },
+
     // What a question sent now would meet, on each model here and in the swarm:
     // about how fast it would be answered, where that is not yet measured here,
     // or that it would be refused. The one to start with comes first, the
@@ -370,24 +386,13 @@
         var facts = el.querySelector('.model-dropdown-facts');
         if (!facts) return;
         el.setAttribute('data-outlook', '1');
-        var id = el.getAttribute('data-value');
-        var meets = said.models[id] || {};
+        var at = App.models.standing(el.getAttribute('data-value'), said, el.hasAttribute('data-timed'));
         var rows = el.parentNode;
-        var why = meets.refused;
-        if (!why) {
-          if (meets.about_tok_per_sec && !el.hasAttribute('data-timed')) {
-            facts.textContent = App.models.pace(meets.about_tok_per_sec) + ' \u00b7 ' + facts.textContent;
-          }
-          if (id === said.startWith) {
-            facts.textContent = I18n.t('enc.recommended') + ' \u00b7 ' + facts.textContent;
-            rows.insertBefore(el, rows.firstChild);
-          }
-          return;
-        }
+        facts.textContent = at.words.concat(facts.textContent).filter(Boolean).join(' \u00b7 ');
+        if (at.first) rows.insertBefore(el, rows.firstChild);
+        if (!at.last) return;
         el.classList.add('cannot-run');
-        el.title = U.translatedHint(why.hint_key) || why.message || '';
-        facts.textContent = I18n.t(why.hint_key === 'swarm_short_of_memory'
-          ? 'models.too_large_now' : 'models.cannot_run_now') + ' \u00b7 ' + facts.textContent;
+        el.title = U.translatedHint(at.why.hint_key) || at.why.message || '';
         rows.appendChild(el);
       });
     },
@@ -874,17 +879,29 @@
       }
     },
 
-    syncMobile: function() {
+    // The narrow-screen list: the picker's models, order and words, as the plain
+    // text a native list shows. The outlook is asked only where it is on screen,
+    // and never reorders the list under an open one.
+    syncMobile: async function() {
       var mobile = document.getElementById('mobile-model-select');
       if (!mobile) return;
-      mobile.innerHTML = '';
-      S._modelDropdownData.forEach(function(m) {
-        var opt = document.createElement('option');
-        opt.value = m.id;
-        opt.textContent = m.name;
-        mobile.appendChild(opt);
-      });
-      mobile.value = S.currentModel;
+      var fill = function(said) {
+        var places = [[], [], []];
+        S._modelDropdownData.forEach(function(m) {
+          var at = App.models.standing(m.id, said, !!m.pace);
+          var name = m.facts ? U.formatModelDisplayName(m.id, { hideQuant: true }) : m.name;
+          var opt = document.createElement('option');
+          opt.value = m.id;
+          opt.textContent = [name].concat(at.words, m.pace && !at.last ? m.pace : []).join(' \u00b7 ');
+          places[at.first ? 0 : at.last ? 2 : 1].push(opt);
+        });
+        mobile.replaceChildren.apply(mobile, [].concat.apply([], places));
+        mobile.value = S.currentModel;
+      };
+      fill({ models: {}, startWith: null });
+      if (!window.matchMedia('(max-width: 768px)').matches) return;
+      var said = await App.data.loadOutlook();
+      if (document.activeElement !== mobile) fill(said);
     }
   };
 
