@@ -90,6 +90,7 @@ fn vlm_mmproj_load_and_encode() {
         rgb_bytes: rgb,
         width: size,
         height: size,
+        rows: None,
     };
 
     eprintln!("Encoding image ({size}x{size})...");

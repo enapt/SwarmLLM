@@ -117,10 +117,53 @@ impl PipelineExecutor {
     /// is read once, here or on a computer that holds the reader, and kept for the
     /// conversation's next question (`Pictures`, #730).
     pub(super) async fn precompute_vision_embeddings(&self) -> Result<Option<Vec<u8>>, SwarmError> {
-        let pictures = crate::inference::vision::collect_images(&self.request.messages);
-        if pictures.is_empty() {
+        let payloads = self.each_pictures_rows().await?;
+        if payloads.is_empty() {
             return Ok(None);
         }
+        crate::inference::vision::joined_payloads(&payloads).map(Some)
+    }
+
+    /// The conversation's pictures for the computer that will lead it (#741):
+    /// each one's rows, with the turn it belongs to. Empty for a request without
+    /// one, and `None` where they do not fit in the message the hand-off goes in —
+    /// this computer then runs the reply itself, a round trip a word.
+    ///
+    /// Rows and not the picture: the asker has them already, or gets them where
+    /// it always does, and the head need not hold the model's image reader.
+    pub(super) async fn pictures_for_the_head(
+        &self,
+    ) -> Result<Option<Vec<crate::types::PictureRows>>, SwarmError> {
+        use base64::Engine;
+        let rows = self.each_pictures_rows().await?;
+        let turns = self.request.messages.iter().enumerate();
+        let turns = turns.flat_map(|(turn, m)| m.images.iter().map(move |_| turn as u32));
+        let pictures: Vec<_> = turns
+            .zip(&rows)
+            .map(|(turn, rows)| crate::types::PictureRows {
+                turn,
+                rows: base64::engine::general_purpose::STANDARD.encode(rows.as_slice()),
+            })
+            .collect();
+        let bytes: usize = pictures.iter().map(|p| p.rows.len()).sum();
+        // The words go twice, as turns and as the prompt they render to.
+        let words = serde_json::to_vec(&self.request.messages).map_or(0, |m| 2 * m.len())
+            + serde_json::to_vec(&self.request.tools).map_or(0, |t| 2 * t.len());
+        if !pictures.is_empty() && bytes + words > MOST_A_PICTURE_HAND_OFF_CARRIES {
+            tracing::info!(
+                request_id = %self.request.id,
+                pictures = pictures.len(),
+                bytes,
+                "the pictures are too large to hand the reply over with — running it from here"
+            );
+            return Ok(None);
+        }
+        Ok(Some(pictures))
+    }
+
+    /// Every picture's rows, in the conversation's order.
+    async fn each_pictures_rows(&self) -> Result<Vec<Arc<Vec<u8>>>, SwarmError> {
+        let pictures = crate::inference::vision::collect_images(&self.request.messages);
         let model_id = &self.request.model_id;
         let state = &self.shared_state;
         let mut payloads = Vec::with_capacity(pictures.len());
@@ -128,6 +171,10 @@ impl PipelineExecutor {
         let mut readers: Option<Vec<NodeId>> = None;
         for (nth, picture) in pictures.iter().enumerate() {
             crate::inference::cancel::bail_if_cancelled(self.request.cancel.as_ref())?;
+            if let Some(rows) = &picture.rows {
+                payloads.push(rows.clone());
+                continue;
+            }
             let key = PictureKey::of(model_id, picture);
             if let Some(kept) = state.pictures.rows_of(&key, Instant::now()) {
                 payloads.push(kept);
@@ -168,7 +215,7 @@ impl PipelineExecutor {
                 .keep_rows(key, model_id, payload, read_by, Instant::now());
             payloads.push(kept);
         }
-        crate::inference::vision::joined_payloads(&payloads).map(Some)
+        Ok(payloads)
     }
 
     /// The computers a picture of this request may be sent to, in the order they
@@ -367,18 +414,10 @@ impl PipelineExecutor {
                     .shared_state
                     .gguf_meta_for(&self.request.model_id)
                     .map(|m| m.embedding_length);
-                let read = crate::inference::vision::decode_wire_embeddings(&payload);
-                let fits = |rows: &candle_core::Tensor| {
-                    width.is_none_or(|width| rows.dims().last() == Some(&width))
-                        && resp.num_tokens <= MOST_ROWS_A_PICTURE_TAKES
+                let unusable = match rows_as_taken_in(&payload, width) {
+                    Ok(payload) => return Ok(Some(payload)),
+                    Err(e) => e,
                 };
-                if let Some(rows) = read.as_ref().ok().filter(|rows| fits(rows)) {
-                    // Written again from what was read of them: beside a few rows
-                    // a payload may carry megabytes no reader of it looks at.
-                    let (count, wide, zstd) = crate::inference::vision::rows_for_the_wire(rows)?;
-                    let payload = crate::inference::vision::wire_payload(count, wide, &zstd);
-                    return Ok(Some(payload));
-                }
                 self.shared_state
                     .note_a_picture_went_unread(&self.request.model_id, remote_node);
                 tracing::warn!(
@@ -386,7 +425,7 @@ impl PipelineExecutor {
                     remote_node = %remote_node,
                     rows_wide = resp.hidden_dim,
                     model_width = ?width,
-                    error = read.err().map(|e| e.to_string()),
+                    error = %unusable,
                     "A picture's rows came back unusable"
                 );
                 Ok(None)
@@ -426,6 +465,49 @@ const MOST_READING_ELSEWHERE_TAKES: std::time::Duration = std::time::Duration::f
 /// 256, LLaVA's 576): thousands would push the conversation out of the model's
 /// context.
 const MOST_ROWS_A_PICTURE_TAKES: u32 = 1024;
+
+/// What a hand-off's pictures and words may come to: the 4 MB a JSON message may
+/// be, less room for the rest of it. One picture of any model read here up to
+/// Gemma 3 27B's 2.75 MB of rows (3.7 as base64).
+const MOST_A_PICTURE_HAND_OFF_CARRIES: usize = 4 * 1024 * 1024 - 64 * 1024;
+
+/// What the pictures of one hand-off may unpack to. Rows hardly compress (Gemma 3
+/// 4B's 1.31 MB cross as 1.31), so four times the message is nobody's pictures.
+pub(crate) const MOST_ROWS_BYTES_HANDED_OVER: usize = 4 * MOST_A_PICTURE_HAND_OFF_CARRIES;
+
+/// What a picture's rows take unpacked, by its header alone, which is held to the
+/// model's `width` where that is known and to what a reader makes of one picture.
+pub(crate) fn rows_bytes_as_stated(
+    payload: &[u8],
+    width: Option<usize>,
+) -> Result<usize, SwarmError> {
+    match crate::inference::vision::wire_shape(payload) {
+        Some((count, wide))
+            if (1..=MOST_ROWS_A_PICTURE_TAKES as usize).contains(&count)
+                && width.is_none_or(|width| width == wide) =>
+        {
+            Ok(count.saturating_mul(wide).saturating_mul(2))
+        }
+        Some((count, wide)) => Err(SwarmError::Validation(format!(
+            "a picture's {count} rows of {wide} are not this model's"
+        ))),
+        None => Err(SwarmError::Validation("a picture without rows".into())),
+    }
+}
+
+/// Rows another computer sent, as this one keeps and passes them on: held to
+/// [`rows_bytes_as_stated`] before any is unpacked, read, and written again from
+/// what was read — beside a few rows a payload may carry megabytes no reader of it
+/// looks at (security review, 2026-12-24).
+pub(crate) fn rows_as_taken_in(
+    payload: &[u8],
+    width: Option<usize>,
+) -> Result<Vec<u8>, SwarmError> {
+    rows_bytes_as_stated(payload, width)?;
+    let rows = crate::inference::vision::decode_wire_embeddings(payload)?;
+    let (count, wide, zstd) = crate::inference::vision::rows_for_the_wire(&rows)?;
+    Ok(crate::inference::vision::wire_payload(count, wide, &zstd))
+}
 
 type RowsRx = tokio::sync::oneshot::Receiver<crate::types::VisionEncodeResponse>;
 

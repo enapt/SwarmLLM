@@ -40,6 +40,7 @@ fn main() {
         width: img.width(),
         height: img.height(),
         rgb_bytes: img.into_raw(),
+        rows: None,
     };
     let start = std::time::Instant::now();
     let rows = module

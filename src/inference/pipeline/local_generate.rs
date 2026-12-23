@@ -503,8 +503,81 @@ mod tests {
             rgb_bytes: vec![0, 0, 0],
             width: 1,
             height: 1,
+            rows: None,
         }];
         assert_eq!(exec.local_whole_model_segment(), None);
+    }
+
+    /// **A conversation with a picture is written by the computer that holds the
+    /// model** (#741), whole or leading a split, with the picture's rows in the
+    /// message: run from here it costs a round trip a word. Only where the head
+    /// takes them, and is reached without a relay.
+    #[tokio::test]
+    async fn a_conversation_with_a_picture_is_led_where_the_model_is() {
+        use crate::daemon::state::PeerLink;
+        use crate::inference::pipeline::remote_generate::{
+            delegation_eligible, request_may_be_led_by_its_head,
+        };
+        use crate::inference::pipeline::tests::peer_advertising;
+        use swarmllm_types::node::features::{DELEGATED_SPLIT, IMAGES_AT_MARKERS};
+        let state = crate::inference::pipeline::tests::make_test_state();
+        let head = crate::identity::Identity::generate().node_id().clone();
+        let features = DELEGATED_SPLIT | IMAGES_AT_MARKERS;
+        state
+            .peer_registry
+            .insert(head.clone(), peer_advertising(&head, features));
+        let runs = |release: &str| {
+            state
+                .peers_own_versions
+                .insert(head.clone(), release.to_string())
+        };
+        let peer = crate::network::transport::node_id_to_peer_id(&head).unwrap();
+        let link = |connection, relayed| PeerLink {
+            connection: libp2p::swarm::ConnectionId::new_unchecked(connection),
+            relayed,
+            relayed_via: None,
+            remote: "/ip4/192.0.2.1/tcp/8810".parse().unwrap(),
+            we_dialled: true,
+            site: None,
+            since: std::time::Instant::now(),
+        };
+        let rows = std::sync::Arc::new(vec![1u8; 3_000]);
+        let with_a_picture = |rows: &std::sync::Arc<Vec<u8>>| {
+            let mut exec = executor_for(state.clone(), vec![segment(head.clone(), (0, 48))]);
+            exec.request.messages[0].images = vec![ImageData {
+                rgb_bytes: vec![],
+                width: 0,
+                height: 0,
+                rows: Some(rows.clone()),
+            }];
+            exec
+        };
+        let led = || delegation_eligible(&with_a_picture(&rows));
+
+        runs("0.3.359-alpha");
+        state.metrics.peer_links.up(peer, link(1, true));
+        assert!(!led(), "only through a relay");
+        state.metrics.peer_links.up(peer, link(2, false));
+        assert!(led(), "one computer holding all of the model");
+        runs("0.3.358-alpha");
+        assert!(!led(), "a release that would never see the picture");
+        runs("0.3.359-alpha");
+        let mut words = with_a_picture(&rows);
+        words.request.messages[0].images.clear();
+        assert!(!delegation_eligible(&words), "words alone go as a prompt");
+        let request = with_a_picture(&rows).request;
+        assert!(!request_may_be_led_by_its_head(&state, &request));
+
+        // What is sent: each picture's rows and its turn, or nothing where they
+        // are more than the message may hold.
+        let sent = with_a_picture(&rows).pictures_for_the_head().await.unwrap();
+        assert_eq!(sent.unwrap()[0].turn, 0);
+        let large = std::sync::Arc::new(vec![1u8; 4_000_000]);
+        let sent = with_a_picture(&large)
+            .pictures_for_the_head()
+            .await
+            .unwrap();
+        assert!(sent.is_none());
     }
 
     /// **A split none of which is ours is handed to its head, and nothing

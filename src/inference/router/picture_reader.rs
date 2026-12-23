@@ -27,7 +27,7 @@ use crate::types::{InferenceRequest, NetworkCommand, ShardId};
 const READER_WAIT: Duration = Duration::from_secs(180);
 const READER_POLL: Duration = Duration::from_millis(250);
 
-/// `Ok` when the request carries no picture or a computer in reach reads it.
+/// `Ok` when the request carries no picture to read or a computer in reach reads it.
 /// Refused before any plan otherwise, each cause as its own error; where this
 /// computer can fetch the reader, held until it lands.
 pub(super) async fn settle(
@@ -36,7 +36,11 @@ pub(super) async fn settle(
     request: &InferenceRequest,
     trace: &RequestTrace,
 ) -> Result<(), SwarmError> {
-    if !crate::inference::vision::has_images(&request.messages) {
+    // A picture that came read (`PictureRows`, #741) needs no reader.
+    let all_read = crate::inference::vision::collect_images(&request.messages)
+        .iter()
+        .all(|picture| picture.rows.is_some());
+    if all_read {
         return Ok(());
     }
     let model_id = &request.model_id;

@@ -144,6 +144,7 @@ pub(crate) fn decode_picture(file: &[u8], most_pixels: u64) -> Result<ImageData,
         rgb_bytes: rgb.into_raw(),
         width,
         height,
+        rows: None,
     })
 }
 
@@ -1214,11 +1215,20 @@ pub fn joined_payloads(payloads: &[std::sync::Arc<Vec<u8>>]) -> Result<Vec<u8>, 
     Ok(wire_payload(count, hidden, &zstd))
 }
 
-/// The rows a vision payload's header states, or `None` for a payload too
-/// short to have one.
+/// The rows a vision payload's header states and how wide they are, read
+/// without unpacking any; `None` for a payload too short to have one.
+pub fn wire_shape(payload: &[u8]) -> Option<(usize, usize)> {
+    let word = |at: usize| {
+        Some(u32::from_le_bytes(
+            payload.get(at..at + 4)?.try_into().ok()?,
+        ))
+    };
+    Some((word(0)? as usize, word(4)? as usize))
+}
+
+/// The rows a vision payload's header states.
 pub fn wire_rows(payload: &[u8]) -> Option<usize> {
-    let header: [u8; 4] = payload.get(..4)?.try_into().ok()?;
-    Some(u32::from_le_bytes(header) as usize)
+    wire_shape(payload).map(|(rows, _)| rows)
 }
 
 /// Larger than any encoder's output for a few images (Gemma 3: 256 × 2560
@@ -1233,35 +1243,39 @@ pub(crate) const MAX_VISION_EMBEDDING_BYTES: usize = 50 * 1024 * 1024;
 /// model then answered about a picture it never saw.
 pub fn decode_wire_embeddings(payload: &[u8]) -> Result<Tensor, SwarmError> {
     let bad = |why: String| SwarmError::Validation(format!("unreadable image data: {why}"));
-    if payload.len() < 8 {
+    let Some((rows, hidden)) = wire_shape(payload) else {
         return Err(bad(format!(
             "{} bytes, shorter than its header",
             payload.len()
         )));
-    }
-    let rows = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-    let hidden = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
+    };
+    // What the header states is what is unpacked, so it is held to the cap
+    // first. checked_mul: a header near u32::MAX must not wrap past it on a
+    // 32-bit platform.
+    let stated = rows
+        .checked_mul(hidden)
+        .and_then(|values| values.checked_mul(2))
+        .filter(|&bytes| bytes > 0 && bytes <= MAX_VISION_EMBEDDING_BYTES);
+    let Some(stated) = stated else {
+        return Err(bad(format!("header says {rows} x {hidden}")));
+    };
     let mut raw = Vec::new();
     {
         use std::io::Read;
         let decoder = zstd::stream::read::Decoder::new(std::io::Cursor::new(&payload[8..]))
             .map_err(|e| bad(format!("zstd: {e}")))?;
-        // One byte past the cap, so a payload that inflates past it is caught
+        // One byte past it, so a payload that inflates to more is caught
         // without inflating all of it.
         decoder
-            .take(MAX_VISION_EMBEDDING_BYTES as u64 + 1)
+            .take(stated as u64 + 1)
             .read_to_end(&mut raw)
             .map_err(|e| bad(format!("zstd: {e}")))?;
     }
-    if raw.len() > MAX_VISION_EMBEDDING_BYTES || !raw.len().is_multiple_of(2) {
-        return Err(bad(format!("{} bytes of rows", raw.len())));
-    }
-    // checked_mul: an adversarial header near u32::MAX must not wrap past the
-    // length check on a 32-bit platform.
-    if rows.checked_mul(hidden) != Some(raw.len() / 2) {
+    if raw.len() != stated {
         return Err(bad(format!(
-            "header says {rows} x {hidden}, payload holds {} values",
-            raw.len() / 2
+            "header says {rows} x {hidden}, payload holds {} values{}",
+            raw.len() / 2,
+            if raw.len() > stated { " or more" } else { "" }
         )));
     }
     let values: Vec<f32> = raw
@@ -1869,6 +1883,7 @@ pub(crate) mod tests {
             rgb_bytes,
             width,
             height,
+            rows: None,
         })
         .unwrap();
         assert!(jpeg.len() <= MOST_JPEG_BYTES, "{} bytes", jpeg.len());
@@ -1880,6 +1895,7 @@ pub(crate) mod tests {
             rgb_bytes: vec![200; 640 * 480 * 3],
             width: 640,
             height: 480,
+            rows: None,
         };
         let sent = decode_picture(&jpeg_for_the_wire(&small).unwrap(), MAX_IMAGE_PIXELS).unwrap();
         assert_eq!((sent.width, sent.height), (640, 480));
@@ -1963,6 +1979,7 @@ pub(crate) mod tests {
             rgb_bytes: vec![128u8; 3 * 64 * 64],
             width: 64,
             height: 64,
+            rows: None,
         };
         let device = Device::Cpu;
         let tensor = preprocess_image(&img, &llava_square(224), &device).unwrap();
@@ -1976,6 +1993,7 @@ pub(crate) mod tests {
             rgb_bytes: vec![255u8; 3 * 16 * 16],
             width: 16,
             height: 16,
+            rows: None,
         };
         let device = Device::Cpu;
         let tensor = preprocess_image(&img, &llava_square(16), &device).unwrap();
@@ -1997,11 +2015,13 @@ pub(crate) mod tests {
                 rgb_bytes: vec![128u8; 3 * 32 * 32],
                 width: 32,
                 height: 32,
+                rows: None,
             },
             ImageData {
                 rgb_bytes: vec![64u8; 3 * 48 * 48],
                 width: 48,
                 height: 48,
+                rows: None,
             },
         ];
         let device = Device::Cpu;
@@ -2061,6 +2081,7 @@ pub(crate) mod tests {
                 rgb_bytes: vec![0u8; 3 * 4 * 4],
                 width: 4,
                 height: 4,
+                rows: None,
             }],
             tool: Default::default(),
         }];
@@ -2079,6 +2100,7 @@ pub(crate) mod tests {
                     rgb_bytes: vec![1u8; 48],
                     width: 4,
                     height: 4,
+                    rows: None,
                 }],
                 tool: Default::default(),
             },
@@ -2090,11 +2112,13 @@ pub(crate) mod tests {
                         rgb_bytes: vec![2u8; 48],
                         width: 4,
                         height: 4,
+                        rows: None,
                     },
                     ImageData {
                         rgb_bytes: vec![3u8; 48],
                         width: 4,
                         height: 4,
+                        rows: None,
                     },
                 ],
                 tool: Default::default(),
@@ -2264,6 +2288,7 @@ pub(crate) mod tests {
             rgb_bytes: rgb,
             width: size as u32,
             height: size as u32,
+            rows: None,
         };
         let device = Device::Cpu;
         let tensor = preprocess_image(&img, &llava_square(16), &device).unwrap();
@@ -2415,6 +2440,7 @@ pub(crate) mod tests {
             rgb_bytes: vec![255u8; 3 * 8 * 4],
             width: 8,
             height: 4,
+            rows: None,
         };
         for (pad, resample) in [
             ([0u8, 0, 0], Resample::Bilinear),
@@ -2605,6 +2631,7 @@ pub(crate) mod tests {
             rgb_bytes: (0..3 * 12 * 6).map(|i| (i * 7 % 256) as u8).collect(),
             width: 12,
             height: 6,
+            rows: None,
         };
         let told = std::cell::RefCell::new(Vec::new());
         let rows = module
@@ -2626,6 +2653,7 @@ pub(crate) mod tests {
             rgb_bytes: (0..3 * 12 * 6).map(|i| (i as u8) ^ shade).collect(),
             width: 12,
             height: 6,
+            rows: None,
         };
         let both = [picture(3), picture(200)];
         let payload_of = |pictures: &[ImageData]| {

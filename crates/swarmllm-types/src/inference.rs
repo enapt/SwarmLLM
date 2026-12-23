@@ -272,6 +272,19 @@ pub struct ImageData {
     pub width: u32,
     /// Image height in pixels.
     pub height: u32,
+    /// The picture as the model takes it (`vision::wire_payload`), where another
+    /// computer read it and sent that in place of the pixels ([`PictureRows`]):
+    /// there is nothing left to read, and no pixels to read it from.
+    pub rows: Option<std::sync::Arc<Vec<u8>>>,
+}
+
+/// One picture of a conversation handed to the computer that leads it (#741), as
+/// the asker already had it read: the rows the model takes, base64 in this JSON
+/// message. `turn` is the message it belongs to; a turn's pictures come in order.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PictureRows {
+    pub turn: u32,
+    pub rows: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1836,6 +1849,10 @@ pub struct DelegatedSplit {
     /// handed to one that does not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template_vars: Option<TemplateVars>,
+    /// The conversation's pictures (`ChatMessage::images` crosses no wire, #741).
+    /// Set only for a head that takes them (`SharedState::pictures_cross_to`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<PictureRows>,
 }
 
 /// Variables a caller asked its chat template to be rendered with (#391) —
@@ -1988,8 +2005,10 @@ mod chunk_assembly_tests {
             guesses: None,
             route: None,
             template_vars: Some(TemplateVars(vars.clone())),
+            pictures: Vec::new(),
         };
         let json = serde_json::to_value(&asked).unwrap();
+        assert!(json.get("pictures").is_none(), "words alone name none");
         assert_eq!(
             json["template_vars"],
             serde_json::json!({"enable_thinking": false})
@@ -2339,6 +2358,7 @@ mod delegated_split_wire_tests {
                 peer_holds: vec![("bf7b".into(), PretendLocalHolds::Shards(4, 7))],
             }),
             template_vars: None,
+            pictures: Vec::new(),
         }));
         let bytes = serde_json::to_vec(&sent).unwrap();
         let back: RemoteGenerateRequest = serde_json::from_slice(&bytes).unwrap();
@@ -2373,6 +2393,7 @@ mod delegated_split_wire_tests {
             guesses: None,
             route: None,
             template_vars: None,
+            pictures: Vec::new(),
         }));
         let json = serde_json::to_value(&sent).unwrap();
         assert!(json["delegation"].get("guesses").is_none(), "{json}");

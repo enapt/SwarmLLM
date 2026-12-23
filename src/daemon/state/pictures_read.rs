@@ -268,6 +268,7 @@ mod tests {
                 .collect(),
             width: 12,
             height: 6,
+            rows: None,
         }
     }
 

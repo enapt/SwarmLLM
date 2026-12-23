@@ -47,6 +47,7 @@ fn colour_square(size: u32, colour: [u8; 3]) -> ImageData {
         rgb_bytes: rgb,
         width: size,
         height: size,
+        rows: None,
     }
 }
 

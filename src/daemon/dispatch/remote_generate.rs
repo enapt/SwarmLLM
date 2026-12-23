@@ -796,6 +796,27 @@ pub(super) async fn handle_delegated_split(
         }
     };
 
+    let (mut messages, pictures) = (delegation.messages, delegation.pictures);
+    if !pictures.is_empty() {
+        let width = shared_state
+            .gguf_meta_for(&model_id)
+            .map(|meta| meta.embedding_length);
+        // Unpacking megabytes is no work for a thread other requests wait on.
+        let put = tokio::task::spawn_blocking(move || {
+            put_the_pictures_back(&mut messages, pictures, width).map(|()| messages)
+        })
+        .await
+        .unwrap_or_else(|e| Err(crate::error::SwarmError::Internal(format!("pictures: {e}"))));
+        messages = match put {
+            Ok(messages) => messages,
+            Err(e) => {
+                tracing::warn!(%request_id, error = %e, "delegated split: refusing the pictures it came with");
+                send_refusal(&network_tx, sender_bytes, request_id, e.to_string()).await;
+                return;
+            }
+        };
+    }
+
     // Demand this node may gossip: a peer's request, never the owner's (#389 (a)).
     // The sender is authenticated, so it is also whose tab this goes on.
     shared_state.note_request_served_for_a_peer(
@@ -816,7 +837,7 @@ pub(super) async fn handle_delegated_split(
     // the requester's id (which still names the reply on the wire).
     let mut request = crate::types::InferenceRequest::local(
         model_id,
-        delegation.messages,
+        messages,
         req.sampling,
         true,
         req.session_id,
@@ -913,6 +934,60 @@ pub(super) async fn handle_delegated_split(
     .await;
     drop(guess_slot);
     drop(progress_reported);
+}
+
+/// A message holds one or two pictures of the smallest reader's rows; thousands of
+/// a few bytes each, which inflate to megabytes, are nobody's conversation.
+const MOST_PICTURES_TAKEN: usize = 16;
+
+/// The pictures a conversation was handed over with, back in the turns they belong
+/// to (#741), each checked as rows another computer sent are — every turn and every
+/// stated size before the first is unpacked. Refused, all of it, when one names a
+/// turn that is not there or is not this model's: read without it, the model would
+/// describe a picture it was never shown.
+fn put_the_pictures_back(
+    messages: &mut [crate::types::ChatMessage],
+    pictures: Vec<crate::types::PictureRows>,
+    width: Option<usize>,
+) -> Result<(), crate::error::SwarmError> {
+    use base64::Engine;
+    if pictures.len() > MOST_PICTURES_TAKEN {
+        return Err(crate::error::SwarmError::Validation(format!(
+            "{} pictures in one conversation, more than the {MOST_PICTURES_TAKEN} read here",
+            pictures.len()
+        )));
+    }
+    use crate::inference::pipeline;
+    let refused = |why: &str| Err(crate::error::SwarmError::Validation(why.into()));
+    if width.is_none() {
+        return refused("this computer does not know how wide this model's rows are");
+    }
+    let mut taken = Vec::with_capacity(pictures.len());
+    let mut unpacked = 0usize;
+    for picture in pictures {
+        let turn = picture.turn as usize;
+        if turn >= messages.len() {
+            return refused("a picture of no turn that was sent");
+        }
+        let rows = base64::engine::general_purpose::STANDARD
+            .decode(&picture.rows)
+            .map_err(|e| crate::error::SwarmError::Validation(format!("a picture's rows: {e}")))?;
+        unpacked = unpacked.saturating_add(pipeline::rows_bytes_as_stated(&rows, width)?);
+        if unpacked > pipeline::MOST_ROWS_BYTES_HANDED_OVER {
+            return refused("more picture than one conversation hands over");
+        }
+        taken.push((turn, rows));
+    }
+    for (turn, rows) in taken {
+        let rows = pipeline::rows_as_taken_in(&rows, width)?;
+        messages[turn].images.push(crate::types::ImageData {
+            rgb_bytes: Vec::new(),
+            width: 0,
+            height: 0,
+            rows: Some(Arc::new(rows)),
+        });
+    }
+    Ok(())
 }
 
 /// May this node lead a split of `model_id` — does it hold the model's first
@@ -1270,5 +1345,71 @@ mod held_draw_tests {
         );
         sampling_as_handed(&mut req);
         assert!(req.sampling.reply_grammar.is_none());
+    }
+}
+
+#[cfg(test)]
+mod pictures_handed_over {
+    use super::*;
+
+    /// **A conversation's pictures arrive in the turns they were sent in** (#741),
+    /// as the rows a model of that width takes; anything else refuses the
+    /// hand-off, whose asker then runs the reply itself.
+    #[test]
+    fn pictures_handed_over_go_back_into_their_turns() {
+        use base64::Engine;
+        let turn = |text: &str| crate::types::ChatMessage {
+            role: crate::types::Role::User,
+            content: text.into(),
+            images: vec![],
+            tool: Default::default(),
+        };
+        let conversation = || vec![turn("<__media__> What is this?"), turn("And its colour?")];
+        let values: Vec<f32> = (0..32).map(|v| v as f32).collect();
+        let rows = candle_core::Tensor::from_vec(values, &[4, 8], &candle_core::Device::Cpu);
+        let (count, wide, zstd) =
+            crate::inference::vision::rows_for_the_wire(&rows.unwrap()).unwrap();
+        let payload = crate::inference::vision::wire_payload(count, wide, &zstd);
+        let sent = |turn: u32| crate::types::PictureRows {
+            turn,
+            rows: base64::engine::general_purpose::STANDARD.encode(&payload),
+        };
+        // As it crosses: `ChatMessage` leaves its pictures behind, this does not.
+        let sent = |turn| -> crate::types::PictureRows {
+            serde_json::from_slice(&serde_json::to_vec(&sent(turn)).unwrap()).unwrap()
+        };
+
+        let mut messages = conversation();
+        put_the_pictures_back(&mut messages, vec![sent(0)], Some(8)).unwrap();
+        assert_eq!(messages[0].images.len(), 1);
+        assert_eq!(messages[0].images[0].rows.as_deref(), Some(&payload));
+        assert!(messages[1].images.is_empty());
+        assert!(crate::inference::vision::has_images(&messages));
+
+        let refused =
+            |pictures, width| put_the_pictures_back(&mut conversation(), pictures, width).is_err();
+        assert!(refused(vec![sent(0)], Some(16)), "another model's rows");
+        assert!(refused(vec![sent(2)], Some(8)), "a turn that is not there");
+        assert!(refused(vec![sent(0); MOST_PICTURES_TAKEN + 1], Some(8)));
+        assert!(refused(vec![sent(0)], None), "rows nobody here can check");
+
+        // By its header alone: a few bytes that unpack to 8 MB, three times over.
+        let blank = zstd::encode_all(std::io::Cursor::new(vec![0u8; 1024 * 4096 * 2]), 3).unwrap();
+        let large = |count: u32| crate::types::PictureRows {
+            turn: 0,
+            rows: base64::engine::general_purpose::STANDARD
+                .encode(crate::inference::vision::wire_payload(count, 4096, &blank)),
+        };
+        let mut messages = conversation();
+        put_the_pictures_back(&mut messages, vec![large(1024)], Some(4096)).unwrap();
+        assert!(
+            refused(vec![large(1024); 3], Some(4096)),
+            "more than a hand-off holds"
+        );
+        assert!(refused(vec![large(0)], Some(4096)), "a picture of no rows");
+        assert!(
+            refused(vec![large(4)], Some(4096)),
+            "more rows than it says"
+        );
     }
 }

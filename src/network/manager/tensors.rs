@@ -1334,6 +1334,17 @@ impl NetworkManager {
             self.send_bulk_in_turn(peer_id);
             return;
         }
+        // Pictures handed over with a conversation take their time to cross (#741):
+        // twice what a forward's bytes are given, for a home's slower way up.
+        let pictures = match &msg {
+            SwarmMessage::RemoteGenerateRequest(req) => req
+                .delegation
+                .iter()
+                .flat_map(|split| &split.pictures)
+                .map(|picture| 2 * picture.rows.len())
+                .sum(),
+            _ => 0,
+        };
         let req = SwarmRequest::Message(Box::new(msg));
         let req_id = self
             .swarm
@@ -1346,7 +1357,7 @@ impl NetworkManager {
         // Size the ACK deadline for THIS peer. A caller blocked on the reply is
         // failed fast when the send is silently dropped, and the whole value of
         // that depends on not also failing a peer that is merely far away.
-        let deadline = self.ack_deadline_secs(&peer_id);
+        let deadline = ack_deadline_with_payload(self.ack_deadline_secs(&peer_id), pictures);
         self.pending_rr_observability.insert(
             req_id,
             super::PendingRrSend::new(label)

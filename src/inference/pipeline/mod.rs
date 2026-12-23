@@ -53,6 +53,7 @@ use crate::types::{
 
 pub(crate) use prompt::render_prompt_from_header;
 pub use prompt::template_from_header;
+pub(crate) use vision::{rows_as_taken_in, rows_bytes_as_stated, MOST_ROWS_BYTES_HANDED_OVER};
 
 /// Would every other holder refuse this forward in exactly the same way?
 ///
@@ -1738,6 +1739,7 @@ mod fast_path_needs_tests {
             rgb_bytes: vec![0; 3],
             width: 1,
             height: 1,
+            rows: None,
         };
         assert!(FastPathNeeds::of(&[turn(vec![])], None).fast_paths_serve());
         assert!(!FastPathNeeds::of(&[turn(vec![]), turn(vec![picture])], None).fast_paths_serve());
@@ -3086,6 +3088,15 @@ mod tests {
             "fixture: it serves the plain request"
         );
         assert!(!state.local_executor_serves(&continued).await);
+        // Nor a conversation with a picture, which it renders as text alone (#741).
+        let mut pictured = plain.clone();
+        pictured.messages[0].images.push(crate::types::ImageData {
+            rgb_bytes: vec![0; 3],
+            width: 1,
+            height: 1,
+            rows: None,
+        });
+        assert!(!state.local_executor_serves(&pictured).await);
     }
 
     /// Every attempt records the peers it ran segments on — as planned and as

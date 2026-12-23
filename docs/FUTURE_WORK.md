@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #741**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #742**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -5980,7 +5980,7 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-23** (#701, #702, #696, #699, #704, #705, #706, #707, #708, #709, #710, #712, #713, #714, #715, #716, #717, #718, #719, #720, #721, #722, #723, #724, #725, #726, #727, #728, #729, #730, #731, #732, #733, #734, #735, #736, #738, #739, #740)
+**Closed 2026-12-23** (#701, #702, #696, #699, #704, #705, #706, #707, #708, #709, #710, #712, #713, #714, #715, #716, #717, #718, #719, #720, #721, #722, #723, #724, #725, #726, #727, #728, #729, #730, #731, #732, #733, #734, #735, #736, #738, #739, #740, #741)
 - #718 — A small model called a tool for "Hi!" (Llama 3.2 3B: 0 of 8 plain messages answered) and its calls came back as text or with
   arguments the tool refuses — FIXED 2026-12-23: told when not to call (`llama_tools_in_the_system_turn`, `format_tool_prompt`),
   calls read as the model writes them and typed by the schema (`tool_parse::typed_by`).
@@ -5988,6 +5988,8 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
   for this computer unless its owner sets `rate_limit_rpm`, 600 for others, and `retry-after` is the real wait.
 - #720 — A reply never said how much of its prompt was already in memory, so an agent showed a cache that never worked —
   FIXED 2026-12-24: `router::PromptCounts` from the worker, a peer's last frame or a split's resumed pass, to all three APIs.
+- #741 — A reply about a picture came one word a round trip where the model is wholly on other computers (≤ 7.7 tok/s to Australia) —
+  FIXED 2026-12-24: the computer that starts the model writes it, given the pictures' rows with the conversation (`DelegatedSplit::pictures`).
 - #740 — A model whose first part another computer holds was asked about a picture it was never shown: neither wire encoder wrote the
   rows its forward carries — FIXED 2026-12-24: they travel in front of the prompt, sealed with it (`protocol::prompt_with_its_rows`).
 - #736 — A conversation with a picture read its whole prompt again on every turn — FIXED 2026-12-24: it resumes past the last picture, on

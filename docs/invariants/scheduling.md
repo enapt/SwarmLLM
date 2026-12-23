@@ -6641,6 +6641,28 @@ counted as the spawn will read it" (#372).
 
 **Only a refusal about the head is a decline (pre-release review of v0.3.262).** The first cut noted a decline for ANY error before the first token. A head's error arrives as text and is reclassified (`reclassify_flattened_error`), and several are about the request, this node or the link: a carried route the head would not plan under (`DELEGATED_SPLIT_ROUTE_REFUSED`, per request), a prompt over a chain member's context, a validation error, `No peer_id_bytes` / a failed send here, a first token late behind a cold load (`PeerUnresponsive`, which `peer_outliers` answers). Any one of them passed a healthy head over for 5 min to an hour and drove every request of the model from here meanwhile — the 0.95-1.42 tok/s shape #372 removed. **`declined_leads::is_a_decline_to_lead`** now decides, and the one writer (`SharedState::note_head_declined_to_lead`) requires the error: `ServiceUnavailable` / `LocalMemoryUnavailable` (the field case arrived as "Service unavailable: … needs about 36798 MB", `~/swarmllm-70b/out/ab70guesses_*`) or `DELEGATED_SPLIT_NOT_LED`; anything else passes nobody over. Missing a decline costs one request a second's wait, as before #372; a wrong one costs up to an hour of a driven plan, so the list is the head's own refusals only. Tests `only_a_refusal_about_the_head_passes_it_over` (each class as it arrives off the wire) and `a_head_that_declined_to_lead_is_not_handed_the_model_again` (a refused route leaves the head eligible).
 
+**A conversation with a picture is led there too (2026-12-24, FUTURE_WORK #741).** Every fast path refuses a picture
+(`request_disqualifies_fast_paths`), so a model wholly on other computers wrote its reply one word a round trip from here:
+at most 7.7 tok/s to Australia, 4-5 to Europe, whatever their cards can do. The hand-off now carries the pictures' ROWS
+(`DelegatedSplit::pictures`, base64 in the JSON message, each with its turn), as `PipelineExecutor::pictures_for_the_head`
+gets them: kept, read here, or read by a holder of the reader. Rows and not the pixels, because the asker has them anyway
+and the head need not hold the reader. The head puts them back into their turns (`put_the_pictures_back`), each checked and
+written again (`pipeline::rows_as_taken_in`, the same check an answered picture gets), and a picture with rows is never read,
+keyed by its pixels or fetched a reader for. **By the headers first** (security review, 2026-12-24): every turn, every picture's
+stated rows and width (`rows_bytes_as_stated`) and what all of them unpack to (`MOST_ROWS_BYTES_HANDED_OVER`, 16 MB) are
+held before one is unpacked, off the runtime's threads: 16 pictures of zeros are a few KB on the wire and were 0.9 GB here.
+A head that runs the model from a whole file (`local_executor_serves`) sends a picture down the split road, or it would
+describe a picture it was never shown.
+- One remote segment is enough (`delegation_eligible`): the whole-model hand-off sends a prompt as text.
+- Only to a head of v0.3.359 or later (`may_hand_a_picture_to`) reached without a relay (`reached_without_a_relay`): a relayed
+  envelope writes its bytes as JSON numbers, past what a message may be. Rows and words over 4 MB less 64 KB: run from here.
+- **Never priced as led** (`request_may_be_led_by_its_head` is false for a picture): the bar is a release, which the planner's
+  feature question cannot ask, and an unasked price is only too high.
+- No guesses are made here for it: the small model here cannot be shown the picture.
+- The delivery deadline counts the rows' bytes, twice over (`ack_deadline_with_payload`).
+Tests `a_conversation_with_a_picture_is_led_where_the_model_is`, `pictures_handed_over_go_back_into_their_turns`.
+A/B: `SWARMLLM_DELEGATE_SPLIT=0`.
+
 **What it costs, knowingly.** Petals keeps the client in the loop precisely so it
 can replay a failed server's input history to a replacement (arXiv 2209.01188 §
 3.2; its servers also push activations straight to the next server, our

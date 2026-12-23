@@ -420,6 +420,7 @@ mod tests {
                         rgb_bytes: vec![0; 3],
                         width: 1,
                         height: 1,
+                        rows: None,
                     })
                     .collect(),
                 tool: Default::default(),

@@ -1040,6 +1040,7 @@ mod prompt_estimate_tests {
             rgb_bytes: vec![],
             width: 1,
             height: 1,
+            rows: None,
         });
         assert!(estimate_prompt_tokens(&[with_image], None) > 500);
     }

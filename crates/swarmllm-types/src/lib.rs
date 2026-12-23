@@ -30,11 +30,11 @@ pub use inference::{
     ChatMessage, ChunkAssemblyState, ChunkMeta, DelegatedSplit, ForwardRefusal, GenerateUsage,
     GuessPath, Guesser, GuessesAsked, HowGuessed, HowServed, ImageData, InferenceError,
     InferenceRequest, KeepAsked, LayerForward, LayerResult, LayersFrom, NetworkFinishReason,
-    PipelineAssignment, PipelineSegment, PromptCacheHint, PromptSpan, RemoteGenerateRequest,
-    ReplyContinuation, ReplyGrammar, ReplyIds, RequestedBy, ResultStep, Role, SamplingParams,
-    SiblingState, StreamBranch, StreamingToken, TemplateVars, TensorFormat, TensorParallelGroup,
-    TensorParallelMeta, TokenLogProbEntry, ToolCallFunction, ToolCallTurn, ToolTurn,
-    TpAllReduceRequest, TpAllReduceResponse, TpPhase, TpRingChunk, VisionEncodeRequest,
+    PictureRows, PipelineAssignment, PipelineSegment, PromptCacheHint, PromptSpan,
+    RemoteGenerateRequest, ReplyContinuation, ReplyGrammar, ReplyIds, RequestedBy, ResultStep,
+    Role, SamplingParams, SiblingState, StreamBranch, StreamingToken, TemplateVars, TensorFormat,
+    TensorParallelGroup, TensorParallelMeta, TokenLogProbEntry, ToolCallFunction, ToolCallTurn,
+    ToolTurn, TpAllReduceRequest, TpAllReduceResponse, TpPhase, TpRingChunk, VisionEncodeRequest,
     VisionEncodeResponse, DEFAULT_REPLY_BUDGET,
 };
 pub use model::{

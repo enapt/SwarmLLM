@@ -192,6 +192,15 @@ impl SharedState {
             && self.pictures_cross_to(holder)
     }
 
+    /// Is `node` reached over a connection of its own, not only through another
+    /// computer that passes its messages on?
+    pub(crate) fn reached_without_a_relay(&self, node: &NodeId) -> bool {
+        use crate::daemon::state::Reached;
+        crate::network::transport::node_id_to_peer_id(node)
+            .and_then(|peer| self.metrics.peer_links.reached(&peer))
+            .is_some_and(|how| how == Reached::Direct)
+    }
+
     /// Does a picture's rows' way to `node`, and back, work
     /// ([`PICTURES_CROSS_SINCE`])? Here it needs none.
     pub(crate) fn pictures_cross_to(&self, node: &NodeId) -> bool {

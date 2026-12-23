@@ -452,7 +452,9 @@ fn delegation_switched_off() -> bool {
 /// Will the delegated split take this plan? The single answer
 /// (`docs/FUTURE_WORK.md` #143).
 ///
-/// The shape: several segments, NONE of them this node's. Here the
+/// The shape: several segments, NONE of them this node's — or, for a
+/// conversation with a picture, even one (#741): the whole-model hand-off
+/// carries the prompt as text, which no picture is in. Here the
 /// coordinator sits inside every token's round trip while holding no layer —
 /// the tail answers it and it starts the next token at the head — so a
 /// requester far from machines that are close to EACH OTHER paid its own
@@ -475,11 +477,14 @@ pub(crate) fn delegation_eligible(exec: &PipelineExecutor) -> bool {
     if !exec.assignment.tp_groups.is_empty() {
         return false;
     }
-    if !request_may_be_led_by_its_head(&exec.shared_state, &exec.request) {
+    if !nothing_keeps_it_from_its_head(&exec.shared_state, &exec.request) {
         return false;
     }
     let segments = &exec.assignment.segments;
-    if segments.len() < 2 {
+    // One computer that holds it all is handed the prompt as text ([`eligible`]),
+    // which carries no picture: a conversation with one is led there instead.
+    let has_pictures = crate::inference::vision::has_images(&exec.request.messages);
+    if segments.is_empty() || (segments.len() < 2 && !has_pictures) {
         return false;
     }
     let me = exec.shared_state.identity.node_id();
@@ -488,6 +493,14 @@ pub(crate) fn delegation_eligible(exec: &PipelineExecutor) -> bool {
     }
     let head = &segments[0];
     if head.layer_range.0 != 0 {
+        return false;
+    }
+    // Pictures go in the message itself, which a relay carries sealed and written
+    // as numbers, past the size a message may be.
+    if has_pictures
+        && !(exec.may_hand_a_picture_to(&head.node_id)
+            && exec.shared_state.reached_without_a_relay(&head.node_id))
+    {
         return false;
     }
     // Advertising what it needs AND not having declined this model lately —
@@ -536,14 +549,27 @@ pub(crate) fn features_a_head_needs(request: &crate::types::InferenceRequest) ->
 /// (`PromptPlan::head_may_lead` → `parallax::chain_is_led_by_its_head`,
 /// FUTURE_WORK #3 (a)); the hand-off asks it again, so the two cannot
 /// disagree about a request.
+///
+/// A conversation with pictures is priced as this node running it: whether its
+/// head takes them is asked of the head's release, not of a feature the planner
+/// can price by, so such a chain may be led and was priced slower than that.
 pub(crate) fn request_may_be_led_by_its_head(
+    state: &crate::daemon::SharedState,
+    request: &crate::types::InferenceRequest,
+) -> bool {
+    !crate::inference::vision::has_images(&request.messages)
+        && nothing_keeps_it_from_its_head(state, request)
+}
+
+/// [`request_may_be_led_by_its_head`], pictures or not.
+fn nothing_keeps_it_from_its_head(
     state: &crate::daemon::SharedState,
     request: &crate::types::InferenceRequest,
 ) -> bool {
     if delegation_switched_off() {
         return false;
     }
-    if super::request_disqualifies_fast_paths(request) {
+    if request.lora_adapter.is_some() {
         return false;
     }
     // A peer delegated to us carries `lead_here`, so it is never handed on.
@@ -1102,7 +1128,7 @@ impl PipelineExecutor {
         }
         let wire_id = self.request.id;
         let result = self
-            .run_hand_off(token_tx, HandOff::WholeModel, wire_id)
+            .run_hand_off(token_tx, HandOff::WholeModel, wire_id, Vec::new())
             .await;
         if result.is_err() {
             // What that peer's cache holds is no longer known (#3 (c)).
@@ -1138,11 +1164,15 @@ impl PipelineExecutor {
         if !delegation_eligible(self) {
             return Ok(None);
         }
+        let Some(pictures) = self.pictures_for_the_head().await? else {
+            return Ok(None);
+        };
         let head = self.assignment.segments[0].node_id.clone();
         tracing::info!(
             request_id = %self.request.id,
             delegate = %head,
             segments = self.assignment.segments.len(),
+            pictures = pictures.len(),
             "delegated split: this node holds none of the plan — handing it to the \
              holder of its first layers to lead"
         );
@@ -1155,7 +1185,7 @@ impl PipelineExecutor {
         // that belongs to an ATTEMPT").
         let wire_id = uuid::Uuid::new_v4();
         let outcome = self
-            .run_hand_off(token_tx, HandOff::DelegatedSplit, wire_id)
+            .run_hand_off(token_tx, HandOff::DelegatedSplit, wire_id, pictures)
             .await;
         if outcome.is_err() {
             // Whatever the delegate is still doing is for nobody now: a reply
@@ -1278,6 +1308,8 @@ impl PipelineExecutor {
         // The id the request, its tokens, resend asks and cancels travel
         // under. A whole model's is the request's own, as it always was.
         wire_id: uuid::Uuid,
+        // The conversation's, for a head that leads it ([`Self::pictures_for_the_head`]).
+        pictures: Vec<crate::types::PictureRows>,
     ) -> Result<Option<InferenceOutput>, SwarmError> {
         let whole_model = hand_off == HandOff::WholeModel;
         let request_id = self.request.id;
@@ -1382,6 +1414,8 @@ impl PipelineExecutor {
         // them, it is sent guesses drafted from the reply as it streams in
         // (#318). Dropped with this function, on every way it ends.
         let (guesses_asked, mut guessing) = match hand_off {
+            // The small model here cannot be shown the pictures the reply is about.
+            HandOff::DelegatedSplit if !pictures.is_empty() => None,
             HandOff::DelegatedSplit => super::requester_guesses::start(
                 &self.shared_state,
                 &self.network_tx,
@@ -1502,6 +1536,8 @@ impl PipelineExecutor {
                         .map(crate::inference::route_override::carried),
                     // Only to a head advertising `TEMPLATE_VARS`, likewise.
                     template_vars: self.request.template_vars.clone(),
+                    // Only to a head that takes them, likewise.
+                    pictures,
                 }),
             ),
         };
