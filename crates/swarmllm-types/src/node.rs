@@ -977,11 +977,10 @@ pub struct NodeCapability {
     /// renders as "unknown" rather than being guessed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os: Option<String>,
-    /// Snapshot of the sender's observed per-layer latency EMA for other
-    /// peers. Lets newly-joining nodes bootstrap Parallax routing from
-    /// gossiped foreign observations instead of waiting for their own
-    /// direct samples. Receivers merge each entry with a trust-weighted
-    /// discount so low-trust senders can't poison routing.
+    /// What the sender timed of OTHER computers, per layer. **Sent empty and
+    /// read by nothing since 2026-12-23** (#708): it describes the sender's path
+    /// to them, and passed on from node to node it became a figure no one had
+    /// measured. Kept for the announcements of older nodes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub observed_latencies: Vec<LatencyObservation>,
     /// This node's measured minimum round trip to each of its nearest
@@ -2000,15 +1999,9 @@ impl NodeCapability {
     }
 }
 
-/// One entry in `NodeCapability::observed_latencies`: the sender observed
-/// this `peer` takes `ms_per_layer` to serve a distributed-inference
-/// segment (averaged via the sender's local EMA).
-///
-/// `ms_per_layer` is a layer of whichever model the sender last measured the
-/// peer on, as it always was. `layer_work` says what that model's layer weighs
-/// in reference layers (a 7B Q4's), so a receiver can put the figure on the
-/// scale of the model it is pricing (#250). An older node omits it and ignores
-/// it; a receiver reads it absent as 1.0, which is how every figure was read.
+/// One entry in [`NodeCapability::observed_latencies`], as older nodes send
+/// it: ms per layer of whichever model the sender last ran on `peer`, and what
+/// that model's layer weighs in reference layers (#250).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LatencyObservation {
     pub peer: NodeId,

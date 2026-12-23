@@ -2488,14 +2488,13 @@ pub(crate) async fn dispatch_network_messages(
                                         }
                                         tracing::debug!(
                                             node_id = %cap.node_id,
-                                            observed_latencies = cap.observed_latencies.len(),
                                             "Received capability update from peer"
                                         );
                                         // A frame older than the capability held —
                                         // an older version, or this version built
                                         // earlier — is a recording played back,
                                         // not news (`swarm_use`, #402): nothing in
-                                        // it is used, its latency readings either.
+                                        // it is used.
                                         let played_back = shared_state
                                             .peer_registry
                                             .get(&cap.node_id)
@@ -2514,29 +2513,6 @@ pub(crate) async fn dispatch_network_messages(
                                                 "A capability older than the one held was not installed"
                                             );
                                         } else {
-                                            // Merge the sender's observed-latency snapshot into
-                                            // our local EMA before installing the capability (so
-                                            // the snapshot doesn't have to survive the clone).
-                                            // Trust-weighted: weight = sender's trust score; a
-                                            // zero-trust sender is a no-op. Own-node observations
-                                            // are skipped — we already have direct samples.
-                                            let sender_trust = shared_state
-                                                .peer_registry
-                                                .get(&cap.node_id)
-                                                .map(|p| p.trust_score)
-                                                .unwrap_or(0.5);
-                                            let own_id = shared_state.identity.node_id();
-                                            for obs in &cap.observed_latencies {
-                                                if &obs.peer == own_id || obs.peer == cap.node_id {
-                                                    continue;
-                                                }
-                                                shared_state.merge_peer_segment_latency(
-                                                    &obs.peer,
-                                                    obs.ms_per_layer,
-                                                    obs.layer_work,
-                                                    sender_trust,
-                                                );
-                                            }
                                             if let Some(mut peer) =
                                                 shared_state.peer_registry.get_mut(&cap.node_id)
                                             {
@@ -3850,10 +3826,9 @@ fn install_capability_heard_before_known(
 pub(crate) const MAX_HOSTED_SHARDS_IN_CAP: usize = 1024;
 
 /// Is a peer's capability within what this node takes? Its lists are capped
-/// before anything iterates them: each `observed_latencies` entry is merged
-/// into a shared map (`merge_peer_segment_latency`), so an uncapped list is
-/// memory growth from one message — the ShardAnnounce / PrefixCacheAnnounce
-/// pattern (512 / 1024). `hosted_shards` is only counted as it is decoded,
+/// before anything iterates them — the ShardAnnounce / PrefixCacheAnnounce
+/// pattern (512 / 1024). `observed_latencies` is read by nothing (#708) and
+/// still costs its decode; `hosted_shards` is only counted as it is decoded,
 /// never kept, but a 100k-entry list would still cost the decode. Asked by
 /// the dispatcher's `NodeCapabilityUpdate` arm, and by the network manager
 /// before it holds one that arrived ahead of its sender's Identify

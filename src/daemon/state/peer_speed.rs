@@ -390,37 +390,17 @@ pub struct ModelSpeed {
     /// this node measured alive past its expiry. See [`Self::note_held_steps`].
     held: Option<(f32, u32, Instant)>,
     updated_at: Instant,
-    /// What one of this model's layers weighs, in reference layers
-    /// (`scheduler::layer_work_for`), taken at the model's first sample. Only
-    /// gossip converts by it: what we send is per reference layer, and what we
-    /// receive is put on this model's scale.
-    layer_work: f32,
 }
 
 impl Default for ModelSpeed {
     fn default() -> Self {
-        Self::new(1.0, None)
-    }
-}
-
-impl ModelSpeed {
-    /// A model's first entry for a peer. `gossip_seed` is what other nodes
-    /// reported of the peer, per reference layer: it starts the decode EMA on
-    /// this model's scale and never ranks by itself (`decode_samples` stays 0
-    /// — see [`Self::ranking_ms_per_layer`]).
-    pub fn new(layer_work: f32, gossip_seed: Option<f32>) -> Self {
-        let layer_work = if layer_work.is_finite() && layer_work > 0.0 {
-            layer_work
-        } else {
-            1.0
-        };
         Self {
             prefill_ms_per_layer_byte: None,
             warm_prefill_ms_per_layer_byte: None,
             prompt_rate: None,
             whole_prompt_floor: None,
             whole_prompt_unconfirmed: None,
-            decode_ms_per_layer: gossip_seed.map(|s| s * layer_work),
+            decode_ms_per_layer: None,
             delegated_ms_per_layer: None,
             decode_fit: LinearFit::default(),
             prefill_samples: 0,
@@ -428,10 +408,11 @@ impl ModelSpeed {
             delegated_samples: 0,
             held: None,
             updated_at: Instant::now(),
-            layer_work,
         }
     }
+}
 
+impl ModelSpeed {
     /// A chain hop's own report of how long it held this node's decode steps,
     /// per layer of its segment (#427) — the per-visit work no chained answer
     /// carries: the inbound open, the dispatch, the wait for its turn, the
@@ -442,7 +423,7 @@ impl ModelSpeed {
     /// It ranks only where this node timed no decode step of the peer, and
     /// reaches only the scheduler's price ([`Self::ranking`]), which floors it
     /// at the peer's stated speed: a peer's word may price it slower, never
-    /// faster. Never gossiped ([`Self::ranking_ms_per_layer`]).
+    /// faster. Never what sorts holders ([`Self::ranking_ms_per_layer`]).
     pub fn note_held_steps(&mut self, ms_per_layer: f32, now: Instant) {
         if !ms_per_layer.is_finite() || ms_per_layer <= 0.0 {
             return;
@@ -621,9 +602,9 @@ impl ModelSpeed {
     /// falls back to is exactly that prior. Falling back cannot price a peer
     /// worse than one that was never measured at all, which bounds the risk.
     ///
-    /// **Only what THIS node timed** — what is gossiped (`ranking_for_gossip`)
-    /// and what sorts holders. A hop's own report is not in it: it reaches the
-    /// scheduler's price alone, through [`Self::ranking`].
+    /// **Only what THIS node timed**, and what sorts holders. A hop's own
+    /// report is not in it: it reaches the scheduler's price alone, through
+    /// [`Self::ranking`].
     pub fn ranking_ms_per_layer(&self) -> Option<f32> {
         self.ranking_timed_here().map(|r| r.ms_per_layer)
     }
@@ -662,30 +643,12 @@ impl ModelSpeed {
         if self.updated_at.elapsed() >= RANKING_STALE_AFTER {
             return None;
         }
-        // Only a figure THIS node measured may rank a peer. `merge_ranking_sample`
-        // seeds `decode_ms_per_layer` from gossip without touching the sample
-        // count, so `decode_samples == 0` means "a stranger's number", and a
-        // stranger's number describes the path from THEM to that peer, not from
-        // here.
-        //
-        // This is the same rule the prefill coefficient has always followed —
-        // gossip deliberately cannot seed it, because "a figure we did not
-        // measure ourselves must not be able to shorten how long we are willing
-        // to wait for a peer". Ranking had the identical exposure and no such
-        // guard, and the consequence was worse than a bad timeout: an inherited
-        // figure OUTRANKS the peer's own advertised speed, because
-        // `parallax::vertex_cost` prefers any observation over the static
-        // estimate and drops the network term when it has one.
-        //
-        // Measured 2026-08-19. A probe node that had been alive for minutes and
-        // had never sent that peer a single segment already held 1063 ms/layer
-        // for an RTX 4050 advertising 20.45 tok/s, against 83 ms/layer for an
-        // i5-10500T advertising 0.82. Over 16 layers that priced the GPU at
-        // 17,008 ms against 1,328 — a 13x margin against hardware 25x faster —
-        // and the request it lost came back at 0.23 tok/s where the same box
-        // serves a larger model locally at 36. One node's bad sample had become
-        // every node's opinion, because observations travel in
-        // `NodeCapability.observed_latencies`.
+        // Every figure here is one THIS node measured: what another computer
+        // timed describes the path from THEM to that peer. It used to be
+        // gossiped and folded in, first as a price outright (an RTX 4050
+        // priced 13x over an i5 it is 25x faster than, 2026-08-19), then into
+        // figures this node had measured, whose expiry it also put off: a card
+        // timed at ~10 ms a layer stood at 289 (#708, 2026-12-23).
         if self.decode_samples > 0 {
             if let Some(d) = self.decode_ms_per_layer {
                 return Some(Ranking {
@@ -723,11 +686,7 @@ impl ModelSpeed {
     /// linear in prompt length, decode is not. Measured on the same hardware
     /// they differ by roughly two orders of magnitude (see the module docs).
     ///
-    /// Expires on the same clock as ranking, and carries the same rule: only a
-    /// figure THIS node measured may price a peer, because a stranger's number
-    /// describes the path from them to that peer rather than from here.
-    /// `merge_ranking_sample` deliberately cannot seed this coefficient, so the
-    /// sample check is belt-and-braces rather than the only guard.
+    /// Expires on the same clock as ranking.
     pub fn prefill_ms_per_layer_byte(&self) -> Option<f32> {
         if self.updated_at.elapsed() >= RANKING_STALE_AFTER {
             return None;
@@ -818,7 +777,7 @@ impl ModelSpeed {
             .map(|(floor, _)| floor)
     }
 
-    /// The newest thing this model's entry learned: a sample, a gossip merge or
+    /// The newest thing this model's entry learned: a sample, a hop's report or
     /// a hand-off's prompt floor — what keeps the entry from being forgotten.
     fn last_touched(&self) -> Instant {
         [self.whole_prompt_floor, self.whole_prompt_unconfirmed]
@@ -844,11 +803,6 @@ impl ModelSpeed {
     /// Expires on the same clock as ranking, and for the same reason: an EMA with
     /// no decay that is only updated when we route to a peer would freeze a peer
     /// at one bad sample and then never re-measure it.
-    ///
-    /// Like ranking, this returns only a figure **this node measured**. Gossip
-    /// cannot seed it — `merge_ranking_sample` writes the decode coefficient and
-    /// never touches this one — but the sample count is checked anyway so the
-    /// rule holds by construction rather than by where a caller happens to write.
     pub fn delegated_ms_per_layer(&self) -> Option<f32> {
         if self.updated_at.elapsed() >= RANKING_STALE_AFTER {
             return None;
@@ -861,44 +815,6 @@ impl ModelSpeed {
 
     pub fn delegated_samples(&self) -> u32 {
         self.delegated_samples
-    }
-
-    /// Fold in a per-layer figure that another node gossiped to us, weighted
-    /// by how much we trust the reporter.
-    ///
-    /// Gossip carries "this peer computes a layer in about X ms", which is the
-    /// ranking-scale quantity, so it merges into the decode coefficient. It
-    /// deliberately cannot seed the *prefill* coefficient: prefill sizes a
-    /// timeout, and a figure we did not measure ourselves must not be able to
-    /// shorten how long we are willing to wait for a peer.
-    ///
-    /// An unseen peer is only seeded by a sufficiently trusted reporter
-    /// (`seed_threshold`); below that the sample refines an existing estimate
-    /// but cannot create one.
-    pub fn merge_ranking_sample(
-        &mut self,
-        sample_ms_per_layer: f32,
-        weight: f32,
-        seed_threshold: f32,
-    ) {
-        if !sample_ms_per_layer.is_finite() || sample_ms_per_layer <= 0.0 || weight <= 0.0 {
-            return;
-        }
-        let weight = weight.clamp(0.0, 1.0);
-        let effective_alpha = ALPHA * weight;
-        match self.decode_ms_per_layer {
-            Some(prev) => {
-                self.decode_ms_per_layer =
-                    Some(effective_alpha * sample_ms_per_layer + (1.0 - effective_alpha) * prev);
-                self.updated_at = Instant::now();
-            }
-            None => {
-                if weight >= seed_threshold {
-                    self.decode_ms_per_layer = Some(sample_ms_per_layer);
-                    self.updated_at = Instant::now();
-                }
-            }
-        }
     }
 
     pub fn prefill_samples(&self) -> u32 {
@@ -922,11 +838,8 @@ pub struct PeerSpeed {
     /// another's layers. As many entries as models this node routes through
     /// the peer; `forget_models_idle_for` drops the ones it stopped running.
     models: HashMap<ModelId, ModelSpeed>,
-    /// A decode figure gossiped about this peer, in ms per REFERENCE layer (a
-    /// 7B Q4's), kept to seed a model we have not measured it on yet.
-    gossip_seed: Option<f32>,
-    /// When a gossip merge last moved [`Self::gossip_seed`], or the entry was
-    /// made. [`Self::updated_at`] adds the models' own clocks.
+    /// When the entry was made. [`Self::updated_at`] adds the models' own
+    /// clocks.
     updated_at: Instant,
     /// EMA over "did this reply arrive intact", 1.0 = nothing lost.
     ///
@@ -961,7 +874,6 @@ impl Default for PeerSpeed {
     fn default() -> Self {
         Self {
             models: HashMap::new(),
-            gossip_seed: None,
             updated_at: Instant::now(),
             delivery_intact_ratio: 1.0,
             delivery_samples: 0,
@@ -977,17 +889,9 @@ impl PeerSpeed {
         self.models.get(model)
     }
 
-    /// `model`'s figures for this peer, made on its first sample. `layer_work`
-    /// is asked only then.
-    pub fn model_mut(
-        &mut self,
-        model: &ModelId,
-        layer_work: impl FnOnce() -> f32,
-    ) -> &mut ModelSpeed {
-        let seed = self.gossip_seed;
-        self.models
-            .entry(model.clone())
-            .or_insert_with(|| ModelSpeed::new(layer_work(), seed))
+    /// `model`'s figures for this peer, made on its first sample.
+    pub fn model_mut(&mut self, model: &ModelId) -> &mut ModelSpeed {
+        self.models.entry(model.clone()).or_default()
     }
 
     /// The model this peer was measured on most recently — for DISPLAY, which
@@ -996,61 +900,13 @@ impl PeerSpeed {
         self.models.values().max_by_key(|m| m.updated_at)
     }
 
-    /// What we gossip about this peer: the freshest ranking figure, per layer
-    /// of the model it came from, and that model's weight in reference layers
-    /// (`LatencyObservation::layer_work`). The figure stays per layer of its
-    /// own model because that is how an older node reads it (#250).
-    pub fn ranking_for_gossip(&self) -> Option<(f32, f32)> {
-        self.models
-            .values()
-            .filter_map(|m| {
-                m.ranking_ms_per_layer()
-                    .map(|ms| (m.updated_at, ms, m.layer_work))
-            })
-            .max_by_key(|(at, _, _)| *at)
-            .map(|(_, ms, work)| (ms, work))
-    }
-
-    /// Fold in a figure another node gossiped about this peer, per reference
-    /// layer, weighted by how much we trust the reporter. It refines each
-    /// model's decode figure on that model's scale and seeds the models
-    /// measured later; [`ModelSpeed::merge_ranking_sample`] carries the trust
-    /// rules, unchanged.
-    pub fn merge_ranking_sample(
-        &mut self,
-        sample_ms_per_reference_layer: f32,
-        weight: f32,
-        seed_threshold: f32,
-    ) {
-        let sample = sample_ms_per_reference_layer;
-        if !sample.is_finite() || sample <= 0.0 || weight <= 0.0 {
-            return;
-        }
-        let effective_alpha = ALPHA * weight.clamp(0.0, 1.0);
-        match self.gossip_seed {
-            Some(prev) => {
-                self.gossip_seed = Some(effective_alpha * sample + (1.0 - effective_alpha) * prev);
-                self.updated_at = Instant::now();
-            }
-            None if weight >= seed_threshold => {
-                self.gossip_seed = Some(sample);
-                self.updated_at = Instant::now();
-            }
-            None => {}
-        }
-        for speed in self.models.values_mut() {
-            let on_its_scale = sample * speed.layer_work;
-            speed.merge_ranking_sample(on_its_scale, weight, seed_threshold);
-        }
-    }
-
     /// Drop the models this peer has not run for us within `ttl`.
     pub fn forget_models_idle_for(&mut self, now: Instant, ttl: Duration) {
         self.models
             .retain(|_, m| now.saturating_duration_since(m.last_touched()) <= ttl);
     }
 
-    /// The newest speed sample or gossip merge, on any model.
+    /// The newest speed sample, on any model.
     pub fn updated_at(&self) -> Instant {
         self.models
             .values()
@@ -1297,10 +1153,10 @@ mod tests {
 
     /// A chain hop's own report (#427) prices the peer only where this node
     /// timed no decode step of it, never under what this node timed of its
-    /// prompt passes — and never reaches the figure that is gossiped or sorts
-    /// holders (`ranking_ms_per_layer`).
+    /// prompt passes — and never reaches the figure that sorts holders
+    /// (`ranking_ms_per_layer`).
     #[test]
-    fn a_hops_own_report_prices_it_but_is_never_passed_on() {
+    fn a_hops_own_report_prices_it_but_never_sorts_holders() {
         let now = Instant::now();
         let mut s = ModelSpeed::default();
         s.note_held_steps(5.0, now);
@@ -1315,7 +1171,7 @@ mod tests {
         assert_eq!(
             s.ranking_ms_per_layer(),
             None,
-            "a peer's word is not ours to gossip"
+            "a peer's word is not what this node timed"
         );
 
         // A prompt-pass figure of 8 ms a layer (8 ms over one layer of the
@@ -1354,49 +1210,6 @@ mod tests {
             t.note_held_steps(bad, now);
         }
         assert_eq!(t.ranking(), None);
-    }
-
-    /// Gossip must not be able to shorten a timeout we size from our own
-    /// measurements — it can rank a peer, never claim how fast it prefills.
-    #[test]
-    fn gossip_cannot_seed_the_prefill_coefficient() {
-        let mut s = ModelSpeed::default();
-        s.merge_ranking_sample(500.0, 1.0, 0.3);
-        assert!(
-            s.predict_ms(WorkKind::Prefill, 8, 213_268).is_none(),
-            "a gossiped figure must never size a prefill timeout"
-        );
-        // Asserted on the seeded field rather than through
-        // `ranking_ms_per_layer`, which deliberately no longer surfaces a figure
-        // this node did not measure — see
-        // `ranking_trusts_only_what_it_measured`. The seeding behaviour under
-        // test here is unchanged.
-        assert!(s.decode_ms_per_layer.is_some());
-    }
-
-    #[test]
-    fn gossip_only_seeds_an_unseen_peer_when_trusted_enough() {
-        let mut low = ModelSpeed::default();
-        low.merge_ranking_sample(500.0, 0.29, 0.3);
-        assert_eq!(low.decode_ms_per_layer, None);
-
-        let mut high = ModelSpeed::default();
-        high.merge_ranking_sample(500.0, 0.3, 0.3);
-        assert_eq!(high.decode_ms_per_layer, Some(500.0));
-    }
-
-    /// A direct observation must dominate hearsay about the same peer.
-    #[test]
-    fn gossip_refines_but_does_not_overwrite_a_measurement() {
-        let mut s = ModelSpeed::default();
-        s.observe(WorkKind::Decode, 100, 1, 0, None, true);
-        s.merge_ranking_sample(10_000.0, 1.0, 0.3);
-        let after = s.ranking_ms_per_layer().unwrap();
-        assert!(
-            after < 3_100.0,
-            "one gossiped outlier should not swamp a measurement, got {after}"
-        );
-        assert!(after > 100.0, "but it should still move the estimate");
     }
 
     #[test]
@@ -1472,42 +1285,19 @@ mod ranking_staleness_tests {
 mod ranking_trusts_only_what_it_measured {
     use super::*;
 
-    /// A figure that arrived by gossip must not rank a peer.
-    ///
-    /// The live case, 2026-08-19: a probe node that had never sent an RTX 4050
-    /// a single segment already held 1063 ms/layer for it, inherited through
-    /// `NodeCapability.observed_latencies`. Because `vertex_cost` prefers any
-    /// observation over the peer's advertised speed, that number outranked a
-    /// self-reported 20.45 tok/s and the work went to an 0.82 tok/s processor
-    /// instead — 0.23 tok/s end to end, against 36 for the same box locally.
+    /// #708: a figure stands on this node's own steps alone — nothing moves it
+    /// between two of them, and ten minutes after the last it is gone.
     #[test]
-    fn a_gossiped_figure_does_not_rank_a_peer_we_have_never_used() {
+    fn a_figure_stands_still_between_our_own_steps_and_expires_after_the_last() {
         let mut s = ModelSpeed::default();
-        s.merge_ranking_sample(1063.0, 1.0, 0.0);
-        assert_eq!(
-            s.ranking_ms_per_layer(),
-            None,
-            "a stranger's measurement describes THEIR path to that peer, not ours"
-        );
-        // It is still recorded, so anything that wants the hint can have it.
-        assert_eq!(s.decode_ms_per_layer, Some(1063.0));
-    }
-
-    /// ...but once we have measured the peer ourselves, ranking uses it, and
-    /// gossip may refine it.
-    #[test]
-    fn our_own_measurement_ranks_and_gossip_may_then_refine_it() {
-        let mut s = ModelSpeed::default();
+        assert_eq!(s.ranking_ms_per_layer(), None);
         s.observe(WorkKind::Decode, 160, 16, 16_384, None, true);
-        let mine = s.ranking_ms_per_layer().expect("our own sample must rank");
-        assert!(
-            (mine - 10.0).abs() < 0.01,
-            "160ms / 16 layers = 10ms, got {mine}"
-        );
-        s.merge_ranking_sample(1063.0, 1.0, 0.0);
-        let blended = s.ranking_ms_per_layer().expect("still ranks");
-        assert!(blended > mine, "gossip should move it");
-        assert!(blended < 1063.0, "but must not replace it wholesale");
+        assert_eq!(s.ranking_ms_per_layer(), Some(10.0));
+        let Some(past) = Instant::now().checked_sub(RANKING_STALE_AFTER) else {
+            return;
+        };
+        s.updated_at = past;
+        assert_eq!(s.ranking_ms_per_layer(), None);
     }
 
     /// The first segment to a peer pays to LOAD the model. Ranking on that is
@@ -1845,7 +1635,7 @@ mod ranking_trusts_only_what_it_measured {
         let model = ModelId("floor".into());
         let mut peer = PeerSpeed::default();
         let fed_at = t0 + Duration::from_secs(50 * 60);
-        peer.model_mut(&model, || 1.0)
+        peer.model_mut(&model)
             .note_whole_prompt_read(2.0, true, fed_at);
         let later = t0 + Duration::from_secs(70 * 60);
         peer.forget_models_idle_for(later, Duration::from_secs(3_600));
@@ -1907,14 +1697,8 @@ mod ranking_trusts_only_what_it_measured {
     #[test]
     fn a_delivery_sample_does_not_refresh_the_speed_clock() {
         let mut s = PeerSpeed::default();
-        s.model_mut(&ModelId("m".into()), || 1.0).observe(
-            WorkKind::Decode,
-            160,
-            16,
-            16_384,
-            None,
-            true,
-        );
+        s.model_mut(&ModelId("m".into()))
+            .observe(WorkKind::Decode, 160, 16, 16_384, None, true);
         let speed_clock = s.updated_at();
 
         s.observe_delivery(false);
@@ -2076,16 +1860,10 @@ mod per_model_tests {
         ModelId(name.into())
     }
 
-    fn decode_warm(s: &mut PeerSpeed, m: &ModelId, work: f32, ms_per_layer: u64) {
+    fn decode_warm(s: &mut PeerSpeed, m: &ModelId, ms_per_layer: u64) {
         for _ in 0..3 {
-            s.model_mut(m, || work).observe(
-                WorkKind::Decode,
-                ms_per_layer * 16,
-                16,
-                16_384,
-                None,
-                true,
-            );
+            s.model_mut(m)
+                .observe(WorkKind::Decode, ms_per_layer * 16, 16, 16_384, None, true);
         }
     }
 
@@ -2094,7 +1872,7 @@ mod per_model_tests {
     #[test]
     fn a_peers_figure_on_one_model_never_prices_another() {
         let mut s = PeerSpeed::default();
-        decode_warm(&mut s, &model("small"), 0.1, 2);
+        decode_warm(&mut s, &model("small"), 2);
         assert_eq!(
             s.model(&model("small"))
                 .and_then(ModelSpeed::ranking_ms_per_layer),
@@ -2106,32 +1884,10 @@ mod per_model_tests {
         );
     }
 
-    /// Gossip carries its model's weight and lands on each model's scale.
-    #[test]
-    fn gossip_is_put_on_the_scale_of_each_model_it_prices() {
-        let mut measured = PeerSpeed::default();
-        decode_warm(&mut measured, &model("dense-32b"), 2.0, 40);
-        let (ms, work) = measured.ranking_for_gossip().unwrap();
-        assert_eq!(
-            (ms, work),
-            (40.0, 2.0),
-            "the raw figure, as older nodes read it"
-        );
-
-        let mut heard = PeerSpeed::default();
-        heard.merge_ranking_sample(ms / work, 1.0, 0.3);
-        let moe = heard.model_mut(&model("moe-30b-a3b"), || 0.25);
-        assert_eq!(moe.decode_ms_per_layer, Some(5.0));
-        assert!(
-            moe.ranking_ms_per_layer().is_none(),
-            "a gossiped seed still never ranks a peer we have not measured"
-        );
-    }
-
     #[test]
     fn a_model_the_peer_stopped_running_is_forgotten() {
         let mut s = PeerSpeed::default();
-        decode_warm(&mut s, &model("m"), 1.0, 5);
+        decode_warm(&mut s, &model("m"), 5);
         let later = Instant::now() + Duration::from_secs(120);
         s.forget_models_idle_for(later, Duration::from_secs(60));
         assert!(s.model(&model("m")).is_none());

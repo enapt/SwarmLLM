@@ -2872,16 +2872,6 @@ impl SharedState {
                     started.saturating_duration_since(promised_at) < PROMPT_COPY_DELAYS_FOR
                 });
         let was_warm = was_warm && !waited_for_a_copy && (had_its_layers || a_load_is_timed());
-        // The model's weight is asked only for its first sample on this peer,
-        // and BEFORE the entry is held: `gguf_meta_for` may parse a header off
-        // the disk, which must not stall every reader of this map's shard.
-        let first_on_this_model = !self
-            .metrics
-            .peer_speed
-            .get(node_id)
-            .is_some_and(|s| s.model(model_id).is_some());
-        let layer_work = first_on_this_model
-            .then(|| crate::inference::scheduler::layer_work_for(self, model_id));
         // The link's part of a prompt pass's time is no reading (#699): 0 for
         // this computer's own segments, and for a link never timed.
         let prompt = prompt.map(|read| peer_speed::PromptTimed {
@@ -2896,7 +2886,7 @@ impl SharedState {
             .peer_speed
             .entry(node_id.clone())
             .or_default()
-            .model_mut(model_id, || layer_work.unwrap_or(1.0))
+            .model_mut(model_id)
             .observe(kind, segment_ms, layers, activation_bytes, prompt, was_warm);
         // This peer has now demonstrably got the model resident, so the next
         // forward does not need the cold-load allowance.
@@ -2993,9 +2983,7 @@ impl SharedState {
 
     /// A reply this node drove through `hops` (peer, layers of its segment)
     /// ended after `rounds` decode rounds in `took`: each hop may now report
-    /// how long it held the steps (#427, [`hop_reports`]). The model's weight
-    /// is read here, on the reply's task, so the dispatcher taking a report
-    /// never parses a header.
+    /// how long it held the steps (#427, [`hop_reports`]).
     pub fn expect_hop_reports(
         &self,
         request_id: uuid::Uuid,
@@ -3009,13 +2997,11 @@ impl SharedState {
         }
         let round_us_at_most =
             u64::try_from(took.as_micros() / u128::from(rounds)).unwrap_or(u64::MAX);
-        let layer_work = crate::inference::scheduler::layer_work_for(self, model_id);
         self.metrics.hop_reports_awaited.expect(
             request_id,
             model_id.clone(),
             hops,
             round_us_at_most,
-            layer_work,
             std::time::Instant::now(),
         );
     }
@@ -3030,7 +3016,6 @@ impl SharedState {
             hop_reports::HopReport::Priced {
                 model,
                 ms_per_layer,
-                layer_work,
             } => {
                 // Info: once per hop per reply, and the only place a chain's
                 // middle is seen from here (its answers reach only the hop
@@ -3049,7 +3034,7 @@ impl SharedState {
                     .peer_speed
                     .entry(from.clone())
                     .or_default()
-                    .model_mut(&model, || layer_work)
+                    .model_mut(&model)
                     .note_held_steps(ms_per_layer, now);
             }
             hop_reports::HopReport::Unasked => {}
@@ -4301,20 +4286,11 @@ impl SharedState {
         ms_per_layer_token: f32,
         ran_out: bool,
     ) {
-        // As `record_peer_segment_latency`: the weight is asked before the
-        // entry is held, since it may parse a header off the disk.
-        let first_on_this_model = !self
-            .metrics
-            .peer_speed
-            .get(node_id)
-            .is_some_and(|s| s.model(model_id).is_some());
-        let layer_work = first_on_this_model
-            .then(|| crate::inference::scheduler::layer_work_for(self, model_id));
         self.metrics
             .peer_speed
             .entry(node_id.clone())
             .or_default()
-            .model_mut(model_id, || layer_work.unwrap_or(1.0))
+            .model_mut(model_id)
             .note_whole_prompt_read(ms_per_layer_token, ran_out, std::time::Instant::now());
     }
 
@@ -5068,48 +5044,6 @@ impl SharedState {
             .get(node_id)
             .map(|s| s.expected_attempts_multiplier())
             .unwrap_or(1.0)
-    }
-
-    /// Merge a foreign observation (received via `NodeCapabilityUpdate`
-    /// gossip) into the local EMA, weighted by the gossip sender's trust.
-    /// `sample_ms_per_layer` is a layer of the model the sender measured, and
-    /// `layer_work` that model's weight in reference layers
-    /// (`LatencyObservation::layer_work`, `None` from an older sender, read as
-    /// 1.0) — REQUIRED, so no caller merges a figure off its scale (#250).
-    /// `weight` is the sender's trust score clamped to `[0, 1]`; the
-    /// effective α collapses to `0.3 * weight` so trust=0 is a no-op and
-    /// trust=1 matches a direct local sample. When no local entry exists
-    /// yet, only moderately-trusted sources (weight ≥ 0.3) may seed it
-    /// with the raw sample — this prevents a low-trust peer from painting
-    /// us an out-of-band picture of a peer we've never observed.
-    pub fn merge_peer_segment_latency(
-        &self,
-        node_id: &crate::types::NodeId,
-        sample_ms_per_layer: f32,
-        layer_work: Option<f32>,
-        weight: f32,
-    ) {
-        const SEED_THRESHOLD: f32 = 0.3;
-        if weight <= 0.0 || !sample_ms_per_layer.is_finite() || sample_ms_per_layer <= 0.0 {
-            return;
-        }
-        // A stranger's figure: held to the range a weight we compute is.
-        let range = crate::inference::scheduler::LAYER_WORK_RANGE;
-        let layer_work = layer_work
-            .filter(|w| w.is_finite())
-            .map_or(1.0, |w| w.clamp(*range.start(), *range.end()));
-        let per_reference_layer = sample_ms_per_layer / layer_work;
-        // Merge into an existing entry, or create one only if the reporter is
-        // trusted enough to seed. `or_default` would create an empty entry for
-        // an untrusted reporter, which `merge_ranking_sample` would then treat
-        // as "occupied" on the next call and let it seed by the back door.
-        if self.metrics.peer_speed.contains_key(node_id) || weight >= SEED_THRESHOLD {
-            self.metrics
-                .peer_speed
-                .entry(node_id.clone())
-                .or_default()
-                .merge_ranking_sample(per_reference_layer, weight, SEED_THRESHOLD);
-        }
     }
 
     /// Returns "VRAM" if a GPU is available, "RAM" otherwise.

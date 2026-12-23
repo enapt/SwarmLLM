@@ -60,6 +60,8 @@ pub(crate) fn capability_as_kept(
     mut cap: crate::types::NodeCapability,
 ) -> crate::types::NodeCapability {
     cap.region = country_code(cap.region.as_deref());
+    // What it timed of OTHER computers describes its paths, not ours (#708).
+    cap.observed_latencies = Vec::new();
     // A list the other computer sized, held to what a reader keeps (#551).
     cap.keep_worker_ends_bounded();
     // And the parts it says it moved.

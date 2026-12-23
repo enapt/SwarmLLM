@@ -112,9 +112,9 @@ for reproduction details.
 
 Pipeline assignment uses shortest-path dynamic programming over observed
 per-layer latencies (EMA over recent forwards) rather than a greedy
-pick-the-closest-peer heuristic. Cross-gossip of top-32 observed
-latencies via `NodeCapability.observed_latencies` lets every node keep
-a current view of the network's compute profile. Since 0.3.230 a computer
+pick-the-closest-peer heuristic. Each computer times the others itself
+and also publishes the speed it runs at; what one computer timed of another
+is not passed on, because it holds the distance between those two. Since 0.3.230 a computer
 that would first have to load the model is also charged for the load: each
 node times its own model loads and advertises the rate
 (`NodeCapability.model_load_ms_per_gib`), so a warm computer can beat a

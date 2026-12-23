@@ -2691,7 +2691,7 @@ that is not its sender; `NodeCapabilityUpdate` is not relayed). Prior art: Verac
 consistent liar passes any check that rejects only what does not fit — so nothing here is judged by fit; Pharos keeps a
 local tier of measurements beside its global coordinates. Bounded at the door (`keep_rtt_minima_bounded`: finite,
 (0, 10 s], none about the sender, one per peer, 64 kept; `capability_fits` drops a capability listing over 256), and
-not news as it moves (`capability_news` holds it, like `observed_latencies`, but for the list first filling or
+not news as it moves (`capability_news` holds it, but for the list first filling or
 emptying — `round_trip_minima_are_news_only_when_the_list_first_fills_or_empties`). Read today only by `/api/admin/peers`
 (`rtt_minima`, each with `both_ends_ms`); the Region pass is its planned reader. Tests:
 `a_pair_reads_as_far_as_its_farther_end_says_and_only_where_both_spoke` (red with the smaller taken, and without

@@ -515,7 +515,6 @@ fn capability_news(
     now.uptime_seconds = sent.uptime_seconds;
     // A new stamp every round orders capabilities; it says nothing new (#402).
     now.issued_at_ms = sent.issued_at_ms;
-    now.observed_latencies = sent.observed_latencies.clone();
     // A round trip's window moves with every ping; the next round carries it
     // (#540). Its FIRST figures are news, though, and its last going: an
     // unchanged capability may wait 40 minutes to repeat, and a node's minima
@@ -1631,53 +1630,6 @@ impl HealthMonitor {
                 crate::model::auto_manage::vram::processor_tokens_per_sec_7b()
             });
 
-        // Top-N observed-latency snapshot, ordered by the trust we have in
-        // each *observed peer* (not the sender). Gives receivers a pre-warm
-        // Parallax DP signal so newly-joining nodes don't need to route
-        // requests through a peer to price it. Kept to 32 entries → ≈1.2 KB
-        // extra per broadcast, well under the 4 MB gossip cap.
-        const MAX_OBSERVED: usize = 32;
-        let observed_latencies = {
-            let mut entries: Vec<(crate::types::NodeId, f32, f32, f32)> = self
-                .shared_state
-                .metrics
-                .peer_speed
-                .iter()
-                // Gossip carries the ranking-scale per-layer figure of the
-                // model we last measured the peer on, with that model's
-                // weight so a receiver pricing another model can scale it
-                // (#250); a peer we have only ever prefilled through still
-                // has one.
-                .filter_map(|r| {
-                    r.value()
-                        .ranking_for_gossip()
-                        .map(|(ms, work)| (r.key().clone(), ms, work))
-                })
-                .map(|(peer_id, ms, work)| {
-                    let trust = self
-                        .shared_state
-                        .peer_registry
-                        .get(&peer_id)
-                        .map(|p| p.trust_score)
-                        .unwrap_or(0.5);
-                    (peer_id, ms, work, trust)
-                })
-                .collect();
-            // Higher trust first. Stable ordering (partial_cmp handles NaN by
-            // treating as Less — but trust_scores are clamped [0,1]).
-            entries.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
-            entries.truncate(MAX_OBSERVED);
-            entries
-                .into_iter()
-                .map(
-                    |(peer, ms_per_layer, layer_work, _)| crate::types::LatencyObservation {
-                        peer,
-                        ms_per_layer,
-                        layer_work: Some(layer_work),
-                    },
-                )
-                .collect::<Vec<_>>()
-        };
         let machine_room_beside_card_mb =
             crate::model::auto_manage::vram::node_machine_room_beside_card_mb(&self.shared_state);
 
@@ -1729,7 +1681,8 @@ impl HealthMonitor {
             version: env!("CARGO_PKG_VERSION").to_string(),
             region: self.shared_state.effective_region().await,
             est_tokens_per_sec_7b,
-            observed_latencies,
+            // Only first-hand figures price a computer (#708): none is passed on.
+            observed_latencies: Vec::new(),
             // Advertise willingness to relay inference for un-connectable peer
             // pairs (NETWORKING_PLAN Phase 1). `--anchor` implies it; any node
             // can opt in via `network.relay_forwarding`.
@@ -3678,11 +3631,7 @@ pub(crate) mod tests {
             region: Some("asia".into()),
             est_tokens_per_sec_7b: 56.0,
             os: Some("linux".into()),
-            observed_latencies: vec![crate::types::LatencyObservation {
-                peer: crate::types::NodeId([9u8; 32]),
-                ms_per_layer: 1.5,
-                layer_work: None,
-            }],
+            observed_latencies: Vec::new(),
             relay_capable: false,
             protocol_version: 1,
             features: 7,
@@ -3752,7 +3701,6 @@ pub(crate) mod tests {
         now.ram_room_stood_mb = Some(6_000 - 150);
         now.disk_available_mb -= 700;
         now.gpu.as_mut().unwrap().vram_available_mb -= 40;
-        now.observed_latencies[0].ms_per_layer = 1.7;
         now.coord.as_mut().unwrap().x += 1.5;
         now.coord.as_mut().unwrap().error = 0.28;
         now.relay_reservations.reverse();

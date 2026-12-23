@@ -17228,6 +17228,54 @@ mod tests {
 /// (gotcha #901), then tensor parallelism's two reduced results and the ring
 /// all-reduce's chunks (sweep 2026-10-24). `decode_all` stays only where the
 /// bytes are this node's OWN, listed below with their count.
+/// Uses of a capability's `observed_latencies` other than emptying it or
+/// counting it for the size cap, by line.
+fn second_hand_speed_uses(src: &str) -> Vec<usize> {
+    const FIELD: &str = "observed_latencies";
+    let code = production_code(src);
+    code.match_indices(FIELD)
+        .filter(|(at, _)| {
+            let line = &code[code[..*at].rfind('\n').map_or(0, |n| n + 1)..*at];
+            let after = code[at + FIELD.len()..].trim_start();
+            !line.trim_start().starts_with("//")
+                && ![": vec![]", ": Vec::new()", "= Vec::new()", ".len()"]
+                    .iter()
+                    .any(|fine| after.starts_with(fine))
+        })
+        .map(|(at, _)| code[..at].matches('\n').count() + 1)
+        .collect()
+}
+
+/// #708: what another computer timed of a third describes the path between
+/// THEM. Folded into this node's own figures and passed on from node to node,
+/// it stood a card timed at ~10 ms a layer at 289, long past its expiry. A
+/// computer's speed here is this node's own steps or the computer's own word.
+#[test]
+fn a_speed_another_computer_timed_prices_nothing_here() {
+    let root = repo_root();
+    let mut offenders = Vec::new();
+    for path in rust_sources_under("src") {
+        if module_file_is_test_only(&path) {
+            continue;
+        }
+        let src = std::fs::read_to_string(&path).expect("read source");
+        for line in second_hand_speed_uses(&src) {
+            let rel = path.strip_prefix(&root).unwrap_or(&path);
+            offenders.push(format!("{}:{line}", rel.display()));
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "`observed_latencies` is sent empty and read by nothing (#708, \
+         docs/invariants/scheduling.md): {offenders:#?}"
+    );
+    let planted =
+        "/// `observed_latencies` in words\nfn a(cap: &Cap) {\n    for o in &cap.observed_latencies {\n        merge(o);\n    }\n}\n\
+                   fn b() -> Cap {\n    Cap { observed_latencies, n: 1 }\n}\n\
+                   fn c(cap: &mut Cap) {\n    cap.observed_latencies = Vec::new();\n}\n";
+    assert_eq!(second_hand_speed_uses(planted), [3, 8]);
+}
+
 #[test]
 fn no_production_code_decompresses_without_a_cap_on_the_output() {
     // `ring_allreduce_network` unpacking the partial this node compressed itself.

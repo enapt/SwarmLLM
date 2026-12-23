@@ -9703,3 +9703,34 @@ From the rules file (moved 2026-11-29):
 - **A card node's machine memory is offered BESIDE its card**: read only through **`NodeCapability::processor_beside_card`** (`machine_room_beside_card_mb` + `processor_tokens_per_sec_7b`), added by `scheduler::layers_beside_card`, recorded as `NodeCandidate::card_layers` — for a warm peer the layers its card RUNS (`ResidentModelLayers::card_layers` ← **`WorkerHandle::layers_on_card`**; #3 (j11)), never every layer it holds, never more than its card (#361).
 - A range is priced PER DEVICE — **`NodeCandidate::layers_by_device`**: `card_layers` of the run at the card's speed (a held copy's placement for a run it serves without a load: `HeldRange::covers_without_a_load` — its LAST layers where the holder loads a far range processor-first, `NodeCandidate::processor_run_first`, #461 (4); a fresh run is counted from its start in either order, since a piece cannot know where its run ends and the run's total holds; A/B `SWARMLLM_SLICE_PLACEMENT=start`), the rest at `processor_tokens_per_sec`, never one blended speed — except a mixture-of-experts layer beside the card, which its loader keeps ON the card with its routed experts in memory: card prior × (1 − s) + processor's × s, s the routed experts' share of a token's reads (**`NodeCandidate::decode_ms_by_device`**, the one split by device; `GgufTensorMeta::active_expert_share`; #481 (1), Fiddler; A/B `SWARMLLM_MOE_BESIDE_PRICE=processor`).
 - **A chain that is ONE machine from layer 0 to the last is its whole-model vertex, never pieces** (`route_over`).
+
+## A computer's speed is this node's own steps or that computer's own word (2026-12-23, #708)
+
+**The rule.** `peer_speed::ModelSpeed` holds what THIS node timed (`record_peer_segment_latency`), and beside it what the
+computer said of itself (`HopTimings`, `OwnDecodeSpeed`, its stated speeds). What a third computer timed of it enters
+nothing and is passed on by no one: `NodeCapability::observed_latencies` is sent empty, emptied on arrival
+(`capability_as_kept`) and read nowhere.
+
+**What it replaced.** Each node gossiped its ms per layer of up to 32 others, and a receiver folded each figure into its
+own EMA at 0.3 x the sender's trust (`merge_ranking_sample`, since 2026-04). 2026-08-19 stopped such a figure from
+ranking a computer this node had never timed (a 4050 priced 13x over a processor 25x slower), and left two ways in:
+
+- **It moved figures this node HAD timed.** On 2026-12-23 the 3060 in Australia, timed at ~10 ms a layer of a 14B (17
+  steps), stood at 289 twenty-two minutes later after at most two more steps of its own. Watched with no request
+  running (`/api/admin/performance` every 3 s): 289.2 -> 286.1, the sample count 19 throughout.
+- **It put off the expiry.** Each merge reset `updated_at`, so `RANKING_STALE_AFTER` (10 min) never came: that figure was
+  still in use 22 minutes after the last step.
+
+And it echoed: a node gossiped the MERGED figure as its own, so an old number went round between nodes with nothing newly
+timed behind it.
+
+**What it priced.** A mixture-of-experts 30B's first long prompt over TH-AU: 55.8 s for a first word at 11.6. The far
+card's figure read 10.35 ms a layer after 7 steps that alone average 6.0; a gossiped seed of ~60 fits the excess
+(worked out, not logged). It had looked like the mixture-of-experts prompt ratio (#3 (g)); once this node had timed a
+prompt there, the next five were priced 1.07-1.51x of their first word.
+
+**Prior art.** CONFIDANT (Buchegger & Le Boudec, EPFL IC/2003/50): only first-hand observations are published; ratings
+built from others' reports are never disseminated. Petals' client pings the servers it routes over itself.
+
+**Guards.** `a_speed_another_computer_timed_prices_nothing_here`,
+`a_figure_stands_still_between_our_own_steps_and_expires_after_the_last`.

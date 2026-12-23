@@ -39,7 +39,7 @@ Plan with the bound cut to leave the drafter room (**`PipelineScheduler::candida
 
 ## A layer is priced as the model it belongs to (#250)
 
-**`NodeCandidate::prior_ms_per_layer`** is the one prior from a stated speed; a measured figure is kept per (peer, model) (`peer_speed::ModelSpeed`); a peer's own timing is a floor, never a discount.
+**`NodeCandidate::prior_ms_per_layer`** is the one stated-speed prior; a measured figure is OUR steps only (#708), per (peer, model) (`ModelSpeed`); a peer's own timing is a floor, never a discount.
 
 → `docs/invariants/scheduling.md` § "A layer is priced as the model it belongs to"
 

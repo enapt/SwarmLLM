@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #707**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #709**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -5951,7 +5951,10 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-23** (#701, #702, #696, #699, #704, #705, #706, #707)
+**Closed 2026-12-23** (#701, #702, #696, #699, #704, #705, #706, #707, #708)
+- #708 — Computers passed on how fast they found each other, and the reports overwrote what a node had measured itself: a
+  card timed at ~10 ms a layer was priced at 289, and the figure never expired — FIXED 2026-12-23: only a node's own
+  timing, or a computer's word about itself, prices it.
 - #707 — A long prompt was priced 5-30 times too high on a computer whose card holds part of the model, and on any split
   far away — FIXED 2026-12-23: priced as the card reads it, the round trip taken out. 14B over TH-AU right after a start:
   priced 2.1 s, first word 3.0 (was 90 for 4.0). Left: mixture-of-experts layers, #3 (g).

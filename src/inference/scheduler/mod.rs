@@ -742,9 +742,8 @@ pub(super) fn layer_work_from_bytes(active_bytes_per_layer: f64) -> f32 {
         .clamp(*LAYER_WORK_RANGE.start(), *LAYER_WORK_RANGE.end())
 }
 
-/// What a layer's weight is held to, whether computed here or gossiped by a
-/// peer (`SharedState::merge_peer_segment_latency`).
-pub(crate) const LAYER_WORK_RANGE: std::ops::RangeInclusive<f32> = 0.02..=50.0;
+/// What a layer's weight is held to.
+const LAYER_WORK_RANGE: std::ops::RangeInclusive<f32> = 0.02..=50.0;
 
 /// The most a peer's published decode figure is read as, in µs per layer: 60 s.
 /// A 405B at Q4 on a processor reading 5 GB/s spends ~0.4 s a layer, so nothing
