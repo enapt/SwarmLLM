@@ -47,9 +47,14 @@ and a model-independent speed lever every night that reaches processors and the 
 
 **0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** An open
 entry closes on a confirming read; a closed one (#644, #647, #652) is reopened only if the read contradicts it.
+- **Owed from v0.3.358** (published 12-23 02:44Z), most once Australia's 12 GB card runs it: #694 (its whole copy of the 14B on 43
+  of 48 card layers in EVERY session), #681/#683 (the 27B: 43 layers on the card, a round of ~300 ms down to ~230 estimated),
+  #669 (one popular model a day taken there), #672 (a real Gemma 4 split, every computer updated), #671 (a 70B still loaded two
+  minutes after a reply). From any computer: `examples/fleet_report.py` shows no part that went round (#682, #666, #687, #688,
+  #691, #697), and the owner of a `.FULLBACKUP` folder was told (#679).
 - From .356, read 12-21 and confirmed: #647/#652 ("this reply's checks crossed at 5 bits"), #639 (1)
-  (`resumed_from=1984` at a second conversation's opening), #644 (`resumed_from=2048`). Owed now that v0.3.357 is out
-  (published 12-22 02:19Z): #642's rounds to Australia while it serves parts (uploads yield), the 10 s QUIC lines on a
+  (`resumed_from=1984` at a second conversation's opening), #644 (`resumed_from=2048`). Owed from v0.3.357:
+  #642's rounds to Australia while it serves parts (uploads yield), the 10 s QUIC lines on a
   bad hour; #661/#662 (a restart's first-seconds DIAG lines in this node's log); #517 (D)/(E) on a real newcomer's log.
 - Older, still unread: #541 (a sibling beside a hand-off), #490, #453 (a widening gate arm), #557 (the Intel Mac
   `765dcbaf`, offline since 12-07).
@@ -65,10 +70,10 @@ entry closes on a confirming read; a closed one (#644, #647, #652) is reopened o
    model: stage 2's all-card chain once the US card is not held for heat.
 3. **#669** — two of the most-run models between (Gemma 4 26B, gpt-oss-20b) are refused or run at 2-3 tok/s while the
    largest card's disk keeps ~40 GB of models nobody asks for. Built 12-22: a card takes a run of one such model a day.
-   Read it on the fleet after the release.
+   In v0.3.358: read it on the fleet.
 4. **#637** — holdings fragment across far machines: premise read 12-21 (the 35B at 0.65 tok/s over four machines,
    AU's 47 GB unplanned); a card machine's processor now carries the layers no card holds beside its run (v0.3.357):
-   field read after the release. The cluster count stays open.
+   field read owed. The cluster count stays open.
 5. **#577** — the 70B's first plan leaves a slice loaded that every later plan needs: field check of (a), then (b).
 6. **#642** — far split rounds queued behind part uploads (v0.3.357: uploads yield to a reply): a quiet hour read
    clean on 12-22 (no round's link over 259 ms); a bad hour is left.
@@ -6150,8 +6155,7 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
   split's list replies decoded at 5.3-5.9 tok/s — CLOSED 2026-12-20, the day it was filed: 13.8-15.1 tok/s (2.6×),
   quotes 7-13% faster.
 - #644 — A split's first conversation after this node started resumed its second turn from 0: the PEER's released
-  worker skipped its save — CLOSED 2026-12-20, the day it was filed; fixed on main by `ab549cc4c` (not in a release
-  yet), reaching a peer when it runs the …
+  worker skipped its save — CLOSED 2026-12-20, the day it was filed; fixed by `ab549cc4c` (v0.3.356), reaching a peer when it runs the …
 - #643 — A split of a recurrent model (Qwen 3.5/3.8) read its whole prompt again on the second turn after any reply
   past a block — CLOSED 2026-12-20, the day it was filed.
 - #641 — A split that starts here sent its last layer to a far processor once a peer's range grew past where this
