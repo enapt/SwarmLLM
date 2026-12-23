@@ -957,6 +957,7 @@ pub use layer_forward::{decode_layer_forward, encode_layer_forward};
 pub(crate) use layer_result::MOST_BLOCK_ROW_BYTES;
 pub use layer_result::{decode_layer_result, encode_layer_result};
 pub use picture_rows::{decode_picture_rows, encode_picture_rows, TENSOR_TAG_PICTURE_ROWS};
+pub(crate) use picture_rows::{prompt_with_its_rows, take_the_rows_off_the_prompt};
 
 impl serde::Serialize for SwarmRequest {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {

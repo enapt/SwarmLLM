@@ -1221,16 +1221,17 @@ pub fn wire_rows(payload: &[u8]) -> Option<usize> {
     Some(u32::from_le_bytes(header) as usize)
 }
 
+/// Larger than any encoder's output for a few images (Gemma 3: 256 × 2560
+/// × 2 bytes = 1.3 MB an image), small enough that a peer cannot make a
+/// worker allocate without bound.
+pub(crate) const MAX_VISION_EMBEDDING_BYTES: usize = 50 * 1024 * 1024;
+
 /// Decode a vision payload into a `(rows, hidden)` f32 tensor on the processor.
 ///
 /// A payload that cannot be read is the request's failure, never an image
 /// quietly dropped: the old reader logged and went on without it, and the
 /// model then answered about a picture it never saw.
 pub fn decode_wire_embeddings(payload: &[u8]) -> Result<Tensor, SwarmError> {
-    /// Larger than any encoder's output for a few images (Gemma 3: 256 × 2560
-    /// × 2 bytes = 1.3 MB an image), small enough that a peer cannot make a
-    /// worker allocate without bound.
-    const MAX_VISION_EMBEDDING_BYTES: usize = 50 * 1024 * 1024;
     let bad = |why: String| SwarmError::Validation(format!("unreadable image data: {why}"));
     if payload.len() < 8 {
         return Err(bad(format!(

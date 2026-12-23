@@ -29,7 +29,7 @@ impl PipelineExecutor {
         }
     }
 
-    /// May an image prompt's first forward go to `node`: this node, or a peer
+    /// Does `node` read an image prompt as this node does: this node, or a peer
     /// advertising `features::IMAGES_AT_MARKERS` — one that tokenizes the
     /// prompt with its markers and puts each image's rows there, as this node
     /// counted it. An older peer prepends the rows and reads the markers as
@@ -45,6 +45,12 @@ impl PipelineExecutor {
             || self
                 .shared_state
                 .peer_advertises_feature(node, swarmllm_types::node::features::IMAGES_AT_MARKERS)
+    }
+
+    /// May `node` hold the first segment of a prompt with a picture: it must read
+    /// the rows where they travel (#740) and place them as this node counted them.
+    pub(super) fn may_hand_a_picture_to(&self, node: &crate::types::NodeId) -> bool {
+        self.shared_state.pictures_cross_to(node) && self.may_send_image_prompt_to(node)
     }
 
     /// The positions each picture's rows take in `prompt`, for a family whose

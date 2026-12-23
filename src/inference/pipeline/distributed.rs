@@ -1502,7 +1502,7 @@ impl PipelineExecutor {
                 // is barred from this request and the router plans again —
                 // `ServiceUnavailable` from a remote segment is its re-plan
                 // signal, penalty-exempt (an older build is no misconduct).
-                if vision_for_wire.is_some() && !self.may_send_image_prompt_to(&segment.node_id) {
+                if vision_for_wire.is_some() && !self.may_hand_a_picture_to(&segment.node_id) {
                     self.shared_state
                         .blacklist_holder_for_request(request_id, &segment.node_id);
                     return Err(SwarmError::ServiceUnavailable(format!(
@@ -1738,6 +1738,7 @@ impl PipelineExecutor {
                                     )
                                     .map(|activations| crate::types::LayerForward {
                                         activations,
+                                        vision_embeddings: None,
                                         ..forward.clone()
                                     });
                                     chunks = crate::network::pipeline_stream::chunk_layer_forward(
@@ -2981,14 +2982,15 @@ impl PipelineExecutor {
                 continue;
             }
 
-            // An image prompt's first forward goes only to a standby that
-            // places the image where the prompt marks it (`IMAGES_AT_MARKERS`).
+            // An image prompt's first forward goes only to a standby that is
+            // handed the image and places it where the prompt marks it.
             // A forward reaching into a picture whose rows attend both ways —
             // the prompt pass, or a replay from 0 — goes to a stand-in for ANY
             // segment only if it reads the spans (#115 (2b)).
-            if ((failed_idx == 0 && sequence_num == 0 && precomputed_vision.is_some())
-                || !replay_spans.is_empty())
-                && !self.may_send_image_prompt_to(&backup.node_id)
+            let brings_a_picture =
+                failed_idx == 0 && sequence_num == 0 && precomputed_vision.is_some();
+            if (brings_a_picture && !self.may_hand_a_picture_to(&backup.node_id))
+                || (!replay_spans.is_empty() && !self.may_send_image_prompt_to(&backup.node_id))
             {
                 tracing::warn!(
                     request_id = %request_id,

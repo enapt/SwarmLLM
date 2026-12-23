@@ -2939,6 +2939,15 @@ fn forward_lacks_its_conversation(sequence_num: u32, index_pos: u32, holds_state
     sequence_num > 0 && index_pos > 0 && !holds_state
 }
 
+/// Each picture's place in a prompt is an id no embedding table has a row for,
+/// which only a plain prompt pass replaces (`forward_multimodal`). A check of
+/// guesses or a tensor-parallel pass looks every id up, and on a card that is
+/// the error [`wire_token_ids`] keeps off, so one that brings pictures is
+/// refused before it is tokenized. No coordinator sends one; a peer can write one.
+fn pictures_need_a_plain_pass() -> SwarmError {
+    SwarmError::Validation("a check or a tensor-parallel pass cannot bring pictures".into())
+}
+
 /// A first segment's token ids, read off a decode or check forward's bytes (8
 /// bytes little-endian each) — the ONE reading, for the single and the fused
 /// batch forward. `rows` is the embedding table's (`SplitModel::embedding_rows`).
@@ -3597,6 +3606,9 @@ async fn handle_forward(
             // counted its positions the same way (`vision::encode_prompt_with_images`).
             let prompt = String::from_utf8_lossy(&activation_bytes);
             let carries_images = !vision_bytes.is_empty();
+            if carries_images && (fwd.spec_logits_requested || fwd.tp_meta.is_some()) {
+                return Err(pictures_need_a_plain_pass());
+            }
             let token_ids: Vec<i64> = match model.tokenizer() {
                 Some(tokenizer) if carries_images => {
                     crate::inference::vision::encode_prompt_with_images(tokenizer, &prompt)

@@ -1237,7 +1237,7 @@ pub(crate) async fn dispatch_network_messages(
                                     }
                                     // LayerForward: process locally using split inference engine,
                                     // then send back a LayerResult to the requesting node.
-                                    SwarmMessage::LayerForward(forward) => {
+                                    SwarmMessage::LayerForward(mut forward) => {
                                         if let Some(ref sender) = authenticated_sender {
                                             if !shared_state.peer_registry.contains_key(sender) {
                                                 tracing::warn!(sender = %sender, "LayerForward from unknown peer — dropping");
@@ -1247,11 +1247,24 @@ pub(crate) async fn dispatch_network_messages(
                                             tracing::warn!(msg_type = "LayerForward", "message without authenticated sender — dropping");
                                             continue;
                                         }
+                                        if let Err(e) =
+                                            crate::network::protocol::take_the_rows_off_the_prompt(&mut forward)
+                                        {
+                                            tracing::warn!(request_id = %forward.request_id, error = %e, "LayerForward unreadable — refusing");
+                                            tokio::spawn(layer_forward::refuse_forward(
+                                                shared_state.clone(),
+                                                network_tx.clone(),
+                                                layer_forward::RefusalAddress::of(&forward),
+                                                e.to_string(),
+                                            ));
+                                            continue;
+                                        }
                                         tracing::info!(
                                             request_id = %forward.request_id,
                                             seq = forward.sequence_num,
                                             layer_range = ?forward.layer_range,
                                             activation_bytes = forward.activations.len(),
+                                            picture_bytes = forward.vision_embeddings.as_ref().map(Vec::len),
                                             has_sender = forward.sender_peer_bytes.is_some(),
                                             "DIAG: dispatcher received LayerForward, spawning handler"
                                         );

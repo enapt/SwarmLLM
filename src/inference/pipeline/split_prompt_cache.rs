@@ -487,17 +487,18 @@ pub(super) fn is_cache_miss(err: &crate::error::SwarmError) -> bool {
 /// nothing pre-embedded. (One computer's keeps it in its worker, whose `Generate`
 /// carries no picture.)
 ///
-/// A prompt with PICTURES (`pictures`: does this computer run every segment?)
-/// comes through here on one computer too, and is kept there only (#736): a peer
-/// reads any input beside a hint as token ids, and a picture's prompt is text.
+/// A prompt with PICTURES comes through here on one computer too (#736). Its
+/// first segment reads text beside a hint, where any other reads token ids: one
+/// that does not know that is handed no picture at all
+/// (`PipelineExecutor::may_hand_a_picture_to`, the same release).
 pub(super) fn may_keep_the_prompt(
     sequence_num: u32,
-    pictures: Option<bool>,
+    pictures: bool,
     pre_embedded: bool,
     segments: usize,
     tensor_parallel: bool,
 ) -> bool {
-    sequence_num == 0 && !pre_embedded && !tensor_parallel && pictures.unwrap_or(segments >= 2)
+    sequence_num == 0 && !pre_embedded && !tensor_parallel && (pictures || segments >= 2)
 }
 
 /// A prompt whose pictures' rows are part of what is kept (#736).
@@ -760,9 +761,9 @@ impl super::PipelineExecutor {
     }
 
     /// The prompt's ids, when this pass should keep its prompt: a prompt pass
-    /// of a plain split — nothing pre-embedded, no tensor-parallel group, a
-    /// picture only on this computer alone ([`may_keep_the_prompt`]) — of two
-    /// or more segments, every one of them this node's or a
+    /// of a plain split, or one with a picture ([`may_keep_the_prompt`]) —
+    /// nothing pre-embedded, no tensor-parallel group — every segment of it
+    /// this node's or a
     /// peer advertising `features::SPLIT_PROMPT_CACHE`, a tokenizer here, and
     /// a prompt of at least [`MIN_BLOCKS`] blocks. `None` runs the pass as
     /// before. With them, where a first conversation's opening ends for a
@@ -776,11 +777,10 @@ impl super::PipelineExecutor {
     ) -> Option<PromptToKeep> {
         let segments = &self.assignment.segments;
         let me = self.shared_state.identity.node_id();
-        let all_here = || segments.iter().all(|s| s.node_id == *me);
         if !switched_on()
             || !may_keep_the_prompt(
                 sequence_num,
-                rows.map(|_| all_here()),
+                rows.is_some(),
                 pre_embedded,
                 segments.len(),
                 !self.assignment.tp_groups.is_empty(),
@@ -1099,23 +1099,21 @@ mod tests {
         }
     }
 
-    /// A prompt with a picture is kept where this computer runs all of it, on one
-    /// segment or several, and never beside another computer's; a later pass, a
+    /// A prompt with a picture is kept on one segment or several; a later pass, a
     /// pre-embedded or tensor-parallel one, or a text pass with nothing to split
     /// is not kept here.
     #[test]
-    fn a_prompt_with_a_picture_is_kept_only_where_all_of_it_runs_here() {
+    fn a_prompt_with_a_picture_is_kept_however_many_segments_read_it() {
         let may = may_keep_the_prompt;
-        assert!(may(0, None, false, 2, false), "a plain split's prompt pass");
-        assert!(!may(0, None, false, 1, false), "one segment");
+        assert!(
+            may(0, false, false, 2, false),
+            "a plain split's prompt pass"
+        );
+        assert!(!may(0, false, false, 1, false), "one segment");
         for segments in [1, 2] {
-            assert!(may(0, Some(true), false, segments, false), "a picture here");
-            assert!(
-                !may(0, Some(false), false, segments, false),
-                "a peer's part"
-            );
+            assert!(may(0, true, false, segments, false), "a picture");
         }
-        for pictures in [None, Some(true)] {
+        for pictures in [false, true] {
             assert!(!may(0, pictures, true, 2, false), "pre-embedded");
             assert!(!may(1, pictures, false, 2, false), "a later pass");
             assert!(!may(0, pictures, false, 2, true), "tensor-parallel");

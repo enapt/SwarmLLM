@@ -10531,7 +10531,7 @@ back without a frame. Found by the arithmetic of a security review of something 
 - The asker says in its request that it reads the rows as one payload (`takes_binary_rows`), and the reader answers
   `TENSOR_TAG_PICTURE_ROWS` in the frame every hidden state uses. An asker that does not say so is of an earlier release and is told "not
   read here" at once, the message every release reads: its rows could not arrive, and reading them took this computer's cores for nothing.
-- A reader of an earlier release is not asked (`ROWS_COME_BACK_SINCE` in `may_be_sent_a_picture`), and is no reader in reach either, so
+- A reader of an earlier release is not asked (`PICTURES_CROSS_SINCE` in `may_be_sent_a_picture`), and is no reader in reach either, so
   this computer fetches its own. By version and not by a feature bit, as `peer_runs_at_least` says: the question ends by itself.
 - The payload comes in the frame that may hold 256 MB, from any peer: nothing of it is copied unless this computer waits for that answer
   from that peer, and never more than 16 MB (`decode_picture_rows`'s `waited_for`). Rows are kept as written again here, so a payload
@@ -10541,3 +10541,25 @@ back without a frame. Found by the arithmetic of a security review of something 
   largest reader looks at.
 - Test `a_pictures_rows_cross_the_wire_whatever_the_model` writes the frame and reads it; two nodes: `n1224/two_pictures.sh` (memory).
   **A message with a new body is tested through the codec at its real size.**
+
+### A prompt's picture travels in the forward's payload (2026-12-24, FUTURE_WORK #740)
+
+**A model whose first part another computer holds was asked about a picture it was never shown.** `LayerForward::vision_embeddings` was
+documented as "attached to the first forward", set by the coordinator, checked against the receiver's feature bit — and written by
+neither binary encoder, while both decoders set `None`. Only a first segment on this computer ever read it, which is where every test and
+every check had it. So a computer that holds none of a model, a newcomer's usual case, sent the text with a bare `<__media__>` in it.
+
+- The rows go in FRONT of the prompt in the payload, behind a mark no text and no vocabulary's id begins with
+  (`protocol::prompt_with_its_rows`). Not in a trailer: a trailer is authenticated and readable, the payload is sealed, and a relay
+  carries both. Not a new field of the frame either: the seal's AAD is rebuilt by the receiver from the trailers it knows.
+- Packed in `pipeline_stream::rows_as_read_by`, which the sender gate and the frame-by-frame send both ask; taken off once, where the
+  dispatcher receives every forward (`take_the_rows_off_the_prompt`), before anything counts or reads the payload.
+- `PipelineExecutor::may_hand_a_picture_to` asks the release (`SharedState::pictures_cross_to`) of the first segment and of its stand-in;
+  an earlier one is barred from the request and the router plans again.
+- The rows are capped at what a segment reads (`vision::MAX_VISION_EMBEDDING_BYTES`) and split off without a copy, since this runs before
+  the sender's turn is asked; a payload that does not add up is ANSWERED (`refuse_forward`).
+- A check of guesses or a tensor-parallel pass that brings pictures is refused in the worker (`pictures_need_a_plain_pass`): a picture's
+  place is an id no embedding table has a row for, only `forward_multimodal` replaces it, and a card's gather does not check ids, which
+  ends the worker for every request on it (security review, before release).
+- Test `a_prompt_reaches_another_computer_with_its_pictures_rows`, whole and in frames. **A field of a wire type is on the wire when an
+  encoder writes it: search the encoder for its name before trusting the field's own comment.**

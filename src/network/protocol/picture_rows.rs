@@ -14,7 +14,8 @@
 //! [25..]    zstd of the rows as f16
 //! ```
 
-use crate::types::VisionEncodeResponse;
+use crate::error::SwarmError;
+use crate::types::{LayerForward, VisionEncodeResponse};
 
 /// First byte of the payload, beside `TENSOR_TAG_FORWARD` and `TENSOR_TAG_RESULT`.
 pub const TENSOR_TAG_PICTURE_ROWS: u8 = 0x03;
@@ -57,4 +58,55 @@ pub fn decode_picture_rows(
         embeddings: rows.to_vec(),
         busy: false,
     })
+}
+
+/// Opens a first segment's prompt that brings its pictures' rows with it. No
+/// text starts so (0xFF is in no UTF-8), and read as a token id it is past every
+/// vocabulary's.
+const PROMPT_WITH_ROWS: [u8; 4] = [0xFF, b'P', b'I', b'C'];
+
+/// `prompt` with its pictures' `rows` (`vision::wire_payload`) in front of it:
+/// `PROMPT_WITH_ROWS | rows' length (u32 LE) | rows | prompt`, what a forward
+/// carries to a first segment on another computer.
+///
+/// Neither encoder wrote [`LayerForward::vision_embeddings`], so a first segment
+/// anywhere but here was sent the prompt without its picture (#740). In the
+/// payload and not in a trailer, because only the payload is SEALED: a trailer is
+/// authenticated, and a relay could read a picture there.
+pub(crate) fn prompt_with_its_rows(prompt: &[u8], rows: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(8 + rows.len() + prompt.len());
+    payload.extend_from_slice(&PROMPT_WITH_ROWS);
+    payload.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+    payload.extend_from_slice(rows);
+    payload.extend_from_slice(prompt);
+    payload
+}
+
+/// Puts a received forward's rows back where the worker reads them, once, where
+/// every forward from a peer comes in. A forward without them is left as it is;
+/// one whose lengths do not add up, or whose rows are more than any segment
+/// reads, is refused. Nothing is copied but the prompt: this runs before the
+/// sender's turn is asked.
+pub(crate) fn take_the_rows_off_the_prompt(forward: &mut LayerForward) -> Result<(), SwarmError> {
+    let a_first_prompt_pass = forward.layer_range.0 == 0
+        && forward.sequence_num == 0
+        && forward.index_pos == 0
+        && !forward.pre_embedded;
+    if !a_first_prompt_pass || !forward.activations.starts_with(&PROMPT_WITH_ROWS) {
+        return Ok(());
+    }
+    // The four bytes that open it, then the rows' length.
+    let opening = PROMPT_WITH_ROWS.len() + 4;
+    let prompt_at = forward.activations[PROMPT_WITH_ROWS.len()..]
+        .first_chunk::<4>()
+        .map(|length| u32::from_le_bytes(*length) as usize)
+        .filter(|rows| *rows <= crate::inference::vision::MAX_VISION_EMBEDDING_BYTES)
+        .map(|rows| opening + rows)
+        .filter(|at| *at <= forward.activations.len())
+        .ok_or_else(|| SwarmError::Network("a picture's rows cut short, or too many".into()))?;
+    let mut rows = std::mem::take(&mut forward.activations);
+    forward.activations = rows.split_off(prompt_at);
+    rows.drain(..opening);
+    forward.vision_embeddings = Some(rows);
+    Ok(())
 }

@@ -800,6 +800,9 @@ pub(crate) fn encode_plaintext_forward_for(
 /// to send it as it is:
 /// - a prompt pass's hidden-state rows go ROTATED and narrowed to a peer that
 ///   reads them ([`rotated_rows_for`], `features::ROTATED_ROWS`, #647);
+/// - a prompt with pictures goes with their rows in its payload (#740), only
+///   ever to a computer that reads them there
+///   (`PipelineExecutor::may_hand_a_picture_to`);
 /// - the ask for a range loaded on its own (`LayerForward::fresh_slice`, the
 ///   `0x17` trailer, #574) is SET here, and only here, on the forward that
 ///   starts a pass of a segment this node's attempt asks that peer for
@@ -826,6 +829,7 @@ fn as_this_peer_reads_it(
     let rows =
         rows_as_read_by(forward, node.as_ref(), shared_state).map(|activations| LayerForward {
             activations,
+            vision_embeddings: None,
             ..forward.clone()
         });
     match &rows {
@@ -916,14 +920,19 @@ impl HiddenRows {
 /// a narrowed reply's checks, narrowed for a peer that reads them rotated
 /// ([`rotated_rows_for`]), or rows that arrived here rotated (a peer's answer
 /// this node hands on, a failover's replay) widened back to Q8_0 for a peer
-/// that does not. The ONE answer for [`as_this_peer_reads_it`] and for a
-/// persistent stream's send, which cuts the bytes into frames before the gate
-/// could read them whole.
+/// that does not. A first segment's prompt that has pictures goes with their rows
+/// in front of it (`protocol::prompt_with_its_rows`, #740). The ONE answer for
+/// [`as_this_peer_reads_it`] and for a persistent stream's send, which cuts the
+/// bytes into frames before the gate could read them whole; either then sends
+/// the forward with no `vision_embeddings` of its own.
 pub(crate) fn rows_as_read_by(
     forward: &LayerForward,
     peer: Option<&crate::types::NodeId>,
     shared_state: &SharedState,
 ) -> Option<Vec<u8>> {
+    if let Some(rows) = &forward.vision_embeddings {
+        return Some(protocol::prompt_with_its_rows(&forward.activations, rows));
+    }
     activations_as_read_by(
         &forward.activations,
         HiddenRows::of_a_forward(forward, shared_state),
@@ -1620,6 +1629,73 @@ mod tests {
         let stripped = stripped_unless_read(&forward, reads(true, false)).unwrap();
         assert!(!stripped.fresh_slice);
         assert!(stripped.sampling.unwrap().carries_extras());
+    }
+
+    /// **A prompt's pictures reach a first segment on another computer** (#740),
+    /// sealed or not, whole or in frames: neither encoder wrote them, and the
+    /// model was asked about a picture it was never shown.
+    #[test]
+    fn a_prompt_reaches_another_computer_with_its_pictures_rows() {
+        let (state, _, _) = SharedState::new(
+            {
+                let mut config = crate::config::Config::default();
+                config.network.enable_encryption = false;
+                config
+            },
+            crate::identity::Identity::generate(),
+            crate::storage::db::Database::open(tempfile::tempdir().unwrap().path()).unwrap(),
+            Arc::new(Mutex::new(crate::inference::executor::ModelExecutor::new())),
+            None,
+        );
+        let peer = crate::identity::Identity::generate();
+        let peer_id = crate::network::transport::node_id_to_peer_id(peer.node_id()).unwrap();
+        let prompt = b"What is in <__media__> this picture?".to_vec();
+        let rows = crate::inference::vision::wire_payload(256, 2560, &[7u8; 9000]);
+        let mut forward = base_layer_forward(prompt.clone());
+        forward.sequence_num = 0;
+        forward.vision_embeddings = Some(rows.clone());
+
+        let whole = encode_forward_for_wire(&forward, &peer_id, &state).unwrap();
+        let mut got = protocol::decode_layer_forward(&whole).unwrap();
+        protocol::take_the_rows_off_the_prompt(&mut got).unwrap();
+        assert_eq!(got.activations, prompt);
+        assert_eq!(got.vision_embeddings.as_ref(), Some(&rows));
+
+        let cut = LayerForward {
+            activations: rows_as_read_by(&forward, Some(peer.node_id()), &state).unwrap(),
+            vision_embeddings: None,
+            ..forward.clone()
+        };
+        let mut joined = got.clone();
+        joined.vision_embeddings = None;
+        joined.activations = chunk_layer_forward(&cut, 2048)
+            .iter()
+            .flat_map(|frame| {
+                let frame = encode_forward_for_wire(frame, &peer_id, &state).unwrap();
+                protocol::decode_layer_forward(&frame).unwrap().activations
+            })
+            .collect();
+        protocol::take_the_rows_off_the_prompt(&mut joined).unwrap();
+        assert_eq!(joined.activations, prompt);
+        assert_eq!(joined.vision_embeddings, Some(rows));
+
+        // A prompt without one, and a later pass whose bytes only look so.
+        forward.vision_embeddings = None;
+        let mut plain = forward.clone();
+        protocol::take_the_rows_off_the_prompt(&mut plain).unwrap();
+        assert_eq!(plain.activations, prompt);
+        assert!(plain.vision_embeddings.is_none());
+        let mut later = cut.clone();
+        later.sequence_num = 1;
+        protocol::take_the_rows_off_the_prompt(&mut later).unwrap();
+        assert_eq!(later.activations, cut.activations);
+        // A length past what came.
+        let mut short = cut.clone();
+        short.activations.truncate(100);
+        assert!(protocol::take_the_rows_off_the_prompt(&mut short).is_err());
+        let mut nothing_after = cut.clone();
+        nothing_after.activations.truncate(6);
+        assert!(protocol::take_the_rows_off_the_prompt(&mut nothing_after).is_err());
     }
 
     /// A peer that does not advertise `features::SPLIT_OPENING_SAVE` is sent a

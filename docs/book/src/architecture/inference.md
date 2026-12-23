@@ -230,7 +230,8 @@ The mmproj (vision encoder) is modeled as a sentinel shard (`index = u32::MAX`) 
 ```
 Image → JPEG compress → VisionEncodeRequest (remote) or encode locally
     → zstd+FP16 compressed embeddings
-    → attached to first LayerForward (vision_embeddings field)
+    → attached to first LayerForward (vision_embeddings field; in front of the
+      prompt in its sealed payload where another computer holds the first part)
     → text pipeline processes as normal
 ```
 

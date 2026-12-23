@@ -94,10 +94,12 @@ pub(crate) fn reads_pictures_by_name(name: &str) -> bool {
     family_has_a_reader(&name.to_ascii_lowercase(), None)
 }
 
-/// The first release whose readers' answers arrive: before it a picture's rows
-/// went as a JSON message no model's fit in, and whoever had asked waited two
-/// minutes for nothing (#738). Ends by itself, as `peer_runs_at_least` says.
-const ROWS_COME_BACK_SINCE: &str = "0.3.359";
+/// The first release between whose computers a picture's rows cross. Before it a
+/// reader's answer went as a JSON message no model's fit in, and whoever had
+/// asked waited two minutes for nothing (#738); and a prompt went to a first
+/// segment on another computer without them (#740). Ends by itself, as
+/// `peer_runs_at_least` says.
+const PICTURES_CROSS_SINCE: &str = "0.3.359";
 
 impl SharedState {
     /// What a picture sent to this model meets now.
@@ -175,7 +177,7 @@ impl SharedState {
     }
 
     /// May `holder` be shown a picture of a request held to `scope`? Of a release
-    /// whose answer arrives ([`ROWS_COME_BACK_SINCE`]), inside the scope, and trusted with what a user writes: a picture went to any
+    /// whose answer arrives ([`PICTURES_CROSS_SINCE`]), inside the scope, and trusted with what a user writes: a picture went to any
     /// computer that said it holds the reader, one after another, where the
     /// words beside it go only past `DELEGATE_MIN_TRUST` (pre-release review,
     /// 2026-12-24). The one answer for sending a picture, for "is a reader in
@@ -187,8 +189,13 @@ impl SharedState {
     ) -> bool {
         scope.is_none_or(|scope| scope.contains(holder))
             && crate::inference::scheduler::peer_may_see_the_prompt(self, holder)
-            && (holder == self.identity.node_id()
-                || self.peer_runs_at_least(holder, ROWS_COME_BACK_SINCE))
+            && self.pictures_cross_to(holder)
+    }
+
+    /// Does a picture's rows' way to `node`, and back, work
+    /// ([`PICTURES_CROSS_SINCE`])? Here it needs none.
+    pub(crate) fn pictures_cross_to(&self, node: &NodeId) -> bool {
+        node == self.identity.node_id() || self.peer_runs_at_least(node, PICTURES_CROSS_SINCE)
     }
 
     /// May this computer fetch a model's image reader because a picture was
@@ -276,7 +283,7 @@ pub(crate) mod tests {
             goodput_samples: 0,
         };
         state.peer_registry.insert(node.clone(), peer);
-        let release = ROWS_COME_BACK_SINCE.to_string();
+        let release = PICTURES_CROSS_SINCE.to_string();
         state.peers_own_versions.insert(node.clone(), release);
     }
 

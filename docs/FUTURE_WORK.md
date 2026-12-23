@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #740**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #741**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -1893,16 +1893,6 @@ the scores change under the locks, one commit after them, none for a
 score at the default (`docs/invariants/network.md` § "The network loop never waits for the disk").
 A request-response stall line now names its message (`swarm_event:RequestResponse:in:<kind>`), so
 the next one is attributable. Next: the running count on .268 (field and live node), read by kind.
-
-#### #736 — A conversation with a picture, split over several computers, reads its whole prompt again on every turn
-`P3` · speed · **PARTIAL** — 2026-12-24 · history: #115 (2a), #730
-
-**Now:** where this computer runs the whole model, a follow-up question resumes past the pictures (`split_prompt_cache::WithPictures`,
-`ids_naming_the_pictures`: the keys name a picture by a hash of its rows). A split with another computer still reads everything again.
-**Next:** the same for a split. Its first segment reads the input beside a `PromptCacheHint` as token ids
-(`model_worker::first_segment_input_is_text`), and a peer of a release before 0.3.359 does so for a picture's prompt too, so it needs a
-feature bit (one is left, bit 63) or the version cut-off two releases on. Then `may_keep_the_prompt` asks it of the first segment.
-**Keep:** a pass resumes only past the LAST picture, or a part of a picture would have to be sent; the reply after a picture is not kept.
 
 #### #737 — What the picture reviews left (2026-12-24)
 `P3` · security · **OPEN** — 2026-12-24 · history: #733
@@ -5990,7 +5980,7 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-23** (#701, #702, #696, #699, #704, #705, #706, #707, #708, #709, #710, #712, #713, #714, #715, #716, #717, #718, #719, #720, #721, #722, #723, #724, #725, #726, #727, #728, #729, #730, #731, #732, #733, #734, #735, #738, #739)
+**Closed 2026-12-23** (#701, #702, #696, #699, #704, #705, #706, #707, #708, #709, #710, #712, #713, #714, #715, #716, #717, #718, #719, #720, #721, #722, #723, #724, #725, #726, #727, #728, #729, #730, #731, #732, #733, #734, #735, #736, #738, #739, #740)
 - #718 — A small model called a tool for "Hi!" (Llama 3.2 3B: 0 of 8 plain messages answered) and its calls came back as text or with
   arguments the tool refuses — FIXED 2026-12-23: told when not to call (`llama_tools_in_the_system_turn`, `format_tool_prompt`),
   calls read as the model writes them and typed by the schema (`tool_parse::typed_by`).
@@ -5998,6 +5988,10 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
   for this computer unless its owner sets `rate_limit_rpm`, 600 for others, and `retry-after` is the real wait.
 - #720 — A reply never said how much of its prompt was already in memory, so an agent showed a cache that never worked —
   FIXED 2026-12-24: `router::PromptCounts` from the worker, a peer's last frame or a split's resumed pass, to all three APIs.
+- #740 — A model whose first part another computer holds was asked about a picture it was never shown: neither wire encoder wrote the
+  rows its forward carries — FIXED 2026-12-24: they travel in front of the prompt, sealed with it (`protocol::prompt_with_its_rows`).
+- #736 — A conversation with a picture read its whole prompt again on every turn — FIXED 2026-12-24: it resumes past the last picture, on
+  one computer or several (`split_prompt_cache::ids_naming_the_pictures`; the reply after a picture is not kept).
 - #739 — A computer that once lost standing never got a whole request again: its trust came ever nearer the bar (0.5) by 1% of what was
   left, and never reached it — FIXED 2026-12-24: `credit::trust::TRUST_BACK_AT_DEFAULT`, back in 2.5-4 h. Found on the Australian card,
   docked twice by a pressed Stop (#724).
