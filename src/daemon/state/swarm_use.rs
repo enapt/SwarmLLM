@@ -624,6 +624,17 @@ impl SharedState {
         }
     }
 
+    /// Does `node` run `release` or a later one, by the version it last stated
+    /// itself? `false` when it has stated none. For what an earlier release
+    /// does WRONG with a message it reads: a feature bit says what a peer
+    /// understands, and this question ends by itself, once every computer that
+    /// ran the earlier release is too far behind to be connected.
+    pub fn peer_runs_at_least(&self, node: &NodeId, release: &str) -> bool {
+        self.peers_own_versions
+            .get(node)
+            .is_some_and(|running| releases_behind(running.value(), release) == Some(0))
+    }
+
     /// Is `node` one this node bootstraps from — named by its `/p2p/` id in
     /// the live `network.bootstrap_peers`, which holds the built-in anchor
     /// unless the owner opted out? The id is the connection's authenticated
@@ -1161,6 +1172,23 @@ mod tests {
         );
         state.forget_peers_own_version(&peer);
         assert!(state.peers_own_versions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_peer_runs_a_release_only_on_its_own_word() {
+        let state = state();
+        let peer = NodeId([9u8; 32]);
+        assert!(!state.peer_runs_at_least(&peer, "0.3.359"), "it said none");
+        for (running, at_least) in [
+            ("0.3.358-alpha", false),
+            ("0.3.359-alpha", true),
+            ("0.4.0", true),
+        ] {
+            state
+                .peers_own_versions
+                .insert(peer.clone(), running.to_string());
+            assert_eq!(state.peer_runs_at_least(&peer, "0.3.359"), at_least);
+        }
     }
 
     #[test]

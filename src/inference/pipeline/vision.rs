@@ -143,7 +143,8 @@ impl PipelineExecutor {
             };
 
             let embeddings = tokio::task::block_in_place(|| vision_module.encode_images(&images))?;
-            let compressed = self.compress_vision_embeddings(&embeddings)?;
+            let (rows, hidden, zstd) = crate::inference::vision::rows_for_the_wire(&embeddings)?;
+            let compressed = crate::inference::vision::wire_payload(rows, hidden, &zstd);
 
             tracing::info!(
                 request_id = %self.request.id,
@@ -154,7 +155,12 @@ impl PipelineExecutor {
             return Ok(Some(compressed));
         }
 
-        // No local mmproj — try remote encoding
+        // No local mmproj — a computer connected here that holds one. A holder
+        // that has left would be waited on for the whole limit (#709).
+        let mmproj_holders: Vec<crate::types::NodeId> = mmproj_holders
+            .into_iter()
+            .filter(|h| self.shared_state.connected_node_ids.contains(h))
+            .collect();
         if mmproj_holders.is_empty() {
             return Err(SwarmError::VisionEncoderUnavailable(model_id.clone()));
         }
@@ -181,24 +187,6 @@ impl PipelineExecutor {
                 .refusal(model_id.0.clone(), vec![crate::types::MMPROJ_SHARD_INDEX]));
         }
 
-        // Pick the best remote node: prefer first-segment node, then any
-        let first_seg_node = self.assignment.segments.first().map(|s| &s.node_id);
-        let remote_node = if let Some(first) = first_seg_node {
-            if mmproj_holders.contains(first) {
-                first.clone()
-            } else {
-                mmproj_holders[0].clone()
-            }
-        } else {
-            mmproj_holders[0].clone()
-        };
-
-        tracing::info!(
-            request_id = %self.request.id,
-            remote_node = %remote_node,
-            "DIAG: precompute_vision_embeddings remote"
-        );
-
         // Remote vision encoding only supports single images — multi-image requires local mmproj
         if images.len() > 1 {
             return Err(SwarmError::Validation(
@@ -206,10 +194,36 @@ impl PipelineExecutor {
                     .into(),
             ));
         }
-
         // Compress image as JPEG for wire transfer
-        let first_image = &images[0];
-        let jpeg_bytes = self.compress_image_jpeg(first_image)?;
+        let jpeg_bytes = self.compress_image_jpeg(&images[0])?;
+
+        // The first segment's node first (its rows go there anyway), then every
+        // other holder: one that says it cannot is passed over at once.
+        let mut asked = mmproj_holders;
+        if let Some(first) = self.assignment.segments.first().map(|s| &s.node_id) {
+            asked.sort_by_key(|h| h != first);
+        }
+        for holder in &asked {
+            if let Some(payload) = self.encoded_by(holder, jpeg_bytes.clone()).await? {
+                return Ok(Some(payload));
+            }
+        }
+        Err(SwarmError::VisionEncoderUnavailable(model_id.clone()))
+    }
+
+    /// Have `remote_node` read this request's picture. `None` when it says it
+    /// cannot (an answer with no rows: `daemon::dispatch::vision::refuse`).
+    async fn encoded_by(
+        &self,
+        remote_node: &crate::types::NodeId,
+        jpeg_bytes: Vec<u8>,
+    ) -> Result<Option<Vec<u8>>, SwarmError> {
+        let model_id = &self.request.model_id;
+        tracing::info!(
+            request_id = %self.request.id,
+            remote_node = %remote_node,
+            "DIAG: precompute_vision_embeddings remote"
+        );
 
         // Register response channel with expected responder for auth verification.
         // Use entry().or_insert() to detect collision rather than silently
@@ -243,12 +257,12 @@ impl PipelineExecutor {
         let target_peer_bytes = self
             .shared_state
             .peer_id_map
-            .get(&remote_node)
+            .get(remote_node)
             .map(|r| r.value().clone())
             .or_else(|| {
                 self.shared_state
                     .peer_registry
-                    .get(&remote_node)
+                    .get(remote_node)
                     .and_then(|p| p.peer_id_bytes.clone())
             })
             .ok_or_else(|| {
@@ -306,7 +320,14 @@ impl PipelineExecutor {
                     compressed_bytes = resp.embeddings.len(),
                     "Received VisionEncodeResponse from remote node"
                 );
-                Ok(Some(resp.embeddings))
+                if resp.num_tokens == 0 {
+                    return Ok(None);
+                }
+                Ok(Some(crate::inference::vision::wire_payload(
+                    resp.num_tokens,
+                    resp.hidden_dim,
+                    &resp.embeddings,
+                )))
             }
             Ok(Err(_)) => {
                 self.shared_state
@@ -323,37 +344,6 @@ impl PipelineExecutor {
                 Err(SwarmError::InferenceTimeout(VISION_ENCODE_TIMEOUT_SECS))
             }
         }
-    }
-
-    /// Compress vision embeddings tensor to zstd-compressed FP16 bytes.
-    fn compress_vision_embeddings(
-        &self,
-        embeddings: &candle_core::Tensor,
-    ) -> Result<Vec<u8>, SwarmError> {
-        let dims = embeddings.dims();
-        let (num_tokens, hidden_dim) = if dims.len() == 2 {
-            (dims[0] as u32, dims[1] as u32)
-        } else {
-            (1u32, embeddings.elem_count() as u32)
-        };
-        let fp16 = embeddings
-            .to_dtype(candle_core::DType::F16)
-            .map_err(|e| SwarmError::Inference(format!("FP16 conversion: {e}")))?;
-        let data: Vec<half::f16> = fp16
-            .flatten_all()
-            .map_err(|e| SwarmError::Inference(format!("Flatten: {e}")))?
-            .to_vec1()
-            .map_err(|e| SwarmError::Inference(format!("to_vec1: {e}")))?;
-        let raw_bytes: Vec<u8> = data.iter().flat_map(|f| f.to_le_bytes()).collect();
-        let compressed = zstd::encode_all(std::io::Cursor::new(&raw_bytes), 3)
-            .map_err(|e| SwarmError::Inference(format!("zstd compress: {e}")))?;
-        // Prepend 8-byte header: num_tokens (u32 LE) + hidden_dim (u32 LE)
-        // so the worker can reconstruct the exact tensor shape without heuristics.
-        let mut result = Vec::with_capacity(8 + compressed.len());
-        result.extend_from_slice(&num_tokens.to_le_bytes());
-        result.extend_from_slice(&hidden_dim.to_le_bytes());
-        result.extend_from_slice(&compressed);
-        Ok(result)
     }
 
     /// Compress an ImageData to JPEG for wire transfer.

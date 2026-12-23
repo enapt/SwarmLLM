@@ -17,6 +17,13 @@ use crate::types::NodeId;
 /// an active session keeps it warm; this bounds staleness for an idle peer.
 pub const RELAY_ROUTE_TTL_SECS: u64 = 300;
 
+/// A model's writing speed ([`crate::daemon::SharedState::writing_speeds`]) is read off this
+/// many of its last replies, each at least this many tokens long.
+const SPEED_FROM_REPLIES: usize = 5;
+const SPEED_TOKENS_AT_LEAST: u32 = 24;
+/// Under this a reply was not seen being written: it arrived in one piece.
+const LEAST_MS_A_TOKEN: f64 = 2.0;
+
 /// Relay-side forward rate limit window.
 pub const RELAY_FORWARD_WINDOW_SECS: u64 = 10;
 
@@ -808,6 +815,14 @@ impl super::SharedState {
             .unwrap_or_default()
     }
 
+    /// How fast each model lately WROTE for this computer's requests, tokens a
+    /// second: the middle of its last [`SPEED_FROM_REPLIES`] replies long enough
+    /// to time, the wait for the first token left out. What a reader picks a
+    /// model by (#711); measured, so a model not asked since the start has none.
+    pub fn writing_speeds(&self) -> std::collections::HashMap<String, f64> {
+        writing_speeds_of(&self.recent_traces_snapshot())
+    }
+
     /// Per-peer serving performance, worst first.
     ///
     /// Joins the three places peer speed is already known — the health-ping
@@ -1161,6 +1176,31 @@ impl super::SharedState {
 /// Static label for an outcome. Keeps the Prometheus label set closed —
 /// `Outcome::Error` carries a variant name that is bounded, but the label
 /// itself collapses to "error" so the series count stays at routes × 4.
+/// [`crate::daemon::SharedState::writing_speeds`] over `traces`, oldest first.
+fn writing_speeds_of(
+    traces: &[crate::inference::trace::TraceSnapshot],
+) -> std::collections::HashMap<String, f64> {
+    let mut by_model = std::collections::HashMap::<String, Vec<f64>>::new();
+    for t in traces.iter().rev() {
+        let ms = t.tpot_ms.filter(|ms| *ms >= LEAST_MS_A_TOKEN);
+        let (Some(ms), true) = (ms, t.completion_tokens >= SPEED_TOKENS_AT_LEAST) else {
+            continue;
+        };
+        let timed = by_model.entry(t.model.clone()).or_default();
+        if timed.len() < SPEED_FROM_REPLIES {
+            timed.push(1000.0 / ms);
+        }
+    }
+    by_model
+        .into_iter()
+        .map(|(model, mut speeds)| {
+            speeds.sort_by(f64::total_cmp);
+            let middle = speeds[speeds.len() / 2];
+            (model, middle)
+        })
+        .collect()
+}
+
 fn outcome_label(outcome: &crate::inference::trace::Outcome) -> &'static str {
     use crate::inference::trace::Outcome as O;
     match outcome {
@@ -2092,5 +2132,33 @@ mod tests {
         // At least 20 ms over 4 tokens after the first, over 24 layers.
         let ms = priced().expect("a whole reply generated here prices the run");
         assert!(ms >= 5.0 / 24.0, "{ms}");
+    }
+
+    /// The picker's speed is the middle of a model's last five timed replies:
+    /// never a reply too short to time, one that arrived in one piece, or an
+    /// older one.
+    #[test]
+    fn a_models_writing_speed_is_the_middle_of_its_last_timed_replies() {
+        let reply = |model: &str, tokens: u32, ms_a_token: Option<f64>| {
+            let mut s =
+                crate::inference::trace::RequestTrace::new(uuid::Uuid::nil(), model, "chat")
+                    .snapshot();
+            (s.completion_tokens, s.tpot_ms) = (tokens, ms_a_token);
+            s
+        };
+        let speeds = super::writing_speeds_of(&[
+            reply("a", 200, Some(1000.0)), // the sixth from last
+            reply("a", 200, Some(100.0)),
+            reply("a", 200, Some(50.0)),
+            reply("a", 5, Some(400.0)),
+            reply("a", 200, Some(0.1)),
+            reply("a", 200, Some(20.0)),
+            reply("a", 200, None),
+            reply("a", 200, Some(40.0)),
+            reply("a", 200, Some(25.0)),
+            reply("b", 5, Some(40.0)),
+        ]);
+        assert_eq!(speeds.get("a"), Some(&25.0), "10, 20, 50, 25, 40");
+        assert_eq!(speeds.get("b"), None, "nothing long enough to time");
     }
 }

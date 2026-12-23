@@ -645,8 +645,6 @@ impl Drop for InboundForwardSlot {
 const MAX_NICKNAME_REGISTRY: usize = 10_000;
 /// Interval for sweeping stale zero-count entries from peer_forward_counts.
 const FORWARD_COUNTS_CLEANUP_SECS: u64 = 60;
-/// Zstd compression level for tensor wire payloads.
-pub(super) const ZSTD_COMPRESS_LEVEL: i32 = 3;
 /// Maximum age (ms) for regional gossip messages before they're considered stale.
 const GOSSIP_STALENESS_MS: u64 = 15 * 60 * 1000;
 /// Clock-skew tolerance for gossip timestamp checks. Per gotcha #44, the
@@ -1597,10 +1595,8 @@ pub(crate) async fn dispatch_network_messages(
                                             continue;
                                         }
                                         // Counted per peer like every other kind of peer work. A refusal
-                                        // here is still SILENT: `VisionEncodeResponse` has no error
-                                        // field and the requester reads any response as embeddings, so
-                                        // saying no needs an additive field gated at the sender
-                                        // (`docs/FUTURE_WORK.md` #123). The requester times out.
+                                        // is an answer with no rows (`vision::refuse`), so the requester
+                                        // asks another holder instead of waiting out its limit.
                                         let peer_sender = authenticated_sender.clone().expect("guarded by Some check above");
                                         let Some(peer_slot) =
                                             PeerWorkSlot::try_take(&peer_forward_counts, &peer_sender, per_peer_limit)
@@ -1610,6 +1606,7 @@ pub(crate) async fn dispatch_network_messages(
                                                 max = per_peer_limit,
                                                 "VisionEncodeRequest rejected — per-peer limit reached"
                                             );
+                                            vision::refuse(&network_tx, &req);
                                             continue;
                                         };
                                         if let Err(why) = admits_a_new_request(
@@ -1620,6 +1617,7 @@ pub(crate) async fn dispatch_network_messages(
                                         ) {
                                             drop(peer_slot);
                                             why.log_for("VisionEncodeRequest", &peer_sender, per_peer_limit);
+                                            vision::refuse(&network_tx, &req);
                                             continue;
                                         }
                                         let permit = match forward_semaphore.clone().try_acquire_owned() {
@@ -1627,6 +1625,7 @@ pub(crate) async fn dispatch_network_messages(
                                             Err(_) => {
                                                 drop(peer_slot);
                                                 tracing::warn!(sender = %peer_sender, "VisionEncodeRequest rejected — forward semaphore full");
+                                                vision::refuse(&network_tx, &req);
                                                 continue;
                                             }
                                         };

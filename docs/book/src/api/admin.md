@@ -162,6 +162,9 @@ PUT `{"enabled": true}` or `{"enabled": false}` stores a choice. Turning it on w
 ### PUT /api/admin/models/{id}/shards/{index}/lock
 Lock/unlock a shard to prevent auto-pruning.
 
+### GET /api/admin/models/cannot-run
+The models whose every part is in reach but which a request sent now would be refused for: `{"models": {"<id>": {"message", "type", "hint", "hint_key"}}}`, each with the error the request would get. A model can be complete in the swarm while no computers together have the memory to run it. The model picker marks these and lists them last.
+
 ### GET /api/admin/models/{id}/pipeline-plan
 A preview of how a request for this model would be routed now: the ordered segments and the candidate holders of each range. "No route right now" is an answer, not a failure — 200 with `routable: false` and a `reason` carrying the same `message` / `hint` a real request would get. Only a model id this node has never heard of is a 404.
 

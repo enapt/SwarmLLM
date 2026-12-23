@@ -337,6 +337,10 @@ pub fn build_router(state: AppState) -> Router {
             get(admin::model_metadata),
         )
         .route(
+            "/api/admin/models/cannot-run",
+            get(admin::models_that_cannot_run),
+        )
+        .route(
             "/api/admin/models/{id}/pipeline-plan",
             get(admin::pipeline_plan),
         )

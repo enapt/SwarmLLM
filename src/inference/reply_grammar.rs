@@ -125,6 +125,174 @@ pub fn settle_json_schema(schema: &Value, strict: bool) -> Result<Arc<ReplyGramm
     }
 }
 
+/// The most calls a reply that may make several is held to: enough for any
+/// request seen, and an end for a model that would go on listing them.
+const MOST_FORCED_CALLS: usize = 8;
+
+/// A reply that must call a tool, held to the call (#710): `tool_choice` names
+/// one, or asks for any of those offered. `definitions` are the ones the prompt
+/// describes (already cut to the choice); `most_calls` is the request's own
+/// bound (`tool_parse::calls_allowed`). `None` where no tool has a name.
+///
+/// One call allowed (a choice that NAMES a tool asks for one:
+/// `OfferedTools::held_call`): the reply is `{"name": …, "arguments": …}`;
+/// otherwise the same objects under
+/// `tool_calls` — both read by `tool_parse::parse_tool_calls`, and both open
+/// with the brace a stream holds back.
+///
+/// Prior art: vLLM holds a named choice to the tool's schema and `required` to
+/// an array of any of them (`minItems: 1`); llama.cpp makes its call grammar
+/// eager for a required call (lazy only for `auto`) — a lazy one waits for a
+/// marker the model may never write. Unheld, a Mistral 7B asked for one named
+/// tool invented another five times of five.
+///
+/// A tool whose own schema the engine will not take is held to an object of any
+/// shape: the call's name is what the caller dispatches by.
+pub fn settle_forced_call(
+    definitions: &[Value],
+    most_calls: Option<usize>,
+) -> Option<Arc<ReplyGrammar>> {
+    let tools: Vec<(&str, Option<&Value>)> = definitions
+        .iter()
+        .filter_map(|tool| {
+            let function = tool.get("function").unwrap_or(tool);
+            Some((function.get("name")?.as_str()?, function.get("parameters")))
+        })
+        .collect();
+    if tools.is_empty() {
+        return None;
+    }
+    // Every tool's definitions are written at the top, one of a name: a tool
+    // that means something else by a name an earlier one took (`Item` in two
+    // generated schemas), or refers to anywhere but its definitions (`#`, its
+    // own root), would be held to another shape than its own.
+    let mut definitions_of_all = std::collections::BTreeMap::<(&str, &str), &Value>::new();
+    let keeps_its_shape: Vec<bool> = tools
+        .iter()
+        .map(|(_, parameters)| {
+            let Some(p) = parameters.filter(|p| {
+                p.is_object()
+                    && malformed(p, "parameters").is_none()
+                    && refers_only_to_its_definitions(p)
+            }) else {
+                return false;
+            };
+            let theirs: Vec<((&str, &str), &Value)> = DEFINITIONS
+                .into_iter()
+                .filter_map(|defs| Some((defs, p.get(defs)?.as_object()?)))
+                .flat_map(|(defs, named)| named.iter().map(move |(n, d)| ((defs, n.as_str()), d)))
+                .collect();
+            let clash = |(name, theirs): &((&str, &str), &Value)| {
+                definitions_of_all
+                    .get(name)
+                    .is_some_and(|ours| ours != theirs)
+            };
+            if theirs.iter().any(clash) {
+                return false;
+            }
+            definitions_of_all.extend(theirs);
+            true
+        })
+        .collect();
+    let schema_with = |arguments: &dyn Fn(usize, Option<&Value>) -> Value| {
+        let mut calls: Vec<Value> = tools
+            .iter()
+            .enumerate()
+            .map(|(i, (name, parameters))| {
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "name": {"const": name},
+                        "arguments": arguments(i, *parameters),
+                    },
+                    "required": ["name", "arguments"],
+                    "additionalProperties": false,
+                })
+            })
+            .collect();
+        let call = if calls.len() == 1 {
+            calls.remove(0)
+        } else {
+            json!({ "anyOf": calls })
+        };
+        if most_calls == Some(1) {
+            return call;
+        }
+        json!({
+            "type": "object",
+            "properties": {"tool_calls": {
+                "type": "array",
+                "items": call,
+                "minItems": 1,
+                "maxItems": most_calls.unwrap_or(MOST_FORCED_CALLS).min(MOST_FORCED_CALLS),
+            }},
+            "required": ["tool_calls"],
+            "additionalProperties": false,
+        })
+    };
+    let any_object = || json!({"type": "object"});
+    let mut schema = schema_with(&|i, parameters| match parameters {
+        Some(p) if keeps_its_shape[i] => {
+            let mut p = p.clone();
+            // A call's arguments are an object, whatever the schema leaves out.
+            if let Some(members) = p.as_object_mut() {
+                members.entry("type").or_insert_with(|| json!("object"));
+                // Written at the top below, where a `#/$defs/…` looks.
+                for defs in DEFINITIONS {
+                    members.remove(defs);
+                }
+            }
+            p
+        }
+        _ => any_object(),
+    });
+    for ((defs, name), definition) in &definitions_of_all {
+        schema
+            .as_object_mut()?
+            .entry(*defs)
+            .or_insert_with(|| json!({}))
+            .as_object_mut()?
+            .insert(name.to_string(), (*definition).clone());
+    }
+    let settled = with_options(&schema, true);
+    let small_enough =
+        serde_json::to_vec(&settled).is_ok_and(|bytes| bytes.len() <= MOST_SCHEMA_BYTES);
+    let settled = if small_enough && compile_error(&settled).is_none() {
+        settled
+    } else {
+        let names_only = with_options(&schema_with(&|_, _| any_object()), true);
+        compile_error(&names_only).is_none().then_some(names_only)?
+    };
+    Some(Arc::new(ReplyGrammar {
+        schema: settled,
+        written: String::new(),
+    }))
+}
+
+/// Where a schema keeps the definitions its `$ref`s name.
+const DEFINITIONS: [&str; 2] = ["$defs", "definitions"];
+
+/// Does every `$ref` in `schema` name one of its own top-level definitions, so
+/// that the schema means the same with those written somewhere else?
+fn refers_only_to_its_definitions(schema: &Value) -> bool {
+    match schema {
+        Value::Object(members) => members
+            .iter()
+            .all(|(key, value)| match (key.as_str(), value) {
+                ("$ref", Value::String(to)) => DEFINITIONS.iter().any(|defs| {
+                    to.strip_prefix("#/")
+                        .and_then(|to| to.strip_prefix(defs)?.strip_prefix('/'))
+                        .is_some_and(|name| !name.contains('/'))
+                }),
+                // A schema with an address of its own: its `#` is itself.
+                ("$id", Value::String(_)) => false,
+                _ => refers_only_to_its_definitions(value),
+            }),
+        Value::Array(items) => items.iter().all(refers_only_to_its_definitions),
+        _ => true,
+    }
+}
+
 /// The most reply text a peer may say the reader already has, for a continued
 /// reply (`ReplyGrammar::written`): eight bytes for every token of a reply's
 /// default budget, twice a typical piece. The worker walks the grammar over
@@ -660,8 +828,9 @@ pub struct HeldReply {
     /// of the JSON its format asks for ([`HeldReply::new`]).
     matcher: Option<Matcher>,
     eos: Vec<u32>,
-    /// The reply's scratchpad budget, held where no grammar is — a reply held
-    /// to JSON opens no scratchpad to bound.
+    /// The reply's scratchpad budget. A reply held to JSON opens no scratchpad
+    /// of its own; one whose PROMPT opened it is held to its JSON once the
+    /// block has closed ([`Self::after_its_scratchpad`]).
     budget: Option<crate::inference::scratchpad_budget::ScratchpadBudget>,
 }
 
@@ -714,6 +883,30 @@ impl HeldReply {
         }
     }
 
+    /// The same reply, its JSON starting after the scratchpad its prompt
+    /// opened (Qwen3.5-4B's ends `<think>\n`): until the block closes the draws
+    /// are the budget's, which bounds the thinking so the JSON is reached, and
+    /// no end-of-reply token is taken. Held from its first token, such a reply
+    /// wrote its JSON INTO the scratchpad, where no reader looks for the answer.
+    ///
+    /// Prior art: vLLM starts a structured output after the reasoning parser's
+    /// end marker (`enable_in_reasoning` is false by default); llama.cpp puts
+    /// the reasoning block in front of the grammar's root.
+    pub fn after_its_scratchpad(
+        self,
+        budget: crate::inference::scratchpad_budget::ScratchpadBudget,
+    ) -> Self {
+        Self {
+            budget: Some(budget),
+            ..self
+        }
+    }
+
+    /// Is the reply still in the scratchpad its JSON comes after?
+    fn still_thinking(&self) -> bool {
+        self.budget.as_ref().is_some_and(|b| !b.is_past())
+    }
+
     /// Set every token that cannot come next to −∞: what continues the JSON,
     /// and the end-of-reply tokens once it is whole (only those, once nothing
     /// can follow). Entries past the vocabulary (a padded output head) are
@@ -723,9 +916,18 @@ impl HeldReply {
         if self.budget.as_ref().is_some_and(|b| b.mask(logits)) {
             return Ok(());
         }
+        let still_thinking = self.still_thinking();
         let Some(matcher) = self.matcher.as_mut() else {
             return Ok(());
         };
+        if still_thinking {
+            for &id in &self.eos {
+                if let Some(score) = logits.get_mut(id as usize) {
+                    *score = f32::NEG_INFINITY;
+                }
+            }
+            return Ok(());
+        }
         let allowed = matcher
             .compute_mask_or_eos()
             .map_err(|e| SwarmError::Inference(format!("the reply's JSON could not go on: {e}")))?;
@@ -750,8 +952,12 @@ impl HeldReply {
     /// reply — the mask allowed it only where the JSON is whole — so there is
     /// nothing to advance past.
     pub fn took(&mut self, token: u32) -> Result<(), SwarmError> {
+        let was_thinking = self.still_thinking();
         if let Some(budget) = self.budget.as_mut() {
             budget.took(token);
+        }
+        if was_thinking {
+            return Ok(());
         }
         let Some(matcher) = self.matcher.as_mut() else {
             return Ok(());
@@ -777,18 +983,30 @@ impl HeldReply {
             Some(budget) => &guesses[..budget.guesses_it_allows(guesses)],
             None => guesses,
         };
+        // Of guesses that run past the scratchpad's end, the JSON's are read
+        // through the grammar; those inside it are the budget's alone.
+        let thought = match self.budget.as_ref() {
+            Some(budget) if !budget.is_past() => {
+                budget.guesses_to_its_end(guesses).unwrap_or(guesses.len())
+            }
+            _ => 0,
+        };
         let Some(matcher) = self.matcher.as_mut() else {
             return guesses.len();
         };
+        let guesses = &guesses[thought..];
+        if guesses.is_empty() {
+            return thought;
+        }
         let Ok(env) = matcher.tok_env() else {
-            return 0;
+            return thought;
         };
         let vocab_size = env.tok_trie().vocab_size();
         let plain = guesses
             .iter()
             .take_while(|&&t| (t as usize) < vocab_size && !self.eos.contains(&t))
             .count();
-        matcher.validate_tokens(&guesses[..plain]).unwrap_or(0)
+        thought + matcher.validate_tokens(&guesses[..plain]).unwrap_or(0)
     }
 }
 
@@ -837,6 +1055,196 @@ mod tests {
             .map(|(id, n)| (id != start && id != end).then(|| n.as_bytes().to_vec()))
             .collect();
         (pieces, names, vec![end as u32])
+    }
+
+    fn tool(name: &str, parameters: Value) -> Value {
+        json!({"type": "function", "function": {"name": name, "parameters": parameters}})
+    }
+
+    /// A forced call is held to the tool it names and that tool's arguments:
+    /// the invented tool of #710's report cannot be written, nor an argument of
+    /// the wrong type.
+    #[test]
+    fn a_forced_call_can_only_be_the_tool_the_request_names() {
+        let weather = tool(
+            "get_weather",
+            json!({"type": "object", "properties": {"city": {"type": "string"}},
+                   "required": ["city"], "additionalProperties": false}),
+        );
+        let one = settle_forced_call(std::slice::from_ref(&weather), Some(1)).unwrap();
+        for (reply, held) in [
+            (
+                r#"{"name": "get_weather", "arguments": {"city": "Paris"}}"#,
+                true,
+            ),
+            (
+                r#"{"name": "weather_api", "arguments": {"city": "Paris"}}"#,
+                false,
+            ),
+            (
+                r#"{"name": "get_weather", "arguments": {"city": 3}}"#,
+                false,
+            ),
+            (r#"{"name": "get_weather", "arguments": {}}"#, false),
+        ] {
+            assert_eq!(reply_matches(&one, reply).is_ok(), held, "{reply}");
+        }
+
+        // `required` over two tools: one call or several, each to one of them.
+        let clock = tool("get_time", Value::Null);
+        let any = settle_forced_call(&[weather.clone(), clock.clone()], None).unwrap();
+        let both = r#"{"tool_calls": [{"name": "get_time", "arguments": {}}, {"name": "get_weather", "arguments": {"city": "Rome"}}]}"#;
+        assert!(reply_matches(&any, both).is_ok());
+        assert!(reply_matches(&any, r#"{"tool_calls": []}"#).is_err());
+        // One tool offered and several calls allowed: two cities, two calls.
+        let two = r#"{"tool_calls": [{"name": "get_weather", "arguments": {"city": "Paris"}}, {"name": "get_weather", "arguments": {"city": "Rome"}}]}"#;
+        let only = settle_forced_call(std::slice::from_ref(&weather), None).unwrap();
+        assert!(reply_matches(&only, two).is_ok());
+        // One call allowed: the bare object, to either.
+        let single = settle_forced_call(&[weather, clock], Some(1)).unwrap();
+        assert!(reply_matches(&single, r#"{"name": "get_time", "arguments": {}}"#).is_ok());
+        assert!(reply_matches(&single, both).is_err());
+    }
+
+    /// Two tools that mean different things by one definition's name, or one
+    /// that refers to its own root, are never held to each other's shape: the
+    /// one that cannot keep its own is held to an object of any.
+    #[test]
+    fn a_forced_call_is_never_held_to_another_tools_definition() {
+        let holding = |name: &str, item: Value| {
+            tool(
+                name,
+                json!({"type": "object", "properties": {"item": {"$ref": "#/$defs/Item"}},
+                       "required": ["item"], "additionalProperties": false,
+                       "$defs": {"Item": item}}),
+            )
+        };
+        let by_number = holding("by_number", json!({"type": "integer"}));
+        let by_name = holding("by_name", json!({"type": "string"}));
+        let tree = tool(
+            "tree",
+            json!({"type": "object", "properties": {"child": {"$ref": "#"}},
+                   "additionalProperties": false}),
+        );
+        let any = settle_forced_call(&[by_number, by_name, tree], Some(1)).unwrap();
+        for (reply, held) in [
+            (r#"{"name": "by_number", "arguments": {"item": 3}}"#, true),
+            (
+                r#"{"name": "by_number", "arguments": {"item": "x"}}"#,
+                false,
+            ),
+            (r#"{"name": "by_name", "arguments": {"item": "x"}}"#, true),
+            (
+                r#"{"name": "tree", "arguments": {"child": {"child": {}}}}"#,
+                true,
+            ),
+            (r#"{"name": "other", "arguments": {}}"#, false),
+        ] {
+            assert_eq!(reply_matches(&any, reply).is_ok(), held, "{reply}");
+        }
+    }
+
+    /// A reply whose prompt opened the scratchpad thinks first and is held to
+    /// its JSON from the closer on: held from the first token, the JSON was
+    /// written into the scratchpad and the answer was empty.
+    #[test]
+    fn a_reply_that_opens_thinking_is_held_after_it_closes() {
+        use crate::inference::scratchpad_budget::ScratchpadBudget;
+        let (pieces, names, eos) = vocab();
+        let vocab = GrammarVocab::from_pieces(&pieces, &names, &eos).unwrap();
+        let id = |name: &str| names.iter().position(|n| n == name).unwrap() as u32;
+        // The block's markers as this vocabulary spells them: a byte each.
+        let spell = |text: &str| -> Vec<u32> {
+            text.chars()
+                .filter(|c| *c != '\n')
+                .map(|c| id(&c.to_string()))
+                .collect()
+        };
+        let opened = crate::inference::PromptOpened::Inside(crate::inference::REASONING_BLOCKS[0]);
+        let held = |budget: u32| {
+            HeldReply::new(&vocab, &settle_json_object())
+                .unwrap()
+                .after_its_scratchpad(ScratchpadBudget::new(budget, opened, spell))
+        };
+        let allows = |reply: &mut HeldReply, token: u32| {
+            let mut logits = vec![0.0f32; names.len()];
+            reply.mask(&mut logits).unwrap();
+            logits[token as usize].is_finite()
+        };
+
+        let mut reply = held(100);
+        assert!(allows(&mut reply, id("r")), "thinking is not JSON");
+        assert!(!allows(&mut reply, eos[0]), "nor the end of the reply");
+        // A check's guesses: the closer and what the JSON allows after it.
+        let mut guesses = spell("ok</think>");
+        guesses.extend([id("{"), id("}"), id("r")]);
+        assert_eq!(reply.guesses_it_allows(&guesses), guesses.len() - 1);
+        for token in spell("ok</think>") {
+            reply.took(token).unwrap();
+        }
+        assert!(!allows(&mut reply, id("r")), "held once the block closed");
+        assert!(allows(&mut reply, id("{")));
+        for token in [id("{"), id("}")] {
+            reply.took(token).unwrap();
+        }
+        assert!(allows(&mut reply, eos[0]), "whole: it may end");
+
+        // The budget closes the block for a model that would think on.
+        let mut long = held(2);
+        for token in spell("ok") {
+            long.took(token).unwrap();
+        }
+        assert!(!allows(&mut long, id("r")), "the closing line is written");
+    }
+
+    /// Every shape a forced call is held to is one the reply reader takes for a
+    /// call — held to any other, the call would reach the caller as text.
+    #[test]
+    fn a_held_call_is_read_as_the_call_it_is() {
+        use crate::api::tool_parse::{parse_tool_calls, RequestTools};
+        let offered = [
+            tool("get_weather", Value::Null),
+            tool("get_time", Value::Null),
+        ];
+        let reader = RequestTools::from_definitions(Some(&offered), None, true);
+        for (reply, names) in [
+            (r#"{"name": "get_time", "arguments": {}}"#, vec!["get_time"]),
+            (
+                r#"{"tool_calls": [{"name": "get_weather", "arguments": {"city": "Rome"}}, {"name": "get_time", "arguments": {}}]}"#,
+                vec!["get_weather", "get_time"],
+            ),
+        ] {
+            let calls = parse_tool_calls(reply, &reader).unwrap().expect(reply);
+            let got: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(got, names, "{reply}");
+        }
+    }
+
+    /// A schema that names its own definitions still finds them, and one the
+    /// engine cannot take leaves the name held.
+    #[test]
+    fn a_forced_calls_arguments_keep_their_definitions_or_any_shape() {
+        let point = tool(
+            "go_to",
+            json!({"type": "object", "properties": {"at": {"$ref": "#/$defs/point"}},
+                   "required": ["at"], "$defs": {"point": {"type": "object",
+                   "properties": {"x": {"type": "integer"}}, "required": ["x"]}}}),
+        );
+        let held = settle_forced_call(&[point], Some(1)).unwrap();
+        assert!(
+            reply_matches(&held, r#"{"name": "go_to", "arguments": {"at": {"x": 1}}}"#).is_ok()
+        );
+        assert!(reply_matches(
+            &held,
+            r#"{"name": "go_to", "arguments": {"at": {"x": "1"}}}"#
+        )
+        .is_err());
+
+        let nonsense = tool("go_to", json!({"type": "nonsense"}));
+        let held = settle_forced_call(&[nonsense], Some(1)).unwrap();
+        assert!(reply_matches(&held, r#"{"name": "go_to", "arguments": {"x": 1}}"#).is_ok());
+        assert!(reply_matches(&held, r#"{"name": "elsewhere", "arguments": {}}"#).is_err());
+        assert!(settle_forced_call(&[json!({"type": "function"})], None).is_none());
     }
 
     /// A schema eight thousand properties wide overflowed a 2 MiB stack — a

@@ -460,13 +460,13 @@ impl ChatCompletionRequest {
     /// The definitions and the call bound together, for a path that builds the
     /// prompt and reads the reply apart.
     pub(super) fn offered_tools(&self) -> crate::api::tool_parse::OfferedTools {
+        // A choice that does not settle was refused at the door.
+        let choice = self.tool_choice_settled().unwrap_or_default();
         crate::api::tool_parse::OfferedTools {
             definitions: self.tool_definitions(),
             most_calls: self.most_tool_calls(),
-            // A choice that does not settle was refused at the door.
-            must_call: self
-                .tool_choice_settled()
-                .is_ok_and(|choice| choice.must_call()),
+            must_call: choice.must_call(),
+            names_one_tool: choice.names_one_tool(),
         }
     }
 
@@ -864,6 +864,16 @@ pub struct ModelInfo {
     /// never set one without the other.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_length: Option<usize>,
+    /// What the model takes and gives, as OpenRouter's and llama.cpp's lists
+    /// say it: `image` is there only while a picture sent to it is answered
+    /// (`PictureSupport::answers`, #709).
+    pub architecture: Modalities,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Modalities {
+    pub input_modalities: &'static [&'static str],
+    pub output_modalities: &'static [&'static str],
 }
 
 impl ModelInfo {
@@ -877,6 +887,7 @@ impl ModelInfo {
         created: i64,
         owned_by: String,
         effective_context: Option<usize>,
+        pictures: crate::daemon::state::pictures::PictureSupport,
     ) -> Self {
         Self {
             id,
@@ -885,6 +896,14 @@ impl ModelInfo {
             owned_by,
             max_model_len: effective_context,
             context_length: effective_context,
+            architecture: Modalities {
+                input_modalities: if pictures.answers() {
+                    &["text", "image"]
+                } else {
+                    &["text"]
+                },
+                output_modalities: &["text"],
+            },
         }
     }
 }

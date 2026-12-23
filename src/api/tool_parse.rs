@@ -291,6 +291,11 @@ impl ToolChoice {
         matches!(self, Self::Required | Self::Only { required: true, .. })
     }
 
+    /// Does the choice name the ONE tool to call?
+    pub fn names_one_tool(&self) -> bool {
+        matches!(self, Self::Only { names, required: true } if names.len() == 1)
+    }
+
     /// Whether the prompt describes the tool `name` — the one way a local
     /// model is held to the choice.
     pub fn offers(&self, name: &str) -> bool {
@@ -374,12 +379,35 @@ pub struct OfferedTools {
     pub most_calls: Option<usize>,
     /// The settled choice asks for a call ([`ToolChoice::must_call`]).
     pub must_call: bool,
+    /// … and names the one tool to call ([`ToolChoice::names_one_tool`]).
+    pub names_one_tool: bool,
 }
 
 impl OfferedTools {
     /// How the reply is read: [`RequestTools::from_definitions`] over all three.
     pub fn reader(&self) -> RequestTools {
         RequestTools::from_definitions(self.definitions.as_deref(), self.most_calls, self.must_call)
+    }
+
+    /// What a reply that must make a call is held to, wherever a worker runs
+    /// the model whole (#710); `None` where the choice leaves the call to the
+    /// model.
+    pub fn held_call(&self) -> Option<std::sync::Arc<crate::types::ReplyGrammar>> {
+        if !self.must_call {
+            return None;
+        }
+        // A choice naming a function asks for exactly one call of it (OpenAI's
+        // "forced function"); `required` with one tool offered may call it
+        // more than once ("the weather in Paris and in London").
+        let most_calls = if self.names_one_tool {
+            Some(1)
+        } else {
+            self.most_calls
+        };
+        crate::inference::reply_grammar::settle_forced_call(
+            self.definitions.as_deref()?,
+            most_calls,
+        )
     }
 }
 
@@ -484,11 +512,10 @@ impl RequestTools {
                         .collect::<Vec<_>>()
                         .join(", ")
                 };
-                Err(crate::error::SwarmError::Inference(format!(
+                Err(crate::error::SwarmError::ToolChoiceNotFollowed(format!(
                     "the model called {}, but this request's tool_choice allows a call to {} \
-                     only. A model on this server is asked for the call in its prompt, not \
-                     held to it, and a call outside the choice is refused rather than handed \
-                     back as one; retry, or say in the prompt which tool to use",
+                     only. The reply was not held to the call: that needs the whole model on \
+                     one computer",
                     quoted(&outside),
                     quoted(&allowed)
                 )))
@@ -3905,7 +3932,10 @@ mod tool_choice_tests {
         assert!(forced.must_call());
         for (reply, called) in [(weather, "`get_weather`"), (invented, "`weather_api`")] {
             let err = parse_tool_calls(reply, &reader(&forced)).expect_err(reply);
-            assert!(matches!(err, crate::error::SwarmError::Inference(_)));
+            assert!(matches!(
+                err,
+                crate::error::SwarmError::ToolChoiceNotFollowed(_)
+            ));
             let said = err.to_string();
             assert!(
                 said.contains(called) && said.contains("`calculator`"),

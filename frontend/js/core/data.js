@@ -195,6 +195,20 @@
     });
   }
 
+  // The models a request sent now would be refused for ({id: error object}),
+  // kept a minute: the daemon plans every model to answer.
+  var _cannotRun = { at: 0, models: {} };
+  function loadCannotRun() {
+    if (Date.now() - _cannotRun.at < 60000) return Promise.resolve(_cannotRun.models);
+    return dedupe('cannotRun', async function() {
+      try {
+        var r = await authFetch('/api/admin/models/cannot-run');
+        if (r.ok) _cannotRun = { at: Date.now(), models: (await r.json()).models || {} };
+      } catch (e) {}
+      return _cannotRun.models;
+    });
+  }
+
   // In-flight dedup only (no long-lived cache): three components can request
   // this concurrently on page load — the header strip, the dashboard panel,
   // and settings — but we want a single `claude --version` subprocess call.
@@ -216,6 +230,7 @@
     loadPeers: loadPeers,
     loadProviders: loadProviders,
     loadPipelinePlan: loadPipelinePlan,
+    loadCannotRun: loadCannotRun,
     loadClaudeSubStatus: loadClaudeSubStatus,
     invalidateDedup: invalidateDedup,
     loadReachedDaemon: loadReachedDaemon,

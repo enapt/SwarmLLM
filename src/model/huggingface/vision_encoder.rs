@@ -148,7 +148,7 @@ static NOTHING_TO_FETCH: std::sync::LazyLock<
 const ASK_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
 const MOST_REMEMBERED: usize = 1024;
 
-fn asked_recently(model_id: &crate::types::ModelId) -> bool {
+pub(crate) fn asked_recently(model_id: &crate::types::ModelId) -> bool {
     let map = NOTHING_TO_FETCH.lock().unwrap_or_else(|e| e.into_inner());
     map.get(model_id)
         .is_some_and(|at| at.elapsed() < ASK_AGAIN_AFTER)
@@ -178,9 +178,15 @@ fn reason_not_to_fetch(
     sentinel: &crate::types::ShardId,
     model_dir: &std::path::Path,
 ) -> Option<&'static str> {
+    // … and one a picture may be sent to: in private mode a holder outside the
+    // pool reads nothing for this computer (`SharedState::a_reader_in_reach`).
+    let scope = crate::pool::scope::scope_of_a_picture(state, &sentinel.model_id);
     let held = state
         .model_registry
-        .part_has_a_holder_where(sentinel, |holder| state.holder_standing(holder).is_some());
+        .part_has_a_holder_where(sentinel, |holder| {
+            state.holder_standing(holder).is_some()
+                && scope.as_ref().is_none_or(|scope| scope.contains(holder))
+        });
     if held {
         Some("a computer connected here holds it")
     } else if model_dir

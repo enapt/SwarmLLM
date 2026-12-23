@@ -573,8 +573,9 @@ pub async fn list_models(State(state): State<AppState>) -> Json<Vec<serde_json::
         })
     };
 
+    let writing_speeds = state.shared_state.writing_speeds();
     // Helper: compute disk-level metadata (manifest, header, probed, mmproj) for a model.
-    let disk_metadata = |model_id: &str, model_display_name: &str| -> serde_json::Value {
+    let disk_metadata = |model_id: &str| -> serde_json::Value {
         let DiskFacts {
             has_manifest,
             has_header,
@@ -592,16 +593,14 @@ pub async fn list_models(State(state): State<AppState>) -> Json<Vec<serde_json::
                 .models
                 .hf_probe_cache
                 .contains_key(&mid_check);
-        let mid_mmproj = crate::types::ModelId(model_display_name.to_string());
-        let holders = state
-            .shared_state
-            .model_registry
-            .mmproj_holders(&mid_mmproj);
+        let holders = state.shared_state.model_registry.mmproj_holders(&mid_check);
         let local_has = holders.contains(&local_node_id);
         serde_json::json!({
             "has_manifest": has_manifest,
             "has_header": has_header,
             "probed": probed,
+            "pictures": state.shared_state.picture_support(&mid_check),
+            "wrote_tok_per_sec": writing_speeds.get(model_id),
             "mmproj": {
                 "available": state.shared_state.any_holder_reachable(&holders),
                 "local": local_has,
@@ -712,7 +711,7 @@ pub async fn list_models(State(state): State<AppState>) -> Json<Vec<serde_json::
                 shard_detail,
             );
             // Merge disk metadata (manifest, header, probed, mmproj)
-            let dm = disk_metadata(&model_id, &info.name);
+            let dm = disk_metadata(&model_id);
             if let (Some(entry_obj), Some(dm_obj)) = (entry.as_object_mut(), dm.as_object()) {
                 for (k, v) in dm_obj {
                     entry_obj.insert(k.clone(), v.clone());
@@ -847,7 +846,7 @@ pub async fn list_models(State(state): State<AppState>) -> Json<Vec<serde_json::
             shard_detail,
         );
         // Merge disk metadata + registry-specific fields
-        let dm = disk_metadata(&m.id.0, &m.name);
+        let dm = disk_metadata(&m.id.0);
         if let Some(obj) = entry.as_object_mut() {
             if let Some(dm_obj) = dm.as_object() {
                 for (k, v) in dm_obj {
@@ -1513,6 +1512,66 @@ fn no_route_is_the_answer(err: &crate::error::SwarmError) -> bool {
     }
 }
 
+/// The route a request for `model_id` would take now, or why it has none —
+/// `Preview`, not `Route`: the plan is identical either way, and its routing
+/// lines, asked once per model card and per picker, came to 61% of an idle
+/// node's log (`scheduler::Purpose`). A preview of a request that carries no
+/// instruction of its own.
+fn preview_route(
+    shared: &std::sync::Arc<crate::daemon::SharedState>,
+    model_id: &crate::types::ModelId,
+) -> Result<crate::types::PipelineAssignment, crate::error::SwarmError> {
+    crate::inference::scheduler::PipelineScheduler::new(shared.clone()).assemble_pipeline_for(
+        model_id,
+        shared.identity.node_id(),
+        uuid::Uuid::new_v4(),
+        crate::inference::scheduler::Purpose::Preview,
+        None,
+        crate::types::KeepAsked::Unasked,
+    )
+}
+
+/// GET /api/admin/models/cannot-run — the models whose every part is in reach
+/// but which a request sent now would be refused for, each with the error it
+/// would get (`{models: {id: {message, type, hint, hint_key}}}`). For the model
+/// picker (#711), which listed a 397B like any other model: every part of it
+/// was in reach, on one computer with room for one of its layers.
+///
+/// Every model is planned to answer it (69 in 0.3 s on a laptop), so it is
+/// asked when a picker opens, never on a timer. Empty while this computer may
+/// not use the swarm yet: a newcomer's request is held until its first parts
+/// land (`distributed_exec::hold_for_own_parts`), and every model would read
+/// as refused.
+///
+/// Prior art: LM Studio marks a model "likely too large for this machine" in
+/// its list and still lets it be picked; here the machine is the swarm.
+pub async fn models_that_cannot_run(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let shared = state.shared_state.clone();
+    // Off the runtime: a plan can read a model's header from disk.
+    let models = tokio::task::spawn_blocking(move || {
+        let mut refused = serde_json::Map::new();
+        if !shared.swarm_use_here().is_allowed() {
+            return refused;
+        }
+        for model in shared.model_registry.models() {
+            if !shared.model_registry.model_is_servable(&model.id) {
+                continue;
+            }
+            if let Err(e) = preview_route(&shared, &model.id) {
+                if no_route_is_the_answer(&e) {
+                    refused.insert(model.id.0, crate::error::error_body(&e)["error"].take());
+                }
+            }
+        }
+        refused
+    })
+    .await
+    .map_err(|e| ApiError(crate::error::SwarmError::Internal(e.to_string())))?;
+    Ok(Json(serde_json::json!({ "models": models })))
+}
+
 /// GET /api/admin/models/:id/pipeline-plan — Return the pipeline the scheduler
 /// would currently assemble for this model. Read-only: no execution, no side
 /// effects. Used by the frontend to render the inference path on the shard
@@ -1532,21 +1591,7 @@ pub async fn pipeline_plan(
     validate_model_id(&model_id)?;
     let mid = crate::types::ModelId(model_id.clone());
     let local_node_id = state.shared_state.identity.node_id().clone();
-    let scheduler = crate::inference::scheduler::PipelineScheduler::new(state.shared_state.clone());
-    // `Preview`, not `Route`: this answers "what would happen", and the
-    // dashboard asks it once per visible model card whenever any peer's shard
-    // total changes. At `Route` those ~6 routing lines per card came to 61% of
-    // an idle node's log, describing routes nobody requested — see
-    // `scheduler::Purpose`. The plan itself is identical either way.
-    let assignment = match scheduler.assemble_pipeline_for(
-        &mid,
-        &local_node_id,
-        uuid::Uuid::new_v4(),
-        crate::inference::scheduler::Purpose::Preview,
-        None,
-        // A preview of a request that carries no instruction of its own.
-        crate::types::KeepAsked::Unasked,
-    ) {
+    let assignment = match preview_route(&state.shared_state, &mid) {
         Ok(a) => a,
         Err(e) if no_route_is_the_answer(&e) => {
             // Not a failure, so not logged as one — but still worth a line,

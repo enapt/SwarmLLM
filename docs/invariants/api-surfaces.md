@@ -1085,9 +1085,25 @@ stream's failure frame in place of the calls, no natural finish after it (`tool_
 both stream flushes). Under `auto`: the text the model wrote, because a bare object carrying a `"name"` is
 as likely an answer as a call, and only a call to an offered tool is the request's. A reply with NO call
 under a forced choice is still answered as written (no `tool_calls`, so the client can see it): holding the
-call itself needs the call grammar, open with #336. Tests `a_call_outside_the_tool_choice_is_never_handed_back`,
+call itself needs the call grammar, open with #336 — held since 2026-12-23 (next paragraph). Tests `a_call_outside_the_tool_choice_is_never_handed_back`,
 `a_streamed_call_outside_the_tool_choice_is_a_failure_frame`,
 `a_call_outside_the_tool_choice_is_refused_not_a_tool_use_block`.
+
+**A call the request requires is held to the call (2026-12-23, #710).** On v0.3.358 a Mistral 7B asked for one named
+tool invented another five times of five: refused since #595 R1, but as a 500 with "try again", which at temperature 0
+fails the same way every time. **`reply_grammar::settle_forced_call`** now writes the schema of the call itself — the
+tool's name as a constant, its `parameters` as the arguments — and it rides `reply_grammar`'s road (#336): held at every
+draw where a worker runs the model whole, here or on a peer with `features::HELD_DRAW`. Set through
+`OfferedTools::held_call` in the two places a surface builds its sampling (the chat door, after a caller's own
+`response_format`, which wins; Anthropic's `to_sampling_params`). One call allowed, or a choice NAMING a tool (OpenAI's
+forced function is exactly one call; `OfferedTools::names_one_tool`): `{"name", "arguments"}`;
+otherwise the same objects under `tool_calls`, one to eight. Both shapes open with `{`, which a stream holds back, and
+both are read by `parse_tool_calls` (test `a_held_call_is_read_as_the_call_it_is`). A tool's `$defs` move to the top of
+the schema, where its `$ref`s look; a tool that means something else by a name another tool's took, that refers to
+anywhere but its definitions (`#`), or whose schema the engine will not take has its arguments held to an object of any
+shape, its name still held (test `a_forced_call_is_never_held_to_another_tools_definition`). Prior art: vLLM (a named choice held to the tool's schema, `required` to an array of any of them),
+llama.cpp (the call grammar is eager for a required call; a lazy one waits for a marker the model may never write). A
+split still only asks: its wrong call is `ToolChoiceNotFollowed`, a 422 no client library retries by itself.
 
 ## A tool-carrying reply streams the part that cannot be a tool call
 
@@ -2791,6 +2807,21 @@ where a worker runs the model whole: here, or on a peer handed the request whole
 is not told it, so its scratchpad runs to `max_tokens` and is withheld (FUTURE_WORK #587). Tests `scratchpad_budget::tests::*` (through the real draw:
 `the_worker_draw_writes_the_message_where_the_budget_is_spent`, red with the mask off),
 `a_thinking_budget_reaches_the_sampling`, `a_generate_request_carries_its_reply_grammar_to_the_worker`.
+
+**A reply whose prompt opened the scratchpad is held to its JSON after it closes (2026-12-23).** Qwen3.5-4B's prompt ends
+`<think>\n`, so a grammar held from the first token made the model write its JSON INTO the scratchpad, where every reader
+looks for thinking. `model_worker::held_reply_for` now hands such a reply (`PromptOpened::Inside`) both holds:
+`HeldReply::after_its_scratchpad` follows the block with the `ScratchpadBudget` of #587 and starts the grammar at the first
+token after its closer. Until then the draw is free, except that no end-of-reply token is taken; the thinking may use half
+of the reply's tokens (or the caller's own `budget_tokens`), so the JSON is always reached. A check's guesses that cross
+the closer are read by both (`guesses_to_its_end`). A model that would open the block itself (Qwen 3) is held from its first
+token as before, so it answers at once. Prior art: vLLM starts a structured output after the reasoning parser's end marker
+(`enable_in_reasoning` false); llama.cpp writes the block into the grammar's root. Test
+`a_reply_that_opens_thinking_is_held_after_it_closes`. ⚠ The half is of the budget GRANTED: both generate paths build the
+hold after `resolve_max_new_tokens`, or a request naming no `max_tokens` could think for 16,384 tokens in an 8K window
+(review, before release). ⚠ A peer before v0.3.359 holds the THINKING to the JSON, so a hand-off of such a prompt sends it
+no grammar and only asks (`remote_generate::HOLDS_JSON_AFTER_THINKING`, by the peer's own stated release,
+`SharedState::peer_runs_at_least`: nothing it cannot read, only something it does wrong, and moot in two releases).
 
 **A peer handed a request whole holds its draw too (2026-12-13, #587).** `RemoteGenerateRequest` carries
 `reply_grammar` and `scratchpad_budget` beside the sampling (`#[serde(default)]`, skipped when absent). It carries them

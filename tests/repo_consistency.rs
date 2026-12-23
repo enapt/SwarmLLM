@@ -9643,7 +9643,11 @@ const KEEP_UNASKED_IS_THE_ANSWER: &[(&str, &str)] = &[
     // `/v1/models`' context figure, described to every caller alike (2026-12-12).
     ("src/api/openai/mod.rs", "context_reachable_holders_serve"),
     ("src/api/admin_models/listing.rs", "list_models"),
-    ("src/api/admin_models/listing.rs", "pipeline_plan"),
+    ("src/api/admin_models/listing.rs", "preview_route"),
+    // Whether a computer that reads pictures is in reach at all, asked for the
+    // model list and before a reader is fetched; the request that sends one is
+    // held to its own instruction (`request_scope`, 2026-12-23).
+    ("src/pool/scope.rs", "scope_of_a_picture"),
     // `/v1/models`' and MCP's `owned_by`: is a model answered here, for every
     // caller alike — the list's `runs_here` asked the same way (2026-12-18).
     ("src/api/mod.rs", "model_source_for"),

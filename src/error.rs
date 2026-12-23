@@ -93,8 +93,25 @@ pub enum SwarmError {
     InferenceTimeout(u64),
     #[error("No model loaded")]
     NoModelLoaded,
-    #[error("No vision encoder (mmproj) available for model {0}")]
+    /// The model reads pictures, and no computer in reach holds the part that
+    /// does (`daemon::state::pictures`): a gap in the swarm that may close.
+    #[error("No computer in reach has the part of {0} that reads pictures")]
     VisionEncoderUnavailable(ModelId),
+    /// The model called a tool the request's `tool_choice` does not allow, on a
+    /// route that could only ask for the call (`tool_parse::RequestTools::allowed`).
+    /// Its own variant, not `Inference`: that one's 500 and "try again" had a
+    /// client retry what fails the same way every time (#710).
+    #[error("Tool choice not followed: {0}")]
+    ToolChoiceNotFollowed(String),
+    /// The model answers text only here — it has no image reader, or one of a
+    /// kind this build does not load. Never the variant above: that one may
+    /// pass, this one will not, and until 2026-12-23 one text said both (#709).
+    /// `instead` is a model a picture can be sent to now.
+    #[error("{model_id} does not read pictures here{}", instead.as_ref().map(|m| format!(" — {m} does")).unwrap_or_default())]
+    PicturesNotRead {
+        model_id: ModelId,
+        instead: Option<ModelId>,
+    },
 
     // Shards
     #[error("Shard verification failed: expected {expected}, got {actual}")]
@@ -563,6 +580,9 @@ pub fn reclassify_flattened_error(message: &str) -> Option<SwarmError> {
     // Raised inside a segment's worker and answered over the network: the
     // coordinator must tell it from a failure to re-send the prompt from 0.
     // Before the generic markers, which a wrapper around it would carry too.
+    if let Some(d) = detail_after(message, "Tool choice not followed: ") {
+        return Some(SwarmError::ToolChoiceNotFollowed(d));
+    }
     if let Some(d) = detail_after(message, "Prompt cache miss: ") {
         return Some(SwarmError::PromptCacheMiss(d));
     }
@@ -1357,10 +1377,19 @@ pub fn classify_error(err: &SwarmError) -> (StatusCode, String, &'static str) {
         SwarmError::ContextWindowReached { .. }
         | SwarmError::InvalidNickname(_)
         | SwarmError::Validation(_)
+        // The request asks this model for what it cannot do.
+        | SwarmError::PicturesNotRead { .. }
         // A routing distinction only: when no other machine could serve the
         // length, the caller's conversation is too long for the swarm.
         | SwarmError::LongerThanPeerServes(_) => (
             StatusCode::BAD_REQUEST,
+            err.to_string(),
+            "invalid_request_error",
+        ),
+        // The request was read and run, and this model on this route does not
+        // do what it asks. 422, which no client library retries by itself.
+        SwarmError::ToolChoiceNotFollowed(_) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
             err.to_string(),
             "invalid_request_error",
         ),
@@ -1727,14 +1756,25 @@ pub fn error_hint_with_key(err: &SwarmError) -> Option<(&'static str, &'static s
              request — usually because they are busy running other models and are short of \
              memory for now. Try again in a few minutes, or pick another model.",
         )),
-        // Raised when no holder of the model in scope has its image reader —
-        // or the model has none — so the picture cannot be read. It used to be
-        // swallowed and the model answered without the picture (#115 (2)).
+        // Raised when no holder of the model in scope has its image reader, so
+        // the picture cannot be read. It used to be swallowed and the model
+        // answered without the picture (#115 (2)).
         SwarmError::VisionEncoderUnavailable(_) => Some((
             "vision_encoder_unavailable",
-            "No computer running this model has the part of it that reads images, or this \
-             model can't read images at all. Send the message without the picture, or choose \
-             a model that reads images. Retrying as-is won't help.",
+            "This model can read pictures, but no computer you can reach now has the part of it \
+             that does. If this computer is downloading that part, try again in a few minutes. \
+             Or send the message without the picture.",
+        )),
+        SwarmError::ToolChoiceNotFollowed(_) => Some((
+            "tool_choice_not_followed",
+            "The model used a different tool from the one this request requires, and sending the \
+             same request again usually ends the same way. Pick a model that one computer can run \
+             whole — its reply is then held to the tool you ask for — or a model made for tools.",
+        )),
+        SwarmError::PicturesNotRead { .. } => Some((
+            "pictures_not_read",
+            "This model answers text only, so trying again won't help. Send the message without \
+             the picture, or choose a model marked with a camera in the model list.",
         )),
         SwarmError::PromptPrivacyUnavailable { .. } => Some((
             "prompt_privacy_unavailable",

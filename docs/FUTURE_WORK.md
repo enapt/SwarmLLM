@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #712**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #718**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -85,7 +85,7 @@ split room plan (its saves copy only what is new since 12-21), #609 processor at
 **3. Placement that lets the models between run:** #506 (rebalance a settled run), #540 (regional chains; waits on
 storage room), #638 (its residual: a card takes a quiet model's run back), #633.
 
-**4. First hour:** #709 (which models read pictures), #517 (a new computer's first parts come from one peer), #711 (the
+**4. First hour:** #517 (a new computer's first parts come from one peer), #711 (the
 model picker), #578 (the dashboard's logs).
 
 **5. Reliability:** #367 (card pool fragmentation: the field read on a native-Linux RTX 3060 first), #617's residual,
@@ -1903,7 +1903,8 @@ one on its own word (the pre-release review's fix, same day: any record had coun
 announcement kept the reader off every computer), and pins it; a peer's copy is checked against the
 pin or refused. **Step 5 must also check a peer's copy BEFORE it replaces `mmproj.gguf`**: the
 transfer's `finalize_shard` renames it over the file and the pin check after can delete what was
-there (the review, unconfirmed — nothing starts a peer transfer of the reader yet). **Open: step 5** — nothing fetches
+there (the review, unconfirmed — nothing starts a peer transfer of the reader yet). **Since 2026-12-23 (#709) a computer
+fetches the reader from HuggingFace for the first picture sent to it.** **Open: step 5** — nothing fetches
 a SECOND
 copy from a holder, so a model reads pictures while its one holder is reachable (a picture is encoded
 wherever one is held, `VisionEncoderUnavailable` otherwise). Before it: nothing fetched a vision
@@ -4545,18 +4546,9 @@ which reuse the request id); (2) the serving node then releases that request's c
 peer memory 10 minutes early); (3) admission keyed by (peer, request id), with a short timeout
 for peers lacking the feature bit. Never key on the sender-chosen `sequence_num`. Also: refused
 tensor-parallel forwards are answered on a channel the AllReduce collector never reads (10 s
-stall per layer; TP off by default), and `VisionEncodeResponse` has no error field, so an
-image-encode refusal stays silent.
+stall per layer; TP off by default). (An image-encode refusal is answered since 2026-12-23, #709.)
 
 ### API surface
-
-#### #710 — A forced tool the model does not call ends as a server error that advises a useless retry
-`P2` · api · **OPEN** — 2026-12-23 (field report, v0.3.358) · related: #595, #336
-
-**Now:** with `tool_choice` naming one tool, a Mistral 7B called an invented one 5 times of 5: refused since #595, but as
-HTTP 500 with "retry", which at temperature 0 fails the same way. A Llama 3.1 8B did call the tool named.
-**Next:** hold the reply to the named tool's schema where one computer runs the model whole (the JSON hold's road, #336);
-elsewhere a refusal of its own class, without the advice to retry unchanged.
 
 #### #624 — Concurrent requests to one remote holder wait end to end
 `P4` · scheduling · **built 2026-12-19**, residual: the across-computer measurement · from a field report's measurements (2026-12-12, v0.3.341)
@@ -4763,26 +4755,15 @@ chunk, without breaking the OpenAI/Anthropic wire shapes.
 
 ### Dashboard and first-hour experience
 
-#### #709 — Nothing says which models read pictures until a picture has failed
-`P1` · dashboard, api · **OPEN** — 2026-12-23 (field report, v0.3.358) · related: #422, #115, #711
-
-**Now:** `/v1/models` and the picker say nothing about pictures, the attach button shows for every model, and the refusal
-(`SwarmError::VisionEncoderUnavailable`, 503) gives two reasons at once: no computer has the image reader, OR the model
-cannot read images. This build reads two kinds of image reader, Gemma 3's and LLaVA's (`vision::projector_kind`), so a
-Qwen3-VL, Qwen 3.5 or Gemma 4 answers no picture whoever holds its reader; the report took Qwen3-VL's for a reader
-nobody was serving. A Gemma 3 4B ran into the 120 s limit instead (not looked into).
-**Next:** one answer with three states per model — reads pictures now (a connected computer holds the reader,
-`ModelRegistry::mmproj_holders`), could but nobody connected holds it, text only here — read by `/v1/models`, the picker,
-the attach button and the refusal, which names the one reason that applies and models that do read pictures.
-**Keep:** a new text goes into all 21 languages; check OpenRouter's, Ollama's and llama.cpp's field names at the source.
-
 #### #711 — The model picker is a list of file names
-`P2` · dashboard · **OPEN** — 2026-12-23 (field report, v0.3.358) · related: #709
+`P2` · dashboard · **PARTIAL** — 2026-12-23 (field report, v0.3.358) · related: #709
 
-**Now:** a row does not say which model is recommended, how fast it is, whether it can run now, or what `Q4_K_M` means.
-**Next:** a readable name; its state in plain words before a message is sent (ready here, ready on the network, needs a
-download, cannot run now and why); speed, context and what it can do; the technical name small below. Then one row per
-model with its variants inside, filters, and a search that forgives ("qwen 35"). The node already has most of the data.
+**Done 2026-12-23:** a readable name; under it whether it is already loaded, how fast it wrote here lately (measured, so
+only once it has answered since the start: `writing_speeds`), its size, context and quantisation; a mark
+on models that read pictures; a search by words in any order and spelling ("qwen 35"); a model that cannot run now says
+so and comes last, with the reason as its tooltip (`GET /api/admin/models/cannot-run`; a 397B was listed as ready).
+**Left:** which model is recommended, and how fast one not asked yet would be; the narrow-screen list's same marks;
+one row per model with its variants inside; filters.
 
 #### #578 — The dashboard's Activity and Network logs are a flood of near-identical lines, and they show little of what the node knows
 `P2` · dashboard / first-hour · **PARTIAL** — 2026-12-11 (reported by the owner); 1 and 2 built 2026-12-11 · related: #517
@@ -5981,7 +5962,28 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-23** (#701, #702, #696, #699, #704, #705, #706, #707, #708)
+**Closed 2026-12-23** (#701, #702, #696, #699, #704, #705, #706, #707, #708, #709, #710, #712, #713, #714, #715, #716, #717)
+- #717 — A split's helper model was used only if it had been registered as it landed, which a full graphics card prevents,
+  and an unload undid: replies went on unguessed with the helper on the disk — FIXED 2026-12-23: chosen from what is on the
+  disk (`models_held_whole_by`, `holds_whole_here`).
+- #716 — The far end of a flowing tree padded its few live rows to eight even where its layers run partly on the processor,
+  where a row costs a row — FIXED 2026-12-23: padded only where steps are recorded (`draft_tree::live_rows_width`). Not yet
+  measured on a real link: the far half needs the release.
+- #715 — After a model was unloaded for being idle, this computer still believed it held the conversation's saved prompt, so
+  the next turn was priced warm and read twice — FIXED 2026-12-23 (`forget_what_a_node_held`).
+- #714 — A card's run was not fetched at all where the layers planned past it for the processor had no room — FIXED
+  2026-12-23: the card's own run is taken without them (`give_up_a_tail_without_room`).
+- #713 — The small model that guesses for a split stayed on the processor for as long as it was loaded, even with the card
+  free — FIXED 2026-12-23: it moves into free card memory between two replies (`guest_moves_to_the_card`), and a plan
+  leaves it that room.
+- #712 — JSON asked of a model whose prompt opens its thinking (Qwen3.5-4B) was written into the thinking — FIXED
+  2026-12-23: held to its format after the thinking closes, which may use half of the reply (`after_its_scratchpad`).
+- #710 — A tool the request requires was only asked for in the prompt: a Mistral 7B called an invented one five times of
+  five, answered 500 with advice to retry — FIXED 2026-12-23: held to the tool and its arguments wherever one computer
+  runs the model whole (`reply_grammar::settle_forced_call`); on a split a wrong call is a 422 of its own. Left: #336.
+- #709 — Nothing said which models read pictures until a picture had failed, and a picture read on ANOTHER computer always
+  failed (its rows came back without their header) — FIXED 2026-12-23: one answer (`SharedState::picture_support`) for the
+  model lists, the attach button and the refusal; a missing reader is fetched for the first picture. Left: #422 step 5.
 - #708 — Computers passed on how fast they found each other, and the reports overwrote what a node had measured itself: a
   card timed at ~10 ms a layer was priced at 289, and the figure never expired — FIXED 2026-12-23: only a node's own
   timing, or a computer's word about itself, prices it.

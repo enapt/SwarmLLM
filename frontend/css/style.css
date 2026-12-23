@@ -562,7 +562,7 @@ a:hover { color: var(--accent-hover); }
   display: none; position: absolute; top: 100%; right: 0; margin-top: 4px;
   background: var(--bg-secondary); border: 1px solid var(--border-light); border-radius: var(--radius);
   box-shadow: 0 12px 40px rgba(0,0,0,0.6), 0 0 0 1px rgba(255,255,255,0.06); z-index: 1000;
-  min-width: 260px; max-width: 320px; max-height: 400px;
+  min-width: 260px; width: 340px; max-width: calc(100vw - 24px); max-height: 400px;
   flex-direction: column; overflow: hidden;
 }
 .model-dropdown.open .model-dropdown-panel { display: flex; }
@@ -590,6 +590,8 @@ a:hover { color: var(--accent-hover); }
 .model-dropdown-item:hover { background: var(--accent); color: var(--accent-ink); border-radius: var(--radius-sm); }
 .model-dropdown-item.selected { background: var(--accent-glow); }
 .model-dropdown-item.hidden { display: none; }
+.model-dropdown-facts { font-size: var(--fs-xs); opacity: 0.65; overflow: hidden; text-overflow: ellipsis; }
+.model-dropdown-item.cannot-run { opacity: 0.55; }
 .model-dropdown-empty { padding: 12px; text-align: center; color: var(--text-muted); font-size: var(--fs-md); }
 .model-selector select {
   display: none; /* hidden, replaced by custom dropdown */

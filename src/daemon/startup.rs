@@ -424,6 +424,7 @@ pub(super) async fn restore_persistent_state(
                     let model_id_str = entry.file_name().to_string_lossy().to_string();
                     if mmproj_path.exists()
                         && !crate::model::manifest::is_backup_artifact_id(&model_id_str)
+                        && crate::inference::vision::file_is_a_reader_this_build_loads(&mmproj_path)
                     {
                         let model_id = crate::types::ModelId(model_id_str.clone());
                         let mmproj_sid = ShardId::mmproj_for(model_id);

@@ -5,18 +5,80 @@ use tokio::sync::mpsc;
 use crate::types::{NetworkCommand, SwarmMessage};
 
 use super::super::state::SharedState;
-use super::ZSTD_COMPRESS_LEVEL;
 
 /// SEC: Maximum peer-supplied image payload size accepted for vision
 /// encoding. Rejection happens BEFORE module load to prevent a malicious
 /// peer from triggering expensive module loading with large payloads.
 const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024; // 20 MB
 
+/// Tell the asker this computer does not read its picture: an answer with no
+/// rows, so it asks another holder at once. Every refusal was silent, and the
+/// asker waited out its two minutes (#709). A release before 0.3.359 reads the
+/// empty answer as unreadable image data and fails there and then. Never waits:
+/// the dispatch loop calls it.
+pub(super) fn refuse(
+    network_tx: &mpsc::Sender<NetworkCommand>,
+    req: &crate::types::VisionEncodeRequest,
+) {
+    if let Some(msg) = answer(req, 0, 0, Vec::new()) {
+        if let Err(e) = network_tx.try_send(msg) {
+            tracing::warn!(error = %e, "Failed to send VisionEncodeResponse");
+        }
+    }
+}
+
+fn answer(
+    req: &crate::types::VisionEncodeRequest,
+    num_tokens: u32,
+    hidden_dim: u32,
+    embeddings: Vec<u8>,
+) -> Option<NetworkCommand> {
+    let Some(target_peer_bytes) = req.sender_peer_bytes.clone() else {
+        tracing::warn!(request_id = %req.request_id, "VisionEncodeResponse has no sender — dropping");
+        return None;
+    };
+    Some(NetworkCommand::SendDirectMessage {
+        target_peer_bytes,
+        message: SwarmMessage::VisionEncodeResponse(crate::types::VisionEncodeResponse {
+            request_id: req.request_id,
+            embeddings,
+            num_tokens,
+            hidden_dim,
+        }),
+        delivery_request_id: None,
+    })
+}
+
 pub(super) async fn handle_vision_encode_request(
     shared_state: Arc<SharedState>,
     network_tx: mpsc::Sender<NetworkCommand>,
     req: crate::types::VisionEncodeRequest,
 ) {
+    match read_the_picture(&shared_state, &req) {
+        Some((num_tokens, hidden_dim, zstd)) => {
+            tracing::info!(
+                request_id = %req.request_id,
+                num_tokens,
+                hidden_dim,
+                compressed_bytes = zstd.len(),
+                "VisionEncodeRequest completed, sending response"
+            );
+            if let Some(msg) = answer(&req, num_tokens, hidden_dim, zstd) {
+                if let Err(e) = network_tx.send(msg).await {
+                    tracing::warn!(error = %e, "Failed to send VisionEncodeResponse");
+                }
+            }
+        }
+        None => refuse(&network_tx, &req),
+    }
+}
+
+/// The picture's rows (count, width, zstd), or `None` — why is logged — when
+/// this computer cannot read it.
+fn read_the_picture(
+    shared_state: &SharedState,
+    req: &crate::types::VisionEncodeRequest,
+) -> Option<(u32, u32, Vec<u8>)> {
     let model_id = &req.model_id;
 
     if req.image_data.len() > MAX_IMAGE_BYTES {
@@ -26,7 +88,7 @@ pub(super) async fn handle_vision_encode_request(
             max = MAX_IMAGE_BYTES,
             "VisionEncodeRequest image_data too large — rejecting"
         );
-        return;
+        return None;
     }
 
     tracing::info!(
@@ -49,7 +111,7 @@ pub(super) async fn handle_vision_encode_request(
                 model = %model_id,
                 "VisionEncodeRequest received but no mmproj.gguf found"
             );
-            return;
+            return None;
         }
         match crate::inference::vision::load_from_mmproj_gguf(
             &mmproj_path,
@@ -68,7 +130,7 @@ pub(super) async fn handle_vision_encode_request(
                     error = %e,
                     "Failed to load mmproj for VisionEncodeRequest"
                 );
-                return;
+                return None;
             }
         }
     };
@@ -92,68 +154,15 @@ pub(super) async fn handle_vision_encode_request(
                 error = %e,
                 "Failed to decode image in VisionEncodeRequest"
             );
-            return;
+            return None;
         }
     };
 
     // Encode image to vision embeddings (CPU-bound)
-    let encode_result = tokio::task::block_in_place(|| vision_module.encode_images(&[img]));
-    match encode_result {
-        Ok(embeddings) => {
-            // Compress embeddings with zstd for wire transfer
-            let (num_tokens, hidden_dim) = embeddings.dims2().unwrap_or((0, 0));
-            let raw_bytes: Vec<u8> = embeddings
-                .to_dtype(candle_core::DType::F16)
-                .and_then(|t| t.to_vec2::<half::f16>())
-                .map(|v: Vec<Vec<half::f16>>| {
-                    let mut bytes = Vec::with_capacity(num_tokens * hidden_dim * 2);
-                    for row in v {
-                        for f in row {
-                            bytes.extend_from_slice(&f.to_le_bytes());
-                        }
-                    }
-                    bytes
-                })
-                .unwrap_or_default();
-            let compressed =
-                zstd::encode_all(std::io::Cursor::new(&raw_bytes), ZSTD_COMPRESS_LEVEL)
-                    .unwrap_or(raw_bytes);
-
-            let response = crate::types::VisionEncodeResponse {
-                request_id: req.request_id,
-                embeddings: compressed,
-                num_tokens: num_tokens as u32,
-                hidden_dim: hidden_dim as u32,
-            };
-
-            tracing::info!(
-                request_id = %req.request_id,
-                num_tokens,
-                hidden_dim,
-                compressed_bytes = response.embeddings.len(),
-                "VisionEncodeRequest completed, sending response"
-            );
-
-            let msg = if let Some(target_bytes) = &req.sender_peer_bytes {
-                NetworkCommand::SendDirectMessage {
-                    target_peer_bytes: target_bytes.clone(),
-                    message: SwarmMessage::VisionEncodeResponse(response),
-                    delivery_request_id: None,
-                }
-            } else {
-                tracing::warn!(request_id = %req.request_id, "VisionEncodeResponse has no sender — dropping");
-                return;
-            };
-            if let Err(e) = network_tx.send(msg).await {
-                tracing::warn!(error = %e, "Failed to send VisionEncodeResponse");
-            }
-        }
-        Err(e) => {
-            tracing::warn!(
-                request_id = %req.request_id,
-                error = %e,
-                "Vision encoding failed"
-            );
-        }
-    }
+    let read = tokio::task::block_in_place(|| vision_module.encode_images(&[img]))
+        .and_then(|rows| crate::inference::vision::rows_for_the_wire(&rows));
+    read.map_err(|e| {
+        tracing::warn!(request_id = %req.request_id, error = %e, "Vision encoding failed");
+    })
+    .ok()
 }

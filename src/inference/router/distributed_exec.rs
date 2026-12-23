@@ -1061,8 +1061,8 @@ pub(super) async fn execute_request(
 
     // A request asked in the seconds after a start, before the startup pass has
     // registered the models held here, was planned without them: a split found
-    // no drafter (`engine_drafter::chosen` reads `split_models`) and wrote its
-    // whole reply unguessed (#460). Every plan and drafter choice of a request
+    // no drafter (`engine_drafter::chosen` reads what the same pass records as
+    // held) and wrote its whole reply unguessed (#460). Every plan and drafter choice of a request
     // is made below, so it waits here, once; immediate once registered.
     let waited = std::time::Instant::now();
     if !shared_state
@@ -1384,6 +1384,10 @@ pub(super) async fn execute_request(
              whole-model run there on the part it has not read (FUTURE_WORK #3 (c))"
         );
     }
+
+    // Whether anyone can read the request's picture is settled before a plan
+    // is made: found out after one, it took 2-9 s to say no (#709).
+    super::picture_reader::settle(&shared_state, &network_tx, &request, &trace).await?;
 
     let assignment = if let Some(adapter_id) = request.lora_adapter.as_deref() {
         lora_local_assignment(
@@ -1728,11 +1732,15 @@ pub(super) fn failure_is_penalty_worthy(err: &SwarmError, had_remote_segment: bo
         | SwarmError::ModelIncompleteInSwarm { .. }
         // Parts nobody holds: a swarm-wide gap that names no culprit.
         | SwarmError::ModelPartialInSwarm { .. }
-        // Raised only when NO node anywhere holds the model's mmproj shard —
-        // a swarm-wide gap, the same shape as `InsufficientCapacity` and
+        // Raised only when no computer in reach holds the model's mmproj shard
+        // — a swarm-wide gap, the same shape as `InsufficientCapacity` and
         // `ModelIncompleteInSwarm` above it. The peer serving the text segment
-        // of a multimodal pipeline has no part in it.
+        // of a multimodal pipeline has no part in it. Nor in a picture sent to
+        // a model that reads none.
         | SwarmError::VisionEncoderUnavailable(_)
+        | SwarmError::PicturesNotRead { .. }
+        // What the model wrote, judged by the caller's own choice of tool.
+        | SwarmError::ToolChoiceNotFollowed(_)
         | SwarmError::InsufficientCredits { .. }
         | SwarmError::InsufficientDisk { .. }
         | SwarmError::Database(_)
@@ -2559,6 +2567,16 @@ mod tests {
             ),
             "nobody in the swarm holding the vision encoder is a capacity gap, not \
              a fault of whichever peer happened to serve the text segment"
+        );
+        assert!(
+            !failure_is_penalty_worthy(
+                &SwarmError::PicturesNotRead {
+                    model_id: ModelId("qwen2.5-7b".into()),
+                    instead: None,
+                },
+                true
+            ),
+            "a picture sent to a text-only model is nobody's fault"
         );
     }
 

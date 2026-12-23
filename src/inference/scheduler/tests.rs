@@ -10426,6 +10426,53 @@ fn a_ceiling_is_held_to_the_room_a_peer_has_had_lately() {
     assert_eq!(held(None, None, Some(0)), None, "no ceiling: as before");
 }
 
+/// A model whose header is not here is weighed by its parts list, never as
+/// "unknown": the route preview gave a 244 GB model whole to a computer with
+/// 5 GB for models, and the picker offered it as ready (#711). A peer that
+/// states no ceiling still says nothing.
+#[test]
+fn a_model_without_its_header_is_weighed_by_its_parts_list() {
+    let (state, local, _b, c, model) = two_whole_model_card_peers();
+    assert_eq!(
+        state.model_process_pool.segment_cost_curve(&model, false),
+        None,
+        "the control: no header here"
+    );
+    let manifest = state.model_registry.get_manifest(&model).unwrap();
+    let at_ceiling = |ceiling_mb: Option<u64>| {
+        state
+            .peer_registry
+            .get_mut(&c)
+            .unwrap()
+            .capability
+            .as_mut()
+            .unwrap()
+            .model_memory_ceiling_mb = ceiling_mb;
+        PipelineScheduler::with_local_processor_speed(state.clone(), LOCAL_PROCESSOR_TPS)
+            .gather_candidates(
+                &manifest,
+                &local,
+                uuid::Uuid::new_v4(),
+                None.into(),
+                super::Purpose::Preview,
+                &|| true,
+                crate::types::KeepAsked::Unasked,
+            )
+            .into_iter()
+            .find(|x| x.node_id == c)
+            .unwrap()
+            .max_hostable_layers_at_ceiling
+    };
+    // Two parts of 16 layers, 2 GB each: 119 MB a layer.
+    assert_eq!(at_ceiling(Some(1_000)), Some(8));
+    assert_eq!(
+        at_ceiling(Some(100_000)),
+        Some(32),
+        "never more than it has"
+    );
+    assert_eq!(at_ceiling(None), None);
+}
+
 /// The live swarm's shape, 2026-12-16: a processor peer holding every part,
 /// stating a model budget of 0 MB (`ram_model_budget_mb`), 72 MB the most room
 /// it kept through any half hour of six (`ram_room_stood_mb`), and a ceiling

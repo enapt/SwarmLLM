@@ -236,7 +236,12 @@ Image → JPEG compress → VisionEncodeRequest (remote) or encode locally
 
 Key types: `VisionEncodeRequest`, `VisionEncodeResponse`, `LayerForward.vision_embeddings`.
 
-If no node has mmproj loaded, the API returns HTTP 503 (`VisionEncoderUnavailable`).
+What a picture meets is settled before the request is planned
+(`SharedState::picture_support`): a computer in reach reads it; or nobody holds the
+reader and this computer fetches it while the request waits; or it cannot, and the API
+returns HTTP 503 (`VisionEncoderUnavailable`); or the model answers text only, and the
+API returns HTTP 400 (`PicturesNotRead`), naming a model that does read pictures when
+there is one. `/v1/models` says the same in `architecture.input_modalities`.
 
 ## Tensor Wire Format
 

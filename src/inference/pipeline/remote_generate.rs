@@ -552,6 +552,12 @@ pub(crate) fn request_may_be_led_by_its_head(
     crate::pool::scope::request_scope(state, &request.model_id, request.keep).is_none()
 }
 
+/// The first release that holds a reply to its JSON AFTER the thinking its
+/// prompt opened (#712). An earlier one holds the thinking itself to it, and
+/// the JSON or the tool call goes with the scratchpad no reader is shown, so it
+/// is only asked for the format, in the prompt.
+const HOLDS_JSON_AFTER_THINKING: &str = "0.3.359";
+
 /// What a hand-off carries of the draw its reply is held to (#336, #587): the
 /// JSON grammar and the scratchpad budget, both or neither — to a peer
 /// advertising `features::HELD_DRAW` only. An older peer would ignore both and
@@ -1477,7 +1483,15 @@ impl PipelineExecutor {
         // What holds the reply's draws (#336, #587), only to a peer that reads it.
         let peer_holds = self
             .shared_state
-            .peer_advertises_feature(&segment.node_id, crate::types::features::HELD_DRAW);
+            .peer_advertises_feature(&segment.node_id, crate::types::features::HELD_DRAW)
+            && (sampling.reply_grammar.is_none()
+                || !matches!(
+                    self.prompt_opened().await,
+                    crate::inference::PromptOpened::Inside(_)
+                )
+                || self
+                    .shared_state
+                    .peer_runs_at_least(&segment.node_id, HOLDS_JSON_AFTER_THINKING));
         let (reply_grammar, scratchpad_budget) = held_draw_for(&sampling, peer_holds);
         if sampling.holds_the_draw() && !peer_holds {
             tracing::info!(

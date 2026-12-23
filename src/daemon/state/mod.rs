@@ -42,6 +42,7 @@ mod peer_outliers;
 pub(crate) mod peer_speed;
 pub(crate) mod peer_worker_use;
 mod perf_history;
+pub mod pictures;
 pub(crate) mod prompt_admission;
 pub(crate) mod prompt_progress;
 pub(crate) mod recent_by_model;

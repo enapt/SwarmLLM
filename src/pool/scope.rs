@@ -187,6 +187,22 @@ fn scope_once_the_swarm_is_allowed(
     Some(scope)
 }
 
+/// The computers a picture for `model_id` may be read on: [`request_scope`] as
+/// it is once this computer may use the swarm. A newcomer's request is held
+/// until then (`distributed_exec::hold_for_own_parts`), so the stricter answer
+/// would refuse its picture, or fetch a reader of 0.6-0.9 GB, seconds before
+/// the answer changes. Decides only whether a reader is in reach (#709); the
+/// sending asks [`request_scope`].
+pub(crate) fn scope_of_a_picture(
+    shared: &SharedState,
+    model_id: &ModelId,
+) -> Option<HashSet<NodeId>> {
+    if kept_here(shared, model_id, KeepAsked::Unasked).is_some() {
+        return Some(HashSet::from([shared.identity.node_id().clone()]));
+    }
+    scope_once_the_swarm_is_allowed(shared, model_id)
+}
+
 /// The refusal private mode or "Local network only" gives a request for
 /// `manifest` even once this computer may use the swarm — the parts no
 /// computer those switches allow holds — or `None` when neither is on or the

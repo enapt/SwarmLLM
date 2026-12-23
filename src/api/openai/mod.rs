@@ -370,7 +370,10 @@ fn validate_chat_request(
             )
             .map_err(ApiError)?,
         ),
-    };
+    }
+    // A call the request requires is held the same way (#710). A caller's own
+    // format comes first: it is what it asked the reply's text to be.
+    .or_else(|| req.offered_tools().held_call());
 
     // The template's variables (#391), settled once, here: the only writer of
     // `template_vars`, so every path below renders with one answer — a
@@ -1224,11 +1227,15 @@ pub async fn list_models(State(state): State<AppState>) -> Json<ModelListRespons
         // to be loaded last. See `api::count_shard_availability`.
         let owned_by = owned_by_for(&state, &model_id);
         let effective_context = max_model_len_for(&state, &model_id);
+        let pictures = state
+            .shared_state
+            .picture_support(&crate::types::ModelId(model_id.clone()));
         data.push(ModelInfo::new(
             model_id,
             created,
             owned_by,
             effective_context,
+            pictures,
         ));
     }
 
@@ -1263,6 +1270,7 @@ pub async fn list_models(State(state): State<AppState>) -> Json<ModelListRespons
                 manifest.publish_date.timestamp(),
                 owned_by,
                 effective_context,
+                state.shared_state.picture_support(&manifest.id),
             ));
         }
     }
@@ -1858,15 +1866,34 @@ mod tests {
     /// and an unknown context must omit both rather than guess.
     #[test]
     fn a_model_entry_advertises_its_context_under_both_names_or_neither() {
-        let known = serde_json::to_value(ModelInfo::new("m".into(), 0, "local".into(), Some(8192)))
-            .unwrap();
+        use crate::daemon::state::pictures::PictureSupport;
+        let entry = |owned_by: &str, context, pictures| {
+            serde_json::to_value(ModelInfo::new(
+                "m".into(),
+                0,
+                owned_by.into(),
+                context,
+                pictures,
+            ))
+            .unwrap()
+        };
+        let known = entry("local", Some(8192), PictureSupport::Now);
         assert_eq!(known["max_model_len"], 8192);
         assert_eq!(known["context_length"], 8192);
 
-        let unknown =
-            serde_json::to_value(ModelInfo::new("m".into(), 0, "network".into(), None)).unwrap();
+        let unknown = entry("network", None, PictureSupport::NoReader);
         assert!(unknown.get("max_model_len").is_none());
         assert!(unknown.get("context_length").is_none());
+
+        // OpenRouter's and llama.cpp's field, true of what works now (#709).
+        assert_eq!(
+            known["architecture"]["input_modalities"],
+            serde_json::json!(["text", "image"])
+        );
+        assert_eq!(
+            unknown["architecture"]["input_modalities"],
+            serde_json::json!(["text"])
+        );
     }
 
     /// **The case that matters.** A relay-circuit address carries two peer ids
@@ -2222,6 +2249,41 @@ mod tests {
         assert_eq!(defs.len(), 1);
         assert_eq!(defs[0]["function"]["name"], "calculator");
         assert_eq!(offered.most_calls, Some(1));
+    }
+
+    /// A call the request requires is what the draw is held to (#710): written
+    /// at the door, under a caller's own format, and never where the choice
+    /// leaves the call to the model.
+    #[test]
+    fn a_required_call_is_what_the_reply_is_held_to() {
+        let held = |extra: serde_json::Value| {
+            let mut body = serde_json::json!({"tools": [
+                {"type": "function", "function": {"name": "get_weather", "parameters": {}}},
+                {"type": "function", "function": {"name": "calculator", "parameters": {}}}
+            ]});
+            for (k, v) in extra.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            let mut req = chat_json(body);
+            assert!(validate_chat_request(&mut req, &axum::http::HeaderMap::new()).is_ok());
+            req.to_sampling_params()
+                .reply_grammar
+                .map(|grammar| grammar.schema.to_string())
+        };
+        let named = held(serde_json::json!({
+            "tool_choice": {"type": "function", "function": {"name": "calculator"}}
+        }))
+        .expect("a named tool is held");
+        assert!(named.contains("calculator") && !named.contains("get_weather"));
+        let any = held(serde_json::json!({"tool_choice": "required"})).expect("so is any of them");
+        assert!(any.contains("calculator") && any.contains("get_weather"));
+        assert_eq!(held(serde_json::json!({"tool_choice": "auto"})), None);
+        assert_eq!(held(serde_json::json!({})), None);
+        let own = held(serde_json::json!({
+            "tool_choice": "required", "response_format": {"type": "json_object"}
+        }))
+        .expect("the caller's own format");
+        assert!(!own.contains("calculator"), "{own}");
     }
 
     /// Asking a local model for logprobs used to answer 200 with the field

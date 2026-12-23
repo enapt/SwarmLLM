@@ -217,6 +217,13 @@
     return (App.data.cache.models || []).find(function(m) { return m.id === modelId; }) || null;
   }
 
+  // Is a picture sent to this model answered? The daemon's own word
+  // (`PictureSupport`); a cloud model, which it does not judge, is taken to.
+  function modelReadsPictures(modelId) {
+    var m = cachedModel(modelId);
+    return !(m && (m.pictures === 'text_only' || m.pictures === 'no_reader'));
+  }
+
   function getModelSource(modelId) {
     if (!modelId) return 'local';
     var match = dropdownModel(modelId);
@@ -1580,6 +1587,7 @@
     timeAgo: timeAgo,
     getModelSource: getModelSource,
     dropdownModel: dropdownModel,
+    modelReadsPictures: modelReadsPictures,
     cachedModel: cachedModel,
     formatModelDisplayName: formatModelDisplayName,
     swarmRunsLine: swarmRunsLine,

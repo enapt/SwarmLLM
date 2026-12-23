@@ -974,9 +974,38 @@ pub fn splice_image_rows(
 
 // ── The vision payload on the wire ──
 //
-// 8-byte header (rows u32 LE + hidden u32 LE), then zstd of the rows as f16.
-// Written by `PipelineExecutor::compress_vision_embeddings` (and a remote
-// encoder, `daemon::dispatch::vision`), read here.
+// 8-byte header (rows u32 LE + hidden u32 LE), then zstd of the rows as f16
+// ([`wire_payload`] over [`rows_for_the_wire`]), read here. A computer that
+// reads a picture for another answers with the zstd alone and the two figures
+// beside it (`VisionEncodeResponse`): the ASKER puts the header on. Until
+// 2026-12-23 nobody did, so a picture read elsewhere always failed as
+// unreadable (#709).
+
+/// A picture's rows as they cross a wire: how many, how wide, and the zstd of
+/// their f16 values.
+pub fn rows_for_the_wire(rows: &Tensor) -> Result<(u32, u32, Vec<u8>), SwarmError> {
+    let (count, hidden) = rows
+        .dims2()
+        .map_err(|e| SwarmError::Inference(format!("image rows shape: {e}")))?;
+    let halves: Vec<half::f16> = rows
+        .to_dtype(candle_core::DType::F16)
+        .and_then(|t| t.flatten_all())
+        .and_then(|t| t.to_vec1())
+        .map_err(|e| SwarmError::Inference(format!("image rows as f16: {e}")))?;
+    let raw: Vec<u8> = halves.iter().flat_map(|f| f.to_le_bytes()).collect();
+    let zstd = zstd::encode_all(std::io::Cursor::new(&raw), 3)
+        .map_err(|e| SwarmError::Inference(format!("zstd compress: {e}")))?;
+    Ok((count as u32, hidden as u32, zstd))
+}
+
+/// The payload every segment reads ([`decode_wire_embeddings`]).
+pub fn wire_payload(rows: u32, hidden: u32, zstd: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(8 + zstd.len());
+    payload.extend_from_slice(&rows.to_le_bytes());
+    payload.extend_from_slice(&hidden.to_le_bytes());
+    payload.extend_from_slice(zstd);
+    payload
+}
 
 /// The rows a vision payload's header states, or `None` for a payload too
 /// short to have one.
@@ -1505,6 +1534,16 @@ pub fn projector_type_named(
         .unwrap_or_else(|| "mlp".to_string())
 }
 
+/// Is the image reader at `path` one this build loads? A computer says it
+/// holds a model's reader only for one it can run: announced whatever its
+/// kind, it was asked for every picture and answered none (#709).
+pub fn file_is_a_reader_this_build_loads(path: &std::path::Path) -> bool {
+    let read = std::fs::File::open(path).ok().and_then(|f| {
+        candle_core::quantized::gguf_file::Content::read(&mut std::io::BufReader::new(f)).ok()
+    });
+    read.is_some_and(|ct| reads_projector_type(&projector_type_named(&ct.metadata)))
+}
+
 fn projector_kind(projector_type: &str) -> Option<ProjectorKind> {
     match projector_type {
         "mlp" => Some(ProjectorKind::Llava),
@@ -1688,6 +1727,32 @@ mod tests {
         let device = Device::Cpu;
         let result = preprocess_images(&[], &llava_square(224), &device);
         assert!(result.is_err());
+    }
+
+    /// A picture another computer read reaches the model as the one read here
+    /// does. The answer carries its zstd and its two figures apart, and the
+    /// asker forwarded the zstd alone: its magic number was read as a row
+    /// count, so every picture read elsewhere failed (#709).
+    #[test]
+    fn a_picture_read_on_another_computer_is_readable_by_the_model() {
+        let rows = Tensor::from_vec(
+            (0..12).map(|v| v as f32 * 0.5).collect::<Vec<f32>>(),
+            &[4, 3],
+            &Device::Cpu,
+        )
+        .unwrap();
+        let (count, hidden, zstd) = rows_for_the_wire(&rows).unwrap();
+        assert!(
+            decode_wire_embeddings(&zstd).is_err(),
+            "the answer alone has no header to read"
+        );
+        let payload = wire_payload(count, hidden, &zstd);
+        assert_eq!(wire_rows(&payload), Some(4));
+        let read = decode_wire_embeddings(&payload).unwrap();
+        assert_eq!(
+            read.to_vec2::<f32>().unwrap(),
+            rows.to_vec2::<f32>().unwrap()
+        );
     }
 
     #[test]

@@ -1102,6 +1102,29 @@ mod tests {
         .holds_the_draw());
     }
 
+    /// A `tool_choice` that asks for a call holds the draw to it (#710), as the
+    /// chat door does.
+    #[test]
+    fn a_required_call_is_what_the_reply_is_held_to() {
+        let held = |choice: serde_json::Value| {
+            let req: MessagesRequest = serde_json::from_value(serde_json::json!({
+                "model": "m", "max_tokens": 64, "messages": [], "tool_choice": choice,
+                "tools": [
+                    {"name": "get_weather", "input_schema": {"type": "object"}},
+                    {"name": "calculator", "input_schema": {"type": "object"}}
+                ],
+            }))
+            .unwrap();
+            to_sampling_params(&req)
+                .reply_grammar
+                .map(|grammar| grammar.schema.to_string())
+        };
+        let named = held(serde_json::json!({"type": "tool", "name": "calculator"})).unwrap();
+        assert!(named.contains("calculator") && !named.contains("get_weather"));
+        assert!(held(serde_json::json!({"type": "any"})).is_some());
+        assert_eq!(held(serde_json::json!({"type": "auto"})), None);
+    }
+
     #[test]
     fn model_resolution() {
         assert_eq!(resolve_model("claude-opus-4-8"), "claude-opus-4-8");

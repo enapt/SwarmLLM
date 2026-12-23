@@ -44,6 +44,12 @@
   // ========================================================================
   // Model loading + selection + dropdown
   // ========================================================================
+
+  // A name as the picker's search compares it: letters and digits only.
+  function searchable(text) {
+    return text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+  }
+
   App.models = {
     // The models a chat can be had with, each with its name and where it runs
     // — the ONE reading the model picker and Compare share. Compare listed the
@@ -76,6 +82,28 @@
           group: m.runs_here ? 'local' : 'swarm'
         };
       });
+    },
+
+    // What a reader chooses a model by, under its name in the picker: is it
+    // loaded, how large is it, how much text can it take, which quantisation.
+    // The name alone was the file's, ending in one word of jargon (field
+    // report 2026-12-23, #711).
+    factsLine: function(m) {
+      var facts = [];
+      if (m.status === 'loaded') facts.push(I18n.t('models.already_loaded'));
+      // Measured on the last replies here, never an estimate.
+      if (m.wrote_tok_per_sec) {
+        facts.push('~' + Math.max(1, Math.round(m.wrote_tok_per_sec)) + ' ' + I18n.t('compare.tok_per_sec'));
+      }
+      if (m.total_size_bytes) facts.push(U.formatBytes(m.total_size_bytes));
+      var ctx = U.contextLength(m);
+      if (ctx) facts.push(I18n.t('models.context_k_abbr', { n: Math.round(ctx / 1024) }));
+      var name = U.formatModelDisplayName(m.id);
+      var plain = U.formatModelDisplayName(m.id, { hideQuant: true });
+      // The words the short name leaves out: the quantisation.
+      var left = name.split(' ').filter(function(w) { return plain.split(' ').indexOf(w) === -1; });
+      if (left.length) facts.push(left.join(' '));
+      return facts.join(' \u00b7 ');
     },
 
     load: async function() {
@@ -120,7 +148,7 @@
           var swarmItems = [];
           readyModels.forEach(function(choice) {
             var m = choice.model;
-            var item = { id: m.id, name: choice.name, group: choice.group, encrypted: !!m.encrypted_pipeline, neverDefault: !!m.never_default };
+            var item = { id: m.id, name: choice.name, facts: App.models.factsLine(m), group: choice.group, encrypted: !!m.encrypted_pipeline, neverDefault: !!m.never_default, readsPictures: m.pictures === 'now' || m.pictures === 'after_a_fetch' };
             if (choice.group === 'swarm') { swarmItems.push(item); } else { localItems.push(item); }
           });
           if (localItems.length > 0) {
@@ -242,11 +270,26 @@
           var el = document.createElement('div');
           el.className = 'model-dropdown-item';
           el.setAttribute('data-value', item.id);
-          el.setAttribute('data-search', (item.name + ' ' + item.id).toLowerCase());
+          el.setAttribute('data-search', searchable(item.name + ' ' + item.id));
           var nameSpan = document.createElement('span');
-          nameSpan.textContent = item.name;
+          nameSpan.textContent = item.facts ? U.formatModelDisplayName(item.id, { hideQuant: true }) : item.name;
           if (item.id !== item.name) el.setAttribute('title', item.id);
           el.appendChild(nameSpan);
+          if (item.readsPictures) {
+            var mark = document.createElement('span');
+            mark.textContent = '\uD83D\uDCF7';
+            mark.title = I18n.t('models.reads_pictures');
+            mark.setAttribute('role', 'img');
+            mark.setAttribute('aria-label', mark.title);
+            mark.style.marginInlineStart = '6px';
+            el.appendChild(mark);
+          }
+          if (item.facts) {
+            var facts = document.createElement('div');
+            facts.className = 'model-dropdown-facts';
+            facts.textContent = item.facts;
+            el.appendChild(facts);
+          }
           if (item.meta) {
             var metaParts = [];
             var m = item.meta;
@@ -284,6 +327,30 @@
         });
         groupEl.appendChild(itemsEl);
         list.appendChild(groupEl);
+      });
+      var dd = document.getElementById('model-dropdown');
+      if (dd && dd.classList.contains('open')) App.models.markThoseThatCannotRun();
+    },
+
+    // Say which of the swarm's models a question sent now would be refused
+    // for, and put them last: every part of a model can be in reach while the
+    // computers holding them have no room to run it. Asked when the picker
+    // opens. They stay pickable: the swarm changes (#711).
+    markThoseThatCannotRun: async function() {
+      var refused = await App.data.loadCannotRun();
+      var rows = document.querySelector('#model-dropdown-list [data-group="swarm"] .model-dropdown-group-items');
+      if (!rows) return;
+      Array.prototype.slice.call(rows.children).forEach(function(el) {
+        var why = refused[el.getAttribute('data-value')];
+        if (!why || el.classList.contains('cannot-run')) return;
+        el.classList.add('cannot-run');
+        el.title = U.translatedHint(why.hint_key) || why.message || '';
+        var facts = el.querySelector('.model-dropdown-facts');
+        if (facts) {
+          facts.textContent = I18n.t(why.hint_key === 'swarm_short_of_memory'
+            ? 'models.too_large_now' : 'models.cannot_run_now') + ' \u00b7 ' + facts.textContent;
+        }
+        rows.appendChild(el);
       });
     },
 
@@ -366,6 +433,7 @@
         if (dd.classList.contains('open') && search) {
           search.value = '';
           App.models.filterDropdown('');
+          App.models.markThoseThatCannotRun();
           setTimeout(function() { search.focus(); }, 50);
         }
       });
@@ -392,16 +460,19 @@
     },
 
     filterDropdown: function(query) {
-      var q = query.toLowerCase().trim();
+      // Each word typed, in any order, however the name spells it: "qwen 35"
+      // finds Qwen3.5 (#711).
+      var q = query.split(/\s+/).map(searchable).filter(Boolean);
       var items = document.querySelectorAll('#model-dropdown-list .model-dropdown-item');
       items.forEach(function(el) {
-        var match = !q || el.getAttribute('data-search').indexOf(q) !== -1;
+        var text = el.getAttribute('data-search');
+        var match = q.every(function(word) { return text.indexOf(word) !== -1; });
         el.classList.toggle('hidden', !match);
       });
       var groups = document.querySelectorAll('#model-dropdown-list .model-dropdown-group');
       groups.forEach(function(g) {
         var visibleItems = g.querySelectorAll('.model-dropdown-item:not(.hidden)');
-        if (q) {
+        if (q.length) {
           g.classList.toggle('collapsed', visibleItems.length === 0);
         }
       });

@@ -13,8 +13,16 @@
   var MESSAGES_SENT = 50;
 
   // --- Image Upload ---
+  // Say so, and answer true, when the picked model reads no picture: said on
+  // attaching one, not by the reply that fails (#709).
+  function refusesPictures() {
+    if (U.modelReadsPictures(S.currentModel)) return false;
+    App.ui.showBanner('warning', I18n.t('chat.pictures_not_read', { model: U.formatModelDisplayName(S.currentModel) }));
+    return true;
+  }
+
   function addPendingImage(file) {
-    if (!file.type.startsWith('image/')) return;
+    if (!file.type.startsWith('image/') || refusesPictures()) return;
     if (S.pendingImages.length >= 4) {
       App.ui.showBanner('warning', I18n.t('chat.max_images'));
       return;
@@ -534,6 +542,8 @@
       var text = input.value.trim();
       var images = S.pendingImages.slice();
       if (!text && images.length === 0) return;
+      // Attached before the model was changed.
+      if (images.length > 0 && refusesPictures()) return;
 
       input.value = '';
       U.autoResizeInput();

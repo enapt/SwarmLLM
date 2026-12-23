@@ -2728,6 +2728,7 @@ mod route_in_body_tests {
             ]),
             most_calls: None,
             must_call: true,
+            names_one_tool: false,
         };
         let response = split_stream_response(
             app.state.clone(),

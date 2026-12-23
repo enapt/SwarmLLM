@@ -3811,7 +3811,7 @@ async fn handle_forward(
                     &fwd.draft_tokens,
                     fwd.flow_walk.map_or(0, usize::from),
                     input_positions,
-                    crate::inference::draft_tree::LIVE_ROWS_WIDTH,
+                    width,
                 )
                 .map_err(SwarmError::Validation)?,
             )
@@ -5201,24 +5201,35 @@ fn held_reply_for(
     prompt: &str,
 ) -> Result<Option<crate::inference::reply_grammar::HeldReply>, SwarmError> {
     use crate::inference::reply_grammar::HeldReply;
+    let opened = crate::inference::PromptOpened::of(prompt);
+    let scratchpad = |budget: u32| {
+        crate::inference::scratchpad_budget::ScratchpadBudget::new(budget, opened, |marker| {
+            model.tokenizer().map_or_else(Vec::new, |t| {
+                t.encode_continuation(marker)
+                    .into_iter()
+                    .map(|id| id as u32)
+                    .collect()
+            })
+        })
+    };
     if let Some(grammar) = sampling.reply_grammar.as_deref() {
         let vocab = model.grammar_vocab()?;
-        return HeldReply::new(&vocab, grammar).map(Some);
+        let held = HeldReply::new(&vocab, grammar)?;
+        // The prompt opened the scratchpad: the JSON comes after it, in the
+        // half of the reply's tokens the thinking leaves it.
+        return Ok(Some(match opened {
+            crate::inference::PromptOpened::Inside(_) => held.after_its_scratchpad(scratchpad(
+                sampling
+                    .scratchpad_budget
+                    .unwrap_or(sampling.max_tokens / 2)
+                    .max(1),
+            )),
+            _ => held,
+        }));
     }
-    Ok(sampling.scratchpad_budget.map(|budget| {
-        HeldReply::to_a_budget(crate::inference::scratchpad_budget::ScratchpadBudget::new(
-            budget,
-            crate::inference::PromptOpened::of(prompt),
-            |marker| {
-                model.tokenizer().map_or_else(Vec::new, |t| {
-                    t.encode_continuation(marker)
-                        .into_iter()
-                        .map(|id| id as u32)
-                        .collect()
-                })
-            },
-        ))
-    }))
+    Ok(sampling
+        .scratchpad_budget
+        .map(|budget| HeldReply::to_a_budget(scratchpad(budget))))
 }
 
 /// Recent tokens-per-round the local speculator has been achieving, ×100, or 0
@@ -13645,8 +13656,6 @@ async fn handle_generate(
             "empty prompt after tokenization".into(),
         ));
     }
-    let mut held = held_reply_for(model, &gen.sampling, &gen.prompt)?;
-
     // Assign back, so every downstream reader of `gen.sampling.max_tokens` —
     // the generation loop, the off-by-one guard, the finish-reason check — sees
     // the budget that was actually granted rather than the one that was asked
@@ -13657,6 +13666,9 @@ async fn handle_generate(
         model.context_window(),
         gen.model_id.0.as_str(),
     )?;
+    // After it: the half of the reply a held one may think in is of the budget
+    // granted, not of the 32,768 an absent `max_tokens` asks for.
+    let mut held = held_reply_for(model, &gen.sampling, &gen.prompt)?;
 
     // Prefix-cache lookup: if a cached entry shares a long-enough prefix
     // with this prompt (the entry is narrowed to the shared length when it
@@ -15647,7 +15659,6 @@ async fn try_register_generate_slot(
             "empty prompt after tokenization".into(),
         )));
     }
-    let held = held_reply_for(model, &gen.sampling, &gen.prompt).map_err(SlotAdmitError::Fatal)?;
     // Same resolution as the non-batched path — and this is the one that runs
     // by default, since `continuous_batching` is on. The slot copies
     // `gen.sampling.max_tokens` into `slot.max_tokens` below, so the assignment
@@ -15659,6 +15670,8 @@ async fn try_register_generate_slot(
         gen.model_id.0.as_str(),
     )
     .map_err(SlotAdmitError::Fatal)?;
+    // After it, as in the non-batched path: a share of the budget granted.
+    let held = held_reply_for(model, &gen.sampling, &gen.prompt).map_err(SlotAdmitError::Fatal)?;
 
     // Prefix-cache lookup + per-request KV hydration if we hit. Cheap clone of
     // K/V tensors — no compute.

@@ -17,7 +17,7 @@ pub use lifecycle::{
 };
 pub use listing::{
     add_model_interest, download_queue, list_models, model_acquisition_status, model_metadata,
-    pipeline_plan, prune_history, shard_storage,
+    models_that_cannot_run, pipeline_plan, prune_history, shard_storage,
 };
 pub use shards::{
     delete_shard, download_shard, load_shard, lock_shard, unload_shard, ShardLockUpdate,

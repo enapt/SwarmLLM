@@ -432,6 +432,7 @@ pub(super) fn to_sampling_params(req: &MessagesRequest) -> SamplingParams {
         0,
     );
     params.scratchpad_budget = scratchpad_budget(req);
+    params.reply_grammar = tool_definitions_for_template(req).held_call();
     params
 }
 
@@ -559,6 +560,7 @@ pub(super) fn tool_definitions_for_template(
     let choice = tool_choice_settled(req).unwrap_or_default();
     crate::api::tool_parse::OfferedTools {
         must_call: choice.must_call(),
+        names_one_tool: choice.names_one_tool(),
         definitions: choice.described(converted),
         most_calls,
     }

@@ -227,10 +227,24 @@ impl ScratchpadBudget {
             .count()
     }
 
-    /// Whether the budget has nothing more to do for this reply.
-    #[cfg(test)]
-    fn is_past(&self) -> bool {
+    /// Is the reply past its scratchpad — the block closed, or never opened?
+    /// What a reply held to JSON as well waits for before its format starts
+    /// (`reply_grammar::HeldReply::after_its_scratchpad`).
+    pub fn is_past(&self) -> bool {
         self.at == Where::Past
+    }
+
+    /// How many of `guesses`, in order, carry the reply to the end of its
+    /// scratchpad, the closer's last id included; `None` where they end inside.
+    pub fn guesses_to_its_end(&self, guesses: &[u32]) -> Option<usize> {
+        let mut at = self.at.clone();
+        for (read, &guess) in guesses.iter().enumerate() {
+            if at == Where::Past {
+                return Some(read);
+            }
+            at = self.after(&at, guess);
+        }
+        (at == Where::Past).then_some(guesses.len())
     }
 }
 

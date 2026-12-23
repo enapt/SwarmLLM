@@ -1777,6 +1777,27 @@ fn weight_bytes_per_layer(
     held / u64::from(manifest.num_layers.max(1))
 }
 
+/// `(fixed_mb, per_layer_mb)` for a model whose header is not here: the
+/// lightest layer its parts list names, and nothing else — no cache, no
+/// process, no output head. Never more than the real curve
+/// (`ModelProcessPool::segment_cost_curve`) charges, so it only says no where
+/// that one would too. `None` where the list gives no size.
+///
+/// Without it a ceiling could not be read as layers and stood for "unknown",
+/// which excludes nobody: on 2026-12-23 the route preview gave a 244 GB model
+/// whole to a computer with 5 GB for models, and the model picker offered it
+/// as ready beside the ones that run (#711).
+fn curve_of_the_parts_alone(manifest: &ModelManifest) -> Option<(u64, u64)> {
+    let lightest = manifest
+        .shards
+        .iter()
+        .filter(|part| part.layer_range.1 > part.layer_range.0)
+        .map(|part| part.size_bytes / u64::from(part.layer_range.1 - part.layer_range.0))
+        .min()?;
+    let per_layer_mb = lightest / (1024 * 1024);
+    (per_layer_mb > 0).then_some((0, per_layer_mb))
+}
+
 /// How far away a peer may be and still be handed a whole model, in ms.
 ///
 /// The number that matters most here. A previous attempt at this (2026-08-03,
@@ -6809,8 +6830,18 @@ impl PipelineScheduler {
         // weighed more strictly than its own admission weighs it. Read once
         // per plan, and only if a peer advertises a ceiling (it parses the
         // header, which a coordinator holding none of the model fetched before
-        // planning — `ensure_model_geometry`).
+        // planning — `ensure_model_geometry`). Where it has no header — the
+        // dashboard's preview fetches none, and a fetch can fail — the parts
+        // list still says what the layers weigh (`curve_of_the_parts_alone`).
         let ceiling_curve = std::cell::OnceCell::new();
+        let curve_for_a_peer = || {
+            *ceiling_curve.get_or_init(|| {
+                self.shared_state
+                    .model_process_pool
+                    .segment_cost_curve(&manifest.id, false)
+                    .or_else(|| curve_of_the_parts_alone(manifest))
+            })
+        };
         // One model, one weight per layer, for every candidate (#250).
         let layer_work = layer_work_for(&self.shared_state, &manifest.id);
         let experts_share = experts_share_for(&self.shared_state, &manifest.id);
@@ -7528,11 +7559,7 @@ impl PipelineScheduler {
                 })
             };
             let max_hostable_layers_at_ceiling = advertised_ceiling_mb.and_then(|ceiling_mb| {
-                let (fixed_mb, per_layer_mb) = (*ceiling_curve.get_or_init(|| {
-                    self.shared_state
-                        .model_process_pool
-                        .segment_cost_curve(&manifest.id, false)
-                }))?;
+                let (fixed_mb, per_layer_mb) = curve_for_a_peer()?;
                 crate::inference::process_pool::layers_that_fit(ceiling_mb, fixed_mb, per_layer_mb)
                     .map(|layers| layers.min(manifest.num_layers))
             });
@@ -7543,11 +7570,7 @@ impl PipelineScheduler {
             } else {
                 known_cap.and_then(|c| {
                     let stood_mb = c.ram_room_stood_mb?;
-                    let curve = (*ceiling_curve.get_or_init(|| {
-                        self.shared_state
-                            .model_process_pool
-                            .segment_cost_curve(&manifest.id, false)
-                    }))?;
+                    let curve = curve_for_a_peer()?;
                     crate::inference::process_pool::layers_room_stood_runs(
                         stood_mb,
                         curve,

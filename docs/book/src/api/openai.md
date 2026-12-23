@@ -39,7 +39,7 @@ curl http://localhost:8800/v1/chat/completions \
 | `min_p` | float | no | `0.0` | vLLM's min-p (0–1): a token is drawn only if its probability, at the request's temperature, is at least this share of the likeliest token's |
 | `repetition_penalty` | float | no | `1.0` | vLLM's / Hugging Face's repetition penalty (above 0, at most 10): a token already in the reply has its score divided by it (multiplied where negative). Counted over the reply, as the frequency and presence penalties are; vLLM also counts the prompt |
 | `tools` | array | no | — | Tool/function definitions for function calling |
-| `tool_choice` | string or object | no | — | `"none"`, `"auto"`, `"required"`, or `{"type":"function","function":{"name":"..."}}`. `"none"` is honoured for a local model by not describing its tools at all. Naming a function restricts the model to it: only that tool is described (as llama.cpp does). An unknown name or value is refused (400) by name |
+| `tool_choice` | string or object | no | — | `"none"`, `"auto"`, `"required"`, or `{"type":"function","function":{"name":"..."}}`. `"none"` is honoured for a local model by not describing its tools at all. Naming a function restricts the model to it: only that tool is described, and where one computer runs the whole model the reply is held to a call to it, with arguments that match its schema. `"required"` is held the same way to any of the tools. A model split across computers is asked for the call; a call to a different tool is then refused with a 422. An unknown name or value is refused (400) by name |
 | `parallel_tool_calls` | boolean | no | — | `false` keeps at most one tool call in a reply. Sent without `tools`, refused (400) |
 | `max_tool_calls` | integer | no | — | The most tool calls a reply keeps |
 | `logprobs` | boolean | no | `false` | Log probabilities per output token. **Cloud models only** — a request for these against a model running locally is refused with a 400 explaining why, rather than answered without them |
@@ -161,11 +161,22 @@ curl http://localhost:8800/v1/models \
       "created": 1756000000,
       "owned_by": "local",
       "max_model_len": 32768,
-      "context_length": 32768
+      "context_length": 32768,
+      "architecture": {
+        "input_modalities": ["text"],
+        "output_modalities": ["text"]
+      }
     }
   ]
 }
 ```
+
+`architecture.input_modalities` includes `image` for a model that answers a
+picture sent to it now: a computer in reach holds the part that reads pictures,
+or this computer downloads that part for the first picture (the request waits
+while it does). A picture sent to any other model is refused before the model
+runs: 503 where nobody in reach holds the part, 400 where the model answers
+text only.
 
 `owned_by` says where the model's parts sit: `local` (every part is on this
 computer), `hybrid` (some parts here, some on peers) or `network`. It does
