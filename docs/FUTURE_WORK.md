@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #721**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #725**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -4185,6 +4185,9 @@ copy shape recurs: promotion respawns the narrowest CHARGED range containing the
   layers with 7.5 GB free for ~10 min, 2 tok/s); (4) a range widened at its END still loses held layers and is refused
   up front; a far segment ending the model copies the hidden state up, down and up again (llama.cpp's order copies
   once); a worker IN USE still takes a wider range as a split and the daemon keeps charging the dropped range's base.
+- Seen 2026-12-23 (AU on v0.3.358, Gemma 4 26B `[6..30)`): 2 of 24 layers' experts on the card at load (5.5 GB free), still 2
+  over three later requests with 7.8 GB free. Not known why; the candidate is the "at least HALF its layers" line
+  (`moves_for_a_card_split`), which a range this size may just miss. A guessed round there costs 308 ms against 172 plain.
 - Left: a far computer that two shapes use in turn reloads at each switch (2.4 s on the 7B); their union would serve
   both as views, but `view_of` refuses Gemma 4 E2B/E4B.
 - A/B `SWARMLLM_PROCESSOR_RUN_FIRST=0`, `SWARMLLM_REPLACEMENT_KEEPS_CARD=0`,
@@ -5964,7 +5967,7 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-23** (#701, #702, #696, #699, #704, #705, #706, #707, #708, #709, #710, #712, #713, #714, #715, #716, #717, #718, #719, #720, #721, #722)
+**Closed 2026-12-23** (#701, #702, #696, #699, #704, #705, #706, #707, #708, #709, #710, #712, #713, #714, #715, #716, #717, #718, #719, #720, #721, #722, #723, #724)
 - #718 — A small model called a tool for "Hi!" (Llama 3.2 3B: 0 of 8 plain messages answered) and its calls came back as text or with
   arguments the tool refuses — FIXED 2026-12-23: told when not to call (`llama_tools_in_the_system_turn`, `format_tool_prompt`),
   calls read as the model writes them and typed by the schema (`tool_parse::typed_by`).
@@ -5972,6 +5975,11 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
   for this computer unless its owner sets `rate_limit_rpm`, 600 for others, and `retry-after` is the real wait.
 - #720 — A reply never said how much of its prompt was already in memory, so an agent showed a cache that never worked —
   FIXED 2026-12-24: `router::PromptCounts` from the worker, a peer's last frame or a split's resumed pass, to all three APIs.
+- #724 — Pressing Stop cost the volunteer who was writing the reply trust ("malformed": text beside a count of zero), recorded the
+  half as a finished one (its length priced the model's next split) and, before the first word, showed "Inference failed" —
+  FIXED 2026-12-24 (`cancel::reader_left`, `ResultCheck::StoppedByItsReader`); the router's requests were also counted twice.
+- #723 — A tool call cut off by `max_tokens`, or by a computer that went away, came back completed: a runnable call with
+  arguments missing — FIXED 2026-12-24: a cut reply makes only the calls it finished (`tool_parse::CutShort`).
 - #722 — One person closing a chat could end the replies of others served by the same computer (500 "cancelled by the client") —
   FIXED 2026-12-24: a shared step that fails ends only its own request (`model_worker::step_each`); a whole reply a peer left
   half-written is handed back, and its reader is told the peer went silent, not that it "has gone".

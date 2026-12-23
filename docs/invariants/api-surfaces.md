@@ -1121,6 +1121,15 @@ rides in `RequestTools::most_calls`, applied by `parse_tool_calls` before ids ar
 keeps the first call, as llama.cpp's `parallel_tool_calls = false` parser does. `OfferedTools` carries the
 described definitions and the bound together so no path reads one without the other.
 
+**A call that was cut short is never completed (2026-12-24, #723).** `close_open_delimiters` writes the brackets a model
+left out at its own end (Llama 3.2 3B, one `}` short), and it did so for a reply cut by `max_tokens` too, or whose computer went
+away part-way: `{"tool_calls": [{"name": "run", "arguments": {"command": "rm -r build"` came back as a `tool_calls` reply a client
+runs, with the `"dry_run": true` the model was about to write missing, and `10` of `1000` as 10. How the reply ended is now a
+REQUIRED argument of `parse_tool_calls` and `StreamingToolText::parsed_calls` (`CutShort`, `Yes` for `length`, `max_tokens` and
+`FINISH_REASON_INTERRUPTED`), and a cut reply makes only the calls it finished writing; what it began of another is dropped from
+the text, and the finish reason says it was cut. Prior art: OpenAI sends a cut call with `finish_reason: "length"`; vLLM and
+llama.cpp give back text; none completes one. Test `a_cut_call_is_never_completed_into_a_runnable_one`.
+
 **A call outside the choice is never a call (2026-12-18, #595 R1).** Describing only the forced tool
 narrowed the menu and forced nothing: the same field report re-run on v0.3.342 still got `get_weather` for a
 forced `calculator` on Llama 3.1 8B, and an invented `weather_api` / `weather` on Mistral 7B, on chat and on

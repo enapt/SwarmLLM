@@ -644,6 +644,12 @@ impl RequestTools {
         self.schemas.contains_key(name)
     }
 
+    /// Does the name of a tool of this request begin with `cut`, all that was
+    /// written of one? Nothing written yet is no name.
+    fn defines_one_opening(&self, cut: &str) -> bool {
+        !cut.is_empty() && self.schemas.keys().any(|name| name.starts_with(cut))
+    }
+
     /// Write `call`'s arguments with the types its tool's schema gives them
     /// ([`typed_by`]); a call that has them already is left as written.
     fn type_the_arguments(&self, call: &mut ParsedToolCall) {
@@ -742,28 +748,35 @@ pub fn leading_content(text: &str) -> Option<&str> {
     (!prefix.is_empty()).then_some(prefix)
 }
 
-/// Did the token budget cut the reply short? Read with [`cut_call_starts_at`]:
-/// a reply cut short can stop inside a call. REQUIRED by both stream flush
-/// helpers, so a surface cannot release a cut call as text by leaving it out.
+/// Was the reply cut short — by its token budget, or because the computer
+/// writing it went away — rather than ended by the model? A reply cut short can
+/// stop inside a call, which is then neither content ([`cut_call_starts_at`])
+/// nor a call to be completed ([`close_open_delimiters`]). REQUIRED by both
+/// stream flush helpers and by every reading of a reply's calls, so a surface
+/// can neither release a cut call as text nor run one by leaving it out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CutShort {
-    ByTheBudget,
+    Yes,
     No,
 }
 
 impl CutShort {
     /// From a finish reason in either surface's words: OpenAI's `"length"`,
-    /// Anthropic's `"max_tokens"`.
+    /// Anthropic's `"max_tokens"`, or our own for a reply whose computer went
+    /// away part-way ([`crate::inference::FINISH_REASON_INTERRUPTED`]).
     pub(crate) fn of(finish_reason: &str) -> Self {
-        if matches!(finish_reason, "length" | "max_tokens") {
-            Self::ByTheBudget
+        if matches!(
+            finish_reason,
+            "length" | "max_tokens" | crate::inference::FINISH_REASON_INTERRUPTED
+        ) {
+            Self::Yes
         } else {
             Self::No
         }
     }
 }
 
-/// Where a call cut short by the token budget begins, in a reply no call
+/// Where a call cut short begins, in a reply no call
 /// could be read from — its content ends there; `None` when nothing that
 /// recognisably starts a call is there to cut.
 ///
@@ -806,19 +819,25 @@ pub(crate) fn cut_call_starts_at(text: &str, tools: &RequestTools) -> Option<usi
     let object = tail.strip_prefix('[').map_or(tail, str::trim_start);
     let body = object.strip_prefix('{')?.trim_start();
     let (key, rest) = body.strip_prefix('"')?.split_once('"')?;
-    let value = || -> Option<&str> {
-        let quoted = rest.trim_start().strip_prefix(':')?.trim_start();
-        quoted.strip_prefix('"')?.split_once('"').map(|(v, _)| v)
+    let quoted = || -> Option<&str> {
+        let after = rest.trim_start().strip_prefix(':')?.trim_start();
+        after.strip_prefix('"')
     };
+    let value = || quoted()?.split_once('"').map(|(v, _)| v);
     match key {
         "tool_calls" | "tool_call" | "function" => Some(at),
         "type" => (value()? == "function").then_some(at),
-        "name" => tools.defines(value()?).then_some(at),
+        // Cut inside the name, it is an offered tool's so far.
+        "name" => match value() {
+            Some(name) => tools.defines(name),
+            None => tools.defines_one_opening(quoted()?),
+        }
+        .then_some(at),
         _ => None,
     }
 }
 
-/// A reply no call was read from, as content: whole, unless the budget cut it
+/// A reply no call was read from, as content: whole, unless it was cut
 /// short inside a call ([`cut_call_starts_at`]) — then only what came before
 /// the call. The non-streamed half of [`StreamingToolText::pending_all_but_a_cut_call`].
 pub(crate) fn content_without_a_cut_call<'a>(
@@ -827,7 +846,7 @@ pub(crate) fn content_without_a_cut_call<'a>(
     tools: &RequestTools,
 ) -> &'a str {
     match cut {
-        CutShort::ByTheBudget if tools.requested() => {
+        CutShort::Yes if tools.requested() => {
             cut_call_starts_at(text, tools).map_or(text, |at| text[..at].trim_end())
         }
         _ => text,
@@ -837,16 +856,18 @@ pub(crate) fn content_without_a_cut_call<'a>(
 /// The calls a reply makes, held to the request's tools
 /// ([`RequestTools::allowed`]): `Ok(None)` for prose, `Err` for a call the
 /// settled `tool_choice` refuses. The one reading every surface's reply takes.
-pub fn parse_tool_calls(
+/// `cut`: a reply cut short makes only the calls it finished writing (#723).
+pub(crate) fn parse_tool_calls(
     text: &str,
+    cut: CutShort,
     tools: &RequestTools,
 ) -> Result<Option<Vec<ParsedToolCall>>, crate::error::SwarmError> {
-    tools.allowed(calls_in(text, tools))
+    tools.allowed(calls_in(text, cut, tools))
 }
 
 /// Every call `text` makes, in any format read here, with no question of
 /// whether the request allows it — [`parse_tool_calls`] asks that.
-fn calls_in(text: &str, tools: &RequestTools) -> Option<Vec<ParsedToolCall>> {
+fn calls_in(text: &str, cut: CutShort, tools: &RequestTools) -> Option<Vec<ParsedToolCall>> {
     let trimmed = strip_code_fences(text.trim());
 
     // Cheap pre-filter: every supported format contains one of these. Avoids
@@ -873,11 +894,11 @@ fn calls_in(text: &str, tools: &RequestTools) -> Option<Vec<ParsedToolCall>> {
         try_gemma4(text)
             .or_else(|| try_qwen_xml(text, tools))
             .or_else(|| try_function_element(text, tools))
-            .or_else(|| try_generic(text))
+            .or_else(|| try_generic(text, cut))
             .or_else(|| try_hermes(text))
             .or_else(|| try_mistral(text))
             .or_else(|| try_phi(text))
-            .or_else(|| try_llama3(text))
+            .or_else(|| try_llama3(text, cut))
             .or_else(|| try_invented_wrapper(text))
             .or_else(|| try_template_doubled_braces(text))
             .filter(|calls| !calls.is_empty())
@@ -1459,14 +1480,15 @@ impl StreamingToolText {
     /// The calls the finished reply makes, read against the request's tools —
     /// `Ok(None)` for a reply that never asked for one, or that makes none;
     /// `Err` for a call the settled `tool_choice` refuses ([`parse_tool_calls`]).
-    pub fn parsed_calls(
+    pub(crate) fn parsed_calls(
         &mut self,
+        cut: CutShort,
     ) -> Result<Option<Vec<ParsedToolCall>>, crate::error::SwarmError> {
         self.end_of_reply();
         if !self.tools.requested() {
             return Ok(None);
         }
-        parse_tool_calls(self.reply_text(), &self.tools)
+        parse_tool_calls(self.reply_text(), cut, &self.tools)
     }
 
     /// How much of the buffer is safe to release now.
@@ -1729,12 +1751,12 @@ impl StreamingToolText {
     }
 
     /// [`Self::pending_all`] for a reply no call was read from, less a call
-    /// the budget cut short ([`cut_call_starts_at`], read over the reply
+    /// that was cut short ([`cut_call_starts_at`], read over the reply
     /// proper): what such a reply holds from the call on is neither content
     /// nor a call. Never takes back what has gone out.
     pub(crate) fn pending_all_but_a_cut_call(&mut self, cut: CutShort) -> Option<String> {
         self.end_of_reply();
-        if cut == CutShort::ByTheBudget && self.tools.requested() {
+        if cut == CutShort::Yes && self.tools.requested() {
             let from = self.content_from.min(self.text.len());
             if let Some(at) = cut_call_starts_at(&self.text[from..], &self.tools) {
                 let end = from + self.text[from..from + at].trim_end().len();
@@ -1880,7 +1902,7 @@ fn strip_code_fences(text: &str) -> &str {
 /// garbage into a plausible-but-wrong call — the failure mode the argument
 /// renderer above exists to prevent. Everything it produces still has to satisfy
 /// `try_generic`'s requirement of a string `name`.
-fn parse_embedded_json(text: &str) -> Option<Value> {
+fn parse_embedded_json(text: &str, cut: CutShort) -> Option<Value> {
     // Fast path: the whole thing is already JSON.
     if let Ok(v) = serde_json::from_str::<Value>(text) {
         return Some(v);
@@ -1917,7 +1939,8 @@ fn parse_embedded_json(text: &str) -> Option<Value> {
     // Never reached brace depth 0 — the generation stopped before closing up.
     // If the ONLY thing missing is closing delimiters, completing them invents
     // nothing, so the call is recoverable; anything else stays text.
-    close_open_delimiters(text.get(start..)?).and_then(|fixed| serde_json::from_str(&fixed).ok())
+    close_open_delimiters(text.get(start..)?, cut)
+        .and_then(|fixed| serde_json::from_str(&fixed).ok())
 }
 
 /// Complete a candidate that ends with delimiters still open, e.g. a model that
@@ -1938,9 +1961,18 @@ fn parse_embedded_json(text: &str) -> Option<Value> {
 /// model never finished saying — a tool call that parses cleanly and does the
 /// wrong thing, which is worse than the leak. Specifically it refuses when the
 /// text ends inside a string literal, or on a dangling `,` or `:`.
-fn close_open_delimiters(slice: &str) -> Option<String> {
+///
+/// **And only where the MODEL ended the reply.** One cut short
+/// ([`CutShort::Yes`]) may have had more to say after any value: `"rm -r build"`
+/// with `, "dry_run": true` still to come, or `10` of `1000`. Completed, either
+/// is a call the model did not make, reported as `tool_calls` with nothing to
+/// show that it was cut (#723, 2026-12-24).
+fn close_open_delimiters(slice: &str, cut: CutShort) -> Option<String> {
     /// Same near-miss budget as [`repair_unbalanced_close`].
     const MAX_CLOSERS: usize = 4;
+    if cut == CutShort::Yes {
+        return None;
+    }
     let mut stack: Vec<u8> = Vec::new();
     let mut in_string = false;
     let mut escaped = false;
@@ -2101,8 +2133,8 @@ fn entry_is_a_call_not_a_definition(entry: &Value) -> bool {
 /// `format_tool_system_prompt` asks for. Also accepts a flattened
 /// `{"name", "arguments"}` entry, which models produce about as often as the
 /// nested form even when shown the nested one.
-fn try_generic(text: &str) -> Option<Vec<ParsedToolCall>> {
-    let v: Value = parse_embedded_json(text)?;
+fn try_generic(text: &str, cut: CutShort) -> Option<Vec<ParsedToolCall>> {
+    let v: Value = parse_embedded_json(text, cut)?;
     // A model often drops the wrapper and emits the ARRAY ELEMENT on its own:
     // `{"id": …, "type": "function", "function": {"name": …, "arguments": …}}`.
     // That is unambiguous, and refusing it returned a perfectly good call to the
@@ -2328,7 +2360,7 @@ fn try_mistral(text: &str) -> Option<Vec<ParsedToolCall>> {
 ///
 /// The whole reply must be calls: an object that is none, or prose around them,
 /// leaves it text.
-fn try_llama3(text: &str) -> Option<Vec<ParsedToolCall>> {
+fn try_llama3(text: &str, cut: CutShort) -> Option<Vec<ParsedToolCall>> {
     const TAG: &str = "<|python_tag|>";
     // Prose may stand before the tag; a call before it is one of the calls.
     let mut rest = match text.split_once(TAG) {
@@ -2340,10 +2372,14 @@ fn try_llama3(text: &str) -> Option<Vec<ParsedToolCall>> {
         let mut values = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
         let (value, read) = match values.next()? {
             Ok(value) => (value, values.byte_offset()),
+            // Cut inside this one: the calls before it are finished.
+            Err(_) if cut == CutShort::Yes && !calls.is_empty() && rest.starts_with(['{', '[']) => {
+                break
+            }
             // Only a closing brace: every value the model began is whole.
             Err(_) if !rest.ends_with('}') => return None,
             Err(_) => {
-                let closed = close_open_delimiters(rest)?;
+                let closed = close_open_delimiters(rest, cut)?;
                 (serde_json::from_str(&closed).ok()?, rest.len())
             }
         };
@@ -3073,7 +3109,7 @@ fn schema_types(schema: &Value) -> Vec<&str> {
 /// tests of every format but Qwen's XML read a reply.
 #[cfg(test)]
 fn parse_untyped(text: &str) -> Option<Vec<ParsedToolCall>> {
-    calls_in(text, &RequestTools::untyped(true))
+    calls_in(text, CutShort::No, &RequestTools::untyped(true))
 }
 
 #[cfg(test)]
@@ -3107,6 +3143,9 @@ mod tests {
         assert_eq!(at("{\"name\": \"f\", \"parameters\": {"), Some(0));
         assert_eq!(at("{\"type\": \"function\", \"function\": {"), Some(0));
         assert_eq!(at("functools[{\"name\": \"f\""), Some(0));
+        // Cut inside the tool's own name.
+        assert_eq!(at("{\"name\": \"f"), Some(0));
+        assert_eq!(at("{\"name\": \"Al"), None, "no tool's name begins so");
         // Content, however it was cut.
         assert_eq!(at("The answer is 42 and"), None);
         assert_eq!(at("Use {x} to format"), None);
@@ -3120,7 +3159,7 @@ mod tests {
         // The non-streamed reply: cut only when the budget ended it.
         let cut = "Checking. <tool_call>\n{\"name\": \"f\",";
         let content = |ended| super::content_without_a_cut_call(cut, ended, &tools);
-        assert_eq!(content(super::CutShort::ByTheBudget), "Checking.");
+        assert_eq!(content(super::CutShort::Yes), "Checking.");
         assert_eq!(
             content(super::CutShort::No),
             cut,
@@ -3128,16 +3167,48 @@ mod tests {
         );
         let untooled = super::RequestTools::untyped(false);
         assert_eq!(
-            super::content_without_a_cut_call(cut, super::CutShort::ByTheBudget, &untooled),
+            super::content_without_a_cut_call(cut, super::CutShort::Yes, &untooled),
             cut,
             "a request with no tools has no call to cut"
         );
-        assert_eq!(super::CutShort::of("length"), super::CutShort::ByTheBudget);
-        assert_eq!(
-            super::CutShort::of("max_tokens"),
-            super::CutShort::ByTheBudget
-        );
+        assert_eq!(super::CutShort::of("length"), super::CutShort::Yes);
+        assert_eq!(super::CutShort::of("max_tokens"), super::CutShort::Yes);
         assert_eq!(super::CutShort::of("stop"), super::CutShort::No);
+    }
+
+    /// #723: a reply cut short makes only the calls it finished. Closing the
+    /// brackets of a cut one gave a runnable call with arguments missing —
+    /// `rm -r build` without the `dry_run` the model was about to write.
+    #[test]
+    fn a_cut_call_is_never_completed_into_a_runnable_one() {
+        let tools = offering_f();
+        let read = |text: &str, cut| super::calls_in(text, cut, &tools).map_or(0, |c| c.len());
+        for cut in [
+            r#"{"tool_calls": [{"name": "f", "arguments": {"command": "rm -r build""#,
+            r#"{"tool_calls": [{"name": "f", "arguments": {"rows": 10"#,
+            r#"{"name": "f", "parameters": {"command": "rm -r build"}"#,
+        ] {
+            assert_eq!(read(cut, super::CutShort::Yes), 0, "{cut}");
+            // Control: the model ended its own turn there, a bracket short.
+            assert!(read(cut, super::CutShort::No) > 0, "{cut}");
+        }
+        // A call it finished before the cut is a call, the next one is not.
+        for (before, ended) in [
+            (r#"{"name": "f", "parameters": {"rows": 1000}}"#, 1),
+            (
+                r#"{"name": "f", "parameters": {"a": 1}}; {"name": "f", "parameters": {"b": {"c": 1}"#,
+                2,
+            ),
+        ] {
+            assert_eq!(read(before, super::CutShort::Yes), 1, "{before}");
+            assert_eq!(read(before, super::CutShort::No), ended, "{before}");
+        }
+        let half = r#"{"name": "f", "parameters": {"a": 1}}; {"name": "f", "par"#;
+        assert_eq!(read(half, super::CutShort::Yes), 1);
+        assert_eq!(
+            super::CutShort::of(crate::inference::FINISH_REASON_INTERRUPTED),
+            super::CutShort::Yes
+        );
     }
 
     /// The stream's half: what the buffer held from the cut call on is not
@@ -3155,13 +3226,13 @@ mod tests {
             for piece in ["Checking", ". <tool", "_call>\n{\"na", "me\": \"f\","] {
                 out.push_str(&buf.push(piece).unwrap_or_default());
             }
-            assert!(matches!(buf.parsed_calls(), Ok(None)));
+            assert!(matches!(buf.parsed_calls(cut), Ok(None)));
             out.push_str(&buf.pending_all_but_a_cut_call(cut).unwrap_or_default());
             out
         };
         // The space before the marker went out as it streamed, as it does
         // before a call that finishes (`content_prefix_len`).
-        assert_eq!(released(super::CutShort::ByTheBudget), "Checking. ");
+        assert_eq!(released(super::CutShort::Yes), "Checking. ");
         assert_eq!(
             released(super::CutShort::No),
             "Checking. <tool_call>\n{\"name\": \"f\",",
@@ -4080,7 +4151,9 @@ mod tests {
     fn an_argument_written_as_a_string_gets_the_type_its_tool_asks_for() {
         let tools = an_agents_tools();
         let arguments = |text: &str| {
-            let calls = super::parse_tool_calls(text, &tools).unwrap().unwrap();
+            let calls = super::parse_tool_calls(text, super::CutShort::No, &tools)
+                .unwrap()
+                .unwrap();
             assert_eq!(calls.len(), 1, "{calls:?}");
             calls[0].arguments.clone()
         };
@@ -4525,7 +4598,8 @@ mod tool_choice_tests {
             .expect("settles");
         assert!(forced.must_call());
         for (reply, called) in [(weather, "`get_weather`"), (invented, "`weather_api`")] {
-            let err = parse_tool_calls(reply, &reader(&forced)).expect_err(reply);
+            let err =
+                parse_tool_calls(reply, super::CutShort::No, &reader(&forced)).expect_err(reply);
             assert!(matches!(
                 err,
                 crate::error::SwarmError::ToolChoiceNotFollowed(_)
@@ -4536,25 +4610,33 @@ mod tool_choice_tests {
                 "{said}"
             );
         }
-        let calls = parse_tool_calls(sum, &reader(&forced))
+        let calls = parse_tool_calls(sum, super::CutShort::No, &reader(&forced))
             .unwrap()
             .expect("a call");
         assert_eq!(calls[0].name, "calculator");
 
         // `required` allows any tool offered, never one no one offered.
         let required = settle(json!("required")).expect("settles");
-        assert!(parse_tool_calls(weather, &reader(&required))
-            .unwrap()
-            .is_some());
-        assert!(parse_tool_calls(invented, &reader(&required)).is_err());
+        assert!(
+            parse_tool_calls(weather, super::CutShort::No, &reader(&required))
+                .unwrap()
+                .is_some()
+        );
+        assert!(parse_tool_calls(invented, super::CutShort::No, &reader(&required)).is_err());
 
         // Under `auto` a call no one offered is the text the model wrote.
         let auto = ToolChoice::Auto;
         assert!(!auto.must_call());
-        assert!(parse_tool_calls(invented, &reader(&auto))
-            .unwrap()
-            .is_none());
-        assert!(parse_tool_calls(weather, &reader(&auto)).unwrap().is_some());
+        assert!(
+            parse_tool_calls(invented, super::CutShort::No, &reader(&auto))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse_tool_calls(weather, super::CutShort::No, &reader(&auto))
+                .unwrap()
+                .is_some()
+        );
     }
 
     /// A local model only learns about its tools from the prompt, so "none"
@@ -4666,11 +4748,12 @@ mod tool_choice_tests {
 </tool_call>"#;
         let tools = [json!({"type": "function", "function": {"name": "get_weather"}})];
         let any = RequestTools::from_definitions(Some(&tools), None, false);
-        assert_eq!(calls_in(reply, &any).unwrap().len(), 2);
+        assert_eq!(calls_in(reply, super::CutShort::No, &any).unwrap().len(), 2);
         let one = calls_allowed(Some(&json!(false)), None, None).unwrap();
         assert_eq!(one, Some(1));
         let calls = calls_in(
             reply,
+            super::CutShort::No,
             &RequestTools::from_definitions(Some(&tools), one, false),
         )
         .unwrap();
@@ -5115,7 +5198,7 @@ mod streaming_reasoning_tests {
         }
         b.reply_ended(ended);
         assert!(
-            b.parsed_calls().expect("read").is_none(),
+            b.parsed_calls(super::CutShort::No).expect("read").is_none(),
             "no call in {chunks:?}"
         );
         out + &b.pending_all().unwrap_or_default()
@@ -5807,7 +5890,7 @@ mod qwen_xml_tests {
             "```xml\n<response>\n  <function name=\"get_weather\" arguments='{\"city\": \"Paris\", \"days\": 3}' />\n</response>\n```",
             "<function name=\"get_weather\">\n{\"city\": \"Paris\", \"days\": 3}\n</function>",
         ] {
-            let calls = calls_in(reply, &tools).unwrap_or_else(|| panic!("no call in {reply}"));
+            let calls = calls_in(reply, super::CutShort::No, &tools).unwrap_or_else(|| panic!("no call in {reply}"));
             assert_eq!(calls.len(), 1, "{reply}");
             assert_eq!(calls[0].name, "get_weather");
             assert_eq!(arguments(&calls[0]), json!({"city": "Paris", "days": 3}), "{reply}");
@@ -5825,14 +5908,22 @@ mod qwen_xml_tests {
             }
         }
         let two = "<function name=\"get_weather\" arguments='{\"city\": \"Rome\"}' />\n<function name=\"get_weather\" arguments='{\"city\": \"Oslo\"}' />";
-        assert_eq!(calls_in(two, &tools).expect("both").len(), 2);
+        assert_eq!(
+            calls_in(two, super::CutShort::No, &tools)
+                .expect("both")
+                .len(),
+            2
+        );
         for not_a_call in [
             // Another tool's name, a call cut off, and prose about the form.
             "<function name=\"send_mail\" arguments='{\"to\": \"a\"}' />",
             "<function name=\"get_weather\" arguments='{\"city\": \"Pa",
             "Write <function name=\"get_weather\"> and then its arguments.",
         ] {
-            assert!(calls_in(not_a_call, &tools).is_none(), "{not_a_call}");
+            assert!(
+                calls_in(not_a_call, super::CutShort::No, &tools).is_none(),
+                "{not_a_call}"
+            );
         }
     }
 
@@ -5842,7 +5933,7 @@ mod qwen_xml_tests {
     #[test]
     fn the_call_qwen35_wrote_is_a_call() {
         let reply = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
-        let calls = calls_in(reply, &weather_tools()).expect("a call");
+        let calls = calls_in(reply, super::CutShort::No, &weather_tools()).expect("a call");
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "get_weather");
         assert_eq!(arguments(&calls[0]), json!({"city": "Paris"}));
@@ -5854,7 +5945,8 @@ mod qwen_xml_tests {
     #[test]
     fn prose_naming_the_marker_does_not_hide_the_call_after_it() {
         let reply = "Tools are called with <function=NAME> blocks.\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
-        let calls = calls_in(reply, &weather_tools()).expect("the call after the prose");
+        let calls = calls_in(reply, super::CutShort::No, &weather_tools())
+            .expect("the call after the prose");
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "get_weather");
         assert_eq!(arguments(&calls[0]), json!({"city": "Paris"}));
@@ -5874,7 +5966,7 @@ mod qwen_xml_tests {
             <parameter=note>\nnull\n</parameter>\n\
             <parameter=code>\ndef f():\n    return 1\n\n</parameter>\n\
             </function>\n</tool_call>";
-        let calls = calls_in(reply, &weather_tools()).expect("a call");
+        let calls = calls_in(reply, super::CutShort::No, &weather_tools()).expect("a call");
         assert_eq!(
             arguments(&calls[0]),
             json!({
@@ -5894,7 +5986,7 @@ mod qwen_xml_tests {
     #[test]
     fn an_argument_with_no_schema_is_text() {
         let reply = "<tool_call>\n<function=get_weather>\n<parameter=hours>\n6\n</parameter>\n</function>\n</tool_call>";
-        let calls = calls_in(reply, &weather_tools()).expect("a call");
+        let calls = calls_in(reply, super::CutShort::No, &weather_tools()).expect("a call");
         assert_eq!(arguments(&calls[0]), json!({"hours": "6"}));
     }
 
@@ -5902,7 +5994,7 @@ mod qwen_xml_tests {
     fn two_calls_are_two_calls_with_their_own_ids() {
         let reply = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>\n\
             <tool_call>\n<function=get_weather>\n<parameter=city>\nLyon\n</parameter>\n</function>\n</tool_call>";
-        let calls = calls_in(reply, &weather_tools()).expect("calls");
+        let calls = calls_in(reply, super::CutShort::No, &weather_tools()).expect("calls");
         assert_eq!(calls.len(), 2);
         assert_eq!(arguments(&calls[1]), json!({"city": "Lyon"}));
         assert_ne!(calls[0].id, calls[1].id);
@@ -5913,9 +6005,9 @@ mod qwen_xml_tests {
     #[test]
     fn a_bare_function_is_a_call_only_for_a_defined_tool() {
         let bare = "<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>";
-        assert!(calls_in(bare, &weather_tools()).is_some());
+        assert!(calls_in(bare, super::CutShort::No, &weather_tools()).is_some());
         let other = "<function=delete_all>\n<parameter=x>\n1\n</parameter>\n</function>";
-        assert!(calls_in(other, &weather_tools()).is_none());
+        assert!(calls_in(other, super::CutShort::No, &weather_tools()).is_none());
     }
 
     /// A call cut off before `</function>`, or a body holding prose, is not a
@@ -5924,12 +6016,12 @@ mod qwen_xml_tests {
     fn a_cut_off_or_malformed_call_is_text() {
         let tools = weather_tools();
         let cut = "<tool_call>\n<function=get_weather>\n<parameter=city>\nPar";
-        assert!(calls_in(cut, &tools).is_none());
+        assert!(calls_in(cut, super::CutShort::No, &tools).is_none());
         let unclosed = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</function>";
-        assert!(calls_in(unclosed, &tools).is_none());
+        assert!(calls_in(unclosed, super::CutShort::No, &tools).is_none());
         let prose =
             "<tool_call>\n<function=get_weather>\nI think Paris.\n</function>\n</tool_call>";
-        assert!(calls_in(prose, &tools).is_none());
+        assert!(calls_in(prose, super::CutShort::No, &tools).is_none());
     }
 
     /// An argument that is itself JSON with a `"name"` is the argument, not a
@@ -5937,7 +6029,7 @@ mod qwen_xml_tests {
     #[test]
     fn a_json_argument_naming_something_stays_an_argument() {
         let reply = "<tool_call>\n<function=get_weather>\n<parameter=where>\n{\"name\": \"x\", \"arguments\": {}}\n</parameter>\n</function>\n</tool_call>";
-        let calls = calls_in(reply, &weather_tools()).expect("a call");
+        let calls = calls_in(reply, super::CutShort::No, &weather_tools()).expect("a call");
         assert_eq!(calls[0].name, "get_weather");
         assert_eq!(
             arguments(&calls[0]),
@@ -5970,7 +6062,10 @@ mod qwen_xml_tests {
             out.push_str(&buf.push(piece).unwrap_or_default());
             thought.push_str(&buf.take_reasoning().unwrap_or_default());
         }
-        assert!(buf.parsed_calls().expect("read").is_none());
+        assert!(buf
+            .parsed_calls(super::CutShort::No)
+            .expect("read")
+            .is_none());
         thought.push_str(&buf.finish_reasoning(false).unwrap_or_default());
         out.push_str(&buf.pending_all().unwrap_or_default());
         assert_eq!((out.as_str(), thought.as_str()), ("Hi there.", "Greeting."));
@@ -5992,7 +6087,10 @@ mod qwen_xml_tests {
             }
             thought.push_str(&buf.take_reasoning().unwrap_or_default());
         }
-        let calls = buf.parsed_calls().expect("read").expect("a call");
+        let calls = buf
+            .parsed_calls(super::CutShort::No)
+            .expect("read")
+            .expect("a call");
         assert_eq!(calls[0].name, "get_weather");
         assert_eq!(arguments(&calls[0]), json!({"days": 2}));
         thought.push_str(&buf.finish_reasoning(true).unwrap_or_default());
@@ -6021,7 +6119,10 @@ mod qwen_xml_tests {
         }
         assert!(out.starts_with("Checking."), "{out:?}");
         assert!(!out.contains("<function"), "{out:?}");
-        let calls = buf.parsed_calls().expect("read").expect("a call");
+        let calls = buf
+            .parsed_calls(super::CutShort::No)
+            .expect("read")
+            .expect("a call");
         assert_eq!(arguments(&calls[0]), json!({"days": 2}));
     }
 
@@ -6052,6 +6153,9 @@ mod qwen_xml_tests {
             &[],
         );
         let _ = buf.push(reply);
-        assert!(buf.parsed_calls().expect("read").is_none());
+        assert!(buf
+            .parsed_calls(super::CutShort::No)
+            .expect("read")
+            .is_none());
     }
 }

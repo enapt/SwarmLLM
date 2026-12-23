@@ -4491,6 +4491,13 @@ textarea.pool-code-input { min-height: 4.5em; }
   #btn-open-settings::after { content: ' ' attr(aria-label); font-size: var(--fs-xs); }
 }
 
+/* A phone has no Shift+Enter: its tip goes, and the message box's own hint
+   ends in an ellipsis instead of wrapping under the box's edge. */
+@media (hover: none) {
+  .chat-empty-hint kbd { display: none; }
+  .chat-input-wrap textarea::placeholder { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+}
+
 /* #23: Chat error with retry */
 .chat-error-hint { margin-top: 8px; padding: 6px 10px; font-size: var(--fs-sm); color: var(--text-muted); background: rgba(255,255,255,0.04); border-left: 2px solid var(--accent); border-radius: var(--radius-sm); }
 /* The reason a reply stopped, shown UNDER text that had already streamed —

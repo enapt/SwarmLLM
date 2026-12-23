@@ -55,11 +55,13 @@ fn messages_response_body(
 
     // A local model expresses a tool call as text, so recover it into proper
     // `tool_use` blocks. Gated on the request carrying tools so a model asked
-    // to reply in JSON keeps its answer as text. A call the budget cut short
+    // to reply in JSON keeps its answer as text. A call that was cut short
     // is neither a call nor text (`tool_parse::cut_call_starts_at`).
+    let cut = crate::api::tool_parse::CutShort::of(&output.finish_reason);
     if tools.requested() {
         // A call the request's `tool_choice` refuses fails the reply (#595).
-        if let Some(parsed) = crate::api::tool_parse::parse_tool_calls(&output.content, tools)? {
+        if let Some(parsed) = crate::api::tool_parse::parse_tool_calls(&output.content, cut, tools)?
+        {
             // Text the model produced BEFORE the call is a text block, not
             // something to throw away — the shape Anthropic's own API uses and
             // the shape the OpenAI sibling now returns. It is also what lets
@@ -103,12 +105,8 @@ fn messages_response_body(
     }
 
     let prompt = output.prompt_counts();
-    let content = crate::api::tool_parse::content_without_a_cut_call(
-        &output.content,
-        crate::api::tool_parse::CutShort::of(&output.finish_reason),
-        tools,
-    )
-    .to_string();
+    let content =
+        crate::api::tool_parse::content_without_a_cut_call(&output.content, cut, tools).to_string();
     Ok(MessagesResponse::text_with_stop(
         request_id,
         model,
@@ -198,7 +196,7 @@ async fn emit_anthropic_tool_blocks(
         }
         return Flushed::Text;
     }
-    let parsed = buffered.parsed_calls();
+    let parsed = buffered.parsed_calls(cut);
     // Into block 0, which is still open: the prose before a call (a refused
     // one too), or the whole reply when there is none.
     let leftover = if matches!(parsed, Ok(None)) {

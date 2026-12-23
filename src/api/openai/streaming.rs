@@ -75,11 +75,12 @@ fn build_chat_completion_response(
     // A local model can only express a tool call as text, so recover it here.
     // Gated on the request actually carrying tools: otherwise a model asked to
     // "reply in JSON" could have a legitimate answer reinterpreted as a call.
-    // A call the budget cut short is neither a call nor content
+    // A call that was cut short is neither a call nor content
     // (`tool_parse::cut_call_starts_at`).
+    let cut = crate::api::tool_parse::CutShort::of(&finish_reason);
     let (content, reasoning_content, tool_calls, finish_reason) = if tools.requested() {
         // A call the request's `tool_choice` refuses fails the reply (#595).
-        match crate::api::tool_parse::parse_tool_calls(&content, tools)? {
+        match crate::api::tool_parse::parse_tool_calls(&content, cut, tools)? {
             Some(parsed) => {
                 let calls: Vec<crate::api::openai::types::ToolCall> = parsed
                     .into_iter()
@@ -108,12 +109,9 @@ fn build_chat_completion_response(
             None => {
                 let (content, unfinished) =
                     crate::api::tool_parse::split_unfinished_reasoning(content);
-                let content = crate::api::tool_parse::content_without_a_cut_call(
-                    &content,
-                    crate::api::tool_parse::CutShort::of(&finish_reason),
-                    tools,
-                )
-                .to_string();
+                let content =
+                    crate::api::tool_parse::content_without_a_cut_call(&content, cut, tools)
+                        .to_string();
                 (
                     Some(content),
                     crate::api::tool_parse::scratchpads_in_order(reasoning, unfinished),
@@ -1061,7 +1059,7 @@ async fn emit_openai_tool_calls(
     // still holds text back (a reasoning preamble it is part-way through), so
     // this must run — but parsing prose for a call could only ever produce a
     // false `finish_reason: "tool_calls"` on an ordinary answer.
-    let parsed = buffered.parsed_calls();
+    let parsed = buffered.parsed_calls(cut);
     // A refused call is still where the reply's call began.
     let made_a_call = !matches!(parsed, Ok(None));
     // The scratchpad goes out before anything else the flush releases: the

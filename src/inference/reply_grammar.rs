@@ -1214,7 +1214,9 @@ mod tests {
                 vec!["get_weather", "get_time"],
             ),
         ] {
-            let calls = parse_tool_calls(reply, &reader).unwrap().expect(reply);
+            let calls = parse_tool_calls(reply, crate::api::tool_parse::CutShort::No, &reader)
+                .unwrap()
+                .expect(reply);
             let got: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
             assert_eq!(got, names, "{reply}");
         }

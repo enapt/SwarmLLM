@@ -2973,9 +2973,13 @@ mod reasoning_block_tests {
         );
         assert_eq!(finished.reasoning.as_deref(), Some("Need weather."));
         let tools = crate::api::tool_parse::RequestTools::untyped(true);
-        let calls = crate::api::tool_parse::parse_tool_calls(&t, &tools)
-            .expect("read")
-            .expect("a call");
+        let calls = crate::api::tool_parse::parse_tool_calls(
+            &t,
+            crate::api::tool_parse::CutShort::No,
+            &tools,
+        )
+        .expect("read")
+        .expect("a call");
         assert_eq!(calls[0].name, "get_weather");
         assert_eq!(calls[0].arguments, "{\"city\":\"Paris\"}");
 
