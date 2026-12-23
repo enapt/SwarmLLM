@@ -1079,7 +1079,13 @@
       var modelId = (session && session.model) || S.currentModel;
       var total = modelId ? U.contextLength(U.cachedModel(modelId) || U.dropdownModel(modelId)) : 0;
       if (!total) { box.hidden = true; return; }
-      var used = (session && session.context_used && session.context_used.model === modelId) ? (session.context_used.tokens || 0) : 0;
+      // Counted by this model's last reply; where it has written none here (the
+      // model was changed, the first reply was stopped), estimated as the draft
+      // is — a long conversation read as "0" to the model it was handed to.
+      var used = (session && session.context_used && session.context_used.model === modelId)
+        ? (session.context_used.tokens || 0)
+        : Math.ceil(((session && session.messages) || []).slice(-MESSAGES_SENT)
+          .reduce(function(sum, m) { return sum + (m.content || '').length; }, 0) / 4);
       var input = document.getElementById('chat-input');
       var draft = (input && input.value) ? Math.ceil(input.value.length / 4) : 0;
       var usedShare = Math.min(1, used / total);
