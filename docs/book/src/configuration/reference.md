@@ -198,7 +198,7 @@ value it booted with.
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `api_key` | string | none | Bearer token. Empty = auto-generated |
-| `rate_limit_rpm` | integer | `60` | Rate limit for `/v1/` endpoints (requests/min) |
+| `rate_limit_rpm` | integer | none | Most requests a minute one computer may send to the `/v1/` endpoints. Unset, programs on this computer are not limited and each other computer may send 600. A figure set here holds this computer too |
 | `rate_limit_admin_rpm` | integer | `200` | Rate limit for `/api/admin/` endpoints (requests/min) |
 | `metrics_auth_required` | boolean | `false` | Require Bearer auth on `/metrics` even from loopback. Applies without a restart |
 | `dashboard_trust_overlay` | boolean | `true` | Hand the dashboard its access key over a Tailscale-style overlay, when this node is on one too. Applies without a restart |

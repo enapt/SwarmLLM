@@ -209,8 +209,8 @@ pub struct ApiConfig {
     /// Bearer token for API authentication. If empty, one is auto-generated on first run.
     #[serde(default)]
     pub api_key: Option<String>,
-    /// Rate limit (requests per minute) for `/v1/` and `/api/chat` endpoints.
-    /// Default: 60.
+    /// Rate limit (requests per minute) for `/v1/` and `/api/chat` endpoints,
+    /// per computer. Unset: 600 for other computers, none for this one.
     #[serde(default)]
     pub rate_limit_rpm: Option<u64>,
     /// Rate limit (requests per minute) for `/api/admin/` endpoints.

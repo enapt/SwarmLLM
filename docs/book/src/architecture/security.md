@@ -353,7 +353,7 @@ What is **not** enforced today:
   — credits that actually move, or trust earned by serving — closes that, which
   is why limits enforced by serving nodes are a precondition for credits going
   live (`docs/CREDITS_DESIGN.md` § 6).
-- The HTTP API's rate limiter (per client IP, 60 requests a minute by default)
+- The HTTP API's rate limiter (per client IP, 600 requests a minute by default; the programs on this computer only where you set `rate_limit_rpm`)
   protects one node's own API. It does nothing for the swarm behind that node.
 
 ### A rogue operator of many nodes

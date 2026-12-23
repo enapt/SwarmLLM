@@ -886,10 +886,7 @@ pub async fn run_server_with_state(
     let port = shared_state.config.node.listen_port;
     let mut shutdown_rx = shared_state.shutdown_rx();
     let state = AppState {
-        rate_limiter: middleware::RateLimiter::new(
-            shared_state.config.api.rate_limit_rpm.unwrap_or(60),
-            shared_state.config.api.rate_limit_admin_rpm.unwrap_or(200),
-        ),
+        rate_limiter: middleware::RateLimiter::from_config(&shared_state.config.api),
         config: shared_state.config.clone(),
         db: shared_state.db.clone(),
         executor: shared_state.executor.clone(),

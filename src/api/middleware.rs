@@ -251,6 +251,9 @@ pub struct RateLimiter {
     rejection_log: Arc<DashMap<IpAddr, (Option<Instant>, u64)>>,
     /// Requests per minute for normal endpoints (`/v1/`, `/api/chat`)
     pub rpm: u64,
+    /// Whether [`Self::rpm`] also holds the programs on this computer: only
+    /// where the owner set it ([`Self::from_config`]).
+    pub holds_this_computer: bool,
     /// Requests per minute for admin endpoints (`/api/admin/`)
     pub admin_rpm: u64,
 }
@@ -263,6 +266,27 @@ impl RateLimiter {
             rejection_log: Arc::new(DashMap::new()),
             rpm,
             admin_rpm,
+            holds_this_computer: true,
+        }
+    }
+
+    /// The limits the owner set, and what an unset one means.
+    ///
+    /// Unset, `rate_limit_rpm` leaves the programs on THIS computer unlimited:
+    /// it was 60 a minute for everyone until 2026-12-24, and one agent on a
+    /// quick model passes that by itself (Qwen3.5-4B: 20 calls in 19 s), then
+    /// waited out the minute `retry-after` told it to. Ollama, llama.cpp's
+    /// server and vLLM limit nobody. Another computer keeps a bound a loop
+    /// hits and an agent does not.
+    pub fn from_config(api: &crate::config::ApiConfig) -> Self {
+        const OTHERS_RPM: u64 = 600;
+        const ADMIN_RPM: u64 = 200;
+        Self {
+            holds_this_computer: api.rate_limit_rpm.is_some(),
+            ..Self::new(
+                api.rate_limit_rpm.unwrap_or(OTHERS_RPM),
+                api.rate_limit_admin_rpm.unwrap_or(ADMIN_RPM),
+            )
         }
     }
 
@@ -304,9 +328,9 @@ impl RateLimiter {
         }
     }
 
-    /// Try to consume one token for the given IP, path, and HTTP method.
-    /// Returns `true` if allowed, `false` if rate-limited.
-    fn try_acquire(&self, ip: IpAddr, path: &str, is_mutating: bool) -> bool {
+    /// The bucket a request draws on and its limit, `None` where there is none
+    /// (health, static files, the page itself).
+    fn budget(&self, path: &str, is_mutating: bool) -> Option<(BucketKind, u64)> {
         // Sensitive endpoints: external-API probes always restricted; key/provider
         // mutations restricted but reads use the normal admin bucket (page loads
         // call these on every refresh and hitting 5/min breaks the dashboard).
@@ -323,7 +347,7 @@ impl RateLimiter {
         // are per-IP, several dashboard tabs share one, and a node was logging
         // ~800 refusals an hour for reads that cost nothing — while the badge
         // those tabs draw went stale. Falls through to the normal admin bucket.
-        let (kind, limit) = if path == "/api/admin/provider-model-status" {
+        let budget = if path == "/api/admin/provider-model-status" {
             (BucketKind::ProviderModelStatus, PROVIDER_MODEL_STATUS_RPM)
         } else if ((path == "/api/admin/providers" || path == "/api/admin/api-key") && is_mutating)
             // Auto-update endpoints: download + SHA256 verify + atomic
@@ -343,7 +367,46 @@ impl RateLimiter {
         } else if path.starts_with("/v1/") || path.starts_with("/api/chat") || path == "/mcp" {
             (BucketKind::Api, self.rpm)
         } else {
-            // Non-rate-limited paths (health, static, frontend)
+            return None;
+        };
+        Some(budget)
+    }
+
+    /// Takes a request off its budget, or says how many seconds to wait for the
+    /// next and why. `is_this_machine` is `RequestOrigin`'s answer.
+    fn refusal(
+        &self,
+        ip: IpAddr,
+        is_this_machine: bool,
+        path: &str,
+        is_mutating: bool,
+    ) -> Option<(u64, String)> {
+        let (kind, limit) = self.budget(path, is_mutating)?;
+        let for_models = kind == BucketKind::Api;
+        if for_models && is_this_machine && !self.holds_this_computer {
+            return None;
+        }
+        if self.try_acquire(ip, path, is_mutating) {
+            return None;
+        }
+        // Until the bucket holds one more, not the minute it is counted over: an
+        // SDK sleeps for as long as `retry-after` says.
+        let wait = 60u64.div_ceil(limit.max(1));
+        let message = if for_models {
+            format!(
+                "Rate limit exceeded: {limit} requests a minute from one computer. \
+                 `rate_limit_rpm` under `[api]` in config.toml changes it."
+            )
+        } else {
+            "Rate limit exceeded. Please slow down.".to_string()
+        };
+        Some((wait, message))
+    }
+
+    /// Try to consume one token for the given IP, path, and HTTP method.
+    /// Returns `true` if allowed, `false` if rate-limited.
+    fn try_acquire(&self, ip: IpAddr, path: &str, is_mutating: bool) -> bool {
+        let Some((kind, limit)) = self.budget(path, is_mutating) else {
             return true;
         };
 
@@ -437,7 +500,7 @@ pub async fn rate_limit_middleware(
         return next.run(req).await;
     }
 
-    if !limiter.try_acquire(addr.ip(), &path, is_mutating) {
+    if let Some((wait, message)) = limiter.refusal(addr.ip(), is_this_machine, &path, is_mutating) {
         if let Some(suppressed) = limiter.take_rejection_log(addr.ip()) {
             tracing::warn!(
                 ip = %addr.ip(),
@@ -448,7 +511,7 @@ pub async fn rate_limit_middleware(
         }
         let body = serde_json::json!({
             "error": {
-                "message": "Rate limit exceeded. Please slow down.",
+                "message": message,
                 "type": "rate_limit_error",
                 "param": null,
                 "code": "rate_limit_error"
@@ -457,7 +520,7 @@ pub async fn rate_limit_middleware(
         return Response::builder()
             .status(StatusCode::TOO_MANY_REQUESTS)
             .header("content-type", "application/json")
-            .header("retry-after", "60")
+            .header("retry-after", wait.to_string())
             .body(axum::body::Body::from(
                 serde_json::to_string(&body).unwrap_or_default(),
             ))
@@ -961,6 +1024,37 @@ mod tests {
         }
         // 6th request should be denied
         assert!(!limiter.try_acquire(ip, "/v1/chat/completions", false));
+    }
+
+    /// The programs on this computer are held to a limit only where its owner
+    /// set one; another computer, and a visitor through a proxy here, always.
+    #[test]
+    fn an_agent_on_this_computer_is_not_limited_unless_its_owner_says_so() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        // The first refusal in 700 requests.
+        let refusal = |limit: Option<u64>, is_this_machine: bool, path: &str| {
+            let limiter = RateLimiter::from_config(&crate::config::ApiConfig {
+                rate_limit_rpm: limit,
+                ..Default::default()
+            });
+            (0..700).find_map(|_| limiter.refusal(ip, is_this_machine, path, true))
+        };
+        let chat = "/v1/chat/completions";
+        assert_eq!(refusal(None, true, chat), None);
+        for (limit, is_this_machine, wait) in [
+            (Some(60), true, 1),
+            (Some(10), true, 6),
+            (Some(10), false, 6),
+            // Another computer, or a visitor through a proxy on this one.
+            (None, false, 1),
+        ] {
+            let (seconds, why) = refusal(limit, is_this_machine, chat)
+                .unwrap_or_else(|| panic!("{limit:?} {is_this_machine} was never refused"));
+            assert_eq!(seconds, wait, "{limit:?} {is_this_machine}");
+            assert!(why.contains("rate_limit_rpm"), "{why}");
+        }
+        // The keys' and providers' own caps hold everyone.
+        assert!(refusal(None, true, "/api/admin/providers").is_some());
     }
 
     #[test]
