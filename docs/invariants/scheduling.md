@@ -6274,9 +6274,9 @@ off).
 
 ### A prompt is priced from warm forwards that carried enough to measure a rate (2026-10-16, FUTURE_WORK #287)
 
-**`ModelSpeed::prompt_ms_per_layer_token` is the one figure a prompt's price
-multiplies** (`SharedState::observed_prompt_ms_per_layer_token` →
-`NodeCandidate::observed_prompt_ms_per_layer_token` → `parallax::prefill_ms_per_layer`):
+**`ModelSpeed::prompt_rate` is the one figure a prompt's price is held to**
+(`SharedState::observed_prompt_rate` → `NodeCandidate::observed_prompt_rate` →
+`parallax::prefill_ms_per_layer`): since 2026-12-23 a RANGE (`PromptRate`, below), in
 ms per layer per TOKEN of the forward timed: its positions read off the hidden
 state that crossed where its bytes bear them out (`PipelineExecutor::prompt_read`),
 or a prompt piece's own cut (`note_prompt_timed`).
@@ -6286,7 +6286,7 @@ Three figures come from the same prefill samples and want different things:
 |---|---|---|
 | `prefill_ms_per_layer_byte` | the segment TIMEOUT (`predict_ms`) | every sample — cold ones are pessimism, which is safe for a wait |
 | `warm_prefill_ms_per_layer_byte` | RANKING, converted to ONE token (`ranking_ms_per_layer`) | warm samples — a visit's fixed cost belongs in a one-token figure |
-| `prompt_ms_per_layer_token` | a prompt's PRICE, scaled to its tokens | warm samples whose PROMPT (`PromptRead`, the hidden state that carried it) was at least `PROMPT_RATE_MIN_BYTES`; a smaller one may only lower it |
+| `prompt_rate` | a prompt's PRICE, scaled to its tokens | warm samples; one whose PROMPT (`PromptRead`, the hidden state that carried it) was under `PROMPT_RATE_MIN_BYTES` says only what the rate is at most |
 
 **What it replaced.** The price read the timeout's figure. Report #037 (a
 tester, v0.3.240): a 5-segment route through two peers was predicted
@@ -6311,12 +6311,41 @@ gave the local candidate `None` behind a comment saying they never were. It
 reads the same figure now; a model only ever run whole here (the `Generate`
 path, untimed this way) keeps the prior.
 
-**What it does not fix.** The figure is still a ratio through the origin: a
-warm 256 KB forward to a far peer carries some of the visit's fixed cost, and a
-prompt many times its size scales that too. A two-term prefill fit (fixed +
-slope × bytes, as `LinearFit` does for decode) is the next step if a field
-trace shows the price still well above the time on long prompts — collect
-first (FUTURE_WORK #3).
+**A timed prompt BOUNDS the rate, it does not name it (2026-12-23, #699).** The
+figure was a ratio through the origin, and the field trace it waited for came:
+over eight questions of ~60 tokens, 12-19 s apart (`real_link_n1223v1fix`), this
+laptop's card went 0.036 → 0.094 → 0.139 → 0.203 → 0.256 ms a layer and token on
+the same work, and Australia's read 0.21-0.28, so a 2,000-token prompt over 20
+layers was charged ten seconds where the card needs one. The fixed part is the
+card's WAKE-UP, once a request, measured on the live node with one model whole
+here (`~/swarmllm-gate/n1223day/prompt699.py`, 5 asks a cell, median ms to the
+first token):
+
+| after a pause of | 60 tokens | 1,000 tokens |
+|---|---|---|
+| 2 s | 40 | 300 |
+| 8 s | 227 | 436 |
+| 20 s | 230 | 480 |
+
+So a sample is a range (`PromptRate`): at MOST its whole time over layers ×
+tokens, at LEAST that time less what a visit may cost (`VISIT_COSTS_AT_MOST_MS`
+and the link's round trip). The allowance is 750 ms, the 90th percentile of 200
+recorded passes of at most 80 tokens on that card, 3-30 s after its last work, with
+the split's drafter reading beside it (median 167; 19 where the card was awake).
+Samples narrow the range to what they all allow; one that shares nothing with it
+moves it by `ALPHA`, as a changed computer should. The price is the device-class
+prior held inside the range: a long prompt closes it, a short one on a fast card
+leaves the prior under a ceiling, a short one that took a processor twelve seconds
+closes it too. Not a two-term fit
+(`LinearFit`, as decode has): the prompts of a session are often all one length,
+which no fit can split, and the wake-up is there or not by the pause before it.
+Prior art: passive-aggressive regression (Crammer et al. 2006) moves an estimate
+only as far as the sample's tolerance asks; BBR's app-limited samples, above.
+**What a change must keep**: a short prompt never raises a fast computer's price
+for a long one; a slow computer's short prompt still does. Tests
+`a_cards_wake_up_is_not_charged_for_every_token`,
+`a_slow_computers_short_prompt_still_prices_a_long_one`,
+`a_rate_follows_a_computer_that_changed`.
 
 **Per token, never per byte (2026-11-12).** The figure was ms per (layer ×
 activation byte) of the forward's RESULT, priced at a nominal 16,384 bytes a
@@ -6433,7 +6462,7 @@ plan carried a floor of 16.0 ms a layer and token. Prior art: Petals times a pro
 a decode step (`forward_rps`, `server/throughput.py`); the floor-not-discount rule of
 a peer's own decode timing (#3 (f)).
 
-**Moved from `arch-scheduling.md` § "A node is ranked on warm work only — including this node (2026-09-27)" (rules-file trim):** **A prompt is PRICED by a third figure, `ModelSpeed::prompt_ms_per_layer_token`** — warm forwards of at least `PROMPT_RATE_MIN_BYTES`, a smaller one may only lower it (BBR's app-limited rule): a load or a round trip scaled to a long prompt priced one route at 17.6 h (#287). **Per TOKEN, from the positions the hidden state carried, never per byte** — a byte figure priced at a nominal width read a 70B's own prompt at 1.88× its time (Q8_0 on the wire, 2026-11-12). **A chain hop's own report prices it, never faster than it states** (#427): **`SharedState::note_hop_report`** believes a `HopTimings` only from a peer of that reply's last plan with the width it ran, once, within `hop_reports::WAIT_FOR` (120 s), over ≥ `LEAST_STEPS` (4) and no longer than the reply's time over its rounds (`expect_hop_reports`, written by `PipelineExecutor::execute` for ≥ 2 peer segments); it becomes `TimedOn::HeldSteps` (`ModelSpeed::note_held_steps`, its own clock): below decode steps timed here, above prompt passes and never under them, the round trip charged beside it, floored at the stated speed as the candidate is built (`NodeCandidate::floor_a_peers_own_word`), and NEVER in `ranking_ms_per_layer` — what is gossiped and sorts holders is what this node timed. **This node's own WHOLE run is priced from what its whole replies delivered** (#3 (j3), 2026-11-13): **`SharedState::note_own_whole_run`** (the one writer, inside `publish_request_trace`: outcome Ok, route `Local`, one local segment over every layer, ≥ 2 tokens) records the reply's time a token after the first under our own id as `WorkKind::Delegated` — the hand-off's unit; read ONLY for this node's whole-model vertex (`parallax::vertex_cost_as`'s `own_whole_run`), never for a segment here. Its PROMPT keeps the price it had (`prompt_decode_price`): the figure has the drafter's guesses in it, ~4x under one pass.
+**Moved from `arch-scheduling.md` § "A node is ranked on warm work only — including this node (2026-09-27)" (rules-file trim):** **A prompt is PRICED by a third figure, `ModelSpeed::prompt_rate`** (a range since #699) — warm forwards, one under `PROMPT_RATE_MIN_BYTES` only a ceiling (BBR's app-limited rule): a load or a round trip scaled to a long prompt priced one route at 17.6 h (#287). **Per TOKEN, from the positions the hidden state carried, never per byte** — a byte figure priced at a nominal width read a 70B's own prompt at 1.88× its time (Q8_0 on the wire, 2026-11-12). **A chain hop's own report prices it, never faster than it states** (#427): **`SharedState::note_hop_report`** believes a `HopTimings` only from a peer of that reply's last plan with the width it ran, once, within `hop_reports::WAIT_FOR` (120 s), over ≥ `LEAST_STEPS` (4) and no longer than the reply's time over its rounds (`expect_hop_reports`, written by `PipelineExecutor::execute` for ≥ 2 peer segments); it becomes `TimedOn::HeldSteps` (`ModelSpeed::note_held_steps`, its own clock): below decode steps timed here, above prompt passes and never under them, the round trip charged beside it, floored at the stated speed as the candidate is built (`NodeCandidate::floor_a_peers_own_word`), and NEVER in `ranking_ms_per_layer` — what is gossiped and sorts holders is what this node timed. **This node's own WHOLE run is priced from what its whole replies delivered** (#3 (j3), 2026-11-13): **`SharedState::note_own_whole_run`** (the one writer, inside `publish_request_trace`: outcome Ok, route `Local`, one local segment over every layer, ≥ 2 tokens) records the reply's time a token after the first under our own id as `WorkKind::Delegated` — the hand-off's unit; read ONLY for this node's whole-model vertex (`parallax::vertex_cost_as`'s `own_whole_run`), never for a segment here. Its PROMPT keeps the price it had (`prompt_decode_price`): the figure has the drafter's guesses in it, ~4x under one pass.
 
 From the rules file (moved 2026-11-29):
 

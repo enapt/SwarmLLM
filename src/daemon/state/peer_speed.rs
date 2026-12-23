@@ -96,7 +96,7 @@ const WHOLE_PROMPT_FLOOR_FOR: Duration = Duration::from_secs(3_600);
 const MIN_INTACT_DELIVERY_RATIO: f32 = 0.05;
 
 /// The smallest prompt forward, in activation bytes, whose time measures a
-/// per-byte RATE ([`ModelSpeed::prompt_ms_per_layer_token`]).
+/// RATE from below ([`ModelSpeed::prompt_rate`]).
 ///
 /// **Below it the time is the visit, not the bytes.** A forward of "Hi" to a
 /// peer abroad spends its ~700 ms on the round trip and the peer's per-visit
@@ -104,8 +104,8 @@ const MIN_INTACT_DELIVERY_RATIO: f32 = 0.05;
 /// then multiplies by ninety. A tester's 5-segment route was priced at
 /// `prompt:63277600` — 17.6 hours — and took 145 s (field report 2026-10-16).
 /// BBR treats such a sample as app-limited: a throughput sample that did not
-/// fill the pipe may RAISE the estimate, never lower it. A per-byte TIME is the
-/// inverse, so a small forward may LOWER the rate, never raise or set it. The
+/// fill the pipe may RAISE the estimate, never lower it. A per-token TIME is the
+/// inverse, so a small forward says what the rate is at MOST, never at least. The
 /// same number as `network::manager::tensors::GOODPUT_SAMPLE_MIN_BYTES`, where
 /// the same split — a sample is either the round trip or the payload — divides
 /// the goodput estimator from the RTT one.
@@ -120,6 +120,107 @@ pub(crate) const PROMPT_RATE_MIN_BYTES: usize = 256 * 1024;
 pub struct PromptRead {
     pub positions: u32,
     pub bytes: usize,
+}
+
+/// A prompt a forward read and the round trip its time carried: 0 for this
+/// computer's own. Built only by `SharedState::record_peer_segment_latency`,
+/// which knows the link.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PromptTimed {
+    pub read: PromptRead,
+    pub round_trip_ms: f32,
+}
+
+/// The most of a prompt forward's time, beside its round trip, that may be the
+/// visit and not the reading. A card left idle ~2 s has dropped its clocks and
+/// pays for the climb once a request, however long the prompt: 140-190 ms on
+/// an RTX 3070 Laptop (`~/swarmllm-gate/n1223day/prompt699.out`: 60 tokens in
+/// 40 ms after a 2 s pause, 227 after 8 s; 1,000 tokens in 300 and 436). In a
+/// split its drafter reads the same prompt beside it: 200 recorded passes of
+/// at most 80 tokens there, 3-30 s after the last work, took a median 167 ms
+/// and 740 at the 90th percentile, against 19 on a card still awake.
+///
+/// Set at that 90th percentile, not lower: too small an allowance prices a
+/// fast computer out of long prompts, and one no longer asked is not measured
+/// again; too large a one is put right by the first long prompt it reads.
+const VISIT_COSTS_AT_MOST_MS: f32 = 750.0;
+
+/// What the prompts a peer read say of its rate, in ms per (layer × token): no
+/// less than `least`, no more than `most`.
+///
+/// **One timed prompt cannot tell a fixed cost from a rate, only bound the
+/// rate** (2026-12-23, #699). Its whole time over layers × tokens is the most
+/// the rate can be, and that time less what a visit may cost
+/// ([`VISIT_COSTS_AT_MOST_MS`], the round trip) the least. The figure was the
+/// first of the two: over eight questions of ~60 tokens, 12-19 s apart, this
+/// laptop's card went from 0.036 to 0.256 on the same work, so a 2,000-token
+/// prompt over 20 layers was charged ten seconds where the card needs one.
+///
+/// A long prompt closes the range and the measurement is the price; a short one
+/// on a fast computer leaves the prior standing under a ceiling; a short one on
+/// a slow computer, seconds long, closes it too.
+///
+/// Prior art: a passive-aggressive learner moves its estimate only as far as
+/// the sample's tolerance asks (Crammer et al. 2006), and BBR's app-limited
+/// samples bound a rate from one side ([`PROMPT_RATE_MIN_BYTES`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PromptRate {
+    pub least: f32,
+    pub most: f32,
+}
+
+impl PromptRate {
+    /// What one warm forward of `layers` that took `segment_ms` says. `None`
+    /// where it measured nothing: no positions, or under the clock's
+    /// millisecond — a 0 would hold the price at nothing (the pre-release
+    /// review, 2026-11-12).
+    fn of(segment_ms: u64, layers: u32, timed: PromptTimed) -> Option<Self> {
+        let work = layers as f64 * timed.read.positions as f64;
+        if segment_ms == 0 || work <= 0.0 {
+            return None;
+        }
+        let visit = f64::from(VISIT_COSTS_AT_MOST_MS) + f64::from(timed.round_trip_ms.max(0.0));
+        let reading = if timed.read.bytes >= PROMPT_RATE_MIN_BYTES {
+            (segment_ms as f64 - visit).max(0.0)
+        } else {
+            0.0
+        };
+        Some(Self {
+            least: (reading / work) as f32,
+            most: (segment_ms as f64 / work) as f32,
+        })
+    }
+
+    /// This range after another sample: what both allow. Where they allow
+    /// nothing in common the peer has changed, and the range moves towards the
+    /// new sample by [`ALPHA`], as every average here does.
+    fn after(self, sample: Self) -> Self {
+        let (least, most) = (self.least.max(sample.least), self.most.min(sample.most));
+        if least <= most {
+            return Self { least, most };
+        }
+        let towards = |prev: f32, new: f32| ALPHA * new + (1.0 - ALPHA) * prev;
+        Self {
+            least: towards(self.least, sample.least),
+            most: towards(self.most, sample.most),
+        }
+    }
+
+    /// The rate to charge a computer whose device-class prior is `prior`: the
+    /// prior, held inside what its own prompts have shown.
+    pub fn held(self, prior: f32) -> f32 {
+        // `max` first: a prior that is not a number answers `least`.
+        prior.max(self.least).min(self.most)
+    }
+
+    /// A rate known exactly, for a test that prices by one.
+    #[cfg(test)]
+    pub(crate) fn exactly(rate: f32) -> Self {
+        Self {
+            least: rate,
+            most: rate,
+        }
+    }
 }
 
 /// Least samples before a two-term fit is trusted over the proportional EMA.
@@ -253,13 +354,13 @@ pub struct ModelSpeed {
     /// layer — 224x its advertised figure — and it was the node's OWN price,
     /// since this map is keyed by node id, ours included.
     warm_prefill_ms_per_layer_byte: Option<f32>,
-    /// The prompt's rate per layer and TOKEN from WARM forwards large enough
-    /// to measure one ([`PROMPT_RATE_MIN_BYTES`]) — the one a prompt's PRICE
-    /// multiplies (`parallax::prefill_ms_per_layer`). Kept apart from the two above: the
-    /// timeout wants the pessimism of a cold sample, ranking converts this
+    /// What WARM forwards say of the prompt's rate per layer and TOKEN
+    /// ([`PromptRate`]) — what a prompt's PRICE is held to
+    /// (`parallax::prefill_ms_per_layer`). Kept apart from the two above: the
+    /// timeout wants the pessimism of a cold sample, ranking converts its
     /// figure to ONE token where a visit's fixed cost belongs, and a prompt's
-    /// price scales it to thousands, where it does not.
-    prompt_ms_per_layer_token: Option<f32>,
+    /// price scales a rate to thousands, where it does not.
+    prompt_rate: Option<PromptRate>,
     /// A WHOLE hand-off's prompt read, timed at the coordinator — ms per layer
     /// and token, a FLOOR under the price of handing this peer the whole model
     /// (`parallax::prefill_ms_per_layer`), never a discount — and when it was
@@ -316,7 +417,7 @@ impl ModelSpeed {
         Self {
             prefill_ms_per_layer_byte: None,
             warm_prefill_ms_per_layer_byte: None,
-            prompt_ms_per_layer_token: None,
+            prompt_rate: None,
             whole_prompt_floor: None,
             whole_prompt_unconfirmed: None,
             decode_ms_per_layer: gossip_seed.map(|s| s * layer_work),
@@ -384,46 +485,29 @@ impl ModelSpeed {
     /// ranking on a load time is how a fast machine gets classified as slow and
     /// then never gets another chance to prove otherwise.
     ///
-    /// `prompt`: the prompt a forward read ([`PromptRead`]). The PRICE figure
+    /// `prompt`: the prompt a forward read ([`PromptTimed`]). The PRICE figure
     /// is per layer and token, so a prompt sample without it prices nothing
-    /// ([`Self::prompt_ms_per_layer_token`]).
+    /// ([`Self::prompt_rate`]).
     pub fn observe(
         &mut self,
         kind: WorkKind,
         segment_ms: u64,
         layers: u32,
         activation_bytes: usize,
-        prompt: Option<PromptRead>,
+        prompt: Option<PromptTimed>,
         warm: bool,
     ) {
         if layers == 0 {
             return;
         }
-        // The price, per layer and TOKEN, from warm prompt forwards only. A
-        // forward too small to measure a rate may only lower it — judged by the
-        // hidden state that carried the prompt, before the byte figure below
-        // returns on an answer of no bytes: the end of the model answers with a
-        // token, and a last segment's prompt was never priced (rig, 2026-11-12).
+        // The price, per layer and TOKEN, from warm prompt forwards only —
+        // judged by the hidden state that carried the prompt, before the byte
+        // figure below returns on an answer of no bytes: the end of the model
+        // answers with a token, and a last segment's prompt was never priced
+        // (rig, 2026-11-12).
         if warm && kind == WorkKind::Prefill {
-            if let Some((per_token, measurable)) = prompt
-                .filter(|p| p.positions > 0)
-                .map(|p| {
-                    let per_token =
-                        (segment_ms as f64 / (layers as f64 * p.positions as f64)) as f32;
-                    (per_token, p.bytes >= PROMPT_RATE_MIN_BYTES)
-                })
-                // Under the clock's millisecond: not a measurement, and a 0
-                // seeds the price at nothing (the pre-release review, 2026-11-12).
-                .filter(|(s, _)| s.is_finite() && *s > 0.0)
-            {
-                let rate = &mut self.prompt_ms_per_layer_token;
-                *rate = match *rate {
-                    Some(prev) if measurable || per_token < prev => {
-                        Some(ALPHA * per_token + (1.0 - ALPHA) * prev)
-                    }
-                    None if measurable => Some(per_token),
-                    kept => kept,
-                };
+            if let Some(said) = prompt.and_then(|p| PromptRate::of(segment_ms, layers, p)) {
+                self.prompt_rate = Some(self.prompt_rate.map_or(said, |held| held.after(said)));
             }
         }
         let sample = match kind {
@@ -654,10 +738,9 @@ impl ModelSpeed {
         self.prefill_ms_per_layer_byte
     }
 
-    /// The rate a prompt is PRICED at on this peer, in ms per (layer x
-    /// token): warm forwards only, and only those large enough to measure one
-    /// (`prompt_ms_per_layer_token`). `None` prices the prompt from the
-    /// device-class prior, as for a peer never measured.
+    /// What this peer's prompts say of the rate one is PRICED at, in ms per
+    /// (layer x token): warm forwards only ([`PromptRate`]). `None` prices the
+    /// prompt from the device-class prior alone, as for a peer never measured.
     ///
     /// **Per TOKEN, never per activation byte** (2026-11-12). It was per byte
     /// of the forward's RESULT and priced at a nominal 16,384 bytes a token
@@ -674,11 +757,11 @@ impl ModelSpeed {
     /// prompt sent there for ten minutes; and it keeps small ones, whose time is
     /// the round trip. A tester's route was priced `prompt:63277600` that way
     /// (report #037). Expires like the others.
-    pub fn prompt_ms_per_layer_token(&self) -> Option<f32> {
+    pub fn prompt_rate(&self) -> Option<PromptRate> {
         if self.updated_at.elapsed() >= RANKING_STALE_AFTER {
             return None;
         }
-        self.prompt_ms_per_layer_token
+        self.prompt_rate
     }
 
     /// One whole hand-off's prompt read, timed at the coordinator (#430), in ms
@@ -689,7 +772,7 @@ impl ModelSpeed {
     /// prompt costs — the peer may have held part of the prompt already, and a
     /// read that was cut off took longer than the wait — so the figure is only
     /// ever a floor ([`Self::whole_prompt_floor_ms_per_layer_token`]). Kept
-    /// apart from [`Self::prompt_ms_per_layer_token`]: a split segment on the
+    /// apart from [`Self::prompt_rate`]: a split segment on the
     /// same machine may run on its card, a whole model mostly on its processor.
     ///
     /// A wait that `ran_out` sets the floor by itself — it is the failure the
@@ -1506,7 +1589,7 @@ mod ranking_trusts_only_what_it_measured {
         let long = 3_729 * 4_096;
         assert!(hi < PROMPT_RATE_MIN_BYTES && long >= PROMPT_RATE_MIN_BYTES);
 
-        let read = |positions: u32, bytes: usize| Some(PromptRead { positions, bytes });
+        let read = |positions: u32, bytes: usize| here(PromptRead { positions, bytes });
         let mut s = ModelSpeed::default();
         s.observe(
             WorkKind::Prefill,
@@ -1518,8 +1601,8 @@ mod ranking_trusts_only_what_it_measured {
         );
         s.observe(WorkKind::Prefill, 700, 2, hi, read(hi_tokens, hi), true);
         assert_eq!(
-            s.prompt_ms_per_layer_token(),
-            None,
+            s.prompt_rate().map(|r| r.held(0.05)),
+            Some(0.05),
             "a load and a visit set no price: the prior stands, as for a node never measured"
         );
         assert!(
@@ -1528,8 +1611,9 @@ mod ranking_trusts_only_what_it_measured {
         );
 
         // A prompt forward whose positions were not read prices nothing.
+        let before = s.prompt_rate();
         s.observe(WorkKind::Prefill, 1_124, 2, long, None, true);
-        assert_eq!(s.prompt_ms_per_layer_token(), None);
+        assert_eq!(s.prompt_rate(), before);
 
         // A warm prompt of its own size measures the rate, per layer and token.
         s.observe(
@@ -1540,14 +1624,16 @@ mod ranking_trusts_only_what_it_measured {
             read(long_tokens, long),
             true,
         );
-        let rate = s.prompt_ms_per_layer_token().expect("measured");
-        assert!((rate - 1_124.0 / (2.0 * long_tokens as f32)).abs() < 1e-6);
+        let rate = s.prompt_rate().expect("measured");
+        let work = 2.0 * long_tokens as f32;
+        assert!((rate.most - 1_124.0 / work).abs() < 1e-6);
+        assert!((rate.least - (1_124.0 - VISIT_COSTS_AT_MOST_MS) / work).abs() < 1e-6);
         // A short one after it is the visit again: it does not raise the price…
         s.observe(WorkKind::Prefill, 700, 2, hi, read(hi_tokens, hi), true);
-        assert_eq!(s.prompt_ms_per_layer_token(), Some(rate));
+        assert_eq!(s.prompt_rate(), Some(rate));
         // …but one that ran faster still per token may lower it.
         s.observe(WorkKind::Prefill, 1, 2, hi, read(hi_tokens, hi), true);
-        assert!(s.prompt_ms_per_layer_token().unwrap() < rate);
+        assert!(s.prompt_rate().unwrap().most < rate.most);
     }
 
     /// **A prompt is priced per TOKEN, whatever the width or encoding of the
@@ -1559,7 +1645,7 @@ mod ranking_trusts_only_what_it_measured {
     #[test]
     fn a_prompt_is_priced_at_the_time_it_took_whatever_its_width() {
         let tokens: u32 = 48;
-        let read = |positions: u32, bytes: usize| Some(PromptRead { positions, bytes });
+        let read = |positions: u32, bytes: usize| here(PromptRead { positions, bytes });
         for (width, bytes_a_value) in [
             (8_192usize, 34.0 / 32.0),
             (4_096, 34.0 / 32.0),
@@ -1576,10 +1662,13 @@ mod ranking_trusts_only_what_it_measured {
                 read(tokens, bytes),
                 true,
             );
-            let priced = s.prompt_ms_per_layer_token().expect("measured") * 4.0 * tokens as f32;
+            let rate = s.prompt_rate().expect("measured");
+            let work = 4.0 * tokens as f32;
+            let priced = (rate.least * work, rate.most * work);
             assert!(
-                (priced - 2_400.0).abs() < 1e-2,
-                "width {width}: the prompt it timed priced {priced} ms against 2,400"
+                (priced.1 - 2_400.0).abs() < 1e-2
+                    && (priced.0 - 2_400.0 + VISIT_COSTS_AT_MOST_MS).abs() < 1e-2,
+                "width {width}: the prompt it timed priced {priced:?} ms against 2,400"
             );
         }
     }
@@ -1587,21 +1676,20 @@ mod ranking_trusts_only_what_it_measured {
     /// **The end of the model is priced from the prompt it READ** (rig,
     /// 2026-11-12): a last segment answers with a token — no bytes — and judged
     /// by its answer the far computer of a two-machine TinyLlama split was
-    /// never priced (`observed_prompt_ms_per_layer_token=None` after three warm
+    /// never priced (no measured rate after three warm
     /// asks, a 909,588-byte prompt read in 7.6 s each time). And a forward is
     /// big enough to measure a rate by what it READ, never by what it sent on.
     #[test]
     fn the_end_of_the_model_is_priced_from_the_prompt_it_read() {
         let mut s = ModelSpeed::default();
-        let read_it = Some(PromptRead {
+        let read_it = here(PromptRead {
             positions: 423,
             bytes: 920_468,
         });
         s.observe(WorkKind::Prefill, 7_592, 10, 0, read_it, true);
-        let rate = s
-            .prompt_ms_per_layer_token()
-            .expect("priced from what it read");
-        assert!((rate - 7_592.0 / (10.0 * 423.0)).abs() < 1e-4);
+        let rate = s.prompt_rate().expect("priced from what it read");
+        assert!((rate.most - 7_592.0 / (10.0 * 423.0)).abs() < 1e-4);
+        assert!(rate.least > 0.9 * rate.most, "a slow computer's own time");
         assert_eq!(
             s.prefill_ms_per_layer_byte(),
             None,
@@ -1610,12 +1698,12 @@ mod ranking_trusts_only_what_it_measured {
 
         // Ten tokens read is the visit, however much the segment handed on.
         let mut t = ModelSpeed::default();
-        let ten = Some(PromptRead {
+        let ten = here(PromptRead {
             positions: 10,
             bytes: 21_780,
         });
         t.observe(WorkKind::Prefill, 700, 10, 1_000_000, ten, true);
-        assert_eq!(t.prompt_ms_per_layer_token(), None);
+        assert_eq!(t.prompt_rate().map(|r| r.least), Some(0.0));
     }
 
     /// A prompt timed at 0 ms — under the clock's millisecond, or a piece
@@ -1623,21 +1711,98 @@ mod ranking_trusts_only_what_it_measured {
     /// neither seeds the price at nothing nor drags a measured one down.
     #[test]
     fn a_prompt_timed_at_nothing_prices_nothing() {
-        let read = Some(PromptRead {
+        let read = here(PromptRead {
             positions: 512,
             bytes: 1_114_112,
         });
         let mut s = ModelSpeed::default();
         s.observe(WorkKind::Prefill, 0, 12, 1_114_112, read, true);
-        assert_eq!(s.prompt_ms_per_layer_token(), None, "never seeded at 0");
+        assert_eq!(s.prompt_rate(), None, "never seeded at 0");
         s.observe(WorkKind::Prefill, 6_144, 12, 1_114_112, read, true);
-        let measured = s.prompt_ms_per_layer_token().expect("a real sample");
+        let measured = s.prompt_rate().expect("a real sample");
         s.observe(WorkKind::Prefill, 0, 12, 1_114_112, read, true);
-        assert_eq!(
-            s.prompt_ms_per_layer_token(),
-            Some(measured),
-            "not dragged down"
+        assert_eq!(s.prompt_rate(), Some(measured), "not dragged down");
+    }
+
+    /// A prompt this computer's own card or processor read: no link in it.
+    fn here(read: PromptRead) -> Option<PromptTimed> {
+        Some(PromptTimed {
+            read,
+            round_trip_ms: 0.0,
+        })
+    }
+
+    /// **A card's wake-up is not charged again for every token of a long
+    /// prompt** (#699). This laptop's card over the session `n1223v1fix`: the
+    /// same ~60 tokens over 17-21 layers in ~45 ms right after the warm-up,
+    /// then 230-400 ms, 12-19 s apart. As one average that made a 2,000-token
+    /// prompt over 20 layers ten seconds; it takes one.
+    #[test]
+    fn a_cards_wake_up_is_not_charged_for_every_token() {
+        let prompt = PromptRead {
+            positions: 60,
+            bytes: 60 * 5_120 * 4,
+        };
+        assert!(prompt.bytes >= PROMPT_RATE_MIN_BYTES);
+        // What the card's stated speed says of this model's layers.
+        let prior = 0.018;
+        let mut s = ModelSpeed::default();
+        for (ms, layers) in [(230, 17), (45, 21), (400, 21), (310, 17), (290, 21)] {
+            s.observe(WorkKind::Prefill, ms, layers, 0, here(prompt), true);
+            let charged = s.prompt_rate().expect("timed").held(prior) * 20.0 * 2_000.0;
+            assert!(
+                charged < 1_500.0,
+                "{ms} ms over {layers} layers: a long prompt is charged {charged} ms"
+            );
+        }
+    }
+
+    /// The same short prompt on a computer that is SLOW is a measurement: 60
+    /// tokens over 8 layers in 12 s is no wake-up, and a long prompt there is
+    /// charged what it will take, whatever its stated speed promised. A round
+    /// trip is no reading either: taken off a peer's time, never added to it.
+    #[test]
+    fn a_slow_computers_short_prompt_still_prices_a_long_one() {
+        let prompt = PromptRead {
+            positions: 60,
+            bytes: 60 * 5_120 * 4,
+        };
+        let mut s = ModelSpeed::default();
+        s.observe(WorkKind::Prefill, 12_000, 8, 0, here(prompt), true);
+        let rate = s.prompt_rate().expect("timed").held(0.018);
+        assert!(
+            (23.0..=25.0).contains(&rate),
+            "ms a layer and token: {rate}"
         );
+
+        let far = Some(PromptTimed {
+            read: prompt,
+            round_trip_ms: 1_000.0,
+        });
+        let mut far_card = ModelSpeed::default();
+        far_card.observe(WorkKind::Prefill, 1_200, 8, 0, far, true);
+        assert_eq!(far_card.prompt_rate().map(|r| r.held(0.018)), Some(0.018));
+    }
+
+    /// A computer that has CHANGED is followed, both ways: samples that share
+    /// no rate with the range move it, a few of them all the way.
+    #[test]
+    fn a_rate_follows_a_computer_that_changed() {
+        let prompt = PromptRead {
+            positions: 4_000,
+            bytes: 4_000 * 5_120,
+        };
+        let mut s = ModelSpeed::default();
+        let mut read = |ms: u64| {
+            s.observe(WorkKind::Prefill, ms, 20, 0, here(prompt), true);
+            s.prompt_rate().expect("timed").held(0.0) * 80_000.0
+        };
+        assert!((1_249.0..=2_001.0).contains(&read(2_000)));
+        assert!(read(8_000) < 4_000.0, "one busy pass is not the new speed");
+        let busy = (0..12).map(|_| read(8_000)).last().unwrap();
+        assert!((7_000.0..=8_000.0).contains(&busy), "{busy}");
+        let back = (0..16).map(|_| read(2_000)).last().unwrap();
+        assert!((1_249.0..=2_100.0).contains(&back), "{back}");
     }
 
     /// A whole hand-off's prompt floor (#430): a wait that came back binds only

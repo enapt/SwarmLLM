@@ -74,6 +74,30 @@
 //! for a time-to-live after a reply that calls a tool, because the next turn
 //! is predictable; the same signal here keeps the card's clocks. Battery read
 //! as systemd's `on_ac_power` (`src/shared/battery-util.c`) reads it.
+//!
+//! **And before a prompt that is known to be coming (2026-12-23, #699).** A
+//! prompt read on a card left idle waits for the climb, once, however short
+//! it is: 60 tokens took 40 ms to the first word after a 2 s pause and 227
+//! after 8 s, 1,000 tokens 300 and 436 (this card, one model whole here,
+//! `~/swarmllm-gate/n1223day/prompt699.out`). Light work ahead of it takes
+//! the climb instead, given time: a 14 ms pass took 174 ms from idle, 165
+//! with pieces started 25 ms before it, 132 with 80, 78 with 200 and 17 with
+//! 400 (`n1223day/wake/wake_probe.cu`) — so a request's own arrival, 10-30 ms
+//! ahead of its first forward, is too late to be worth a wake. Two signals
+//! come early enough:
+//!
+//! - **the owner typing** ([`DaemonMsg::PromptExpected`]): a [`Hold::Turn`],
+//!   told again every few seconds while they type
+//!   (`chat.js::loadAheadWhileTyping`);
+//! - **a split's prompt weighed up front** ([`DaemonMsg::AdmitPrompt`]): a
+//!   [`Hold::Step`]. The segments before this one read the prompt first, so
+//!   the question reached the far computer 0.26 s ahead of its forward at the
+//!   median of 100 recorded splits (~35 ms where the asker's own card was
+//!   awake, over a second where it had to load).
+//!
+//! Prior art: none found that wakes a card on a request's way in; the known
+//! answers are a keep-alive probe or a dummy request (arXiv 2605.23918,
+//! NVIDIA's forum above).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -127,9 +151,10 @@ pub(crate) enum Hold {
     /// A step of a reply shared with other computers: held [`HOLD_FOR`] after
     /// it is handled.
     Step,
-    /// A local reply whose request offered tools (#522): held
-    /// [`turn_hold_for`] from when the worker next goes idle — the reply's end,
-    /// whether it ran in the batched table or `handle_generate`.
+    /// A prompt is seconds away: a local reply whose request offered tools
+    /// (#522), or the owner typing (#699). Held [`turn_hold_for`] from when
+    /// the worker next goes idle — the reply's end, whether it ran in the
+    /// batched table or `handle_generate`; at once where it is idle.
     Turn,
 }
 
@@ -324,14 +349,18 @@ impl ClockHold {
 /// reply (`Generate`) keeps its card busy itself while it runs (a
 /// card/processor run held 1440-1755 MHz, 2026-11-20); after it, only one
 /// whose request offered tools holds — an agent's next turn is seconds away
-/// ([`Hold::Turn`], #522). Housekeeping is no reply's step. A new variant is
+/// ([`Hold::Turn`], #522). A prompt on its way holds too: a split's, weighed
+/// before its pass, and the one its owner is typing (#699). Housekeeping is no
+/// reply's step. A new variant is
 /// weighed here: the match names every one.
 pub(crate) fn starts_a_hold(msg: &DaemonMsg) -> Hold {
     match msg {
         DaemonMsg::Forward(_)
         | DaemonMsg::BatchForward { .. }
         | DaemonMsg::HeadGuess(_)
-        | DaemonMsg::BlockDraft(_) => Hold::Step,
+        | DaemonMsg::BlockDraft(_)
+        | DaemonMsg::AdmitPrompt(_) => Hold::Step,
+        DaemonMsg::PromptExpected => Hold::Turn,
         DaemonMsg::Generate(g) => match g.after_the_reply {
             AfterTheReply::NextTurnSoon => Hold::Turn,
             AfterTheReply::Rest => Hold::No,
@@ -343,7 +372,6 @@ pub(crate) fn starts_a_hold(msg: &DaemonMsg) -> Hold {
         | DaemonMsg::LoadRange { .. }
         | DaemonMsg::PrefixFetchResult { .. }
         | DaemonMsg::ExportPrefixSnapshot { .. }
-        | DaemonMsg::AdmitPrompt(_)
         | DaemonMsg::CancelRequest { .. }
         | DaemonMsg::RequestGoesOn { .. }
         | DaemonMsg::ReleaseRequestKv { .. }
@@ -574,6 +602,17 @@ mod tests {
             activation_lens: Vec::new(),
         };
         assert_eq!(starts_a_hold(&batch), Hold::Step);
+        // A split's prompt weighed up front: its pass follows, once the
+        // segments before this one have read it (#699).
+        let weighed = DaemonMsg::AdmitPrompt(crate::inference::worker_ipc::IpcAdmitPrompt {
+            request_id: uuid::Uuid::nil(),
+            model_id: crate::types::ModelId("m".into()),
+            layer_ranges: vec![(24, 48)],
+            prompt_tokens: 60,
+            only_weigh: true,
+            weighs_for: None,
+        });
+        assert_eq!(starts_a_hold(&weighed), Hold::Step);
         // A drafter model's guess runs in a process of its own beside its
         // target, which holds the card for both (#489).
         let draft = DaemonMsg::Draft(crate::inference::worker_ipc::IpcDraft {
@@ -610,6 +649,21 @@ mod tests {
         assert!(hold.until.is_none());
         hold.note_handled(starts_a_hold(&batch), Instant::now());
         assert_eq!(hold.until.is_some(), enabled());
+    }
+
+    /// #699: the owner typing holds an idle card at once, as an agent's turn
+    /// does — told again while they go on, never cut short by it, and over
+    /// [`TURN_HOLD_FOR`] after the last word.
+    #[test]
+    fn a_prompt_being_typed_holds_an_idle_card() {
+        assert_eq!(starts_a_hold(&DaemonMsg::PromptExpected), Hold::Turn);
+        let mut hold = ClockHold::default();
+        let start = Instant::now();
+        hold.note_turn_end(start, TURN_HOLD_FOR, || true);
+        let again = start + Duration::from_millis(2_500);
+        hold.note_turn_end(again, TURN_HOLD_FOR, || true);
+        assert_eq!(hold.until, Some(again + TURN_HOLD_FOR));
+        assert_eq!(hold.since, Some(start), "one hold, not two");
     }
 
     fn generate(after: AfterTheReply) -> DaemonMsg {

@@ -503,23 +503,22 @@ frame, then add a receipt ACK or a per-frame read deadline mirroring request-res
 ### Routing and placement
 
 #### #699 — A short prompt's fixed cost is charged again for every token of a long one
-`P2` · routing · **OPEN** — 2026-12-22 · history: `~/swarmllm-gate/deep/fr/real_link_n1223v1fix` · related: #698, #287
+`P2` · routing · **PARTIAL** (built, live measurement owed) — 2026-12-23 · history: `~/swarmllm-gate/n1223day/` (`prompt699.out`, `wake/probe.out`) · related: #698, #287, #522
 
-**Now:** `ModelSpeed::prompt_ms_per_layer_token` is a pass's time over layers × tokens. In `n1223v1fix` this laptop's card
-read 50-60-token prompts over 17-21 layers at 0.04 ms a layer and token right after the warm-up and at 0.23-0.38 in the
-next four, 12-19 s apart: about 45 ms against 230-400 for the same work. One layer alone read 0.76-4.7 (`n1223y1fix`,
-`n1223w2kept`). So most of a short prompt's time does not grow with it; scaled up, a 2,000-token prompt over 20 layers is
-charged ~10 s where the card needs about one. The worker itself takes that time (`received_to_computed_ms` 219-401 ms, equal
-to `segment_ms`), while the forward is launched in 6-8 ms: the card is slow, not the way to it. The clocks after an idle
-stretch fit (the hold had ended 6-10 s before each slow one; #487 saw 13 → 160 ms) and are NOT proven; the drafter reads
-the same prompt beside it.
+**Found:** The fixed part is an idle card's wake-up, once a request: 60 tokens took 40 ms to the first word after a 2 s
+pause and 227 after 8 s, 1,000 tokens 300 and 436 (one model whole here). In a split the drafter reads the same prompt
+beside it: a median 167 ms and 740 at the 90th percentile, against 19 on a card still awake.
 
-**Next:** Find the fixed part first (`segment_ms` against the worker's `received_to_computed_ms`, a prompt of 60 and of
-1,000 tokens, 2 and 20 s apart). If it is the clocks, try waking the card when the request ARRIVES: planning and rendering
-take 75-90 ms before the first forward, and a hold's pieces are cheap. Then fit two terms, as decode does (`decode_fit`), or take samples only above a length
-where the fixed part is small.
+**Built:** A timed prompt now bounds a computer's rate instead of naming it (`PromptRate`: at most the whole time, at least
+that time less what a visit may cost), and the price is the device prior held inside that range. The wake-up itself is
+taken before the prompt: typing in the chat box wakes the card of the model being asked (`…/expect-prompt`), and a split's
+room question wakes the card it asks.
 
-**Keep:** A computer that has read only short prompts still needs a price for long ones.
+**Next:** On a card build: a 60-token question 12 s after the last, asked cold and after typing (`n1223day/type699.py`); and
+a long prompt's `predicted_terms` after a run of short ones.
+
+**Keep:** A computer that has read only short prompts still needs a price for long ones. A question that arrives with no
+typing before it (an API caller) still pays the wake-up: its first forward follows 10-30 ms later, too soon to help.
 
 #### #703 — A full computer trades parts of its runs one at a time, and every run ends up broken
 `P1` · placement · **PARTIAL** (built, field check owed) — 2026-12-23 · history: `~/swarmllm-gate/n1223day/` (`live_before.log`, `plans.txt`) · related: #534, #620, #637, #669, #682

@@ -1004,7 +1004,7 @@ impl PipelineExecutor {
     }
 
     /// Pieces' time, for their segment's prompt PRICE
-    /// (`ModelSpeed::prompt_ms_per_layer_token`), recorded as a whole pass's is
+    /// (`ModelSpeed::prompt_rate`), recorded as a whole pass's is
     /// (`forward_through_segments_inner`): a local piece by itself, a peer's
     /// pass as one sum ([`PassTimed`]). Its positions are this node's own cut,
     /// never read off a peer's bytes, and its size the hidden state it READ —

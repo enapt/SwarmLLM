@@ -227,11 +227,19 @@ Response:
 ```
 
 ### POST /api/admin/models/{id}/load
-Load a model into memory before a question arrives, so the question does not wait for the load. The dashboard's chat box asks this while you type. The name is read as a chat request reads it (`auto` included). The model is loaded only where a question would run it whole on this computer; otherwise the swarm decides where it runs when the question comes, and nothing is loaded. It answers at once, while the load runs; a model loaded this way and not used is unloaded after the idle time like any other. Bearer auth required. An unknown model is a 404.
+Load a model into memory before a question arrives, so the question does not wait for the load. The dashboard's chat box asks this while you type. The name is read as a chat request reads it (`auto` included). Where a question would run the model whole on this computer, it is loaded here. Where a question would be shared with other computers, the parts this computer would run are loaded and the others are asked to load theirs, at most once a minute per model. It answers at once, while the load runs; a model loaded this way and not used is unloaded after the idle time like any other. Bearer auth required. An unknown model is a 404.
 
-Response (`status` is `loading`, `held` — already in memory — or `not_here`):
+Response (`status` is `loading`, `held` — already in memory — `warming_route` or `not_here`):
 ```json
 { "status": "loading", "model_id": "..." }
+```
+
+### POST /api/admin/models/{id}/expect-prompt
+Say that a question for this model is seconds away. A graphics card left idle for about two seconds slows down to save power, and the next question then waits 0.1-0.2 s for it, however short it is. If the model is already in memory on this computer's card, the card is kept at full speed for the next three seconds; call it again every couple of seconds while someone is typing, as the dashboard's chat box does. Nothing is loaded, no other computer is told, and it does nothing on battery power. Bearer auth required.
+
+Response (`status` is `waking` or `nothing_to_wake`):
+```json
+{ "status": "waking", "model_id": "..." }
 ```
 
 ### GET /api/admin/shard-storage

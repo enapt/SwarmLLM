@@ -10314,15 +10314,29 @@ fn whether_a_worker_is_in_use_is_decided_in_one_place() {
          flight and is not finished:\n{bare:#?}"
     );
     // `WorkerHandle::working_now` (a step running NOW) is the clock hold's
-    // question (#489) and nobody else's: asked where a worker may be retired,
-    // reclaimed or promoted it would reopen #93.
+    // question and nobody else's — whether another worker's step pauses a hold
+    // (#489), whether an idle card is woken for a prompt being typed (#699):
+    // asked where a worker may be retired, reclaimed or promoted it would
+    // reopen #93.
     let production = production_code(&src);
-    let fan_out = method_body(&production, "    pub async fn tell_cards_who_is_busy(")
-        .expect("ModelProcessPool::tell_cards_who_is_busy was renamed — re-point this guard");
+    let the_clock_holds: usize = [
+        "    pub async fn tell_cards_who_is_busy(",
+        "    pub(crate) async fn expect_a_prompt(",
+    ]
+    .into_iter()
+    .map(|signature| {
+        let asked = method_body(&production, signature)
+            .unwrap_or_else(|| panic!("{signature} was renamed — re-point this guard"))
+            .matches(".working_now()")
+            .count();
+        assert_eq!(asked, 1, "{signature} asks it once");
+        asked
+    })
+    .sum();
     assert_eq!(
         production.matches(".working_now()").count(),
-        fan_out.matches(".working_now()").count(),
-        "`WorkerHandle::working_now` is asked only by `tell_cards_who_is_busy`; \
+        the_clock_holds,
+        "`WorkerHandle::working_now` is asked only for the card's clock hold; \
          whether a worker is in use is `WorkerHandle::in_use`"
     );
 }

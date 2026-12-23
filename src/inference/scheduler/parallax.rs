@@ -149,7 +149,7 @@ pub(super) const ASSUMED_FORWARD_PASSES: f32 = 64.0;
 /// | RTX 3070 laptop | ~2000 | 47 | 42x |
 ///
 /// They are a PRIOR and nothing more: the moment this node has actually
-/// prefilled through a peer, `observed_prompt_ms_per_layer_token` replaces them
+/// prefilled through a peer, `observed_prompt_rate` holds them to what it saw
 /// (`peer_speed` has tracked prefill separately since 2026-08-01). They exist so
 /// that a peer we have never measured is not priced as though reading a prompt
 /// were free, which is what the model did before — and the error that produces
@@ -923,7 +923,7 @@ impl DecodePrice {
 /// of the decode time and read only 4.5× faster. Prior art: Petals measures a
 /// server's prompt rate on its own (`throughput.py`, `forward_rps` from a
 /// 1,024-token pass, apart from `inference_rps`); a measured prompt rate here
-/// still replaces this (`observed_prompt_ms_per_layer_token`).
+/// still overrules this (`observed_prompt_rate`).
 fn prompt_speedup_over(c: &NodeCandidate, range: (u32, u32), ahead: u32) -> f32 {
     let first_speedup = if c.has_gpu {
         PREFILL_SPEEDUP_GPU
@@ -999,24 +999,23 @@ pub(super) fn prefill_ms_per_layer(
         .observed_whole_prompt_floor_ms_per_layer_token
         .filter(|_| whole_model)
         .map_or(0.0, |floor| floor * tokens as f32);
-    let priced = match c.observed_prompt_ms_per_layer_token {
-        // Measured on this peer, for exactly this work: ms per layer per
-        // token of the prompts it read (`ModelSpeed::prompt_ms_per_layer_token`).
-        // Never per activation byte — hidden states cross as Q8_0 at the
-        // model's own width, so a byte figure priced at a nominal width read
-        // a 70B's own prompt at 1.88× its time (2026-11-12).
-        Some(rate) => rate * tokens as f32,
-        // Never measured: derive from whatever prices its decode, using
-        // the device-class prior. A decode figure is a per-TOKEN cost, so a
-        // prompt of N tokens costs N of them, divided by how much faster this
-        // machine reads than writes over the range — per device where it runs
-        // on two (`prompt_speedup_over`), whether the decode figure is the
-        // prior or measured: a measured one is the same blend of both.
-        None => {
-            let (range, ahead) = decode.range_ahead();
-            decode.ms_per_layer(c) * tokens as f32 / prompt_speedup_over(c, range, ahead)
-        }
-    };
+    // Derived from whatever prices its decode, using the device-class prior. A
+    // decode figure is a per-TOKEN cost, so a prompt of N tokens costs N of
+    // them, divided by how much faster this machine reads than writes over the
+    // range — per device where it runs on two (`prompt_speedup_over`), whether
+    // the decode figure is the prior or measured: a measured one is the same
+    // blend of both.
+    let (range, ahead) = decode.range_ahead();
+    let prior = decode.ms_per_layer(c) / prompt_speedup_over(c, range, ahead);
+    // Held inside what this peer's own prompts have shown, for exactly this
+    // work (`PromptRate`, #699): ms per layer per token, never per activation
+    // byte — hidden states cross as Q8_0 at the model's own width, so a byte
+    // figure priced at a nominal width read a 70B's own prompt at 1.88× its
+    // time (2026-11-12).
+    let rate = c
+        .observed_prompt_rate
+        .map_or(prior, |seen| seen.held(prior));
+    let priced = rate * tokens as f32;
     priced.max(floor)
 }
 
@@ -3389,7 +3388,7 @@ mod tests {
             max_hostable_layers: None,
             max_hostable_layers_at_face_value: None,
             max_hostable_layers_at_ceiling: None,
-            observed_prompt_ms_per_layer_token: None,
+            observed_prompt_rate: None,
             observed_whole_prompt_floor_ms_per_layer_token: None,
             has_gpu: false,
             held_ranges: Vec::new(),
@@ -4858,7 +4857,7 @@ mod tests {
         // A peer with no GPU, so the prior would price it at the slow CPU
         // ratio; but we have measured it prefilling very fast.
         let mut measured = cand(2, vec![(0, 32)], 20, 0.0, true, true, 8.0);
-        measured.observed_prompt_ms_per_layer_token = Some(1.0e-9);
+        measured.observed_prompt_rate = Some(crate::daemon::state::PromptRate::exactly(1.0e-9));
         let prior_only = cand(3, vec![(0, 32)], 20, 0.0, true, true, 8.0);
 
         let with_measurement = vertex_cost(&measured, (0, 32), &local, 32, Some(4000)).prefill_ms;
@@ -8304,7 +8303,7 @@ mod transfer_cost_tests {
             observed_latency_timed_on: None,
             observed_fixed_ms_per_visit: None,
             observed_delegated_ms_per_layer: None,
-            observed_prompt_ms_per_layer_token: None,
+            observed_prompt_rate: None,
             observed_whole_prompt_floor_ms_per_layer_token: None,
             expected_attempts: 1.0,
             goodput_bytes_per_sec: goodput,

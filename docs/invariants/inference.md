@@ -13396,6 +13396,29 @@ gotcha #1151); the turn's hold paused 290-296 turns beside it (`busy_beside`). *
 hold starts at the reply's END, on both paths; a request with no tools, a peer's hand-off and a computer on battery
 hold nothing; and a longer hold only moves the stepping-down window later — re-measure the gaps either side of it.
 
+**And before a prompt that is known to be coming (2026-12-23, FUTURE_WORK #699).** What an idle card costs a prompt is
+a wait, once, however short the prompt: with Qwen3-1.7B q8 whole on the RTX 3070 Laptop
+(`~/swarmllm-gate/n1223day/prompt699.py`, 5 asks a cell, shuffled), 60 tokens took a median 40 ms to the first word after
+a 2 s pause, 227 after 8 s and 230 after 20 s; 1,000 tokens 300, 436 and 480. How early light work must start to take that
+wait instead (`n1223day/wake/wake_probe.cu`: 10 s idle, 2 ms pieces back to back, then a pass that takes 14 ms warm; 8
+passes an arm, shuffled):
+
+| pieces started before the pass | 0 | 25 ms | 50 | 80 | 120 | 200 | 400 |
+|---|---|---|---|---|---|---|---|
+| the pass, median ms | 174 | 165 | 153 | 132 | 97 | 78 | 17 |
+
+So waking the card when a request ARRIVES buys nothing worth having: its first forward follows 10-30 ms later. Two
+signals come early enough. **The owner typing**: the chat page says so at most every 2.5 s of typing
+(`chat.js::loadAheadWhileTyping` → `POST …/expect-prompt` → `ModelProcessPool::expect_a_prompt` →
+`DaemonMsg::PromptExpected`), and the model's idle card worker holds as after an agent's turn (`Hold::Turn`: three
+seconds from the last word, mains only, paused beside our other work and while the computer cools). **A split's prompt
+weighed up front**: `DaemonMsg::AdmitPrompt` starts a `Hold::Step`, on this computer's later segments and on a peer asked
+by `PromptAdmissionAsk`; the question reached the far computer 0.26 s ahead of its forward at the median of 100 recorded
+splits, ~35 ms where the asker's card was awake, over a second where the asker had to load. Nothing new crosses the
+network. Prior art: none found that wakes a card on a request's way in; the known answers are a keep-alive probe or a
+dummy request (arXiv 2605.23918, "The Model Parking Tax"; NVIDIA's forum, "First batch after idle"). **What a change must
+keep**: typing costs no load and no message to another computer; a card at work is not told.
+
 From the rules file (moved 2026-11-29):
 
 A split's segment idles ~250-450 ms a round; the card's governor read it as idle (210-420 MHz of 1755) and the same 21-layer forward took 76 ms where it takes 25. **`inference::clock_hold::ClockHold`** holds it: from every step of a reply shared with other computers a worker is handed (**`clock_hold::starts_a_hold`**, one exhaustive match: forwards, batched forwards and the guesses beside them — a `Generate` only after it ends, where its request offered tools, #522), for `HOLD_FOR` (1 s) past the step's END (`note_handled`, after the handler), a `PIECE` (2 ms, one block, `kernels/clock_hold.cu`) every `PERIOD` (4 ms) on the device's ONE stream, started only in the worker loop's idle branch (a message is waited for between pieces), never while paced for heat (`pace::work_ahead_may_run`), off for good on a failed launch. A piece ends by the card's timer or a cycle bound — never near the TDR watchdog. Never queue more than one piece: one starts only on an idle stream (`cuStreamQuery`). **On unless `SWARMLLM_CARD_CLOCK_HOLD=0`**, because a hold **pauses while another of our card workers has a reply in flight** (#489): a second process on the card (a drafter model, the owner's own reply) is time-sliced against the pieces — the 14B split with its drafter here ran ~38 ms a forward held vs ~27 off before the pause. The daemon alone sees that: **`ModelProcessPool::tell_cards_who_is_busy`** (woken by `card_work_changed`, rung ONLY where a reply slot opens, `register_unseen`, and closes, `ResponseGuard`'s drop) sends a change-only `DaemonMsg::CardBusyBeside` — work counts for `CARD_WORK_LINGERS_FOR` (1 s) past its last step, so a drafter between two guesses still counts — the reader task sets `clock_hold::set_busy_beside` — and **a drafter model's `Draft` never starts a hold** (its target holds the card for both). A change to the hold is measured on three shapes: the 27B (one process), the 14B flow with its drafter, and the owner's reply beside a held card — from a model PROVEN to run here (`route=local`).

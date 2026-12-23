@@ -348,6 +348,34 @@ pub async fn load_model(
     })))
 }
 
+/// POST /api/admin/models/:model_id/expect-prompt — The owner is typing a
+/// question for this model: have its card awake for it (#699).
+///
+/// A card idle for ~2 s has dropped its clocks, and the next prompt waits
+/// 140-190 ms for them, however short it is. The dashboard says so every few
+/// seconds while the owner types; the model's worker here, if it runs on the
+/// card and is idle, holds the clocks up from then
+/// (`ModelProcessPool::expect_a_prompt`; mains power only, never while the
+/// computer cools). Nothing is loaded and no other computer is told —
+/// [`load_model`] does both, once a minute.
+pub async fn expect_prompt(
+    State(state): State<AppState>,
+    Path(model_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    validate_model_id(&model_id)?;
+    let resolved = crate::api::openai::resolve_model_for_inference(&state, &model_id).await;
+    let mid = crate::types::ModelId(resolved.clone());
+    let awake = state
+        .shared_state
+        .model_process_pool
+        .expect_a_prompt(&mid)
+        .await;
+    Ok(Json(serde_json::json!({
+        "status": if awake { "waking" } else { "nothing_to_wake" },
+        "model_id": resolved,
+    })))
+}
+
 /// The decision behind [`load_model`], on the node's state alone so it can be
 /// tested without a server: start the owner's load where a question would run
 /// the model whole here, and say what was done.

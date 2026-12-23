@@ -190,6 +190,11 @@ pub enum DaemonMsg {
     /// `ModelProcessPool::keep_saved_prompts_off_disk`. One binary, so no
     /// feature gate.
     SavedPromptsOffDisk,
+    /// The owner is typing a question for this worker's model (FUTURE_WORK
+    /// #699): the worker does nothing with it but hold its card's clocks up
+    /// for the prompt that follows (`clock_hold::starts_a_hold`). Sent only by
+    /// `ModelProcessPool::expect_a_prompt`. One binary, so no feature gate.
+    PromptExpected,
     /// Graceful shutdown — worker exits cleanly.
     Shutdown,
 }

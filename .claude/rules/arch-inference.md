@@ -65,7 +65,7 @@ Judge a fusion by launch count (`SWARMLLM_COUNT_KERNELS=1`, never in a benchmark
 
 **`inference::clock_hold::ClockHold`** runs one `PIECE` every `PERIOD` on the device's stream, only in the worker loop's idle branch, at most one queued. `clock_hold::starts_a_hold` is the one match for which steps start it. Off: `SWARMLLM_CARD_CLOCK_HOLD=0`.
 
-A local reply whose request offered tools holds `turn_hold_for` from the worker's next idle turn (`Hold::Turn`), read off the request only by `worker_ipc::AfterTheReply::for_tools`, a REQUIRED argument of `ModelProcessPool::generate`; never on battery (`clock_hold::on_mains_power`). A/B `SWARMLLM_CARD_TURN_HOLD_MS=0`.
+A reply whose request offered tools (`AfterTheReply::for_tools`, REQUIRED by `ModelProcessPool::generate`) and the owner typing (`ModelProcessPool::expect_a_prompt`, #699) hold `turn_hold_for` from the worker's next idle turn (`Hold::Turn`); never on battery (`on_mains_power`). A/B `SWARMLLM_CARD_TURN_HOLD_MS=0`.
 
 → `docs/invariants/inference.md` § "A card between a split's forwards keeps its clocks"
 

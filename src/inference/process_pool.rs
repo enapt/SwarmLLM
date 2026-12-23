@@ -3516,8 +3516,9 @@ impl WorkerHandle {
     /// before its request is sent to its end? Deliberately NOT
     /// [`Self::in_use`], which also counts a conversation held between two
     /// forwards: then the card stands idle, the very gap the clock hold fills
-    /// (#489). Asked ONLY by [`ModelProcessPool::tell_cards_who_is_busy`] —
-    /// never for whether a worker may be retired, reclaimed or promoted, where
+    /// (#489). Asked ONLY for that hold, by
+    /// [`ModelProcessPool::tell_cards_who_is_busy`] and
+    /// [`ModelProcessPool::expect_a_prompt`] — never for whether a worker may be retired, reclaimed or promoted, where
     /// the gap between forwards is still a reply (#93; guard
     /// `whether_a_worker_is_in_use_is_decided_in_one_place`).
     fn working_now(&self) -> bool {
@@ -13270,6 +13271,29 @@ impl ModelProcessPool {
     pub(crate) async fn load_ahead_for_the_owner(&self, model_id: &ModelId, ranges: &[(u32, u32)]) {
         self.load_ranges_ahead(model_id, ranges, Requester::Owner)
             .await;
+    }
+
+    /// The owner is typing a question for `model_id`: have the card its live
+    /// worker runs on awake when the prompt arrives (#699,
+    /// `inference::clock_hold`). Answers whether a worker was told; one on the
+    /// processor has no clocks to hold, and a busy one needs none held.
+    ///
+    /// Loads nothing: that is [`Self::load_ahead_for_the_owner`]'s, asked once
+    /// a minute, while this is told every few seconds of typing.
+    pub(crate) async fn expect_a_prompt(&self, model_id: &ModelId) -> bool {
+        let Some(worker) = self
+            .live_worker(model_id)
+            .filter(|w| w.holds_gpu_memory() && !w.working_now())
+        else {
+            return false;
+        };
+        Self::send_bounded(
+            model_id,
+            &worker,
+            &DaemonMsg::PromptExpected,
+            "prompt-expected",
+        )
+        .await
     }
 
     /// Whether this model's live worker already holds `range` — what a
@@ -24471,6 +24495,47 @@ mod tests {
             next(&mut worker_end).await,
             Some(DaemonMsg::Pace { pause_permille: 0 })
         ));
+    }
+
+    /// #699: the owner typing wakes the card of the model they are asking, and
+    /// nothing else: not another model's worker, not one on the processor,
+    /// not one already at work.
+    #[tokio::test]
+    async fn typing_wakes_the_card_of_the_model_being_asked() {
+        use crate::inference::worker_ipc::recv_daemon;
+        async fn told(worker_end: &mut interprocess::local_socket::tokio::Stream) -> bool {
+            let wait = std::time::Duration::from_millis(300);
+            match tokio::time::timeout(wait, recv_daemon(worker_end)).await {
+                Ok(Ok((DaemonMsg::PromptExpected, _))) => true,
+                Ok(other) => panic!("unexpected {other:?}"),
+                Err(_quiet) => false,
+            }
+        }
+        let p = ModelProcessPool::new(std::path::PathBuf::from("/tmp/swarmllm-typing"));
+        let now = std::time::Instant::now();
+        let (asked, mut asked_end) =
+            fake_worker_handle_split_with_its_end(false, None, false, now, None).await;
+        let (other, mut other_end) =
+            fake_worker_handle_split_with_its_end(false, None, false, now, None).await;
+        let reason = Some(CpuReason::GpuUnavailable);
+        let (on_cpu, mut cpu_end) =
+            fake_worker_handle_split_with_its_end(false, reason, true, now, None).await;
+        p.workers.insert(ModelId("asked".into()), asked.clone());
+        p.workers.insert(ModelId("other".into()), other);
+        p.workers.insert(ModelId("on-cpu".into()), on_cpu);
+
+        assert!(p.expect_a_prompt(&ModelId("asked".into())).await);
+        assert!(told(&mut asked_end).await);
+        assert!(!told(&mut other_end).await);
+        assert!(!p.expect_a_prompt(&ModelId("on-cpu".into())).await);
+        assert!(!told(&mut cpu_end).await);
+        assert!(!p.expect_a_prompt(&ModelId("not-loaded".into())).await);
+
+        let (reply, _) =
+            asked.register_response(Uuid::new_v4(), dummy_tx(), false, Requester::Owner);
+        assert!(!p.expect_a_prompt(&ModelId("asked".into())).await);
+        assert!(!told(&mut asked_end).await, "its card is at work");
+        drop(reply);
     }
 
     /// #489: a card worker is told when ANOTHER card worker of ours has a

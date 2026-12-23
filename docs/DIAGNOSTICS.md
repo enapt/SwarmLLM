@@ -54,11 +54,11 @@ moving the prompt's activations, and reading the weights in. Fit those against
 not: over 333 lines (FUTURE_WORK #3, 2026-10-10) its error grew with the plan's
 segments (1.08×, 2.00×, 3.35×) and not at all with the reply's length.
 
-The `prompt:` term is priced from that node's measured prompt rate
-(`ModelSpeed::prompt_ms_per_layer_token`, ms a layer a token of the forwards timed) — this
-node's own split segments too — set only by warm forwards of at least 256 KB
-(`PROMPT_RATE_MIN_BYTES`); until one has been
-timed, the device prior stands. A `prompt:` in the millions of ms beside a
+The `prompt:` term is the device prior held inside what that node's own prompts
+have shown (`ModelSpeed::prompt_rate`, ms a layer a token of the warm forwards
+timed, this node's own split segments too). The candidate line prints the range
+as `observed_prompt_rate=Some((least, most))`: short prompts leave it wide, since
+up to 750 ms of each may be the visit (the card waking up, the drafter beside it). A `prompt:` in the millions of ms beside a
 `total_ms` of seconds is the mispricing v0.3.241 fixed (#287): a cold load or a
 tiny forward scaled up to a long prompt priced one route at 17.6 h.
 

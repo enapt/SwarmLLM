@@ -76,7 +76,7 @@ pub use models::{
 };
 pub use peer_links::{PeerLink, PeerLinks, Reached};
 pub use peer_outliers::PeerOutliers;
-pub use peer_speed::{PeerSpeed, PromptRead, Ranking, TimedOn, WorkKind};
+pub use peer_speed::{PeerSpeed, PromptRate, PromptRead, Ranking, TimedOn, WorkKind};
 pub use prompt_admission::PeerPromptFit;
 pub use relay::{
     LocalMemoryRefusal, PeerServe, RelayForwardCounter, RelayProvenFeatures, RelayRoute, ServeKind,
@@ -2831,7 +2831,7 @@ impl SharedState {
     ///
     /// `prompt`: the prompt the forward read (`PromptRead`), where the caller
     /// could believe it off a hidden state. A prompt is PRICED per layer and
-    /// token (`ModelSpeed::prompt_ms_per_layer_token`), so a prompt forward
+    /// token (`ModelSpeed::prompt_rate`), so a prompt forward
     /// without it prices nothing; `activation_bytes` still sizes the timeout.
     ///
     /// `had_its_layers`: were the layers this forward ran loaded there before
@@ -2882,6 +2882,16 @@ impl SharedState {
             .is_some_and(|s| s.model(model_id).is_some());
         let layer_work = first_on_this_model
             .then(|| crate::inference::scheduler::layer_work_for(self, model_id));
+        // The link's part of a prompt pass's time is no reading (#699): 0 for
+        // this computer's own segments, and for a link never timed.
+        let prompt = prompt.map(|read| peer_speed::PromptTimed {
+            read,
+            round_trip_ms: self
+                .peer_registry
+                .get(node_id)
+                .and_then(|peer| self.priced_round_trip_ms(&peer))
+                .map_or(0.0, |ms| ms as f32),
+        });
         self.metrics
             .peer_speed
             .entry(node_id.clone())
@@ -4262,22 +4272,21 @@ impl SharedState {
             .and_then(|s| s.latest().and_then(|m| m.decode_terms()))
     }
 
-    /// The rate this node — a peer, or this one — reads a prompt of `model_id`
-    /// at, MEASURED: what a plan prices a prompt by, in ms per (layer × token)
-    /// (`ModelSpeed::prompt_ms_per_layer_token`
-    /// — warm forwards large enough to measure a rate). `None` when none has
-    /// been timed, or the figure has gone stale.
+    /// What the prompts of `model_id` this node — a peer, or this one — has
+    /// read say of its rate, MEASURED: what a plan holds a prompt's price to,
+    /// in ms per (layer × token) (`ModelSpeed::prompt_rate`, warm forwards).
+    /// `None` when none has been timed, or the figure has gone stale.
     ///
     /// Deliberately not folded into `observed_latency_ms_per_layer`: that one
     /// answers "how fast does this peer decode", which is what ranks a
     /// generated reply, and prefill is a different question that scales with
     /// prompt length instead of token count.
-    pub fn observed_prompt_ms_per_layer_token(
+    pub fn observed_prompt_rate(
         &self,
         node_id: &crate::types::NodeId,
         model_id: &crate::types::ModelId,
-    ) -> Option<f32> {
-        self.peer_model_speed(node_id, model_id, |s| s.prompt_ms_per_layer_token())
+    ) -> Option<PromptRate> {
+        self.peer_model_speed(node_id, model_id, |s| s.prompt_rate())
     }
 
     /// `node_id` was handed `model_id` whole and its first-token wait says it
@@ -8923,7 +8932,7 @@ mod live_config_tests {
                     }),
                     had_its_layers,
                 );
-                state.observed_prompt_ms_per_layer_token(&node, &model)
+                state.observed_prompt_rate(&node, &model).map(|r| r.most)
             };
             (read(1_212, loaded_before), read(40, true))
         };

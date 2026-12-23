@@ -312,11 +312,10 @@ struct NodeCandidate {
     /// figure): no amount of freeing gives a computer whose owner's programs
     /// hold its memory hour after hour more than it has had.
     max_hostable_layers_at_ceiling: Option<u32>,
-    /// MEASURED prompt rate for this candidate, ms per (layer x token) —
-    /// `SharedState::observed_prompt_ms_per_layer_token`, warm forwards large
-    /// enough to measure one. `None` until one has been timed — see
-    /// `parallax::vertex_cost` for what stands in meanwhile.
-    observed_prompt_ms_per_layer_token: Option<f32>,
+    /// What this candidate's own prompts say of its rate, ms per (layer x
+    /// token) — `SharedState::observed_prompt_rate`. `None` until one has been
+    /// timed; `parallax::prefill_ms_per_layer` holds the prior to it.
+    observed_prompt_rate: Option<crate::daemon::state::PromptRate>,
     /// The least a WHOLE-model run on this peer has been seen to pay per layer
     /// and prompt token — its hand-offs' first-token waits, a wait that ran
     /// out included (`SharedState::observed_whole_prompt_floor_ms_per_layer_token`,
@@ -1071,7 +1070,7 @@ impl NodeCandidate {
         fresh.observed_latency_timed_on = None;
         fresh.observed_fixed_ms_per_visit = None;
         fresh.observed_delegated_ms_per_layer = None;
-        fresh.observed_prompt_ms_per_layer_token = None;
+        fresh.observed_prompt_rate = None;
         fresh.observed_whole_prompt_floor_ms_per_layer_token = None;
         fresh.split_openings.clear();
         Some(fresh)
@@ -7047,9 +7046,9 @@ impl PipelineScheduler {
             // one for a processor, whichever a card/processor split whose
             // prompt is read on the card resembles. A whole-model run here is
             // not timed this way, so a model only ever run whole keeps the prior.
-            let observed_prompt_ms_per_layer_token = self
+            let observed_prompt_rate = self
                 .shared_state
-                .observed_prompt_ms_per_layer_token(&node_id, &manifest.id);
+                .observed_prompt_rate(&node_id, &manifest.id);
             let observed_whole_prompt_floor_ms_per_layer_token = if &node_id == local_node_id {
                 None
             } else {
@@ -7808,7 +7807,7 @@ impl PipelineScheduler {
                     max_hostable_layers,
                     max_hostable_layers_at_face_value,
                     max_hostable_layers_at_ceiling,
-                    observed_prompt_ms_per_layer_token,
+                    observed_prompt_rate,
                     observed_whole_prompt_floor_ms_per_layer_token,
                     has_gpu,
                     held_ranges,
@@ -7927,7 +7926,7 @@ impl PipelineScheduler {
                 // which is what makes the two distinguishable in a live log.
                 observed_fixed_ms_per_visit = ?c.observed_fixed_ms_per_visit,
                 observed_delegated_ms_per_layer = ?c.observed_delegated_ms_per_layer,
-                observed_prompt_ms_per_layer_token = ?c.observed_prompt_ms_per_layer_token,
+                observed_prompt_rate = ?c.observed_prompt_rate.map(|r| (r.least, r.most)),
                 observed_whole_prompt_floor_ms_per_layer_token =
                     ?c.observed_whole_prompt_floor_ms_per_layer_token,
                 // The passes the per-token costs below are charged for: 64, or

@@ -499,7 +499,13 @@
     // split costs a question 3-12 s); the node decides what a question would
     // run where, and warms only that. Never for a cloud provider's model.
     // Nothing is shown either way, so its answer is not read.
+    //
+    // And every few seconds of typing, have the model's card awake (#699): a
+    // graphics card left idle for a couple of seconds needs 140-190 ms before
+    // it reads at full speed again, on every question. The node holds it for
+    // three seconds from each of these.
     _loadAheadAt: {},
+    _promptExpectedAt: 0,
     loadAheadWhileTyping: function() {
       if (!S.inputEl || !S.inputEl.value.trim()) return;
       var session = S.currentSessionId && S.sessions[S.currentSessionId];
@@ -508,6 +514,11 @@
       var item = U.dropdownModel(model);
       if (!item || (item.group !== 'local' && item.group !== 'swarm')) return;
       var now = Date.now();
+      if (now - App.chat._promptExpectedAt >= 2500) {
+        App.chat._promptExpectedAt = now;
+        App.authFetch(U.modelApiUrl(model, 'expect-prompt'), { method: 'POST' })
+          .catch(function() {});
+      }
       if (now - (App.chat._loadAheadAt[model] || 0) < 60000) return;
       App.chat._loadAheadAt[model] = now;
       App.authFetch(U.modelApiUrl(model, 'load'), { method: 'POST' })

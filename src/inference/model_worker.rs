@@ -16852,6 +16852,9 @@ async fn handle_daemon_msg(
         DaemonMsg::CardBusyBeside { busy } => {
             crate::inference::clock_hold::set_busy_beside(busy);
         }
+        // The owner is typing: nothing to do but hold the card's clocks,
+        // which the loop does for every message (`clock_hold`, #699).
+        DaemonMsg::PromptExpected => {}
         // Privacy mode turned on while this worker runs (#612): no write
         // follows, here where every write is made, and what is there goes.
         DaemonMsg::SavedPromptsOffDisk => {

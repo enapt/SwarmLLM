@@ -2447,7 +2447,7 @@ impl PipelineExecutor {
     }
 
     /// The prompt a timed forward READ, for its price
-    /// (`ModelSpeed::prompt_ms_per_layer_token`): the input, where it is a
+    /// (`ModelSpeed::prompt_rate`): the input, where it is a
     /// hidden state; else the hidden state the segment handed on, unless it
     /// sampled — the end of the model answers with logits or a token, whose
     /// shape says nothing of the prompt. A shape is believed only where the

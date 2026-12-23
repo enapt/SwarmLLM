@@ -536,7 +536,7 @@ pub fn activation_positions(bytes: &[u8]) -> Option<u32> {
 /// payload holding every value that shape names (`PositionsPart::parse`).
 ///
 /// For a PRICE read off bytes another computer may have written
-/// (`ModelSpeed::prompt_ms_per_layer_token` divides a forward's time by it):
+/// (`ModelSpeed::prompt_rate` divides a forward's time by it):
 /// [`activation_positions`] takes the header on its writer's word, and a first
 /// segment's answer is checked by nothing else, so 4e9 positions claimed in a
 /// 256 KB answer would have priced that computer's prompts at nothing

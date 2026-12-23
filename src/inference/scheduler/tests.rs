@@ -1749,7 +1749,7 @@ fn simple_candidate(byte: u8, ranges: Vec<(u32, u32)>) -> NodeCandidate {
         max_hostable_layers: None,
         max_hostable_layers_at_face_value: None,
         max_hostable_layers_at_ceiling: None,
-        observed_prompt_ms_per_layer_token: None,
+        observed_prompt_rate: None,
         observed_whole_prompt_floor_ms_per_layer_token: None,
         has_gpu: false,
         held_ranges: Vec::new(),
@@ -2240,7 +2240,7 @@ fn greedy_assign_multi_range_candidate() {
             max_hostable_layers: None,
             max_hostable_layers_at_face_value: None,
             max_hostable_layers_at_ceiling: None,
-            observed_prompt_ms_per_layer_token: None,
+            observed_prompt_rate: None,
             observed_whole_prompt_floor_ms_per_layer_token: None,
             has_gpu: false,
             held_ranges: Vec::new(),
@@ -2301,7 +2301,7 @@ fn greedy_assign_multi_range_candidate() {
             max_hostable_layers: None,
             max_hostable_layers_at_face_value: None,
             max_hostable_layers_at_ceiling: None,
-            observed_prompt_ms_per_layer_token: None,
+            observed_prompt_rate: None,
             observed_whole_prompt_floor_ms_per_layer_token: None,
             has_gpu: false,
             held_ranges: Vec::new(),
@@ -3389,7 +3389,7 @@ fn cost_cand(
         max_hostable_layers: None,
         max_hostable_layers_at_face_value: None,
         max_hostable_layers_at_ceiling: None,
-        observed_prompt_ms_per_layer_token: None,
+        observed_prompt_rate: None,
         observed_whole_prompt_floor_ms_per_layer_token: None,
         has_gpu: false,
         held_ranges: Vec::new(),
@@ -3892,11 +3892,11 @@ fn a_peer_that_is_slow_at_reading_the_prompt_is_not_handed_a_long_one() {
     slow_prefill.est_tokens_per_sec = 14.82; // flattering decode figure
                                              // Measured: this peer is dreadful at reading a prompt —
                                              // ms a layer and token: 12,000 tokens over 32 layers, 13 min.
-    slow_prefill.observed_prompt_ms_per_layer_token = Some(2.0);
+    slow_prefill.observed_prompt_rate = Some(crate::daemon::state::PromptRate::exactly(2.0));
 
     let mut local = local_full_coverage();
     local.est_tokens_per_sec = 6.46;
-    local.observed_prompt_ms_per_layer_token = Some(0.16); // the same prompt in a minute
+    local.observed_prompt_rate = Some(crate::daemon::state::PromptRate::exactly(0.16)); // the same prompt in a minute
 
     let cands = vec![local, slow_prefill];
     assert!(
@@ -3927,11 +3927,11 @@ fn a_short_prompt_still_goes_to_the_faster_processor() {
     let mut peer = willing_peer(0xBB, LAYERS);
     peer.gpu_vram_available_mb = None;
     peer.est_tokens_per_sec = 14.82;
-    peer.observed_prompt_ms_per_layer_token = Some(0.16);
+    peer.observed_prompt_rate = Some(crate::daemon::state::PromptRate::exactly(0.16));
 
     let mut local = local_full_coverage();
     local.est_tokens_per_sec = 6.46;
-    local.observed_prompt_ms_per_layer_token = Some(0.16);
+    local.observed_prompt_rate = Some(crate::daemon::state::PromptRate::exactly(0.16));
 
     let cands = vec![local, peer];
     assert_eq!(
@@ -3960,7 +3960,7 @@ fn a_short_prompt_still_goes_to_the_faster_processor() {
 #[test]
 fn an_unmeasured_peer_is_still_tried() {
     let mut peer = willing_peer(0xBB, LAYERS);
-    peer.observed_prompt_ms_per_layer_token = None;
+    peer.observed_prompt_rate = None;
     let cands = vec![local_full_coverage(), peer];
     assert_eq!(
         super::delegation_target(
@@ -3989,11 +3989,11 @@ fn an_unmeasured_peer_is_still_tried() {
 #[test]
 fn keeping_the_ends_local_prices_as_a_real_cost_on_a_long_prompt() {
     let mut peer = willing_peer(0xBB, LAYERS);
-    peer.observed_prompt_ms_per_layer_token = Some(0.016); // a fast card, ms a layer and token
+    peer.observed_prompt_rate = Some(crate::daemon::state::PromptRate::exactly(0.016)); // a fast card, ms a layer and token
 
     let mut local = local_full_coverage();
     // A processor that is dreadful at reading a prompt — the reported shape.
-    local.observed_prompt_ms_per_layer_token = Some(1.5);
+    local.observed_prompt_rate = Some(crate::daemon::state::PromptRate::exactly(1.5));
 
     let cands = vec![local, peer.clone()];
     let extra = super::privacy_cost_ms(&peer, &cands, &local_id(), LAYERS, Some(10_000))
@@ -4010,10 +4010,10 @@ fn keeping_the_ends_local_prices_as_a_real_cost_on_a_long_prompt() {
 #[test]
 fn privacy_is_not_reported_as_expensive_when_it_is_cheap() {
     let mut peer = willing_peer(0xBB, LAYERS);
-    peer.observed_prompt_ms_per_layer_token = Some(0.016);
+    peer.observed_prompt_rate = Some(crate::daemon::state::PromptRate::exactly(0.016));
 
     let mut local = local_full_coverage();
-    local.observed_prompt_ms_per_layer_token = Some(0.016);
+    local.observed_prompt_rate = Some(crate::daemon::state::PromptRate::exactly(0.016));
 
     let cands = vec![local, peer.clone()];
     let extra = super::privacy_cost_ms(&peer, &cands, &local_id(), LAYERS, Some(10_000))
@@ -4821,7 +4821,7 @@ fn one_node_is_not_made_standby_for_more_layers_than_it_can_run() {
         max_hostable_layers: cap,
         max_hostable_layers_at_face_value: cap,
         max_hostable_layers_at_ceiling: None,
-        observed_prompt_ms_per_layer_token: None,
+        observed_prompt_rate: None,
         observed_whole_prompt_floor_ms_per_layer_token: None,
         has_gpu: false,
         held_ranges: Vec::new(),
@@ -4946,7 +4946,7 @@ fn a_node_with_room_still_stands_in_for_every_segment() {
         max_hostable_layers: cap,
         max_hostable_layers_at_face_value: cap,
         max_hostable_layers_at_ceiling: None,
-        observed_prompt_ms_per_layer_token: None,
+        observed_prompt_rate: None,
         observed_whole_prompt_floor_ms_per_layer_token: None,
         has_gpu: false,
         held_ranges: Vec::new(),
@@ -5071,7 +5071,7 @@ fn a_standby_is_chosen_by_cost_not_by_ping() {
         max_hostable_layers: None,
         max_hostable_layers_at_face_value: None,
         max_hostable_layers_at_ceiling: None,
-        observed_prompt_ms_per_layer_token: None,
+        observed_prompt_rate: None,
         observed_whole_prompt_floor_ms_per_layer_token: None,
         has_gpu: gpu,
         held_ranges: Vec::new(),
@@ -11125,13 +11125,14 @@ fn a_measured_prompt_is_priced_at_the_time_it_took() {
     );
     let cand = got.iter().find(|x| x.node_id == b).unwrap();
     let prompt = parallax::vertex_cost(cand, (0, 32), &local, 32, Some(tokens)).prefill_ms;
+    // Its time, less at most what the visit may have cost of it (#699).
     assert!(
-        (prompt - 2_400.0).abs() < 24.0,
+        (1_500.0..=2_401.0).contains(&prompt),
         "the prompt it timed in 2,400 ms is priced {prompt} ms"
     );
     // And a prompt ten times as long, ten times as much.
     let longer = parallax::vertex_cost(cand, (0, 32), &local, 32, Some(10 * tokens)).prefill_ms;
-    assert!((longer - 24_000.0).abs() < 240.0, "{longer}");
+    assert!((longer - 10.0 * prompt).abs() < 1.0, "{longer}");
 }
 
 /// **A prompt crossing to a segment is charged the bytes that cross**
