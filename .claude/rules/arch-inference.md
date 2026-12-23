@@ -239,7 +239,7 @@ Each takes committed positions only; a failure stops it, never the reply; a head
 
 ## An image sits at its marker, and its rows are counted as positions (#115 (2a))
 
-Every surface writes **`vision::MEDIA_MARKER`**; **`vision::splice_image_rows`** is the one place rows meet text (a mismatch is REFUSED, never prepended); **`vision::positions_with_images`** is the one position count. A prompt carrying a picture is never a prompt-cache key (`prefix_cache::carries_a_picture`, `split_prompt_cache::may_keep_the_prompt`).
+Every surface writes **`vision::MEDIA_MARKER`**; **`vision::splice_image_rows`** is the one place rows meet text (a mismatch is REFUSED, never prepended); **`vision::positions_with_images`** is the one position count. A kept prompt names a picture by its rows (`split_prompt_cache::ids_naming_the_pictures`), never by its marker.
 
 → `docs/invariants/inference.md` § "An image sits at its marker"
 

@@ -50,15 +50,10 @@ use super::kv_cache::{CacheLayout, KvCacheEntry, KvCacheStore, KvHome};
 /// (-1, one per picture, whatever the picture shows) cut to this cache's `u32`
 /// ids. Every picture reads the SAME id, so two prompts that differ only in
 /// their pictures would share a key, and one would be answered from the
-/// other's cache. No path saves a picture's prompt today — `Generate` carries
-/// no picture, and a split keeps no prompt for one
-/// (`split_prompt_cache::may_keep_the_prompt`) — and this is where every path
-/// meets, so a prompt carrying one is refused here, once, for all of them.
-///
-/// Prior art: llama.cpp ids each picture by a SHA-256 of its bytes "for KV
-/// cache tracking" (`tools/mtmd/mtmd-helper.cpp`, `mtmd_bitmap_set_id`); vLLM
-/// adds each picture's content hash to the block hash. A path that ever saves
-/// a picture's prompt keys it that way, not by this marker.
+/// other's cache. A path keyed by IDS saves no picture's prompt — `Generate`
+/// carries none — and is refused here, once, for all of them. A path keyed by a
+/// chain (`Self::lookup_chain`) names each picture by its rows
+/// (`split_prompt_cache::ids_naming_the_pictures`, #736).
 const PICTURE_MARKER: u32 = crate::inference::vision::IMAGE_TOKEN_ID as u32;
 
 /// Does this prompt carry a picture's marker? Then it is never a key here.

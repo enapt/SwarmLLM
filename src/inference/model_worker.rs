@@ -3589,6 +3589,7 @@ async fn handle_forward(
             fwd.index_pos,
             fwd.prompt_cache.is_some(),
             prompt_span.is_some(),
+            !vision_bytes.is_empty(),
         ) {
             // Prefill: activations are the prompt text → tokenize. A prompt
             // sent with image rows is tokenized with its markers, one id per
@@ -11949,15 +11950,18 @@ fn refuse_a_prompt_past_the_served_context(
 /// Does a FIRST segment's input carry the prompt as TEXT, to be tokenized here,
 /// rather than token ids? Only a whole prompt pass from position 0 that neither
 /// resumes a kept prompt (#10) nor is a piece of a pass (#171): those, and every
-/// later step, carry ids (8 bytes each). One rule for the worker that reads the
+/// later step, carry ids (8 bytes each). A pass that brings a picture's rows is
+/// always text, its markers found as it is tokenized, though it may keep its
+/// prompt for the next question (#736). One rule for the worker that reads the
 /// input and the serving node that counts it
 /// (`tensor_util::forward_positions`).
 pub(crate) fn first_segment_input_is_text(
     index_pos: u32,
     resumes_a_kept_prompt: bool,
     is_a_piece: bool,
+    brings_pictures: bool,
 ) -> bool {
-    index_pos == 0 && !resumes_a_kept_prompt && !is_a_piece
+    index_pos == 0 && (brings_pictures || (!resumes_a_kept_prompt && !is_a_piece))
 }
 
 /// How many positions a coordinator's forward of `input_positions` hands a

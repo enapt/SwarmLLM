@@ -2792,26 +2792,34 @@ mod forward_positions_tests {
     #[test]
     fn a_piece_of_a_prompt_is_counted_as_the_token_ids_it_carries() {
         use crate::inference::model_worker::first_segment_input_is_text;
-        assert!(first_segment_input_is_text(0, false, false));
+        assert!(first_segment_input_is_text(0, false, false, false));
         assert!(
-            !first_segment_input_is_text(0, false, true),
+            !first_segment_input_is_text(0, false, true, false),
             "the first piece"
         );
         assert!(
-            !first_segment_input_is_text(512, false, true),
+            !first_segment_input_is_text(512, false, true, false),
             "a later piece"
         );
         assert!(
-            !first_segment_input_is_text(2240, true, false),
+            !first_segment_input_is_text(2240, true, false, false),
             "a resumed pass"
         );
         assert!(
-            !first_segment_input_is_text(17, false, false),
+            !first_segment_input_is_text(17, false, false, false),
             "a decode step"
+        );
+        assert!(
+            first_segment_input_is_text(0, true, false, true),
+            "a picture's prompt, kept for the next question"
         );
         let piece: Vec<u8> = (0..512i64).flat_map(|t| t.to_le_bytes()).collect();
         assert_eq!(
-            forward_positions(&piece, false, first_segment_input_is_text(0, false, true)),
+            forward_positions(
+                &piece,
+                false,
+                first_segment_input_is_text(0, false, true, false)
+            ),
             512
         );
     }

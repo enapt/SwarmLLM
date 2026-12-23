@@ -866,7 +866,7 @@ impl PipelineExecutor {
         if let Some(keep) = self.split_prompt_to_keep(
             sequence_num,
             &initial_activations,
-            precomputed_vision.is_some(),
+            precomputed_vision.as_deref(),
             pre_embedded,
         ) {
             return self

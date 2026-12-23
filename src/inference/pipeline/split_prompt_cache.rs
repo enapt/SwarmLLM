@@ -483,20 +483,63 @@ pub(super) fn is_cache_miss(err: &crate::error::SwarmError) -> bool {
 }
 
 /// May a prompt pass of this shape keep its prompt? A split's prompt pass
-/// (sequence 0) over two or more segments, with no tensor-parallel group,
-/// nothing pre-embedded — and no picture: a key is made of the prompt's text
-/// ids, where every picture is one marker, so two prompts that differ only in
-/// their pictures would share every key and one would be answered from the
-/// other's cache (the prefix cache refuses a picture's marker for the same
-/// reason, `prefix_cache::carries_a_picture`).
+/// (sequence 0) over two or more segments, with no tensor-parallel group and
+/// nothing pre-embedded. (One computer's keeps it in its worker, whose `Generate`
+/// carries no picture.)
+///
+/// A prompt with PICTURES (`pictures`: does this computer run every segment?)
+/// comes through here on one computer too, and is kept there only (#736): a peer
+/// reads any input beside a hint as token ids, and a picture's prompt is text.
 pub(super) fn may_keep_the_prompt(
     sequence_num: u32,
-    vision: bool,
+    pictures: Option<bool>,
     pre_embedded: bool,
     segments: usize,
     tensor_parallel: bool,
 ) -> bool {
-    sequence_num == 0 && !vision && !pre_embedded && segments >= 2 && !tensor_parallel
+    sequence_num == 0 && !pre_embedded && !tensor_parallel && pictures.unwrap_or(segments >= 2)
+}
+
+/// A prompt whose pictures' rows are part of what is kept (#736).
+pub(super) struct WithPictures {
+    /// The prompt as it was rendered, markers and all.
+    text: Vec<u8>,
+    /// Every picture's rows (`vision::wire_payload`).
+    rows: Vec<u8>,
+    /// The position after the last picture's last row: a pass resumed before it
+    /// would have to send part of a picture, so it starts from 0 instead.
+    end: u32,
+}
+
+/// The ids a prompt's keys are made of where it carries pictures: one for each
+/// position, a picture's taken from a hash of the ROWS the model reads there.
+/// Every picture is the same marker to the tokenizer, so two prompts that
+/// differ only in their pictures would otherwise share every key and one would
+/// be answered from the other's cache. With the position after the last picture;
+/// `None` where the rows do not divide among the markers (the splice refuses it).
+///
+/// Prior art: SGLang gives an image's placeholders values from its hash
+/// (`MultimodalDataItem.set_pad_value`), vLLM adds it to the block hash
+/// (`extra_keys`), llama.cpp compares it (`mtmd_bitmap_set_id`).
+fn ids_naming_the_pictures(ids: &[i64], rows: &[u8]) -> Option<(Vec<u32>, u32)> {
+    use crate::inference::vision;
+    let spans = vision::image_spans(ids, vision::wire_rows(rows)?);
+    let (per_picture, end) = (spans.first()?.len(), spans.last()?.end);
+    let mut names = blake3::Hasher::new().update(rows).finalize_xof();
+    let mut named = Vec::with_capacity(ids.len() + spans.len() * per_picture);
+    for &id in ids {
+        if id != vision::IMAGE_TOKEN_ID {
+            named.push(id as u32);
+            continue;
+        }
+        for _ in 0..per_picture {
+            let mut name = [0u8; 4];
+            names.fill(&mut name);
+            // Past every vocabulary's ids.
+            named.push(u32::from_le_bytes(name) | 1 << 31);
+        }
+    }
+    Some((named, end as u32))
 }
 
 /// What `SWARMLLM_KEEP_REPLY` says of a split's finished reply: `0` releases
@@ -717,8 +760,9 @@ impl super::PipelineExecutor {
     }
 
     /// The prompt's ids, when this pass should keep its prompt: a prompt pass
-    /// of a plain split — no image, nothing pre-embedded, no tensor-parallel
-    /// group — of two or more segments, every one of them this node's or a
+    /// of a plain split — nothing pre-embedded, no tensor-parallel group, a
+    /// picture only on this computer alone ([`may_keep_the_prompt`]) — of two
+    /// or more segments, every one of them this node's or a
     /// peer advertising `features::SPLIT_PROMPT_CACHE`, a tokenizer here, and
     /// a prompt of at least [`MIN_BLOCKS`] blocks. `None` runs the pass as
     /// before. With them, where a first conversation's opening ends for a
@@ -727,14 +771,16 @@ impl super::PipelineExecutor {
         &self,
         sequence_num: u32,
         prompt_bytes: &[u8],
-        vision: bool,
+        rows: Option<&[u8]>,
         pre_embedded: bool,
     ) -> Option<PromptToKeep> {
         let segments = &self.assignment.segments;
+        let me = self.shared_state.identity.node_id();
+        let all_here = || segments.iter().all(|s| s.node_id == *me);
         if !switched_on()
             || !may_keep_the_prompt(
                 sequence_num,
-                vision,
+                rows.map(|_| all_here()),
                 pre_embedded,
                 segments.len(),
                 !self.assignment.tp_groups.is_empty(),
@@ -742,7 +788,6 @@ impl super::PipelineExecutor {
         {
             return None;
         }
-        let me = self.shared_state.identity.node_id();
         let every_segment_keeps = segments.iter().all(|s| {
             s.node_id == *me
                 || self.shared_state.peer_advertises_feature(
@@ -753,7 +798,23 @@ impl super::PipelineExecutor {
         if !every_segment_keeps {
             return None;
         }
-        let ids = self.tokenize_prompt(prompt_bytes)?;
+        let (ids, pictures) = match rows {
+            None => (self.tokenize_prompt(prompt_bytes)?, None),
+            Some(rows) => {
+                let tokenizer = self
+                    .shared_state
+                    .standalone_tokenizer(&segments.first()?.shard_id.model_id)?;
+                let text = std::str::from_utf8(prompt_bytes).ok()?;
+                let ids = crate::inference::vision::encode_prompt_with_images(&tokenizer, text);
+                let (ids, end) = ids_naming_the_pictures(&ids, rows)?;
+                let kept = WithPictures {
+                    text: prompt_bytes.to_vec(),
+                    rows: rows.to_vec(),
+                    end,
+                };
+                (ids, Some(kept))
+            }
+        };
         if ids.len() < MIN_BLOCKS * BLOCK_TOKENS as usize {
             return None;
         }
@@ -768,11 +829,16 @@ impl super::PipelineExecutor {
                 )
         });
         let opening = (every_segment_saves_openings
+            && pictures.is_none()
             && ChainMatch::for_model(&self.shared_state, &self.request.model_id)
                 == ChainMatch::Whole)
             .then(|| self.first_conversations_opening(prompt_bytes, &ids))
             .flatten();
-        Some(PromptToKeep { ids, opening })
+        Some(PromptToKeep {
+            ids,
+            opening,
+            pictures,
+        })
     }
 
     /// Where a first conversation's one user message starts in `ids`, read as
@@ -797,7 +863,11 @@ impl super::PipelineExecutor {
     pub(super) async fn prompt_pass_keeping_the_prompt(
         &mut self,
         request_id: uuid::Uuid,
-        PromptToKeep { ids, opening }: PromptToKeep,
+        PromptToKeep {
+            ids,
+            opening,
+            pictures,
+        }: PromptToKeep,
         generated_ids: &[u32],
     ) -> Result<crate::types::LayerResult, crate::error::SwarmError> {
         let keys = chain_keys(&ids, BLOCK_TOKENS);
@@ -808,6 +878,11 @@ impl super::PipelineExecutor {
             BLOCK_TOKENS,
             ChainMatch::for_model(&self.shared_state, &self.request.model_id),
         );
+        let resume = if pictures.as_ref().is_some_and(|p| resume < p.end) {
+            0
+        } else {
+            resume
+        };
         self.prompt_resumed_from = Some(resume);
         let first = self
             .kept_prompt_pass(
@@ -816,6 +891,7 @@ impl super::PipelineExecutor {
                 keys.clone(),
                 resume,
                 opening,
+                pictures.as_ref(),
                 generated_ids,
             )
             .await;
@@ -837,16 +913,26 @@ impl super::PipelineExecutor {
                 // released in one place (`per_request_state_is_released_in_one_place`).
                 // A failure mid-reply is continued by the router (#236) instead.
                 self.prompt_resumed_from = Some(0);
-                self.kept_prompt_pass(request_id, &ids, keys, 0, opening, generated_ids)
-                    .await
+                self.kept_prompt_pass(
+                    request_id,
+                    &ids,
+                    keys,
+                    0,
+                    opening,
+                    pictures.as_ref(),
+                    generated_ids,
+                )
+                .await
             }
             other => other,
         };
-        // What the reply is kept after, once it ends (`keep_the_reply`).
-        self.kept_prompt_ids = passed.is_ok().then_some(ids);
+        // What the reply is kept after, once it ends (`keep_the_reply`). After a
+        // picture the prompt alone is kept.
+        self.kept_prompt_ids = (passed.is_ok() && pictures.is_none()).then_some(ids);
         passed
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn kept_prompt_pass(
         &mut self,
         request_id: uuid::Uuid,
@@ -854,6 +940,7 @@ impl super::PipelineExecutor {
         keys: Vec<[u8; 32]>,
         resume: u32,
         opening: Option<usize>,
+        pictures: Option<&WithPictures>,
         generated_ids: &[u32],
     ) -> Result<crate::types::LayerResult, crate::error::SwarmError> {
         if resume > 0 {
@@ -895,7 +982,10 @@ impl super::PipelineExecutor {
         // pass whole, below.
         // A kept pass is never chained (each segment's answer says what it
         // stored), so pieces may cross a boundary between two peers here.
-        if self.reads_in_pieces((ids.len() as u32).saturating_sub(resume), true) {
+        // A pass that brings its pictures is one piece: their rows cross once.
+        let brings = pictures.filter(|_| resume == 0);
+        if brings.is_none() && self.reads_in_pieces((ids.len() as u32).saturating_sub(resume), true)
+        {
             match self
                 .prompt_pass_in_pieces(request_id, ids, resume, generated_ids)
                 .await
@@ -919,13 +1009,17 @@ impl super::PipelineExecutor {
                 ),
             }
         }
+        let (input, rows) = match brings {
+            Some(p) => (p.text.clone(), Some(p.rows.clone())),
+            None => (pack_ids(&ids[resume as usize..]), None),
+        };
         let result = self
             .forward_through_segments_checked(
                 request_id,
                 0,
                 resume as usize,
-                pack_ids(&ids[resume as usize..]),
-                None,
+                input,
+                rows,
                 false,
                 generated_ids,
             )
@@ -985,6 +1079,7 @@ impl super::PipelineExecutor {
 pub(super) struct PromptToKeep {
     pub(super) ids: Vec<u32>,
     pub(super) opening: Option<usize>,
+    pub(super) pictures: Option<WithPictures>,
 }
 
 #[cfg(test)]
@@ -1004,32 +1099,57 @@ mod tests {
         }
     }
 
-    /// A picture is one marker in the ids a key is made of, so a prompt with
-    /// one is never kept; nor is a later pass, a pre-embedded or
-    /// tensor-parallel one, or a pass with nothing to split.
+    /// A prompt with a picture is kept where this computer runs all of it, on one
+    /// segment or several, and never beside another computer's; a later pass, a
+    /// pre-embedded or tensor-parallel one, or a text pass with nothing to split
+    /// is not kept here.
     #[test]
-    fn a_prompt_with_a_picture_is_never_kept() {
-        assert!(
-            may_keep_the_prompt(0, false, false, 2, false),
-            "a plain split's prompt pass keeps its prompt"
-        );
-        assert!(!may_keep_the_prompt(0, true, false, 2, false), "a picture");
-        assert!(
-            !may_keep_the_prompt(0, false, true, 2, false),
-            "pre-embedded"
-        );
-        assert!(
-            !may_keep_the_prompt(1, false, false, 2, false),
-            "a later pass"
-        );
-        assert!(
-            !may_keep_the_prompt(0, false, false, 1, false),
-            "one segment"
-        );
-        assert!(
-            !may_keep_the_prompt(0, false, false, 2, true),
-            "tensor-parallel"
-        );
+    fn a_prompt_with_a_picture_is_kept_only_where_all_of_it_runs_here() {
+        let may = may_keep_the_prompt;
+        assert!(may(0, None, false, 2, false), "a plain split's prompt pass");
+        assert!(!may(0, None, false, 1, false), "one segment");
+        for segments in [1, 2] {
+            assert!(may(0, Some(true), false, segments, false), "a picture here");
+            assert!(
+                !may(0, Some(false), false, segments, false),
+                "a peer's part"
+            );
+        }
+        for pictures in [None, Some(true)] {
+            assert!(!may(0, pictures, true, 2, false), "pre-embedded");
+            assert!(!may(1, pictures, false, 2, false), "a later pass");
+            assert!(!may(0, pictures, false, 2, true), "tensor-parallel");
+        }
+    }
+
+    /// **Two prompts that differ only in their pictures share no key past the
+    /// first picture's place**, the same picture's share them all, and each
+    /// position has its id: the segments count their blocks in positions.
+    #[test]
+    fn a_pictures_rows_name_the_blocks_it_is_in() {
+        use crate::inference::vision::{wire_payload, IMAGE_TOKEN_ID};
+        let mut ids: Vec<i64> = (0..70).collect();
+        ids.push(IMAGE_TOKEN_ID);
+        ids.extend(100..240);
+        let rows = |picture: u8| wire_payload(256, 8, &[picture; 40]);
+        let (named, end) = ids_naming_the_pictures(&ids, &rows(1)).unwrap();
+        assert_eq!((named.len(), end), (70 + 256 + 140, 70 + 256));
+        assert_eq!(named[69..70], [69]);
+        assert_eq!(named[326..328], [100, 101]);
+        assert!(named[70..326].iter().all(|id| *id >= 1 << 31));
+
+        let keys = |picture| {
+            let (named, _) = ids_naming_the_pictures(&ids, &rows(picture)).unwrap();
+            chain_keys_with(&[7; 32], &named, BLOCK_TOKENS)
+        };
+        let (one, again, other) = (keys(1), keys(1), keys(2));
+        assert_eq!(one, again);
+        assert_eq!(one[0], other[0], "the text before the picture");
+        assert!(one[1..].iter().zip(&other[1..]).all(|(a, b)| a != b));
+        // A payload that is not this prompt's: refused, as the splice refuses it.
+        ids.push(IMAGE_TOKEN_ID);
+        ids.push(IMAGE_TOKEN_ID);
+        assert!(ids_naming_the_pictures(&ids, &rows(1)).is_none());
     }
 
     /// A worker gone takes the openings it kept with it, and only them: not

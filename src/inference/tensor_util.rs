@@ -561,6 +561,7 @@ pub(crate) fn positions_carried(forward: &crate::types::LayerForward) -> u32 {
             forward.index_pos,
             forward.prompt_cache.is_some(),
             forward.prompt_span.is_some(),
+            forward.vision_embeddings.is_some(),
         ),
     )
 }
