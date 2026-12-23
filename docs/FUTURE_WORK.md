@@ -1235,7 +1235,8 @@ drives through chaining peers still priced a round trip per segment; (h) the 70B
 rows records no sample); (j2) this node's own first load charged 10 s/GiB until timed; (j6) a fresh node prices a
 hand-off from the peer's stated 45 tok/s against 24 delivered; (j13) a reload after a real retirement on a far
 computer (seen again 11-20 on AU, cause UNREAD: 39 then 29-30 of 43 layers on the card); (j16) a forward queued behind
-a peer's load ahead reads `layers_from=loaded load_ms=0`, not built; (g) a cold 3,718-token prompt priced 3.6x.
+a peer's load ahead reads `layers_from=loaded load_ms=0`, not built; (g) a cold 3,718-token prompt priced 3.6x (read
+again since #707), and a mixture-of-experts layer beside a card still priced to read a prompt at a processor's ratio.
 
 **Next:** Log a cold request's per-segment prompt terms at `info` and compare each with its segment's time (g). For
 (j13): on a far reload read `card_free_at_load_mb` (now recorded by `ask_tier.py` as `peers_loaded`) and the `DIAG: a stopped worker's card memory`
@@ -5950,7 +5951,10 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-23** (#701, #702, #696, #699, #704, #705, #706)
+**Closed 2026-12-23** (#701, #702, #696, #699, #704, #705, #706, #707)
+- #707 — A long prompt was priced 5-30 times too high on a computer whose card holds part of the model, and on any split
+  far away — FIXED 2026-12-23: priced as the card reads it, the round trip taken out. 14B over TH-AU right after a start:
+  priced 2.1 s, first word 3.0 (was 90 for 4.0). Left: mixture-of-experts layers, #3 (g).
 - #706 — While its guessing model still read a long prompt, a split's reply was written a word a round trip — FIXED
   2026-12-23: it copies what the prompt itself suggests. 14B over TH-AU, a 1,900-token file to give back, 200 tokens: 5.4 and
   5.6 s, was 19.2 and 19.4 (`n1223eve/copy706.py`). Nothing for a reply that repeats nothing, or a recurrent model.

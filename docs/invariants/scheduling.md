@@ -4863,12 +4863,10 @@ per-device ratio (`parallax::prompt_speedup_over`, one formula for both branches
 by the card's 40 whenever the machine had one, Qwen3.8-27B handed whole to a computer running 25 of
 its 64 layers on the card (processor 5.74 tok/s) and measured at 200 ms a token was priced 20.8 s for
 a 4,110-token prompt; it read for ten minutes and the first-token wait ran out (plan line, 2026-11-08
-01:01Z, `predicted_terms=…/prompt:20760`). By device the ratio is 4.8× — the processor's 39 layers are
-~90% of a token's time and read 4.5× faster — so ~170 s. Still under the truth: that processor read
-the prompt only ~1.5-2× faster than it writes a reply, which no class prior knows; Petals measures a
-server's prompt rate on its own (`throughput.py`'s `forward_rps`, a 1,024-token pass), the residual
-in FUTURE_WORK #430. Test `a_measured_figure_prices_a_prompt_per_device` (red with the card's ratio
-put back). The local candidate is `has_gpu` at the card's speed with
+01:01Z, `predicted_terms=…/prompt:20760`). Reading the processor's 39 layers at 4.5× priced it ~170 s
+until 2026-12-23; § "A prompt beside a card is priced as the card reads it" (#707) is what holds now,
+and a computer that reads slower than its class is held up by its own timing (`observed_prompt_rate`,
+the hand-off's floor, #430). Test `a_measured_figure_prices_a_prompt_per_device`. The local candidate is `has_gpu` at the card's speed with
 `card_layers = on_card` wherever the loader splits; `local_speed_off_the_card` keeps the blend for
 the hand-off gate, which compares whole models.
 (3) **`fresh_run_layers_for_planning` offers a SEGMENT card+processor run** where the whole model's
@@ -9623,7 +9621,47 @@ so an older computer is planned as before), and a range is priced on the device 
 (`NodeCandidate::layers_by_device`): its first `card_layers` at the card's speed, the rest at the processor's. For a
 warm peer `card_layers` is what its card RUNS (`ResidentModelLayers::card_layers` ← `WorkerHandle::layers_on_card`,
 #3 (j11)), never every layer it holds and never more than its card (#361). A measured decode figure is already that
-blend, so its prompt figure is divided by the per-device ratio (`parallax::prompt_speedup_over`, #430 (a)).
+blend, so its prompt figure is divided by a ratio of the same blend (`parallax::prompt_speedup_over`, #430 (a), #707).
+
+### A prompt beside a card is priced as the card reads it (2026-12-23, #707)
+
+**What it replaced.** Until a computer has read a long prompt for this node, its prompt is priced from its time per
+written token over a ratio of its device class. Two parts of that were wrong for a split:
+1. A layer beside the card had the ratio of a processor, 4.5, measured on machines with no card. Beside one it reads
+   nothing: a piece of `PROMPT_ON_CARD_MIN_TOKENS` tokens or more copies its weights to the card once and multiplies there
+   (#138). Writing a token reads the same weights once from the machine's memory, so the ratio is a piece's tokens × the
+   card link's speed over the memory's, whatever the model: `PREFILL_SPEEDUP_BESIDE_A_CARD`, 100, beside the card's own
+   arithmetic for every layer. Measured in Australia: 34-44 ms a layer and piece for the 14B, ~37 for the 27B with 12 of
+   42 layers beside the card, ~100 with 31 (the card held another model). A mixture-of-experts layer keeps 4.5: its share
+   is what ONE token reads, and a piece copies nearly every expert (16 times as much for 8 of 128); unmeasured.
+2. A split's time per token is a whole round trip, link included, and was multiplied by the prompt's tokens. The trip is
+   taken out first (`decode_figure_off_our_link`, which only a whole hand-off asked until then), never under the prior.
+
+**What it cost.** The 14B's `[13..40)` in Australia, 18 of 27 layers on its card because another user's model held the
+rest: a 2,025-token prompt was priced 90 s and the first word took 4.0. A route priced so is not taken, so nothing times
+it; figures per computer are not kept across a restart, so every start began there.
+
+**Checked against what computers did** (`~/swarmllm-gate/n1223eve/replay707.py`: this node's plans since 2026-11-14 priced
+again by both formulas, no measured prompt rate used, against each far segment's own time). 52 whole reads of 1,000+
+tokens: priced over real 3.84 at the median and 15.9 at the ninth decile before, 1.16 and 3.1 after. 18 pieces with
+layers beside the card (16 of them the 27B): 17.5 before, 1.85 after, at the least 0.58. 130 pieces all on a card: 74 were off by over 2x either way, 42 after;
+33 were priced under half before and the same 33 after. ⚠ The replay is the formula in Python, not this code.
+On the link (`price707.py`, one CUDA build, a ~2,000-token prompt right after a start, one pass a shape): `[13..40)` in
+Australia priced 2.1 s, first word 3.0; `[25..40)` 1.9 and 2.5. The arm with the switch at `processor` is void: Australia's
+card was held by another model and it read 12-30 s a piece, its card said to hold 40 layers by a word 12 s old. That is the
+input being late, which both prices share; the rate it was timed at had put the price right by the next plan.
+
+**Why the reads that set the old ratio no longer count.** #430's 27B (2026-11-08, 25 of 64 layers on the card) gave no
+word in 602 s and the same request took 63 s on 11-18. Until v0.3.343 (2026-12-13) a card copied such a layer's
+feed-forward once per small BLOCK; since then once a piece, 512 tokens at a time. No computer two releases behind stays
+connected, so none here reads the old way. Why 11-08 gave nothing at all is not known.
+
+**What a change must keep.** Never over the old price (a computer out of card memory reads on its processor). A prompt under
+32 tokens is not copied for. A measured prompt rate and a hand-off's floor overrule all of it. A machine with no card keeps
+4.5. A/B `SWARMLLM_PROMPT_BESIDE_CARD=processor`. Test `a_prompt_beside_a_card_is_priced_as_the_card_reads_it`.
+
+**Prior art.** llama.cpp copies host-held weights to the card for batches of 32 and more (`GGML_OP_OFFLOAD_MIN_BATCH`);
+Petals times `forward_rps` apart from `inference_rps`.
 
 **A copy loaded processor-first is priced where its card layers are** (2026-11-18, #461 (4)). A far range's
 processor now takes the range's FIRST layers (`hybrid::RunPlace::Start`, `inference.md`), so a held copy `[20..48)`
@@ -9650,7 +9688,7 @@ layer beside the card is the processor's whole for a dense model, and for a MoE 
 plus the processor's × s, where s is the routed experts' share of what a token reads
 (**`GgufTensorMeta::active_expert_share`**, the tensors `split::routed_expert_bytes` counts at `expert_used_count /
 expert_count`; `scheduler::experts_share_for` → `NodeCandidate::experts_share`). `prior_ms_per_layer_over` sums
-it; `parallax::prompt_speedup_over` reads each part at its own device's prompt ratio. No wire field: a MoE model's
+it; `parallax::prompt_speedup_over` reads each part of a MoE model's at its own device's prompt ratio (#707). No wire field: a MoE model's
 layers beside a card are experts-in-RAM layers wherever the loader could place the rest on the card. Prior art:
 Fiddler (Kamahori et al. 2024, arXiv 2402.07033) keeps the non-expert weights on the card and prices an expert in
 system memory as the processor reading its weights once a token; llama.cpp's `--n-cpu-moe` and kTransformers are

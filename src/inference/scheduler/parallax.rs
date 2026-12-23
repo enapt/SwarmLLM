@@ -160,6 +160,34 @@ pub(super) const PREFILL_SPEEDUP_GPU: f32 = 40.0;
 /// measurements: under-crediting a processor's prefill errs toward keeping a
 /// long prompt off it, which is the safe direction.
 pub(super) const PREFILL_SPEEDUP_CPU: f32 = 4.5;
+/// How much faster a layer held in the machine's memory BESIDE a card reads a
+/// full piece of a prompt than it writes a token, its copy to the card alone.
+///
+/// Such a layer does not read on the processor: a prompt piece of
+/// `layers::PROMPT_ON_CARD_MIN_TOKENS` tokens or more copies its weights to the
+/// card once and multiplies there (#138; llama.cpp's
+/// `GGML_OP_OFFLOAD_MIN_BATCH`). Writing a token reads the same weights once
+/// from the machine's memory, so the ratio is a piece's tokens × the card
+/// link's speed over the memory's, whatever the model.
+///
+/// Measured on an RTX 3060 (2026-12, #707), beyond what the card's own layers
+/// take: Qwen3-14B's 34-44 ms a layer and 512-token piece against 6.6 ms a
+/// token written, Qwen3.8-27B's ~37 against 8.0 (12 of 42 layers beside the
+/// card; ~100 with 31 beside a card another model fills, priced at 0.6 of its
+/// time). Priced at [`PREFILL_SPEEDUP_CPU`], a ratio of machines with no card,
+/// a 2,025-token prompt read in ~4 s was charged 90.
+pub(super) const PREFILL_SPEEDUP_BESIDE_A_CARD: f32 = 100.0;
+/// The piece [`PREFILL_SPEEDUP_BESIDE_A_CARD`] is stated for: a shorter one
+/// pays the same copy over fewer tokens.
+const COPIED_PIECE_TOKENS: f32 = crate::inference::prefill_pacer::CARD_CHUNK_TOKENS as f32;
+
+/// `SWARMLLM_PROMPT_BESIDE_CARD=processor` prices a prompt as before #707: a
+/// layer beside a card at the processor's own ratio, and a split's round trip
+/// once a prompt token — the A/B arm. Read once.
+fn prices_a_prompt_as_it_is_read() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_PROMPT_BESIDE_CARD").as_deref() != Ok("processor"))
+}
 
 /// Bytes of activation one token of prompt carries at a nominal hidden width
 /// (4,096) in f32: the transfer term's stand-in where the model's own width is
@@ -907,37 +935,52 @@ impl DecodePrice {
     }
 }
 
-/// How many times faster `c` reads a prompt over `range` than it writes one
-/// token there, from the device-class priors: each device's share of the
-/// decode time at its own ratio ([`PREFILL_SPEEDUP_GPU`] for the layers on
-/// the card, [`PREFILL_SPEEDUP_CPU`] for those beside it). One device's ratio
-/// where every layer runs on one.
+/// How many times faster `c` reads `tokens` of a prompt over `range` than it
+/// writes one token there, from the device-class priors: each device's share of
+/// the decode time at its own ratio. One device's ratio where every layer runs
+/// on one ([`PREFILL_SPEEDUP_GPU`], [`PREFILL_SPEEDUP_CPU`]); a layer beside a
+/// card computes on that card too, once its weights are copied there
+/// ([`PREFILL_SPEEDUP_BESIDE_A_CARD`]) — never priced over the processor
+/// reading it, which is what a computer out of card memory falls back to.
+///
+/// A mixture-of-experts layer keeps the processor's ratio: its share here is
+/// the experts ONE token reads, and a piece copies every expert any of its
+/// tokens chose — nearly all of them, 16 times that share for 8 of 128.
 ///
 /// ⚠ **A measured decode figure is a blend of both devices, and so is the
 /// ratio it is divided by** (#430, 2026-11-11). It was divided by the CARD's
-/// 40 whenever the machine had one: Qwen3.8-27B handed whole to a computer
-/// whose card runs 25 of its 64 layers and processor the other 39 (5.7 tok/s)
-/// was measured at 200 ms a token, so its 4,110-token prompt was priced 20.8 s;
-/// it read for ten minutes and the first-token wait ran out (2026-11-08). By
-/// device the same figures give 4.8×, ~170 s — the processor's layers are ~90%
-/// of the decode time and read only 4.5× faster. Prior art: Petals measures a
-/// server's prompt rate on its own (`throughput.py`, `forward_rps` from a
-/// 1,024-token pass, apart from `inference_rps`); a measured prompt rate here
-/// still overrules this (`observed_prompt_rate`).
-fn prompt_speedup_over(c: &NodeCandidate, range: (u32, u32), ahead: u32) -> f32 {
+/// 40 whenever the machine had one, then by the processor's 4.5 for the layers
+/// beside it, which no machine with a card reads at (#707). Where one does
+/// fall back, its own measured rate (`observed_prompt_rate`) and a hand-off's
+/// floor overrule this. Prior art: Petals measures a server's prompt rate on
+/// its own (`throughput.py`, `forward_rps` from a 1,024-token pass, apart from
+/// `inference_rps`).
+fn prompt_speedup_over(c: &NodeCandidate, range: (u32, u32), ahead: u32, tokens: u32) -> f32 {
     let first_speedup = if c.has_gpu {
         PREFILL_SPEEDUP_GPU
     } else {
         PREFILL_SPEEDUP_CPU
     };
-    let (_, beside) = c.layers_by_device(range, ahead);
+    let (first, beside) = c.layers_by_device(range, ahead);
     if beside == 0 {
         return first_speedup;
     }
     // Each device's share of the decode (a mixture-of-experts layer beside
     // the card is mostly the card's, #481 (1)) at its own ratio.
     let (card, processor) = c.decode_ms_by_device(range, ahead);
-    let read = card / first_speedup + processor / PREFILL_SPEEDUP_CPU;
+    let on_the_processor = card / first_speedup + processor / PREFILL_SPEEDUP_CPU;
+    let has_a_card_to_read_on = c.has_gpu
+        && c.card_layers.is_some_and(|on_card| on_card > 0)
+        && c.experts_share <= 0.0
+        && tokens as usize >= crate::inference::layers::PROMPT_ON_CARD_MIN_TOKENS;
+    let read = if has_a_card_to_read_on && prices_a_prompt_as_it_is_read() {
+        let piece = (tokens as f32).min(COPIED_PIECE_TOKENS) / COPIED_PIECE_TOKENS;
+        let computed = (first + beside) as f32 * c.prior_ms_per_layer() / first_speedup;
+        let copied = processor / (PREFILL_SPEEDUP_BESIDE_A_CARD * piece);
+        (computed + copied).min(on_the_processor)
+    } else {
+        on_the_processor
+    };
     if !read.is_finite() || read <= 0.0 {
         return first_speedup;
     }
@@ -1006,7 +1049,20 @@ pub(super) fn prefill_ms_per_layer(
     // the decode figure is the prior or measured: a measured one is the same
     // blend of both.
     let (range, ahead) = decode.range_ahead();
-    let prior = decode.ms_per_layer(c) / prompt_speedup_over(c, range, ahead);
+    // A split's decode steps crossed our link once each, and a prompt crosses
+    // it in a few pieces: the round trip is not the peer's reading, and N
+    // tokens do not pay it N times (#707). Only out of the figure that holds
+    // it — a hand-off's own never did.
+    let written = match decode {
+        DecodePrice::Measured { ms, .. }
+            if c.observed_latency_ms_per_layer == Some(ms) && prices_a_prompt_as_it_is_read() =>
+        {
+            c.decode_figure_off_our_link(ms, c.prior_ms_per_layer_over(range, ahead))
+                .unwrap_or(ms)
+        }
+        _ => decode.ms_per_layer(c),
+    };
+    let prior = written / prompt_speedup_over(c, range, ahead, tokens);
     // Held inside what this peer's own prompts have shown, for exactly this
     // work (`PromptRate`, #699): ms per layer per token, never per activation
     // byte — hidden states cross as Q8_0 at the model's own width, so a byte
@@ -7977,8 +8033,9 @@ mod tests {
             },
             false,
         ) * 17.0;
-        let expected_prompt =
-            1000.0 * (12.0 * at(56.0) / PREFILL_SPEEDUP_GPU + 5.0 * at(6.3) / PREFILL_SPEEDUP_CPU);
+        let expected_prompt = 1000.0
+            * (17.0 * at(56.0) / PREFILL_SPEEDUP_GPU
+                + 5.0 * at(6.3) / PREFILL_SPEEDUP_BESIDE_A_CARD);
         assert!((prompt - expected_prompt).abs() / expected_prompt < 1e-4);
     }
 
@@ -7988,9 +8045,10 @@ mod tests {
     /// Qwen3.8-27B handed whole to a computer whose card runs 25 of its 64
     /// layers, processor 5.74 tok/s, measured 3.125 ms a layer (200 ms a
     /// token). Its 4,110-token prompt was priced 20.8 s — the measured figure
-    /// over the CARD's 40 — and took more than the ten minutes it was given.
-    /// Per device it is ~170 s. The control: the same machine with every
-    /// layer on its card keeps the card's ratio.
+    /// over the CARD's 40, no copy counted — and took more than the ten minutes
+    /// it was given; what holds such a computer's price up is its own timing
+    /// (the floor below). The control: the same machine with every layer on its
+    /// card keeps the card's ratio.
     #[test]
     fn a_measured_figure_prices_a_prompt_per_device() {
         const LAYERS: u32 = 64;
@@ -8016,21 +8074,98 @@ mod tests {
             "every layer on the card reads at the card's ratio: {on_the_card} vs {card_only}"
         );
 
+        // All 64 layers' arithmetic at the card's ratio, and the 39 beside it
+        // copied there a piece at a time (#707) — not read by the processor.
         let split = prompt_ms(&machine(Some(25)));
-        // Each device's share of a token's decode time, read at its own ratio.
         let (card, processor) = (25.0 / 45.0, 39.0 / 5.74);
-        let ratio =
-            (card + processor) / (card / PREFILL_SPEEDUP_GPU + processor / PREFILL_SPEEDUP_CPU);
-        let expected = measured_ms_a_token * TOKENS as f32 / ratio;
+        let read = (64.0 / 45.0) / PREFILL_SPEEDUP_GPU + processor / PREFILL_SPEEDUP_BESIDE_A_CARD;
+        let expected = measured_ms_a_token * TOKENS as f32 * read / (card + processor);
         assert!(
             (split - expected).abs() / expected < 1e-3,
             "{split} vs {expected}"
         );
+
+        // The control: the same machine with no card reads it at its
+        // processor's ratio, 30 times what the card's copies would take.
+        let mut no_card = machine(None);
+        no_card.has_gpu = false;
+        let processor_only = prompt_ms(&no_card);
+        let expected = measured_ms_a_token * TOKENS as f32 / PREFILL_SPEEDUP_CPU;
+        assert!((processor_only - expected).abs() / expected < 1e-3);
+        assert!(processor_only > 10.0 * split);
+    }
+
+    /// The plan of 2026-12-23 10:39:58Z (#707): Qwen3-14B's `[13..40)` in
+    /// Australia, 18 of its 27 layers on the card, timed on six decode steps
+    /// 162 ms away. Its 2,025-token prompt was read in four pieces of ~0.62 s
+    /// and priced about ninety seconds with this node's part; the same split
+    /// with every layer on that card read in ~0.3 s a piece.
+    #[test]
+    fn a_prompt_beside_a_card_is_priced_as_the_card_reads_it() {
+        use crate::daemon::state::{PromptRate, TimedOn};
+        const TOKENS: u32 = 2_025;
+        let here = NodeId([1; 32]);
+        let australia = |card_layers: u32, ms: f32, from: u32| {
+            let mut c = cand(2, vec![(from, 40)], 162, 0.0, true, true, 45.0);
+            c.layer_work = 1.556;
+            c.has_gpu = true;
+            c.card_layers = Some(card_layers);
+            c.processor_tokens_per_sec = 7.38;
+            c.observed_latency_ms_per_layer = Some(ms);
+            c.observed_latency_timed_on = Some(TimedOn::DecodeSteps {
+                samples: 6,
+                layers: 40 - from,
+            });
+            c
+        };
+        let prompt_ms = |c: &NodeCandidate, from: u32, tokens: u32| {
+            vertex_cost(c, (from, 40), &here, 40, Some(tokens)).prefill_ms
+        };
+
+        let shared_card = australia(18, 9.152_809, 13);
+        let priced = prompt_ms(&shared_card, 13, TOKENS);
         assert!(
-            split > 150_000.0 && split > 8.0 * card_only,
-            "39 of the 64 layers read on the processor: priced {split} ms, \
-             the card's ratio gave {card_only}"
+            (1_250.0..5_000.0).contains(&priced),
+            "read in ~2.5 s, priced {priced}"
         );
+
+        // Every layer on the card: the link is not paid once a prompt token.
+        let all_on_card = prompt_ms(&australia(40, 10.586_654, 25), 25, TOKENS);
+        assert!(
+            (360.0..1_440.0).contains(&all_on_card),
+            "read in ~0.7 s, priced {all_on_card}"
+        );
+
+        // A question too short to be copied for is read by the processor.
+        let a_token = |c: &NodeCandidate, tokens: u32| prompt_ms(c, 13, tokens) / tokens as f32;
+        assert!(a_token(&shared_card, 31) > 5.0 * a_token(&shared_card, TOKENS));
+
+        // Beside a slow card a fast processor reads a short piece sooner than
+        // the card would: never priced over that.
+        let mut slow_card = shared_card.clone();
+        slow_card.est_tokens_per_sec = 10.0;
+        slow_card.processor_tokens_per_sec = 40.0;
+        let (read_there, copied) = (a_token(&slow_card, 31), a_token(&slow_card, 32));
+        assert!(
+            (copied - read_there).abs() / read_there < 1e-3,
+            "{copied} vs {read_there}"
+        );
+
+        // A piece copies nearly every expert, not the few one token reads:
+        // such a model keeps the processor's ratio at every length.
+        let mut experts = shared_card.clone();
+        experts.experts_share = 0.6;
+        let (short, long) = (a_token(&experts, 31), a_token(&experts, TOKENS));
+        assert!((short - long).abs() / long < 1e-3, "{short} vs {long}");
+
+        // What the computer's own prompts showed still overrules the prior.
+        let mut timed = shared_card.clone();
+        timed.observed_prompt_rate = Some(PromptRate {
+            least: 1.0,
+            most: 1.2,
+        });
+        let slow = prompt_ms(&timed, 13, TOKENS);
+        assert!((slow - 27.0 * TOKENS as f32).abs() / slow < 1e-3, "{slow}");
     }
 
     /// #430's machine once its own hand-offs have been timed: a 4,110-token

@@ -975,8 +975,8 @@ impl NodeCandidate {
     /// layer's: its card reads all but the routed experts' share
     /// ([`Self::experts_share`]), its processor that share (#481 (1)). The ONE
     /// split of a range's decode by device: [`Self::prior_ms_per_layer_over`]
-    /// sums it, `parallax::prompt_speedup_over` reads each part at its own
-    /// device's prompt ratio.
+    /// sums it, `parallax::prompt_speedup_over` turns it into what a prompt
+    /// token takes.
     pub(super) fn decode_ms_by_device(&self, range: (u32, u32), ahead: u32) -> (f32, f32) {
         let (first, beside) = self.layers_by_device(range, ahead);
         let card_layer = self.prior_ms_per_layer();
