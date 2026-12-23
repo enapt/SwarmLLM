@@ -253,6 +253,8 @@
   "chat.status.on_this_computer": "Этот компьютер",
   "chat.status.planning": "Выбор, где выполнить…",
   "chat.status.queued": "Ожидание очереди…",
+  "chat.status.reading_picture": "Чтение вашего изображения…",
+  "chat.status.reading_picture_pct": "Чтение вашего изображения — {percent} %",
   "chat.status.reading_prompt": "Чтение вашего сообщения…",
   "chat.status.reading_prompt_pct": "Чтение вашего сообщения — {percent} %",
   "chat.status.retrying": "попытка {attempt}",

@@ -253,6 +253,8 @@
   "chat.status.on_this_computer": "Ten komputer",
   "chat.status.planning": "Ustalanie, gdzie to uruchomić…",
   "chat.status.queued": "Oczekiwanie na swoją kolej…",
+  "chat.status.reading_picture": "Czytanie Twojego obrazu…",
+  "chat.status.reading_picture_pct": "Czytanie Twojego obrazu — {percent}%",
   "chat.status.reading_prompt": "Czytanie Twojej wiadomości…",
   "chat.status.reading_prompt_pct": "Czytanie Twojej wiadomości — {percent}%",
   "chat.status.retrying": "próba {attempt}",

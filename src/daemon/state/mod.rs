@@ -978,13 +978,10 @@ pub struct SharedState {
     /// doesn't leak.
     pub pending_prefix_kv_fetches:
         DashMap<uuid::Uuid, tokio::sync::oneshot::Sender<Option<Vec<u8>>>>,
-    pub pending_vision_results: DashMap<
-        uuid::Uuid,
-        (
-            crate::types::NodeId,
-            tokio::sync::oneshot::Sender<crate::types::VisionEncodeResponse>,
-        ),
-    >,
+    /// Requests waiting for another computer to read their picture, by request
+    /// id: put in and taken out by `pipeline::vision` (`encoded_by`), answered by
+    /// dispatch's `VisionEncodeResponse` arm.
+    pub pending_vision_results: DashMap<uuid::Uuid, pictures::PictureWait>,
     pub pending_tp_partials: DashMap<(uuid::Uuid, u32), TpAllReduceCollector>,
     pub allreduce_registry: Arc<crate::inference::allreduce::AllReduceRegistry>,
     pub ring_chunk_registry: Arc<crate::inference::allreduce::RingChunkRegistry>,

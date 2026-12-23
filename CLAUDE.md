@@ -48,7 +48,7 @@ vendored crates beside candle → `.claude/rules/arch-dependencies.md` (loads wi
 ### Frontend
 - Vanilla HTML/CSS/JS, no framework or build step, embedded via `include_dir!` (rules: `arch-frontend.md`).
 - **5** WS message types, **2** broadcast channels. Do not add to either set.
-- i18n: **1587 translation keys** (**1589 entries per locale** incl. `_lang` + `_dir`) × 21, sorted. Counts
+- i18n: **1589 translation keys** (**1591 entries per locale** incl. `_lang` + `_dir`) × 21, sorted. Counts
   asserted — **update BOTH CLAUDE.md and `docs/ARCHITECTURE.md`**. A new key — from the frontend OR minted in
   Rust — MUST be translated into all 21; never rely on the runtime English fallback.
 - Payload ~1213 KB, capped by `frontend_payload_stays_within_budget` — a regression budget, not a goal.

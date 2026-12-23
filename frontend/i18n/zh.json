@@ -253,6 +253,8 @@
   "chat.status.on_this_computer": "这台电脑",
   "chat.status.planning": "正在决定在哪里运行…",
   "chat.status.queued": "正在排队等候…",
+  "chat.status.reading_picture": "正在读取你的图片…",
+  "chat.status.reading_picture_pct": "正在读取你的图片 — {percent}%",
   "chat.status.reading_prompt": "正在读取你的消息…",
   "chat.status.reading_prompt_pct": "正在读取你的消息 — {percent}%",
   "chat.status.retrying": "第 {attempt} 次尝试",

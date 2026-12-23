@@ -253,6 +253,8 @@
   "chat.status.on_this_computer": "Deze computer",
   "chat.status.planning": "Bepalen waar dit draait…",
   "chat.status.queued": "Wacht op een beurt…",
+  "chat.status.reading_picture": "Je afbeelding lezen…",
+  "chat.status.reading_picture_pct": "Je afbeelding lezen — {percent}%",
   "chat.status.reading_prompt": "Je bericht lezen…",
   "chat.status.reading_prompt_pct": "Je bericht lezen — {percent}%",
   "chat.status.retrying": "poging {attempt}",

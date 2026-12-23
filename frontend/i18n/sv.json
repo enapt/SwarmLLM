@@ -253,6 +253,8 @@
   "chat.status.on_this_computer": "Den här datorn",
   "chat.status.planning": "Avgör var detta ska köras…",
   "chat.status.queued": "Väntar på sin tur…",
+  "chat.status.reading_picture": "Läser din bild…",
+  "chat.status.reading_picture_pct": "Läser din bild — {percent} %",
   "chat.status.reading_prompt": "Läser ditt meddelande…",
   "chat.status.reading_prompt_pct": "Läser ditt meddelande — {percent} %",
   "chat.status.retrying": "försök {attempt}",

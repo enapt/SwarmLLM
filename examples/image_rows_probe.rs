@@ -43,7 +43,7 @@ fn main() {
     };
     let start = std::time::Instant::now();
     let rows = module
-        .encode_images(std::slice::from_ref(&image))
+        .encode_images(std::slice::from_ref(&image), &|_, _| {})
         .expect("encode");
     let (n, width) = rows.dims2().expect("two dims");
     let ours: Vec<f32> = rows

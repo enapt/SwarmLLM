@@ -253,6 +253,8 @@
   "chat.status.on_this_computer": "คอมพิวเตอร์เครื่องนี้",
   "chat.status.planning": "กำลังเลือกว่าจะประมวลผลที่ใด…",
   "chat.status.queued": "กำลังรอคิว…",
+  "chat.status.reading_picture": "กำลังอ่านรูปภาพของคุณ…",
+  "chat.status.reading_picture_pct": "กำลังอ่านรูปภาพของคุณ — {percent}%",
   "chat.status.reading_prompt": "กำลังอ่านข้อความของคุณ…",
   "chat.status.reading_prompt_pct": "กำลังอ่านข้อความของคุณ — {percent}%",
   "chat.status.retrying": "ครั้งที่ {attempt}",

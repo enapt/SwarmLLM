@@ -253,6 +253,8 @@
   "chat.status.on_this_computer": "هذا الجهاز",
   "chat.status.planning": "يجري تحديد مكان التشغيل…",
   "chat.status.queued": "في انتظار الدور…",
+  "chat.status.reading_picture": "تجري قراءة صورتك…",
+  "chat.status.reading_picture_pct": "تجري قراءة صورتك — {percent}٪",
   "chat.status.reading_prompt": "تجري قراءة رسالتك…",
   "chat.status.reading_prompt_pct": "تجري قراءة رسالتك — {percent}٪",
   "chat.status.retrying": "المحاولة {attempt}",

@@ -243,9 +243,10 @@ fn median(samples: &[u32]) -> Option<u32> {
 #[derive(Default)]
 struct TraceInner {
     t_dequeued: Option<Instant>,
-    /// What the request is held for while this computer fetches it, no plan
-    /// yet ([`RequestTrace::note_fetching_own_parts`],
-    /// [`RequestTrace::note_fetching_picture_reader`]).
+    /// What the request is held for while this computer fetches it: before a
+    /// plan ([`RequestTrace::note_fetching_own_parts`]), or after one whose
+    /// computers did not read the picture
+    /// ([`RequestTrace::note_fetching_picture_reader`]).
     held_for: Option<LivePhase>,
     t_finished: Option<Instant>,
     /// Summed assembly time across attempts, ms.
@@ -339,6 +340,9 @@ pub enum LivePhase {
     Starting,
     /// Weights are being read into memory.
     LoadingModel,
+    /// The request's picture is being read, here or on another computer: tens of
+    /// seconds on a processor, before the prompt's own read (#725).
+    ReadingPicture,
     /// The prompt is being read. Linear in prompt length and ~99% of a long
     /// request, so this is the phase most waiting actually happens in.
     ReadingPrompt,
@@ -360,6 +364,7 @@ impl LivePhase {
             LivePhase::ContactingNodes => "contacting_nodes",
             LivePhase::Starting => "starting",
             LivePhase::LoadingModel => "loading_model",
+            LivePhase::ReadingPicture => "reading_picture",
             LivePhase::ReadingPrompt => "reading_prompt",
             LivePhase::Working => "working",
             LivePhase::Writing => "writing",
@@ -588,15 +593,18 @@ impl RequestTrace {
             match p.phase {
                 "loading_model" => LivePhase::LoadingModel,
                 "prefill" => LivePhase::ReadingPrompt,
+                crate::daemon::state::pictures::PICTURE_PHASE => LivePhase::ReadingPicture,
                 _ => LivePhase::Working,
             }
+        } else if let (Some(held), Some(_)) = (inner.held_for, inner.t_dequeued) {
+            held
         } else if inner.segments.is_empty() {
             // No plan yet. Which side of the queue it is on is the difference
             // between "this node is busy" and "this node is looking for
             // somewhere to run it", and those are not the same wait.
             match inner.t_dequeued {
                 None => LivePhase::Queued,
-                Some(_) => inner.held_for.unwrap_or(LivePhase::Planning),
+                Some(_) => LivePhase::Planning,
             }
         } else if inner.segments.iter().any(|seg| !seg.is_local) {
             // A plan naming another computer, but no worker has reported yet.
@@ -1546,6 +1554,16 @@ mod tests {
             t.live_status().phase,
             LivePhase::Starting,
             "a plan that is entirely local is not 'contacting other computers'"
+        );
+        // After the plan too: its computers did not read the picture (#725).
+        t.note_fetching_picture_reader(true);
+        assert_eq!(t.live_status().phase, LivePhase::FetchingPictureReader);
+        t.note_fetching_picture_reader(false);
+        t.set_progress(crate::daemon::state::pictures::PICTURE_PHASE, 9, 27);
+        let live = t.live_status();
+        assert_eq!(
+            (live.phase, live.percent),
+            (LivePhase::ReadingPicture, Some(33))
         );
     }
 

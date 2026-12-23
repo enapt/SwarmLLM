@@ -253,6 +253,8 @@
   "chat.status.on_this_computer": "このコンピューター",
   "chat.status.planning": "どこで実行するか判断しています…",
   "chat.status.queued": "順番を待っています…",
+  "chat.status.reading_picture": "画像を読み取っています…",
+  "chat.status.reading_picture_pct": "画像を読み取っています — {percent}%",
   "chat.status.reading_prompt": "メッセージを読んでいます…",
   "chat.status.reading_prompt_pct": "メッセージを読んでいます — {percent}%",
   "chat.status.retrying": "{attempt} 回目",

@@ -62,6 +62,29 @@ pub(super) async fn settle(
     }
 }
 
+/// Every computer that said it holds the reader declined this picture or said
+/// nothing (`pipeline::vision`): fetch it here, where this computer may. `true`
+/// once it holds one. Until 2026-12-24 such a picture failed, and the next one
+/// was sent to the same computers (#725).
+pub(in crate::inference) async fn fetch_it_here(
+    shared: &Arc<SharedState>,
+    network_tx: &mpsc::Sender<NetworkCommand>,
+    request: &InferenceRequest,
+    trace: Option<&RequestTrace>,
+) -> bool {
+    if !shared.may_fetch_a_picture_reader(&request.model_id) {
+        return false;
+    }
+    if let Some(trace) = trace {
+        trace.note_fetching_picture_reader(true);
+    }
+    hold_while_it_is_fetched(shared, network_tx, request).await;
+    if let Some(trace) = trace {
+        trace.note_fetching_picture_reader(false);
+    }
+    shared.reads_pictures_itself(&request.model_id)
+}
+
 /// Fetch the reader from the model's own upload, in a task of its own so it
 /// lands even if the asker leaves, and wait for it at most [`READER_WAIT`]. A
 /// second request finds the first one's download and waits on the same file.

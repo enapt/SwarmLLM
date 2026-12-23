@@ -152,7 +152,6 @@ pub(super) fn peer_error_from_result(result: &LayerResult) -> Option<SwarmError>
 }
 
 // Timeout constants for remote operations
-const VISION_ENCODE_TIMEOUT_SECS: u64 = 120;
 const PREFILL_SECS_PER_LAYER: u64 = 15;
 const DECODE_SECS_PER_LAYER: u64 = 2;
 const SEGMENT_TIMEOUT_MIN_SECS: u64 = 30;

@@ -253,6 +253,8 @@
   "chat.status.on_this_computer": "Dieser Computer",
   "chat.status.planning": "Wird entschieden, wo das läuft…",
   "chat.status.queued": "Wartet, bis Platz frei ist…",
+  "chat.status.reading_picture": "Ihr Bild wird gelesen…",
+  "chat.status.reading_picture_pct": "Ihr Bild wird gelesen — {percent} %",
   "chat.status.reading_prompt": "Ihre Nachricht wird gelesen…",
   "chat.status.reading_prompt_pct": "Ihre Nachricht wird gelesen — {percent} %",
   "chat.status.retrying": "Versuch {attempt}",

@@ -253,6 +253,8 @@
   "chat.status.on_this_computer": "Bu bilgisayar",
   "chat.status.planning": "Nerede çalıştırılacağına karar veriliyor…",
   "chat.status.queued": "Sıra bekleniyor…",
+  "chat.status.reading_picture": "Resminiz okunuyor…",
+  "chat.status.reading_picture_pct": "Resminiz okunuyor — %{percent}",
   "chat.status.reading_prompt": "Mesajınız okunuyor…",
   "chat.status.reading_prompt_pct": "Mesajınız okunuyor — %{percent}",
   "chat.status.retrying": "{attempt}. deneme",

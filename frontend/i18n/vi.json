@@ -253,6 +253,8 @@
   "chat.status.on_this_computer": "Máy tính này",
   "chat.status.planning": "Đang xác định nơi chạy…",
   "chat.status.queued": "Đang chờ đến lượt…",
+  "chat.status.reading_picture": "Đang đọc hình ảnh của bạn…",
+  "chat.status.reading_picture_pct": "Đang đọc hình ảnh của bạn — {percent}%",
   "chat.status.reading_prompt": "Đang đọc tin nhắn của bạn…",
   "chat.status.reading_prompt_pct": "Đang đọc tin nhắn của bạn — {percent}%",
   "chat.status.retrying": "lần thử {attempt}",

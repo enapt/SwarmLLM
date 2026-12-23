@@ -8,8 +8,39 @@
 //! missing projector with a 500. So the modalities say what works now, and
 //! [`PictureSupport`] says why the rest does not.
 
+use std::sync::Arc;
+use std::time::Instant;
+
+use super::prompt_progress::ProgressSeen;
 use super::SharedState;
-use crate::types::{ModelId, NodeId};
+use crate::inference::trace::RequestTrace;
+use crate::types::{ModelId, NodeId, ShardId};
+
+/// A request waiting for another computer to read its picture (#725), in
+/// `pending_vision_results` under the request's id. Only `reader` may answer it
+/// or say how far it is; a report that moves lengthens the wait (`seen`) and
+/// shows in the asker's chat line (`trace`).
+pub struct PictureWait {
+    pub reader: NodeId,
+    pub rows: tokio::sync::oneshot::Sender<crate::types::VisionEncodeResponse>,
+    pub seen: Arc<ProgressSeen>,
+    pub trace: Option<Arc<RequestTrace>>,
+}
+
+impl PictureWait {
+    /// The reader says it has read `done` of `total` layers. Answers whether it
+    /// moved ([`ProgressSeen::note`]).
+    pub(crate) fn note_report(&self, done: u32, total: u32, now: Instant) -> bool {
+        let moved = self.seen.note(done, total, now);
+        if let (true, Some(trace)) = (moved, self.trace.as_ref()) {
+            trace.set_progress(PICTURE_PHASE, done, total);
+        }
+        moved
+    }
+}
+
+/// A picture's read as `RequestTrace::set_progress` names it.
+pub(crate) const PICTURE_PHASE: &str = "picture";
 
 /// Room this computer must have for a model's image reader before it promises
 /// to fetch one: Gemma 3's is 851 MB, LLaVA 1.5's 624 MB.
@@ -54,10 +85,10 @@ fn family_has_a_reader(id: &str, header: Option<(&str, usize)>) -> bool {
 impl SharedState {
     /// What a picture sent to this model meets now.
     pub fn picture_support(&self, model_id: &ModelId) -> PictureSupport {
-        let holders = self.model_registry.mmproj_holders(model_id);
-        if self.vision_modules.contains_key(model_id) || holders.contains(self.identity.node_id()) {
+        if self.reads_pictures_itself(model_id) {
             return PictureSupport::Now;
         }
+        let holders = self.model_registry.mmproj_holders(model_id);
         let pinned = self
             .model_registry
             .get_manifest(model_id)
@@ -87,11 +118,29 @@ impl SharedState {
         if !pinned && (!named || none_listed) {
             return PictureSupport::TextOnly;
         }
-        if !none_listed && self.may_fetch_a_picture_reader(model_id) {
+        if self.may_fetch_a_picture_reader(model_id) {
             PictureSupport::AfterAFetch
         } else {
             PictureSupport::NoReader
         }
+    }
+
+    /// Does this computer hold `model_id`'s image reader?
+    pub(crate) fn reads_pictures_itself(&self, model_id: &ModelId) -> bool {
+        self.vision_modules.contains_key(model_id)
+            || self
+                .model_registry
+                .mmproj_holders(model_id)
+                .contains(self.identity.node_id())
+    }
+
+    /// `holder` was asked to read a picture and did not. Its claim to the reader
+    /// goes until it announces it again, so the next picture is not sent to wait
+    /// there too and, with no other reader in reach, this computer may fetch one
+    /// (`vision_encoder::reason_not_to_fetch` counts every connected holder).
+    pub(crate) fn note_a_picture_went_unread(&self, model_id: &ModelId, holder: &NodeId) {
+        self.model_registry
+            .retract_shard_holder(&ShardId::mmproj_for(model_id.clone()), holder);
     }
 
     /// Is one of `holders` connected AND a computer a picture for `model_id` may
@@ -110,8 +159,12 @@ impl SharedState {
 
     /// May this computer fetch a model's image reader because a picture was
     /// sent to it? Only where it fetches parts itself: automatic, online, not
-    /// held by a metered connection, the model's upload known, and room for it.
-    fn may_fetch_a_picture_reader(&self, model_id: &ModelId) -> bool {
+    /// held by a metered connection, the model's upload known, its repository not
+    /// found without one lately, and room for it.
+    pub(crate) fn may_fetch_a_picture_reader(&self, model_id: &ModelId) -> bool {
+        if crate::model::huggingface::vision_encoder::asked_recently(model_id) {
+            return false;
+        }
         let reading = crate::model::auto_manage::StorageReading::now(self);
         self.models
             .auto_manage_enabled
@@ -212,6 +265,14 @@ mod tests {
             PictureSupport::Now,
             "a newcomer too: its request waits until it may use the swarm"
         );
+        // Asked, and it read nothing (#725): no reader until it says so again.
+        state.note_a_picture_went_unread(&model, &peer);
+        assert_eq!(state.picture_support(&model), PictureSupport::NoReader);
+        state.model_registry.record_shard_holder(
+            crate::types::ShardId::mmproj_for(model.clone()),
+            peer.clone(),
+        );
+        assert_eq!(state.picture_support(&model), PictureSupport::Now);
         // Private mode sends a picture to no computer outside the pool.
         let private = &state.credits.private_mode;
         private.store(true, std::sync::atomic::Ordering::Relaxed);

@@ -253,6 +253,8 @@
   "chat.status.on_this_computer": "Cet ordinateur",
   "chat.status.planning": "Choix de l'endroit où exécuter…",
   "chat.status.queued": "En attente d'un tour…",
+  "chat.status.reading_picture": "Lecture de votre image…",
+  "chat.status.reading_picture_pct": "Lecture de votre image — {percent} %",
   "chat.status.reading_prompt": "Lecture de votre message…",
   "chat.status.reading_prompt_pct": "Lecture de votre message — {percent} %",
   "chat.status.retrying": "tentative {attempt}",

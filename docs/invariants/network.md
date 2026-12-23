@@ -10053,6 +10053,21 @@ Three faults on the way there, each invisible because no picture had ever crosse
   (`dispatch::vision::refuse`), and the asker tries the next connected holder.
 - **A holder that had left was waited on** for the same 120 s: only connected ones are asked.
 
+**A picture is waited for while its read moves (2026-12-24, #725).** A picture sent from the dashboard to Gemma 3 4B on a
+volunteer's processor failed after exactly 120 s with "Try a shorter prompt", the line reading "Contacting the other computers…"
+all the while. Which of two causes it was cannot be told afterwards: v0.3.358 refuses in silence (above), and an answer that came
+after the limit was dropped without a line (`VisionEncodeResponse` with no waiter; it is a WARN now). Both are closed. A fixed limit
+is a minimum speed for the reader's processor that nobody chose (`architecture.md` § Timeouts): Gemma 3's reader is 27 layers over
+4,096 patches: 23 s on the project laptop's eight cores and 29 s on four of them (llama.cpp: 25 and 36 s), several times that on an
+older processor. So the encoder tells every layer it finishes (`vision::LayersRead`, REQUIRED by `encode_images`), the
+reader's computer reports them in the message a prompt's read already travels in (`PromptProgress`, to an asker that advertises it,
+at most every 2 s: no new variant, no new feature bit), and the asker waits by the rule of a hand-off's first token
+(`first_token_deadline_after`): 120 s of silence at first, then as long as the reports move, up to an hour. The chat line says
+"Reading your picture — 40%", here and far away. A holder that declines or falls silent loses its claim until it announces the
+reader again (`note_a_picture_went_unread`), the next holder is asked, and with none left this computer fetches the reader and
+reads the picture itself (`picture_reader::fetch_it_here`) where it may: before, every later picture went to the same computers.
+Tests `a_picture_is_waited_for_while_its_reader_says_it_moves`, `a_reader_reports_its_layers_and_not_each_one`.
+
 ## A block drafter's rows come back with the answer (2026-11-08, FUTURE_WORK #428 stage 3)
 
 **Why.** A DFlash drafter guesses a block from the target's own hidden states at

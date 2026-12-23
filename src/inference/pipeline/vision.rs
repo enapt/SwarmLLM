@@ -5,7 +5,13 @@
 use crate::error::SwarmError;
 use crate::types::{NetworkCommand, SwarmMessage};
 
-use super::{PipelineExecutor, VISION_ENCODE_TIMEOUT_SECS};
+use super::remote_generate::first_token_deadline_after;
+use super::PipelineExecutor;
+use crate::daemon::state::pictures::{PictureWait, PICTURE_PHASE};
+use crate::daemon::state::prompt_progress::ProgressSeen;
+use crate::inference::router::picture_reader;
+use crate::inference::trace::RequestTrace;
+use std::sync::Arc;
 
 impl PipelineExecutor {
     /// The picture spans a forward starting at `index_pos` carries: all of
@@ -113,47 +119,10 @@ impl PipelineExecutor {
 
         let model_id = &self.request.model_id;
 
-        // T15: Select vision node — prefer local > first-segment node > any holder
-        let local_node_id = self.shared_state.identity.node_id().clone();
-        let mmproj_holders = self.shared_state.model_registry.mmproj_holders(model_id);
-
-        // Check if we have mmproj locally
-        let has_local = mmproj_holders.contains(&local_node_id)
-            || self.shared_state.vision_modules.contains_key(model_id);
-
-        if has_local {
-            // Encode locally
-            let vision_module = if let Some(vm) = self.shared_state.vision_modules.get(model_id) {
-                vm.value().clone()
-            } else {
-                let model_dir = crate::model::shard::model_dir(
-                    &self.shared_state.config.node.data_dir,
-                    &model_id.0,
-                );
-                let mmproj_path = model_dir.join(crate::model::shard::MMPROJ_FILENAME);
-                let vm = crate::inference::vision::load_from_mmproj_gguf(
-                    &mmproj_path,
-                    &candle_core::Device::Cpu,
-                )?;
-                let vm = std::sync::Arc::new(vm);
-                self.shared_state
-                    .vision_modules
-                    .insert(model_id.clone(), vm.clone());
-                vm
-            };
-
-            let embeddings = tokio::task::block_in_place(|| vision_module.encode_images(&images))?;
-            let (rows, hidden, zstd) = crate::inference::vision::rows_for_the_wire(&embeddings)?;
-            let compressed = crate::inference::vision::wire_payload(rows, hidden, &zstd);
-
-            tracing::info!(
-                request_id = %self.request.id,
-                image_count = images.len(),
-                compressed_bytes = compressed.len(),
-                "DIAG: precompute_vision_embeddings local"
-            );
-            return Ok(Some(compressed));
+        if self.shared_state.reads_pictures_itself(model_id) {
+            return self.read_here(&images).map(Some);
         }
+        let mmproj_holders = self.shared_state.model_registry.mmproj_holders(model_id);
 
         // No local mmproj — a computer connected here that holds one. A holder
         // that has left would be waited on for the whole limit (#709).
@@ -207,53 +176,91 @@ impl PipelineExecutor {
             if let Some(payload) = self.encoded_by(holder, jpeg_bytes.clone()).await? {
                 return Ok(Some(payload));
             }
+            self.shared_state
+                .note_a_picture_went_unread(model_id, holder);
+        }
+        // Everyone who said it could read it declined, or said nothing: this
+        // computer fetches the reader and reads the picture itself (#725).
+        if picture_reader::fetch_it_here(
+            &self.shared_state,
+            &self.network_tx,
+            &self.request,
+            self.trace().as_deref(),
+        )
+        .await
+        {
+            return self.read_here(&images).map(Some);
         }
         Err(SwarmError::VisionEncoderUnavailable(model_id.clone()))
     }
 
+    fn trace(&self) -> Option<Arc<RequestTrace>> {
+        self.shared_state
+            .active_traces
+            .get(&self.request.id)
+            .map(|t| Arc::clone(t.value()))
+    }
+
+    /// Read the request's pictures with this computer's own reader.
+    fn read_here(&self, images: &[crate::types::ImageData]) -> Result<Vec<u8>, SwarmError> {
+        let started = std::time::Instant::now();
+        let trace = self.trace();
+        let embeddings = tokio::task::block_in_place(|| {
+            self.reader_here()?.encode_images(images, &|done, total| {
+                if let Some(trace) = &trace {
+                    trace.set_progress(PICTURE_PHASE, done, total);
+                }
+            })
+        });
+        if let Some(trace) = &trace {
+            trace.clear_progress_in(PICTURE_PHASE);
+        }
+        let (rows, hidden, zstd) = crate::inference::vision::rows_for_the_wire(&embeddings?)?;
+        let compressed = crate::inference::vision::wire_payload(rows, hidden, &zstd);
+        tracing::info!(
+            request_id = %self.request.id,
+            image_count = images.len(),
+            compressed_bytes = compressed.len(),
+            took_ms = started.elapsed().as_millis() as u64,
+            "DIAG: precompute_vision_embeddings local"
+        );
+        Ok(compressed)
+    }
+
+    /// This computer's own image reader for the request's model, loaded once.
+    fn reader_here(&self) -> Result<Arc<crate::inference::vision::VisionModule>, SwarmError> {
+        let model_id = &self.request.model_id;
+        if let Some(held) = self.shared_state.vision_modules.get(model_id) {
+            return Ok(held.value().clone());
+        }
+        let model_dir =
+            crate::model::shard::model_dir(&self.shared_state.config.node.data_dir, &model_id.0);
+        let module = Arc::new(crate::inference::vision::load_from_mmproj_gguf(
+            &model_dir.join(crate::model::shard::MMPROJ_FILENAME),
+            &candle_core::Device::Cpu,
+        )?);
+        self.shared_state
+            .vision_modules
+            .insert(model_id.clone(), module.clone());
+        Ok(module)
+    }
+
     /// Have `remote_node` read this request's picture. `None` when it says it
-    /// cannot (an answer with no rows: `daemon::dispatch::vision::refuse`).
+    /// cannot (an answer with no rows: `daemon::dispatch::vision::refuse`) or
+    /// says nothing for [`PICTURE_SILENCE`]. While it reports that its read moves
+    /// (`SwarmMessage::PromptProgress`), it is waited for as a hand-off's prompt
+    /// read is ([`first_token_deadline_after`]): a fixed limit was a minimum
+    /// speed for the reader's processor that nobody chose (#725).
     async fn encoded_by(
         &self,
         remote_node: &crate::types::NodeId,
         jpeg_bytes: Vec<u8>,
     ) -> Result<Option<Vec<u8>>, SwarmError> {
-        let model_id = &self.request.model_id;
         tracing::info!(
             request_id = %self.request.id,
             remote_node = %remote_node,
             "DIAG: precompute_vision_embeddings remote"
         );
-
-        // Register response channel with expected responder for auth verification.
-        // Use entry().or_insert() to detect collision rather than silently
-        // overwriting a live waiter — request_id reuse from a crashed/restarted
-        // session that didn't unregister would otherwise leak the original
-        // sender and the replaced entry's task would hang forever.
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        match self
-            .shared_state
-            .pending_vision_results
-            .entry(self.request.id)
-        {
-            dashmap::mapref::entry::Entry::Vacant(slot) => {
-                slot.insert((remote_node.clone(), tx));
-            }
-            dashmap::mapref::entry::Entry::Occupied(_) => {
-                return Err(SwarmError::Internal(format!(
-                    "duplicate vision request_id {} — refusing to overwrite live waiter",
-                    self.request.id
-                )));
-            }
-        }
-
-        // Send VisionEncodeRequest directly to the selected remote node (not broadcast)
-        let req = crate::types::VisionEncodeRequest {
-            request_id: self.request.id,
-            model_id: model_id.clone(),
-            image_data: jpeg_bytes,
-            sender_peer_bytes: None,
-        };
         let target_peer_bytes = self
             .shared_state
             .peer_id_map
@@ -266,82 +273,64 @@ impl PipelineExecutor {
                     .and_then(|p| p.peer_id_bytes.clone())
             })
             .ok_or_else(|| {
-                self.shared_state
-                    .pending_vision_results
-                    .remove(&self.request.id);
                 SwarmError::Network(format!("No peer_id_bytes for vision node {}", remote_node))
             })?;
-        let msg = NetworkCommand::SendDirectMessage {
-            target_peer_bytes,
-            message: SwarmMessage::VisionEncodeRequest(req),
-            delivery_request_id: None,
-        };
-        if let Err(e) = self.network_tx.send(msg).await {
-            self.shared_state
-                .pending_vision_results
-                .remove(&self.request.id);
-            return Err(SwarmError::Network(format!(
-                "Failed to send VisionEncodeRequest: {e}"
-            )));
-        }
 
-        // Wait for response with timeout.
-        //
-        // Watched, not merely bounded: two minutes is long enough for a client
-        // to give up, and until this was added nothing noticed — the remote
-        // went on encoding an image for a request that no longer existed. Same
-        // rule as every other long wait in a request's life (`inference::
-        // cancel`); the cleanup below is shared with the timeout arm because a
-        // cancelled request must not leave a waiter behind either.
-        let timeout = std::time::Duration::from_secs(VISION_ENCODE_TIMEOUT_SECS);
-        let waited = crate::inference::cancel::unless_cancelled(
-            async { Ok(tokio::time::timeout(timeout, rx).await) },
+        let (waiting, rows) = WaitingForAPicture::on(
+            &self.shared_state,
+            self.request.id,
+            remote_node,
+            self.trace(),
+        )?;
+        let sent_at = std::time::Instant::now();
+        self.network_tx
+            .send(NetworkCommand::SendDirectMessage {
+                target_peer_bytes,
+                message: SwarmMessage::VisionEncodeRequest(crate::types::VisionEncodeRequest {
+                    request_id: self.request.id,
+                    model_id: self.request.model_id.clone(),
+                    image_data: jpeg_bytes,
+                    sender_peer_bytes: None,
+                }),
+                delivery_request_id: None,
+            })
+            .await
+            .map_err(|e| SwarmError::Network(format!("Failed to send VisionEncodeRequest: {e}")))?;
+
+        // Watched, not merely bounded: a client gives up long before a slow
+        // reader ends (`inference::cancel`).
+        let answer = crate::inference::cancel::unless_cancelled(
+            async { Ok(rows_while_it_moves(rows, sent_at, &waiting.seen).await) },
             self.request.cancel.as_ref(),
         )
-        .await;
-        let waited = match waited {
-            Ok(w) => w,
-            Err(e) => {
-                self.shared_state
-                    .pending_vision_results
-                    .remove(&self.request.id);
-                return Err(e);
-            }
-        };
-        match waited {
-            Ok(Ok(resp)) => {
-                self.shared_state
-                    .pending_vision_results
-                    .remove(&self.request.id);
+        .await?;
+        let took_ms = sent_at.elapsed().as_millis() as u64;
+        match answer {
+            Some(resp) if resp.num_tokens > 0 => {
                 tracing::info!(
                     request_id = %self.request.id,
                     num_tokens = resp.num_tokens,
                     hidden_dim = resp.hidden_dim,
                     compressed_bytes = resp.embeddings.len(),
+                    took_ms,
                     "Received VisionEncodeResponse from remote node"
                 );
-                if resp.num_tokens == 0 {
-                    return Ok(None);
-                }
                 Ok(Some(crate::inference::vision::wire_payload(
                     resp.num_tokens,
                     resp.hidden_dim,
                     &resp.embeddings,
                 )))
             }
-            Ok(Err(_)) => {
-                self.shared_state
-                    .pending_vision_results
-                    .remove(&self.request.id);
-                Err(SwarmError::Inference(
-                    "Vision encode channel dropped".into(),
-                ))
-            }
-            Err(_) => {
-                self.shared_state
-                    .pending_vision_results
-                    .remove(&self.request.id);
-                Err(SwarmError::InferenceTimeout(VISION_ENCODE_TIMEOUT_SECS))
+            declined => {
+                tracing::warn!(
+                    request_id = %self.request.id,
+                    remote_node = %remote_node,
+                    answered = declined.is_some(),
+                    layers_read = ?waiting.seen.last_advance().map(|l| (l.processed, l.total)),
+                    took_ms,
+                    "A computer that holds this model's image reader did not read the picture"
+                );
+                Ok(None)
             }
         }
     }
@@ -362,6 +351,84 @@ impl PipelineExecutor {
             )
             .map_err(|e| SwarmError::Inference(format!("JPEG encode: {e}")))?;
         Ok(buf)
+    }
+}
+
+/// How long a computer asked to read a picture may say nothing at all before
+/// it is passed over: the load of its reader and its first layer. Once it
+/// reports, the wait is [`first_token_deadline_after`]'s.
+const PICTURE_SILENCE: std::time::Duration = std::time::Duration::from_secs(120);
+
+type RowsRx = tokio::sync::oneshot::Receiver<crate::types::VisionEncodeResponse>;
+
+/// The reader's answer, waited for as long as its reports move; `None` once
+/// they stop, or never came.
+async fn rows_while_it_moves(
+    mut rows: RowsRx,
+    sent_at: std::time::Instant,
+    seen: &ProgressSeen,
+) -> Option<crate::types::VisionEncodeResponse> {
+    let deadline =
+        || first_token_deadline_after(sent_at + PICTURE_SILENCE, sent_at, seen.last_advance());
+    loop {
+        let until = deadline();
+        match tokio::time::timeout_at(until.into(), &mut rows).await {
+            Ok(answer) => return answer.ok(),
+            Err(_) if deadline() > until => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+/// This request's entry in `pending_vision_results`, taken out however the wait
+/// ends — an answer takes it out itself.
+struct WaitingForAPicture<'a> {
+    state: &'a crate::daemon::SharedState,
+    request_id: uuid::Uuid,
+    seen: Arc<ProgressSeen>,
+    trace: Option<Arc<RequestTrace>>,
+}
+
+impl<'a> WaitingForAPicture<'a> {
+    fn on(
+        state: &'a crate::daemon::SharedState,
+        request_id: uuid::Uuid,
+        reader: &crate::types::NodeId,
+        trace: Option<Arc<RequestTrace>>,
+    ) -> Result<(Self, RowsRx), SwarmError> {
+        // Never over a live waiter: an id used twice would leave the first
+        // request waiting for ever.
+        let dashmap::mapref::entry::Entry::Vacant(slot) =
+            state.pending_vision_results.entry(request_id)
+        else {
+            return Err(SwarmError::Internal(format!(
+                "duplicate vision request_id {request_id} — refusing to overwrite live waiter"
+            )));
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let seen = Arc::<ProgressSeen>::default();
+        slot.insert(PictureWait {
+            reader: reader.clone(),
+            rows: tx,
+            seen: seen.clone(),
+            trace: trace.clone(),
+        });
+        let waiting = Self {
+            state,
+            request_id,
+            seen,
+            trace,
+        };
+        Ok((waiting, rx))
+    }
+}
+
+impl Drop for WaitingForAPicture<'_> {
+    fn drop(&mut self) {
+        self.state.pending_vision_results.remove(&self.request_id);
+        if let Some(trace) = &self.trace {
+            trace.clear_progress_in(PICTURE_PHASE);
+        }
     }
 }
 
@@ -407,5 +474,50 @@ mod scope_tests {
         .to_string();
         assert!(refusal.contains("its image encoder"), "{refusal}");
         assert!(!refusal.contains(&u32::MAX.to_string()), "{refusal}");
+    }
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn rows() -> crate::types::VisionEncodeResponse {
+        crate::types::VisionEncodeResponse {
+            request_id: uuid::Uuid::nil(),
+            embeddings: vec![1],
+            num_tokens: 256,
+            hidden_dim: 2560,
+        }
+    }
+
+    /// Seen 2026-12-23: a picture sent to a volunteer's processor failed after
+    /// exactly two minutes, however far its read had got. A reader that says it
+    /// moves is waited for; one that says nothing is passed over.
+    #[tokio::test(start_paused = true)]
+    async fn a_picture_is_waited_for_while_its_reader_says_it_moves() {
+        let now = || tokio::time::Instant::now().into_std();
+        for reports in [5u32, 0] {
+            let seen = Arc::new(ProgressSeen::default());
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let sent_at = now();
+            let reader = tokio::spawn({
+                let seen = seen.clone();
+                async move {
+                    for layer in 1..=reports {
+                        tokio::time::sleep(Duration::from_secs(80)).await;
+                        seen.note(layer, 27, tokio::time::Instant::now().into_std());
+                    }
+                    let rest = if reports > 0 { 80 } else { 300 };
+                    tokio::time::sleep(Duration::from_secs(rest)).await;
+                    let _ = tx.send(rows());
+                }
+            });
+            let answer = rows_while_it_moves(rx, sent_at, &seen).await;
+            assert_eq!(answer.is_some(), reports > 0, "{reports} reports");
+            let waited = now().saturating_duration_since(sent_at).as_secs();
+            assert_eq!(waited, if reports > 0 { 480 } else { 120 });
+            reader.abort();
+        }
     }
 }

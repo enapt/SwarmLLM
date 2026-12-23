@@ -251,7 +251,7 @@ Every surface writes **`vision::MEDIA_MARKER`**; **`vision::splice_image_rows`**
 
 ## An image reader is read off its file, and LLaVA's is judged by exact arithmetic (#310)
 
-**`vision::load_from_mmproj_gguf`** reads what `clip.cpp` reads. LLaVA's: judged against `examples/llava_reader_reference.py` (float64), not it. What a picture meets: **`SharedState::picture_support`**, settled before planning (#709); the ASKER writes a peer's rows' header (`vision::wire_payload`).
+**`vision::load_from_mmproj_gguf`** reads what `clip.cpp` reads. LLaVA's: judged by `examples/llava_reader_reference.py`. A picture meets **`SharedState::picture_support`**, before planning (#709); the ASKER writes a peer's rows' header (`vision::wire_payload`), waits while its read moves (#725).
 
 → `docs/invariants/inference.md` § "LLaVA's image reader is checked against exact arithmetic"
 

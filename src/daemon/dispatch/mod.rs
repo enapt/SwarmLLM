@@ -1631,52 +1631,33 @@ pub(crate) async fn dispatch_network_messages(
                                         };
                                         let ss = shared_state.clone();
                                         let ntx = network_tx.clone();
+                                        let asker = peer_sender.clone();
                                         tokio::spawn(async move {
                                             let _permit = permit;
                                             let _peer_slot = peer_slot;
-                                            vision::handle_vision_encode_request(ss, ntx, req).await;
+                                            vision::handle_vision_encode_request(ss, ntx, &asker, req).await;
                                         });
                                     }
-                                    // T13: VisionEncodeResponse — fire pending oneshot
+                                    // A picture's rows, or a computer's word that it did not
+                                    // read it (no rows): only from the computer asked.
                                     SwarmMessage::VisionEncodeResponse(resp) => {
-                                        // Atomically remove the entry, then validate the sender against
-                                        // the stored expected_node. A peek+remove dance had a TOCTOU with
-                                        // the health-monitor stale-entry sweep (health/monitor.rs:622)
-                                        // that could remove the entry between the peek and the remove,
-                                        // silently dropping a valid response.
-                                        // On sender mismatch we re-insert so a later valid response can
-                                        // still land — entries are bounded by request timeouts upstream.
-                                        if let Some((_, (expected_node, tx))) = shared_state
+                                        let waiting = shared_state
                                             .pending_vision_results
-                                            .remove(&resp.request_id)
-                                        {
-                                            match &authenticated_sender {
-                                                Some(sender) if sender == &expected_node => {
-                                                    let _ = tx.send(resp);
-                                                }
-                                                Some(sender) => {
-                                                    tracing::warn!(
-                                                        request_id = %resp.request_id,
-                                                        expected = %expected_node,
-                                                        actual = %sender,
-                                                        "VisionEncodeResponse sender mismatch — dropping"
-                                                    );
-                                                    shared_state.pending_vision_results.insert(
-                                                        resp.request_id,
-                                                        (expected_node, tx),
-                                                    );
-                                                }
-                                                None => {
-                                                    tracing::warn!(
-                                                        request_id = %resp.request_id,
-                                                        "VisionEncodeResponse without authenticated sender — dropping"
-                                                    );
-                                                    shared_state.pending_vision_results.insert(
-                                                        resp.request_id,
-                                                        (expected_node, tx),
-                                                    );
-                                                }
+                                            .remove_if(&resp.request_id, |_, wait| {
+                                                authenticated_sender.as_ref() == Some(&wait.reader)
+                                            });
+                                        match waiting {
+                                            Some((_, wait)) => {
+                                                let _ = wait.rows.send(resp);
                                             }
+                                            // Said, not dropped in silence: a reader too slow for
+                                            // its asker looked like one that never answered (#725).
+                                            None => tracing::warn!(
+                                                request_id = %resp.request_id,
+                                                from = ?authenticated_sender.as_ref().map(ToString::to_string),
+                                                rows = resp.num_tokens,
+                                                "A picture's rows came from a computer nothing here is waiting for"
+                                            ),
                                         }
                                     }
                                     msg @ SwarmMessage::InferenceRequest(_)
@@ -2094,17 +2075,26 @@ pub(crate) async fn dispatch_network_messages(
                                     SwarmMessage::PromptProgress(progress) => {
                                         if transport == crate::types::MessageTransport::Direct {
                                             if let Some(from) = authenticated_sender.as_ref() {
-                                                if let Some(sink) = shared_state
+                                                let now = std::time::Instant::now();
+                                                let (done, total) = (progress.processed, progress.total);
+                                                let moved = shared_state
                                                     .streaming_token_txs
                                                     .get(&progress.request_id)
                                                     .filter(|sink| &sink.expected_peer == from)
-                                                {
-                                                    let moved = crate::daemon::state::prompt_progress::note_report(
-                                                        &sink,
-                                                        progress.processed,
-                                                        progress.total,
-                                                        std::time::Instant::now(),
-                                                    );
+                                                    .map(|sink| {
+                                                        crate::daemon::state::prompt_progress::note_report(
+                                                            &sink, done, total, now,
+                                                        )
+                                                    })
+                                                    // … or the one reading its picture (#725).
+                                                    .or_else(|| {
+                                                        shared_state
+                                                            .pending_vision_results
+                                                            .get(&progress.request_id)
+                                                            .filter(|wait| &wait.reader == from)
+                                                            .map(|wait| wait.note_report(done, total, now))
+                                                    });
+                                                if let Some(moved) = moved {
                                                     tracing::debug!(
                                                         request_id = %progress.request_id,
                                                         peer = %from,

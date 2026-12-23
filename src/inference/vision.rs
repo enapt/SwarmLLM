@@ -466,6 +466,9 @@ impl VisionTransformerBlock {
     }
 }
 
+/// Told how far a picture's read is: layers done, of how many.
+pub type LayersRead<'a> = &'a dyn Fn(u32, u32);
+
 /// Complete Vision Transformer (ViT) encoder.
 ///
 /// Converts images to a sequence of vision embeddings that can be projected
@@ -507,7 +510,9 @@ impl VisionEncoder {
     /// in attention and is then dropped — LLaVA's `select_feature = 'patch'`,
     /// llama.cpp's `get_rows` from 1 — so a LLaVA picture is 576 rows, not 577
     /// (#310).
-    pub fn forward(&self, images: &Tensor) -> Result<Tensor, SwarmError> {
+    ///
+    /// `moved` is told after every block: how many are done, of how many.
+    pub fn forward(&self, images: &Tensor, moved: LayersRead<'_>) -> Result<Tensor, SwarmError> {
         let mut x = self.patch_embed.forward(images)?;
 
         // Apply pre-layernorm if present (CLIP models have this)
@@ -521,6 +526,7 @@ impl VisionEncoder {
             x = block
                 .forward(&x)
                 .map_err(|e| SwarmError::Inference(format!("Vision encoder block {i}: {e}")))?;
+            moved(i as u32 + 1, self.blocks.len() as u32);
         }
 
         if let Some(final_ln) = &self.final_ln {
@@ -715,7 +721,15 @@ impl VisionModule {
     ///
     /// Returns a tensor of shape (total_image_tokens, llm_hidden_dim) ready to be
     /// concatenated with the text token embeddings in the split model's forward pass.
-    pub fn encode_images(&self, images: &[ImageData]) -> Result<Tensor, SwarmError> {
+    ///
+    /// `moved` is REQUIRED: a picture takes a processor many seconds, and whoever
+    /// waits for it — a person here, a computer far away — is told how far it is
+    /// ([`LayersRead`], #725).
+    pub fn encode_images(
+        &self,
+        images: &[ImageData],
+        moved: LayersRead<'_>,
+    ) -> Result<Tensor, SwarmError> {
         if images.is_empty() {
             return Err(SwarmError::Inference("No images to encode".into()));
         }
@@ -724,7 +738,7 @@ impl VisionModule {
         let pixel_values = preprocess_images(images, &self.preprocess, &self.device)?;
 
         // (B, 3, H, W) → (B, num_patches, vision_hidden)
-        let vision_features = self.encoder.forward(&pixel_values)?;
+        let vision_features = self.encoder.forward(&pixel_values, moved)?;
 
         // (B, num_patches, vision_hidden) → (B, num_tokens, llm_hidden)
         let projected = match &self.projection {
@@ -1956,7 +1970,7 @@ mod tests {
         assert_eq!(encoder.config().image_size, image_size as u32);
         let images = Tensor::zeros(&[1, 3, image_size, image_size], DType::F32, &device).unwrap();
         assert_eq!(
-            encoder.forward(&images).unwrap().dims(),
+            encoder.forward(&images, &|_, _| {}).unwrap().dims(),
             &[1, num_patches, hidden_dim]
         );
     }
@@ -2266,8 +2280,14 @@ mod tests {
             width: 12,
             height: 6,
         };
-        let rows = module.encode_images(std::slice::from_ref(&image)).unwrap();
+        let told = std::cell::RefCell::new(Vec::new());
+        let rows = module
+            .encode_images(std::slice::from_ref(&image), &|done, total| {
+                told.borrow_mut().push((done, total))
+            })
+            .unwrap();
         assert_eq!(rows.dims(), &[4, 6]);
+        assert_eq!(told.into_inner(), [(1, 3), (2, 3), (3, 3)], "every layer");
     }
 
     /// The keys llama.cpp reads, when a file sets them: `use_gelu` is the tanh

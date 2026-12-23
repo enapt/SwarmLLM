@@ -1210,6 +1210,8 @@
       var label;
       if (st.phase === 'reading_prompt' && typeof st.percent === 'number') {
         label = I18n.t('chat.status.reading_prompt_pct', { percent: st.percent });
+      } else if (st.phase === 'reading_picture' && typeof st.percent === 'number') {
+        label = I18n.t('chat.status.reading_picture_pct', { percent: st.percent });
       } else {
         // An unknown phase from a newer node must not blank the line.
         var key = 'chat.status.' + st.phase;

@@ -700,7 +700,7 @@ const PROGRESS_GAPS_ALLOWED: u32 = 2;
 /// gap), never past [`MEASURED_FIRST_TOKEN_MAX`] from the send. A report only
 /// ever lengthens the wait (a peer that says nothing is waited for exactly as
 /// before), and the ceiling holds a peer that reports for ever or slowly.
-fn first_token_deadline_after(
+pub(super) fn first_token_deadline_after(
     base: std::time::Instant,
     sent_at: std::time::Instant,
     last_advance: Option<crate::daemon::state::prompt_progress::LastAdvance>,

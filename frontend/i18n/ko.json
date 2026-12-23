@@ -253,6 +253,8 @@
   "chat.status.on_this_computer": "이 컴퓨터",
   "chat.status.planning": "어디서 실행할지 정하는 중…",
   "chat.status.queued": "차례를 기다리는 중…",
+  "chat.status.reading_picture": "이미지를 읽는 중…",
+  "chat.status.reading_picture_pct": "이미지를 읽는 중 — {percent}%",
   "chat.status.reading_prompt": "메시지를 읽는 중…",
   "chat.status.reading_prompt_pct": "메시지를 읽는 중 — {percent}%",
   "chat.status.retrying": "{attempt}번째 시도",

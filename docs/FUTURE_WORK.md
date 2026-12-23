@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #725**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #729**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -5967,7 +5967,7 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-23** (#701, #702, #696, #699, #704, #705, #706, #707, #708, #709, #710, #712, #713, #714, #715, #716, #717, #718, #719, #720, #721, #722, #723, #724)
+**Closed 2026-12-23** (#701, #702, #696, #699, #704, #705, #706, #707, #708, #709, #710, #712, #713, #714, #715, #716, #717, #718, #719, #720, #721, #722, #723, #724, #725, #726, #727, #728)
 - #718 — A small model called a tool for "Hi!" (Llama 3.2 3B: 0 of 8 plain messages answered) and its calls came back as text or with
   arguments the tool refuses — FIXED 2026-12-23: told when not to call (`llama_tools_in_the_system_turn`, `format_tool_prompt`),
   calls read as the model writes them and typed by the schema (`tool_parse::typed_by`).
@@ -5975,6 +5975,15 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
   for this computer unless its owner sets `rate_limit_rpm`, 600 for others, and `retry-after` is the real wait.
 - #720 — A reply never said how much of its prompt was already in memory, so an agent showed a cache that never worked —
   FIXED 2026-12-24: `router::PromptCounts` from the worker, a peer's last frame or a split's resumed pass, to all three APIs.
+- #728 — The first-run setup: "Continue in English" lay over the title, the steps still to come stood out more than the current one,
+  a new language left lines in the old, and after a skip "Finish setup" had no cloud services to choose — FIXED 2026-12-24.
+- #727 — Compare kept asking models whose ticks it had cleared, listed 193 models in no order, and could not be stopped — FIXED
+  2026-12-24: the list is drawn from the choice, in the picker's order; Stop keeps what was written.
+- #726 — Changing the language in Settings left the dashboard, the chat header and every count in the old one, and a reply in a
+  language that reads the other way than the page had its full stops at the wrong end — FIXED 2026-12-24: the page loads again
+  where that loses nothing, and written text takes its direction from its own words (`dir="auto"`, `unicode-bidi: plaintext`).
+- #725 — A picture read by another computer's processor failed after two minutes however far it had got — FIXED 2026-12-24: it is
+  waited for while its reader reports its layers, the chat says how far it is, and with no reader left this computer fetches one.
 - #724 — Pressing Stop cost the volunteer who was writing the reply trust ("malformed": text beside a count of zero), recorded the
   half as a finished one (its length priced the model's next split) and, before the first word, showed "Inference failed" —
   FIXED 2026-12-24 (`cancel::reader_left`, `ResultCheck::StoppedByItsReader`); the router's requests were also counted twice.

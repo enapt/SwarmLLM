@@ -7,7 +7,7 @@
 mod batch;
 mod distributed_exec;
 mod local_exec;
-mod picture_reader;
+pub(in crate::inference) mod picture_reader;
 mod spot_check;
 #[cfg(test)]
 mod tests;

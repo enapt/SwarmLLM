@@ -253,6 +253,8 @@
   "chat.status.on_this_computer": "Komputer ini",
   "chat.status.planning": "Menentukan tempat menjalankannya…",
   "chat.status.queued": "Menunggu giliran…",
+  "chat.status.reading_picture": "Membaca gambar Anda…",
+  "chat.status.reading_picture_pct": "Membaca gambar Anda — {percent}%",
   "chat.status.reading_prompt": "Membaca pesan Anda…",
   "chat.status.reading_prompt_pct": "Membaca pesan Anda — {percent}%",
   "chat.status.retrying": "percobaan ke-{attempt}",

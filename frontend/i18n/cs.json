@@ -253,6 +253,8 @@
   "chat.status.on_this_computer": "Tento počítač",
   "chat.status.planning": "Určuje se, kde to spustit…",
   "chat.status.queued": "Čeká se na řadu…",
+  "chat.status.reading_picture": "Čte se váš obrázek…",
+  "chat.status.reading_picture_pct": "Čte se váš obrázek — {percent} %",
   "chat.status.reading_prompt": "Čte se vaše zpráva…",
   "chat.status.reading_prompt_pct": "Čte se vaše zpráva — {percent} %",
   "chat.status.retrying": "pokus {attempt}",

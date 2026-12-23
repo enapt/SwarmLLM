@@ -2816,7 +2816,7 @@ impl HealthMonitor {
             .shared_state
             .pending_vision_results
             .iter()
-            .filter(|entry| entry.value().1.is_closed())
+            .filter(|entry| entry.value().rows.is_closed())
             .map(|entry| *entry.key())
             .collect();
         if !stale_vision.is_empty() {

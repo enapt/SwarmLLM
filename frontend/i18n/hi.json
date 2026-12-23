@@ -253,6 +253,8 @@
   "chat.status.on_this_computer": "यह कंप्यूटर",
   "chat.status.planning": "तय किया जा रहा है कि कहाँ चलाना है…",
   "chat.status.queued": "अपनी बारी की प्रतीक्षा…",
+  "chat.status.reading_picture": "आपकी तस्वीर पढ़ी जा रही है…",
+  "chat.status.reading_picture_pct": "आपकी तस्वीर पढ़ी जा रही है — {percent}%",
   "chat.status.reading_prompt": "आपका संदेश पढ़ा जा रहा है…",
   "chat.status.reading_prompt_pct": "आपका संदेश पढ़ा जा रहा है — {percent}%",
   "chat.status.retrying": "प्रयास {attempt}",

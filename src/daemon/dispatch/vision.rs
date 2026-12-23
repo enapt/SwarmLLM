@@ -4,7 +4,7 @@ use tokio::sync::mpsc;
 
 use crate::types::{NetworkCommand, SwarmMessage};
 
-use super::super::state::SharedState;
+use super::super::state::{prompt_progress, SharedState};
 
 /// SEC: Maximum peer-supplied image payload size accepted for vision
 /// encoding. Rejection happens BEFORE module load to prevent a malicious
@@ -52,9 +52,20 @@ fn answer(
 pub(super) async fn handle_vision_encode_request(
     shared_state: Arc<SharedState>,
     network_tx: mpsc::Sender<NetworkCommand>,
+    asker: &crate::types::NodeId,
     req: crate::types::VisionEncodeRequest,
 ) {
-    match read_the_picture(&shared_state, &req) {
+    let read = {
+        let reports = shared_state
+            .peer_advertises_feature(asker, crate::types::features::PROMPT_PROGRESS)
+            .then(|| ReportsToTheAsker::new(&network_tx, &req));
+        read_the_picture(&shared_state, &req, &|done, total| {
+            if let Some(reports) = &reports {
+                reports.layers_read(done, total, std::time::Instant::now());
+            }
+        })
+    };
+    match read {
         Some((num_tokens, hidden_dim, zstd)) => {
             tracing::info!(
                 request_id = %req.request_id,
@@ -73,11 +84,61 @@ pub(super) async fn handle_vision_encode_request(
     }
 }
 
+/// Tells the computer that sent a picture how far this one has read it (#725),
+/// in the message a hand-off's prompt read is reported with (#430,
+/// `SwarmMessage::PromptProgress`), so it waits as long as the read moves: its
+/// fixed two minutes were a minimum speed for the reader's processor. A share of
+/// the reader's layers, which says nothing about anyone else's picture.
+struct ReportsToTheAsker<'a> {
+    network_tx: &'a mpsc::Sender<NetworkCommand>,
+    request_id: uuid::Uuid,
+    asker_peer: Option<&'a Vec<u8>>,
+    last_sent: std::cell::Cell<Option<std::time::Instant>>,
+}
+
+impl<'a> ReportsToTheAsker<'a> {
+    fn new(
+        network_tx: &'a mpsc::Sender<NetworkCommand>,
+        req: &'a crate::types::VisionEncodeRequest,
+    ) -> Self {
+        Self {
+            network_tx,
+            request_id: req.request_id,
+            asker_peer: req.sender_peer_bytes.as_ref(),
+            last_sent: std::cell::Cell::new(None),
+        }
+    }
+
+    /// At most every [`prompt_progress::EVERY`]; the rows themselves say the end.
+    fn layers_read(&self, done: u32, total: u32, now: std::time::Instant) {
+        let due = self
+            .last_sent
+            .get()
+            .is_none_or(|at| now.saturating_duration_since(at) >= prompt_progress::EVERY);
+        let (true, Some(asker)) = (due && done < total, self.asker_peer) else {
+            return;
+        };
+        self.last_sent.set(Some(now));
+        prompt_progress::send_report(
+            self.network_tx,
+            (
+                asker.clone(),
+                crate::types::PromptProgress {
+                    request_id: self.request_id,
+                    processed: done,
+                    total,
+                },
+            ),
+        );
+    }
+}
+
 /// The picture's rows (count, width, zstd), or `None` — why is logged — when
 /// this computer cannot read it.
 fn read_the_picture(
     shared_state: &SharedState,
     req: &crate::types::VisionEncodeRequest,
+    moved: crate::inference::vision::LayersRead<'_>,
 ) -> Option<(u32, u32, Vec<u8>)> {
     let model_id = &req.model_id;
 
@@ -159,10 +220,46 @@ fn read_the_picture(
     };
 
     // Encode image to vision embeddings (CPU-bound)
-    let read = tokio::task::block_in_place(|| vision_module.encode_images(&[img]))
+    let read = tokio::task::block_in_place(|| vision_module.encode_images(&[img], moved))
         .and_then(|rows| crate::inference::vision::rows_for_the_wire(&rows));
     read.map_err(|e| {
         tracing::warn!(request_id = %req.request_id, error = %e, "Vision encoding failed");
     })
     .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// A picture's reader says how far it is, at most every two seconds, and
+    /// leaves the end to the rows themselves.
+    #[test]
+    fn a_reader_reports_its_layers_and_not_each_one() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let req = crate::types::VisionEncodeRequest {
+            request_id: uuid::Uuid::from_u128(7),
+            model_id: crate::types::ModelId("gemma-3-4b-it-q4-k-m".into()),
+            image_data: Vec::new(),
+            sender_peer_bytes: Some(vec![1, 2, 3]),
+        };
+        let reports = ReportsToTheAsker::new(&tx, &req);
+        let start = Instant::now();
+        for (done, at_ms) in [(1, 0), (2, 900), (3, 2_100), (4, 3_000), (27, 9_000)] {
+            reports.layers_read(done, 27, start + Duration::from_millis(at_ms));
+        }
+        let mut sent = Vec::new();
+        while let Ok(NetworkCommand::SendDirectMessage {
+            target_peer_bytes,
+            message: SwarmMessage::PromptProgress(p),
+            ..
+        }) = rx.try_recv()
+        {
+            assert_eq!(target_peer_bytes, [1, 2, 3]);
+            assert_eq!(p.request_id, req.request_id);
+            sent.push((p.processed, p.total));
+        }
+        assert_eq!(sent, [(1, 27), (3, 27)]);
+    }
 }
