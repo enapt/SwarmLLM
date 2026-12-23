@@ -821,3 +821,16 @@ failure's text (a too-long message's refusal was half hidden). `_bindScrollTrack
 height (`ResizeObserver`) and scrolls while the reader is at the end; a reader who scrolled up is left there. Measured on the live
 node: 0 px from the end at every one of 16 samples of a streamed reply and after it; 1144 px kept over 1.5 s for a reader who had
 scrolled up. Prior art: `use-stick-to-bottom`.
+
+## A panel's header takes the lines it needs, and a table on a phone is stacked (2026-12-24, #731)
+
+Scanned at 390 px in English, German, Russian and Arabic: every page's `.container` was `overflow-x: auto`, so what did not fit was no
+visible fault, only a page that slid sideways. A `.panel-header` was one flex line: on Models it held five tabs (456 px in a 310 px
+panel), on My Devices the Private Mode switch, on the Dashboard the mode badge and "Connect a computer", and it pushed the fold arrow
+(`::after`) out of the panel. At ≤ 768 px the header and its control groups wrap and the arrow keeps the top corner. The computers' table
+(1,038 px) is stacked at ≤ 600 px: `td[data-label]::before` names each figure, `_cell` in `dashboard.js` writes the label from the
+column's own key, and the headings stay as the sort buttons they are.
+
+**The check, for the next layout change**: at 390 px, in German (the longest words) and Arabic (the other direction), no element that
+scrolls sideways may be wider than itself except the leaderboard's table: `scrollWidth <= clientWidth + 2` over every
+`overflow-x: auto|scroll` element. Skip what `checkVisibility()` says is hidden: a closed `<details>` still has rectangles.

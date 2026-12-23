@@ -2538,6 +2538,12 @@
         '<th data-peer-sort="status"' + _thClass('status') + '>' + U.escapeHtml(I18n.t('dashboard.section_status')) + _sortArrow('status') + '</th>' +
         '</tr></thead><tbody>';
 
+      // A figure and the name of its column: on a phone the row is stacked
+      // under the computer's name and there is no column to look up at.
+      function _cell(key, cls, html) {
+        return '<td class="' + cls + '" data-label="' + U.escapeHtml(I18n.t(key)) + '">' + html + '</td>';
+      }
+
       function _row(p) {
         var name = p.nickname || (p.node_id || 'unknown').substring(0, 12);
         var idSub = p.nickname ? '<span class="peer-id-sub">' + (p.node_id || '').substring(0, 8) + '</span>' : '';
@@ -2734,12 +2740,12 @@
 
         return '<tr>' +
           '<td><div class="peer-name-cell"><span class="status-dot ' + dotClass + '"></span><span class="peer-nick">' + U.escapeHtml(name) + '</span>' + idSub + lanBadge + '</div>' + gpu + '</td>' +
-          '<td>' + where + '</td>' +
-          '<td class="mono">' + latency + '</td>' +
-          '<td class="mono">' + shards + '</td>' +
-          '<td class="mono">' + trust + '</td>' +
-          '<td class="mono">' + (ranForUs ? U.formatCount(ranForUs) : '\u2014') + '</td>' +
-          '<td class="mono">' + (ranForThem ? U.formatCount(ranForThem) : '\u2014') + '</td>' +
+          _cell('dashboard.peer_col_location', '', where) +
+          _cell('dashboard.peer_col_latency', 'mono', latency) +
+          _cell('dashboard.info_shards', 'mono', shards) +
+          _cell('dashboard.peer_col_trust', 'mono', trust) +
+          _cell('dashboard.peer_col_did_for_you', 'mono', ranForUs ? U.formatCount(ranForUs) : '\u2014') +
+          _cell('dashboard.peer_col_you_did_for_it', 'mono', ranForThem ? U.formatCount(ranForThem) : '\u2014') +
           '<td><span class="status-dot ' + dotClass + '" style="display:inline-block;vertical-align:middle;margin-right:4px"></span>' + U.escapeHtml(status) + '</td>' +
           '</tr>';
       }

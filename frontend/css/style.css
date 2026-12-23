@@ -1908,6 +1908,14 @@ a:hover { color: var(--accent-hover); }
   .grid-2 { grid-template-columns: 1fr; }
   .container { padding: 12px; }
 
+  /* A panel's title and its controls take as many lines as they need. On one
+     line they ran off the side of a phone: half of the Models page's tabs, the
+     "Private Mode" switch and the arrow that folds a panel. */
+  .panel-header, .panel-header > .flex, .panel-header > .flex-center, .swarm-subtab-nav { flex-wrap: wrap; }
+  .panel-header > *, .panel-header select { min-width: 0; max-width: 100%; }
+  .panel-header[data-collapse] { position: relative; padding-inline-end: 30px; }
+  .panel-header[data-collapse]::after { position: absolute; top: 2px; inset-inline-end: 0; }
+
   /* Hide non-essential header items */
   .model-selector { display: none; }
 
@@ -4326,7 +4334,7 @@ textarea.pool-code-input { min-height: 4.5em; }
 .panel-header[data-collapse] { cursor: pointer; user-select: none; }
 .panel-header[data-collapse]::after {
   content: '▾'; font-size: var(--fs-xs); color: var(--text-muted);
-  transition: transform var(--transition); margin-left: auto; padding-left: 8px;
+  transition: transform var(--transition); margin-inline-start: auto; flex-shrink: 0;
   width: 20px; height: 20px; display: flex; align-items: center; justify-content: center;
   border-radius: var(--radius-sm); border: 1px solid var(--border);
 }
@@ -5139,12 +5147,26 @@ textarea.pool-code-input { min-height: 4.5em; }
 .peers-set-aside-title { font-weight: 600; font-size: var(--fs-sm); color: var(--text-secondary); margin-bottom: 2px; }
 /* The line under a computer's name wraps rather than widening the table. */
 .peer-table .peer-meta { font-size: 0.62rem; white-space: normal; }
-/* On a phone the eight columns are wider than the panel: the table scrolls
-   sideways inside it (the app shell never page-scrolls) rather than spilling
-   past its edge, where the last columns could not be reached. */
+/* Between a phone and a full window the eight columns can be wider than the
+   panel: the table scrolls sideways inside it (the app shell never
+   page-scrolls) rather than spilling past its edge. */
 #peers-list { overflow-x: auto; }
+/* On a phone they are three screens wide, so a row is stacked: the computer's
+   name, then its figures, each with its column's name. The headings stay as
+   the sort buttons they are. */
 @media (max-width: 600px) {
-  .peer-table th, .peer-table td { padding: 6px 6px; }
+  .peer-table, .peer-table thead, .peer-table tbody { display: block; }
+  .peer-table tr { display: flex; flex-wrap: wrap; }
+  .peer-table tbody tr { padding: 8px 0; border-bottom: 1px solid var(--border); }
+  .peer-table tbody tr:last-child { border-bottom: none; }
+  .peer-table th { padding: 4px 0; padding-inline-end: 12px; border-bottom: none; }
+  .peer-table td { padding: 1px 0; padding-inline-end: 14px; border-bottom: none; }
+  .peer-table td:first-child { flex: 1 0 100%; padding-inline-end: 0; white-space: normal; }
+  .peer-table .peer-name-cell { flex-wrap: wrap; }
+  .peer-table td[data-label]::before {
+    content: attr(data-label); margin-inline-end: 5px;
+    font-family: var(--font-sans, inherit); font-size: var(--fs-2xs); color: var(--text-muted);
+  }
 }
 
 /* ---- Cloud Provider Collapsed Mode ---- */
