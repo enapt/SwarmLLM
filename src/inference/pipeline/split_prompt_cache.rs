@@ -808,6 +808,7 @@ impl super::PipelineExecutor {
             BLOCK_TOKENS,
             ChainMatch::for_model(&self.shared_state, &self.request.model_id),
         );
+        self.prompt_resumed_from = Some(resume);
         let first = self
             .kept_prompt_pass(
                 request_id,
@@ -835,6 +836,7 @@ impl super::PipelineExecutor {
                 // request, and it stays so: a request's retained history is
                 // released in one place (`per_request_state_is_released_in_one_place`).
                 // A failure mid-reply is continued by the router (#236) instead.
+                self.prompt_resumed_from = Some(0);
                 self.kept_prompt_pass(request_id, &ids, keys, 0, opening, generated_ids)
                     .await
             }

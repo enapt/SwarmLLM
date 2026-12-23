@@ -740,22 +740,29 @@ pub struct Usage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
     pub total_tokens: u32,
-    /// Number of prompt tokens used to create a new cache entry.
+    /// OpenAI's own place for how much of the prompt was not read again;
+    /// absent where the computer that wrote the reply did not say.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub cache_creation_input_tokens: Option<u32>,
-    /// Number of prompt tokens read from an existing cache entry.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cache_read_input_tokens: Option<u32>,
+    pub prompt_tokens_details: Option<PromptTokensDetails>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PromptTokensDetails {
+    pub cached_tokens: u32,
 }
 
 impl Usage {
-    pub fn from_counts(prompt_tokens: u32, completion_tokens: u32) -> Self {
+    pub fn from_counts(
+        prompt: crate::inference::router::PromptCounts,
+        completion_tokens: u32,
+    ) -> Self {
         Self {
-            prompt_tokens,
+            prompt_tokens: prompt.tokens,
             completion_tokens,
-            total_tokens: prompt_tokens + completion_tokens,
-            cache_creation_input_tokens: None,
-            cache_read_input_tokens: None,
+            total_tokens: prompt.tokens + completion_tokens,
+            prompt_tokens_details: prompt
+                .cached
+                .map(|cached_tokens| PromptTokensDetails { cached_tokens }),
         }
     }
 }

@@ -1274,6 +1274,7 @@ fn salvage(request_id: uuid::Uuid, content: &str) -> super::InferenceOutput {
         content: content.to_string(),
         reasoning: None,
         prompt_tokens: 7,
+        cached_prompt_tokens: None,
         completion_tokens: content.split_whitespace().count() as u32,
         finish_reason: crate::inference::FINISH_REASON_INTERRUPTED.to_string(),
         session_id: None,

@@ -81,10 +81,15 @@ Messages can contain these content block types:
   "stop_reason": "end_turn",
   "usage": {
     "input_tokens": 25,
-    "output_tokens": 150
+    "output_tokens": 150,
+    "cache_read_input_tokens": 4096
   }
 }
 ```
+
+As in Anthropic's own API, `input_tokens` counts only what was read for this reply. The part of
+the prompt still in memory from an earlier turn is `cache_read_input_tokens` (left out when 0);
+the whole prompt is the sum.
 
 A reply SwarmLLM ran also names the computers that served it, as
 `"swarmllm": {"route": {...}}` in the body, or in the `message_delta` event of a

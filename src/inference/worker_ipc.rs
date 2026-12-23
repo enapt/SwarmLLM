@@ -350,6 +350,10 @@ pub enum WorkerMsg {
     GenerateDone {
         request_id: Uuid,
         prompt_tokens: usize,
+        /// Where the prompt pass began: the positions before it came from the
+        /// prompt cache (`InferenceOutput::cached_prompt_tokens`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cached_prompt_tokens: Option<u32>,
         completion_tokens: usize,
         finish_reason: String,
         /// The user-provided stop sequence that matched, if any. Populated

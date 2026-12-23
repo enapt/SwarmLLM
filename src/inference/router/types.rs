@@ -282,6 +282,27 @@ impl Ord for QueuedRequest {
     }
 }
 
+/// How long a reply's prompt was and how much of it was not read again: what
+/// every surface writes its usage from, so none can report one without the
+/// other (#720).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PromptCounts {
+    pub tokens: u32,
+    /// The tokens at its front whose attention state was already in memory.
+    /// `None` where the path does not know, which is never told as 0.
+    pub cached: Option<u32>,
+}
+
+impl PromptCounts {
+    /// `cached` may be another computer's word: never more than the prompt.
+    pub fn new(tokens: u32, cached: Option<u32>) -> Self {
+        Self {
+            tokens,
+            cached: cached.map(|c| c.min(tokens)),
+        }
+    }
+}
+
 /// Output from a completed inference request.
 #[derive(Debug, Clone)]
 pub struct InferenceOutput {
@@ -296,6 +317,8 @@ pub struct InferenceOutput {
     /// its stream does (#141).
     pub reasoning: Option<String>,
     pub prompt_tokens: u32,
+    /// How many of them were not read again ([`PromptCounts::cached`]).
+    pub cached_prompt_tokens: Option<u32>,
     pub completion_tokens: u32,
     pub finish_reason: String,
     /// The session ID for multi-turn KV-cache reuse. Echoed back from the
@@ -320,6 +343,10 @@ pub struct InferenceOutput {
 }
 
 impl InferenceOutput {
+    pub(crate) fn prompt_counts(&self) -> PromptCounts {
+        PromptCounts::new(self.prompt_tokens, self.cached_prompt_tokens)
+    }
+
     /// Build an `InferenceOutput` from a local executor's `GenerationResult`.
     /// Used by the six local-execution sites (single-node + the streaming and
     /// non-streaming variants of local-exec and the distributed-exec early-
@@ -338,6 +365,7 @@ impl InferenceOutput {
             content,
             reasoning: gen_result.reasoning.clone(),
             prompt_tokens: gen_result.prompt_tokens,
+            cached_prompt_tokens: None,
             completion_tokens: gen_result.completion_tokens,
             finish_reason,
             session_id,
@@ -558,6 +586,7 @@ mod deliver_result_tests {
             content: "hi".into(),
             reasoning: None,
             prompt_tokens: 1,
+            cached_prompt_tokens: None,
             completion_tokens: 1,
             finish_reason: "stop".into(),
             session_id: None,
@@ -602,6 +631,7 @@ mod deliver_result_tests {
                     content: "hi".into(),
                     reasoning: None,
                     prompt_tokens: 1,
+                    cached_prompt_tokens: None,
                     completion_tokens: 1,
                     finish_reason: "stop".into(),
                     session_id: None,

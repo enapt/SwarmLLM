@@ -95,13 +95,14 @@ fn messages_response_body(
                     // Per the Anthropic spec a response containing tool_use
                     // reports "tool_use"; clients route on this to dispatch.
                     "tool_use",
-                    output.prompt_tokens,
+                    output.prompt_counts(),
                     output.completion_tokens,
                 ));
             }
         }
     }
 
+    let prompt = output.prompt_counts();
     let content = crate::api::tool_parse::content_without_a_cut_call(
         &output.content,
         crate::api::tool_parse::CutShort::of(&output.finish_reason),
@@ -114,7 +115,7 @@ fn messages_response_body(
         content,
         stop_reason,
         output.matched_stop_sequence,
-        output.prompt_tokens,
+        prompt,
         output.completion_tokens,
     ))
 }
@@ -464,7 +465,7 @@ pub(super) async fn anthropic_stream(
         }
         .or_else(|| token_rx.route());
         if got_finish {
-            let (output_tokens, matched_from_result, prompt_tokens) =
+            let (output_tokens, matched_from_result, prompt) =
                 stream_usage_from_result(&result, streamed_token_count);
             // How the STREAM ended, for its buffer (#542): only the stream's
             // own event describes the text it carried.
@@ -509,7 +510,7 @@ pub(super) async fn anthropic_stream(
                 // any processor-only node with peers — reported no prompt
                 // usage at all, while its non-streaming sibling reported it
                 // correctly. Same defect the split path had until 2026-08-10.
-                prompt_tokens,
+                prompt,
                 route,
             )
             .await;
@@ -518,7 +519,7 @@ pub(super) async fn anthropic_stream(
             match result {
                 Ok(Ok(output)) => {
                     // Captured before `output.content` is moved below.
-                    let prompt_tokens = output.prompt_tokens;
+                    let prompt = output.prompt_counts();
                     if !output.content.is_empty() {
                         let _ = sse_tx
                             .send(AnthropicSseEvent::ContentBlockDelta {
@@ -538,7 +539,7 @@ pub(super) async fn anthropic_stream(
                         output.matched_stop_sequence,
                         output.completion_tokens,
                         TextBlock::Open,
-                        Some(prompt_tokens),
+                        Some(prompt),
                         route,
                     )
                     .await;
@@ -801,10 +802,10 @@ pub(super) async fn anthropic_split_stream(
                     .lock()
                     .ok()
                     .and_then(|u| *u)
-                    .unwrap_or((0, total_output_tokens));
+                    .unwrap_or((Default::default(), total_output_tokens));
                 stream_trace.mark_finished(
                     crate::inference::trace::Outcome::Error("ToolChoiceRefused".into()),
-                    p_tok,
+                    p_tok.tokens,
                     c_tok,
                 );
                 state.shared_state.publish_request_trace(&stream_trace);
@@ -865,15 +866,15 @@ pub(super) async fn anthropic_split_stream(
             .lock()
             .ok()
             .and_then(|u| *u)
-            .unwrap_or((0, total_output_tokens));
-        stream_trace.mark_finished(crate::inference::trace::Outcome::Ok, p_tok, c_tok);
+            .unwrap_or((Default::default(), total_output_tokens));
+        stream_trace.mark_finished(crate::inference::trace::Outcome::Ok, p_tok.tokens, c_tok);
         state.shared_state.publish_request_trace(&stream_trace);
 
         // The split stream publishes (prompt, completion) once generation
         // finishes, which is exactly now. It used to be dropped on the floor,
         // so a streaming client saw input_tokens = 0 for a prompt the
         // non-streaming sibling reported correctly.
-        let prompt_tokens = usage.lock().ok().and_then(|u| u.map(|(p, _)| p));
+        let prompt = usage.lock().ok().and_then(|u| u.map(|(p, _)| p));
 
         send_sse_epilogue_with_stop(
             &sse_tx,
@@ -881,7 +882,7 @@ pub(super) async fn anthropic_split_stream(
             matched_stop_sequence,
             total_output_tokens,
             text_block,
-            prompt_tokens,
+            prompt,
             Some(stream_trace.snapshot().route_summary()),
         )
         .await;
@@ -906,12 +907,16 @@ fn stream_usage_from_result(
         tokio::sync::oneshot::error::RecvError,
     >,
     streamed_token_count: u32,
-) -> (u32, Option<String>, Option<u32>) {
+) -> (
+    u32,
+    Option<String>,
+    Option<crate::inference::router::PromptCounts>,
+) {
     match result {
         Ok(Ok(output)) => (
             output.completion_tokens,
             output.matched_stop_sequence.clone(),
-            Some(output.prompt_tokens),
+            Some(output.prompt_counts()),
         ),
         // No result to read: the streamed count is all we have, and a prompt
         // count we do not know stays unknown rather than becoming a zero.
@@ -1606,6 +1611,7 @@ mod tests {
             content: "hi".into(),
             reasoning: None,
             prompt_tokens,
+            cached_prompt_tokens: Some(40),
             completion_tokens,
             finish_reason: "stop".into(),
             session_id: None,
@@ -1665,7 +1671,7 @@ mod tests {
         let (out, _matched, prompt) = stream_usage_from_result(&result, 99);
         assert_eq!(
             prompt,
-            Some(41),
+            Some(crate::inference::router::PromptCounts::new(41, Some(40))),
             "the router's prompt count must reach the epilogue"
         );
         assert_eq!(
@@ -2163,6 +2169,7 @@ mod route_in_body_tests {
             content: "hi".into(),
             reasoning: None,
             prompt_tokens: 1,
+            cached_prompt_tokens: None,
             completion_tokens: 1,
             finish_reason: "stop".into(),
             session_id: None,

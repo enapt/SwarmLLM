@@ -1622,6 +1622,26 @@ truncation, so usage stops under-reporting every multi-byte reply.
 SENT fail to arrive?". It is deliberately NOT `usage.completion_tokens >
 emitted()`.
 
+## A reply's usage says how much of the prompt was not read again (2026-12-24, #720)
+
+`router::PromptCounts` (the prompt's tokens, and how many of them were in the prompt cache) is
+what every surface writes its usage from: `InferenceOutput::prompt_counts`. It replaced a bare
+`prompt_tokens` argument, so a surface cannot report the one without the other. The count is
+`None` where the path does not know (the in-process executor, a computer older than v0.3.359, a
+split's pass that keeps no prompt), and unknown is left out, never told as 0. Sources: where the
+worker's prompt pass began (`GenerateDone::cached_prompt_tokens`), a peer's last frame
+(`GenerateUsage::cached_prompt_tokens`, clamped to the prompt because a peer chose it), and the
+position a split's kept pass resumed at (`PipelineExecutor::prompt_resumed_from`, 0 again when a
+miss made it read the prompt from the start).
+
+Found by timing an agent's conversation turn by turn: 5,600 tokens answered in 0.4 s, reported as
+nothing cached. **The two APIs count differently.** OpenAI's `prompt_tokens` includes the cached
+ones (`prompt_tokens_details.cached_tokens` is a part of it). Anthropic's `input_tokens` does NOT:
+the prompt is `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`, and Claude
+Code decides by that sum when to compact, so a cached token left in both would be counted twice
+(`AnthropicUsage::of`). Prior art: vLLM's `--enable-prompt-tokens-details`, SGLang, llama.cpp's
+server, which subtracts on its Anthropic endpoint as well.
+
 ## `api::mcp::dispatch::spawn_model_call_task`
 
 (2026-08-10) — the single place

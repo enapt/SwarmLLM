@@ -16716,6 +16716,7 @@ impl ModelProcessPool {
                 content: pieces.concat(),
                 reasoning: None,
                 prompt_tokens: 1,
+                cached_prompt_tokens: None,
                 completion_tokens: pieces.len() as u32,
                 finish_reason: "stop".into(),
                 session_id,
@@ -16910,6 +16911,8 @@ impl ModelProcessPool {
         #[allow(unused_assignments)]
         let mut prompt_tokens = 0u32;
         #[allow(unused_assignments)]
+        let mut cached_prompt_tokens: Option<u32> = None;
+        #[allow(unused_assignments)]
         let mut completion_tokens = 0u32;
         #[allow(unused_assignments)]
         let mut finish_reason = String::new();
@@ -16970,6 +16973,7 @@ impl ModelProcessPool {
                 WorkerMsg::GenerateDone {
                     request_id: rid,
                     prompt_tokens: pt,
+                    cached_prompt_tokens: cached,
                     completion_tokens: ct,
                     finish_reason: fr,
                     matched_stop_sequence: ms,
@@ -16983,6 +16987,7 @@ impl ModelProcessPool {
                             .unwrap_or_else(std::sync::PoisonError::into_inner) = expert_bank;
                     }
                     prompt_tokens = pt as u32;
+                    cached_prompt_tokens = cached;
                     completion_tokens = ct as u32;
                     finish_reason = fr;
                     matched_stop_sequence = ms;
@@ -17088,6 +17093,7 @@ impl ModelProcessPool {
             content,
             reasoning: finished.reasoning,
             prompt_tokens,
+            cached_prompt_tokens,
             completion_tokens,
             finish_reason,
             session_id: None,

@@ -710,6 +710,16 @@ fn collect_content_parts(parts: &[InputContentPart]) -> Result<MessageContent, S
 // Response: Chat → Responses
 // ============================================================================
 
+/// How much of the prompt was not read again, from a chat reply's `usage` (ours
+/// or a provider's) to the Responses API's own field; `None` where it is not said.
+pub(super) fn cached_input_from_chat(usage: &serde_json::Value) -> Option<InputTokensDetails> {
+    let cached = usage.pointer("/prompt_tokens_details/cached_tokens")?;
+    Some(InputTokensDetails {
+        cached_tokens: Some(u32::try_from(cached.as_u64()?).ok()?),
+        ..Default::default()
+    })
+}
+
 /// Translate a Chat Completions response (parsed as `serde_json::Value`,
 /// since `ChatCompletionResponse` is `Serialize`-only) into a
 /// `ResponsesResponse`.
@@ -815,7 +825,7 @@ pub fn chat_response_to_responses(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0) as u32,
             total_tokens: u.get("total_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-            input_tokens_details: None,
+            input_tokens_details: cached_input_from_chat(u),
             output_tokens_details: None,
         })
         .unwrap_or_default();
@@ -1863,12 +1873,15 @@ mod tests {
                 "prompt_tokens": 12,
                 "completion_tokens": 4,
                 "total_tokens": 16,
+                "prompt_tokens_details": {"cached_tokens": 8},
             },
         });
         let original = req_text("hello");
         let resp =
             chat_response_to_responses(&chat, &original, "resp_test", 1_700_000_000).unwrap();
         assert_eq!(resp.id, "resp_test");
+        let cached = resp.usage.input_tokens_details.as_ref();
+        assert_eq!(cached.and_then(|d| d.cached_tokens), Some(8));
         assert_eq!(resp.status, ResponseStatus::Completed);
         assert_eq!(resp.model, "tinyllama");
         assert_eq!(resp.output_text.as_deref(), Some("Hi there!"));

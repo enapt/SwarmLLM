@@ -2590,32 +2590,21 @@ mod tests {
         assert_eq!(cc.r#type.as_deref(), Some("ephemeral"));
     }
 
+    /// What was not read again is told where OpenAI tells it, never more than
+    /// the prompt whatever another computer said, and never as 0 when unknown.
     #[test]
-    fn usage_cache_stats_serialize_when_present() {
-        let usage = Usage {
-            prompt_tokens: 100,
-            completion_tokens: 50,
-            total_tokens: 150,
-            cache_creation_input_tokens: Some(80),
-            cache_read_input_tokens: Some(0),
+    fn usage_says_how_much_of_the_prompt_was_cached() {
+        use crate::inference::router::PromptCounts;
+        let told = |cached| {
+            serde_json::to_value(Usage::from_counts(PromptCounts::new(100, cached), 50)).unwrap()
         };
-        let json = serde_json::to_string(&usage).unwrap();
-        assert!(json.contains("\"cache_creation_input_tokens\":80"));
-        assert!(json.contains("\"cache_read_input_tokens\":0"));
-    }
-
-    #[test]
-    fn usage_cache_stats_omitted_when_none() {
-        let usage = Usage {
-            prompt_tokens: 100,
-            completion_tokens: 50,
-            total_tokens: 150,
-            cache_creation_input_tokens: None,
-            cache_read_input_tokens: None,
-        };
-        let json = serde_json::to_string(&usage).unwrap();
-        assert!(!json.contains("cache_creation_input_tokens"));
-        assert!(!json.contains("cache_read_input_tokens"));
+        let some = told(Some(64));
+        assert_eq!(some["prompt_tokens"], 100);
+        assert_eq!(some["total_tokens"], 150);
+        assert_eq!(some["prompt_tokens_details"]["cached_tokens"], 64);
+        let too_many = told(Some(4_000));
+        assert_eq!(too_many["prompt_tokens_details"]["cached_tokens"], 100);
+        assert!(told(None).get("prompt_tokens_details").is_none());
     }
 
     #[test]

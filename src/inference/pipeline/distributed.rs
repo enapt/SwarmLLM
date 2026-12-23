@@ -36,6 +36,7 @@ impl PipelineExecutor {
                 content: String::new(),
                 reasoning: None,
                 prompt_tokens: 0,
+                cached_prompt_tokens: None,
                 completion_tokens: 0,
                 finish_reason: "length".to_string(),
                 session_id: self.request.session_id.clone(),
@@ -728,6 +729,7 @@ impl PipelineExecutor {
             content: generated_text,
             reasoning: finished.reasoning,
             prompt_tokens: prompt_token_count.unwrap_or_else(|| prompt.chars().count() / 4) as u32,
+            cached_prompt_tokens: self.prompt_resumed_from,
             completion_tokens: clean_tokens.len() as u32,
             finish_reason: if finish_reason.is_empty() {
                 "stop".to_string()
@@ -3576,6 +3578,7 @@ impl PipelineExecutor {
                     content,
                     reasoning: finished.reasoning,
                     prompt_tokens,
+                    cached_prompt_tokens: self.prompt_resumed_from,
                     completion_tokens: ids.len() as u32,
                     finish_reason: "length".to_string(),
                     session_id: self.request.session_id.clone(),
@@ -3613,6 +3616,7 @@ impl PipelineExecutor {
                 content,
                 reasoning: finished.reasoning,
                 prompt_tokens,
+                cached_prompt_tokens: self.prompt_resumed_from,
                 completion_tokens: ids.len() as u32,
                 finish_reason: crate::inference::FINISH_REASON_INTERRUPTED.to_string(),
                 session_id: self.request.session_id.clone(),

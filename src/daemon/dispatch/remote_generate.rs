@@ -567,6 +567,7 @@ async fn stream_reply_to_requester(
             usage: Some(GenerateUsage {
                 prompt_tokens: out.prompt_tokens,
                 completion_tokens: out.completion_tokens,
+                cached_prompt_tokens: out.cached_prompt_tokens,
                 how_guessed: how_guessed.get(),
             }),
             matched_stop_sequence: out.matched_stop_sequence,

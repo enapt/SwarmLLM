@@ -676,6 +676,7 @@ impl PipelineExecutor {
             content,
             reasoning: finished.reasoning,
             prompt_tokens,
+            cached_prompt_tokens: self.prompt_resumed_from,
             completion_tokens,
             // A reply a stop sequence ended did not run out of room. Every
             // other path reports this as `stop`, and the Anthropic surface

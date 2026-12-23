@@ -5,7 +5,9 @@ use axum::response::IntoResponse;
 use std::convert::Infallible;
 use tokio_stream::StreamExt;
 
+use super::types::AnthropicUsage;
 use crate::api::SSE_KEEPALIVE_INTERVAL_SECS;
+use crate::inference::router::PromptCounts;
 
 /// Internal SSE event types for Anthropic streaming.
 pub(super) enum AnthropicSseEvent {
@@ -53,7 +55,7 @@ pub(super) enum AnthropicSseEvent {
         /// see prompt usage at all while the non-streaming sibling reported it
         /// correctly (measured 2026-08-10: 0 against a true 59). Reporting it
         /// here, where it IS known, is what the official SDKs accumulate.
-        input_tokens: Option<u32>,
+        prompt: Option<PromptCounts>,
         /// Which computers served the request, sent as the event's top-level
         /// `swarmllm.route` (#251 (3)): a streamed reply has no `x-swarm-*`
         /// headers. On `message_delta` because it is the event that closes the
@@ -220,14 +222,15 @@ pub(super) fn serialize_anthropic_event(event: &AnthropicSseEvent) -> (&'static 
             stop_reason,
             stop_sequence,
             output_tokens,
-            input_tokens,
+            prompt,
             route,
         } => ("message_delta", {
             let mut usage = serde_json::json!({ "output_tokens": output_tokens });
             // Omitted rather than sent as 0 when unknown: a client that sums
             // usage across events must not be handed a confident zero.
-            if let Some(input) = input_tokens {
-                usage["input_tokens"] = (*input).into();
+            if let Some(prompt) = prompt {
+                usage = serde_json::to_value(AnthropicUsage::of(*prompt, *output_tokens))
+                    .unwrap_or(usage);
             }
             let mut event = serde_json::json!({
                 "type": "message_delta",
@@ -359,7 +362,7 @@ pub(super) async fn send_sse_epilogue(
     sse_tx: &tokio::sync::mpsc::Sender<AnthropicSseEvent>,
     stop_reason: String,
     output_tokens: u32,
-    input_tokens: Option<u32>,
+    prompt: Option<PromptCounts>,
     route: Option<crate::inference::trace::RouteSummary>,
 ) {
     send_sse_epilogue_with_stop(
@@ -368,7 +371,7 @@ pub(super) async fn send_sse_epilogue(
         None,
         output_tokens,
         TextBlock::Open,
-        input_tokens,
+        prompt,
         route,
     )
     .await
@@ -407,7 +410,7 @@ pub(super) async fn send_sse_epilogue_with_stop(
     stop_sequence: Option<String>,
     output_tokens: u32,
     text_block: TextBlock,
-    input_tokens: Option<u32>,
+    prompt: Option<PromptCounts>,
     route: Option<crate::inference::trace::RouteSummary>,
 ) {
     if text_block == TextBlock::Open {
@@ -420,7 +423,7 @@ pub(super) async fn send_sse_epilogue_with_stop(
             stop_reason,
             stop_sequence,
             output_tokens,
-            input_tokens,
+            prompt,
             route,
         })
         .await;
@@ -544,7 +547,7 @@ mod block_sequencing_tests {
                 stop_reason: reason.to_string(),
                 stop_sequence: None,
                 output_tokens: 1,
-                input_tokens: None,
+                prompt: None,
                 route: None,
             });
             let v: serde_json::Value = serde_json::from_str(&data).unwrap();
@@ -661,7 +664,7 @@ mod block_sequencing_tests {
             None,
             5,
             TextBlock::Open,
-            Some(38),
+            Some(PromptCounts::new(38, Some(30))),
             None,
         )
         .await;
@@ -675,7 +678,10 @@ mod block_sequencing_tests {
             }
         }
         let d = delta.expect("message_delta emitted");
-        assert_eq!(d["usage"]["input_tokens"], 38);
+        // Anthropic's parts add up to the prompt: a client sums them for the
+        // size of its conversation, so a cached token is never in both.
+        assert_eq!(d["usage"]["input_tokens"], 8);
+        assert_eq!(d["usage"]["cache_read_input_tokens"], 30);
         assert_eq!(d["usage"]["output_tokens"], 5);
     }
 

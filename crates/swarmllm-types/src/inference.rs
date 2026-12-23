@@ -1593,6 +1593,10 @@ pub struct StreamingToken {
 pub struct GenerateUsage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
+    /// How many of the prompt's tokens that computer did not read again: they
+    /// were in its prompt cache. `None` from a computer older than v0.3.359.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_prompt_tokens: Option<u32>,
     /// How the computer that wrote a whole reply guessed ahead — its own
     /// word, told with the reply's last frame and only LOGGED by the requester
     /// (never priced: a peer chose these numbers). `None` from an older
@@ -2405,11 +2409,14 @@ mod delegated_split_wire_tests {
         let plain = GenerateUsage {
             prompt_tokens: 5,
             completion_tokens: 7,
+            cached_prompt_tokens: None,
             how_guessed: None,
         };
         let json = serde_json::to_value(&plain).unwrap();
         assert!(json.get("how_guessed").is_none(), "{json}");
+        assert!(json.get("cached_prompt_tokens").is_none(), "{json}");
         let told = GenerateUsage {
+            cached_prompt_tokens: Some(4),
             how_guessed: Some(HowGuessed {
                 path: GuessPath::Speculated,
                 rounds: 10,
@@ -2443,6 +2450,7 @@ mod delegated_split_wire_tests {
         assert_eq!((older.prompt_tokens, older.completion_tokens), (5, 7));
         let back: GenerateUsage = serde_json::from_value(json).unwrap();
         assert_eq!(back.how_guessed, told.how_guessed);
+        assert_eq!(back.cached_prompt_tokens, Some(4));
         let newer = serde_json::json!({
             "prompt_tokens": 1,
             "completion_tokens": 2,

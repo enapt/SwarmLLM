@@ -120,7 +120,7 @@ pub enum StreamEvent {
     /// object populated. This event carries the token counts to the
     /// encoder; emit it ONLY when the request opted in.
     Usage {
-        prompt_tokens: u32,
+        prompt: crate::inference::router::PromptCounts,
         completion_tokens: u32,
     },
     Done,

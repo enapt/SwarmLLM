@@ -367,7 +367,14 @@ pub async fn messages(
     // Fast-path: connectivity probes (Claude Code sends max_tokens=1 pings)
     if is_connectivity_probe(&req) {
         tracing::debug!(request_id = %request_id, "DIAG: anthropic connectivity probe — fast path");
-        let response = MessagesResponse::text(request_id, model, "ok".into(), "end_turn", 1, 1);
+        let response = MessagesResponse::text(
+            request_id,
+            model,
+            "ok".into(),
+            "end_turn",
+            crate::inference::router::PromptCounts::new(1, None),
+            1,
+        );
         return Ok(Json(response).into_response());
     }
 
@@ -518,7 +525,7 @@ pub async fn messages(
                 content,
                 stop_reason,
                 result.matched_stop_sequence,
-                result.prompt_tokens,
+                crate::inference::router::PromptCounts::new(result.prompt_tokens, None),
                 result.completion_tokens,
             );
             return Ok(Json(response).into_response());
@@ -1172,7 +1179,7 @@ mod tests {
             stop_reason: "stop_sequence".into(),
             stop_sequence: Some("\n\nHuman:".into()),
             output_tokens: 42,
-            input_tokens: None,
+            prompt: None,
             route: None,
         });
         assert_eq!(event_type, "message_delta");
@@ -1188,7 +1195,7 @@ mod tests {
             stop_reason: "end_turn".into(),
             stop_sequence: None,
             output_tokens: 10,
-            input_tokens: None,
+            prompt: None,
             route: None,
         });
         let v: serde_json::Value = serde_json::from_str(&data).unwrap();

@@ -2135,6 +2135,10 @@ pub struct PipelineExecutor {
     /// Collected per-token logprobs during token generation.
     /// Uses Mutex because process_local_segment takes &self.
     pub(super) collected_logprobs: std::sync::Mutex<Vec<TokenLogProbEntry>>,
+    /// The position a kept prompt pass began at, every segment holding what
+    /// came before (`prompt_pass_keeping_the_prompt`); `None` where the pass
+    /// was not a kept one. The reply's `cached_prompt_tokens`.
+    pub(super) prompt_resumed_from: Option<u32>,
     /// Set the first time a chained run fails for this request. From then on
     /// every segment of this request is sent unchained — the plain path that
     /// names its culprit and fails over per segment. Per request, not global:
@@ -2229,6 +2233,7 @@ impl PipelineExecutor {
             request,
             assignment,
             collected_logprobs: std::sync::Mutex::new(Vec::new()),
+            prompt_resumed_from: None,
             chaining_disabled: false,
             reply_stops: tokio::sync::OnceCell::new(),
             prompt_opened: tokio::sync::OnceCell::new(),
@@ -5089,6 +5094,7 @@ mod tests {
                 content: String::new(),
                 reasoning: None,
                 prompt_tokens: 5,
+                cached_prompt_tokens: None,
                 completion_tokens: tokens,
                 finish_reason: "stop".into(),
                 session_id: None,

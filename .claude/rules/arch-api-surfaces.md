@@ -30,7 +30,7 @@ Each heading is the rule; read the linked section before changing code a rule na
 
 ## A rendered prompt that lost the question is a FAILED render
 
-`chat_template::render_kept_the_last_question` is a post-condition inside `build_prompt_inner`: a render without the last user message is discarded and replaced by the fallback chain. Assert on CONTENT, never on the frame.
+`chat_template::render_kept_the_last_question` is a post-condition inside `build_prompt_inner`: a render without the last user message is discarded and replaced by the fallback chain. Assert on CONTENT.
 
 → `docs/invariants/api-surfaces.md` § "A rendered prompt that lost the question is a FAILED render"
 
@@ -138,7 +138,7 @@ Anything that removes a shard file or model MUST first check `active_pipelines` 
 
 ## A sampling knob is applied or refused at the door, never accepted and dropped (2026-12-12)
 
-**`SettledSampling::from_extras`** settles `top_k`, `min_p`, `repetition_penalty` and `seed` once in `validate_chat_request` (400 naming the field); only `to_sampling_params` reads it. A surface translating into a chat request hands them across by `SettledSampling::KNOBS` (`/v1/responses`). A seeded draw is keyed by its place in the reply (`sampling::seeded_noise`); trailer `0x16` is gated in ONE place, `pipeline_stream::encode_forward_for_wire` (`features::SAMPLING_EXTRAS`). Every other documented field the same way: `validate_known_fields` (chat), `responses_fields_held_here`, `validate_anthropic_options`; what only this computer cannot do is refused in `reject_unsupported_local_options`, which every local path runs (#593).
+**`SettledSampling::from_extras`** settles `top_k`, `min_p`, `repetition_penalty` and `seed` once in `validate_chat_request` (400 naming the field); only `to_sampling_params` reads it. `/v1/responses` hands them across by `SettledSampling::KNOBS`. A seeded draw is keyed by its place in the reply (`sampling::seeded_noise`); trailer `0x16` is gated in ONE place, `pipeline_stream::encode_forward_for_wire` (`features::SAMPLING_EXTRAS`). Every other documented field the same way: `validate_known_fields` (chat), `responses_fields_held_here`, `validate_anthropic_options`; what only this computer cannot do is refused in `reject_unsupported_local_options`, which every local path runs (#593).
 
 → `docs/invariants/api-surfaces.md` § "A sampling knob is applied or refused at the door"
 
@@ -203,11 +203,12 @@ A second implementation of any of these is this codebase's most-repeated defect 
 - **`api::metrics::network_traffic_json`** — traffic in every status payload (THREE surfaces; `every_stats_surface_carries_the_traffic_figure`).
 - **`api::openai::max_model_len_for`** — a model's context on `/v1/models`: declared, capped by what its reachable holders serve (`context_reachable_holders_serve` over `scheduler::served_context`: per part the best holder, over parts the least; 2026-12-11, #590), lowered to what this node holds (`ModelProcessPool::context_fits`) only while no connected holder in scope could take part (`context_served_here`, #252 (1)); never raised. → § "A model's context on `/v1/models` is what this node holds".
 - **`inference::trace::TraceSnapshot::route_summary`** — which computers served a request, in every reply form (headers, `swarmllm.route`, MCP `_meta`).
+- **`router::PromptCounts`** — usage: the prompt and how much of it was cached; Anthropic's `input_tokens` leaves the cached out (#720).
 - **`api::mcp::dispatch::spawn_model_call_task`** — whether a fan-out call **answered**, and its route.
 - **`crate::error::reclassify_flattened_error`** — an error's CLASS after a boundary.
 - **`crate::error::classify_error`** — `(StatusCode, message, error type)`.
 - **`crate::error::failure_log_level` + `log_failure!`** — log loudness.
 - **`crate::error::error_hint_with_key`** — the hint as `(key, english)`.
-- **`responses::types::raw_tool_kind_or_unknown`**, **`cli::bail_if_no_api_key`**, **`cli::exit_daemon_unreachable`** — error wording (evidence: `invariants/network.md` § "Centralised Wire-Format Helpers").
+- **`responses::types::raw_tool_kind_or_unknown`**, **`cli::bail_if_no_api_key`**, **`cli::exit_daemon_unreachable`** — error wording.
 
 → `docs/invariants/api-surfaces.md` § "Single-source-of-truth helpers — API surfaces, errors and streaming"

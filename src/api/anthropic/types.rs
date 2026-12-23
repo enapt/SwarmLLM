@@ -1,5 +1,6 @@
 //! Anthropic Messages API request/response types.
 
+use crate::inference::router::PromptCounts;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Deserialize)]
@@ -215,18 +216,10 @@ impl MessagesResponse {
         model: String,
         text: String,
         stop_reason: &str,
-        input_tokens: u32,
+        prompt: PromptCounts,
         output_tokens: u32,
     ) -> Self {
-        Self::text_with_stop(
-            id,
-            model,
-            text,
-            stop_reason,
-            None,
-            input_tokens,
-            output_tokens,
-        )
+        Self::text_with_stop(id, model, text, stop_reason, None, prompt, output_tokens)
     }
 
     /// Build a response from explicit content blocks — used when the model
@@ -237,7 +230,7 @@ impl MessagesResponse {
         model: String,
         content: Vec<ResponseContentBlock>,
         stop_reason: &str,
-        input_tokens: u32,
+        prompt: PromptCounts,
         output_tokens: u32,
     ) -> Self {
         Self {
@@ -248,11 +241,7 @@ impl MessagesResponse {
             model,
             stop_reason: Some(stop_reason.into()),
             stop_sequence: None,
-            usage: AnthropicUsage {
-                input_tokens,
-                output_tokens,
-                ..Default::default()
-            },
+            usage: AnthropicUsage::of(prompt, output_tokens),
             swarmllm: None,
         }
     }
@@ -268,7 +257,7 @@ impl MessagesResponse {
         text: String,
         stop_reason: &str,
         stop_sequence: Option<String>,
-        input_tokens: u32,
+        prompt: PromptCounts,
         output_tokens: u32,
     ) -> Self {
         // A scratchpad the reply ended inside is withheld, never the text
@@ -282,11 +271,7 @@ impl MessagesResponse {
             model,
             stop_reason: Some(stop_reason.into()),
             stop_sequence,
-            usage: AnthropicUsage {
-                input_tokens,
-                output_tokens,
-                ..Default::default()
-            },
+            usage: AnthropicUsage::of(prompt, output_tokens),
             swarmllm: None,
         }
     }
@@ -321,6 +306,22 @@ pub struct AnthropicUsage {
     /// elided when zero.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub cache_read_input_tokens: u32,
+}
+
+impl AnthropicUsage {
+    /// Anthropic counts a prompt in parts that add up to it: `input_tokens` is
+    /// what was read, the cached tokens stand beside it. A client adds the two
+    /// for the size of its conversation (Claude Code decides by the sum when to
+    /// compact), so cached tokens left in both would be counted twice.
+    pub(super) fn of(prompt: PromptCounts, output_tokens: u32) -> Self {
+        let cached = prompt.cached.unwrap_or(0);
+        Self {
+            input_tokens: prompt.tokens - cached,
+            output_tokens,
+            cache_read_input_tokens: cached,
+            ..Default::default()
+        }
+    }
 }
 
 fn is_zero_u32(v: &u32) -> bool {

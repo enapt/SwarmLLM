@@ -38,7 +38,7 @@ fn build_chat_completion_response(
     // `delta.reasoning_content`, so this body carries it too (#141).
     reasoning: Option<String>,
     finish_reason: String,
-    prompt_tokens: u32,
+    prompt: crate::inference::router::PromptCounts,
     completion_tokens: u32,
     session_id: Option<String>,
     token_logprobs: &[crate::inference::router::TokenLogProbEntry],
@@ -151,7 +151,7 @@ fn build_chat_completion_response(
             finish_reason,
             logprobs,
         }],
-        usage: Usage::from_counts(prompt_tokens, completion_tokens),
+        usage: Usage::from_counts(prompt, completion_tokens),
         session_id,
         swarmllm: crate::api::SwarmllmReply::for_trace(trace),
     })
@@ -204,7 +204,8 @@ pub type SplitStreamFailure = std::sync::Arc<std::sync::Mutex<Option<StreamFailu
 /// The counts come back on the `generate` future, not on the token stream, so
 /// they have to be carried out of the spawned task separately — the same shape
 /// as [`SplitStreamFailure`].
-pub type SplitStreamUsage = std::sync::Arc<std::sync::Mutex<Option<(u32, u32)>>>;
+pub type SplitStreamUsage =
+    std::sync::Arc<std::sync::Mutex<Option<(crate::inference::router::PromptCounts, u32)>>>;
 
 /// A local split-model stream: the token receiver, the failure slot to consult
 /// if the stream ends without producing tokens, and the final token counts.
@@ -448,7 +449,7 @@ async fn stream_replan_after_local_refusal(
     match result_rx.await {
         Ok(Ok(out)) => {
             if let Ok(mut slot) = usage.lock() {
-                *slot = Some((out.prompt_tokens, out.completion_tokens));
+                *slot = Some((out.prompt_counts(), out.completion_tokens));
             }
             // A route that answered without a finish event: the reply is the
             // result (`router_inference_stream`'s fallback) — sent only if no
@@ -637,7 +638,7 @@ pub fn spawn_split_stream(
             result = generate => match result {
                 Ok(out) => {
                     if let Ok(mut slot) = usage_sink.lock() {
-                        *slot = Some((out.prompt_tokens, out.completion_tokens));
+                        *slot = Some((out.prompt_counts(), out.completion_tokens));
                     }
                 }
                 // This node's memory refused before any token, and another
@@ -968,6 +969,7 @@ pub(super) async fn router_inference(
     let output = crate::api::submit_to_router(&router_tx, inference_req).await?;
     let trace = output.trace.clone();
 
+    let prompt = output.prompt_counts();
     let response = build_chat_completion_response(
         request_id,
         created,
@@ -975,7 +977,7 @@ pub(super) async fn router_inference(
         output.content,
         output.reasoning,
         output.finish_reason,
-        output.prompt_tokens,
+        prompt,
         output.completion_tokens,
         output.session_id,
         &output.token_logprobs,
@@ -1190,7 +1192,7 @@ async fn router_inference_stream(
         let stream_start = std::time::Instant::now();
         let mut token_count: u64 = 0;
         // Track authoritative token counts for the optional terminal usage chunk.
-        let mut prompt_tokens_final: Option<u32> = None;
+        let mut prompt_final: Option<crate::inference::router::PromptCounts> = None;
         let mut completion_tokens_final: Option<u32> = None;
 
         // Send initial role delta
@@ -1324,7 +1326,7 @@ async fn router_inference_stream(
             );
             match result_rx.await {
                 Ok(Ok(output)) => {
-                    prompt_tokens_final = Some(output.prompt_tokens);
+                    prompt_final = Some(output.prompt_counts());
                     completion_tokens_final = Some(output.completion_tokens);
                     if !output.content.is_empty()
                         && sse_tx
@@ -1380,7 +1382,7 @@ async fn router_inference_stream(
             // client SSE open longer than necessary.
             match tokio::time::timeout(std::time::Duration::from_secs(5), result_rx).await {
                 Ok(Ok(Ok(output))) => {
-                    prompt_tokens_final = Some(output.prompt_tokens);
+                    prompt_final = Some(output.prompt_counts());
                     completion_tokens_final = Some(output.completion_tokens);
                 }
                 _ => {
@@ -1392,11 +1394,11 @@ async fn router_inference_stream(
         }
 
         if include_usage {
-            let prompt_tokens = prompt_tokens_final.unwrap_or(0);
+            let prompt = prompt_final.unwrap_or_default();
             let completion_tokens = completion_tokens_final.unwrap_or(token_count as u32);
             if sse_tx
                 .send(StreamEvent::Usage {
-                    prompt_tokens,
+                    prompt,
                     completion_tokens,
                 })
                 .await
@@ -1470,6 +1472,7 @@ pub(super) async fn split_non_stream_response(
     .await?;
     let trace = output.trace.clone();
 
+    let prompt = output.prompt_counts();
     let response = build_chat_completion_response(
         request_id,
         created,
@@ -1477,7 +1480,7 @@ pub(super) async fn split_non_stream_response(
         output.content,
         output.reasoning,
         output.finish_reason.clone(),
-        output.prompt_tokens,
+        prompt,
         output.completion_tokens,
         None,
         &[],
@@ -1719,11 +1722,11 @@ pub(super) async fn split_stream_response(
         // fast path reported {0,0,0} on an otherwise identical request.
         if include_usage {
             let counts = usage_slot.lock().ok().and_then(|s| *s);
-            if let Some((prompt_tokens, completion_tokens)) = counts {
+            if let Some((prompt, completion_tokens)) = counts {
                 let _ = crate::api::sse_send_live(
                     &tx,
                     StreamEvent::Usage {
-                        prompt_tokens,
+                        prompt,
                         completion_tokens,
                     },
                 )
@@ -1744,14 +1747,14 @@ pub(super) async fn split_stream_response(
             .lock()
             .ok()
             .and_then(|s| *s)
-            .unwrap_or((0, token_count as u32));
+            .unwrap_or((Default::default(), token_count as u32));
         stream_trace.mark_finished(
             if finish == "error" {
                 crate::inference::trace::Outcome::Error("SplitStreamError".into())
             } else {
                 crate::inference::trace::Outcome::Ok
             },
-            p_tok,
+            p_tok.tokens,
             c_tok,
         );
         state.shared_state.publish_request_trace(&stream_trace);
@@ -2092,7 +2095,7 @@ async fn stream_events_to_sse(
         }
         failure @ StreamEvent::Error { .. } => Ok(Event::default().data(error_frame(&failure))),
         StreamEvent::Usage {
-            prompt_tokens,
+            prompt,
             completion_tokens,
         } => {
             // OpenAI 2024+ stream_options.include_usage: emit one extra
@@ -2106,7 +2109,7 @@ async fn stream_events_to_sse(
                 choices: Vec::new(),
                 session_id: None,
                 usage: Some(crate::api::openai::types::Usage::from_counts(
-                    prompt_tokens,
+                    prompt,
                     completion_tokens,
                 )),
                 swarmllm: None,
@@ -2433,6 +2436,7 @@ mod route_in_body_tests {
                 content: reply.to_string(),
                 reasoning: None,
                 prompt_tokens: 3,
+                cached_prompt_tokens: None,
                 completion_tokens: 1,
                 finish_reason: "stop".into(),
                 session_id: None,
@@ -2908,7 +2912,7 @@ mod route_in_body_tests {
                     content.into(),
                     reasoning.map(str::to_string),
                     "stop".into(),
-                    1,
+                    Default::default(),
                     1,
                     None,
                     &[],
@@ -2964,7 +2968,7 @@ mod route_in_body_tests {
                 "<tool_call>\n{\"name\": \"f\",".into(),
                 None,
                 "length".into(),
-                1,
+                Default::default(),
                 8,
                 None,
                 &[],
@@ -2999,7 +3003,7 @@ mod route_in_body_tests {
             "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>".into(),
             None,
             "stop".into(),
-            1,
+            Default::default(),
             1,
             None,
             &[],
@@ -3031,7 +3035,7 @@ mod route_in_body_tests {
                     "hi".into(),
                     None,
                     "stop".into(),
-                    1,
+                    Default::default(),
                     1,
                     None,
                     &[],

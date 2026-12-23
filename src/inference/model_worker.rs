@@ -13909,6 +13909,7 @@ async fn handle_generate(
                 &WorkerMsg::GenerateDone {
                     request_id,
                     prompt_tokens: prompt_ids.len(),
+                    cached_prompt_tokens: u32::try_from(index_pos_start).ok(),
                     completion_tokens: 0,
                     finish_reason: "cancelled".to_string(),
                     matched_stop_sequence: None,
@@ -14284,6 +14285,7 @@ async fn handle_generate(
             &WorkerMsg::GenerateDone {
                 request_id,
                 prompt_tokens,
+                cached_prompt_tokens: u32::try_from(index_pos_start).ok(),
                 completion_tokens: generated.len(),
                 finish_reason,
                 matched_stop_sequence,
@@ -16647,6 +16649,7 @@ async fn finalize_slot(
         &WorkerMsg::GenerateDone {
             request_id,
             prompt_tokens: slot.prompt_tokens,
+            cached_prompt_tokens: u32::try_from(slot.prompt_read_from).ok(),
             completion_tokens: generated_count,
             finish_reason: finish_label,
             matched_stop_sequence: slot.matched_stop_sequence.clone(),

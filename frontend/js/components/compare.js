@@ -266,7 +266,12 @@
           }
           if (evt.type === 'message_delta' && evt.usage) {
             if (typeof evt.usage.output_tokens === 'number') usage.output_tokens = evt.usage.output_tokens;
-            if (typeof evt.usage.input_tokens === 'number') usage.input_tokens = evt.usage.input_tokens;
+            // The whole prompt: this API counts what was still in memory from an
+            // earlier turn beside `input_tokens`, not in it.
+            if (typeof evt.usage.input_tokens === 'number') {
+              usage.input_tokens = evt.usage.input_tokens + (evt.usage.cache_read_input_tokens || 0) +
+                (evt.usage.cache_creation_input_tokens || 0);
+            }
             return;
           }
           // The Anthropic surface's own failure frame. It is terminal, so the

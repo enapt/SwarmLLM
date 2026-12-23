@@ -473,6 +473,7 @@ where
                             input_tokens: input as u32,
                             output_tokens: output as u32,
                             total_tokens: get("total_tokens").max(input + output) as u32,
+                            input_tokens_details: super::translate::cached_input_from_chat(u),
                             ..Default::default()
                         };
                     }

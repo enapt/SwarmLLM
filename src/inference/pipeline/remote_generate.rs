@@ -1555,6 +1555,7 @@ impl PipelineExecutor {
         let mut content = String::new();
         let mut finish_reason = String::new();
         let mut prompt_tokens = 0u32;
+        let mut cached_prompt_tokens = None;
         let mut completion_tokens = 0u32;
         let mut matched_stop_seq: Option<String> = None;
         // How the peer says it guessed ahead (`GenerateUsage::how_guessed`).
@@ -1952,6 +1953,7 @@ impl PipelineExecutor {
                 }
                 if let Some(usage) = tok.usage {
                     prompt_tokens = usage.prompt_tokens;
+                    cached_prompt_tokens = usage.cached_prompt_tokens;
                     completion_tokens = usage.completion_tokens;
                     how_guessed = usage.how_guessed.or(how_guessed);
                 }
@@ -2302,6 +2304,7 @@ impl PipelineExecutor {
             content,
             reasoning: finished.reasoning,
             prompt_tokens,
+            cached_prompt_tokens,
             completion_tokens,
             finish_reason,
             session_id: self.request.session_id.clone(),

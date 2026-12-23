@@ -96,6 +96,7 @@ pub(super) async fn execute_local_batch(
                 content: String::new(),
                 reasoning: None,
                 prompt_tokens: 0,
+                cached_prompt_tokens: None,
                 completion_tokens: 0,
                 finish_reason: "stop".to_string(),
                 session_id: request.session_id.clone(),

@@ -69,10 +69,14 @@ curl http://localhost:8800/v1/chat/completions \
   "usage": {
     "prompt_tokens": 15,
     "completion_tokens": 42,
-    "total_tokens": 57
+    "total_tokens": 57,
+    "prompt_tokens_details": {"cached_tokens": 0}
   }
 }
 ```
+
+`cached_tokens` is how much of the prompt was still in memory from an earlier turn and was
+not read again. It is left out where the computer that wrote the reply did not say.
 
 ### Response with logprobs
 

@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #720**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #721**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -5964,12 +5964,20 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-23** (#701, #702, #696, #699, #704, #705, #706, #707, #708, #709, #710, #712, #713, #714, #715, #716, #717, #718, #719)
+**Closed 2026-12-23** (#701, #702, #696, #699, #704, #705, #706, #707, #708, #709, #710, #712, #713, #714, #715, #716, #717, #718, #719, #720, #721, #722)
 - #718 — A small model called a tool for "Hi!" (Llama 3.2 3B: 0 of 8 plain messages answered) and its calls came back as text or with
   arguments the tool refuses — FIXED 2026-12-23: told when not to call (`llama_tools_in_the_system_turn`, `format_tool_prompt`),
   calls read as the model writes them and typed by the schema (`tool_parse::typed_by`).
 - #719 — An agent on this computer was held to 60 requests a minute and told to wait a whole one: FIXED 2026-12-24, no limit
   for this computer unless its owner sets `rate_limit_rpm`, 600 for others, and `retry-after` is the real wait.
+- #720 — A reply never said how much of its prompt was already in memory, so an agent showed a cache that never worked —
+  FIXED 2026-12-24: `router::PromptCounts` from the worker, a peer's last frame or a split's resumed pass, to all three APIs.
+- #722 — One person closing a chat could end the replies of others served by the same computer (500 "cancelled by the client") —
+  FIXED 2026-12-24: a shared step that fails ends only its own request (`model_worker::step_each`); a whole reply a peer left
+  half-written is handed back, and its reader is told the peer went silent, not that it "has gone".
+- #721 — A computer whose storage was full threw away the header of every model it holds no part of, so the next question to
+  one waited 2.8 s (median; worst 8.5) to fetch it again — FIXED 2026-12-24: the ones used last stay (256 MB in all,
+  `prune::headers_kept_when_full`), and typing fetches a missing one (`warm_the_route_ahead`).
 - #717 — A split's helper model was used only if it had been registered as it landed, which a full graphics card prevents,
   and an unload undid: replies went on unguessed with the helper on the disk — FIXED 2026-12-23: chosen from what is on the
   disk (`models_held_whole_by`, `holds_whole_here`).
