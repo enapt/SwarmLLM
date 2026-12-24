@@ -467,6 +467,16 @@
 #          for the front, and A's DIAG lines read B's forwards as fast as the
 #          back's. Control arm: ENV_B="SWARMLLM_GROWTH_ACROSS_HELD_RANGE=split"
 #          (B splits the front beside the back it keeps).
+#          OVERLAP_STEPS names the asks instead: split (B's parts BACK..LAST),
+#          narrow (B's parts OVERLAP_NARROW_FROM..LAST, default 4: a run INSIDE
+#          what it holds), whole, and free (B's card limit raised to
+#          OVERLAP_FREE_MB, default 7000, as another program leaving it does).
+#          A copy placed while the card was full and then asked for less (#461
+#          (3)): EXTRA_TOML=$'[resources]\nmax_gpu_vram_mb = 2000'
+#          OVERLAP_STEPS="split free narrow narrow". PASS = B logs "for a
+#          request that asks for less than it holds" once, at the first narrow,
+#          and its forwards are the card's from there. Control arm:
+#          ENV_B="SWARMLLM_NARROW_ASK_PROMOTION=0" (B stays split).
 #   typing FUTURE_WORK #516: split's topology on the processor (A part 0, B the
 #          rest; SHARDS_A=none: A the header only, every request handed to B
 #          whole). A is asked `POST /api/admin/models/<id>/load`, as the chat box
@@ -2021,7 +2031,10 @@ if [ "$MODE" = overlap ]; then
       case $step in
         split) overlap_ask "split$n" "{\"pretend_local_holds\":\"0-$((BACK - 1))\",\"pretend_peer_holds\":{\"$IDB\":\"$BACK-$LAST\"}}" ;;
         whole) overlap_ask "whole$n" '{"pretend_local_holds":"none"}' ;;
-        *) echo "OVERLAP_STEPS takes split and whole, not $step"; exit 2 ;;
+        narrow) overlap_ask "narrow$n" "{\"pretend_local_holds\":\"0-$((${OVERLAP_NARROW_FROM:-4} - 1))\",\"pretend_peer_holds\":{\"$IDB\":\"${OVERLAP_NARROW_FROM:-4}-$LAST\"}}" ;;
+        free) curl -s -m 10 -X PUT -H "Authorization: Bearer $KB" -H "Content-Type: application/json" localhost:8920/api/admin/config \
+                -d "{\"max_gpu_vram_mb\":${OVERLAP_FREE_MB:-7000}}" | cut -c1-160; echo ;;
+        *) echo "OVERLAP_STEPS takes split, narrow, whole and free, not $step"; exit 2 ;;
       esac
       sleep "${OVERLAP_STEP_GAP:-6}"
     done
@@ -2045,7 +2058,8 @@ for line in open(marks):
     print(f"overlap: {label}: {float(t1) - float(t0):.1f} s, B's forwards n={len(w)} median "
           f"{st.median(w) if w else None} ms, B placed afresh across a held range: "
           f"{sum('shares layers with one this model' in l for l in b)}, B loads: "
-          f"{sum('model-worker: Model loaded' in l for l in b)}, B hybrid: {hyb[:2]}")
+          f"{sum('model-worker: Model loaded' in l for l in b)}, B moved to the card for less than it holds: "
+          f"{sum('for a request that asks for less than it holds' in l for l in b)}, B hybrid: {hyb[:2]}")
 PY2
   exit 0
 fi

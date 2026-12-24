@@ -15,7 +15,7 @@ paths:
 
 # Worker memory: graphics, RAM and the KV cache
 
-Heading = rule; read the linked section before changing it.
+Heading = rule; read its linked section first.
 
 ## What a task took, a task gives back by being dropped — an abort is not a return
 
@@ -163,19 +163,19 @@ The loader records the card's KV budget with or without `inference.max_seq_len_o
 
 ## A retired card worker's memory is waited for before the next load reads the card
 
-`unload_model` waits after reaping until the card reads free (`await_card_memory_back`), THEN releases the budget. A path sending a worker loading work sets `WorkerHandle::asked_to_load` first. A/B `SWARMLLM_CARD_MEMORY_BACK=0`.
+`unload_model` waits until the card reads free (`await_card_memory_back`), THEN releases the budget. A path sending a worker loading work sets `WorkerHandle::asked_to_load` first. A/B `SWARMLLM_CARD_MEMORY_BACK=0`.
 
 → `docs/invariants/memory.md` § "Graphics memory has ONE owner" (**And a retired card worker's memory is waited for**)
 
 ## The daemon holds no CUDA context — only workers do
 
-**`gpu_support::describe_local_gpu`** (driver API) is how the daemon learns its card. Never `Device::cuda_if_available` there.
+**`gpu_support::describe_local_gpu`** (driver API) is how the daemon learns its card. No `Device::cuda_if_available`.
 
 → `docs/invariants/memory.md` § "The daemon holds no CUDA context"
 
 ## The card is read through ONE NVML session, bounded (#490)
 
-**`model::auto_manage::nvml`** is the only reading of the card, on ONE thread; a caller waits ≤ `READING_TIMEOUT`. No `nvidia-smi` in `src/` (guard `the_card_is_read_through_one_nvml_session`); a wait never holds a runtime worker (`executor::without_starving_the_runtime`).
+**`model::auto_manage::nvml`** is the only reading of the card, on ONE thread; a caller waits ≤ `READING_TIMEOUT`. Guard `the_card_is_read_through_one_nvml_session`; a wait never holds a runtime worker (`executor::without_starving_the_runtime`).
 
 → `docs/invariants/memory.md` § "The card is read through one NVML session, bounded"
 
@@ -205,7 +205,7 @@ Prune's soft-unload narrows only the largest idle model, by its own charge, only
 
 ## Machine memory is read in one place, under the cgroup's limit
 
-**`daemon::machine_memory::machine_memory()`** is the only reading of the memory this process may use. Guard: `machine_memory_is_read_in_one_place`.
+**`daemon::machine_memory::machine_memory()`** alone reads the memory this process may use. Guard: `machine_memory_is_read_in_one_place`.
 
 → `docs/invariants/memory.md` § "Machine memory is read in one place, and a container's limit counts"
 
@@ -270,7 +270,7 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 
 ## A model is admitted against the card as it stands NOW
 
-**`ModelProcessPool::vram_budget_now`** is what `admit_to_gpu` and promotion (`promotion_weighed`) weigh, read live. Promotion: `segment` REQUIRED in `worker_should_return_to_gpu`, a processor-only slice moves for any range (#571); no idle gap. A plan reads the card through `card_budget_for_planning`; never cache a live condition. A/B `SWARMLLM_SPLIT_PROMOTION=whole`, `…_PROMOTION_FLOOR=swarm`.
+**`ModelProcessPool::vram_budget_now`**, read live, is what `admit_to_gpu` and `promotion_weighed` weigh. Promotion: `segment` REQUIRED in `worker_should_return_to_gpu`, a processor-only slice moves for any range (#571); no idle gap. A plan reads the card through `card_budget_for_planning`; never cache a live condition. A replacement holds ALL the old copy held (`promotion_spawns_for`). A/B `SWARMLLM_SPLIT_PROMOTION=whole`, `…_PROMOTION_FLOOR=swarm`, `…_NARROW_ASK_PROMOTION=0`.
 
 → `docs/invariants/memory.md` § "A model is admitted against the card as it stands NOW"
 

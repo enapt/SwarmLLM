@@ -280,8 +280,9 @@ guess.
 Together the two continents write the 14B's code about 2.7× as fast as the
 laptop alone, and its prose about 1.5× as fast. Code is easier to guess, and the
 guesses keep the long link busy ([how](docs/plans/faster_than_local.md)).
-Both graphics cards need room for it: with the Australian one nearly full as the
-model loaded, the same split wrote only 5 to 9, slower than the laptop alone.
+Both graphics cards need room for it: with the Australian one nearly full, the
+same split wrote only 5 to 9, slower than the laptop alone. Once a card has room
+again, the model moves onto it.
 "Start and finish on this computer" crosses the long link twice for every
 check, so it is slower than the usual split. The 27B is newer to this: its
 guesses come from the model itself, a few at a time.

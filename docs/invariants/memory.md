@@ -6947,6 +6947,32 @@ request (`server/sched.go`, `needsReload`). Test `a_promotion_for_a_slice_never_
 (red with the predicate always true). Why the reload placed 17 layers with 5.7 GB free is not
 known from here; `gpu_vram_available_mb` and the snapshots read it after the release.
 
+**A narrower ask moves the copy as ALL it holds (2026-12-24, FUTURE_WORK #461 (3)).** j12 refused the move outright, so a
+copy short of the card stayed so for as long as it was asked for less than it held — and its own slowness is what made
+plans ask less. The real link's 14B split (`real_link.sh` `TAG=n1224a`, Australia's 12 GB card on v0.3.358): its `[8..48)`
+was loaded with 3 of 40 layers on the card at a moment when 2,489 MB stood free. The first reply asked `[8..48)`, held the
+copy busy, and ran at 1.7 tok/s; the planner here, told 8.1 ms a layer, then took 26 layers itself and asked `[26..48)` for
+the next six, each 12-14 s after the last, with 10,362 MB of that card free: 4.8-5.3 tok/s prose, 7.9-9.0 code, where the
+laptop alone wrote 12-15. The next arm asked `[8..48)` first: loaded again from disk in 1,519 ms, 40 of 40 on the card, 0.59 ms a
+layer, 20-23 and 36-54. **`promotion_spawns_for(held, asked, ..)`** now answers the RANGE the replacement is spawned for, and
+`get_or_spawn_once` spawns that range: the one asked where it keeps everything held; the one asked for #571's slice; else the
+held ranges and the ask as ONE run (`one_run_of`; with a hole, `None`: nothing nobody asked for is loaded to bridge it).
+The run asked is then served from inside it (#449), so a tensor-parallel share, or `SWARMLLM_ELASTIC_SPANS=0`, keeps j12's refusal.
+`PlannedHere::beside` leaves room for the plan's ranges outside that run. Two guards came from
+its review: the move is weighed at the size it LOADS (`promotion_weighed` prices `segment`; the spawn's estimate of `[0..8)` would have
+moved a copy grown to `[0..48)` onto a card with room for eight layers), and a copy is retired only where the new one's processor
+share is taken too (`a_fresh_spawn_fits_in_place_of_the_worker`, as `grow_worker` asks): a peer's memory cap is below the owner's, so
+its ask could have cost the owner a copy that worked. Two explanations were written down first and were wrong:
+that the record of a split its LOAD made held it (`SplitByTheLoad`; a card that full would have been split at admission), and that
+the finished reply still held the copy (the end of all seven replies was told to the peer). The far log was not readable: the
+asked ranges are from our own log, the rest is the code. Prior art: Ollama never re-places a loaded runner it can serve from
+(`needsReload`); Petals re-chooses a server's blocks as one run of the same length. Tests
+`a_narrower_ask_moves_a_copy_to_the_card_as_all_it_holds`, `a_copy_placed_beside_a_full_card_moves_there_whole_for_a_narrower_ask`,
+`a_grown_copy_is_weighed_for_the_card_at_all_it_would_load`, `a_promotion_for_a_slice_never_narrows_the_worker`; A/B
+`SWARMLLM_NARROW_ASK_PROMOTION=0`; the move logs `DIAG: moving this model's worker to the card for a request that asks for less than it
+holds`. Rig: `split_rig.sh overlap` with
+`OVERLAP_STEPS="split free narrow narrow"`. Not yet seen on the link: the read after the release is Australia's `card_layers` in a reply that asks it for less than it holds.
+
 **Except a slice WHOLLY on the processor (2026-12-10, FUTURE_WORK #571).** j12 guards a copy
 with card layers. A worker placed wholly on the processor for want of the card has no card share
 to lose, and a split's segment never asks for everything a worker of several ranges holds — so
@@ -6962,8 +6988,7 @@ a_processor_slice, switch)`: j12's rule, or a worker with `placed_on_cpu_because
 PART of the model (`split_for` → `Part`; a whole copy on the processor moves when asked whole, and a
 peer's one-layer ask must not cost the owner's next reply a reload — review, 2026-12-10).
 What the move drops ran on the processor; the next plan reads the card where the replacement
-is. The move logs `DIAG: moving this model's processor worker to the card for the range asked`
-(INFO). Test `a_processor_worker_of_several_ranges_moves_to_the_card_for_one`; A/B
+is. `DIAG: this model's processor worker may move to the card for the range asked` (debug). Test `a_processor_worker_of_several_ranges_moves_to_the_card_for_one`; A/B
 `SWARMLLM_PROCESSOR_SLICE_PROMOTION=0`.
 
 **A worker's idle time starts at its last reply's end (2026-11-13, pre-release review).**

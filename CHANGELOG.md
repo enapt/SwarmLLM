@@ -77,6 +77,12 @@ one while you type. (#721)
 - **Other computers' reports no longer overwrite what yours measured itself.** A card timed at 10 ms a layer was planned with at 289. (#708)
 - **Code and prose are tried separately, and one easy reply no longer decides.** Two ways of sharing a model were picked that wrote slower
   than not sharing it. Afterwards 18 of 18 replies of a 14B beat the laptop alone. (#696, #702)
+- **A model loaded while a graphics card was full moves onto the card once there is room.** It could stay mostly on the processor for every later
+  reply: 5-9 tokens a second on a 14B between Thailand and Australia, where the same split writes 20-54. With two programs on one laptop, the second
+  one's part of each step went from 29-31 ms to 8. Not yet seen on a real link; the computer that holds the part needs this version. (#461)
+- **A mixture model uses the free part of a graphics card even when memory is short.** One layer short of holding every expert, a computer kept none
+  of them on its card. Qwen3 30B on a laptop with an 8 GB card and 8.5 GB of memory allowed: 42-46 tokens a second on prose, was 24-32; code and edits
+  about as before. A reply that repeats an earlier one word for word is slower, 33-41 where it was 41-53. (#461)
 - **An idle graphics card's wake-up is counted once, and avoided while you type.** First word 12 seconds after the last question: 27 ms, was 215. (#699)
 - **A model that was unloaded is no longer thought to remember your conversation,** so the next turn is planned as it will run. (#715)
 

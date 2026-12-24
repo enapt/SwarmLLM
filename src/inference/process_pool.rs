@@ -1132,16 +1132,17 @@ fn hybrid_offload_on() -> bool {
 /// (real link `TAG=j11`, its peer snapshots, 2026-11-13; the same shape on
 /// `TAG=j5`, `j7`, `j9`, `j10` — inferred from the far side's broadcasts, its
 /// own log unseen). A worker serves a slice of what it holds (#449), so it
-/// serves it as it stands, and is promoted by a request for everything it
-/// holds. Ollama never re-places a loaded runner while it can serve the
+/// serves it as it stands, and is promoted to a copy of everything it holds
+/// ([`promotion_spawns_for`]). Ollama never re-places a loaded runner while it can serve the
 /// request (`server/sched.go` `needsReload`). An empty `held` keeps nothing.
 fn promotion_keeps_what_it_holds(held: &[(u32, u32)], asked: (u32, u32)) -> bool {
     held.iter()
         .all(|&(start, end)| start >= end || (asked.0 <= start && end <= asked.1))
 }
 
-/// May a promotion spawned for `asked` retire a worker holding `held`? Where
-/// it keeps everything held ([`promotion_keeps_what_it_holds`]) — and, for
+/// The range a promotion asked for by `asked` spawns its replacement for, or
+/// `None` where it may not retire a worker holding `held`. The range asked
+/// where that keeps everything held ([`promotion_keeps_what_it_holds`]) — and, for
 /// `a_processor_slice` (a worker wholly on the processor, placed there for
 /// want of the card, holding PART of the model), for any range asked
 /// (2026-12-10, FUTURE_WORK #571).
@@ -1161,13 +1162,48 @@ fn promotion_keeps_what_it_holds(held: &[(u32, u32)], asked: (u32, u32)) -> bool
 /// and the LAN. What the move drops was on the processor; the next plan puts
 /// it on the card, where the replacement now is. `promote_processor_slices`:
 /// [`processor_slices_promote`], the A/B switch.
-fn promotion_may_retire(
+///
+/// **Else everything held, as one run** (2026-12-24, FUTURE_WORK #461 (3)),
+/// where the worker `serves_a_run_inside` it (#449) and it has no hole
+/// ([`one_run_of`]). Refused outright, a copy short of the card stayed so for
+/// as long as it was asked for less than it held, and its own slowness is what
+/// made plans ask less: a 14B's `[8..48)` on a 12 GB card, 3 layers of 40 on it
+/// from a moment when the card was full, was asked `[26..48)` for six replies
+/// beside 10,362 MB free, the split writing 5-9 tokens a second; asked
+/// `[8..48)` again it loaded whole in 1.5 s and wrote 20-54 (real link
+/// `TAG=n1224a`). `SWARMLLM_NARROW_ASK_PROMOTION=0` refuses, as before.
+fn promotion_spawns_for(
     held: &[(u32, u32)],
     asked: (u32, u32),
     a_processor_slice: bool,
     promote_processor_slices: bool,
-) -> bool {
-    promotion_keeps_what_it_holds(held, asked) || (a_processor_slice && promote_processor_slices)
+    serves_a_run_inside: bool,
+) -> Option<(u32, u32)> {
+    if promotion_keeps_what_it_holds(held, asked) || (a_processor_slice && promote_processor_slices)
+    {
+        return Some(asked);
+    }
+    one_run_of(held, asked).filter(|_| serves_a_run_inside)
+}
+
+/// `asked` and every range of `held` as ONE run, `None` where they leave a
+/// hole: layers nobody asked this computer to hold are not loaded to bridge it.
+fn one_run_of(held: &[(u32, u32)], asked: (u32, u32)) -> Option<(u32, u32)> {
+    let mut runs: Vec<(u32, u32)> = held.iter().copied().filter(|r| r.0 < r.1).collect();
+    runs.push(asked);
+    runs.sort_unstable();
+    let (&first, rest) = runs.split_first()?;
+    rest.iter().try_fold(first, |run, r| {
+        (r.0 <= run.1).then_some((run.0, run.1.max(r.1)))
+    })
+}
+
+/// `SWARMLLM_NARROW_ASK_PROMOTION=0` leaves a copy short of the card where it
+/// is while requests ask for less than it holds — the rule before 2026-12-24
+/// (#461 (3)), for A/B inside one binary.
+fn narrow_asks_promote() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_NARROW_ASK_PROMOTION").as_deref() != Ok("0"))
 }
 
 /// `SWARMLLM_DRAFTER_PROMOTION=0` leaves a drafter loaded on the processor
@@ -6034,7 +6070,9 @@ impl PlannedHere {
     }
 
     /// The plan's ranges here that a spawn of `segment` does not load, if the
-    /// plan is recent and `segment` is one of its ranges.
+    /// plan is recent and `segment` holds one of its ranges (a replacement
+    /// holding all its predecessor did is wider than the range asked for,
+    /// `promotion_spawns_for`).
     fn beside(
         &self,
         model: &ModelId,
@@ -6045,14 +6083,11 @@ impl PlannedHere {
             return Vec::new();
         };
         let (ranges, at) = &*entry;
-        if now.saturating_duration_since(*at) >= PLANNED_HERE_FOR || !ranges.contains(&segment) {
+        let held = |r: &(u32, u32)| segment.0 <= r.0 && r.1 <= segment.1;
+        if now.saturating_duration_since(*at) >= PLANNED_HERE_FOR || !ranges.iter().any(held) {
             return Vec::new();
         }
-        ranges
-            .iter()
-            .copied()
-            .filter(|&r| !(segment.0 <= r.0 && r.1 <= segment.1))
-            .collect()
+        ranges.iter().copied().filter(|r| !held(r)).collect()
     }
 }
 
@@ -9192,22 +9227,62 @@ impl ModelProcessPool {
     /// only reached for a model this node has actually demoted. Nothing here
     /// touches the disk.
     ///
-    /// **`segment` is the range the replacement will be spawned for**, REQUIRED:
-    /// a promotion that would hold less than the worker holds is never taken
-    /// ([`promotion_keeps_what_it_holds`], #3 (j12)) — unless the worker is a
-    /// slice wholly on the processor ([`promotion_may_retire`], #571), the one
-    /// case this reads the model's header for its layer count
-    /// ([`Self::split_for`]).
+    /// **Answers the range the replacement is spawned for** ([`Self::promotion_range`]),
+    /// which holds what this worker holds: `segment`, the range asked, alone
+    /// would drop the rest of it (#3 (j12)).
     fn worker_should_return_to_gpu(
         &self,
         model_id: &ModelId,
         handle: &WorkerHandle,
         segment: (u32, u32),
         requester: Requester,
-    ) -> bool {
+        shape: RunShape,
+    ) -> Option<(u32, u32)> {
         if !handle.short_of_the_card() {
-            return false;
+            return None;
         }
+        let spawns = self.promotion_range(model_id, handle, segment, shape)?;
+        if !self.promotion_weighed(model_id, handle, spawns, !self.gpu_is_usable(), requester) {
+            return None;
+        }
+        // A split's processor share is weighed against `requester`'s memory,
+        // and a peer's is less than the owner's: a copy that works is never
+        // retired for one its asker would then be refused (review 2026-12-24;
+        // `grow_worker` asks the same before it retires one).
+        if !self.a_fresh_spawn_fits_in_place_of_the_worker(model_id, spawns, requester) {
+            handle.note_promotion_refused();
+            tracing::debug!(
+                model = %model_id,
+                loads = format!("[{}..{})", spawns.0, spawns.1),
+                "DIAG: the card has room for more of this model, but this computer's memory \
+                 would refuse the rest of the copy that replaced it — it stays as it is"
+            );
+            return None;
+        }
+        if spawns != segment {
+            tracing::info!(
+                model = %model_id,
+                asked = format!("[{}..{})", segment.0, segment.1),
+                loads = format!("[{}..{})", spawns.0, spawns.1),
+                off_switch = "SWARMLLM_NARROW_ASK_PROMOTION=0",
+                "DIAG: moving this model's worker to the card for a request that asks for less \
+                 than it holds — the replacement holds all of it (#461)"
+            );
+        }
+        Some(spawns)
+    }
+
+    /// The range a replacement of `handle` on the card would be spawned for
+    /// when `segment` is asked ([`promotion_spawns_for`]), room there aside. A
+    /// slice wholly on the processor is the one case this reads the model's
+    /// header for its layer count ([`Self::split_for`]).
+    fn promotion_range(
+        &self,
+        model_id: &ModelId,
+        handle: &WorkerHandle,
+        segment: (u32, u32),
+        shape: RunShape,
+    ) -> Option<(u32, u32)> {
         let held: Vec<(u32, u32)> = handle
             .charged_segments
             .lock()
@@ -9217,12 +9292,16 @@ impl ModelProcessPool {
         let a_processor_slice = narrows
             && handle.placed_on_cpu_because.is_some()
             && self.split_for(model_id, &held) == SplitFor::Part;
-        if !promotion_may_retire(
+        let spawns = promotion_spawns_for(
             &held,
             segment,
             a_processor_slice,
             processor_slices_promote(),
-        ) {
+            shape == RunShape::Plain
+                && crate::inference::split::view::elastic_spans_on()
+                && narrow_asks_promote(),
+        );
+        if spawns.is_none() {
             tracing::debug!(
                 model = %model_id,
                 held = ?held,
@@ -9230,21 +9309,17 @@ impl ModelProcessPool {
                 "DIAG: not moving this model's worker to the card for a request it serves \
                  from what it holds — the replacement would hold only the range asked for"
             );
-            return false;
-        }
-        let moves =
-            self.promotion_weighed(model_id, handle, segment, !self.gpu_is_usable(), requester);
-        if moves && narrows {
-            tracing::info!(
+        } else if narrows && spawns == Some(segment) {
+            tracing::debug!(
                 model = %model_id,
                 held = ?held,
                 asked = format!("[{}..{})", segment.0, segment.1),
-                "DIAG: moving this model's processor worker to the card for the range asked — \
+                "DIAG: this model's processor worker may move to the card for the range asked — \
                  its other ranges ran on the processor and load where the next plan puts them \
                  (#571)"
             );
         }
-        moves
+        spawns
     }
 
     /// May the live worker `handle` of a drafter be loaded again on the card,
@@ -9306,7 +9381,8 @@ impl ModelProcessPool {
     /// Whether `get_or_spawn` hands `handle` out as it stands or retires it to
     /// load on the card again: a drafter's answer
     /// ([`Self::guest_moves_to_the_card`]) or a tenant's
-    /// ([`Self::worker_should_return_to_gpu`]).
+    /// ([`Self::worker_should_return_to_gpu`]). `Some`: the range the
+    /// replacement is spawned for, never less than a tenant's worker held.
     fn worker_moves_to_the_card(
         &self,
         model_id: &ModelId,
@@ -9314,17 +9390,14 @@ impl ModelProcessPool {
         segment: (u32, u32),
         tenancy: Tenancy,
         requester: Requester,
-    ) -> bool {
+        shape: RunShape,
+    ) -> Option<(u32, u32)> {
         match tenancy {
-            Tenancy::Guest { leaves_mb, .. } => self.guest_moves_to_the_card(
-                model_id,
-                handle,
-                segment,
-                tenancy.kv_charge(),
-                leaves_mb,
-            ),
+            Tenancy::Guest { leaves_mb, .. } => self
+                .guest_moves_to_the_card(model_id, handle, segment, tenancy.kv_charge(), leaves_mb)
+                .then_some(segment),
             Tenancy::Tenant => {
-                self.worker_should_return_to_gpu(model_id, handle, segment, requester)
+                self.worker_should_return_to_gpu(model_id, handle, segment, requester, shape)
             }
         }
     }
@@ -9391,6 +9464,15 @@ impl ModelProcessPool {
         }
         inputs.budget_mb = self.vram_budget_now();
         inputs.committed_mb = self.vram_committed_mb();
+        // What the worker was SPAWNED for priced `gpu_estimate_mb`; a range it
+        // grew since, or an ask that takes in more, is weighed at its own size
+        // — `[0..8)`'s estimate moved a copy grown to `[0..48)` onto a card
+        // with room for eight layers (review 2026-12-24).
+        inputs.gpu_estimate_mb = inputs.gpu_estimate_mb.max(self.estimate_gpu_footprint_mb(
+            model_id,
+            Some(segment),
+            KvCharge::Typical,
+        ));
         // The spawn's own split of the asked range, in the room the spawn
         // would weigh it in: the budget just read, less what it leaves for the
         // plan's other ranges here, plus the worker's own card share — the
@@ -9405,7 +9487,7 @@ impl ModelProcessPool {
                 .partial_gpu_layers(
                     model_id,
                     Some(segment),
-                    handle.gpu_estimate_mb,
+                    inputs.gpu_estimate_mb,
                     inputs
                         .budget_mb
                         .saturating_sub(leaving_mb)
@@ -9416,7 +9498,7 @@ impl ModelProcessPool {
         }
         // Retiring the worker gives its own share back, so only the rest has
         // to be found among the other models.
-        let still_needed = handle.gpu_estimate_mb.saturating_sub(inputs.own_card_mb);
+        let still_needed = inputs.gpu_estimate_mb.saturating_sub(inputs.own_card_mb);
         inputs.reclaimable_mb =
             self.reclaimable_vram_mb(model_id, still_needed, inputs.budget_mb, requester);
         let moves = should_return_to_gpu(&inputs);
@@ -9438,6 +9520,13 @@ impl ModelProcessPool {
     /// and treating it as disqualifying is what made the promotion unable to
     /// reconsider the very condition it exists for.
     fn gpu_is_usable(&self) -> bool {
+        #[cfg(test)]
+        if self
+            .test_card_in_play
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return true;
+        }
         if self.gpu_layers.load(std::sync::atomic::Ordering::Relaxed) == 0 {
             return false;
         }
@@ -14263,7 +14352,9 @@ impl ModelProcessPool {
                      failing the request"
                 );
                 self.retire_dead_worker(model_id).await;
-            } else if !self.worker_moves_to_the_card(model_id, &handle, segment, tenancy, requester)
+            } else if self
+                .worker_moves_to_the_card(model_id, &handle, segment, tenancy, requester, shape)
+                .is_none()
             {
                 if handle.serves_segment(segment, shape) {
                     return Ok(Some(handle));
@@ -14313,19 +14404,22 @@ impl ModelProcessPool {
         // respawn that runs no more of them on the card missed, as one landing
         // wholly on the processor does.
         let mut card_layers_retired: Option<usize> = None;
-        let retire_for_gpu = match self.workers.get(model_id) {
+        let moves_to = match self.workers.get(model_id) {
             // Same again under the lock: a worker can die between the fast
             // path and here, and returning it would land the caller on its own
             // `dead` check.
             Some(handle) if handle.dead.load(Ordering::Acquire) => {
                 drop(handle);
                 self.retire_dead_worker_locked(model_id);
-                false
+                None
             }
             Some(handle) => {
                 handle.note_handed_out();
                 card_layers_retired = handle.split_card_layers().map(|(now, _)| now);
-                if !self.worker_moves_to_the_card(model_id, &handle, segment, tenancy, requester) {
+                let moves_to = self.worker_moves_to_the_card(
+                    model_id, &handle, segment, tenancy, requester, shape,
+                );
+                if moves_to.is_none() {
                     // Another task spawned it while this one waited. Hand it
                     // back only if it holds THIS range: returned uncharged, the
                     // worker loads whatever a forward names, and memory the pool
@@ -14336,10 +14430,14 @@ impl ModelProcessPool {
                         .serves_segment(segment, shape)
                         .then(|| handle.clone()));
                 }
-                true
+                moves_to
             }
-            None => false,
+            None => None,
         };
+        let retire_for_gpu = moves_to.is_some();
+        // From here on the range is the replacement's: all its predecessor
+        // held, and the run asked for inside it (`promotion_spawns_for`).
+        let segment = moves_to.unwrap_or(segment);
         // Crash-loop backoff: refuse to re-spawn while a recent failure is
         // still inside its cooldown window. Without this a permanently-broken
         // model (corrupt shards, GPU OOM on load) burns one
@@ -18677,7 +18775,10 @@ mod tests {
     /// off restores it.
     #[test]
     fn a_processor_worker_of_several_ranges_moves_to_the_card_for_one() {
-        use super::promotion_may_retire as may;
+        // Tensor-parallel shares, so nothing but the ask itself is offered.
+        let may = |held: &[(u32, u32)], asked, slice, on| {
+            super::promotion_spawns_for(held, asked, slice, on, false) == Some(asked)
+        };
         let held = [(0, 7), (8, 21), (63, 64)];
         assert!(
             may(&held, (63, 64), true, true),
@@ -18689,6 +18790,43 @@ mod tests {
         );
         assert!(!may(&held, (63, 64), true, false), "the switch off");
         assert!(may(&[(0, 48)], (0, 48), false, false), "asked for it all");
+    }
+
+    /// **A copy short of the card moves there as all it holds, whatever run of
+    /// it is asked** (#461 (3), real link `TAG=n1224a`): refused for the narrower
+    /// ask, a 14B's `[8..48)` kept 37 of 40 layers on the processor beside a
+    /// free card for as long as plans asked it for `[26..48)`.
+    #[test]
+    fn a_narrower_ask_moves_a_copy_to_the_card_as_all_it_holds() {
+        use super::promotion_spawns_for as spawns;
+        assert_eq!(
+            spawns(&[(8, 48)], (26, 48), false, true, true),
+            Some((8, 48))
+        );
+        assert_eq!(
+            spawns(&[(8, 48)], (8, 48), false, true, true),
+            Some((8, 48))
+        );
+        assert_eq!(
+            spawns(&[(0, 8), (8, 48)], (26, 48), false, true, true),
+            Some((0, 48)),
+            "two ranges that meet are one run"
+        );
+        assert_eq!(
+            spawns(&[(0, 4), (44, 48)], (0, 30), false, true, true),
+            None,
+            "a hole is not loaded to bridge it: served as it stands (#3 (j12))"
+        );
+        assert_eq!(
+            spawns(&[(8, 48)], (26, 48), false, true, false),
+            None,
+            "a share no wider copy serves, or the switch off"
+        );
+        assert_eq!(
+            spawns(&[(0, 7), (8, 21), (63, 64)], (63, 64), true, true, true),
+            Some((63, 64)),
+            "a slice wholly on the processor moves for the range asked (#571)"
+        );
     }
 
     /// **A reply's end marks its worker used, as its start does; a peer's
@@ -21316,7 +21454,15 @@ mod tests {
             p.guest_fit(&drafter, range, kv, Requester::Swarm(None), &target)
         };
         let moves = |p: &ModelProcessPool, h: &WorkerHandle| {
-            p.worker_moves_to_the_card(&drafter, h, range, guest, Requester::Swarm(None))
+            p.worker_moves_to_the_card(
+                &drafter,
+                h,
+                range,
+                guest,
+                Requester::Swarm(None),
+                RunShape::Plain,
+            )
+            .is_some()
         };
 
         let p = pool("/tmp/swarmllm-713-moves");
@@ -29881,6 +30027,132 @@ mod admission_tests {
         );
         assert!(card_mb > charged.0);
         assert!(p.vram_committed_mb() <= 6_600, "{}", p.vram_committed_mb());
+    }
+
+    /// A worker of `m` ([`fourteen_b`]) idle for a minute, spawned for
+    /// `spawned` with 3 of its layers on a card that `card` says is free, 6 GB
+    /// of it in the machine.
+    async fn fourteen_b_mostly_on_the_processor(
+        m: &ModelId,
+        spawned: (u32, u32),
+        card: &Arc<std::sync::atomic::AtomicU64>,
+    ) -> (
+        ModelProcessPool,
+        Arc<WorkerHandle>,
+        interprocess::local_socket::tokio::Stream,
+    ) {
+        let p = pool();
+        p.test_card_in_play.store(true, Ordering::Relaxed);
+        p.set_gpu_layers(-1);
+        p.set_ram_budget_mb(100_000);
+        let read = card.clone();
+        p.set_vram_budget_source(Box::new(move || Some(read.load(Ordering::Relaxed))));
+        p.test_footprint_inputs.insert(m.clone(), fourteen_b());
+        let (mut h, worker_end) = super::tests::fake_worker_handle_split_with_its_end(
+            false,
+            None,
+            false,
+            std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(60))
+                .expect("a clock old enough to express the idle time"),
+            Some(CardSplit::Layers {
+                on_card: 3,
+                total: (spawned.1 - spawned.0) as usize,
+            }),
+        )
+        .await;
+        Arc::get_mut(&mut h).expect("one owner").gpu_estimate_mb =
+            p.estimate_gpu_footprint_mb(m, Some(spawned), KvCharge::Typical);
+        h.record_segment_placed_as_spawned(spawned);
+        h.charged_mb.store(900, Ordering::Release);
+        h.host_share_mb.store(6_000, Ordering::Release);
+        p.vram_reserved_mb.insert(m.clone(), 900);
+        p.ram_reserved_mb.insert(m.clone(), 6_000);
+        (p, h, worker_end)
+    }
+
+    /// **A copy placed beside a full card moves there whole once the card is
+    /// free, though it is asked for less than it holds** (#461 (3)):
+    /// Australia's `[8..48)`, asked `[26..48)` for six replies at 5-9 tokens a
+    /// second (real link `TAG=n1224a`). And a peer's ask never costs the
+    /// owner a copy that works: where the new one's processor share would be
+    /// refused, the old one stays.
+    #[tokio::test]
+    async fn a_copy_placed_beside_a_full_card_moves_there_whole_for_a_narrower_ask() {
+        let m = ModelId("fourteen-b-461-narrow".into());
+        let (held, asked) = ((8, 48), (26, 48));
+        let card = Arc::new(std::sync::atomic::AtomicU64::new(2_489));
+        let (p, h, _worker_end) = fourteen_b_mostly_on_the_processor(&m, held, &card).await;
+        let moves = |segment, shape| {
+            // Past the last refusal's hold.
+            h.promotion_refused_ms.store(0, Ordering::Relaxed);
+            p.worker_should_return_to_gpu(&m, &h, segment, Requester::Swarm(None), shape)
+        };
+        assert_eq!(
+            moves(asked, super::RunShape::Plain),
+            None,
+            "the card is full"
+        );
+
+        card.store(11_000, Ordering::Relaxed);
+        assert_eq!(moves(asked, super::RunShape::Plain), Some(held));
+        assert_eq!(moves(held, super::RunShape::Plain), Some(held));
+        assert_eq!(
+            moves(asked, super::RunShape::TensorParallel),
+            None,
+            "a share is not served from a wider copy"
+        );
+
+        // Room for most of it, the rest in a machine that takes it — or not.
+        let half = (3_000..9_000)
+            .step_by(100)
+            .find(|&free| {
+                // The worker's own 900 MB are still charged.
+                p.partial_gpu_layers(&m, Some(held), 9_000, free + 900, Requester::Owner)
+                    .map(CardSplit::card_share)
+                    .is_some_and(|(on_card, of)| on_card * 2 >= of && on_card < of)
+            })
+            .expect("fixture: a card that takes half of the slice, not all of it");
+        card.store(half, Ordering::Relaxed);
+        assert_eq!(
+            moves(asked, super::RunShape::Plain),
+            Some(held),
+            "{half} MB free"
+        );
+        p.set_ram_budget_mb(500);
+        assert_eq!(
+            moves(asked, super::RunShape::Plain),
+            None,
+            "the asker's memory would refuse the new copy's processor share"
+        );
+    }
+
+    /// **A copy grown since its spawn is weighed at the size it would load**
+    /// (review 2026-12-24): `[0..8)`'s estimate would move `[0..48)` onto a
+    /// card with room for eight layers.
+    #[tokio::test]
+    async fn a_grown_copy_is_weighed_for_the_card_at_all_it_would_load() {
+        let m = ModelId("fourteen-b-461-grown".into());
+        let card = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (p, h, _worker_end) = fourteen_b_mostly_on_the_processor(&m, (0, 8), &card).await;
+        h.record_charged_segment((8, 48), 0);
+        let moves = || {
+            h.promotion_refused_ms.store(0, Ordering::Relaxed);
+            p.worker_should_return_to_gpu(
+                &m,
+                &h,
+                (26, 48),
+                Requester::Owner,
+                super::RunShape::Plain,
+            )
+        };
+        card.store(h.gpu_estimate_mb + 1_000, Ordering::Relaxed);
+        assert_eq!(moves(), None, "room for its first eight layers only");
+        card.store(
+            p.estimate_gpu_footprint_mb(&m, Some((0, 48)), KvCharge::Typical) + 100,
+            Ordering::Relaxed,
+        );
+        assert_eq!(moves(), Some((0, 48)));
     }
 
     /// Qwen2.5-14B-Instruct Q4_K_M's shape: 48 layers, 8 of 40 heads keeping
