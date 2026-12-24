@@ -15,8 +15,8 @@ Qwen, Gemma, gpt-oss, Mistral and more) on your Windows, Mac or Linux computer.
 
 <!-- headline:begin. Every number here must appear in the speed section's visible text below: the_readme_headline_figures_come_from_its_speed_section -->
 - **1.5× the speed of llama.cpp.** On an 8 GB laptop graphics card it writes
-  91–99 tokens a second to llama.cpp's 61; on the processor alone it reads a
-  document 1.9× as fast. ([The numbers](#how-fast-is-it))
+  89–94 tokens a second to llama.cpp's 60; on the processor alone it reads a
+  document 1.8× as fast. ([The numbers](#how-fast-is-it))
 - **Faster together.** A 14B model shared between a laptop in Thailand and a
   volunteer's computer in Australia writes code about 2.7× as fast as the
   laptop can alone, and prose about 1.5× as fast.
@@ -41,7 +41,8 @@ downloads for older computers are on the [release page](https://github.com/enapt
 
 **Building something?** The same install is a drop-in API on `localhost:8800`:
 chat completions, the Responses API, Anthropic Messages, embeddings,
-streaming, tool calls, JSON schemas and an MCP server — with no per-token bill,
+streaming, tool calls, JSON schemas, questions about pictures and an MCP
+server — with no per-token bill,
 and models bigger than your machine behind the same URL. It works with the
 OpenAI SDK, Claude Code, Continue, Cline, Open WebUI, agent frameworks and
 Home Assistant.
@@ -237,23 +238,23 @@ For the technically curious — the details are in the
 
 ## How fast is it?
 
-<!-- speeds:begin, reviewed for 0.3.358-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
+<!-- speeds:begin, reviewed for 0.3.359-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
 Speed is in **tokens a second**: a token is a word or part of one, and most
 people read about 5 a second. The figures are from the project's test laptop,
 with an 8 GB NVIDIA RTX 3070 graphics card and an 8-core AMD Ryzen 7 5800H
 processor, on its own or teamed up with volunteers' computers.
 
 <!-- release-check:begin -->
-<!-- from the v0.3.357 release check, timed on the downloaded release -->
+<!-- from the v0.3.358 release check, timed on the downloaded release -->
 **On one computer.** Each model reads a 1,800-token document and writes 128
 tokens about it.
 
 | Model | Runs on | Writing (tokens a second) | Reading (tokens a second) |
 |---|---|---|---|
-| Qwen2.5 Coder 7B | the graphics card | 95–97 | 2,230 |
-| Qwen2.5 14B | card and processor (too big for the card) | 17.0–18.2 | 800 |
-| Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 23.4–29.7 | 1,120–1,130 |
-| Llama 3.2 3B | the processor only | 21.2–21.8 | 160 |
+| Qwen2.5 Coder 7B | the graphics card | 90–96 | 2,190 |
+| Qwen2.5 14B | card and processor (too big for the card) | 16.9–18.5 | 750–760 |
+| Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 34–35 | 1,010–1,150 |
+| Llama 3.2 3B | the processor only | 19.8–20.8 | 150 |
 <!-- release-check:end -->
 
 **Across computers.** The same laptop, in Thailand, asking a volunteer's
@@ -264,12 +265,12 @@ several words.
 
 | Model, and how it is shared | Writing code | Writing prose |
 |---|---|---|
-| Qwen2.5 14B, this laptop alone | 14.5–17.2 | 13.2–16.6 |
-| Qwen2.5 14B, about a sixth on this laptop and the rest in Australia | 32.4–57.7 | 18.6–24.3 |
-| Qwen2.5 14B, half on each, set to "Start and finish on this computer" | 27.1–27.2 | 11.9–12.2 |
-| Qwen3.5 9B, about half on this laptop and half in Australia, a smaller Qwen 3.5 guessing on this laptop's card | 27.3–29.5 | 17.3–17.6 |
-| Qwen3.8 27B, a third on this laptop and the rest in Australia (too big for either card) | 14.7–17.4 | 9.1–9.3 |
-<!-- measured on: every across-computer row main e61a6a0bd's CUDA build on this laptop against the far computer aa3d1e66 in Australia on the published v0.3.357, 12-22 19:03-19:29Z, 131-139 ms minimum round trip, greedy replies after a warm-up. The 14B: ~/swarmllm-gate/deep/fr/real_link.sh, 160 tokens, the client's decode_tok_s, alone and split in one sitting, mirrored (TAG=n1223a, arms locald / flowwide / flowwide / locald, three code and three prose prompts, the 1.5B helper on this card in every arm: alone code 16.11 / 15.69 / 16.70 / 17.21 / 14.46 / 16.23, prose 13.55 / 13.24 / 16.07 / 13.99 / 13.99 / 16.58; split code 50.81 / 41.64 / 32.38 / 57.73 / 43.79 / 36.65, prose 22.53 / 24.26 / 18.61 / 23.79 / 23.24 / 22.29); "start and finish" TAG=n1223s dsdwfit x2 (code 27.06 / 27.24, prose 11.91 / 12.16); the 9B real_link9b.sh TAG=n1223_9b flowc x2 (code 27.32 / 29.50, prose 17.57 / 17.25). The 27B: ~/swarmllm-gate/n1223/real/final27.sh, two arms, thinking off, 300 tokens of code and 118 of prose, the ask's own reply_tok_s (code 16.47 / 16.94 / 14.70 / 17.35, prose 9.09 / 9.30, copying a passage 28.22 / 25.59); this laptop holds 13 of its parts, Australia layers 21-63. -->
+| Qwen2.5 14B, this laptop alone | 14.0–16.6 | 12.8–16.0 |
+| Qwen2.5 14B, about a sixth on this laptop and the rest in Australia | 31.3–55.8 | 18.0–23.5 |
+| Qwen2.5 14B, half on each, set to "Start and finish on this computer" | 26.2–26.3 | 11.5–11.8 |
+| Qwen3.5 9B, about half on this laptop and half in Australia, a smaller Qwen 3.5 guessing on this laptop's card | 26.4–28.5 | 16.7–17.0 |
+| Qwen3.8 27B, a third on this laptop and the rest in Australia (too big for either card) | 14.2–16.8 | 8.8–9.0 |
+<!-- measured on: every across-computer row main e61a6a0bd's CUDA build on this laptop against the far computer aa3d1e66 in Australia on the published v0.3.357, 12-22 19:03-19:29Z, 131-139 ms minimum round trip, greedy replies after a warm-up. The 14B: ~/swarmllm-gate/deep/fr/real_link.sh, 160 tokens, the client's decode_tok_s, alone and split in one sitting, mirrored (TAG=n1223a, arms locald / flowwide / flowwide / locald, three code and three prose prompts, the 1.5B helper on this card in every arm: alone code 16.11 / 15.69 / 16.70 / 17.21 / 14.46 / 16.23, prose 13.55 / 13.24 / 16.07 / 13.99 / 13.99 / 16.58; split code 50.81 / 41.64 / 32.38 / 57.73 / 43.79 / 36.65, prose 22.53 / 24.26 / 18.61 / 23.79 / 23.24 / 22.29); "start and finish" TAG=n1223s dsdwfit x2 (code 27.06 / 27.24, prose 11.91 / 12.16); the 9B real_link9b.sh TAG=n1223_9b flowc x2 (code 27.32 / 29.50, prose 17.57 / 17.25). The 27B: ~/swarmllm-gate/n1223/real/final27.sh, two arms, thinking off, 300 tokens of code and 118 of prose, the ask's own reply_tok_s (code 16.47 / 16.94 / 14.70 / 17.35, prose 9.09 / 9.30, copying a passage 28.22 / 25.59); this laptop holds 13 of its parts, Australia layers 21-63. Corrected 12-24: this laptop's clock ran slow that evening (it counted 0.967 s a second, from the system journal over those very minutes), so every figure in the table is that evening's times 0.967; the ones above are as they were timed. Checked again 12-23 23:49 - 12-24 00:06Z on the raw clock (~/swarmllm-gate/deep/fr/real_link_n1224a, main 5482d438b here, the published v0.3.358 in Australia, the same prompts and arms): arm 1 alone code 15.49 / 12.58 / 14.28, prose 13.11 / 12.71 / 13.65; arm 2 split code 8.73 / 7.93 / 8.97, prose 4.82 / 4.92 / 5.26; arm 3 split code 53.78 / 37.49 / 35.9, prose 20.72 / 20.22 / 22.64; arm 4 alone code 15.15 / 13.45 / 14.18, prose 11.65 / 12.65 / 12.69. Arm 2's far copy had 3 of its 40 layers on a card with 2,489 MB free at the load (FUTURE_WORK #461), arm 3's all 40: arm 2 is the sentence below the table, not a row. -->
 
 These replies always take the model's likeliest next word. Many chat apps ask
 for some randomness instead (a "temperature" of 0.7 to 1.0): on the 14B split
@@ -279,6 +280,8 @@ guess.
 Together the two continents write the 14B's code about 2.7× as fast as the
 laptop alone, and its prose about 1.5× as fast. Code is easier to guess, and the
 guesses keep the long link busy ([how](docs/plans/faster_than_local.md)).
+Both graphics cards need room for it: with the Australian one nearly full as the
+model loaded, the same split wrote only 5 to 9, slower than the laptop alone.
 "Start and finish on this computer" crosses the long link twice for every
 check, so it is slower than the usual split. The 27B is newer to this: its
 guesses come from the model itself, a few at a time.
@@ -289,13 +292,13 @@ the graphics card, asked the same way as SwarmLLM, through its own server:
 
 | Model, and where it runs | Writing: SwarmLLM | Writing: llama.cpp | Reading: SwarmLLM | Reading: llama.cpp |
 |---|---|---|---|---|
-| Qwen2.5 Coder 7B, the graphics card | 91–99 | 61 | 2,040–2,190 | 2,030 |
-| Llama 3.2 3B, the processor only | 18–21 | 14.6–14.7 | 141–143 | 74 |
+| Qwen2.5 Coder 7B, the graphics card | 89–94 | 60 | 1,950–2,130 | 2,010–2,030 |
+| Llama 3.2 3B, the processor only | 16.6–19.5 | 13.0–13.3 | 133–134 | 71–79 |
 
-On the card SwarmLLM writes about 1.5× as fast and reads the document a
-little faster. On the processor it writes about 1.4× as fast and reads the
-document about 1.9× as fast.
-<!-- measured on: both programs in one sitting, 12-21 00:23-00:36Z (~/swarmllm-gate-common/vs_llamacpp.sh, ~/swarmllm-gate/readme356/vs_llamacpp.out), the live node stopped, the card at 1,177 MiB with the desktop's own apps open (llama.cpp's server wrote 61.3 against 61.0 at the 12-19 sitting on an idle card): SwarmLLM the published v0.3.355 as the release check runs it (its own 1,806-1,812-token document, 128 tokens written, two runs of two replies, range across all four; card writing 90.6 / 96.5 and 90.7 / 98.6, reading 2,130 / 2,041 and 2,189 / 2,091; processor writing 21.0 / 17.7 and 19.9 / 20.0, reading 141.0 / 141.7 and 140.5 / 142.7); on the card llama.cpp 4b1a27f's llama-server (-ngl 99, flash attention on, -c 8192, no prompt cache) asked by the SAME client, nonces and warm-up (reading 2,032 / 2,030, writing 61.3 / 61.1) — llama-bench reads back to back and never meets the card's clock drop after ~2 s idle (flash attention on: read 2,290-2,297, wrote 62.8; off: read 1,898-1,904, wrote 58.5-59.0); on the processor llama.cpp's CPU-only build in llama-bench, 8 threads (reading 74.2 / 74.5, writing 14.6-14.7; 4 threads: reading 48.9-49.6, writing 13.0-13.2). 0 driver events. -->
+On the card SwarmLLM writes about 1.5× as fast and reads the document as
+fast. On the processor it writes about 1.4× as fast and reads the document
+about 1.8× as fast.
+<!-- measured on: both programs in one sitting, 12-23 23:29-23:43Z (~/swarmllm-gate-common/vs_llamacpp.sh, ~/swarmllm-gate/n1224/vs_llamacpp359.out, rows by lctable.py), the live node stopped, the card at 1,038 MiB with the desktop's own apps open: SwarmLLM the published v0.3.358 as the release check runs it (its own 1,760-1,812-token document, 128 tokens written, two runs of two replies, range across all four; card writing 90.8 / 89.4 and 93.5 / 92.7, reading 2,126 / 1,954 and 2,072 / 1,984; processor writing 18.8 / 18.8 and 19.5 / 16.6, reading 134 / 133 and 134 / 133); on the card llama.cpp 4b1a27f's llama-server (-ngl 99, flash attention on, -c 8192, no prompt cache) asked by the SAME client, nonces and warm-up (writing 60.0 / 59.6, reading 2,029 / 2,011), every one of these on a clock nothing adjusts (CLOCK_MONOTONIC_RAW); on the processor llama.cpp's CPU-only build in llama-bench, 8 threads, which times itself on the adjusted clock: 13.7 written and 78.4 read a second as it printed them, times that clock's rate over those minutes, 0.953-0.959 from the system journal, so its range is each sample at both rates (4 threads were slower). 0 driver events. -->
 
 **Deep into a conversation.** With about 8,000 tokens of conversation already
 read, on the processor only, each program timed by its own benchmark tool:
@@ -533,7 +536,7 @@ SwarmLLM is built by a human developer working with Claude Code, an AI
 programming assistant: the human sets the direction, tests and reviews, and
 Claude writes the code. We say so openly so you can judge the project on its
 merits. Every change is checked by thousands of automated tests
-(5679 lib tests + 80 integration tests) before it ships, and regular
+(5786 lib tests + 80 integration tests) before it ships, and regular
 automated audits are logged in the repository. Scrutiny and contributions are
 welcome.
 

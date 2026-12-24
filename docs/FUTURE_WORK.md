@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #747**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #748**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -40,53 +40,45 @@ residual).
 
 ## ▶ PRIORITIES — read this first
 
-**Ranked 2026-12-23, after v0.3.358.** ONE list, rewritten in place when the order changes; the text it replaces goes
+**Ranked 2026-12-24, for the days after v0.3.359.** ONE list, rewritten in place when the order changes; the text it replaces goes
 to the archive's § "PRIORITIES as they stood". The order follows the user's standing directions: fast splits of the
 models between (~14B, 27-35B, 70B) at 20-30 tok/s are THE aim, cards first, the load spread thin, new users first,
 and a model-independent speed lever every night that reaches processors and the Mac.
 
 **0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** An open
-entry closes on a confirming read; a closed one (#644, #647, #652) is reopened only if the read contradicts it.
-- **Owed from v0.3.358** (published 12-23 02:44Z), most once Australia's 12 GB card runs it (read 12-23: its whole copy of
-  the 14B stands on 48 of 48 card layers, 43 before): #681/#683 (the 27B: 43 layers on the card, a round of ~300 ms down to ~230 estimated),
-  #669 (one popular model a day taken there), #672 (a real Gemma 4 split, every computer updated), #671 (a 70B still loaded two
-  minutes after a reply). From any computer: `examples/fleet_report.py` shows no part that went round (#682, #666, #687, #688,
-  #691, #697), and the owner of a `.FULLBACKUP` folder was told (#679).
-- From .356, read 12-21 and confirmed: #647/#652 ("this reply's checks crossed at 5 bits"), #639 (1)
-  (`resumed_from=1984` at a second conversation's opening), #644 (`resumed_from=2048`). Owed from v0.3.357:
-  #642's rounds to Australia while it serves parts (uploads yield), the 10 s QUIC lines on a
-  bad hour; #661/#662 (a restart's first-seconds DIAG lines in this node's log); #517 (D)/(E) on a real newcomer's log.
-- Older, still unread: #541 (a sibling beside a hand-off), #490, #453 (a widening gate arm), #557 (the Intel Mac
-  `765dcbaf`, offline since 12-07).
-  Read 12-21: #452 (a) on another node (its body), #550's carrier delivered (its body), #572 closed, #620 (a third
-  loop shape, fixed as #660). Owed from v0.3.357 too: #660, #637's tail, #656, #658 (#657 and #618 read and
-  closed 12-22).
+entry closes on a confirming read; a closed one is reopened only if the read contradicts it.
+- **Owed from v0.3.359**, most once Australia's 12 GB card runs it: #703 (its `part_moves`: runs stay whole), #696/#702 (split shapes),
+  #704-#706 (the drafter's first word, its kept prompt, a copied reply), #713 (the drafter back on the card), #739 (no computer stuck
+  under half trust), #725/#738/#740/#741 (a picture read, answered and led by OTHER computers: until two of them run .359 only
+  our rigs have shown it), #115 (4) (a picture to a Gemma 4 26B or 31B split between computers), #720 (cached tokens in a hand-off's usage), #711 on a real newcomer's first screen.
+- **Owed from v0.3.358**: #681/#683 (the 27B: 43 layers on Australia's card, a round of ~300 ms down to ~230 estimated), #669 (one
+  popular model a day taken there), #672 (a real Gemma 4 split, every computer updated), #671 (a 70B still loaded two minutes after
+  a reply); `examples/fleet_report.py` shows no part that went round (#682, #666, #687, #688, #691, #697).
+- Older, still unread: #642's rounds while a computer serves parts, #517 (D)/(E) on a real newcomer's log, #541 (a sibling beside a
+  hand-off), #490, #453 (a widening gate arm), #557 (the Intel Mac, offline since 12-07), #660, #637's tail, #656, #658.
 
 **1. Split speed of the models between** (the aim):
-1. **#703** — the largest card's full disk trades parts between runs until none is whole; the 27B's fast split went that way.
-   Built 12-23; read Australia's `part_moves` on the fleet after the next release.
-   **#681** (12 GB cards keep 1 GiB; v0.3.358): read the 27B's 43 layers on Australia's card once it has updated.
-2. **#428 → #437, #436, #435** — a block drafter at the split's far end, 4-5 tokens a round trip on every popular
-   model: stage 2's all-card chain once the US card is not held for heat.
+0. **#461 (3)** — a far card that was full when a model loaded keeps it on its processor for every later reply, though the room comes back: 5-9
+   tok/s where the same split writes 20-54 (2026-11-28, and again 2026-12-23). First of all: it makes a split slower than one computer.
+0b. **#745** — Gemma 4's own helper reads the big model's cache: 1.8-2x on the 12B and 26B by others' figures, and in a split it guesses where the
+   tokens are drawn. First: the whole model on one computer (written, untested: local branch `gemma-helper`), then a split's last segment.
+1. **#428 → #437, #436, #435** — a block drafter at the split's far end, 4-5 tokens a round trip on every popular
+   model. The 30B's flow test comes first, once one computer holds it whole: prose ≥ 15 or code ≥ 25 tok/s in some arm, else drop it.
+2. **#461**'s other half — a mixture model's experts on the processor beside a card: Australia runs 22 of 24 layers of the 26B that way.
 3. **#669** — two of the most-run models between (Gemma 4 26B, gpt-oss-20b) are refused or run at 2-3 tok/s while the
-   largest card's disk keeps ~40 GB of models nobody asks for. Built 12-22: a card takes a run of one such model a day.
-   In v0.3.358: read it on the fleet.
-4. **#637** — holdings fragment across far machines: premise read 12-21 (the 35B at 0.65 tok/s over four machines,
-   AU's 47 GB unplanned); a card machine's processor now carries the layers no card holds beside its run (v0.3.357):
-   field read owed. The cluster count stays open.
+   largest card's disk keeps ~40 GB of models nobody asks for: read it on the fleet.
+4. **#637** — holdings fragment across far machines: the cluster count stays open.
 5. **#577** — the 70B's first plan leaves a slice loaded that every later plan needs: field check of (a), then (b).
-6. **#642** — far split rounds queued behind part uploads (v0.3.357: uploads yield to a reply): a quiet hour read
-   clean on 12-22 (no round's link over 259 ms); a bad hour is left.
-7. **#427** — re-read the tier table on the next release; fix by the tier a fix makes usable (27-35B, then the 70B).
+6. **#427** — re-read the tier table on this release; fix by the tier a fix makes usable (27-35B, then the 70B).
 
 **2. Agents' long conversations** (OpenClaw, Claude Code: 6-40K-token turns, served mostly by processors): #639's
-split room plan (its saves copy only what is new since 12-21), #609 processor attention at depth, #606's ARM residual, #10, #337.
+split room plan, #609 processor attention at depth, #606's ARM residual, #10, #337. A split's tail only ASKS for JSON (#336).
 
 **3. Placement that lets the models between run:** #506 (rebalance a settled run), #540 (regional chains; waits on
 storage room), #638 (its residual: a card takes a quiet model's run back), #633.
 
-**4. First hour:** #517 (a new computer's first parts come from one peer), #711 (the
-model picker), #578 (the dashboard's logs).
+**4. First hour:** #517 (a new computer's first parts come from one peer), #711's residual (the
+model picker), #422 (a picture reader reaches a second computer only by hand), #747 (the first follow-up about a picture reads the whole prompt again; a small change is designed), #746 (a removed picture is still read), #578 (the dashboard's logs).
 
 **5. Reliability:** #367 (card pool fragmentation: the field read on a native-Linux RTX 3060 first), #617's residual,
 #440 (C) (macOS thermal state), #434.
@@ -3984,6 +3976,20 @@ code 3.8x, writing 2.0x (Jarvislabs); its llama.cpp author saw no gain on the mi
 split's last segment, its guesses checked by the next flow round; (3) a pin per Gemma 4 build, fetched as #428's are. The 26B's experts on a
 processor make its checks dear: measure the 12B and a 26B wholly on cards first.
 
+#### #747 — The first follow-up about a picture still reads the whole prompt again
+`P2` · speed · **OPEN** — 2026-12-24 · history: #736
+
+A kept prompt is cut in blocks of 64 positions (`split_prompt_cache::BLOCK_TOKENS`) and resumed only past its last picture
+(`WithPictures::end`). A short first question ends just after its picture: Gemma 3's 276 positions keep 256, its picture
+ends at 270, so the next question (303 positions) resumes at 0. #736 helps only once a kept prompt runs to a block's end
+past the picture. Seen in the live check of 2026-12-24 on a processor: the follow-up's first word after 2.9 s, 2.7 s with
+`SWARMLLM_SPLIT_PROMPT_CACHE=0`. Nothing is wrong in the reply, and the picture itself is not read again (#730).
+
+**Next:** a block size taken from where the last picture ends (32-96 positions, the one whose block ends soonest past it:
+54 for an end of 270), so a whole block ends just past the picture. `PromptCacheHint::block_tokens` already travels with each
+request and every segment reads it from there; each question until the next picture has the same end, so the same keys. Keep
+the reply after a picture too (`kept_prompt_ids` is dropped there today).
+
 #### #746 — A picture you took out of your message is still read, and the next one waits behind it
 `P3` · ux · **OPEN** — 2026-12-24 · history: #743
 
@@ -4212,7 +4218,7 @@ HypSplit-DP solves the same min-max over a multi-tier network; HexGen (2311.1151
 reason our search sums; PipeLive (2604.12171) re-partitions as the bottleneck drifts.
 
 #### #461 — A peer's split that asks a computer for a WIDER range replaces its all-card copy with a mostly-processor one, which then serves every narrower request too
-`P3` · memory / admission · **NARROWED** — 2026-11-15 (growth half v0.3.292; placement v0.3.299; split promotion built 2026-11-28) · history: `docs/FUTURE_WORK_ARCHIVE.md` § "Entry bodies to 2026-12-21" #461 · related: #3 (j12), #3 (j13), #449, #458
+`P1` · memory / admission · **OPEN again** — recurred 2026-12-23; 2026-11-15 (growth half v0.3.292; placement v0.3.299; split promotion built 2026-11-28) · history: `docs/FUTURE_WORK_ARCHIVE.md` § "Entry bodies to 2026-12-21" #461 · related: #3 (j12), #3 (j13), #449, #458
 
 **Now:** Found on the real link: AU's [26..48) all-card was replaced by a [20..48) with 10 of 28 layers on the card;
 forwards fell to ~1,000 ms (19.6/44.9 -> 3.2-3.7/8.3 tok/s). Fixed: the growth ladder steps aside for an idle worker
@@ -4223,8 +4229,14 @@ is placed afresh (11-25); a split moves for a split that at least doubles its ca
 AU [12..38)): 11 of 26 on the card at load, all 26 after ~4 min idle, so the split promotion appears to fire. Not yet
 seen on the real link for the placement and overlap changes (need the far computer on a carrying release).
 
-**Next:** Field-check the above on a far computer carrying the release. Build (3)'s slice half only if the 5-layer
-copy shape recurs: promotion respawns the narrowest CHARGED range containing the ask and serves the slice as a view
+**It recurred 2026-12-23 23:53-23:59Z** (14B, `[8..48)` on Australia's 12 GB card, v0.3.358 there): 2,489 MB free when it loaded, so 3 of
+40 layers on the card and 8.1 ms a layer; 10,362 MB free from the first reading (23:55:45Z) on, and still 3 of 40 over six more replies in
+three minutes. The split wrote 7.9-9.0 (code) and 4.8-5.3 (prose), the laptop alone 12.6-15.5 and 12.7-13.7. Loaded afresh four minutes
+later with 12,040 MB free: 40 of 40, 0.59 ms a layer, 35.9-53.8 and 20.2-22.6 (`~/swarmllm-gate/deep/fr/real_link_n1224a`, `peers_seen.jsonl`).
+What held the card at the load is not known.
+
+**Next:** first read why it was not weighed or was refused (`promotion_is_worth_weighing`, `promotion_idle_floor_secs`: replies of one
+session leave no idle gap), from a rig that loads a slice beside a full card and then frees it; then build (3): promotion respawns the narrowest CHARGED range containing the ask and serves the slice as a view
 (#449), a change to what `get_or_spawn` spawns.
 
 **Keep:**
@@ -6039,7 +6051,7 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 - #740 — A model whose first part another computer holds was asked about a picture it was never shown: neither wire encoder wrote the
   rows its forward carries — FIXED 2026-12-24: they travel in front of the prompt, sealed with it (`protocol::prompt_with_its_rows`).
 - #736 — A conversation with a picture read its whole prompt again on every turn — FIXED 2026-12-24: it resumes past the last picture, on
-  one computer or several (`split_prompt_cache::ids_naming_the_pictures`; the reply after a picture is not kept).
+  one computer or several (`split_prompt_cache::ids_naming_the_pictures`), once a kept block ends past the picture: the first follow-ups are #747.
 - #739 — A computer that once lost standing never got a whole request again: its trust came ever nearer the bar (0.5) by 1% of what was
   left, and never reached it — FIXED 2026-12-24: `credit::trust::TRUST_BACK_AT_DEFAULT`, back in 2.5-4 h. Found on the Australian card,
   docked twice by a pressed Stop (#724).

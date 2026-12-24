@@ -3563,8 +3563,11 @@ speed after the release.
   2026-10-14). Run each binary as `test-split` or as a scratch daemon with its own
   data directory.
 - **Time a speed on the raw clock** (`examples/raw_clock.py`; the four Python benches do). `perf_counter`, `Instant` and llama.cpp's own
-  timer read CLOCK_MONOTONIC, which follows a time server: on a WSL laptop it ran 6-10% slow for days, so an absolute tok/s read that much
-  too high (2026-12-24). Two arms run in turns are unaffected; a figure from `llama-bench` or a node's log beside one of ours is not.
+  timer read CLOCK_MONOTONIC, which follows a time server: on a WSL laptop it ran 3-5% slow for hours at a time (10% for seconds) and
+  exactly right for days between, so an absolute tok/s read that much too high (2026-12-24). Two arms run in turns are unaffected; a figure from
+  `llama-bench` or a node's log beside one of ours is not. **Correct a past figure by the rate over ITS OWN minutes, never by today's**: every
+  journal entry carries both clocks (`journalctl -o json`, `__MONOTONIC_TIMESTAMP` against `__REALTIME_TIMESTAMP`). A rate of exactly 1.0 there
+  also happens when nothing steps the wall clock, so check it against a clock outside the machine.
 - **min-of-N is for BENCHMARKS, not live measurement** (#367). Controlled
   environment, every error adds time → the minimum is the least contaminated.
   Samples taken from live traffic are different tokens at different cache

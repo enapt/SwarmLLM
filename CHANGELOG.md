@@ -1,5 +1,166 @@
 # Changelog
 
+## [0.3.359-alpha] — 2026-12-24
+
+**You start on a good, quick model, and the picker says how fast each one is.** (#711)
+- With no model chosen, the chat page opened on whichever model came first in memory, and `"auto"` in the API took the first name in the
+  alphabet: a tiny helper model for one computer, Gemma 2 2B for another, beside a 30B the swarm answers with at 58 tokens a second.
+  Both now start on the most capable model that would answer quickly at that moment, one your own computer runs first. The picker marks it
+  "Recommended". Your own pick, or `default_model`, still wins, and a conversation on `"auto"` stays on its model.
+- Models have readable names ("Qwen3.5 9B" instead of `qwen3.5-9b-q4-k-m`), and under each: about how fast it answers, whether it is
+  already loaded, its size, how much text it can hold and how strongly it is compressed. A camera marks models that read pictures.
+- A model no computers in reach have room for says so and comes last. A 244 GB model was listed as ready.
+- The model list on a phone has the same names, order and speeds.
+- The search takes words in any order and spelling: "qwen 35" finds Qwen3.5.
+- For API users: `GET /api/admin/models/outlook`.
+
+**Pictures work, or say why not before you send one.** (#709)
+- The model list, the attach button and the API (`architecture.input_modalities` in `/v1/models`) now agree on which models read a picture.
+- If no computer in reach holds the part of a model that reads pictures, yours downloads it for the first picture, and the question waits for it.
+- A picture sent to a model that only reads text is refused at once, naming one that does read pictures if there is one.
+- **Gemma 4 models read pictures**: the E2B and E4B, the 12B, the 26B and the 31B, each picture in its own shape and with more room for a large
+  one, so the text in a screenshot stays readable. Earlier versions offered it and failed. Where a model is split between computers, each needs
+  this version for a Gemma 4 picture. (#115, #744)
+- If another computer held the start of the model you asked, the picture was left behind: the model got your words and no picture. It now
+  travels with them, sealed like the rest. Both computers need this release. (#740)
+- A picture read on another computer never came back: what it had read was larger than the message it was sent in, for every model, and so
+  was a photo of more than about a megabyte. Both computers need this version. (#738)
+
+**One person closing a chat no longer ends other people's replies.** Where a processor served several requests at once, a reader who left
+mid-reply ended every other reply it was preparing with an error, every time (8 of 8 in our test; since v0.3.150). Now only the one who left
+is affected. And when a computer goes silent halfway through writing a reply, you get the part it wrote. (#722)
+
+**Small models can use tools, and know when not to.** (#718)
+- With tools offered, "Hi! How are you today?" made Llama 3.2 3B, the model a new user is offered first, ask to run a shell command, and
+  it did not use what a tool told it. The template it ships with asks for a call whatever you say. Of 8 plain messages it now answers 7, it was 0;
+  Llama 3.1 8B 6, it was 0; Mistral 7B 8, it was 1. Answers built on a tool's result: 5 of 6 on both Llamas, 2 and 1 before.
+- A number, a yes/no or a list written as text (`"max_results": "50"`) now arrives with the type the tool asks for. That alone spoiled half of the
+  3B's calls.
+- Calls that came back as text are read: several in one reply, one missing its last bracket, Python's `False`, and the form Qwen2.5 Coder 7B
+  makes up when two tools are offered.
+- A call cut off by `max_tokens`, or by a computer that went away, is no longer completed for you: it came back as a call to run, with whatever
+  the model had not yet written missing. (#723)
+- Models without a tool format of their own (Mistral 7B, Phi-4 mini, Gemma 2 and 3) are now told what a nested argument is made of
+  and which values a choice allows. They had to guess the names.
+
+**An agent on your own computer is no longer held to 60 requests a minute.** One quick agent reached that by itself, and was then told to wait a
+whole minute. Other computers may send 600. `rate_limit_rpm` still sets a limit for all. (#719)
+
+**Replies say how much of your prompt was already in memory.** Agents and API clients saw a cache that never worked: a 7,000-token prompt
+answered in 0.3 seconds was reported as read from the start. OpenAI's, Anthropic's and the Responses API's own fields now carry it, also when
+another computer answers, once it has this version. (#720)
+
+**Asking a model that other computers hold starts up to 3 seconds sooner.** A computer with a full disk threw away the small file it needs
+to write such a model's prompt, and fetched it again at the next question. It now keeps those of the models you used last, and fetches a missing
+one while you type. (#721)
+
+**Tools and JSON are held to, not only asked for,** wherever one computer runs the whole model:
+- **A tool your request requires is called.** A Mistral 7B asked for one named tool invented another five times of five, and the
+  answer was an error advising to try again. The reply is now held to the tool you named and the arguments it takes. On
+  a model split between computers it is still only asked for, and a wrong call is a clear error (422). (#710)
+- **JSON from a model that thinks first arrives in the answer.** Qwen3.5 4B wrote it into its hidden thinking, so the answer was
+  empty. It now thinks first, for at most half of the reply, and then answers in your format. (#712)
+
+**Models split between computers start and write faster:**
+- **The first word no longer waits for the helper model that guesses ahead.** With the helper on the processor and a 2,000-token prompt
+  over a split between Thailand and Australia: 2.8-3.0 seconds, was 13.8-16.4. (#704)
+- **The helper keeps the conversation between turns.** Turns 2 and 3 of a 2,000-token conversation were written without its help for 14.1 and
+  15.8 seconds; now 1.3 and 0.9. (#705)
+- **A reply that repeats its prompt is copied while the helper still reads:** 200 tokens of a file given back in 5.4 and 5.6 seconds, was 19.2 and 19.4. (#706)
+- **The helper moves to the graphics card once there is room,** where it stayed on the processor for as long as it was loaded. (#713)
+- **A helper on your disk is used.** After an unload, or on a full card, a split could go on without one although it was there. (#717)
+- **Less wasted work on a far computer that runs some layers on its processor.** Not yet measured on a real link. (#716)
+
+**SwarmLLM chooses better which computers answer:**
+- **Long prompts are priced as they are really read.** On a computer whose card holds part of the model, or over a long
+  distance, the estimate was 5 to 30 times too high: 90 seconds for a first word that took 4. It is now 2.1 for 3.0. (#707)
+- **Other computers' reports no longer overwrite what yours measured itself.** A card timed at 10 ms a layer was planned with at 289. (#708)
+- **Code and prose are tried separately, and one easy reply no longer decides.** Two ways of sharing a model were picked that wrote slower
+  than not sharing it. Afterwards 18 of 18 replies of a 14B beat the laptop alone. (#696, #702)
+- **An idle graphics card's wake-up is counted once, and avoided while you type.** First word 12 seconds after the last question: 27 ms, was 215. (#699)
+- **A model that was unloaded is no longer thought to remember your conversation,** so the next turn is planned as it will run. (#715)
+
+**A computer with a full disk finishes one model's layers before it starts another's.** The largest card's computer traded about
+fifty parts between three models in three and a half hours and held none of them whole at the end; a fast 27B split went
+with them. A set of layers is now begun only where all of it fits, and a complete one in use is not given up for another. Not yet
+seen in the live swarm. `SWARMLLM_WHOLE_RUNS=0` restores the old behaviour. (#703)
+
+**A computer whose card has room gets its layers** even where the few extra ones planned for its processor do not fit. Before, it fetched none. (#714)
+
+**A longer reply starts 8-13 ms sooner:** a bookkeeping record is written beside the request, not before it. (#701)
+
+**Pressing Stop no longer counts against the computer that was answering.** The half reply came back looking broken, and the volunteer
+writing it lost standing in the swarm each time. Stop while a model is still loading no longer shows "Inference failed" either, and a
+stopped reply no longer shortens what is expected of the model's next one. The total number of requests in the metrics counted each
+one served through the router twice; it now counts it once. (#724)
+
+**A computer that failed once is asked again.** Standing comes back a little every 30 seconds, but never quite reached the line for being given
+a whole request, so one failure, or one Stop at the wrong moment, ended that for good. It now takes two and a half to four hours. (#739)
+
+**A reply whose link closed part-way is continued by another computer** instead of ending there as if it were finished. (#724)
+
+**A picture read by a slower computer is waited for.** A picture for a model your computer does not hold is read by one that does, and
+after two minutes the reply failed whatever that computer had done. It is now waited for as long as it reports progress, and the chat says
+"Reading your picture — 40%". If no computer reads it, yours fetches the part that does and reads the picture itself. Both computers
+need this version. (#725)
+
+**A follow-up question about a picture no longer reads the picture again.** Every question of a conversation carries its pictures, and
+each was read from the start each time. A picture is now read once and remembered for half an hour. Several pictures in one question can be
+read by another computer too, where that was refused. The part that reads pictures leaves memory when it has been idle for five
+minutes; it held 1.7 GB until the program was closed. (#730)
+
+**Pictures are read faster on a processor:** 15 seconds for Gemma 3's reader on eight cores, where the same computer took 26. More than half of the work ran on one core. (#729)
+
+**A picture is read while you write your question.** Reading it began when you sent the question, which then waited for all of it. It now
+begins when you attach the picture, on your own computer only: another one gets it with your question, never before. (#743)
+
+**A graphics card reads pictures too.** The part of a model that looks at a picture always ran on the processor. Where the card has
+room beside the model (1.4 GB for Gemma 3's), it now runs there: 2.1 to 2.3 seconds a picture on an RTX 3070 laptop, where its eight processor
+cores take 14. It gives the memory back at once. (#742)
+
+**Choosing a language in Settings changes the whole page at once,** where the dashboard and the chat's header stayed in the old one. A reply
+written in the other direction from the page (English on an Arabic page, Arabic on an English one) has its punctuation in the right place. (#726)
+
+**The chat's context bar shows an estimate** for a conversation the chosen model has not answered yet, where it read 0.
+The line under a reply keeps its speed, the computer that wrote it and "stopped" after you reload the page.
+
+**Comparing models can be stopped,** and what each had written stays. The list is in order (your computer's models first, by name), and a
+choice you made is still shown when you come back to the page, where it was asked for unseen. (#727)
+
+**The first setup is readable in every language.** "Continue in English" covered the title, the hardware lines kept the old language, and the
+steps still to come stood out more than the current one. "Finish setup" after a skip offers the cloud services again. (#728)
+
+**The chat scrolls all the way down.** The last lines of a reply, the line under it and an error message could stay hidden below the message
+box.
+
+**The dashboard fits a phone.** On the Models, Dashboard, Network and My Devices pages some buttons ran off the side of the screen, and the
+list of computers was three screens wide. Everything wraps now, and each computer's figures stand under its name. (#731)
+
+**"I want to…" in the model search finds models.** Chat, write code, reason, see images and other languages each said "No results". They now
+list what people run for it, in a size your computer can take. The popular models above them are ones that work here. (#732)
+
+**The chat takes any picture your browser can show:** photos straight from a phone, WebP and GIF, turned the right way up. Pictures stay with
+the conversation when you reload the page. (#734)
+
+**A reply that breaks off says so.** When the program answering failed part-way, the reply looked finished, and an app offering tools could be
+handed half a tool call to run. (#735)
+
+**A picture goes only to a computer that is trusted with your words,** and a computer reading one for another checks its size first. (#733)
+
+**A longer conversation about a picture is not read from the start for every question.** Once it has grown some way past its last picture, the
+model goes on from what it still holds. The first question or two after a picture still read all of the text again. (#736)
+
+**A reply about a picture is written where the model is.** When other computers hold all of the model you ask, every word of a reply about a
+picture waited for a trip there and back, so a model far away answered at a few words a second. The computer that starts the model now writes
+the whole reply. Both computers need this version. (#741)
+
+**The README's speeds across computers are corrected** by about 3%: the clock of the laptop they are timed on ran slow that evening, so they read
+too high. How much faster a shared model writes than the laptop alone is unchanged.
+
+**Small fixes.** Asking "auto" to stay on this computer no longer changes the model "auto" means for your other requests. "Try again" goes
+away once you ask something else. A tool description that refers to itself over and over no longer fills the prompt. A tool call that
+gpt-oss was cut off in is not handed to your app as a finished one.
+
 ## [0.3.358-alpha] — 2026-12-23
 
 **A Gemma 4 split between computers answers correctly again.** On v0.3.356 and v0.3.357 every reply of a Gemma 4 that

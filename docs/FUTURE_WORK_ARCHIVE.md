@@ -32074,3 +32074,61 @@ load, or were removed between start-up and the round — and they came back at a
 minute (`P2P shard download complete`, `Starting shard download`). Peers' facts reach us only over the wire, so
 until a report arrives the way to see it is a node of ours holding many models across many parts — or a capability
 field saying how many parts start-up credited against how many it found.
+
+## PRIORITIES as they stood until v0.3.359 (moved 2026-12-24)
+
+**Ranked 2026-12-23, after v0.3.358.** ONE list, rewritten in place when the order changes; the text it replaces goes
+to the archive's § "PRIORITIES as they stood". The order follows the user's standing directions: fast splits of the
+models between (~14B, 27-35B, 70B) at 20-30 tok/s are THE aim, cards first, the load spread thin, new users first,
+and a model-independent speed lever every night that reaches processors and the Mac.
+
+**0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** An open
+entry closes on a confirming read; a closed one (#644, #647, #652) is reopened only if the read contradicts it.
+- **Owed from v0.3.358** (published 12-23 02:44Z), most once Australia's 12 GB card runs it (read 12-23: its whole copy of
+  the 14B stands on 48 of 48 card layers, 43 before): #681/#683 (the 27B: 43 layers on the card, a round of ~300 ms down to ~230 estimated),
+  #669 (one popular model a day taken there), #672 (a real Gemma 4 split, every computer updated), #671 (a 70B still loaded two
+  minutes after a reply). From any computer: `examples/fleet_report.py` shows no part that went round (#682, #666, #687, #688,
+  #691, #697), and the owner of a `.FULLBACKUP` folder was told (#679).
+- From .356, read 12-21 and confirmed: #647/#652 ("this reply's checks crossed at 5 bits"), #639 (1)
+  (`resumed_from=1984` at a second conversation's opening), #644 (`resumed_from=2048`). Owed from v0.3.357:
+  #642's rounds to Australia while it serves parts (uploads yield), the 10 s QUIC lines on a
+  bad hour; #661/#662 (a restart's first-seconds DIAG lines in this node's log); #517 (D)/(E) on a real newcomer's log.
+- Older, still unread: #541 (a sibling beside a hand-off), #490, #453 (a widening gate arm), #557 (the Intel Mac
+  `765dcbaf`, offline since 12-07).
+  Read 12-21: #452 (a) on another node (its body), #550's carrier delivered (its body), #572 closed, #620 (a third
+  loop shape, fixed as #660). Owed from v0.3.357 too: #660, #637's tail, #656, #658 (#657 and #618 read and
+  closed 12-22).
+
+**1. Split speed of the models between** (the aim):
+1. **#703** — the largest card's full disk trades parts between runs until none is whole; the 27B's fast split went that way.
+   Built 12-23; read Australia's `part_moves` on the fleet after the next release.
+   **#681** (12 GB cards keep 1 GiB; v0.3.358): read the 27B's 43 layers on Australia's card once it has updated.
+2. **#428 → #437, #436, #435** — a block drafter at the split's far end, 4-5 tokens a round trip on every popular
+   model: stage 2's all-card chain once the US card is not held for heat.
+3. **#669** — two of the most-run models between (Gemma 4 26B, gpt-oss-20b) are refused or run at 2-3 tok/s while the
+   largest card's disk keeps ~40 GB of models nobody asks for. Built 12-22: a card takes a run of one such model a day.
+   In v0.3.358: read it on the fleet.
+4. **#637** — holdings fragment across far machines: premise read 12-21 (the 35B at 0.65 tok/s over four machines,
+   AU's 47 GB unplanned); a card machine's processor now carries the layers no card holds beside its run (v0.3.357):
+   field read owed. The cluster count stays open.
+5. **#577** — the 70B's first plan leaves a slice loaded that every later plan needs: field check of (a), then (b).
+6. **#642** — far split rounds queued behind part uploads (v0.3.357: uploads yield to a reply): a quiet hour read
+   clean on 12-22 (no round's link over 259 ms); a bad hour is left.
+7. **#427** — re-read the tier table on the next release; fix by the tier a fix makes usable (27-35B, then the 70B).
+
+**2. Agents' long conversations** (OpenClaw, Claude Code: 6-40K-token turns, served mostly by processors): #639's
+split room plan (its saves copy only what is new since 12-21), #609 processor attention at depth, #606's ARM residual, #10, #337.
+
+**3. Placement that lets the models between run:** #506 (rebalance a settled run), #540 (regional chains; waits on
+storage room), #638 (its residual: a card takes a quiet model's run back), #633.
+
+**4. First hour:** #517 (a new computer's first parts come from one peer), #711 (the
+model picker), #578 (the dashboard's logs).
+
+**5. Reliability:** #367 (card pool fragmentation: the field read on a native-Linux RTX 3060 first), #617's residual,
+#440 (C) (macOS thermal state), #434.
+
+**6. Reach:** #1 Apple Silicon (needs a Mac to test on), #326 (cards newer than the release), #390 (families people
+run), #228 / #425 / #431 (Qwen 3.5 guessing).
+
+**Watch — nothing to build until it recurs:** #217, #220, #90, #49. Everything else is ranked by its own `P` line.

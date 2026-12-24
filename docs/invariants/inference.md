@@ -11861,7 +11861,9 @@ from a hash of the ROWS the model reads there, past every vocabulary's ids: anot
 no key. SGLang does the same with the picture's hash (`MultimodalDataItem.set_pad_value`), vLLM adds the hash to the block's key
 (`extra_keys`), llama.cpp takes a media chunk whole or not at all. The pass resumes only past the LAST picture (`WithPictures::end`), so it
 sends text ids alone; the pass from 0 sends text and rows as before, with the keys beside them, which is why
-`first_segment_input_is_text` asks whether the pass brings pictures. Over several computers too: a first segment that would read that text
+`first_segment_input_is_text` asks whether the pass brings pictures. A kept prompt ends at a whole block of 64, so one
+whose last picture ends in its last, unfinished block (a first question to Gemma 3: 276 positions, 256 kept, the picture to 270) is
+resumed at 0 by the next question (FUTURE_WORK #747). Over several computers too: a first segment that would read that text
 as ids is of a release that is handed no picture (`may_hand_a_picture_to`, #740). A/B: `SWARMLLM_SPLIT_PROMPT_CACHE=0`.
 
 **A key made of IDS never holds a picture (2026-11-29, before #367 (e)).** Every picture
