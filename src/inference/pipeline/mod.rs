@@ -2196,9 +2196,9 @@ pub struct PipelineExecutor {
     pub(super) prompt_cache_hint: Option<crate::types::PromptCacheHint>,
     /// The prompt's ids, once a split's prompt pass kept them on every segment
     /// (`prompt_pass_keeping_the_prompt`): what a finished reply is kept after
-    /// (`keep_the_reply`, FUTURE_WORK #433 (3)). `None` where the pass kept
-    /// nothing.
-    pub(super) kept_prompt_ids: Option<Vec<u32>>,
+    /// (`keep_the_reply`, FUTURE_WORK #433 (3)), and the tokens per block its
+    /// keys were made of. `None` where the pass kept nothing.
+    pub(super) kept_prompt_ids: Option<(Vec<u32>, u32)>,
     /// Every token the standard decode loop generated, recorded at its end.
     /// The guess-checking paths record theirs in [`Self::partial_reply`]
     /// through the shared emit helpers, which the standard loop does not call;

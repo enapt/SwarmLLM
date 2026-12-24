@@ -155,8 +155,9 @@ handed half a tool call to run. (#735)
 
 **A picture goes only to a computer that is trusted with your words,** and a computer reading one for another checks its size first. (#733)
 
-**A longer conversation about a picture is not read from the start for every question.** Once it has grown some way past its last picture, the
-model goes on from what it still holds. The first question or two after a picture still read all of the text again. (#736)
+**A conversation about a picture is not read from the start for every question.** The model goes on from what it still holds, from the first
+follow-up on: its first word came after 0.3 seconds instead of 3.2, the next ones after 0.4-0.7 instead of 3.8-4.1
+(Gemma 3 4B on a processor). (#736, #747)
 
 **A reply about a picture is written where the model is.** When other computers hold all of the model you ask, every word of a reply about a
 picture waited for a trip there and back, so a model far away answered at a few words a second. The computer that starts the model now writes

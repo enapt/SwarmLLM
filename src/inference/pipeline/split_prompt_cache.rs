@@ -31,6 +31,22 @@ use crate::types::{ModelId, NodeId, PipelineSegment, PromptCacheHint};
 /// (a 32K-token prompt is 512 keys, 16 KB, beside megabytes of hidden states).
 pub(super) const BLOCK_TOKENS: u32 = 64;
 
+/// Tokens per block of a prompt whose last picture ends at position `end`: the
+/// size near [`BLOCK_TOKENS`] whose blocks end soonest at or past it (#747).
+/// What is kept is whole blocks and a pass resumes only past the last picture,
+/// so with one size for all a short question about a picture — Gemma 3's 276
+/// positions, the picture to 270 — kept 256 of them, and the next question read
+/// everything again. Every question until the next picture has the same `end`,
+/// so the same size and the same keys; another picture starts from 0 anyway.
+///
+/// Prior art: vLLM reuses full blocks only, of 16 tokens; SGLang's radix tree
+/// and llama.cpp's server compare token by token. A key a block is sent here.
+fn block_tokens_past_a_picture(end: u32) -> u32 {
+    (BLOCK_TOKENS / 2..=BLOCK_TOKENS * 3 / 2)
+        .min_by_key(|&bt| (end.next_multiple_of(bt) - end, bt.abs_diff(BLOCK_TOKENS)))
+        .unwrap_or(BLOCK_TOKENS)
+}
+
 /// The fewest blocks worth keeping: below this a turn's re-read is cheap.
 const MIN_BLOCKS: usize = 2;
 
@@ -595,6 +611,8 @@ fn keeps_the_reply(setting: ReplyKeeping, matching: ChainMatch) -> bool {
 /// their answers ([`note_reply_kept`]).
 #[derive(Debug, Clone)]
 pub(crate) struct ReplyKeep {
+    /// Tokens per block of `keys` ([`PromptToKeep::block_tokens`]).
+    block_tokens: u32,
     keys: Vec<[u8; 32]>,
     segments: Vec<PipelineSegment>,
     at: std::time::Instant,
@@ -610,7 +628,7 @@ impl ReplyKeep {
     pub(crate) fn message(&self, request_id: uuid::Uuid) -> swarmllm_types::KeepReply {
         swarmllm_types::KeepReply {
             request_id,
-            block_tokens: BLOCK_TOKENS,
+            block_tokens: self.block_tokens,
             keys: self.keys.clone(),
         }
     }
@@ -716,7 +734,7 @@ pub(crate) async fn keep_reply_here(
 ) {
     let answers = state
         .model_process_pool
-        .keep_reply(request_id, BLOCK_TOKENS, keep.keys.clone())
+        .keep_reply(request_id, keep.block_tokens, keep.keys.clone())
         .await;
     let me = state.identity.node_id().clone();
     tokio::spawn(async move {
@@ -732,7 +750,7 @@ impl super::PipelineExecutor {
     /// plan as it ended. The ids are the standard loop's record, else the
     /// guess-checking paths' (`partial_reply`).
     pub(super) fn keep_the_reply(&mut self) {
-        let Some(prompt) = self.kept_prompt_ids.take() else {
+        let Some((prompt, block_tokens)) = self.kept_prompt_ids.take() else {
             return;
         };
         if !switched_on()
@@ -747,13 +765,14 @@ impl super::PipelineExecutor {
             .reply_ids
             .take()
             .unwrap_or_else(|| self.partial_reply.ids());
-        let Some(keys) = reply_keep_keys(&prompt, &reply, BLOCK_TOKENS) else {
+        let Some(keys) = reply_keep_keys(&prompt, &reply, block_tokens) else {
             return;
         };
         hold_keep(
             registered_keeps(),
             self.request.id,
             ReplyKeep {
+                block_tokens,
                 keys,
                 segments: self.assignment.segments.clone(),
                 at: std::time::Instant::now(),
@@ -816,7 +835,10 @@ impl super::PipelineExecutor {
                 (ids, Some(kept))
             }
         };
-        if ids.len() < MIN_BLOCKS * BLOCK_TOKENS as usize {
+        let block_tokens = pictures
+            .as_ref()
+            .map_or(BLOCK_TOKENS, |p| block_tokens_past_a_picture(p.end));
+        if ids.len() < MIN_BLOCKS * block_tokens as usize {
             return None;
         }
         // An opening only where every segment saves one: a new conversation
@@ -837,6 +859,7 @@ impl super::PipelineExecutor {
             .flatten();
         Some(PromptToKeep {
             ids,
+            block_tokens,
             opening,
             pictures,
         })
@@ -866,17 +889,18 @@ impl super::PipelineExecutor {
         request_id: uuid::Uuid,
         PromptToKeep {
             ids,
+            block_tokens,
             opening,
             pictures,
         }: PromptToKeep,
         generated_ids: &[u32],
     ) -> Result<crate::types::LayerResult, crate::error::SwarmError> {
-        let keys = chain_keys(&ids, BLOCK_TOKENS);
+        let keys = chain_keys(&ids, block_tokens);
         let resume = resume_at(
             &self.assignment.segments,
             &keys,
             ids.len(),
-            BLOCK_TOKENS,
+            block_tokens,
             ChainMatch::for_model(&self.shared_state, &self.request.model_id),
         );
         let resume = if pictures.as_ref().is_some_and(|p| resume < p.end) {
@@ -889,7 +913,7 @@ impl super::PipelineExecutor {
             .kept_prompt_pass(
                 request_id,
                 &ids,
-                keys.clone(),
+                (keys.clone(), block_tokens),
                 resume,
                 opening,
                 pictures.as_ref(),
@@ -917,7 +941,7 @@ impl super::PipelineExecutor {
                 self.kept_prompt_pass(
                     request_id,
                     &ids,
-                    keys,
+                    (keys, block_tokens),
                     0,
                     opening,
                     pictures.as_ref(),
@@ -927,9 +951,9 @@ impl super::PipelineExecutor {
             }
             other => other,
         };
-        // What the reply is kept after, once it ends (`keep_the_reply`). After a
-        // picture the prompt alone is kept.
-        self.kept_prompt_ids = (passed.is_ok() && pictures.is_none()).then_some(ids);
+        // What the reply is kept after, once it ends (`keep_the_reply`): a
+        // picture's positions by the names `ids` gives them.
+        self.kept_prompt_ids = passed.is_ok().then_some((ids, block_tokens));
         passed
     }
 
@@ -938,7 +962,7 @@ impl super::PipelineExecutor {
         &mut self,
         request_id: uuid::Uuid,
         ids: &[u32],
-        keys: Vec<[u8; 32]>,
+        (keys, block_tokens): (Vec<[u8; 32]>, u32),
         resume: u32,
         opening: Option<usize>,
         pictures: Option<&WithPictures>,
@@ -958,7 +982,7 @@ impl super::PipelineExecutor {
             &self.assignment.segments,
             &keys,
             ids.len(),
-            BLOCK_TOKENS,
+            block_tokens,
             ChainMatch::for_model(&self.shared_state, &self.request.model_id),
         );
         let opening_blocks = opening.map_or(0, |at| opening_blocks(at, ids.len(), resume));
@@ -967,12 +991,13 @@ impl super::PipelineExecutor {
             prompt_tokens = ids.len(),
             resumed_from = resume,
             blocks = keys.len(),
+            block_tokens,
             opening_blocks,
             ?held,
             "DIAG: a split prompt pass keeping its prompt"
         );
         self.prompt_cache_hint = Some(PromptCacheHint {
-            block_tokens: BLOCK_TOKENS,
+            block_tokens,
             keys,
             resume_at: resume,
             opening_blocks,
@@ -1079,6 +1104,8 @@ impl super::PipelineExecutor {
 /// or a model restored from any shared opening.
 pub(super) struct PromptToKeep {
     pub(super) ids: Vec<u32>,
+    /// [`BLOCK_TOKENS`], or [`block_tokens_past_a_picture`]'s size.
+    pub(super) block_tokens: u32,
     pub(super) opening: Option<usize>,
     pub(super) pictures: Option<WithPictures>,
 }
@@ -1149,6 +1176,47 @@ mod tests {
         ids.push(IMAGE_TOKEN_ID);
         ids.push(IMAGE_TOKEN_ID);
         assert!(ids_naming_the_pictures(&ids, &rows(1)).is_none());
+    }
+
+    /// **The first question after one about a picture resumes past it** (#747),
+    /// almost wherever the picture ends: a block ends within a few positions of
+    /// it, where one size for all left up to 63 and the question read everything
+    /// again. Its size is the picture's end's alone, so the same next time.
+    #[test]
+    fn the_next_question_resumes_just_past_the_last_picture() {
+        // Gemma 3's first question of the live check: 276 positions.
+        let segment = seg(233, (0, 34));
+        let first: Vec<u32> = (0..276).map(|i| i + 747_000).collect();
+        let next: Vec<u32> = (0..303).map(|i| i + 747_000).collect();
+        let resumes = |bt: u32| {
+            forget(&segment);
+            note_stored_keys(&segment, &chain_keys(&first, bt), first.len() as u32 / bt);
+            let plan = std::slice::from_ref(&segment);
+            resume_at(
+                plan,
+                &chain_keys(&next, bt),
+                next.len(),
+                bt,
+                ChainMatch::Prefix,
+            )
+        };
+        assert_eq!(
+            resumes(BLOCK_TOKENS),
+            256,
+            "inside the picture: from 0 then"
+        );
+        assert_eq!(resumes(block_tokens_past_a_picture(270)), 270);
+
+        // Five positions at the least follow a picture: the turn's end and the
+        // next one's opening. One that is missed costs what each cost before.
+        let past = |end: u32| {
+            let bt = block_tokens_past_a_picture(end);
+            assert!((32..=96).contains(&bt), "{end}: {bt}");
+            end.next_multiple_of(bt) - end
+        };
+        let ends = 64..32_768u32;
+        let missed = ends.clone().filter(|&end| past(end) > 5).count();
+        assert!(missed * 50 < ends.len(), "{missed} of {}", ends.len());
     }
 
     /// A worker gone takes the openings it kept with it, and only them: not
@@ -1418,6 +1486,7 @@ mod tests {
         assert_eq!(keys.len(), 7);
         let rid = uuid::Uuid::new_v4();
         let keep = ReplyKeep {
+            block_tokens: 64,
             keys: keys.clone(),
             segments: vec![a.clone(), b.clone()],
             at: std::time::Instant::now(),
@@ -1485,6 +1554,7 @@ mod tests {
                     registered_keeps(),
                     rid,
                     ReplyKeep {
+                        block_tokens: 64,
                         keys: keys.clone(),
                         segments: plan.clone(),
                         at: std::time::Instant::now(),
