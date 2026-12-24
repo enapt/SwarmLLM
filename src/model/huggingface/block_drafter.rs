@@ -156,6 +156,93 @@ pub(crate) const PINNED: &[PinnedDrafter] = &[
     },
 ];
 
+/// Gemma 4's own helpers (#745, `split::shared_kv_head`), Q8_0 conversions of
+/// Google's `gemma-4-*-it-assistant` (Apache 2.0), read 2026-12-24: the sizes
+/// and SHA-256 HuggingFace lists, and for the 12B and 26B the files' own. Not
+/// the E2B's and E4B's: their last layers keep no cache for one to read.
+pub(crate) const HELPERS: &[PinnedDrafter] = &[
+    PinnedDrafter {
+        target_name: "Gemma 4 12B It",
+        target_architecture: "gemma4",
+        target_width: 3840,
+        repo: "ggufvault/gemma-4-12B-it-assistant-GGUF",
+        file: "gemma-4-12B-it-assistant-Q8_0.gguf",
+        size_bytes: 465_109_248,
+        sha256: "360b10911bb3446c4a3ef952f71876b441361904f2333fdf642d9f427606661b",
+    },
+    PinnedDrafter {
+        target_name: "Gemma 4 26B A4B It",
+        target_architecture: "gemma4",
+        target_width: 2816,
+        repo: "AtomicChat/gemma-4-26B-A4B-it-assistant-GGUF",
+        file: "gemma-4-26B-A4B-it-assistant.Q8_0.gguf",
+        size_bytes: 461_766_880,
+        sha256: "918d48b5c219035561e0ff791f2926c939cd367d71ee21b002e99222bdecab8b",
+    },
+    PinnedDrafter {
+        target_name: "Gemma 4 31B It",
+        target_architecture: "gemma4",
+        target_width: 5376,
+        repo: "AtomicChat/gemma-4-31B-it-assistant-GGUF",
+        file: "gemma-4-31B-it-assistant.Q8_0.gguf",
+        size_bytes: 514_687_200,
+        sha256: "f4f0edc6cca782520e256cf2d57f6dc4633d51881a65020f29c2326918d74cba",
+    },
+];
+
+/// The guessers fetched for a model, each a file of its own beside its parts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Guesser {
+    /// Beside a model's first layer and its output head: a whole model, or a
+    /// split's first segment.
+    Block,
+    /// Beside a WHOLE Gemma 4: it reads the cache of the model's last layers.
+    GemmaHelper,
+}
+
+impl Guesser {
+    const ALL: [Guesser; 2] = [Guesser::GemmaHelper, Guesser::Block];
+
+    fn pins(self) -> &'static [PinnedDrafter] {
+        match self {
+            Guesser::Block => PINNED,
+            Guesser::GemmaHelper => HELPERS,
+        }
+    }
+
+    fn file_here(self) -> &'static str {
+        match self {
+            Guesser::Block => crate::inference::split::BLOCK_DRAFTER_FILE,
+            Guesser::GemmaHelper => crate::inference::split::SHARED_KV_HEAD_FILE,
+        }
+    }
+
+    /// Not switched off by its A/B switch.
+    fn on(self) -> bool {
+        match self {
+            Guesser::Block => crate::inference::split::block_drafter_on(),
+            Guesser::GemmaHelper => crate::inference::split::gemma_helper_on(),
+        }
+    }
+
+    /// Where this node stands on the parts it attaches beside.
+    fn ends_here(self, state: &SharedState, model_id: &ModelId, tied: bool) -> Ends {
+        let ends = ends_here(state, model_id, tied);
+        let whole = || {
+            state
+                .model_registry
+                .get_manifest(model_id)
+                .is_some_and(|m| state.parts_servable_here(&m).len() == m.shard_count as usize)
+        };
+        // Short of a part it is neither fetched nor given back: parts move,
+        // and a helper fetched again at each move costs more than its disk.
+        if self == Guesser::GemmaHelper && ends == Ends::Held && !whole() {
+            return Ends::Unsure;
+        }
+        ends
+    }
+}
+
 /// A name with case, spaces and punctuation taken out: "Qwen3.5-9B" and
 /// "Qwen3.5 9B" are one model's two uploads.
 fn folded(name: &str) -> String {
@@ -165,14 +252,15 @@ fn folded(name: &str) -> String {
         .collect()
 }
 
-/// The drafter pinned for a model with this header, if any.
-pub(crate) fn pinned_for(
+/// The one of `pins` made for a model with this header, if any.
+fn pinned_for(
+    pins: &'static [PinnedDrafter],
     name: Option<&str>,
     architecture: &str,
     width: usize,
 ) -> Option<&'static PinnedDrafter> {
     let name = folded(name?);
-    PINNED.iter().find(|p| {
+    pins.iter().find(|p| {
         folded(p.target_name) == name
             && p.target_architecture == architecture
             && p.target_width == width
@@ -182,7 +270,7 @@ pub(crate) fn pinned_for(
 /// Models whose drafter fetch failed lately, so the download pass, which runs
 /// every few minutes, tries again only after [`TRY_AGAIN_AFTER`].
 static FAILED_LATELY: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<ModelId, std::time::Instant>>,
+    std::sync::Mutex<std::collections::HashMap<(ModelId, &'static str), std::time::Instant>>,
 > = std::sync::LazyLock::new(Default::default);
 
 const TRY_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
@@ -301,26 +389,33 @@ fn ends_here(state: &SharedState, model_id: &ModelId, head_is_the_table: bool) -
     }
 }
 
-/// One download-pass step: fetch the pinned drafter of every model this node
-/// holds both ends of, one at a time, and give back a drafter whose model's
-/// ends have gone. A download nobody asked for: it waits on a metered
+/// One download-pass step: fetch the pinned guessers of every model this node
+/// holds what they attach beside, one at a time, and give back one whose
+/// model's ends have gone. A download nobody asked for: it waits on a metered
 /// connection, and it leaves the disk's reserve free.
 pub(crate) async fn fetch_for_models_held_end_to_end(state: &std::sync::Arc<SharedState>) {
-    if !crate::inference::split::block_drafter_on() {
-        return;
-    }
     let Some(_slot) = FetchSlot::take() else {
         return;
     };
-    for model_id in crate::model::auto_manage::canonical::models_kept_on_disk(state) {
+    let models = crate::model::auto_manage::canonical::models_kept_on_disk(state);
+    let each = models
+        .iter()
+        .flat_map(|m| Guesser::ALL.map(|g| (m, g)))
+        .filter(|(_, g)| g.on());
+    for (model_id, guesser) in each {
         let dir = state.model_dir(&model_id.0);
-        let path = dir.join(crate::inference::split::BLOCK_DRAFTER_FILE);
+        let path = dir.join(guesser.file_here());
         let (pinned, attaches, tied) =
             state
-                .gguf_meta_for(&model_id)
+                .gguf_meta_for(model_id)
                 .map_or((None, true, false), |m| {
                     (
-                        pinned_for(m.model_name.as_deref(), &m.architecture, m.embedding_length),
+                        pinned_for(
+                            guesser.pins(),
+                            m.model_name.as_deref(),
+                            &m.architecture,
+                            m.embedding_length,
+                        ),
                         attaches_here(
                             crate::model::auto_manage::vram::models_go_to_the_card(state),
                             m.block_count,
@@ -332,18 +427,18 @@ pub(crate) async fn fetch_for_models_held_end_to_end(state: &std::sync::Arc<Shar
         let failed_lately = FAILED_LATELY
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&model_id)
+            .get(&(model_id.clone(), guesser.file_here()))
             .is_some_and(|at| at.elapsed() < TRY_AGAIN_AFTER);
         match step_for(
             pinned,
-            ends_here(state, &model_id, tied),
+            guesser.ends_here(state, model_id, tied),
             path.is_file(),
             failed_lately,
             attaches,
         ) {
             Step::Nothing => {}
             Step::NotUsedHere => {
-                if state.model_is_in_use(&model_id) {
+                if state.model_is_in_use(model_id) {
                     continue;
                 }
                 match std::fs::remove_file(&path) {
@@ -354,7 +449,7 @@ pub(crate) async fn fetch_for_models_held_end_to_end(state: &std::sync::Arc<Shar
                 }
             }
             Step::GiveBack => {
-                if state.model_is_in_use(&model_id) {
+                if state.model_is_in_use(model_id) {
                     continue;
                 }
                 match std::fs::remove_file(&path) {
@@ -383,7 +478,7 @@ pub(crate) async fn fetch_for_models_held_end_to_end(state: &std::sync::Arc<Shar
                     continue;
                 };
                 tracing::info!(model = %model_id, repo = p.repo, file = p.file,
-                    mb = p.size_bytes >> 20, "Fetching a guesser for the model (#428)");
+                    mb = p.size_bytes >> 20, "Fetching a guesser for the model (#428, #745)");
                 match super::download::download_listed_file(
                     p.repo,
                     p.file,
@@ -391,7 +486,7 @@ pub(crate) async fn fetch_for_models_held_end_to_end(state: &std::sync::Arc<Shar
                     &sha256,
                     MOST_DRAFTER_BYTES,
                     &dir,
-                    crate::inference::split::BLOCK_DRAFTER_FILE,
+                    guesser.file_here(),
                 )
                 .await
                 {
@@ -403,7 +498,10 @@ pub(crate) async fn fetch_for_models_held_end_to_end(state: &std::sync::Arc<Shar
                         FAILED_LATELY
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .insert(model_id.clone(), std::time::Instant::now());
+                            .insert(
+                                (model_id.clone(), guesser.file_here()),
+                                std::time::Instant::now(),
+                            );
                     }
                 }
             }
@@ -419,7 +517,10 @@ mod tests {
     /// the size a user is asked to hold, and no two pins claim one target.
     #[test]
     fn every_pin_is_checkable_and_names_one_target() {
-        for p in PINNED {
+        for (pins, p) in [PINNED, HELPERS]
+            .into_iter()
+            .flat_map(|t| t.iter().map(move |p| (t, p)))
+        {
             assert!(
                 p.size_bytes > 0 && p.size_bytes <= MOST_DRAFTER_BYTES,
                 "{p:?}"
@@ -427,7 +528,7 @@ mod tests {
             let sha = hex::decode(p.sha256).expect("hex");
             assert_eq!(sha.len(), 32, "{p:?}");
             assert!(p.file.ends_with(".gguf"), "{p:?}");
-            let same = PINNED
+            let same = pins
                 .iter()
                 .filter(|q| {
                     folded(q.target_name) == folded(p.target_name)
@@ -442,27 +543,67 @@ mod tests {
     /// model of another width or architecture finds none.
     #[test]
     fn a_drafter_is_found_by_the_targets_name_and_shape() {
-        let p = pinned_for(Some("Qwen3.5-9B"), "qwen35", 4096).expect("unsloth's 9B");
+        let p = pinned_for(PINNED, Some("Qwen3.5-9B"), "qwen35", 4096).expect("unsloth's 9B");
         assert_eq!(p.repo, "Anbeeld/Qwen3.5-9B-DFlash-GGUF");
-        assert_eq!(pinned_for(Some("Qwen3.5 9B"), "qwen35", 4096), Some(p));
-        let moe = pinned_for(Some("Qwen3.6 35B A3B"), "qwen35moe", 2048).expect("bartowski's");
+        assert_eq!(
+            pinned_for(PINNED, Some("Qwen3.5 9B"), "qwen35", 4096),
+            Some(p)
+        );
+        let moe =
+            pinned_for(PINNED, Some("Qwen3.6 35B A3B"), "qwen35moe", 2048).expect("bartowski's");
         assert_eq!(moe.size_bytes, 421_060_320);
-        assert_eq!(pinned_for(Some("Ornith-1.5-35B"), "qwen35moe", 2048), None);
-        assert_eq!(pinned_for(Some("Qwen3.6 35B A3B"), "qwen35", 2048), None);
-        assert_eq!(pinned_for(Some("Qwen3.5 9B"), "qwen35", 2560), None);
-        assert_eq!(pinned_for(None, "qwen35", 4096), None);
+        assert_eq!(
+            pinned_for(PINNED, Some("Ornith-1.5-35B"), "qwen35moe", 2048),
+            None
+        );
+        assert_eq!(
+            pinned_for(PINNED, Some("Qwen3.6 35B A3B"), "qwen35", 2048),
+            None
+        );
+        assert_eq!(pinned_for(PINNED, Some("Qwen3.5 9B"), "qwen35", 2560), None);
+        assert_eq!(pinned_for(PINNED, None, "qwen35", 4096), None);
         // Qwen3.8-27B's DFlash 2, by the name bartowski's upload carries.
-        let q38 = pinned_for(Some("Qwen3.8 27B"), "qwen35", 5120).expect("the 27B's DFlash 2");
+        let q38 =
+            pinned_for(PINNED, Some("Qwen3.8 27B"), "qwen35", 5120).expect("the 27B's DFlash 2");
         assert_eq!(q38.repo, "z-lab/Qwen3.8-27B-DFlash2-GGUF");
-        assert_eq!(pinned_for(Some("Qwen3.8-27B"), "qwen35", 5120), Some(q38));
-        assert_eq!(pinned_for(Some("Qwen3.5 27B"), "qwen35", 5120), None);
+        assert_eq!(
+            pinned_for(PINNED, Some("Qwen3.8-27B"), "qwen35", 5120),
+            Some(q38)
+        );
+        assert_eq!(
+            pinned_for(PINNED, Some("Qwen3.5 27B"), "qwen35", 5120),
+            None
+        );
         // Gemma 4, as bartowski's and Google's uploads name it.
-        let g = pinned_for(Some("Gemma 4 12B It"), "gemma4", 3840).expect("the 12B");
+        let g = pinned_for(PINNED, Some("Gemma 4 12B It"), "gemma4", 3840).expect("the 12B");
         assert_eq!(g.repo, "Anbeeld/gemma4-12B-it-DFlash-GGUF");
-        assert!(pinned_for(Some("gemma-4-26B-A4B-it"), "gemma4", 2816).is_some());
-        assert!(pinned_for(Some("Gemma 4 31B It"), "gemma4", 5376).is_some());
-        assert_eq!(pinned_for(Some("Gemma 4 E4B It"), "gemma4", 2560), None);
-        assert_eq!(pinned_for(Some("Gemma 4 31B It"), "gemma4", 3840), None);
+        assert!(pinned_for(PINNED, Some("gemma-4-26B-A4B-it"), "gemma4", 2816).is_some());
+        assert!(pinned_for(PINNED, Some("Gemma 4 31B It"), "gemma4", 5376).is_some());
+        assert_eq!(
+            pinned_for(PINNED, Some("Gemma 4 E4B It"), "gemma4", 2560),
+            None
+        );
+        assert_eq!(
+            pinned_for(PINNED, Some("Gemma 4 31B It"), "gemma4", 3840),
+            None
+        );
+        // Each of the three has its own helper too, and the E4B none.
+        for (name, width) in [
+            ("Gemma 4 12B It", 3840),
+            ("gemma-4-26B-A4B-it", 2816),
+            ("Gemma 4 31B It", 5376),
+        ] {
+            let h = pinned_for(HELPERS, Some(name), "gemma4", width).expect(name);
+            assert!(h.repo.ends_with("-assistant-GGUF"), "{h:?}");
+        }
+        assert_eq!(
+            pinned_for(HELPERS, Some("Gemma 4 E4B It"), "gemma4", 2560),
+            None
+        );
+        assert_eq!(
+            pinned_for(HELPERS, Some("Qwen3.5 9B"), "qwen35", 4096),
+            None
+        );
     }
 
     #[test]

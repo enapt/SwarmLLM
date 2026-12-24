@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #748**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #751**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -50,7 +50,7 @@ entry closes on a confirming read; a closed one is reopened only if the read con
 - **Owed from v0.3.359**, most once Australia's 12 GB card runs it: #703 (its `part_moves`: runs stay whole), #696/#702 (split shapes),
   #704-#706 (the drafter's first word, its kept prompt, a copied reply), #713 (the drafter back on the card), #739 (no computer stuck
   under half trust), #725/#738/#740/#741 (a picture read, answered and led by OTHER computers: until two of them run .359 only
-  our rigs have shown it), #115 (4) (a picture to a Gemma 4 26B or 31B split between computers), #720 (cached tokens in a hand-off's usage), #711 on a real newcomer's first screen.
+  our rigs have shown it), #115 (4) (a picture to a Gemma 4 26B or 31B split between computers), #720 (cached tokens in a hand-off's usage), #711 on a real newcomer's first screen, #748 with a volunteer's jobs in it.
 - **Owed from v0.3.358**: #681/#683 (the 27B: 43 layers on Australia's card, a round of ~300 ms down to ~230 estimated), #669 (one
   popular model a day taken there), #672 (a real Gemma 4 split, every computer updated), #671 (a 70B still loaded two minutes after
   a reply); `examples/fleet_report.py` shows no part that went round (#682, #666, #687, #688, #691, #697).
@@ -60,8 +60,8 @@ entry closes on a confirming read; a closed one is reopened only if the read con
 **1. Split speed of the models between** (the aim):
 0. **#461 (3)** — a far card that was full when a model loaded kept it on its processor for every later reply: 5-9 tok/s where the same split
    writes 20-54. Cause found and fixed 2026-12-24 (an ask for less than the copy held never moved it); left: see it on the real link.
-0b. **#745** — Gemma 4's own helper reads the big model's cache: 1.8-2x on the 12B and 26B by others' figures, and in a split it guesses where the
-   tokens are drawn. First: the whole model on one computer (built, its speed not measured), then a split's last segment.
+0b. **#745** — Gemma 4's own helper reads the big model's cache. One computer: 1.3x (story) to 1.9x (code) on the 12B split between an 8 GB
+   card and the processor; its file now comes by itself. Next: a processor alone and a 12 GB card, then a split's last segment, where a guess costs no trip.
 1. **#428 → #437, #436, #435** — a block drafter at the split's far end, 4-5 tokens a round trip on every popular
    model. The 30B's flow test comes first, once one computer holds it whole: prose ≥ 15 or code ≥ 25 tok/s in some arm, else drop it.
 2. **#461**'s other half — a mixture model's experts on the processor beside a card (Australia ran 22 of 24 layers of the 26B that way): built
@@ -3952,6 +3952,16 @@ has one). The 31B
 has the 12B's layout (60 layers, 16 / 4 key/value heads) and is unchecked. Gemma 4's reference is llama.cpp MASTER
 (`~/llama.cpp-ref/dump_logits`, `tok_cases`); llama-cpp-python 0.3.16 predates it.
 
+#### #750 — Our checks ask for three Macs where two would do
+`P3` · ci · **OPEN** — 2026-12-24
+
+GitHub cancels a job that finds no `macos-15` machine within 15 minutes (runner-images #15291, open since December 2026; its status page shows
+nothing). v0.3.359's last check, `Clippy (macos-15 / default)`, was cancelled twice so on 12-24 with the other 13 green, and a cancelled job can only be asked for again once the
+whole run has ended. The lint takes 6 minutes and needs a machine of its own.
+
+**Next:** lint as the first step of `Build (macos-15)`, which is there anyway, and take `Clippy (macos-15 / default)` out of the 14 required
+names in the same change (`examples/check_ci_gate.sh` against a finished run; CLAUDE.md and the comment in `ci.yml` say 14). Not between a bump and its tag.
+
 #### #745 — Gemma 4's own helper model reads the big model's memory: no cost on a long prompt, and it belongs at a split's far end
 `P1` · perf-split, perf-local · **OPEN** — 2026-12-24 · history: #115 (5), #428
 
@@ -3974,8 +3984,11 @@ code 3.8x, writing 2.0x (Jarvislabs); its llama.cpp author saw no gain on the mi
 (`LayerWeights::kv_source`, the E2B's and E4B's); the round is `model_worker::MtpGuesses`' without its catch-up and its cache.
 
 **Built 2026-12-24** (1): `split::shared_kv_head`, beside a whole model on one computer, its file `assistant.gguf` next to the parts; switch
-`SWARMLLM_GEMMA_HELPER=0`. Its speed is not measured yet (`assistant/ab12.sh`: helper / none / DFlash / helper on
-the 12B); nothing fetches the file, so no computer runs it by itself.
+`SWARMLLM_GEMMA_HELPER=0`. In v0.3.359 it is never asked for a guess where the model is split between a card and
+the processor (#749). With #749's fix, the 12B at Q3_K_S with 36-37 of 48 layers on an 8 GB card, greedy, 256 tokens, none / helper / DFlash / helper, tok/s:
+story 14.5 / 18.1 / 13.9 / 19.4, code 15.6 / 29.6 / 18.3 / 28.2, edit 19.9 / 25.7 / 21.8 / 27.8. A guess takes 3-4 ms; the card's own takes 34-45.
+**(3), for a whole model, 2026-12-24:** `huggingface/block_drafter.rs` `HELPERS` pins the 12B's, 26B's and 31B's (repo, file, size, SHA-256); fetched only where every part is
+held, attached first, and then no DFlash drafter beside it (`HeadWritesFaster`).
 
 **Next:** (2) a split. A guess head there sits at the ASKING end, fed by rows the far end sends back (`MtpGuesses::for_split`); this one reads the
 last two layers' whole cache, which must not travel, so it guesses where that cache is:
@@ -3987,8 +4000,9 @@ last two layers' whole cache, which must not travel, so it guesses where that ca
 - a new feature bit in `NodeCapability::features`, asked of the LAST segment before the field is sent; a peer without it is asked as now. A sampled
   reply's guesses need the noise the last segment already draws with;
 - not for a tree or a flow at first: both send the next check before this one's answer.
-(3) a pin per Gemma 4 build, fetched as #428's are, by a computer that runs the last layers. The 26B's experts on a
+(3) the same file for a computer that runs only the last layers. The 26B's experts on a
 processor make its checks dear: measure the 12B and a 26B wholly on cards first.
+(4) from #749: a DFlash drafter kept in system memory beside a card/processor split, against the card's own guesses.
 
 #### #294 — Gemma 4's E2B and E4B run only whole on one computer
 `P3` · model-support · **OPEN** — 2026-10-17 · history: #115 (3c)
@@ -4245,11 +4259,12 @@ a step 31 / 29 ms without the move, 8 / 8 with it, one 1.1 s load. **Next:** the
   banked at 31-39 of 128 slots, 8 whole; new / old / old / new): prose 42-46 tok/s against 24-32, a first code or edit reply 27-31 against
   22-33, but **a reply copied from an earlier one 33-41 against 41-53**. Why is open. A round of more than 8 tokens
   leaves the bank alone and works its banked layers on the processor (`BANK_MOST_TOKENS`), but holding rounds to 8 changed nothing: 7 guesses /
-  as built / 7 guesses, repeated code 37.4 / 41.6 / 39.7, a repeated edit 38.0 / 44.1 / 47.1 tok/s. **Likely the copies** (2026-12-24, off
-  the worker's own counts, not yet shown by removing them): a repeated 256-token code reply found 82% of its picks and copied 17,029 experts
-  of 1.63 MB, 27.7 GB, which is ~4.3 s of its 6.4 s at this laptop's 6.4 GB/s; prose copied 6,611. A better rule for which expert to drop
-  does not help: on the recorded trace (`examples/expert_locality.py`'s, 40 slots) decayed frequency saves 4% of LRU's misses, 8% at 24 slots,
-  and a rule that knew the future 47%. What is left is to copy WHILE the card works (the next layers' picks, predicted), or fewer bytes a miss.
+  as built / 7 guesses, repeated code 37.4 / 41.6 / 39.7, a repeated edit 38.0 / 44.1 / 47.1 tok/s. **The copies are a suspect,
+  not the cause shown** (2026-12-24): a repeated code reply copied 17,029 experts (27.7 GB, ~4.3 s of bus in 8.4 s from request to end), but
+  a repeated edit copied 12,679 in 5.1 s and repeated prose 6,611 in 5.3 s, so time does not follow them; and `expert-ahead` (item (5) in the
+  archive) cut a reply's copies by two thirds and lost 10-12%. That was before the launch cuts of 12-12, so ask again first: one reply at
+  `SWARMLLM_EXPERT_SLOTS` 40 / 30 / 40 says what a copy costs now. Not a lever either way: which expert to drop. On the recorded trace
+  (`examples/expert_locality.py`'s, 40 slots) decayed frequency saves 4% of LRU's misses, 8% at 24 slots; a rule that knew the future 47%.
   At 7,000 MB the slots fall under the threshold and it places
   by layer, as before. Not seen on Australia's computer yet.
 - Left: a far computer that two shapes use in turn reloads at each switch (2.4 s on the 7B); their union would serve
@@ -6031,7 +6046,10 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-24** (#746, #747, #748)
+**Closed 2026-12-24** (#746, #747, #748, #749)
+- #749 — A guesser trained for the model (DFlash, a guess head, Gemma 4's helper) sat loaded and unasked where a model is split between the card and the
+  processor, up to 1 GB of the card, since `0000dcb36` (2026-11-07) — FIXED 2026-12-24: `SplitModel::has_a_trained_guesser` turns the card's own layer-skip
+  guesses off (`card_guess_skips`). Prior art: llama.cpp `common/speculative.cpp` gives a round to a trained drafter first. Speeds: #745.
 - #748 — An owner saw memory in use and a counter rising, never what their computer was doing for others (field report 2026-12-23) — FIXED
   2026-12-24: `state/work_for_others.rs`, `GET /api/admin/serving`, "Working for others" on the Dashboard and the last 50 jobs in Performance.
 - #746 — A picture taken out of a message was read on (up to 15 s on a processor) and the right one waited behind it — FIXED 2026-12-24: its read

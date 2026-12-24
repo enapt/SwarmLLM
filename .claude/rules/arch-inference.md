@@ -185,7 +185,7 @@ Shard-0 tensors a later-layer node needs are ONE list, **`GgufTensorMeta::sideca
 
 ## A whole model guesses where the n-gram has nothing: its own head, a block drafter, a sibling (#425, #428, #541)
 
-Each takes committed positions only; a failure stops it, never the reply; a head or block drafter loads only where a whole conversation fits. `split::mtp` (`block_to_load`; `…_MTP=0`); `split::block_drafter` (`…_BLOCK_DRAFTER=0`); a sibling, chosen ONLY by `engine_drafter::beside_a_whole_model` (REQUIRED by `ModelProcessPool::generate`; `…_SIBLING_DRAFTER=0`, `…_ON_CARD=0`), sits at `SplitModel::sibling_seat`, charged in `sibling_home` (`…_ON_HYBRID=0`), and lends room: `sibling_beside` (`ConversationsHold` REQUIRED) is the one room answer; a path refusing room calls `give_back_the_sibling` first (`…_LENDS=0`). Its pace: `SiblingPace` (`…_PACE_CARRIED=0`).
+Each takes committed positions only; a failure stops it, never the reply; a head or drafter loads only where a whole conversation fits and replaces a card split's own guesses (`has_a_trained_guesser`, #749). Gemma 4's helper (`split::shared_kv_head`) takes no block drafter. `split::mtp` (`block_to_load`; `…_MTP=0`); `split::block_drafter` (`…_BLOCK_DRAFTER=0`); a sibling, chosen ONLY by `engine_drafter::beside_a_whole_model` (`…_SIBLING_DRAFTER=0`), sits at `SplitModel::sibling_seat`, charged in `sibling_home`, and lends room: `sibling_beside` (`ConversationsHold` REQUIRED) answers for room; a refusing path calls `give_back_the_sibling` first. Pace: `SiblingPace`.
 
 → `docs/invariants/inference.md` § "A file's own guess head", § "A block drafter", § "A whole model guesses with a small sibling"
 

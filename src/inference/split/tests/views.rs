@@ -72,7 +72,7 @@ fn a_view_runs_its_layers_of_the_loaded_copy() {
 
 /// A guess head beside a split's first segment, of placeholder weights — the
 /// tests ask where it sits, never what it guesses.
-fn placeholder_guess_head(hidden: usize) -> super::super::mtp::MtpHead {
+pub(super) fn placeholder_guess_head(hidden: usize) -> super::super::mtp::MtpHead {
     use super::super::{Activation, FfnVariant, Mlp, Qwen35AttnWeights};
     use super::common::{make_qmatmul, make_rms_norm_dim};
     let d = Device::Cpu;

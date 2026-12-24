@@ -2494,8 +2494,9 @@ fn ensure_model_loaded(
     } else if layer_start == 0 {
         // A block drafter guesses for the whole model it sits beside, or for
         // a split whose first segment this is, beside the head's part (#428).
-        model.attach_block_drafter(&model_dir);
+        // Gemma 4's helper first: a block drafter beside it is not attached.
         model.attach_shared_kv_head(&model_dir);
+        model.attach_block_drafter(&model_dir);
     }
     give_back_what_the_load_freed(model.device());
     // Weighed again beside the new range, for the one here that guesses.
@@ -13902,8 +13903,8 @@ async fn handle_generate(
     // The reply's guesser — a block drafter (`BlockGuesses`), else the model's
     // own guess head (`MtpGuesses`) — reads the prompt's last rows of the
     // layers it names. A card's stand-in, where there is one, keeps its own
-    // rows alone (no file here carries both: a head is Qwen 3.5's, whose
-    // recurrent layers the card's guesses refuse). Under a fixed count only a
+    // rows alone (a model with one of these has none:
+    // `SplitModel::card_guess_skips`). Under a fixed count only a
     // block drafter guesses: its whole block every round.
     let guess_layers: Option<(std::collections::HashSet<usize>, usize)> = (speculating
         && stand_in.is_none()

@@ -101,6 +101,7 @@ pub use self::prefix_cache::{
 };
 pub(crate) use self::rope::check_rope_freqs;
 pub use self::shard_reader::{resolve_sidecars, SidecarTensor};
+pub(crate) use self::shared_kv_head::{gemma_helper_on, SHARED_KV_HEAD_FILE};
 #[cfg(test)]
 pub(crate) use self::sibling_drafter::SIBLING_LEAVES_CONTEXT_OVER;
 pub(crate) use self::sibling_drafter::{

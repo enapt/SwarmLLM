@@ -536,8 +536,15 @@ impl SplitModel {
             .as_ref()
             .filter(|d| d.device().is_cuda())
             .map_or(0, |d| d.bytes);
+        // Gemma 4's helper (#745): its weights, it keeps no cache.
+        let helper = self
+            .shared_kv_head
+            .as_ref()
+            .filter(|h| h.on_a_card())
+            .map_or(0, |h| h.bytes);
         mtp.saturating_add(head)
             .saturating_add(drafter)
+            .saturating_add(helper)
             .saturating_add(self.sibling_card_bytes())
     }
 
@@ -1545,6 +1552,13 @@ impl SplitModel {
             .any(|layout| layout.window.is_some())
     }
 
+    /// Is a guesser trained for this model beside it, that reads the rows a
+    /// prompt pass keeps: a block drafter (#428), the model's own guess head
+    /// (#425) or Gemma 4's helper (#745)?
+    pub(crate) fn has_a_trained_guesser(&self) -> bool {
+        self.block_drafter().is_some() || self.mtp_capture_layer().is_some()
+    }
+
     /// The layers a guess on this model's CARD skips — the run the processor
     /// holds — where the card can guess the next tokens on its own
     /// (`model_worker::LocalSpec`, 2026-10-28): a whole model split between
@@ -1564,12 +1578,18 @@ impl SplitModel {
     ///   back out of it, only one check ([`Self::carries_recurrent_state`]);
     /// * a run layer another layer reads its keys from: the guess would run
     ///   it, on the processor.
+    /// * a guesser TRAINED for the model sits beside it (a block drafter, its
+    ///   own guess head, Gemma 4's helper): a card's guess costs half a step,
+    ///   that one's a tenth or less, and the prompt pass keeps rows for one of
+    ///   the two. Until 2026-12-24 it kept the card's, so a trained guesser
+    ///   beside a card/processor split held up to 1 GB and guessed nothing.
     pub(crate) fn card_guess_skips(&self) -> Option<Vec<bool>> {
         if !self.is_first()
             || !self.is_last()
             || !self.device.is_cuda()
             || self.layer_devices.is_empty()
             || self.carries_recurrent_state()
+            || self.has_a_trained_guesser()
         {
             return None;
         }

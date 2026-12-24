@@ -64,6 +64,10 @@ fn err(what: &str) -> impl Fn(candle_core::Error) -> SwarmError + '_ {
 }
 
 impl SharedKvHead {
+    pub(super) fn on_a_card(&self) -> bool {
+        self.device.is_cuda()
+    }
+
     /// The helper in `dir`, for a model of `layers` layers and `width` values a row. An error names what does not match: a helper made for
     /// another size must never guess.
     pub(crate) fn load(
@@ -328,7 +332,7 @@ impl Block {
 }
 
 /// `SWARMLLM_GEMMA_HELPER=0` leaves the helper out: the A/B arm.
-fn helper_on() -> bool {
+pub(crate) fn gemma_helper_on() -> bool {
     std::env::var("SWARMLLM_GEMMA_HELPER").map_or(true, |v| v != "0")
 }
 
@@ -342,7 +346,7 @@ impl SplitModel {
             && self.output.is_some()
             && self.norm.is_some();
         // An E2B or E4B shares its caches among its own layers: the last two hold none.
-        if !helper_on()
+        if !gemma_helper_on()
             || self.arch != super::ModelArch::Gemma4
             || self.per_layer_inputs.is_some()
             || !dir.join(SHARED_KV_HEAD_FILE).is_file()

@@ -2363,6 +2363,26 @@ fn a_reserved_prompts_first_chunk_is_sized_beside_its_whole_reservation() {
     );
 }
 
+/// A card/processor split whose card guesses for itself, until a guesser
+/// trained for the model sits beside it: the prompt pass keeps rows for one of
+/// the two, and kept the card's (a Gemma 4 12B's DFlash drafter held 1,057 MB
+/// of an 8 GB card and guessed nothing, 2026-12-24).
+#[test]
+fn a_trained_guesser_beside_a_card_and_processor_split_replaces_the_cards_own() {
+    let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+    let Ok(card) = Device::new_cuda(0) else {
+        eprintln!("SKIPPED: no card");
+        return;
+    };
+    let mut model = make_test_split_model_with_window(3, 128, 1024);
+    model.device = card.clone();
+    model.layer_devices = vec![card.clone(), Device::Cpu, card];
+    assert_eq!(model.card_guess_skips(), Some(vec![false, true, false]));
+    model.mtp = Some(super::views::placeholder_guess_head(model.hidden_dim));
+    assert!(model.has_a_trained_guesser());
+    assert_eq!(model.card_guess_skips(), None);
+}
+
 /// **`SplitModel::prompt_reader_for` itself, on a card** (7a2ded719): the
 /// arithmetic above is pinned without one; this drives the method — the
 /// request's reservation read off the store by its id, the positions a first

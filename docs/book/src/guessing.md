@@ -61,7 +61,8 @@ choice, never the guesser's.
 | **The conversation itself** | Any model, on one computer or split | Nothing: it reuses runs of words already in the prompt or the reply |
 | **A small model of the same family** | A model split across computers | A small model sharing the big one's vocabulary, fetched automatically |
 | **The model's own guess head** | Qwen 3.5 and 3.6 models whose file carries one | 120-900 MB more memory on the device it sits on |
-| **The block drafter** | Qwen 3.5 and 3.6, on a computer with a graphics card | A separate 0.4-1.85 GB file per model, fetched automatically |
+| **The block drafter** | Qwen 3.5, 3.6 and 3.8 and Gemma 4, on a computer with a graphics card | A separate 0.4-2 GB file per model, fetched automatically |
+| **Gemma 4's own helper** | Gemma 4 12B, 26B and 31B, where one computer runs the whole model | A separate file of about 0.5 GB per model, fetched automatically |
 
 ### The conversation itself
 
@@ -101,7 +102,7 @@ the same token to both.
   model it guesses for, and runs on the processor otherwise.
 - **If it fails**, the reply finishes without guessing.
 
-### The model's own guess head and the block drafter (Qwen 3.5 and 3.6)
+### Guessers made for one model (Qwen 3.5 to 3.8, Gemma 4)
 
 Some newer models come with their own guessers:
 
@@ -114,7 +115,15 @@ Some newer models come with their own guessers:
   comes from a fixed list, its size and checksum are verified before it is
   kept, it waits while the connection is metered, it never takes the disk's
   last 10%, and it is deleted with the model. A computer that runs models only
-  on its processor does not fetch it: the guess head is faster there.
+  on its processor does not fetch it for a model with a guess head: the head
+  is faster there.
+- **Gemma 4's own helper** is four small layers that Google publishes for each
+  size. It reads the big model's memory of the conversation instead of the
+  conversation itself, so a long prompt costs it nothing. It comes from the same
+  kind of fixed list, under the same rules, and only where one computer holds the
+  whole model; the block drafter is not loaded beside it. A Gemma 4 12B with 36 of
+  its 48 layers on an 8 GB card wrote a story 1.3 times and code 1.8-1.9 times as
+  fast with it.
 
 ## Why it matters most for a split model
 
@@ -179,6 +188,7 @@ guess head beside a split), `SWARMLLM_SPLIT_HEAD_AHEAD=0` (no guessing the next
 round during a check), `SWARMLLM_MOST_COPIES=4` (at most four words copied from
 the conversation a check), `SWARMLLM_SPLIT_COUPLING=0` (a split's guess head always
 guesses the likeliest word), `SWARMLLM_BLOCK_DRAFTER=0` (no block drafter),
+`SWARMLLM_GEMMA_HELPER=0` (no Gemma 4 helper),
 `SWARMLLM_SPEC_STREAM=0` (checks one batch at a time) and
 `SWARMLLM_FLOW_COPY_STORE=0` (no guessing from your earlier replies).
 

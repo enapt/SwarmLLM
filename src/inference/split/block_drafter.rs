@@ -1919,6 +1919,13 @@ impl SplitModel {
             self.drop_drafter_head();
             return BlockDrafterState::HeadWritesFaster;
         }
+        // Gemma 4's helper guesses in a tenth of a drafter's time and holds
+        // under half its memory (#749's table).
+        if self.has_shared_kv_head() {
+            tracing::info!("block drafter not attached: Gemma 4's own helper guesses here");
+            self.drop_drafter_head();
+            return BlockDrafterState::HeadWritesFaster;
+        }
         // What it is charged is known off its header before any weight is
         // loaded ([`charged`]: its weights AND its cache, the figure the rule
         // below weighs, which only hot rows can raise — and only on the

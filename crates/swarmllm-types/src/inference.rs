@@ -1736,7 +1736,8 @@ pub enum BlockDrafterState {
     Off,
     /// The layers loaded do not start the model, or hold no output head.
     NotThisSegment,
-    /// On the processor the model's own guess head writes faster.
+    /// The model's own guess head (on the processor) or helper (Gemma 4's)
+    /// writes faster.
     HeadWritesFaster,
     /// Its weights do not fit beside one conversation of the model.
     NoRoom,

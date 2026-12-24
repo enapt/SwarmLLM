@@ -13056,6 +13056,16 @@ so is a rope scaling it would turn otherwise (`rope_scaling_refusal`); the YaRN 
 reads (checked off the files, 12-02), so none is refused. Released in v0.3.326. gpt-oss's drafter is NOT pinned: on an 8 GB card
 it made no reply faster (a check of 8 positions 223 ms, each waking its own experts on the processor; FUTURE_WORK #428).
 
+### A guesser trained for the model replaces the card's own guesses (#749, 2026-12-24)
+
+The prompt pass keeps its last rows for ONE guesser. Where a whole model is split between the card and the processor, the card can guess for
+itself by skipping the processor's layers; since `0000dcb36` (2026-11-07) its stand-in took those rows on the belief that no such model has
+another guesser. A DFlash drafter, a guess head or Gemma 4's helper was then loaded and never asked, up to 1 GB of the card, and every speed test
+of one there compared the same thing with itself. `SplitModel::has_a_trained_guesser` makes `card_guess_skips` answer `None`. Gemma 4 12B Q3_K_S,
+36-37 of 48 layers on an 8 GB card, tok/s without / with the helper: story 14.5 / 18.1-19.4, code 15.6 / 28.2-29.6, edit 19.9 / 25.7-27.8; a guess takes
+3-4 ms where the card's own takes 34-45. **What a change must keep:** prove a guesser was asked (`head rounds` / `block rounds` in the reply's closing
+line) before reading its speed. Card test: `a_trained_guesser_beside_a_card_and_processor_split_replaces_the_cards_own`.
+
 ## A whole model guesses with a small sibling (2026-12-03, FUTURE_WORK #541)
 
 **Why.** A whole model run here guessed with the conversation's n-grams, and with its own guess head (#425) or a
