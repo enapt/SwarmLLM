@@ -13790,6 +13790,16 @@ The first request of each includes 3-5 s of loading. Mistral's flow alone wrote 
 Mistral's in 13.8 / 4.7 / 8.2 s: level, so a computer short of room loses nothing by it. As first built (each word looked up in a table on the card, the
 rest of a word dropped) Mistral took 14.9 / 10.9 / 11.3 s: carrying the rest of a word is what halved the code reply.
 
+**On the real link** (`n1225/link752.sh`, 2026-12-24 22:24-22:39Z: the asker in Thailand holding a third of the layers and the helper on its RTX 3070 Laptop, the rest on
+an RTX 3060 in Australia still on v0.3.359, 146-148 ms, 160 tokens greedy after three warm-ups, arms new / old / old / new, tokens a second):
+
+| Target | without it, prose / code | Llama 3.2 1B guessing, prose / code | words its guesses held when they were asked (`alpha`), prose / code |
+|---|---|---|---|
+| Mistral 7B v0.3 | 6.43, 6.42 / 7.11, 7.37 | **23.21, 22.79 / 34.99, 38.34** | 0.93 / 0.94 |
+| GLM-4 9B 0414 | 6.15, 6.13 / 7.98, 8.02 | **14.25, 11.82 / 39.22, 40.65** | 0.78-0.82 / 0.84-0.86 |
+
+The far computer needed no update, as designed. Prose is where a family's words differ: 0.8 instead of 0.93 costs half the gain, the flow's law (a miss is a whole trip).
+
 **On ONE computer** the same helper sits beside the whole model (#541's place for it), which had none before. Mistral 7B Q4_K_M, a story / code / an edit, tokens a
 second, one binary off / on (`learn/one752.sh`, 2026-12-25, Ryzen 7 5800H + RTX 3070 Laptop):
 

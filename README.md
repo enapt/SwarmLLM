@@ -238,27 +238,27 @@ For the technically curious — the details are in the
 
 ## How fast is it?
 
-<!-- speeds:begin, reviewed for 0.3.359-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
+<!-- speeds:begin, reviewed for 0.3.360-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
 Speed is in **tokens a second**: a token is a word or part of one, and most
 people read about 5 a second. The figures are from the project's test laptop,
 with an 8 GB NVIDIA RTX 3070 graphics card and an 8-core AMD Ryzen 7 5800H
 processor, on its own or teamed up with volunteers' computers.
 
 <!-- release-check:begin -->
-<!-- from the v0.3.358 release check, timed on the downloaded release -->
+<!-- from the v0.3.359 release check, timed on the downloaded release -->
 **On one computer.** Each model reads a 1,800-token document and writes 128
 tokens about it.
 
 | Model | Runs on | Writing (tokens a second) | Reading (tokens a second) |
 |---|---|---|---|
-| Qwen2.5 Coder 7B | the graphics card | 90–96 | 2,190 |
-| Qwen2.5 14B | card and processor (too big for the card) | 16.9–18.5 | 750–760 |
-| Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 34–35 | 1,010–1,150 |
-| Llama 3.2 3B | the processor only | 19.8–20.8 | 150 |
+| Qwen2.5 Coder 7B | the graphics card | 91–94 | 2,180–2,220 |
+| Qwen2.5 14B | card and processor (too big for the card) | 15.2–15.9 | 710–720 |
+| Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 42–43 | 1,020–1,030 |
+| Llama 3.2 3B | the processor only | 21.0–21.4 | 150 |
 <!-- release-check:end -->
 
 **Across computers.** The same laptop, in Thailand, asking a volunteer's
-computer in Australia with a 12 GB RTX 3060 card, about 130 ms there and back.
+computer in Australia with a 12 GB RTX 3060 card, 130 to 150 ms there and back.
 When a model is split, a small helper guesses the next few words and the big
 model checks them all at once, so each trip across the long link brings back
 several words.
@@ -269,8 +269,14 @@ several words.
 | Qwen2.5 14B, about a sixth on this laptop and the rest in Australia | 31.3–55.8 | 18.0–23.5 |
 | Qwen2.5 14B, half on each, set to "Start and finish on this computer" | 26.2–26.3 | 11.5–11.8 |
 | Qwen3.5 9B, about half on this laptop and half in Australia, a smaller Qwen 3.5 guessing on this laptop's card | 26.4–28.5 | 16.7–17.0 |
+| Mistral 7B, a third on this laptop and the rest in Australia | 35.0–38.3 | 22.8–23.2 |
+| GLM-4 9B, a third on this laptop and the rest in Australia | 39.2–40.7 | 11.8–14.3 |
 | Qwen3.8 27B, a third on this laptop and the rest in Australia (too big for either card) | 14.2–16.8 | 8.8–9.0 |
-<!-- measured on: every across-computer row main e61a6a0bd's CUDA build on this laptop against the far computer aa3d1e66 in Australia on the published v0.3.357, 12-22 19:03-19:29Z, 131-139 ms minimum round trip, greedy replies after a warm-up. The 14B: ~/swarmllm-gate/deep/fr/real_link.sh, 160 tokens, the client's decode_tok_s, alone and split in one sitting, mirrored (TAG=n1223a, arms locald / flowwide / flowwide / locald, three code and three prose prompts, the 1.5B helper on this card in every arm: alone code 16.11 / 15.69 / 16.70 / 17.21 / 14.46 / 16.23, prose 13.55 / 13.24 / 16.07 / 13.99 / 13.99 / 16.58; split code 50.81 / 41.64 / 32.38 / 57.73 / 43.79 / 36.65, prose 22.53 / 24.26 / 18.61 / 23.79 / 23.24 / 22.29); "start and finish" TAG=n1223s dsdwfit x2 (code 27.06 / 27.24, prose 11.91 / 12.16); the 9B real_link9b.sh TAG=n1223_9b flowc x2 (code 27.32 / 29.50, prose 17.57 / 17.25). The 27B: ~/swarmllm-gate/n1223/real/final27.sh, two arms, thinking off, 300 tokens of code and 118 of prose, the ask's own reply_tok_s (code 16.47 / 16.94 / 14.70 / 17.35, prose 9.09 / 9.30, copying a passage 28.22 / 25.59); this laptop holds 13 of its parts, Australia layers 21-63. Corrected 12-24: this laptop's clock ran slow that evening (it counted 0.967 s a second, from the system journal over those very minutes), so every figure in the table is that evening's times 0.967; the ones above are as they were timed. Checked again 12-23 23:49 - 12-24 00:06Z on the raw clock (~/swarmllm-gate/deep/fr/real_link_n1224a, main 5482d438b here, the published v0.3.358 in Australia, the same prompts and arms): arm 1 alone code 15.49 / 12.58 / 14.28, prose 13.11 / 12.71 / 13.65; arm 2 split code 8.73 / 7.93 / 8.97, prose 4.82 / 4.92 / 5.26; arm 3 split code 53.78 / 37.49 / 35.9, prose 20.72 / 20.22 / 22.64; arm 4 alone code 15.15 / 13.45 / 14.18, prose 11.65 / 12.65 / 12.69. Arm 2's far copy had 3 of its 40 layers on a card with 2,489 MB free at the load (FUTURE_WORK #461), arm 3's all 40: arm 2 is the sentence below the table, not a row. -->
+<!-- measured on: Mistral 7B and GLM-4 9B: main e580b8eaa's CUDA build (the code v0.3.360 ships) on this laptop, the published v0.3.359 in Australia (aa3d1e66), 12-24 22:24-22:39Z, 146-148 ms minimum round trip, 160 tokens, greedy, after three warm-ups, the client's decode_tok_s on the raw clock, arms new / old / old / new (~/swarmllm-gate/n1225/link752.sh, TAG=n1225_752_mistral and _glm; parts 0-2 of 9 and 0-3 of 11 here; Llama 3.2 1B Q8_0 guessing on this card): Mistral code 34.99 / 38.34 against 7.11 / 7.37 without the helper, prose 23.21 / 22.79 against 6.43 / 6.42; GLM code 39.22 / 40.65 against 7.98 / 8.02, prose 14.25 / 11.82 against 6.15 / 6.13. Every other across-computer row main e61a6a0bd's CUDA build on this laptop against the far computer aa3d1e66 in Australia on the published v0.3.357, 12-22 19:03-19:29Z, 131-139 ms minimum round trip, greedy replies after a warm-up. The 14B: ~/swarmllm-gate/deep/fr/real_link.sh, 160 tokens, the client's decode_tok_s, alone and split in one sitting, mirrored (TAG=n1223a, arms locald / flowwide / flowwide / locald, three code and three prose prompts, the 1.5B helper on this card in every arm: alone code 16.11 / 15.69 / 16.70 / 17.21 / 14.46 / 16.23, prose 13.55 / 13.24 / 16.07 / 13.99 / 13.99 / 16.58; split code 50.81 / 41.64 / 32.38 / 57.73 / 43.79 / 36.65, prose 22.53 / 24.26 / 18.61 / 23.79 / 23.24 / 22.29); "start and finish" TAG=n1223s dsdwfit x2 (code 27.06 / 27.24, prose 11.91 / 12.16); the 9B real_link9b.sh TAG=n1223_9b flowc x2 (code 27.32 / 29.50, prose 17.57 / 17.25). The 27B: ~/swarmllm-gate/n1223/real/final27.sh, two arms, thinking off, 300 tokens of code and 118 of prose, the ask's own reply_tok_s (code 16.47 / 16.94 / 14.70 / 17.35, prose 9.09 / 9.30, copying a passage 28.22 / 25.59); this laptop holds 13 of its parts, Australia layers 21-63. Corrected 12-24: this laptop's clock ran slow that evening (it counted 0.967 s a second, from the system journal over those very minutes), so every figure in the table is that evening's times 0.967; the ones above are as they were timed. Checked again 12-23 23:49 - 12-24 00:06Z on the raw clock (~/swarmllm-gate/deep/fr/real_link_n1224a, main 5482d438b here, the published v0.3.358 in Australia, the same prompts and arms): arm 1 alone code 15.49 / 12.58 / 14.28, prose 13.11 / 12.71 / 13.65; arm 2 split code 8.73 / 7.93 / 8.97, prose 4.82 / 4.92 / 5.26; arm 3 split code 53.78 / 37.49 / 35.9, prose 20.72 / 20.22 / 22.64; arm 4 alone code 15.15 / 13.45 / 14.18, prose 11.65 / 12.65 / 12.69. Arm 2's far copy had 3 of its 40 layers on a card with 2,489 MB free at the load (FUTURE_WORK #461), arm 3's all 40: arm 2 is the sentence below the table, not a row. -->
+
+Mistral and GLM have no small model of their own family: one small Llama guesses
+for both, its words matched to theirs by spelling. Without it they wrote 7 to 8
+tokens a second of code and 6 of prose over the same link.
 
 These replies always take the model's likeliest next word. Many chat apps ask
 for some randomness instead (a "temperature" of 0.7 to 1.0): on the 14B split
@@ -306,13 +312,13 @@ read, on the processor only, each program timed by its own benchmark tool:
 
 | Model | Writing: SwarmLLM | Writing: llama.cpp | Reading: SwarmLLM | Reading: llama.cpp |
 |---|---|---|---|---|
-| Llama 3.2 3B | 13.7–14.7 | 8.2–8.5 | 103–104 | 63–65 |
-| Qwen2.5 Coder 7B | 7.8–8.0 | 5.5–5.6 | 52 | 33 |
+| Llama 3.2 3B | 13.4–13.6 | 8.0 | 100–101 | 65 |
+| Qwen2.5 Coder 7B | 7.6–7.7 | 5.5 | 51 | 33 |
 
 That far into a conversation SwarmLLM writes about 1.7 times as fast as
 llama.cpp on the 3B and 1.4 times as fast on the 7B, and reads the
-conversation about 1.6 times as fast.
-<!-- measured on: v0.3.353 — timed on main `0c1a2b61a` (the code it ships) in one sitting 2026-12-19 00:40-01:05Z, live node stopped, 10 threads, no card, arms llama.cpp/ours/ours/llama.cpp per model (~/swarmllm-gate/pv546/depth.sh, out depth_353.out): ours `prefill_bench` PROMPT=8000 DECODE=32 (decode 72.8/68.0 and 125.6/128.4 ms a token at ~8,016 positions; prefill 103.3/104.4 and 52.0/51.6 tok/s), llama.cpp `llama-batched-bench` 4b1a27f `-c 8200 -npp 8000 -ntg 32 -npl 1 -t 10 -ngl 0` (S_TG 8.21/8.47 and 5.50/5.58, S_PP 62.68/64.94 and 33.36/33.23). The 3B writes faster than at the 12-11 sitting (13.0-13.1), the cause not timed apart; llama.cpp level with it. Evidence: docs/invariants/inference.md § #179 (#546 paragraph). -->
+conversation about 1.5 times as fast.
+<!-- measured on: v0.3.360 — timed on main `e580b8eaa` (the code it ships) in one sitting 2026-12-24 22:44-23:08Z, live node stopped, 10 threads, no card, arms llama.cpp/ours/ours/llama.cpp per model (~/swarmllm-gate/pv546/depth.sh, out ~/swarmllm-gate/n1225/depth360.out): ours `prefill_bench` PROMPT=8000 DECODE=32 (decode 76.2/75.1 and 134.5/133.2 ms a token at ~8,016 positions; prefill 98.4/98.4 and 49.8/49.7 tok/s), llama.cpp `llama-batched-bench` 4b1a27f `-c 8200 -npp 8000 -ntg 32 -npl 1 -t 10 -ngl 0` (S_TG 7.84/7.85 and 5.44/5.40, S_PP 63.61/63.71 and 32.00/31.94). Both programs count on the clock this computer adjusts, which ran 1.9-2.3% fast in that sitting (clockrate.py before and after), so every figure in the table is the printed one times 1.019-1.023. Evidence: docs/invariants/inference.md § #179 (#546 paragraph). -->
 <!-- speeds:end -->
 
 ## Is it private?
@@ -537,7 +543,7 @@ SwarmLLM is built by a human developer working with Claude Code, an AI
 programming assistant: the human sets the direction, tests and reviews, and
 Claude writes the code. We say so openly so you can judge the project on its
 merits. Every change is checked by thousands of automated tests
-(5807 lib tests + 80 integration tests) before it ships, and regular
+(5842 lib tests + 80 integration tests) before it ships, and regular
 automated audits are logged in the repository. Scrutiny and contributions are
 welcome.
 

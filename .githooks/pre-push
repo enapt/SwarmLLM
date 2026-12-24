@@ -110,8 +110,10 @@ fi
 PUSHED_RS=$(for f in $PUSHED; do case "$f" in *.rs) echo "$f" ;; esac; done)
 if [ -n "$PUSHED_RS" ]; then
     echo "Pre-push: checking the documentation build (CI's rustdoc step)..."
+    # One job: rustc checking the crate and rustdoc reading it, side by side, went past the
+    # 10 GB every build here shares and the kernel ended the push (twice on 2026-12-25).
     DOC_OUT=$(RUSTDOCFLAGS="-D rustdoc::broken_intra_doc_links -D rustdoc::invalid_html_tags -A rustdoc::private_intra_doc_links" \
-        cargo doc --locked --no-deps --document-private-items --no-default-features \
+        cargo doc -j 1 --locked --no-deps --document-private-items --no-default-features \
         --features dev,claude-subscription -p swarmllm -p swarmllm-types 2>&1)
     if [ $? -ne 0 ]; then
         printf '%s\n' "$DOC_OUT" | grep -E "^(error|warning)|-->" | head -20

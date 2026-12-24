@@ -1,5 +1,42 @@
 # Changelog
 
+## [0.3.360-alpha] — 2026-12-25
+
+**Models whose family has no small helper of its own now answer 1.5 to 5 times as fast when computers share them.** (#752, #751, #753)
+- When a model runs on several computers, a small helper guesses the next words and the big model checks them all at once. Until now only
+  families with a small sibling of their own had one. Now one helper guesses for every family: its words are matched to the big model's by how they
+  are spelled. Your computer fetches it once, the first time it is needed (0.5 to 1.3 GB). The other computers need no update for this part.
+- Where no helper fits, each reply teaches its own: the computer that finishes the reply learns from it as it writes and sends its next guesses
+  along with every answer. No extra file, any model. That computer needs this version.
+- Gemma and gpt-oss models could check only one line of guesses a trip; they now check several alternatives at once, like the other families.
+  Every computer sharing the model needs this version.
+- Between a laptop in Thailand and a volunteer's computer in Australia still on v0.3.359, in tokens a second: Mistral 7B prose 6.4 → 23, code
+  7.1-7.4 → 35-38. GLM-4 9B prose 6.1 → 12-14, code 8.0 → 39-41.
+- On one desk, the link made 130 ms long, 160 tokens, before and after: Mistral 7B a story 27.0 → 12.4 s, code 21.7 → 5.9 s, an explanation
+  24.9 → 8.7 s. Gemma 3 4B 25.6 → 16.6, 20.7 → 5.8, 23.1 → 10.2 s. Llama 3.2 3B with no helper at all 25.9 → 14.1, 18.4 → 9.7, 22.4 → 11.6 s.
+- The words stay the big model's own: a guess is kept only when it is what the model would have written.
+
+**A computer without a graphics card answers faster too.** (#756, #758, #752)
+- Across computers it now takes the helper that is quickest on a processor and tries a few words at a time; the largest helper gained it nothing.
+  Mistral 7B with the other half on a card 130 ms away: a story 26.6 → 16 s, code 23.0 → 10 s, an explanation 25.6 → 14 s.
+- On its own, the same helper makes Mistral 7B write 12.8 (story) and 18.5 (code) tokens a second instead of 8.5 and 10.2, and Phi-4 mini 16.5
+  and 22.2 instead of 12.7 and 14.1.
+- Qwen 3.5 and 3.6 can use a helper there too. Your computer times both ways and keeps the faster one: on a long link (280 ms) replies come
+  7-17% sooner.
+
+**The first word comes sooner.** While you type, your computer now also loads the helper for the model you picked; before, it loaded only
+after you pressed send. On one computer the first word came after 0.36 seconds instead of 0.63; across two, a first reply took 4.5 and 5.2 seconds
+instead of 5.1 and 5.6. (#755)
+
+**A model too big for the graphics card guesses with the helper made for it.** (#749, #745)
+- Where the card and the processor shared a model, its helper was loaded, took up to 1 GB of the card, and was never asked.
+- Gemma 4 12B, 26B and 31B fetch Google's own helper (about 0.5 GB) where one computer holds the whole model. On an 8 GB card with 36 of the 12B's
+  48 layers: a story 14.5 → 18.1-19.4 tokens a second, code 15.6 → 28.2-29.6, an edit 19.9 → 25.7-27.8.
+
+**What computers hand each other for Gemma 3 and 4 is 2 to 6 times closer to exact, at the same size.** Whole numbers erased this family's
+quietest signals; they now cross as small decimals. On Gemma 4 12B, cut early, the model's next word stayed the same in 43 of 49 places instead of
+38; whole replies of the small Gemma 3 4B score as before. Every computer sharing the model needs this version. (#757)
+
 ## [0.3.359-alpha] — 2026-12-24
 
 **You start on a good, quick model, and the picker says how fast each one is.** (#711)

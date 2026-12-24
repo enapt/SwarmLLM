@@ -40,13 +40,15 @@ residual).
 
 ## ▶ PRIORITIES — read this first
 
-**Ranked 2026-12-24, for the days after v0.3.359.** ONE list, rewritten in place when the order changes; the text it replaces goes
+**Ranked 2026-12-25, for the days after v0.3.360.** ONE list, rewritten in place when the order changes; the text it replaces goes
 to the archive's § "PRIORITIES as they stood". The order follows the user's standing directions: fast splits of the
 models between (~14B, 27-35B, 70B) at 20-30 tok/s are THE aim, cards first, the load spread thin, new users first,
 and a model-independent speed lever every night that reaches processors and the Mac.
 
 **0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** An open
 entry closes on a confirming read; a closed one is reopened only if the read contradicts it.
+- **Owed from v0.3.360**, once Australia runs it: #751 (learned guesses from ITS end: any split with no helper here), #753 (Gemma, gpt-oss-20b in trees), #757
+  (whole replies of a Gemma 4 split), #755 (a split's first reply after typing), #756/#758 (an asker without a card). #752 is confirmed there already.
 - **Owed from v0.3.359**, most once Australia's 12 GB card runs it: #703 (its `part_moves`: runs stay whole), #696/#702 (split shapes),
   #704-#706 (the drafter's first word, its kept prompt, a copied reply), #713 (the drafter back on the card), #739 (no computer stuck
   under half trust), #725/#738/#740/#741 (a picture read, answered and led by OTHER computers: until two of them run .359 only
@@ -3982,7 +3984,7 @@ time where Llama 3.2 3B's are 99.5%, and two kernels reading the same rows part 
 before it is quantized and their columns of the weight added back: `rows x k` by `k x out`, k ≈ 4-8. Kill it where the KL to exact does not halve.
 
 #### #758 — Qwen 3.5 and 3.6 guess with a helper from a processor too
-`P1` · perf-split · **OPEN** — 2026-12-25 · history: #411, #756, #751
+`P1` · perf-split · **BUILT — field check left** — 2026-12-25 · history: #411, #756, #751
 
 Their recurrent layers take a refused guess back only in a tree that flows, and the flow asked for a card at both ends. It now starts from a processor on
 #756's terms, one row a level: level with the n-gram loop at 130 ms, 7-17% ahead at 280 ms (Qwen 3.5 4B), chosen per run by pace.
@@ -3995,7 +3997,7 @@ the per-run choice is BanditSpec's (ICML 2025) at two arms.
 they come with every answer and a row is cheap there, while a miss costs the flow a whole trip (13-24 in 160 words); (3) a Q4 helper reads half the bytes a guess.
 
 #### #757 — A split Gemma's rows lost quality on the wire, in every version
-`P1` · perf-split, correctness · **OPEN** — 2026-12-25 · history: #672, #753
+`P1` · perf-split, correctness · **BUILT — field check left** — 2026-12-25 · history: #672, #753
 
 Rows cross as Q8_0: 32 values share one step, a 127th of their largest. Gemma 3 and 4 hold ~1% of their channels near silence under norm weights up to
 two thousand times the others', so the next layer read those as noise.
@@ -4008,7 +4010,7 @@ Petals and SWARM send 8-bit blockwise rows and name no family it breaks.
 **Left:** (1) whole replies of Gemma 4 12B over a real link (the 4B's score alike in both formats, 97-98% llama.cpp's first choice); (2) Llama 4, whose rows nobody measured; (3) a guess learned from a Gemma's rows (`split::RunStandIn`) reads them less exactly.
 
 #### #756 — A computer without a card guesses with the quickest helper, a few rows at a time
-`P1` · perf-split · **OPEN** — 2026-12-25 · history: #134, #373, #411, #752
+`P1` · perf-split · **BUILT — field check left** — 2026-12-25 · history: #134, #373, #411, #752
 
 An asker without a card gained nothing from a helper: it took the largest, which its processor runs at 35 ms a guess, and checked chains. It now takes the
 one that reads least and grows a small flowing tree. Mistral 7B at 130 ms: 26.6 / 23.0 / 25.6 s (v0.3.359) → 15.4-16.4 / 9.0-10.9 / 11.6-15.1.
@@ -4030,7 +4032,7 @@ The same rows say the 0.5B guesses other families within 1-2 points of Llama 3.2
 nothing as Q4_K_M** (0.726 / 0.727 / 0.645; 0.8 GB instead of 1.3): the choice takes the lighter file of two the same size, so one node holding it is enough.
 
 #### #755 — The small model that guesses loads while the owner types
-`P2` · first-hour · **OPEN** — 2026-12-25 · history: #424, #516, #541, #752
+`P2` · first-hour · **BUILT — field check left** — 2026-12-25 · history: #424, #516, #541, #752
 
 A split's layers loaded while its owner typed and the model that guesses for it did not, so the first reply went a token a round trip until it had.
 Both load now, and a model run whole here loads its helper the same way. → `docs/invariants/memory.md` (**The small model that guesses is loaded with it**)
@@ -4049,7 +4051,7 @@ Both load now, and a model run whole here loads its helper the same way. → `do
 release within the cut-off (`swarm_use::cut_off_for`: two releases) already sets is retired: no computer this node talks to lacks it.
 
 #### #753 — Gemma and gpt-oss splits check trees of guesses, and so flow
-`P1` · perf-split · **OPEN** — 2026-12-25 · history: #134, #278, #281, #752
+`P1` · perf-split · **BUILT — field check left** — 2026-12-25 · history: #134, #278, #281, #752
 
 Their windowed layers refused a tree, so a split checked one line of guesses a round trip: Gemma 2 2B took 23.9 / 14.6 / 19.1 s where Mistral 7B, twice
 its size, took 12.4 / 5.9 / 8.7 with the same helper. Each row now reads its own window, by position.
@@ -4062,7 +4064,7 @@ its size, took 12.4 / 5.9 / 8.7 with the same helper. Each row now reads its own
 **Left:** (1) a 12B; (2) Gemma 4's own helper guessing in trees at the far end (#745); (3) a real link.
 
 #### #752 — One small helper for every model: a helper of another vocabulary guesses, the words matched by how they are spelled
-`P1` · perf-split, perf-local · **OPEN** — 2026-12-24 · history: #134, #541, #751
+`P1` · perf-split, perf-local · **BUILT — field check left** — 2026-12-24 · history: #134, #541, #751
 
 A split flows only with a small model beside it that guesses, and a guess is a word's NUMBER, so that model had to share the vocabulary. Mistral, Phi, GLM,
 Gemma and most fine-tunes on their own vocabulary have none: 3-6 tok/s across computers where a Qwen beside its 0.5B writes 20-45. Now a small
@@ -4080,6 +4082,11 @@ noise untouched.
 **Where:** `split::spelled` (the match), `SplitModel::guessing_in` (every word in, every score out), `engine_drafter::Words` (the family's own first).
 Off: `SWARMLLM_SPELLED_DRAFTER=0`.
 
+**Measured on the real link** (2026-12-24, a third here, the rest on Australia's card, 148 ms, Australia still on v0.3.359): Mistral 7B prose 6.4 → 23 tok/s, code
+7.1-7.4 → 35-38; GLM-4 9B 6.1 → 12-14 and 8.0 → 39-41. → `docs/invariants/inference.md` § "A small model guesses for one of another vocabulary".
+
+**Left:** (1) prose where the helper is right least (GLM-4: half of Mistral's gain); (2) an asker without a card (#756) on a real link.
+
 **Dropped after measuring (2026-12-25, `~/swarmllm-gate/n1225/jit/flow_sim.py`, a flow simulated from the helper's real chances at 134 ms):** a faster
 helper gains nothing below ~9 ms a level (27.8 tok/s at 9 ms, 26.6 at 2), nor do more rows kept ahead (27.8 at 128,
 192, 256 and 448): what binds is how often the word drawn is among the 8 rows of its level, fifteen levels down. 16 rows a level give 7% for twice the
@@ -4089,7 +4096,7 @@ A word the big model writes in several pieces, proposed whole in one level rathe
 prompts twice an arm, `learn/win1.sh`) — the same bound: levels were not what was short.
 
 #### #751 — Every reply teaches its own guesser: speculation for any model, with no helper file, at a split's far end and on one computer
-`P1` · perf-split, perf-local · **OPEN** — 2026-12-24 · history: #745, #461, #541
+`P1` · perf-split, perf-local · **BUILT — field check left** — 2026-12-24 · history: #745, #461, #541
 
 A model with no small sibling, head or helper guesses only what it can copy, and in a split each round then pays a whole trip for 1.2-1.6 words
 (3-6 tok/s TH↔AU). This guesser needs no file and no training: a regression from (the model's final state, the word after it) to its final state at
