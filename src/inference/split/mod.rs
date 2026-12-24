@@ -19,6 +19,7 @@ pub(crate) use kv_write::pair_written_in_one_launch;
 mod loader;
 mod model;
 mod mtp;
+mod shared_kv_head;
 mod per_layer;
 mod prefix_cache;
 mod rope;

@@ -58,13 +58,14 @@ entry closes on a confirming read; a closed one is reopened only if the read con
   hand-off), #490, #453 (a widening gate arm), #557 (the Intel Mac, offline since 12-07), #660, #637's tail, #656, #658.
 
 **1. Split speed of the models between** (the aim):
-0. **#461 (3)** — a far card that was full when a model loaded keeps it on its processor for every later reply, though the room comes back: 5-9
-   tok/s where the same split writes 20-54 (2026-11-28, and again 2026-12-23). First of all: it makes a split slower than one computer.
+0. **#461 (3)** — a far card that was full when a model loaded kept it on its processor for every later reply: 5-9 tok/s where the same split
+   writes 20-54. Cause found and fixed 2026-12-24 (an ask for less than the copy held never moved it); left: see it on the real link.
 0b. **#745** — Gemma 4's own helper reads the big model's cache: 1.8-2x on the 12B and 26B by others' figures, and in a split it guesses where the
-   tokens are drawn. First: the whole model on one computer (written, untested: local branch `gemma-helper`), then a split's last segment.
+   tokens are drawn. First: the whole model on one computer (built, its speed not measured), then a split's last segment.
 1. **#428 → #437, #436, #435** — a block drafter at the split's far end, 4-5 tokens a round trip on every popular
    model. The 30B's flow test comes first, once one computer holds it whole: prose ≥ 15 or code ≥ 25 tok/s in some arm, else drop it.
-2. **#461**'s other half — a mixture model's experts on the processor beside a card: Australia runs 22 of 24 layers of the 26B that way.
+2. **#461**'s other half — a mixture model's experts on the processor beside a card (Australia ran 22 of 24 layers of the 26B that way): built
+   2026-12-24, prose +50% here; left: see it there, and size a banked model's guess rounds by its slots (copied replies lost 20%).
 3. **#669** — two of the most-run models between (Gemma 4 26B, gpt-oss-20b) are refused or run at 2-3 tok/s while the
    largest card's disk keeps ~40 GB of models nobody asks for: read it on the fleet.
 4. **#637** — holdings fragment across far machines: the cluster count stays open.
@@ -78,7 +79,7 @@ split room plan, #609 processor attention at depth, #606's ARM residual, #10, #3
 storage room), #638 (its residual: a card takes a quiet model's run back), #633.
 
 **4. First hour:** #517 (a new computer's first parts come from one peer), #711's residual (the
-model picker), #422 (a picture reader reaches a second computer only by hand), #747 (the first follow-up about a picture reads the whole prompt again; a small change is designed), #746 (a removed picture is still read), #578 (the dashboard's logs).
+model picker), #422 (a picture reader reaches a second computer only by hand), #578 (the dashboard's logs).
 
 **5. Reliability:** #367 (card pool fragmentation: the field read on a native-Linux RTX 3060 first), #617's residual,
 #440 (C) (macOS thermal state), #434.
@@ -3972,32 +3973,22 @@ code 3.8x, writing 2.0x (Jarvislabs); its llama.cpp author saw no gain on the mi
 **Where it plugs in:** the file beside the parts like `BLOCK_DRAFTER_FILE`; a layer that attends another's cache exists
 (`LayerWeights::kv_source`, the E2B's and E4B's); the round is `model_worker::MtpGuesses`' without its catch-up and its cache.
 
-**Next:** (1) `split::mtp`'s guess head with this shape beside the whole model, judged against llama.cpp's own guesses; (2) the same head on a
-split's last segment, its guesses checked by the next flow round; (3) a pin per Gemma 4 build, fetched as #428's are. The 26B's experts on a
+**Built 2026-12-24** (1): `split::shared_kv_head`, beside a whole model on one computer, its file `assistant.gguf` next to the parts; switch
+`SWARMLLM_GEMMA_HELPER=0`. Its speed is not measured yet (`assistant/ab12.sh`: helper / none / DFlash / helper on
+the 12B); nothing fetches the file, so no computer runs it by itself.
+
+**Next:** (2) a split. A guess head there sits at the ASKING end, fed by rows the far end sends back (`MtpGuesses::for_split`); this one reads the
+last two layers' whole cache, which must not travel, so it guesses where that cache is:
+- the round asks for up to N words (`LayerForward`, a new field), the last segment judges the round itself (it has the guesses sent and its own
+  picks), cuts its cache to the kept rows (what the next forward would do anyway), guesses after its last word, and answers the words beside
+  its picks (`LayerResult`, a new trailer): 4 bytes a guess, no extra trip, its time added once to the far end's work;
+- the asking end checks them in the next round as `By::Head` guesses, its own record kept apart (`far_head_tokens_per_round`), its copies and its
+  block drafter first where they are worth more;
+- a new feature bit in `NodeCapability::features`, asked of the LAST segment before the field is sent; a peer without it is asked as now. A sampled
+  reply's guesses need the noise the last segment already draws with;
+- not for a tree or a flow at first: both send the next check before this one's answer.
+(3) a pin per Gemma 4 build, fetched as #428's are, by a computer that runs the last layers. The 26B's experts on a
 processor make its checks dear: measure the 12B and a 26B wholly on cards first.
-
-#### #747 — The first follow-up about a picture still reads the whole prompt again
-`P2` · speed · **OPEN** — 2026-12-24 · history: #736
-
-A kept prompt is cut in blocks of 64 positions (`split_prompt_cache::BLOCK_TOKENS`) and resumed only past its last picture
-(`WithPictures::end`). A short first question ends just after its picture: Gemma 3's 276 positions keep 256, its picture
-ends at 270, so the next question (303 positions) resumes at 0. #736 helps only once a kept prompt runs to a block's end
-past the picture. Seen in the live check of 2026-12-24 on a processor: the follow-up's first word after 2.9 s, 2.7 s with
-`SWARMLLM_SPLIT_PROMPT_CACHE=0`. Nothing is wrong in the reply, and the picture itself is not read again (#730).
-
-**Next:** a block size taken from where the last picture ends (32-96 positions, the one whose block ends soonest past it:
-54 for an end of 270), so a whole block ends just past the picture. `PromptCacheHint::block_tokens` already travels with each
-request and every segment reads it from there; each question until the next picture has the same end, so the same keys. Keep
-the reply after a picture too (`kept_prompt_ids` is dropped there today).
-
-#### #746 — A picture you took out of your message is still read, and the next one waits behind it
-`P3` · ux · **OPEN** — 2026-12-24 · history: #743
-
-Attach the wrong picture, remove it, attach the right one: `chat.js` only drops it from its list, so the first read (up to
-15 s on a processor) runs on under `one_ahead`, the right one queues behind it, and the question waits for both. Never a wrong
-answer. A read that has begun cannot be stopped between layers (`encode_images`).
-
-**Next:** a "picture removed" call that skips reads still queued, and a stop flag looked at between a reader's layers.
 
 #### #294 — Gemma 4's E2B and E4B run only whole on one computer
 `P3` · model-support · **OPEN** — 2026-10-17 · history: #115 (3c)
@@ -4233,23 +4224,34 @@ seen on the real link for the placement and overlap changes (need the far comput
 40 layers on the card and 8.1 ms a layer; 10,362 MB free from the first reading (23:55:45Z) on, and still 3 of 40 over six more replies in
 three minutes. The split wrote 7.9-9.0 (code) and 4.8-5.3 (prose), the laptop alone 12.6-15.5 and 12.7-13.7. Loaded afresh four minutes
 later with 12,040 MB free: 40 of 40, 0.59 ms a layer, 35.9-53.8 and 20.2-22.6 (`~/swarmllm-gate/deep/fr/real_link_n1224a`, `peers_seen.jsonl`).
-What held the card at the load is not known.
+What held the card at the load is not known. **Why it stayed**: the slow first reply made the planner here take 26 layers, so every later reply
+asked `[26..48)` of the `[8..48)` held, and an ask for less than a copy holds was refused the move before the card was read (#3 (j12)). Fixed
+2026-12-24: the replacement is spawned for ALL the old copy held, one run, and serves the slice from it (`promotion_spawns_for`;
+`docs/invariants/memory.md` § "A promotion never narrows what a worker holds"). A/B `SWARMLLM_NARROW_ASK_PROMOTION=0`.
 
-**Next:** first read why it was not weighed or was refused (`promotion_is_worth_weighing`, `promotion_idle_floor_secs`: replies of one
-session leave no idle gap), from a rig that loads a slice beside a full card and then frees it; then build (3): promotion respawns the narrowest CHARGED range containing the ask and serves the slice as a view
-(#449), a change to what `get_or_spawn` spawns.
+**The rig here (2026-12-24, 01:06Z)**, `split_rig.sh overlap`, `OVERLAP_STEPS="split free narrow narrow"`, a 7B, both arms twice: the far part of
+a step 31 / 29 ms without the move, 8 / 8 with it, one 1.1 s load. **Next:** the real link once Australia runs a release with it: its `card_layers` must reach the whole slice in a session whose replies ask it for less.
 
 **Keep:**
-- Left: (3) a SLICE request and a swarm request inside the 5 s idle floor never promote (11-28 t510far2: 5 of 48
-  layers with 7.5 GB free for ~10 min, 2 tok/s); (4) a range widened at its END still loses held layers and is refused
+- Left: held ranges with a hole between them still move only when all of them are asked for; (4) a range widened at its END still loses held layers and is refused
   up front; a far segment ending the model copies the hidden state up, down and up again (llama.cpp's order copies
   once); a worker IN USE still takes a wider range as a split and the daemon keeps charging the dropped range's base.
 - Seen 2026-12-23 (AU on v0.3.358, Gemma 4 26B `[6..30)`): 2 of 24 layers' experts on the card at load (5.5 GB free), still 2
   over three later requests with 7.8 GB free. A guessed round there costs 308 ms against 172 plain. Its header allows a bank
   (`bank_shape`: Q4_K + Q5_1, 8 of 128 picked, 3.7 MB a slot, so 16 slots in each of 24 layers are 1.4 GB), so what is left is the
   machine's side: by use asks the machine to keep EVERY routed expert (11.4 GB here), by layer only those of the layers it keeps.
-  Not confirmed: that computer's log is unseen. If so, the lever is a MIX: whole layers on the card until the rest's experts fit
-  the machine, a bank in each of the rest. And 9 of 24 layers miss the "at least HALF" line (`moves_for_a_card_split`).
+  The MIX (whole layers on the card until the rest's experts fit the machine, a bank in each of the rest) was built 2026-12-24,
+  and a move is weighed by the work the card does (`layers_worked_by_the_card`). Here (30B-A3B Q2_K, 8,500 MB of RAM allowed, 40 layers
+  banked at 31-39 of 128 slots, 8 whole; new / old / old / new): prose 42-46 tok/s against 24-32, a first code or edit reply 27-31 against
+  22-33, but **a reply copied from an earlier one 33-41 against 41-53**. Why is open. A round of more than 8 tokens
+  leaves the bank alone and works its banked layers on the processor (`BANK_MOST_TOKENS`), but holding rounds to 8 changed nothing: 7 guesses /
+  as built / 7 guesses, repeated code 37.4 / 41.6 / 39.7, a repeated edit 38.0 / 44.1 / 47.1 tok/s. **Likely the copies** (2026-12-24, off
+  the worker's own counts, not yet shown by removing them): a repeated 256-token code reply found 82% of its picks and copied 17,029 experts
+  of 1.63 MB, 27.7 GB, which is ~4.3 s of its 6.4 s at this laptop's 6.4 GB/s; prose copied 6,611. A better rule for which expert to drop
+  does not help: on the recorded trace (`examples/expert_locality.py`'s, 40 slots) decayed frequency saves 4% of LRU's misses, 8% at 24 slots,
+  and a rule that knew the future 47%. What is left is to copy WHILE the card works (the next layers' picks, predicted), or fewer bytes a miss.
+  At 7,000 MB the slots fall under the threshold and it places
+  by layer, as before. Not seen on Australia's computer yet.
 - Left: a far computer that two shapes use in turn reloads at each switch (2.4 s on the 7B); their union would serve
   both as views, but `view_of` refuses Gemma 4 E2B/E4B.
 - A/B `SWARMLLM_PROCESSOR_RUN_FIRST=0`, `SWARMLLM_REPLACEMENT_KEEPS_CARD=0`,
@@ -6028,6 +6030,16 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, one line each: what closed it and when. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
+
+**Closed 2026-12-24** (#746, #747, #748)
+- #748 — An owner saw memory in use and a counter rising, never what their computer was doing for others (field report 2026-12-23) — FIXED
+  2026-12-24: `state/work_for_others.rs`, `GET /api/admin/serving`, "Working for others" on the Dashboard and the last 50 jobs in Performance.
+- #746 — A picture taken out of a message was read on (up to 15 s on a processor) and the right one waited behind it — FIXED 2026-12-24: its read
+  ends at the reader's next layer unless a question joined it (`Pictures::not_wanted_any_more`; `expect-picture` with `removed`). First word of the right
+  picture, Gemma 3 4B on a processor: 27.8 / 28.2 s with the wrong one read to its end, 15.6 / 15.4 s taken out.
+- #747 — The first follow-up about a picture read its whole prompt again — FIXED 2026-12-24: a kept prompt's block size follows from where the last
+  picture ends (32-96 positions), and the reply after a picture is kept too (`split_prompt_cache`). First word of questions
+  2, 3, 4 (Gemma 3 4B on a processor): 0.3 / 0.7 / 0.4 s, was 3.2 / 3.8 / 4.1.
 
 **Closed 2026-12-23** (#701, #702, #696, #699, #704, #705, #706, #707, #708, #709, #710, #712, #713, #714, #715, #716, #717, #718, #719, #720, #721, #722, #723, #724, #725, #726, #727, #728, #729, #730, #731, #732, #733, #734, #735, #736, #738, #739, #740, #741, #742, #743, #744)
 - #718 — A small model called a tool for "Hi!" (Llama 3.2 3B: 0 of 8 plain messages answered) and its calls came back as text or with

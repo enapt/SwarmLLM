@@ -17728,7 +17728,10 @@ fn candle_argmax_sites(src: &str) -> Vec<usize> {
 fn no_reply_is_picked_by_candles_argmax() {
     // `split/draft.rs`: the composed tree ranking and the chain drafter's
     // guesses on the card — both only what is guessed.
-    const GUESSES_ONLY: &[(&str, usize)] = &[("src/inference/split/draft.rs", 2)];
+    const GUESSES_ONLY: &[(&str, usize)] = &[
+        ("src/inference/split/draft.rs", 2),
+        ("src/inference/split/shared_kv_head.rs", 1),
+    ];
     let root = repo_root();
     let mut offenders = Vec::new();
     for path in rust_sources_under("src")

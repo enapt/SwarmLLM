@@ -59,6 +59,8 @@ pub struct SplitModel {
     /// Shared, weights and all, with a view of a first segment from its
     /// first layer (`SplitModel::view_of`): its caches are each reply's own.
     pub(super) block_drafter: Option<std::sync::Arc<super::block_drafter::BlockDrafter>>,
+    /// Gemma 4's own helper beside the whole model (#745, [`Self::attach_shared_kv_head`]).
+    pub(super) shared_kv_head: Option<std::sync::Arc<super::shared_kv_head::SharedKvHead>>,
     /// What [`Self::attach_block_drafter`] made of the drafter: attached, or
     /// why not (`Unknown` until it is asked).
     pub(super) block_drafter_state: swarmllm_types::BlockDrafterState,

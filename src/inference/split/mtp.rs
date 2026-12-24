@@ -769,6 +769,26 @@ pub(crate) struct GuessPick {
     pub likeliest: u32,
 }
 
+/// The word drawn with `noise` at `position` from a guess's `scores`, and its likeliest ([`SplitModel::mtp_coupled_guess`]).
+pub(super) fn coupled_pick(
+    scores: &[f32],
+    past: Option<(usize, &[u32])>,
+    noise: &crate::inference::coupled_noise::CoupledNoise,
+    sampling: &crate::types::SamplingParams,
+    position: u64,
+) -> Result<GuessPick, SwarmError> {
+    use crate::inference::sampling::{self, SamplingContext};
+    let (likeliest, k) = coupled_candidates(scores, past, sampling)?;
+    let mut ctx = SamplingContext::new(0);
+    let first = likeliest.first().map(|t| t.token);
+    let drawn =
+        sampling::sample_coupled_from_top_k(&likeliest, sampling, &mut ctx, noise, position, k);
+    Ok(GuessPick {
+        drawn,
+        likeliest: first.unwrap_or(drawn),
+    })
+}
+
 /// What [`SplitModel::mtp_coupled_guess`] draws among, and its `k`: a row's
 /// likeliest words by raw score, each word once at its better place (as
 /// `mtp_ranked`), at most the request's top k (else [`COUPLED_GUESS_WORDS`]) and
@@ -969,10 +989,9 @@ impl SplitModel {
     /// segment reads that layer's rows off the split instead
     /// ([`Self::split_head_reads_layer`]).
     pub(crate) fn mtp_capture_layer(&self) -> Option<usize> {
-        self.mtp
-            .as_ref()
-            .filter(|_| self.output.is_some())
-            .and_then(|_| self.layer_end.checked_sub(1))
+        (self.output.is_some() && (self.mtp.is_some() || self.shared_kv_head.is_some()))
+            .then(|| self.layer_end.checked_sub(1))
+            .flatten()
     }
 
     /// The trunk layer whose rows a guess head beside this split's first
@@ -1153,22 +1172,13 @@ impl SplitModel {
         sampling: &crate::types::SamplingParams,
         position: u64,
     ) -> Result<GuessPick, SwarmError> {
-        use crate::inference::sampling::{self, SamplingContext};
         let (scores, past) = self.mtp_score_table(row, over)?;
         let Some(scores) = scores.first() else {
             return Err(SwarmError::Internal(
                 "next-token head: no row to read".into(),
             ));
         };
-        let (likeliest, k) = coupled_candidates(scores, past, sampling)?;
-        let mut ctx = SamplingContext::new(0);
-        let first = likeliest.first().map(|t| t.token);
-        let drawn =
-            sampling::sample_coupled_from_top_k(&likeliest, sampling, &mut ctx, noise, position, k);
-        Ok(GuessPick {
-            drawn,
-            likeliest: first.unwrap_or(drawn),
-        })
+        coupled_pick(scores, past, noise, sampling, position)
     }
 
     /// The best word for each of `rows` (normed, `[.., hidden]`, one guess

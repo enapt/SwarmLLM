@@ -2484,6 +2484,7 @@ fn ensure_model_loaded(
         // A block drafter guesses for the whole model it sits beside, or for
         // a split whose first segment this is, beside the head's part (#428).
         model.attach_block_drafter(&model_dir);
+        model.attach_shared_kv_head(&model_dir);
     }
     give_back_what_the_load_freed(model.device());
     // Weighed again beside the new range, for the one here that guesses.
@@ -6835,6 +6836,9 @@ struct MtpGuesses {
     hidden: Vec<candle_core::Tensor>,
     /// The trunk's normed state at the last position it wrote (`[1, 1, hidden]`).
     last_h: Option<candle_core::Tensor>,
+    /// Gemma 4's helper guesses (#745, `split::shared_kv_head`): it attends the model's own cache, so no row is taken in and
+    /// `cache`, `tokens`, `hidden` and `chain` stay empty.
+    by_the_helper: bool,
     /// The position of the next row to take in.
     next_pos: usize,
     /// The first allocation of the head's cache: the request's reservation.
@@ -7122,11 +7126,9 @@ impl MtpGuesses {
         kv_store: &crate::inference::split::KvCacheStore,
         req_id_str: &str,
     ) -> Option<Self> {
-        Some(Self::reading(
-            model.mtp_capture_layer()?,
-            kv_store,
-            req_id_str,
-        ))
+        let mut head = Self::reading(model.mtp_capture_layer()?, kv_store, req_id_str);
+        head.by_the_helper = model.has_shared_kv_head();
+        Some(head)
     }
 
     /// The head beside a split's first segment (#425 (a)), fed the trunk's
@@ -7156,6 +7158,7 @@ impl MtpGuesses {
             tokens: Vec::new(),
             hidden: Vec::new(),
             last_h: None,
+            by_the_helper: false,
             next_pos: 0,
             kv_reserve: kv_store
                 .reserved_positions(req_id_str)
@@ -7213,6 +7216,12 @@ impl MtpGuesses {
                 prompt.len()
             )));
         }
+        if self.by_the_helper {
+            let last = kept.narrow(1, n - 1, 1).map_err(SwarmError::internal)?;
+            self.last_h = Some(model.mtp_hidden_from(&last)?);
+            self.next_pos = first + n;
+            return Ok(());
+        }
         let h = model.mtp_hidden_from(kept)?;
         if first == 0 {
             self.tokens.push(prompt[0]);
@@ -7255,14 +7264,14 @@ impl MtpGuesses {
             model.mtp_hidden_from(&kept.narrow(1, 0, committed).map_err(SwarmError::internal)?)?;
         // Position `index_pos` reads the state before the round; it is
         // already in when this round's guesses were the head's.
-        if index_pos >= self.next_pos {
+        if index_pos >= self.next_pos && !self.by_the_helper {
             let before = self.last_h.clone().ok_or_else(|| {
                 SwarmError::Internal("next-token head: no state before the round".into())
             })?;
             self.tokens.push(tokens[0]);
             self.hidden.push(before);
         }
-        if committed > 1 {
+        if committed > 1 && !self.by_the_helper {
             self.tokens.extend_from_slice(&tokens[1..]);
             self.hidden.push(
                 h.narrow(1, 0, committed - 1)
@@ -7312,6 +7321,58 @@ impl MtpGuesses {
             || false,
         );
         out.map_err(|e| Self::unless_lent_room_ran_out(model, e))
+    }
+
+    /// [`Self::guesses`] by Gemma 4's helper: every guess attends the reply's own cache, at the same position.
+    #[allow(clippy::too_many_arguments)]
+    fn helper_guesses(
+        &mut self,
+        model: &crate::inference::split::SplitModel,
+        kv_store: &crate::inference::split::KvCacheStore,
+        req_id_str: &str,
+        next_token: u32,
+        index_pos: usize,
+        gamma: usize,
+        coupled: Option<crate::inference::split::CoupledGuessing<'_>>,
+    ) -> Result<Vec<u32>, SwarmError> {
+        if self.next_pos != index_pos {
+            return Err(SwarmError::Internal(format!(
+                "Gemma 4 helper: its state is of {} but the reply is at {index_pos}",
+                self.next_pos
+            )));
+        }
+        let before = self
+            .last_h
+            .clone()
+            .ok_or_else(|| SwarmError::Internal("Gemma 4 helper: no state yet".into()))?;
+        let step = crate::inference::pace::Step::begin(crate::inference::pace::CardStep::of(
+            gamma,
+            model.runs_entirely_on_card(),
+        ));
+        self.picks.sent_likeliest = self.picks.takes_the_likeliest();
+        let (mut picks, sent) = (Vec::new(), &self.picks);
+        let guessed = model.shared_kv_guesses(
+            kv_store,
+            req_id_str,
+            next_token,
+            &before,
+            index_pos,
+            gamma,
+            coupled,
+            |pick| {
+                picks.push(pick);
+                sent.sent(pick)
+            },
+        );
+        step.end(
+            || {
+                let _ = model.device().synchronize();
+            },
+            || false,
+        );
+        let guessed = guessed?;
+        self.picks.last = (!picks.is_empty()).then_some((index_pos, picks));
+        Ok(guessed)
     }
 
     /// `e`, or — where it is the card running out of memory while the head's
@@ -10382,7 +10443,19 @@ impl LocalSpec {
                 let started = std::time::Instant::now();
                 let guessed = tokio::task::block_in_place(|| {
                     let _g = crate::inference::attn_kernel::ForceStandardAttnGuard::new(force_attn);
-                    mtp.guesses(model, next_token, *index_pos, gamma, coupled_head)
+                    if mtp.by_the_helper {
+                        mtp.helper_guesses(
+                            model,
+                            kv_store,
+                            req_id_str,
+                            next_token,
+                            *index_pos,
+                            gamma,
+                            coupled_head,
+                        )
+                    } else {
+                        mtp.guesses(model, next_token, *index_pos, gamma, coupled_head)
+                    }
                 });
                 match guessed {
                     Ok(guesses) if !guesses.is_empty() => {
@@ -10906,12 +10979,15 @@ fn prompt_capture_for_guesses(
             .collect();
         return Some((layers, crate::inference::split::BLOCK_PROMPT_ROWS));
     }
-    model.mtp_capture_layer().map(|layer| {
-        (
-            std::iter::once(layer).collect(),
-            crate::inference::split::MTP_PROMPT_ROWS,
-        )
-    })
+    // Gemma 4's helper reads the last row alone: the rest is in the model's own cache.
+    let most = if model.has_shared_kv_head() {
+        1
+    } else {
+        crate::inference::split::MTP_PROMPT_ROWS
+    };
+    model
+        .mtp_capture_layer()
+        .map(|layer| (std::iter::once(layer).collect(), most))
 }
 
 /// The rows the prompt pass kept for the reply's guesser, layer by layer, in

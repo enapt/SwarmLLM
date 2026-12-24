@@ -822,6 +822,11 @@ impl LayerKv {
         }
     }
 
+    /// Positions of the conversation this layer has read: where its rows end.
+    pub(crate) fn positions(&self) -> usize {
+        self.main.k_cache().current_seq_len()
+    }
+
     /// The first position this cache still holds: 0 unless it slid.
     pub(crate) fn held_from(&self) -> usize {
         self.main.k_cache().held_from()

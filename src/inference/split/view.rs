@@ -257,6 +257,8 @@ impl SplitModel {
             },
             mtp,
             block_drafter,
+            // It guesses for the whole model only.
+            shared_kv_head: None,
             block_drafter_state: if guessers {
                 self.block_drafter_state
             } else {

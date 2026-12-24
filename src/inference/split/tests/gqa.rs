@@ -300,6 +300,7 @@ fn qwen2_forward_with_biases() {
         decode_graph: Default::default(),
         prompt_room: Default::default(),
         mtp: None,
+        shared_kv_head: None,
         block_drafter: None,
         block_drafter_state: swarmllm_types::BlockDrafterState::Unknown,
         sibling_drafter: None,
