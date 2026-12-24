@@ -994,7 +994,7 @@ impl Delivered {
 
     /// Tokens per millisecond, once a round has been recorded.
     pub fn per_ms(&self) -> Option<f64> {
-        (self.ms > 0.0).then(|| self.tokens / self.ms)
+        (self.ms > 0.0).then_some(self.tokens / self.ms)
     }
 }
 

@@ -43,12 +43,12 @@ pub struct HourBucket {
 impl HourBucket {
     /// Mean end-to-end duration, or `None` for an empty bucket.
     pub fn avg_total_ms(&self) -> Option<f64> {
-        (self.requests > 0).then(|| self.total_ms_sum as f64 / self.requests as f64)
+        (self.requests > 0).then_some(self.total_ms_sum as f64 / self.requests as f64)
     }
 
     /// Mean TTFT over requests that reported one.
     pub fn avg_ttft_ms(&self) -> Option<f64> {
-        (self.ttft_count > 0).then(|| self.ttft_ms_sum as f64 / self.ttft_count as f64)
+        (self.ttft_count > 0).then_some(self.ttft_ms_sum as f64 / self.ttft_count as f64)
     }
 
     /// Mean tokens per second across the hour. Derived from the sums, so a long
@@ -56,7 +56,7 @@ impl HourBucket {
     /// than counted equally.
     pub fn avg_tok_per_sec(&self) -> Option<f64> {
         (self.total_ms_sum > 0 && self.completion_tokens > 0)
-            .then(|| self.completion_tokens as f64 * 1000.0 / self.total_ms_sum as f64)
+            .then_some(self.completion_tokens as f64 * 1000.0 / self.total_ms_sum as f64)
     }
 }
 

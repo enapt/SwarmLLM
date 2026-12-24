@@ -321,7 +321,7 @@ impl BankCounts {
     /// any).
     pub(crate) fn found_pct(self) -> Option<f64> {
         let picks = self.found + self.copied + self.read_in_place;
-        (picks > 0).then(|| 100.0 * self.found as f64 / picks as f64)
+        (picks > 0).then_some(100.0 * self.found as f64 / picks as f64)
     }
 }
 

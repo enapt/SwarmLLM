@@ -676,6 +676,331 @@ fn parse_bandwidth_totals(text: &str) -> Option<BandwidthTotals> {
     saw_any.then_some(totals)
 }
 
+/// What gossip is made OF, by `SwarmMessage` variant.
+///
+/// GossipSub's per-topic counters answer "which topic is expensive" and stop
+/// there. `swarm/models` carries six different variants and is most of an idle
+/// node's upload, so "which topic" is one question short of actionable — the
+/// two candidate fixes in `docs/FUTURE_WORK.md` #91 target two different
+/// variants ON THAT TOPIC, and picking between them from message sizes and
+/// publish intervals is exactly the estimate that entry records being wrong by
+/// 10-100x, three times (gotcha #673).
+///
+/// **Counted on RECEIVE, and on PUBLISH apart.** What a node relays is what it
+/// received, so the received composition is what its forwarding is made of.
+/// Its OWN publishes are counted beside it ([`Self::note_published`]), since
+/// the assumption that they are "a fraction of a percent" of the upload went
+/// stale: on 2026-11-19 a live node 14 min after a start had published 62
+/// `swarm/models` messages of ~20 KB, each sent to every peer (flood publish)
+/// — 504 of the topic's 507 sends and 10 MB — while it received 63 (#91 (2n)).
+/// A publish is the sealed frame once, never per recipient; a message buffered
+/// because no peer was subscribed yet is not counted when it is replayed.
+///
+/// Plain atomics behind a map keyed by `SwarmMessage::kind_name`, so zero
+/// genuinely means zero and a variant that has never arrived is simply absent
+/// — unlike the registry-derived meters above, nothing here can be "not
+/// counting yet".
+#[derive(Default)]
+pub struct GossipKindMeter {
+    by_kind: dashmap::DashMap<&'static str, GossipKindCount>,
+    published: dashmap::DashMap<&'static str, GossipKindCount>,
+}
+
+#[derive(Default)]
+struct GossipKindCount {
+    msgs: AtomicU64,
+    bytes: AtomicU64,
+}
+
+/// One variant's share of received gossip.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GossipKindTotals {
+    pub kind: &'static str,
+    pub msgs: u64,
+    pub bytes: u64,
+}
+
+impl GossipKindMeter {
+    /// Record one decoded inbound gossip message.
+    ///
+    /// `wire_bytes` is the sealed frame as it arrived, not the decoded
+    /// struct's size: that is what the interface actually carried, and it is
+    /// what makes these comparable with the per-topic byte counters.
+    pub fn note_recv(&self, kind: &'static str, wire_bytes: usize) {
+        Self::note(&self.by_kind, kind, wire_bytes);
+    }
+
+    /// Record one message this node PUBLISHED (GossipSub took it): the sealed
+    /// frame once, whatever number of peers it then goes to.
+    pub fn note_published(&self, kind: &'static str, wire_bytes: usize) {
+        Self::note(&self.published, kind, wire_bytes);
+    }
+
+    fn note(
+        map: &dashmap::DashMap<&'static str, GossipKindCount>,
+        kind: &'static str,
+        bytes: usize,
+    ) {
+        let entry = map.entry(kind).or_default();
+        entry.msgs.fetch_add(1, Ordering::Relaxed);
+        entry.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// Every variant seen, heaviest first — the order the question is asked
+    /// in. Empty until the first gossip message arrives, which is honest: an
+    /// isolated node genuinely has no composition to report.
+    pub fn totals(&self) -> Vec<GossipKindTotals> {
+        Self::totals_of(&self.by_kind)
+    }
+
+    /// What this node published, by variant, in [`Self::totals`]' order.
+    pub fn published_totals(&self) -> Vec<GossipKindTotals> {
+        Self::totals_of(&self.published)
+    }
+
+    fn totals_of(map: &dashmap::DashMap<&'static str, GossipKindCount>) -> Vec<GossipKindTotals> {
+        let mut out: Vec<GossipKindTotals> = map
+            .iter()
+            .map(|e| GossipKindTotals {
+                kind: e.key(),
+                msgs: e.value().msgs.load(Ordering::Relaxed),
+                bytes: e.value().bytes.load(Ordering::Relaxed),
+            })
+            .collect();
+        // By bytes, then by name so equal rows do not reorder between reads —
+        // a listing a person diffs against an earlier one must not shuffle.
+        out.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.kind.cmp(b.kind)));
+        out
+    }
+}
+
+/// What this node's DIRECT traffic is made of — every request-response frame,
+/// by kind and by whether it was a request or the answer to one, both ways.
+///
+/// The transport total less gossip, parts and inference left 3.5 KB/s of an
+/// idle node's 5.5 KB/s upload unexplained (`docs/FUTURE_WORK.md` #91,
+/// 2026-10-17): our own point-to-point messages (catch-ups at every
+/// connection, digests, peer exchange) and libp2p's protocols (Kademlia,
+/// identify, ping, relay) share it, and libp2p's bandwidth counter labels a
+/// byte only by its TRANSPORT (`libp2p-metrics` 0.17 `Labels { protocols,
+/// direction }`, the multiaddr stack), never by the stream's protocol —
+/// go-libp2p's `GetBandwidthByProtocol` has no rust counterpart. This meter
+/// names our half; what remains after it is libp2p's own.
+///
+/// **Counted on SEND as well as receive**, unlike [`GossipKindMeter`]: a
+/// direct message is never relayed, so what this node sends is its own.
+/// Counted in the codec ([`crate::network::protocol::SwarmCodec`]) as the
+/// whole frame, the protocol's 5-byte header included — the same bytes
+/// [`InferenceTraffic`] counts, which is why this is a BREAKDOWN of every
+/// frame, inference and parts included, and must never be subtracted from
+/// the remainder beside those categories. Multistream negotiation, noise,
+/// yamux and QUIC sit underneath, uncounted.
+#[derive(Debug, Default)]
+pub struct DirectKindMeter {
+    by_kind: dashmap::DashMap<(DirectFrame, &'static str), DirectKindCount>,
+}
+
+/// Whether a frame asked something or answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum DirectFrame {
+    Request,
+    Response,
+}
+
+impl DirectFrame {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Request => "request",
+            Self::Response => "response",
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct DirectKindCount {
+    sent_msgs: AtomicU64,
+    sent_bytes: AtomicU64,
+    recv_msgs: AtomicU64,
+    recv_bytes: AtomicU64,
+}
+
+/// One kind's share of this node's direct traffic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectKindTotals {
+    pub frame: DirectFrame,
+    pub kind: &'static str,
+    pub sent_msgs: u64,
+    pub sent_bytes: u64,
+    pub recv_msgs: u64,
+    pub recv_bytes: u64,
+}
+
+impl DirectKindMeter {
+    /// One frame this node wrote, `wire_bytes` long.
+    pub fn note_sent(&self, frame: DirectFrame, kind: &'static str, wire_bytes: usize) {
+        let entry = self.by_kind.entry((frame, kind)).or_default();
+        entry.sent_msgs.fetch_add(1, Ordering::Relaxed);
+        entry
+            .sent_bytes
+            .fetch_add(wire_bytes as u64, Ordering::Relaxed);
+    }
+
+    /// One frame this node read, `wire_bytes` long, header included.
+    pub fn note_recv(&self, frame: DirectFrame, kind: &'static str, wire_bytes: usize) {
+        let entry = self.by_kind.entry((frame, kind)).or_default();
+        entry.recv_msgs.fetch_add(1, Ordering::Relaxed);
+        entry
+            .recv_bytes
+            .fetch_add(wire_bytes as u64, Ordering::Relaxed);
+    }
+
+    /// Every kind seen, the most SENT first — an idle node's upload is the
+    /// question — then by what arrived, then by name, so equal rows keep their
+    /// order between reads.
+    pub fn totals(&self) -> Vec<DirectKindTotals> {
+        let mut out: Vec<DirectKindTotals> = self
+            .by_kind
+            .iter()
+            .map(|e| {
+                let (frame, kind) = *e.key();
+                let c = e.value();
+                DirectKindTotals {
+                    frame,
+                    kind,
+                    sent_msgs: c.sent_msgs.load(Ordering::Relaxed),
+                    sent_bytes: c.sent_bytes.load(Ordering::Relaxed),
+                    recv_msgs: c.recv_msgs.load(Ordering::Relaxed),
+                    recv_bytes: c.recv_bytes.load(Ordering::Relaxed),
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.sent_bytes
+                .cmp(&a.sent_bytes)
+                .then_with(|| b.recv_bytes.cmp(&a.recv_bytes))
+                .then_with(|| a.kind.cmp(b.kind))
+                .then_with(|| a.frame.cmp(&b.frame))
+        });
+        out
+    }
+}
+
+/// What other nodes ask this node's Kademlia, by kind: the requests it
+/// ANSWERED, counted from `kad::Event::InboundRequest` (#91).
+///
+/// `by_protocol`'s `/swarmllm/kad/1.0.0` `peer` row says what answering costs
+/// in bytes; this says what is being answered. The kinds tell the swarm's
+/// lookups apart: a routing-table refresh (libp2p's periodic bootstrap, every
+/// 5 min by default) and the lookup before a provider publication both arrive
+/// as `find_node`, a holder lookup (`get_providers`) as `get_provider`, the
+/// publication itself as `add_provider`. libp2p-metrics counts the same five
+/// kinds (its `inbound_requests` family), behind a Prometheus registry this
+/// node does not read back. The event names no peer, so neither does this.
+///
+/// `closer_peers` and `provider_peers` add up what the answers listed. An
+/// answer grows with them, so read the bytes per request against them.
+/// libp2p reports an `add_provider` / `put_record` only once its store took
+/// the record; one the store refused is not counted.
+#[derive(Debug, Default)]
+pub struct KadInboundMeter {
+    counts: [KadInboundCount; KadRequest::ALL.len()],
+}
+
+/// The five things a peer can ask a Kademlia node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KadRequest {
+    FindNode,
+    GetProvider,
+    AddProvider,
+    GetRecord,
+    PutRecord,
+}
+
+impl KadRequest {
+    /// Every kind, in the order the payload lists them.
+    pub const ALL: [KadRequest; 5] = [
+        Self::FindNode,
+        Self::GetProvider,
+        Self::AddProvider,
+        Self::GetRecord,
+        Self::PutRecord,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FindNode => "find_node",
+            Self::GetProvider => "get_provider",
+            Self::AddProvider => "add_provider",
+            Self::GetRecord => "get_record",
+            Self::PutRecord => "put_record",
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct KadInboundCount {
+    requests: AtomicU64,
+    closer_peers: AtomicU64,
+    provider_peers: AtomicU64,
+}
+
+/// One kind's share of what this node's Kademlia answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KadInboundTotals {
+    pub kind: KadRequest,
+    pub requests: u64,
+    pub closer_peers: u64,
+    pub provider_peers: u64,
+}
+
+impl KadInboundMeter {
+    /// One request a peer sent and this node handled.
+    pub fn note(&self, request: &libp2p::kad::InboundRequest) {
+        use libp2p::kad::InboundRequest as Asked;
+        let (kind, closer, providers) = match request {
+            Asked::FindNode { num_closer_peers } => (KadRequest::FindNode, *num_closer_peers, 0),
+            Asked::GetProvider {
+                num_closer_peers,
+                num_provider_peers,
+            } => (
+                KadRequest::GetProvider,
+                *num_closer_peers,
+                *num_provider_peers,
+            ),
+            Asked::AddProvider { .. } => (KadRequest::AddProvider, 0, 0),
+            Asked::GetRecord {
+                num_closer_peers, ..
+            } => (KadRequest::GetRecord, *num_closer_peers, 0),
+            Asked::PutRecord { .. } => (KadRequest::PutRecord, 0, 0),
+        };
+        let count = &self.counts[kind as usize];
+        count.requests.fetch_add(1, Ordering::Relaxed);
+        count
+            .closer_peers
+            .fetch_add(closer as u64, Ordering::Relaxed);
+        count
+            .provider_peers
+            .fetch_add(providers as u64, Ordering::Relaxed);
+    }
+
+    /// Every kind, zeros included, in [`KadRequest::ALL`]'s order. A zero is
+    /// a reading: no peer asked that.
+    pub fn totals(&self) -> Vec<KadInboundTotals> {
+        KadRequest::ALL
+            .iter()
+            .map(|&kind| {
+                let c = &self.counts[kind as usize];
+                KadInboundTotals {
+                    kind,
+                    requests: c.requests.load(Ordering::Relaxed),
+                    closer_peers: c.closer_peers.load(Ordering::Relaxed),
+                    provider_peers: c.provider_peers.load(Ordering::Relaxed),
+                }
+            })
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1279,330 +1604,5 @@ gossip_timedout_messages_dropped_per_topic_total{hash=\"swarmllm/models\"} 118
             format!("{BANDWIDTH_METRIC_BASE}_total"),
             "the row name is the metadata name plus OpenMetrics' counter suffix"
         );
-    }
-}
-
-/// What gossip is made OF, by `SwarmMessage` variant.
-///
-/// GossipSub's per-topic counters answer "which topic is expensive" and stop
-/// there. `swarm/models` carries six different variants and is most of an idle
-/// node's upload, so "which topic" is one question short of actionable — the
-/// two candidate fixes in `docs/FUTURE_WORK.md` #91 target two different
-/// variants ON THAT TOPIC, and picking between them from message sizes and
-/// publish intervals is exactly the estimate that entry records being wrong by
-/// 10-100x, three times (gotcha #673).
-///
-/// **Counted on RECEIVE, and on PUBLISH apart.** What a node relays is what it
-/// received, so the received composition is what its forwarding is made of.
-/// Its OWN publishes are counted beside it ([`Self::note_published`]), since
-/// the assumption that they are "a fraction of a percent" of the upload went
-/// stale: on 2026-11-19 a live node 14 min after a start had published 62
-/// `swarm/models` messages of ~20 KB, each sent to every peer (flood publish)
-/// — 504 of the topic's 507 sends and 10 MB — while it received 63 (#91 (2n)).
-/// A publish is the sealed frame once, never per recipient; a message buffered
-/// because no peer was subscribed yet is not counted when it is replayed.
-///
-/// Plain atomics behind a map keyed by `SwarmMessage::kind_name`, so zero
-/// genuinely means zero and a variant that has never arrived is simply absent
-/// — unlike the registry-derived meters above, nothing here can be "not
-/// counting yet".
-#[derive(Default)]
-pub struct GossipKindMeter {
-    by_kind: dashmap::DashMap<&'static str, GossipKindCount>,
-    published: dashmap::DashMap<&'static str, GossipKindCount>,
-}
-
-#[derive(Default)]
-struct GossipKindCount {
-    msgs: AtomicU64,
-    bytes: AtomicU64,
-}
-
-/// One variant's share of received gossip.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct GossipKindTotals {
-    pub kind: &'static str,
-    pub msgs: u64,
-    pub bytes: u64,
-}
-
-impl GossipKindMeter {
-    /// Record one decoded inbound gossip message.
-    ///
-    /// `wire_bytes` is the sealed frame as it arrived, not the decoded
-    /// struct's size: that is what the interface actually carried, and it is
-    /// what makes these comparable with the per-topic byte counters.
-    pub fn note_recv(&self, kind: &'static str, wire_bytes: usize) {
-        Self::note(&self.by_kind, kind, wire_bytes);
-    }
-
-    /// Record one message this node PUBLISHED (GossipSub took it): the sealed
-    /// frame once, whatever number of peers it then goes to.
-    pub fn note_published(&self, kind: &'static str, wire_bytes: usize) {
-        Self::note(&self.published, kind, wire_bytes);
-    }
-
-    fn note(
-        map: &dashmap::DashMap<&'static str, GossipKindCount>,
-        kind: &'static str,
-        bytes: usize,
-    ) {
-        let entry = map.entry(kind).or_default();
-        entry.msgs.fetch_add(1, Ordering::Relaxed);
-        entry.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
-    }
-
-    /// Every variant seen, heaviest first — the order the question is asked
-    /// in. Empty until the first gossip message arrives, which is honest: an
-    /// isolated node genuinely has no composition to report.
-    pub fn totals(&self) -> Vec<GossipKindTotals> {
-        Self::totals_of(&self.by_kind)
-    }
-
-    /// What this node published, by variant, in [`Self::totals`]' order.
-    pub fn published_totals(&self) -> Vec<GossipKindTotals> {
-        Self::totals_of(&self.published)
-    }
-
-    fn totals_of(map: &dashmap::DashMap<&'static str, GossipKindCount>) -> Vec<GossipKindTotals> {
-        let mut out: Vec<GossipKindTotals> = map
-            .iter()
-            .map(|e| GossipKindTotals {
-                kind: e.key(),
-                msgs: e.value().msgs.load(Ordering::Relaxed),
-                bytes: e.value().bytes.load(Ordering::Relaxed),
-            })
-            .collect();
-        // By bytes, then by name so equal rows do not reorder between reads —
-        // a listing a person diffs against an earlier one must not shuffle.
-        out.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.kind.cmp(b.kind)));
-        out
-    }
-}
-
-/// What this node's DIRECT traffic is made of — every request-response frame,
-/// by kind and by whether it was a request or the answer to one, both ways.
-///
-/// The transport total less gossip, parts and inference left 3.5 KB/s of an
-/// idle node's 5.5 KB/s upload unexplained (`docs/FUTURE_WORK.md` #91,
-/// 2026-10-17): our own point-to-point messages (catch-ups at every
-/// connection, digests, peer exchange) and libp2p's protocols (Kademlia,
-/// identify, ping, relay) share it, and libp2p's bandwidth counter labels a
-/// byte only by its TRANSPORT (`libp2p-metrics` 0.17 `Labels { protocols,
-/// direction }`, the multiaddr stack), never by the stream's protocol —
-/// go-libp2p's `GetBandwidthByProtocol` has no rust counterpart. This meter
-/// names our half; what remains after it is libp2p's own.
-///
-/// **Counted on SEND as well as receive**, unlike [`GossipKindMeter`]: a
-/// direct message is never relayed, so what this node sends is its own.
-/// Counted in the codec ([`crate::network::protocol::SwarmCodec`]) as the
-/// whole frame, the protocol's 5-byte header included — the same bytes
-/// [`InferenceTraffic`] counts, which is why this is a BREAKDOWN of every
-/// frame, inference and parts included, and must never be subtracted from
-/// the remainder beside those categories. Multistream negotiation, noise,
-/// yamux and QUIC sit underneath, uncounted.
-#[derive(Debug, Default)]
-pub struct DirectKindMeter {
-    by_kind: dashmap::DashMap<(DirectFrame, &'static str), DirectKindCount>,
-}
-
-/// Whether a frame asked something or answered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum DirectFrame {
-    Request,
-    Response,
-}
-
-impl DirectFrame {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Request => "request",
-            Self::Response => "response",
-        }
-    }
-}
-
-#[derive(Debug, Default)]
-struct DirectKindCount {
-    sent_msgs: AtomicU64,
-    sent_bytes: AtomicU64,
-    recv_msgs: AtomicU64,
-    recv_bytes: AtomicU64,
-}
-
-/// One kind's share of this node's direct traffic.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DirectKindTotals {
-    pub frame: DirectFrame,
-    pub kind: &'static str,
-    pub sent_msgs: u64,
-    pub sent_bytes: u64,
-    pub recv_msgs: u64,
-    pub recv_bytes: u64,
-}
-
-impl DirectKindMeter {
-    /// One frame this node wrote, `wire_bytes` long.
-    pub fn note_sent(&self, frame: DirectFrame, kind: &'static str, wire_bytes: usize) {
-        let entry = self.by_kind.entry((frame, kind)).or_default();
-        entry.sent_msgs.fetch_add(1, Ordering::Relaxed);
-        entry
-            .sent_bytes
-            .fetch_add(wire_bytes as u64, Ordering::Relaxed);
-    }
-
-    /// One frame this node read, `wire_bytes` long, header included.
-    pub fn note_recv(&self, frame: DirectFrame, kind: &'static str, wire_bytes: usize) {
-        let entry = self.by_kind.entry((frame, kind)).or_default();
-        entry.recv_msgs.fetch_add(1, Ordering::Relaxed);
-        entry
-            .recv_bytes
-            .fetch_add(wire_bytes as u64, Ordering::Relaxed);
-    }
-
-    /// Every kind seen, the most SENT first — an idle node's upload is the
-    /// question — then by what arrived, then by name, so equal rows keep their
-    /// order between reads.
-    pub fn totals(&self) -> Vec<DirectKindTotals> {
-        let mut out: Vec<DirectKindTotals> = self
-            .by_kind
-            .iter()
-            .map(|e| {
-                let (frame, kind) = *e.key();
-                let c = e.value();
-                DirectKindTotals {
-                    frame,
-                    kind,
-                    sent_msgs: c.sent_msgs.load(Ordering::Relaxed),
-                    sent_bytes: c.sent_bytes.load(Ordering::Relaxed),
-                    recv_msgs: c.recv_msgs.load(Ordering::Relaxed),
-                    recv_bytes: c.recv_bytes.load(Ordering::Relaxed),
-                }
-            })
-            .collect();
-        out.sort_by(|a, b| {
-            b.sent_bytes
-                .cmp(&a.sent_bytes)
-                .then_with(|| b.recv_bytes.cmp(&a.recv_bytes))
-                .then_with(|| a.kind.cmp(b.kind))
-                .then_with(|| a.frame.cmp(&b.frame))
-        });
-        out
-    }
-}
-
-/// What other nodes ask this node's Kademlia, by kind: the requests it
-/// ANSWERED, counted from `kad::Event::InboundRequest` (#91).
-///
-/// `by_protocol`'s `/swarmllm/kad/1.0.0` `peer` row says what answering costs
-/// in bytes; this says what is being answered. The kinds tell the swarm's
-/// lookups apart: a routing-table refresh (libp2p's periodic bootstrap, every
-/// 5 min by default) and the lookup before a provider publication both arrive
-/// as `find_node`, a holder lookup (`get_providers`) as `get_provider`, the
-/// publication itself as `add_provider`. libp2p-metrics counts the same five
-/// kinds (its `inbound_requests` family), behind a Prometheus registry this
-/// node does not read back. The event names no peer, so neither does this.
-///
-/// `closer_peers` and `provider_peers` add up what the answers listed. An
-/// answer grows with them, so read the bytes per request against them.
-/// libp2p reports an `add_provider` / `put_record` only once its store took
-/// the record; one the store refused is not counted.
-#[derive(Debug, Default)]
-pub struct KadInboundMeter {
-    counts: [KadInboundCount; KadRequest::ALL.len()],
-}
-
-/// The five things a peer can ask a Kademlia node.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KadRequest {
-    FindNode,
-    GetProvider,
-    AddProvider,
-    GetRecord,
-    PutRecord,
-}
-
-impl KadRequest {
-    /// Every kind, in the order the payload lists them.
-    pub const ALL: [KadRequest; 5] = [
-        Self::FindNode,
-        Self::GetProvider,
-        Self::AddProvider,
-        Self::GetRecord,
-        Self::PutRecord,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::FindNode => "find_node",
-            Self::GetProvider => "get_provider",
-            Self::AddProvider => "add_provider",
-            Self::GetRecord => "get_record",
-            Self::PutRecord => "put_record",
-        }
-    }
-}
-
-#[derive(Debug, Default)]
-struct KadInboundCount {
-    requests: AtomicU64,
-    closer_peers: AtomicU64,
-    provider_peers: AtomicU64,
-}
-
-/// One kind's share of what this node's Kademlia answered.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct KadInboundTotals {
-    pub kind: KadRequest,
-    pub requests: u64,
-    pub closer_peers: u64,
-    pub provider_peers: u64,
-}
-
-impl KadInboundMeter {
-    /// One request a peer sent and this node handled.
-    pub fn note(&self, request: &libp2p::kad::InboundRequest) {
-        use libp2p::kad::InboundRequest as Asked;
-        let (kind, closer, providers) = match request {
-            Asked::FindNode { num_closer_peers } => (KadRequest::FindNode, *num_closer_peers, 0),
-            Asked::GetProvider {
-                num_closer_peers,
-                num_provider_peers,
-            } => (
-                KadRequest::GetProvider,
-                *num_closer_peers,
-                *num_provider_peers,
-            ),
-            Asked::AddProvider { .. } => (KadRequest::AddProvider, 0, 0),
-            Asked::GetRecord {
-                num_closer_peers, ..
-            } => (KadRequest::GetRecord, *num_closer_peers, 0),
-            Asked::PutRecord { .. } => (KadRequest::PutRecord, 0, 0),
-        };
-        let count = &self.counts[kind as usize];
-        count.requests.fetch_add(1, Ordering::Relaxed);
-        count
-            .closer_peers
-            .fetch_add(closer as u64, Ordering::Relaxed);
-        count
-            .provider_peers
-            .fetch_add(providers as u64, Ordering::Relaxed);
-    }
-
-    /// Every kind, zeros included, in [`KadRequest::ALL`]'s order. A zero is
-    /// a reading: no peer asked that.
-    pub fn totals(&self) -> Vec<KadInboundTotals> {
-        KadRequest::ALL
-            .iter()
-            .map(|&kind| {
-                let c = &self.counts[kind as usize];
-                KadInboundTotals {
-                    kind,
-                    requests: c.requests.load(Ordering::Relaxed),
-                    closer_peers: c.closer_peers.load(Ordering::Relaxed),
-                    provider_peers: c.provider_peers.load(Ordering::Relaxed),
-                }
-            })
-            .collect()
     }
 }

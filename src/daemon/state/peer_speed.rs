@@ -323,7 +323,7 @@ impl LinearFit {
     /// what a reader needs to take a round trip back OUT of it
     /// ([`TimedOn::DecodeSteps`]'s `layers`). `None` before any sample.
     fn mean_layers(&self) -> Option<f64> {
-        (self.w > 0.0 && self.samples > 0).then(|| self.wx / self.w)
+        (self.w > 0.0 && self.samples > 0).then_some(self.wx / self.w)
     }
 }
 

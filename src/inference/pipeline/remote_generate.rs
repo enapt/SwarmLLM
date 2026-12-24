@@ -869,7 +869,7 @@ fn whole_prompt_floor(
     let read_ms = waited_ms
         .saturating_sub(u64::from(round_trip_ms.unwrap_or(0)))
         .saturating_sub(one_step_ms);
-    (read_ms > 0).then(|| read_ms as f32 / (layers as f32 * prompt_tokens as f32))
+    (read_ms > 0).then_some(read_ms as f32 / (layers as f32 * prompt_tokens as f32))
 }
 
 /// Record [`whole_prompt_floor`] for `segment`'s peer, the whole of `model_id`;

@@ -4464,7 +4464,7 @@ impl PipelineScheduler {
     ) {
         let writing_ms = terms.network_ms + terms.compute_ms;
         *self.whole_pace.lock().unwrap_or_else(|e| e.into_inner()) =
-            (segments.len() == 1 && writing_ms > 0.0).then(|| passes * 1000.0 / writing_ms);
+            (segments.len() == 1 && writing_ms > 0.0).then_some(passes * 1000.0 / writing_ms);
     }
 
     pub fn new(shared_state: Arc<SharedState>) -> Self {

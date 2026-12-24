@@ -467,14 +467,14 @@ pub(super) fn chain_tokens_per_round(
     if chain_is_led_by_its_head(segments, candidates, local) {
         let c = candidates.iter().find(|c| c.node_id == first.node_id)?;
         let (passes, led) = (c.forward_passes(), c.led_passes());
-        return (led < passes).then(|| passes / led);
+        return (led < passes).then_some(passes / led);
     }
     // The figure the plan's own head and tail were priced with (#573, #3 (j5)).
     let priced = priced_for_split(candidates, segments, local);
     let c = priced.iter().find(|c| c.node_id == first.node_id)?;
     let passes = c.forward_passes();
     let rounds = c.rounds_entered(first.layer_range, 0, num_layers);
-    (rounds < passes).then(|| passes / rounds)
+    (rounds < passes).then_some(passes / rounds)
 }
 
 /// How many attempts one intact answer from `c` takes — see `vertex_cost`.
