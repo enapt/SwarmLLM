@@ -42,13 +42,41 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// The pause a step is followed by, in thousandths of the step's own time.
-/// `0`: full speed. Set by the daemon (`DaemonMsg::Pace`, or
-/// [`WORKER_PACE_ENV`] at spawn).
-static PAUSE_PERMILLE: AtomicU32 = AtomicU32::new(0);
+/// This process's pace.
+struct Pace {
+    /// The pause a step is followed by, in thousandths of the step's own time.
+    /// `0`: full speed. Set by the daemon (`DaemonMsg::Pace`, or
+    /// [`WORKER_PACE_ENV`] at spawn).
+    pause_permille: AtomicU32,
+    /// Every pause taken, in nanoseconds.
+    paused_nanos: AtomicU64,
+}
 
-/// Every pause this process has taken, in nanoseconds.
-static PAUSED_NANOS: AtomicU64 = AtomicU64::new(0);
+impl Pace {
+    const fn at_full_speed() -> Self {
+        Self {
+            pause_permille: AtomicU32::new(0),
+            paused_nanos: AtomicU64::new(0),
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn pace<R>(f: impl FnOnce(&Pace) -> R) -> R {
+    static PACE: Pace = Pace::at_full_speed();
+    f(&PACE)
+}
+
+/// Each test's thread has its own: the library's tests share one process, so a
+/// test here that says "hot" paused every other test's model steps, and counted
+/// their pauses as its own (three failures at once, 2026-12-24).
+#[cfg(test)]
+fn pace<R>(f: impl FnOnce(&Pace) -> R) -> R {
+    thread_local! {
+        static PACE: Pace = const { Pace::at_full_speed() };
+    }
+    PACE.with(f)
+}
 
 /// The worker's pace at spawn, in thousandths (`DaemonMsg::Pace` for a change
 /// afterwards). Absent: full speed.
@@ -118,7 +146,7 @@ thread_local! {
 /// Set the pace; answers the one it replaces. Logged on a change.
 pub(crate) fn set_pause_permille(permille: u32) -> u32 {
     let permille = permille.min(MOST_PERMILLE);
-    let before = PAUSE_PERMILLE.swap(permille, Ordering::Relaxed);
+    let before = pace(|p| p.pause_permille.swap(permille, Ordering::Relaxed));
     if before != permille {
         if permille == 0 {
             tracing::info!(
@@ -137,7 +165,7 @@ pub(crate) fn set_pause_permille(permille: u32) -> u32 {
 
 /// The pace as it stands, in thousandths of a step.
 pub(crate) fn pause_permille() -> u32 {
-    PAUSE_PERMILLE.load(Ordering::Relaxed)
+    pace(|p| p.pause_permille.load(Ordering::Relaxed))
 }
 
 /// May a worker do work no reply is waiting for — a guess head guessing on
@@ -159,7 +187,7 @@ pub(crate) fn pace_at_spawn(value: Option<&std::ffi::OsStr>) -> u32 {
 /// Every pause this process has taken. A timer that judges a step's length
 /// subtracts what was paused while it ran.
 pub(crate) fn paused_total() -> Duration {
-    Duration::from_nanos(PAUSED_NANOS.load(Ordering::Relaxed))
+    Duration::from_nanos(pace(|p| p.paused_nanos.load(Ordering::Relaxed)))
 }
 
 /// A stopwatch that leaves out this process's pauses: the time a section
@@ -352,10 +380,8 @@ impl Step {
             std::thread::sleep(PAUSE_SLICE.min(sleep.saturating_sub(began.elapsed())));
         }
         let slept = began.elapsed();
-        PAUSED_NANOS.fetch_add(
-            u64::try_from(slept.as_nanos()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
+        let nanos = u64::try_from(slept.as_nanos()).unwrap_or(u64::MAX);
+        pace(|p| p.paused_nanos.fetch_add(nanos, Ordering::Relaxed));
         // An overshoot is paid ahead; a pause a cancel cut short is not owed.
         let over = slept.as_nanos() as i64 - sleep.as_nanos() as i64;
         DEBT_NANOS.with(|d| d.set(debt - over.max(0)));
@@ -422,6 +448,24 @@ mod tests {
             took >= Duration::from_millis(78),
             "the step and its pause took {took:?}"
         );
+    }
+
+    /// What the other tests of this process run meanwhile is neither slowed by
+    /// a test here nor counted in it.
+    #[test]
+    fn a_hot_test_leaves_the_other_tests_alone() {
+        let _lock = pace_lock();
+        set_pause_permille(HOT_PAUSE_PERMILLE);
+        let paused_before = paused_total();
+        let beside = std::thread::spawn(|| {
+            let step = Step::begin(CardStep::NotJudged);
+            busy_for(Duration::from_millis(10));
+            step.end(|| {}, || false);
+            (pause_permille(), paused_total())
+        });
+        assert_eq!(beside.join().unwrap(), (0, Duration::ZERO));
+        assert_eq!(paused_total(), paused_before);
+        set_pause_permille(0);
     }
 
     #[test]
