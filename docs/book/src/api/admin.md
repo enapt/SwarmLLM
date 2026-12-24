@@ -62,14 +62,37 @@ The JSON sibling of `diagnostics`, used by the dashboard's Performance view.
 
 | Field | Contents |
 |---|---|
-| `recent` | Up to 50 completed requests, newest first: route, per-phase timings, per-segment attribution (node, layer range, elapsed, transport, region), tokens, outcome |
+| `recent` | Up to 50 completed requests, newest first: route, per-phase timings, per-segment attribution (node, layer range, elapsed, transport, region), tokens, outcome, when it was over (`finished_at_ms`) |
 | `peers` | Every peer that has served part of a request: round-trip time, ms per layer, latency EWMA, sample count, region — slowest first |
-| `served` | Segments and layers this node computed for others, compute time, activation bytes returned, and ms per layer |
+| `served` | Counted since the node started (`since`): segments and layers this node computed for others, compute time, activation bytes returned, and ms per layer |
 | `hourly` | One bucket per hour for the past week: request and error counts, average total time, average time-to-first-token, average throughput, and counts by route. Persisted, so it survives a restart |
 
 Fetched on demand rather than pushed over the WebSocket. The per-peer and
 per-request detail here is high-cardinality by nature; it is served when asked
 for and never retained beyond the bounded rings above.
+
+### GET /api/admin/serving
+What this computer is doing for other people right now, and the last jobs it
+finished. Used by the Dashboard's "Working for others" panel.
+
+| Field | Contents |
+|---|---|
+| `now` | One row per request under way |
+| `recent` | Up to 50 finished jobs, newest first, kept across restarts |
+
+Each row has `model`; `part` (`layers` of a model in a chain, the `whole` model,
+`leads` when this computer runs the reply together with others, or `picture`
+when it reads an image for the asker); `layer_start`
+and `layer_end` (one past the last) of `of_layers`; `computer` and `region` (the
+first 8 characters of the asking computer's id, and its country); `started_at_ms`,
+`elapsed_ms`; `prompt_tokens` (0 while a `whole` or `leads` reply runs: it is
+counted at the end), `reply_tokens`; `tokens_per_sec` (over the last ten
+seconds for a running job, over the whole reply for a finished one); and `work_ms`,
+the time this computer itself worked on it. Running rows add `state` (`loading`,
+`reading`, `writing`, `waiting`) and `memory_mb`, what the model holds here;
+finished ones add `outcome` (`done`, `stopped`, `failed`).
+
+It never contains a prompt, a reply or a network address.
 
 ### GET /api/admin/network-map
 Geographic distribution of peers and shards across regions. Each entry includes the total peer count for that region, per-model shard-holder counts, per-model request demand rates, coverage gaps (models with zero holders in the region), and per-model replication targets derived from pool size and demand. Includes the local node in its auto-detected or configured region.

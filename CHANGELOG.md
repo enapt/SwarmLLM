@@ -26,6 +26,14 @@
 - A picture read on another computer never came back: what it had read was larger than the message it was sent in, for every model, and so
   was a photo of more than about a megabyte. Both computers need this version. (#738)
 
+**You can see what your computer is doing for others.** (#748)
+- The dashboard only showed a counter rising while memory was in use. "Working for others" now lists each request under way: the model, which part of
+  it runs on your computer, what it is doing (loading the model, reading the question, writing, waiting for another computer), for which computer
+  and country, for how long, how many tokens, how fast, and how much memory the model holds.
+- The Performance page keeps the last 50 finished ones, also after a restart, and says since when its totals count. The computers that helped you
+  show the model and the time of their last answer.
+- Questions and answers are never shown. For scripts: `GET /api/admin/serving`.
+
 **One person closing a chat no longer ends other people's replies.** Where a processor served several requests at once, a reader who left
 mid-reply ended every other reply it was preparing with an error, every time (8 of 8 in our test; since v0.3.150). Now only the one who left
 is affected. And when a computer goes silent halfway through writing a reply, you get the part it wrote. (#722)
@@ -69,6 +77,12 @@ one while you type. (#721)
 - **A reply that repeats its prompt is copied while the helper still reads:** 200 tokens of a file given back in 5.4 and 5.6 seconds, was 19.2 and 19.4. (#706)
 - **The helper moves to the graphics card once there is room,** where it stayed on the processor for as long as it was loaded. (#713)
 - **A helper on your disk is used.** After an unload, or on a full card, a split could go on without one although it was there. (#717)
+- **A model loaded while a graphics card was full moves onto the card once there is room.** It could stay mostly on the processor for every later
+  reply: 5-9 tokens a second on a 14B between Thailand and Australia, where the same split writes 20-54. With two programs on one laptop, the second
+  one's part of each step went from 29-31 ms to 8. Not yet seen on a real link; the computer that holds the part needs this version. (#461)
+- **A mixture model uses the free part of a graphics card even when memory is short.** One layer short of holding every expert, a computer kept none
+  of them on its card. Qwen3 30B on a laptop with an 8 GB card and 8.5 GB of memory allowed: 42-46 tokens a second on prose, was 24-32; code and edits
+  about as before. A reply that repeats an earlier one word for word is slower, 33-41 where it was 41-53. (#461)
 - **Less wasted work on a far computer that runs some layers on its processor.** Not yet measured on a real link. (#716)
 
 **SwarmLLM chooses better which computers answer:**
@@ -77,12 +91,6 @@ one while you type. (#721)
 - **Other computers' reports no longer overwrite what yours measured itself.** A card timed at 10 ms a layer was planned with at 289. (#708)
 - **Code and prose are tried separately, and one easy reply no longer decides.** Two ways of sharing a model were picked that wrote slower
   than not sharing it. Afterwards 18 of 18 replies of a 14B beat the laptop alone. (#696, #702)
-- **A model loaded while a graphics card was full moves onto the card once there is room.** It could stay mostly on the processor for every later
-  reply: 5-9 tokens a second on a 14B between Thailand and Australia, where the same split writes 20-54. With two programs on one laptop, the second
-  one's part of each step went from 29-31 ms to 8. Not yet seen on a real link; the computer that holds the part needs this version. (#461)
-- **A mixture model uses the free part of a graphics card even when memory is short.** One layer short of holding every expert, a computer kept none
-  of them on its card. Qwen3 30B on a laptop with an 8 GB card and 8.5 GB of memory allowed: 42-46 tokens a second on prose, was 24-32; code and edits
-  about as before. A reply that repeats an earlier one word for word is slower, 33-41 where it was 41-53. (#461)
 - **An idle graphics card's wake-up is counted once, and avoided while you type.** First word 12 seconds after the last question: 27 ms, was 215. (#699)
 - **A model that was unloaded is no longer thought to remember your conversation,** so the next turn is planned as it will run. (#715)
 
@@ -119,6 +127,8 @@ minutes; it held 1.7 GB until the program was closed. (#730)
 
 **A picture is read while you write your question.** Reading it began when you sent the question, which then waited for all of it. It now
 begins when you attach the picture, on your own computer only: another one gets it with your question, never before. (#743)
+Take the wrong picture out again and its reading stops: the right one's first word came after 16 seconds, 28 when the wrong one was read
+to its end (Gemma 3 4B on a processor). (#746)
 
 **A graphics card reads pictures too.** The part of a model that looks at a picture always ran on the processor. Where the card has
 room beside the model (1.4 GB for Gemma 3's), it now runs there: 2.1 to 2.3 seconds a picture on an RTX 3070 laptop, where its eight processor
@@ -127,8 +137,6 @@ cores take 14. It gives the memory back at once. (#742)
 **Choosing a language in Settings changes the whole page at once,** where the dashboard and the chat's header stayed in the old one. A reply
 written in the other direction from the page (English on an Arabic page, Arabic on an English one) has its punctuation in the right place. (#726)
 
-Take the wrong picture out again and its reading stops: the right one's first word came after 16 seconds, 28 when the wrong one was read
-to its end (Gemma 3 4B on a processor). (#746)
 **The chat's context bar shows an estimate** for a conversation the chosen model has not answered yet, where it read 0.
 The line under a reply keeps its speed, the computer that wrote it and "stopped" after you reload the page.
 

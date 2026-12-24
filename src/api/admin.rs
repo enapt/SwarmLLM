@@ -562,6 +562,8 @@ pub async fn performance(State(state): State<AppState>) -> impl axum::response::
         "hourly": hourly,
         "peers": ss.peer_performance_rows(),
         "served": {
+            // Counted from here: these restart with the daemon.
+            "since": ss.metrics.node_stats.read().await.uptime_start.to_rfc3339(),
             "segments": m.segments_served.load(Ordering::Relaxed),
             "layers": layers,
             "compute_secs": micros as f64 / 1_000_000.0,
@@ -587,6 +589,17 @@ pub async fn performance(State(state): State<AppState>) -> impl axum::response::
         // (#226) — `served` above restarts with the daemon, about daily.
         "served_lifetime": served_lifetime_json(&ss.served_lifetime()),
     }))
+}
+
+/// GET /api/admin/serving — what this computer is doing for other people right
+/// now, and the last jobs it finished (`state::work_for_others`, #748).
+///
+/// Pulled by the panel that shows it, for `performance`'s reason. Model, part,
+/// the asker's short id and country, times and counts: never a prompt, a reply
+/// or an address.
+pub async fn serving(State(state): State<AppState>) -> impl axum::response::IntoResponse {
+    let (now, recent) = state.shared_state.work_for_others();
+    axum::Json(serde_json::json!({ "now": now, "recent": recent }))
 }
 
 /// The lifetime serving record as the performance panel reads it.

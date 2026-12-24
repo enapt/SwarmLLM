@@ -522,9 +522,6 @@ pub async fn run_worker(
     let daemon_reads_card_probe = crate::inference::worker_ipc::daemon_reads_card_probe(
         std::env::var_os(crate::inference::worker_ipc::DAEMON_READS_CARD_PROBE).as_deref(),
     );
-    let daemon_reads_load_timing = crate::inference::worker_ipc::daemon_reads_card_probe(
-        std::env::var_os(crate::inference::worker_ipc::DAEMON_READS_LOAD_TIMING).as_deref(),
-    );
     let daemon_reads_card_stall = crate::inference::worker_ipc::daemon_reads_card_probe(
         std::env::var_os(crate::inference::worker_ipc::DAEMON_READS_CARD_STALL).as_deref(),
     );
@@ -811,17 +808,8 @@ pub async fn run_worker(
                 }
             }
             // Every load this batch ran, for the rate this node advertises
-            // (#129) — the same drain point, the same gate.
-            if daemon_reads_load_timing {
-                for (bytes, ms) in take_load_timings() {
-                    if let Err(e) =
-                        send_worker(&mut writer, &WorkerMsg::ModelLoadTimed { bytes, ms }, &[])
-                            .await
-                    {
-                        tracing::debug!(error = %e, "model-worker: could not report a load timing");
-                    }
-                }
-            }
+            // (#129), that its own path did not tell of.
+            tell_of_loads(&mut writer).await;
             // The context the whole model here holds (#252 (1)): read when a
             // load or an unload in this batch changed the ranges, and again
             // now and then while no batched decode is under way.
@@ -2174,6 +2162,29 @@ fn take_load_timings() -> Vec<(u64, u32)> {
         .unwrap_or_default()
 }
 
+/// Tells the daemon of every load finished and not yet told
+/// (`WorkerMsg::ModelLoadTimed`). Called by each path that may be a model's
+/// first the moment its load returns, before it reads a prompt that can take
+/// far longer: the owner is told which of the two a request is at (#748). The
+/// main loop's drain tells of the rest.
+async fn tell_of_loads(writer: &mut IpcWriter) {
+    // Read once: does the daemon that spawned this worker decode the report?
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let wanted = *WANTED.get_or_init(|| {
+        crate::inference::worker_ipc::daemon_reads_card_probe(
+            std::env::var_os(crate::inference::worker_ipc::DAEMON_READS_LOAD_TIMING).as_deref(),
+        )
+    });
+    if !wanted {
+        return;
+    }
+    for (bytes, ms) in take_load_timings() {
+        if let Err(e) = send_worker(writer, &WorkerMsg::ModelLoadTimed { bytes, ms }, &[]).await {
+            tracing::debug!(error = %e, "model-worker: could not report a load timing");
+        }
+    }
+}
+
 /// [`ensure_model_loaded`] for a forward, and the report of what it did
 /// ([`crate::types::HowServed`], the `0x0C` trailer): whether the run was
 /// already loaded as itself, served from a longer run's copy (#449), or read
@@ -3430,6 +3441,7 @@ async fn handle_forward(
         shard_window,
         fwd.served_from.map(|(a, b)| (a as usize, b as usize)),
     )?;
+    tell_of_loads(writer).await;
 
     // A chain whose two ends this worker holds (`FarRuns`): a decode forward
     // of its first segment starts past every position the last check kept,
@@ -13728,6 +13740,7 @@ async fn handle_generate(
         shard_window,
         None,
     )?;
+    tell_of_loads(writer).await;
 
     ensure_whole_model_for_generate(models, (layer_start, layer_end, 0, 1), &model_id)?;
     // Read before the model is borrowed: a sibling beside a model serving runs
@@ -15729,6 +15742,7 @@ async fn try_register_generate_slot(
     ) {
         return Err(SlotAdmitError::Fatal(e));
     }
+    tell_of_loads(writer).await;
 
     if let Err(e) =
         ensure_whole_model_for_generate(models, (layer_start, layer_end, 0, 1), &model_id)

@@ -3281,7 +3281,8 @@ fn frontend_payload_stays_within_budget() {
     // What a browser fetches on first paint. Locales are excluded: English is
     // loaded as the fallback and the reader's own beside it, never the other 19.
     const PAYLOAD_BUDGET_KB: u64 = 1400;
-    const LOCALE_BUDGET_KB: u64 = 120;
+    // 120 until 2026-12-24: 1,619 short texts, all in use, stood at 122.
+    const LOCALE_BUDGET_KB: u64 = 135;
 
     let root = repo_root().join("frontend");
     let mut payload: u64 = 0;
@@ -10399,6 +10400,7 @@ const WORKER_MAP_READERS_THAT_SEND_NO_WORK: &[&str] = &[
     "give_way_to_a_fresh_slice",
     "holds_range",
     "live_worker_spawned_at",
+    "live_worker_has_loaded",
     "note_decode_step",
     "classify_worker_error",
     "context_fits",

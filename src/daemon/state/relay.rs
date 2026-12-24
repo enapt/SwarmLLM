@@ -1271,11 +1271,15 @@ pub enum ServeKind {
 /// A struct rather than positional arguments so a call site reads as a
 /// description of the work, and so adding a dimension later does not silently
 /// reorder anything at the two sites that build it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct PeerServe {
     pub kind: ServeKind,
-    /// Transformer layers computed.
-    pub layers: u32,
+    /// Which request, model and layers it was, and for whom: what the owner is
+    /// shown of it (`state::work_for_others`, #748). Required, so no path can
+    /// be counted and stay invisible.
+    pub job: super::WorkAsked,
+    /// How far this took the request.
+    pub moved: super::Moved,
     pub elapsed_ms: u64,
     /// Activation bytes sent back. The fast path streams tokens instead, so it
     /// passes 0.
@@ -1322,8 +1326,14 @@ impl super::SharedState {
     pub fn record_peer_serve(&self, work: PeerServe) {
         use std::sync::atomic::Ordering::Relaxed;
         let m = &self.metrics;
+        self.peer_work_moves(
+            &work.job,
+            work.moved,
+            std::time::Duration::from_millis(work.elapsed_ms),
+        );
+        let layers = work.job.layers.1.saturating_sub(work.job.layers.0);
         m.segments_served.fetch_add(1, Relaxed);
-        m.layers_served.fetch_add(work.layers as u64, Relaxed);
+        m.layers_served.fetch_add(u64::from(layers), Relaxed);
         m.segment_serve_micros
             .fetch_add(work.elapsed_ms * 1000, Relaxed);
         m.segment_bytes_out
@@ -1350,6 +1360,18 @@ impl super::SharedState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A peer's request for the first `layers` layers of a model.
+    fn work_of(layers: u32) -> crate::daemon::state::WorkAsked {
+        crate::daemon::state::WorkAsked {
+            request_id: uuid::Uuid::from_u128(u128::from(layers)),
+            model_id: crate::types::ModelId("m".into()),
+            layers: (0, layers),
+            of_layers: 28,
+            part: crate::daemon::state::PartServed::Layers,
+            asked_by: None,
+        }
+    }
 
     /// Build a SharedState for relay-tier tests.
     #[cfg(test)]
@@ -1941,7 +1963,8 @@ mod tests {
 
         state.record_peer_serve(PeerServe {
             kind: ServeKind::WholeRequest,
-            layers: 28,
+            job: work_of(28),
+            moved: crate::daemon::state::Moved::Reply { at: 7 },
             elapsed_ms: 5540,
             activation_bytes: 0,
             tokens: 43,
@@ -1987,7 +2010,8 @@ mod tests {
 
         state.record_peer_serve(PeerServe {
             kind: ServeKind::WholeRequest,
-            layers: 8,
+            job: work_of(8),
+            moved: crate::daemon::state::Moved::Reply { at: 7 },
             elapsed_ms: 1000,
             activation_bytes: 0,
             tokens: over,
@@ -2016,7 +2040,8 @@ mod tests {
 
         state.record_peer_serve(PeerServe {
             kind: ServeKind::Segment,
-            layers: 12,
+            job: work_of(12),
+            moved: crate::daemon::state::Moved::Reply { at: 7 },
             elapsed_ms: 40,
             activation_bytes: 8192,
             tokens: 1,
@@ -2044,7 +2069,8 @@ mod tests {
 
         state.record_peer_serve(PeerServe {
             kind: ServeKind::Segment,
-            layers: 1,
+            job: work_of(1),
+            moved: crate::daemon::state::Moved::Reply { at: 7 },
             elapsed_ms: 1,
             activation_bytes: 0,
             tokens: u32::MAX,
@@ -2066,7 +2092,8 @@ mod tests {
 
         state.record_peer_serve(PeerServe {
             kind: ServeKind::WholeRequest,
-            layers: 4,
+            job: work_of(4),
+            moved: crate::daemon::state::Moved::Reply { at: 7 },
             elapsed_ms: 12,
             activation_bytes: 0,
             tokens: 0,

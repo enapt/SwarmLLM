@@ -48,10 +48,10 @@ vendored crates beside candle → `.claude/rules/arch-dependencies.md` (loads wi
 ### Frontend
 - Vanilla HTML/CSS/JS, no framework or build step, embedded via `include_dir!` (rules: `arch-frontend.md`).
 - **5** WS message types, **2** broadcast channels. Do not add to either set.
-- i18n: **1588 translation keys** (**1590 entries per locale** incl. `_lang` + `_dir`) × 21, sorted. Counts
+- i18n: **1620 translation keys** (**1622 entries per locale** incl. `_lang` + `_dir`) × 21, sorted. Counts
   asserted — **update BOTH CLAUDE.md and `docs/ARCHITECTURE.md`**. A new key — from the frontend OR minted in
   Rust — MUST be translated into all 21; never rely on the runtime English fallback.
-- Payload ~1213 KB, capped by `frontend_payload_stays_within_budget` — a regression budget, not a goal.
+- Payload ~1364 KB, capped by `frontend_payload_stays_within_budget` — a regression budget, not a goal.
 
 ## Building and Testing
 
@@ -67,7 +67,7 @@ cargo dev-test                        # lib + integration; counts below come fro
 cargo dev-run -- run -p 8800 -v       # start a daemon serving the frontend from disk
 ```
 
-**Counts, measured at v0.3.359 (dev,claude-subscription)**: **5786 lib** (+38 ignored),
+**Counts, measured at v0.3.359 (dev,claude-subscription)**: **5807 lib** (+38 ignored),
 80 integration (32 + 34 + 14 `yamux_substream`), **305 repo-consistency**, 1 `api_key_side_effects`,
 98 `swarmllm-types`, 12 in the vendored request-response patch, 153 in the libp2p-gossipsub one, 329 in the
 quinn-proto one, 6 in the libp2p-quic one and 20 in the libp2p-upnp one — plus 30 in the `swarmllm` BIN target

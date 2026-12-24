@@ -933,6 +933,9 @@ impl RequestTrace {
                 .map(|(id, _)| id[..id.len().min(8)].to_string())
                 .collect(),
             all_peers: g.every_node.iter().filter(|(_, local)| !local).count(),
+            finished_at_ms: chrono::Utc::now().timestamp_millis()
+                - g.t_finished
+                    .map_or(0, |t| i64::try_from(t.elapsed().as_millis()).unwrap_or(0)),
         }
     }
 }
@@ -1036,6 +1039,9 @@ pub struct TraceSnapshot {
     pub all_nodes: Vec<String>,
     /// How many of `all_nodes` are OTHER computers.
     pub all_peers: usize,
+    /// When it was over, as a clock shows it: which answer this was, for the
+    /// person reading the list (#748). Unix milliseconds.
+    pub finished_at_ms: i64,
 }
 
 impl TraceSnapshot {

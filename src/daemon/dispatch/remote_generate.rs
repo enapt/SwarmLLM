@@ -318,6 +318,14 @@ pub(super) async fn handle_remote_generate_request(
     })
     .flatten();
 
+    let asked = crate::daemon::state::WorkAsked {
+        request_id,
+        model_id: model_id.clone(),
+        layers: layer_range,
+        of_layers: layer_range.1,
+        part: crate::daemon::state::PartServed::Whole,
+        asked_by: requester.clone(),
+    };
     // Channel from the worker (via ModelProcessPool::generate) → the network
     // forwarding task below. Must be bounded to apply back-pressure if the
     // network can't keep up.
@@ -378,7 +386,7 @@ pub(super) async fn handle_remote_generate_request(
         sender_bytes,
         token_rx,
         gen_fut,
-        layer_range.1.saturating_sub(layer_range.0),
+        asked,
         serve_start,
         // A whole model run here: its requester sends no guesses.
         None,
@@ -408,10 +416,12 @@ async fn stream_reply_to_requester(
     gen_fut: tokio::task::JoinHandle<
         Result<crate::inference::router::InferenceOutput, crate::error::SwarmError>,
     >,
-    served_layers: u32,
+    asked: crate::daemon::state::WorkAsked,
     serve_start: std::time::Instant,
     guess_slot: Option<Arc<crate::daemon::state::requester_guesses::GuessSlot>>,
 ) {
+    // What the owner is shown of it, from here to this function's end (#748).
+    let _shown = shared_state.peer_work_begins(&asked);
     // Register the abort handle so an inbound `SwarmMessage::CancelInference`
     // can stop this decode before it streams more wasted tokens back to the
     // originator. The map entry is removed below once the decode completes
@@ -484,6 +494,10 @@ async fn stream_reply_to_requester(
                 logprob: None,
                 reply_ids: guess_slot.as_ref().and_then(|slot| slot.take_unsent()),
             };
+            retain_state
+                .metrics
+                .work_for_others
+                .wrote(&request_id, token.token_id.saturating_add(1));
             // Remembered BEFORE it is queued, so an ask that races the send
             // still finds it.
             retain_state.retained_replies.push(request_id, &token);
@@ -533,9 +547,23 @@ async fn stream_reply_to_requester(
         Ok(Ok(ref out)) => out.prompt_tokens.saturating_add(out.completion_tokens),
         _ => 1,
     };
+    let moved = {
+        use crate::daemon::state::{Moved, Outcome};
+        let (prompt_tokens, reply_tokens, outcome) = match gen_result {
+            Ok(Ok(ref out)) => (out.prompt_tokens, out.completion_tokens, Outcome::Done),
+            Err(ref e) if e.is_cancelled() => (0, 0, Outcome::Stopped),
+            _ => (0, 0, Outcome::Failed),
+        };
+        Moved::Over {
+            prompt_tokens,
+            reply_tokens,
+            outcome,
+        }
+    };
     shared_state.record_peer_serve(crate::daemon::state::PeerServe {
         kind: crate::daemon::state::ServeKind::WholeRequest,
-        layers: served_layers,
+        job: asked,
+        moved,
         elapsed_ms: serve_start.elapsed().as_millis() as u64,
         // The fast path streams tokens rather than returning activations, so
         // there are no activation bytes to attribute.
@@ -830,6 +858,14 @@ pub(super) async fn handle_delegated_split(
         .retained_replies
         .start(request_id, sender_bytes.clone());
 
+    let asked = crate::daemon::state::WorkAsked {
+        request_id,
+        model_id: model_id.clone(),
+        layers: layer_range,
+        of_layers: layer_range.1,
+        part: crate::daemon::state::PartServed::Leads,
+        asked_by: requester.clone(),
+    };
     let (token_tx, token_rx) = crate::inference::router::StreamingTokenTx::channel(64);
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // A fresh id: this is THIS node's request now, with its own plan, its own
@@ -927,7 +963,7 @@ pub(super) async fn handle_delegated_split(
         sender_bytes,
         token_rx,
         gen_fut,
-        layer_range.1.saturating_sub(layer_range.0),
+        asked,
         serve_start,
         guess_slot.as_ref().map(|open| open.slot().clone()),
     )

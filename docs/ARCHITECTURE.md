@@ -2003,6 +2003,7 @@ validates the trees in `CRITICAL_TREES` at startup and only reports.
 | config | the API key (`"api_key"`, 32-byte hex Bearer token) and the `--shards` range remembered across restarts (`"shard_range"`) — the configuration itself is `config.toml`, not here |
 | model_auto_manage_policies | the owner's auto-manage policy per model id (`api/admin_models/lifecycle.rs`) |
 | encrypted_pipeline_models | the owner's "Start and finish on this computer" choice per model id (`bool`; absent = the default) |
+| work_for_others | the last 50 jobs this node finished for other computers (`"recent"`, `daemon/state/work_for_others.rs`, #748) |
 | metrics | the hourly performance buckets the dashboard charts, kept across restarts (`"perf_hourly"`, `daemon/state/perf_history.rs`) |
 | credits · credit_txns · credit_log · escrow | balance, signed transactions, the append-only log, escrow entries (credits are dormant) |
 | trust_scores · model_trust | per-node trust; per-model download trust |
@@ -3110,6 +3111,10 @@ User guide: `docs/book/src/api/claude-subscription.md` (configuration, setup, re
   dashboard's Performance panel: `recent` (up to 50 traces), `peers`, `served`,
   and `hourly` (one bucket per hour for a week, persisted). Pulled on demand, not
   pushed on the WS stats tick — see § Request Tracing, cardinality rule.
+- `GET     /api/admin/serving` — What this computer does for others (`daemon/state/work_for_others.rs`): `now` (a row
+  a request under way: model, part, layers, state `loading` / `reading` / `writing` / `waiting`, the asker's short id and
+  country, tokens, tok/s over the last 10 s, the model's memory) and `recent` (the last 50 finished, kept across restarts,
+  with `outcome` `done` / `stopped` / `failed`). Pulled by the Dashboard's and the Performance view's panels.
 - `GET     /api/admin/credits` — Credit balance and tier info
 - `GET     /api/admin/shard-storage` — Per-model storage breakdown, disk/VRAM usage
 - `GET     /api/admin/api-key` — Retrieve API key (Bearer auth required; the dashboard's key-less bootstrap needs a trusted source network per `api::dashboard_trust` AND a valid single-use `X-Dashboard-Nonce`)
@@ -3210,8 +3215,8 @@ User guide: `docs/book/src/api/claude-subscription.md` (configuration, setup, re
 - `/` → redirect to `/chat` (it landed on `/admin` until the operator console stopped being the first thing a new person sees)
 
 ### Frontend Architecture
-- **Embedded payload size**: **~1213 KB** (html 144 + css 266 + js 803,
-  measured 2026-10-05) plus English (~90 KB, always loaded as the fallback) and the
+- **Embedded payload size**: **~1364 KB** (html 157 + css 263 + js 943,
+  measured 2026-12-24) plus English (~123 KB, always loaded as the fallback) and the
   active locale when it is another (167 KB for Thai) plus 88 KB of fonts, which the budget does not
   count. Capped by `frontend_payload_stays_within_budget` in
   `tests/repo_consistency.rs` — **a regression budget, not a goal**: it exists
@@ -3245,6 +3250,7 @@ User guide: `docs/book/src/api/claude-subscription.md` (configuration, setup, re
   - `frontend/js/components/compare.js` — multi-model comparison tool; streams `/v1/messages` and re-assembles the SSE into the same non-streaming shape the card renderer and the history entry read
   - `frontend/js/components/responses.js` — `/v1/responses` dashboard panel: retrieve-by-id, status-filtered list, cancel/delete/view per row, 5-second polling refresh while visible
   - `frontend/js/components/pool.js` — device pool management (create, join, members, contribution)
+  - `frontend/js/components/serving.js` — "Working for others" on the Dashboard and the finished jobs in the Performance view (`/api/admin/serving`, #748)
   - `frontend/js/components/swarm-tab.js` — Swarm tab: wishlist + Capacity Plan view (R111)
   - `frontend/js/components/reference-models.js` — the pinned reference models (`src/model/reference.rs`) offered as opt-in downloads, plus the diagnostics export. They are pinned so a speed figure from one machine means the same as one from another, and so a node holding nothing still has something guaranteed to exist to fall back on
   - `frontend/js/components/welcome.js` — the one-time first-run tour of four things to know to get started (the model picker, the Models page, automatic storage, Settings); triggered by Setup completing and re-openable from Settings
@@ -3253,7 +3259,7 @@ User guide: `docs/book/src/api/claude-subscription.md` (configuration, setup, re
 - Cross-component calls: `App.componentName.method()`. Shared state: `App.state.*`. Utilities: `App.utils.*`.
 
 ### Frontend Features
-- **i18n**: 1588 translation keys (1590 entries per locale incl. `_lang` + `_dir`) across 21 languages (en, es, fr, de, pt, it, nl, ru, zh, ja, ko, ar, tr, pl, sv, th, hi, vi, id, uk, cs). Auto-detects browser language. `I18n.t()` + `data-i18n` DOM attributes. Interpolation via `{variable}` placeholders. Fallback chain: current language → English → raw key. "Continue in English" UX for non-English users who prefer English.
+- **i18n**: 1620 translation keys (1622 entries per locale incl. `_lang` + `_dir`) across 21 languages (en, es, fr, de, pt, it, nl, ru, zh, ja, ko, ar, tr, pl, sv, th, hi, vi, id, uk, cs). Auto-detects browser language. `I18n.t()` + `data-i18n` DOM attributes. Interpolation via `{variable}` placeholders. Fallback chain: current language → English → raw key. "Continue in English" UX for non-English users who prefer English.
 - **Theme**: Light / Dark / System toggle. `[data-theme="light"]` CSS overrides. Persisted in localStorage.
 - **Swarm background**: animated canvas flocking network behind the dashboard (`frontend/js/neural-bg.js`). Up to 90 boids (scaled by viewport area) with connecting links, feeler tendrils, gentle drift and mouse repulsion/glow. State-reactive colouring: blue (idle) → cyan (active inference) → red-orange (unhealthy/disconnected); peer count boosts vibrancy and active requests trigger firing pulses.
   **It is the one thing on the page with an ongoing power cost, so it is bounded at four levels.** It advances at 30 Hz rather than the browser's 60 while the pointer is in play; drops to 10 Hz once the pointer has been still for 4 s, which is the ordinary state of a dashboard left open; drops to 8 Hz whenever `state.active > 0` (this page is usually open on the machine running the node, so the decoration yields to the real work — the slowest applicable rate wins); and stops entirely when the tab is hidden. Users can switch it off in Settings (`App.SWARM_ANIM_KEY`), and it defaults to OFF where the device reports `prefers-reduced-motion: reduce` — a canvas loop is invisible to the CSS media query that honours that everywhere else on the page. Turning it off cancels the frame loop rather than hiding the canvas, since a hidden animation costs what a visible one does.

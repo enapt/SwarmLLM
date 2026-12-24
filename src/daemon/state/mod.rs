@@ -60,6 +60,7 @@ pub(crate) mod split_rounds;
 pub(crate) mod stated_room;
 pub(crate) mod swarm_use;
 mod tp_allreduce;
+pub(crate) mod work_for_others;
 
 pub use activity::{ActivityEvent, DashboardSignal, LoadedModelInfo};
 pub use canonical::{PeerManifest, ORIGIN_REFUSED_PERMANENT_SECS, ORIGIN_REFUSED_TRANSIENT_SECS};
@@ -85,6 +86,9 @@ pub use relay::{
 };
 pub use served_lengths::ServedLengths;
 pub use tp_allreduce::TpAllReduceCollector;
+pub use work_for_others::{
+    JobNow, JobState, Moved, Outcome, PartServed, PastJob, PeerWork, WorkAsked,
+};
 
 // ---- Main SharedState ----
 
@@ -1686,6 +1690,7 @@ impl SharedState {
                 tokens_served: AtomicU64::new(0),
                 lifetime_served: lifetime::LifetimeLedger::load(&db),
                 peer_exchange: peer_exchange::PeerExchange::load(&db),
+                work_for_others: work_for_others::WorkForOthers::load(&db),
                 channel_metrics: ChannelMetricsSet::new(),
                 last_dispatch_at_ms: std::sync::atomic::AtomicI64::new(0),
                 last_dispatch_kind: parking_lot::Mutex::new("none"),

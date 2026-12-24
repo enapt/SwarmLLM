@@ -783,6 +783,7 @@ impl Daemon {
         // have carried (#226). Every task that serves has stopped by now.
         shared_state.persist_served_lifetime();
         shared_state.persist_peer_exchange();
+        shared_state.persist_work_for_others(true);
         shared_state.persist_measured_here();
 
         // redb writes are durable on commit — no flush needed

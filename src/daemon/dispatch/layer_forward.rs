@@ -411,6 +411,29 @@ pub(super) async fn handle_layer_forward(
     // RAII, so the count survives the several early returns below (worker
     // failure, and the TP branch's encoding failures).
     let _serving_guard = crate::daemon::state::ServingGuard::new(&shared_state, model_id.clone());
+    // What the owner is shown of it, from here to this handler's end (#748).
+    let asked = crate::daemon::state::WorkAsked {
+        request_id,
+        model_id: model_id.clone(),
+        layers: forward.layer_range,
+        of_layers: manifest.num_layers,
+        part: crate::daemon::state::PartServed::Layers,
+        asked_by: requester_of(requester_node_id, &sender_peer_bytes),
+    };
+    // From position 0 it reads: a prompt, or a prompt and the reply so far,
+    // where this computer takes over for one that failed mid-reply.
+    let moved = if sequence_num == 0 || index_pos == 0 || forward.prompt_span.is_some() {
+        crate::daemon::state::Moved::Prompt {
+            until: index_pos.saturating_add(estimated_tokens),
+        }
+    } else {
+        // A tree of guesses that flows begins where the settled words end; its
+        // later rows, dead branches among them, stand past it.
+        crate::daemon::state::Moved::Reply {
+            at: forward.draft_tree_from.unwrap_or(index_pos),
+        }
+    };
+    let _shown = shared_state.peer_work_begins(&asked);
     // A request's first forward finds the header the parts here are read by,
     // before a worker that needs it loads (#589): a node that holds no part 0
     // and cannot reach HuggingFace asks a computer holding part 0, the header
@@ -478,6 +501,10 @@ pub(super) async fn handle_layer_forward(
             return;
         }
         Err(e) => {
+            shared_state
+                .metrics
+                .work_for_others
+                .step_failed(&request_id);
             send_error_result(
                 &network_tx,
                 &reply_to(),
@@ -524,7 +551,8 @@ pub(super) async fn handle_layer_forward(
     // asking "is my node contributing" wants to know.
     shared_state.record_peer_serve(crate::daemon::state::PeerServe {
         kind: crate::daemon::state::ServeKind::Segment,
-        layers: layer_end.saturating_sub(layer_start) as u32,
+        job: asked,
+        moved,
         elapsed_ms: forward_elapsed.as_millis() as u64,
         activation_bytes: result.activations.len() as u64,
         tokens: estimated_tokens,

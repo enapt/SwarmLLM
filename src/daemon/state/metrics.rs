@@ -173,6 +173,12 @@ pub struct MetricsProviders {
     /// `note_peer_completed_request` (ran for us); saved by
     /// `persist_peer_exchange` — `daemon::state::peer_exchange`. Display only.
     pub peer_exchange: super::peer_exchange::PeerExchange,
+    /// What this computer does for others now and did lately, a row a request:
+    /// model, part, asker, progress, speed (#748). Written by
+    /// `SharedState::peer_work_begins` and `record_peer_serve`, read through
+    /// `SharedState::work_for_others`, saved by `persist_work_for_others`.
+    /// Display only: nothing plans or pays by it.
+    pub work_for_others: super::work_for_others::WorkForOthers,
     pub channel_metrics: ChannelMetricsSet,
     /// Message-dispatcher liveness: when it last took a message off
     /// `network_out`, in epoch millis, and which variant that was.

@@ -1263,6 +1263,18 @@
             </div>
           </div>
 
+          <!-- What this computer is doing for other people right now (#748).
+               Filled by serving.js from /api/admin/serving while it is on screen. -->
+          <div class="panel serving-panel mb-2" id="serving-panel">
+            <div class="panel-header">
+              <h2 data-i18n="serving.title" data-i18n-title="serving.title_tip" title="What this computer is doing for other people right now. Their questions and answers are never shown.">Working for others</h2>
+              <button class="btn btn-ghost btn-sm" id="serving-more" data-i18n="serving.see_recent">Recent work</button>
+            </div>
+            <div class="serving-list" id="serving-now">
+              <div class="text-muted text-sm" data-i18n="perf.loading">Loading…</div>
+            </div>
+          </div>
+
           <!-- Provider health bar — integrated compact strip -->
           <div class="provider-health-bar hidden" id="provider-health-bar">
             <div class="ph-item hidden" id="ph-claude-code">
@@ -2297,6 +2309,7 @@
   <script src="/static/js/components/responses.js"></script>
   <script src="/static/js/components/pool.js"></script>
   <script src="/static/js/components/auto-manage-status.js"></script>
+  <script src="/static/js/components/serving.js"></script>
   <script src="/static/js/components/swarm-tab.js"></script>
   <script src="/static/js/components/reference-models.js"></script>
   <!-- Init (must be last — wires everything together) -->

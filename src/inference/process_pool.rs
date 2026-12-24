@@ -1697,6 +1697,10 @@ struct WorkerHandle {
     /// Set BEFORE the work is sent, so a load under way is always waited for.
     /// An `Arc`: the reader actor writes it too.
     asked_to_load: Arc<AtomicBool>,
+    /// Has this worker reported a finished load (`WorkerMsg::ModelLoadTimed`,
+    /// by the reader)? Until then the request it was spawned for is loading,
+    /// not reading ([`ModelProcessPool::live_worker_has_loaded`]).
+    has_loaded: Arc<AtomicBool>,
     /// Requests whose conversation cache this worker holds BETWEEN forwards,
     /// and when each last sent one.
     ///
@@ -2266,6 +2270,8 @@ struct SideBand {
     card_free_asked: CardFreeAsked,
     /// This worker's `WorkerHandle::asked_to_load`, set on a reported load.
     asked_to_load: Arc<AtomicBool>,
+    /// This worker's `WorkerHandle::has_loaded`, set on a reported load.
+    has_loaded: Arc<AtomicBool>,
     /// The daemon's stop signal ([`ModelProcessPool::watch_daemon_stop`]):
     /// whether a worker's death is news or the node stopping.
     daemon_stopping: Option<tokio::sync::watch::Receiver<bool>>,
@@ -2318,6 +2324,7 @@ async fn reader_actor(
         card_beside,
         card_free_asked,
         asked_to_load,
+        has_loaded,
         daemon_stopping,
     } = side;
     let mut skipped: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -2402,6 +2409,7 @@ async fn reader_actor(
                 // fact that it holds weights, whatever path asked for them.
                 if let WorkerMsg::ModelLoadTimed { bytes, ms } = msg {
                     asked_to_load.store(true, Ordering::Release);
+                    has_loaded.store(true, Ordering::Release);
                     load_rate.observe(bytes, ms);
                     tracing::debug!(
                         model = %model_id,
@@ -13689,6 +13697,15 @@ impl ModelProcessPool {
             .map(|h| h.spawned_at)
     }
 
+    /// Has `model_id`'s live worker finished reading the model from disk? What
+    /// tells a request that waits for the load from one whose prompt is read
+    /// (`state::work_for_others`, #748).
+    pub(crate) fn live_worker_has_loaded(&self, model_id: &ModelId) -> bool {
+        self.workers.get(model_id).is_some_and(|h| {
+            !h.dead.load(Ordering::Acquire) && h.has_loaded.load(Ordering::Acquire)
+        })
+    }
+
     /// Whether a block drafter sits beside the range `model_id`'s live worker
     /// holds from layer 0, as the worker last reported it
     /// (`WorkerMsg::CardBeside`): `Unknown` with no live worker, or none that
@@ -15757,6 +15774,7 @@ impl ModelProcessPool {
         let card_beside = Arc::new(CardBeside::default());
         let card_free_asked: CardFreeAsked = Arc::default();
         let asked_to_load = Arc::new(AtomicBool::new(false));
+        let has_loaded = Arc::new(AtomicBool::new(false));
         let reader_handle = tokio::spawn(reader_actor(
             read_half,
             responses.clone(),
@@ -15772,6 +15790,7 @@ impl ModelProcessPool {
                 card_beside: card_beside.clone(),
                 card_free_asked: card_free_asked.clone(),
                 asked_to_load: asked_to_load.clone(),
+                has_loaded: has_loaded.clone(),
                 daemon_stopping: self.daemon_stopping.get().cloned(),
             },
         ));
@@ -15793,6 +15812,7 @@ impl ModelProcessPool {
             promotion_missed: false,
             recent_users: std::sync::Mutex::new(Vec::new()),
             asked_to_load,
+            has_loaded,
             kv_holders: std::sync::Mutex::new(std::collections::HashMap::new()),
             released: std::sync::Mutex::new(std::collections::HashMap::new()),
             awaiting_first_step: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -25239,6 +25259,7 @@ mod tests {
         let (read_half, _write_half) = split_ipc(daemon_end);
         let p = ModelProcessPool::new(std::path::PathBuf::from("/tmp/swarmllm-asked-to-load"));
         let asked_to_load = Arc::new(AtomicBool::new(false));
+        let has_loaded = Arc::new(AtomicBool::new(false));
         let reader = tokio::spawn(reader_actor(
             read_half,
             Arc::new(DashMap::new()),
@@ -25254,6 +25275,7 @@ mod tests {
                 card_beside: Arc::new(CardBeside::default()),
                 card_free_asked: Arc::default(),
                 asked_to_load: asked_to_load.clone(),
+                has_loaded: has_loaded.clone(),
                 daemon_stopping: None,
             },
         ));
@@ -25268,10 +25290,11 @@ mod tests {
         .await
         .expect("send");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !asked_to_load.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+        while !has_loaded.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         assert!(asked_to_load.load(Ordering::Acquire));
+        assert!(has_loaded.load(Ordering::Acquire), "and its load as over");
         reader.abort();
         let _ = std::fs::remove_file(&name);
     }
@@ -25342,6 +25365,7 @@ mod tests {
             promotion_missed: false,
             recent_users: std::sync::Mutex::new(Vec::new()),
             asked_to_load: Arc::new(AtomicBool::new(false)),
+            has_loaded: Arc::new(AtomicBool::new(false)),
             kv_holders: std::sync::Mutex::new(std::collections::HashMap::new()),
             released: std::sync::Mutex::new(std::collections::HashMap::new()),
             awaiting_first_step: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -27187,6 +27211,7 @@ mod tests {
                 card_beside: card_beside.clone(),
                 card_free_asked: Arc::default(),
                 asked_to_load: Arc::new(AtomicBool::new(false)),
+                has_loaded: Arc::new(AtomicBool::new(false)),
                 daemon_stopping: None,
             },
         ));
@@ -27314,6 +27339,7 @@ mod tests {
                 card_beside: card_beside.clone(),
                 card_free_asked: card_free_asked.clone(),
                 asked_to_load: Arc::new(AtomicBool::new(false)),
+                has_loaded: Arc::new(AtomicBool::new(false)),
                 daemon_stopping: None,
             },
         ));

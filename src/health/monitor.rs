@@ -1173,6 +1173,8 @@ impl HealthMonitor {
                     // …and what each computer and this one did for each
                     // other (the peer list's give and take), the same way.
                     self.shared_state.persist_peer_exchange();
+                    // …and what it did for others lately (#748).
+                    self.shared_state.persist_work_for_others(false);
                     // …and what it measured to price its routes (its load
                     // rate, reply lengths, split rounds), so a restart does not
                     // price its first requests at the priors.

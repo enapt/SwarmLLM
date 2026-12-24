@@ -3945,6 +3945,10 @@ async fn end_request_here(
         return;
     }
     shared_state.request_owners.forget(&request_id);
+    shared_state
+        .metrics
+        .work_for_others
+        .ended_by_its_asker(&request_id);
     let mut aborted_something = false;
     if let Some((_, (abort, _))) = shared_state.inbound_generate_aborts.remove(&request_id) {
         tracing::info!(

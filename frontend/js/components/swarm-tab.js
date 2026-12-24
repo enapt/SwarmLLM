@@ -1029,6 +1029,26 @@
   function _renderPerformance(data) {
     var el = document.getElementById('perf-content');
     if (!el) return;
+    el.innerHTML = _performanceHtml(data);
+    // Its list of finished work comes from the Dashboard panel's own source.
+    App.serving.refresh();
+  }
+
+  // Which model each computer last helped with, and when, from the answers this
+  // computer still remembers: { short id: { model, at } }.
+  function _lastHelp(recent) {
+    var last = {};
+    recent.forEach(function (t) {
+      (t.segments || []).forEach(function (s) {
+        var id = (s.node_id || '').slice(0, 8);
+        if (s.is_local || !id || (last[id] && last[id].at >= t.finished_at_ms)) return;
+        last[id] = { model: t.model, at: t.finished_at_ms };
+      });
+    });
+    return last;
+  }
+
+  function _performanceHtml(data) {
     var html = '';
 
     // What this node has contributed. Distinct from everything below, which is
@@ -1074,6 +1094,12 @@
         cards.push(['purple', '&#9889;', U.formatDecimal(served.tokens_per_sec, 1), I18n.t('compare.tok_per_sec')]);
       }
       cards.push(['orange', '&#9203;', U.formatDecimal((served.compute_secs || 0) / 60, 1), I18n.t('perf.served_minutes_label')]);
+      // These restart with the daemon, about daily; the line below them does not.
+      if (served.since) {
+        html += '<div class="text-muted text-sm mb-1">' + U.escapeHtml(I18n.t('perf.served_since', {
+          date: new Date(served.since).toLocaleString(U.uiLocale(), { dateStyle: 'medium', timeStyle: 'short' }),
+        })) + '</div>';
+      }
       html += '<div class="stat-strip mb-2">' + cards.map(function (c) {
         return '<div class="stat-card">'
           + '<div class="stat-icon ' + c[0] + '">' + c[1] + '</div>'
@@ -1082,7 +1108,8 @@
           + '<div class="stat-label">' + U.escapeHtml(c[3]) + '</div>'
           + '</div></div>';
       }).join('') + '</div>';
-      html += '<div class="text-muted text-sm mb-1">' + I18n.t('perf.served_gloss') + '</div>';
+      html += '<div class="text-muted text-sm mb-1">' + I18n.t('perf.served_gloss') + ' '
+        + I18n.t('perf.served_speed_note') + '</div>';
       html += '<div class="text-muted text-sm mb-3">' + I18n.t('perf.served_detail', {
         segments: served.segments,
         layers: served.layers,
@@ -1092,15 +1119,21 @@
     if (lifeLine) {
       html += '<div class="text-muted text-sm mb-3">' + U.escapeHtml(lifeLine) + '</div>';
     }
+    // The jobs behind those totals (serving.js fills it, and keeps it current).
+    html += '<h3 class="text-sm mb-1">' + I18n.t('serving.recent_title') + '</h3>'
+      + '<div class="serving-list serving-recent mb-3" id="serving-recent"></div>';
 
     // Peers, slowest first — the reason to open this panel is to find the drag.
     html += '<h3 class="text-sm mb-1">' + I18n.t('perf.peers_title') + '</h3>';
     var peers = data.peers || [];
+    var lastHelp = _lastHelp(data.recent || []);
     if (!peers.length) {
       html += '<div class="text-muted text-sm mb-3">' + I18n.t('perf.peers_none') + '</div>';
     } else {
       html += '<div class="table-wrap mb-3"><table class="table table-sm"><thead><tr>'
         + '<th>' + I18n.t('perf.th_peer') + '</th>'
+        + '<th>' + I18n.t('perf.th_last_model') + '</th>'
+        + '<th>' + I18n.t('perf.th_last_used') + '</th>'
         + '<th>' + I18n.t('perf.th_rtt') + '</th>'
         + '<th>' + I18n.t('perf.th_per_layer') + '</th>'
         + '<th>' + I18n.t('perf.th_latency') + '</th>'
@@ -1110,7 +1143,11 @@
       peers.forEach(function (p) {
         // 8 characters, as the activity feed and peer list already show. This
         // table was the only surface printing 16 and it read as a machine dump.
-        html += '<tr><td><code>' + U.escapeHtml((p.node_id || '').slice(0, 8)) + '</code></td>'
+        var id = (p.node_id || '').slice(0, 8);
+        var help = lastHelp[id];
+        html += '<tr><td><code>' + U.escapeHtml(id) + '</code></td>'
+          + '<td>' + (help ? U.escapeHtml(U.formatModelDisplayName(help.model)) : '—') + '</td>'
+          + '<td>' + (help ? U.escapeHtml(U.timeAgo(help.at)) : '—') + '</td>'
           + '<td>' + (p.rtt_ms != null ? _fmtMs(p.rtt_ms) : '—') + '</td>'
           + '<td>' + (p.ms_per_layer != null ? U.formatDecimal(p.ms_per_layer, 1) : '—') + '</td>'
           + '<td>' + (p.ewma_ms != null ? _fmtMs(p.ewma_ms) : '—') + '</td>'
@@ -1124,15 +1161,14 @@
     html += '<h3 class="text-sm mb-1">' + I18n.t('perf.recent_title') + '</h3>';
     var recent = data.recent || [];
     if (!recent.length) {
-      html += '<div class="text-muted text-sm">' + I18n.t('perf.recent_none') + '</div>';
-      el.innerHTML = html;
-      return;
+      return html + '<div class="text-muted text-sm">' + I18n.t('perf.recent_none') + '</div>';
     }
     html += '<table class="table table-sm"><tbody>';
     recent.forEach(function (t) {
       var rate = t.tok_per_sec ? U.formatDecimal(t.tok_per_sec, 1) + ' ' + I18n.t('compare.tok_per_sec') : '';
       html += '<tr><td>' + _routeBadge(t.route) + '</td>'
         + '<td><span class="text-sm">' + U.escapeHtml(U.formatModelDisplayName(t.model || '')) + '</span></td>'
+        + '<td class="text-sm text-muted">' + U.escapeHtml(U.timeAgo(t.finished_at_ms)) + '</td>'
         + '<td class="text-sm">' + _fmtMs(t.total_ms) + '</td>'
         + '<td class="text-sm text-muted">' + (t.ttft_ms != null ? I18n.t('perf.ttft_label', { value: _fmtMs(t.ttft_ms) }) : '') + '</td>'
         + '<td class="text-sm text-muted">' + rate + '</td>'
@@ -1146,7 +1182,7 @@
       // Per-segment breakdown only where the work actually left this machine.
       if ((t.segments || []).some(function (s) { return !s.is_local; })) {
         t.segments.forEach(function (s) {
-          html += '<tr class="text-muted text-sm"><td></td><td colspan="5">'
+          html += '<tr class="text-muted text-sm"><td></td><td colspan="6">'
             + '#' + (s.index + 1) + ' · '
             + (s.is_local ? I18n.t('perf.seg_local') : '<code>' + U.escapeHtml((s.node_id || '').slice(0, 8)) + '</code>')
             + ' · L' + s.layer_start + '–' + s.layer_end
@@ -1156,8 +1192,7 @@
         });
       }
     });
-    html += '</tbody></table>';
-    el.innerHTML = html;
+    return html + '</tbody></table>';
   }
 
   // A refusal (a 401, a node starting up) is "could not load", never an error
@@ -1197,6 +1232,13 @@
     /** Called when the user switches to the Models tab. */
     onShow: function () {
       _refreshFromRest();
+    },
+
+    /** Switch directly to the Performance subtab (the Dashboard's "Recent
+     *  work" button). */
+    openPerformance: function () {
+      App.ui.switchTab('swarm');
+      _switchSubtab('performance');
     },
 
     /** Switch directly to the Search subtab, focus the search box, and

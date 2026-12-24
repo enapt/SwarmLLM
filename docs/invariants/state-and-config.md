@@ -302,6 +302,42 @@ peer list ranking by a self-minted number with nothing to catch it. Comments
 are excluded, because one of them documents precisely why nothing renders the
 figure. Design and exit criteria in `docs/CREDITS_DESIGN.md`.
 
+## Work done for others is shown to the owner (2026-12-24)
+
+**What it replaced.** An operator on v0.3.358 saw memory in use and "Served forwards" rising and could not tell
+what their computer was doing: which model, which part of it, for whom, how fast, since when, or whether it was
+stuck (field report 2026-12-23, FUTURE_WORK #748). The counters said how MUCH and never WHAT, and restarted with
+every update.
+
+**One entry a request** in `state.metrics.work_for_others` (`daemon/state/work_for_others.rs`), written at the two
+places every serving path already passes: `peer_work_begins` (an RAII value: however the path ends, the work is no
+longer running) and `record_peer_serve`, whose `PeerServe` takes the job (`WorkAsked`) and how far it got (`Moved`) as
+REQUIRED fields. A path that is counted is a path that shows. A picture read for another computer, which no serving
+counter counts, shows through `a_picture_is_read_for_a_peer`.
+
+**The figures.**
+- A split's reply is measured in POSITIONS, never in steps or in the tokens a step carried: a round of guesses begins
+  where the settled words end (`draft_tree_from` for a tree that flows, whose later rows stand past it, dead branches
+  included), and guesses streamed ahead of their check are asked again from the refused one. So the count follows the
+  LATEST step, down as well as up; the most ever seen counted refused guesses as words. The first reply step's position is
+  also the prompt's exact length; a first segment's own count of prompt text is an estimate. A pass from position 0 reads,
+  whatever its sequence number: a computer taking over mid-reply is sent the prompt and the reply so far.
+- Speed is what came after the first reading over the time that took: idle time is never in it (vLLM's per-interval
+  figure reads as a slow machine), and neither is the prompt.
+- "Loading" ends with the worker's own word (`WorkerMsg::ModelLoadTimed` → `live_worker_has_loaded`), sent the moment the
+  load returns (`model_worker::tell_of_loads`) and not after the reply it was for. Read off the worker's age, a reply led
+  here said "loading" for 43 s where the load took 4.4 and the prompt the rest (two processor nodes, 2026-12-24).
+- A quiet job WAITS after 2 s, is shown as over after 60 s and forgotten after 10 minutes; one that resumes within
+  that is the same entry. The asker's own end message (`dispatch::end_request_here`, after its owner checks) ends it at
+  once. It reads the same for a finished split and one cut short, so a split's part is never called "stopped".
+
+**Bounded and kept.** Peers choose request ids: 128 live jobs, and the quietest goes first, never one at work. 50
+finished ones, saved on the monitor tick and at shutdown only when changed (the `lifetime.rs` pattern).
+
+**What a change must keep**: display only. Never a prompt, a reply or an address: the asker is the first 8 characters
+of its node id and its country. `asked_by` of a chained part is what the chain says, so nothing may decide by it.
+Pulled by the two panels while they are on screen, never on the stats tick. Tests: `state::work_for_others::tests`.
+
 ## A computer's give and take is counted first-hand (2026-11-04)
 
 The peer list shows, per computer, how many whole requests this node ran for it
@@ -1169,6 +1205,7 @@ The 4 sub-structs and the `cfg()` / `classify` accessors are in `architecture.md
 - `state.metrics.gossip` also yields per-topic MESSAGE counts (`GossipTopicTotals`: `published`, `sent`, `recv`, `recv_unfiltered`) beside the bytes; `state.metrics.gossip_by_kind` (`GossipKindMeter`) splits a topic by message variant. ⚠ `sent` counts attempts, so never assert `sum(parts) <= whole`. Gotcha #674. `state.metrics.direct_by_kind` (`DirectKindMeter`, written only by `SwarmCodec`) counts every request-response frame by kind both ways — a breakdown of ALL direct traffic, so never subtract it from `other_*` (#91). `state.metrics.by_protocol` (`ProtocolTrafficMeter`, written only by `network::protocol_traffic`'s muxer wrapper) splits the WHOLE total by negotiated protocol and must add up to `bandwidth`'s totals; every transport the swarm build adds is wrapped (guard `every_transport_the_node_builds_is_metered_by_protocol`). `state.metrics.kad_inbound` (`KadInboundMeter`, written only by the network loop's `kad::Event::InboundRequest` arm) counts the Kademlia requests peers sent, by kind.
 - `state.metrics.lifetime_served` — serving totals since the node FIRST started (#226): the redb record as this run found it; read ONLY `SharedState::served_lifetime`, written ONLY `persist_served_lifetime` (monitor tick + shutdown), as one absolute figure. Not a balance — credits are dormant.
 - `state.metrics.peer_exchange` — `PeerExchange`: per computer, the whole requests this node ran for it and it saw through for this node, first-hand, capped at `MAX_TABS` (least recent goes), kept in tree `peer_exchange` (`persist_peer_exchange`, monitor tick + shutdown, only when changed). Written ONLY by `SharedState::note_request_served_for_a_peer` (its REQUIRED `asked_by`: the AUTHENTICATED sender, `None` for a chained forward naming another coordinator — `layer_forward::asked_by_itself`) and `note_peer_completed_request`, each counting a REQUEST ID once per computer (`first_count_of`: a whole hand-off reports completion twice). Read by `serialize_peer_to_json` for display ONLY — nothing may serve or refuse by it. → `docs/invariants/state-and-config.md` § "A computer's give and take is counted first-hand"
+- `state.metrics.work_for_others` — `WorkForOthers`: live and recent jobs done for peers, tree `work_for_others` (`persist_work_for_others`). → § "Work done for others is shown to the owner"
 - `state.metrics.bandwidth` — `Arc<BandwidthMeter>`; `totals()` answers `None`, never `0`; `refresh()` only from the health-monitor tick, everything else reads `current()`.
 - `state.metrics.gossip` — `Arc<GossipMeter>`; per-topic GossipSub bytes, answers `None` never `0`, warns about nothing. ⚠ `libp2p-gossipsub` is a DIRECT dep only for its `metrics` feature; guard `the_gossip_counters_come_from_the_same_crate_libp2p_uses`.
 - `state.metrics.inference` — `Arc<InferenceTraffic>`; inference bytes counted in the CODEC (`network/protocol/mod.rs`) and nowhere else — never at the send sites.

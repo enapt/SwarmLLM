@@ -3555,6 +3555,15 @@ textarea:focus:not(:focus-visible) {
 .badge-warning,
 .badge-amber { background: var(--orange-dim); color: var(--orange-text); border: 1px solid rgba(245, 158, 11, 0.3); }
 
+/* Work done for other computers: a line for what it is, a line for how it goes. */
+.serving-panel { padding: 12px 16px; }
+.serving-panel .panel-header { margin-bottom: 6px; }
+.serving-recent { max-height: 420px; overflow-y: auto; }
+.serving-job { padding: 6px 0; border-bottom: 1px solid var(--border); font-size: var(--fs-md); }
+.serving-job:last-child { border-bottom: none; }
+.serving-job .badge { margin-inline-end: 6px; }
+.serving-job-how { color: var(--text-muted); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; margin-top: 2px; }
+
 /* Tables.
    `.table` / `.table-sm` were used by the performance panel and defined
    nowhere, so its peer table rendered as raw browser default: no cell

@@ -73,15 +73,22 @@ pub(super) async fn handle_vision_encode_request(
             let turn = shared_state.pictures.a_turn_for_another_computer();
             match tokio::time::timeout(TURN_WAIT, turn).await {
                 Ok(_turn) => {
+                    let shown = shared_state.a_picture_is_read_for_a_peer(
+                        req.request_id,
+                        &req.model_id,
+                        asker.clone(),
+                    );
                     let reports = shared_state
                         .peer_advertises_feature(asker, crate::types::features::PROMPT_PROGRESS)
                         .then(|| ReportsToTheAsker::new(&network_tx, &req));
-                    read_the_picture(&shared_state, &req, &|done, total| {
+                    let read = read_the_picture(&shared_state, &req, &|done, total| {
                         if let Some(reports) = &reports {
                             reports.layers_read(done, total, std::time::Instant::now());
                         }
                         true
-                    })
+                    });
+                    shown.is_over(read.is_some());
+                    read
                 }
                 Err(_) => {
                     tracing::info!(request_id = %req.request_id,
@@ -289,6 +296,38 @@ mod tests {
         let _turn = state.pictures.a_turn_for_another_computer().await;
         handle_vision_encode_request(state.clone(), tx, &asker, req).await;
         assert!(said_busy(), "another picture was being read");
+    }
+
+    /// The owner sees a picture this computer tried to read for another: here
+    /// the file is no picture reader, so it did not finish (#748).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_picture_read_for_another_computer_shows() {
+        let state = crate::daemon::state::pictures::tests::test_state();
+        let req = crate::types::VisionEncodeRequest {
+            request_id: uuid::Uuid::from_u128(11),
+            model_id: crate::types::ModelId("llava-tiny-q4-k-m".into()),
+            image_data: b"not a picture".to_vec(),
+            takes_binary_rows: true,
+            sender_peer_bytes: Some(vec![1, 2, 3]),
+        };
+        let (tx, _rx) = mpsc::channel(8);
+        let asker = crate::types::NodeId([5; 32]);
+        handle_vision_encode_request(state.clone(), tx.clone(), &asker, req.clone()).await;
+        assert!(
+            state.work_for_others().1.is_empty(),
+            "turned away, not read"
+        );
+
+        let dir = state.model_dir(&req.model_id.0);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(crate::model::shard::MMPROJ_FILENAME), b"x").unwrap();
+        handle_vision_encode_request(state.clone(), tx, &asker, req).await;
+        let (now, over) = state.work_for_others();
+        assert!(now.is_empty());
+        assert_eq!(over.len(), 1);
+        assert_eq!(over[0].part, crate::daemon::state::PartServed::Picture);
+        assert_eq!(over[0].outcome, Some(crate::daemon::state::Outcome::Failed));
+        assert_eq!(over[0].computer.as_deref(), Some("05050505"));
     }
 
     /// **A computer that reads no pictures says so before it decodes one**: the
