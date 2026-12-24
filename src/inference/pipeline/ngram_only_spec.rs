@@ -675,6 +675,7 @@ impl PipelineExecutor {
         // A block drafter's ask ends with the loop, however it ends: a forward
         // after it (a failover's, a re-plan's) asks nothing and may chain.
         self.block_rows = None;
+        self.far_guesses = None;
         out
     }
 
@@ -697,9 +698,11 @@ impl PipelineExecutor {
         // A DFlash drafter beside this node's first segment, fed the rows of
         // the layers it reads by every segment running them (#428 stage 3).
         let block_plan = super::block_draft::SplitBlockDrafter::for_plan(self);
+        // The segment that ends the split guesses the next round (#745).
+        let far_plan = super::far_source::FarSource::for_plan(self);
         if !eligible(
             self,
-            guess_slot.is_some() || far_run.is_some() || block_plan.is_some(),
+            guess_slot.is_some() || far_run.is_some() || block_plan.is_some() || far_plan.is_some(),
         ) {
             tracing::debug!(
                 request_id = %self.request.id,
@@ -774,6 +777,12 @@ impl PipelineExecutor {
         });
         let block_planned = block.as_ref().is_some_and(|b| b.block.is_some());
         let head_planned = block.as_ref().is_some_and(|b| b.head.is_some());
+        // Rounds whose check carried copies beside the far end's guesses.
+        let mut far_joined = 0u32;
+        let mut far = far_plan.map(|(source, ask)| {
+            self.far_guesses = Some(ask);
+            source
+        });
         let (mut block_rounds, mut block_guessed, mut block_kept) = (0u32, 0u32, 0u32);
         let (mut head_rounds, mut head_guessed, mut head_kept) = (0u32, 0u32, 0u32);
         // Head rounds whose every guess was kept: the rounds the head's
@@ -829,7 +838,9 @@ impl PipelineExecutor {
         // check only with its probability, a draw on the same noise wherever
         // the two agree.
         let noise = noise.or_else(|| {
-            ((far_run.is_some() || block.as_ref().is_some_and(|b| b.head.is_some()))
+            ((far_run.is_some()
+                || far.is_some()
+                || block.as_ref().is_some_and(|b| b.head.is_some()))
                 && split_coupling_wanted())
             .then(|| {
                 crate::inference::sampling::noise_shared_with_the_guessers(
@@ -947,6 +958,13 @@ impl PipelineExecutor {
                 super::tree_check_possible(&self.shared_state, &self.assignment.segments, needs)
             })
             .map(|_| super::dsd_tree::TreeRounds::new());
+        // The far end's guesses go as a tree wherever the layers read one.
+        if far
+            .as_ref()
+            .is_some_and(super::far_source::FarSource::in_trees)
+        {
+            trees.get_or_insert_with(super::dsd_tree::TreeRounds::new);
+        }
         let trees_planned = trees.is_some();
         // Copied runs weighed against the guessers beside the first segment,
         // and judged by the reply on the rounds they are set aside
@@ -978,6 +996,18 @@ impl PipelineExecutor {
             let rereading = trees.as_ref().is_some_and(|t| !t.reread.is_empty());
 
             copied.judge(&generated);
+            // What the last answer brought from the far end, for this round. A
+            // last segment that shows it makes none is asked no more.
+            if let (Some(f), Some(ask)) = (far.as_mut(), self.far_guesses.as_ref()) {
+                if !f.take_in(ask, current_pos, vocab) {
+                    self.far_guesses = None;
+                }
+            }
+            let far_grown = far.as_mut().and_then(|f| f.guesses());
+            // Where the layers read a tree, copies go in ONE check with the far
+            // end's guesses: a branch rated by how often such copies held, each
+            // row then kept or cut by what it costs (`TreeRounds::check`).
+            let joins = far_grown.is_some() && trees.is_some();
             // ── The requester's guesses, then the n-gram cascade ──
             let take = guess_gamma.min(remaining);
             let mut guessed = guess_slot
@@ -1038,6 +1068,7 @@ impl PipelineExecutor {
             // by the reply.
             let looked_up = if guessed.is_empty()
                 && !looked_up.is_empty()
+                && !joins
                 && super::block_draft::copies_weighed()
             {
                 let (alpha, run) = (copied.alpha(looked_up_from), looked_up.len() as u32);
@@ -1172,6 +1203,44 @@ impl PipelineExecutor {
                 _ => drafts,
             };
 
+            // The far end's guesses, where nothing else is checked, or with the
+            // copies in one tree. A tree is cut to the rows worth it by the
+            // check below, a chain here.
+            let mut far_chain = None;
+            let mut from_far = false;
+            let copied_branch = (joins && from_copies).then(|| drafts.clone());
+            let drafts = match far_grown {
+                Some(grown) if joins && (drafts.is_empty() || copied_branch.is_some()) => {
+                    from_far = true;
+                    let grown = match &copied_branch {
+                        Some(run) => crate::inference::draft_tree::GrownTree::chain_kept_at(
+                            run,
+                            copied.alpha(looked_up_from),
+                        )
+                        .joined(&grown, super::far_source::MOST_JOINED)
+                        .unwrap_or(grown),
+                        None => grown,
+                    };
+                    let tokens = grown.tokens.clone();
+                    block_tree = Some(grown);
+                    tokens
+                }
+                Some(grown) if drafts.is_empty() => {
+                    let f = far.as_ref().expect("its guesses were just taken");
+                    let check = f.chain_worth_sending(
+                        last_token,
+                        &grown.trunk(),
+                        check_cost.fit(),
+                        remaining as usize,
+                    )?;
+                    let sent = check.guesses.clone();
+                    from_far = !sent.is_empty();
+                    far_chain = Some(check);
+                    sent
+                }
+                _ => drafts,
+            };
+
             if drafts.is_empty() && !rereading {
                 // ── Fallback: single-token verify (γ=0 batch = 1 position) ──
                 fallback_rounds += 1;
@@ -1208,6 +1277,7 @@ impl PipelineExecutor {
                     self.verify_may_chain(),
                     &mut self.chaining_disabled,
                     self.block_rows.as_ref(),
+                    self.far_guesses.as_ref(),
                 )
                 .await?;
                 // An unusable reply fails the request, exactly as the hit arm
@@ -1274,6 +1344,9 @@ impl PipelineExecutor {
             }
 
             // ── HIT path: the requester's guesses or the n-gram's ──
+            if copied_branch.is_some() {
+                far_joined += 1;
+            }
             if from_requester {
                 guess_rounds += 1;
                 guesses_checked += drafts.len() as u32;
@@ -1283,6 +1356,10 @@ impl PipelineExecutor {
             } else if from_head {
                 head_rounds += 1;
                 head_guessed += drafts.len() as u32;
+            } else if from_far {
+                if let Some(f) = far.as_mut() {
+                    f.rounds += 1;
+                }
             } else if from_far_run {
                 if let Some(g) = far_run.as_mut() {
                     g.rounds += 1;
@@ -1306,9 +1383,14 @@ impl PipelineExecutor {
             // checks). Otherwise a chain: the last token, then every guess.
             // Another guesser's chain is held to the rows the tree's check may
             // carry beside the tokens read again, and rated by nobody.
-            let tree_check = match trees.as_ref() {
+            let tree_check = match trees.as_mut() {
                 Some(t) if block_tree.is_some() || rereading => {
                     let fit = check_cost.fit();
+                    t.taught = if from_far {
+                        super::far_source::taught_by_a_guess()
+                    } else {
+                        0.0
+                    };
                     Some(match block_tree.take() {
                         Some(grown) => t.check(last_token, &grown, fit, remaining as usize)?,
                         None => {
@@ -1364,6 +1446,7 @@ impl PipelineExecutor {
                 self.verify_may_chain(),
                 &mut self.chaining_disabled,
                 self.block_rows.as_ref(),
+                self.far_guesses.as_ref(),
             )
             .await;
             let check_ms = checked_at.elapsed().as_secs_f64() * 1000.0;
@@ -1452,6 +1535,14 @@ impl PipelineExecutor {
                 if let Some(b) = block.as_mut() {
                     b.record_round(by, kept_of, guessed_of, emitted.len(), check_ms);
                 }
+            } else if from_far {
+                if let Some(f) = far.as_mut() {
+                    f.guessed += sent;
+                    f.kept += accepted.len() as u32;
+                    if let Some(check) = &far_chain {
+                        f.settle_chain(check, &accepted, bonus)?;
+                    }
+                }
             } else if from_far_run {
                 if let Some(g) = far_run.as_mut() {
                     g.kept += accepted.len() as u32;
@@ -1462,8 +1553,17 @@ impl PipelineExecutor {
                 earlier_checked += sent;
                 earlier_kept += accepted.len() as u32;
             }
-            if from_copies {
-                copied.record(looked_up_from, accepted.len() as u32, sent);
+            match &copied_branch {
+                // Beside the far end's guesses the copies are judged by how far
+                // the reply followed THEM.
+                Some(run) => {
+                    let followed = accepted.iter().zip(run).take_while(|(a, b)| a == b).count();
+                    copied.record(looked_up_from, followed as u32, run.len() as u32);
+                }
+                None if from_copies => {
+                    copied.record(looked_up_from, accepted.len() as u32, sent);
+                }
+                None => {}
             }
             if let Some(b) = block.as_mut() {
                 b.record_check(verify_tokens.len() as u32, check_ms);
@@ -1548,6 +1648,7 @@ impl PipelineExecutor {
         let far_run_rounds = far_run.as_ref().map_or(0, |g| g.rounds);
         if guess_rounds == 0
             && far_run_rounds == 0
+            && far.as_ref().is_none_or(|f| f.rounds == 0)
             && block_rounds == 0
             && head_rounds == 0
             && tail_ships_logits(self)
@@ -1595,6 +1696,14 @@ impl PipelineExecutor {
             far_run_empty = far_run.as_ref().map_or(0, |g| g.empty),
             far_run_gamma = far_run.as_ref().map_or(0, |g| g.gamma),
             far_run_ms_each = ?far_run.as_ref().and_then(|g| g.ms_each.median()).map(|m| (m * 10.0).round() / 10.0),
+            far_guesses = far.is_some(),
+            far_answered = far.as_ref().map_or(0, |f| f.answered),
+            far_rounds = far.as_ref().map_or(0, |f| f.rounds),
+            far_guessed = far.as_ref().map_or(0, |f| f.guessed),
+            far_joined,
+            far_kept = far.as_ref().map_or(0, |f| f.kept),
+            far_ms = ?far.as_ref().and_then(|f| f.far_ms.median()).map(|m| (m * 10.0).round() / 10.0),
+            far_calibration = ?far.as_ref().map(|f| (trees.as_ref().map_or_else(|| f.calibration(), |t| t.calibration()) * 100.0).round() / 100.0),
             block_drafter = block_planned,
             block_trees = trees_planned,
             block_trees_refused = trees_planned && trees.is_none(),

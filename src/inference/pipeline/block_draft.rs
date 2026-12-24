@@ -145,13 +145,7 @@ impl BlockRowsAsk {
     /// gap and stops for the reply (security review, 2026-11-08: a peer could
     /// send 64 MiB where 16 rows were asked, or rows of layers it does not run
     /// in place of another segment's).
-    pub(super) fn note(&self, result: &LayerResult, runs: (u32, u32), most_rows: u32) {
-        if let Some(rows) = result.block_rows.as_ref() {
-            self.keep(rows, runs, most_rows);
-        }
-    }
-
-    fn keep(&self, rows: &BlockRows, runs: (u32, u32), most_rows: u32) {
+    pub(super) fn keep(&self, rows: &BlockRows, runs: (u32, u32), most_rows: u32) {
         // The layers before the rows: how wide a packed row is, and so what
         // unpacking it costs, is read off the peer's own list of them.
         let named = match rows.layers.split_last() {
@@ -444,17 +438,22 @@ impl PipelineExecutor {
         }
     }
 
-    /// Keep the rows `segment`'s answer carries, for the next draft — held to
-    /// `most_rows`, what its forward asked ([`BlockRowsAsk::note`]).
+    /// Keep what `segment`'s answer carries for the next draft — its rows held
+    /// to `most_rows`, what its forward asked ([`BlockRowsAsk::keep`]) — and
+    /// the last segment's guesses.
     pub(super) fn note_block_rows(
         &self,
         result: &LayerResult,
         segment: &crate::types::PipelineSegment,
         most_rows: u32,
     ) {
-        if let Some(ask) = self.block_rows.as_ref() {
-            ask.note(result, segment.layer_range, most_rows);
-        }
+        super::far_source::note_answer(
+            self.block_rows.as_ref(),
+            self.far_guesses.as_ref(),
+            result,
+            segment.layer_range,
+            most_rows,
+        );
     }
 }
 

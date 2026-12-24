@@ -359,6 +359,7 @@ impl PipelineExecutor {
                 self.verify_may_chain(),
                 &mut self.chaining_disabled,
                 None,
+                None,
             )
             .await?;
             let (kept, next, _) = reply.accept(
@@ -1354,6 +1355,7 @@ impl PipelineExecutor {
                     self.verify_may_chain(),
                     &mut self.chaining_disabled,
                     None,
+                    None,
                 );
                 let ((reply, check_ms), beside) = tokio::join!(
                     async move {
@@ -1593,6 +1595,7 @@ impl PipelineExecutor {
                 super::worker_requester(&self.request),
                 self.verify_may_chain(),
                 &mut self.chaining_disabled,
+                None,
                 None,
             )
             .await

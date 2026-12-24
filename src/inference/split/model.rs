@@ -114,6 +114,11 @@ pub struct SplitModel {
     /// the length of one call by `SplitModel::with_image_spans`, empty
     /// otherwise. Read by `attention_masks`; never cached in `masks`.
     pub(super) image_spans: Vec<std::ops::Range<usize>>,
+    /// The words of the model this one guesses for, where that one's vocabulary
+    /// is another (#752) — set for the length of one drafting call by
+    /// `SplitModel::guessing_in`, none otherwise — and what the rows of the last
+    /// such calls left begun. Read by `split::draft` alone.
+    pub(super) spelled: super::spelled::Spelling,
     /// The tree of guesses the forwards running now read (`inference::draft_tree`,
     /// #134) — set only for the length of one call by
     /// `SplitModel::with_draft_tree`, `None` otherwise. Read by

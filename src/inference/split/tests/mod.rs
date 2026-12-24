@@ -7,6 +7,7 @@
 //! - `gqa` — GQA attention behavior (Llama 3 / MQA / Qwen 2 ratios) plus KV cache shapes
 //! - `gemma2` — Gemma-2 specific behavior (gelu, attn softcap) and real-GGUF cross-checks
 //! - `guess_head_copy` — a split's guess head lending its guesses a copy on the card
+//! - `learned_probe` — words a check keeps when the reply teaches its guesser (needs a model)
 //! - `moe_mla` — MoE / shared-expert / MLA / DeepSeek mixed-layer + meta parsing
 //! - `llama4_glm4` — Llama 4 + GLM4 specifics: partial RoPE, NoPE skip, iRoPE, MoE
 //! - `per_layer_and_shared_kv` — Gemma 4 E2B/E4B: shared-KV layers, per-layer inputs
@@ -22,6 +23,7 @@ mod gqa;
 pub(crate) mod guess_head_copy;
 mod image_spans;
 mod kv_refresh;
+mod learned_probe;
 mod llama4_glm4;
 mod moe_mla;
 mod per_layer_and_shared_kv;

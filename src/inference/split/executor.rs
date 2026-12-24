@@ -1757,9 +1757,10 @@ impl SplitModel {
     /// The layers (absolute) whose output EVERY captured step of this model
     /// copies out, asked or not, so a step that keeps them and one that does
     /// not record the same graph: the trunk's last layer where a guess head
-    /// reads it (#425), and the layers a block drafter reads that this
-    /// segment runs (#428 — llama.cpp marks them as outputs of every target
-    /// graph, `llama-graph.cpp`'s `embeddings_layer_inp`).
+    /// (#425) or a guesser the reply teaches (#751) reads it, and the layers a
+    /// block drafter reads that this segment runs (#428 — llama.cpp marks them
+    /// as outputs of every target graph, `llama-graph.cpp`'s
+    /// `embeddings_layer_inp`).
     fn layers_every_captured_step_keeps(&self) -> Vec<usize> {
         let mut layers: Vec<usize> = self
             .block_drafter()
@@ -1773,7 +1774,10 @@ impl SplitModel {
             .unwrap_or_default();
         // Beside the model's end only: a head beside a split's first segment
         // reads another segment's last layer (`split_head_reads_layer`).
-        layers.extend(self.mtp_capture_layer());
+        layers.extend(
+            self.mtp_capture_layer()
+                .or_else(|| self.a_reply_teaches_from()),
+        );
         layers.sort_unstable();
         layers.dedup();
         layers

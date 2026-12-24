@@ -2375,6 +2375,12 @@ fn a_trained_guesser_beside_a_card_and_processor_split_replaces_the_cards_own() 
         return;
     };
     let mut model = make_test_split_model_with_window(3, 128, 1024);
+    // A card guesses for itself only over a WHOLE model: its table and head.
+    let table = Tensor::zeros((32, 128), candle_core::DType::F32, &Device::Cpu).unwrap();
+    model.tok_embeddings = Some(super::super::token_embedding::TokenEmbedding::Dense(
+        candle_nn::Embedding::new(table, 128),
+    ));
+    model.output = Some(make_qmatmul(128, 32, &Device::Cpu));
     model.device = card.clone();
     model.layer_devices = vec![card.clone(), Device::Cpu, card];
     assert_eq!(model.card_guess_skips(), Some(vec![false, true, false]));

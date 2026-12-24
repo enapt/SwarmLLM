@@ -16,16 +16,19 @@ pub(crate) mod kv_cache;
 pub(crate) mod kv_write;
 #[cfg(feature = "candle-cuda")]
 pub(crate) use kv_write::pair_written_in_one_launch;
+mod learned;
 mod loader;
 mod model;
 mod mtp;
 mod per_layer;
 mod prefix_cache;
 mod rope;
+mod row_tree;
 pub(crate) mod saved_prompts;
 mod shard_reader;
 mod shared_kv_head;
 mod sibling_drafter;
+mod spelled;
 mod stand_in;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -82,6 +85,7 @@ pub use self::gguf_meta::{
     UNREADABLE_GGML_TYPES, UNREADABLE_QUANTIZATION,
 };
 pub use self::kv_cache::{KvCacheStore, KvHome, KvOccupancy};
+pub(crate) use self::learned::{LearnedGuesser, LearnedShape};
 pub use self::loader::repack_processor_weights_here;
 pub(crate) use self::loader::{
     card_free_for_a_load, card_pool_reusable_for_a_load, take_last_shard_load,
@@ -100,8 +104,9 @@ pub use self::prefix_cache::{
     KV_SNAPSHOT_MAGIC, KV_SNAPSHOT_VERSION,
 };
 pub(crate) use self::rope::check_rope_freqs;
+pub(crate) use self::row_tree::RowTree;
 pub use self::shard_reader::{resolve_sidecars, SidecarTensor};
-pub(crate) use self::shared_kv_head::{gemma_helper_on, SHARED_KV_HEAD_FILE};
+pub(crate) use self::shared_kv_head::{gemma_helper_on, ReplyRows, SHARED_KV_HEAD_FILE};
 #[cfg(test)]
 pub(crate) use self::sibling_drafter::SIBLING_LEAVES_CONTEXT_OVER;
 pub(crate) use self::sibling_drafter::{
@@ -109,11 +114,13 @@ pub(crate) use self::sibling_drafter::{
     SiblingDrafter, SiblingJoinsCard, SiblingPace, SIBLING_CONVERSATION, SIBLING_MOST_POSITIONS,
     SIBLING_TIMED_FROM,
 };
+pub(crate) use self::spelled::SpelledWords;
 pub use self::stand_in::{
     PriorFit, RunStandIn, StandInPrior, PRIOR_ROWS, STAND_IN_CARRY, STAND_IN_CARRY_POSITIONS,
     STAND_IN_WINDOW,
 };
 pub(crate) use self::token_embedding::table_supports_row_gather;
+pub(crate) use self::token_embedding::TokenEmbedding;
 
 /// Context length served by default, for a model that declares at least this
 /// much. A model declaring less keeps its own figure.

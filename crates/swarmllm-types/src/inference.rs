@@ -857,6 +857,43 @@ impl BlockRowsWanted {
     /// segment answers for the layers it runs, and runs no such layer: it
     /// sends the rows as it always has, with no feature bit asked of it.
     pub const READS_PACKED: u32 = u32::MAX;
+
+    /// What marks a layer number as an ask for guesses ([`Self::guesses`]);
+    /// alone, what an answer names its guesses by ([`BlockRows::layers`]).
+    pub const GUESSES: u32 = 0xFFFF_0000;
+
+    /// The most guesses an answer brings, whatever an ask names: they are made
+    /// while the answer waits.
+    pub const MOST_GUESSES: u8 = 63;
+
+    /// Named among [`Self::layers`], it is no layer: the asker takes the next
+    /// round's guesses from the segment that ends the model — up to `count`,
+    /// `per_step` of them grown at once (1: a chain) — where a guesser sits
+    /// beside its last layers (FUTURE_WORK #745). An older segment, or one
+    /// with no guesser there, runs no such layer and answers without them, as
+    /// for [`Self::READS_PACKED`]: no feature bit is asked of it.
+    pub fn guesses(count: u8, per_step: u8) -> u32 {
+        Self::GUESSES | (u32::from(per_step.clamp(1, 15)) << 8) | u32::from(count)
+    }
+
+    /// What a hop of a chain hands on of an ask: the guesses its tail makes,
+    /// never a layer's rows, which the hop running it answers alone.
+    pub fn for_the_tail(&self) -> Option<Self> {
+        self.guesses_asked().map(|(count, per_step)| Self {
+            layers: vec![Self::guesses(count, per_step)],
+            most_rows: 1,
+        })
+    }
+
+    /// The guesses asked for, `(count, per step)`, where any are:
+    /// [`Self::MOST_GUESSES`] at most.
+    pub fn guesses_asked(&self) -> Option<(u8, u8)> {
+        self.layers.iter().find_map(|&l| {
+            let (count, per_step) = ((l & 0xFF) as u8, ((l >> 8) & 0xF) as u8);
+            (l & 0xFFFF_F000 == Self::GUESSES && count > 0 && per_step > 0)
+                .then_some((count.min(Self::MOST_GUESSES), per_step))
+        })
+    }
 }
 
 /// The outputs of a block drafter's layers that ONE segment ran, for
@@ -870,7 +907,9 @@ pub struct BlockRows {
     /// `[positions, layers × hidden]` as little-endian bf16, row-major — the
     /// precision the drafters are trained on — or, where `layers` ends with
     /// [`BlockRowsWanted::READS_PACKED`], how many rows (`u32` LE) and the
-    /// rows in the rotated encoding. Numbers a peer chose: the coordinator
+    /// rows in the rotated encoding. Where `layers` ends with
+    /// [`BlockRowsWanted::GUESSES`], guesses follow the rows, if any
+    /// (`inference::far_guesses`). Numbers a peer chose: the coordinator
     /// holds them to what it asked before reading them.
     pub data: Vec<u8>,
 }

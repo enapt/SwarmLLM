@@ -5,6 +5,10 @@
 //! big model's layer n-2, a global one n-1), `common/speculative.cpp` (`is_mem_shared`); HF `gemma4_assistant`. Followed step by step.
 //! The one thing to get wrong: every guess of a round stands at the SAME position, that of the first word not yet in the cache, because
 //! the cache holds nothing for the guesses. A position that advanced per guess would ask about rows that are not there.
+//!
+//! Standing at one position and writing nothing, any number of guesses can be asked at once: a tree of them costs one forward a LEVEL
+//! ([`SplitModel::shared_kv_tree`]), as many as a chain of that depth. And it needs only the model's last two layers, so it sits as well on
+//! a split's LAST segment, whose answer then carries the next round's guesses (`inference::far_guesses`): no hidden state travels for them.
 
 use std::path::Path;
 
@@ -12,9 +16,10 @@ use candle_core::quantized::gguf_file::Content;
 use candle_core::{DType, Device, IndexOp, Tensor, D};
 use candle_nn::Module;
 
-use super::kv_cache::LayerKv;
+use super::kv_cache::{KvCacheEntry, LayerKv};
 use super::model::SplitModel;
 use super::mtp::{coupled_pick, GuessPick};
+use super::token_embedding::TokenEmbedding;
 use super::{CoupledGuessing, KvCacheStore, QMatMul};
 use crate::error::SwarmError;
 use crate::inference::residual_norm::RmsNorm;
@@ -42,7 +47,95 @@ struct Block {
     turns: Tensor,
 }
 
+/// The rows of the big model's cache one round's guesses read: its first `until` positions, then the rows `past` them (counted from `until`,
+/// ascending) that the reply kept of the check which wrote them. A walked check leaves the guesses it refused in the cache until the next
+/// forward cuts them, and a tree's kept path need not sit in consecutive rows.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReplyRows<'a> {
+    pub until: usize,
+    pub past: &'a [usize],
+}
+
+impl ReplyRows<'_> {
+    /// Every row of a cache that holds the reply and nothing else.
+    pub(crate) fn all(positions: usize) -> Self {
+        Self {
+            until: positions,
+            past: &[],
+        }
+    }
+
+    /// The position of the first word the cache does not hold.
+    pub(crate) fn at(&self) -> usize {
+        self.until + self.past.len()
+    }
+}
+
+/// One layer's keys and values as a round's guesses read them, in f32.
+struct Seen {
+    k: Tensor,
+    v: Tensor,
+    /// `[1, 1, 1, rows]`, minus infinity over rows between those read; `None` where they are consecutive.
+    hidden: Option<Tensor>,
+}
+
+impl Seen {
+    /// `rows` of `kv`, for a layer that sees `window` positions, its own included.
+    fn of(
+        kv: &LayerKv,
+        rows: ReplyRows<'_>,
+        window: Option<usize>,
+        device: &Device,
+    ) -> candle_core::Result<Self> {
+        let (Some(k), Some(v)) = (kv.k()?, kv.v()?) else {
+            candle_core::bail!("the big model's cache is empty")
+        };
+        let from = kv.held_from();
+        let first = window
+            .map_or(0, |w| (rows.at() + 1).saturating_sub(w))
+            .max(from);
+        // Each row the round reads, by its place in the buffer.
+        let mut read: Vec<usize> = (first.min(rows.until)..rows.until)
+            .map(|p| p - from)
+            .collect();
+        let past = rows.past.get(first.saturating_sub(rows.until)..);
+        read.extend(past.unwrap_or(&[]).iter().map(|&r| rows.until - from + r));
+        let (Some(&start), Some(&last)) = (read.first(), read.last()) else {
+            candle_core::bail!("the big model's cache holds none of the rows a guess reads")
+        };
+        let held = k.dim(2)?;
+        if last >= held || read.windows(2).any(|w| w[0] >= w[1]) {
+            candle_core::bail!("a guess reads row {last} of a cache of {held}")
+        }
+        let len = last + 1 - start;
+        let hidden = (len > read.len())
+            .then(|| {
+                let mut mask = vec![f32::NEG_INFINITY; len];
+                for r in &read {
+                    mask[r - start] = 0.0;
+                }
+                Tensor::from_vec(mask, (1, 1, 1, len), device)
+            })
+            .transpose()?;
+        // Consecutive in memory: a matrix product takes them, transposed or not, without another copy.
+        let taken = |t: Tensor| {
+            t.narrow(2, start, len)?
+                .to_device(device)?
+                .to_dtype(DType::F32)?
+                .contiguous()
+        };
+        Ok(Self {
+            k: taken(k)?,
+            v: taken(v)?,
+            hidden,
+        })
+    }
+}
+
 pub(crate) struct SharedKvHead {
+    /// The big model's token table, and what a row of it is multiplied by: the helper reads each word as that model does.
+    table: TokenEmbedding,
+    scale: f64,
     pre: QMatMul,
     post: QMatMul,
     blocks: Vec<Block>,
@@ -74,6 +167,7 @@ impl SharedKvHead {
         dir: &Path,
         layers: usize,
         width: usize,
+        (table, scale): (TokenEmbedding, f64),
         device: &Device,
     ) -> Result<Self, SwarmError> {
         let unusable = |why: String| {
@@ -207,6 +301,8 @@ impl SharedKvHead {
             QMatMul::from_qtensor(tensor("token_embd.weight".into())?).map_err(err("words"))?;
         let window = number("attention.sliding_window")?;
         Ok(Self {
+            table,
+            scale,
             pre,
             post,
             blocks: held,
@@ -221,45 +317,52 @@ impl SharedKvHead {
         })
     }
 
-    /// One guess: the scores of the word after `embedded`'s, and the hidden row the next guess of the round starts from.
+    /// `words` as the big model reads them: `[1, words, target width]`, scaled, on the helper's device.
+    fn embedded(&self, words: &[u32]) -> candle_core::Result<Tensor> {
+        let rows = self
+            .table
+            .forward(&Tensor::new(words, &self.table.device())?.unsqueeze(0)?)?
+            .to_device(&self.device)?
+            .to_dtype(DType::F32)?;
+        rows.affine(self.scale, 0.0)
+    }
+
+    /// Guesses, one a word of `words`: each one's scores of the word after it, `[words, vocabulary]`, and the hidden rows the guesses after
+    /// them start from.
     ///
-    /// `embedded` and `hidden`, `[1, 1, target width]`: the last word's embedding as the big model scales it, and its hidden row after the
-    /// final norm (first guess) or this function's own (later ones). `at`: the position of the first word the cache does not hold, the
-    /// same for every guess of a round. `windowed`, `global`: the big model's last two layers' caches.
-    pub(crate) fn guess(
+    /// `hidden`, `[1, words, target width]`: for each, the big model's row before it, after the final norm (the first guess of a round), or
+    /// this function's own. `at`: the position of the first word the cache does not hold, the same for every guess of a round. `windowed`,
+    /// `global`: the big model's last two layers' rows. No guess reads another of the same call.
+    fn guess(
         &self,
-        embedded: &Tensor,
+        words: &[u32],
         hidden: &Tensor,
         at: usize,
-        windowed: &LayerKv,
-        global: &LayerKv,
+        windowed: &Seen,
+        global: &Seen,
     ) -> Result<(Tensor, Tensor), SwarmError> {
-        let both = Tensor::cat(
-            &[
-                embedded.to_device(&self.device).map_err(err("embedding"))?,
-                hidden.to_device(&self.device).map_err(err("hidden"))?,
-            ],
-            2,
-        )
-        .map_err(err("input"))?;
-        if both.dims() != [1, 1, 2 * self.target_width] {
+        let hidden = hidden.to_device(&self.device).map_err(err("hidden"))?;
+        if hidden.dims() != [1, words.len(), self.target_width] {
             return Err(SwarmError::Internal(format!(
-                "Gemma 4 helper: an input of {:?}",
-                both.dims()
+                "Gemma 4 helper: rows of {:?} for {} words",
+                hidden.dims(),
+                words.len()
             )));
         }
+        let both = self
+            .embedded(words)
+            .and_then(|e| Tensor::cat(&[e, hidden], 2))
+            .map_err(err("input"))?;
         let mut x = self.pre.forward(&both).map_err(err("pre_projection"))?;
         for block in &self.blocks {
-            let kv = if block.global { global } else { windowed };
-            x = block
-                .forward(&x, at, kv, (!block.global).then_some(self.window))
-                .map_err(err("layer"))?;
+            let seen = if block.global { global } else { windowed };
+            x = block.forward(&x, at, seen).map_err(err("layer"))?;
         }
         let row = self.norm.forward(&x).map_err(err("output_norm"))?;
         let scores = self
             .words
             .forward(&row)
-            .and_then(|t| t.i((0, 0)))
+            .and_then(|t| t.squeeze(0))
             .map_err(err("words"))?;
         let next = self.post.forward(&row).map_err(err("post_projection"))?;
         Ok((scores, next))
@@ -267,43 +370,29 @@ impl SharedKvHead {
 }
 
 impl Block {
-    fn forward(
-        &self,
-        x: &Tensor,
-        at: usize,
-        kv: &LayerKv,
-        window: Option<usize>,
-    ) -> candle_core::Result<Tensor> {
-        let q = self.wq.forward(&self.attn_norm.forward(x)?)?.reshape((
-            1,
-            self.heads,
-            1,
-            self.head_dim,
-        ))?;
+    fn forward(&self, x: &Tensor, at: usize, seen: &Seen) -> candle_core::Result<Tensor> {
+        let asked = x.dim(1)?;
+        let q = self
+            .wq
+            .forward(&self.attn_norm.forward(x)?)?
+            .reshape((1, asked, self.heads, self.head_dim))?
+            .transpose(1, 2)?
+            .contiguous()?;
         let q = self.turned(&self.q_norm.forward(&q)?, at)?;
-        let (Some(k), Some(v)) = (kv.k()?, kv.v()?) else {
-            candle_core::bail!("the big model's cache is empty")
-        };
-        // The rows a windowed layer may see: positions past `at - window`. The cache may already have let go of the older ones.
-        let (from, held) = (kv.held_from(), k.dim(2)?);
-        let skip = window
-            .map_or(0, |w| (at + 1).saturating_sub(w).saturating_sub(from))
-            .min(held.saturating_sub(1));
-        let (k, v) = (
-            k.narrow(2, skip, held - skip)?,
-            v.narrow(2, skip, held - skip)?,
-        );
-        // [1, key heads, queries a key head, head] against [1, key heads, rows, head]; no 1/sqrt(head): the queries are normed.
-        let groups = k.dim(1)?;
-        let q = q.reshape((1, groups, self.heads / groups, self.head_dim))?;
-        let scores = q
+        // [1, key heads, queries a key head x words, head] against [1, key heads, rows, head]; no 1/sqrt(head): the queries are normed.
+        let groups = seen.k.dim(1)?;
+        let q = q.reshape((1, groups, self.heads / groups * asked, self.head_dim))?;
+        let mut scores = q.contiguous()?.matmul(&seen.k.transpose(2, 3)?)?;
+        if let Some(hidden) = &seen.hidden {
+            scores = scores.broadcast_add(hidden)?;
+        }
+        let read = candle_nn::ops::softmax_last_dim(&scores)?
+            .matmul(&seen.v)?
+            .reshape((1, self.heads, asked, self.head_dim))?
+            .transpose(1, 2)?
             .contiguous()?
-            .matmul(&k.to_dtype(DType::F32)?.transpose(2, 3)?.contiguous()?)?;
-        let seen = candle_nn::ops::softmax_last_dim(&scores)?
-            .matmul(&v.to_dtype(DType::F32)?.contiguous()?)?;
-        let attended = self
-            .wo
-            .forward(&seen.reshape((1, 1, self.heads * self.head_dim))?)?;
+            .reshape((1, asked, self.heads * self.head_dim))?;
+        let attended = self.wo.forward(&read)?;
         let x = (x + self.after_attn.forward(&attended)?)?;
         let h = self.ffn_norm.forward(&x)?;
         let h = self
@@ -312,7 +401,7 @@ impl Block {
         (x + self.after_ffn.forward(&h)?)? * self.scale
     }
 
-    /// `q`, `[1, heads, 1, head]`, turned to position `at` in pairs half a head apart (ggml's NEOX order, as Gemma's).
+    /// `q`, `[1, heads, words, head]`, every row turned to position `at` in pairs half a head apart (ggml's NEOX order, as Gemma's).
     fn turned(&self, q: &Tensor, at: usize) -> candle_core::Result<Tensor> {
         let angles = (&self.turns * at as f64)?;
         let (cos, sin) = (angles.cos()?, angles.sin()?);
@@ -337,14 +426,19 @@ pub(crate) fn gemma_helper_on() -> bool {
 }
 
 impl SplitModel {
-    /// Attach Gemma 4's helper from `dir`, where it is there and this is the whole model: it reads the last two layers' caches and the row
+    /// May a run of layers from `start` to this one's end carry the helper: the model's last two layers, whose caches it reads, its final
+    /// norm and its output head?
+    pub(super) fn a_run_the_helper_reads(&self, start: usize) -> bool {
+        self.layer_end == self.total_layers
+            && start + 2 <= self.layer_end
+            && self.output.is_some()
+            && self.norm.is_some()
+    }
+
+    /// Attach Gemma 4's helper from `dir`, where it is there and this range ends the model: it reads the last two layers' caches and the row
     /// the output head reads. Charged like a block drafter: only while one conversation of the whole context still fits beside it.
     pub(crate) fn attach_shared_kv_head(&mut self, dir: &Path) {
         self.shared_kv_head = None;
-        let whole = self.layer_start == 0
-            && self.layer_end == self.total_layers
-            && self.output.is_some()
-            && self.norm.is_some();
         // An E2B or E4B shares its caches among its own layers: the last two hold none.
         if !gemma_helper_on()
             || self.arch != super::ModelArch::Gemma4
@@ -353,12 +447,15 @@ impl SplitModel {
         {
             return;
         }
-        if !whole {
-            tracing::info!(
-                "Gemma 4 helper not attached: this computer does not run the whole model"
-            );
-            return;
-        }
+        let table = match self.word_rows() {
+            Some(table) if self.a_run_the_helper_reads(self.layer_start) => table,
+            _ => {
+                tracing::info!(
+                    "Gemma 4 helper not attached: this range does not end the model with the layers it reads"
+                );
+                return;
+            }
+        };
         let takes = std::fs::metadata(dir.join(SHARED_KV_HEAD_FILE)).map_or(u64::MAX, |m| m.len());
         // Beside the caches it reads, and paid from that memory's budget: a card split whose LAST layers the processor runs keeps both in
         // system memory, whose budget must be known (`block_drafter`'s rule).
@@ -388,7 +485,8 @@ impl SplitModel {
             );
             return;
         }
-        match SharedKvHead::load(dir, self.total_layers, self.hidden_dim, &device) {
+        let table = (table, self.embedding_scale());
+        match SharedKvHead::load(dir, self.total_layers, self.hidden_dim, table, &device) {
             Ok(head) => {
                 let pays = if beside_a_card {
                     &mut self.host_kv_budget_bytes
@@ -402,6 +500,7 @@ impl SplitModel {
                     mb = head.bytes >> 20,
                     layers = head.blocks.len(),
                     on_card = device.is_cuda(),
+                    from_layer = self.layer_start,
                     "Gemma 4 helper attached (#745)"
                 );
                 self.shared_kv_head = Some(std::sync::Arc::new(head));
@@ -414,8 +513,53 @@ impl SplitModel {
         self.shared_kv_head.is_some()
     }
 
-    /// Up to `gamma` words the helper guesses after `next_token`, the word at `at` that the cache does not hold yet; `hidden` is the big
-    /// model's normed row at `at - 1`. `chosen` hears each sampled guess's two candidates and says which is sent.
+    /// The helper and what a round's guesses read of the reply's cache. `rows` must be held: a row short, or a rejected guess's read as the
+    /// reply's, would answer about another text.
+    fn helper_reads(
+        &self,
+        entry: &KvCacheEntry,
+        rows: ReplyRows<'_>,
+    ) -> Result<(&SharedKvHead, Seen, Seen), SwarmError> {
+        let missing = |what: &str| SwarmError::Internal(format!("Gemma 4 helper: {what}"));
+        let head = self
+            .shared_kv_head
+            .as_ref()
+            .ok_or_else(|| missing("not attached"))?;
+        // A segment's caches are counted from its own first layer.
+        let seen = |layer: usize, window: Option<usize>| {
+            let kv = layer
+                .checked_sub(self.layer_start)
+                .and_then(|slot| entry.layers.get(slot))
+                .and_then(Option::as_ref)
+                .ok_or_else(|| missing("a layer it reads has no cache"))?;
+            if kv.positions() < rows.at() || (rows.past.is_empty() && kv.positions() != rows.at()) {
+                return Err(missing(&format!(
+                    "the cache ends at {}, the reply at {}",
+                    kv.positions(),
+                    rows.at()
+                )));
+            }
+            Seen::of(kv, rows, window, &head.device).map_err(err("the model's rows"))
+        };
+        let windowed = seen(head.windowed_layer, Some(head.window))?;
+        let global = seen(head.global_layer, None)?;
+        Ok((head, windowed, global))
+    }
+
+    /// `scores` with the words the file never lets out taken off.
+    fn without_suppressed(&self, scores: Tensor) -> Result<Tensor, SwarmError> {
+        match &self.suppressed_logits {
+            Some(s) => s
+                .to_dtype(scores.dtype())
+                .and_then(|s| s.to_device(scores.device()))
+                .and_then(|s| scores.broadcast_add(&s))
+                .map_err(err("suppressed words")),
+            None => Ok(scores),
+        }
+    }
+
+    /// Up to `gamma` words the helper guesses after `next_token`, the first word `rows` do not hold; `hidden` is the big model's normed row
+    /// before it. `chosen` hears each sampled guess's two candidates and says which is sent.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn shared_kv_guesses(
         &self,
@@ -423,55 +567,25 @@ impl SplitModel {
         request_id: &str,
         next_token: u32,
         hidden: &Tensor,
-        at: usize,
+        rows: ReplyRows<'_>,
         gamma: usize,
         coupled: Option<CoupledGuessing<'_>>,
         mut chosen: impl FnMut(GuessPick) -> u32,
     ) -> Result<Vec<u32>, SwarmError> {
-        let missing = |what: &str| SwarmError::Internal(format!("Gemma 4 helper: {what}"));
-        let head = self
-            .shared_kv_head
-            .as_ref()
-            .ok_or_else(|| missing("not attached"))?;
         let key = KvCacheStore::cache_key(&self.kv_model_key, request_id);
         let entry = kv_store
             .get_entry(&key)
-            .ok_or_else(|| missing("the reply has no cache"))?;
-        let cache = |layer: usize| {
-            entry
-                .layers
-                .get(layer)
-                .and_then(Option::as_ref)
-                .ok_or_else(|| missing("a layer it reads has no cache"))
-        };
-        let (windowed, global) = (cache(head.windowed_layer)?, cache(head.global_layer)?);
-        // Rows of a rejected guess, or a row short: it would answer about another text.
-        for kv in [windowed, global] {
-            if kv.positions() != at {
-                return Err(missing(&format!(
-                    "the cache ends at {}, the reply at {at}",
-                    kv.positions()
-                )));
-            }
-        }
+            .ok_or_else(|| SwarmError::Internal("Gemma 4 helper: the reply has no cache".into()))?;
+        let (head, windowed, global) = self.helper_reads(&entry, rows)?;
         let mut row = hidden.clone();
         let mut word = next_token;
         let mut out = Vec::with_capacity(gamma);
         while out.len() < gamma {
-            let (mut scores, next) = head.guess(
-                &self.embed_ids(&[i64::from(word)])?,
-                &row,
-                at,
-                windowed,
-                global,
-            )?;
-            if let Some(s) = &self.suppressed_logits {
-                scores = s
-                    .to_dtype(scores.dtype())
-                    .and_then(|s| s.to_device(scores.device()))
-                    .and_then(|s| scores.broadcast_add(&s))
-                    .map_err(err("suppressed words"))?;
-            }
+            let (scores, next) = head.guess(&[word], &row, rows.at(), &windowed, &global)?;
+            let scores = self
+                .without_suppressed(scores)?
+                .i(0)
+                .map_err(err("scores"))?;
             word = match coupled {
                 Some(c) => {
                     let scores = scores
@@ -495,6 +609,41 @@ impl SplitModel {
             row = next;
         }
         Ok(out)
+    }
+
+    /// A tree of the words the helper guesses after `next_token` (as [`Self::shared_kv_guesses`]), its likeliest path first, each rated by its
+    /// path's log-probability: best first, `shape.per_step` of them asked in one forward. The rule is a drafter's (`draft_tree_after`,
+    /// SpecExec's), and so are a row's followers and a sampled reply's draw; only the forward differs, which here needs no cache of its own.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn shared_kv_tree(
+        &self,
+        kv_store: &KvCacheStore,
+        request_id: &str,
+        next_token: u32,
+        hidden: &Tensor,
+        rows: ReplyRows<'_>,
+        shape: super::row_tree::RowTree,
+        sampling: &crate::types::SamplingParams,
+        history: &[u32],
+        noise: Option<&crate::inference::coupled_noise::CoupledNoise>,
+    ) -> Result<crate::inference::draft_tree::GrownTree, SwarmError> {
+        let key = KvCacheStore::cache_key(&self.kv_model_key, request_id);
+        let entry = kv_store
+            .get_entry(&key)
+            .ok_or_else(|| SwarmError::Internal("Gemma 4 helper: the reply has no cache".into()))?;
+        let (head, windowed, global) = self.helper_reads(&entry, rows)?;
+        let at = rows.at();
+        super::row_tree::grown_by_rows(
+            next_token,
+            hidden,
+            at,
+            shape,
+            (sampling, history, noise),
+            &mut |words, from| {
+                let (scores, next) = head.guess(words, from, at, &windowed, &global)?;
+                Ok((self.without_suppressed(scores)?, next))
+            },
+        )
     }
 }
 
@@ -544,6 +693,11 @@ mod tests {
 
     fn helper() -> SharedKvHead {
         SharedKvHead {
+            table: TokenEmbedding::Dense(candle_nn::Embedding::new(
+                tensor(&[10, TARGET], 103),
+                TARGET,
+            )),
+            scale: 2.0,
             pre: QMatMul::from_dense(tensor(&[WIDTH, 2 * TARGET], 100)),
             post: QMatMul::from_dense(tensor(&[TARGET, WIDTH], 101)),
             blocks: vec![block(false, 200), block(true, 300)],
@@ -648,11 +802,8 @@ mod tests {
                 .unwrap()
                 * b.scale)
                 .unwrap();
-            assert_close(
-                &b.forward(&x, rows, &kv, (!global).then_some(WINDOW))
-                    .unwrap(),
-                &by_hand,
-            );
+            let seen = self::seen(&kv, ReplyRows::all(rows), global);
+            assert_close(&b.forward(&x, rows, &seen).unwrap(), &by_hand);
         }
     }
 
@@ -679,37 +830,71 @@ mod tests {
         assert_close(&b.turned(&q, 5).unwrap().flatten_all().unwrap(), &by_hand);
     }
 
-    /// The second guess of a round is asked at the first one's position: only what it is fed differs.
+    fn seen(kv: &LayerKv, rows: ReplyRows<'_>, global: bool) -> Seen {
+        Seen::of(kv, rows, (!global).then_some(WINDOW), &Device::Cpu).unwrap()
+    }
+
+    /// Several guesses asked at once are the guesses asked one by one, each from its own row, and none writes into the caches.
     #[test]
-    fn every_guess_of_a_round_reads_the_same_rows() {
+    fn guesses_asked_together_are_the_guesses_asked_one_by_one() {
         let (head, windowed, global) = (helper(), cache(2, 6, 50), cache(1, 6, 60));
-        let (word, state) = (tensor(&[1, 1, TARGET], 1), tensor(&[1, 1, TARGET], 2));
-        let (scores, next) = head.guess(&word, &state, 6, &windowed, &global).unwrap();
+        let rows = ReplyRows::all(6);
+        let (w, g) = (seen(&windowed, rows, false), seen(&global, rows, true));
+        let states = tensor(&[1, 3, TARGET], 2);
+        let (scores, next) = head.guess(&[4, 9, 4], &states, 6, &w, &g).unwrap();
         assert_eq!(
             (scores.dims(), next.dims()),
-            (&[10usize][..], &[1usize, 1, TARGET][..])
+            (&[3usize, 10][..], &[1usize, 3, TARGET][..])
         );
-        let (again, _) = head.guess(&word, &state, 6, &windowed, &global).unwrap();
-        assert_close(&scores, &again);
-        let (later, _) = head.guess(&word, &next, 6, &windowed, &global).unwrap();
+        for (i, word) in [4, 9, 4].into_iter().enumerate() {
+            let (alone, after) = head
+                .guess(&[word], &states.narrow(1, i, 1).unwrap(), 6, &w, &g)
+                .unwrap();
+            assert_close(&scores.narrow(0, i, 1).unwrap(), &alone);
+            assert_close(&next.narrow(1, i, 1).unwrap(), &after);
+        }
+        let apart = (scores.narrow(0, 0, 1).unwrap() - scores.narrow(0, 2, 1).unwrap()).unwrap();
+        let apart = apart.abs().unwrap().flatten_all().unwrap().max(0).unwrap();
         assert!(
-            (&scores - &later)
-                .unwrap()
-                .abs()
-                .unwrap()
-                .max(0)
-                .unwrap()
-                .to_scalar::<f32>()
-                .unwrap()
-                > 1e-4
+            apart.to_scalar::<f32>().unwrap() > 1e-4,
+            "each reads its own row"
         );
-        assert_eq!(
-            (windowed.positions(), global.positions()),
-            (6, 6),
-            "it writes nothing into the caches"
-        );
-        assert!(head
-            .guess(&tensor(&[1, 1, 5], 1), &state, 6, &windowed, &global)
-            .is_err());
+        assert_eq!((windowed.positions(), global.positions()), (6, 6));
+        assert!(head.guess(&[4], &tensor(&[1, 1, 5], 1), 6, &w, &g).is_err());
+    }
+
+    /// A check's refused guesses are still in the cache when the next round's are made: what is read is the rows the reply kept.
+    #[test]
+    fn rows_the_reply_refused_are_not_read() {
+        let (b, x) = (block(true, 200), tensor(&[1, 1, WIDTH], 7));
+        // Four positions of the reply, then a check of five rows of which it kept the first, third and fourth.
+        let whole = cache(2, 9, 40);
+        let kept = ReplyRows {
+            until: 4,
+            past: &[0, 2, 3],
+        };
+        assert_eq!(kept.at(), 7);
+        let mut without = LayerKv::with_capacity(2, 16, 16);
+        let rows = Tensor::new(&[0u32, 1, 2, 3, 4, 6, 7], &Device::Cpu).unwrap();
+        let of = |t: Option<Tensor>| {
+            let held = t.unwrap().contiguous().unwrap();
+            held.index_select(&rows, 2).unwrap()
+        };
+        without
+            .append(&of(whole.k().unwrap()), &of(whole.v().unwrap()))
+            .unwrap();
+        for global in [true, false] {
+            assert_close(
+                &b.forward(&x, 7, &seen(&whole, kept, global)).unwrap(),
+                &b.forward(&x, 7, &seen(&without, ReplyRows::all(7), global))
+                    .unwrap(),
+            );
+        }
+        // A row the cache does not hold is refused.
+        let beyond = ReplyRows {
+            until: 4,
+            past: &[0, 7],
+        };
+        assert!(Seen::of(&whole, beyond, None, &Device::Cpu).is_err());
     }
 }

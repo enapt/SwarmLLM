@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #751**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #753**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -62,6 +62,8 @@ entry closes on a confirming read; a closed one is reopened only if the read con
    writes 20-54. Cause found and fixed 2026-12-24 (an ask for less than the copy held never moved it); left: see it on the real link.
 0b. **#745** — Gemma 4's own helper reads the big model's cache. One computer: 1.3x (story) to 1.9x (code) on the 12B split between an 8 GB
    card and the processor; its file now comes by itself. Next: a processor alone and a 12 GB card, then a split's last segment, where a guess costs no trip.
+0c. **#751** — every reply teaches its own guesser: words for any model, no file, at a split's far end and on one computer.
+0d. **#752** — one small helper for EVERY model: a helper of another family guesses, the words matched by spelling (Mistral, Phi, Gemma, GLM have none of their own).
 1. **#428 → #437, #436, #435** — a block drafter at the split's far end, 4-5 tokens a round trip on every popular
    model. The 30B's flow test comes first, once one computer holds it whole: prose ≥ 15 or code ≥ 25 tok/s in some arm, else drop it.
 2. **#461**'s other half — a mixture model's experts on the processor beside a card (Australia ran 22 of 24 layers of the 26B that way): built
@@ -3961,6 +3963,45 @@ whole run has ended. The lint takes 6 minutes and needs a machine of its own.
 
 **Next:** lint as the first step of `Build (macos-15)`, which is there anyway, and take `Clippy (macos-15 / default)` out of the 14 required
 names in the same change (`examples/check_ci_gate.sh` against a finished run; CLAUDE.md and the comment in `ci.yml` say 14). Not between a bump and its tag.
+
+#### #752 — One small helper for every model: a helper of another vocabulary guesses, the words matched by how they are spelled
+`P1` · perf-split, perf-local · **OPEN** — 2026-12-24 · history: #134, #541, #751
+
+A split flows only with a small model beside it that guesses, and a guess is a word's NUMBER, so that model had to share the vocabulary. Mistral, Phi, GLM,
+Gemma and most fine-tunes on their own vocabulary have none: 3-6 tok/s across computers where a Qwen beside its 0.5B writes 20-45. Now a small
+general model of another family guesses for them: it reads a row a word of the big model's (the word spelled the same, else the longest end of it
+it has); each of its likeliest words is cut as the big model's tokenizer writes it and gives its chance to the first piece, and the rest goes on
+into the next row with the share of the chance it had. A Llama 3.2 1B then has Mistral 7B's next word right 73% of the time (59% by the published
+rule), Phi-3.5's 70% (57%), Phi-4 mini's 73% (72%), Gemma 2's 65% (57%).
+
+**Prior art:** Timor et al. (arXiv 2502.05202): TLI (words spelled alike only; 1.4-1.7x across families), SLRS (a word gets the chance of every text
+whose first word it is; ours sums one next word). Hugging Face's universal assisted generation re-splits the text (SLEM). llama.cpp had that
+path and dropped it (PR 22838). TokenTiming (2510.15545) aligns by time warping: Phi-4 with Qwen2.5-0.5B kept 0.39 against TLI's 0.19. A row a
+word of the TARGET's, and a word begun carried on from row to row, were found nowhere; the first is what leaves the trees, the flow and the shared
+noise untouched.
+
+**Where:** `split::spelled` (the match), `SplitModel::guessing_in` (every word in, every score out), `engine_drafter::Words` (the family's own first).
+Off: `SWARMLLM_SPELLED_DRAFTER=0`.
+
+#### #751 — Every reply teaches its own guesser: speculation for any model, with no helper file, at a split's far end and on one computer
+`P1` · perf-split, perf-local · **OPEN** — 2026-12-24 · history: #745, #461, #541
+
+A model with no small sibling, head or helper guesses only what it can copy, and in a split each round then pays a whole trip for 1.2-1.6 words
+(3-6 tok/s TH↔AU). This guesser needs no file and no training: a regression from (the model's final state, the word after it) to its final state at
+that word, whose answer the model's own output head turns into the next word, and the next. Every checked row is an exact example, the refused
+guesses' rows included.
+
+**Prior art:** Hammal, Zweigenbaum and Corro, "Just-in-Time Speculative Decoding" (arXiv 2612.35758, 2026-12-21): the kernel (linear plus Gaussian), the refused
+pairs and the two queues; 3.4-4.8 words a check on Qwen3-8B. Written from the paper, none of its code read (CC BY-NC-SA). What is ours: it sits on
+a split's LAST segment, which has the true states, the head and the answer, so its guesses cross with the words the round waits for anyway;
+one tree of its guesses and the conversation's copies (`GrownTree::joined`); learning in batches, so a reply it cannot help is not slowed; pairs cut
+to the memory left beside the layers.
+
+**Measured so far** (Llama 3.2 3B on the card, four prompts, greedy, 200 words each): 2.92 words a check at 1,024 pairs and 63 guesses, 25 ms a check;
+cold 93% of it, so the prompt's words are not sent.
+
+**Where:** `split::learned` (the regression), `reply_learner` (one a reply), `far_guesses` + `pipeline::far_source` (the wire and the asking side,
+#745's), `MtpGuesses` (one computer). Switches: `SWARMLLM_LEARNED_PAIRS=0`, `SWARMLLM_FAR_GUESSES=0`, `SWARMLLM_LEARNED_FIRST=0`.
 
 #### #745 — Gemma 4's own helper model reads the big model's memory: no cost on a long prompt, and it belongs at a split's far end
 `P1` · perf-split, perf-local · **OPEN** — 2026-12-24 · history: #115 (5), #428

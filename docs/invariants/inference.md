@@ -13594,3 +13594,94 @@ guess head beside a tied first segment), so it stays on the card.
   makes the rows before it and hands them in (`Prepared::Embedded`), as Gemma 4's per-layer inputs are
   (#295). Test `a_first_segment_with_its_table_at_home_answers_as_with_it_on_the_card`: bit for bit
   against the table on the card, every step after the recording captured.
+
+## A split's next guesses are made where it ends (2026-12-24, FUTURE_WORK #745, #751)
+
+A round of a split is a trip: the coordinator sends the last word and its guesses through the segments, the last one walks them and answers the
+words kept. A guesser beside the FIRST segment that reads the model's last states is fed a hidden state a position over the same link (8 KB at a width of 4,096, packed 4)
+and guesses only once the answer is back. Beside the LAST segment it has all of it the moment the walk ends: the final states, the output head and
+the words. So it guesses there, before the answer leaves, and a tree of 32 rated guesses crosses with the answer in 332 bytes.
+
+- **The wire.** `BlockRowsWanted::guesses(count, per_step)` is a number among the layers asked for that no model has a layer of; `BlockRows` ends with the
+  guesses, the mark last among its layers (`far_guesses::sent_with`). No feature bit and no new trailer: a peer that does not know the mark runs no such layer and
+  answers without it. `read_from` holds the answer to what was asked: no more guesses than asked, each after an earlier one, none rated above the one it
+  follows, no NaN; `FarSource::take_in` drops guesses for another position or outside the vocabulary.
+- **A chain of computers** hands the ask to its tail (`BlockRowsWanted::for_the_tail`), never a layer's rows.
+- **Who asks.** Only the loop that has no other guesser (`ngram_only_spec`): a small sibling's flow is faster where there is one.
+- **What a check carries.** Where every segment reads trees, the guesses worth their row (`TreeRounds::check`, priced by this reply's own checks); else a chain.
+- **A refused guess teaches** (`CheckPrice::taught`, 0.018 words a row; `SWARMLLM_GUESS_TEACHES=0`): a row the walk refuses is still a pair for the learned
+  guesser, and the later checks keep more for it. Priced only by the word it may bring, a check stops at the few rows most likely to be kept and the
+  guesser stays as ignorant as it began.
+- **On the 130 ms rig** (2026-12-24, Llama 3.2 3B, 160 tokens, before that price): a story 25.3 s to 16.5, code 18.3 to 10.6, an explanation 22.5 to 13.9.
+- Prior art: vLLM and SGLang draft on the last pipeline rank, where the logits are.
+
+## Every reply teaches its own guesser (2026-12-24, FUTURE_WORK #751)
+
+Before it, a model with no small sibling, guess head or helper guessed only what it could copy from the conversation. The guesser is a kernel ridge
+regression (a linear kernel plus a Gaussian one) from the pair (the model's final state, normed; the row of the word after it) to the final state at that word. The model's own output
+head turns the expected state into scores for the next word, and the expected state with that word asks for the one after. No file, no training, any
+family with a final norm and an output head.
+
+- **Pairs.** Every row of every check is one, exact: the model computed that state. A refused guess's row is as true as a kept one's (what the state WOULD
+  be there), and is what teaches it about where the reply stands now. Each pair's "state before" is the one on its own path (`reply_learner::taught_by`): a tree's
+  second child of one row comes after that row's state, not after its sibling's.
+- **Two queues.** The reply's own positions keep at most half the pairs, refused guesses the rest; each leaves only for its own kind.
+- **The inverse** of the kernel is kept in `f64` by block updates (`SlotInverse`): in `f32` it loses its positive definiteness after some thousand updates.
+- **Measured** (Llama 3.2 3B on the card, four prompts, greedy, 200-word replies, words a check including the model's own): 31 guesses grown 8 at a time 2.45, 63
+  grown 16 at a time 2.92; 1,024, 2,048 and 4,096 pairs 2.92 / 2.87 / 2.92 at 25 / 45 / 50 ms a check (growing and learning), so 1,024; the ridge flat from 0.0001 to 0.01.
+- **A model whole on a card learns nothing** (`SWARMLLM_LEARNED_ON_CARD=1` to measure): its check there costs too little to save, and the learner made replies 5-24% slower.
+  `SplitModel::a_reply_teaches_from` says so to all three who ask: what keeps the rows, what makes the guesses, and what every captured step
+  copies out (`layers_every_captured_step_keeps`), which at first copied the last layer's rows on every card decode for nobody.
+- **It starts cold.** A tail never receives the prompt's words, and without them it keeps 93% of the gain (2.29 of 2.45): they are not worth sending.
+- **It learns BEFORE it guesses.** Taking in the newest check after the answer is sent, to save its time, keeps 2.06 instead of 2.45.
+- **Learning in batches** (`MOST_WAITING`): one row costs nearly what fifty do, because the update touches the whole inverse; so pairs wait until a guess is asked or 48 have gathered.
+- **Prior art:** Hammal, Zweigenbaum and Corro, "Just-in-Time Speculative Decoding" (arXiv 2612.35758, 2026-12-21), written from the paper alone.
+
+## A small model guesses for one of another vocabulary (2026-12-24, FUTURE_WORK #752)
+
+**Why.** A split flows only beside a small model that guesses, and a guess is a word's NUMBER, so that model had to share the target's vocabulary.
+Mistral, Phi, Gemma 2 and GLM have no such model: 3-6 tok/s across computers where a Qwen beside its 0.5B writes 20-45.
+
+**What it does.** The small model reads a row a word of the TARGET's: the word spelled the same, else the longest end of it that it has. Each
+of its 64 likeliest words of a row is cut as the target's own tokenizer writes it, and gives its chance to the first piece. When the target has
+written that piece, the rest of the word goes on into the next row with the share of the chance it had (`Begun`), beside what the small model
+itself says follows: with `s` the shares going on, a word's chance is `(1 - s) x` the row's own + what is going on through it. That is the
+sum over the ways the small model could have written the same text. A row a word keeps every position, tree, flow and noise draw where it was;
+nothing outside `split::draft` knows.
+
+**Measured** (how often its first choice, and one of its first five, is the target's own next word; the target's greedy replies to 20 mixed prompts,
+~3,500 words each, 2026-12-24, `~/swarmllm-gate/n1225/jit/pairs{2,3,4}.py`, helper Llama 3.2 1B):
+
+| Target | Same spelling only (TLI) | + a missing word to the longest word that begins it | + the rest carried on | + cut by the target's tokenizer |
+|---|---|---|---|---|
+| Mistral 7B v0.3 | 0.590 / 0.811 | 0.615 / 0.833 | 0.695 / 0.908 | **0.731 / 0.930** |
+| Phi-3.5 mini | 0.567 / 0.796 | 0.589 / 0.826 | 0.665 / 0.892 | **0.704 / 0.920** |
+| Gemma 2 2B | 0.566 / 0.789 | 0.588 / 0.802 | 0.649 / 0.868 | **0.649 / 0.868** |
+| Phi-4 mini | 0.722 / 0.920 | 0.722 / 0.921 | 0.724 / 0.921 | **0.727 / 0.923** |
+
+By the second column's rule: Gemma 3 4B 0.565, Qwen2.5-Coder-7B 0.770, Llama 3.2 3B 0.848 (its own family). A Qwen2.5 0.5B helper reads 1-3
+points lower on every one but its own family's.
+
+- Two words in five of Mistral's replies (39%) come after a word the small model has begun; there its first choice is right 80% of the time.
+- The longest start cuts one word in six of Mistral's and Phi-3.5's vocabularies otherwise than their tokenizers do (4,303 of 28,213 met).
+- The prompt read in the small model's own chat form guessed no better than a row a word of the target's, so the positions stay aligned.
+- **The trap**: SentencePiece lists all 256 bytes (`<0x5F>`) ahead of its words. Matching the first entry spelled `_` named the raw byte, which the
+  target never writes: Mistral read 0.474 and Gemma 2 0.450, with the right TEXT in most misses. Found by printing the misses, not the rate.
+
+**On the rig** (`learn/far_ab.sh`: two nodes on one RTX 3070 Laptop, a 130 ms round trip over QUIC, the asking computer holding the first parts and
+the helper, 160 tokens greedy; seconds for a story / code / an explanation, 2026-12-24):
+
+| Target | v0.3.359 | #751's guesses, no helper | Llama 3.2 1B guessing |
+|---|---|---|---|
+| Mistral 7B v0.3 | 27.0 / 21.7 / 24.9 | 20.2 / 11.9 / 15.4 | **12.4 / 5.9 / 8.7** |
+| Mistral 7B v0.3, temperature 0.7 | - | 18.4 / 12.0 / 15.3 | **11.9 / 6.1 / 10.1** |
+| Phi-4 mini | - | 19.4 / 10.5 / 13.6 | **12.3 / 3.8 / 7.4** |
+| Gemma 2 2B (chains only) | - | 23.9 / 14.6 / 19.1 | **16.9 / 6.3 / 10.8** |
+
+The first request of each includes 3-5 s of loading. Mistral's flow alone wrote 20.1 / 30.2 / 19.8 tok/s. A Qwen2.5 0.5B helper, half the size, wrote
+Mistral's in 13.8 / 4.7 / 8.2 s: level, so a computer short of room loses nothing by it. As first built (each word looked up in a table on the card, the
+rest of a word dropped) Mistral took 14.9 / 10.9 / 11.3 s: carrying the rest of a word is what halved the code reply.
+
+**A change must keep**: `guess_tensor` and `step_rows`/`spelled_chain` as the only ways in and out of `draft.rs`; what is begun following each row's PARENT
+in a tree, over a rebase (`FlowGrowth::begun_before`) and into the next call (`Spelling::remember`); a word nobody gives to scored unlikely, never
+`-inf` (a row with nothing finite reads as failed); the end of a reply mapped to the end of a reply; the family's own drafter first.

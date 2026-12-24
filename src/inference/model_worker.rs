@@ -2497,6 +2497,10 @@ fn ensure_model_loaded(
         // Gemma 4's helper first: a block drafter beside it is not attached.
         model.attach_shared_kv_head(&model_dir);
         model.attach_block_drafter(&model_dir);
+    } else if is_last {
+        // A split's last segment: it reads only the model's last two layers,
+        // and guesses there for whoever leads the split (`far_guesses`).
+        model.attach_shared_kv_head(&model_dir);
     }
     give_back_what_the_load_freed(model.device());
     // Weighed again beside the new range, for the one here that guesses.
@@ -3894,12 +3898,49 @@ async fn handle_forward(
             draws_each_row,
         ),
     );
-    let rows_capture = rows_here
+    // The next round's guesses, where the forward asks this segment for them
+    // and a guesser reads its last layers (`far_guesses`, #745): made once the
+    // answer is known, from the row it was read off.
+    let guesses_here = fwd
+        .block_rows_wanted
         .as_ref()
-        .map(|here| crate::inference::split::Capture {
-            layers: &here.set,
-            last: here.most_rows,
-        });
+        .and_then(crate::types::BlockRowsWanted::guesses_asked)
+        .filter(|_| {
+            is_last
+                && tp_meta.is_none()
+                && !draws_each_row
+                && live_rows.is_none()
+                && (!want_spec_output || fwd.spec_walk_at_tail)
+                && prompt_span.is_none_or(|s| s.ends_with(fwd.index_pos, input_positions as u32))
+        })
+        .filter(|_| model.has_shared_kv_head() || model.a_reply_teaches_from().is_some());
+    let caught_layers = {
+        let mut layers = rows_here
+            .as_ref()
+            .map_or_else(Default::default, |h| h.set.clone());
+        layers.extend(guesses_here.and(model.final_layer()));
+        layers
+    };
+    // A check keeps as many rows as the ask allows, or none; its guesses are
+    // read off whichever of them the walk ends at.
+    let rows_capture = (!caught_layers.is_empty()).then(|| crate::inference::split::Capture {
+        layers: &caught_layers,
+        last: rows_here
+            .as_ref()
+            .map_or(0, |h| h.most_rows)
+            .max(if guesses_here.is_none() {
+                0
+            } else if want_spec_output {
+                crate::inference::draft_tree::MAX_TREE_ROWS
+            } else if fwd.sequence_num == 0 && !model.has_shared_kv_head() && rows_here.is_none() {
+                // A prompt teaches the reply's own guesser (#751). Beside a
+                // block drafter's rows, only as many as those: a result
+                // carries every row kept of a layer it answers for.
+                crate::inference::reply_learner::prompt_rows()
+            } else {
+                1
+            }),
+    });
     let block_caught: std::cell::RefCell<Option<HashMap<usize, candle_core::Tensor>>> =
         Default::default();
     // The rows of this forward's tree read in earlier forwards — answered then.
@@ -4587,23 +4628,29 @@ async fn handle_forward(
         );
         result.token_ids = token_ids;
     }
-    if let (Some(here), Some(caught)) = (rows_here.as_ref(), block_caught.into_inner()) {
-        // A check walked here answers only the positions it kept — a tree's
-        // along its kept path, in order (#437). A tree that flows is answered
-        // a draw a row, and the drafter that reads rows never flows.
-        let kept = (want_spec_output && fwd.spec_walk_at_tail && !draws_each_row)
-            .then(|| {
-                crate::inference::sampling::rows_a_walk_kept(
-                    draft_tree.as_ref(),
-                    &fwd.draft_tokens,
-                    input_positions,
-                    &result.token_ids,
-                )
-            })
-            .transpose();
-        match kept.and_then(|kept| {
+    let caught = block_caught.into_inner();
+    // A check walked here answers only the positions it kept — a tree's
+    // along its kept path, in order (#437). A tree that flows is answered
+    // a draw a row, and the drafter that reads rows never flows.
+    let kept = (caught.is_some() && want_spec_output && fwd.spec_walk_at_tail && !draws_each_row)
+        .then(|| {
+            crate::inference::sampling::rows_a_walk_kept(
+                draft_tree.as_ref(),
+                &fwd.draft_tokens,
+                input_positions,
+                &result.token_ids,
+            )
+        })
+        .transpose();
+    // A check wider than the rows a drafter asked for sends it none, whatever
+    // its own guesses had it keep.
+    let rows_asked = rows_here
+        .as_ref()
+        .filter(|here| !want_spec_output || input_positions <= here.most_rows);
+    if let (Some(here), Some(caught)) = (rows_asked, caught.as_ref()) {
+        match kept.as_ref().map_err(String::clone).and_then(|kept| {
             block_rows_from(
-                &caught,
+                caught,
                 &here.layers,
                 fwd.index_pos,
                 input_positions,
@@ -4625,6 +4672,73 @@ async fn handle_forward(
             // by block for it.
             Err(e) => tracing::warn!(%request_id, error = %e,
                 "a block drafter's rows could not be kept; the reply goes on without them"),
+        }
+    }
+    if let (Some(asked), Some(last_layer)) = (
+        guesses_here,
+        caught
+            .as_ref()
+            .zip(model.final_layer())
+            .and_then(|(c, layer)| c.get(&layer)),
+    ) {
+        let guessed = kept.map_err(SwarmError::Internal).and_then(|kept| {
+            tokio::task::block_in_place(|| {
+                let answered = crate::inference::far_guesses::Answered {
+                    index_pos,
+                    rows: input_positions,
+                    kept: kept.as_deref(),
+                    words: &result.token_ids,
+                    last_layer,
+                };
+                let reply = (&fwd.sampling, fwd.generated_ids.as_slice());
+                let noise = fwd
+                    .coupling_seed
+                    .map(crate::inference::coupled_noise::CoupledNoise::new);
+                if model.has_shared_kv_head() {
+                    crate::inference::far_guesses::guessed_after(
+                        model,
+                        kv_store,
+                        &req_id_str,
+                        &answered,
+                        asked,
+                        reply,
+                        noise.as_ref(),
+                    )
+                } else {
+                    far_runs.learners.guessed_after(
+                        model,
+                        request_id,
+                        &answered,
+                        &crate::inference::reply_learner::Forwarded {
+                            of_the_prompt: fwd.sequence_num == 0,
+                            prompt_words: &[],
+                            guesses: if want_spec_output {
+                                &fwd.draft_tokens
+                            } else {
+                                &[]
+                            },
+                            tree: draft_tree.as_ref(),
+                            room: &|| room_for_a_guesser(model, kv_store),
+                        },
+                        asked,
+                        reply,
+                        noise.as_ref(),
+                    )
+                }
+            })
+        });
+        match guessed {
+            Ok(Some(guesses)) => {
+                result.block_rows = Some(crate::inference::far_guesses::sent_with(
+                    result.block_rows.take(),
+                    &guesses,
+                ));
+            }
+            Ok(None) => {}
+            // The reply is whole without them: the coordinator checks what
+            // else it has, or takes a step.
+            Err(e) => tracing::warn!(%request_id, error = %e,
+                "the next round's guesses could not be made here; the reply goes on without them"),
         }
     }
     if let (Some(run), Some(near)) = (far_run, far_side) {
@@ -4855,6 +4969,23 @@ fn split_prompt_saved_after_the_answer() -> bool {
     *AFTER.get_or_init(|| {
         std::env::var("SWARMLLM_SPLIT_PROMPT_SAVE").as_deref() != Ok("before-answer")
     })
+}
+
+/// Bytes a guesser a reply teaches may take where the model's final norm runs
+/// (`reply_learner`): what the live caches, the saved prompts and a reply's
+/// growth leave of the memory as it stands. Never counted against them later:
+/// the budget they ask is reconciled with the device each time.
+fn room_for_a_guesser(model: &SplitModel, kv_store: &KvCacheStore) -> u64 {
+    let home = model.kv_home();
+    let held = kv_store.occupancy();
+    let (live, cached) = (held.allocated_in(home), held.external_in(home));
+    match model.kv_budget_now(home, live, cached) {
+        (Some(budget), growth) => budget
+            .saturating_sub(live)
+            .saturating_sub(cached)
+            .saturating_sub(growth.bytes_between(0, REPLY_RESERVE_POSITIONS)),
+        (None, _) => u64::MAX,
+    }
 }
 
 /// Stored prompts kept beside the live cache are memory the head-room guard
@@ -6419,7 +6550,12 @@ fn sibling_attached(
     // card's free memory cannot count back what one still holds (#541 (c)).
     model.detach_sibling_drafter();
     let beside = model.sibling_beside(holds);
-    let loaded = (|| -> Result<Option<(SplitModel, u64)>, SwarmError> {
+    type Loaded = (
+        SplitModel,
+        u64,
+        Option<Arc<crate::inference::split::SpelledWords>>,
+    );
+    let loaded = (|| -> Result<Option<Loaded>, SwarmError> {
         use crate::model::manifest::ModelManifestExt;
         let dir = crate::model::shard::model_dir(data_dir, &ask.model_id.0);
         let manifest = crate::types::ModelManifest::load_from_dir(&dir)?;
@@ -6443,6 +6579,11 @@ fn sibling_attached(
             );
             return Ok(None);
         }
+        let words = ask
+            .spelled_for
+            .as_ref()
+            .map(|target| spelled_words(data_dir, target, &ask.model_id))
+            .transpose()?;
         // On the seat's device — the model's own device and stream (#541 (a)),
         // or the processor beside a card/processor split (#541 (i)): the
         // attach refuses a sibling the loader placed anywhere else. A load on
@@ -6463,14 +6604,15 @@ fn sibling_attached(
                 force_cpu: seat.is_cpu(),
             },
         )?;
-        Ok(Some((drafter, weight_bytes)))
+        Ok(Some((drafter, weight_bytes, words)))
     })();
     match loaded {
-        Ok(Some((drafter, weight_bytes))) => {
+        Ok(Some((drafter, weight_bytes, words))) => {
             match model.attach_sibling_drafter(
                 drafter,
                 ask.model_id.clone(),
                 ask.reads,
+                words,
                 weight_bytes,
                 beside,
             ) {
@@ -6725,20 +6867,25 @@ impl SiblingGuesses {
         held.truncate(self.valid);
         held.extend_from_slice(ctx.get(held.len()..).unwrap_or(&[]));
         let read = std::time::Instant::now();
-        let guesses = drafter.model.draft_after(
-            &drafter.kv,
-            crate::inference::split::SIBLING_CONVERSATION,
-            self.valid,
-            append,
-            gamma,
-            sampling,
-            history,
-            // Each guess drawn with the reply's noise at its place
-            // (`first + j`), the place the check's row draws it.
-            coupling,
-            self.prefill_chunk_tokens,
-            crate::inference::pipeline::draft_confidence_floor(),
-        )?;
+        let kv = &drafter.kv;
+        let guesses = drafter
+            .model
+            .guessing_in(drafter.words.clone(), |drafter| {
+                drafter.draft_after(
+                    kv,
+                    crate::inference::split::SIBLING_CONVERSATION,
+                    self.valid,
+                    append,
+                    gamma,
+                    sampling,
+                    history,
+                    // Each guess drawn with the reply's noise at its place
+                    // (`first + j`), the place the check's row draws it.
+                    coupling,
+                    self.prefill_chunk_tokens,
+                    crate::inference::pipeline::draft_confidence_floor(),
+                )
+            })?;
         drafter.held = held;
         // The reply's first read — the one `may_start` prices — times the
         // drafter's rate for the next reply's (a later catch-up can be single
@@ -6852,6 +6999,11 @@ struct MtpGuesses {
     /// Gemma 4's helper guesses (#745, `split::shared_kv_head`): it attends the model's own cache, so no row is taken in and
     /// `cache`, `tokens`, `hidden` and `chain` stay empty.
     by_the_helper: bool,
+    /// The reply teaches its own guesser (#751, `reply_learner`): it keeps
+    /// every row a check read, so the four fields above stay empty.
+    lesson: Option<crate::inference::reply_learner::ReplyLearner>,
+    /// What the last round's lesson took, charged to the next one's guesses.
+    lesson_ms: f64,
     /// The position of the next row to take in.
     next_pos: usize,
     /// The first allocation of the head's cache: the request's reservation.
@@ -7139,8 +7291,14 @@ impl MtpGuesses {
         kv_store: &crate::inference::split::KvCacheStore,
         req_id_str: &str,
     ) -> Option<Self> {
-        let mut head = Self::reading(model.mtp_capture_layer()?, kv_store, req_id_str);
+        let mut head = Self::reading(guess_head_layer(model)?, kv_store, req_id_str);
         head.by_the_helper = model.has_shared_kv_head();
+        if model.mtp_capture_layer().is_none() {
+            head.lesson = Some(crate::inference::reply_learner::ReplyLearner::beside(
+                model,
+                room_for_a_guesser(model, kv_store),
+            )?);
+        }
         Some(head)
     }
 
@@ -7172,6 +7330,8 @@ impl MtpGuesses {
             hidden: Vec::new(),
             last_h: None,
             by_the_helper: false,
+            lesson: None,
+            lesson_ms: 0.0,
             next_pos: 0,
             kv_reserve: kv_store
                 .reserved_positions(req_id_str)
@@ -7207,6 +7367,7 @@ impl MtpGuesses {
             tracing::warn!(reason = %why, "next-token head: no more guesses for this reply");
             self.stopped = Some(why);
             self.chain = None;
+            self.lesson = None;
             self.tokens.clear();
             self.hidden.clear();
         }
@@ -7228,6 +7389,10 @@ impl MtpGuesses {
                 "next-token head: {n} prompt rows from {first} of {}",
                 prompt.len()
             )));
+        }
+        if let Some(lesson) = self.lesson.as_mut() {
+            lesson.prompt_piece(model, kept)?;
+            return lesson.prompt_read(model, prompt, prompt.len());
         }
         if self.by_the_helper {
             let last = kept.narrow(1, n - 1, 1).map_err(SwarmError::internal)?;
@@ -7265,6 +7430,7 @@ impl MtpGuesses {
         index_pos: usize,
         tokens: &[u32],
         next: u32,
+        checked: &[u32],
         caught: Option<&HashMap<usize, candle_core::Tensor>>,
     ) -> Result<(), SwarmError> {
         let committed = tokens.len();
@@ -7273,6 +7439,30 @@ impl MtpGuesses {
             .ok_or_else(|| {
                 SwarmError::Internal("next-token head: the forward kept no rows".into())
             })?;
+        if let Some(lesson) = self.lesson.as_mut() {
+            let started = std::time::Instant::now();
+            let (rows, words): (Vec<usize>, Vec<u32>) = (
+                (0..committed).collect(),
+                tokens[1..].iter().copied().chain([next]).collect(),
+            );
+            let taught = tokio::task::block_in_place(|| {
+                lesson.next_word(index_pos, tokens[0])?;
+                lesson.checked(
+                    model,
+                    &crate::inference::reply_learner::Checked {
+                        index_pos,
+                        rows: 1 + checked.len(),
+                        guesses: checked,
+                        tree: None,
+                        kept: Some(&rows),
+                        words: &words,
+                        last_layer: kept,
+                    },
+                )
+            });
+            self.lesson_ms = started.elapsed().as_secs_f64() * 1000.0;
+            return taught;
+        }
         let h =
             model.mtp_hidden_from(&kept.narrow(1, 0, committed).map_err(SwarmError::internal)?)?;
         // Position `index_pos` reads the state before the round; it is
@@ -7336,6 +7526,50 @@ impl MtpGuesses {
         out.map_err(|e| Self::unless_lent_room_ran_out(model, e))
     }
 
+    /// [`Self::guesses`] by what this reply has taught (#751), a chain.
+    fn lesson_guesses(
+        &mut self,
+        model: &crate::inference::split::SplitModel,
+        next_token: u32,
+        index_pos: usize,
+        gamma: usize,
+        (sampling, history): (&crate::types::SamplingParams, &[u32]),
+        coupled: Option<crate::inference::split::CoupledGuessing<'_>>,
+    ) -> Result<Vec<u32>, SwarmError> {
+        let Some(lesson) = self.lesson.as_mut() else {
+            return Ok(Vec::new());
+        };
+        lesson.next_word(index_pos, next_token)?;
+        let step = crate::inference::pace::Step::begin(crate::inference::pace::CardStep::of(
+            gamma,
+            model.runs_entirely_on_card(),
+        ));
+        let grown = lesson.guess(
+            model,
+            crate::inference::split::RowTree {
+                nodes: gamma,
+                per_step: 1,
+            },
+            (
+                sampling,
+                history,
+                // The guesser keys its draws by position; a picture's rows
+                // are positions the reply's own count leaves out.
+                coupled
+                    .as_ref()
+                    .filter(|c| c.place == index_pos as u64 + 1)
+                    .map(|c| c.noise),
+            ),
+        );
+        step.end(
+            || {
+                let _ = model.device().synchronize();
+            },
+            || false,
+        );
+        Ok(grown?.tokens)
+    }
+
     /// [`Self::guesses`] by Gemma 4's helper: every guess attends the reply's own cache, at the same position.
     #[allow(clippy::too_many_arguments)]
     fn helper_guesses(
@@ -7369,7 +7603,7 @@ impl MtpGuesses {
             req_id_str,
             next_token,
             &before,
-            index_pos,
+            crate::inference::split::ReplyRows::all(index_pos),
             gamma,
             coupled,
             |pick| {
@@ -8241,6 +8475,7 @@ impl SplitHead {
                 start,
                 &self.tokens[start..upto],
                 self.tokens[upto],
+                &[],
                 Some(&kept),
             )?,
         }
@@ -9143,9 +9378,23 @@ fn card_carry_share() -> f64 {
 /// speculated (`speculating`), its card can guess and the stand-in is on.
 fn card_stand_in_for(
     model: &crate::inference::split::SplitModel,
+    kv_store: &KvCacheStore,
     speculating: bool,
 ) -> Option<crate::inference::split::RunStandIn> {
     if !speculating || local_guess_gamma_fixed() || !card_guesses_on() || !card_stand_in_on() {
+        return None;
+    }
+    // What the reply teaches guesses in a tenth of the time the card's layers
+    // take, and both would keep their own rows (#751) — where the card has room
+    // left for it. The model's own guess head goes first either way.
+    if crate::inference::reply_learner::before_the_cards_own()
+        && guess_head_layer(model).is_some()
+        && (model.mtp_capture_layer().is_some()
+            || crate::inference::reply_learner::ReplyLearner::fits(
+                model,
+                room_for_a_guesser(model, kv_store),
+            ))
+    {
         return None;
     }
     let stand_in =
@@ -9707,9 +9956,7 @@ impl LocalSpec {
         if self.fixed {
             return self;
         }
-        let rows = model
-            .mtp_capture_layer()
-            .and_then(|layer| kept.get(&layer).cloned());
+        let rows = guess_head_layer(model).and_then(|layer| kept.get(&layer).cloned());
         self.with_mtp(
             model,
             kv_store,
@@ -10456,7 +10703,16 @@ impl LocalSpec {
                 let started = std::time::Instant::now();
                 let guessed = tokio::task::block_in_place(|| {
                     let _g = crate::inference::attn_kernel::ForceStandardAttnGuard::new(force_attn);
-                    if mtp.by_the_helper {
+                    if mtp.lesson.is_some() {
+                        mtp.lesson_guesses(
+                            model,
+                            next_token,
+                            *index_pos,
+                            gamma,
+                            (sampling, generated),
+                            coupled_head,
+                        )
+                    } else if mtp.by_the_helper {
                         mtp.helper_guesses(
                             model,
                             kv_store,
@@ -10472,9 +10728,9 @@ impl LocalSpec {
                 });
                 match guessed {
                     Ok(guesses) if !guesses.is_empty() => {
-                        mtp.guess_ms.record(
-                            started.elapsed().as_secs_f64() * 1000.0 / guesses.len() as f64,
-                        );
+                        let ms = started.elapsed().as_secs_f64() * 1000.0
+                            + std::mem::take(&mut mtp.lesson_ms);
+                        mtp.guess_ms.record(ms / guesses.len() as f64);
                         mtp_guessed = guesses.len();
                         found = guesses;
                         worth = found.len();
@@ -10690,7 +10946,14 @@ impl LocalSpec {
                 .last()
                 .ok_or_else(|| SwarmError::Internal("a round wrote no word".into()))
                 .and_then(|&next| {
-                    mtp.take_the_round(model, *index_pos, &committed, next, round.caught.as_ref())
+                    mtp.take_the_round(
+                        model,
+                        *index_pos,
+                        &committed,
+                        next,
+                        &found[..worth],
+                        round.caught.as_ref(),
+                    )
                 });
             if let Err(e) = taken {
                 mtp.stop(e.to_string());
@@ -10998,9 +11261,18 @@ fn prompt_capture_for_guesses(
     } else {
         crate::inference::split::MTP_PROMPT_ROWS
     };
-    model
-        .mtp_capture_layer()
-        .map(|layer| (std::iter::once(layer).collect(), most))
+    guess_head_layer(model).map(|layer| (std::iter::once(layer).collect(), most))
+}
+
+/// The layer a whole model's [`MtpGuesses`] reads: its own guess head's, else
+/// — where nothing else guesses beside the model — the last one, whose rows
+/// teach the reply's own guesser (#751).
+fn guess_head_layer(model: &crate::inference::split::SplitModel) -> Option<usize> {
+    model.mtp_capture_layer().or_else(|| {
+        model.a_reply_teaches_from().filter(|_| {
+            model.is_first() && model.block_drafter().is_none() && model.sibling_drafter().is_none()
+        })
+    })
 }
 
 /// The rows the prompt pass kept for the reply's guesser, layer by layer, in
@@ -13899,7 +14171,7 @@ async fn handle_generate(
     }
     // The card's stand-in for the run its guesses skip is fitted from the
     // prompt's last positions first (`CardGuesses`).
-    let mut stand_in = card_stand_in_for(model, speculating);
+    let mut stand_in = card_stand_in_for(model, kv_store, speculating);
     // The reply's guesser — a block drafter (`BlockGuesses`), else the model's
     // own guess head (`MtpGuesses`) — reads the prompt's last rows of the
     // layers it names. A card's stand-in, where there is one, keeps its own
@@ -14603,6 +14875,48 @@ fn keep_what_a_stopped_read_left(
     }
 }
 
+/// `target`'s words matched by spelling with those of `own`, a small model
+/// guessing for it here (#752): read off the two headers once, then kept.
+fn spelled_words(
+    data_dir: &std::path::Path,
+    target: &crate::types::ModelId,
+    own: &crate::types::ModelId,
+) -> Result<Arc<crate::inference::split::SpelledWords>, SwarmError> {
+    type Matched = HashMap<
+        (crate::types::ModelId, crate::types::ModelId),
+        Arc<crate::inference::split::SpelledWords>,
+    >;
+    static MATCHED: std::sync::OnceLock<std::sync::Mutex<Matched>> = std::sync::OnceLock::new();
+    let mut matched = MATCHED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pair = (target.clone(), own.clone());
+    if let Some(words) = matched.get(&pair) {
+        return Ok(words.clone());
+    }
+    let vocabulary = |model: &crate::types::ModelId| {
+        let header = crate::model::shard::model_dir(data_dir, &model.0)
+            .join(crate::model::shard::HEADER_FILENAME);
+        crate::inference::split::GgufTokenizerMeta::from_gguf_file(&header)
+    };
+    let started = std::time::Instant::now();
+    let words = Arc::new(crate::inference::split::SpelledWords::between(
+        &vocabulary(target)?,
+        &vocabulary(own)?,
+    ));
+    tracing::info!(
+        target_model = %target,
+        drafter = %own,
+        words = words.len(),
+        alike = words.alike(),
+        took_ms = started.elapsed().as_millis() as u64,
+        "DIAG: a small model of another vocabulary guesses, their words matched by spelling (#752)"
+    );
+    matched.insert(pair, words.clone());
+    Ok(words)
+}
+
 /// Guess `gamma` tokens with this model for a bigger one's request
 /// (`DaemonMsg::Draft`) — the drafter of speculation across computers, run in
 /// this engine from the model's shards instead of in llama.cpp from a whole
@@ -14646,22 +14960,29 @@ async fn handle_draft(
     let model = models
         .get_mut(&key)
         .ok_or_else(|| SwarmError::Internal("Model vanished after load".into()))?;
+    let words = d
+        .spelled_for
+        .as_ref()
+        .map(|target| tokio::task::block_in_place(|| spelled_words(data_dir, target, &d.model_id)))
+        .transpose()?;
     let req = d.request_id.to_string();
     if let Some(ask) = &d.flow {
         if d.for_the_owner {
             kv_store.mark_owner_request(&req);
         }
         let proposed = tokio::task::block_in_place(|| {
-            grow_flow_call(
-                model,
-                kv_store,
-                prefix_cache,
-                flow_sessions,
-                &req,
-                &d,
-                ask,
-                prefill_chunk_tokens,
-            )
+            model.guessing_in(words, |model| {
+                grow_flow_call(
+                    model,
+                    kv_store,
+                    prefix_cache,
+                    flow_sessions,
+                    &req,
+                    &d,
+                    ask,
+                    prefill_chunk_tokens,
+                )
+            })
         })?;
         let (parents, tokens) = proposed
             .into_iter()
@@ -14690,6 +15011,15 @@ async fn handle_draft(
     if d.for_the_owner {
         kv_store.mark_owner_request(&req);
     }
+    // What this model reads the call's words as (#752): a saved prompt is
+    // kept, and found again, by the words its cache was read from.
+    let own = match &words {
+        Some(words) => Some(words.read(&d.append).ok_or_else(|| {
+            SwarmError::Validation("a draft call names a word past the vocabulary".into())
+        })?),
+        None => None,
+    };
+    let own = own.as_deref().unwrap_or(&d.append);
     let gamma = d.gamma as usize;
     // The first call reads the whole prompt: admitted as a prompt, with room
     // for the reply's guesses, before any memory is claimed. A later call is
@@ -14717,7 +15047,7 @@ async fn handle_draft(
                 kv_store,
                 prefix_cache,
                 &req,
-                &d.append,
+                own,
                 reply_positions,
                 keeps,
                 prefill_chunk_tokens,
@@ -14740,7 +15070,7 @@ async fn handle_draft(
         .coupling_seed
         .map(crate::inference::coupled_noise::CoupledNoise::new);
     let mut runner_ups = Vec::new();
-    let drafted = tokio::task::block_in_place(|| match &d.tree {
+    let guess = |model: &mut SplitModel| match &d.tree {
         Some(tree) => model
             .draft_tree_after(
                 kv_store,
@@ -14784,13 +15114,14 @@ async fn handle_draft(
                 (d.runner_ups && noise.is_none()).then_some(&mut runner_ups),
             )
             .map(|tokens| (tokens, Vec::new(), Vec::new())),
-    });
+    };
+    let drafted = tokio::task::block_in_place(|| model.guessing_in(words, guess));
     let keeps = keeps && reads_the_prompt && !model.carries_recurrent_state();
     // Told to stop part-way: a reply over before the read is no loss to the
     // next turn, which reads on from here.
     if keeps && drafted.is_err() && kv_store.request_cancelled(&req) {
         tokio::task::block_in_place(|| {
-            keep_what_a_stopped_read_left(model, kv_store, prefix_cache, &req, &d.append)
+            keep_what_a_stopped_read_left(model, kv_store, prefix_cache, &req, own)
         });
     }
     let (tokens, parents, scores) = drafted?;
@@ -14811,7 +15142,7 @@ async fn handle_draft(
     // Copied once the answer is out; a recurrent one was, short of its end.
     if keeps {
         tokio::task::block_in_place(|| {
-            keep_a_drafters_prompt(model, kv_store, prefix_cache, &req, &d.append)
+            keep_a_drafters_prompt(model, kv_store, prefix_cache, &req, own)
         });
     }
     Ok(())
@@ -14874,7 +15205,12 @@ impl FlowSessions {
 /// it into the model's prior; a cancel or an error drops it, never the reply.
 /// At most [`MOST_FLOW_SESSIONS`], the one used longest ago going first.
 #[derive(Default)]
-struct FarRuns(HashMap<Uuid, FarRun>);
+struct FarRuns {
+    runs: HashMap<Uuid, FarRun>,
+    /// The guessers replies teach beside the model's last layers (FUTURE_WORK
+    /// #751): kept here so whatever ends a request ends both.
+    learners: crate::inference::reply_learner::ReplyLearners,
+}
 
 type RangeKey = (usize, usize, usize, usize);
 
@@ -14915,13 +15251,17 @@ impl FarRuns {
         device: &candle_core::Device,
     ) {
         let (near, range) = side;
-        if !self.0.contains_key(&request_id) {
-            while self.0.len() >= MOST_FLOW_SESSIONS {
-                let Some(oldest) = self.0.iter().min_by_key(|(_, f)| f.used).map(|(id, _)| *id)
+        if !self.runs.contains_key(&request_id) {
+            while self.runs.len() >= MOST_FLOW_SESSIONS {
+                let Some(oldest) = self
+                    .runs
+                    .iter()
+                    .min_by_key(|(_, f)| f.used)
+                    .map(|(id, _)| *id)
                 else {
                     break;
                 };
-                self.0.remove(&oldest);
+                self.runs.remove(&oldest);
             }
             let Some(stand_in) =
                 crate::inference::split::RunStandIn::for_far_run(run.0, run.1, device)
@@ -14937,7 +15277,7 @@ impl FarRuns {
             } else {
                 stand_in
             };
-            self.0.insert(
+            self.runs.insert(
                 request_id,
                 FarRun {
                     run,
@@ -14954,7 +15294,7 @@ impl FarRuns {
                 },
             );
         }
-        let Some(far) = self.0.get_mut(&request_id).filter(|f| f.run == run) else {
+        let Some(far) = self.runs.get_mut(&request_id).filter(|f| f.run == run) else {
             return;
         };
         far.used = std::time::Instant::now();
@@ -14986,7 +15326,8 @@ impl FarRuns {
 
     /// Fold a finished request's far run into its model's prior.
     fn release(&mut self, request_id: &Uuid, models: &mut HashMap<RangeKey, SplitModel>) {
-        let Some(far) = self.0.remove(request_id) else {
+        self.learners.release(request_id);
+        let Some(far) = self.runs.remove(request_id) else {
             return;
         };
         // Once a reply, and only on a chain that starts and finishes here.
@@ -15006,8 +15347,9 @@ impl FarRuns {
     }
 
     fn forget_cancelled(&mut self, cancelled: &CancelledSet) {
-        if !self.0.is_empty() {
-            self.0.retain(|id, _| !cancelled.contains_key(id));
+        self.learners.retain(|id| !cancelled.contains_key(id));
+        if !self.runs.is_empty() {
+            self.runs.retain(|id, _| !cancelled.contains_key(id));
         }
     }
 
@@ -15019,7 +15361,7 @@ impl FarRuns {
         upto: usize,
         models: &mut HashMap<RangeKey, SplitModel>,
     ) {
-        let Some(far) = self.0.get_mut(request_id) else {
+        let Some(far) = self.runs.get_mut(request_id) else {
             return;
         };
         let Some(last) = far.last.and_then(|k| models.get_mut(&k)) else {
@@ -15027,7 +15369,7 @@ impl FarRuns {
         };
         if let Err(e) = tokio::task::block_in_place(|| far.commit(upto, last)) {
             tracing::warn!(%request_id, error = %e, "head guesses: stand-in dropped for this reply");
-            self.0.remove(request_id);
+            self.runs.remove(request_id);
         }
     }
 }
@@ -15145,16 +15487,20 @@ async fn handle_head_guess(
     far_runs.commit(&g.request_id, index_pos, models);
     let req = g.request_id.to_string();
     let guessed = tokio::task::block_in_place(|| -> Result<Vec<u32>, SwarmError> {
-        let refreshed = match far_runs.0.get_mut(&g.request_id).filter(|f| f.run == run) {
+        let refreshed = match far_runs
+            .runs
+            .get_mut(&g.request_id)
+            .filter(|f| f.run == run)
+        {
             Some(far) => far.stand_in.refresh(),
             None => return Ok(Vec::new()),
         };
         if let Err(e) = refreshed {
             tracing::warn!(request_id = %g.request_id, error = %e, "head guesses: stand-in dropped for this reply");
-            far_runs.0.remove(&g.request_id);
+            far_runs.runs.remove(&g.request_id);
             return Ok(Vec::new());
         }
-        let Some(far) = far_runs.0.get_mut(&g.request_id) else {
+        let Some(far) = far_runs.runs.get_mut(&g.request_id) else {
             return Ok(Vec::new());
         };
         let Some(bridge) = far.stand_in.bridge().cloned() else {
@@ -18119,6 +18465,9 @@ mod local_speculation_tests {
             let ask = crate::inference::worker_ipc::SiblingDrafterAsk {
                 model_id: id("SWARMLLM_GUESS_TEST_SIBLING_ID"),
                 reads: u32::MAX,
+                spelled_for: std::env::var("SWARMLLM_GUESS_TEST_SPELLED_FOR")
+                    .ok()
+                    .map(crate::types::ModelId),
             };
             let attached = attach_sibling_drafter(
                 &mut model,
@@ -18146,6 +18495,7 @@ mod local_speculation_tests {
                 drafter,
                 crate::types::ModelId("sibling".into()),
                 reads,
+                None,
                 bytes,
                 beside,
             );
@@ -21490,6 +21840,7 @@ mod up_front_admission_tests {
             drafter,
             crate::types::ModelId("sibling".into()),
             u32::MAX,
+            None,
             sibling_weights,
             beside,
         );
@@ -21661,7 +22012,7 @@ mod up_front_admission_tests {
         assert!(admit(&mut model, long), "admitted in the copy's room");
         assert_eq!(lent(&model), 0, "given back");
         let caught: HashMap<usize, Tensor> = [(layer, trunk_rows(2))].into();
-        g.take_the_round(&model, 4, &[5, guessed[0]], 6, Some(&caught))
+        g.take_the_round(&model, 4, &[5, guessed[0]], 6, &[guessed[0]], Some(&caught))
             .unwrap();
         let guessed = g.guesses(&model, 6, 6, 3, None).unwrap();
         assert_eq!(guessed.len(), 3, "the reply goes on guessing");
@@ -21756,7 +22107,7 @@ mod up_front_admission_tests {
         let first = g.picks.last.as_ref().expect("both picks kept").1[0];
         let instead = (0..).find(|w| ![first.drawn, first.likeliest].contains(w));
         let caught: HashMap<usize, Tensor> = [(layer, trunk_rows(1))].into();
-        g.take_the_round(&model, 4, &[5], instead.unwrap(), Some(&caught))
+        g.take_the_round(&model, 4, &[5], instead.unwrap(), &[], Some(&caught))
             .unwrap();
         let p = &g.picks;
         assert_eq!(

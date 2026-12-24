@@ -619,6 +619,7 @@ mod tests {
             request_id: uuid::Uuid::nil(),
             model_id: crate::types::ModelId("drafter".into()),
             layer_range: (0, 24),
+            spelled_for: None,
             keep: 0,
             append: vec![1, 2],
             gamma: 4,

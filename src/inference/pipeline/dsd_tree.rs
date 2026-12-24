@@ -266,6 +266,8 @@ pub(super) struct TreeRounds {
     /// Kept guesses whose cache rows sat out of place: read again at the head
     /// of the next check, which must then be a tree's.
     pub reread: Vec<u32>,
+    /// What a checked guess is worth beyond its chance of being kept ([`CheckPrice::taught`]).
+    pub taught: f64,
     /// A segment refused to check a tree: chains for the rest of the reply.
     pub refused: bool,
     /// Guesses checked a round, recently — what the next tree is grown for.
@@ -357,6 +359,7 @@ impl TreeRounds {
         Self {
             calibration: 1.0,
             reread: Vec::new(),
+            taught: 0.0,
             refused: false,
             recent_sent: f64::from(MOST_ROWS_GROWN),
             recent_kept: 0.0,
@@ -607,6 +610,7 @@ impl TreeRounds {
                     CheckPrice {
                         fixed_ms,
                         per_row_ms,
+                        taught: self.taught,
                     },
                     self.calibration,
                     most,

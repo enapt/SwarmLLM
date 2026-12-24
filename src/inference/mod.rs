@@ -14,6 +14,7 @@ pub mod decode_attn;
 pub mod draft_tree;
 pub mod dsd_controller;
 pub mod executor;
+pub(crate) mod far_guesses;
 pub mod fast_math;
 pub(crate) mod harmony;
 #[cfg(feature = "candle-cuda")]
@@ -37,6 +38,7 @@ pub mod process_pool;
 pub(crate) mod prof;
 pub mod quant;
 pub(crate) mod reply_grammar;
+pub(crate) mod reply_learner;
 pub mod residual_norm;
 pub mod route_override;
 pub mod router;

@@ -6,6 +6,7 @@ use crate::error::SwarmError;
 
 use super::kv_cache::KvCacheStore;
 use super::model::SplitModel;
+use super::spelled::{Begins, Begun, SpelledWords, WORDS_A_ROW};
 
 /// The longest read a draft call makes as single positions on a card (see
 /// `draft_after`): past a few positions, one pass reading the weights once
@@ -57,6 +58,10 @@ pub struct FlowGrowth {
     followers: Vec<Vec<(u32, f32)>>,
     /// A copied row not yet rated: its rating waits for its parent's read.
     unrated: Vec<bool>,
+    /// Guessing for a model of another vocabulary (#752): what each read row
+    /// left begun, and what was begun before the tree's first row.
+    begins: Vec<Begins>,
+    begun_before: Begun,
     /// Where this tree's calls spent their time, logged once as it ends.
     times: FlowTimes,
 }
@@ -205,6 +210,17 @@ fn side_candidates(
 }
 
 impl FlowGrowth {
+    /// What is begun once `row` is written: known from its parent's read.
+    fn begun_at(&self, row: usize) -> Begun {
+        match self.flow.tree().parent(row) {
+            None => self.begun_before.clone(),
+            Some(parent) => self
+                .begins
+                .get(parent)
+                .map_or_else(Begun::default, |b| b.after(self.flow.tokens()[row])),
+        }
+    }
+
     /// The tree as this session holds it.
     #[cfg(test)]
     pub(crate) fn flow(&self) -> &crate::inference::draft_tree::FlowTree {
@@ -247,11 +263,11 @@ pub struct FlowStep<'a> {
 
 /// A guess waiting for a place in the tree, rated by its path's log-probability.
 #[derive(Debug)]
-struct Candidate {
-    score: f32,
-    own: f32,
-    parent: Option<usize>,
-    token: u32,
+pub(super) struct Candidate {
+    pub(super) score: f32,
+    pub(super) own: f32,
+    pub(super) parent: Option<usize>,
+    pub(super) token: u32,
 }
 
 impl PartialEq for Candidate {
@@ -560,11 +576,17 @@ fn likeliest_for_a_coupled_draw(
     let Some(k) = crate::inference::sampling::coupled_draw_reads_only_top_k(sampling, vocab) else {
         return Ok(None);
     };
+    Ok(top_k_there(logits, sampling.temperature, k.max(TREE_CHILDREN)).map(|rows| (rows, vocab)))
+}
+
+/// Each of a `[rows, vocab]` table's `k` likeliest, with their raw scores, as a
+/// card ranks them for the host; `None` where none does: the rows are read whole.
+fn top_k_there(logits: &candle_core::Tensor, temperature: f32, k: usize) -> Option<RankedTopK> {
     #[cfg(feature = "candle-cuda")]
     {
         use crate::inference::tree_rank::{top_k_on_the_card, CardTopK};
-        match top_k_on_the_card(logits, sampling.temperature, k.max(TREE_CHILDREN)) {
-            Ok(CardTopK::Rows(rows)) => return Ok(Some((rows, vocab))),
+        match top_k_on_the_card(logits, temperature, k) {
+            Ok(CardTopK::Rows(rows)) => return Some(rows),
             Ok(CardTopK::NotTaken | CardTopK::NotFinite) => {}
             // A kernel that will not load or launch costs the level its
             // speed, never the drafter: the rows are read whole.
@@ -573,15 +595,39 @@ fn likeliest_for_a_coupled_draw(
                 WARNED.call_once(|| {
                     tracing::warn!(
                         error = %e,
-                        "the card's top-k for a sampled reply failed; reading its rows whole"
+                        "the card's top-k of a guesser's rows failed; reading them whole"
                     );
                 });
             }
         }
     }
     #[cfg(not(feature = "candle-cuda"))]
-    let _ = k;
-    Ok(None)
+    let _ = (logits, temperature, k);
+    None
+}
+
+/// The likeliest words of each of a `[rows, vocab]` table's rows at temperature
+/// 1, as many as a guess in another vocabulary's words reads ([`SpelledWords::over`]).
+fn likeliest_words(logits: &candle_core::Tensor) -> Result<RankedTopK, SwarmError> {
+    if let Some(rows) = top_k_there(logits, 1.0, WORDS_A_ROW) {
+        return Ok(rows);
+    }
+    let rows: Vec<Vec<f32>> = logits
+        .to_dtype(candle_core::DType::F32)
+        .and_then(|t| t.to_vec2())
+        .map_err(SwarmError::internal)?;
+    Ok(rows
+        .iter()
+        .map(|row| likeliest_scored(row, 1.0, WORDS_A_ROW))
+        .collect())
+}
+
+/// One row's scores as a table of one row.
+fn one_row(logits: &candle_core::Tensor) -> Result<candle_core::Tensor, SwarmError> {
+    logits
+        .flatten_all()
+        .and_then(|t| t.unsqueeze(0))
+        .map_err(SwarmError::internal)
 }
 
 /// A chain's sampled guess from the card: its one row's likeliest ranked there
@@ -596,11 +642,7 @@ fn coupled_guess_on_the_card(
     noise: &crate::inference::coupled_noise::CoupledNoise,
     position: u64,
 ) -> Result<Option<(u32, f32)>, SwarmError> {
-    let row = logits
-        .flatten_all()
-        .and_then(|t| t.unsqueeze(0))
-        .map_err(SwarmError::internal)?;
-    let Some((rows, vocab)) = likeliest_for_a_coupled_draw(&row, sampling)? else {
+    let Some((rows, vocab)) = likeliest_for_a_coupled_draw(&one_row(logits)?, sampling)? else {
         return Ok(None);
     };
     let Some(ranked) = rows.first().filter(|r| !r.is_empty()) else {
@@ -627,7 +669,7 @@ fn coupled_guess_on_the_card(
 /// followers the card already ranked ([`likeliest_rows_where_they_are`]), or a
 /// sampled row's likeliest the card ranked for its draw
 /// ([`likeliest_for_a_coupled_draw`]).
-enum RowScores<'a> {
+pub(super) enum RowScores<'a> {
     Logits(&'a [f32]),
     Ranked(&'a [(u32, f32)]),
     Candidates {
@@ -643,7 +685,7 @@ impl RowScores<'_> {
     /// the sampler reads before drawing from a whole row (its penalties); a row
     /// is ranked on the card only where nothing reads it. The ONE way a tree's
     /// growth turns a row into followers, rounds and flow alike.
-    fn followers(
+    pub(super) fn followers(
         &self,
         sampling: &crate::types::SamplingParams,
         draw: Option<(&crate::inference::coupled_noise::CoupledNoise, u64)>,
@@ -786,14 +828,14 @@ fn followers_rated_by_the_shared_noise(
 /// Each row of a tree step's `[rows, vocab]` logits for its queue: ranked on
 /// the card where nothing needs the whole row — a sampled row's draw needs
 /// only its top k — else read back whole.
-enum StepScores {
+pub(super) enum StepScores {
     Logits(Vec<Vec<f32>>),
     Ranked(RankedRows),
     Candidates { rows: RankedTopK, vocab: usize },
 }
 
 impl StepScores {
-    fn read(
+    pub(super) fn read(
         logits: &candle_core::Tensor,
         sampling: &crate::types::SamplingParams,
         coupled: bool,
@@ -826,7 +868,7 @@ impl StepScores {
         }
     }
 
-    fn row(&self, i: usize) -> RowScores<'_> {
+    pub(super) fn row(&self, i: usize) -> RowScores<'_> {
         match self {
             Self::Logits(rows) => RowScores::Logits(&rows[i]),
             Self::Ranked(rows) => RowScores::Ranked(&rows[i]),
@@ -835,6 +877,59 @@ impl StepScores {
                 vocab: *vocab,
             },
         }
+    }
+}
+
+/// A step's rows as a tree takes its followers from them: scored in this
+/// model's own words, or — guessing for a model of another vocabulary (#752) —
+/// each row's likeliest words, said in that model's as the row is read.
+enum StepRows {
+    Own(StepScores),
+    Spelled(std::sync::Arc<SpelledWords>, RankedTopK),
+}
+
+impl StepRows {
+    fn len(&self) -> usize {
+        match self {
+            Self::Own(scores) => scores.len(),
+            Self::Spelled(_, rows) => rows.len(),
+        }
+    }
+
+    /// [`RowScores::followers`] of row `i`, and what each of them would leave
+    /// begun; `begun` is what the text before the row did.
+    fn followers(
+        &self,
+        i: usize,
+        begun: &Begun,
+        sampling: &crate::types::SamplingParams,
+        draw: Option<(&crate::inference::coupled_noise::CoupledNoise, u64)>,
+        history: impl FnOnce() -> Vec<u32>,
+        ctx: &mut crate::inference::sampling::SamplingContext,
+    ) -> (Vec<(u32, f32)>, Begins) {
+        let (words, row) = match self {
+            Self::Own(scores) => {
+                let followers = scores.row(i).followers(sampling, draw, history, ctx);
+                return (followers, Begins::default());
+            }
+            Self::Spelled(words, rows) => (words, &rows[i]),
+        };
+        let (likeliest, begins) = words.over(row, begun, sampling.temperature);
+        let whole;
+        let scores = if draw.is_none()
+            || likeliest.is_empty()
+            || crate::inference::sampling::coupled_draw_reads_only_top_k(sampling, words.len())
+                .is_some()
+        {
+            RowScores::Candidates {
+                likeliest: &likeliest,
+                vocab: words.len(),
+            }
+        } else {
+            whole = words.whole_row(&likeliest);
+            RowScores::Logits(&whole)
+        };
+        (scores.followers(sampling, draw, history, ctx), begins)
     }
 }
 
@@ -915,8 +1010,23 @@ impl SplitModel {
         stop_below: Option<f32>,
         mut runner_ups: Option<&mut Vec<crate::inference::worker_ipc::RunnerUp>>,
     ) -> Result<Vec<u32>, SwarmError> {
-        let mut logits = self.read_after(kv, request_id, keep, append, prefill_chunk_tokens)?;
+        let (mut logits, begun) =
+            self.read_after(kv, request_id, keep, append, prefill_chunk_tokens)?;
         let first = keep + append.len();
+        if let Some(words) = self.spelled.words.clone() {
+            return self.spelled_chain(
+                kv,
+                request_id,
+                &words,
+                (first, logits, begun),
+                gamma,
+                sampling,
+                history,
+                noise,
+                stop_below,
+                runner_ups,
+            );
+        }
         if noise.is_none() && self.device.is_cuda() && runner_ups.is_none() {
             return self.argmax_guesses_on_card(
                 kv,
@@ -1001,10 +1111,159 @@ impl SplitModel {
         Ok(guesses)
     }
 
+    /// [`Self::draft_chain`]'s loop where the guesses are for a model of
+    /// another vocabulary (#752), after the read that left `(first, logits,
+    /// begun)`: each row's likeliest words come to the host, where they become
+    /// the other's.
+    #[allow(clippy::too_many_arguments)]
+    fn spelled_chain(
+        &mut self,
+        kv: &KvCacheStore,
+        request_id: &str,
+        words: &SpelledWords,
+        (first, mut logits, mut begun): (usize, candle_core::Tensor, Begun),
+        gamma: usize,
+        sampling: &crate::types::SamplingParams,
+        history: &[u32],
+        noise: Option<&crate::inference::coupled_noise::CoupledNoise>,
+        stop_below: Option<f32>,
+        mut runner_ups: Option<&mut Vec<crate::inference::worker_ipc::RunnerUp>>,
+    ) -> Result<Vec<u32>, SwarmError> {
+        use crate::inference::sampling::{
+            coupled_draw_reads_only_top_k, sample_coupled_from_top_k, sample_token_coupled,
+        };
+        let mut history = history.to_vec();
+        let mut ctx = crate::inference::sampling::SamplingContext::new(0);
+        let mut guesses = Vec::with_capacity(gamma);
+        for j in 0..gamma {
+            let row = likeliest_words(&one_row(&logits)?)?;
+            let row = row.first().map_or(&[][..], Vec::as_slice);
+            let (likeliest, begins) = words.over(row, &begun, sampling.temperature);
+            let position = (first + j) as u64;
+            // A row with nothing finite guesses the first word, as an argmax
+            // over it does, and is as unsure as a guess can be.
+            let best = likeliest.first().map_or(0, |c| c.token);
+            let t = match noise {
+                Some(noise) if !likeliest.is_empty() => {
+                    match coupled_draw_reads_only_top_k(sampling, words.len()) {
+                        Some(k) => sample_coupled_from_top_k(
+                            &likeliest[..k.min(likeliest.len())],
+                            sampling,
+                            &mut ctx,
+                            noise,
+                            position,
+                            words.len(),
+                        ),
+                        None => sample_token_coupled(
+                            &mut words.whole_row(&likeliest),
+                            sampling,
+                            &history,
+                            &mut ctx,
+                            noise,
+                            position,
+                        ),
+                    }
+                }
+                _ => best,
+            };
+            let chance = |t: u32| {
+                likeliest
+                    .iter()
+                    .find(|c| c.token == t)
+                    .map_or(0.0, |c| c.logp.exp())
+            };
+            if let (Some(sink), None) = (runner_ups.as_mut(), noise) {
+                let second = likeliest.get(1).map_or(0, |c| c.token);
+                sink.push(crate::inference::worker_ipc::RunnerUp {
+                    guess_p: chance(t),
+                    token: second,
+                    p: likeliest.get(1).map_or(0.0, |c| c.logp.exp()),
+                });
+            }
+            self.spelled.remember(request_id, first + j - 1, &begins);
+            begun = begins.after(t);
+            guesses.push(t);
+            history.push(t);
+            if stop_below.is_some_and(|floor| chance(t) < floor) {
+                break;
+            }
+            if j + 1 < gamma {
+                let next = self.guess_tensor(&[t])?;
+                logits = self.forward(&next, first + j, kv, request_id)?;
+            }
+        }
+        Ok(guesses)
+    }
+
+    /// Guess for a model of another vocabulary while `f` runs (#752): every
+    /// word that comes in and every guess that goes out is one of `words`'
+    /// target's. `None` guesses in this model's own.
+    pub(crate) fn guessing_in<R>(
+        &mut self,
+        words: Option<std::sync::Arc<SpelledWords>>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let before = std::mem::replace(&mut self.spelled.words, words);
+        let out = f(self);
+        self.spelled.words = before;
+        out
+    }
+
+    /// The words a drafting call may name: every number below it can be read.
+    fn words_it_reads(&self) -> Option<usize> {
+        match &self.spelled.words {
+            Some(words) => Some(words.len()),
+            None => self.embedding_rows(),
+        }
+    }
+
+    /// `ids`, words of the model this one guesses for, as this one reads them.
+    fn guess_tensor(&self, ids: &[u32]) -> Result<candle_core::Tensor, SwarmError> {
+        match &self.spelled.words {
+            Some(words) => self.tensor_from_ids(&words.read(ids).ok_or_else(|| {
+                SwarmError::Validation("a guess names a word past the vocabulary".into())
+            })?),
+            None => self.tensor_from_ids(ids),
+        }
+    }
+
+    /// A step's `[rows, vocab]` scores as a tree takes its followers from them.
+    fn step_rows(
+        &self,
+        logits: &candle_core::Tensor,
+        sampling: &crate::types::SamplingParams,
+        coupled: bool,
+    ) -> Result<StepRows, SwarmError> {
+        Ok(match &self.spelled.words {
+            Some(words) => StepRows::Spelled(words.clone(), likeliest_words(logits)?),
+            None => StepRows::Own(StepScores::read(logits, sampling, coupled)?),
+        })
+    }
+
+    /// What the row at position `at` leaves begun, for the word after it and
+    /// for the next call; nothing where this model guesses in its own words.
+    fn begins_of(
+        &mut self,
+        request_id: &str,
+        at: usize,
+        logits: &candle_core::Tensor,
+        begun: &Begun,
+    ) -> Result<Begins, SwarmError> {
+        let Some(words) = self.spelled.words.clone() else {
+            return Ok(Begins::default());
+        };
+        let row = likeliest_words(&one_row(logits)?)?;
+        let row = row.first().map_or(&[][..], Vec::as_slice);
+        let (_, begins) = words.over(row, begun, 0.0);
+        self.spelled.remember(request_id, at, &begins);
+        Ok(begins)
+    }
+
     /// Cut this request's cache back to `keep` and read `append` into it,
     /// answering the last position's logits — the start of every drafting call
-    /// ([`Self::draft_after`], [`Self::draft_tree_after`]). A cache holding
-    /// fewer than `keep` positions is refused (see `draft_after`).
+    /// ([`Self::draft_after`], [`Self::draft_tree_after`]) — and what the text
+    /// before that position's row has begun (#752). A cache holding fewer than
+    /// `keep` positions is refused (see `draft_after`).
     fn read_after(
         &mut self,
         kv: &KvCacheStore,
@@ -1012,7 +1271,7 @@ impl SplitModel {
         keep: usize,
         append: &[u32],
         prefill_chunk_tokens: usize,
-    ) -> Result<candle_core::Tensor, SwarmError> {
+    ) -> Result<(candle_core::Tensor, Begun), SwarmError> {
         let held = kv.request_positions(self.kv_model_key(), request_id);
         if held < keep {
             return Err(SwarmError::ServiceUnavailable(format!(
@@ -1031,27 +1290,61 @@ impl SplitModel {
         // never fed back, and the check's own token — so this was most of a
         // call's cost. On the processor one pass reads the weights once and
         // stays cheaper; the prompt's first read is a prompt pass either way.
-        let logits =
-            if keep > 0 && append.len() <= SINGLE_STEP_READ_MAX && self.runs_entirely_on_card() {
-                let mut last = None;
-                for (i, &id) in append.iter().enumerate() {
-                    let step = self.token_tensor(id)?;
-                    last = Some(self.forward(&step, keep + i, kv, request_id)?);
+        let spelled = self.spelled.words.is_some();
+        let mut begun = match append.first() {
+            Some(&next) if spelled => self.spelled.begun_at(request_id, keep, next),
+            _ => Begun::default(),
+        };
+        let few = keep > 0 && append.len() <= SINGLE_STEP_READ_MAX;
+        if few && self.runs_entirely_on_card() {
+            let mut last = None;
+            for (i, &id) in append.iter().enumerate() {
+                let step = self.guess_tensor(&[id])?;
+                let logits = self.forward(&step, keep + i, kv, request_id)?;
+                if let Some(&next) = append.get(i + 1).filter(|_| spelled) {
+                    begun = self
+                        .begins_of(request_id, keep + i, &logits, &begun)?
+                        .after(next);
                 }
-                last.expect("append is not empty — the worker refuses an empty draft call")
+                last = Some(logits);
+            }
+            let last = last.expect("append is not empty — the worker refuses an empty draft call");
+            return Ok((last, begun));
+        }
+        let input = self.guess_tensor(append)?;
+        if spelled && few && append.len() > 1 {
+            // Each row says what the word after it left begun.
+            let rows = self
+                .forward_verify_all_positions(&input, keep, kv, request_id)?
+                .squeeze(0)
+                .map_err(SwarmError::internal)?;
+            let row = |i: usize| rows.narrow(0, i, 1).map_err(SwarmError::internal);
+            for (i, &next) in append.iter().enumerate().skip(1) {
+                begun = self
+                    .begins_of(request_id, keep + i - 1, &row(i - 1)?, &begun)?
+                    .after(next);
+            }
+            return Ok((row(append.len() - 1)?, begun));
+        }
+        let logits = self.forward_prompt_in_chunks(
+            &input,
+            keep,
+            kv,
+            request_id,
+            None,
+            false,
+            prefill_chunk_tokens,
+        )?;
+        // Of a longer read only the last row is scored: nothing is known to be
+        // begun before it but where it is the whole read.
+        Ok((
+            logits,
+            if append.len() == 1 {
+                begun
             } else {
-                let input = self.tensor_from_ids(append)?;
-                self.forward_prompt_in_chunks(
-                    &input,
-                    keep,
-                    kv,
-                    request_id,
-                    None,
-                    false,
-                    prefill_chunk_tokens,
-                )?
-            };
-        Ok(logits)
+                Begun::default()
+            },
+        ))
     }
 
     /// Grow a tree of guesses after reading `append` from position `keep`
@@ -1112,7 +1405,7 @@ impl SplitModel {
                 "a tree to grow on of {seeded} rows is past the {MAX_TREE_ROWS} one may hold"
             )));
         }
-        if let Some(vocab) = self.embedding_rows() {
+        if let Some(vocab) = self.words_it_reads() {
             if seed.tokens.iter().any(|&t| t as usize >= vocab) {
                 return Err(SwarmError::Validation(
                     "a tree to grow on names a token past the vocabulary".into(),
@@ -1140,14 +1433,11 @@ impl SplitModel {
                 }
             }
         }
-        let logits = self.read_after(kv, request_id, keep, append, prefill_chunk_tokens)?;
+        let (logits, begun) =
+            self.read_after(kv, request_id, keep, append, prefill_chunk_tokens)?;
         let base = keep + append.len();
         let coupled = noise.is_some();
-        let root = logits
-            .flatten_all()
-            .and_then(|t| t.unsqueeze(0))
-            .map_err(SwarmError::internal)
-            .and_then(|t| StepScores::read(&t, sampling, coupled))?;
+        let root = one_row(&logits).and_then(|t| self.step_rows(&t, sampling, coupled))?;
         let mut tree = DraftTree::new(base, Vec::new()).map_err(SwarmError::Internal)?;
         let mut tokens: Vec<u32> = Vec::with_capacity(rows);
         // Each guess's log-probability among its siblings, and along its path.
@@ -1167,10 +1457,13 @@ impl SplitModel {
                                    tokens: &[u32],
                                    parent: Option<usize>,
                                    so_far: f32,
-                                   scores: RowScores<'_>,
+                                   (rows, i): (&StepRows, usize),
+                                   begun: &Begun,
                                    held: &[u32]| {
             let position = base + parent.map_or(0, |p| tree.depth(p) + 1);
-            let followers = scores.followers(
+            let (followers, begins) = rows.followers(
+                i,
+                begun,
                 sampling,
                 noise.map(|noise| (noise, position as u64)),
                 || {
@@ -1191,8 +1484,28 @@ impl SplitModel {
                     token,
                 });
             }
+            begins
         };
-        queue_followers(&mut queue, &tree, &tokens, None, 0.0, root.row(0), &held[0]);
+        let at_root = queue_followers(
+            &mut queue,
+            &tree,
+            &tokens,
+            None,
+            0.0,
+            (&root, 0),
+            &begun,
+            &held[0],
+        );
+        if self.spelled.words.is_some() {
+            self.spelled.remember(request_id, base - 1, &at_root);
+        }
+        // What each read row left begun: rows are read in their order, so a
+        // row's parent has said by the time it is.
+        let mut begins: Vec<Begins> = Vec::new();
+        let begun_at = |begins: &[Begins], tree: &DraftTree, tokens: &[u32], row: usize| {
+            let from = tree.parent(row).map_or(Some(&at_root), |p| begins.get(p));
+            from.map_or_else(Begun::default, |b| b.after(tokens[row]))
+        };
         let outcome = (|| -> Result<(), SwarmError> {
             // The seed's rows go in first, parents first as it lists them, and
             // are read in one forward so their followers can be queued.
@@ -1205,24 +1518,26 @@ impl SplitModel {
                 path.push(seed.path_logp[i]);
             }
             if seeded > 0 && seeded < rows {
-                let input = self.tensor_from_ids(&tokens)?;
+                let input = self.guess_tensor(&tokens)?;
                 let out = self.with_draft_tree(tree.clone(), None, |m| {
                     m.forward_verify_all_positions(&input, base, kv, request_id)
                 })??;
                 let read = out
                     .squeeze(0)
                     .map_err(SwarmError::internal)
-                    .and_then(|t| StepScores::read(&t, sampling, coupled))?;
+                    .and_then(|t| self.step_rows(&t, sampling, coupled))?;
                 for row in 0..read.len() {
-                    queue_followers(
+                    let begun = begun_at(&begins, &tree, &tokens, row);
+                    begins.push(queue_followers(
                         &mut queue,
                         &tree,
                         &tokens,
                         Some(row),
                         path[row],
-                        read.row(row),
+                        (&read, row),
+                        &begun,
                         &held[row + 1],
-                    );
+                    ));
                 }
             }
             // A step's guesses are rated before it starts, so each is added
@@ -1242,24 +1557,26 @@ impl SplitModel {
                 if added.is_empty() || tokens.len() >= rows || out_of_time() {
                     break;
                 }
-                let input = self.tensor_from_ids(&tokens[added[0]..])?;
+                let input = self.guess_tensor(&tokens[added[0]..])?;
                 let out = self.with_draft_tree(tree.clone(), None, |m| {
                     m.forward_verify_all_positions(&input, base + added[0], kv, request_id)
                 })??;
                 let read = out
                     .squeeze(0)
                     .map_err(SwarmError::internal)
-                    .and_then(|t| StepScores::read(&t, sampling, coupled))?;
+                    .and_then(|t| self.step_rows(&t, sampling, coupled))?;
                 for (i, &row) in added.iter().enumerate() {
-                    queue_followers(
+                    let begun = begun_at(&begins, &tree, &tokens, row);
+                    begins.push(queue_followers(
                         &mut queue,
                         &tree,
                         &tokens,
                         Some(row),
                         path[row],
-                        read.row(i),
+                        (&read, i),
+                        &begun,
                         &[],
-                    );
+                    ));
                 }
             }
             Ok(())
@@ -1293,7 +1610,7 @@ impl SplitModel {
         root: u32,
         prefill_chunk_tokens: usize,
     ) -> Result<FlowGrowth, SwarmError> {
-        if let Some(vocab) = self.embedding_rows() {
+        if let Some(vocab) = self.words_it_reads() {
             if root as usize >= vocab || append.iter().any(|&t| t as usize >= vocab) {
                 return Err(SwarmError::Validation(
                     "a tree that flows names a token past the vocabulary".into(),
@@ -1309,9 +1626,15 @@ impl SplitModel {
                 )));
             }
             kv.truncate_request_to(self.kv_model_key(), request_id, keep)?;
-        } else {
-            self.read_after(kv, request_id, keep, append, prefill_chunk_tokens)?;
         }
+        let begun_before = if append.is_empty() {
+            self.spelled.begun_at(request_id, keep, root)
+        } else {
+            let (logits, begun) =
+                self.read_after(kv, request_id, keep, append, prefill_chunk_tokens)?;
+            self.begins_of(request_id, keep + append.len() - 1, &logits, &begun)?
+                .after(root)
+        };
         Ok(FlowGrowth {
             flow: crate::inference::draft_tree::FlowTree::new(keep + append.len(), root)
                 .map_err(SwarmError::Validation)?,
@@ -1320,6 +1643,8 @@ impl SplitModel {
             queue: std::collections::BinaryHeap::new(),
             followers: Vec::new(),
             unrated: vec![false],
+            begins: Vec::new(),
+            begun_before,
             times: FlowTimes::default(),
         })
     }
@@ -1356,7 +1681,7 @@ impl SplitModel {
         use crate::inference::draft_tree::{FlowOp, MAX_TREE_ROWS};
         let call_started = std::time::Instant::now();
         let mut rebase_ms = 0.0;
-        let vocab = self.embedding_rows();
+        let vocab = self.words_it_reads();
         for &op in step.ops {
             match op {
                 FlowOp::Push { parent, token } | FlowOp::Copy { parent, token } => {
@@ -1383,6 +1708,9 @@ impl SplitModel {
                     .map_err(SwarmError::Validation)?,
                 FlowOp::Rebase => {
                     let rebase_started = std::time::Instant::now();
+                    // The tree starts at the walk's row now.
+                    session.begun_before = session.begun_at(session.flow.at());
+                    session.begins.clear();
                     let rebased = session.flow.rebase().map_err(SwarmError::Validation)?;
                     let mut new_index = vec![None; session.rating.len()];
                     for (new, &old) in rebased.kept.iter().enumerate() {
@@ -1412,7 +1740,7 @@ impl SplitModel {
                         .collect();
                     kv.truncate_request_to(self.kv_model_key(), request_id, rebased.old_base)?;
                     if !rebased.path.is_empty() {
-                        let input = self.tensor_from_ids(&rebased.path)?;
+                        let input = self.guess_tensor(&rebased.path)?;
                         self.forward_prompt_in_chunks(
                             &input,
                             rebased.old_base,
@@ -1525,7 +1853,7 @@ impl SplitModel {
         let base = flow.base();
         let from = session.read;
         let started = std::time::Instant::now();
-        let input = self.tensor_from_ids(&flow.tokens()[from..])?;
+        let input = self.guess_tensor(&flow.tokens()[from..])?;
         let walk = Some(flow.at() as u32);
         let out = self.with_draft_tree(flow.tree().clone(), walk, |m| {
             m.forward_verify_all_positions(&input, base + from, kv, request_id)
@@ -1534,7 +1862,7 @@ impl SplitModel {
         let read = out
             .squeeze(0)
             .map_err(SwarmError::internal)
-            .and_then(|t| StepScores::read(&t, sampling, coupled))?;
+            .and_then(|t| self.step_rows(&t, sampling, coupled))?;
         let rows = flow.len() - from;
         let ranked = std::time::Instant::now();
         session.times.levels += 1;
@@ -1543,14 +1871,20 @@ impl SplitModel {
         session.times.forward_ms += (ranked - started).as_secs_f64() * 1000.0;
         let mut ctx = crate::inference::sampling::SamplingContext::new(0);
         session.followers.resize(from, Vec::new());
-        for (i, row) in (from..flow.len()).enumerate() {
+        session.begins.resize(from, Begins::default());
+        for (i, row) in (from..session.flow.len()).enumerate() {
+            let begun = session.begun_at(row);
+            let flow = &session.flow;
             // A lost branch's followers could never be proposed.
             if !flow.is_live(row) {
                 session.followers.push(Vec::new());
+                session.begins.push(Begins::default());
                 continue;
             }
             // A flow's sampler reads no history (`dsd_flow::flow_possible`).
-            let followers = read.row(i).followers(
+            let (followers, begins) = read.followers(
+                i,
+                &begun,
                 sampling,
                 noise.map(|noise| (noise, (base + flow.tree().depth(row) + 1) as u64)),
                 Vec::new,
@@ -1586,8 +1920,9 @@ impl SplitModel {
                 });
             }
             session.followers.push(followers);
+            session.begins.push(begins);
         }
-        session.read = flow.len();
+        session.read = session.flow.len();
         session.times.followers_ms += ranked.elapsed().as_secs_f64() * 1000.0;
         Ok(())
     }

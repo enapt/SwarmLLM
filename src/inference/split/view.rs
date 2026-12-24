@@ -257,8 +257,12 @@ impl SplitModel {
             },
             mtp,
             block_drafter,
-            // It guesses for the whole model only.
-            shared_kv_head: None,
+            // Its caches are the reply's own, counted from the view's first
+            // layer; the weights are the instance's.
+            shared_kv_head: self
+                .shared_kv_head
+                .clone()
+                .filter(|_| ends_model && self.a_run_the_helper_reads(start)),
             block_drafter_state: if guessers {
                 self.block_drafter_state
             } else {
@@ -283,6 +287,7 @@ impl SplitModel {
             plain_steps: Default::default(),
             masks: None,
             image_spans: Vec::new(),
+            spelled: Default::default(),
             draft_tree: None,
             flow_walk: None,
             layer_start: start,

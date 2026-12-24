@@ -214,6 +214,9 @@ candle-transformers = { version = "0.10", default-features = false }
 # score rows on the SAME global pool candle's own CPU kernels use, so the
 # worker's `RAYON_NUM_THREADS` still governs the whole forward pass.
 rayon = "1"
+# The matrix product candle-core already builds, for the one `f64` inverse the
+# learned guesser keeps in place (`split::learned`); the version candle pins.
+gemm = "0.19"
 # Vendored: two patches, both annotated in the files themselves.
 #   1. Links the CUDA runtime STATICALLY. Upstream's `dylib=cudart` puts a hard
 #      libcudart dependency on the binary, which is exactly what the

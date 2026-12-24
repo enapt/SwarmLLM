@@ -342,6 +342,12 @@ pub(super) async fn handle_layer_forward(
     let draft_tree_from_onward = draft_tree_from_onward(&chain, &forward);
     // And the walk's row with it (`docs/plans/recurrent_flow.md`): a
     // recurrent segment past this one keeps its checkpoint there.
+    // The next round's guesses, asked of the run's tail (`far_guesses`, #745).
+    let far_guesses_onward = forward
+        .block_rows_wanted
+        .as_ref()
+        .filter(|_| !chain.is_empty())
+        .and_then(crate::types::BlockRowsWanted::for_the_tail);
     let flow_walk_onward = forward
         .flow_walk
         .filter(|_| draft_tree_from_onward.is_some());
@@ -792,7 +798,12 @@ pub(super) async fn handle_layer_forward(
                         draft_tree_from: draft_tree_from_onward,
                         // Never handed on: a look-ahead goes only to a lone far segment (#382).
                         stream_lookahead: None,
-                        block_rows_wanted: None,
+                        // The tail alone is asked: guesses are made where the
+                        // model ends (`far_guesses`). Rows of a layer are never
+                        // asked of a chain (`verify_may_chain`).
+                        block_rows_wanted: far_guesses_onward
+                            .clone()
+                            .filter(|_| next_has(swarmllm_types::node::features::SENDS_BLOCK_ROWS)),
                         stream_branch: None,
                         flow_walk: flow_walk_onward,
                         fresh_slice: false,

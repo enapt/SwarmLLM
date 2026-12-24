@@ -1176,6 +1176,19 @@ impl GrownTree {
         }
     }
 
+    /// Its likeliest path alone, which it lists first: what a check that
+    /// reads no tree carries of it.
+    pub(crate) fn trunk(&self) -> Self {
+        let long = (0..self.tokens.len())
+            .take_while(|&i| self.parents[i].map(usize::from) == i.checked_sub(1))
+            .count();
+        Self {
+            tokens: self.tokens[..long].to_vec(),
+            parents: self.parents[..long].to_vec(),
+            path_logp: self.path_logp[..long].to_vec(),
+        }
+    }
+
     /// A tree from a BLOCK drafter's one forward (#437): `rows[d]` is the
     /// drafter's best words at guess position `d` with their log-probability
     /// there, best first. The block's own picks — `rows[d][0]` for every `d`
@@ -1357,27 +1370,85 @@ impl GrownTree {
         best.truncate(most);
         best.sort_unstable();
         let parents = keep_rows(&under.iter().map(|&(_, p)| p).collect::<Vec<_>>(), &best)?;
+        GrownTree {
+            tokens: best.iter().map(|&r| self.tokens[under[r].0]).collect(),
+            parents,
+            path_logp: best.iter().map(|&r| rated[r]).collect(),
+        }
+        .likeliest_path_first()
+    }
+
+    /// Laid out with its likeliest path first ([`trunk_first`]).
+    pub(crate) fn likeliest_path_first(self) -> Option<Self> {
+        let rated: Vec<(u32, f32)> = self.tokens.into_iter().zip(self.path_logp).collect();
         // The base only places rows (a tree follows at least one position);
         // the shape reads the same at any.
-        let tree = DraftTree::new(1, parents).ok()?;
-        let rated: Vec<f32> = best.iter().map(|&r| rated[r]).collect();
+        let tree = DraftTree::new(1, self.parents).ok()?;
         let own: Vec<f32> = (0..tree.len())
-            .map(|r| rated[r] - tree.parent(r).map_or(0.0, |p| rated[p]))
+            .map(|r| rated[r].1 - tree.parent(r).map_or(0.0, |p| rated[p].1))
             .collect();
-        let order = trunk_first(&tree, &own);
-        let values: Vec<(u32, f32)> = best
-            .iter()
-            .zip(&rated)
-            .map(|(&r, &s)| (self.tokens[under[r].0], s))
-            .collect();
-        let (laid, values) = reorder(&tree, &values, &order).ok()?;
+        let (laid, rated) = reorder(&tree, &rated, &trunk_first(&tree, &own)).ok()?;
         Some(GrownTree {
             parents: (0..laid.len())
                 .map(|r| laid.parent(r).map(|p| p as u16))
                 .collect(),
-            tokens: values.iter().map(|&(t, _)| t).collect(),
-            path_logp: values.iter().map(|&(_, s)| s).collect(),
+            tokens: rated.iter().map(|&(t, _)| t).collect(),
+            path_logp: rated.iter().map(|&(_, s)| s).collect(),
         })
+    }
+
+    /// This tree and `other` as one, its `most` likeliest guesses: words both
+    /// guess along the same path take one row, rated by the surer of the two
+    /// (GOOSE, arXiv 2604.02047, joins its sources at their shared prefixes
+    /// so). `None` where either is no tree.
+    pub(crate) fn joined(&self, other: &Self, most: usize) -> Option<Self> {
+        let mut all = GrownTree::default();
+        let mut held: std::collections::HashMap<(Option<u16>, u32), u16> = Default::default();
+        for tree in [self, other] {
+            let mut place: Vec<u16> = Vec::with_capacity(tree.tokens.len());
+            for (i, &token) in tree.tokens.iter().enumerate() {
+                let parent = match tree.parents.get(i)? {
+                    Some(p) => Some(*place.get(usize::from(*p))?),
+                    None => None,
+                };
+                let rated = *tree.path_logp.get(i)?;
+                let row = *held.entry((parent, token)).or_insert_with(|| {
+                    all.tokens.push(token);
+                    all.parents.push(parent);
+                    all.path_logp.push(rated);
+                    (all.tokens.len() - 1) as u16
+                });
+                let known = &mut all.path_logp[usize::from(row)];
+                *known = known.max(rated);
+                place.push(row);
+            }
+        }
+        // Rows were first met parents first, and none is rated above its
+        // parent in either tree, so the likeliest are a tree.
+        let mut best: Vec<usize> = (0..all.tokens.len()).collect();
+        best.sort_by(|&a, &b| {
+            all.path_logp[b]
+                .total_cmp(&all.path_logp[a])
+                .then(a.cmp(&b))
+        });
+        best.truncate(most.min(MAX_TREE_ROWS));
+        best.sort_unstable();
+        GrownTree {
+            tokens: best.iter().map(|&r| all.tokens[r]).collect(),
+            parents: keep_rows(&all.parents, &best)?,
+            path_logp: best.iter().map(|&r| all.path_logp[r]).collect(),
+        }
+        .likeliest_path_first()
+    }
+
+    /// A chain each of whose guesses is kept, given the one before it, with
+    /// probability `alpha`: a copied run, rated by how often its kind held.
+    pub(crate) fn chain_kept_at(tokens: &[u32], alpha: f64) -> Self {
+        let each = alpha.clamp(1e-6, 1.0).ln() as f32;
+        Self {
+            path_logp: (1..=tokens.len()).map(|i| each * i as f32).collect(),
+            ..Self::chain(tokens)
+        }
     }
 }
 
@@ -1388,6 +1459,9 @@ impl GrownTree {
 pub(crate) struct CheckPrice {
     pub fixed_ms: f64,
     pub per_row_ms: f64,
+    /// Words a guess is worth beyond its chance of being kept, where the one who made it learns from every row a check reads
+    /// (`reply_learner`): its next guesses are better for each. 0 for every other guesser.
+    pub taught: f64,
 }
 
 /// The guesses of a grown tree worth a place in the check, as indices in
@@ -1418,7 +1492,11 @@ pub(crate) fn worth_checking(
         0,
     );
     for (n, &row) in by_rating.iter().take(most).enumerate() {
-        expected += (calibration * f64::from(path_logp[row]).exp()).clamp(0.0, 1.0);
+        // Past the reply's end nothing is kept and nothing is learned for.
+        if path_logp[row] == f32::NEG_INFINITY {
+            break;
+        }
+        expected += (calibration * f64::from(path_logp[row]).exp()).clamp(0.0, 1.0) + price.taught;
         let cost = price.fixed_ms + (lead_rows + n + 1) as f64 * price.per_row_ms;
         let rate = expected / cost.max(f64::MIN_POSITIVE);
         if rate > best.0 {
@@ -1922,6 +2000,54 @@ mod tests {
         }
     }
 
+    /// Two sources' guesses in one tree: a path both guess is one row, rated by the surer; the rest are branches; the likeliest path is
+    /// first, and a budget keeps the likeliest rows, still a tree.
+    #[test]
+    fn two_sources_guesses_join_where_they_agree() {
+        // The far end: "a b", then "a c" and "d"; the copy: "a c e f".
+        let far = GrownTree {
+            tokens: vec![1, 2, 3, 4],
+            parents: vec![None, Some(0), Some(0), None],
+            path_logp: vec![-0.2, -0.5, -1.5, -2.0],
+        };
+        let copy = GrownTree::chain_kept_at(&[1, 3, 5, 6], 0.8);
+        assert!((copy.path_logp[3] - 4.0 * 0.8f32.ln()).abs() < 1e-5);
+        let all = copy.joined(&far, 64).unwrap();
+        // Surest at every step: a (-0.2), then the copy's c (-0.446) over b (-0.5), then e, f.
+        assert_eq!(all.tokens, [1, 3, 5, 6, 2, 4]);
+        assert_eq!(
+            all.parents,
+            [None, Some(0), Some(1), Some(2), Some(0), None]
+        );
+        let want = [
+            -0.2,
+            2.0 * 0.8f32.ln(),
+            3.0 * 0.8f32.ln(),
+            4.0 * 0.8f32.ln(),
+            -0.5,
+            -2.0,
+        ];
+        assert!(all
+            .path_logp
+            .iter()
+            .zip(want)
+            .all(|(a, b)| (a - b).abs() < 1e-5));
+        assert_eq!(all, far.joined(&copy, 64).unwrap(), "whichever comes first");
+        assert_eq!(all.trunk().tokens, [1, 3, 5, 6]);
+        let few = all.joined(&GrownTree::default(), 3).unwrap();
+        assert_eq!(
+            (few.tokens, few.parents),
+            (vec![1, 3, 2], vec![None, Some(0), Some(0)])
+        );
+        // No tree is joined with a list that names a guess before it came.
+        let broken = GrownTree {
+            tokens: vec![1],
+            parents: vec![Some(3)],
+            path_logp: vec![-0.1],
+        };
+        assert!(far.joined(&broken, 64).is_none());
+    }
+
     #[test]
     fn a_parent_after_its_child_or_a_tree_too_large_is_refused() {
         assert!(DraftTree::new(3, vec![None, Some(1)]).is_err());
@@ -1977,6 +2103,7 @@ mod tests {
         let price = |per_row_ms| CheckPrice {
             fixed_ms: 400.0,
             per_row_ms,
+            taught: 0.0,
         };
         // (1 + 0.9 + 0.81 + 0.5) / (400 + 4 × 20) beats adding the 0.1 guess
         // (3.31 / 500) and every smaller tree.
@@ -2003,6 +2130,20 @@ mod tests {
         );
         // Held to the two likeliest, which are a tree.
         assert_eq!(worth_checking(&rated, 1, price(0.0), 1.0, 2), vec![0, 2]);
+        // Where a guess also teaches the one who made it, the unlikely one is worth its row too, but none past the reply's end.
+        let teaches = CheckPrice {
+            taught: 0.1,
+            ..price(20.0)
+        };
+        assert_eq!(
+            worth_checking(&rated, 1, teaches, 1.0, usize::MAX),
+            vec![0, 1, 2, 3]
+        );
+        let ends = [rated[0], rated[1], rated[2], f32::NEG_INFINITY];
+        assert_eq!(
+            worth_checking(&ends, 1, teaches, 1.0, usize::MAX),
+            vec![0, 1, 2]
+        );
     }
 
     #[test]
@@ -2016,6 +2157,7 @@ mod tests {
             CheckPrice {
                 fixed_ms: 100.0,
                 per_row_ms: 30.0,
+                taught: 0.0,
             },
             1.0,
             usize::MAX,

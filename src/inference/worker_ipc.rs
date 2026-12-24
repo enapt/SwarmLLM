@@ -1107,10 +1107,14 @@ pub struct IpcGenerate {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct SiblingDrafterAsk {
     pub model_id: ModelId,
-    /// Token ids below this are the drafter's own
+    /// Token ids below this can be read by the drafter
     /// (`engine_drafter::DrafterSpec::reads`): a reply holding one past it
     /// ends the drafter's guesses for that reply.
     pub reads: u32,
+    /// The target, where the drafter's vocabulary is another and the two are
+    /// matched by spelling (`engine_drafter::DrafterSpec::spelled_for`, #752).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spelled_for: Option<ModelId>,
 }
 
 /// What a local reply's request says comes after it (#522) — read off the
@@ -1210,6 +1214,11 @@ pub struct IpcDraft {
     pub request_id: Uuid,
     pub model_id: ModelId,
     pub layer_range: (u32, u32),
+    /// The target, where this model's vocabulary is another and the two are
+    /// matched by spelling (`engine_drafter::DrafterSpec::spelled_for`, #752):
+    /// every word here and in the answer is the TARGET's either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spelled_for: Option<ModelId>,
     pub keep: u32,
     pub append: Vec<u32>,
     pub gamma: u32,
@@ -1748,6 +1757,7 @@ mod tests {
             Some(SiblingDrafterAsk {
                 model_id: ModelId("small".into()),
                 reads: 151_936,
+                spelled_for: Some(ModelId("m".into())),
             }),
         );
         let mut got: IpcGenerate =
@@ -1769,10 +1779,12 @@ mod tests {
             "what follows the reply crosses too (#522)"
         );
         assert_eq!(
-            got.sibling_drafter
-                .as_ref()
-                .map(|s| (s.model_id.0.as_str(), s.reads)),
-            Some(("small", 151_936)),
+            got.sibling_drafter.as_ref().map(|s| (
+                s.model_id.0.as_str(),
+                s.reads,
+                s.spelled_for.is_some()
+            )),
+            Some(("small", 151_936, true)),
             "the drafter the worker loads beside the model crosses too (#541)"
         );
     }

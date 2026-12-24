@@ -1818,3 +1818,178 @@ fn flowing_levels_pace_captured_and_op_by_op() {
         }
     }
 }
+
+/// A model that guesses for one of another vocabulary (#752, `guessing_in`)
+/// guesses the same TEXT as it does in its own words — a chain, a tree, a tree
+/// that flows — named by the other's numbers. Here the other lists the same
+/// words in another order.
+#[test]
+fn a_model_guessing_in_anothers_words_guesses_the_same_text() {
+    use crate::inference::draft_tree::FlowOp;
+    let word = |own: usize| format!("w{own:03}");
+    let listed = |words: Vec<String>| GgufTokenizerMeta {
+        token_types: vec![1; words.len()],
+        vocab: words,
+        tokenizer_model: "gpt2".into(),
+        ..Default::default()
+    };
+    // The other's word `t` is this model's word `own(t)`.
+    let own = |t: u32| (t * 37 + 11) % VOCAB as u32;
+    let theirs = |mine: u32| (0..VOCAB as u32).find(|&t| own(t) == mine).unwrap();
+    let words = std::sync::Arc::new(SpelledWords::between(
+        &listed((0..VOCAB as u32).map(|t| word(own(t) as usize)).collect()),
+        &listed((0..VOCAB).map(word).collect()),
+    ));
+    assert_eq!(words.alike(), VOCAB);
+
+    let mut model = whole_model();
+    let mine: Vec<u32> = vec![3, 17, 99, 250, 7, 41, 12, 5];
+    let prompt: Vec<u32> = mine.iter().map(|&w| theirs(w)).collect();
+    let kv = KvCacheStore::new(std::time::Duration::from_secs(60));
+    let chain = |model: &mut SplitModel, key: &str, ids: &[u32], floor: Option<f32>| {
+        model
+            .draft_after(&kv, key, 0, ids, 5, &greedy(), &[], None, 0, floor)
+            .unwrap()
+    };
+    let expected = chain(&mut model, "own", &mine, None);
+    let guessed = model.guessing_in(Some(words.clone()), |m| chain(m, "c", &prompt, None));
+    let own_words = |ids: &[u32]| ids.iter().map(|&t| own(t)).collect::<Vec<_>>();
+    assert_eq!(own_words(&guessed), expected);
+    assert_eq!(
+        chain(&mut model, "own", &mine, None),
+        expected,
+        "the words last one call"
+    );
+    // The confidence floor reads the same chance.
+    let floor = Some(0.5);
+    let sure = chain(&mut model, "own", &mine, floor);
+    let guessed = model.guessing_in(Some(words.clone()), |m| chain(m, "c", &prompt, floor));
+    assert_eq!(own_words(&guessed), sure);
+
+    let tree = |model: &mut SplitModel, key: &str, ids: &[u32]| {
+        model
+            .draft_tree_after(&kv, key, 0, ids, grow(6, 1), &greedy(), &[], None, 0)
+            .unwrap()
+    };
+    let expected = tree(&mut model, "own", &mine);
+    let grown = model.guessing_in(Some(words.clone()), |m| tree(m, "t", &prompt));
+    assert_eq!(own_words(&grown.tokens), expected.tokens);
+    assert_eq!(grown.parents, expected.parents);
+    for (a, b) in grown.path_logp.iter().zip(&expected.path_logp) {
+        assert!((a - b).abs() < 1e-3, "rated {a}, in its own words {b}");
+    }
+
+    let flow = |model: &mut SplitModel, key: &str, ids: &[u32]| {
+        let mut session = model.start_flow(&kv, key, 0, &ids[..7], ids[7], 0).unwrap();
+        let mut step = |ops: &[FlowOp]| {
+            let step = FlowStep {
+                ops,
+                rows: 2,
+                levels: 2,
+                live_most: 64,
+                depth_floor: None,
+            };
+            model
+                .grow_flow(&kv, key, &mut session, step, &greedy(), None, 0)
+                .unwrap()
+        };
+        // The walk moves to the first proposal, and the tree starts there.
+        let mut all = step(&[]);
+        all.extend(step(&[FlowOp::Advance { row: 1 }, FlowOp::Rebase]));
+        all
+    };
+    let expected = flow(&mut model, "own", &mine);
+    let proposed = model.guessing_in(Some(words), |m| flow(m, "f", &prompt));
+    assert!(expected.len() >= 6, "{expected:?}");
+    let proposed: Vec<(u16, u32)> = proposed.iter().map(|&(p, t)| (p, own(t))).collect();
+    assert_eq!(proposed, expected);
+}
+
+/// A word the other model writes in two (#752) is guessed in two, the second
+/// part as sure as a word already begun is — inside a chain, a tree and a tree
+/// that flows, over a rebase, and from one call to the next.
+#[test]
+fn a_word_the_other_model_writes_in_two_goes_on_wherever_it_is_guessed() {
+    use crate::inference::draft_tree::FlowOp;
+    let listed = |words: Vec<String>| GgufTokenizerMeta {
+        token_types: vec![1; words.len()],
+        vocab: words,
+        tokenizer_model: "gpt2".into(),
+        ..Default::default()
+    };
+    let mut model = whole_model();
+    let prompt: Vec<u32> = vec![3, 17, 99, 250, 7, 41, 12, 5];
+    let kv = KvCacheStore::new(std::time::Duration::from_secs(60));
+    let chain = |model: &mut SplitModel, key: &str, keep: usize, ids: &[u32], gamma: usize| {
+        model
+            .draft_after(&kv, key, keep, ids, gamma, &greedy(), &[], None, 0, None)
+            .unwrap()
+    };
+    // The other's words are this model's but for its first guess, which it
+    // writes as `begin` + `end`.
+    let guess = chain(&mut model, "own", 0, &prompt, 1)[0];
+    let word = |w: usize| format!("w{w:03}");
+    let own: Vec<String> = (0..VOCAB).map(word).collect();
+    let mut theirs = own.clone();
+    let (first, last) = own[guess as usize].split_at(2);
+    theirs[guess as usize] = "elsewhere".into();
+    theirs.extend([first.to_string(), last.to_string()]);
+    let (begin, end) = (VOCAB as u32, VOCAB as u32 + 1);
+    let words = std::sync::Arc::new(SpelledWords::between(&listed(theirs), &listed(own)));
+    let n = prompt.len();
+
+    model.guessing_in(Some(words), |m| {
+        assert_eq!(chain(m, "chain", 0, &prompt, 2), [begin, end]);
+        // One call guesses the beginning, the next one goes on from it.
+        assert_eq!(chain(m, "calls", 0, &prompt, 1), [begin]);
+        assert_eq!(chain(m, "calls", n, &[begin], 1), [end]);
+        // The beginning read behind the word before it.
+        assert_eq!(chain(m, "calls", n - 1, &[prompt[n - 1], begin], 1), [end]);
+
+        let grown = m
+            .draft_tree_after(&kv, "tree", 0, &prompt, grow(6, 1), &greedy(), &[], None, 0)
+            .unwrap();
+        assert_eq!(grown.tokens[..2], [begin, end], "{grown:?}");
+        assert_eq!(grown.parents[..2], [None, Some(0)]);
+        assert!((grown.path_logp[1] - grown.path_logp[0]).abs() < 1e-3);
+
+        let mut flow = |key: &str, rebased: bool| {
+            let mut session = m
+                .start_flow(&kv, key, 0, &prompt[..n - 1], prompt[n - 1], 0)
+                .unwrap();
+            let mut step = |ops: &[FlowOp]| {
+                let step = FlowStep {
+                    ops,
+                    rows: 1,
+                    levels: 1,
+                    live_most: 64,
+                    depth_floor: None,
+                };
+                m.grow_flow(&kv, key, &mut session, step, &greedy(), None, 0)
+                    .unwrap()
+            };
+            assert_eq!(step(&[]), [(0, begin)]);
+            let onto = [FlowOp::Advance { row: 1 }, FlowOp::Rebase];
+            match rebased {
+                // The tree starts at the beginning, not read yet.
+                true => assert_eq!(step(&onto), [(0, end)]),
+                false => assert_eq!(step(&onto[..1]), [(1, end)]),
+            }
+        };
+        flow("flow", false);
+        flow("rebased", true);
+        // A flow whose first row is the word's beginning.
+        let mut session = m.start_flow(&kv, "within", 0, &prompt, begin, 0).unwrap();
+        let step = FlowStep {
+            ops: &[],
+            rows: 1,
+            levels: 1,
+            live_most: 64,
+            depth_floor: None,
+        };
+        let proposed = m
+            .grow_flow(&kv, "within", &mut session, step, &greedy(), None, 0)
+            .unwrap();
+        assert_eq!(proposed, [(0, end)]);
+    });
+}

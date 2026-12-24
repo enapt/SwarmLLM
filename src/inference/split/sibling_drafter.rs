@@ -114,8 +114,11 @@ pub(crate) struct SiblingDrafter {
     /// target's admission.
     pub(crate) kv: KvCacheStore,
     pub(crate) model_id: ModelId,
-    /// Token ids below this are its own (`SiblingDrafterAsk::reads`).
+    /// Token ids below this it can read (`SiblingDrafterAsk::reads`).
     pub(crate) reads: u32,
+    /// Its target's words matched with its own by spelling, where its
+    /// vocabulary is another (`SiblingDrafterAsk::spelled_for`, #752).
+    pub(crate) words: Option<std::sync::Arc<super::SpelledWords>>,
     /// What it took of the target's conversation budget in [`Self::home`].
     takes: u64,
     /// Its weights' bytes, which price its read on the processor before it
@@ -791,6 +794,7 @@ impl SplitModel {
         drafter: SplitModel,
         model_id: ModelId,
         reads: u32,
+        words: Option<std::sync::Arc<super::SpelledWords>>,
         weight_bytes: u64,
         beside: SiblingBeside,
     ) -> SiblingAttach {
@@ -825,6 +829,7 @@ impl SplitModel {
             kv: KvCacheStore::new(std::time::Duration::from_secs(600)),
             model_id,
             reads,
+            words,
             takes,
             weight_bytes,
             home,

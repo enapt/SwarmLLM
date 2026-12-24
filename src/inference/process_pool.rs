@@ -22872,6 +22872,7 @@ mod tests {
             request_id: id,
             model_id: m.clone(),
             layer_range: (0, 24),
+            spelled_for: None,
             keep: 0,
             append: vec![1, 2, 3],
             gamma: 0,

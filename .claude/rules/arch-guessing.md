@@ -1,0 +1,53 @@
+---
+paths:
+  - "src/inference/reply_learner.rs"
+  - "src/inference/far_guesses.rs"
+  - "src/inference/split/learned.rs"
+  - "src/inference/split/row_tree.rs"
+  - "src/inference/split/shared_kv_head.rs"
+  - "src/inference/pipeline/far_source.rs"
+  - "src/inference/split/spelled.rs"
+---
+
+# Guessers that read the model's last layers
+
+Heading = rule; read its linked section first. The other guessers' rules: `arch-inference.md` § "A whole model guesses where the n-gram has
+nothing", `arch-scheduling.md` § drafters.
+
+## A split's next guesses are made where it ENDS, and cross with the answer (#745, #751)
+
+The last segment has the final state, the head and the words kept: **`far_guesses::sent_with`** puts a rated tree after its answer's rows,
+**`far_guesses::read_from`** refuses what no honest segment sends. Asked by a number among `BlockRowsWanted::layers` that is no layer, so an older
+peer ignores it: two answers without guesses and the reply asks no more (`FarSource::take_in`). The asking side is
+**`pipeline::far_source::FarSource`**; every path that asks goes through `beside_the_layers`, every answer through `note_answer`. A/B
+`SWARMLLM_FAR_GUESSES=0`.
+
+→ `docs/invariants/inference.md` § "A split's next guesses are made where it ends"
+
+## Every reply teaches its own guesser (#751)
+
+**`reply_learner::ReplyLearner`** is the ONE feeder of `split::learned::LearnedGuesser`: a pair is (the final state before a word, the word, the
+state at it), a refused guess's row a pair as good as a kept one's, each after the state on its OWN path (`taught_by`). It follows a reply by
+position; a forward that does not go on from the last ends the learner, never the reply. One learner a reply, never carried to another (its pairs
+are the conversation). Rows are taken in together (`MOST_WAITING`), so rounds that carry no guess are not slowed. Its pairs fit the room beside the
+layers (`LearnedShape::within`). **`SplitModel::a_reply_teaches_from`** is the one answer to where: what keeps the rows, what makes the guesses and
+what a captured step copies out all ask it, so a model whole on a card pays nothing. A/B `SWARMLLM_LEARNED_PAIRS=0`, before the card's own guesses `SWARMLLM_LEARNED_FIRST=0`.
+
+→ `docs/invariants/inference.md` § "Every reply teaches its own guesser"
+
+## Copies and a guesser's tree go in ONE check
+
+**`GrownTree::joined`**: a path both guess is one row, rated by the surer; `TreeRounds::check` keeps the rows worth their cost. Never one source
+instead of the other where the layers read a tree.
+
+→ `docs/invariants/inference.md` § "Every reply teaches its own guesser"
+
+## A small model of another vocabulary guesses in the TARGET's words (#752)
+
+**`SplitModel::guessing_in`** is the one door: inside it every word in (`guess_tensor`) and every row out (`step_rows`, `spelled_chain`) of
+`split::draft` is the target's, so trees, flow, noise and positions never learn of it: a row a word of the target's. A new read or score in
+`draft.rs` goes through those. A word the target writes in pieces goes on from row to row (`Begun`), following a row's PARENT, over a rebase and
+into the next call. **`split::spelled::SpelledWords`** is the one match; a raw byte (`<0x5F>`) is named only where no word spells it. Saved prompts are kept by the small model's OWN words. The family's own drafter always comes first
+(`engine_drafter::own_words_first`); from outside only the lines measured (`GUESS_FOR_ANY_FAMILY`). A/B `SWARMLLM_SPELLED_DRAFTER=0`.
+
+→ `docs/invariants/inference.md` § "A small model guesses for one of another vocabulary"

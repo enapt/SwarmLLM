@@ -604,9 +604,10 @@ impl PipelineExecutor {
                     },
                     Some(span),
                     if rows_of_the_end(span, to) {
-                        self.block_rows_wanted_for(
+                        self.beside_the_layers(
                             &segment.node_id,
                             super::block_draft::PROMPT_WINDOW,
+                            (output.is_none() && final_piece).then_some(&segment.node_id),
                         )
                     } else {
                         None
@@ -916,7 +917,11 @@ impl PipelineExecutor {
             draft_tree_from: None,
             stream_lookahead: None,
             block_rows_wanted: if rows_of_the_end(span, to) {
-                self.block_rows_wanted_for(&segment.node_id, super::block_draft::PROMPT_WINDOW)
+                self.beside_the_layers(
+                    &segment.node_id,
+                    super::block_draft::PROMPT_WINDOW,
+                    (samples && final_piece).then_some(&segment.node_id),
+                )
             } else {
                 None
             },

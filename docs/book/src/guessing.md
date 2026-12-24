@@ -59,7 +59,8 @@ choice, never the guesser's.
 | Guesser | Where it is used | What it needs |
 |---|---|---|
 | **The conversation itself** | Any model, on one computer or split | Nothing: it reuses runs of words already in the prompt or the reply |
-| **A small model of the same family** | A model split across computers | A small model sharing the big one's vocabulary, fetched automatically |
+| **What this reply has shown so far** | Any model, on one computer or split | Nothing: it is learned while the reply is written |
+| **A small model beside it** | A model split across computers, and one run whole | A small model of the same family, else a small general one, fetched automatically |
 | **The model's own guess head** | Qwen 3.5 and 3.6 models whose file carries one | 120-900 MB more memory on the device it sits on |
 | **The block drafter** | Qwen 3.5, 3.6 and 3.8 and Gemma 4, on a computer with a graphics card | A separate 0.4-2 GB file per model, fetched automatically |
 | **Gemma 4's own helper** | Gemma 4 12B, 26B and 31B, where one computer runs the whole model | A separate file of about 0.5 GB per model, fetched automatically |
@@ -84,16 +85,38 @@ written much faster. That store of replies:
 - feeds a split only where every computer in it served the earlier reply, so
   no computer is sent words it had not already seen.
 
-### A small model of the same family
+### What this reply has shown so far
+
+While a model writes, SwarmLLM keeps watching how each word changed the model's
+inner state, and learns to expect the next change. The model's own last step
+turns what it expects into words. Nothing is downloaded and nothing was trained
+beforehand: every reply starts new, and what it learned is dropped when the
+reply ends. Wrong guesses teach it as well as right ones, so it improves over
+the first few hundred words.
+
+In a split it runs on the computer that finishes each word, so its guesses
+travel back together with the answer and cost no extra trip.
+
+### A small model beside it
 
 When a model is split across computers, the computer that asked runs a much
 smaller model of the same family as the guesser: Qwen2.5-1.5B guessing for
-Qwen2.5-14B, for example. The two must share a vocabulary, so a guess means
-the same token to both.
+Qwen2.5-14B, for example. A model of the same family shares the big one's
+vocabulary, so a guess means the same token to both.
+
+Many models have no small version: Mistral, Phi and Gemma 2 among them. For
+those a small general model of another family guesses (Llama 3.2 or Qwen2.5).
+Two families number their tokens differently and cut some words in different
+places, but they spell most of them the same, so SwarmLLM matches the two
+vocabularies by spelling. Where the big model writes a word in pieces, the
+small one's guess goes on piece by piece. A Llama 3.2 1B has the next token of
+Mistral 7B or Phi-4 mini right 73 times in 100 this way, of Phi-3.5 mini 70
+times.
 
 - **It is chosen automatically**: the largest model this computer holds that
   shares the big model's vocabulary and is at most a quarter of its size (up to
-  half, for a small one, when this computer's graphics card is in use).
+  half, for a small one, when this computer's graphics card is in use). Only
+  where there is none is one of another family taken.
 - **It is fetched when missing.** A computer that splits a model with no guesser
   fetches the largest suitable one other computers already share: never more
   than 2 GiB, never one that is not trusted, never over a metered connection.
@@ -188,7 +211,9 @@ guess head beside a split), `SWARMLLM_SPLIT_HEAD_AHEAD=0` (no guessing the next
 round during a check), `SWARMLLM_MOST_COPIES=4` (at most four words copied from
 the conversation a check), `SWARMLLM_SPLIT_COUPLING=0` (a split's guess head always
 guesses the likeliest word), `SWARMLLM_BLOCK_DRAFTER=0` (no block drafter),
-`SWARMLLM_GEMMA_HELPER=0` (no Gemma 4 helper),
+`SWARMLLM_GEMMA_HELPER=0` (no Gemma 4 helper), `SWARMLLM_LEARNED_PAIRS=0` (no
+guessing from what the reply has shown), `SWARMLLM_FAR_GUESSES=0` (no guesses from
+the computer that finishes each word),
 `SWARMLLM_SPEC_STREAM=0` (checks one batch at a time) and
 `SWARMLLM_FLOW_COPY_STORE=0` (no guessing from your earlier replies).
 

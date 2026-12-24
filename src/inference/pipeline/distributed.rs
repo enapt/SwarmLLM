@@ -1317,9 +1317,10 @@ impl PipelineExecutor {
                         },
                         pre_embedded && idx == 0,
                         generated_ids,
-                        self.block_rows_wanted_for(
+                        self.beside_the_layers(
                             &segment.node_id,
                             super::block_draft::PROMPT_WINDOW,
+                            (idx + 1 == self.assignment.segments.len()).then_some(&segment.node_id),
                         ),
                     )
                     .await?;
@@ -1619,8 +1620,11 @@ impl PipelineExecutor {
                     draft_parents: Vec::new(),
                     draft_tree_from: None,
                     stream_lookahead: None,
-                    block_rows_wanted: self
-                        .block_rows_wanted_for(&segment.node_id, super::block_draft::PROMPT_WINDOW),
+                    block_rows_wanted: self.beside_the_layers(
+                        &segment.node_id,
+                        super::block_draft::PROMPT_WINDOW,
+                        run_is_last.then_some(&awaiting_node),
+                    ),
                     stream_branch: None,
                     flow_walk: None,
                     fresh_slice: false,

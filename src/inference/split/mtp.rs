@@ -989,9 +989,27 @@ impl SplitModel {
     /// segment reads that layer's rows off the split instead
     /// ([`Self::split_head_reads_layer`]).
     pub(crate) fn mtp_capture_layer(&self) -> Option<usize> {
-        (self.output.is_some() && (self.mtp.is_some() || self.shared_kv_head.is_some()))
-            .then(|| self.layer_end.checked_sub(1))
-            .flatten()
+        self.final_layer()
+            .filter(|_| self.mtp.is_some() || self.shared_kv_head.is_some())
+    }
+
+    /// The model's last layer (absolute), where this range ends the model: its
+    /// rows are what the final norm and the output head read.
+    pub(crate) fn final_layer(&self) -> Option<usize> {
+        self.output
+            .as_ref()
+            .and_then(|_| self.layer_end.checked_sub(1))
+    }
+
+    /// The layer whose rows a reply can teach a guesser of its own with
+    /// (#751): the last, where one sits — never beside a model whole on the
+    /// card, where a check costs what it saves
+    /// ([`crate::inference::reply_learner::beside_a_whole_card`]).
+    pub(crate) fn a_reply_teaches_from(&self) -> Option<usize> {
+        use crate::inference::reply_learner::{beside_a_whole_card, learned_guesses_on};
+        let whole_card = self.is_first() && self.runs_entirely_on_card();
+        self.final_layer()
+            .filter(|_| learned_guesses_on() && (!whole_card || beside_a_whole_card()))
     }
 
     /// The trunk layer whose rows a guess head beside this split's first

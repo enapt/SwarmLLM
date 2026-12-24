@@ -37,18 +37,39 @@ use crate::types::{ModelId, SamplingParams};
 pub(crate) struct DrafterSpec {
     pub model_id: ModelId,
     pub layer_range: (u32, u32),
-    /// Token ids below this are the drafter's own; see `compatible_vocabularies`.
+    /// Token ids of the target's below this the drafter can read; see
+    /// `compatible_vocabularies`.
     pub reads: u32,
+    /// How it reads them: as its own, or by their spelling.
+    pub words: Words,
     /// The target it guesses for, whose conversation room on the card its
     /// load leaves standing (`ModelProcessPool::draft`'s `beside`).
     pub guesses_for: ModelId,
 }
 
-/// `(target, drafter) → how many token ids the drafter reads`, or `None` when
-/// their vocabularies disagree — decided once per pair: two models' token lists
-/// do not change while they are held.
-fn vocabulary_matches() -> &'static DashMap<(ModelId, ModelId), Option<u32>> {
-    static M: OnceLock<DashMap<(ModelId, ModelId), Option<u32>>> = OnceLock::new();
+impl DrafterSpec {
+    /// The target, where its words are matched with the drafter's by spelling
+    /// (`IpcDraft::spelled_for`).
+    fn spelled_for(&self) -> Option<ModelId> {
+        (self.words == Words::Spelled).then(|| self.guesses_for.clone())
+    }
+}
+
+/// How a drafter reads its target's words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Words {
+    /// The two number their words the same: a model of the target's family.
+    Shared,
+    /// Another vocabulary, matched word by word by how each is spelled (#752,
+    /// `split::SpelledWords`).
+    Spelled,
+}
+
+/// `(target, drafter, how) → how many token ids the drafter reads`, or `None`
+/// when their vocabularies disagree — decided once per pair: two models' token
+/// lists do not change while they are held.
+fn vocabulary_matches() -> &'static DashMap<(ModelId, ModelId, Words), Option<u32>> {
+    static M: OnceLock<DashMap<(ModelId, ModelId, Words), Option<u32>>> = OnceLock::new();
     M.get_or_init(DashMap::new)
 }
 
@@ -56,7 +77,10 @@ fn vocabulary_matches() -> &'static DashMap<(ModelId, ModelId), Option<u32>> {
 /// both headers had been read — for a test elsewhere with no header files.
 #[cfg(test)]
 pub(crate) fn plant_vocabulary_match(target: &ModelId, drafter: &ModelId, reads: u32) {
-    vocabulary_matches().insert((target.clone(), drafter.clone()), Some(reads));
+    vocabulary_matches().insert(
+        (target.clone(), drafter.clone(), Words::Shared),
+        Some(reads),
+    );
 }
 
 /// `tokenizer.ggml.token_type` for an entry the tokenizer never produces
@@ -65,7 +89,8 @@ const TOKEN_TYPE_UNUSED: i32 = 5;
 
 /// Do these two models read and write the SAME token ids? The drafter's
 /// guesses are ids, checked by the target as ids — a guess in another
-/// vocabulary is not a wrong guess but a different word. Answers the number of
+/// vocabulary is not a wrong guess but a different word, unless the two are
+/// matched by spelling ([`spelled_alike`]). Answers the number of
 /// ids the drafter can read, or `None`.
 ///
 /// Compared as token LISTS, not embedding sizes — and one list may run past the
@@ -94,8 +119,36 @@ fn compatible_vocabularies(
     extra_unused.then_some(drafter.vocab.len() as u32)
 }
 
-fn drafter_vocabulary(state: &SharedState, target: &ModelId, drafter: &ModelId) -> Option<u32> {
-    let key = (target.clone(), drafter.clone());
+/// How many of `target`'s words a drafter of another vocabulary must spell the
+/// same, in hundredths, to guess for it at all: a word it spells otherwise is
+/// read as its last piece and guessed as its first.
+const LEAST_SPELLED_ALIKE_PERCENT: usize = 20;
+
+/// Can `drafter` read `target`'s words by their spelling (#752)? Answers how
+/// many there are, all of them read one way or another.
+fn spelled_alike(
+    target: &crate::inference::split::GgufTokenizerMeta,
+    drafter: &crate::inference::split::GgufTokenizerMeta,
+) -> Option<u32> {
+    let words = crate::inference::split::SpelledWords::between(target, drafter);
+    let enough = words.alike() * 100 >= words.len() * LEAST_SPELLED_ALIKE_PERCENT;
+    (enough && words.len() > 0).then_some(words.len() as u32)
+}
+
+/// `SWARMLLM_SPELLED_DRAFTER=0`: only a model of the target's own vocabulary
+/// guesses for it, as before #752 — the A/B inside one binary. Read once.
+fn spelled_drafter_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_SPELLED_DRAFTER").as_deref() != Ok("0"))
+}
+
+fn drafter_vocabulary(
+    state: &SharedState,
+    target: &ModelId,
+    drafter: &ModelId,
+    words: Words,
+) -> Option<u32> {
+    let key = (target.clone(), drafter.clone(), words);
     if let Some(known) = vocabulary_matches().get(&key) {
         return *known;
     }
@@ -107,12 +160,17 @@ fn drafter_vocabulary(state: &SharedState, target: &ModelId, drafter: &ModelId) 
     };
     // Unknown is not remembered: a header may still arrive.
     let (t, d) = (meta(target)?, meta(drafter)?);
-    let answer = compatible_vocabularies(&t, &d);
+    let answer = match words {
+        Words::Shared => compatible_vocabularies(&t, &d),
+        Words::Spelled => spelled_alike(&t, &d),
+    };
     if answer.is_none() {
         // Said to the owner only for the drafter they named: with none named,
         // every held model is asked here, and a 70B split logged five such
         // lines naming none of them configured (2026-11-04).
-        if state.cfg().inference.draft_model.as_deref() == Some(drafter.0.as_str()) {
+        // And only once its words were asked by spelling too, where they are.
+        let named = state.cfg().inference.draft_model.as_deref() == Some(drafter.0.as_str());
+        if named && (words == Words::Spelled || !spelled_drafter_on()) {
             tracing::info!(
                 target_model = %target,
                 drafter = %drafter,
@@ -314,15 +372,38 @@ fn spec_for(
     target: &ModelId,
     drafter: ModelId,
     using: DrafterUse,
+    words: Words,
 ) -> Option<DrafterSpec> {
     if !state.holds_whole_here(&drafter) {
         return None;
     }
-    could_draft(state, target, drafter, using)
+    could_draft(state, target, drafter, using, words)
+}
+
+/// The release lines ([`release_line`]) a drafter of another vocabulary is
+/// taken from (#752): general small models with a large vocabulary, which
+/// spell nearly every word another writes. Measured as guessers for eight
+/// families' own replies → `docs/invariants/inference.md` § "A small model
+/// guesses for one of another vocabulary".
+const GUESS_FOR_ANY_FAMILY: &[&str] = &["llama-3.2-instruct", "qwen2.5-instruct"];
+
+/// May `drafter` guess for a target whose words are matched as `words` says:
+/// any model of the target's own vocabulary, else only a line known to guess
+/// for other families ([`GUESS_FOR_ANY_FAMILY`]).
+fn may_guess_as(drafter: &ModelId, words: Words) -> bool {
+    words == Words::Shared || GUESS_FOR_ANY_FAMILY.contains(&release_line(drafter).as_str())
+}
+
+/// The first `pick` among drafters of the target's own vocabulary, else among
+/// those of another (#752): a model of the family agrees with it more often
+/// than one its size from outside.
+fn own_words_first<T>(pick: impl FnMut(Words) -> Option<T>) -> Option<T> {
+    [Words::Shared, Words::Spelled].into_iter().find_map(pick)
 }
 
 /// [`spec_for`] without asking that the model be held: what its header says —
-/// not the target, the target's vocabulary, and no recurrent state (a guess
+/// not the target, the target's vocabulary as `words` asks (the same, or one
+/// that spells enough of its words alike), and no recurrent state (a guess
 /// that is refused must be taken back) unless it will only grow a flow
 /// ([`DrafterUse`]). The download pass asks it of a model it may fetch
 /// ([`drafter_to_acquire`]).
@@ -331,8 +412,9 @@ fn could_draft(
     target: &ModelId,
     drafter: ModelId,
     using: DrafterUse,
+    words: Words,
 ) -> Option<DrafterSpec> {
-    if drafter == *target {
+    if drafter == *target || (words == Words::Spelled && !spelled_drafter_on()) {
         return None;
     }
     let (layers, arch) = {
@@ -345,11 +427,12 @@ fn could_draft(
     if !usable_for(&arch, using) {
         return None;
     }
-    let reads = drafter_vocabulary(state, target, &drafter)?;
+    let reads = drafter_vocabulary(state, target, &drafter, words)?;
     Some(DrafterSpec {
         model_id: drafter,
         layer_range: (0, layers),
         reads,
+        words,
         guesses_for: target.clone(),
     })
 }
@@ -558,14 +641,29 @@ pub(crate) fn drafter_to_acquire(
     target: &ModelId,
     may_fetch: impl Fn(&crate::types::ModelManifest) -> bool,
 ) -> DrafterToAcquire {
-    let held = drafter_to_leave_room_for(state, target).map(|spec| spec.model_id);
+    let held = drafter_to_leave_room_for(state, target);
     let next = match DrafterUse::for_target(state, target) {
         Some(using) if state.cfg().inference.draft_model.is_none() => {
-            next_drafter_step(state, target, held.as_ref(), using, may_fetch)
+            next_step_by_words(held.as_ref().map(|h| h.words), |words| {
+                let to_beat = held.as_ref().filter(|h| h.words == words);
+                let to_beat = to_beat.map(|h| &h.model_id);
+                next_drafter_step(state, target, to_beat, using, words, &may_fetch)
+            })
         }
         _ => DrafterStep::Nothing,
     };
+    let held = held.map(|spec| spec.model_id);
     DrafterToAcquire { held, next }
+}
+
+/// The step towards a drafter of the target's own vocabulary, else towards one
+/// matched by spelling — only while none is held of either kind: a drafter from
+/// outside the family is a stand-in, never worth fetching a larger one of.
+fn next_step_by_words(held: Option<Words>, step: impl Fn(Words) -> DrafterStep) -> DrafterStep {
+    match step(Words::Shared) {
+        DrafterStep::Nothing if held.is_none() => step(Words::Spelled),
+        own => own,
+    }
 }
 
 /// [`drafter_to_acquire`]'s step: the candidates, then [`acquisition_among`]
@@ -576,6 +674,7 @@ fn next_drafter_step(
     target: &ModelId,
     held: Option<&ModelId>,
     using: DrafterUse,
+    words: Words,
     may_fetch: impl Fn(&crate::types::ModelManifest) -> bool,
 ) -> DrafterStep {
     let target_line = release_line(target);
@@ -591,7 +690,7 @@ fn next_drafter_step(
             None => return DrafterStep::Nothing,
         },
     };
-    let Some(likely) = likely_drafters(state, target, may_fetch) else {
+    let Some(likely) = likely_drafters(state, target, words, may_fetch) else {
         return DrafterStep::Nothing;
     };
     acquisition_among(
@@ -602,19 +701,21 @@ fn next_drafter_step(
         small_drafter_fraction(state),
         to_beat,
         |m| size_proxy(state, m),
-        |m| could_draft(state, target, m, using),
+        |m| could_draft(state, target, m, using, words),
     )
 }
 
 /// The models the swarm knows that might draft for `target` and that this node
 /// may fetch: of the target's family (the manifest's architecture — the
-/// vocabulary check on the header is the final word), no larger on disk than
+/// vocabulary check on the header is the final word) or, matched by spelling,
+/// of a line that guesses for any ([`may_guess_as`]), no larger on disk than
 /// the target or [`MOST_DRAFTER_BYTES_TO_FETCH`], not held whole here, and
 /// accepted by `may_fetch` — largest on disk first. `None` with no manifest
 /// for the target.
 fn likely_drafters(
     state: &SharedState,
     target: &ModelId,
+    words: Words,
     may_fetch: impl Fn(&crate::types::ModelManifest) -> bool,
 ) -> Option<Vec<ModelId>> {
     let registry = &state.model_registry;
@@ -625,7 +726,10 @@ fn likely_drafters(
         .into_iter()
         .filter(|m| {
             m.id != *target
-                && std::mem::discriminant(&m.architecture) == family
+                && match words {
+                    Words::Shared => std::mem::discriminant(&m.architecture) == family,
+                    Words::Spelled => spelled_drafter_on() && may_guess_as(&m.id, words),
+                }
                 && m.total_size_bytes <= target_manifest.total_size_bytes
                 && m.total_size_bytes <= MOST_DRAFTER_BYTES_TO_FETCH
                 && !state.holds_whole_here(&m.id)
@@ -714,17 +818,37 @@ fn chosen(
     keep: impl Fn(&DrafterSpec) -> Option<DrafterPlace>,
 ) -> Option<DrafterSpec> {
     if let Some(named) = state.cfg().inference.draft_model.clone() {
-        return spec_for(state, target, ModelId(named), using).filter(|s| keep(s).is_some());
+        return own_words_first(|words| {
+            spec_for(state, target, ModelId(named.clone()), using, words)
+        })
+        .filter(|s| keep(s).is_some());
     }
     let target_size = size_proxy(state, target)?.size;
     let sized = held_whole_sized(state);
-    largest_that_can_draft(
-        &release_line(target),
-        target_size,
-        small_drafter_fraction(state),
-        sized,
-        |m| spec_for(state, target, m, using).and_then(|s| keep(&s).map(|place| (s, place))),
-    )
+    own_words_first(|words| {
+        largest_that_can_draft(
+            &release_line(target),
+            target_size,
+            small_drafter_fraction(state),
+            of_lines_that_may_guess(&sized, words),
+            |m| {
+                let spec = spec_for(state, target, m, using, words)?;
+                keep(&spec).map(|place| (spec, place))
+            },
+        )
+    })
+}
+
+/// The models of `sized` that [`may_guess_as`] `words`.
+fn of_lines_that_may_guess(
+    sized: &[(DrafterSize, ModelId)],
+    words: Words,
+) -> Vec<(DrafterSize, ModelId)> {
+    sized
+        .iter()
+        .filter(|(_, m)| may_guess_as(m, words))
+        .cloned()
+        .collect()
 }
 
 /// Every model held whole here by the registry's record, with what choosing a
@@ -785,6 +909,7 @@ pub(crate) fn beside_a_whole_model(
     }
     let spec = spec?;
     Some(crate::inference::worker_ipc::SiblingDrafterAsk {
+        spelled_for: spec.spelled_for(),
         model_id: spec.model_id,
         reads: spec.reads,
     })
@@ -796,19 +921,26 @@ pub(crate) fn beside_a_whole_model(
 /// ([`sibling_beside`]).
 fn sibling_held_for(state: &SharedState, target: &ModelId) -> Option<DrafterSpec> {
     match state.cfg().inference.draft_model.clone() {
-        Some(named) => spec_for(state, target, ModelId(named), DrafterUse::Anywhere),
+        Some(named) => own_words_first(|words| {
+            let named = ModelId(named.clone());
+            spec_for(state, target, named, DrafterUse::Anywhere, words)
+        }),
         None => {
             let fits = sibling_fits_beside(state, target, false);
-            sibling_beside(
-                &release_line(target),
-                size_proxy(state, target)?.reads,
-                held_whole_sized(state),
-                |m| {
-                    fits(&m)
-                        .then(|| spec_for(state, target, m, DrafterUse::Anywhere))
-                        .flatten()
-                },
-            )
+            let target_reads = size_proxy(state, target)?.reads;
+            let sized = held_whole_sized(state);
+            own_words_first(|words| {
+                sibling_beside(
+                    &release_line(target),
+                    target_reads,
+                    of_lines_that_may_guess(&sized, words),
+                    |m| {
+                        fits(&m)
+                            .then(|| spec_for(state, target, m, DrafterUse::Anywhere, words))
+                            .flatten()
+                    },
+                )
+            })
         }
     }
 }
@@ -899,35 +1031,38 @@ pub(crate) fn sibling_to_acquire(
     target: &ModelId,
     may_fetch: impl Fn(&crate::types::ModelManifest) -> bool,
 ) -> DrafterToAcquire {
-    let held = sibling_held_for(state, target).map(|spec| spec.model_id);
+    let held = sibling_held_for(state, target);
     let next = if state.cfg().inference.draft_model.is_none()
         && sibling_drafter_on()
         && DrafterUse::for_target(state, target) == Some(DrafterUse::Anywhere)
     {
         let fits = sibling_fits_beside(state, target, true);
-        match likely_drafters(state, target, may_fetch) {
-            Some(likely) => sibling_acquisition_among(
+        next_step_by_words(held.as_ref().map(|h| h.words), |words| {
+            let Some(likely) = likely_drafters(state, target, words, &may_fetch) else {
+                return DrafterStep::Nothing;
+            };
+            sibling_acquisition_among(
                 likely,
                 |m| state.gguf_meta_for(m).is_some(),
                 &release_line(target),
                 size_proxy(state, target).map(|s| s.reads),
-                held_whole_sized(state),
+                of_lines_that_may_guess(&held_whole_sized(state), words),
                 |m| size_proxy(state, m),
                 |m, fetched| {
                     if !fits(&m) {
                         None
                     } else if fetched {
-                        could_draft(state, target, m, DrafterUse::Anywhere)
+                        could_draft(state, target, m, DrafterUse::Anywhere, words)
                     } else {
-                        spec_for(state, target, m, DrafterUse::Anywhere)
+                        spec_for(state, target, m, DrafterUse::Anywhere, words)
                     }
                 },
-            ),
-            None => DrafterStep::Nothing,
-        }
+            )
+        })
     } else {
         DrafterStep::Nothing
     };
+    let held = held.map(|spec| spec.model_id);
     DrafterToAcquire { held, next }
 }
 
@@ -1331,6 +1466,7 @@ pub(super) fn read_ahead(
         request_id: key,
         model_id: spec.model_id.clone(),
         layer_range: spec.layer_range,
+        spelled_for: spec.spelled_for(),
         keep: 0,
         append: prompt_ids,
         gamma: 0,
@@ -1648,6 +1784,7 @@ impl EngineDrafter {
             request_id: self.key,
             model_id: self.spec.model_id.clone(),
             layer_range: self.spec.layer_range,
+            spelled_for: self.spec.spelled_for(),
             keep,
             append,
             gamma: 0,
@@ -1745,6 +1882,7 @@ impl EngineDrafter {
             request_id: self.key,
             model_id: self.spec.model_id.clone(),
             layer_range: self.spec.layer_range,
+            spelled_for: self.spec.spelled_for(),
             keep: self.valid as u32,
             append: self.seq[self.valid..].to_vec(),
             gamma,
@@ -1827,6 +1965,7 @@ impl EngineDrafter {
             request_id: self.key,
             model_id: self.spec.model_id.clone(),
             layer_range: self.spec.layer_range,
+            spelled_for: self.spec.spelled_for(),
             keep: self.valid as u32,
             append: self.seq[self.valid..].to_vec(),
             gamma: 0,
@@ -1926,6 +2065,7 @@ impl EngineDrafter {
             request_id: self.key,
             model_id: self.spec.model_id.clone(),
             layer_range: self.spec.layer_range,
+            spelled_for: self.spec.spelled_for(),
             keep: keep as u32,
             append,
             gamma: 0,
@@ -2069,6 +2209,7 @@ mod tests {
                 model_id: ModelId("d".into()),
                 layer_range: (0, 24),
                 reads: 1000,
+                words: Words::Shared,
                 guesses_for: ModelId("target".into()),
             },
             uuid::Uuid::nil(),
@@ -2198,6 +2339,7 @@ mod tests {
             model_id: ModelId(name.into()),
             layer_range: (0, 1),
             reads: 1,
+            words: Words::Shared,
             guesses_for: ModelId("target".into()),
         }
     }
@@ -3084,6 +3226,76 @@ mod tests {
 
     /// Qwen2.5-Coder-7B and Qwen2.5-0.5B: the same list, the 7B's padded with
     /// unused `[PAD…]` entries.
+    /// A model of another vocabulary guesses only where it spells enough of the
+    /// target's words the same (#752) — and one of the target's own always
+    /// comes first, whatever its size.
+    #[test]
+    fn a_drafter_from_outside_the_family_comes_second_and_must_spell_the_words() {
+        let target = meta(&["the", "cat", "sat", "mat", "dog"], &[1; 5]);
+        let speaks = meta(&["dog", "the", "xx"], &[1; 3]);
+        assert_eq!(compatible_vocabularies(&target, &speaks), None);
+        assert_eq!(
+            spelled_alike(&target, &speaks),
+            Some(5),
+            "every word is read"
+        );
+        let foreign = meta(&["un", "deux", "trois"], &[1; 3]);
+        assert_eq!(spelled_alike(&target, &foreign), None);
+        assert_eq!(spelled_alike(&meta(&[], &[]), &speaks), None);
+
+        let id = |s: &str| ModelId(s.into());
+        assert!(may_guess_as(&id("anything-7b-q4-k-m"), Words::Shared));
+        assert!(may_guess_as(
+            &id("llama-3.2-1b-instruct-q8-0"),
+            Words::Spelled
+        ));
+        assert!(may_guess_as(
+            &id("qwen2.5-0.5b-instruct-q8-0"),
+            Words::Spelled
+        ));
+        assert!(!may_guess_as(
+            &id("qwen2.5-coder-0.5b-instruct-q8-0"),
+            Words::Spelled
+        ));
+        assert!(!may_guess_as(&id("anything-7b-q4-k-m"), Words::Spelled));
+
+        assert_eq!(own_words_first(Some), Some(Words::Shared));
+        assert_eq!(
+            own_words_first(|w| (w == Words::Spelled).then_some(w)),
+            Some(Words::Spelled)
+        );
+        let mut outside = spec("other");
+        assert_eq!(outside.spelled_for(), None);
+        outside.words = Words::Spelled;
+        assert_eq!(outside.spelled_for(), Some(id("target")));
+    }
+
+    /// A model from outside the family is fetched only where the family offers
+    /// nothing and nothing is held; one held keeps the family's own coming.
+    #[test]
+    fn a_drafter_from_outside_the_family_is_fetched_only_where_there_is_no_other() {
+        let step = |own: Option<&str>| {
+            let own = own.map(|m| DrafterStep::Fetch(ModelId(m.into())));
+            move |words| match words {
+                Words::Shared => own.clone().unwrap_or(DrafterStep::Nothing),
+                Words::Spelled => DrafterStep::Fetch(ModelId("outside".into())),
+            }
+        };
+        let fetch = |m: &str| DrafterStep::Fetch(ModelId(m.into()));
+        assert_eq!(next_step_by_words(None, step(Some("own"))), fetch("own"));
+        assert_eq!(next_step_by_words(None, step(None)), fetch("outside"));
+        for held in [Words::Shared, Words::Spelled] {
+            assert_eq!(
+                next_step_by_words(Some(held), step(None)),
+                DrafterStep::Nothing
+            );
+            assert_eq!(
+                next_step_by_words(Some(held), step(Some("own"))),
+                fetch("own")
+            );
+        }
+    }
+
     #[test]
     fn a_list_padded_with_unused_entries_is_the_same_vocabulary() {
         let target = meta(&["a", "b", "c", "[PAD3]", "[PAD4]"], &[1, 1, 3, 5, 5]);
@@ -3267,6 +3479,7 @@ mod tests {
                 model_id: ModelId("d".into()),
                 layer_range: (0, 24),
                 reads: 1000,
+                words: Words::Shared,
                 guesses_for: ModelId("target".into()),
             },
             draft_key(),
@@ -3315,6 +3528,7 @@ mod tests {
                 model_id: m,
                 layer_range: (0, 24),
                 reads: 151_936,
+                words: Words::Shared,
                 guesses_for: ModelId("target".into()),
             })
         };
@@ -3414,6 +3628,7 @@ mod tests {
                 model_id: m,
                 layer_range: (0, 28),
                 reads: 151_936,
+                words: Words::Shared,
                 guesses_for: ModelId("target".into()),
             })
         };

@@ -4101,6 +4101,7 @@ impl SplitModel {
             output,
             masks: None,
             image_spans: Vec::new(),
+            spelled: Default::default(),
             draft_tree: None,
             flow_walk: None,
             kv_budget_bytes,

@@ -12,6 +12,7 @@ mod dsd_flow;
 mod dsd_stream;
 mod dsd_tree;
 mod engine_drafter;
+mod far_source;
 pub(crate) mod handoff_prompt_cache;
 #[cfg(test)]
 pub(crate) use engine_drafter::note_split_wanting_a_drafter;
@@ -557,6 +558,9 @@ pub(super) async fn forward_verify_through_segments(
     // advertises `features::SENDS_BLOCK_ROWS` — and they are kept here.
     // Nothing chains while it is set: an onward hop drops the ask.
     rows: Option<&block_draft::BlockRowsAsk>,
+    // The next round's guesses, asked of the segment that ends the model
+    // (`far_source`): a chain hands the ask to its tail.
+    far: Option<&far_source::FarAsk>,
 ) -> Result<VerifyReply, SwarmError> {
     let num_segments = segments.len();
     let local_node_id = shared_state.identity.node_id().clone();
@@ -683,6 +687,15 @@ pub(super) async fn forward_verify_through_segments(
                         )
                 })
                 .and_then(|ask| ask.wanted(verify_tokens.len() as u32, !local, shared_state));
+            if let Some(far) = far.filter(|_| {
+                far_source::asks_at(
+                    shared_state,
+                    &segment.node_id,
+                    is_last.then_some(&answering),
+                )
+            }) {
+                forward.block_rows_wanted = far.beside(forward.block_rows_wanted.take());
+            }
             if !chain.is_empty() {
                 forward.chain = chain.clone();
                 // The reply-to the tail answers (the `0x07` trailer), as on a
@@ -888,9 +901,13 @@ pub(super) async fn forward_verify_through_segments(
                 }),
             );
         }
-        if let Some(ask) = rows {
-            ask.note(&result, segment.layer_range, verify_tokens.len() as u32);
-        }
+        far_source::note_answer(
+            rows,
+            far,
+            &result,
+            segment.layer_range,
+            verify_tokens.len() as u32,
+        );
 
         if is_last {
             // Read the shape the tail ANSWERED in, not the one we asked for:
@@ -2215,6 +2232,10 @@ pub struct PipelineExecutor {
     /// n-gram loop (`ngram_only_spec`); while set, nothing chains — an onward
     /// hop drops the ask.
     pub(super) block_rows: Option<block_draft::BlockRowsAsk>,
+    /// While this reply takes its guesses from the segment that ends it: what
+    /// every forward asks of that one, and its last answer. Set and cleared
+    /// with [`Self::block_rows`]; a chain hands it on, so it stops none.
+    pub(super) far_guesses: Option<far_source::FarAsk>,
     /// The peers' answer to this prompt pass's up-front room question, asked
     /// beside this node's own first segment (#649): every send of the pass to
     /// a peer waits for it. Set by `admit_segments_up_front`; empty otherwise.
@@ -2251,6 +2272,7 @@ impl PipelineExecutor {
             reply_ids: None,
             image_spans: Vec::new(),
             block_rows: None,
+            far_guesses: None,
             peers_room: prompt_admission::PeersRoomAnswer::default(),
         }
     }
@@ -5062,6 +5084,7 @@ mod tests {
             false,
             &mut false,
             None,
+            None,
         )
         .await;
         assert!(result.is_err(), "closed-channel send must surface as Err");
@@ -5156,6 +5179,7 @@ mod tests {
                 crate::inference::process_pool::Requester::Owner,
                 false,
                 &mut false,
+                None,
                 None,
             ),
         )
@@ -5344,6 +5368,7 @@ mod tests {
                 crate::inference::process_pool::Requester::Owner,
                 false,
                 &mut false,
+                None,
                 None,
             )
             .await
@@ -6339,6 +6364,7 @@ mod failover_retarget_tests {
                 false,
                 &mut false,
                 None,
+                None,
             )
             .await;
         });
@@ -6391,6 +6417,7 @@ mod failover_retarget_tests {
                 crate::inference::process_pool::Requester::Owner,
                 false,
                 &mut false,
+                None,
                 None,
             )
             .await;
@@ -6457,6 +6484,7 @@ mod failover_retarget_tests {
                 crate::inference::process_pool::Requester::Owner,
                 may_chain,
                 &mut false,
+                None,
                 None,
             )
             .await;
@@ -6626,6 +6654,7 @@ mod failover_retarget_tests {
                     crate::inference::process_pool::Requester::Owner,
                     true,
                     &mut chain_failed,
+                    None,
                     None,
                 )
                 .await;

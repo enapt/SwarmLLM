@@ -197,7 +197,7 @@ impl BpeTokenizer {
         token_types: &[i32],
     ) -> Self {
         let gemma4 = tokenizer_model == "gemma4";
-        let is_sentencepiece = tokenizer_model == "llama" || gemma4;
+        let is_sentencepiece = spells_spaces_as_blocks(tokenizer_model);
         let mut token_to_id = HashMap::with_capacity(tokens.len());
         for (i, tok) in tokens.iter().enumerate() {
             token_to_id.insert(tok.clone(), i as u32);
@@ -217,7 +217,7 @@ impl BpeTokenizer {
         }
 
         // Build GPT-2 byte encoder
-        let (byte_encoder, byte_decoder) = build_gpt2_byte_encoder();
+        let (byte_encoder, _) = build_gpt2_byte_encoder();
 
         // Pre-tokenization patterns for this model family. An unrecognised name
         // is reported rather than silently mis-tokenising every prompt: the
@@ -264,11 +264,7 @@ impl BpeTokenizer {
         special_tokens.sort_by_key(|(t, _)| std::cmp::Reverse(t.len()));
 
         Self {
-            decoder: PieceDecoder {
-                is_sentencepiece,
-                byte_decoder,
-                shown_markup: shown_markup(tokens, token_types),
-            },
+            decoder: PieceDecoder::of_vocabulary(tokens, tokenizer_model, token_types),
             token_to_id,
             merge_ranks,
             byte_encoder,
@@ -720,17 +716,41 @@ pub struct PieceDecoder {
 }
 
 impl PieceDecoder {
+    /// The rule for a vocabulary of `tokenizer.ggml.model` `tokenizer_model`:
+    /// its entries, and `tokenizer.ggml.token_type` or nothing.
+    pub(crate) fn of_vocabulary(
+        tokens: &[String],
+        tokenizer_model: &str,
+        token_types: &[i32],
+    ) -> Self {
+        Self {
+            is_sentencepiece: spells_spaces_as_blocks(tokenizer_model),
+            byte_decoder: build_gpt2_byte_encoder().1,
+            shown_markup: shown_markup(tokens, token_types),
+        }
+    }
+
+    /// The byte a SentencePiece fallback entry stands for (`<0x0A>`, a newline).
+    fn raw_byte(&self, token_str: &str) -> Option<u8> {
+        let hex = token_str.strip_prefix("<0x")?.strip_suffix('>')?;
+        (self.is_sentencepiece && hex.len() == 2)
+            .then(|| u8::from_str_radix(hex, 16).ok())
+            .flatten()
+    }
+
+    /// Is this entry a raw byte ([`Self::raw_byte`]) rather than a word?
+    pub(crate) fn is_a_raw_byte(&self, token_str: &str) -> bool {
+        self.raw_byte(token_str).is_some()
+    }
+
     /// One vocabulary entry as UTF-8 bytes. GPT-2: the byte encoding reversed.
     /// SentencePiece: `<0xNN>` is its byte, `▁` a space, and a `<…>` entry is
     /// shown only when the vocabulary declares it text ([`shown_markup`]) —
     /// `<s>`, `<start_of_turn>` and `<unused0>` never reach a reply.
     pub fn decode(&self, token_str: &str) -> Vec<u8> {
         if self.is_sentencepiece {
-            // Handle byte fallback tokens like <0x0A> (newline)
-            if token_str.starts_with("<0x") && token_str.ends_with('>') && token_str.len() == 6 {
-                if let Ok(byte) = u8::from_str_radix(&token_str[3..5], 16) {
-                    return vec![byte];
-                }
+            if let Some(byte) = self.raw_byte(token_str) {
+                return vec![byte];
             }
             if is_markup_shaped(token_str) && !self.shown_markup.contains(token_str) {
                 return vec![];
@@ -745,6 +765,12 @@ impl PieceDecoder {
                 .collect()
         }
     }
+}
+
+/// Does a vocabulary of this `tokenizer.ggml.model` spell a space `▁` and a
+/// byte `<0xNN>` (SentencePiece's way) rather than by GPT-2's byte map?
+fn spells_spaces_as_blocks(tokenizer_model: &str) -> bool {
+    matches!(tokenizer_model, "llama" | "gemma4")
 }
 
 fn is_markup_shaped(token_str: &str) -> bool {
