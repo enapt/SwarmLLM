@@ -351,6 +351,7 @@ impl PipelineExecutor {
                         let (nth, of) = (nth as u32, of as u32);
                         trace.set_progress(PICTURE_PHASE, nth * total + done, of * total);
                     }
+                    true
                 })
         });
         if let Some(trace) = &trace {

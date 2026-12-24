@@ -91,7 +91,11 @@ fn rows_said(
     });
     loop {
         match said.recv_timeout(until.saturating_duration_since(Instant::now())) {
-            Ok(Ok(Said::Layer(done, total))) => moved(done, total),
+            // Not wanted any more: the program ends with this answer ([`Ends`]).
+            Ok(Ok(Said::Layer(done, total))) if !moved(done, total) => {
+                return Err(SwarmError::Inference(vision::NOT_WANTED.into()))
+            }
+            Ok(Ok(Said::Layer(..))) => {}
             Ok(Ok(Said::Rows(rows, width, zstd))) => return Ok((rows, width, zstd)),
             Ok(Ok(Said::CouldNot(why))) => return Err(failed("it could not", why)),
             Ok(Err(e)) => return Err(failed("it ended", e)),
@@ -220,6 +224,7 @@ fn read_what_comes_in(
             .and_then(|()| out.write_all(&done.to_le_bytes()))
             .and_then(|()| out.write_all(&total.to_le_bytes()))
             .and_then(|()| out.flush());
+        true
     })?;
     let finite = rows
         .flatten_all()
@@ -256,7 +261,10 @@ mod tests {
             let until = Instant::now() + Duration::from_secs(20);
             rows_said(
                 std::io::Cursor::new(bytes),
-                &|done, total| told.borrow_mut().push((done, total)),
+                &|done, total| {
+                    told.borrow_mut().push((done, total));
+                    done < 9
+                },
                 until,
             )
         };
@@ -267,12 +275,19 @@ mod tests {
         let why = hear(said(b'E', &[9], b"no memory")).unwrap_err();
         assert!(why.to_string().contains("no memory"), "{why}");
         assert!(hear(layers).is_err(), "ended after two layers");
+        let unwanted = [
+            said(b'L', &[9, 27], b""),
+            said(b'R', &[256, 2560, 3], b"abc"),
+        ]
+        .concat();
+        let ended = hear(unwanted).unwrap_err().to_string();
+        assert!(ended.contains(vision::NOT_WANTED), "{ended}");
         assert!(hear(said(b'R', &[256, 2560, 9], b"abc")).is_err());
         assert!(hear(said(b'R', &[256, 2560, u32::MAX], b"abc")).is_err());
         assert!(hear(b"Loading the reader".to_vec()).is_err());
 
         let (silent, _open) = std::io::pipe().unwrap();
         let until = Instant::now() + Duration::from_millis(50);
-        assert!(rows_said(silent, &|_, _| {}, until).is_err());
+        assert!(rows_said(silent, &|_, _| true, until).is_err());
     }
 }

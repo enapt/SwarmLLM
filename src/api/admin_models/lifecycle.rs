@@ -391,6 +391,9 @@ pub async fn expect_prompt(
 #[derive(Deserialize)]
 pub struct AttachedPicture {
     image_url: String,
+    /// The owner took it out of the message again (#746).
+    #[serde(default)]
+    removed: bool,
 }
 
 /// POST /api/admin/models/:model_id/expect-picture — The owner attached a
@@ -399,7 +402,8 @@ pub struct AttachedPicture {
 /// A processor takes 15 s for Gemma 3's reader, and the question waited for all
 /// of it. Only where this computer holds the model's image reader
 /// (`SharedState::read_a_picture_ahead`); no other computer is told or sent
-/// anything. The question finds the rows kept, or joins the read.
+/// anything. The question finds the rows kept, or joins the read. With
+/// `removed` the read ends, unless a question has joined it (#746).
 pub async fn expect_picture(
     State(state): State<AppState>,
     Path(model_id): Path<String>,
@@ -417,16 +421,25 @@ pub async fn expect_picture(
     // Decoding a photo is no work for a thread other requests wait on.
     let reading = tokio::task::spawn_blocking(move || {
         if !shared.reads_pictures_itself(&mid) {
-            return Ok(false);
+            return Ok("not_here");
         }
         let picture = crate::api::openai::decode_image_url(&attached.image_url)?;
-        Ok(shared.read_a_picture_ahead(&mid, picture))
+        if attached.removed {
+            let key = crate::daemon::state::pictures_read::PictureKey::of(&mid, &picture);
+            shared.pictures.not_wanted_any_more(&key);
+            return Ok("removed");
+        }
+        Ok(if shared.read_a_picture_ahead(&mid, picture) {
+            "reading"
+        } else {
+            "not_here"
+        })
     })
     .await
     .map_err(|e| ApiError(crate::error::SwarmError::Internal(format!("picture: {e}"))))?
     .map_err(ApiError)?;
     Ok(Json(serde_json::json!({
-        "status": if reading { "reading" } else { "not_here" },
+        "status": reading,
         "model_id": resolved,
     })))
 }

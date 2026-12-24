@@ -80,6 +80,7 @@ pub(super) async fn handle_vision_encode_request(
                         if let Some(reports) = &reports {
                             reports.layers_read(done, total, std::time::Instant::now());
                         }
+                        true
                     })
                 }
                 Err(_) => {

@@ -678,8 +678,12 @@ pub(crate) fn attend(
     }
 }
 
-/// Told how far a picture's read is: layers done, of how many.
-pub type LayersRead<'a> = &'a dyn Fn(u32, u32);
+/// Told how far a picture's read is, layers done of how many, and says whether it goes on: `false` ends it there
+/// ([`NOT_WANTED`]).
+pub type LayersRead<'a> = &'a dyn Fn(u32, u32) -> bool;
+
+/// Why a read ended that nobody waits for any more (#746).
+pub(crate) const NOT_WANTED: &str = "the picture is not wanted any more";
 
 /// Complete Vision Transformer (ViT) encoder.
 ///
@@ -738,7 +742,9 @@ impl VisionEncoder {
             x = block
                 .forward(&x)
                 .map_err(|e| SwarmError::Inference(format!("Vision encoder block {i}: {e}")))?;
-            moved(i as u32 + 1, self.blocks.len() as u32);
+            if !moved(i as u32 + 1, self.blocks.len() as u32) {
+                return Err(SwarmError::Inference(NOT_WANTED.into()));
+            }
         }
 
         if let Some(final_ln) = &self.final_ln {
@@ -2518,7 +2524,7 @@ pub(crate) mod tests {
         assert_eq!(encoder.config().image_size, image_size as u32);
         let images = Tensor::zeros(&[1, 3, image_size, image_size], DType::F32, &device).unwrap();
         assert_eq!(
-            encoder.forward(&images, &|_, _| {}).unwrap().dims(),
+            encoder.forward(&images, &|_, _| true).unwrap().dims(),
             &[1, num_patches, hidden_dim]
         );
     }
@@ -2923,7 +2929,8 @@ pub(crate) mod tests {
         let told = std::cell::RefCell::new(Vec::new());
         let rows = module
             .encode_images(std::slice::from_ref(&image), &|done, total| {
-                told.borrow_mut().push((done, total))
+                told.borrow_mut().push((done, total));
+                true
             })
             .unwrap();
         assert_eq!(rows.dims(), &[4, 6]);
@@ -2956,7 +2963,9 @@ pub(crate) mod tests {
         };
         let read_on = |device: &Device| {
             load_from_mmproj_gguf(file.path(), device)
-                .and_then(|reader| reader.encode_images(std::slice::from_ref(&picture), &|_, _| {}))
+                .and_then(|reader| {
+                    reader.encode_images(std::slice::from_ref(&picture), &|_, _| true)
+                })
                 .unwrap()
         };
         let (there, here) = (read_on(&card), read_on(&Device::Cpu));
@@ -2980,7 +2989,7 @@ pub(crate) mod tests {
         };
         let both = [picture(3), picture(200)];
         let payload_of = |pictures: &[ImageData]| {
-            let rows = module.encode_images(pictures, &|_, _| {}).unwrap();
+            let rows = module.encode_images(pictures, &|_, _| true).unwrap();
             let (count, hidden, zstd) = rows_for_the_wire(&rows).unwrap();
             std::sync::Arc::new(wire_payload(count, hidden, &zstd))
         };

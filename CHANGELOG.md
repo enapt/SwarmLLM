@@ -127,6 +127,8 @@ cores take 14. It gives the memory back at once. (#742)
 **Choosing a language in Settings changes the whole page at once,** where the dashboard and the chat's header stayed in the old one. A reply
 written in the other direction from the page (English on an Arabic page, Arabic on an English one) has its punctuation in the right place. (#726)
 
+Take the wrong picture out again and its reading stops: the right one's first word came after 16 seconds, 28 when the wrong one was read
+to its end (Gemma 3 4B on a processor). (#746)
 **The chat's context bar shows an estimate** for a conversation the chosen model has not answered yet, where it read 0.
 The line under a reply keeps its speed, the computer that wrote it and "stopped" after you reload the page.
 

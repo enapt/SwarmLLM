@@ -80,13 +80,14 @@
   // Have this computer read the picture while its question is written (#743):
   // a processor takes many seconds, and the question waited for all of them.
   // Only here: it goes to no other computer before the question does.
-  function readAhead(dataUrl) {
+  // `removed`: it was taken out of the message again, so that read ends (#746).
+  function readAhead(dataUrl, removed) {
     var model = swarmModel();
     if (!model) return;
     App.authFetch(U.modelApiUrl(model, 'expect-picture'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ image_url: dataUrl })
+      body: JSON.stringify({ image_url: dataUrl, removed: !!removed })
     }).catch(function() {});
   }
 
@@ -118,6 +119,8 @@
       removeBtn.onclick = function() {
         S.pendingImages.splice(idx, 1);
         renderImagePreviews();
+        var twice = S.pendingImages.some(function(other) { return other.data_url === img.data_url; });
+        if (!twice) readAhead(img.data_url, true);
       };
       wrap.appendChild(thumb);
       wrap.appendChild(removeBtn);

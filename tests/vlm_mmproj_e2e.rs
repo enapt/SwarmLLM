@@ -99,7 +99,7 @@ fn vlm_mmproj_load_and_encode() {
     eprintln!("Encoding image ({size}x{size})...");
     let start = std::time::Instant::now();
     let embeddings = vision_module
-        .encode_images(&[image], &|_, _| {})
+        .encode_images(&[image], &|_, _| true)
         .expect("Failed to encode image");
     eprintln!(
         "Encoded in {:.1}s, shape: {:?}",

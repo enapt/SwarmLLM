@@ -263,7 +263,9 @@ impl Transformer {
         let turns = Turns::of(grid, hidden / self.heads, x.device())?;
         for (i, block) in self.blocks.iter().enumerate() {
             x = block.forward(&x, &turns, self.heads, eps)?;
-            moved(i as u32 + 1, self.blocks.len() as u32);
+            if !moved(i as u32 + 1, self.blocks.len() as u32) {
+                candle_core::bail!("{}", super::vision::NOT_WANTED)
+            }
         }
         let (down, across) = (grid.rows / self.pool, grid.columns / self.pool);
         let x = x

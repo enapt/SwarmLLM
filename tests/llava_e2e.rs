@@ -123,7 +123,7 @@ fn run_one(
     let vision = swarmllm::inference::vision::load_from_mmproj_gguf(mmproj_path, device)
         .expect("load mmproj");
     let vision_emb = vision
-        .encode_images(std::slice::from_ref(&messages[0].images[0]), &|_, _| {})
+        .encode_images(std::slice::from_ref(&messages[0].images[0]), &|_, _| true)
         .expect("encode image");
     eprintln!(
         "vision: {:?} in {:.1}s",

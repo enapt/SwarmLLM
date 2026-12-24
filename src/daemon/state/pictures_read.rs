@@ -11,6 +11,7 @@
 //! same way.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -47,6 +48,9 @@ impl PictureKey {
 /// What a read takes on a card beside the reader's own weights: the driver's context and one slice of attention
 /// (`VisionTransformerBlock::attend_in_slices`), 559 MB for Gemma 3's, with some left for what is loaded there.
 const BESIDE_THE_READER_ON_A_CARD_MB: u64 = 768;
+
+/// A picture's rows as they cross the wire: how many, how wide, their bytes (`vision::rows_for_the_wire`).
+type RowsForTheWire = (u32, u32, Vec<u8>);
 
 /// A reader file smaller than this is read with on the processor whatever card there is: it is done before a program on
 /// the card has started. Gemma 4 12B's, one matrix between three norms (122 MB): 0.1 s here, about a second there, where
@@ -101,7 +105,7 @@ pub struct Pictures {
     /// Held while a picture is read on the card; when a read there last failed.
     card: Mutex<Option<Instant>>,
     /// Pictures whose read began when they were attached (#743), until their rows are kept.
-    ahead: Mutex<HashMap<PictureKey, HowFar>>,
+    ahead: Mutex<HashMap<PictureKey, Ahead>>,
     /// Held while one of them is read: each takes every core.
     one_ahead: Mutex<()>,
 }
@@ -161,7 +165,17 @@ impl Pictures {
     /// [`Self::rows_of`]: a read that has ended has kept its rows.
     pub(crate) fn being_read_ahead(&self, key: &PictureKey) -> Option<HowFar> {
         let ahead = self.ahead.lock().unwrap_or_else(|e| e.into_inner());
-        ahead.get(key).cloned()
+        ahead.get(key).map(|a| a.how_far.clone())
+    }
+
+    /// The owner took the picture out of their message (#746): its read ends at the next layer, or before it began,
+    /// unless a question has joined it. True where one was under way.
+    pub(crate) fn not_wanted_any_more(&self, key: &PictureKey) -> bool {
+        let ahead = self.ahead.lock().unwrap_or_else(|e| e.into_inner());
+        ahead
+            .get(key)
+            .map(|a| a.removed.store(true, Ordering::Relaxed))
+            .is_some()
     }
 
     /// Does this computer have `model_id`'s reader in memory?
@@ -219,9 +233,9 @@ impl SharedState {
         model_id: &ModelId,
         picture: &ImageData,
         moved: vision::LayersRead<'_>,
-    ) -> Result<(u32, u32, Vec<u8>), SwarmError> {
+    ) -> Result<RowsForTheWire, SwarmError> {
         if let Some(read) = self.read_on_the_card(model_id, picture, moved) {
-            return Ok(read);
+            return read;
         }
         let reader = self.picture_reader(model_id)?;
         let rows = reader.encode_images(std::slice::from_ref(picture), moved)?;
@@ -248,16 +262,27 @@ impl SharedState {
                 .ahead
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if ahead.contains_key(&key) || self.pictures.rows_of(&key, Instant::now()).is_some() {
+            if let Some(under_way) = ahead.get(&key) {
+                // Attached again.
+                under_way.removed.store(false, Ordering::Relaxed);
+                return true;
+            }
+            if self.pictures.rows_of(&key, Instant::now()).is_some() {
                 return true;
             }
             if ahead.len() >= MOST_READ_AHEAD {
                 return false;
             }
             let (tell, how_far) = tokio::sync::watch::channel((0, 0));
-            ahead.insert(key, how_far);
-            tell
+            let removed = Arc::new(AtomicBool::new(false));
+            let entry = Ahead {
+                how_far,
+                removed: removed.clone(),
+            };
+            ahead.insert(key, entry);
+            (tell, removed)
         };
+        let (tell, removed) = tell;
         let (shared, model_id) = (self.clone(), model_id.clone());
         tokio::task::spawn_blocking(move || {
             // Off the list however it ends, and before `tell` closes: whoever waited then looks for the rows.
@@ -268,9 +293,15 @@ impl SharedState {
                 .one_ahead
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            // The list holds one receiver; a question that joined holds another.
+            let wanted = || !removed.load(Ordering::Relaxed) || tell.receiver_count() > 1;
+            if !wanted() {
+                return;
+            }
             let started = Instant::now();
             let moved = |done, total| {
                 tell.send_replace((done, total));
+                wanted()
             };
             match shared.read_a_picture(&model_id, &picture, &moved) {
                 Ok((rows, hidden, zstd)) => {
@@ -282,6 +313,9 @@ impl SharedState {
                     let took_ms = started.elapsed().as_millis() as u64;
                     tracing::info!(model = %model_id, took_ms, "Picture read before its question");
                 }
+                Err(_) if !wanted() => {
+                    tracing::info!(model = %model_id, "A picture taken out of its message: its read ended")
+                }
                 Err(e) => {
                     tracing::warn!(model = %model_id, error = %e, "Could not read a picture ahead")
                 }
@@ -291,13 +325,14 @@ impl SharedState {
     }
 
     /// The picture read on this computer's card (`inference::vision_card`), or `None`: no card its models go to, no
-    /// room on it now beside what it holds, or a read there that failed — the processor reads it then.
+    /// room on it now beside what it holds, or a read there that failed — the processor reads it then. An error only
+    /// where the read was ended because nobody wants it.
     fn read_on_the_card(
         &self,
         model_id: &ModelId,
         picture: &ImageData,
         moved: vision::LayersRead<'_>,
-    ) -> Option<(u32, u32, Vec<u8>)> {
+    ) -> Option<Result<RowsForTheWire, SwarmError>> {
         let off = std::env::var("SWARMLLM_PICTURE_CARD").is_ok_and(|v| v == "0");
         if off || !cfg!(feature = "candle-cuda") {
             return None;
@@ -342,8 +377,9 @@ impl SharedState {
             Ok(read) => {
                 let took_ms = started.elapsed().as_millis() as u64;
                 tracing::info!(model = %model_id, took_ms, "Picture read on the graphics card");
-                Some(read)
+                Some(Ok(read))
             }
+            Err(e) if e.to_string().contains(vision::NOT_WANTED) => Some(Err(e)),
             Err(e) => {
                 tracing::warn!(model = %model_id, error = %e, "Reading the picture on the processor instead");
                 *failed_at = Some(Instant::now());
@@ -423,6 +459,13 @@ impl SharedState {
     }
 }
 
+/// A read under way since its picture was attached.
+struct Ahead {
+    how_far: HowFar,
+    /// Its owner took it out of the message again ([`Pictures::not_wanted_any_more`]).
+    removed: Arc<AtomicBool>,
+}
+
 struct ReadAheadEnds(Arc<SharedState>, PictureKey);
 
 impl Drop for ReadAheadEnds {
@@ -462,7 +505,10 @@ mod tests {
         let dir = state.model_dir(&model.0);
         std::fs::create_dir_all(&dir).unwrap();
         let layers = Cell::new(0);
-        let count = |_, _| layers.set(layers.get() + 1);
+        let count = |_, _| {
+            layers.set(layers.get() + 1);
+            true
+        };
         let missing = state.read_a_picture(&model, &picture(0), &count);
         assert!(matches!(
             missing,
@@ -470,6 +516,9 @@ mod tests {
         ));
         let file = vision::tests::tiny_llava_mmproj(&[], false);
         std::fs::copy(file.path(), dir.join(crate::model::shard::MMPROJ_FILENAME)).unwrap();
+        // Nobody wants it after its first layer: no second one is read.
+        let ended = state.read_a_picture(&model, &picture(0), &|done, _| done < 1);
+        assert!(ended.unwrap_err().to_string().contains(vision::NOT_WANTED));
         let (rows, hidden, zstd) = state.read_a_picture(&model, &picture(0), &count).unwrap();
         assert_eq!((rows, layers.replace(0)), (4, 3));
         let key = PictureKey::of(&model, &picture(0));

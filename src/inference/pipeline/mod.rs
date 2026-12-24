@@ -3113,7 +3113,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = crate::inference::vision::tests::tiny_llava_mmproj(&[], false);
         std::fs::copy(file.path(), dir.join(crate::model::shard::MMPROJ_FILENAME)).unwrap();
-        state.read_a_picture(&model, &picture, &|_, _| {}).unwrap();
+        state
+            .read_a_picture(&model, &picture, &|_, _| true)
+            .unwrap();
 
         let (let_go, until) = std::sync::mpsc::channel::<()>();
         let (tell, held) = std::sync::mpsc::channel();
@@ -3132,6 +3134,14 @@ mod tests {
             "one read"
         );
 
+        // One taken out of the message again is not read, however long it waited its turn (#746).
+        let mut removed = picture.clone();
+        removed.rgb_bytes[0] ^= 1;
+        let gone = PictureKey::of(&model, &removed);
+        assert!(!state.pictures.not_wanted_any_more(&gone), "not begun");
+        assert!(state.read_a_picture_ahead(&model, removed));
+        assert!(state.pictures.not_wanted_any_more(&gone));
+
         let key = PictureKey::of(&model, &picture);
         request.messages[0].images.push(picture);
         let (tx, _rx) = mpsc::channel(8);
@@ -3149,11 +3159,22 @@ mod tests {
             tokio::time::timeout(soon, &mut asked).await.is_err(),
             "it read the picture beside the read under way"
         );
+        // Taken out elsewhere, but this question joined it: it is read.
+        assert!(state.pictures.not_wanted_any_more(&key));
         drop(let_go);
         let rows = asked.await.unwrap().unwrap().expect("a picture's rows");
         let kept = state.pictures.rows_of(&key, std::time::Instant::now());
         assert_eq!(*kept.expect("kept by the read ahead"), rows);
         assert!(state.pictures.being_read_ahead(&key).is_none());
+        for _ in 0..200 {
+            if state.pictures.being_read_ahead(&gone).is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let now = std::time::Instant::now();
+        assert!(state.pictures.being_read_ahead(&gone).is_none());
+        assert!(state.pictures.rows_of(&gone, now).is_none(), "it was read");
     }
 
     /// The executor of a whole file renders a conversation as text alone: it is
