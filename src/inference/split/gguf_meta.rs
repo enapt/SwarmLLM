@@ -1012,6 +1012,30 @@ impl BankShape {
             .max(2 * self.picks)
             .min(self.experts)
     }
+
+    /// The share of a token's picks a bank of `slots` of a layer's `experts`
+    /// serves from the card, by recency: read between the points measured on
+    /// Qwen3-30B-A3B's own picks ([`Self::fewest_slots`]'s trace). What a
+    /// placement by use is worth in work, where its bytes are worth `slots /
+    /// experts`.
+    pub fn share_served(slots: usize, experts: usize) -> f64 {
+        const MEASURED: [(f64, f64); 6] = [
+            (0.0, 0.0),
+            (0.0625, 0.44),
+            (0.125, 0.615),
+            (0.25, 0.799),
+            (0.46, 0.913),
+            (1.0, 1.0),
+        ];
+        let held = (slots as f64 / experts.max(1) as f64).clamp(0.0, 1.0);
+        MEASURED
+            .windows(2)
+            .find(|w| held <= w[1].0)
+            .map_or(1.0, |w| {
+                let ((x0, y0), (x1, y1)) = (w[0], w[1]);
+                y0 + (y1 - y0) * (held - x0) / (x1 - x0)
+            })
+    }
 }
 
 /// Layer `layer`'s [`BankShape`], or `None` where its routed experts cannot

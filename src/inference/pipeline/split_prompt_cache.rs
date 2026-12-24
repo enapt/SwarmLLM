@@ -1214,8 +1214,8 @@ mod tests {
             assert!((32..=96).contains(&bt), "{end}: {bt}");
             end.next_multiple_of(bt) - end
         };
-        let ends = 64..32_768u32;
-        let missed = ends.clone().filter(|&end| past(end) > 5).count();
+        let ends: Vec<u32> = (64..32_768).collect();
+        let missed = ends.iter().filter(|&&end| past(end) > 5).count();
         assert!(missed * 50 < ends.len(), "{missed} of {}", ends.len());
     }
 

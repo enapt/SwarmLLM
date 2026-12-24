@@ -2545,10 +2545,10 @@ in steady decode means too few slots; `prompt_from_slots` zero means the prompt
 path never read the bank. `/v1/status`'s `workers[]` carries `expert_slots` and
 `expert_bank` (those totals since the model loaded), the models list
 `expert_slots`. The load's pinning: `DIAG: expert banks' pinned memory`
-(`stacks`, `mb`, `pinning_ms`; 8.5-9 s of the 30B's 15 s banked load under WSL2). Why NO bank: `DIAG: no expert banks offered — the machine cannot
-keep every routed expert` (debug, with `every_expert_mb` and whose memory was
-asked), `An expert bank was not made` (warn: the layer's shape, or the pinned
-allocation failed). A/B in one binary: `SWARMLLM_EXPERT_BANK=0` on the daemon
+(`stacks`, `mb`, `pinning_ms`; 8.5-9 s of the 30B's 15 s banked load under WSL2). Why fewer layers keep one than the range has:
+`DIAG: the machine cannot keep every routed expert of the range` (debug: `machine_keeps_experts_of`, `every_expert_mb`, whose memory was
+asked; those layers' experts go whole on the card, #461), `An expert bank was not made` (warn: the layer's shape, or the pinned
+allocation failed). A/B in one binary: `SWARMLLM_EXPERT_BANK=0` (or `whole`: every layer's experts or none) on the daemon
 (by layer), `SWARMLLM_EXPERT_SLOTS=n` (force n slots), `SWARMLLM_BANK_PROMPT_STACK=0`
 on the worker (a wider forward's picks all from host memory, and only from 32
 tokens). The rig: `~/swarmllm-gate/e2e366b/run366b.sh` (card tests, then ON/OFF

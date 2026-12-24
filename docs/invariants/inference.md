@@ -4641,11 +4641,14 @@ in pinned, card-mapped RAM, and each layer keeping K slots on the card for the
 experts it used lately. `split::bank_shape` is the one answer to whether a
 layer can keep a bank, for the pool and the loader alike;
 `process_pool::expert_banks_for_card` sizes K by the card's room, at least
-`BankShape::fewest_slots` (an eighth of the experts, and two tokens' picks), and
-only where the machine keeps every expert (`split_geometry`, whose
+`BankShape::fewest_slots` (an eighth of the experts, and two tokens' picks), in
+as many of the segment's first layers as the machine can keep every expert of
+(`split_geometry` → `LayerBytes::machine_keeps_experts_of`, whose
 `ExpertsKeptBy` is REQUIRED: this machine as a requester's budget allows, with
-what this placement's own spawn holds given back, or a peer's room). A/B
-`SWARMLLM_EXPERT_BANK=0` (places by layer); `SWARMLLM_EXPERT_SLOTS=n` forces n.
+what this placement's own spawn holds given back, or a peer's room); the other
+layers' experts go whole on the card (below). A/B `SWARMLLM_EXPERT_BANK=0`
+(places by layer), `=whole` (banks only where the machine keeps every expert);
+`SWARMLLM_EXPERT_SLOTS=n` forces n.
 
 **Why by use.** Qwen3-30B-A3B picks 8 of 128 experts a layer and reuses 44% of
 the previous token's (chance: 6%). Replaying the saved trace
@@ -4709,8 +4712,26 @@ machine memory its spawn was charged, as it keeps to the card budget**
 charged every expert and stays banked, its slots sized to the load's reading;
 one placed by layer stays by layer. Tests (card build):
 `a_spawn_placed_by_use_keeps_its_expert_banks_through_the_refit`,
-`a_spawn_placed_by_layer_at_the_machines_edge_refits_by_layer`; and
-`a_placement_by_use_is_offered_only_where_the_machine_keeps_every_expert`.
+`a_spawn_short_of_room_for_slots_refits_by_layer`; and
+`a_placement_by_use_keeps_as_many_layers_experts_as_the_machine_holds`.
+
+**All or none was the planner's word alone (2026-12-24, FUTURE_WORK #461).** Until then a machine one layer's
+experts short of all of them kept no bank: Australia's 12 GB card ran 24 layers of Gemma 4's 26B-A4B with 22 layers'
+experts on its processor, 7.8 GB of the card free over three later requests. The loader and the worker had always
+taken "the first N layers' experts in RAM" and "K slots in each of THOSE" (`LayerPlacement::expert_slots_for`), so
+only the sizing changed: bytes of the slots, of the experts in RAM and of the layers whole on the card are each
+counted over the first `in_ram` layers. As many layers as the machine allows keep a bank, since a bank's share of the
+picks served is concave in its slots (12.5% → 61.5%, 25% → 79.9%, 46% → 91.3%): 9 layers' worth of card memory over 24
+layers serves ~21 layers' work spread thin, 9 as whole layers.
+**A loaded copy is weighed for a move by that work** (`CardSplit::layers_worked_by_the_card`, `BankShape::share_served`),
+the copy that is loaded and the one that would be alike, and so is a move that missed: by bytes a banked placement
+falls short of the half a move asks for, and counted on one side only it would be reloaded into itself.
+Measured 2026-12-24 (this laptop, Qwen3-30B-A3B Q2_K, the machine allowed 8,500 MB: 8 layers whole, 40 banked at 31-39 slots; new / old / old /
+new, first ask then the same again): prose 42.3 / 23.7 / 29.1 / 46.4 then 42.5 / 32.1 / 32.3 / 43.6 tok/s; code 29.2 / 22.0 / 27.7 / 26.8 then
+36.6 / 52.0 / 41.1 / 34.7; an edit 31.3 / 29.4 / 33.3 / 28.7 then 33.4 / 53.3 / 49.2 / 41.2. **Why a repeated reply is
+slower is not known**: a round of more than 8 tokens leaves the bank alone (`BANK_MOST_TOKENS`), but rounds held to 8 (7 guesses / as built /
+7 guesses) read 37.4 / 41.6 / 39.7 on repeated code and 38.0 / 44.1 / 47.1 on a repeated edit: no gain. ⚠ At 7,000 MB the arms were THE SAME placement
+(under `fewest_slots`) and still read 15-50% apart: check `expert_slots=Some` on the placement line before comparing.
 
 **Measured (2026-12-11, `~/swarmllm-gate/e2e366b/run366b.sh`).** This laptop's
 3070 8 GB beside 15 GB of WSL memory, Qwen3-30B-A3B Q2_K (48 layers, 128
