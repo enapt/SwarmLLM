@@ -279,6 +279,8 @@ tag.
 
 - **Status:** On by default. Codec verified: ~3.76× wire compression, RMS
   error <0.005. End-to-end multi-segment benchmark pending.
+- **Gemma 3 and 4** cross as 8-bit floats instead, the same bytes: whole numbers
+  erased their quietest channels. An older computer is still sent Q8_0.
 - **Config:** `inference.activation_compression = false` switches it off
 
 ### Persistent pipeline stream (`persistent_pipeline_stream`)

@@ -1011,9 +1011,11 @@ const _: () = assert!(crate::inference::cuda_graph::MAX_POSITIONS <= TREE_KERNEL
 
 /// A TREE of guesses' attention on a card (#134): every row of the forward
 /// reads the confirmed context and its own ancestors, through `visibility` —
-/// `[rows, VISIBILITY_WORDS]` u32 on the card, a bit per tree row
+/// `[rows, words]` u32 on the card, a bit per key from `tree_base` on
 /// (`draft_tree::RowVisibility`, made once a forward by `layers::TreeRows`) —
-/// over the cache as it is stored, f32 or half.
+/// over the cache as it is stored, f32 or half. A layer with a sliding window
+/// hands over a bit for EVERY key its window left (`tree_base` 0,
+/// `draft_tree::RowsInWindow`, #753).
 ///
 /// The decode kernel with each row a batch element of its own over the same
 /// cache (`kernels/decode_attn.cu`): its launches are the same two whatever
@@ -1027,7 +1029,7 @@ const _: () = assert!(crate::inference::cuda_graph::MAX_POSITIONS <= TREE_KERNEL
 /// Scope: the decode kernel's ([`gqa_decode_attention_cuda`]), at most
 /// [`TREE_KERNEL_MOST_ROWS`] query rows unless the tiled kernel reads the call
 /// ([`tree_tiles`]: a half cache, any rows), a cache of `tree_base` context
-/// positions plus at most `32 * VISIBILITY_WORDS` tree rows. Anything else `Ok(None)` — the caller
+/// positions plus at most `32 * words` keys the bits speak for. Anything else `Ok(None)` — the caller
 /// keeps the matmul path over the mask. `SWARMLLM_TREE_ATTN=standard` for an
 /// A/B. Not bit-identical to that path; pinned against it by
 /// `cuda_tree_kernel_matches_the_masked_matmul_path`, replies judged against
@@ -1042,7 +1044,6 @@ pub(crate) fn gqa_tree_attention_cuda(
     scale: f32,
     softcap: Option<f32>,
 ) -> Result<Option<Tensor>> {
-    use crate::inference::draft_tree::VISIBILITY_WORDS;
     if !tree_kernel_enabled() || !q.device().is_cuda() {
         return Ok(None);
     }
@@ -1065,6 +1066,7 @@ pub(crate) fn gqa_tree_attention_cuda(
     }
     let (b, n_head, rows, d) = q.dims4()?;
     let (kb, n_kv_head, s_len, kd) = k.dims4()?;
+    let (seen_rows, words) = visibility.dims2()?;
     let tiled = tree_tiles(rows, k, v);
     if rows == 0
         || (rows > TREE_KERNEL_MOST_ROWS && !tiled)
@@ -1072,9 +1074,9 @@ pub(crate) fn gqa_tree_attention_cuda(
         || kd != d
         || !card_kernel_covers(n_head, n_kv_head, d)
         || s_len <= tree_base
-        || s_len - tree_base > 32 * VISIBILITY_WORDS
+        || s_len - tree_base > 32 * words
         || v.dims4()? != (b, n_kv_head, s_len, d)
-        || visibility.dims() != [rows, VISIBILITY_WORDS]
+        || seen_rows != rows
     {
         return Ok(None);
     }
@@ -1121,6 +1123,7 @@ pub(crate) fn gqa_tree_attention_cuda(
             stage_steps: false,
             tree: Some(cuda::TreeOperands {
                 visibility: visibility.clone(),
+                words,
                 rows,
                 base: tree_base,
                 tiled,
@@ -1171,8 +1174,10 @@ mod cuda {
 
     /// A tree's rows ([`super::gqa_tree_attention_cuda`]).
     pub(super) struct TreeOperands {
-        /// `[rows, VISIBILITY_WORDS]` u32 on the card.
+        /// `[rows, words]` u32 on the card: a bit per key from `base` on.
         pub(super) visibility: Tensor,
+        /// Words a row of `visibility`.
+        pub(super) words: usize,
         /// Query rows a K/V batch serves.
         pub(super) rows: usize,
         /// The cache position of the tree's first row.
@@ -1309,10 +1314,8 @@ mod cuda {
                             "decode-attention: a tree's visibility must be contiguous"
                         );
                     };
-                    let words = crate::inference::draft_tree::VISIBILITY_WORDS;
-                    if e - o != rows * words
-                        || s_len > self.tree.as_ref().map_or(0, |t| t.base) + 32 * words
-                    {
+                    let (words, base) = self.tree.as_ref().map_or((0, 0), |t| (t.words, t.base));
+                    if e - o != rows * words || s_len > base + 32 * words {
                         candle_core::bail!(
                             "decode-attention: a tree's visibility does not cover the cache"
                         );
@@ -1485,10 +1488,7 @@ mod cuda {
                     shared_mem_bytes: 0,
                 };
                 let rows_i = rows as i32;
-                let (vis_words_i, base_i) = (
-                    crate::inference::draft_tree::VISIBILITY_WORDS as i32,
-                    (tree.base - skip) as i32,
-                );
+                let (vis_words_i, base_i) = (tree.words as i32, (tree.base - skip) as i32);
                 let null: u64 = 0;
                 let mut builder = func.builder();
                 builder.arg(&q);
@@ -1594,7 +1594,7 @@ mod cuda {
                 let chunk_i = chunk as i32;
                 let (rows_i, vis_words_i, base_i) = (
                     rows as i32,
-                    crate::inference::draft_tree::VISIBILITY_WORDS as i32,
+                    self.tree.as_ref().map_or(0, |t| t.words) as i32,
                     self.tree.as_ref().map_or(0, |t| t.base) as i32,
                 );
                 // A null pointer for whichever output this launch does not write,
@@ -2814,6 +2814,7 @@ mod tests {
                         stage_steps: false,
                         tree: Some(cuda::TreeOperands {
                             visibility: vis.clone(),
+                            words: crate::inference::draft_tree::VISIBILITY_WORDS,
                             rows: seq,
                             base,
                             tiled,
@@ -3063,6 +3064,7 @@ mod tests {
                                 stage_steps: false,
                                 tree: Some(cuda::TreeOperands {
                                     visibility: vis.clone(),
+                                    words: crate::inference::draft_tree::VISIBILITY_WORDS,
                                     rows,
                                     base,
                                     tiled,
@@ -3164,6 +3166,7 @@ mod tests {
                                 stage_steps: false,
                                 tree: Some(cuda::TreeOperands {
                                     visibility: vis.clone(),
+                                    words: crate::inference::draft_tree::VISIBILITY_WORDS,
                                     rows,
                                     base,
                                     tiled: true,

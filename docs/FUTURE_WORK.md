@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #753**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #760**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -64,6 +64,10 @@ entry closes on a confirming read; a closed one is reopened only if the read con
    card and the processor; its file now comes by itself. Next: a processor alone and a 12 GB card, then a split's last segment, where a guess costs no trip.
 0c. **#751** — every reply teaches its own guesser: words for any model, no file, at a split's far end and on one computer.
 0d. **#752** — one small helper for EVERY model: a helper of another family guesses, the words matched by spelling (Mistral, Phi, Gemma, GLM have none of their own).
+0e. **#753** — Gemma and gpt-oss splits check trees of guesses, and so flow.
+0f. **#756** — A computer without a card guesses with the quickest helper, a few rows at a time.
+0h. **#758** — Qwen 3.5 and 3.6 guess with a helper from a computer without a card, or beside a full one.
+0g. **#757** — a split Gemma's rows lost quality on the wire: 8-bit floats at the same bytes.
 1. **#428 → #437, #436, #435** — a block drafter at the split's far end, 4-5 tokens a round trip on every popular
    model. The 30B's flow test comes first, once one computer holds it whole: prose ≥ 15 or code ≥ 25 tok/s in some arm, else drop it.
 2. **#461**'s other half — a mixture model's experts on the processor beside a card (Australia ran 22 of 24 layers of the 26B that way): built
@@ -814,7 +818,7 @@ seconds show in first-token time.
   for 160 tokens (bound by tokens per round, not by AU's card share). Under the n-gram loop step 1 is worth ~15-25 ms
   of a ~300 ms round (5-8%); it matters where a tree is checked (the 27B's room plan and flow, the 70B).
 - Falsify (3) DEAD 12-19 (the 27B's two ends here, drafter off card): flow refused for card room, 3.14 tok/s against
-  the loop's 4.5-4.7; `SWARMLLM_FLOW_DRAFTER_OFF_CARD=1` stays off. Flow-gate residual: carry the plan's "every
+  the loop's 4.5-4.7; at the card's shape (8 rows a level under 32); at one row a level it is #758, on by default and timed against the loop. Flow-gate residual: carry the plan's "every
   segment on a card" answer to the flow's gate instead of `models_run_on_card` (gotcha #1321).
 - Open: a second attempt to AU was refused 3.5 s after the first was accepted ("no room for this conversation", cause
   UNDETERMINED).
@@ -3964,6 +3968,99 @@ whole run has ended. The lint takes 6 minutes and needs a machine of its own.
 **Next:** lint as the first step of `Build (macos-15)`, which is there anyway, and take `Clippy (macos-15 / default)` out of the 14 required
 names in the same change (`examples/check_ci_gate.sh` against a finished run; CLAUDE.md and the comment in `ci.yml` say 14). Not between a bump and its tag.
 
+#### #759 — Gemma's rows are rounded inside every product too
+`P2` · correctness · **OPEN** — 2026-12-25 · history: #757, #325
+
+A quantized product reads its rows as 8-bit blocks of 32, one step a block, on our card and processor kernels and in llama.cpp's. A few of Gemma's channels
+are hundreds of times the rest, so the 31 values beside one are rounded to a step of its size: Gemma 3 4B's words are llama.cpp's first choice 98.0% of the
+time where Llama 3.2 3B's are 99.5%, and two kernels reading the same rows part by a mean KL of 0.005 against 0.0007.
+→ `docs/invariants/network.md` § "Gemma's rows cross as 8-bit floats"
+
+**Prior art:** LLM.int8() (2208.07339) keeps the few outlier columns out of the 8-bit product and multiplies them in 16 bits.
+
+**Next:** the reference has to be exact first (f32 products of the dequantized weights, one layer at a time); then the outlier columns taken out of a row
+before it is quantized and their columns of the weight added back: `rows x k` by `k x out`, k ≈ 4-8. Kill it where the KL to exact does not halve.
+
+#### #758 — Qwen 3.5 and 3.6 guess with a helper from a processor too
+`P1` · perf-split · **OPEN** — 2026-12-25 · history: #411, #756, #751
+
+Their recurrent layers take a refused guess back only in a tree that flows, and the flow asked for a card at both ends. It now starts from a processor on
+#756's terms, one row a level: level with the n-gram loop at 130 ms, 7-17% ahead at 280 ms (Qwen 3.5 4B), chosen per run by pace.
+→ `docs/invariants/inference.md` § "A computer without a card guesses with the quickest helper"
+
+**Prior art:** none found for a recurrent target drafted from a processor (llama.cpp turns drafting off for a target whose memory cannot be cut back);
+the per-run choice is BanditSpec's (ICML 2025) at two arms.
+
+**Left:** (1) the 27B on the real link, its helper on this processor (`~/swarmllm-gate/n1225/link27.sh`); (2) the far end's learned guesses inside the flow:
+they come with every answer and a row is cheap there, while a miss costs the flow a whole trip (13-24 in 160 words); (3) a Q4 helper reads half the bytes a guess.
+
+#### #757 — A split Gemma's rows lost quality on the wire, in every version
+`P1` · perf-split, correctness · **OPEN** — 2026-12-25 · history: #672, #753
+
+Rows cross as Q8_0: 32 values share one step, a 127th of their largest. Gemma 3 and 4 hold ~1% of their channels near silence under norm weights up to
+two thousand times the others', so the next layer read those as noise.
+Their rows now cross as 8-bit floats, the same bytes, to a computer that reads them (`quant::float8`).
+→ `docs/invariants/network.md` § "Gemma's rows cross as 8-bit floats"
+
+**Prior art:** FP8 formats (2209.05433: E4M3 for activations), Shen et al. (2309.14592: E4M3 covers more language models than INT8 because of range outliers);
+Petals and SWARM send 8-bit blockwise rows and name no family it breaks.
+
+**Left:** (1) whole replies of Gemma 4 12B over a real link (the 4B's score alike in both formats, 97-98% llama.cpp's first choice); (2) Llama 4, whose rows nobody measured; (3) a guess learned from a Gemma's rows (`split::RunStandIn`) reads them less exactly.
+
+#### #756 — A computer without a card guesses with the quickest helper, a few rows at a time
+`P1` · perf-split · **OPEN** — 2026-12-25 · history: #134, #373, #411, #752
+
+An asker without a card gained nothing from a helper: it took the largest, which its processor runs at 35 ms a guess, and checked chains. It now takes the
+one that reads least and grows a small flowing tree. Mistral 7B at 130 ms: 26.6 / 23.0 / 25.6 s (v0.3.359) → 15.4-16.4 / 9.0-10.9 / 11.6-15.1.
+→ `docs/invariants/inference.md` § "A computer without a card guesses with the quickest helper, a few rows at a time"
+
+**Prior art:** Sequoia (2402.12374) sizes a tree by the hardware that verifies it; none found by what drafts it.
+
+**Left:** (1) a real link; (2) a slower processor, where a chain may still win (a recurrent run's `the_loop_takes_this_reply` measures both; a dense one does not);
+(3) an ARM Mac; (4) the asker's own layers and the helper take turns on one processor: the far end could draft instead (its card, its room).
+
+**Not worth building (2026-12-25, `~/swarmllm-gate/n1225/jit/flow_far_cpu.py`, simulated from Llama 3.2 1B's real chances on Mistral 7B):** the same small
+tree where the FAR end runs on its processor. Over a forward of 40 or 90 ms plus 4-27 ms a row, and 30, 134 or 250 ms there and back, one line of guesses
+is within 5% of the best tree or ahead of it in 22 of 24 cases (a tree of 2-3 wins by 8-10% at 250 ms where a row costs a tenth of a forward): a row
+that costs its reader as much as it does here buys less than the next word of the line.
+
+**Nor a helper cut to 4 bits (2026-12-25, `~/swarmllm-gate/n1225/q4h/`):** Qwen2.5 0.5B has the big model's next word first (Mistral 7B / Phi-4 mini / Gemma 2)
+0.717 / 0.734 / 0.626 of the time at 8 bits and 0.695 / 0.713 / 0.611 as Q4_0, which reads about a third less a guess: a second file to hold for ~10%.
+The same rows say the 0.5B guesses other families within 1-2 points of Llama 3.2 1B (0.731 / 0.727 / 0.649) at 40% of its reading, and that **the 1B loses
+nothing as Q4_K_M** (0.726 / 0.727 / 0.645; 0.8 GB instead of 1.3): the choice takes the lighter file of two the same size, so one node holding it is enough.
+
+#### #755 — The small model that guesses loads while the owner types
+`P2` · first-hour · **OPEN** — 2026-12-25 · history: #424, #516, #541, #752
+
+A split's layers loaded while its owner typed and the model that guesses for it did not, so the first reply went a token a round trip until it had.
+Both load now, and a model run whole here loads its helper the same way. → `docs/invariants/memory.md` (**The small model that guesses is loaded with it**)
+
+**Prior art:** llama.cpp's server and vLLM load the draft model with the target at start; a node here loads on demand, so it is loaded on the same hint.
+
+**Measured:** one computer, the first word 0.63 → 0.36 s; a split's first reply 5.1 / 5.6 → 4.5 / 5.2 s.
+
+**Left:** (1) the API has no typing: a question from a program still meets both cold; (2) a real link.
+
+#### #754 — The word that says what a computer can do is full
+`P3` · network · **OPEN** — 2026-12-25 · history: #753
+
+`NodeCapability::features` is a `u64` and `WINDOWED_TREES` took its last bit. The next additive message needs a second word
+(`features_more: u64`, `#[serde(default)]`), and `SharedState::peer_advertises_feature` taking a feature that names its word. Or a bit every published
+release within the cut-off (`swarm_use::cut_off_for`: two releases) already sets is retired: no computer this node talks to lacks it.
+
+#### #753 — Gemma and gpt-oss splits check trees of guesses, and so flow
+`P1` · perf-split · **OPEN** — 2026-12-25 · history: #134, #278, #281, #752
+
+Their windowed layers refused a tree, so a split checked one line of guesses a round trip: Gemma 2 2B took 23.9 / 14.6 / 19.1 s where Mistral 7B, twice
+its size, took 12.4 / 5.9 / 8.7 with the same helper. Each row now reads its own window, by position.
+→ `docs/invariants/inference.md` § "A tree of guesses through a sliding window"
+
+**Prior art:** llama.cpp masks every cache cell by its stored position (`set_input_kq_mask`, `is_masked_swa`), so branches and windows compose.
+
+**Measured (rig, 130 ms):** Gemma 3 4B 25.6 / 20.7 / 23.1 s (v0.3.359) → 16.6 / 5.8 / 10.2; chains of guesses 17.2 / 7.4 / 12.8.
+
+**Left:** (1) a 12B; (2) Gemma 4's own helper guessing in trees at the far end (#745); (3) a real link.
+
 #### #752 — One small helper for every model: a helper of another vocabulary guesses, the words matched by how they are spelled
 `P1` · perf-split, perf-local · **OPEN** — 2026-12-24 · history: #134, #541, #751
 
@@ -3982,6 +4079,14 @@ noise untouched.
 
 **Where:** `split::spelled` (the match), `SplitModel::guessing_in` (every word in, every score out), `engine_drafter::Words` (the family's own first).
 Off: `SWARMLLM_SPELLED_DRAFTER=0`.
+
+**Dropped after measuring (2026-12-25, `~/swarmllm-gate/n1225/jit/flow_sim.py`, a flow simulated from the helper's real chances at 134 ms):** a faster
+helper gains nothing below ~9 ms a level (27.8 tok/s at 9 ms, 26.6 at 2), nor do more rows kept ahead (27.8 at 128,
+192, 256 and 448): what binds is how often the word drawn is among the 8 rows of its level, fifteen levels down. 16 rows a level give 7% for twice the
+rows on the link. Six more words in a
+hundred right first are worth 16%, and four more milliseconds a level cost 21%, so a second helper voting on the same card pays for itself at best.
+A word the big model writes in several pieces, proposed whole in one level rather than a piece a level: 8.84 s a reply against 8.74 (Mistral 7B, three
+prompts twice an arm, `learn/win1.sh`) — the same bound: levels were not what was short.
 
 #### #751 — Every reply teaches its own guesser: speculation for any model, with no helper file, at a split's far end and on one computer
 `P1` · perf-split, perf-local · **OPEN** — 2026-12-24 · history: #745, #461, #541

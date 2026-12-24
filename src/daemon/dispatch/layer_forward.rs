@@ -684,8 +684,9 @@ pub(super) async fn handle_layer_forward(
                     // A check that arrived narrowed goes on narrowed, to a
                     // hop that reads it (#652): this node's own sends of a
                     // check are never marked, so the gate would not. A few
-                    // KB, narrowed here. A prompt pass's rows the gate
-                    // narrows as before.
+                    // KB, narrowed here. A prompt pass's are made as the hop
+                    // reads them off this thread and the network loop's, whose
+                    // gate then finds nothing left to do.
                     let activations = if sequence_num > 0 {
                         crate::network::pipeline_stream::rotated_rows_for(
                             &result.activations,
@@ -700,7 +701,28 @@ pub(super) async fn handle_layer_forward(
                         )
                         .unwrap_or(result.activations)
                     } else {
-                        result.activations
+                        match crate::network::pipeline_stream::rows_as_read_by_off_thread(
+                            result.activations,
+                            true,
+                            &model_id,
+                            &next.node_id,
+                            &shared_state,
+                        )
+                        .await
+                        {
+                            Ok(rows) => rows,
+                            Err(e) => {
+                                send_error_result(
+                                    &network_tx,
+                                    &reply_to(),
+                                    request_id,
+                                    answering,
+                                    &e.to_string(),
+                                )
+                                .await;
+                                return;
+                            }
+                        }
                     };
                     let onward = crate::types::LayerForward {
                         request_id,
@@ -962,6 +984,22 @@ pub(super) async fn handle_layer_forward(
                     &format!("narrowing the rows of its answer failed: {e}"),
                 )
                 .await;
+                return;
+            }
+        };
+    } else if !is_last {
+        // An answer passes no gate on its way out: a Gemma's 8-bit float rows
+        // go to an older coordinator as Q8_0 here (#757).
+        result.activations = match crate::network::pipeline_stream::answer_in_an_encoding_it_reads(
+            std::mem::take(&mut result.activations),
+            coordinator.as_ref(),
+            &shared_state,
+        )
+        .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                send_error_result(&network_tx, &reply, request_id, answering, &e.to_string()).await;
                 return;
             }
         };

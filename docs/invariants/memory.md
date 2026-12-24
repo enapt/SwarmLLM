@@ -8159,6 +8159,19 @@ against 23.01 s. Mechanism, read on the logs: A `DIAG: warming the route …` th
 `loading the layers a peer's split will send here`, both before the question, ONE spawn per node, and the hand-off
 ran on the worker loaded `[0..22)` ahead (no growth). Every reply 200; the control arms logged none of it.
 
+**The small model that guesses is loaded with it (2026-12-25, FUTURE_WORK #755).** The warm-up loaded a split's layers
+and left out the model that guesses for it, so a first question's reply went a token a round trip until that had loaded;
+on one computer the model's helper (#541) loaded at the first reply, ahead of its prompt. Both now load while the owner
+types: `engine_drafter::load_the_helper_ahead` once this node's own ranges were asked for (their charge stands in the
+room the helper is weighed for), and `DaemonMsg::LoadRange.sibling_drafter` for a model run whole here. Each asks the
+reply's own choice (`engine_drafter_for`, `sibling_held_for`) and loads as the reply would: a guest, into memory that
+stands free, evicting nothing (`a_helper_loaded_ahead_is_a_guest`). A/B `SWARMLLM_HELPER_PRELOAD=0`. Measured on the 130 ms
+rig (`learn/ahead.sh`: `/load`, 15 s, one question of 60 tokens, Mistral 7B split with Llama 3.2 1B guessing, files in the page cache): 5.09 and 5.64 s off,
+4.49 and 5.22 on, the helper's own load. A plan of ONE computer, this one, goes the same way (`prompt_admission::run_whole_here`): a computer without a card
+and with peers around never takes the fast path, and the first build loaded its model without the helper.
+On one computer (Qwen2.5 Coder 7B on the card, its 0.5B guessing, 80 tokens, off/on/off/on): the first word after 0.64 / 0.36 / 0.63 / 0.36 s, the whole
+reply 1.56 / 1.27 / 1.56 / 1.28 s.
+
 **The question is asked beside the pass, and only a send waits for it (2026-12-20, FUTURE_WORK #649).** The pass
 used to start after every answer: one round trip on every prompt pass of a split (138-140 ms to Australia from here,
 ~241 ms mean over 1,190 field asks), though nothing of the pass reaches a peer before its first send.

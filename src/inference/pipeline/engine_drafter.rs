@@ -486,6 +486,55 @@ pub(crate) struct TargetHere<'a> {
     pub requester: Requester,
 }
 
+/// Load the small model a split of `target` led from here will guess with,
+/// while the owner still types the question (#516 warms the split's own layers
+/// the same way): asked for by `prompt_admission::warm_the_route_ahead` once
+/// this node's layers of `segments`, its plan, were asked for, so their charge
+/// stands in the room this one is weighed for. The reply's own choice
+/// ([`engine_drafter_for`]) for a question of one word and a whole reply, and
+/// its own load as a guest; a longer question chooses again, as always. Until
+/// it is loaded a reply goes a token a round trip.
+pub(super) async fn load_the_helper_ahead(
+    state: &SharedState,
+    target: &ModelId,
+    segments: &[crate::types::PipelineSegment],
+) {
+    let inference = state.cfg().inference.clone();
+    if !loads_the_helper_ahead()
+        || !inference.speculative_decoding
+        || !inference.decentralized_spec_decoding
+    {
+        return;
+    }
+    let Some(using) = DrafterUse::for_target(state, target) else {
+        return;
+    };
+    let me = state.identity.node_id();
+    let ranges: Vec<(u32, u32)> = segments
+        .iter()
+        .filter(|s| s.node_id == *me)
+        .map(|s| s.layer_range)
+        .collect();
+    let here = TargetHere {
+        ranges: &ranges,
+        requester: Requester::Owner,
+    };
+    let conversation = crate::inference::model_worker::drafter_cache_positions(1, None);
+    let Some(spec) = engine_drafter_for(state, target, conversation, &here, using) else {
+        return;
+    };
+    if using == DrafterUse::OnlyInAFlow
+        && !super::dsd_flow::flows_from_this_processor(state, segments, inference.pipeline_chaining)
+        && !guesses_on_a_card(state, &spec, conversation, &here)
+    {
+        return;
+    }
+    state
+        .model_process_pool
+        .load_a_helper_ahead(&spec.model_id, spec.layer_range, target, conversation)
+        .await;
+}
+
 /// The drafter [`engine_drafter_for`] would choose for `target` were there room
 /// for it — what the planner leaves room for beside this node's layers of
 /// `target` (`scheduler`, #275), so the request then finds it admitted.
@@ -494,7 +543,18 @@ pub(crate) fn drafter_to_leave_room_for(
     target: &ModelId,
 ) -> Option<DrafterSpec> {
     let using = DrafterUse::for_target(state, target)?;
-    chosen(state, target, using, |_| Some(DrafterPlace::Unasked))
+    chosen(state, target, using, |_| Some(place_unweighed(state)))
+}
+
+/// Where a drafter whose room nobody weighed would guess: on the processor of
+/// a computer with no card in play, which chooses by it
+/// ([`largest_that_can_draft`]); else not known.
+fn place_unweighed(state: &SharedState) -> DrafterPlace {
+    if state.model_process_pool.card_in_play() || !guesses_for_a_processor() {
+        DrafterPlace::Unasked
+    } else {
+        DrafterPlace::SystemMemory
+    }
 }
 
 /// How long a split wants a drafter after it last ran
@@ -644,10 +704,11 @@ pub(crate) fn drafter_to_acquire(
     let held = drafter_to_leave_room_for(state, target);
     let next = match DrafterUse::for_target(state, target) {
         Some(using) if state.cfg().inference.draft_model.is_none() => {
-            next_step_by_words(held.as_ref().map(|h| h.words), |words| {
+            let place = place_unweighed(state);
+            next_step_by_words(held.as_ref().map(|h| h.words), place, |words| {
                 let to_beat = held.as_ref().filter(|h| h.words == words);
                 let to_beat = to_beat.map(|h| &h.model_id);
-                next_drafter_step(state, target, to_beat, using, words, &may_fetch)
+                next_drafter_step(state, target, to_beat, using, words, place, &may_fetch)
             })
         }
         _ => DrafterStep::Nothing,
@@ -658,10 +719,20 @@ pub(crate) fn drafter_to_acquire(
 
 /// The step towards a drafter of the target's own vocabulary, else towards one
 /// matched by spelling — only while none is held of either kind: a drafter from
-/// outside the family is a stand-in, never worth fetching a larger one of.
-fn next_step_by_words(held: Option<Words>, step: impl Fn(Words) -> DrafterStep) -> DrafterStep {
+/// outside the family is a stand-in, never worth fetching a larger one of. One
+/// that guesses on the processor is worth a quicker one
+/// ([`HeldDrafter::beaten_by`]).
+fn next_step_by_words(
+    held: Option<Words>,
+    place: DrafterPlace,
+    step: impl Fn(Words) -> DrafterStep,
+) -> DrafterStep {
+    let from_outside = match held {
+        None => true,
+        Some(words) => words == Words::Spelled && place == DrafterPlace::SystemMemory,
+    };
     match step(Words::Shared) {
-        DrafterStep::Nothing if held.is_none() => step(Words::Spelled),
+        DrafterStep::Nothing if from_outside => step(Words::Spelled),
         own => own,
     }
 }
@@ -675,6 +746,7 @@ fn next_drafter_step(
     held: Option<&ModelId>,
     using: DrafterUse,
     words: Words,
+    place: DrafterPlace,
     may_fetch: impl Fn(&crate::types::ModelManifest) -> bool,
 ) -> DrafterStep {
     let target_line = release_line(target);
@@ -683,6 +755,7 @@ fn next_drafter_step(
         Some(held) => match size_proxy(state, held) {
             Some(size) => Some(HeldDrafter {
                 size: size.size,
+                reads: size.reads,
                 line: line_rank(held, &target_line),
             }),
             // Chosen, so sized a moment ago: a header gone since cannot be
@@ -694,6 +767,7 @@ fn next_drafter_step(
         return DrafterStep::Nothing;
     };
     acquisition_among(
+        place,
         likely,
         |m| state.gguf_meta_for(m).is_some(),
         || size_proxy(state, target).map(|s| s.size),
@@ -749,6 +823,8 @@ fn likely_drafters(
 struct HeldDrafter {
     /// Its [`size_proxy`].
     size: u64,
+    /// What it reads a guess ([`DrafterSize::reads`]).
+    reads: u64,
     /// How its release line ranks for this target ([`line_rank`]).
     line: LineRank,
 }
@@ -757,9 +833,16 @@ impl HeldDrafter {
     /// Is a drafter of `size` whose line ranks `line` worth fetching beside
     /// this one: LARGER, or the same size with a line that ranks first
     /// ([`line_rank`]) — a different model, agreeing with the target more often,
-    /// never another copy of this one (a copy's line ranks the same).
-    fn beaten_by(&self, size: u64, line: LineRank) -> bool {
-        size > self.size || (size == self.size && line < self.line)
+    /// never another copy of this one (a copy's line ranks the same). On the
+    /// processor: one that reads at most half as much a guess, which the choice
+    /// then takes ([`largest_that_can_draft`]); less is not worth a download.
+    fn beaten_by(&self, by: DrafterSize, line: LineRank, place: DrafterPlace) -> bool {
+        match place {
+            DrafterPlace::SystemMemory => by.reads.saturating_mul(2) <= self.reads,
+            DrafterPlace::Card | DrafterPlace::Unasked => {
+                by.size > self.size || (by.size == self.size && line < self.line)
+            }
+        }
     }
 }
 
@@ -769,8 +852,10 @@ impl HeldDrafter {
 /// small one up to `1 / small_fraction`) against the target's size, which
 /// needs only the target's own header — of those that beat `to_beat`, the
 /// drafter held here ([`HeldDrafter::beaten_by`]).
+/// `place`: where it would guess once held ([`place_unweighed`]).
 #[allow(clippy::too_many_arguments)]
 fn acquisition_among(
+    place: DrafterPlace,
     likely: Vec<ModelId>,
     has_header: impl Fn(&ModelId) -> bool,
     target_size: impl FnOnce() -> Option<u64>,
@@ -796,12 +881,12 @@ fn acquisition_among(
         .into_iter()
         .filter_map(|m| size(&m).map(|s| (s, m)))
         .filter(|(s, m)| {
-            to_beat.is_none_or(|held| held.beaten_by(s.size, line_rank(m, target_line)))
+            to_beat.is_none_or(|held| held.beaten_by(*s, line_rank(m, target_line), place))
         })
         .collect();
-    // A drafter not yet held has no place to be weighed: where it would land
-    // is asked once it is here (`chosen`).
-    let unplaced = |m| can_draft(m).map(|spec| (spec, DrafterPlace::Unasked));
+    // A drafter not yet held has no place to be weighed: whether it fits the
+    // card is asked once it is here (`chosen`).
+    let unplaced = |m| can_draft(m).map(|spec| (spec, place));
     match largest_that_can_draft(target_line, target_size, small_fraction, sized, unplaced) {
         Some(spec) => DrafterStep::Fetch(spec.model_id),
         None => DrafterStep::Nothing,
@@ -907,12 +992,39 @@ pub(crate) fn beside_a_whole_model(
     {
         note_whole_wanting_a_sibling(state, target, spec.is_some());
     }
-    let spec = spec?;
-    Some(crate::inference::worker_ipc::SiblingDrafterAsk {
+    spec.map(asked_as_a_sibling)
+}
+
+fn asked_as_a_sibling(spec: DrafterSpec) -> crate::inference::worker_ipc::SiblingDrafterAsk {
+    crate::inference::worker_ipc::SiblingDrafterAsk {
         spelled_for: spec.spelled_for(),
         model_id: spec.model_id,
         reads: spec.reads,
-    })
+    }
+}
+
+/// [`beside_a_whole_model`]'s answer while the owner still types the question
+/// (`DaemonMsg::LoadRange`): the same model, and nothing recorded for the
+/// download pass, since no reply has wanted one yet.
+pub(crate) fn sibling_to_load_ahead(
+    state: &SharedState,
+    target: &ModelId,
+) -> Option<crate::inference::worker_ipc::SiblingDrafterAsk> {
+    let wanted = loads_the_helper_ahead()
+        && sibling_drafter_on()
+        && DrafterUse::for_target(state, target)? == DrafterUse::Anywhere;
+    wanted
+        .then(|| sibling_held_for(state, target))
+        .flatten()
+        .map(asked_as_a_sibling)
+}
+
+/// `SWARMLLM_HELPER_PRELOAD=0` leaves the small model that guesses to load at
+/// the reply, while the owner's typing still loads the model itself — the
+/// control arm for the measurement. Read once.
+fn loads_the_helper_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_HELPER_PRELOAD").map_or(true, |v| v.trim() != "0"))
 }
 
 /// The sibling a whole `target` guesses with here: the named drafter
@@ -1037,28 +1149,33 @@ pub(crate) fn sibling_to_acquire(
         && DrafterUse::for_target(state, target) == Some(DrafterUse::Anywhere)
     {
         let fits = sibling_fits_beside(state, target, true);
-        next_step_by_words(held.as_ref().map(|h| h.words), |words| {
-            let Some(likely) = likely_drafters(state, target, words, &may_fetch) else {
-                return DrafterStep::Nothing;
-            };
-            sibling_acquisition_among(
-                likely,
-                |m| state.gguf_meta_for(m).is_some(),
-                &release_line(target),
-                size_proxy(state, target).map(|s| s.reads),
-                of_lines_that_may_guess(&held_whole_sized(state), words),
-                |m| size_proxy(state, m),
-                |m, fetched| {
-                    if !fits(&m) {
-                        None
-                    } else if fetched {
-                        could_draft(state, target, m, DrafterUse::Anywhere, words)
-                    } else {
-                        spec_for(state, target, m, DrafterUse::Anywhere, words)
-                    }
-                },
-            )
-        })
+        // Where a sibling sits is priced by its own choice ([`sibling_beside`]).
+        next_step_by_words(
+            held.as_ref().map(|h| h.words),
+            DrafterPlace::Unasked,
+            |words| {
+                let Some(likely) = likely_drafters(state, target, words, &may_fetch) else {
+                    return DrafterStep::Nothing;
+                };
+                sibling_acquisition_among(
+                    likely,
+                    |m| state.gguf_meta_for(m).is_some(),
+                    &release_line(target),
+                    size_proxy(state, target).map(|s| s.reads),
+                    of_lines_that_may_guess(&held_whole_sized(state), words),
+                    |m| size_proxy(state, m),
+                    |m, fetched| {
+                        if !fits(&m) {
+                            None
+                        } else if fetched {
+                            could_draft(state, target, m, DrafterUse::Anywhere, words)
+                        } else {
+                            spec_for(state, target, m, DrafterUse::Anywhere, words)
+                        }
+                    },
+                )
+            },
+        )
     } else {
         DrafterStep::Nothing
     };
@@ -1181,7 +1298,8 @@ enum DrafterPlace {
     /// flow (`dsd_tree::trees_wanted` asks the drafter's worker).
     Card,
     /// In system memory: a guess reads its weights through the processor, and
-    /// no tree is grown — the split checks a continuous stream instead.
+    /// the reply waits for it. A tree flows only from few rows at a time
+    /// (`dsd_flow::flow_size`).
     SystemMemory,
     /// Not asked: the planner's choice of what to leave room for, or admission
     /// off (`SWARMLLM_DRAFTER_ADMISSION=0`) — taken as found, as before.
@@ -1345,6 +1463,15 @@ fn beside_the_plan() -> bool {
 /// 0.5B's 16.8 / 35.5). llama.cpp's guidance for a partly offloaded target is
 /// the same: the draft model fully on the GPU (`--gpu-layers-draft`). A/B
 /// `SWARMLLM_DRAFTER_PLACE=size` (the order before: the largest wherever).
+///
+/// **Where every drafter guesses on the processor, the one that reads least a
+/// guess is taken** (#756): there the reply waits for every guess. Mistral 7B
+/// asked from a computer without a card, the far one 130 ms away (2026-12-25,
+/// `learn/cpu1.sh`): Llama 3.2 1B took 35 ms a guess and wrote a story, code
+/// and an explanation in 24.3 / 16.5 / 24.9 s — no faster than with no drafter
+/// at all — and Qwen2.5 0.5B, right first 71 times in a hundred against 73,
+/// took 15 ms and 17.1-18.8 / 8.8-8.9 / 14.3-17.9 s. A/B
+/// [`guesses_for_a_processor`].
 fn largest_that_can_draft(
     target_line: &str,
     target_size: u64,
@@ -1362,17 +1489,33 @@ fn largest_that_can_draft(
         )
     });
     let ranked = drafter_place_ranked();
-    let mut in_system_memory = None;
-    for (_, m) in candidates {
+    let least_read = guesses_for_a_processor();
+    let mut in_system_memory: Option<(u64, DrafterSpec)> = None;
+    for (d, m) in candidates {
         match can_draft(m) {
             Some((spec, DrafterPlace::SystemMemory)) if ranked => {
-                in_system_memory.get_or_insert(spec);
+                let better = in_system_memory
+                    .as_ref()
+                    .is_none_or(|(reads, _)| least_read && d.reads < *reads);
+                if better {
+                    in_system_memory = Some((d.reads, spec));
+                }
             }
             Some((spec, _)) => return Some(spec),
             None => {}
         }
     }
-    in_system_memory
+    in_system_memory.map(|(_, spec)| spec)
+}
+
+/// `SWARMLLM_PROCESSOR_GUESSING=0`: a computer whose drafter guesses on the
+/// processor takes the largest drafter and checks a chain, as before
+/// 2026-12-25 (#756) — for an A/B inside one binary. Read once.
+pub(super) fn guesses_for_a_processor() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SWARMLLM_PROCESSOR_GUESSING").map_or(true, |v| v.trim() != "0")
+    })
 }
 
 /// How a drafter's [`release_line`] ranks beside another drafter the SAME size,
@@ -2374,8 +2517,9 @@ mod tests {
         // Any other drafter of a flow must read a tree, or its first fails.
         assert!(usable_for(&arch("qwen2"), DrafterUse::OnlyInAFlow));
         assert!(usable_for(&arch("llama"), DrafterUse::OnlyInAFlow));
-        assert!(!usable_for(&arch("gemma2"), DrafterUse::OnlyInAFlow));
-        assert!(usable_for(&arch("gemma2"), DrafterUse::Anywhere));
+        assert!(usable_for(&arch("gemma2"), DrafterUse::OnlyInAFlow));
+        assert!(!usable_for(&arch("deepseek2"), DrafterUse::OnlyInAFlow));
+        assert!(usable_for(&arch("deepseek2"), DrafterUse::Anywhere));
     }
 
     /// The planner's room, the download pass and the reply ask ONE answer of
@@ -2631,6 +2775,81 @@ mod tests {
             (m.0 == "q-3b").then(|| (spec(&m.0), DrafterPlace::SystemMemory))
         });
         assert_eq!(only_the_3b.unwrap().model_id.0, "q-3b");
+    }
+
+    /// Where every drafter guesses on the processor the reply waits for each
+    /// guess: the one that reads least is taken, whatever knows most (#756).
+    #[test]
+    fn on_a_processor_the_drafter_that_reads_least_is_chosen_and_fetched() {
+        let (small, large) = ("qwen2.5-0.5b", "llama-3.2-1b");
+        let of = |m: &ModelId| {
+            Some(match m.0.as_str() {
+                "qwen2.5-0.5b" => DrafterSize {
+                    size: 19,
+                    reads: 530,
+                },
+                _ => DrafterSize {
+                    size: 67,
+                    reads: 1_320,
+                },
+            })
+        };
+        let both = || {
+            [large, small]
+                .map(|m| ModelId(m.into()))
+                .into_iter()
+                .filter_map(|m| Some((of(&m)?, m)))
+                .collect::<Vec<_>>()
+        };
+        let chosen = |place| {
+            largest_that_can_draft("", 1258, DRAFTER_MAX_FRACTION, both(), |m| {
+                Some((spec(&m.0), place))
+            })
+            .map(|s| s.model_id.0)
+        };
+        assert_eq!(chosen(DrafterPlace::SystemMemory).as_deref(), Some(small));
+        assert_eq!(chosen(DrafterPlace::Card).as_deref(), Some(large));
+        assert_eq!(chosen(DrafterPlace::Unasked).as_deref(), Some(large));
+
+        let fetched = |place, candidate: &str, held: Option<&str>| {
+            acquisition_among(
+                place,
+                vec![ModelId(candidate.into())],
+                |_| true,
+                || Some(1258),
+                "",
+                DRAFTER_MAX_FRACTION,
+                held.map(|m| {
+                    let held = of(&ModelId(m.into())).unwrap();
+                    HeldDrafter {
+                        size: held.size,
+                        reads: held.reads,
+                        line: line_rank(&ModelId(m.into()), ""),
+                    }
+                }),
+                of,
+                |m| Some(spec(&m.0)),
+            )
+        };
+        let fetch = |m: &str| DrafterStep::Fetch(ModelId(m.into()));
+        let (processor, card) = (DrafterPlace::SystemMemory, DrafterPlace::Unasked);
+        assert_eq!(fetched(processor, small, Some(large)), fetch(small));
+        assert_eq!(
+            fetched(processor, large, Some(small)),
+            DrafterStep::Nothing,
+            "a larger one would be fetched and never chosen"
+        );
+        assert_eq!(fetched(card, large, Some(small)), fetch(large));
+        assert_eq!(fetched(card, small, Some(large)), DrafterStep::Nothing);
+
+        // One from outside the family is worth another only there.
+        let outside = |words| match words {
+            Words::Shared => DrafterStep::Nothing,
+            Words::Spelled => fetch(small),
+        };
+        let step = |place| next_step_by_words(Some(Words::Spelled), place, outside);
+        assert_eq!(step(processor), fetch(small));
+        assert_eq!(step(card), DrafterStep::Nothing);
     }
 
     /// For Qwen2.5-Coder-7B (360 M by layers × width²) this node holds the 0.5B
@@ -3138,6 +3357,7 @@ mod tests {
         let held = |drafter: &str, target_line: &str| {
             Some(HeldDrafter {
                 size: 151,
+                reads: 1_000,
                 line: line_rank(&id(drafter), target_line),
             })
         };
@@ -3149,6 +3369,7 @@ mod tests {
             let line = release_line(&id(target));
             assert_eq!(
                 acquisition_among(
+                    DrafterPlace::Unasked,
                     likely(),
                     every,
                     || Some(1258),
@@ -3163,6 +3384,7 @@ mod tests {
             );
             assert_eq!(
                 acquisition_among(
+                    DrafterPlace::Unasked,
                     likely(),
                     every,
                     || Some(1258),
@@ -3177,6 +3399,7 @@ mod tests {
             );
             assert_eq!(
                 acquisition_among(
+                    DrafterPlace::Unasked,
                     vec![id(coder_3b_q8)],
                     every,
                     || Some(1258),
@@ -3282,15 +3505,21 @@ mod tests {
             }
         };
         let fetch = |m: &str| DrafterStep::Fetch(ModelId(m.into()));
-        assert_eq!(next_step_by_words(None, step(Some("own"))), fetch("own"));
-        assert_eq!(next_step_by_words(None, step(None)), fetch("outside"));
+        assert_eq!(
+            next_step_by_words(None, DrafterPlace::Unasked, step(Some("own"))),
+            fetch("own")
+        );
+        assert_eq!(
+            next_step_by_words(None, DrafterPlace::Unasked, step(None)),
+            fetch("outside")
+        );
         for held in [Words::Shared, Words::Spelled] {
             assert_eq!(
-                next_step_by_words(Some(held), step(None)),
+                next_step_by_words(Some(held), DrafterPlace::Unasked, step(None)),
                 DrafterStep::Nothing
             );
             assert_eq!(
-                next_step_by_words(Some(held), step(Some("own"))),
+                next_step_by_words(Some(held), DrafterPlace::Unasked, step(Some("own"))),
                 fetch("own")
             );
         }
@@ -3535,6 +3764,7 @@ mod tests {
         let only = |have: &'static [&'static str]| move |m: &ModelId| have.contains(&m.0.as_str());
         assert_eq!(
             acquisition_among(
+                DrafterPlace::Unasked,
                 likely(),
                 only(&[]),
                 || Some(360),
@@ -3549,6 +3779,7 @@ mod tests {
         );
         assert_eq!(
             acquisition_among(
+                DrafterPlace::Unasked,
                 likely(),
                 only(&["3b", "1.5b"]),
                 || Some(360),
@@ -3564,6 +3795,7 @@ mod tests {
         let every = only(&["3b", "1.5b", "0.5b", "other-vocab"]);
         assert_eq!(
             acquisition_among(
+                DrafterPlace::Unasked,
                 likely(),
                 every,
                 || Some(360),
@@ -3578,6 +3810,7 @@ mod tests {
         );
         assert_eq!(
             acquisition_among(
+                DrafterPlace::Unasked,
                 likely(),
                 every,
                 || None,
@@ -3592,6 +3825,7 @@ mod tests {
         );
         assert_eq!(
             acquisition_among(
+                DrafterPlace::Unasked,
                 vec![id("3b")],
                 only(&["3b"]),
                 || Some(360),
@@ -3639,10 +3873,12 @@ mod tests {
         let the_same_line = line_rank(&id("1.5b-q8"), "");
         let held_0_5b = Some(HeldDrafter {
             size: 19,
+            reads: 1_000,
             line: the_same_line,
         });
         assert_eq!(
             acquisition_among(
+                DrafterPlace::Unasked,
                 likely(),
                 headers(&["3b"]),
                 || Some(360),
@@ -3657,6 +3893,7 @@ mod tests {
         );
         assert_eq!(
             acquisition_among(
+                DrafterPlace::Unasked,
                 likely(),
                 every,
                 || Some(360),
@@ -3671,6 +3908,7 @@ mod tests {
         );
         assert_eq!(
             acquisition_among(
+                DrafterPlace::Unasked,
                 likely(),
                 every,
                 || Some(360),
@@ -3678,6 +3916,7 @@ mod tests {
                 4,
                 Some(HeldDrafter {
                     size: 66,
+                    reads: 1_000,
                     line: the_same_line
                 }),
                 size,
@@ -3687,7 +3926,17 @@ mod tests {
             "a 1.5B held: a copy of the same size is never worth a fetch"
         );
         assert_eq!(
-            acquisition_among(likely(), every, || Some(360), "", 4, None, size, can_draft),
+            acquisition_among(
+                DrafterPlace::Unasked,
+                likely(),
+                every,
+                || Some(360),
+                "",
+                4,
+                None,
+                size,
+                can_draft
+            ),
             DrafterStep::Fetch(id("1.5b-q4")),
             "control: nothing held, the same choice"
         );

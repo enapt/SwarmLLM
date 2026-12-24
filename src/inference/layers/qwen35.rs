@@ -6158,6 +6158,7 @@ mod tests {
                 let _flow = super::super::RowPositions::for_tree_walked(
                     positions,
                     visible,
+                    None,
                     Some(walk as u32),
                 );
                 w.forward_deltanet(&Tensor::cat(&x, 1).unwrap(), held, index_pos)?
@@ -6620,8 +6621,12 @@ mod tests {
             let index_pos = 3 + rows.start;
             let (positions, visible) = shape.rows_for(index_pos, rows.len()).unwrap();
             let x: Vec<Tensor> = rows.map(|r| pool.narrow(1, input(r), 1).unwrap()).collect();
-            let _flow =
-                super::super::RowPositions::for_tree_walked(positions, visible, Some(walk as u32));
+            let _flow = super::super::RowPositions::for_tree_walked(
+                positions,
+                visible,
+                None,
+                Some(walk as u32),
+            );
             w.forward_deltanet(&Tensor::cat(&x, 1).unwrap(), held, index_pos)
                 .unwrap()
         };
@@ -6714,8 +6719,12 @@ mod tests {
             let index_pos = 3 + rows.start;
             let (positions, visible) = shape.rows_for(index_pos, rows.len()).unwrap();
             let x: Vec<Tensor> = rows.map(|r| pool.narrow(1, input(r), 1).unwrap()).collect();
-            let _flow =
-                super::super::RowPositions::for_tree_walked(positions, visible, Some(walk as u32));
+            let _flow = super::super::RowPositions::for_tree_walked(
+                positions,
+                visible,
+                None,
+                Some(walk as u32),
+            );
             w.forward_deltanet(&Tensor::cat(&x, 1).unwrap(), held, index_pos)
                 .unwrap()
         };
@@ -6855,6 +6864,7 @@ mod tests {
                         let _flow = super::super::RowPositions::for_tree_walked(
                             positions,
                             visible,
+                            None,
                             Some(local),
                         );
                         w.forward_deltanet(&Tensor::cat(&x, 1).unwrap(), &mut state, at)

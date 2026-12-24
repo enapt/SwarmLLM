@@ -18,7 +18,8 @@
 //! Hadamard inside each block before quantizing (2509.23202) — with rows whose
 //! absmax stands `SWARM_AW_OUTLIER` (8) × above the median row's kept at Q8_0
 //! (the massive activations of Sun et al. 2402.17762), and `*x` arms without
-//! that exemption, to see the trap.
+//! that exemption, to see the trap; `f8` — the product's 8-bit floats (#757);
+//! `eE/B` — 8-bit floats with E exponent bits over a block of B; `bf16`. `SWARM_AW_ARMS` names the arms to run.
 //!
 //! ```bash
 //! SWARM_AW_MODEL=~/.local/share/swarmllm-test-models/qwen-qwen3.5-4b-q4-k-m \
@@ -28,6 +29,9 @@
 //! `SWARM_AW_SPLIT` (0.33) is the share of layers before the boundary,
 //! `SWARM_AW_DECODE` (48) the continuation's length, `SWARM_AW_TEXT` a file to
 //! read the prompt from (default: the lease the 27B field runs ask about).
+//!
+//! `SWARM_AW_CHECK=2,4,8,16,32` asks another question: does a check of several
+//! rows read them as steps of one do ([`checks_against_steps`])?
 //!
 //! `SWARM_AW_THREE=1` runs FUTURE_WORK #651's kill criterion instead: three
 //! segments shaped as the 27B field split (`[0, k1)` here, `[k1, k2)` far,
@@ -93,7 +97,15 @@ fn load_segment(
                 .unwrap_or_default()
         })
         .collect();
-    SplitModel::load_from_shards_cpu(
+    // `SWARM_AW_CARD=1`: on the graphics card, whose products read a row as it
+    // is. A processor's round it to 8 bits themselves, an error of the size
+    // measured here.
+    let load = if std::env::var("SWARM_AW_CARD").as_deref() == Ok("1") {
+        SplitModel::load_from_shards
+    } else {
+        SplitModel::load_from_shards_cpu
+    };
+    load(
         model_dir,
         shard_files,
         &tensor_entries,
@@ -128,6 +140,15 @@ enum Codec {
     /// copy of itself, it is never kept whole as an outlier either — harsher
     /// than production, which keeps a massive row of a check whole.
     WireDecode(u8),
+    /// The product's own 8-bit floats (`quant::float8`, FUTURE_WORK #757), the
+    /// prompt's rows and every step's.
+    Float8,
+    /// 8-bit floats with this many exponent bits and the rest mantissa, over
+    /// the absmax of a block of this many values: how many bits of each.
+    Minifloat(i32, usize),
+    /// A 16-bit float with an f32's range (bf16), the prompt's rows and every
+    /// step's.
+    Bf16,
 }
 
 impl Codec {
@@ -137,6 +158,9 @@ impl Codec {
             Codec::Q8 => "q8".into(),
             Codec::Wire(bits) => format!("w{bits}"),
             Codec::WireDecode(bits) => format!("w{bits}d"),
+            Codec::Float8 => "f8".into(),
+            Codec::Minifloat(exponent, block) => format!("e{exponent}/{block}"),
+            Codec::Bf16 => "bf16".into(),
             Codec::Bits {
                 bits,
                 rotate,
@@ -184,12 +208,55 @@ fn quantize_block(v: &mut [f32], bits: u32) {
         .for_each(|x| *x = (*x / scale).round().clamp(-levels, levels) * scale);
 }
 
+/// A block in place as 8-bit floats of `exponent` bits of exponent, the rest
+/// mantissa: the block's largest is the format's, even steps below its least
+/// normal one.
+fn minifloat_block(v: &mut [f32], exponent: i32) {
+    let mantissa = 7 - exponent;
+    let top = (1 << (exponent - 1)) - 2;
+    let least = top - (1 << exponent) + 2;
+    let most = (2.0 - 2f32.powi(-mantissa)) * 2f32.powi(top);
+    let amax = v.iter().fold(0f32, |m, x| m.max(x.abs()));
+    let unit = half::f16::from_f32(amax / most).to_f32();
+    if unit == 0.0 {
+        v.iter_mut().for_each(|x| *x = 0.0);
+        return;
+    }
+    v.iter_mut().for_each(|x| {
+        let a = (*x / unit).abs().min(most);
+        let e = (a.max(f32::MIN_POSITIVE).log2().floor() as i32).max(least);
+        let step = 2f32.powi(e - mantissa);
+        *x = ((a / step).round() * step).min(most).copysign(*x) * unit;
+    });
+}
+
 /// The rows `[1, rows, hidden]` round-tripped through `codec`, and how many
 /// rows were kept at Q8_0 as outliers.
 fn round_trip(h: &Tensor, codec: Codec, outlier_factor: f32) -> anyhow::Result<(Tensor, usize)> {
     match codec {
         Codec::F32 => Ok((h.clone(), 0)),
         Codec::WireDecode(bits) => round_trip(h, Codec::Wire(bits), outlier_factor),
+        Codec::Float8 => {
+            use swarmllm::inference::quant::float8;
+            let v: Vec<f32> = h.flatten_all()?.to_vec1()?;
+            let back = float8::decode(&float8::encode(&v), v.len()).map_err(anyhow::Error::msg)?;
+            Ok((Tensor::from_vec(back, h.dims(), &Device::Cpu)?, 0))
+        }
+        Codec::Minifloat(exponent, block) => {
+            let mut v: Vec<f32> = h.flatten_all()?.to_vec1()?;
+            let hidden = *h.dims().last().unwrap();
+            for row in v.chunks_mut(hidden) {
+                row.chunks_mut(block)
+                    .for_each(|b| minifloat_block(b, exponent));
+            }
+            Ok((Tensor::from_vec(v, h.dims(), &Device::Cpu)?, 0))
+        }
+        Codec::Bf16 => {
+            let mut v: Vec<f32> = h.flatten_all()?.to_vec1()?;
+            v.iter_mut()
+                .for_each(|x| *x = half::bf16::from_f32(*x).to_f32());
+            Ok((Tensor::from_vec(v, h.dims(), &Device::Cpu)?, 0))
+        }
         Codec::Q8 => {
             let bytes = tensor_to_bytes_q8_0(h).map_err(|e| anyhow::anyhow!("{e}"))?;
             Ok((
@@ -286,7 +353,7 @@ fn describe_rows(h: &Tensor, outlier_factor: f32) -> anyhow::Result<()> {
     const LEFT_OUT: usize = 8;
     let width = *h.dims().last().unwrap();
     let v: Vec<f32> = h.flatten_all()?.to_vec1()?;
-    let arms = [Codec::Q8, Codec::Wire(8), Codec::Wire(5)];
+    let arms = [Codec::Q8, Codec::Float8, Codec::Wire(8), Codec::Wire(5)];
     let mut read = Vec::new();
     for codec in arms {
         let (t, _) = round_trip(h, codec, outlier_factor)?;
@@ -296,7 +363,7 @@ fn describe_rows(h: &Tensor, outlier_factor: f32) -> anyhow::Result<()> {
         let raw: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
         std::fs::write(shellexpand(&path), raw)?;
     }
-    println!("row  largest (channel: value) x4                          rms     rest   err/rest q8  w8r  w5r");
+    println!("row  largest (channel: value) x4                          rms     rest   err/rest q8  f8  w8r  w5r");
     for (r, row) in v.chunks(width).enumerate().take(40) {
         let mut by: Vec<usize> = (0..width).collect();
         by.sort_by(|&a, &b| row[b].abs().total_cmp(&row[a].abs()));
@@ -332,6 +399,9 @@ fn describe_rows(h: &Tensor, outlier_factor: f32) -> anyhow::Result<()> {
 fn decode_rows(h: &Tensor, codec: Codec) -> anyhow::Result<Tensor> {
     match codec {
         Codec::F32 => Ok(h.clone()),
+        Codec::Float8 | Codec::Minifloat(..) | Codec::Bf16 => {
+            round_trip(h, codec, 0.0).map(|(t, _)| t)
+        }
         Codec::WireDecode(bits) => {
             let dims = h.dims().to_vec();
             let width = *dims.last().unwrap();
@@ -608,6 +678,76 @@ fn three_segments(
     Ok(())
 }
 
+/// `SWARM_AW_CHECK=2,4,8,16,32`: does a check of several rows read them as
+/// steps of one do? One model whole; its greedy reply word by word is the
+/// reference, then the same words again in forwards of this many rows, each
+/// row's logits against the step's. A card multiplies several rows by another
+/// kernel than one, which rounds each row to 8 bits a block of 32
+/// (`SWARMLLM_QMATMUL_MMQ_MAX_ROWS=0` and its neighbours pick another).
+fn checks_against_steps(
+    model_dir: &Path,
+    layers: usize,
+    text: &str,
+    decode: usize,
+    widths: &str,
+) -> anyhow::Result<()> {
+    let mut m = load_segment(model_dir, 0, layers, true, true)?;
+    let tokens: Vec<i64> = m
+        .tokenizer()
+        .ok_or_else(|| anyhow::anyhow!("no tokenizer in the header"))?
+        .encode(text);
+    let t = tokens.len();
+    let store = KvCacheStore::new(std::time::Duration::from_secs(3600));
+    let prompt = Tensor::from_vec(tokens, &[1, t], &Device::Cpu)?;
+    let mut reply: Vec<i64> = Vec::new();
+    let mut steps: Vec<Vec<f64>> = Vec::new();
+    let mut lp = log_softmax(
+        &m.forward(&prompt, 0, &store, "steps")
+            .map_err(|e| anyhow::anyhow!("prompt: {e}"))?,
+    )?;
+    for i in 0..decode {
+        let next = i64::from(argmax(&lp));
+        reply.push(next);
+        let step = Tensor::from_vec(vec![next], &[1, 1], &Device::Cpu)?;
+        lp = log_softmax(
+            &m.forward(&step, t + i, &store, "steps")
+                .map_err(|e| anyhow::anyhow!("step {i}: {e}"))?,
+        )?;
+        steps.push(lp.clone());
+    }
+    println!("{} prompt words, {decode} steps", t);
+    println!("rows  KL mean     KL max      same word");
+    for rows in widths
+        .split(',')
+        .filter_map(|w| w.trim().parse::<usize>().ok())
+    {
+        let id = format!("r{rows}");
+        m.forward(&prompt, 0, &store, &id)
+            .map_err(|e| anyhow::anyhow!("prompt: {e}"))?;
+        let (mut kls, mut same) = (Vec::new(), 0);
+        for (c, words) in reply.chunks(rows).enumerate() {
+            let at = c * rows;
+            let check = Tensor::from_vec(words.to_vec(), &[1, words.len()], &Device::Cpu)?;
+            let logits = m
+                .forward_verify_all_positions(&check, t + at, &store, &id)
+                .map_err(|e| anyhow::anyhow!("check at {at}: {e}"))?;
+            let logits = logits.flatten_to(logits.dims().len() - 2)?;
+            for r in 0..words.len() {
+                let got = log_softmax(&logits.narrow(0, r, 1)?)?;
+                kls.push(kl(&steps[at + r], &got));
+                same += usize::from(argmax(&steps[at + r]) == argmax(&got));
+            }
+        }
+        println!(
+            "{rows:>4}  {:.3e}  {:.3e}  {same}/{}",
+            kls.iter().sum::<f64>() / kls.len() as f64,
+            kls.iter().cloned().fold(0.0, f64::max),
+            kls.len()
+        );
+    }
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     let dir = std::env::var("SWARM_AW_MODEL")
         .map_err(|_| anyhow::anyhow!("set SWARM_AW_MODEL to a model dir holding every shard"))?;
@@ -627,6 +767,9 @@ fn main() -> anyhow::Result<()> {
     let manifest: ModelManifest =
         serde_json::from_slice(&std::fs::read(model_dir.join("manifest.json"))?)?;
     let n = manifest.num_layers as usize;
+    if let Ok(widths) = std::env::var("SWARM_AW_CHECK") {
+        return checks_against_steps(&model_dir, n, &text, decode, &widths);
+    }
     let split: f64 = std::env::var("SWARM_AW_SPLIT")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -717,6 +860,10 @@ fn main() -> anyhow::Result<()> {
 
     let mut arms = vec![
         Codec::Q8,
+        Codec::Float8,
+        Codec::Minifloat(3, 32),
+        Codec::Minifloat(4, 8),
+        Codec::Bf16,
         Codec::Wire(5),
         Codec::WireDecode(5),
         Codec::Wire(4),
@@ -737,6 +884,10 @@ fn main() -> anyhow::Result<()> {
             rotate,
             exempt_outliers,
         });
+    }
+    // `SWARM_AW_ARMS="q8 f8/32"`: those alone.
+    if let Ok(only) = std::env::var("SWARM_AW_ARMS") {
+        arms.retain(|a| only.split_whitespace().any(|o| o == a.name()));
     }
     for codec in arms {
         let id = codec.name();
@@ -767,6 +918,9 @@ fn main() -> anyhow::Result<()> {
         let bytes_per_value = match codec {
             Codec::F32 => 4.0,
             Codec::Q8 => 34.0 / 32.0,
+            Codec::Float8 => 34.0 / 32.0,
+            Codec::Minifloat(_, block) => 1.0 + 2.0 / block as f64,
+            Codec::Bf16 => 2.0,
             Codec::Wire(bits) | Codec::WireDecode(bits) => {
                 let rows = t as f64;
                 let low = (bits as f64 / 8.0) + 2.0 / 32.0;

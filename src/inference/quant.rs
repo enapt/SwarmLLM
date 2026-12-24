@@ -100,6 +100,190 @@ pub fn q8_0_byte_len_checked(n: usize) -> Option<usize> {
     n.div_ceil(GROUP_SIZE).checked_mul(BLOCK_BYTES)
 }
 
+/// Hidden-state rows as 8-bit FLOATS over each block's scale (FUTURE_WORK
+/// #757): Q8_0's blocks and bytes, with an error in proportion to each value
+/// instead of to its block's largest.
+///
+/// Gemma 3 and 4 hold a hundredth of their channels near silence beside others
+/// of a hundred thousand, and the norm in front of the next layer multiplies
+/// exactly the silent ones back up (`docs/invariants/network.md` § "Gemma's rows
+/// cross as 8-bit floats"). Q8_0 rounds a block of 32 to steps of its largest
+/// value / 127, which erases them; here a value keeps 3 bits of its own.
+///
+/// A lane is `sign | 4 bits of exponent | 3 bits of mantissa`: magnitudes of 1,
+/// 1.125 … 1.875 times a power of two, from 15·2³ units down to 8·2⁻¹¹, and even
+/// steps of 2⁻¹¹ units below that. The f16 scale is one unit, the block's largest
+/// over 120.
+///
+/// Prior art: "FP8 Formats for Deep Learning" (Micikevicius et al., arXiv
+/// 2209.05433) — E4M3 with a scale a tensor, chosen for activations for this
+/// reason; ours is one scale a block of 32, Q8_0's, so neither a row's length on
+/// the wire nor anything priced by it moves.
+pub mod float8 {
+    use super::{f16, BLOCK_BYTES, GROUP_SIZE};
+
+    /// The largest magnitude a lane says, in units: 1.875 · 2⁶.
+    const MOST: f32 = 120.0;
+    /// The least magnitude with an exponent of its own, in units: 2⁻⁸.
+    const LEAST_NORMAL: f32 = 1.0 / 256.0;
+    /// Steps a unit below it: 2¹¹.
+    const EVEN_STEPS: f32 = 2048.0;
+    /// `LEAST_NORMAL`'s f32 bits over the 20 mantissa bits a lane drops, less
+    /// the 8 even steps under it.
+    const BELOW: u32 = ((127 - 8) << 3) - 8;
+
+    /// `ceil(values.len() / 32) * 34` bytes. A block holding a value that is not
+    /// finite says so (its scale is not a number), so whoever reads it refuses
+    /// the rows, as f32 rows are refused.
+    pub fn encode(values: &[f32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(values.len().div_ceil(GROUP_SIZE) * BLOCK_BYTES);
+        for block in values.chunks(GROUP_SIZE) {
+            let finite = block.iter().all(|v| v.is_finite());
+            let largest = block.iter().fold(0f32, |most, v| most.max(v.abs()));
+            let unit = if finite {
+                f16::from_f32(largest / MOST)
+            } else {
+                f16::NAN
+            };
+            out.extend_from_slice(&unit.to_le_bytes());
+            let unit = unit.to_f32();
+            let per_unit = if unit > 0.0 && unit.is_finite() {
+                1.0 / unit
+            } else {
+                0.0
+            };
+            out.extend(block.iter().map(|v| lane(v * per_unit)));
+            out.extend(std::iter::repeat_n(0u8, GROUP_SIZE - block.len()));
+        }
+        out
+    }
+
+    /// The nearest lane to `v`, in units.
+    fn lane(v: f32) -> u8 {
+        let size = v.abs().min(MOST);
+        let code = if size < LEAST_NORMAL {
+            (size * EVEN_STEPS).round() as u32
+        } else {
+            // The mantissa rounded to 3 bits; a carry moves the exponent.
+            ((size.to_bits() + (1 << 19)) >> 20) - BELOW
+        };
+        let sign = if v.is_sign_negative() { 0x80 } else { 0 };
+        sign | code.min(0x7F) as u8
+    }
+
+    fn units_of(lane: u8) -> f32 {
+        let code = u32::from(lane & 0x7F);
+        let size = if code < 8 {
+            code as f32 / EVEN_STEPS
+        } else {
+            f32::from_bits((code + BELOW) << 20)
+        };
+        if lane & 0x80 != 0 {
+            -size
+        } else {
+            size
+        }
+    }
+
+    /// The `count` values of [`encode`]'s bytes.
+    pub fn decode(bytes: &[u8], count: usize) -> Result<Vec<f32>, String> {
+        static UNITS: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+        let units = UNITS.get_or_init(|| std::array::from_fn(|lane| units_of(lane as u8)));
+        if super::q8_0_byte_len_checked(count) != Some(bytes.len()) {
+            return Err(format!(
+                "8-bit float rows: {} bytes for {count} values",
+                bytes.len()
+            ));
+        }
+        let mut out = Vec::with_capacity(count);
+        for block in bytes.as_chunks::<BLOCK_BYTES>().0 {
+            let unit = f16::from_le_bytes([block[0], block[1]]).to_f32();
+            let take = (count - out.len()).min(GROUP_SIZE);
+            out.extend(
+                block[2..2 + take]
+                    .iter()
+                    .map(|&lane| units[usize::from(lane)] * unit),
+            );
+        }
+        Ok(out)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Every lane is read back as itself, and any value within a sixteenth
+        /// of its own size, down to a 30,000th of its block's largest.
+        #[test]
+        fn a_quiet_value_beside_a_loud_one_keeps_its_own_digits() {
+            for code in 0..=255u8 {
+                let back = lane(units_of(code));
+                assert!(back == code || code == 0x80 && back & 0x7F == 0, "{code}");
+            }
+            assert_eq!(units_of(0x7F), MOST);
+            assert_eq!(units_of(8), LEAST_NORMAL);
+            for loud in [1.6f32, 130.0, 60_000.0, 1_500_000.0] {
+                let mut block: Vec<f32> = (0..GROUP_SIZE)
+                    .map(|i| loud * 0.71f32.powi(i as i32) * if i % 3 == 0 { -1.0 } else { 1.0 })
+                    .collect();
+                block.swap(0, 17);
+                let (floats, even) = (
+                    decode(&encode(&block), block.len()).unwrap(),
+                    super::super::dequantize_q8_0(
+                        &super::super::quantize_q8_0(&block),
+                        block.len(),
+                    )
+                    .unwrap(),
+                );
+                let mut erased = 0;
+                for ((v, f), e) in block.iter().zip(&floats).zip(&even) {
+                    assert!((v - f).abs() <= v.abs() / 15.0, "{v} read as {f}");
+                    erased += usize::from(*e == 0.0);
+                }
+                assert!(erased > 8, "Q8_0 loses the quiet ones: {erased}");
+            }
+        }
+
+        /// Q8_0's length for every count, a short last block and silence read
+        /// back, and a value that is not finite never read back as one.
+        #[test]
+        fn its_blocks_are_q8_0s_and_a_broken_value_stays_broken() {
+            for count in [1usize, 31, 32, 33, 96] {
+                let values: Vec<f32> = (0..count).map(|i| i as f32 - 7.0).collect();
+                let bytes = encode(&values);
+                assert_eq!(bytes.len(), super::super::quantize_q8_0(&values).len());
+                let back = decode(&bytes, count).unwrap();
+                assert_eq!(back.len(), count);
+                assert!(values
+                    .iter()
+                    .zip(&back)
+                    .all(|(a, b)| (a - b).abs() <= a.abs() / 15.0));
+                assert!(decode(&bytes[1..], count).is_err());
+                assert!(decode(&bytes, count + 32).is_err());
+            }
+            assert_eq!(decode(&encode(&[0.0; 32]), 32).unwrap(), vec![0.0; 32]);
+            for broken in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut values = vec![1.0; 64];
+                values[40] = broken;
+                let back = decode(&encode(&values), 64).unwrap();
+                assert!(back[..32].iter().all(|v| v.is_finite()));
+                assert!(back[32..].iter().any(|v| !v.is_finite()));
+            }
+        }
+
+        /// No family is on both lists: rows sent as floats are never rotated.
+        #[test]
+        fn a_family_sent_as_floats_is_never_rotated() {
+            use crate::inference::model_arch::ModelArch;
+            for family in super::super::rotated::MEASURED_ON {
+                assert!(!ModelArch::from_gguf_arch(family).rows_cross_as_floats());
+            }
+            assert!(ModelArch::Gemma3.rows_cross_as_floats());
+            assert!(ModelArch::Gemma4.rows_cross_as_floats());
+        }
+    }
+}
+
 /// A prompt pass's hidden-state rows in fewer bits than Q8_0 (FUTURE_WORK #647).
 ///
 /// A far split's prompt pass is bound by the bytes a row: the 27B's 2,072-token
@@ -148,7 +332,7 @@ pub mod rotated {
     /// A family joins only with `examples/activation_width_probe.rs` run on it
     /// (`SWARM_AW_ROWS=1` for the rows, the KL for the reply): that the codec
     /// held on another family says nothing of it.
-    const MEASURED_ON: [&str; 10] = [
+    pub(super) const MEASURED_ON: [&str; 10] = [
         "gemma2",
         "glm4",
         "gpt-oss",

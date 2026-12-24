@@ -114,6 +114,12 @@ pub(super) fn note_answer(
     }
 }
 
+/// The guesses asked of the far end where the layers read them as a tree: as many as one check of `family` carries beside its last word.
+/// `far_guesses::made_for` reads the number back.
+fn guesses_asked_of(family: &crate::inference::model_arch::ModelArch) -> u8 {
+    u8::try_from(family.most_tree_rows() - 1).map_or(TREE_MOST, |fits| fits.min(TREE_MOST))
+}
+
 /// One reply's guesses from its far end.
 pub(super) struct FarSource {
     /// Do this split's layers read a tree of guesses?
@@ -154,7 +160,7 @@ impl FarSource {
             super::tree_check_possible(state, &exec.assignment.segments, needs)
         });
         may.then(|| {
-            let mut chains = TreeRounds::new();
+            let mut chains = TreeRounds::new(family.most_tree_rows());
             chains.taught = taught_by_a_guess();
             (
                 Self {
@@ -169,7 +175,11 @@ impl FarSource {
                     far_ms: Default::default(),
                 },
                 FarAsk {
-                    count: if trees { TREE_MOST } else { CHAIN_MOST },
+                    count: if trees {
+                        guesses_asked_of(&family)
+                    } else {
+                        CHAIN_MOST
+                    },
                     per_step: if trees { TREE_PER_STEP } else { 1 },
                     got: Default::default(),
                 },
@@ -265,4 +275,30 @@ pub(super) fn asks_at(
             || state.peer_advertises_feature(n, swarmllm_types::node::features::SENDS_BLOCK_ROWS)
     };
     tail.is_some_and(|tail| reads(node) && reads(tail))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// v0.3.359 asks 63 guesses of every family's last segment and checks all it gets: where a recurrent layer would refuse them it gets
+    /// none, while this version asks for what one check carries.
+    #[test]
+    fn a_recurrent_model_guesses_only_for_an_asker_that_keeps_to_its_rows() {
+        use crate::inference::model_arch::ModelArch;
+        for (family, most) in [
+            (ModelArch::Qwen35, 31),
+            (ModelArch::Qwen35Moe, 31),
+            (ModelArch::Llama, 63),
+            (ModelArch::Gemma4, 63),
+        ] {
+            let asks = guesses_asked_of(&family);
+            assert_eq!(asks, most, "{family:?}");
+            assert!(crate::inference::far_guesses::made_for(&family, asks));
+            assert_eq!(
+                crate::inference::far_guesses::made_for(&family, BlockRowsWanted::MOST_GUESSES),
+                most == 63
+            );
+        }
+    }
 }

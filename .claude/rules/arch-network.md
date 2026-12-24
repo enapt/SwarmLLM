@@ -128,9 +128,15 @@ Streaming rr sends MUST set `SendDirectMessage.delivery_request_id` for the `RR_
 
 ## A prompt pass's rows cross rotated to a peer that reads them (#647)
 
-**`pipeline_stream::rotated_rows_for`** is the one answer; `features::ROTATED_ROWS`, off-thread (`rows_as_read_by_off_thread`), only a family it was MEASURED on (`rotated::MEASURED_ON`, #672). A/B `…_ROTATED_ROWS=0`. Checks too where no stand-in learns (#652): `SharedState::narrowing_checks`; a serving node narrows where a check ARRIVED narrowed (`HiddenRows::served`). A/B `…_ROTATED_CHECK_ROWS=0`.
+**`pipeline_stream::rotated_rows_for`** is the one answer; `features::ROTATED_ROWS`, off-thread (`rows_as_read_by_off_thread`), only a family it was MEASURED on (`rotated::MEASURED_ON`, #672). A/B `…_ROTATED_ROWS=0`. Checks too where no stand-in learns (#652): `SharedState::narrowing_checks`; a serving node narrows where a check ARRIVED so (`HiddenRows::served`).
 
-→ `docs/invariants/network.md` § "A prompt pass's rows cross rotated to a peer…" and the § after it
+→ `docs/invariants/network.md` § "A prompt pass's rows cross rotated…" and the next
+
+## Gemma's rows cross as 8-bit floats to a peer that reads them (#757)
+
+A WORKER writes rows with **`tensor_util::rows_to_bytes`** (`ModelArch::rows_cross_as_floats`: `quant::float8`, else Q8_0); **`pipeline_stream::rows_in_an_encoding_it_reads`** gives a peer without `features::FLOAT8_ROWS` Q8_0, whole rows only (answers: `answer_…`). A/B `…_FLOAT8_ROWS=0`.
+
+→ `docs/invariants/network.md` § "Gemma's rows cross as 8-bit floats"
 
 ## A tensor forward is acknowledged on receipt; a result is always its own request
 
@@ -164,7 +170,7 @@ A `CancelInference` acts only from the owner (`dispatch::cancel_is_the_owners`);
 
 ## A block drafter's rows come back with the answer, asked for and bounded (#428 stage 3)
 
-`block_rows_wanted` (`0x14`) gated at the SENDER on `features::SENDS_BLOCK_ROWS`; `LayerResult::block_rows` (`0x0B`) bounded on read; over a link PACKED where the ask names `BlockRowsWanted::READS_PACKED` (`block_draft::packed`, #683; A/B `…_PACKED_GUESSER_ROWS=0`). A refused drafter is asked none (`block_refused`; A/B `…_BLOCK_REFUSED_AT_LOAD=0`).
+`block_rows_wanted` (`0x14`) gated at the SENDER on `features::SENDS_BLOCK_ROWS`; `LayerResult::block_rows` (`0x0B`) bounded on read; over a link PACKED where the ask names `BlockRowsWanted::READS_PACKED` (`block_draft::packed`, #683). A refused drafter is asked none.
 
 → `docs/invariants/network.md` § "A block drafter's rows come back with the answer"
 
@@ -358,13 +364,13 @@ Read `SharedState::metered_hold_now`; relaying: **`relay_forwarding_enabled`** (
 
 ## Every part this node serves shares ONE upload limit (#335)
 
-**`UploadPacer`** is the one timeline; BUSY to a `features::SHARD_BUSY` downloader. A/B `…_UPLOAD_SHARE=0`. Inference crossing this node holds it (`upload_pacer::uploads_yield`, #642; `…_PARTS_YIELD=0`); an answer is sized by how the last fared, only via `UploadPacer::grant` (`next_answer_bytes`; `…_ANSWER_DELAY=0`).
+**`UploadPacer`** is the one timeline; BUSY to a `features::SHARD_BUSY` downloader. A/B `…_UPLOAD_SHARE=0`. Inference crossing this node holds it (`upload_pacer::uploads_yield`, #642); an answer is sized by how the last fared, only via `UploadPacer::grant` (`next_answer_bytes`).
 
 → `docs/invariants/network.md` § "Every part this node serves shares ONE upload limit", § "A reply crossing…"
 
 ## A part is asked of the holder with the most upload to spare for it (#517)
 
-**`SharedState::select_best_allowed_peer`** ranks by upload to spare, then nearness; mid-part `faster_part_source` moves (#517 C); a newcomer, or a part repairing a model asked for (`a_reply_waits_for`, #670), takes the origin unless a holder was MEASURED past 50 Mbit/s (`origin_before_peers`). A/B `…_SPREAD_PART_SOURCES=0`, `…_NEWCOMER_ORIGIN_FIRST=0`, `…_REPAIR_ORIGIN_FIRST=0`, `…_NEWCOMER_TRUSTS_ADVERTISED=1`, `…_FIRST_PARTS_FAST=0`, `…_PART_RATE_SWITCH=0`.
+**`SharedState::select_best_allowed_peer`** ranks by upload to spare, then nearness; mid-part `faster_part_source` moves (#517 C); a newcomer, or a part repairing a model asked for (`a_reply_waits_for`, #670), takes the origin unless a holder was MEASURED past 50 Mbit/s (`origin_before_peers`). A/B `…_SPREAD_PART_SOURCES=0`; the rest are in the section.
 
 → `docs/invariants/network.md` § "A part is asked of the holder with the most…"
 
@@ -373,10 +379,10 @@ Read `SharedState::metered_hold_now`; relaying: **`relay_forwarding_enabled`** (
 - `network::protocol::build_layer_forward_aad`: the AAD; gate new trailers at the SENDER.
 - `network::pipeline_stream::chunk_layer_forward`: chunked sends.
 - `SharedState::resolve_pending_layer_result`: only way into `pending_layer_results`.
-- `daemon::dispatch::timestamp_fresh_one_sided`, `credit::ledger::check_signed_freshness`: staleness.
-- `pipeline::pack_verify_tokens_to_le_bytes`, `pipeline::build_spec_verify_forward`, `pipeline::build_kv_truncate_forward`, `pipeline::register_pending_layer_result`: forward builders.
+- `dispatch::timestamp_fresh_one_sided`, `credit::ledger::check_signed_freshness`: staleness.
+- `pipeline::{pack_verify_tokens_to_le_bytes, build_spec_verify_forward, build_kv_truncate_forward, register_pending_layer_result}`: forward builders.
 - `storage::Database::with_write_table`: write wrapper.
-- `swarmllm_types::ShardResponse::empty()`, `ShardResponse::busy(retry_after_ms)`, `swarmllm_types::LayerResult::error(request_id, reason)`: refusals.
+- `ShardResponse::{empty, busy}`, `LayerResult::error`: refusals.
 - `network/manager/connections::try_enqueue_redial`: redial dedup and cap.
 - `model::auto_manage::spawn_check_and_load`: landed, reload, refresh.
 - `pool::invite::{encode_invite_code, decode_invite_code, addresses_for_invite}`: `swarmpool://` v2 codec.
@@ -468,9 +474,9 @@ Two OTHER computers' distance: **`SharedState::pair_min_rtt_ms`** (both ends' wo
 - `update::SelfUpdateBlocker`: why this node cannot update itself.
 - `update::InstallTarget`: the file an update replaces, restarts and asks the asset for (#538).
 - `ModelRegistry::manifests_to_gossip`: to re-broadcast.
-- `model::manifest::merge_known_shard_hashes`, `model::manifest::keep_known_hashes_over_contradicting_ones`: hashes go unknown to known.
+- `model::manifest::{merge_known_shard_hashes, keep_known_hashes_over_contradicting_ones}`: hashes go unknown to known.
 - `types::slugify_model_name`: id from name.
-- `model::huggingface::is_trusted_publisher`: allowlist.
+- `huggingface::is_trusted_publisher`: allowlist.
 - `SharedState::resolve_connected_peer_id_bytes`: sender when `network::manager::relay::is_relay_eligible` refuses.
 - `ModelRegistry::describes_a_different_build`: another build under the name; shape, not hashes.
 - `model::manifest::is_backup_artifact_id`: backup ids.

@@ -13654,6 +13654,22 @@ impl ModelProcessPool {
             .await;
     }
 
+    /// [`Self::load_ahead_for_the_owner`] for a model a question would run
+    /// whole here in `range`, with the small model its reply would guess with
+    /// (`engine_drafter::sibling_to_load_ahead`): a reply loads that before it
+    /// reads its prompt, so the first question waited for both.
+    pub(crate) async fn load_whole_ahead_for_the_owner(
+        &self,
+        model_id: &ModelId,
+        range: (u32, u32),
+        sibling: Option<crate::inference::worker_ipc::SiblingDrafterAsk>,
+    ) {
+        if !self.holds_range(model_id, range) {
+            self.load_range_ahead(model_id, range, Tenancy::Tenant, Requester::Owner, sibling)
+                .await;
+        }
+    }
+
     /// The owner is typing a question for `model_id`: have the card its live
     /// worker runs on awake when the prompt arrives (#699,
     /// `inference::clock_hold`). Answers whether a worker was told; one on the
@@ -13772,59 +13788,110 @@ impl ModelProcessPool {
                 .note(model_id, ranges, std::time::Instant::now());
         }
         for &range in ranges {
-            if self.holds_range(model_id, range) {
-                continue;
+            if !self.holds_range(model_id, range) {
+                self.load_range_ahead(model_id, range, Tenancy::Tenant, requester, None)
+                    .await;
             }
-            let handle = match self
-                .get_or_spawn(model_id, range, Tenancy::Tenant, requester, RunShape::Plain)
-                .await
-            {
-                Ok(handle) => handle,
-                Err(e) => {
-                    tracing::debug!(
-                        model = %model_id,
-                        layers = ?range,
-                        ?requester,
-                        error = %e,
-                        "Did not load layers ahead of their first use — the work that needs them \
-                         loads or refuses them"
-                    );
-                    continue;
-                }
-            };
-            // A worker reads a range's weights on the forward that first names
-            // it, so the spawn alone loads nothing: tell it to read them now.
-            // The forward queues behind the load in the worker's one queue.
-            let msg = DaemonMsg::LoadRange {
-                model_id: model_id.clone(),
-                layer_start: range.0 as usize,
-                layer_end: range.1 as usize,
-            };
-            // Before the send: from here its retirement waits for the card
-            // memory the load takes (`DepartedWorker::card_mb_it_frees`).
-            handle.asked_to_load.store(true, Ordering::Release);
-            let mut writer = handle.writer.lock().await;
-            match send_daemon(&mut *writer, &msg, &[]).await {
-                Ok(()) if requester == Requester::Owner => tracing::info!(
-                    model = %model_id,
-                    layers = ?range,
-                    "DIAG: loading the model for the owner's next question, before they send it"
-                ),
-                Ok(()) => tracing::info!(
-                    model = %model_id,
-                    layers = ?range,
-                    "DIAG: loading the layers a peer's split will send here, before its first forward"
-                ),
-                Err(e) => tracing::warn!(
+        }
+    }
+
+    /// Load `helper` — a small model held whole here — before the owner's next
+    /// question for `beside`, a split it will guess for: the load its first
+    /// guess would wait for (`pipeline::engine_drafter::load_the_helper_ahead`,
+    /// the one caller). The guest [`Self::draft`] would load, for a reply of
+    /// `conversation` positions: it takes only memory that stands free beside
+    /// what `beside` keeps for its own conversations. Ask it after `beside`'s
+    /// ranges here were asked for, so their charge is counted.
+    pub(crate) async fn load_a_helper_ahead(
+        &self,
+        helper: &ModelId,
+        layers: (u32, u32),
+        beside: &ModelId,
+        conversation: u64,
+    ) {
+        if self.holds_range(helper, layers) {
+            return;
+        }
+        let tenancy = Tenancy::Guest {
+            conversation,
+            leaves_mb: self.room_a_guest_leaves_mb(beside),
+        };
+        let requester = drafter_requester(Requester::Owner);
+        if let Some(handle) = self
+            .load_range_ahead(helper, layers, tenancy, requester, None)
+            .await
+        {
+            // Memory taken back from idle models tells a guest by this.
+            handle.note_guessing_for(beside);
+        }
+    }
+
+    /// One range's worker spawned and told to read it now; `None` where the
+    /// spawn was refused, which the work that needs it meets itself.
+    async fn load_range_ahead(
+        &self,
+        model_id: &ModelId,
+        range: (u32, u32),
+        tenancy: Tenancy,
+        requester: Requester,
+        sibling_drafter: Option<crate::inference::worker_ipc::SiblingDrafterAsk>,
+    ) -> Option<Arc<WorkerHandle>> {
+        let handle = match self
+            .get_or_spawn(model_id, range, tenancy, requester, RunShape::Plain)
+            .await
+        {
+            Ok(handle) => handle,
+            Err(e) => {
+                tracing::debug!(
                     model = %model_id,
                     layers = ?range,
                     ?requester,
                     error = %e,
-                    "Could not ask the model's worker to load layers ahead — the work that \
-                     needs them will find the worker gone"
-                ),
+                    "Did not load layers ahead of their first use — the work that needs them \
+                     loads or refuses them"
+                );
+                return None;
             }
+        };
+        // A worker reads a range's weights on the forward that first names
+        // it, so the spawn alone loads nothing: tell it to read them now.
+        // The forward queues behind the load in the worker's one queue.
+        let msg = DaemonMsg::LoadRange {
+            model_id: model_id.clone(),
+            layer_start: range.0 as usize,
+            layer_end: range.1 as usize,
+            sibling_drafter,
+        };
+        // Before the send: from here its retirement waits for the card
+        // memory the load takes (`DepartedWorker::card_mb_it_frees`).
+        handle.asked_to_load.store(true, Ordering::Release);
+        let mut writer = handle.writer.lock().await;
+        match send_daemon(&mut *writer, &msg, &[]).await {
+            Ok(()) if tenancy.is_guest() => tracing::info!(
+                model = %model_id,
+                "DIAG: loading the small model that guesses for the owner's next question"
+            ),
+            Ok(()) if requester == Requester::Owner => tracing::info!(
+                model = %model_id,
+                layers = ?range,
+                "DIAG: loading the model for the owner's next question, before they send it"
+            ),
+            Ok(()) => tracing::info!(
+                model = %model_id,
+                layers = ?range,
+                "DIAG: loading the layers a peer's split will send here, before its first forward"
+            ),
+            Err(e) => tracing::warn!(
+                model = %model_id,
+                layers = ?range,
+                ?requester,
+                error = %e,
+                "Could not ask the model's worker to load layers ahead — the work that \
+                 needs them will find the worker gone"
+            ),
         }
+        drop(writer);
+        Some(handle)
     }
 
     /// Send one `DaemonMsg::AdmitPrompt` to the model's live worker and wait,
@@ -22912,6 +22979,29 @@ mod tests {
             pool.workers.get(&m).is_some(),
             "the worker stays for the call that superseded the first"
         );
+    }
+
+    /// The small model that will guess for the owner's next question is loaded
+    /// ahead as the guest it guesses as: refused a load that would grow a
+    /// worker, which reclaims or replaces. The owner's own layers, loaded ahead
+    /// the same way, do grow it (the control).
+    #[tokio::test]
+    async fn a_helper_loaded_ahead_is_a_guest() {
+        let pool = ModelProcessPool::new(std::path::PathBuf::from("/tmp/swarmllm-helper-ahead"));
+        pool.set_gpu_layers(-1);
+        pool.set_vram_budget_mb(6000);
+        let (helper, split) = (ModelId("helper-0.5b".into()), ModelId("split-70b".into()));
+        pool.test_cost_curve.insert(helper.clone(), (300, 50));
+        let h = admit_and_insert_gpu_worker(&pool, &helper, 350, std::time::Duration::ZERO).await;
+        h.record_charged_segment((0, 1), 0);
+
+        pool.load_a_helper_ahead(&helper, (0, 24), &split, 1024)
+            .await;
+        assert!(!h.segment_is_charged((0, 24)), "loaded as a tenant");
+        assert!(!h.has_guessed_for(&split), "nothing was loaded for it");
+
+        pool.load_ahead_for_the_owner(&helper, &[(0, 24)]).await;
+        assert!(h.segment_is_charged((0, 24)));
     }
 
     /// A guest is handed a worker that holds its range, and is refused one that

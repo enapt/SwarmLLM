@@ -50,9 +50,9 @@ pub use super::shard_layout::{
     part_serves_layers, parts_at_the_ends, parts_that_finish, HeldParts, LayerShardLayout,
 };
 pub use super::tensor_util::{
-    bytes_to_tensor, raw_f32_to_tensor_bytes, sample_token, sample_token_with_params,
-    sample_token_with_params_history, tensor_bytes_add, tensor_to_bytes, tensor_to_bytes_q8_0,
-    tensor_to_raw_f32,
+    bytes_to_tensor, raw_f32_to_tensor_bytes, rows_to_bytes, sample_token,
+    sample_token_with_params, sample_token_with_params_history, tensor_bytes_add, tensor_to_bytes,
+    tensor_to_bytes_q8_0, tensor_to_raw_f32,
 };
 pub use super::tokenizer::{BpeTokenizer, SplitTokenizer, SpmTokenizer};
 

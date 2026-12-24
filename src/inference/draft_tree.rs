@@ -25,28 +25,58 @@ pub(crate) const VISIBILITY_WORDS: usize = MAX_TREE_ROWS / 32;
 /// of what a row sees: the card's tree attention reads the bits as they are
 /// (`decode_attn::gqa_tree_attention_cuda`, FlashInfer's packed custom mask),
 /// and the additive mask every other path reads is made from them
-/// ([`Self::mask`]), so the two cannot disagree.
+/// ([`Self::mask`]), so the two cannot disagree. A layer with a sliding window
+/// is handed one of its own ([`RowsInWindow`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RowVisibility {
     /// The cache position of the tree's first row.
     pub(crate) base: usize,
     /// The cache's length after the forward: `base` plus the tree's rows.
     pub(crate) kv_len: usize,
-    /// `[forward rows, VISIBILITY_WORDS]`, row-major: bit `j % 32` of word
+    /// `[forward rows, words_a_row]`, row-major: bit `j % 32` of word
     /// `j / 32` is set where the row reads tree row `j`.
     pub(crate) words: Vec<u32>,
+    /// [`VISIBILITY_WORDS`], or more where the bits speak for the context too
+    /// ([`RowsInWindow`]).
+    pub(crate) words_a_row: usize,
+}
+
+/// A tree's rows as a layer with a SLIDING WINDOW reads them, where the window
+/// keeps any key out of any row's reach (#753). Such a layer keeps the keys
+/// whose position lies less than `window` before the row's own, so two rows at
+/// different depths stop reading the context at different places: the bits
+/// speak for EVERY key handed over, the context's included, instead of for the
+/// tree's rows alone.
+///
+/// Prior art: llama.cpp keeps a position in every cell of its cache and masks
+/// by it (`llama_kv_cache::set_input_kq_mask` asks `cells.seq_has` for the
+/// branch and `llama_hparams::is_masked_swa(n_swa, swa_type, p0, p1)` for the
+/// window), never by where the cell lies: a tree's rows share positions, so a
+/// window counted in cells is too short by the tree's width. That is the trap
+/// here as well — in the mask, in where the keys are cut
+/// (`layers::keys_in_window`) and in what a cache that slides may drop
+/// (`kv_cache::LayerKv::keep_behind_a_tree`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RowsInWindow {
+    /// The cache position of the first key handed over: the first one any row
+    /// of the forward reads, and never one of the tree's own.
+    pub(crate) start: usize,
+    /// What each row reads of the keys from `start` on: `base` 0, so no key is
+    /// read unasked, and as many words a row whatever the conversation's length
+    /// (`window` and a whole tree) — a recorded step's buffers keep their size.
+    pub(crate) seen: RowVisibility,
 }
 
 impl RowVisibility {
     pub(crate) fn rows(&self) -> usize {
-        self.words.len() / VISIBILITY_WORDS
+        self.words.len() / self.words_a_row
     }
 
     /// Does forward row `q` read cache position `key`?
     pub(crate) fn sees(&self, q: usize, key: usize) -> bool {
         match key.checked_sub(self.base) {
             None => true,
-            Some(j) => self.words[q * VISIBILITY_WORDS + j / 32] >> (j % 32) & 1 == 1,
+            Some(j) => self.words[q * self.words_a_row + j / 32] >> (j % 32) & 1 == 1,
         }
     }
 
@@ -254,8 +284,57 @@ impl DraftTree {
                 base: self.base,
                 kv_len: kv_offset + seq_len,
                 words,
+                words_a_row: VISIBILITY_WORDS,
             },
         ))
+    }
+
+    /// The same forward as [`Self::rows_for`] answers, for the layers that
+    /// attend a window of `window` positions; `None` while every row still
+    /// reads the whole context, where such a layer reads what a plain one does.
+    /// Asked after [`Self::rows_for`], which refuses a forward that is not this
+    /// tree's.
+    pub(crate) fn rows_in_window(
+        &self,
+        kv_offset: usize,
+        seq_len: usize,
+        window: usize,
+    ) -> Option<RowsInWindow> {
+        let before = kv_offset.checked_sub(self.base)?;
+        let position = |row: usize| self.base + self.depth(row);
+        let first = (before..before + seq_len).map(position).min()?;
+        let last = (before..before + seq_len).map(position).max()?;
+        if window == 0 || last < window {
+            return None;
+        }
+        let start = (first + 1).saturating_sub(window).min(self.base);
+        let keys = kv_offset + seq_len - start;
+        let words_a_row = (window + MAX_TREE_ROWS).div_ceil(32);
+        let mut words = vec![0u32; seq_len * words_a_row];
+        for (q, line) in words.chunks_mut(words_a_row).enumerate() {
+            let row = before + q;
+            let at = position(row);
+            let oldest = (at + 1).saturating_sub(window);
+            for key in oldest.max(start)..self.base {
+                let bit = key - start;
+                line[bit / 32] |= 1 << (bit % 32);
+            }
+            for seen in self.ancestors_and_self(row) {
+                if position(seen) >= oldest {
+                    let bit = self.base + seen - start;
+                    line[bit / 32] |= 1 << (bit % 32);
+                }
+            }
+        }
+        Some(RowsInWindow {
+            start,
+            seen: RowVisibility {
+                base: 0,
+                kv_len: keys,
+                words,
+                words_a_row,
+            },
+        })
     }
 
     /// The rows that follow `row` (`None`: the rows with no parent).
@@ -1484,14 +1563,13 @@ pub(crate) fn worth_checking(
     calibration: f64,
     most: usize,
 ) -> Vec<usize> {
-    let mut by_rating: Vec<usize> = (0..path_logp.len()).collect();
-    by_rating.sort_by(|&a, &b| path_logp[b].total_cmp(&path_logp[a]).then(a.cmp(&b)));
+    let by_rating = likeliest(path_logp, most);
     let mut expected = 1.0;
     let mut best = (
         expected / (price.fixed_ms + lead_rows as f64 * price.per_row_ms),
         0,
     );
-    for (n, &row) in by_rating.iter().take(most).enumerate() {
+    for (n, &row) in by_rating.iter().enumerate() {
         // Past the reply's end nothing is kept and nothing is learned for.
         if path_logp[row] == f32::NEG_INFINITY {
             break;
@@ -1506,6 +1584,15 @@ pub(crate) fn worth_checking(
     let mut kept = by_rating[..best.1].to_vec();
     kept.sort_unstable();
     kept
+}
+
+/// The `most` likeliest of a tree's guesses, likeliest first and a parent
+/// before its children: any first `n` of them are a tree.
+pub(crate) fn likeliest(path_logp: &[f32], most: usize) -> Vec<usize> {
+    let mut by_rating: Vec<usize> = (0..path_logp.len()).collect();
+    by_rating.sort_by(|&a, &b| path_logp[b].total_cmp(&path_logp[a]).then(a.cmp(&b)));
+    by_rating.truncate(most);
+    by_rating
 }
 
 /// The parents of the rows `kept` (ascending) of a tree, renumbered among
@@ -1997,6 +2084,74 @@ mod tests {
                 let want = if k <= 3 + q { 0.0 } else { f32::NEG_INFINITY };
                 assert_eq!(mask[q * kv + k], want, "q {q} k {k}");
             }
+        }
+    }
+
+    /// A tree's rows in a sliding window, key by key against llama.cpp's rule
+    /// (`LLAMA_SWA_TYPE_STANDARD`: a key at position `k` is hidden from a query
+    /// at `p` when `p - k >= window`) over the rows' POSITIONS, for a forward of
+    /// the whole tree and of its last rows alone; and the keys cut off are keys
+    /// no row reads.
+    #[test]
+    fn a_trees_rows_in_a_window_follow_their_positions() {
+        // A wide tree with one deep branch: 0-1-2-...-8, and siblings that lie
+        // far along the cache on early positions.
+        let mut parents: Vec<Option<u16>> = (0..9u16).map(|i| i.checked_sub(1)).collect();
+        parents.extend([None, Some(0), Some(0), Some(9), Some(3), Some(13)]);
+        for base in [1usize, 2, 5, 40] {
+            let t = DraftTree::new(base, parents.clone()).unwrap();
+            let at = |key: usize| {
+                if key < base {
+                    key
+                } else {
+                    base + t.depth(key - base)
+                }
+            };
+            for before in [0usize, 9, 13] {
+                let (kv_offset, rows) = (base + before, t.len() - before);
+                let (positions, plain) = t.rows_for(kv_offset, rows).unwrap();
+                for window in [1usize, 3, 6, 9, 14, 42, 64] {
+                    let deepest = positions.iter().max().copied().unwrap() as usize;
+                    let Some(w) = t.rows_in_window(kv_offset, rows, window) else {
+                        assert!(deepest < window, "window {window} from {base}: it binds");
+                        continue;
+                    };
+                    assert!(deepest >= window);
+                    assert!(w.start <= base, "never past the tree's first row");
+                    assert_eq!(w.seen.rows(), rows);
+                    assert_eq!(w.start + w.seen.kv_len, kv_offset + rows);
+                    assert!(w.seen.kv_len <= 32 * w.seen.words_a_row);
+                    let mask = w.seen.mask();
+                    for (q, &p) in positions.iter().enumerate() {
+                        for key in 0..kv_offset + rows {
+                            let want = plain.sees(q, key) && p as usize - at(key) < window;
+                            let got =
+                                key >= w.start && mask[q * w.seen.kv_len + key - w.start] == 0.0;
+                            assert_eq!(
+                                got, want,
+                                "window {window} base {base} before {before} row {q} key {key}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// However long the conversation, a window's rows take as many words: a
+    /// recorded step's buffers keep their size, and the longest tree fits.
+    #[test]
+    fn a_windows_bits_hold_the_window_and_the_longest_tree() {
+        let window = 1024;
+        let parents: Vec<Option<u16>> = (0..MAX_TREE_ROWS)
+            .map(|i| (i % 8).checked_sub(1).map(|_| (i - 1) as u16))
+            .collect();
+        for base in [1020usize, 1024, 9000] {
+            let t = DraftTree::new(base, parents.clone()).unwrap();
+            let last = t.rows_in_window(base + 504, 8, window).unwrap();
+            assert_eq!(last.seen.words_a_row, 48);
+            assert!(last.seen.kv_len <= 48 * 32, "{}", last.seen.kv_len);
+            assert!(last.seen.sees(7, last.seen.kv_len - 1));
         }
     }
 

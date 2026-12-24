@@ -1268,6 +1268,18 @@ impl GgufTensorMeta {
         self.shared_kv_layers > 0 || self.tensors.contains_key(PER_LAYER_TOKEN_TABLE)
     }
 
+    /// Whether this model reads trees of guesses (#134): its family does
+    /// (`ModelArch::reads_draft_trees`) and no layer of it attends another
+    /// layer's cache — Gemma 4's E2B/E4B, whose worker refuses one
+    /// (`SplitModel::draft_tree_refusal`). Asked of a drafter as of a target: a
+    /// drafter that cannot would fail its first tree and end the reply's
+    /// guessing, where a chain would have kept it.
+    pub fn reads_draft_trees(&self) -> bool {
+        self.shared_kv_layers == 0
+            && crate::inference::model_arch::ModelArch::from_gguf_arch(&self.architecture)
+                .reads_draft_trees()
+    }
+
     /// Bytes of the tensors the loader keeps in the machine's memory whatever
     /// device the model runs on ([`host_resident`]) — 1.9 GB of Gemma 4 E2B's
     /// 3.4 GB at Q4_K_M, 0 for every other model. What a card holding the

@@ -130,6 +130,13 @@ pub(crate) struct Answered<'a> {
     pub last_layer: &'a candle_core::Tensor,
 }
 
+/// May the last segment of a split of `family` make the `count` guesses an asker names? Not where it names more than one check of the family
+/// carries: such an asker (v0.3.359) sends back as many as it gets, which a recurrent layer refuses, and the reply ends there. It is answered
+/// without guesses, as v0.3.359 answers it.
+pub(crate) fn made_for(family: &crate::inference::model_arch::ModelArch, count: u8) -> bool {
+    usize::from(count) < family.most_tree_rows()
+}
+
 /// Up to `count` guesses for the next round, `per_step` grown at once, from the row `answered`'s last word was read off. `None` where there
 /// is nothing to guess after: the reply's last word is an end of turn, or the answer holds none. Paced as a card step (#440).
 pub(crate) fn guessed_after(

@@ -481,7 +481,7 @@
 #          rest; SHARDS_A=none: A the header only, every request handed to B
 #          whole). A is asked `POST /api/admin/models/<id>/load`, as the chat box
 #          asks while its owner types, then TYPING_SECS later (default 25) one
-#          greedy question; its wall time is the cold load the typing hid or did
+#          greedy question (TYPING_Q, TYPING_TOKENS); its wall time is the cold load the typing hid or did
 #          not. Pair with ENV_A/ENV_B=SWARMLLM_FAULT_LOAD_DELAY_SECS=20 so every
 #          load is long enough to see. PASS (the warm-up arm) = A logged
 #          "warming the route", B "loading the layers a peer's split will send
@@ -1464,7 +1464,7 @@ if [ "$MODE" = typing ]; then
   echo "typing: /load answered $LOADED"
   sleep "${TYPING_SECS:-25}"
   T0=$(date +%s.%N)
-  ask "$Q" 24 typed | tee "$OUT/typing.jsonl" | cut -c1-200
+  ask "${TYPING_Q:-$Q}" "${TYPING_TOKENS:-24}" typed | tee "$OUT/typing.jsonl" | cut -c1-200
   T1=$(date +%s.%N)
   python3 - "$BASE/A/node.log" "$BASE/B/node.log" "$OUT/typing.jsonl" "$T0" "$T1" "${ENV_A:-}" <<'PY'
 import json, sys

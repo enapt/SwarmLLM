@@ -2890,8 +2890,8 @@ async fn run_fused_batch_forward(
         } else {
             // Hidden state [1, 1, hidden] → serialize.
             let bytes = if activation_compression {
-                split::tensor_to_bytes_q8_0(output_t)
-                    .map_err(|e| SwarmError::Internal(format!("Encode Q8_0: {e}")))?
+                split::rows_to_bytes(output_t, &model.arch)
+                    .map_err(|e| SwarmError::Internal(format!("Encode rows: {e}")))?
             } else {
                 split::tensor_to_bytes(output_t)
                     .map_err(|e| SwarmError::Internal(format!("Encode: {e}")))?
@@ -3913,6 +3913,7 @@ async fn handle_forward(
                 && (!want_spec_output || fwd.spec_walk_at_tail)
                 && prompt_span.is_none_or(|s| s.ends_with(fwd.index_pos, input_positions as u32))
         })
+        .filter(|&(count, _)| crate::inference::far_guesses::made_for(&model.arch, count))
         .filter(|_| model.has_shared_kv_head() || model.a_reply_teaches_from().is_some());
     let caught_layers = {
         let mut layers = rows_here
@@ -4543,7 +4544,8 @@ async fn handle_forward(
                 *far_output.borrow_mut() = Some(output.clone());
             }
             let activation_bytes = if activation_compression {
-                split::tensor_to_bytes_q8_0(&output).map_err(|e| format!("Encode Q8_0: {e}"))?
+                split::rows_to_bytes(&output, &model.arch)
+                    .map_err(|e| format!("Encode rows: {e}"))?
             } else {
                 split::tensor_to_bytes(&output).map_err(|e| format!("Encode: {e}"))?
             };
@@ -17503,6 +17505,7 @@ async fn handle_daemon_msg(
             model_id,
             layer_start,
             layer_end,
+            sibling_drafter,
         } => {
             // A peer's split will send this range its forwards; read it now so
             // the machines before this one in the split are not loading first
@@ -17522,12 +17525,33 @@ async fn handle_daemon_msg(
                 shard_window,
                 None,
             ) {
-                Ok(()) => tracing::info!(
-                    model = %model_id,
-                    layers = format!("[{layer_start}..{layer_end})"),
-                    load_ms = began.elapsed().as_millis() as u64,
-                    "DIAG: model-worker: read a range ahead of its first forward"
-                ),
+                Ok(()) => {
+                    tracing::info!(
+                        model = %model_id,
+                        layers = format!("[{layer_start}..{layer_end})"),
+                        load_ms = began.elapsed().as_millis() as u64,
+                        "DIAG: model-worker: read a range ahead of its first forward"
+                    );
+                    let range = (layer_start, layer_end);
+                    let serving_runs = serves_runs_of(models, range);
+                    if let (Some(ask), Some(model)) = (
+                        sibling_drafter,
+                        models.get_mut(&(layer_start, layer_end, 0, 1)),
+                    ) {
+                        let began = std::time::Instant::now();
+                        let holds = conversations_hold(model, kv_store, prefix_cache, serving_runs);
+                        let state = tokio::task::block_in_place(|| {
+                            attach_sibling_drafter(model, data_dir, Some(&ask), holds)
+                        });
+                        tracing::info!(
+                            model = %model_id,
+                            drafter = %ask.model_id,
+                            ?state,
+                            load_ms = began.elapsed().as_millis() as u64,
+                            "DIAG: model-worker: the small model that guesses for this one, loaded ahead"
+                        );
+                    }
+                }
                 Err(e) => tracing::warn!(
                     model = %model_id,
                     layers = format!("[{layer_start}..{layer_end})"),

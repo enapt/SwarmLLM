@@ -116,13 +116,17 @@ times.
 - **It is chosen automatically**: the largest model this computer holds that
   shares the big model's vocabulary and is at most a quarter of its size (up to
   half, for a small one, when this computer's graphics card is in use). Only
-  where there is none is one of another family taken.
+  where there is none is one of another family taken. On a computer without a
+  graphics card it is the one that is quickest to guess instead, because there
+  each guess is waited for.
 - **It is fetched when missing.** A computer that splits a model with no guesser
   fetches the largest suitable one other computers already share: never more
   than 2 GiB, never one that is not trusted, never over a metered connection.
   It keeps it while splits use it and for a week after the last.
 - **It uses only graphics memory that is free**, never the card memory of the
   model it guesses for, and runs on the processor otherwise.
+- **It loads while you type**, beside the model you picked, so the first reply
+  already guesses.
 - **If it fails**, the reply finishes without guessing.
 
 ### Guessers made for one model (Qwen 3.5 to 3.8, Gemma 4)
@@ -170,6 +174,12 @@ computer alone, most of all for code. It depends on the helper having room:
 when other programs fill the graphics card, the helper runs on the processor,
 guesses more slowly, and the split slows with it.
 
+**A computer without a graphics card** can start such a split too, as long as the
+other computers have one: its helper then grows a small tree, three alternatives
+at a step, which its processor can keep up with. For Qwen 3.5 and 3.6 it grows one
+line of guesses; your computer times that against guessing from what the reply has
+shown, and keeps whichever is faster between those computers.
+
 ## When it helps, and when it does not
 
 - **Code and structured text gain the most.** They are easy to guess, so most
@@ -214,6 +224,10 @@ guesses the likeliest word), `SWARMLLM_BLOCK_DRAFTER=0` (no block drafter),
 `SWARMLLM_GEMMA_HELPER=0` (no Gemma 4 helper), `SWARMLLM_LEARNED_PAIRS=0` (no
 guessing from what the reply has shown), `SWARMLLM_FAR_GUESSES=0` (no guesses from
 the computer that finishes each word),
+`SWARMLLM_SPELLED_DRAFTER=0` (no helper of another family),
+`SWARMLLM_HELPER_PRELOAD=0` (the helper loads with the question, not while you
+type), `SWARMLLM_PROCESSOR_GUESSING=0` (a computer without a graphics card picks
+its helper as one with a card does),
 `SWARMLLM_SPEC_STREAM=0` (checks one batch at a time) and
 `SWARMLLM_FLOW_COPY_STORE=0` (no guessing from your earlier replies).
 

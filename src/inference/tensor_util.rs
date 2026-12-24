@@ -10,9 +10,18 @@ use crate::inference::quant;
 /// 1 = Q8_0 group-32 symmetric quantized (see `inference::quant`)
 /// 2 = a prompt pass's rows rotated and narrowed (`quant::rotated`, #647) —
 ///     sent only to a peer advertising `features::ROTATED_ROWS`
+/// 3 = 8-bit floats in Q8_0's blocks (`quant::float8`, #757) — sent only to a
+///     peer advertising `features::FLOAT8_ROWS`
 const DTYPE_TAG_F32: u32 = 0;
 const DTYPE_TAG_Q8_0: u32 = 1;
 const DTYPE_TAG_ROTATED: u32 = 2;
+const DTYPE_TAG_FLOAT8: u32 = 3;
+
+/// The encodings written in blocks of [`quant::GROUP_SIZE`] values under one
+/// scale: a buffer in one is cut or joined only between whole blocks.
+fn in_blocks(dtype_tag: u32) -> bool {
+    matches!(dtype_tag, DTYPE_TAG_Q8_0 | DTYPE_TAG_FLOAT8)
+}
 
 /// How many payload bytes a buffer of `shape` takes in the encoding
 /// `dtype_tag` names, read off the payload itself where the encoding carries
@@ -41,12 +50,12 @@ fn payload_len(dtype_tag: u32, shape: &[usize], payload: &[u8]) -> Option<usize>
 fn cut_by_position(dtype_tag: u32) -> Option<fn(usize) -> Option<usize>> {
     match dtype_tag {
         DTYPE_TAG_F32 => Some(|n| n.checked_mul(4)),
-        DTYPE_TAG_Q8_0 => Some(quant::q8_0_byte_len_checked),
+        tag if in_blocks(tag) => Some(quant::q8_0_byte_len_checked),
         _ => None,
     }
 }
 
-/// `bytes` (f32 or Q8_0 hidden-state rows) in the rotated encoding at `bits`
+/// `bytes` (f32, Q8_0 or 8-bit float rows) in the rotated encoding at `bits`
 /// a value (`quant::rotated`, FUTURE_WORK #647) — `None` where it does not
 /// apply and the bytes go as they are: a header that does not parse, an
 /// encoding already narrow or unknown, rows that are not whole 32-value
@@ -65,6 +74,7 @@ pub(crate) fn rotated_for_the_wire(bytes: &[u8], bits: u8) -> Option<Vec<u8>> {
         .try_fold(1usize, |acc, &d| acc.checked_mul(d as usize))?;
     let values = match part.dtype {
         DTYPE_TAG_Q8_0 => quant::dequantize_q8_0(part.payload, count).ok()?,
+        DTYPE_TAG_FLOAT8 => quant::float8::decode(part.payload, count).ok()?,
         _ => part
             .payload
             .as_chunks::<4>()
@@ -114,6 +124,33 @@ pub fn tensor_to_bytes(tensor: &Tensor) -> Result<Vec<u8>, SwarmError> {
 /// Compresses ~3.76× vs the f32 form. Receivers must use `bytes_to_tensor`,
 /// which dispatches on the dtype tag.
 pub fn tensor_to_bytes_q8_0(tensor: &Tensor) -> Result<Vec<u8>, SwarmError> {
+    tensor_in_blocks(tensor, DTYPE_TAG_Q8_0)
+}
+
+/// Hidden-state rows of a model of family `arch` at a byte a value, as its
+/// worker hands them over: 8-bit floats for a family whose quiet channels Q8_0
+/// erases (`ModelArch::rows_cross_as_floats`, #757), else Q8_0. The daemon puts them back into
+/// Q8_0 for a peer that does not read floats ([`rows_read_as_they_are`]), so a
+/// worker need not know who comes next. `SWARMLLM_FLOAT8_ROWS=0`: Q8_0 for
+/// every family, as before — the A/B.
+pub fn rows_to_bytes(
+    tensor: &Tensor,
+    arch: &crate::inference::model_arch::ModelArch,
+) -> Result<Vec<u8>, SwarmError> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("SWARMLLM_FLOAT8_ROWS").as_deref() != Ok("0"));
+    let floats = on && arch.rows_cross_as_floats();
+    tensor_in_blocks(
+        tensor,
+        if floats {
+            DTYPE_TAG_FLOAT8
+        } else {
+            DTYPE_TAG_Q8_0
+        },
+    )
+}
+
+fn tensor_in_blocks(tensor: &Tensor, dtype_tag: u32) -> Result<Vec<u8>, SwarmError> {
     let tensor = tensor.to_dtype(DType::F32).map_err(SwarmError::internal)?;
     let shape = tensor.shape().dims();
     let data = tensor
@@ -122,27 +159,45 @@ pub fn tensor_to_bytes_q8_0(tensor: &Tensor) -> Result<Vec<u8>, SwarmError> {
         .to_vec1::<f32>()
         .map_err(SwarmError::internal)?;
 
-    let qbytes = quant::quantize_q8_0(&data);
+    let qbytes = if dtype_tag == DTYPE_TAG_FLOAT8 {
+        quant::float8::encode(&data)
+    } else {
+        quant::quantize_q8_0(&data)
+    };
 
     let mut bytes = Vec::with_capacity(4 + shape.len() * 4 + 4 + qbytes.len());
     bytes.extend_from_slice(&(shape.len() as u32).to_le_bytes());
     for &dim in shape {
         bytes.extend_from_slice(&(dim as u32).to_le_bytes());
     }
-    bytes.extend_from_slice(&DTYPE_TAG_Q8_0.to_le_bytes());
+    bytes.extend_from_slice(&dtype_tag.to_le_bytes());
     bytes.extend_from_slice(&qbytes);
     Ok(bytes)
 }
 
 /// Rotated rows (`DTYPE_TAG_ROTATED`) re-encoded as Q8_0 — `None` for bytes
-/// in any other encoding, or that do not decode. For a peer that does not
-/// read rotated rows, handed rows that arrived here rotated
-/// (`pipeline_stream::rows_as_read_by`).
-pub(crate) fn q8_0_unless_read_rotated(bytes: &[u8]) -> Option<Vec<u8>> {
-    if !rows_are_rotated(bytes) {
-        return None;
-    }
+/// in any other encoding, or that do not decode.
+fn q8_0_unless_read_rotated(bytes: &[u8]) -> Option<Vec<u8>> {
+    rows_are_rotated(bytes).then(|| as_q8_0(bytes)).flatten()
+}
+
+/// Rows in any encoding as Q8_0, which every version reads — `None` where they
+/// do not decode.
+pub(crate) fn as_q8_0(bytes: &[u8]) -> Option<Vec<u8>> {
     tensor_to_bytes_q8_0(&bytes_to_tensor(bytes).ok()?).ok()
+}
+
+/// Does a peer read hidden-state rows in the encoding `bytes` are in: rotated
+/// ones (rows that arrived here so) where it `reads_rotated`, 8-bit floats (a
+/// Gemma's, as its worker writes them) where it `reads_float8`, the rest always?
+/// Off the header alone. Only of ROWS: text, or a cut of a payload, could begin
+/// with bytes that read as a header.
+pub(crate) fn rows_read_as_they_are(bytes: &[u8], reads_rotated: bool, reads_float8: bool) -> bool {
+    match dtype_of(bytes) {
+        Some(DTYPE_TAG_ROTATED) => reads_rotated,
+        Some(DTYPE_TAG_FLOAT8) => reads_float8,
+        _ => true,
+    }
 }
 
 /// Whether `bytes` are hidden-state rows in the rotated encoding
@@ -150,14 +205,20 @@ pub(crate) fn q8_0_unless_read_rotated(bytes: &[u8]) -> Option<Vec<u8>> {
 /// check's narrowing on only where the check ARRIVED so (#652,
 /// `pipeline_stream::HiddenRows::served`).
 pub(crate) fn rows_are_rotated(bytes: &[u8]) -> bool {
-    let tag_of = || -> Option<u32> {
-        let ndim = u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?) as usize;
-        let at = 4usize.checked_add(ndim.checked_mul(4)?)?;
-        Some(u32::from_le_bytes(
-            bytes.get(at..at.checked_add(4)?)?.try_into().ok()?,
-        ))
-    };
-    tag_of() == Some(DTYPE_TAG_ROTATED)
+    dtype_of(bytes) == Some(DTYPE_TAG_ROTATED)
+}
+
+/// The encoding hidden-state rows name in their header, which has at least a
+/// position and a width.
+fn dtype_of(bytes: &[u8]) -> Option<u32> {
+    let ndim = u32::from_le_bytes(bytes.get(0..4)?.try_into().ok()?) as usize;
+    if !(2..=8).contains(&ndim) {
+        return None;
+    }
+    let at = 4usize.checked_add(ndim.checked_mul(4)?)?;
+    Some(u32::from_le_bytes(
+        bytes.get(at..at.checked_add(4)?)?.try_into().ok()?,
+    ))
 }
 
 /// Element-wise add of two tensors in tensor_to_bytes format.
@@ -284,7 +345,7 @@ pub fn bytes_to_tensor(bytes: &[u8]) -> Result<Tensor, SwarmError> {
     // Unknown dtype is answered here, before anything is allocated.
     if !matches!(
         dtype_tag,
-        DTYPE_TAG_F32 | DTYPE_TAG_Q8_0 | DTYPE_TAG_ROTATED
+        DTYPE_TAG_F32 | DTYPE_TAG_Q8_0 | DTYPE_TAG_ROTATED | DTYPE_TAG_FLOAT8
     ) {
         return Err(SwarmError::Internal(format!(
             "Unknown tensor dtype tag: {dtype_tag}"
@@ -336,15 +397,19 @@ pub fn bytes_to_tensor(bytes: &[u8]) -> Result<Tensor, SwarmError> {
             }
             data
         }
-        DTYPE_TAG_Q8_0 => {
-            let data =
-                quant::dequantize_q8_0(payload, num_elements).map_err(SwarmError::Inference)?;
+        DTYPE_TAG_Q8_0 | DTYPE_TAG_FLOAT8 => {
+            let data = if dtype_tag == DTYPE_TAG_FLOAT8 {
+                quant::float8::decode(payload, num_elements)
+            } else {
+                quant::dequantize_q8_0(payload, num_elements)
+            }
+            .map_err(SwarmError::Inference)?;
             // Mirror the F32 path's non-finite guard — a malicious or
             // broken peer could ship a Q8_0 block whose dequantized values
             // include NaN/Inf and corrupt subsequent attention.
             if data.iter().any(|v: &f32| !v.is_finite()) {
                 return Err(SwarmError::Inference(
-                    "Tensor Q8_0 dequantized to non-finite values (NaN/Inf)".into(),
+                    "Tensor's 8-bit rows decoded to non-finite values (NaN/Inf)".into(),
                 ));
             }
             data
@@ -757,7 +822,7 @@ impl<'a> PositionsPart<'a> {
             .iter()
             .try_fold(1usize, |acc, &d| acc.checked_mul(d as usize))
             .filter(|&n| n > 0)?;
-        if dtype == DTYPE_TAG_Q8_0 && values % quant::GROUP_SIZE != 0 {
+        if in_blocks(dtype) && values % quant::GROUP_SIZE != 0 {
             return None;
         }
         let at = 4 + ndim * 4 + 4;
@@ -797,7 +862,7 @@ pub(crate) fn take_positions(bytes: &[u8], from: u32, to: u32) -> Option<Vec<u8>
     let per_position = part.shape[at + 1..]
         .iter()
         .try_fold(1usize, |acc, &d| acc.checked_mul(d as usize))?;
-    if part.dtype == DTYPE_TAG_Q8_0 && per_position % quant::GROUP_SIZE != 0 {
+    if in_blocks(part.dtype) && per_position % quant::GROUP_SIZE != 0 {
         return None;
     }
     let len_of = cut_by_position(part.dtype)?;
@@ -917,6 +982,54 @@ mod join_positions_tests {
             take_positions(&bytes, 2, 5).unwrap(),
         );
         assert_eq!(join_positions(&[&a, &b]).unwrap(), bytes);
+    }
+
+    /// #757: 8-bit float rows are read, checked, cut and joined as Q8_0's are.
+    #[test]
+    fn rows_sent_as_floats_are_read_cut_and_joined() {
+        let floats = |t: &Tensor| tensor_in_blocks(t, DTYPE_TAG_FLOAT8).unwrap();
+        let whole = hidden(5, 64, 3.0);
+        let bytes = floats(&whole);
+        let values = |b: &[u8]| -> Vec<f32> {
+            let read = bytes_to_tensor(b).unwrap();
+            read.flatten_all().unwrap().to_vec1().unwrap()
+        };
+        let sent: Vec<f32> = whole.flatten_all().unwrap().to_vec1().unwrap();
+        for (a, b) in sent.iter().zip(values(&bytes)) {
+            assert!((a - b).abs() <= a.abs() / 15.0, "{a} read as {b}");
+        }
+        assert!(activation_shape_matches(
+            &tensor_to_bytes(&whole).unwrap(),
+            &bytes
+        ));
+        assert!(bytes_to_tensor(&bytes[..bytes.len() - 1]).is_err());
+        let (a, b) = (
+            take_positions(&bytes, 0, 2).unwrap(),
+            take_positions(&bytes, 2, 5).unwrap(),
+        );
+        assert_eq!(a, floats(&whole.narrow(1, 0, 2).unwrap()));
+        assert_eq!(join_positions(&[&a, &b]).unwrap(), bytes);
+        assert_eq!(
+            take_positions(&floats(&hidden(2, 48, 0.0)), 0, 1),
+            None,
+            "a cut inside a block"
+        );
+        // Q8_0 for a reader of neither, and only for that one.
+        assert!(rows_read_as_they_are(&bytes, false, true));
+        assert!(!rows_read_as_they_are(&bytes, true, false));
+        let widened = as_q8_0(&bytes).unwrap();
+        assert!(rows_read_as_they_are(&widened, false, false));
+        // Bytes of no shape that carry the tag where one would be are no rows.
+        assert!(rows_read_as_they_are(
+            &[0, 0, 0, 0, 3, 0, 0, 0],
+            false,
+            false
+        ));
+        assert_eq!(dtype_of(&widened), Some(DTYPE_TAG_Q8_0));
+        assert_eq!(widened.len(), bytes.len());
+        // A model whose arithmetic broke is refused, not read as silence.
+        let broken = Tensor::full(f32::NAN, (1, 1, 32), &Device::Cpu).unwrap();
+        assert!(bytes_to_tensor(&floats(&broken)).is_err());
     }
 
     #[test]

@@ -920,7 +920,8 @@ impl HiddenRows {
 /// a narrowed reply's checks, narrowed for a peer that reads them rotated
 /// ([`rotated_rows_for`]), or rows that arrived here rotated (a peer's answer
 /// this node hands on, a failover's replay) widened back to Q8_0 for a peer
-/// that does not. A first segment's prompt that has pictures goes with their rows
+/// that does not, as a Gemma's 8-bit floats are ([`rows_in_an_encoding_it_reads`]).
+/// A first segment's prompt that has pictures goes with their rows
 /// in front of it (`protocol::prompt_with_its_rows`, #740). The ONE answer for
 /// [`as_this_peer_reads_it`] and for a persistent stream's send, which cuts the
 /// bytes into frames before the gate could read them whole; either then sends
@@ -932,6 +933,13 @@ pub(crate) fn rows_as_read_by(
 ) -> Option<Vec<u8>> {
     if let Some(rows) = &forward.vision_embeddings {
         return Some(protocol::prompt_with_its_rows(&forward.activations, rows));
+    }
+    // Rows whole, or nothing here to re-encode: a first segment is sent text or
+    // token ids, and a persistent stream's frame is a cut of rows that passed
+    // here before the cut. Either could begin as a row header does.
+    let hidden = forward.pre_embedded || forward.layer_range.0 > 0;
+    if !hidden || forward.chunk_meta.is_some() {
+        return None;
     }
     activations_as_read_by(
         &forward.activations,
@@ -951,14 +959,55 @@ fn activations_as_read_by(
     peer: Option<&crate::types::NodeId>,
     shared_state: &SharedState,
 ) -> Option<Vec<u8>> {
-    rotated_rows_for(activations, rows, model, peer, shared_state).or_else(|| {
-        let reads = peer.is_some_and(|n| {
-            shared_state.peer_advertises_feature(n, swarmllm_types::node::features::ROTATED_ROWS)
-        });
-        (!reads)
-            .then(|| crate::inference::tensor_util::q8_0_unless_read_rotated(activations))
-            .flatten()
+    rotated_rows_for(activations, rows, model, peer, shared_state)
+        .or_else(|| rows_in_an_encoding_it_reads(activations, peer, shared_state))
+}
+
+/// Rows re-encoded as Q8_0 where `peer` does not read the encoding they are in:
+/// rotated rows (#647) and a Gemma's 8-bit floats (#757), each behind its own
+/// feature bit. `None` to send them as they are. Asked for every forward of
+/// rows ([`activations_as_read_by`]); a serving node's answer passes no gate
+/// and asks [`answer_in_an_encoding_it_reads`].
+fn rows_in_an_encoding_it_reads(
+    activations: &[u8],
+    peer: Option<&crate::types::NodeId>,
+    shared_state: &SharedState,
+) -> Option<Vec<u8>> {
+    (!reads_these_rows(activations, peer, shared_state))
+        .then(|| crate::inference::tensor_util::as_q8_0(activations))
+        .flatten()
+}
+
+fn reads_these_rows(
+    activations: &[u8],
+    peer: Option<&crate::types::NodeId>,
+    shared_state: &SharedState,
+) -> bool {
+    use swarmllm_types::node::features::{FLOAT8_ROWS, ROTATED_ROWS};
+    let reads = |bit| peer.is_some_and(|n| shared_state.peer_advertises_feature(n, bit));
+    crate::inference::tensor_util::rows_read_as_they_are(
+        activations,
+        reads(ROTATED_ROWS),
+        reads(FLOAT8_ROWS),
+    )
+}
+
+/// The hidden-state rows a serving node answers `peer` with, in an encoding it
+/// reads ([`rows_in_an_encoding_it_reads`]) — re-encoded on a blocking thread, as
+/// a long prompt's are millions of values ([`rows_as_read_by_off_thread`]).
+pub(crate) async fn answer_in_an_encoding_it_reads(
+    rows: Vec<u8>,
+    peer: Option<&crate::types::NodeId>,
+    shared_state: &SharedState,
+) -> Result<Vec<u8>, SwarmError> {
+    if reads_these_rows(&rows, peer, shared_state) {
+        return Ok(rows);
+    }
+    tokio::task::spawn_blocking(move || {
+        crate::inference::tensor_util::as_q8_0(&rows).unwrap_or(rows)
     })
+    .await
+    .map_err(|e| SwarmError::Internal(format!("re-encoding an answer's rows failed: {e}")))
 }
 
 /// A prompt pass's rows the coordinator sends to `peer`, as it reads them
@@ -1932,7 +1981,7 @@ mod tests {
         };
         let widened = sent(&handed_on, &older);
         assert_eq!(widened.len(), q8.len(), "Q8_0 again");
-        assert!(crate::inference::tensor_util::q8_0_unless_read_rotated(&widened).is_none());
+        assert!(!crate::inference::tensor_util::rows_are_rotated(&widened));
         assert!(crate::inference::tensor_util::bytes_to_tensor(&widened).is_ok());
         assert_eq!(
             sent(&handed_on, &reads),
@@ -2006,6 +2055,57 @@ mod tests {
             not_rows, q8,
             "rows that are not a prompt pass's go as they came"
         );
+
+        // #757: a Gemma's worker writes 8-bit floats, whatever the step. They
+        // go as they are to a peer that reads them and as Q8_0 to any other.
+        use crate::inference::{model_arch::ModelArch, tensor_util::rows_to_bytes};
+        assert_eq!(rows_to_bytes(&rows, &ModelArch::Llama).unwrap(), q8);
+        let floats = rows_to_bytes(&rows, &ModelArch::Gemma3).unwrap();
+        assert_eq!(floats.len(), q8.len(), "no more bytes than Q8_0");
+        assert_ne!(floats, q8);
+        let (reads_floats, floats_node) = insert(swarmllm_types::node::features::FLOAT8_ROWS);
+        let model_id = model_of("gemma3");
+        for sequence_num in [0, 4] {
+            let gemma = LayerForward {
+                activations: floats.clone(),
+                model_id: model_id.clone(),
+                sequence_num,
+                ..forward.clone()
+            };
+            assert_eq!(sent(&gemma, &reads_floats), floats);
+            let widened = sent(&gemma, &reads);
+            assert_eq!(widened.len(), q8.len());
+            assert_eq!(widened[..12], q8[..12], "the same shape");
+            assert_eq!(widened[12..16], q8[12..16], "Q8_0");
+        }
+        // A serving node's answer asks the same question itself.
+        let answer = |peer| {
+            runtime
+                .block_on(answer_in_an_encoding_it_reads(floats.clone(), peer, &state))
+                .unwrap()
+        };
+        assert_eq!(answer(Some(&floats_node)), floats);
+        for older in [Some(&reads_node), None] {
+            assert_eq!(answer(older)[12..16], q8[12..16], "{older:?} reads Q8_0");
+        }
+        // Only rows are re-encoded, and only whole: a prompt's text and a
+        // frame cut from a longer payload go as they are, whatever they begin
+        // with (security review, 2026-12-25).
+        let text = LayerForward {
+            activations: floats.clone(),
+            layer_range: (0, 10),
+            ..forward.clone()
+        };
+        assert_eq!(sent(&text, &reads), floats);
+        let frame = LayerForward {
+            activations: floats.clone(),
+            chunk_meta: Some(crate::types::ChunkMeta {
+                chunk_idx: 1,
+                total_chunks: 3,
+            }),
+            ..forward.clone()
+        };
+        assert!(rows_as_read_by(&frame, Some(&reads_node), &state).is_none());
     }
 
     /// FUTURE_WORK #574: the gate is the one place the ask is SET — on the

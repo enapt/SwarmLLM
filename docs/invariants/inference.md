@@ -11000,6 +11000,52 @@ one at a cosine ≥ 0.9996 with the top 5 agreeing — near-ties, in both arms a
 
 The estimates came next (#281 (2), next section). A/B `SWARMLLM_KV_WINDOW_SLIDE=0`.
 
+## A tree of guesses through a sliding window (2026-12-25, FUTURE_WORK #753)
+
+**Why.** A split is fast when a tree of guesses FLOWS from its far end. Gemma 2, 3 and 4 and gpt-oss read none: some of their layers attend a sliding
+window, and `draft_tree_refusal` refused the whole model. Their splits checked one line of guesses a round trip.
+
+**The trap: a window counts POSITIONS, a cache counts places.** A tree's rows share positions: 200 rows six deep stand on six. The window was cut at
+`cache length - rows - window`, right while every row stands one position after the last, and short by the tree's width beside a tree. Three places
+had it, and each alone is a wrong answer with no error:
+
+1. **What a row reads.** `DraftTree::rows_in_window` gives a windowed layer its own bits, one for EVERY key handed over: row `q` reads key `k` when it
+   is context or an ancestor AND `position(q) - position(k) < window`. The plain layers' bits speak for the tree's rows only.
+2. **Where the keys are cut** (`LayerWeights::keys_in_window`). Inside a tree's scope the cut comes from the scope: the first position the SHALLOWEST
+   row reads, never past the tree's first row. A windowed forward the scope does not describe is refused.
+3. **What a sliding cache drops** (`LayerKv::keep_behind_a_tree`). It keeps its window behind the CONTEXT's end and the tree's earlier rows beside it.
+   Keeping the newest places instead dropped context the next level still reads, and the cut back to the context after the verdict was refused. A tree
+   is at most `MAX_TREE_ROWS` (512) rows, one growth quantum, so the buffer stays within `most_positions_a_window_holds`: no price changes.
+
+A window that keeps nothing out answers `None`, and a windowed layer reads a tree exactly as a plain one does, recorded steps included.
+
+**On the card no kernel changed.** The tree kernel takes a number of words a row and a first key its bits speak for; a windowed layer hands it base 0
+and `(window + 512) / 32` words, the same whatever the conversation's length, so a recorded step's buffers keep their size. A mask made on the host
+carries the same bits to every other path. gpt-oss's attention sinks are read by the masked path only.
+
+**`standard_attention_over` is TOLD that the call is a window's**: a window can bind for the deepest row and still start at position 0 for the first,
+and then nothing in the keys' shape says which bits apply.
+
+**The wire.** A build before v0.3.360 refuses such a tree, so it goes only to peers advertising `features::WINDOWED_TREES` (bit 63).
+`tree_check_possible` and `flow_possible` both ask `pipeline::windowed_tree_features`; with any older peer the split checks chains, as before. Gemma 4
+E2B/E4B share caches between layers and still read no tree (`GgufTensorMeta::reads_draft_trees`): they run whole on one computer.
+
+**Prior art**: llama.cpp keeps a position in every cell of its cache and masks by it (`set_input_kq_mask`: `cells.seq_has` for the branch,
+`is_masked_swa(n_swa, swa_type, p0, p1)` for the window), and gives the windowed layers a cache of their own (`llama_kv_cache_iswa`).
+
+**On the rig** (`learn/win1.sh`, as § "A small model guesses for one of another vocabulary" times its own: 130 ms, Llama 3.2 1B guessing, seconds
+for a story / code / an explanation of 160 tokens; the first holds the load; the last row after prompts of 1,418-1,650 tokens, past the 1,024 window):
+
+| Target | v0.3.359 | chains of guesses | trees that flow |
+|---|---|---|---|
+| Gemma 3 4B | 25.6 / 20.7 / 23.1 | 17.2 / 7.4 / 12.8 | **16.6 / 5.8 / 10.2** |
+| Gemma 2 2B | - | 16.9 / 6.3 / 10.8 | 18.0 / **5.0 / 9.3** |
+| Gemma 3 4B, long prompts | - | 16.7 / 14.9 / 13.6 | **16.1 / 11.1 / 10.8** |
+
+**Tests**: `a_trees_rows_in_a_window_follow_their_positions` (every key, against llama.cpp's rule), `every_row_of_a_tree_reads_its_own_window` (each row
+against its own path read alone, for a window that never binds, binds for the deepest rows, and for all), `a_cache_that_slides_under_a_tree_keeps_what_its_rows_read`,
+`a_captured_tree_level_reads_its_own_window` (card).
+
 ## A windowed layer is charged as its window — in the worker (2026-10-16, FUTURE_WORK #281 (2))
 
 After (1) the cache held its window, but every estimate still charged each position on every
@@ -13602,6 +13648,15 @@ words kept. A guesser beside the FIRST segment that reads the model's last state
 and guesses only once the answer is back. Beside the LAST segment it has all of it the moment the walk ends: the final states, the output head and
 the words. So it guesses there, before the answer leaves, and a tree of 32 rated guesses crosses with the answer in 332 bytes.
 
+**A tree is held to what the model takes back (2026-12-25).** A recurrent layer (Qwen 3.5's DeltaNet) keeps its state for 32 rows a step and refuses
+a wider tree, which ends the reply. The far end's trees go up to 63 guesses, copies joined to 80; the block drafter's had been held to 32 by its own
+caller. Between #751 and this fix, on main only and in no release, every split reply of Qwen 3.5 without a drafter of its own ended at its second word
+(`q35_deltanet: a tree of 64 rows`): #751 had been measured on families that read any tree. Found by the first rig of #758. The bound now lives where a check
+is cut, so whoever makes the guesses is held to it: `TreeRounds::new` takes **`ModelArch::most_tree_rows`**, and `TreeRounds::check` sends the likeliest
+that fit beside the words read again. v0.3.359 asks 63 guesses of EVERY family's last segment and checks all it gets, so a new node ending its split
+would have broken that reply too: **`far_guesses::made_for`** answers without guesses an asker who names more than one check carries, and this version
+asks 31. Guards: `a_check_never_carries_more_rows_than_its_model_reads`, `a_recurrent_model_guesses_only_for_an_asker_that_keeps_to_its_rows`.
+
 - **The wire.** `BlockRowsWanted::guesses(count, per_step)` is a number among the layers asked for that no model has a layer of; `BlockRows` ends with the
   guesses, the mark last among its layers (`far_guesses::sent_with`). No feature bit and no new trailer: a peer that does not know the mark runs no such layer and
   answers without it. `read_from` holds the answer to what was asked: no more guesses than asked, each after an earlier one, none rated above the one it
@@ -13636,6 +13691,59 @@ family with a final norm and an output head.
 - **It learns BEFORE it guesses.** Taking in the newest check after the answer is sent, to save its time, keeps 2.06 instead of 2.45.
 - **Learning in batches** (`MOST_WAITING`): one row costs nearly what fifty do, because the update touches the whole inverse; so pairs wait until a guess is asked or 48 have gathered.
 - **Prior art:** Hammal, Zweigenbaum and Corro, "Just-in-Time Speculative Decoding" (arXiv 2612.35758, 2026-12-21), written from the paper alone.
+
+## A computer without a card guesses with the quickest helper, a few rows at a time (2026-12-25, FUTURE_WORK #756)
+
+**Why.** Six of the nine computers this project is tuned for have no card. One that asked for a split got nothing from a helper: Mistral 7B, its first
+4 of 32 layers on the asker's processor and the rest on a card 130 ms away, took 24.8 / 16.6 / 20.5 s for a story / code / an explanation with no
+helper of another vocabulary and 24.3 / 16.5 / 24.9 with one. Two choices made for a card were wrong there.
+
+1. **The largest helper.** On a card a guess takes milliseconds and the round trip hides it, so the one that knows most is taken. On a processor the
+   reply waits for each guess. Llama 3.2 1B Q8_0 (1.3 GB) took 35 ms a guess, Qwen2.5 0.5B Q8_0 (0.5 GB) 15 ms, and they have Mistral's next word
+   73 and 71 times in a hundred. A guess costs the bytes it reads, so the helper that reads least is taken (`largest_that_can_draft`), and a computer
+   with no card in play fetches that one, and replaces one it holds only by one reading half as much.
+2. **No tree, or the card's.** Trees were refused beside a processor on purpose: each row is computed twice there (the helper, then this node's own
+   layers) and the card's 8 rows x 3 levels under 128 live lost to the chain. Rows a word: 16 at that size, 5-6 at 3 x 1 under 16.
+
+**On the rig** (`learn/cpu1.sh`, `cpu2.sh`: the asker with `gpu_layers = 0` on a Ryzen 7 5800H, the far node on an RTX 3070 Laptop, QUIC, 130 ms, 160 tokens
+greedy, seconds; the first of each three includes loading):
+
+| Asker's helper and shape | story / code / explanation |
+|---|---|
+| v0.3.359 (no helper for Mistral) | 26.6 / 23.0 / 25.6 |
+| Llama 3.2 1B, chain | 24.3 / 16.5 / 24.9 |
+| Llama 3.2 1B, the card's tree | 22.9 / 15.2 / 17.0 |
+| Qwen2.5 0.5B, chain (two runs) | 18.8 / 8.9 / 17.9 and 17.1 / 8.8 / 14.3 |
+| Qwen2.5 0.5B, the card's tree | 23.4 / 10.4 / 19.1 |
+| Qwen2.5 0.5B, 4 rows x 2 levels under 16 | 17.3 / 8.8 / 14.2 |
+| **Qwen2.5 0.5B, 3 rows x 1 level under 16** | **15.4 / 9.0 / 11.6** |
+
+The last spent 7.2 / 5.0 / 6.5 s drafting and 4.4 / 3.2 / 4.2 s in its own four layers, and waited 0.2-0.3 s for the link: the processor binds, so what
+helps next is fewer or cheaper rows there. As shipped, the asker holding BOTH helpers and choosing for itself (`learn/cpu3.sh`, one binary, off / on twice):
+27.6 / 16.3 / 26.0 and 25.0 / 16.6 / 25.3 s with `SWARMLLM_PROCESSOR_GUESSING=0` (it takes the 1B), 16.4 / 9.3 / 13.7 and 16.2 / 10.9 / 15.1 without.
+
+**Prior art**: Sequoia (arXiv 2402.12374) fits a tree's size to the hardware that VERIFIES it; llama.cpp and vLLM draft one chain on a processor. The size
+of a tree by what DRAFTS it was found nowhere.
+
+**A recurrent model's helper too, one row at a time (#758, same day).** Qwen 3.5 and 3.6 guess with a helper only in a tree that flows (their layers take a
+refused guess back nowhere else), and the flow asked for a card at both ends, so an asker without one, or one whose card is full of the model's layers, had
+the n-gram loop. `dsd_flow::flows_from_this_processor` lets it start there on #756's terms, asked before the prompt pass and once the helper is chosen.
+The recurrent layers read a tree row by row (48-53 ms a chain's row of the 0.8B Q8_0, 72 for three rows, 200 for the card's 16), so it grows ONE row a
+level. Qwen 3.5 4B, 4 of 32 layers on the asker's processor, the rest on a card, 160 greedy tokens of story / code / explanation, seconds
+(`learn/rec2.sh`, `rec3.sh`, two passes; the first of each three includes loading; the loop has the far end's learned guesses, 2.4-2.8 words a trip):
+
+| Link | n-gram loop | 1 row a level | 3 rows a level |
+|---|---|---|---|
+| 130 ms | 16.5 / 12.5 / 11.7 and 15.3 / 12.1 / 12.1 | 16.7 / 12.5 / 13.0 and 16.8 / 12.3 / 13.2 | 17.4 / 14.5 / 14.3 and 17.5 / 14.1 / 14.3 |
+| 280 ms | 27.4 / 22.0 / 21.5 and 26.9 / 21.5 / 20.3 | 22.7 / 19.9 / 17.8 and 23.6 / 19.9 / 18.2 | 22.7 / 17.7 / 18.3 |
+
+Level on a near link and 7-17% ahead on a far one, or where the far layers take long: the drafting binds the flow, the trip binds the loop. Which way a run
+goes is measured per run (`the_loop_takes_this_reply`), so a run where the flow loses goes back to the loop by itself. Against a far end of v0.3.359, which
+makes no guesses for this family, the loop has copies alone.
+
+**A change must keep**: the far end's rows on cards (`every_peer_runs_on_a_card`: its processor would pay for each row a third time) and the link's 110 ms
+line; the flow's size for a card as it was; a flow that failed part-way finishing the reply
+in chains (`trees.refused`), never in tree rounds, which lose to them from a processor.
 
 ## A small model guesses for one of another vocabulary (2026-12-24, FUTURE_WORK #752)
 
@@ -13681,6 +13789,18 @@ the helper, 160 tokens greedy; seconds for a story / code / an explanation, 2026
 The first request of each includes 3-5 s of loading. Mistral's flow alone wrote 20.1 / 30.2 / 19.8 tok/s. A Qwen2.5 0.5B helper, half the size, wrote
 Mistral's in 13.8 / 4.7 / 8.2 s: level, so a computer short of room loses nothing by it. As first built (each word looked up in a table on the card, the
 rest of a word dropped) Mistral took 14.9 / 10.9 / 11.3 s: carrying the rest of a word is what halved the code reply.
+
+**On ONE computer** the same helper sits beside the whole model (#541's place for it), which had none before. Mistral 7B Q4_K_M, a story / code / an edit, tokens a
+second, one binary off / on (`learn/one752.sh`, 2026-12-25, Ryzen 7 5800H + RTX 3070 Laptop):
+
+| Where it runs | no helper | Qwen2.5 0.5B | Llama 3.2 1B |
+|---|---|---|---|
+| the processor alone | 8.5 / 10.2 / 12.0 | **12.8 / 18.5 / 14.1** | 10.3 / 11.8 / 12.6 |
+| 26 of 32 layers on the card | 32.8 / 36.1 / 48.6 | **37.1 / 45.9 / 56.2** | 37.3 / 42.9 / 50.7 |
+| Phi-4 mini Q4_K_M, the processor alone | 12.7 / 14.1 / 14.8 | **16.5 / 22.2 / 19.5** | not run |
+
+`sibling_beside` takes the 0.5B in both rows (the least a guess reads), and it is what a computer without one fetches. On the processor every reply was word for
+word the one without a helper; beside the card the story parted once from it, at the same word with either helper (a full stop or " known as").
 
 **A change must keep**: `guess_tensor` and `step_rows`/`spelled_chain` as the only ways in and out of `draft.rs`; what is begun following each row's PARENT
 in a tree, over a rebase (`FlowGrowth::begun_before`) and into the next call (`Spelling::remember`); a word nobody gives to scored unlikely, never

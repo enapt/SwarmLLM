@@ -166,7 +166,7 @@ value it booted with.
 
 | Option | Type | Default | Description |
 |---|---|---|---|
-| `activation_compression` | boolean | `true` | Quantise intermediate hidden states to Q8_0 before sending to the next peer (~3.76× smaller, group-32 + f16 scale). Receivers auto-dispatch on the dtype tag, so this is safe to toggle per node |
+| `activation_compression` | boolean | `true` | Quantise intermediate hidden states to Q8_0 before sending to the next peer (~3.76× smaller, group-32 + f16 scale; Gemma 3 and 4 as 8-bit floats of the same size). Receivers auto-dispatch on the dtype tag, so this is safe to toggle per node |
 | `streaming_chunked_send` | boolean | `false` | Split a segment-boundary activation into K chunks sent on one stream, overlapping encrypt with transfer. Off by default: on LAN the send is already sub-millisecond and per-chunk cost dominates. The win is WAN-only (roughly <30 Mbps). Requires `persistent_pipeline_stream` |
 | `streaming_chunk_size_bytes` | integer | `262144` | Chunk size for the above. 256 KiB matches the age STREAM default and the TokenWeave K=2–4 sweet spot |
 | `streaming_min_activation_bytes` | integer | `65536` | Activations below this ship as a single frame regardless of the flag |

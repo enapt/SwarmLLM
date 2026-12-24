@@ -5422,11 +5422,17 @@ impl LayerWeights {
         Option<usize>,
         usize,
     )> {
-        let first_query = held_from + k.dim(2)?.saturating_sub(seq_len);
-        let (Some(start), Some(window)) = (
-            self.window_start_for(first_query, seq_len),
-            self.sliding_window,
-        ) else {
+        let reach = held_from + k.dim(2)?;
+        // A tree's rows are cut by their POSITIONS, which are not where they
+        // lie in the cache (#753).
+        let start = match self.sliding_window {
+            None => None,
+            Some(_) => match tree_window_start(seq_len, reach)? {
+                Some(of_the_tree) => of_the_tree,
+                None => self.window_start_for(reach.saturating_sub(seq_len), seq_len),
+            },
+        };
+        let (Some(start), Some(window)) = (start, self.sliding_window) else {
             if held_from > 0 {
                 candle_core::bail!(
                     "a cache holding positions from {held_from} on reached a layer that reads \
@@ -5638,13 +5644,15 @@ struct TreeRows {
     positions: Vec<u32>,
     /// Which keys each row reads; `None` in a scope that sets positions only.
     visibility: Option<std::sync::Arc<crate::inference::draft_tree::RowVisibility>>,
+    /// [`TreeScope::in_window`].
+    in_window: Option<std::sync::Arc<crate::inference::draft_tree::RowsInWindow>>,
     /// The positions as an index, on each device a forward has asked for.
     index_on: Vec<(candle_core::DeviceLocation, Tensor)>,
     /// A table's rows at those positions: (cos's id, sin's id, cos rows, sin rows).
     gathered: Vec<(candle_core::TensorId, candle_core::TensorId, Tensor, Tensor)>,
-    /// The visibility's words as `[rows, VISIBILITY_WORDS]` u32, on each
-    /// device a forward has asked for.
-    visibility_on: Vec<(candle_core::DeviceLocation, Tensor)>,
+    /// The visibility's words as `[rows, words_a_row]` u32, on each device a
+    /// forward has asked for: the plain layers', and the windowed ones' (`true`).
+    visibility_on: Vec<(candle_core::DeviceLocation, bool, Tensor)>,
     /// [`TreeScope::flow_walk`].
     flow_walk: Option<u32>,
 }
@@ -5655,9 +5663,20 @@ impl TreeRows {
             flow_walk: scope.flow_walk,
             positions: scope.positions,
             visibility: scope.visibility,
+            in_window: scope.in_window,
             index_on: Vec::new(),
             gathered: Vec::new(),
             visibility_on: Vec::new(),
+        }
+    }
+
+    /// Which keys each row reads: the plain layers', or those of the layers
+    /// whose sliding window keeps keys out.
+    fn seen(&self, windowed: bool) -> Option<&crate::inference::draft_tree::RowVisibility> {
+        if windowed {
+            self.in_window.as_ref().map(|w| &w.seen)
+        } else {
+            self.visibility.as_deref()
         }
     }
 }
@@ -5680,6 +5699,10 @@ pub(crate) struct WalkAt {
 pub(crate) struct TreeScope {
     pub(crate) positions: Vec<u32>,
     pub(crate) visibility: Option<std::sync::Arc<crate::inference::draft_tree::RowVisibility>>,
+    /// What the layers with a sliding window read instead, where it keeps any
+    /// key out (`DraftTree::rows_in_window`, #753); `None` where every row
+    /// still reads the whole context, or no layer has a window.
+    pub(crate) in_window: Option<std::sync::Arc<crate::inference::draft_tree::RowsInWindow>>,
     /// On a forward of a tree that FLOWS (`pipeline::dsd_flow`), the tree row
     /// the walk stood on when it was sent: every row before it on its path is
     /// the reply's, and only rows following it may still be. A recurrent layer
@@ -5704,6 +5727,7 @@ impl RowPositions {
         Self::carried(Some(TreeScope {
             positions,
             visibility: None,
+            in_window: None,
             flow_walk: None,
         }))
     }
@@ -5716,25 +5740,24 @@ impl RowPositions {
         positions: Vec<u32>,
         visibility: crate::inference::draft_tree::RowVisibility,
     ) -> Self {
-        Self::carried(Some(TreeScope {
-            positions,
-            visibility: Some(std::sync::Arc::new(visibility)),
-            flow_walk: None,
-        }))
+        Self::for_tree_walked(positions, visibility, None, None)
     }
 
     /// A tree's forward: each row at its position, reading the keys
-    /// `visibility` says (`DraftTree::rows_for`), with the row the walk stood
-    /// on where the tree FLOWS ([`TreeScope::flow_walk`],
-    /// `SplitModel::with_draft_tree`'s `walk`).
+    /// `visibility` says (`DraftTree::rows_for`) — the layers with a sliding
+    /// window the keys `in_window` says, REQUIRED of every caller so that none
+    /// forgets it — with the row the walk stood on where the tree FLOWS
+    /// ([`TreeScope::flow_walk`], `SplitModel::with_draft_tree`'s `walk`).
     pub(crate) fn for_tree_walked(
         positions: Vec<u32>,
         visibility: crate::inference::draft_tree::RowVisibility,
+        in_window: Option<crate::inference::draft_tree::RowsInWindow>,
         walk: Option<u32>,
     ) -> Self {
         Self::carried(Some(TreeScope {
             positions,
             visibility: Some(std::sync::Arc::new(visibility)),
+            in_window: in_window.map(std::sync::Arc::new),
             flow_walk: walk,
         }))
     }
@@ -5760,6 +5783,7 @@ pub(crate) fn tree_scope_now() -> Option<TreeScope> {
         p.borrow().as_ref().map(|t| TreeScope {
             positions: t.positions.clone(),
             visibility: t.visibility.clone(),
+            in_window: t.in_window.clone(),
             flow_walk: t.flow_walk,
         })
     })
@@ -5856,8 +5880,17 @@ pub(crate) fn stage_tree_forward(
     let Some((rows, kv_len)) = shape else {
         return Ok(false);
     };
-    if tree_rope_per_call() || tree_visibility_on(device, rows, kv_len)?.is_none() {
+    if tree_rope_per_call() || tree_visibility_on(device, rows, kv_len, false)?.is_none() {
         return Ok(false);
+    }
+    // What the layers with a sliding window read, where it keeps keys out.
+    let kept = ROW_POSITIONS.with(|p| {
+        p.borrow()
+            .as_ref()
+            .and_then(|t| t.in_window.as_ref().map(|w| w.seen.kv_len))
+    });
+    if let Some(kept) = kept {
+        tree_visibility_on(device, rows, kept, true)?;
     }
     for (cos, sin) in tables {
         tree_rope_rows(rows, cos, sin)?;
@@ -5875,46 +5908,88 @@ fn tree_visibility_in_scope() -> bool {
 /// `kv_len` keys — one its visibility answers, with or without a mask? Read
 /// only by the flash build's routing (`run_attention`).
 #[cfg(feature = "flash-attn")]
-fn tree_rows_in_scope(q_len: usize, kv_len: usize) -> bool {
+fn tree_rows_in_scope(q_len: usize, kv_len: usize, windowed: bool) -> bool {
+    ROW_POSITIONS.with(|p| {
+        p.borrow()
+            .as_ref()
+            .and_then(|t| t.seen(windowed))
+            .is_some_and(|v| v.rows() == q_len && v.kv_len == kv_len)
+    })
+}
+
+/// Rows of a flowing or growing tree that earlier forwards wrote after its
+/// base, when this thread's forward is one of a tree's ([`RowPositions`]); 0
+/// otherwise. A cache that slides keeps them beside its window
+/// ([`LayerKv::keep_behind_a_tree`]).
+fn tree_rows_before() -> usize {
     ROW_POSITIONS.with(|p| {
         p.borrow()
             .as_ref()
             .and_then(|t| t.visibility.as_ref())
-            .is_some_and(|v| v.rows() == q_len && v.kv_len == kv_len)
+            .map_or(0, |v| v.kv_len.saturating_sub(v.base + v.rows()))
+    })
+}
+
+/// Where a windowed layer's keys start for a tree's forward of `rows` rows
+/// reaching `kv_len` positions: outside a tree's scope `None`; inside, the cut
+/// `DraftTree::rows_in_window` made, or `Some(None)` while no row's window
+/// keeps a key out. A forward the scope does not describe is refused: read by
+/// where its rows LIE, a window would be short by the tree's width.
+fn tree_window_start(rows: usize, kv_len: usize) -> CandleResult<Option<Option<usize>>> {
+    ROW_POSITIONS.with(|p| {
+        let p = p.borrow();
+        let Some(tree) = p.as_ref() else {
+            return Ok(None);
+        };
+        let Some(seen) = tree.visibility.as_ref() else {
+            return Ok(None);
+        };
+        if seen.rows() != rows || seen.kv_len != kv_len {
+            candle_core::bail!(
+                "a windowed layer's forward of {rows} rows reaching {kv_len} positions inside a \
+                 tree's of {} rows reaching {}",
+                seen.rows(),
+                seen.kv_len
+            );
+        }
+        Ok(Some(tree.in_window.as_ref().map(|w| w.start)))
     })
 }
 
 /// A tree's visibility on `device` for an attention call of `q_len` query
 /// rows over `kv_len` keys, and the tree's base — uploaded once per forward
 /// and device ([`TreeRows`]); `None` outside a tree, or for a call the tree
-/// does not describe (the caller then reads the mask).
+/// does not describe (the caller then reads the mask). `windowed`: the call is
+/// one of a layer whose sliding window keeps keys out, over the keys its
+/// window left ([`TreeScope::in_window`]).
 fn tree_visibility_on(
     device: &Device,
     q_len: usize,
     kv_len: usize,
+    windowed: bool,
 ) -> CandleResult<Option<(Tensor, usize)>> {
     ROW_POSITIONS.with(|p| {
         let mut p = p.borrow_mut();
         let Some(tree) = p.as_mut() else {
             return Ok(None);
         };
-        let Some(seen) = tree.visibility.as_ref() else {
+        let Some(seen) = tree.seen(windowed) else {
             return Ok(None);
         };
         if seen.rows() != q_len || seen.kv_len != kv_len {
             return Ok(None);
         }
         let at = device.location();
-        if let Some((_, words)) = tree.visibility_on.iter().find(|(on, _)| *on == at) {
+        if let Some((_, _, words)) = tree
+            .visibility_on
+            .iter()
+            .find(|(on, of, _)| *on == at && *of == windowed)
+        {
             return Ok(Some((words.clone(), seen.base)));
         }
-        let words = Tensor::from_slice(
-            &seen.words,
-            (q_len, crate::inference::draft_tree::VISIBILITY_WORDS),
-            device,
-        )?;
+        let words = Tensor::from_slice(&seen.words, (q_len, seen.words_a_row), device)?;
         let base = seen.base;
-        tree.visibility_on.push((at, words.clone()));
+        tree.visibility_on.push((at, windowed, words.clone()));
         Ok(Some((words, base)))
     })
 }
@@ -6205,6 +6280,7 @@ fn appending_to<T>(
             // written under an earlier placement follows it there.
             cache.conform_to(storage, device)?;
             cache.slide_beyond(sliding_window);
+            cache.keep_behind_a_tree(tree_rows_before());
             append(cache)
         }
     }
@@ -6738,6 +6814,9 @@ fn grouping_applies(q_len: usize, k_len: usize, n_head: usize) -> bool {
 /// query axis therefore computes the identical arithmetic on each row, in the
 /// same order, and merely materialises fewer of them at a time. No online
 /// rescaling is involved, unlike a true flash-attention tiling over keys.
+///
+/// For a layer that attends every key before its queries;
+/// [`standard_attention_over`] is told where a sliding window kept some out.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn standard_attention(
     q: &Tensor,
@@ -6750,6 +6829,40 @@ pub(crate) fn standard_attention(
     attn_logit_softcap: Option<f32>,
     key_origin: usize,
     sinks: Option<&AttentionSinks>,
+) -> CandleResult<Tensor> {
+    standard_attention_over(
+        q,
+        k,
+        v,
+        mask,
+        head_dim,
+        n_head,
+        n_kv_head,
+        attn_logit_softcap,
+        key_origin,
+        sinks,
+        false,
+    )
+}
+
+/// [`standard_attention`], told whether `k` and `v` are what a sliding window
+/// left (`windowed`, `LayerWeights::keys_in_window`): a tree's rows then read
+/// the keys their own windows hold ([`TreeScope::in_window`]), which nothing in
+/// the keys' shape says — a window may bind for the deepest row and still start
+/// at the conversation's first position for the first.
+#[allow(clippy::too_many_arguments)]
+fn standard_attention_over(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    mask: Option<&Tensor>,
+    head_dim: usize,
+    n_head: usize,
+    n_kv_head: usize,
+    attn_logit_softcap: Option<f32>,
+    key_origin: usize,
+    sinks: Option<&AttentionSinks>,
+    windowed: bool,
 ) -> CandleResult<Tensor> {
     // A layer's sinks (gpt-oss) reach the processor's kernels, the matmul
     // path and the card's decode kernel; the card's tree kernel reads none and
@@ -6817,8 +6930,8 @@ pub(crate) fn standard_attention(
     // and widened a half cache whole on every call. `SWARMLLM_TREE_ATTN=standard`
     // keeps it for an A/B.
     if q.device().is_cuda() {
-        if let Some((seen, base)) =
-            tree_visibility_on(q.device(), q.dim(2)?, k.dim(2)?)?.filter(|_| sinks.is_none())
+        if let Some((seen, base)) = tree_visibility_on(q.device(), q.dim(2)?, k.dim(2)?, windowed)?
+            .filter(|_| sinks.is_none())
         {
             if let Some(out) = crate::inference::decode_attn::gqa_tree_attention_cuda(
                 q,
@@ -7631,7 +7744,6 @@ pub(crate) fn run_attention_windowed(
     sinks: Option<&AttentionSinks>,
 ) -> CandleResult<Tensor> {
     let _ = &flash_kv; // consumed only by the CUDA flash arm below
-    let _ = &window_left; // likewise
     let force_standard = crate::inference::attn_kernel::is_force_standard_attn();
     match q.device() {
         Device::Cpu => {
@@ -7708,7 +7820,7 @@ pub(crate) fn run_attention_windowed(
                 || force_standard
                 || sinks.is_some()
             {
-                return standard_attention(
+                return standard_attention_over(
                     q,
                     k,
                     v,
@@ -7719,6 +7831,7 @@ pub(crate) fn run_attention_windowed(
                     attn_logit_softcap,
                     key_origin,
                     sinks,
+                    window_left.is_some(),
                 );
             }
 
@@ -7815,13 +7928,16 @@ pub(crate) fn run_attention_windowed(
                 // reaching here without one means those two disagree.
                 // A tree's rows carry their own visibility, which the card's
                 // tree attention reads in place of a mask.
-                if q_len > 1 && mask.is_none() && !tree_rows_in_scope(q_len, k_len) {
+                if q_len > 1
+                    && mask.is_none()
+                    && !tree_rows_in_scope(q_len, k_len, window_left.is_some())
+                {
                     candle_core::bail!(
                         "standard attention over {q_len} positions without a causal mask — \
                          the executor expected flash to take this call"
                     );
                 }
-                return standard_attention(
+                return standard_attention_over(
                     q,
                     k,
                     v,
@@ -7832,6 +7948,7 @@ pub(crate) fn run_attention_windowed(
                     attn_logit_softcap,
                     key_origin,
                     sinks,
+                    window_left.is_some(),
                 );
             }
 
@@ -7959,7 +8076,7 @@ pub(crate) fn run_attention_windowed(
         }
         _ => {
             // Fallback: standard matmul attention with optional soft-capping
-            standard_attention(
+            standard_attention_over(
                 q,
                 k,
                 v,
@@ -7970,6 +8087,7 @@ pub(crate) fn run_attention_windowed(
                 attn_logit_softcap,
                 key_origin,
                 sinks,
+                window_left.is_some(),
             )
         }
     }
@@ -12588,6 +12706,7 @@ mod tree_rope_rows_tests {
             let _job = RowPositions::carried(Some(TreeScope {
                 positions: vec![1, 2, 3],
                 visibility: None,
+                in_window: None,
                 flow_walk: None,
             }));
             let (cj, _) = tree_rope_rows(3, &cos, &sin).unwrap().unwrap();

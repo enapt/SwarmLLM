@@ -7,6 +7,8 @@ paths:
   - "src/inference/split/shared_kv_head.rs"
   - "src/inference/pipeline/far_source.rs"
   - "src/inference/split/spelled.rs"
+  - "src/inference/pipeline/engine_drafter.rs"
+  - "src/inference/pipeline/dsd_tree.rs"
 ---
 
 # Guessers that read the model's last layers
@@ -38,7 +40,9 @@ what a captured step copies out all ask it, so a model whole on a card pays noth
 ## Copies and a guesser's tree go in ONE check
 
 **`GrownTree::joined`**: a path both guess is one row, rated by the surer; `TreeRounds::check` keeps the rows worth their cost. Never one source
-instead of the other where the layers read a tree.
+instead of the other where the layers read a tree. **Never more rows than the family reads in one check**
+(`ModelArch::most_tree_rows`: 32 where a layer is recurrent, or the reply ends there): cut in `check`, and the far end guesses only for an asker that keeps
+to it (`far_guesses::made_for`).
 
 → `docs/invariants/inference.md` § "Every reply teaches its own guesser"
 
@@ -51,3 +55,15 @@ into the next call. **`split::spelled::SpelledWords`** is the one match; a raw b
 (`engine_drafter::own_words_first`); from outside only the lines measured (`GUESS_FOR_ANY_FAMILY`). A/B `SWARMLLM_SPELLED_DRAFTER=0`.
 
 → `docs/invariants/inference.md` § "A small model guesses for one of another vocabulary"
+
+## The small model that guesses loads while the owner types (#755)
+
+**`engine_drafter::load_the_helper_ahead`** for a split led from here, `DaemonMsg::LoadRange.sibling_drafter` for a model run whole here: the reply's own choice, loaded as the reply would load it — a guest, evicting nothing. A/B `SWARMLLM_HELPER_PRELOAD=0`.
+
+→ `docs/invariants/memory.md` § "A split's peers are asked about room before the pass too" (**The small model that guesses is loaded with it**)
+
+## A computer without a card takes the helper that reads least, and grows a few rows at a time (#756)
+
+On a processor the reply waits for every guess: **`largest_that_can_draft`** takes the least `DrafterSize::reads` of those in system memory, the download pass fetches by the same rule (`place_unweighed`, `HeldDrafter::beaten_by`), and the tree flows from there only to peers all on cards (**`dsd_tree::flows_from_a_processor`**), at **`dsd_flow::flow_size`**'s 3 rows × 1 level under 16; a recurrent target's too (#758), 1 row, by **`dsd_flow::flows_from_this_processor`**, its pace against the loop's measured per run. A/B `SWARMLLM_PROCESSOR_GUESSING=0`.
+
+→ `docs/invariants/inference.md` § "A computer without a card guesses with the quickest helper, a few rows at a time"

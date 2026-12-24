@@ -1874,10 +1874,7 @@ impl StreamRun<'_, '_> {
         let reads_trees = || {
             self.state
                 .gguf_meta_for(&self.shape.far.shard_id.model_id)
-                .is_some_and(|m| {
-                    crate::inference::model_arch::ModelArch::from_gguf_arch(&m.architecture)
-                        .reads_draft_trees()
-                })
+                .is_some_and(|m| m.reads_draft_trees())
         };
         spares_switched_on()
             && self.shape.far_walks()

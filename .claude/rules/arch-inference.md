@@ -123,11 +123,11 @@ A forward of up to `cuda_graph::MAX_POSITIONS` positions is captured when no cau
 
 → `docs/invariants/inference.md` § "A speculative check is captured too, and a layout is uploaded once", § "A dense check of 9-16 rows is captured"
 
-## A tree of guesses is read through ONE wrapper, each row at its own depth (#134)
+## A tree of guesses is read through ONE wrapper (#134)
 
-**`SplitModel::with_draft_tree`** is the one way a tree reaches a forward; **`draft_tree::RowVisibility`** is the one statement of what a row sees. A sampled row is never read back whole (`sampling::coupled_draw_reads_only_top_k`); a flowing level is captured only with all outside a kernel made before it. A/B `…_TREE_ATTN=standard`. → `docs/plans/recurrent_flow.md`
+**`SplitModel::with_draft_tree`** is the one way a tree reaches a forward; **`draft_tree::RowVisibility`** says what a row sees; a windowed layer reads **`RowsInWindow`**, by POSITION (#753). No sampled row is read back whole (`sampling::coupled_draw_reads_only_top_k`); a flowing level is captured only with all else made before. A/B `…_TREE_ATTN=standard`. → `docs/plans/recurrent_flow.md`
 
-→ `docs/invariants/scheduling.md` § "A split checks a tree of guesses"; `docs/invariants/inference.md` § "A tree level on a card…" and the two after it, § "A tree level's rows are ranked…"
+→ `docs/invariants/scheduling.md` § "A split checks a tree of guesses"; `docs/invariants/inference.md` § "A tree level on a card…", § "A tree of guesses through a sliding window"
 
 ## Attention kernel choice and the query-length cliff
 

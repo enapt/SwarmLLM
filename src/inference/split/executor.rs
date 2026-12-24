@@ -481,10 +481,12 @@ impl SplitModel {
 
     /// Why this segment's layers cannot read a tree of guesses, if they cannot.
     /// A tree's rows sit at positions that are not consecutive and attend a
-    /// mask that is not causal, which only plain attention over a full cache
-    /// takes: a sliding window keeps keys by position, a layer reading another
-    /// layer's cache must reach exactly the forward's end, and MLA ropes on its
-    /// own path. Qwen 3.5's recurrent layers keep one state, and read a tree
+    /// mask that is not causal: a layer reading another layer's cache must
+    /// reach exactly the forward's end, and MLA ropes on its own path. A layer
+    /// with a sliding window reads each row's own window
+    /// (`DraftTree::rows_in_window`, #753; before v0.3.360 it refused, so such
+    /// a tree is sent only to a peer advertising `features::WINDOWED_TREES`).
+    /// Qwen 3.5's recurrent layers keep one state, and read a tree
     /// row by row from each row's parent's (#437: `qwen35::tree_parents_now`,
     /// up to `SsmState::MOST_ROWS_KEPT` rows, the whole tree in one forward);
     /// the verdict takes the state back into the kept path by the rows the
@@ -494,9 +496,6 @@ impl SplitModel {
         for layer in &self.layers {
             match layer {
                 LayerVariant::Dense(lw) => {
-                    if lw.sliding_window.is_some() {
-                        return Some("its layers attend a sliding window");
-                    }
                     if lw.kv_source.is_some() {
                         return Some("its layers share another layer's cache");
                     }
@@ -1877,9 +1876,13 @@ impl SplitModel {
                 let (rows, seen) = tree
                     .rows_for(index_pos, positions)
                     .map_err(|e| SwarmError::Inference(format!("a tree of guesses: {e}")))?;
+                let in_window = self
+                    .sliding_window()
+                    .and_then(|w| tree.rows_in_window(index_pos, positions, w));
                 let scope = crate::inference::layers::RowPositions::for_tree_walked(
                     rows,
                     seen,
+                    in_window,
                     self.flow_walk,
                 );
                 let tables: Vec<(&Tensor, &Tensor)> = self
@@ -2633,7 +2636,12 @@ impl SplitModel {
         let tree_rows = match self.draft_tree.as_ref() {
             None => None,
             Some(tree) => match tree.rows_for(kv_offset, seq_len) {
-                Ok(rows) => Some(rows),
+                Ok((positions, seen)) => {
+                    let in_window = self
+                        .sliding_window()
+                        .and_then(|w| tree.rows_in_window(kv_offset, seq_len, w));
+                    Some((positions, seen, in_window))
+                }
                 Err(e) => {
                     untouched(layer_kv_caches, layer_ssm_states);
                     return Err(SwarmError::Inference(format!("a tree of guesses: {e}")));
@@ -2646,7 +2654,7 @@ impl SplitModel {
         // (`decode_step_with_graph`), the same rows as these.
         if tree_staged {
             let staged = crate::inference::layers::tree_scope_now().map(|s| s.positions);
-            if staged.as_ref() != tree_rows.as_ref().map(|(positions, _)| positions) {
+            if staged.as_ref() != tree_rows.as_ref().map(|(positions, ..)| positions) {
                 untouched(layer_kv_caches, layer_ssm_states);
                 return Err(SwarmError::Internal(
                     "a captured tree's staged rows are not the forward's".into(),
@@ -2661,13 +2669,16 @@ impl SplitModel {
             // (`tree_steps_may_be_captured`); a call it declined fails loudly
             // (`layers::standard_attention`), never runs unmasked.
             Ok(ForwardMasks::default())
-        } else if let Some((_, seen)) = &tree_rows {
-            Tensor::from_slice(&seen.mask(), (seq_len, kv_offset + seq_len), &self.device).map(
-                |causal| ForwardMasks {
+        } else if let Some((_, seen, in_window)) = &tree_rows {
+            let made = |seen: &crate::inference::draft_tree::RowVisibility| {
+                Tensor::from_slice(&seen.mask(), (seen.rows(), seen.kv_len), &self.device)
+            };
+            made(seen).and_then(|causal| {
+                Ok(ForwardMasks {
                     causal: Some(causal),
-                    windowed: None,
-                },
-            )
+                    windowed: in_window.as_ref().map(|w| made(&w.seen)).transpose()?,
+                })
+            })
         } else if self.mask_is_read() || !spans_here.is_empty() {
             self.attention_masks(seq_len, kv_offset, &spans_here)
         } else {
@@ -2681,9 +2692,17 @@ impl SplitModel {
             }
         };
         // Set here, on the thread that runs the layers, like the guard above.
-        let _row_positions = tree_rows.filter(|_| !tree_staged).map(|(positions, seen)| {
-            crate::inference::layers::RowPositions::for_tree_walked(positions, seen, self.flow_walk)
-        });
+        let _row_positions =
+            tree_rows
+                .filter(|_| !tree_staged)
+                .map(|(positions, seen, in_window)| {
+                    crate::inference::layers::RowPositions::for_tree_walked(
+                        positions,
+                        seen,
+                        in_window,
+                        self.flow_walk,
+                    )
+                });
 
         let max_seq_len = self.max_seq_len;
         let mut captured: HashMap<usize, Tensor> = HashMap::new();

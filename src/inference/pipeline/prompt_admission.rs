@@ -112,6 +112,9 @@ impl RouteWarmed {
 /// loads nothing, and the answer, awaited by nobody, is dropped on arrival.
 /// Nothing new crosses the wire, and a peer's own limits hold (`AskBudget`,
 /// its work hold, two ranges at most).
+/// The small model this node will guess with loads after its own segments
+/// (`engine_drafter::load_the_helper_ahead`), into room that stands free; one
+/// for a model run whole here, with it (`engine_drafter::sibling_to_load_ahead`).
 ///
 /// What a wrong guess costs: one load on a peer that the next question does
 /// not use, given back after its five idle minutes — the same a question
@@ -151,8 +154,8 @@ pub(crate) fn warm_the_route_ahead(
             None,
             crate::types::KeepAsked::Unasked,
         );
-    let segments = match plan {
-        Ok(plan) => plan.segments,
+    let (segments, may_guess) = match plan {
+        Ok(plan) => (plan.segments, plan.supports_speculative),
         Err(e) => {
             tracing::debug!(model_id = %model_id, reason = %e, "No route to warm while the owner types");
             return RouteWarmed::default();
@@ -163,17 +166,31 @@ pub(crate) fn warm_the_route_ahead(
         .filter(|s| s.node_id == local)
         .map(|s| s.layer_range)
         .collect();
-    if !here.is_empty() {
+    let whole_here = run_whole_here(&segments, &local);
+    // A split's guesses are made by a model of this node's own
+    // (`dsd::eligible`), a whole model's by one in its own worker.
+    let guesses = may_guess && segments.len() >= 2;
+    if !here.is_empty() || guesses {
         let shared = shared_state.clone();
         let model_id = model_id.clone();
         let ranges = here.clone();
+        let plan = guesses.then(|| segments.clone());
         tokio::spawn(async move {
-            // As a request's own load would (#672).
-            shared.side_files_for_a_load(&model_id).await;
-            shared
-                .model_process_pool
-                .load_ahead_for_the_owner(&model_id, &ranges)
-                .await;
+            if !ranges.is_empty() {
+                // As a request's own load would (#672).
+                shared.side_files_for_a_load(&model_id).await;
+                let pool = &shared.model_process_pool;
+                if let Some(whole) = whole_here {
+                    let sibling = super::sibling_to_load_ahead(&shared, &model_id);
+                    pool.load_whole_ahead_for_the_owner(&model_id, whole, sibling)
+                        .await;
+                } else {
+                    pool.load_ahead_for_the_owner(&model_id, &ranges).await;
+                }
+            }
+            if let Some(plan) = plan {
+                super::engine_drafter::load_the_helper_ahead(&shared, &model_id, &plan).await;
+            }
         });
     }
     let peers_asked = ask_peers_to_warm(
@@ -192,6 +209,17 @@ pub(crate) fn warm_the_route_ahead(
     RouteWarmed {
         peers_asked,
         ranges_here: here.len(),
+    }
+}
+
+/// The layers of a plan that runs the model whole on this computer: what a
+/// computer without a card and with peers around is planned
+/// (`SharedState::local_fast_path_for` stands aside there), so its load is a
+/// warmed route's and not the fast path's.
+fn run_whole_here(segments: &[PipelineSegment], local: &NodeId) -> Option<(u32, u32)> {
+    match segments {
+        [only] if only.node_id == *local => Some(only.layer_range),
+        _ => None,
     }
 }
 
@@ -689,6 +717,21 @@ mod tests {
         warm_the_route_ahead(&state, &network_tx, &model);
         tokio::task::yield_now().await;
         assert!(!asked(&state), "asked again within the minute");
+    }
+
+    /// A plan of one computer, this one, loads as a whole model does, with the
+    /// small model its worker guesses with (#755): a peer's, or a split with a
+    /// part here, does not.
+    #[test]
+    fn only_a_plan_of_this_computer_alone_runs_whole_here() {
+        let me = NodeId([1; 32]);
+        assert_eq!(run_whole_here(&[segment(1, (0, 32))], &me), Some((0, 32)));
+        assert_eq!(run_whole_here(&[segment(2, (0, 32))], &me), None);
+        assert_eq!(
+            run_whole_here(&[segment(1, (0, 4)), segment(2, (4, 32))], &me),
+            None
+        );
+        assert_eq!(run_whole_here(&[], &me), None);
     }
 
     /// A refusal is noted for the re-plan while its request is live, and not

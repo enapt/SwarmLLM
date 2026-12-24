@@ -7503,7 +7503,8 @@ signal (the first segment's real rows of a 73-82-token English prompt, the 12B's
 | qwen35moe | 35B-A3B (1, 3) | 0.012 | 0.038 |
 
 The 35B's parts past its fourth were not read; its norm weights were, all 41: the largest is 1.3-2.9 times the median.
-Gemma 3 and Llama 4 have not been measured and keep Q8_0.
+Llama 4 has not been measured and keeps Q8_0; Gemma 3 has been since, and with Gemma 4 crosses as 8-bit floats (§ "Gemma's
+rows cross as 8-bit floats", #757).
 
 **Adding a family**: `SWARM_AW_ROWS=1` on `examples/activation_width_probe.rs` prints the quiet channels and
 the rows' error, `SWARM_AW_ROWS_ONLY=1` needs only the parts before the cut, and the KL needs the whole model. Take cuts
@@ -7520,6 +7521,67 @@ release, and the one after it cuts these two off (`cut_off_for`). Tests: `a_prom
 **Prior art**: SmoothQuant (2211.10438) and AWQ (2306.00978) both move per-channel scale between an activation and the
 weight reading it because the two must be judged together; QuaRot (2404.00456) rotates activations AND folds the
 rotation into the weights and norms that read them — we rotate for the wire alone, so the norm sees the raw channels.
+
+## Gemma's rows cross as 8-bit floats (2026-12-25, #757)
+
+**The rule**: a worker writes a Gemma 3's or 4's hidden-state rows (`ModelArch::rows_cross_as_floats`) as dtype tag 3,
+`quant::float8`: Q8_0's blocks (an f16 scale, 32 bytes), each byte a sign, 4 bits of exponent and 3 of mantissa.
+`tensor_util::rows_to_bytes` is the one writer, for every step and both of the worker's result paths; other families'
+rows are Q8_0 as before. The DAEMON knows who comes next, the worker does not: `pipeline_stream::rows_in_an_encoding_it_reads`
+puts the rows back into Q8_0 for a peer without `features::FLOAT8_ROWS` at the forward gate; a served result passes no gate
+and asks `answer_in_an_encoding_it_reads` (`dispatch::layer_forward`). The bit is `WINDOWED_TREES`' (63): the word is full (#754)
+and v0.3.360 is the first release with either. A/B `SWARMLLM_FLOAT8_ROWS=0`.
+
+**What it replaced.** Q8_0 rounds 32 values to steps of a 127th of the block's largest. § above measured what that does to
+Gemma 4 — an error of 0.22-0.26 of the signal behind the next layer's norm, against 0.01-0.03 for every other family —
+and kept Q8_0, on a 25-token prompt whose top words all held. A 115-token prompt and 48 words of reply, with each step's
+row crossing too, say otherwise. KL to exact rows, and how often the exact reply's word stayed first:
+
+| where | cut | Q8_0 | 8-bit floats | 3 exponent bits, 4 mantissa | bf16 (twice the bytes) |
+|---|---|---|---|---|---|
+| Gemma 4 12B Q3_K_S, processor | 9 of 48 | **0.336**, 38 of 49 | 0.054, 43 | 0.286, 41 | 0.054, 48 |
+| | 28 | 0.106, 46 | 0.048, 46 | 0.029, 48 | 0.023, 47 |
+| Gemma 3 4B Q4_K_M, card | 3 of 34 | 0.0103, 126 of 129 | 0.0039, 126 | 0.0036, 129 | 0.0022, 129 |
+| | 17 | 0.0080, 128 | 0.0018, 127 | 0.0016, 128 | 0.0009, 128 |
+| | 27 | 0.0018, 127 | 0.0003, 128 | 0.0006, 128 | 0.0002, 129 |
+| Llama 3.2 3B, card | 9 of 28 | 0.0006, 129 | 0.0006, 128 | 0.0005, 129 | 0.0004, 129 |
+| Qwen2.5 3B, card | 11 of 36 | 0.0020, 129 | 0.0022, 127 | 0.0019, 129 | 0.0021, 127 |
+| Gemma 2 2B, card | 8 of 26 | 0.0011, 129 | 0.0012, 128 | 0.0011, 128 | 0.0009, 128 |
+
+Four bits of exponent and not three: Gemma 4's early layers need the range. The other families read the two alike, so
+they keep Q8_0, which every released computer reads.
+
+**In whole replies** (8 prompts, 160 greedy words each, both halves on one card, every word ranked by llama.cpp's own
+logits; `learn/rows757.sh`, `acc_g3.sh`): Gemma 3 4B is first 98.0% of the time on one computer, 97.8% split with Q8_0 rows
+and 97.1-97.8% with floats, so on the 4B this judge sees no difference. The 12B, where the
+probe's gap is widest, does not fit two nodes on this card: its whole replies wait for the real link. The rows are not the only thing rounded: every
+quantized product on a card (and llama.cpp's own, on both) reads its rows as 8-bit blocks of 32, and Gemma feels that about
+as much as the wire. The same words read as checks of 2-32 rows, by whichever kernel, differ from single steps by a mean
+KL of 0.004-0.006 on Gemma 3 4B, whatever the number of rows, and by 0.0007 on Llama 3.2 3B (`SWARM_AW_CHECK=2,4,8,16,32`), whose
+replies are first 99.5% of the time on one computer and split alike. So a check is not at fault; the products are #759.
+
+**Read the probe on the card** (`SWARM_AW_CARD=1`): a processor's matmuls round each row to 8 bits themselves, and Gemma 3
+showed the same 0.007-0.013 there for every format, bf16 included, at cut 3. `SWARM_AW_ARMS` names the arms.
+
+**A change must keep**: Q8_0's length for every count (the planner's price and every reader's `payload_len`); a block with
+a value that is not finite says so in its scale, and the reader refuses it; a family is on this list or on
+`rotated::MEASURED_ON`, never both. What a stand-in for a far run learns from these rows (`split::RunStandIn`) is ~2.5%
+off per value (Q8_0: 0.2% of its block's largest): only its guesses can suffer, unmeasured. Tests:
+`a_quiet_value_beside_a_loud_one_keeps_its_own_digits`, `rows_sent_as_floats_are_read_cut_and_joined`,
+`a_prompt_pass_s_rows_cross_narrowed_only_to_a_peer_that_reads_them`.
+
+**Security review (2026-12-25, before it was merged).** No panic, unbounded allocation, reader disagreement or accepted
+non-finite value. Two findings, both fixed: (1) the gate asked every forward, so a persistent stream's frame or a
+prompt's text that begins as a tag-3 header does (`00 00 00 00 03 00 00 00` read as no dimensions, one value) was
+replaced by one block for an older peer — now only whole hidden rows are re-encoded (`rows_as_read_by` returns early for a
+first segment's input and a frame), and a row header has 2-8 dimensions (`tensor_util::dtype_of`); (2) a long prompt's rows
+were re-encoded on the handler's thread, and on the network loop for a chain's onward hop over the relay — both now on a
+blocking thread first (`rows_as_read_by_off_thread`), the gate then finding nothing left to do.
+
+**Prior art**: "FP8 Formats for Deep Learning" (arXiv 2209.05433) picks E4M3 for activations and weights; Shen et al.
+(2309.14592) find it covers more language models than INT8, whose step the largest value sets; ZeroQuant-FP (2307.09782)
+finds FP8 activations ahead of INT8. Each scales a tensor or a channel; ours keeps Q8_0's block, so no length moves. Gemma 3's
+range is known from float16, which it overflows (Unsloth's notes on it).
 
 ## A check's rows cross rotated where nothing learns from them (2026-12-20, #652)
 

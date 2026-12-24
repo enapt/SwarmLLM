@@ -84,10 +84,17 @@ pub enum DaemonMsg {
     /// to finish loading and send its first forward. A worker loads only on a
     /// forward otherwise. No reply: the range's first forward queues behind
     /// the load and finds it done, or meets the load's error itself.
+    ///
+    /// `sibling_drafter`: the small model a reply of a WHOLE model would load
+    /// beside it before reading its prompt
+    /// ([`IpcGenerate::sibling_drafter`]), loaded now as well where the owner
+    /// is typing that reply's question.
     LoadRange {
         model_id: ModelId,
         layer_start: usize,
         layer_end: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sibling_drafter: Option<SiblingDrafterAsk>,
     },
     /// Item 8 Phase 2b: daemon's reply to a `WorkerMsg::PrefixFetchProbe`.
     /// When `present == true`, the BLAKE3-verified `KvSnapshot` bytes are

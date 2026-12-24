@@ -654,6 +654,22 @@ pub mod features {
     /// as before.
     pub const SPLIT_OPENING_SAVE: u64 = 1 << 62;
 
+    /// Reads a tree of guesses ([`DRAFT_TREES`]) through layers that attend a
+    /// SLIDING WINDOW (Gemma 2-4, gpt-oss; FUTURE_WORK #753): each row its own
+    /// window, by its position and not by where it lies in the cache. A build
+    /// before it refuses such a tree, so a coordinator sends one only to a peer
+    /// advertising this, and checks chains with any other.
+    ///
+    /// ⚠ The LAST bit of this word: the next feature needs a second one
+    /// (FUTURE_WORK #754).
+    pub const WINDOWED_TREES: u64 = 1 << 63;
+
+    /// Reads hidden-state rows sent as 8-bit FLOATS (`quant::float8`,
+    /// FUTURE_WORK #757), a Gemma's: an older peer is sent Q8_0. It shares
+    /// [`WINDOWED_TREES`]' bit: this word is full (#754) and v0.3.360 is the
+    /// first release to read either, so no build says one and not the other.
+    pub const FLOAT8_ROWS: u64 = WINDOWED_TREES;
+
     /// The full feature set THIS build implements. Advertised by every node,
     /// with [`KV_HALF_ON_CARD`], [`KV_WINDOW_SLIDES`], [`REQUESTER_GUESSES`],
     /// [`SERVES_SLICES`], [`PROCESSOR_RUN_FIRST`], [`CARD_RANGES`],
@@ -710,7 +726,8 @@ pub mod features {
         | SERVES_MODEL_HEADER
         | KEEPS_REPLY
         | ROTATED_ROWS
-        | SPLIT_OPENING_SAVE;
+        | SPLIT_OPENING_SAVE
+        | WINDOWED_TREES;
 
     /// Does `advertised` include every bit in `needed`?
     pub fn supports(advertised: u64, needed: u64) -> bool {
@@ -720,7 +737,7 @@ pub mod features {
     /// Every bit by its name, lowest first — what the diagnostics report and
     /// the peers list print, so a peer that lacks one is read without this
     /// file. A new bit is named here too (`every_feature_bit_is_named`).
-    pub const NAMED: [(u64, &str); 63] = [
+    pub const NAMED: [(u64, &str); 64] = [
         (RELAY, "RELAY"),
         (TENSOR_RELAY, "TENSOR_RELAY"),
         (PIPELINE_CHAIN, "PIPELINE_CHAIN"),
@@ -784,6 +801,7 @@ pub mod features {
         (FRESH_SLICE, "FRESH_SLICE"),
         (ROTATED_ROWS, "ROTATED_ROWS"),
         (SPLIT_OPENING_SAVE, "SPLIT_OPENING_SAVE"),
+        (WINDOWED_TREES, "WINDOWED_TREES"),
     ];
 
     /// The names of the bits set in `bits`, lowest first.

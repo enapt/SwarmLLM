@@ -946,6 +946,7 @@ impl PipelineExecutor {
                 "DIAG: the block drafter's guesses go as a tree only for a reply read as prose (#437)"
             );
         }
+        let most_tree_rows = super::most_tree_rows(&self.shared_state, &self.request.model_id);
         let mut trees = block
             .as_ref()
             .filter(|b| b.block.is_some() && trees_for_this_reply)
@@ -957,13 +958,13 @@ impl PipelineExecutor {
             .filter(|&needs| {
                 super::tree_check_possible(&self.shared_state, &self.assignment.segments, needs)
             })
-            .map(|_| super::dsd_tree::TreeRounds::new());
+            .map(|_| super::dsd_tree::TreeRounds::new(most_tree_rows));
         // The far end's guesses go as a tree wherever the layers read one.
         if far
             .as_ref()
             .is_some_and(super::far_source::FarSource::in_trees)
         {
-            trees.get_or_insert_with(super::dsd_tree::TreeRounds::new);
+            trees.get_or_insert_with(|| super::dsd_tree::TreeRounds::new(most_tree_rows));
         }
         let trees_planned = trees.is_some();
         // Copied runs weighed against the guessers beside the first segment,
@@ -1129,11 +1130,18 @@ impl PipelineExecutor {
                         (super::block_draft::By::Block, 0)
                     };
                     // As many guesses as one check carries beside the rows it
-                    // reads again and its own last token.
-                    let tree_nodes = trees.as_ref().map_or(0, |t| {
-                        super::block_draft::BLOCK_TREE_MOST_ROWS.saturating_sub(t.reread.len() + 1)
-                            as u32
-                    });
+                    // reads again and its own last token. `trees` may stand for
+                    // the far end's guesses alone: a reply read as code keeps
+                    // the block's chain (#437).
+                    let tree_nodes =
+                        trees
+                            .as_ref()
+                            .filter(|_| trees_for_this_reply)
+                            .map_or(0, |t| {
+                                super::block_draft::BLOCK_TREE_MOST_ROWS
+                                    .saturating_sub(t.reread.len() + 1)
+                                    as u32
+                            });
                     match b
                         .round(
                             self,

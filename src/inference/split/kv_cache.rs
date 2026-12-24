@@ -69,6 +69,9 @@ pub(crate) struct SeqCache {
     /// growing — a windowed layer's ([`positions_kept_for_window`]). `None`
     /// keeps every position.
     keep: Option<usize>,
+    /// Rows of a tree of guesses already written after the confirmed context,
+    /// kept beside `keep` ([`LayerKv::keep_behind_a_tree`]).
+    beside: usize,
 }
 
 impl SeqCache {
@@ -85,6 +88,7 @@ impl SeqCache {
             store_dtype: None,
             start: 0,
             keep: None,
+            beside: 0,
         }
     }
 
@@ -110,6 +114,12 @@ impl SeqCache {
     /// position (`None`).
     pub(crate) fn slide_beyond(&mut self, keep: Option<usize>) {
         self.keep = keep;
+    }
+
+    /// The newest positions a full buffer keeps now ([`Self::keep`] and what
+    /// stands beside it).
+    fn keeps_now(&self) -> Option<usize> {
+        self.keep.map(|keep| keep + self.beside)
     }
 
     /// Start an EMPTY cache at `position`: its first append is that position.
@@ -183,6 +193,7 @@ impl SeqCache {
             store_dtype: self.store_dtype,
             start: self.start,
             keep: self.keep,
+            beside: self.beside,
         })
     }
 
@@ -280,6 +291,7 @@ impl SeqCache {
                 Tensor::zeros(shape, dtype, device)
             })?);
         }
+        let keep = self.keeps_now();
         let ad = self
             .all_data
             .as_mut()
@@ -289,7 +301,7 @@ impl SeqCache {
         // reading and writing the same buffer would hold its storage twice.
         // Amortised, a position is copied `keep / grow_by` times — ~2 for a
         // 1,024 window — against the window's worth of keys every query reads.
-        if let Some(keep) = self.keep {
+        if let Some(keep) = keep {
             let held = self.current_seq_len - self.start;
             if held + seq_len > self.max_seq_len && held > keep {
                 let newest = ad.narrow(self.dim, held - keep, keep)?.force_contiguous()?;
@@ -331,7 +343,7 @@ impl SeqCache {
     /// when the `seq_len` arrive — a mirror is caught up to its f32 cache
     /// first ([`LayerKv::append`]), whatever it held before.
     fn positions_added_holding(&self, held: usize, seq_len: usize) -> usize {
-        let needed = match self.keep {
+        let needed = match self.keeps_now() {
             Some(keep) if held + seq_len > self.max_seq_len && held > keep => keep + seq_len,
             _ => held + seq_len,
         };
@@ -665,6 +677,11 @@ impl KvPair {
         self.v.slide_beyond(keep);
     }
 
+    fn keep_beside(&mut self, rows: usize) {
+        self.k.beside = rows;
+        self.v.beside = rows;
+    }
+
     /// See [`SeqCache::begin_at`].
     fn begin_at(&mut self, position: usize) {
         self.k.begin_at(position);
@@ -820,6 +837,19 @@ impl LayerKv {
             self.main.cap_first_allocation(born);
             self.initial = self.initial.min(born);
         }
+    }
+
+    /// For a forward of a tree of guesses, `rows` of which earlier forwards
+    /// wrote after the confirmed context (0 for any other forward, #753): a
+    /// sliding cache keeps its window and its room to rewind behind the
+    /// CONTEXT's end, and those rows beside them. A tree's rows stand on
+    /// positions they share, so counted among the newest positions kept they
+    /// would push out context the next row still reads — and the cut back to
+    /// the context, which every verdict on the tree makes. A tree is at most
+    /// `draft_tree::MAX_TREE_ROWS` rows, one growth quantum, so the buffer
+    /// stays within [`most_positions_a_window_holds`].
+    pub(crate) fn keep_behind_a_tree(&mut self, rows: usize) {
+        self.main.keep_beside(rows);
     }
 
     /// Positions of the conversation this layer has read: where its rows end.

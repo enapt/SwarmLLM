@@ -339,21 +339,55 @@ impl ModelArch {
     }
 
     /// Whether a split of this family is sent trees of guesses (#134): plain
-    /// attention over a full cache on every layer. An allowlist, so a new
-    /// family checks chains until someone has run a tree on it. Gemma 2-4 keep
-    /// sliding windows, DeepSeek-2 attends with MLA, Qwen 3.5 keeps a recurrent
-    /// state, Llama 4 skips RoPE on some layers and Starcoder2 declares a
-    /// window. Each worker asks its own layers too
-    /// (`SplitModel::draft_tree_refusal`), which is the answer that holds.
+    /// attention on every layer, over a full cache or a sliding window
+    /// ([`Self::attends_a_sliding_window`], #753). An allowlist, so a new
+    /// family checks chains until someone has run a tree on it. DeepSeek-2
+    /// attends with MLA, Qwen 3.5 keeps a recurrent state, Llama 4 skips RoPE
+    /// on some layers and Starcoder2 declares a window this engine does not
+    /// read. Each worker asks its own layers too
+    /// (`SplitModel::draft_tree_refusal`), which is the answer that holds; a
+    /// model whose last layers share a cache (Gemma 4 E2B/E4B) reads none
+    /// (`GgufTensorMeta::reads_draft_trees`).
     pub fn reads_draft_trees(&self) -> bool {
+        self.attends_a_sliding_window()
+            || matches!(
+                self,
+                ModelArch::Llama
+                    | ModelArch::Qwen2
+                    | ModelArch::Phi3
+                    | ModelArch::Mistral
+                    | ModelArch::Glm4
+            )
+    }
+
+    /// Whether some of this family's layers attend a sliding window
+    /// (`split::SlidingWindow::read`'s families). A tree of guesses then asks a
+    /// peer for more ([`Self::windowed_tree_features`]).
+    pub fn attends_a_sliding_window(&self) -> bool {
         matches!(
             self,
-            ModelArch::Llama
-                | ModelArch::Qwen2
-                | ModelArch::Phi3
-                | ModelArch::Mistral
-                | ModelArch::Glm4
+            ModelArch::Gemma2 | ModelArch::Gemma3 | ModelArch::Gemma4 | ModelArch::GptOss
         )
+    }
+
+    /// What a PEER must advertise beside `features::DRAFT_TREES` before it is
+    /// sent any tree of guesses for this family: `WINDOWED_TREES` where layers
+    /// attend a sliding window (a build before it refuses the tree), nothing
+    /// for the others.
+    pub fn windowed_tree_features(&self) -> u64 {
+        if self.attends_a_sliding_window() {
+            swarmllm_types::node::features::WINDOWED_TREES
+        } else {
+            0
+        }
+    }
+
+    /// Do this family's hidden-state rows leave a worker as 8-bit FLOATS
+    /// (`quant::float8`, FUTURE_WORK #757) and not as Q8_0? The families whose
+    /// quiet channels Q8_0 erases, measured with
+    /// `examples/activation_width_probe.rs`; never one `quant::rotated` narrows.
+    pub fn rows_cross_as_floats(&self) -> bool {
+        matches!(self, ModelArch::Gemma3 | ModelArch::Gemma4)
     }
 
     /// What every PEER segment of a split must advertise to be sent a BLOCK
@@ -371,7 +405,23 @@ impl ModelArch {
     pub fn block_tree_features(&self) -> Option<u64> {
         use swarmllm_types::node::features;
         (self.reads_draft_trees() || matches!(self, ModelArch::Qwen35 | ModelArch::Qwen35Moe))
-            .then_some(features::DRAFT_TREES | features::BLOCK_TREES)
+            .then_some(
+                features::DRAFT_TREES | features::BLOCK_TREES | self.windowed_tree_features(),
+            )
+    }
+
+    /// The rows a tree of guesses may have in one forward of this family, the
+    /// words read again and the check's own last word among them. A recurrent
+    /// layer takes back no more than it keeps (`SsmState::MOST_ROWS_KEPT`) and
+    /// refuses a wider tree, which ends the reply: whoever makes the guesses —
+    /// a drafter, a copy, the split's far end — is held to it where the check
+    /// is cut (`dsd_tree::TreeRounds::check`).
+    pub(crate) fn most_tree_rows(&self) -> usize {
+        if matches!(self, Self::Qwen35 | Self::Qwen35Moe) {
+            crate::inference::layers::SsmState::MOST_ROWS_KEPT
+        } else {
+            crate::inference::draft_tree::MAX_TREE_ROWS
+        }
     }
 
     /// Map to the coarser `ModelArchitecture` variant used by `ModelManifest`.
@@ -471,21 +521,29 @@ mod tests {
 
     /// What a block drafter's tree needs of every peer segment (#437): both
     /// bits for a full-cache family AND for Qwen 3.5/3.6 — a released peer
-    /// advertising `DRAFT_TREES` answers a tree with no rows — nothing for a
-    /// windowed or MLA family, and DSD's own rule is not widened.
+    /// advertising `DRAFT_TREES` answers a tree with no rows — the windowed
+    /// trees' bit beside them for a family with a sliding window (#753),
+    /// nothing for an MLA one, and DSD's own rule is not widened.
     #[test]
     fn a_block_tree_asks_each_family_for_what_its_layers_need() {
-        use swarmllm_types::node::features::{BLOCK_TREES, DRAFT_TREES};
+        use swarmllm_types::node::features::{BLOCK_TREES, DRAFT_TREES, WINDOWED_TREES};
         let both = Some(DRAFT_TREES | BLOCK_TREES);
         assert_eq!(ModelArch::Llama.block_tree_features(), both);
         for qwen35 in [ModelArch::Qwen35, ModelArch::Qwen35Moe] {
             assert_eq!(qwen35.block_tree_features(), both);
             assert!(!qwen35.reads_draft_trees());
         }
-        assert_eq!(
-            ModelArch::from_gguf_arch("gemma3").block_tree_features(),
-            None
-        );
+        for windowed in ["gemma2", "gemma3", "gemma4", "gpt-oss"] {
+            let arch = ModelArch::from_gguf_arch(windowed);
+            assert_eq!(
+                arch.block_tree_features(),
+                Some(DRAFT_TREES | BLOCK_TREES | WINDOWED_TREES),
+                "{windowed}"
+            );
+            assert_eq!(arch.windowed_tree_features(), WINDOWED_TREES);
+        }
+        assert_eq!(ModelArch::Llama.windowed_tree_features(), 0);
+        assert_eq!(ModelArch::DeepSeek2.block_tree_features(), None);
         assert_eq!(ModelArch::Qwen3Next.block_tree_features(), None);
     }
 

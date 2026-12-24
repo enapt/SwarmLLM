@@ -473,10 +473,11 @@ pub(crate) fn load_ahead_for_the_owner(
     }
     let shared = shared.clone();
     let model_id = model_id.clone();
+    let sibling = crate::inference::pipeline::sibling_to_load_ahead(&shared, &model_id);
     tokio::spawn(async move {
         shared
             .model_process_pool
-            .load_ahead_for_the_owner(&model_id, &[range])
+            .load_whole_ahead_for_the_owner(&model_id, range, sibling)
             .await;
     });
     LoadAhead::Loading

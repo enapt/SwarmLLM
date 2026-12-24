@@ -82,6 +82,56 @@ use super::engine_drafter::EngineDrafter;
 use super::local::{ActivationUnits, ResendOnRefusal, SegmentBudget};
 use super::{PipelineExecutor, TailWalk};
 
+/// What a flow asks of its drafter: the rows a level ([`rows_a_level`]), the
+/// levels a call ([`levels_a_call`]) and the live rows it keeps at most
+/// ([`live_most`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FlowSize {
+    rows: u32,
+    levels: u32,
+    live: u32,
+}
+
+/// The size of a flow grown where `on_the_processor` says: this node's drafter
+/// or its own layers run there (`dsd_tree::flows_from_a_processor`). A knob
+/// that is set holds for both.
+///
+/// On a card a row costs almost nothing and the round trip binds. On a
+/// processor every row is read twice there, by the drafter and by this node's
+/// layers, in turn, and the card's 8 rows x 3 levels under 128 live never
+/// waited for the link: Mistral 7B from a computer without a card, the far one
+/// 130 ms away, Qwen2.5 0.5B guessing (2026-12-25, `learn/cpu2.sh`, 160 tokens
+/// of story / code / explanation) took 23.4 / 10.4 / 19.1 s with it, 17.3 / 8.8
+/// / 14.2 at 4 x 2 under 16 and 15.4 / 9.0 / 11.6 at 3 x 1 under 16, where the
+/// chain stream took 17.1-18.8 / 8.8-8.9 / 14.3-17.9. A flow simulated from the
+/// drafter's real chances, a level 15 ms and 2.4 a row more, put the three in
+/// the same order.
+///
+/// A recurrent model's helper (`with_the_walk`) grows ONE row a level there: its
+/// recurrent layers read a tree row by row, 48-53 ms a chain's row against 72 for
+/// three (Qwen 3.5's 0.8B, 2026-12-25, `learn/rec2.sh`, `rec3.sh`). Qwen 3.5 4B,
+/// the rest on a card, 160 tokens of story / code / explanation: 130 ms away
+/// 16.7 / 12.4 / 13.1 s against 17.5 / 14.3 / 14.3 at three rows, 280 ms away
+/// 22.7 / 19.9 / 17.8 against 22.7 / 17.7 / 18.3.
+fn flow_size(with_the_walk: bool, on_the_processor: bool) -> FlowSize {
+    let on_a_card = FlowSize {
+        rows: rows_a_level().unwrap_or(ROWS_A_LEVEL),
+        levels: levels_a_call().unwrap_or_else(|| levels_by_default(with_the_walk)),
+        live: live_most(with_the_walk),
+    };
+    if !on_the_processor {
+        return on_a_card;
+    }
+    FlowSize {
+        rows: rows_a_level().unwrap_or(if with_the_walk { 1 } else { 3 }),
+        levels: levels_a_call().unwrap_or(1),
+        live: live_set().unwrap_or(16),
+    }
+}
+
+/// [`rows_a_level`]'s default.
+const ROWS_A_LEVEL: u32 = 8;
+
 /// Rows the drafter proposes a level (`levels_a_call`). 8, EAGLE-2's top-k a
 /// depth. `SWARMLLM_FLOW_ROWS` (1-64). Measured against 4 and 16 on the 14B's
 /// Thailand-Australia split (cut 9, the 1.5B helper, both ends v0.3.318, 14
@@ -90,9 +140,10 @@ use super::{PipelineExecutor, TailWalk};
 /// and it missed no less often — and 4 at 21.8 and 41.2, this node then the
 /// slower end. Rows for chains off the trunk come out of these 8
 /// (`split::side_rows_a_level`), not on top of them.
-fn rows_a_level() -> u32 {
-    static N: OnceLock<u32> = OnceLock::new();
-    *N.get_or_init(|| knob("SWARMLLM_FLOW_ROWS", 8, 1, 64))
+/// `None` where the knob is not set ([`flow_size`]).
+fn rows_a_level() -> Option<u32> {
+    static N: OnceLock<Option<u32>> = OnceLock::new();
+    *N.get_or_init(|| knob_set("SWARMLLM_FLOW_ROWS", 1, 64))
 }
 
 /// Levels a drafter call grows, each read by the next in the same call
@@ -100,16 +151,10 @@ fn rows_a_level() -> u32 {
 /// call whatever the rows a call (8, 16 or 32; `flow318.sh` on the card,
 /// 2026-10-22): a branch grew one row deeper a call, and the walk can go no
 /// deeper than the drafter has. `SWARMLLM_FLOW_LEVELS` (1-8) sets every
-/// flow's; else [`levels_by_default`].
-fn levels_a_call(with_the_walk: bool) -> u32 {
+/// flow's (`None` here where it is not set); else [`levels_by_default`].
+fn levels_a_call() -> Option<u32> {
     static SET: OnceLock<Option<u32>> = OnceLock::new();
-    SET.get_or_init(|| {
-        std::env::var("SWARMLLM_FLOW_LEVELS")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .map(|v| v.clamp(1, 8))
-    })
-    .unwrap_or_else(|| levels_by_default(with_the_walk))
+    *SET.get_or_init(|| knob_set("SWARMLLM_FLOW_LEVELS", 1, 8))
 }
 
 /// Three levels a call, two where the flow carries the walk (a recurrent
@@ -171,14 +216,12 @@ fn depth_floor() -> Option<f32> {
 /// is not asked for more. `SWARMLLM_FLOW_LIVE` (16-448) sets every flow's;
 /// else [`live_by_default`].
 fn live_most(with_the_walk: bool) -> u32 {
+    live_set().unwrap_or_else(|| live_by_default(with_the_walk))
+}
+
+fn live_set() -> Option<u32> {
     static SET: OnceLock<Option<u32>> = OnceLock::new();
-    SET.get_or_init(|| {
-        std::env::var("SWARMLLM_FLOW_LIVE")
-            .ok()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .map(|v| v.clamp(16, 448))
-    })
-    .unwrap_or_else(|| live_by_default(with_the_walk))
+    *SET.get_or_init(|| knob_set("SWARMLLM_FLOW_LIVE", 16, 448))
 }
 
 /// 128 live rows for a dense flow: past ~128 a row's chance of lying on the
@@ -1449,10 +1492,12 @@ pub(super) fn rounds_take_over(
 }
 
 fn knob(name: &str, default: u32, min: u32, max: u32) -> u32 {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .map_or(default, |v| v.clamp(min, max))
+    knob_set(name, min, max).unwrap_or(default)
+}
+
+fn knob_set(name: &str, min: u32, max: u32) -> Option<u32> {
+    let set = std::env::var(name).ok()?;
+    Some(set.trim().parse::<u32>().ok()?.clamp(min, max))
 }
 
 /// Whether a reply that checks trees lets them flow: ON unless
@@ -1487,25 +1532,6 @@ pub(crate) fn recurrent_flow_on() -> bool {
             Some("0") | Some("off") | Some("false")
         )
     })
-}
-
-/// May a recurrent model's tree flow with its drafter on this computer's
-/// PROCESSOR where no card here has room for it
-/// (`SWARMLLM_FLOW_DRAFTER_OFF_CARD=1`)? Off — the default until the real link
-/// measures it — such a reply guesses with the n-gram loop, one check a round
-/// trip (a 27B split at 2-3 tok/s, 2026-11-27). The user, 2026-11-30: "we
-/// should be using gpu where possible and falling back to cpu if necessary".
-/// Measured on the real link 2026-12-19 (FUTURE_WORK #574, falsify (3)): the
-/// 27B with both ends here and its middle in Australia flowed only with the
-/// tree line forced too, kept 44 of 557 guesses with a 2B drafting on the
-/// processor, and this card refused the flowing rows' caches after 17 s — the
-/// loop wrote faster (4.5-4.7 tok/s prose against 3.14). It stays off.
-/// Prior art: llama.cpp's `--device-draft` / `-ngld 0` runs the draft model on
-/// the processor beside a target on the card; across a link the draft's cost
-/// is weighed against the round trip, not a card step (Leviathan et al. 2023).
-pub(crate) fn recurrent_drafter_off_card() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SWARMLLM_FLOW_DRAFTER_OFF_CARD").as_deref() == Ok("1"))
 }
 
 /// Whether a run that finishes on this node's own last layers — "start and
@@ -1678,7 +1704,10 @@ pub(super) fn flow_possible(
     with_the_walk: bool,
 ) -> bool {
     use swarmllm_types::node::features::{DRAFT_TREES, DRAFT_TREE_FLOW, RECURRENT_FLOW};
-    let needs = DRAFT_TREE_FLOW | DRAFT_TREES | if with_the_walk { RECURRENT_FLOW } else { 0 };
+    let needs = DRAFT_TREE_FLOW
+        | DRAFT_TREES
+        | super::windowed_tree_features(state, &shape.far.shard_id.model_id)
+        | if with_the_walk { RECURRENT_FLOW } else { 0 };
     (shape.far_walks() || finish_here_on())
         && !crate::inference::sampling::sampler_reads_history(sampling)
         && std::iter::once(&shape.far.node_id)
@@ -1865,7 +1894,9 @@ fn why_a_recurrent_flow_may_not_start(exec: &PipelineExecutor) -> Option<String>
     } else {
         FlowDraws::Here
     };
-    if !super::dsd_tree::trees_wanted(on_card, true, round_trip_ms, Some(draws)) {
+    if !super::dsd_tree::trees_wanted(on_card, true, round_trip_ms, Some(draws))
+        && !flows_from_this_processor(state, segments, exec.verify_may_chain())
+    {
         return Some(format!(
             "under the tree line: every segment on a card {on_card}, farthest round trip \
              {round_trip_ms:?} ms, drawn {draws:?}"
@@ -1875,6 +1906,30 @@ fn why_a_recurrent_flow_may_not_start(exec: &PipelineExecutor) -> Option<String>
     // mark a reply given to the loop to measure it (gotcha #943 read: a pace
     // is the better of two replies, never one cold one).
     the_loop_takes_this_reply(&run_key(exec), std::time::Instant::now())
+}
+
+/// May a reply over `segments` flow a small tree from this node's processor
+/// (`dsd_tree::flows_from_a_processor`)? The one reading of a plan for it: a
+/// recurrent target asks here before its prompt pass, once its drafter is
+/// chosen (`dsd.rs`), and while its owner types
+/// (`engine_drafter::load_the_helper_ahead`).
+pub(super) fn flows_from_this_processor(
+    state: &SharedState,
+    segments: &[crate::types::PipelineSegment],
+    may_chain: bool,
+) -> bool {
+    let draws = super::dsd_stream::stream_shape(state, segments, may_chain).map(|shape| {
+        if shape.far_walks() {
+            super::dsd_tree::FlowDraws::AtTheFarEnd
+        } else {
+            super::dsd_tree::FlowDraws::Here
+        }
+    });
+    super::dsd_tree::flows_from_a_processor(
+        super::every_peer_runs_on_a_card(state, segments),
+        super::farthest_segment_round_trip_ms(state, segments),
+        draws,
+    )
 }
 
 /// A forward out being read.
@@ -2032,6 +2087,8 @@ struct FlowRun<'a, 'r> {
     /// Every forward names the walk's row ([`flows_with_the_walk`]: a
     /// recurrent target).
     with_the_walk: bool,
+    /// What it asks of its drafter, before the guard's cuts.
+    size: FlowSize,
     /// The far end's own word of how long it held each answered forward
     /// (`LayerResult::served_us`), in ms, for the reply's line — so one line
     /// says which side of the flow was the slower. Logged, never priced (the
@@ -2165,10 +2222,13 @@ struct FlowRun<'a, 'r> {
 impl PipelineExecutor {
     /// Let the reply's tree flow (module doc) until the reply ends, from the
     /// prompt pass's token at `start_pos`, the last of `reply.generated`.
+    /// `on_the_processor`: this node's drafter or its layers run there
+    /// ([`flow_size`]).
     pub(super) async fn flow_checks(
         &self,
         shape: StreamShape,
         drafter: &mut EngineDrafter,
+        on_the_processor: bool,
         start_pos: u32,
         io: StreamIo<'_>,
         reply: StreamReply<'_>,
@@ -2195,9 +2255,10 @@ impl PipelineExecutor {
         // the budget where its refusal left it (#530).
         let room_cut = room_cut(&guard_key, now);
         let with_the_walk = flows_with_the_walk(&self.shared_state, &self.request.model_id);
-        let live_budget = live_most(with_the_walk);
+        let size = flow_size(with_the_walk, on_the_processor);
+        let live_budget = size.live;
         let guard = FlowGuard::new(
-            rows_a_level(),
+            size.rows,
             room_cut.map_or(live_budget, |cut| live_budget.min(cut)),
             guard_on(),
             kept_guard(&guard_key, now),
@@ -2243,6 +2304,7 @@ impl PipelineExecutor {
             drafting_off: false,
             drafter_warm: false,
             with_the_walk,
+            size,
             far_said_ms: Vec::new(),
             coupling,
             io,
@@ -2386,15 +2448,15 @@ impl PipelineExecutor {
             drafting_ms = format_args!("{:.0}", run.drafting_ms),
             near_ms = format_args!("{:.0}", run.near_ms),
             waiting_ms = format_args!("{:.0}", run.waiting_ms),
-            rows_a_level = rows_a_level(),
-            levels = levels_a_call(run.with_the_walk),
+            rows_a_level = run.size.rows,
+            levels = run.size.levels,
             depth_floor = ?depth_floor(),
             here_ms_a_forward = format_args!(
                 "{:.1}",
                 (run.drafting_ms + run.near_ms + run.here_ms) / f64::from(run.forwards.max(1))
             ),
             far_said_ms_median = format_args!("{:.1}", median_of(&run.far_said_ms)),
-            live_most = live_most(run.with_the_walk),
+            live_most = run.size.live,
             guard = run.guard.guarded,
             guard_at_start = format_args!("{}x{}", guard_at_start.width, guard_at_start.live),
             guard_least = format_args!("{}x{}", run.guard.least_width, run.guard.least_live),
@@ -2559,7 +2621,7 @@ impl FlowRun<'_, '_> {
         {
             return Ok(false);
         }
-        let (rows, levels) = (guard.width, levels_a_call(self.with_the_walk));
+        let (rows, levels) = (guard.width, self.size.levels);
         if self.flow.len() + (rows * levels) as usize + 1 > MAX_TREE_ROWS
             || self.flow.tree().depth(self.flow.at()) >= REBASE_PATH_ROWS
         {
@@ -5018,6 +5080,28 @@ mod tests {
         );
         // And the cut lapses at last.
         assert_eq!(room_cut(&key, at_least + ROOM_CUT_KEPT_FOR), None);
+    }
+
+    /// On a processor every row is computed by the computer that asks, twice:
+    /// a flow grown there keeps few of them (#756). The card's is as it was.
+    #[test]
+    fn a_flow_from_a_processor_grows_a_few_rows_at_a_time() {
+        let size = |rows, levels, live| FlowSize { rows, levels, live };
+        assert_eq!(flow_size(false, true), size(3, 1, 16));
+        assert_eq!(flow_size(true, true), size(1, 1, 16));
+        assert_eq!(flow_size(false, false), size(8, 3, 128));
+        assert_eq!(flow_size(true, false), size(8, 2, LIVE_LEAST));
+        // The guard may still cut it, and never asks for more than it starts at.
+        let guard = FlowGuard::new(
+            3,
+            16,
+            true,
+            Some(GuardAt {
+                width: 8,
+                live: 128,
+            }),
+        );
+        assert_eq!((guard.at().width, guard.at().live), (3, 16));
     }
 
     /// #535: a recurrent flow STARTS at the least (32 live rows), so a refusal

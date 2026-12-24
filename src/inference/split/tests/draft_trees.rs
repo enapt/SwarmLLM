@@ -19,8 +19,17 @@ fn whole_model() -> SplitModel {
 }
 
 fn whole_model_on(device: &Device) -> SplitModel {
-    let hidden = 128;
-    let mut m = make_test_split_model_on(3, hidden, device.clone());
+    made_whole(make_test_split_model_on(3, 128, device.clone()))
+}
+
+/// [`whole_model`] with a context of `positions`.
+fn whole_model_with_window(positions: usize) -> SplitModel {
+    made_whole(make_test_split_model_with_window(3, 128, positions))
+}
+
+/// `m`'s three layers with a token table, a norm and a head.
+fn made_whole(mut m: SplitModel) -> SplitModel {
+    let (hidden, device) = (m.hidden_dim, &m.device.clone());
     let table = Tensor::randn(0f32, 1.0, (VOCAB, hidden), device).unwrap();
     m.tok_embeddings = Some(TokenEmbedding::Dense(candle_nn::Embedding::new(
         table, hidden,
@@ -137,6 +146,132 @@ fn every_row_of_a_tree_reads_what_its_own_path_reads() {
     }
 }
 
+/// Some layers attend a sliding window, as Gemma's and gpt-oss's do.
+fn in_windows(mut model: SplitModel, windows: [Option<usize>; 3]) -> SplitModel {
+    for (layer, window) in model.layers.iter_mut().zip(windows) {
+        if let LayerVariant::Dense(lw) = layer {
+            lw.sliding_window = window;
+        }
+    }
+    model
+}
+
+/// Every row of a tree through layers that attend a sliding window reads what
+/// its own path reads from nothing (#753) — while the window keeps nothing out,
+/// where it starts to for the deepest rows only, and past it for every row.
+/// The prompt is 5 positions and the tree reaches 8: 9 never binds, 8 and 6
+/// bind for some rows, 5 and less for all.
+#[test]
+fn every_row_of_a_tree_reads_its_own_window() {
+    let (tokens, parents) = tree();
+    let mut seen_to_matter = 0;
+    for window in [1, 2, 3, 5, 6, 8, 9] {
+        let mut model = in_windows(whole_model(), [Some(window), None, Some(window)]);
+        let kv = KvCacheStore::new(std::time::Duration::from_secs(60));
+        let prompt = model.tensor_from_ids(&PROMPT).unwrap();
+        model.forward(&prompt, 0, &kv, "t").unwrap();
+        // Two forwards of one tree, as a drafter's levels and a flow's are.
+        let mut rows = Vec::new();
+        for (from, to) in [(0, 3), (3, tokens.len())] {
+            let input = model.tensor_from_ids(&tokens[from..to]).unwrap();
+            let t = DraftTree::new(PROMPT.len(), parents[..to].to_vec()).unwrap();
+            let out = model
+                .with_draft_tree(t, None, |m| {
+                    m.forward_verify_all_positions(&input, PROMPT.len() + from, &kv, "t")
+                })
+                .unwrap()
+                .unwrap();
+            rows.extend(rows_of(&out));
+        }
+        for (row, read) in rows.iter().enumerate() {
+            let mut seq = PROMPT.to_vec();
+            seq.extend(path_of(&tokens, &parents, row));
+            let want = read_fresh(&mut model, &seq);
+            assert_close(read, &want, &format!("window {window} row {row}"));
+        }
+        // The control: with no window the last row reads something else, so the
+        // agreement above is the window's doing.
+        let mut unwindowed = in_windows(model, [None; 3]);
+        let mut seq = PROMPT.to_vec();
+        seq.extend(path_of(&tokens, &parents, tokens.len() - 1));
+        let whole = read_fresh(&mut unwindowed, &seq);
+        let moved = whole
+            .iter()
+            .zip(&rows[tokens.len() - 1])
+            .any(|(a, b)| (a - b).abs() > 1e-3);
+        seen_to_matter += usize::from(moved);
+        assert_eq!(moved, window < 9, "window {window}");
+    }
+    assert_eq!(seen_to_matter, 6);
+}
+
+/// A windowed layer's cache slides WHILE a wide tree grows, and keeps what the
+/// tree's rows still read (#753): the rows lie hundreds of places along the
+/// cache on a handful of positions, so a cache that kept its newest rows only
+/// would have dropped the context under them. Every level's rows, and the reply
+/// read on from the context after the tree is cut away, are their paths' own.
+#[test]
+fn a_cache_that_slides_under_a_tree_keeps_what_its_rows_read() {
+    use crate::inference::split::kv_cache::{kv_slides, positions_kept_for_window};
+    let (window, context) = (5usize, 1400usize);
+    let mut model = in_windows(
+        whole_model_with_window(context),
+        [Some(window), None, Some(window)],
+    );
+    let kv = KvCacheStore::new(std::time::Duration::from_secs(60));
+    // Past the window's first buffer (its keep and a 512-position quantum)
+    // once the tree's levels are in it, and not before.
+    let said: Vec<u32> = (0..400u32).map(|i| (i * 37 + 11) % VOCAB as u32).collect();
+    let base = said.len();
+    assert!(base < positions_kept_for_window(window) + 512);
+    let prompt = model.tensor_from_ids(&said).unwrap();
+    model.forward(&prompt, 0, &kv, "s").unwrap();
+    const LEVEL: usize = 100;
+    let mut parents: Vec<Option<u16>> = Vec::new();
+    let mut tokens: Vec<u32> = Vec::new();
+    let slides = kv_slides();
+    for level in 0..4usize {
+        let before = parents.len();
+        for i in 0..LEVEL {
+            parents.push((level > 0).then(|| (before - LEVEL + (i * 7) % LEVEL) as u16));
+            tokens.push(((level * 53 + i * 3 + 1) % VOCAB) as u32);
+        }
+        let input = model.tensor_from_ids(&tokens[before..]).unwrap();
+        let t = DraftTree::new(base, parents.clone()).unwrap();
+        let out = model
+            .with_draft_tree(t, None, |m| {
+                m.forward_verify_all_positions(&input, base + before, &kv, "s")
+            })
+            .unwrap()
+            .unwrap();
+        let rows = rows_of(&out);
+        for i in [0, 41, LEVEL - 1] {
+            let mut seq = said.clone();
+            seq.extend(path_of(&tokens, &parents, before + i));
+            let want = read_fresh(&mut model, &seq);
+            assert_close(&rows[i], &want, &format!("level {level} row {i}"));
+        }
+    }
+    assert!(
+        kv_slides() > slides,
+        "no cache slid: the test shows nothing"
+    );
+    // The verdict: the reply goes on from the context's end.
+    kv.truncate_request_to(model.kv_model_key(), "s", base + 1)
+        .unwrap();
+    let again = model.tensor_from_ids(&[tokens[100], 9]).unwrap();
+    let out = model
+        .forward_verify_all_positions(&again, base + 1, &kv, "s")
+        .unwrap();
+    let mut seq = said.clone();
+    seq.extend([tokens[0], tokens[100], 9]);
+    assert_close(
+        &rows_of(&out).pop().unwrap(),
+        &read_fresh(&mut model, &seq),
+        "after the tree is cut away",
+    );
+}
+
 /// After a check keeps a path that is not a prefix of the rows, the cache is
 /// cut to the part that is, and the rest is read again as a chain: the next
 /// position's logits must be the path's own.
@@ -187,6 +322,23 @@ fn a_kept_path_read_again_continues_as_if_read_alone() {
 #[cfg(feature = "candle-cuda")]
 #[test]
 fn a_captured_tree_level_reads_as_the_ordinary_one() {
+    a_captured_tree_level_reads_right([None; 3]);
+}
+
+/// The same through layers that attend a sliding window (#753), where it keeps
+/// nothing out (32), where it starts to partway down the tree (8) and past it
+/// from the first level (3): the rows' window bits are staged before the
+/// capture as the plain ones are.
+#[cfg(feature = "candle-cuda")]
+#[test]
+fn a_captured_tree_level_reads_its_own_window() {
+    for window in [32, 8, 3] {
+        a_captured_tree_level_reads_right([Some(window), None, Some(window)]);
+    }
+}
+
+#[cfg(feature = "candle-cuda")]
+fn a_captured_tree_level_reads_right(windows: [Option<usize>; 3]) {
     use crate::inference::cuda_graph::DecodeGraphSlot;
     let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
     let card = match Device::new_cuda(0) {
@@ -196,7 +348,7 @@ fn a_captured_tree_level_reads_as_the_ordinary_one() {
             return;
         }
     };
-    let mut model = whole_model_on(&card);
+    let mut model = in_windows(whole_model_on(&card), windows);
     let kv = KvCacheStore::new(std::time::Duration::from_secs(60));
     const LEVEL: usize = crate::inference::cuda_graph::MAX_POSITIONS;
     let run = |model: &mut SplitModel, rid: &str| -> Vec<Vec<f32>> {
@@ -253,6 +405,39 @@ fn a_captured_tree_level_reads_as_the_ordinary_one() {
             .map(|(x, y)| (x - y).abs())
             .fold(0f32, nan_max);
         assert!(worst < 1e-3, "row {i}: captured differs by {worst}");
+    }
+    // And each level's last row is its own path's answer, read op by op.
+    let mut parents: Vec<Option<u16>> = Vec::new();
+    let mut tokens: Vec<u32> = Vec::new();
+    for level in 0..4 {
+        let before = parents.len();
+        for i in 0..LEVEL {
+            parents.push((level > 0).then(|| (before - LEVEL + i) as u16));
+            tokens.push((level * 31 + i * 7 + 1) as u32);
+        }
+    }
+    model.decode_graph = DecodeGraphSlot::Off;
+    for row in (LEVEL - 1..tokens.len()).step_by(LEVEL) {
+        let mut seq = PROMPT.to_vec();
+        seq.push(42);
+        seq.extend(path_of(&tokens, &parents, row));
+        let input = model.tensor_from_ids(&seq).unwrap();
+        let fresh = KvCacheStore::new(std::time::Duration::from_secs(60));
+        let out = model
+            .forward_verify_all_positions(&input, 0, &fresh, "fresh")
+            .unwrap();
+        let want = rows_of(&out.to_device(&Device::Cpu).unwrap())
+            .pop()
+            .unwrap();
+        let worst = want
+            .iter()
+            .zip(&captured[row])
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, nan_max);
+        assert!(
+            worst < 5e-3,
+            "windows {windows:?} row {row}: {worst} from its path"
+        );
     }
 }
 
@@ -797,7 +982,7 @@ fn a_tree_wider_than_the_prompt_chunk_is_read_whole() {
 fn a_model_whose_layers_cannot_read_a_tree_refuses_it_before_running() {
     let mut model = whole_model();
     if let LayerVariant::Dense(lw) = &mut model.layers[1] {
-        lw.sliding_window = Some(4);
+        lw.kv_source = Some(0);
     }
     let t = DraftTree::new(3, vec![None, Some(0)]).unwrap();
     let mut ran = false;

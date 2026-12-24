@@ -16,7 +16,7 @@
 
 use crate::error::SwarmError;
 use crate::inference::draft_tree::{
-    keep_rows, kept_rows, worth_checking, CheckPrice, DraftTree, GrownTree,
+    keep_rows, kept_rows, likeliest, worth_checking, CheckPrice, DraftTree, GrownTree,
 };
 
 /// May a reply's rounds check trees? Where every segment runs its layers on a
@@ -74,6 +74,29 @@ pub(super) fn trees_wanted(
         farthest_round_trip_ms,
         flows,
     )
+}
+
+/// May a tree flow from a node whose drafter or own layers run on its
+/// PROCESSOR (#756), where [`trees_wanted`] says no: every peer runs its layers
+/// on a card, the far end draws the rows, and the link is as long as a card's
+/// flow asks. Grown a few rows at a time (`dsd_flow::flow_size`), which is what
+/// makes it pay: at the card's size it lost to the chain stream, as the tree
+/// rounds had on both processors above. `SWARMLLM_PROCESSOR_GUESSING=0` and
+/// `SWARMLLM_DRAFT_TREES=0` keep the stream.
+///
+/// Prior art: none found for the size of a drafted tree on a processor —
+/// Sequoia (arXiv 2402.12374) fits a tree's size to the hardware that VERIFIES
+/// it, and llama.cpp and vLLM draft one chain there.
+pub(super) fn flows_from_a_processor(
+    every_peer_on_a_card: bool,
+    farthest_round_trip_ms: Option<u32>,
+    flows: Option<FlowDraws>,
+) -> bool {
+    super::engine_drafter::guesses_for_a_processor()
+        && std::env::var("SWARMLLM_DRAFT_TREES").map_or(true, |v| v.trim() != "0")
+        && every_peer_on_a_card
+        && flows == Some(FlowDraws::AtTheFarEnd)
+        && farthest_round_trip_ms.is_some_and(|ms| ms >= FLOW_LEAST_ROUND_TRIP_MS)
 }
 
 /// The shortest round trip to the farthest peer segment at which a tree that
@@ -270,6 +293,8 @@ pub(super) struct TreeRounds {
     pub taught: f64,
     /// A segment refused to check a tree: chains for the rest of the reply.
     pub refused: bool,
+    /// The rows one check may carry (`ModelArch::most_tree_rows`).
+    most_rows: usize,
     /// Guesses checked a round, recently — what the next tree is grown for.
     recent_sent: f64,
     /// Guesses kept a round, recently.
@@ -355,8 +380,11 @@ pub(super) struct TreeOutcome {
 }
 
 impl TreeRounds {
-    pub(super) fn new() -> Self {
+    /// `most_rows`: what the reply's model reads in one check
+    /// ([`super::most_tree_rows`]).
+    pub(super) fn new(most_rows: usize) -> Self {
         Self {
+            most_rows,
             calibration: 1.0,
             reread: Vec::new(),
             taught: 0.0,
@@ -559,6 +587,8 @@ impl TreeRounds {
     /// of `grown` worth their row at `price` (the check's measured
     /// `(fixed, per_position)`; `None` before any check, when every guess is
     /// sent). No path deeper than `room` tokens is sent: the reply ends first.
+    /// Never more rows than the model reads in one check, whoever made the
+    /// guesses: the likeliest that fit.
     ///
     /// Where the price has no slope yet — every check so far carried as many
     /// rows — every other round is held to a quarter of the rows, so the next
@@ -597,12 +627,13 @@ impl TreeRounds {
             .zip(&depth)
             .map(|(&r, &d)| if d + 1 >= room { f32::NEG_INFINITY } else { r })
             .collect();
+        let fits = n.min(self.most_rows.saturating_sub(lead));
         let kept = match price {
             Some((fixed_ms, per_row_ms)) => {
                 let most = if per_row_ms <= 0.0 && self.rounds % 2 == 1 {
-                    n / 4
+                    fits.min(n / 4)
                 } else {
-                    n
+                    fits
                 };
                 worth_checking(
                     &rated,
@@ -616,7 +647,12 @@ impl TreeRounds {
                     most,
                 )
             }
-            None => (0..n).filter(|&i| rated[i].is_finite()).collect(),
+            None => {
+                let mut kept = likeliest(&rated, fits);
+                kept.retain(|&i| rated[i].is_finite());
+                kept.sort_unstable();
+                kept
+            }
         };
         let parents = keep_rows(&grown.parents, &kept).ok_or_else(|| {
             SwarmError::Internal("the guesses chosen for a check are not a tree".into())
@@ -709,6 +745,40 @@ impl TreeRounds {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inference::draft_tree::MAX_TREE_ROWS;
+
+    /// A recurrent layer takes back 32 rows and refuses a wider tree, which
+    /// ended a Qwen 3.5 reply at its second word (2026-12-25): whoever grew
+    /// the guesses and however many, a check carries what the model reads,
+    /// its likeliest guesses, the words read again among the count.
+    #[test]
+    fn a_check_never_carries_more_rows_than_its_model_reads() {
+        use crate::inference::model_arch::ModelArch;
+        let wide = GrownTree {
+            tokens: (0..80).collect(),
+            parents: (0..80u16).map(|i| i.checked_sub(4)).collect(),
+            path_logp: (0..80).map(|i| -0.05 * i as f32).collect(),
+        };
+        let checks = |family: ModelArch, reread: usize, price| {
+            let mut t = TreeRounds::new(family.most_tree_rows());
+            t.reread = vec![5; reread];
+            t.taught = 0.018;
+            let c = t.check(7, &wide, price, 1000).unwrap();
+            assert!(DraftTree::from_wire(40, &c.parents).is_ok());
+            (c.verify_tokens.len(), c.guesses)
+        };
+        // Rows that cost nothing: every guess that fits is sent.
+        for price in [None, Some((150.0, 1e-9))] {
+            for reread in [0, 3, 31, 40] {
+                let (rows, guesses) = checks(ModelArch::Qwen35, reread, price);
+                assert_eq!(rows, 32.max(reread + 1), "{reread} read again, {price:?}");
+                let likeliest: Vec<u32> = (0..31u32.saturating_sub(reread as u32)).collect();
+                assert_eq!(guesses, likeliest);
+            }
+            assert_eq!(checks(ModelArch::Qwen35Moe, 0, price).0, 32);
+            assert_eq!(checks(ModelArch::Llama, 3, price).0, 84);
+        }
+    }
 
     /// A call beside a check grows 32 a forward, up to 416 — inside what one
     /// tree may hold on a seed alone — and the A/B setting brings back the old
@@ -774,6 +844,20 @@ mod tests {
                 "the switch still forces them"
             );
         }
+    }
+
+    /// A computer without a card lets a tree flow where only its own rows are
+    /// dear (#756): to peers all on cards, over a long measured link, and never
+    /// in tree rounds or where it draws the rows itself.
+    #[test]
+    fn a_tree_flows_from_a_processor_only_to_cards_far_away() {
+        let flows = Some(FlowDraws::AtTheFarEnd);
+        assert!(flows_from_a_processor(true, Some(130), flows));
+        assert!(!flows_from_a_processor(false, Some(130), flows));
+        assert!(!flows_from_a_processor(true, Some(60), flows));
+        assert!(!flows_from_a_processor(true, None, flows));
+        assert!(!flows_from_a_processor(true, FAR, Some(FlowDraws::Here)));
+        assert!(!flows_from_a_processor(true, FAR, None));
     }
 
     /// Cards everywhere are not enough either: over a short link a check
@@ -897,7 +981,7 @@ mod tests {
 
     #[test]
     fn a_check_reads_the_kept_rows_again_then_its_token_then_the_guesses() {
-        let mut t = TreeRounds::new();
+        let mut t = TreeRounds::new(MAX_TREE_ROWS);
         t.reread = vec![5, 6];
         let c = t.check(7, &grown(), None, 100).unwrap();
         assert_eq!(c.verify_tokens, vec![5, 6, 7, 10, 12, 13, 11]);
@@ -912,7 +996,7 @@ mod tests {
 
     #[test]
     fn a_path_past_the_room_left_is_not_sent() {
-        let t = TreeRounds::new();
+        let t = TreeRounds::new(MAX_TREE_ROWS);
         // Room for 2 more tokens: one guess and the sample.
         let c = t.check(7, &grown(), None, 2).unwrap();
         assert_eq!(c.guesses, vec![10, 11]);
@@ -921,7 +1005,7 @@ mod tests {
 
     #[test]
     fn the_kept_path_in_place_stays_and_the_rest_is_read_again() {
-        let mut t = TreeRounds::new();
+        let mut t = TreeRounds::new(MAX_TREE_ROWS);
         let c = t.check(7, &grown(), None, 100).unwrap();
         // The trunk 10 → 12 → 13 sits in place: all three stay.
         let o = t.settle(&c, &[10, 12, 13, 99]).unwrap();
@@ -942,7 +1026,7 @@ mod tests {
 
     #[test]
     fn a_walk_that_no_path_carries_is_refused() {
-        let mut t = TreeRounds::new();
+        let mut t = TreeRounds::new(MAX_TREE_ROWS);
         let c = t.check(7, &grown(), None, 100).unwrap();
         assert!(t.settle(&c, &[10, 13, 1]).is_err(), "13 does not follow 10");
         assert!(t.settle(&c, &[]).is_err());
@@ -953,7 +1037,7 @@ mod tests {
     /// it holds no path for is a miss and leaves no seed.
     #[test]
     fn the_tree_grown_beside_a_check_seeds_the_next_by_its_outcome() {
-        let mut t = TreeRounds::new();
+        let mut t = TreeRounds::new(MAX_TREE_ROWS);
         // Kept 10, sampled 12: what follows is 13.
         t.note_grown_beside(&grown(), &[10, 12], 300.0, 400.0);
         let seed = t.take_seed();
@@ -973,7 +1057,7 @@ mod tests {
     /// call at all; before any check was timed, the time growing one took.
     #[test]
     fn a_call_beside_a_check_is_given_the_time_the_check_takes() {
-        let mut t = TreeRounds::new();
+        let mut t = TreeRounds::new(MAX_TREE_ROWS);
         assert_eq!(t.beside_budget_ms(None, 20), None, "nothing measured yet");
         t.note_grown_before(200.0, STEPS);
         assert_eq!(t.beside_budget_ms(None, 20), Some(170));
@@ -988,7 +1072,7 @@ mod tests {
     /// outweigh the time it adds to the round.
     #[test]
     fn a_seed_is_grown_before_its_check_only_where_that_pays() {
-        let mut t = TreeRounds::new();
+        let mut t = TreeRounds::new(MAX_TREE_ROWS);
         let seed = grown();
         assert!(t.grow_before_the_check(&seed, None), "nothing measured");
         assert!(t.grow_before_the_check(&GrownTree::default(), Some((400.0, 1.0))));
@@ -1013,7 +1097,7 @@ mod tests {
     /// check; before a ~425 ms check all eight do. Unmeasured, eight.
     #[test]
     fn a_missed_seed_is_regrown_only_as_deep_as_pays() {
-        let mut t = TreeRounds::new();
+        let mut t = TreeRounds::new(MAX_TREE_ROWS);
         assert_eq!(t.grow_size(Some((10.0, 0.3))), (64, 8), "no growth timed");
         t.note_grown_before(171.0, STEPS);
         assert_eq!(t.grow_size(None), (64, 8), "no check priced");
@@ -1029,24 +1113,24 @@ mod tests {
     /// and the next tree be grown shallower still.
     #[test]
     fn a_walk_that_reaches_a_leaf_is_not_a_miss() {
-        let prior = TreeRounds::new().level_acceptance();
+        let prior = TreeRounds::new(MAX_TREE_ROWS).level_acceptance();
         assert!((prior - 0.75).abs() < 1e-9);
         // Kept the whole trunk 10 → 12 → 13, a leaf: no miss, three levels held.
-        let mut t = TreeRounds::new();
+        let mut t = TreeRounds::new(MAX_TREE_ROWS);
         for _ in 0..20 {
             let c = t.check(7, &grown(), None, 100).unwrap();
             t.settle(&c, &[10, 12, 13, 1]).unwrap();
         }
         assert!(t.level_acceptance() > 0.9, "{}", t.level_acceptance());
         // Kept 11, a leaf too.
-        let mut t = TreeRounds::new();
+        let mut t = TreeRounds::new(MAX_TREE_ROWS);
         for _ in 0..20 {
             let c = t.check(7, &grown(), None, 100).unwrap();
             t.settle(&c, &[11, 1]).unwrap();
         }
         assert!(t.level_acceptance() > prior, "{}", t.level_acceptance());
         // Kept 10, then 12 was not the reply's though 10 had followers: a miss.
-        let mut t = TreeRounds::new();
+        let mut t = TreeRounds::new(MAX_TREE_ROWS);
         for _ in 0..20 {
             let c = t.check(7, &grown(), None, 100).unwrap();
             t.settle(&c, &[10, 1]).unwrap();
@@ -1057,7 +1141,7 @@ mod tests {
             t.level_acceptance()
         );
         // Nothing kept with followers to choose from.
-        let mut t = TreeRounds::new();
+        let mut t = TreeRounds::new(MAX_TREE_ROWS);
         for _ in 0..20 {
             let c = t.check(7, &grown(), None, 100).unwrap();
             t.settle(&c, &[1]).unwrap();
@@ -1067,7 +1151,7 @@ mod tests {
 
     #[test]
     fn a_drafter_that_promises_more_than_checks_keep_is_trusted_less() {
-        let mut t = TreeRounds::new();
+        let mut t = TreeRounds::new(MAX_TREE_ROWS);
         for _ in 0..5 {
             let c = t.check(7, &grown(), None, 100).unwrap();
             t.settle(&c, &[1]).unwrap();
@@ -1075,7 +1159,7 @@ mod tests {
         assert!(t.calibration() < 0.3, "{}", t.calibration());
         // And a check at a price then sends fewer guesses.
         let priced = t.check(7, &grown(), Some((400.0, 60.0)), 100).unwrap();
-        let fresh = TreeRounds::new()
+        let fresh = TreeRounds::new(MAX_TREE_ROWS)
             .check(7, &grown(), Some((400.0, 60.0)), 100)
             .unwrap();
         assert!(priced.guesses.len() < fresh.guesses.len());
@@ -1088,11 +1172,11 @@ mod tests {
     #[test]
     fn a_chain_no_drafter_rated_leaves_the_calibration_alone() {
         let chain = GrownTree::chain(&[10, 11, 12, 13]);
-        let mut rated = TreeRounds::new();
+        let mut rated = TreeRounds::new(MAX_TREE_ROWS);
         let c = rated.check(1, &chain, None, 64).unwrap();
         rated.settle(&c, &[10, 99]).unwrap();
         assert!(rated.calibration() < 0.9, "{}", rated.calibration());
-        let mut unrated = TreeRounds::new();
+        let mut unrated = TreeRounds::new(MAX_TREE_ROWS);
         let c = unrated.check(1, &chain, None, 64).unwrap().not_rated();
         let o = unrated.settle(&c, &[10, 99]).unwrap();
         assert_eq!(unrated.calibration(), 1.0);

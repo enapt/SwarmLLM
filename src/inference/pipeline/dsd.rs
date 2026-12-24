@@ -422,7 +422,8 @@ impl PipelineExecutor {
         // guesses ahead here only where one may flow, asked before any token —
         // a reply refused here falls through to the n-gram loop, one check at
         // a time. Where it flows, the drafter is chosen for that alone
-        // (`DrafterUse::OnlyInAFlow`) and must guess on a card.
+        // (`DrafterUse::OnlyInAFlow`) and must guess on a card, or grow the
+        // small tree a processor can (`dsd_flow::flows_from_this_processor`).
         let recurrent =
             super::dsd_flow::flows_with_the_walk(&self.shared_state, &self.request.model_id);
         if recurrent && !super::dsd_flow::recurrent_flow_may_start(self) {
@@ -568,7 +569,12 @@ impl PipelineExecutor {
             let chosen =
                 engine_drafter_for(&self.shared_state, &target, conversation, &here, using);
             if recurrent
-                && !(chosen.is_some() && super::dsd_flow::recurrent_drafter_off_card())
+                && !(chosen.is_some()
+                    && super::dsd_flow::flows_from_this_processor(
+                        &self.shared_state,
+                        &self.assignment.segments,
+                        self.verify_may_chain(),
+                    ))
                 && !chosen.as_ref().is_some_and(|spec| {
                     super::engine_drafter::guesses_on_a_card(
                         &self.shared_state,
@@ -589,7 +595,7 @@ impl PipelineExecutor {
                 tracing::debug!(
                     %request_id,
                     drafter = ?chosen.as_ref().map(|s| &s.model_id),
-                    "DSD: no drafter here grows this recurrent model's tree on a card — the n-gram loop runs it"
+                    "DSD: no drafter here grows this recurrent model's tree — the n-gram loop runs it"
                 );
                 return Ok(None);
             }
@@ -904,10 +910,9 @@ impl PipelineExecutor {
         // as well: a drafter that cannot would fail its first tree and end the
         // reply's guessing, where a chain would have kept it.
         let reads_trees = |model: &crate::types::ModelId| {
-            self.shared_state.gguf_meta_for(model).is_some_and(|m| {
-                crate::inference::model_arch::ModelArch::from_gguf_arch(&m.architecture)
-                    .reads_draft_trees()
-            })
+            self.shared_state
+                .gguf_meta_for(model)
+                .is_some_and(|m| m.reads_draft_trees())
         };
         let drafter_on_card = matches!(&drafter, Drafter::Engine(e)
             if self.shared_state.model_process_pool.runs_whole_on_the_card(e.model_id()));
@@ -941,29 +946,43 @@ impl PipelineExecutor {
         // it would load): its tree flows wherever it can still, since outside a
         // flow it guesses nothing at all — and nowhere else, never in tree
         // rounds (its family reads no tree but a flowing one).
+        let flow_draws = flow_shape_if_trees.as_ref().map(|shape| {
+            if shape.far_walks() {
+                super::dsd_tree::FlowDraws::AtTheFarEnd
+            } else {
+                super::dsd_tree::FlowDraws::Here
+            }
+        });
+        let segments = &self.assignment.segments;
+        let layers_on_cards = super::every_segment_runs_on_a_card(
+            &self.shared_state,
+            segments,
+            &self.request.model_id,
+            super::worker_requester(&self.request),
+        );
+        // This node's drafter or its layers on the processor: a tree of a few
+        // rows at a time, flowing or not at all (#756).
+        let on_the_processor = super::engine_drafter::guesses_for_a_processor()
+            && !(layers_on_cards && drafter_on_card);
         let trees_for_this_reply = if recurrent {
             flow_shape_if_trees.is_some()
         } else {
-            super::dsd_tree::trees_wanted(
-                super::every_segment_runs_on_a_card(
-                    &self.shared_state,
-                    &self.assignment.segments,
-                    &self.request.model_id,
-                    super::worker_requester(&self.request),
-                ),
+            (super::dsd_tree::trees_wanted(
+                layers_on_cards,
                 drafter_on_card,
                 farthest_round_trip_ms,
-                flow_shape_if_trees.as_ref().map(|shape| {
-                    if shape.far_walks() {
-                        super::dsd_tree::FlowDraws::AtTheFarEnd
-                    } else {
-                        super::dsd_tree::FlowDraws::Here
-                    }
-                }),
-            ) && matches!(&drafter, Drafter::Engine(e) if reads_trees(e.model_id()))
+                flow_draws,
+            ) || super::dsd_tree::flows_from_a_processor(
+                super::every_peer_runs_on_a_card(&self.shared_state, segments),
+                farthest_round_trip_ms,
+                flow_draws,
+            )) && matches!(&drafter, Drafter::Engine(e) if reads_trees(e.model_id()))
                 && reads_trees(&self.request.model_id)
         };
-        let mut trees = super::dsd_tree::TreeRounds::new();
+        let mut trees = super::dsd_tree::TreeRounds::new(super::most_tree_rows(
+            &self.shared_state,
+            &self.request.model_id,
+        ));
         let trees_from_the_start = trees_for_this_reply
             && super::tree_check_possible(
                 &self.shared_state,
@@ -997,6 +1016,7 @@ impl PipelineExecutor {
                     .flow_checks(
                         shape,
                         engine,
+                        on_the_processor,
                         current_pos as u32,
                         super::dsd_stream::StreamIo {
                             token_tx: &token_tx,
@@ -1092,6 +1112,12 @@ impl PipelineExecutor {
                         expected_kv_len = take_over.kv_len;
                         pending_truncate = Some(take_over.kv_len);
                         trees.reread = take_over.reread;
+                        // From a processor a tree flows or is not grown
+                        // (`dsd_tree::flows_from_a_processor`): the round that
+                        // reads the kept tokens again is the last with one.
+                        if on_the_processor {
+                            trees.refused = true;
+                        }
                         engine.follow(prompt_token_count, &generated);
                     }
                     Err(failed) => return Err(failed.error),

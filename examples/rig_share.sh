@@ -16,6 +16,7 @@
 #
 #   rig_share_init <model under test> <models dir>   # once; exits 2 if unusable
 #   rig_share <node data dir>                        # links SHARE_MODEL whole into its models/
+#                                                    # (SHARE_ALSO=<id>: and that one)
 
 . "$(dirname "${BASH_SOURCE[0]}")/test_models.sh"  # models_dir_for: the test set, else the node's folder
 
@@ -48,12 +49,18 @@ rig_share_init() {
 
 rig_share() {
   [ "${SHARE_MODEL:-none}" = none ] && return 0
-  local src="$RIG_SHARE_MODELS_DIR/$SHARE_MODEL" dst="$1/models/$SHARE_MODEL" f
+  rig_place_whole "$RIG_SHARE_MODELS_DIR/$SHARE_MODEL" "$1/models/$SHARE_MODEL"
+  # A second small model, to see which of two the node picks to guess with (#756).
+  [ -n "${SHARE_ALSO:-}" ] && rig_place_whole "$(models_dir_for "$SHARE_ALSO")/$SHARE_ALSO" "$1/models/$SHARE_ALSO"
+  echo "rig: $(basename "$1") holds $SHARE_MODEL${SHARE_ALSO:+ and $SHARE_ALSO} whole as well, so it shares 2+ parts (swarm_use)" >&2
+}
+
+rig_place_whole() { # source model folder, destination
+  local src="$1" dst="$2" f
   mkdir -p "$dst"
   for f in "$src"/*; do
     # A hard link where the filesystem allows it (nothing writes into a model
     # held whole with downloads off); a copy where it does not.
     ln "$f" "$dst/" 2>/dev/null || cp "$f" "$dst/" || { echo "rig: cannot place $f" >&2; exit 2; }
   done
-  echo "rig: $(basename "$1") holds $SHARE_MODEL whole as well, so it shares 2+ parts (swarm_use)" >&2
 }

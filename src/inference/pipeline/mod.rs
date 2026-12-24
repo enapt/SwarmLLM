@@ -18,7 +18,8 @@ pub(crate) mod handoff_prompt_cache;
 pub(crate) use engine_drafter::note_split_wanting_a_drafter;
 pub(crate) use engine_drafter::{
     beside_a_whole_model, draft_confidence_floor, drafter_to_acquire, drafter_to_leave_room_for,
-    sibling_to_acquire, DrafterSpec, DrafterToAcquire, DrafterUse, DRAFTER_WANTED_FOR,
+    sibling_to_acquire, sibling_to_load_ahead, DrafterSpec, DrafterToAcquire, DrafterUse,
+    DRAFTER_WANTED_FOR,
 };
 #[cfg(test)]
 pub(crate) use engine_drafter::{plant_vocabulary_match, DrafterStep};
@@ -992,11 +993,40 @@ pub(super) fn tree_check_possible(
     let Some(last) = segments.last() else {
         return false;
     };
-    let needs = needs | swarmllm_types::node::features::DRAFT_TREES;
+    let needs = needs
+        | swarmllm_types::node::features::DRAFT_TREES
+        | windowed_tree_features(shared_state, &last.shard_id.model_id);
     segments
         .iter()
         .all(|s| s.node_id == *local || shared_state.peer_advertises_feature(&s.node_id, needs))
         && (last.node_id == *local || peer_walks_at_tail(shared_state, &last.node_id))
+}
+
+/// The rows `model` reads in one check of a tree of guesses
+/// (`ModelArch::most_tree_rows`) — what every reply's `TreeRounds` is made with.
+pub(super) fn most_tree_rows(shared_state: &SharedState, model: &crate::types::ModelId) -> usize {
+    shared_state.gguf_meta_for(model).map_or(
+        crate::inference::layers::SsmState::MOST_ROWS_KEPT,
+        |m| {
+            crate::inference::model_arch::ModelArch::from_gguf_arch(&m.architecture)
+                .most_tree_rows()
+        },
+    )
+}
+
+/// What a tree of guesses asks of every peer holding `model`, beyond reading
+/// trees at all (`ModelArch::windowed_tree_features`, #753). The two answers to
+/// "may a tree go there" both ask it — [`tree_check_possible`] and
+/// `dsd_flow::flow_possible` — so no caller has to know the family. A model
+/// whose header this node does not hold is sent no tree in the first place.
+pub(super) fn windowed_tree_features(
+    shared_state: &SharedState,
+    model: &crate::types::ModelId,
+) -> u64 {
+    shared_state.gguf_meta_for(model).map_or(0, |m| {
+        crate::inference::model_arch::ModelArch::from_gguf_arch(&m.architecture)
+            .windowed_tree_features()
+    })
 }
 
 /// Does every machine of this plan run its layers of `model_id` whole on a
@@ -1031,14 +1061,33 @@ pub(super) fn every_segment_runs_on_a_card(
                 .model_process_pool
                 .runs_whole_on_the_card_for_a_plan(model_id, &ranges_here, requester)
         },
-        |node| {
-            shared_state.peer_registry.get(node).is_some_and(|p| {
-                p.capability
-                    .as_ref()
-                    .is_some_and(|c| c.models_run_on_card())
-            })
-        },
+        |node| peer_runs_on_a_card(shared_state, node),
     )
+}
+
+/// [`every_segment_runs_on_a_card`] of the peers' parts alone: what decides
+/// whether a check's extra rows are cheap where this node's own are not
+/// (`dsd_tree::flows_from_a_processor`). `false` for a plan with no peer.
+pub(super) fn every_peer_runs_on_a_card(
+    shared_state: &SharedState,
+    segments: &[crate::types::PipelineSegment],
+) -> bool {
+    let local = shared_state.identity.node_id();
+    segments.iter().any(|s| s.node_id != *local)
+        && every_segment_on_a_card(
+            segments,
+            local,
+            || true,
+            |node| peer_runs_on_a_card(shared_state, node),
+        )
+}
+
+fn peer_runs_on_a_card(shared_state: &SharedState, node: &crate::types::NodeId) -> bool {
+    shared_state.peer_registry.get(node).is_some_and(|p| {
+        p.capability
+            .as_ref()
+            .is_some_and(|c| c.models_run_on_card())
+    })
 }
 
 /// [`every_segment_runs_on_a_card`] over its two readings: this node's part

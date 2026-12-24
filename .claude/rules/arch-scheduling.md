@@ -273,7 +273,7 @@ Ask `scheduler::standby_covers` (the one predicate behind `segments_without_stan
 
 ## A question's route is warmed while its owner types (#516)
 
-**`pipeline::prompt_admission::warm_the_route_ahead`** is the one warm-up beyond a model run whole here: the route preview's plan, this node's segments as the owner's, every planned peer through the existing 1-token `PromptAdmissionAsk`. A/B `SWARMLLM_ROUTE_PRELOAD=0`.
+**`pipeline::prompt_admission::warm_the_route_ahead`** is the one warm-up of what does not run whole here: the route preview's plan, its own segments as the owner's, every planned peer by a 1-token `PromptAdmissionAsk`, then the helper (#755); `SWARMLLM_ROUTE_PRELOAD=0`.
 
 → `docs/invariants/memory.md` § "A split's peers are asked about room before the pass too" (**The same question warms a route**)
 
@@ -337,17 +337,17 @@ One place per decision (`.claude/rules/architecture.md` § "One invariant, N pat
 
 → `docs/invariants/scheduling.md` § "A split none of which is ours is LED by its head, never driven from here"
 
-A requester guesses only where **`SharedState::head_takes_requester_guesses`** says so — the head advertises `features::REQUESTER_GUESSES` (bit 28, not in `ALL`) and its last reply of this model did not begin without ids (`declined_guesses`, A/B `SWARMLLM_GUESS_DECLINES=0`); a carried `swarm_route` needs `features::CARRIED_ROUTE` (bit 30); `remote_generate::features_a_head_needs` is the one answer.
+A requester guesses only where **`SharedState::head_takes_requester_guesses`** says so — the head advertises `features::REQUESTER_GUESSES` (not in `ALL`) and its last reply of this model did not begin without ids (`declined_guesses`, A/B `SWARMLLM_GUESS_DECLINES=0`); a carried `swarm_route` needs `features::CARRIED_ROUTE` (bit 30); `remote_generate::features_a_head_needs` is the one answer.
 
 → `docs/invariants/scheduling.md` § "A requester guesses for the split its head leads"
 
 ## A split can check a TREE of guesses, and each row is checked only while it pays (#134)
 
-**`pipeline::tree_check_possible` is the one answer to "may this check carry a tree"**: every peer segment advertises `features::DRAFT_TREES` (bit 29, in `ALL`) and the tail walks; rows are chosen by cost (`draft_tree::worth_checking`), never a fixed size.
+**`pipeline::tree_check_possible` is the one answer to "may this check carry a tree"**: every peer segment advertises `features::DRAFT_TREES` and the tail walks; rows are chosen by cost (`draft_tree::worth_checking`).
 
 → `docs/invariants/scheduling.md` § "A split checks a tree of guesses"
 
-A block drafter's tree needs `features::BLOCK_TREES` (bit 46) of every peer.
+A block drafter's tree needs `features::BLOCK_TREES` of every peer; a windowed family's `WINDOWED_TREES` (`windowed_tree_features`).
 
 → `docs/invariants/inference.md` § "A recurrent layer reads a tree from each row's parent's state" (**The coordinator half**)
 
