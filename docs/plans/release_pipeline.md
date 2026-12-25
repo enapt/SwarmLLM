@@ -71,11 +71,25 @@ bump commit on main ─┬─ CI (Linux, Windows)            ~15 min ─┐
 
 ### What a release still waits for
 
-Expected push → published: about 60 minutes against 105 (the build and the gate, with everything else beside them). This is
-an estimate until the first release made this way; its times belong in this table's place. The gate is the longest part
-(~34 min, 23 of them the speed comparison) and is kept whole: it is the step that caught the releases that should not ship.
-A Mac build that finds no machine can still hold a release back, and nothing here can change that: the release is not
-published without the Mac files.
+Two rehearsals on 2026-12-25 built every file into a private draft (`release.yml` with `rehearsal=true`):
+
+| | Empty caches (the day the compiler was pinned) | Filled caches (every ordinary release) |
+|---|---|---|
+| All platforms except Apple Silicon | 69 min | **30 min** |
+| Slowest: Linux for graphics cards | 68 min | 23 min |
+| Windows for graphics cards | 27 min | 29 min |
+| Intel Mac | 32 min | 26 min |
+| Apple Silicon, once a machine was found | 21 min | 12 min |
+
+- **Expected push → published: about 60 minutes against 105**: the gate needs the Linux files (~23 min) and takes ~34, with
+  everything else beside it. This stays an estimate until the first release made this way; its times belong here.
+- The gate is kept whole (23 of its 34 minutes are the speed comparison): it is the step that caught the releases that should
+  not ship.
+- **Both rehearsals lost their Apple Silicon job to GitHub's shortage** (over the month before: 5 of 54 release builds). GitHub lets a job be repeated only once its whole run has
+  ended, so the first repeat starts at ~30 min, needs up to 15 to find a machine and ~12 to build: beside the gate, one lost
+  machine costs little or nothing; a second one costs about a quarter of an hour. A repeat builds only that platform, into the
+  same draft; `rerun-starved.yml` asked for one by itself and the draft came out whole, all 34 files as recorded.
+- A new compiler empties every cache: it goes in right after a release, never before one.
 
 ## Prior art
 
@@ -100,6 +114,7 @@ published without the Mac files.
 | Paid Mac machines | possible later if the shortage outlasts the winter |
 | A trial group of computers before everyone updates | worth having; needs an update channel in the program first |
 | A shorter gate | see above |
+| Building the Apple Silicon file on GitHub's Intel Macs, which are not short (0 of 29 release jobs lost) | it would end that wait, and it changes how a shipped file is made, for 1 release in 11. The next step if the shortage gets worse; the file must still be started on an Apple Silicon machine before it ships |
 
 ## The instructions and hooks (same audit)
 

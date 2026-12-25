@@ -14,8 +14,9 @@ on:
     workflows: ["CI", "macOS", "Release", "Cache warm"]
     types: [completed]
     branches: [main]
-  # A repeat asked for with GITHUB_TOKEN may not announce its own end, so the clock asks too. Not on the
-  # hour or the half: GitHub delays and drops timers then (its docs), and `*/30` never fired in its first hour.
+  # The event above is what this runs on: a repeat asked for with GITHUB_TOKEN announces its end too (seen
+  # 2026-12-25), so a job that is lost twice is asked for twice. The clock is only for an event that got lost:
+  # GitHub runs this repository's timers hours late.
   schedule:
     - cron: "13,43 * * * *"
   workflow_dispatch:
