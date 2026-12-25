@@ -1586,11 +1586,15 @@ late. At 07:45 41% of 667 were, by WHOLE round trips: link times pile up at 140-
 nothing between. A full queue would smear them; a step of one round trip is a message sent again, or one that did not fit the connection's window after a
 loss. `FlowGuard` (LEDBAT, RFC 6817) sees only delay past the least, takes it for a queue, and cut the checks out from 8 levels of 128 rows to 2 of 32-43
 (7-17 cuts a reply). And each late check holds those numbered after it at the far end.
-**Next:** (1) log quinn's `PathStats` beside each flow's end (lost packets, congestion events, window), on both computers, and read a poor hour: loss, or a
-window that shrank? (2) If loss: tell the guard (a delay with a loss in it is no queue sample, as TCP's Karn rule drops a re-sent segment's time), and
-time 8x128 against the cut on `netem loss 1%` at 150 ms, then on the real link. (3) If the window: `SWARMLLM_FLOW_*` cannot help, the transport's
-congestion control is the lever. **Prior art to read first:** BBR's loss-tolerant model, QUIC DATAGRAM + forward error correction for small urgent
-messages (RFC 9221), Karn's algorithm.
+**It is loss, not a full line** (`network::quic_loss`, the same logs): this computer's packets to Australia were lost 0 and 0.6% of the time last night, and
+785 of 13,937 (5.6%) and 1,317 of 18,065 (7.3%) at 07:45, the round trip unchanged at 148-165 ms and the window (0.1-20 MB) never short. A check of 7 rows
+is ~24 packets, so at that rate a good part of them wait a round trip for one missing piece, and every check numbered after it waits too.
+**Next:** (1) the guard: a delay on a connection that lost packets in that spell is no queue sample (Karn's rule for a re-sent segment's time); time 8x128
+kept against the cut on `netem loss 6%` at 150 ms, then on the real link. (2) The wait itself: a check cut into k pieces plus m spare ones, any k of
+them enough, so a lost packet costs no round trip. Only checks and answers need it, both computers must speak it (a feature bit), and the spares count
+against the uplink (about a sixth more at 24 + 4). A second whole copy needs no new version at the far end (#760 made a repeated number safe) but doubles
+the upload. **Prior art to read first:** forward error correction for calls (RFC 8854), QUIC DATAGRAM (RFC 9221), coding under congestion control
+(RFC 9265), Karn's algorithm.
 
 #### #642 — A far split's decode rounds queue behind part uploads on the far computer's uplink: uploads now step aside for a reply; tail loss unmeasured
 `P1` · split speed / transport · **PARTIAL** — 2026-12-20 · 12-21 uploads yield to inference (in v0.3.357) · history: archive § "Entry bodies to 2026-12-21" #642
