@@ -275,6 +275,21 @@ fn pinned_for(
     })
 }
 
+/// Whether the family's own helper for a model's END is pinned for
+/// `model_id`: the computer that ends a split of it may hold one
+/// ([`Guesser::GemmaHelper`]). Whether it does, only its answers say.
+pub(crate) fn a_helper_is_made_for(state: &SharedState, model_id: &ModelId) -> bool {
+    state.gguf_meta_for(model_id).is_some_and(|m| {
+        pinned_for(
+            HELPERS,
+            m.model_name.as_deref(),
+            &m.architecture,
+            m.embedding_length,
+        )
+        .is_some()
+    })
+}
+
 /// Models whose drafter fetch failed lately, so the download pass, which runs
 /// every few minutes, tries again only after [`TRY_AGAIN_AFTER`].
 static FAILED_LATELY: std::sync::LazyLock<

@@ -1009,16 +1009,16 @@ pub(super) fn failed_flow_hold_on() -> bool {
     })
 }
 
-/// How a recurrent model's reply guessed on its run: in a flow (`dsd.rs`, the
-/// drafter's tree flowing) or in the n-gram loop (`ngram_only_spec.rs`), the
-/// two ways such a reply guesses ahead at all ([`recurrent_flow_may_start`]).
+/// How a reply guessed on its run: with the small model here (`dsd.rs`: its tree
+/// flowing, all a recurrent model's can do) or in the n-gram loop
+/// (`ngram_only_spec.rs`), which also takes the guesses the far end makes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RecurrentGuessing {
+pub(super) enum WayOfGuessing {
     Flow,
     Loop,
 }
 
-/// What one way of guessing wrote on a recurrent run: the better of its last
+/// What one way of guessing wrote on a run: the better of its last
 /// two replies (one stalled reply never decides alone, gotcha #943), when the
 /// last was, and how many replies in a row it has kept.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1050,7 +1050,7 @@ impl Pace {
     }
 }
 
-/// What each way of guessing wrote on a recurrent run ([`Pace`]), when the
+/// What each way of guessing wrote on a run ([`Pace`]), when the
 /// loop was last given a reply to measure it ([`the_loop_takes_this_reply`]),
 /// and how many flows in a row were tried again and lost to the loop
 /// ([`flow_retried_after`]).
@@ -1097,29 +1097,35 @@ fn run_paces() -> &'static Paces {
     STORE.get_or_init(Default::default)
 }
 
-/// A recurrent model's reply over the run `key` wrote `tokens` after its first
-/// in `decode` by `how` — kept as that way's figure for the run
+/// A reply over the run `key` wrote `tokens` after its first in `decode` by
+/// `how` — kept as that way's figure for the run
 /// ([`the_loop_takes_this_reply`]); a reply shorter than [`PACE_LEAST_TOKENS`]
-/// or with no time keeps nothing.
-pub(super) fn note_recurrent_pace(
+/// or with no time keeps nothing, and one given to the loop to measure it
+/// leaves that to the next.
+pub(super) fn note_pace(
     key: String,
-    how: RecurrentGuessing,
+    how: WayOfGuessing,
     tokens: usize,
     decode: std::time::Duration,
     now: std::time::Instant,
 ) {
     let secs = decode.as_secs_f64();
+    let mut store = run_paces().lock().unwrap_or_else(|e| e.into_inner());
     if tokens < PACE_LEAST_TOKENS || secs <= 0.0 {
+        if how == WayOfGuessing::Loop {
+            if let Some(paces) = store.get_mut(&key) {
+                paces.loop_tried = None;
+            }
+        }
         return;
     }
     let tok_s = tokens as f64 / secs;
-    let mut store = run_paces().lock().unwrap_or_else(|e| e.into_inner());
     if store.len() >= GUARDS_KEPT_MOST && !store.contains_key(&key) {
         store.clear();
     }
     let paces = store.entry(key).or_default();
     match how {
-        RecurrentGuessing::Flow => {
+        WayOfGuessing::Flow => {
             let flow = Pace::with(paces.flow, tok_s, now);
             // A flow written while the loop holds a figure that still beats it
             // was a flow tried again that lost: the next waits twice as long.
@@ -1139,11 +1145,42 @@ pub(super) fn note_recurrent_pace(
             }
             paces.flow = Some(flow);
         }
-        RecurrentGuessing::Loop => paces.ngram = Some(Pace::with(paces.ngram, tok_s, now)),
+        WayOfGuessing::Loop => paces.ngram = Some(Pace::with(paces.ngram, tok_s, now)),
     }
 }
 
-/// Whether the n-gram loop takes this reply of a recurrent run instead of the
+/// The way of guessing a run of `model` tries first, where its replies then go
+/// by what BOTH wrote ([`the_loop_takes_this_reply`]); `None`: a small model
+/// here guesses for it whenever there is one, unmeasured.
+///
+/// - A recurrent model: the flow (#530).
+/// - A model whose family brings a helper for the computer that ENDS a split
+///   (#745, Gemma 4): the loop, which takes those guesses. Beside it a small
+///   model of another family is the slower one: Gemma 4 12B, 130 ms, an asker
+///   without a card, three replies of 120 words in 17.0 / 8.2 / 9.5 s by the
+///   helper there and 22.8 / 12.2 / 15.4 by a 0.5B here (2026-12-26). Whether
+///   the helper IS there, and what an asker's card makes of the 0.5B, only the
+///   run's own replies say.
+///
+/// Nothing to choose where the owner named a draft model
+/// (`inference.draft_model_path`): the loop never runs beside one, and a reply
+/// given to it would be written with no guess at all.
+pub(super) fn tried_first(
+    state: &SharedState,
+    model: &crate::types::ModelId,
+) -> Option<WayOfGuessing> {
+    if state.cfg().inference.draft_model_path.is_some() {
+        return None;
+    }
+    if flows_with_the_walk(state, model) {
+        return Some(WayOfGuessing::Flow);
+    }
+    (crate::inference::far_guesses::far_guesses_on()
+        && crate::model::huggingface::block_drafter::a_helper_is_made_for(state, model))
+    .then_some(WayOfGuessing::Loop)
+}
+
+/// Whether the n-gram loop takes this reply of a run instead of the
 /// flow, and why — the run's own measured choice between its two ways of
 /// guessing (FUTURE_WORK #530), each read as the better of its last two
 /// replies ([`Pace`]): where the loop wrote faster than a flow of two replies
@@ -1152,7 +1189,7 @@ pub(super) fn note_recurrent_pace(
 /// tried once more; where the flow has two replies and the loop none,
 /// ONE reply goes to the loop to measure it (marked here, at most one a
 /// [`PACES_KEPT_FOR`]) — never after the first, whose drafter load and graph
-/// captures are its own. Nothing measured: the flow, as before.
+/// captures are its own. Nothing measured: `first` ([`tried_first`]).
 ///
 /// The flow was the slowest reply of every arm on the 27B over this laptop and
 /// Australia (2026-12-02, `split27i_1202`: 2.2-2.9 tok/s against the loop's
@@ -1169,21 +1206,28 @@ pub(super) fn note_recurrent_pace(
 /// when its figure ages — the circuit breaker's half-open retry
 /// ([`note_recurrent_flow_failed`]) driven by a measured pace rather than a
 /// failure. `SWARMLLM_FLOW_BY_PACE=0`: the flow whenever it may start (the A/B).
-fn the_loop_takes_this_reply(key: &str, now: std::time::Instant) -> Option<String> {
+pub(super) fn the_loop_takes_this_reply(
+    key: &str,
+    first: WayOfGuessing,
+    now: std::time::Instant,
+) -> Option<String> {
     if !flow_by_pace_on() {
         return None;
     }
     let mut store = run_paces().lock().unwrap_or_else(|e| e.into_inner());
-    let paces = store.get_mut(key)?;
-    let (verdict, explores) = loop_verdict(paces, now);
+    let known = store.get(key).copied().unwrap_or_default();
+    let (verdict, explores) = loop_verdict(&known, first, now);
     if explores {
-        paces.loop_tried = Some(now);
+        if store.len() >= GUARDS_KEPT_MOST && !store.contains_key(key) {
+            store.clear();
+        }
+        store.entry(key.to_string()).or_default().loop_tried = Some(now);
     }
     // At info, unlike the other reasons a flow may not start: a reply that
     // skips its flow by pace is otherwise read off a log as the flow failing
     // to start (gotcha #1202's shape — the deciding line was at debug).
     if let Some(why) = &verdict {
-        tracing::info!(run = %key, %why, "DSD: the n-gram loop takes this reply of a recurrent run");
+        tracing::info!(run = %key, %why, "DSD: the n-gram loop takes this reply");
     }
     verdict
 }
@@ -1191,13 +1235,29 @@ fn the_loop_takes_this_reply(key: &str, now: std::time::Instant) -> Option<Strin
 /// [`the_loop_takes_this_reply`]'s reading of a run's `paces` at `now`: why
 /// the loop takes the reply, or `None`, and whether that is the one reply given
 /// to the loop to measure it.
-fn loop_verdict(paces: &RunPaces, now: std::time::Instant) -> (Option<String>, bool) {
+fn loop_verdict(
+    paces: &RunPaces,
+    first: WayOfGuessing,
+    now: std::time::Instant,
+) -> (Option<String>, bool) {
     let age = |at: std::time::Instant| now.saturating_duration_since(at);
+    let ngram = paces.ngram.filter(|p| age(p.at) < PACES_KEPT_FOR);
+    let untried = paces
+        .loop_tried
+        .is_none_or(|tried| age(tried) >= PACES_KEPT_FOR);
     let Some(flow) = paces.flow.filter(|p| age(p.at) < PACES_KEPT_FOR) else {
-        return (None, false);
+        let starts = first == WayOfGuessing::Loop && ngram.is_none() && untried;
+        return (
+            starts.then(|| {
+                "nothing measured on this run, and the computer that ends it may hold the \
+                 model's own helper — this reply measures the loop"
+                    .to_string()
+            }),
+            starts,
+        );
     };
     let flow_tok_s = flow.best_of_two;
-    match paces.ngram.filter(|p| age(p.at) < PACES_KEPT_FOR) {
+    match ngram {
         Some(ngram)
             if flow.replies >= 2
                 && ngram.best_of_two > flow_tok_s
@@ -1214,11 +1274,7 @@ fn loop_verdict(paces: &RunPaces, now: std::time::Instant) -> (Option<String>, b
             )
         }
         Some(_) => (None, false),
-        None if flow.replies >= 2
-            && paces
-                .loop_tried
-                .is_none_or(|tried| age(tried) >= PACES_KEPT_FOR) =>
-        {
+        None if flow.replies >= 2 && untried => {
             (
                 Some(format!(
                     "on this run a flow wrote {flow_tok_s:.1} tok/s and the n-gram loop has no \
@@ -1231,8 +1287,8 @@ fn loop_verdict(paces: &RunPaces, now: std::time::Instant) -> (Option<String>, b
     }
 }
 
-/// Whether a recurrent run chooses between the flow and the n-gram loop by
-/// their measured paces ([`the_loop_takes_this_reply`]): ON unless
+/// Whether a run chooses between the flow and the n-gram loop by their
+/// measured paces ([`the_loop_takes_this_reply`]): ON unless
 /// `SWARMLLM_FLOW_BY_PACE=0` (or `off` / `false`). Read once.
 fn flow_by_pace_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1952,7 +2008,8 @@ fn why_a_recurrent_flow_may_not_start(exec: &PipelineExecutor) -> Option<String>
     // Last: every condition above refuses the flow anyway, and this one may
     // mark a reply given to the loop to measure it (gotcha #943 read: a pace
     // is the better of two replies, never one cold one).
-    the_loop_takes_this_reply(&run_key(exec), std::time::Instant::now())
+    let first = tried_first(state, &exec.request.model_id)?;
+    the_loop_takes_this_reply(&run_key(exec), first, std::time::Instant::now())
 }
 
 /// May a reply over `segments` flow a small tree from this node's processor
@@ -4177,14 +4234,14 @@ mod tests {
         let at = |s: u64| t0 + Duration::from_secs(s);
         let mut paces = RunPaces::default();
         assert_eq!(
-            loop_verdict(&paces, t0),
+            loop_verdict(&paces, WayOfGuessing::Flow, t0),
             (None, false),
             "nothing measured: the flow"
         );
 
         paces.flow = Some(Pace::with(None, 2.2, t0));
         assert_eq!(
-            loop_verdict(&paces, at(1)),
+            loop_verdict(&paces, WayOfGuessing::Flow, at(1)),
             (None, false),
             "one cold flow decides nothing"
         );
@@ -4193,11 +4250,11 @@ mod tests {
             paces.flow.map(|p| (p.best_of_two, p.replies)),
             Some((2.6, 2))
         );
-        let (why, explores) = loop_verdict(&paces, at(31));
+        let (why, explores) = loop_verdict(&paces, WayOfGuessing::Flow, at(31));
         assert!(explores && why.unwrap_or_default().contains("measures the loop"));
         paces.loop_tried = Some(at(31));
         assert_eq!(
-            loop_verdict(&paces, at(32)),
+            loop_verdict(&paces, WayOfGuessing::Flow, at(32)),
             (None, false),
             "one try a window"
         );
@@ -4205,22 +4262,22 @@ mod tests {
         later.flow = Some(Pace::with(paces.flow, 2.5, at(30) + PACES_KEPT_FOR));
         later.flow = Some(Pace::with(later.flow, 2.5, at(31) + PACES_KEPT_FOR));
         assert!(
-            loop_verdict(&later, at(31) + PACES_KEPT_FOR).1,
+            loop_verdict(&later, WayOfGuessing::Flow, at(31) + PACES_KEPT_FOR).1,
             "a try a window old tries again"
         );
 
         paces.ngram = Some(Pace::with(None, 5.2, at(60)));
-        let (why, explores) = loop_verdict(&paces, at(61));
+        let (why, explores) = loop_verdict(&paces, WayOfGuessing::Flow, at(61));
         assert!(!explores && why.unwrap_or_default().contains("the n-gram loop 5.2"));
         assert_eq!(
-            loop_verdict(&paces, at(30) + FAILED_FLOW_HOLDS),
+            loop_verdict(&paces, WayOfGuessing::Flow, at(30) + FAILED_FLOW_HOLDS),
             (None, false),
             "the flow's figure a hold old: the flow is tried again"
         );
 
         paces.flow = Some(Pace::with(paces.flow, 14.0, at(700)));
         assert_eq!(
-            loop_verdict(&paces, at(701)),
+            loop_verdict(&paces, WayOfGuessing::Flow, at(701)),
             (None, false),
             "the flow wrote faster"
         );
@@ -4228,10 +4285,35 @@ mod tests {
         let past = at(700) + PACES_KEPT_FOR;
         paces.ngram = Some(Pace::with(paces.ngram, 30.0, at(61)));
         assert_eq!(
-            loop_verdict(&paces, past),
+            loop_verdict(&paces, WayOfGuessing::Flow, past),
             (None, false),
             "nothing kept past its time"
         );
+    }
+
+    /// A model that brings a helper for the far end (#745) gives its run's first reply to the loop, which takes that helper's guesses; the
+    /// small model here is then measured over two replies, and the faster keeps the run. A loop reply too short to measure gives the try back.
+    #[test]
+    fn a_run_whose_far_end_may_hold_a_helper_measures_the_loop_first() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let (flow, ngram) = (WayOfGuessing::Flow, WayOfGuessing::Loop);
+        let key = "pace-helper-model|a,b".to_string();
+        let takes = |s: u64| the_loop_takes_this_reply(&key, ngram, at(s)).is_some();
+        assert!(takes(0), "nothing measured: the loop first");
+        assert!(!takes(1), "one reply measures it");
+        note_pace(key.clone(), ngram, 4, Duration::from_secs(1), at(2));
+        assert!(takes(3), "four words measured nothing");
+        note_pace(key.clone(), ngram, 120, Duration::from_secs(8), at(12));
+        assert!(!takes(13), "the small model here is measured next");
+        note_pace(key.clone(), flow, 120, Duration::from_secs(20), at(33));
+        assert!(!takes(34), "and once more, warm");
+        note_pace(key.clone(), flow, 120, Duration::from_secs(12), at(46));
+        assert!(takes(47), "15 words a second beat 10");
+        note_pace(key.clone(), flow, 120, Duration::from_secs(5), at(60));
+        assert!(!takes(61), "24 beat 15");
+        // Every other family: nothing measured is the flow.
+        assert!(the_loop_takes_this_reply("pace-recurrent|a,b", flow, at(0)).is_none());
     }
 
     /// One reply that stalled never decides alone: a way's figure is the
@@ -4271,7 +4353,7 @@ mod tests {
         let t0 = Instant::now();
         let at = |s: u64| t0 + Duration::from_secs(s);
         let key = "pace-backoff-model|a,b".to_string();
-        let (flow, ngram) = (RecurrentGuessing::Flow, RecurrentGuessing::Loop);
+        let (flow, ngram) = (WayOfGuessing::Flow, WayOfGuessing::Loop);
         let losses = || {
             run_paces()
                 .lock()
@@ -4281,26 +4363,31 @@ mod tests {
         };
         let hold = FAILED_FLOW_HOLDS.as_secs();
         // Two flows at 2.5 tok/s, then the loop at 6.25: a hold to the next try.
-        note_recurrent_pace(key.clone(), flow, 100, Duration::from_secs(40), at(0));
-        note_recurrent_pace(key.clone(), flow, 100, Duration::from_secs(40), at(10));
-        note_recurrent_pace(key.clone(), ngram, 100, Duration::from_secs(16), at(20));
+        note_pace(key.clone(), flow, 100, Duration::from_secs(40), at(0));
+        note_pace(key.clone(), flow, 100, Duration::from_secs(40), at(10));
+        note_pace(key.clone(), ngram, 100, Duration::from_secs(16), at(20));
         assert_eq!(losses(), Some(0), "the first flows lost to nothing yet");
-        assert!(the_loop_takes_this_reply(&key, at(10 + hold - 1)).is_some());
-        assert!(the_loop_takes_this_reply(&key, at(10 + hold)).is_none());
+        assert!(the_loop_takes_this_reply(&key, WayOfGuessing::Flow, at(10 + hold - 1)).is_some());
+        assert!(the_loop_takes_this_reply(&key, WayOfGuessing::Flow, at(10 + hold)).is_none());
 
         // The flow tried again loses: two holds to the next try.
         let retried = 10 + hold;
-        note_recurrent_pace(key.clone(), flow, 100, Duration::from_secs(40), at(retried));
+        note_pace(key.clone(), flow, 100, Duration::from_secs(40), at(retried));
         assert_eq!(losses(), Some(1));
-        assert!(the_loop_takes_this_reply(&key, at(retried + 2 * hold - 1)).is_some());
-        assert!(the_loop_takes_this_reply(&key, at(retried + 2 * hold)).is_none());
+        assert!(
+            the_loop_takes_this_reply(&key, WayOfGuessing::Flow, at(retried + 2 * hold - 1))
+                .is_some()
+        );
+        assert!(
+            the_loop_takes_this_reply(&key, WayOfGuessing::Flow, at(retried + 2 * hold)).is_none()
+        );
 
         // A flow that wins starts the wait over.
         let won = retried + 2 * hold;
-        note_recurrent_pace(key.clone(), flow, 400, Duration::from_secs(20), at(won));
+        note_pace(key.clone(), flow, 400, Duration::from_secs(20), at(won));
         assert_eq!(losses(), Some(0));
         assert!(
-            the_loop_takes_this_reply(&key, at(won + 1)).is_none(),
+            the_loop_takes_this_reply(&key, WayOfGuessing::Flow, at(won + 1)).is_none(),
             "the flow wrote faster"
         );
     }
@@ -4314,7 +4401,7 @@ mod tests {
         let t0 = Instant::now();
         let at = |s: u64| t0 + Duration::from_secs(s);
         let key = "pace-first-flow-model|a,b".to_string();
-        let (flow, ngram) = (RecurrentGuessing::Flow, RecurrentGuessing::Loop);
+        let (flow, ngram) = (WayOfGuessing::Flow, WayOfGuessing::Loop);
         let losses = || {
             run_paces()
                 .lock()
@@ -4323,22 +4410,22 @@ mod tests {
                 .map(|p| p.flow_losses)
         };
         // The loop at 6.25 tok/s, then the run's first flow, cold, at 2.5.
-        note_recurrent_pace(key.clone(), ngram, 100, Duration::from_secs(16), at(0));
-        note_recurrent_pace(key.clone(), flow, 100, Duration::from_secs(40), at(10));
+        note_pace(key.clone(), ngram, 100, Duration::from_secs(16), at(0));
+        note_pace(key.clone(), flow, 100, Duration::from_secs(40), at(10));
         assert_eq!(losses(), Some(0), "one cold flow is no loss");
         assert!(
-            the_loop_takes_this_reply(&key, at(11)).is_none(),
+            the_loop_takes_this_reply(&key, WayOfGuessing::Flow, at(11)).is_none(),
             "the flow takes its second reply"
         );
         // Its second, warm, still slower: the loop takes the run for one hold
         // (the run's first figure, not a retry), as after two flows alone.
-        note_recurrent_pace(key.clone(), flow, 100, Duration::from_secs(30), at(20));
+        note_pace(key.clone(), flow, 100, Duration::from_secs(30), at(20));
         assert_eq!(losses(), Some(0));
         let hold = FAILED_FLOW_HOLDS.as_secs();
-        assert!(the_loop_takes_this_reply(&key, at(20 + hold - 1)).is_some());
-        assert!(the_loop_takes_this_reply(&key, at(20 + hold)).is_none());
+        assert!(the_loop_takes_this_reply(&key, WayOfGuessing::Flow, at(20 + hold - 1)).is_some());
+        assert!(the_loop_takes_this_reply(&key, WayOfGuessing::Flow, at(20 + hold)).is_none());
         // The flow tried again and slower: that is a loss.
-        note_recurrent_pace(
+        note_pace(
             key.clone(),
             flow,
             100,
@@ -4354,30 +4441,32 @@ mod tests {
     fn a_short_reply_keeps_no_pace_and_a_pace_is_its_runs_own() {
         let t0 = Instant::now();
         let key = "pace-run-model|a,b".to_string();
-        let flow = RecurrentGuessing::Flow;
-        note_recurrent_pace(key.clone(), flow, 4, Duration::from_secs(2), t0);
-        note_recurrent_pace(key.clone(), flow, 4, Duration::from_secs(2), t0);
+        let flow = WayOfGuessing::Flow;
+        note_pace(key.clone(), flow, 4, Duration::from_secs(2), t0);
+        note_pace(key.clone(), flow, 4, Duration::from_secs(2), t0);
         assert!(
-            the_loop_takes_this_reply(&key, t0).is_none(),
+            the_loop_takes_this_reply(&key, WayOfGuessing::Flow, t0).is_none(),
             "4 tokens keep nothing"
         );
-        note_recurrent_pace(key.clone(), flow, 48, Duration::from_secs(20), t0);
-        note_recurrent_pace(key.clone(), flow, 160, Duration::from_secs(60), t0);
+        note_pace(key.clone(), flow, 48, Duration::from_secs(20), t0);
+        note_pace(key.clone(), flow, 160, Duration::from_secs(60), t0);
         assert!(
-            the_loop_takes_this_reply(&key, t0).is_some(),
+            the_loop_takes_this_reply(&key, WayOfGuessing::Flow, t0).is_some(),
             "the loop is measured once"
         );
         assert!(
-            the_loop_takes_this_reply(&key, t0).is_none(),
+            the_loop_takes_this_reply(&key, WayOfGuessing::Flow, t0).is_none(),
             "and only once"
         );
-        let ngram = RecurrentGuessing::Loop;
-        note_recurrent_pace(key.clone(), ngram, 160, Duration::from_secs(30), t0);
+        let ngram = WayOfGuessing::Loop;
+        note_pace(key.clone(), ngram, 160, Duration::from_secs(30), t0);
         assert!(
-            the_loop_takes_this_reply(&key, t0).is_some(),
+            the_loop_takes_this_reply(&key, WayOfGuessing::Flow, t0).is_some(),
             "5.3 tok/s beat 2.7"
         );
-        assert!(the_loop_takes_this_reply("pace-other-model|a,b", t0).is_none());
+        assert!(
+            the_loop_takes_this_reply("pace-other-model|a,b", WayOfGuessing::Flow, t0).is_none()
+        );
     }
 
     /// A flow its client stopped holds nothing (pre-release review,

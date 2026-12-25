@@ -13692,6 +13692,23 @@ first layers on a processor and the rest on a card 130 ms away, 120 greedy token
 for 32 values. The helper took them with `to_dtype`, so on a processor every guess of v0.3.359 and v0.3.360 failed on a shape (256 against 272), a warning on that
 computer, and the reply went on without. `Seen::of` reads through `kv_write::values_of` like every other reader. Test `rows_kept_in_eight_bits_are_read_as_values`.
 
+**On a processor the helper grows a dozen guesses, two a forward (2026-12-26).** Read right, it still gained nothing there: asked for the card's 63 guesses, fifteen a
+forward, it took 301 ms a round on 8 cores beside a plain step of ~280, and the asking computer sent on 6-10 of them. A forward reads the whole helper from memory
+(428 MB, two thirds of it the 262,144-word table) whatever it asks, so what counts is how many forwards a round takes and how deep they go
+(`SharedKvHead::shape_here`, `GUESSES_ON_A_PROCESSOR`), and the big model's rows are read where they lie by its own attention kernels (`Seen::attended_by`), not
+widened to f32 once a round. 111 ms a round, as many guesses kept (32 / 44 / 40 of 60 words against 33 / 43 / 39). Gemma 4 12B Q3_K_S, 60 greedy words of a story /
+code / an explanation, ms to write them:
+
+| The computer that ends the split, 130 ms away, on 8 cores | story / code / explanation |
+|---|---|
+| no guesses (what v0.3.360 came to) | 17,384 / 16,095 / 16,126 |
+| the card's 63 guesses | 20,986 / 15,283 / 17,360 |
+| twelve, two a forward | 13,662 / 8,561 / 9,906 |
+
+Whole on one computer without a card, tok/s without / with it: story 6.3 / 8.5, code 6.8 / 11.1, edit 7.1 / 10.3 (`~/swarmllm-gate/n1226/{helper,whole12}.sh`).
+Weighed and not built: a short word list for its table (as the guess heads read, `DRAFT_HOT_ROWS`): ~50 ms of a ~530 ms round, for the one guess in ten on prose
+that lies past the list. Tests `a_processor_grows_a_smaller_tree_than_a_card`, `rows_kept_in_eight_bits_are_read_as_values`.
+
 ## Every reply teaches its own guesser (2026-12-24, FUTURE_WORK #751)
 
 Before it, a model with no small sibling, guess head or helper guessed only what it could copy from the conversation. The guesser is a kernel ridge

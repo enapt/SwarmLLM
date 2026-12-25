@@ -74,7 +74,8 @@ impl ReplyRows<'_> {
     }
 }
 
-/// One layer's keys and values as a round's guesses read them, in f32.
+/// One layer's keys and values as a round's guesses read them: the cache's own rows on a processor, whose kernels read them as they are
+/// stored; a copy in f32, consecutive in memory, on a card.
 struct Seen {
     k: Tensor,
     v: Tensor,
@@ -120,12 +121,14 @@ impl Seen {
                 Tensor::from_vec(mask, (1, 1, 1, len), device)
             })
             .transpose()?;
-        // Consecutive in memory: a matrix product takes them, transposed or not, without another copy.
-        // As VALUES (`values_of`): a processor keeps a row as 8-bit blocks (#606), whose bytes are no numbers.
+        let in_place = device.is_cpu() && k.device().is_cpu();
         let taken = |t: Tensor| {
-            super::kv_write::values_of(&t.narrow(2, start, len)?, DType::F32)?
-                .to_device(device)?
-                .contiguous()
+            let rows = t.narrow(2, start, len)?;
+            if in_place {
+                Ok(rows)
+            } else {
+                Self::wide(&rows)?.to_device(device)?.contiguous()
+            }
         };
         Ok(Self {
             k: taken(k)?,
@@ -133,7 +136,62 @@ impl Seen {
             hidden,
         })
     }
+
+    /// `rows` as f32 VALUES: a processor keeps a row as 8-bit blocks (#606), whose bytes are no numbers.
+    fn wide(rows: &Tensor) -> candle_core::Result<Tensor> {
+        super::kv_write::values_of(rows, DType::F32)
+    }
+
+    /// What `q`, `[1, heads, words, head]`, reads of these rows, in the same shape; every word sees all of them. No 1/sqrt(head): the
+    /// helper's queries are normed. On a processor by the big model's own attention kernels, which take the rows as the cache holds them:
+    /// widened for a matrix product, both layers' whole history would be written out once a round.
+    fn attended_by(&self, q: &Tensor) -> candle_core::Result<Tensor> {
+        use crate::inference::{decode_attn, prefill_attn};
+        let asked = q.dim(2)?;
+        if q.device().is_cpu() {
+            let len = self.k.dim(2)?;
+            let mask = self
+                .hidden
+                .as_ref()
+                .map(|m| m.broadcast_as((1, 1, asked, len)))
+                .transpose()?;
+            let kernel = if asked == 1 {
+                decode_attn::gqa_decode_attention_cpu
+            } else {
+                prefill_attn::gqa_prefill_attention_cpu
+            };
+            if let Some(read) = kernel(q, &self.k, &self.v, mask.as_ref(), 1.0, None, 0, None)? {
+                return Ok(read);
+            }
+        }
+        self.by_products(q)
+    }
+
+    /// [`Self::attended_by`] as two matrix products: a card, and whatever the processor's kernels decline.
+    fn by_products(&self, q: &Tensor) -> candle_core::Result<Tensor> {
+        let (_, heads, asked, head) = q.dims4()?;
+        // [1, key heads, queries a key head x words, head] against [1, key heads, rows, head].
+        let (k, v) = (Self::wide(&self.k)?, Self::wide(&self.v)?);
+        let groups = k.dim(1)?;
+        let q = q.reshape((1, groups, heads / groups * asked, head))?;
+        let mut scores = q.contiguous()?.matmul(&k.transpose(2, 3)?.contiguous()?)?;
+        if let Some(hidden) = &self.hidden {
+            scores = scores.broadcast_add(hidden)?;
+        }
+        candle_nn::ops::softmax_last_dim(&scores)?
+            .matmul(&v.contiguous()?)?
+            .reshape((1, heads, asked, head))
+    }
 }
+
+/// The most guesses a round grows on a processor, and how many of them one forward asks. A forward there reads the whole helper from memory
+/// (428 MB for the 12B's) whatever it asks, and every guess scores 262,144 words: the card's 63 guesses, fifteen a forward, took ~301 ms a
+/// round on 8 cores, more than the plain step they were to save (2026-12-26), while the asking computer sent 6-10 of them. Two a forward buy
+/// the same dozen guesses six words deep.
+const GUESSES_ON_A_PROCESSOR: super::row_tree::RowTree = super::row_tree::RowTree {
+    nodes: 12,
+    per_step: 2,
+};
 
 pub(crate) struct SharedKvHead {
     /// The big model's token table, and what a row of it is multiplied by: the helper reads each word as that model does.
@@ -162,6 +220,17 @@ fn err(what: &str) -> impl Fn(candle_core::Error) -> SwarmError + '_ {
 impl SharedKvHead {
     pub(super) fn on_a_card(&self) -> bool {
         self.device.is_cuda()
+    }
+
+    /// The tree grown here for one asked for in `shape`: no larger than pays on a processor ([`GUESSES_ON_A_PROCESSOR`]).
+    fn shape_here(&self, shape: super::row_tree::RowTree) -> super::row_tree::RowTree {
+        if !self.device.is_cpu() {
+            return shape;
+        }
+        super::row_tree::RowTree {
+            nodes: shape.nodes.min(GUESSES_ON_A_PROCESSOR.nodes),
+            per_step: shape.per_step.min(GUESSES_ON_A_PROCESSOR.per_step),
+        }
     }
 
     /// The helper in `dir`, for a model of `layers` layers and `width` values a row. An error names what does not match: a helper made for
@@ -320,6 +389,21 @@ impl SharedKvHead {
         })
     }
 
+    /// A tree of guesses after a word, the row before it and its position, no larger than pays on this helper's device ([`Self::shape_here`]).
+    fn grown(
+        &self,
+        (next_token, hidden, at): (u32, &Tensor, usize),
+        shape: super::row_tree::RowTree,
+        reply: (
+            &crate::types::SamplingParams,
+            &[u32],
+            Option<&crate::inference::coupled_noise::CoupledNoise>,
+        ),
+        ask: &mut super::row_tree::AskRows<'_>,
+    ) -> Result<crate::inference::draft_tree::GrownTree, SwarmError> {
+        super::row_tree::grown_by_rows(next_token, hidden, at, self.shape_here(shape), reply, ask)
+    }
+
     /// `words` as the big model reads them: `[1, words, target width]`, scaled, on the helper's device.
     fn embedded(&self, words: &[u32]) -> candle_core::Result<Tensor> {
         let rows = self
@@ -382,16 +466,8 @@ impl Block {
             .transpose(1, 2)?
             .contiguous()?;
         let q = self.turned(&self.q_norm.forward(&q)?, at)?;
-        // [1, key heads, queries a key head x words, head] against [1, key heads, rows, head]; no 1/sqrt(head): the queries are normed.
-        let groups = seen.k.dim(1)?;
-        let q = q.reshape((1, groups, self.heads / groups * asked, self.head_dim))?;
-        let mut scores = q.contiguous()?.matmul(&seen.k.transpose(2, 3)?)?;
-        if let Some(hidden) = &seen.hidden {
-            scores = scores.broadcast_add(hidden)?;
-        }
-        let read = candle_nn::ops::softmax_last_dim(&scores)?
-            .matmul(&seen.v)?
-            .reshape((1, self.heads, asked, self.head_dim))?
+        let read = seen
+            .attended_by(&q)?
             .transpose(1, 2)?
             .contiguous()?
             .reshape((1, asked, self.heads * self.head_dim))?;
@@ -636,10 +712,8 @@ impl SplitModel {
             .ok_or_else(|| SwarmError::Internal("Gemma 4 helper: the reply has no cache".into()))?;
         let (head, windowed, global) = self.helper_reads(&entry, rows)?;
         let at = rows.at();
-        super::row_tree::grown_by_rows(
-            next_token,
-            hidden,
-            at,
+        head.grown(
+            (next_token, hidden, at),
             shape,
             (sampling, history, noise),
             &mut |words, from| {
@@ -867,23 +941,80 @@ mod tests {
     }
 
     /// A processor keeps the big model's rows as 8-bit blocks (#606): a guess reads their values, never their bytes. Read as they lie, a row
-    /// of 32 is 34 wide, and every guess of v0.3.359 and v0.3.360 made on a processor failed there.
+    /// of 32 is 34 wide, and every guess of v0.3.359 and v0.3.360 made on a processor failed there. Read by the big model's own kernels and
+    /// widened for a matrix product, they say the same, for one guess and for several, with rows between them the reply refused or without.
     #[test]
     fn rows_kept_in_eight_bits_are_read_as_values() {
         let (k, v) = (tensor(&[1, 2, 6, 32], 70), tensor(&[1, 2, 6, 32], 71));
-        let mut kv = LayerKv::with_storage(2, 16, 16, super::super::kv_cache::KvStorage::Q8);
-        kv.append(&k, &v).unwrap();
-        assert_eq!(kv.k().unwrap().unwrap().dtype(), DType::U8);
-        for (window, from) in [(None, 0), (Some(WINDOW), 4)] {
-            let seen = Seen::of(&kv, ReplyRows::all(6), window, &Device::Cpu).unwrap();
-            for (read, said) in [(&seen.k, &k), (&seen.v, &v)] {
-                let said = said.narrow(2, from, 6 - from).unwrap();
-                assert_eq!(read.dims(), said.dims());
-                let apart = (read - said).unwrap().abs().unwrap().flatten_all().unwrap();
-                let worst = apart.max(0).unwrap().to_scalar::<f32>().unwrap();
-                assert!(worst < 0.6 / 127.0, "{worst}");
+        let of = |storage| {
+            let mut kv = LayerKv::with_storage(2, 16, 16, storage);
+            kv.append(&k, &v).unwrap();
+            kv
+        };
+        use super::super::kv_cache::KvStorage;
+        let (small, plain) = (of(KvStorage::Q8), of(KvStorage::F32));
+        assert_eq!(small.k().unwrap().unwrap().dtype(), DType::U8);
+        let refused = ReplyRows {
+            until: 3,
+            past: &[0, 2],
+        };
+        for rows in [ReplyRows::all(6), refused] {
+            for window in [None, Some(WINDOW)] {
+                let here = |kv| Seen::of(kv, rows, window, &Device::Cpu).unwrap();
+                let (small, plain) = (here(&small), here(&plain));
+                // Read where they lie: no copy of the history a round.
+                assert_eq!(small.k.dtype(), DType::U8);
+                // As a card reads them: a copy in f32.
+                let copied = Seen {
+                    k: Seen::wide(&small.k).unwrap(),
+                    v: Seen::wide(&small.v).unwrap(),
+                    hidden: small.hidden.clone(),
+                };
+                for asked in [1, 3] {
+                    let q = tensor(&[1, HEADS, asked, 32], 72);
+                    let read = small.attended_by(&q).unwrap();
+                    assert_eq!(read.dims(), [1, HEADS, asked, 32]);
+                    assert_close(&read, &copied.attended_by(&q).unwrap());
+                    assert_close(&read, &copied.by_products(&q).unwrap());
+                    let apart = (read - plain.attended_by(&q).unwrap()).unwrap();
+                    let apart = apart.abs().unwrap().flatten_all().unwrap();
+                    let worst = apart.max(0).unwrap().to_scalar::<f32>().unwrap();
+                    assert!(worst < 0.03, "{worst}");
+                }
             }
         }
+    }
+
+    /// A processor grows a small, deep tree whatever it is asked for, and never more than it is asked for: two guesses a forward, so a dozen
+    /// takes seven forwards and stands six deep where fifteen a forward stood one or two.
+    #[test]
+    fn a_processor_grows_a_smaller_tree_than_a_card() {
+        use super::super::row_tree::RowTree;
+        let (head, windowed, global) = (helper(), cache(2, 6, 50), cache(1, 6, 60));
+        let rows = ReplyRows::all(6);
+        let (w, g) = (seen(&windowed, rows, false), seen(&global, rows, true));
+        let hidden = tensor(&[1, 1, TARGET], 2);
+        let sampling = crate::types::SamplingParams {
+            temperature: 0.0,
+            ..Default::default()
+        };
+        let grown = |nodes, per_step| {
+            let mut asked = Vec::new();
+            let tree = head
+                .grown(
+                    (4, &hidden, 6),
+                    RowTree { nodes, per_step },
+                    (&sampling, &[], None),
+                    &mut |words, from| {
+                        asked.push(words.len());
+                        head.guess(words, from, 6, &w, &g)
+                    },
+                )
+                .unwrap();
+            (tree.tokens.len(), asked)
+        };
+        assert_eq!(grown(63, 15), (12, vec![1, 2, 2, 2, 2, 2]));
+        assert_eq!(grown(3, 1).1, vec![1; 3]);
     }
 
     /// A check's refused guesses are still in the cache when the next round's are made: what is read is the rows the reply kept.

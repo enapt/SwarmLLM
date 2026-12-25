@@ -8449,7 +8449,7 @@ From the rules file (moved 2026-11-29):
   run's, so it is measured per `run_key`, never fixed by family. And the flow's out-of-memory now answering as a refusal
   for room (`SplitModel::a_flows_step_without_room`, the same day) means fewer such flows end in the hold. **Now**
   `dsd.rs` and `ngram_only_spec.rs` keep each recurrent reply's pace after its first token
-  (`dsd_flow::note_recurrent_pace`, ≥ `PACE_LEAST_TOKENS`) and `why_a_recurrent_flow_may_not_start` asks
+  (`dsd_flow::note_pace`, ≥ `PACE_LEAST_TOKENS`) and `why_a_recurrent_flow_may_not_start` asks
   `the_loop_takes_this_reply` LAST, after every condition that refuses the flow anyway: the loop takes the run's
   replies while its figure beats the flow's, until the flow's is `flow_retried_after` old, then the flow is tried once
   more — `FAILED_FLOW_HOLDS`, doubled for each re-tried flow in a row that lost again, to 8× (80 min; Akka's and
@@ -8468,6 +8468,14 @@ From the rules file (moved 2026-11-29):
   breaker's half-open retry, driven by a pace). Tests `a_recurrent_run_keeps_the_way_of_guessing_that_wrote_faster_on_it`,
   `a_ways_pace_is_the_better_of_its_last_two_replies`, `a_flow_that_keeps_losing_is_tried_again_less_often`,
   `a_short_reply_keeps_no_pace_and_a_pace_is_its_runs_own`.
+  **Also a run whose far end may hold the model's own helper (2026-12-26, #745)**: `dsd_flow::tried_first` names the way tried first, the flow for a
+  recurrent model, the loop for a Gemma 4 with a pinned helper (`block_drafter::a_helper_is_made_for`), since the loop takes that helper's guesses. Until
+  then a small model on the asking computer always won the choice: Gemma 4 12B, 130 ms, an asker without a card, 22.8 / 12.2 / 15.4 s a reply with a 0.5B here
+  against 17.0 / 8.2 / 9.5 with the helper there and no 0.5B. A loop reply too short to measure gives its try back. Every other family is unmeasured, as before: a
+  measuring reply costs what the slower way costs, and nothing suggests the loop there. **A reply is left to the loop only where the loop will run it**
+  (`ngram_only_spec::takes_the_far_ends_guesses`; no choice at all beside a configured `draft_model_path`): one it refuses is written with no guess at all.
+  On the rig, the asker holding a 0.5B: 18.0 / 13.0 / 14.5 s, the first reply by the loop, then two flows. Test
+  `a_run_whose_far_end_may_hold_a_helper_measures_the_loop_first`.
   A/B `SWARMLLM_FLOW_BY_PACE=0`. **Measured 2026-12-02** (`~/swarmllm-gate/split27k_1202/`, the 27B TH [0,9) + AU,
   hold off, five asks an arm): on, 2.14 / 2.82 flowing then 7.02 / 5.85 / 6.27 in the loop; off, 1.46-2.94 flowing
   throughout, four of five flows refused for this end's 166 MB budget. A reply the loop takes logs why at info.

@@ -433,6 +433,18 @@ impl PipelineExecutor {
             );
             return Ok(None);
         }
+        // A model whose split may end beside its own helper: that end's guesses,
+        // which the n-gram loop takes, or the small model here, whichever
+        // wrote faster on this run. A recurrent one was asked above.
+        let by_pace = super::dsd_flow::tried_first(&self.shared_state, &self.request.model_id)
+            .filter(|_| recurrent || super::ngram_only_spec::takes_the_far_ends_guesses(self));
+        if let Some(first) = by_pace.filter(|_| !recurrent) {
+            let key = super::dsd_flow::run_key(self);
+            let now = std::time::Instant::now();
+            if super::dsd_flow::the_loop_takes_this_reply(&key, first, now).is_some() {
+                return Ok(None);
+            }
+        }
         let max_tokens = self.request.sampling_params.max_tokens;
         let initial_gamma = self.shared_state.cfg().inference.guesses_per_check().max(2);
         // γ is chosen each round from MEASURED costs (Leviathan et al. §3.4):
@@ -719,8 +731,8 @@ impl PipelineExecutor {
             Drafter::Engine(e) => e.model_id().0.clone(),
         };
 
-        // From the first token on: the reply's pace, kept for a recurrent
-        // run's choice between the flow and the loop (`dsd_flow::note_recurrent_pace`).
+        // From the first token on: the reply's pace, kept for a run's choice
+        // between the flow and the loop (`dsd_flow::note_pace`).
         let mut decode_started = std::time::Instant::now();
         let mut generated: Vec<u32> = vec![first_token];
         let mut current_pos = prompt_token_count;
@@ -1770,10 +1782,10 @@ impl PipelineExecutor {
             }
         }
 
-        if recurrent {
-            super::dsd_flow::note_recurrent_pace(
+        if by_pace.is_some() {
+            super::dsd_flow::note_pace(
                 super::dsd_flow::run_key(self),
-                super::dsd_flow::RecurrentGuessing::Flow,
+                super::dsd_flow::WayOfGuessing::Flow,
                 generated.len().saturating_sub(paced_from),
                 decode_started.elapsed(),
                 std::time::Instant::now(),

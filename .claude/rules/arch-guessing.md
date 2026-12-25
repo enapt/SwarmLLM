@@ -21,7 +21,8 @@ nothing", `arch-scheduling.md` § drafters.
 
 The last segment has the final state, the head and the words kept: **`far_guesses::sent_with`** puts a rated tree after its answer's rows,
 **`far_guesses::read_from`** refuses what no honest segment sends. Asked by a number among `BlockRowsWanted::layers` that is no layer, so an older
-peer ignores it: two answers without guesses and the reply asks no more (`FarSource::take_in`). The asking side is
+peer ignores it: two answers without guesses and the reply asks no more (`FarSource::take_in`). On a processor Gemma's helper grows its own small tree whatever is
+asked (`SharedKvHead::shape_here`) and reads the cache's rows in place (`Seen::attended_by`). The asking side is
 **`pipeline::far_source::FarSource`**; every path that asks goes through `beside_the_layers`, every answer through `note_answer`. A/B
 `SWARMLLM_FAR_GUESSES=0`.
 

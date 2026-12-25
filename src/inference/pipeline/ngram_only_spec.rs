@@ -662,6 +662,13 @@ pub(super) fn eligible(exec: &PipelineExecutor, guessed: bool) -> bool {
         .is_some()
 }
 
+/// Would the loop run this reply on guesses of the computer that ends the
+/// split (#745)? Asked before a reply is left to it: one it then refuses is
+/// written with no guess at all.
+pub(super) fn takes_the_far_ends_guesses(exec: &PipelineExecutor) -> bool {
+    super::far_source::FarSource::for_plan(exec).is_some() && eligible(exec, true)
+}
+
 impl PipelineExecutor {
     /// Try the draft-free n-gram-only speculative path. Returns
     /// `Ok(None)` when ineligible (caller falls back to standard
@@ -1670,12 +1677,12 @@ impl PipelineExecutor {
             }
         }
 
-        // A recurrent run's loop pace, beside its flow's: the run keeps the
-        // faster (`dsd_flow::the_loop_takes_this_reply`).
-        if super::dsd_flow::flows_with_the_walk(&self.shared_state, &self.request.model_id) {
-            super::dsd_flow::note_recurrent_pace(
+        // The loop's pace, beside the small model's: a run that measures both
+        // keeps the faster (`dsd_flow::the_loop_takes_this_reply`).
+        if super::dsd_flow::tried_first(&self.shared_state, &self.request.model_id).is_some() {
+            super::dsd_flow::note_pace(
                 super::dsd_flow::run_key(self),
-                super::dsd_flow::RecurrentGuessing::Loop,
+                super::dsd_flow::WayOfGuessing::Loop,
                 generated.len().saturating_sub(1),
                 decode_started.elapsed(),
                 std::time::Instant::now(),

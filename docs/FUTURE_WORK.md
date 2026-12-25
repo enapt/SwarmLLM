@@ -69,7 +69,8 @@ entry closes on a confirming read; a closed one is reopened only if the read con
    save. The smallest guesser that pays there, and an asker that prices what it is sent.
 3. **#428 → #437, #436, #435** — a block drafter at the split's far end, 4-5 tokens a round trip on every popular
    model. The 30B's flow test comes first, once one computer holds it whole: prose ≥ 15 or code ≥ 25 tok/s in some arm, else drop it.
-4. **#745** — Gemma 4's own helper at a split's last segment: 1.8-2.4x on the rig, its file fetched there since 2026-12-26. Left: the real link, the 26B.
+4. **#745** — Gemma 4's own helper at a split's last segment: 1.5-2.4x on the rig, 1.3-1.9x where that computer has no card; its file is fetched there
+   since 2026-12-26. Left: the real link, the 26B.
 5. **#461**'s other half — a mixture model's experts on the processor beside a card (Australia ran 22 of 24 layers of the 26B that way): built
    2026-12-24, prose +50% here; left: see it there, and size a banked model's guess rounds by its slots (copied replies lost 20%).
 6. **#669** — two of the most-run models between (Gemma 4 26B, gpt-oss-20b) are refused or run at 2-3 tok/s while the
@@ -4167,6 +4168,8 @@ held, attached first, and then no DFlash drafter beside it (`HeadWritesFaster`).
 **(2), a split's last segment:** the code shipped in v0.3.360 (`inference::far_guesses`), the FILE only since 2026-12-26: it is fetched where the parts of the
 model's last two layers are held, not only where all are (`block_drafter::Guesser::reads`). The 12B at Q3_K_S, its first layers on a processor, the rest on a
 card 130 ms away, 120 greedy tokens of story / code / explanation: no guesses 21.9 / 18.1 / 20.4 s, learned guesses 18.2 / 17.1 / 18.1, helper 12.1 / 7.4 / 8.8.
+**On a processor** every guess of v0.3.359 and .360 failed; fixed 2026-12-26 and cut to a dozen a round: a split's last segment without a card 1.3 / 1.9 / 1.6x, a
+whole 12B 1.35 / 1.6 / 1.45x. An asker with a small model of its own measures that against the far end's helper, run by run (`dsd_flow::tried_first`).
 
 **Next:** (2b) the same on the real link once Australia runs the release that fetches it (12B, 26B).
 (3) the same file for a computer that runs only the last layers. The 26B's experts on a
