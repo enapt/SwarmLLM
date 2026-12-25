@@ -33,6 +33,9 @@ pub(crate) fn whole_model() -> SplitModel {
     m.total_layers = 3;
     m.layer_end = 3;
     m.kv_model_key = "0-3-3".into();
+    // Its words are random: one of them ending the reply failed a test that
+    // reads on 20 times in 600 (2026-12-25). A test about the end sets its own.
+    m.eos_tokens = Vec::new();
     m
 }
 
