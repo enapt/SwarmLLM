@@ -4570,6 +4570,26 @@ memory; a count with no ranges covering the whole model is 0. A pricing that
 read residency differently from the bound would let them disagree about the
 same layers.
 
+**A request that explores is charged all but the first 10 s of each computer's load (2026-12-26, #767).**
+`scheduler::load_a_trial_waives` sets `NodeCandidate::load_waived_ms`, and `cold_load_ms(range)` takes it off. Until then the
+waiver was whole and sat on EVERY candidate, so a trial — every model's third split, `SplitRounds::prior_for_request` — chose
+among plans as if no computer had anything to read. The tier table of 2026-12-25 (v0.3.360, one question at a time) shows two:
+
+- Qwen3-30B-A3B: the second question ran on the four computers still loaded from the first, first word in 2.35 s. The third, 2 min 40 s
+  later, went to three that had all 48 layers to read, 20, 3 and 25 of them (78, 5 and 64 s by their own figures, priced 0): first word in
+  71.5 s.
+- Qwen3.6 35B-A3B: the third was given to two computers as layers 0-27 and 27-40. The first held 15 of its 27 in four pieces and would have
+  read all 27 again, the second held none of its 13. The one asked to lead refused after 48 s, the plan made next was waived the same way,
+  and the reply ended "not enough memory in the swarm".
+
+*Why a bound and not this node's load alone*: the load the waiver was built for is this node's share of a split read from its own disk
+(~4 s, the 14B on Thailand's card, 2026-11-13), and the arm without the drafter needs ~21 of the 27B's layers (2026-12-17); both lie
+under 10 s on a disk that reads a gigabyte a second. A far computer's short load is as good a trial. A node whose disk is slower keeps
+the chain that is loaded, and that chain is then the one tried and measured. The bound is per run of layers: a computer with two runs in one
+chain is waived twice. *Prior art*: conservative bandits (Wu et al., ICML 2016)
+explore only while the loss against the known default stays within a budget. A/B `SWARMLLM_EXPLORED_LOAD=free`. Test
+`a_trial_is_never_sent_to_a_computer_with_minutes_to_read` (with the waiver whole, the long load is planned: its last line).
+
 **The rate is measured, per node, by that node.** A worker times each load
 inside `ensure_model_loaded` (not the process start or a card's first context —
 FUTURE_WORK #212's reverted attempt recorded those) and reports

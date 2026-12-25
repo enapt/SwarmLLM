@@ -396,7 +396,7 @@ Read `SharedState::metered_hold_now`; relaying: **`relay_forwarding_enabled`** (
 
 ## A full holder list takes a stranger's claim only in a stale record's place (#339)
 
-`holder_to_give_up` at `MAX_HOLDERS_PER_SHARD`; a DHT record is never the holder's word. A/B `…_HOLDERS_ON_THEIR_WORD=0`.
+`holder_to_give_up` at `MAX_HOLDERS_PER_SHARD`; a DHT record is never the holder's word. `a_lookup_could_tell`: parts looked up (#766).
 
 → `docs/invariants/network.md` § "A full holder list takes a stranger's claim…"
 

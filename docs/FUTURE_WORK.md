@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #766**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #768**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -4056,6 +4056,12 @@ tree where the FAR end runs on its processor. Over a forward of 40 or 90 ms plus
 is within 5% of the best tree or ahead of it in 22 of 24 cases (a tree of 2-3 wins by 8-10% at 250 ms where a row costs a tenth of a forward): a row
 that costs its reader as much as it does here buys less than the next word of the line.
 
+**Nor more levels a forward from a processor (2026-12-26, `~/swarmllm-gate/n1226/sizes.sh`):** this node reads its own layers' weights once a forward whatever
+it carries (27 ms of a 50 ms forward, 7 layers of Mistral 7B), so two or three levels a forward cost 38 and 35 ms a level for 50. But the walk stops where the
+guesses stop holding: 1.7 levels were made a word written at one a forward, 2.4 and 2.5 at two and three. Story / code / explanation, 120 words, 150 ms,
+decode in seconds: 3 rows x 1 level 10.8 / 8.9 / 11.4 and 11.5 / 9.2 / 11.9; 3 x 2 under 24 live 13.0 / 8.2 / 12.0; 3 x 3 under 32 11.5 / 8.3 / 12.9; 4 x 2 under
+32 11.9 / 8.6 / 11.3. What would help there is a guesser that is right more often, or fewer layers here.
+
 **Nor a helper cut to 4 bits (2026-12-25, `~/swarmllm-gate/n1225/q4h/`):** Qwen2.5 0.5B has the big model's next word first (Mistral 7B / Phi-4 mini / Gemma 2)
 0.717 / 0.734 / 0.626 of the time at 8 bits and 0.695 / 0.713 / 0.611 as Q4_0, which reads about a third less a guess: a second file to hold for ~10%.
 The same rows say the 0.5B guesses other families within 1-2 points of Llama 3.2 1B (0.731 / 0.727 / 0.649) at 40% of its reading, and that **the 1B loses
@@ -6227,7 +6233,11 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-26** (#761, #763)
+**Closed 2026-12-26** (#761, #763, #766, #767)
+- #767 — The third question to a model could go to computers with minutes of loading to do, past a chain already loaded (first word in 71.5 s for 2.4; a 35B's
+  reply lost) — FIXED 2026-12-26: a trial waives 10 s of a computer's load, no more. Evidence: `docs/invariants/scheduling.md` § "A candidate that must first load…".
+- #766 — Every split reply asked the whole swarm about every part of its model as it began: 2 MB in three seconds, used by nothing — FIXED 2026-12-26: only a part
+  no connected computer holds is looked up. Evidence: `docs/invariants/network.md` § "A split looks up only the parts no connected computer holds".
 - #763 — A computer that finishes a reply on its PROCESSOR sent no guesses with its answers — FIXED 2026-12-26: a table of the reply's own words guesses at a
   lookup a word (`word_followers.rs`), and the asker prices each row by what it costs there. Code 10-15% sooner, no reply slower at 1 and 130 ms.
   Evidence: `docs/invariants/inference.md` § "A reply that ends on a processor is guessed from a table of its own words".

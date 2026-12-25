@@ -1758,6 +1758,7 @@ fn simple_candidate(byte: u8, ranges: Vec<(u32, u32)>) -> NodeCandidate {
         cached_prefix_tokens: 0,
         split_openings: Vec::new(),
         cold_load_ms_per_layer: 0.0,
+        load_waived_ms: 0.0,
         reply_tokens_at_most: None,
         reply_tokens_expected: None,
         split_tokens_per_round: None,
@@ -2249,6 +2250,7 @@ fn greedy_assign_multi_range_candidate() {
             cached_prefix_tokens: 0,
             split_openings: Vec::new(),
             cold_load_ms_per_layer: 0.0,
+            load_waived_ms: 0.0,
             reply_tokens_at_most: None,
             reply_tokens_expected: None,
             split_tokens_per_round: None,
@@ -2310,6 +2312,7 @@ fn greedy_assign_multi_range_candidate() {
             cached_prefix_tokens: 0,
             split_openings: Vec::new(),
             cold_load_ms_per_layer: 0.0,
+            load_waived_ms: 0.0,
             reply_tokens_at_most: None,
             reply_tokens_expected: None,
             split_tokens_per_round: None,
@@ -3217,6 +3220,7 @@ fn cost_cand(
         cached_prefix_tokens: 0,
         split_openings: Vec::new(),
         cold_load_ms_per_layer: 0.0,
+        load_waived_ms: 0.0,
         reply_tokens_at_most: None,
         reply_tokens_expected: None,
         split_tokens_per_round: None,
@@ -4649,6 +4653,7 @@ fn one_node_is_not_made_standby_for_more_layers_than_it_can_run() {
         cached_prefix_tokens: 0,
         split_openings: Vec::new(),
         cold_load_ms_per_layer: 0.0,
+        load_waived_ms: 0.0,
         reply_tokens_at_most: None,
         reply_tokens_expected: None,
         split_tokens_per_round: None,
@@ -4774,6 +4779,7 @@ fn a_node_with_room_still_stands_in_for_every_segment() {
         cached_prefix_tokens: 0,
         split_openings: Vec::new(),
         cold_load_ms_per_layer: 0.0,
+        load_waived_ms: 0.0,
         reply_tokens_at_most: None,
         reply_tokens_expected: None,
         split_tokens_per_round: None,
@@ -4899,6 +4905,7 @@ fn a_standby_is_chosen_by_cost_not_by_ping() {
         cached_prefix_tokens: 0,
         split_openings: Vec::new(),
         cold_load_ms_per_layer: 0.0,
+        load_waived_ms: 0.0,
         reply_tokens_at_most: None,
         reply_tokens_expected: None,
         split_tokens_per_round: None,
@@ -8012,7 +8019,7 @@ fn a_reply_allowed_sixteen_tokens_is_priced_for_sixteen_passes() {
 /// (#3 (j)), one without at a token a round.
 #[test]
 fn a_split_whose_rounds_carry_three_tokens_is_priced_for_a_third_of_the_rounds() {
-    let (state, local, _b, _c) = processor_holder_beside_two_gpu_halves_with(600, 9.0, |c| {
+    let (state, local, b, c) = processor_holder_beside_two_gpu_halves_with(600, 9.0, |c| {
         c.inference.parallax_routing = false;
     });
     let near = NodeId([0xD1; 32]);
@@ -8030,6 +8037,17 @@ fn a_split_whose_rounds_carry_three_tokens_is_priced_for_a_third_of_the_rounds()
         .peer_registry
         .insert(near.clone(), gpu_holder_info(&near, 3, 40.0));
     state.connected_node_ids.insert(near.clone());
+    // Loads a trial waives (#767): the whole 4 GB in 3.7 s, everywhere.
+    let peers_load_at = |ms_per_gib: u32| {
+        for n in [&near, &b, &c] {
+            let mut peer = state.peer_registry.get_mut(n).unwrap();
+            peer.capability.as_mut().unwrap().model_load_ms_per_gib = Some(ms_per_gib);
+        }
+    };
+    peers_load_at(1_000);
+    state
+        .model_process_pool
+        .observe_load_for_test(1 << 30, 1_000);
     let scheduler =
         PipelineScheduler::with_delegation_footprint(state.clone(), LOCAL_PROCESSOR_TPS, 8_000);
 
@@ -8086,7 +8104,8 @@ fn a_split_whose_rounds_carry_three_tokens_is_priced_for_a_third_of_the_rounds()
     );
     // Now and then it is priced OPTIMISTICALLY (`YieldPrior::Explore`): at
     // the explored yield, and with the routes compared as they run once
-    // loaded — no load charged to the one request that would make it.
+    // loaded — a load of seconds is not charged to the one request that would
+    // make it, one of minutes is (#767).
     assert!(c.cold_load_ms > 0, "control: the split loads layers here");
     let explored = priced(plan().with_guessing_ahead(true, YieldPrior::Explore, ReplyKind::Unsure));
     let optimistic = explored
@@ -8098,6 +8117,14 @@ fn a_split_whose_rounds_carry_three_tokens_is_priced_for_a_third_of_the_rounds()
         0,
         "an explored request is priced as the routes run once loaded"
     );
+    peers_load_at(100_000);
+    let long = priced(plan().with_guessing_ahead(true, YieldPrior::Explore, ReplyKind::Unsure));
+    assert!(
+        long.predicted_terms.unwrap().cold_load_ms > 60_000,
+        "minutes of loading are charged to a trial too: {:?}",
+        long.predicted_terms
+    );
+    peers_load_at(1_000);
     for _ in 0..crate::daemon::state::recent_by_model::BEFORE_TRUSTED {
         // Both tails (#3 (j5)): the greedy fallback this test plans with prices
         // the near one, the plan's own price its own.
@@ -12202,7 +12229,16 @@ fn an_exploration_that_chose_no_split_does_not_get_its_load_free() {
         .peer_registry
         .insert(whole.clone(), gpu_holder_info(&whole, 20, 60.0));
     state.connected_node_ids.insert(whole.clone());
-    // The two halves are loaded where they are; the whole model nowhere.
+    // The two halves are loaded where they are; the whole model nowhere, and
+    // reading it takes 9.3 s: a load the exploration waives (#767).
+    state
+        .peer_registry
+        .get_mut(&whole)
+        .unwrap()
+        .capability
+        .as_mut()
+        .unwrap()
+        .model_load_ms_per_gib = Some(2_500);
     publish_resident(&state, &b, &model, (0, 16));
     publish_resident(&state, &c, &model, (16, 32));
     let scheduler = PipelineScheduler::with_delegation_footprint(state.clone(), 1.0, 8_000);

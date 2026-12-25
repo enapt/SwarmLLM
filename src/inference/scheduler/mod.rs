@@ -382,6 +382,10 @@ struct NodeCandidate {
     /// A peer that must first load was predicted like a warm one — 4.5 s
     /// predicted, 46 s taken (FUTURE_WORK #129).
     cold_load_ms_per_layer: f32,
+    /// How much of a load this request is not charged, in ms: 0, or
+    /// [`load_a_trial_waives`] where it explores. Read only through
+    /// [`Self::cold_load_ms`].
+    load_waived_ms: f32,
     /// The most tokens THIS request's reply may use
     /// (`PromptPlan::reply_tokens_at_most`), the same on every candidate of a
     /// plan. Read only through [`Self::forward_passes`].
@@ -1032,7 +1036,7 @@ impl NodeCandidate {
             };
             crate::inference::process_pool::layers_read_by(range, held)
         };
-        self.cold_load_ms_per_layer * layers as f32
+        (self.cold_load_ms_per_layer * layers as f32 - self.load_waived_ms).max(0.0)
     }
 
     /// This peer as the search prices it ASKED to load its slice on its own
@@ -3812,7 +3816,8 @@ fn plain_trial_every_drafter() -> bool {
     })
 }
 
-/// Is a candidate's cold load waived for this request — it explores a yield:
+/// Is a candidate's cold load waived, up to a bound ([`load_a_trial_waives`]),
+/// for this request — it explores a yield:
 /// a split's ([`crate::daemon::state::split_rounds::YieldPriors::explores`])
 /// or the arm without the drafter (`without_the_drafter_prior_for_request`),
 /// and the one request that would make the measurement is priced as the
@@ -3830,6 +3835,45 @@ pub(super) fn exploring_waives_the_load(
 ) -> bool {
     yields.explores()
         || without_the_drafter == crate::daemon::state::split_rounds::YieldPrior::Explore
+}
+
+/// The most of one load a request that explores is not charged for.
+/// The loads the waiver was built for are this node's share of a split read
+/// from its own disk, 4 s for the 14B's on Thailand's card (2026-11-13).
+const TRIAL_LOAD_MS: f32 = 10_000.0;
+
+/// How much of each load this request is not charged, in ms
+/// (`NodeCandidate::load_waived_ms`): [`TRIAL_LOAD_MS`] where it explores
+/// ([`exploring_waives_the_load`]), nothing else. A load is a computer's run
+/// of layers: one with two runs in a chain is waived twice.
+///
+/// Waived WHOLE, a trial chose among plans as if no computer had anything to
+/// read, and every model's third split is a trial (#767). On 2026-12-25, one
+/// question at a time: Qwen3-30B-A3B left the four computers that had just
+/// answered with a first word in 2.4 s for three that had all 48 layers to
+/// read, 78 and 64 s of it on two of them by their own figures, and its first
+/// word took 71.5 s; Qwen3.6 35B-A3B was given to two computers that had 27
+/// and 13 layers to read, waited 48 s for a refusal and ended without a reply.
+/// A split that needs such a load is priced with it, so a chain already loaded
+/// is the one tried and measured.
+///
+/// Prior art: conservative bandits (Wu et al., ICML 2016) explore an untried
+/// arm only while the loss against the known default stays within a budget.
+/// A/B `SWARMLLM_EXPLORED_LOAD=free` waives it whole again (read once).
+fn load_a_trial_waives(
+    yields: crate::daemon::state::split_rounds::YieldPriors,
+    without_the_drafter: crate::daemon::state::split_rounds::YieldPrior,
+) -> f32 {
+    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !exploring_waives_the_load(yields, without_the_drafter) {
+        0.0
+    } else if *WHOLE
+        .get_or_init(|| std::env::var("SWARMLLM_EXPLORED_LOAD").is_ok_and(|v| v.trim() == "free"))
+    {
+        f32::INFINITY
+    } else {
+        TRIAL_LOAD_MS
+    }
 }
 
 /// `SWARMLLM_WARM_LOAD_PRICE=free` (read once): a peer that served the model and
@@ -7940,15 +7984,10 @@ impl PipelineScheduler {
                     // node's own layers loaded lost to a hand-off already warm
                     // however fast it ran warm (the `flowall` arms, 2026-11-13:
                     // a load here priced ~4 s against the 3060's warm 14B). Bounded
-                    // as the exploration is (`SplitRounds::prior_for_request`).
-                    cold_load_ms_per_layer: if exploring_waives_the_load(
-                        prompt.yield_prior,
-                        without_prior,
-                    ) {
-                        0.0
-                    } else {
-                        cold_load_per_layer
-                    },
+                    // as the exploration is (`SplitRounds::prior_for_request`), and
+                    // in what its reader may wait for it (`load_a_trial_waives`).
+                    cold_load_ms_per_layer: cold_load_per_layer,
+                    load_waived_ms: load_a_trial_waives(prompt.yield_prior, without_prior),
                     reply_tokens_at_most: prompt.reply_tokens_at_most,
                     reply_tokens_expected,
                     split_tokens_per_round,

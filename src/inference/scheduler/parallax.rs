@@ -3541,6 +3541,7 @@ mod tests {
             cached_prefix_tokens: 0,
             split_openings: Vec::new(),
             cold_load_ms_per_layer: 0.0,
+            load_waived_ms: 0.0,
             reply_tokens_at_most: None,
             reply_tokens_expected: None,
             split_tokens_per_round: None,
@@ -8128,6 +8129,61 @@ mod tests {
         assert_eq!(shape(CapacityBound::PeersAtCeiling), held_chain);
     }
 
+    /// #767: a request that explores is not charged a SHORT load, so an untried
+    /// split may win; one that would keep its reader waiting for minutes is
+    /// charged past the bound, and the chain already loaded is the one tried.
+    /// Waived whole, as before, the long load is planned.
+    #[test]
+    fn a_trial_is_never_sent_to_a_computer_with_minutes_to_read() {
+        use crate::daemon::state::split_rounds::{YieldPrior, YieldPriors};
+        let trial = super::super::load_a_trial_waives(
+            YieldPriors::both(YieldPrior::Explore),
+            YieldPrior::None,
+        );
+        let ordinary = super::super::load_a_trial_waives(YieldPriors::default(), YieldPrior::None);
+        assert_eq!(ordinary, 0.0);
+        let local = NodeId([1u8; 32]);
+        // The computer planned the far half: 2 has it loaded, 3 is faster and
+        // must read its 29 layers first.
+        let far_half = |load_ms_per_layer: f32, waived: f32| {
+            let mut me = cand(1, vec![(0, 19)], 0, 0.0, true, false, 20.0);
+            me.node_id = local.clone();
+            me.held_ranges = vec![held((0, 19), 0)];
+            let mut loaded = cand(2, vec![(19, 48)], 140, 0.0, false, true, 10.0);
+            loaded.held_ranges = vec![held((19, 48), 0)];
+            let mut faster = cand(3, vec![(19, 48)], 140, 0.0, false, true, 40.0);
+            faster.cold_load_ms_per_layer = load_ms_per_layer;
+            let mut all = [me, loaded, faster];
+            for c in &mut all {
+                c.load_waived_ms = waived;
+            }
+            route_shortest_path(
+                48,
+                &all,
+                &local,
+                false,
+                false,
+                CapacityBound::Everyone,
+                Some(25),
+            )
+            .expect("routable")
+            .last()
+            .expect("a chain")
+            .node_id
+            .0[0]
+        };
+        let (short, long) = (300.0, 2_800.0);
+        assert_eq!(far_half(0.0, ordinary), 3, "control: the faster one wins");
+        assert_eq!(far_half(short, ordinary), 2, "charged, it is not tried");
+        assert_eq!(far_half(short, trial), 3, "8.7 s of load: tried");
+        assert_eq!(
+            far_half(long, trial),
+            2,
+            "81 s of load: not a trial's price"
+        );
+        assert_eq!(far_half(long, f32::INFINITY), 3, "control: waived whole");
+    }
+
     #[test]
     fn a_peer_is_planned_the_range_it_holds_not_one_of_the_same_length() {
         let local = NodeId([1u8; 32]);
@@ -8688,6 +8744,7 @@ mod transfer_cost_tests {
             cached_prefix_tokens: 0,
             split_openings: Vec::new(),
             cold_load_ms_per_layer: 0.0,
+            load_waived_ms: 0.0,
             reply_tokens_at_most: None,
             reply_tokens_expected: None,
             split_tokens_per_round: None,

@@ -2227,6 +2227,35 @@ impl ModelRegistry {
         holders.iter().any(counts)
     }
 
+    /// Could a DHT lookup of this part tell this node anything it uses? Only
+    /// where no connected computer holds it on its own word — a download then
+    /// needs places to ask ([`Self::places_to_ask`]) — or where this node's
+    /// own count stopped at `MAX_HOLDERS_PER_SHARD`, past which prune reads
+    /// the lookup's ([`Self::global_holder_count`]). A plan reads neither
+    /// (#177).
+    ///
+    /// Every split reply looked up every part of its model, needed or not
+    /// (#766): in a swarm smaller than Kademlia's k a lookup asks EVERY node,
+    /// each answering with its whole peer list. Read off the live node's
+    /// counters on 2026-12-25 (7 peers, a model of 34 parts): 238 streams and
+    /// 2.1 MB in the reply's first three seconds, sent by the computers just
+    /// asked for its first word.
+    ///
+    /// Prior art: Bitswap asks its connected peers and searches the DHT only
+    /// for a block none of them has (Kubo, `ProviderSearchDelay`).
+    /// A/B `SWARMLLM_LOOK_UP_EVERY_PART=1` looks every part up again.
+    pub(crate) fn a_lookup_could_tell(&self, shard_id: &ShardId) -> bool {
+        static EVERY_PART: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *EVERY_PART.get_or_init(|| {
+            std::env::var("SWARMLLM_LOOK_UP_EVERY_PART").is_ok_and(|v| v.trim() == "1")
+        }) {
+            return true;
+        }
+        let holders = self.shard_holders(shard_id);
+        holders.len() >= MAX_HOLDERS_PER_SHARD
+            || !holders.iter().any(|h| self.standing(h).is_some())
+    }
+
     /// Forget a model a peer told this node of that nobody holds (#333): its
     /// manifest and the hashes heard for ANY part number it could have had
     /// (`manifest::MAX_SHARDS_PER_MANIFEST`, refused past at the door) — an

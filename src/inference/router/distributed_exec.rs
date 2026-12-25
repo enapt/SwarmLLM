@@ -1268,8 +1268,9 @@ pub(super) async fn execute_request(
         }
     }
 
-    // S5: Fire-and-forget DHT provider query. Results arrive asynchronously and
-    // are merged into model_registry by NetworkManager as places to ASK — what a
+    // S5: Fire-and-forget DHT provider query, for the parts no connected
+    // computer holds (`ModelRegistry::a_lookup_could_tell`, #766). Results
+    // arrive asynchronously and are merged into model_registry by NetworkManager as places to ASK — what a
     // download of a missing part looks for — and the swarm-wide count prune
     // reads past the holder list's cap; never a holder a plan sends work to (#177).
     let _ = shared_state.dht_query_tx.try_send(model_id.clone());

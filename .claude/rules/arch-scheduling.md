@@ -267,7 +267,7 @@ Ask `scheduler::standby_covers` (the one predicate behind `segments_without_stan
 
 ## A candidate that must first load the model is CHARGED for it
 
-**`NodeCandidate::cold_load_ms(range)`** is the one formula: layers READ (`layers_read_by`), of what a peer names or ran for us (#695); 0 exploring, planned again where no split won.
+**`NodeCandidate::cold_load_ms(range)`** is the one formula: layers READ (`layers_read_by`), of what a peer names or ran for us (#695); a trial waives 10 s (#767), replanned if no split won.
 
 → `docs/invariants/scheduling.md` § "A candidate that must first load the model is charged for it"
 

@@ -10671,3 +10671,33 @@ every check had it. So a computer that holds none of a model, a newcomer's usual
   ends the worker for every request on it (security review, before release).
 - Test `a_prompt_reaches_another_computer_with_its_pictures_rows`, whole and in frames. **A field of a wire type is on the wire when an
   encoder writes it: search the encoder for its name before trusting the field's own comment.**
+
+## A split looks up only the parts no connected computer holds (2026-12-26, FUTURE_WORK #766)
+
+**Rule.** `ModelRegistry::a_lookup_could_tell(part)` decides, in the one place a lookup is made (`manager::dht::handle_dht_provider_query`):
+a part is looked up in the DHT where no connected computer holds it on its own word, or where this node's own count of its holders stopped
+at `MAX_HOLDERS_PER_SHARD` (prune then reads the DHT's figure). Every other part is left alone.
+
+**What it replaced.** Every split reply asked the DHT about every part of its model, before planning and again at each new plan. The answers
+could change nothing about the reply: since #177 a plan reads holders on their own word only. In a swarm smaller than Kademlia's k (20) a
+lookup asks EVERY node, and each answers with its whole peer list. Read once a second off the live node's own counters
+(`~/swarmllm-gate/n1226/kad.py`, `by_protocol`, 7 peers), the start of one reply from Qwen3-30B-A3B (34 parts), 2026-12-25 20:31:49Z:
+
+| second | lookup streams opened | received |
+|---|---|---|
+| 1 | 116 | 155 KB |
+| 2 | 81 | 1,315 KB |
+| 3 | 35 | 493 KB |
+| 4 | 6 | 103 KB |
+
+2.07 MB, about 295 KB out of each peer, while those same peers were being asked for the reply's first word. The lookups also dial whatever
+they meet: 159 circuit dials were refused by libp2p's own limit in the two seconds after 20:29:08 ("Dropping in-flight connect request
+because we are at capacity"), and ten connections were opened to computers already connected and closed at once.
+
+**Prior art.** Bitswap asks its connected peers for a block and searches the DHT for providers only when none of them has it (Kubo,
+`Internal.Bitswap.ProviderSearchDelay`, 1 s). BitTorrent asks a tracker or the DHT on an interval, never per piece.
+
+**What a change must keep.** The two cases above: a download of a part nobody connected holds needs places to ask
+(`places_to_ask`), and prune's count past the cap has no other source. Not covered: a part whose one connected holder may not be used (outside
+the pool in private mode, or it sent bad bytes) while another is known only to the DHT; a holder that connects announces its parts itself. A/B `SWARMLLM_LOOK_UP_EVERY_PART=1`. Test
+`only_a_part_no_connected_computer_holds_is_looked_up` (red under the switch).

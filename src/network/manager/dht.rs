@@ -1,8 +1,8 @@
 //! DHT + PEX handlers — sibling of manager/mod.rs.
 //!
 //! `handle_pex_response` dials peers from the inbound exchanged-peers list.
-//! `handle_dht_provider_query` issues GetProviders for every shard of a
-//! model. `handle_dht_providers_found` merges resolved providers into the
+//! `handle_dht_provider_query` issues GetProviders for the shards of a model
+//! a lookup could tell something about. `handle_dht_providers_found` merges resolved providers into the
 //! model_registry's bounded shard_holders cache.
 //!
 //! State (`pending_provider_queries`, `swarm`, `peer_to_node_id`) lives on
@@ -332,7 +332,8 @@ impl NetworkManager {
 
     // ── S5: DHT-based shard holder resolution ──
 
-    /// Issue DHT provider queries for all shards of a model.
+    /// Issue DHT provider queries for the shards of a model a lookup could tell
+    /// this node something about (`ModelRegistry::a_lookup_could_tell`, #766).
     /// Results arrive asynchronously via GetProviders events and are merged
     /// into the model_registry's bounded shard_holders cache.
     pub(super) fn handle_dht_provider_query(&mut self, model_id: &crate::types::ModelId) {
@@ -360,6 +361,13 @@ impl NetworkManager {
                 model_id: model_id.clone(),
                 index: shard_info.index,
             };
+            if !self
+                .shared_state
+                .model_registry
+                .a_lookup_could_tell(&shard_id)
+            {
+                continue;
+            }
             match crate::network::discovery::query_shard_providers(&mut self.swarm, &shard_id) {
                 Ok(query_id) => {
                     self.pending_provider_queries.insert(query_id, shard_id);
@@ -375,6 +383,7 @@ impl NetworkManager {
             tracing::info!(
                 model = %model_id,
                 shards_queried = queried,
+                shards = manifest.shards.len(),
                 "Issued DHT provider queries for shard holders"
             );
         }
@@ -493,6 +502,79 @@ mod proven_wrong_tests {
             .kademlia
             .kbuckets()
             .any(|bucket| bucket.iter().any(|e| e.node.key.preimage() == peer))
+    }
+
+    /// #766: a model's parts are looked up only where the answer could be used:
+    /// no connected computer holds the part on its own word, or this node's
+    /// count of its holders stopped at the cap.
+    #[tokio::test]
+    async fn only_a_part_no_connected_computer_holds_is_looked_up() {
+        use crate::types::{ModelId, NodeId, ShardId, ShardInfo};
+        let part = |model: &str, index: u32| ShardId {
+            model_id: ModelId(model.into()),
+            index,
+        };
+        let manifest = |id: &str, parts: u32| {
+            crate::model::manifest::build_manifest_from_gguf(
+                crate::model::manifest::ManifestFromGguf {
+                    id: ModelId(id.into()),
+                    name: id.into(),
+                    architecture: crate::types::ModelArchitecture::Llama,
+                    num_layers: parts,
+                    total_size_bytes: 1_000,
+                    shard_count: parts,
+                    shards: (0..parts)
+                        .map(|index| ShardInfo {
+                            index,
+                            layer_range: (index, index + 1),
+                            size_bytes: 990,
+                            hash: [7; 32],
+                            tensors: Vec::new(),
+                        })
+                        .collect(),
+                    publisher: NodeId([9; 32]),
+                    context_length: None,
+                },
+            )
+        };
+        let mut manager = manager();
+        let state = manager.shared_state.clone();
+        let registry = &state.model_registry;
+        let (near, away) = (NodeId([1; 32]), NodeId([2; 32]));
+        state.connected_node_ids.insert(near.clone());
+        let mut asked = |model: &str| {
+            manager.pending_provider_queries.clear();
+            manager.handle_dht_provider_query(&ModelId(model.into()));
+            let mut parts: Vec<u32> = manager
+                .pending_provider_queries
+                .values()
+                .map(|s| s.index)
+                .collect();
+            parts.sort_unstable();
+            parts
+        };
+
+        registry.register_manifest(manifest("m", 5));
+        registry.record_shard_holder(part("m", 0), near.clone());
+        registry.record_shard_holder(part("m", 1), away.clone());
+        registry.merge_dht_providers(&part("m", 2), std::slice::from_ref(&near));
+        registry.record_shard_holder(part("m", 4), state.identity.node_id().clone());
+        assert_eq!(
+            asked("m"),
+            vec![1, 2, 3],
+            "a holder not connected, one only the DHT names, and none at all"
+        );
+        for index in 1..4 {
+            registry.record_shard_holder(part("m", index), near.clone());
+        }
+        assert!(asked("m").is_empty(), "every part has a connected holder");
+
+        registry.register_manifest(manifest("popular", 1));
+        registry.record_shard_holder(part("popular", 0), near.clone());
+        for i in 3..=60u8 {
+            registry.record_shard_holder(part("popular", 0), NodeId([i; 32]));
+        }
+        assert_eq!(asked("popular"), vec![0], "counted to the cap");
     }
 
     fn registry_entry(peer: PeerId, addresses: &[&str]) -> crate::types::PeerInfo {
