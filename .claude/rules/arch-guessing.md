@@ -47,6 +47,9 @@ guess, no layer. Asked for where neither #745's helper nor #751's learner sits (
 `far_guesses`. It is one CONVERSATION's: between turns it waits under the first kept block that holds words of the REPLY (`kept_as`), a key only the
 asking computer can name; never under a block that may be other conversations' opening, never for a tree sent in parts. A/B `SWARMLLM_WORD_FOLLOWERS=0`.
 
+**A tree's rows are priced by `CheckCost::fit_for_rows`, never `fit`**, which reads a forgotten slope as a free row; and each source keeps its own rating
+where two share a tree (`TreeRounds::beside_a_copied_run`). A row costs a last segment on a processor 4-10 ms.
+
 → `docs/invariants/inference.md` § "A reply that ends on a processor is guessed from a table of its own words"
 
 ## Copies and a guesser's tree go in ONE check

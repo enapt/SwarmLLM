@@ -105,12 +105,22 @@ pub struct CheckCost {
     reach: CheckReach,
     /// The cheapest check ever recorded, held back or fitted.
     least_check_ms: Option<f64>,
+    /// What a row cost when checks of two widths last measured it — see
+    /// [`Self::fit_for_rows`].
+    row_ms: Option<f64>,
     /// Fits started over by a check far under them — see
     /// [`Self::record_trusting_a_faster`].
     started_over: u32,
     /// What each width cost lately (index = positions − 1), for checks that
     /// stay on this computer — see [`Self::width_price`].
     by_width: Vec<RecentMedian>,
+}
+
+/// `SWARMLLM_ROW_PRICE=forget`: [`CheckCost::fit_for_rows`] is
+/// [`CheckCost::fit`], for A/B inside one binary.
+fn row_price_is_kept() -> bool {
+    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEPT.get_or_init(|| std::env::var("SWARMLLM_ROW_PRICE").as_deref() != Ok("forget"))
 }
 
 /// The most [`best_gamma_for_check`] moves γ in one round: far enough to
@@ -177,6 +187,7 @@ impl CheckCost {
             held_back: 0,
             reach,
             least_check_ms: None,
+            row_ms: None,
             started_over: 0,
             by_width: Vec::new(),
         }
@@ -217,6 +228,7 @@ impl CheckCost {
             self.y = 0.0;
             self.xx = 0.0;
             self.xy = 0.0;
+            self.row_ms = None;
             self.held = None;
             self.started_over = self.started_over.saturating_add(1);
         }
@@ -278,6 +290,39 @@ impl CheckCost {
         self.xx = self.xx * d + x * x;
         self.xy = self.xy * d + x * ms;
         self.rounds = self.rounds.saturating_add(1);
+        if self.slope_is_measured() {
+            self.row_ms = self.fit().map(|(_, slope)| slope);
+        }
+    }
+
+    /// The price a tree of guesses is cut by: [`Self::fit`], with the row's
+    /// price as it was last measured where the rounds since were all of one
+    /// width. `None` before any round; a slope of 0 before the first measured.
+    ///
+    /// [`Self::fit`] forgets a slope after ~10 rounds of one width and reads
+    /// 0, which says a row is free. A reply that went word by word for a while
+    /// then checked every guess it held: on a split ending on a processor, 173
+    /// rows of 8-10 ms each to keep 12, a 120-word reply in 7.0 s instead of
+    /// 5.4 (Llama 3.2 3B, 1 ms link, 2026-12-26, #763).
+    ///
+    /// Prior art: estimator windup, a recursive least squares with
+    /// exponential forgetting losing what its data no longer excites; the
+    /// remedy is to forget only in the direction new data speaks of
+    /// (SIFt-RLS, arXiv 2404.10844).
+    pub fn fit_for_rows(&self) -> Option<(f64, f64)> {
+        let (fixed, slope) = self.fit()?;
+        match self.row_ms {
+            Some(row) if !self.slope_is_measured() && row_price_is_kept() => {
+                let mean = self.y / self.w - row * self.x / self.w;
+                Some((mean.max(self.floor_ms().unwrap_or(0.0)), row))
+            }
+            _ => Some((fixed, slope)),
+        }
+    }
+
+    /// Has any two widths' difference shown what a row costs?
+    pub fn row_was_priced(&self) -> bool {
+        self.row_ms.is_some() || !row_price_is_kept()
     }
 
     /// The fitted `(fixed, per_position)`, or `None` before any round. The
@@ -1885,6 +1930,42 @@ mod tests {
             !check.slope_is_measured(),
             "twelve checks of one width later, the other is forgotten"
         );
+    }
+
+    /// A reply that goes word by word for a while does not make the rows of
+    /// its next check free: the price is the one last measured, until two
+    /// widths measure another (#763).
+    #[test]
+    fn a_tree_is_priced_by_the_last_row_measured() {
+        let near = CheckReach::Peer {
+            round_trip_ms: Some(1),
+        };
+        let mut check = CheckCost::for_a_plan(near);
+        assert_eq!(check.fit_for_rows(), None);
+        let word_by_word = |check: &mut CheckCost, step_ms: f64| {
+            for _ in 0..20 {
+                check.record_with(1, step_ms, false);
+            }
+        };
+        word_by_word(&mut check, 50.0);
+        assert!(!check.row_was_priced(), "one width shows no row's price");
+        assert_eq!(check.fit_for_rows(), check.fit());
+        check.record_with(3, 70.0, false);
+        assert!(check.row_was_priced());
+        word_by_word(&mut check, 50.0);
+        assert_eq!(check.fit().unwrap().1, 0.0, "the fit forgets");
+        let (fixed, row) = check.fit_for_rows().unwrap();
+        assert!((row - 10.0).abs() < 0.5, "{row}");
+        assert!((fixed - 40.0).abs() < 0.6, "{fixed}");
+        // The fixed part goes on being learned, never under the round trip.
+        word_by_word(&mut check, 80.0);
+        let (fixed, row) = check.fit_for_rows().unwrap();
+        assert!((fixed + row - 80.0).abs() < 1.0, "{fixed} + {row}");
+        word_by_word(&mut check, 5.0);
+        assert_eq!(check.fit_for_rows().unwrap().0, 1.0);
+        // Two widths measure it anew.
+        check.record_with(5, 17.0, false);
+        assert!(check.fit_for_rows().unwrap().1 < 4.0);
     }
 
     /// A card's check costs what its width's recorded graph costs — a step

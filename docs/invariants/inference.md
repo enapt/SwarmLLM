@@ -13760,7 +13760,31 @@ the next round's tree is grown from them best-first. A lookup a guess: 0.0 ms wh
 - **Prior art:** Token Recycling (Luo et al., arXiv 2408.08696): the table by one word, filled from every judged row. From the kept rows alone its 2.69 words
   a check fell to 1.63. The table by two words and the rating by record are ours.
 
-A/B `SWARMLLM_WORD_FOLLOWERS=0` on the computer that ends the reply.
+**What the asker pays for a guess.** A row costs a last segment on a processor 4-10 ms, a card's next to nothing, so a guess that would do no harm there
+is dear here. Two faults in the pricing showed only then (2026-12-26, 1 ms link, asker on a card, code: 7.0 s where v0.3.360 took 5.4, the same words;
+173 rows sent to keep 12):
+
+- *A row's price was forgotten.* `CheckCost::fit` forgets a slope after ~10 checks of one width and reads 0, a row that is free, so a reply that had gone
+  word by word checked every guess it held: checks of 59, 30 and 26 rows, up to 9 now. `CheckCost::fit_for_rows` keeps the price last measured; before
+  the first is measured a check carries `far_source::UNPRICED_MOST` guesses. A/B `SWARMLLM_ROW_PRICE=forget`.
+- *Copies were rated by the table's record.* One figure (`TreeRounds::calibration`) scaled both, so a table that overrated itself held back copies that
+  held: 23 words kept by copies alone, 14 beside the table. `TreeRounds::beside_a_copied_run` leaves each its own. A/B `SWARMLLM_COPIES_RATED=shared`.
+
+Decode in ms, a story / code / an explanation of 120 words, Llama 3.2 3B (`~/swarmllm-gate/n1225/cpuend.sh`, `n1226/fix763.sh`; the last segment on 8 cores):
+
+| Asker, round trip | v0.3.360 | now |
+|---|---|---|
+| no card, 1 ms | 6,770 / 5,605 / 6,455 | 6,739 / 5,194 / 6,094 |
+| a card, 1 ms | 6,257 / 5,355 / 6,166 | 6,194-6,412 / 4,565-4,810 / 5,774-6,176 |
+| no card, 130 ms | 22,210 / 17,678 / 21,925 | 22,318 / 15,222 / 20,022 |
+| a card, 130 ms | 21,837 / 17,747 / 21,394 | 21,783 / 15,309 / 19,157 |
+
+With a helper (Mistral 7B, Llama 3.2 1B) the same four setups are level: the table is not used beside a flow.
+
+**Prior art** for the first fault: a least-squares fit that forgets loses what its data no longer excites ("estimator windup"); the remedy forgets only in the
+direction new data speaks of (SIFt-RLS, arXiv 2404.10844).
+
+A/B `SWARMLLM_WORD_FOLLOWERS=0` on the computer that ends the reply. Each check of a tree is one debug line, `DIAG: a tree of guesses checked`.
 
 ## A computer without a card guesses with the quickest helper, a few rows at a time (2026-12-25, FUTURE_WORK #756)
 

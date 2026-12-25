@@ -65,19 +65,17 @@ entry closes on a confirming read; a closed one is reopened only if the read con
 **1. Split speed of the models between** (the aim). What v0.3.358 to v0.3.360 built for it waits on the checks above. To build next:
 1. **#762** — a line that LOSES packets was read as one that is full: built 2026-12-26, a losing line writes at a clean one's speed on the rig. Left: the real
    link at a busy hour.
-2. **#763** — most computers end a reply on their processor, and those send no guesses with it: learning them (#751) costs twice the step they
-   save. The smallest guesser that pays there, and an asker that prices what it is sent.
-3. **#428 → #437, #436, #435** — a block drafter at the split's far end, 4-5 tokens a round trip on every popular
+2. **#428 → #437, #436, #435** — a block drafter at the split's far end, 4-5 tokens a round trip on every popular
    model. The 30B's flow test comes first, once one computer holds it whole: prose ≥ 15 or code ≥ 25 tok/s in some arm, else drop it.
-4. **#745** — Gemma 4's own helper at a split's last segment: 1.5-2.4x on the rig, 1.3-1.9x where that computer has no card; its file is fetched there
+3. **#745** — Gemma 4's own helper at a split's last segment: 1.5-2.4x on the rig, 1.3-1.9x where that computer has no card; its file is fetched there
    since 2026-12-26. Left: the real link, the 26B.
-5. **#461**'s other half — a mixture model's experts on the processor beside a card (Australia ran 22 of 24 layers of the 26B that way): built
+4. **#461**'s other half — a mixture model's experts on the processor beside a card (Australia ran 22 of 24 layers of the 26B that way): built
    2026-12-24, prose +50% here; left: see it there, and size a banked model's guess rounds by its slots (copied replies lost 20%).
-6. **#669** — two of the most-run models between (Gemma 4 26B, gpt-oss-20b) are refused or run at 2-3 tok/s while the
+5. **#669** — two of the most-run models between (Gemma 4 26B, gpt-oss-20b) are refused or run at 2-3 tok/s while the
    largest card's disk keeps ~40 GB of models nobody asks for: read it on the fleet.
-7. **#637** — holdings fragment across far machines: the cluster count stays open.
-8. **#577** — the 70B's first plan leaves a slice loaded that every later plan needs: field check of (a), then (b).
-9. **#427** — re-read the tier table on this release; fix by the tier a fix makes usable (27-35B, then the 70B).
+6. **#637** — holdings fragment across far machines: the cluster count stays open.
+7. **#577** — the 70B's first plan leaves a slice loaded that every later plan needs: field check of (a), then (b).
+8. **#427** — re-read the tier table on this release; fix by the tier a fix makes usable (27-35B, then the 70B).
 
 **2. Agents' long conversations** (OpenClaw, Claude Code: 6-40K-token turns, served mostly by processors): #639's
 split room plan, #609 processor attention at depth, #606's ARM residual, #10, #337. A split's tail only ASKS for JSON (#336).
@@ -1566,15 +1564,6 @@ the field, plus a failure class that separates "unreachable / no worker"
 holder-set) counter of the first class only, with hysteresis — never a continuous multiplier.
 
 ### Network and transport
-
-#### #763 — A computer that finishes a reply on its PROCESSOR sends no guesses with its answers: learning them costs twice the step they save
-`P2` · perf-split, perf-cpu · **OPEN** — 2026-12-25 · history: #751, #756
-
-**Now:** `reply_learner::pays_on` says no there, after v0.3.360's release check: 142 ms a round for 1,024 pairs and up to 63 guesses beside a 67 ms step (Llama 3.2 3B),
-120 words in 15.4 s instead of 7.6. The asker goes back to what it can copy, as before #751, unless it holds a helper (#752, #756).
-**Next:** time the parts on a processor (the inverse's update, the kernel, the output head over the whole vocabulary for each level), then the smallest guesser that
-pays: fewer pairs, a chain of 2-4, the head read for the likeliest words alone. And let the asker price it: `FarSource` knows `far_ms` and the words kept, and should stop
-asking where they do not pay, whatever the far end is. **Accept:** on three processor nodes no reply slower than without it, at 0 and 130 ms.
 
 #### #762 — A flow reads a link that LOSES packets as one that is full, and sends a third as many checks ahead
 `P1` · split speed / transport · **BUILT — field check left** — 2026-12-25 · related: #642, #411, #760
@@ -6224,7 +6213,10 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-26** (#761)
+**Closed 2026-12-26** (#761, #763)
+- #763 — A computer that finishes a reply on its PROCESSOR sent no guesses with its answers — FIXED 2026-12-26: a table of the reply's own words guesses at a
+  lookup a word (`word_followers.rs`), and the asker prices each row by what it costs there. Code 10-15% sooner, no reply slower at 1 and 130 ms.
+  Evidence: `docs/invariants/inference.md` § "A reply that ends on a processor is guessed from a table of its own words".
 - #761 — A check lost on the way into a chain of far computers, between two, or to a relay held the reply 30 s — FIXED 2026-12-26: whoever sees the loss sends
   it again, once (`ResendOnRefusal::OnlyIfLost`, `hop_forwards.rs`). Evidence: `docs/invariants/scheduling.md` § "A forward the peer could not open…".
 

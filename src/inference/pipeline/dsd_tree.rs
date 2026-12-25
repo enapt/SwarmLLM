@@ -418,6 +418,36 @@ impl TreeRounds {
         self.calibration
     }
 
+    /// `grown` beside the copied run `run`, whose guesses hold `alpha` of the
+    /// time each, as one tree of at most `most` rows.
+    ///
+    /// The run comes rated by its own record, `grown` by a guesser whose
+    /// ratings the check scales by [`Self::calibration`]. So the run's are
+    /// divided by it here, and scale back to what they were: a guesser that
+    /// overrates itself no longer takes the copies down with it. On one reply
+    /// copies alone kept 23 words, and 14 beside a table that had held a
+    /// third of what it promised (2026-12-26, #763). `SWARMLLM_COPIES_RATED=shared`
+    /// for A/B.
+    pub(super) fn beside_a_copied_run(
+        &self,
+        run: &[u32],
+        alpha: f64,
+        grown: GrownTree,
+        most: usize,
+    ) -> GrownTree {
+        static SHARED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let mut copies = GrownTree::chain_kept_at(run, alpha);
+        if !*SHARED
+            .get_or_init(|| std::env::var("SWARMLLM_COPIES_RATED").as_deref() == Ok("shared"))
+        {
+            let undo = self.calibration.ln() as f32;
+            for rated in &mut copies.path_logp {
+                *rated -= undo;
+            }
+        }
+        copies.joined(&grown, most).unwrap_or(grown)
+    }
+
     /// The tree grown beside the last check for this one, if any — empty
     /// where none was, or the check's outcome left nothing of it.
     pub(super) fn take_seed(&mut self) -> GrownTree {
@@ -1181,5 +1211,34 @@ mod tests {
         let o = unrated.settle(&c, &[10, 99]).unwrap();
         assert_eq!(unrated.calibration(), 1.0);
         assert_eq!((o.kept, o.next), (vec![10], 99));
+    }
+
+    /// Copies that hold go out whatever the guesser beside them has promised
+    /// and not kept: its record scales its own guesses only (#763).
+    #[test]
+    fn a_guesser_that_overrates_itself_does_not_hold_back_the_copies() {
+        let table = GrownTree {
+            tokens: vec![70, 71, 72],
+            parents: vec![None, None, Some(0)],
+            path_logp: [0.7f32, 0.2, 0.5].map(f32::ln).to_vec(),
+        };
+        let price = Some((40.0, 10.0));
+        for held in [1.0, 0.3, 0.05] {
+            let mut t = TreeRounds::new(MAX_TREE_ROWS);
+            t.calibration = held;
+            let both = t.beside_a_copied_run(&[10, 11, 12], 0.9, table.clone(), 80);
+            let sent = t.check(1, &both, price, 64).unwrap().guesses;
+            for copied in [10, 11, 12] {
+                assert!(sent.contains(&copied), "{sent:?} at {held}");
+            }
+            assert_eq!(sent.contains(&70), held == 1.0, "{sent:?} at {held}");
+        }
+        // Kept as often as they are rated, they leave the record where it was.
+        let mut t = TreeRounds::new(MAX_TREE_ROWS);
+        t.calibration = 0.3;
+        let both = t.beside_a_copied_run(&[10, 11, 12], 0.999, GrownTree::default(), 80);
+        let c = t.check(1, &both, price, 64).unwrap();
+        t.settle(&c, &[10, 11, 12, 13]).unwrap();
+        assert!((t.calibration() - 0.3).abs() < 0.01, "{}", t.calibration());
     }
 }

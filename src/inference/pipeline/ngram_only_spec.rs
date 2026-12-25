@@ -1011,7 +1011,13 @@ impl PipelineExecutor {
                     self.far_guesses = None;
                 }
             }
-            let far_grown = far.as_mut().and_then(|f| f.guesses());
+            let far_grown = far.as_mut().and_then(|f| f.guesses()).and_then(|grown| {
+                if check_cost.row_was_priced() {
+                    Some(grown)
+                } else {
+                    grown.likeliest_of(super::far_source::UNPRICED_MOST)
+                }
+            });
             // Where the layers read a tree, copies go in ONE check with the far
             // end's guesses: a branch rated by how often such copies held, each
             // row then kept or cut by what it costs (`TreeRounds::check`).
@@ -1227,14 +1233,14 @@ impl PipelineExecutor {
             let drafts = match far_grown {
                 Some(grown) if joins && (drafts.is_empty() || copied_branch.is_some()) => {
                     from_far = true;
-                    let grown = match &copied_branch {
-                        Some(run) => crate::inference::draft_tree::GrownTree::chain_kept_at(
+                    let grown = match (&copied_branch, trees.as_ref()) {
+                        (Some(run), Some(t)) => t.beside_a_copied_run(
                             run,
                             copied.alpha(looked_up_from),
-                        )
-                        .joined(&grown, super::far_source::MOST_JOINED)
-                        .unwrap_or(grown),
-                        None => grown,
+                            grown,
+                            super::far_source::MOST_JOINED,
+                        ),
+                        _ => grown,
                     };
                     let tokens = grown.tokens.clone();
                     block_tree = Some(grown);
@@ -1245,7 +1251,7 @@ impl PipelineExecutor {
                     let check = f.chain_worth_sending(
                         last_token,
                         &grown.trunk(),
-                        check_cost.fit(),
+                        check_cost.fit_for_rows(),
                         remaining as usize,
                     )?;
                     let sent = check.guesses.clone();
@@ -1400,7 +1406,7 @@ impl PipelineExecutor {
             // carry beside the tokens read again, and rated by nobody.
             let tree_check = match trees.as_mut() {
                 Some(t) if block_tree.is_some() || rereading => {
-                    let fit = check_cost.fit();
+                    let fit = check_cost.fit_for_rows();
                     t.taught = if from_far {
                         super::far_source::taught_by_a_guess()
                     } else {
@@ -1500,6 +1506,18 @@ impl PipelineExecutor {
                     let o = t.settle(c, &walked).inspect_err(|e| {
                         tracing::warn!(%request_id, error = %e, "ngram-only: unusable tree check reply");
                     })?;
+                    tracing::debug!(
+                        %request_id,
+                        rows = c.verify_tokens.len(),
+                        sent = c.guesses.len(),
+                        kept = o.kept.len(),
+                        copied = copied_branch.as_ref().map_or(0, Vec::len),
+                        from_far,
+                        check_ms = check_ms.round(),
+                        price = ?check_cost.fit_for_rows(),
+                        calibration = t.calibration(),
+                        "DIAG: a tree of guesses checked"
+                    );
                     (o.kept, o.next, Some((o.rows_kept, o.rows_in_place)))
                 }
                 _ => match reply.accept(

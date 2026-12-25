@@ -18,6 +18,9 @@ const CHAIN_MOST: u8 = 8;
 const TREE_MOST: u8 = BlockRowsWanted::MOST_GUESSES;
 /// Rows a tree of those guesses and a copied run may have before a check prices them: a copied run of the longest kind beside a whole tree.
 pub(super) const MOST_JOINED: usize = 80;
+/// Guesses a check carries before any has shown what a row costs: few enough that a last segment on a processor, at ~10 ms a row, is not
+/// sent a whole tree unpriced; another width than one word, so the check after it is priced.
+pub(super) const UNPRICED_MOST: usize = 8;
 /// Guesses a tree's far end reads in one forward.
 const TREE_PER_STEP: u8 = 15;
 /// Words a checked guess is worth to the guesses after it, kept or not: the far end learns from the row it reads there (`reply_learner`).

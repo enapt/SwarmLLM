@@ -1313,11 +1313,12 @@ impl PipelineExecutor {
                 // its outcome (the seed), checked as it is where growing it
                 // further would cost the round more than it adds — else grown
                 // now, on the seed.
+                let price = check.fit_for_rows();
                 let grown = match &mut drafter {
                     Drafter::Engine(e) if !drafting_off && remaining > 1 => {
                         let seed = trees.take_seed();
-                        if trees.grow_before_the_check(&seed, check.fit()) {
-                            let (rows, per_step) = trees.grow_size(check.fit());
+                        if trees.grow_before_the_check(&seed, price) {
+                            let (rows, per_step) = trees.grow_size(price);
                             let started = std::time::Instant::now();
                             match e
                                 .draft_tree(
@@ -1358,8 +1359,7 @@ impl PipelineExecutor {
                     }
                     _ => Default::default(),
                 };
-                let tree_check =
-                    trees.check(last_token, &grown, check.fit(), remaining as usize)?;
+                let tree_check = trees.check(last_token, &grown, price, remaining as usize)?;
                 let index_pos = current_pos as u32 - trees.reread.len() as u32;
                 // While the check is on its way the drafter keeps growing the
                 // tree it went out in — off the round's path, the tree version
@@ -1369,7 +1369,7 @@ impl PipelineExecutor {
                     && remaining > 1
                     && !grown.tokens.is_empty()
                     && super::dsd_tree::grow_beside_requested())
-                .then(|| trees.beside_budget_ms(check.fit(), tree_check.verify_tokens.len()))
+                .then(|| trees.beside_budget_ms(price, tree_check.verify_tokens.len()))
                 .flatten();
                 let (beside_rows, beside_per_step) = super::dsd_tree::beside_growth();
                 let beside = match (&mut drafter, beside_ms) {

@@ -1476,6 +1476,20 @@ impl GrownTree {
         })
     }
 
+    /// Its `most` likeliest guesses.
+    pub(crate) fn likeliest_of(self, most: usize) -> Option<Self> {
+        if self.tokens.len() <= most {
+            return Some(self);
+        }
+        let mut kept = likeliest(&self.path_logp, most);
+        kept.sort_unstable();
+        Some(GrownTree {
+            tokens: kept.iter().map(|&r| self.tokens[r]).collect(),
+            parents: keep_rows(&self.parents, &kept)?,
+            path_logp: kept.iter().map(|&r| self.path_logp[r]).collect(),
+        })
+    }
+
     /// This tree and `other` as one, its `most` likeliest guesses: words both
     /// guess along the same path take one row, rated by the surer of the two
     /// (GOOSE, arXiv 2604.02047, joins its sources at their shared prefixes
@@ -2488,5 +2502,24 @@ mod tests {
         assert!(r.path.is_empty());
         assert_eq!((root.base(), root.len()), (10, 2));
         assert_eq!(root.rebase_forward(&r), (vec![1, 2], vec![0, 1]));
+    }
+
+    /// The likeliest guesses of a tree are a tree, wherever they stood in it.
+    #[test]
+    fn the_likeliest_of_a_tree_keep_their_parents() {
+        let grown = GrownTree {
+            tokens: vec![10, 11, 12, 13],
+            parents: vec![None, None, Some(1), Some(0)],
+            path_logp: vec![-1.0, -0.1, -0.2, -3.0],
+        };
+        let three = grown.clone().likeliest_of(3).unwrap();
+        assert_eq!(three.tokens, [10, 11, 12]);
+        assert_eq!(three.parents, [None, None, Some(1)]);
+        let two = grown.clone().likeliest_of(2).unwrap();
+        assert_eq!(
+            (two.tokens, two.parents),
+            (vec![11, 12], vec![None, Some(0)])
+        );
+        assert_eq!(grown.clone().likeliest_of(9).unwrap().tokens, grown.tokens);
     }
 }
