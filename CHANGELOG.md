@@ -1,5 +1,55 @@
 # Changelog
 
+## [0.3.361-alpha] — 2026-12-26
+
+**Gemma 4 shared by several computers writes up to twice as fast.** (#745)
+- Google made a small helper for each Gemma 4 that guesses its next words. It now sits on the computer that finishes the reply and sends its guesses
+  along with every answer; that computer fetches the file itself (about 0.5 GB). It needs this version.
+- 60 words of Gemma 4 12B over a link made 130 ms long: 12.1, 7.4 and 8.8 seconds instead of 21.9, 18.1 and 20.4. Where the finishing computer has no
+  graphics card: 13.7, 8.6 and 9.9 instead of 17.4, 16.1 and 16.1.
+- On one computer without a graphics card: prose 8.5 tokens a second instead of 6.3, code 11.1 instead of 6.8, an edit 10.3 instead of 7.1.
+
+**Qwen 3.5 and 3.6 write up to twice as fast where they used to wait a round trip for every word.** (#427)
+- Shared by three computers or more, or finishing on one without a graphics card, they could use no helper. Now a small Qwen guesses for them there too.
+  Qwen 3.5 4B finishing on a processor 130 ms away, 120 words: 10-16 seconds instead of 18-24; with no card at either end 13-19 instead of 19-27.
+- A nearby computer may now take two pieces of a model where that spares a far one. A single layer of Qwen3.6 35B once crossed to a third continent and
+  back for every word, almost half of the reply's time, while a computer in the same house held it.
+
+**A reply across computers keeps its speed on a line that loses packets.** (#762, #761)
+- Lost packets were read as a full line, and a third as many guesses went ahead. On a line made 150 ms long that loses 6%: 45 seconds for three replies
+  instead of 48-53, the same as on a clean line.
+- A message lost between two other computers, or on its way into a chain of them, is sent again at once. It used to hold the reply for 30 seconds.
+
+**A reply that finishes on a computer without a graphics card is guessed from its own words.** (#763)
+- Such a computer used to send no guesses at all, because learning them cost it more than they saved. Now it remembers which words followed which in the
+  reply and in the conversation before it, which costs nothing, and sends those.
+- Llama 3.2 3B over a link made 130 ms long, 120 words: code in 15 seconds instead of 18, an explanation in 19-20 instead of 21-22, a story the same. Later
+  questions of a conversation: 20.9, 7.4 and 14.4 seconds instead of 23.7, 9.1 and 15.4.
+
+**The third question to a shared model no longer waits for a cold computer.** (#767)
+- Now and then a question is used to try another way of sharing a model. That trial ignored how long a computer would need to load its part, so a question
+  could leave computers that were ready for ones that were not: 71 seconds to the first word of Qwen3 30B, right after an answer that began in 2. A trial
+  may now cost a short load, never minutes: the same question now begins after 2.4 seconds.
+
+**A shared model that almost fits is tried again with what the computers said.** (#768)
+- When a computer answered "10 of these 11 layers fit here", the request could end there if the attempt before it had been slow. That answer is now used for the
+  next plan, however long the attempt took.
+- Three questions to Qwen3.6 35B, shared by computers in Asia, Europe and Australia: v0.3.360 answered one of them, this version all three. It is still
+  slow there, 2.2 to 2.5 tokens a second.
+
+**A shared reply starts with less traffic.** (#766)
+- Every shared reply began by asking the whole network who holds each part of the model, even when that was already known: about 2 MB in its first three
+  seconds, sent by the computers it was waiting for. It now asks only about parts no connected computer has.
+
+**Each shared conversation learns which way of guessing is faster on its computers and keeps that one.** (#745, #758)
+
+**A computer with a full disk finishes one model before it starts the next.** (#703)
+- The network's largest graphics card fetched a piece of one large model and a piece of another in turn, every few minutes, and threw each away for the
+  other, because a finished piece of work was planned a little wider each time. It now keeps what it finished, and saves the room for what it is fetching.
+- A computer with a graphics card gives up a small model nobody used lately when a large one people ask for needs the room, as long as another
+  computer keeps a copy.
+- Each computer now says why it cannot make more room, so we can see it.
+
 ## [0.3.360-alpha] — 2026-12-25
 
 **Models whose family has no small helper of its own now answer 1.5 to 5 times as fast when computers share them.** (#752, #751, #753)

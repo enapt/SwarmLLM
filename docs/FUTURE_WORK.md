@@ -3021,7 +3021,7 @@ at 45.1 / 51.1 while Australia held it whole; Australia gave its parts, and gpt-
 
 **Read again 2026-12-26 from the live node, v0.3.360 and then main `f74b6596d` (warm / code / prose tok/s, first word; peers on v0.3.360, 40 min apart;
 `~/swarmllm-gate/n1226/tiers/`):** Qwen3-30B-A3B 1.9 / 6.0 / 3.2 (19 / 2.4 / **71.5 s**) -> 2.9 / 6.0 / 4.2 (67 / 9.7 / **2.4 s**); Gemma 4 26B
-1.9 / 3.8 / 4.1 -> 2.4 / 5.1 / 4.4; Qwen3.6 35B 0.95 / failed / failed -> 1.2 / failed / 1.9 (154 / — / 126 s). None is near 20. What each failure was: a
+1.9 / 3.8 / 4.1 -> 2.4 / 5.1 / 4.4; Qwen3.6 35B 0.95 / failed / failed -> 1.2 / failed / 1.9 (154 / — / 126 s), and with #768 0.87 / 2.45 / 2.2 (102 / 52 / 57 s), all three answered, 96 tokens in 27 rounds. None is near 20. What each failure was: a
 cancelled part ending its computer's other part (fixed on main before this read), a trial that waived every load (#767), a refusal that said what fits and was
 not planned with (#768).
 
