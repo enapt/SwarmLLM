@@ -305,7 +305,7 @@ impl Decoded {
         let step = self
             .step_ms
             .filter(|s| s.is_finite() && *s > 0.0)
-            .or_else(|| (self.tokens > 0).then(|| self.ms / self.tokens as f64))?;
+            .or_else(|| (self.tokens > 0).then_some(self.ms / self.tokens as f64))?;
         Some(self.left as f64 * SIBLING_SAVES * step)
     }
 
