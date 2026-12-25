@@ -76,6 +76,37 @@ fn fault_refuse_decrypt_now() -> bool {
     SEEN.fetch_add(1, Ordering::Relaxed) + 1 == n
 }
 
+/// What `SWARMLLM_FAULT_LOSE_FORWARD` does to a streamed forward.
+#[derive(Clone, Copy)]
+enum LostForward {
+    /// It never left.
+    OnTheWay,
+    /// It arrives; only the receipt is lost.
+    AfterItArrived,
+}
+
+/// `SWARMLLM_FAULT_LOSE_FORWARD=<n>[:arrived]`: every `n`th streamed forward
+/// this node sends is reported as a connection that closed under it — dropped,
+/// or with `:arrived` sent all the same. The network-level test for a forward
+/// sent again (`pipeline::local`).
+fn fault_loses_this_forward() -> Option<LostForward> {
+    static FAULT: std::sync::LazyLock<Option<(u32, LostForward)>> =
+        std::sync::LazyLock::new(|| {
+            let set = std::env::var("SWARMLLM_FAULT_LOSE_FORWARD").ok()?;
+            let (every, how) = match set.trim().split_once(':') {
+                Some((every, "arrived")) => (every, LostForward::AfterItArrived),
+                Some(_) => return None,
+                None => (set.trim(), LostForward::OnTheWay),
+            };
+            Some((every.parse().ok().filter(|n| *n > 0)?, how))
+        });
+    static SENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let (every, how) = (*FAULT)?;
+    (SENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)
+        .is_multiple_of(every)
+        .then_some(how)
+}
+
 /// `SWARMLLM_FAULT_RESULT=lose|duplicate` — the network-level test for a
 /// serving node resending a result it could not deliver (#113), the only way to
 /// lose one on demand without a lossy network. Inert unless set; read once.
@@ -459,6 +490,23 @@ impl NetworkManager {
         activation_bytes: usize,
         encrypted: bool,
     ) {
+        if let Some(how) = step.stream_seq.and_then(|_| fault_loses_this_forward()) {
+            tracing::warn!(
+                %peer_id,
+                %request_id,
+                arrives = matches!(how, LostForward::AfterItArrived),
+                "FAULT INJECTION: a streamed forward is reported lost (SWARMLLM_FAULT_LOSE_FORWARD)"
+            );
+            self.fail_tensor_forward(
+                request_id,
+                &peer_id,
+                "OutboundFailure: lost by SWARMLLM_FAULT_LOSE_FORWARD".into(),
+                step,
+            );
+            if matches!(how, LostForward::OnTheWay) {
+                return;
+            }
+        }
         let payload_len = payload.len();
         if tracing::enabled!(tracing::Level::DEBUG) {
             let rr_is_connected = self

@@ -624,6 +624,24 @@ struct OutboundForward {
     step: crate::types::ResultStep,
 }
 
+impl OutboundForward {
+    /// Is this forward a newer attempt at the one for `request_id` answering
+    /// `step`, sent at `sent_at`? A streamed forward's answer finds its waiter
+    /// by its number, so only the same number sent again replaces it: a flow
+    /// keeps eight out, and where a connection closed under them every one but
+    /// the newest went unreported, each a wait of 30 s (2026-12-25).
+    fn is_a_newer_attempt_at(
+        &self,
+        request_id: uuid::Uuid,
+        step: crate::types::ResultStep,
+        sent_at: std::time::Instant,
+    ) -> bool {
+        self.request_id == request_id
+            && self.sent_at > sent_at
+            && (step.stream_seq.is_none() || self.step.stream_seq == step.stream_seq)
+    }
+}
+
 pub struct NetworkManager {
     shared_state: Arc<SharedState>,
     /// Writes the peer cache on the blocking pool (#314).
@@ -1549,11 +1567,12 @@ impl NetworkManager {
     fn tensor_forward_is_superseded(
         &self,
         inference_uuid: uuid::Uuid,
+        step: crate::types::ResultStep,
         sent_at: std::time::Instant,
     ) -> bool {
         self.pending_tensor_outbound
             .values()
-            .any(|f| f.request_id == inference_uuid && f.sent_at > sent_at)
+            .any(|f| f.is_a_newer_attempt_at(inference_uuid, step, sent_at))
     }
 
     /// The receipt-ACK deadline for a forward to `peer`, or `None` if the peer
@@ -2541,7 +2560,7 @@ impl NetworkManager {
                             // never learn that a peer needs longer than the
                             // deadline currently cutting it off.
                             self.ack_rtt.entry(target_peer).or_default().observe_timeout();
-                            if sent_at.is_some_and(|s| self.tensor_forward_is_superseded(uuid, s)) {
+                            if sent_at.is_some_and(|s| self.tensor_forward_is_superseded(uuid, step, s)) {
                                 continue;
                             }
                             tracing::warn!(
@@ -2569,7 +2588,7 @@ impl NetworkManager {
                             );
                             let sent_at = self.pending_tensor_outbound.get(&req_id).map(|e| e.sent_at);
                             self.pending_tensor_outbound.remove(&req_id);
-                            if sent_at.is_some_and(|s| self.tensor_forward_is_superseded(uuid, s)) {
+                            if sent_at.is_some_and(|s| self.tensor_forward_is_superseded(uuid, step, s)) {
                                 // Abandoned attempt with a newer one in flight to
                                 // this peer: neither fail the request nor reset the
                                 // session the new attempt is using.
@@ -2994,6 +3013,39 @@ mod tests {
         assert_eq!(substream_negotiation_from(None), Version::V1Lazy);
         assert_eq!(substream_negotiation_from(Some("0")), Version::V1Lazy);
         assert_eq!(substream_negotiation_from(Some("1")), Version::V1);
+    }
+
+    /// Several numbered forwards of one request are out at once: a newer one is
+    /// not a second attempt at an older one, and a loss of either is reported.
+    /// Only the same number sent again takes its place. Without numbers a newer
+    /// forward still does.
+    #[test]
+    fn a_later_number_does_not_hide_the_loss_of_an_earlier_one() {
+        let request_id = uuid::Uuid::new_v4();
+        let sent_at = std::time::Instant::now();
+        let step = |stream_seq| crate::types::ResultStep {
+            index_pos: 41,
+            layer_range: (0, 8),
+            stream_seq,
+        };
+        let later = |stream_seq| OutboundForward {
+            request_id,
+            sent_at: sent_at + std::time::Duration::from_millis(1),
+            peer: libp2p::PeerId::random(),
+            activation_bytes: 4,
+            step: step(stream_seq),
+        };
+        let hides = |newer: Option<u32>, lost: Option<u32>| {
+            later(newer).is_a_newer_attempt_at(request_id, step(lost), sent_at)
+        };
+        assert!(!hides(Some(6), Some(5)), "another check of the same flow");
+        assert!(hides(Some(5), Some(5)), "the same check sent again");
+        assert!(hides(None, None), "a step of a plain reply, tried again");
+        assert!(!later(Some(5)).is_a_newer_attempt_at(
+            uuid::Uuid::new_v4(),
+            step(Some(5)),
+            sent_at
+        ));
     }
 
     /// The LAN boundary is a DISTANCE, whatever the negotiation costs an

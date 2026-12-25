@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #760**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #762**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -234,6 +234,16 @@ match a build some holder or origin names; a truncated file matches none. Verify
 plants another build's manifest on a peer-only node.
 
 ### Reliability and failover
+
+#### #761 — A check lost on the way into a chain of several far computers, or through a relay, still holds the reply 30 s
+`P2` · reliability / split speed · **OPEN** — 2026-12-25 · related: #760, #318
+
+**Now:** #760 sends a lost numbered check again where ONE far computer holds the rest of the model. A chain of two or more passes
+`ResendOnRefusal::Never` (`dsd_flow.rs`, `dsd_stream.rs`): a refusal may be any hop's, and the run is not sent twice. A loss this node itself
+reports on the way to the FIRST hop is not a refusal, and the number makes a second copy safe there too. A loss between two hops is the first
+hop's to send again. A check that travels through a RELAY is a second gap: `network/manager/relay.rs` records it only in `pending_rr_observability`, and
+the failure of that send is logged and told to nobody (`events.rs`), so the wait runs to its limit. **Next:** report a relayed forward's loss through
+`fail_tensor_forward`; read the chain on three computers with `SWARMLLM_FAULT_LOSE_FORWARD` set on the asker, then on the first hop.
 
 #### #610 — A split handed to a head that cannot run it waits up to 14 minutes in silence
 `P3` · reliability / the models between · **FIXED 2026-12-15** (reproduced end to end: 369.6 s → 7.6 s with a reply; left: (3), a head that is really loading says nothing until its first piece) — 2026-12-15 · related: #572, #483 (b), #464, #430
@@ -6198,6 +6208,11 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, one line each: what closed it and when. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
+
+**Closed 2026-12-25** (#760)
+- #760 — One check lost on the way to a far computer froze the reply for 30 s: the checks numbered after it waited there for it — FIXED 2026-12-25: it is
+  sent again under its own number, at once and once, and every lost check of a flow is reported, not only the newest. Prior art: gRPC transparent retries
+  (gRFC A6), QUIC RFC 9000 § 13.3. Evidence: `docs/invariants/scheduling.md` § "A forward the peer could not open…". A chain of several: #761.
 
 **Closed 2026-12-24** (#746, #747, #748, #749)
 - #749 — A guesser trained for the model (DFlash, a guess head, Gemma 4's helper) sat loaded and unasked where a model is split between the card and the

@@ -5690,6 +5690,40 @@ degenerate output **+0.005 per request**, and it climbed to the 1.0 ceiling.
 
 ## A forward the peer could not open goes to it again, once the link is re-keyed
 
+**A numbered forward LOST on the way goes again too (2026-12-25, #760).** On the
+real link a computer closed one of the two connections open to it under a flow
+with eight checks out. One was lost and reported at once; six were answered
+within 0.12 s; the one numbered after the lost one sat at the far end waiting
+for it (`forward_streams::STREAM_TURN_WAIT`, 60 s), so the flow, which lets
+every check land before it falls back, stood still until that check's own 30 s
+limit, and the computer was left out of the model's plans for two minutes. The
+reply came to 5.4 tokens a second, under the 6.7 it has with no helper.
+
+`wait_for_result` now sends such a forward again at once, to the same peer,
+once, under the same `stream_seq`. The number is what makes it safe: the peer
+runs each once, so a second copy of one that did arrive is refused as already
+run. That refusal overtakes the real answer while the check still computes, so
+`resolve_pending_layer_result` lets it end no wait (`error::names_a_second_copy`;
+found by review before it shipped). Nothing new on the wire: it works with a
+peer on an older version. Only a loss
+THIS node reports (`LayerResult::locally_constructed`) within
+`LOST_FORWARD_RESEND_WITHIN` (5 s: later it is the receipt sweep's word, which
+exists to fail over) to a peer still connected. It is not counted against the
+peer, as gRPC's transparent retry is not (gRFC A6); QUIC re-sends lost data
+under the same stream offset for the same reason (RFC 9000 § 13.3).
+
+Beside it, `NetworkManager::tensor_forward_is_superseded` took any newer forward
+of a request for a second attempt at an older one. With eight numbered checks
+out, a closed connection reported only the newest. It now compares the number.
+
+To see it: `SWARMLLM_FAULT_LOSE_FORWARD=<n>` on the asker loses every n-th
+numbered forward (`<n>:arrived`: it arrives, only the receipt is lost); the log says `a streamed forward was lost on the way — sent
+again under its own number`; `SWARMLLM_RESEND_LOST=0` restores the old wait. Not covered: a chain of several far computers
+(#761). Guards: `a_numbered_forward_lost_on_the_way_is_sent_again_once`,
+`nothing_else_that_fails_is_sent_again`,
+`the_refusal_of_a_second_copy_leaves_the_wait_for_the_first_ones_answer`,
+`a_later_number_does_not_hide_the_loss_of_an_earlier_one`.
+
 (2026-09-24, FUTURE_WORK #92.) A node that cannot open a forward's seal
 answers `LayerResult::error("Could not decrypt forward")` at once and, inside
 `SessionManager::open`, arms a repair handshake that completes in about a

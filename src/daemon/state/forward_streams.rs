@@ -473,7 +473,8 @@ impl TurnRefused {
         let turn = stream_seq::turn(seq);
         match self {
             TurnRefused::AlreadyRan { next } => format!(
-                "streamed check {turn} arrived after check {next} had started — it already ran"
+                "streamed check {turn} arrived after check {next} {}",
+                crate::error::IT_ALREADY_RAN
             ),
             TurnRefused::Waited => format!(
                 "streamed check {turn} waited {}s for the check before it, which never came",

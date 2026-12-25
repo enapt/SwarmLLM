@@ -2483,7 +2483,9 @@ impl SharedState {
     /// nothing: the later call is what the waiter waits on, and its answer —
     /// or its own failure, or the wait's deadline — still comes. Its step
     /// cannot tell them apart: a chained segment re-run unchained sends the
-    /// same position over the same layers.
+    /// same position over the same layers. So does its refusal of a second
+    /// copy of a numbered check (`error::names_a_second_copy`, #760): the first
+    /// copy's answer is still to come.
     ///
     /// Returns `true` when the waiter was resolved.
     pub fn resolve_pending_layer_result(
@@ -2504,6 +2506,22 @@ impl SharedState {
                 from = ?sender.map(|n| n.to_string()),
                 "DIAG: a peer answered that a later call of this request took over its call — \
                  the wait goes on for the later call's answer"
+            );
+            return false;
+        }
+        if !result.locally_constructed
+            && matches!(
+                &result.finish_reason,
+                Some(crate::types::NetworkFinishReason::Error(words))
+                    if crate::error::names_a_second_copy(words)
+            )
+        {
+            tracing::info!(
+                %request_id,
+                from = ?sender.map(|n| n.to_string()),
+                step = ?result.answers_step,
+                "DIAG: a peer refused a second copy of a check it already has — \
+                 the wait goes on for the first copy's answer"
             );
             return false;
         }
@@ -8484,6 +8502,49 @@ mod pending_layer_result_tests {
         let _rx = waiter(&state);
         let refused = from_the_peer("Worker: Service unavailable: worker fatal error".into());
         assert!(state.resolve_pending_layer_result(Some(&node), refused));
+    }
+
+    /// A numbered check that was sent again though its first copy had arrived
+    /// (#760): the far computer refuses the copy at once, while the first is
+    /// still computing. That refusal must not end the wait for the answer.
+    #[tokio::test]
+    async fn the_refusal_of_a_second_copy_leaves_the_wait_for_the_first_ones_answer() {
+        let state = test_state();
+        let node = NodeId([0x9A; 32]);
+        let request_id = uuid::Uuid::new_v4();
+        let step = crate::types::ResultStep {
+            index_pos: 41,
+            layer_range: (0, 8),
+            stream_seq: Some(5),
+        };
+        let answer = |words: Option<String>| {
+            let mut r = LayerResult::error(request_id, words.clone().unwrap_or_default());
+            r.locally_constructed = false;
+            r.answers_step = Some(step);
+            if words.is_none() {
+                r.finish_reason = None;
+                r.token_ids = vec![17];
+            }
+            r
+        };
+        let key = super::WaiterKey::of_result(&answer(None));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        state.pending_layer_results.insert(
+            key,
+            PendingLayerResult {
+                tx,
+                awaiting: Some(node.clone()),
+                chain_members: Vec::new(),
+                expects_step: None,
+            },
+        );
+        // The words the far computer really sends, not a copy of them.
+        let refusal =
+            crate::daemon::state::forward_streams::TurnRefused::AlreadyRan { next: 5 }.reason(5);
+        assert!(!state.resolve_pending_layer_result(Some(&node), answer(Some(refusal))));
+        assert!(state.pending_layer_results.contains_key(&key));
+        assert!(state.resolve_pending_layer_result(Some(&node), answer(None)));
+        assert_eq!(rx.await.expect("delivered").token_ids, vec![17]);
     }
 
     /// The ordinary path must not regress: the node we are waiting on can

@@ -33,6 +33,9 @@ instead of 5.1 and 5.6. (#755)
 - Gemma 4 12B, 26B and 31B fetch Google's own helper (about 0.5 GB) where one computer holds the whole model. On an 8 GB card with 36 of the 12B's
   48 layers: a story 14.5 → 18.1-19.4 tokens a second, code 15.6 → 28.2-29.6, an edit 19.9 → 25.7-27.8.
 
+**A brief break in the connection no longer freezes a shared reply for half a minute.** When one message to the other computer was lost, the ones
+sent after it waited there for it. It is now sent again at once. (#760)
+
 **What computers hand each other for Gemma 3 and 4 is 2 to 6 times closer to exact, at the same size.** Whole numbers erased this family's
 quietest signals; they now cross as small decimals. On Gemma 4 12B, cut early, the model's next word stayed the same in 43 of 49 places instead of
 38; whole replies of the small Gemma 3 4B score as before. Every computer sharing the model needs this version. (#757)

@@ -650,6 +650,21 @@ pub fn names_a_superseded_call(words: &str) -> bool {
     words.contains(SUPERSEDED_BY_A_RETRY)
 }
 
+/// How a computer refuses a second copy of a numbered check it has run or is
+/// running — the end of `forward_streams::TurnRefused::AlreadyRan`'s words,
+/// the same since the first release that ran them, so a computer on an older
+/// one is understood too. Read by [`names_a_second_copy`].
+pub const IT_ALREADY_RAN: &str = "had started — it already ran";
+
+/// Do these words refuse a second copy of a check whose first copy arrived
+/// (#760)? The first copy's answer is the one its coordinator waits for, and
+/// it may still be computing: a check whose connection closed before the
+/// receipt came back is sent again, and the refusal of the copy overtakes the
+/// real answer.
+pub fn names_a_second_copy(words: &str) -> bool {
+    words.contains(IT_ALREADY_RAN)
+}
+
 /// What a refusal names as missing: its parts numbered from 1 as the activity
 /// feed numbers them (`ShardId::display_index` — "Pruned part 9" is index 8),
 /// and the image encoder by name — `MMPROJ_SHARD_INDEX` is a sentinel, not a

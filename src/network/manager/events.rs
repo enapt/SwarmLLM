@@ -441,7 +441,7 @@ impl NetworkManager {
                 }) = self.pending_tensor_outbound.remove(&request_id)
                 {
                     let age_ms = sent_at.elapsed().as_millis();
-                    if self.tensor_forward_is_superseded(inference_uuid, sent_at) {
+                    if self.tensor_forward_is_superseded(inference_uuid, step, sent_at) {
                         // The pipeline has already re-sent this request; this
                         // failure is the abandoned attempt's and the waiter
                         // belongs to the new one. Reporting it would fail the
