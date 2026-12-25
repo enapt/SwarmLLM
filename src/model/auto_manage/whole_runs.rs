@@ -500,7 +500,8 @@ impl AutoShardManager {
 
     /// May `part`, of no run here, be fetched while a run is being finished:
     /// does it fit in `free`, the room left beside the runs taken? Not asked of
-    /// a part nobody holds, one this computer needs to use the swarm, or a model
+    /// a part nobody holds (of a model asked for here, or of one people run
+    /// outside the swarm, #491), one this computer needs to use the swarm, or a model
     /// its owner chose. A further copy took the room prune was making for a run
     /// and was given back for it 67 s later, and two more took what was freed
     /// next (field read 2026-12-25, a full computer in Belgium).
@@ -512,6 +513,7 @@ impl AutoShardManager {
     fn leaves_the_runs_their_room(&self, part: &ShardCandidate, free: u64) -> bool {
         part.shard_size_bytes <= free
             || part.asks_room == Some(RoomFor::Hole)
+            || self.repairs_a_hole_in_a_popular_model(part)
             || part.to_use_the_swarm
             || self.shared_state.owner_chose(&part.model_id)
             || self.shared_state.parts_short_of_using_the_swarm() > 0
@@ -1338,5 +1340,49 @@ mod tests {
         assert_eq!(offered(3, true), [2], "the run takes all the room");
         assert_eq!(offered(4, true), [0, 1, 2], "a part's room is beside it");
         assert_eq!(offered(3, false), [0, 1, 2], "control: no run here");
+    }
+
+    /// The part nobody holds of a model people run outside the swarm, asked for
+    /// by nobody here, asks no room and is offered all the same (#491): without
+    /// it the model runs nowhere. Control: of a model that is not popular it is
+    /// a part like any other, and waits for the run.
+    #[tokio::test]
+    async fn a_popular_models_missing_part_does_not_wait_for_a_run_here() {
+        use crate::model::huggingface::popular::{PopularBase, PopularSnapshot};
+        let offered = |popular: bool| {
+            let f = full(3, &["run"]);
+            let run = f.models[0].clone();
+            let ranges: Vec<(u32, u32)> = (0..8).map(|i| (i * 4, i * 4 + 4)).collect();
+            let broken = register_manifest_with_sized_shards(&f.state, "broken", 32, &ranges, PART);
+            holds(&f.state, &broken, &NodeId([5; 32]), &[0, 1, 2, 3, 4, 5, 6]);
+            if popular {
+                f.state
+                    .models
+                    .hf_popular
+                    .store(std::sync::Arc::new(PopularSnapshot {
+                        bases: vec![PopularBase {
+                            model_id: broken.0.clone(),
+                            ..Default::default()
+                        }],
+                        fetched_at: chrono::Utc::now().timestamp(),
+                        ..Default::default()
+                    }));
+            }
+            f.manager.forget_card_ranges();
+            let local = f.state.identity.node_id().clone();
+            let report = f.manager.remaining_budget(&local);
+            let mut parts: Vec<ShardCandidate> = (0..8).map(|i| candidate(&run, i)).collect();
+            parts.push(ShardCandidate {
+                asks_room: None,
+                holder_count: 0,
+                ..candidate(&broken, 7)
+            });
+            f.manager
+                .runs_worth_fetching(parts, &report)
+                .iter()
+                .any(|c| c.model_id == broken)
+        };
+        assert!(offered(true), "nobody holds it, and people run the model");
+        assert!(!offered(false), "control: a part of a model nobody runs");
     }
 }

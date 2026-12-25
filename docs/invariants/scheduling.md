@@ -4596,8 +4596,10 @@ among plans as if no computer had anything to read. The tier table of 2026-12-25
 *Why a bound and not this node's load alone*: the load the waiver was built for is this node's share of a split read from its own disk
 (~4 s, the 14B on Thailand's card, 2026-11-13), and the arm without the drafter needs ~21 of the 27B's layers (2026-12-17); both lie
 under 10 s on a disk that reads a gigabyte a second. A far computer's short load is as good a trial. A node whose disk is slower keeps
-the chain that is loaded, and that chain is then the one tried and measured. The bound is per run of layers: a computer with two runs in one
-chain is waived twice. *Prior art*: conservative bandits (Wu et al., ICML 2016)
+the chain that is loaded, and that chain is then the one tried and measured. The bound is per run of layers: a peer with two runs in one
+chain is waived twice. This computer's own run the search may join from pieces back to back, at no price for the join, so a waiver taken off
+each piece grew with the cuts (24 layers of 1 s, cut at 8, 14 and 19: free): its waiver is spread over the layers it could run
+(`a_trials_load_rate_here`; test `a_trials_waiver_here_does_not_grow_with_the_cuts`, review of 2026-12-26). *Prior art*: conservative bandits (Wu et al., ICML 2016)
 explore only while the loss against the known default stays within a budget. A/B `SWARMLLM_EXPLORED_LOAD=free`. Test
 `a_trial_is_never_sent_to_a_computer_with_minutes_to_read` (with the waiver whole, the long load is planned: its last line).
 

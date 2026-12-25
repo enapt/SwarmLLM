@@ -1699,6 +1699,8 @@ whole, was planned at two, and gave it back. Three rules, all in `whole_runs`:
 - `leaves_the_runs_their_room`: while a run is being finished, a further copy and a part too few hold are offered only into
   the room beside it. Belgium's computer took a further copy of a gpt-oss part into the room being made for its 27B run and
   gave it back 67 s later; two more copies took what the next give-back freed.
+  Not held back: the part nobody holds of a model asked for here, or of one people run outside the swarm (#491), which asks no room and so
+  was first left waiting for the run (review of 2026-12-26; test `a_popular_models_missing_part_does_not_wait_for_a_run_here`).
 
 Prior art: Volcano's and Kueue's `minMember` is fixed when a gang is admitted; kube-scheduler's `nominatedNodeName` reserves
 the room a preemption made for the pod it was made for; EASY backfill (Lifka 1995) starts a later job early only where it

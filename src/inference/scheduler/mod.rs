@@ -3845,7 +3845,9 @@ const TRIAL_LOAD_MS: f32 = 10_000.0;
 /// How much of each load this request is not charged, in ms
 /// (`NodeCandidate::load_waived_ms`): [`TRIAL_LOAD_MS`] where it explores
 /// ([`exploring_waives_the_load`]), nothing else. A load is a computer's run
-/// of layers: one with two runs in a chain is waived twice.
+/// of layers: a peer with two runs in a chain is waived twice. This computer's
+/// run may be cut into pieces, so its waiver is spread
+/// ([`a_trials_load_rate_here`]).
 ///
 /// Waived WHOLE, a trial chose among plans as if no computer had anything to
 /// read, and every model's third split is a trial (#767). On 2026-12-25, one
@@ -3874,6 +3876,19 @@ fn load_a_trial_waives(
     } else {
         TRIAL_LOAD_MS
     }
+}
+
+/// What a layer read on THIS computer is charged a trial: its own figure less
+/// its share of what the trial waives, over the `layers` it could run.
+///
+/// The search joins pieces of this computer's run back to back, at no price
+/// for the join, so a waiver taken off each piece ([`NodeCandidate::cold_load_ms`])
+/// grew with the cuts: 24 layers of 1 s each, cut at 8, 14 and 19, cost
+/// nothing, and a trial could still read them all past a chain already loaded
+/// (review of #767, 2026-12-26). By the layer, no cut changes the sum. A peer
+/// held to a bound never follows itself (`parallax::capped_peer_takes`).
+fn a_trials_load_rate_here(ms_per_layer: f32, waived_ms: f32, layers: u32) -> f32 {
+    (ms_per_layer - waived_ms / layers.max(1) as f32).max(0.0)
 }
 
 /// `SWARMLLM_WARM_LOAD_PRICE=free` (read once): a peer that served the model and
@@ -7922,6 +7937,7 @@ impl PipelineScheduler {
                 );
             let activation_bytes_per_token = prompt_row_width
                 .bytes_per_token_to(&self.shared_state, (!is_local).then_some(&node_id));
+            let load_waived_ms = load_a_trial_waives(prompt.yield_prior, without_prior);
             candidates.push(
                 NodeCandidate {
                     // Measured on real forwards to this peer, like `ack_srtt_ms`
@@ -7986,8 +8002,17 @@ impl PipelineScheduler {
                     // a load here priced ~4 s against the 3060's warm 14B). Bounded
                     // as the exploration is (`SplitRounds::prior_for_request`), and
                     // in what its reader may wait for it (`load_a_trial_waives`).
-                    cold_load_ms_per_layer: cold_load_per_layer,
-                    load_waived_ms: load_a_trial_waives(prompt.yield_prior, without_prior),
+                    cold_load_ms_per_layer: if is_local {
+                        a_trials_load_rate_here(
+                            cold_load_per_layer,
+                            load_waived_ms,
+                            max_hostable_layers
+                                .map_or(manifest.num_layers, |most| most.min(manifest.num_layers)),
+                        )
+                    } else {
+                        cold_load_per_layer
+                    },
+                    load_waived_ms: if is_local { 0.0 } else { load_waived_ms },
                     reply_tokens_at_most: prompt.reply_tokens_at_most,
                     reply_tokens_expected,
                     split_tokens_per_round,

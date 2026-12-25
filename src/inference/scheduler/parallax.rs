@@ -8184,6 +8184,35 @@ mod tests {
         assert_eq!(far_half(long, f32::INFINITY), 3, "control: waived whole");
     }
 
+    /// What a trial waives of this computer's own load is one amount however
+    /// the search cuts its run (review of #767). Taken off each piece, 24
+    /// layers of 1 s cost nothing once cut at 8, 14 and 19.
+    #[test]
+    fn a_trials_waiver_here_does_not_grow_with_the_cuts() {
+        use super::super::{a_trials_load_rate_here, TRIAL_LOAD_MS};
+        let priced = |ms_per_layer: f32, waived: f32, cuts: &[(u32, u32)]| -> f32 {
+            let mut me = cand(1, vec![(0, 24)], 0, 0.0, true, false, 20.0);
+            me.cold_load_ms_per_layer = ms_per_layer;
+            me.load_waived_ms = waived;
+            cuts.iter().map(|&cut| me.cold_load_ms(cut)).sum()
+        };
+        let (whole, cut) = ([(0, 24)], [(0, 8), (8, 14), (14, 19), (19, 24)]);
+        let rate = a_trials_load_rate_here(1_000.0, TRIAL_LOAD_MS, 24);
+        for pieces in [&whole[..], &cut[..]] {
+            let ms = priced(rate, 0.0, pieces);
+            assert!((ms - 14_000.0).abs() < 1.0, "{pieces:?}: {ms}");
+        }
+        assert_eq!(
+            priced(1_000.0, TRIAL_LOAD_MS, &cut),
+            0.0,
+            "control: a waiver a piece"
+        );
+        // A share that loads within the waiver is free, as a peer's is.
+        assert_eq!(a_trials_load_rate_here(400.0, TRIAL_LOAD_MS, 24), 0.0);
+        assert_eq!(a_trials_load_rate_here(400.0, 0.0, 24), 400.0);
+        assert_eq!(a_trials_load_rate_here(400.0, f32::INFINITY, 24), 0.0);
+    }
+
     #[test]
     fn a_peer_is_planned_the_range_it_holds_not_one_of_the_same_length() {
         let local = NodeId([1u8; 32]);
