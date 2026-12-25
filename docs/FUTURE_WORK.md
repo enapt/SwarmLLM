@@ -40,45 +40,45 @@ residual).
 
 ## ▶ PRIORITIES — read this first
 
-**Ranked 2026-12-25, for the days after v0.3.360.** ONE list, rewritten in place when the order changes; the text it replaces goes
+**Ranked 2026-12-25 (evening), with every computer in the swarm on v0.3.360.** ONE list, rewritten in place when the order changes; the text it replaces goes
 to the archive's § "PRIORITIES as they stood". The order follows the user's standing directions: fast splits of the
 models between (~14B, 27-35B, 70B) at 20-30 tok/s are THE aim, cards first, the load spread thin, new users first,
 and a model-independent speed lever every night that reaches processors and the Mac.
 
 **0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** An open
 entry closes on a confirming read; a closed one is reopened only if the read contradicts it.
-- **Owed from v0.3.360**, once Australia runs it: #751 (learned guesses from ITS end: any split with no helper here), #753 (Gemma, gpt-oss-20b in trees), #757
-  (whole replies of a Gemma 4 split), #755 (a split's first reply after typing), #756/#758 (an asker without a card). #752 is confirmed there already.
-- **Owed from v0.3.359**, most once Australia's 12 GB card runs it: #703 (its `part_moves`: runs stay whole), #696/#702 (split shapes),
+- **All of these can be read now**: the seven other computers have run v0.3.360 since 2026-12-25 05:51Z, Australia's 12 GB card included.
+- **Owed from v0.3.360**: #751 (learned guesses from ITS end: any split with no helper here), #753 (Gemma, gpt-oss-20b in trees), #757
+  (whole replies of a Gemma 4 split), #755 (a split's first reply after typing), #756/#758 (an asker without a card), #461 (3) (a far card that was full
+  when a model loaded takes it back). #752 is confirmed there already.
+- **Owed from v0.3.359**: #703 (its `part_moves`: runs stay whole), #696/#702 (split shapes),
   #704-#706 (the drafter's first word, its kept prompt, a copied reply), #713 (the drafter back on the card), #739 (no computer stuck
-  under half trust), #725/#738/#740/#741 (a picture read, answered and led by OTHER computers: until two of them run .359 only
-  our rigs have shown it), #115 (4) (a picture to a Gemma 4 26B or 31B split between computers), #720 (cached tokens in a hand-off's usage), #711 on a real newcomer's first screen, #748 with a volunteer's jobs in it.
-- **Owed from v0.3.358**: #681/#683 (the 27B: 43 layers on Australia's card, a round of ~300 ms down to ~230 estimated), #669 (one
+  under half trust), #725/#738/#740/#741 (a picture read, answered and led by OTHER computers: only our rigs
+  have shown it), #115 (4) (a picture to a Gemma 4 26B or 31B split between computers), #720 (cached tokens in a hand-off's usage), #711 on a real newcomer's first screen, #748 with a volunteer's jobs in it.
+- **Owed from v0.3.358**: #681/#683 (the 27B: 43 layers on Australia's card, a round of ~300 ms down to ~230 estimated; it holds no part of
+  the 27B since 12-24, so this waits until it does), #669 (one
   popular model a day taken there), #672 (a real Gemma 4 split, every computer updated), #671 (a 70B still loaded two minutes after
   a reply); `examples/fleet_report.py` shows no part that went round (#682, #666, #687, #688, #691, #697).
 - Older, still unread: #642's rounds while a computer serves parts, #517 (D)/(E) on a real newcomer's log, #541 (a sibling beside a
   hand-off), #490, #453 (a widening gate arm), #557 (the Intel Mac, offline since 12-07), #660, #637's tail, #656, #658.
 
-**1. Split speed of the models between** (the aim):
-0. **#461 (3)** — a far card that was full when a model loaded kept it on its processor for every later reply: 5-9 tok/s where the same split
-   writes 20-54. Cause found and fixed 2026-12-24 (an ask for less than the copy held never moved it); left: see it on the real link.
-0b. **#745** — Gemma 4's own helper reads the big model's cache. One computer: 1.3x (story) to 1.9x (code) on the 12B split between an 8 GB
-   card and the processor; its file now comes by itself. Next: a processor alone and a 12 GB card, then a split's last segment, where a guess costs no trip.
-0c. **#751** — every reply teaches its own guesser: words for any model, no file, at a split's far end and on one computer.
-0d. **#752** — one small helper for EVERY model: a helper of another family guesses, the words matched by spelling (Mistral, Phi, Gemma, GLM have none of their own).
-0e. **#753** — Gemma and gpt-oss splits check trees of guesses, and so flow.
-0f. **#756** — A computer without a card guesses with the quickest helper, a few rows at a time.
-0h. **#758** — Qwen 3.5 and 3.6 guess with a helper from a computer without a card, or beside a full one.
-0g. **#757** — a split Gemma's rows lost quality on the wire: 8-bit floats at the same bytes.
-1. **#428 → #437, #436, #435** — a block drafter at the split's far end, 4-5 tokens a round trip on every popular
+**1. Split speed of the models between** (the aim). What v0.3.358 to v0.3.360 built for it waits on the checks above. To build next:
+1. **#762** — the same split writes code at 35-38 tok/s at a quiet hour and 21-22 at a busy one, because a line that LOSES packets is read as
+   one that is full. First the guard; then checks that survive a lost packet without waiting a round trip for it.
+2. **#763** — most computers end a reply on their processor, and those send no guesses with it: learning them (#751) costs twice the step they
+   save. The smallest guesser that pays there, and an asker that prices what it is sent.
+3. **#428 → #437, #436, #435** — a block drafter at the split's far end, 4-5 tokens a round trip on every popular
    model. The 30B's flow test comes first, once one computer holds it whole: prose ≥ 15 or code ≥ 25 tok/s in some arm, else drop it.
-2. **#461**'s other half — a mixture model's experts on the processor beside a card (Australia ran 22 of 24 layers of the 26B that way): built
+4. **#745** — Gemma 4's own helper at a split's last segment, where a guess costs no trip (one computer: 1.3x story, 1.9x code); then a
+   processor alone and a 12 GB card.
+5. **#461**'s other half — a mixture model's experts on the processor beside a card (Australia ran 22 of 24 layers of the 26B that way): built
    2026-12-24, prose +50% here; left: see it there, and size a banked model's guess rounds by its slots (copied replies lost 20%).
-3. **#669** — two of the most-run models between (Gemma 4 26B, gpt-oss-20b) are refused or run at 2-3 tok/s while the
+6. **#669** — two of the most-run models between (Gemma 4 26B, gpt-oss-20b) are refused or run at 2-3 tok/s while the
    largest card's disk keeps ~40 GB of models nobody asks for: read it on the fleet.
-4. **#637** — holdings fragment across far machines: the cluster count stays open.
-5. **#577** — the 70B's first plan leaves a slice loaded that every later plan needs: field check of (a), then (b).
-6. **#427** — re-read the tier table on this release; fix by the tier a fix makes usable (27-35B, then the 70B).
+7. **#637** — holdings fragment across far machines: the cluster count stays open.
+8. **#577** — the 70B's first plan leaves a slice loaded that every later plan needs: field check of (a), then (b).
+9. **#427** — re-read the tier table on this release; fix by the tier a fix makes usable (27-35B, then the 70B).
+10. **#761** — a check lost on the way into a chain of several far computers, or through a relay, still holds the reply 30 s.
 
 **2. Agents' long conversations** (OpenClaw, Claude Code: 6-40K-token turns, served mostly by processors): #639's
 split room plan, #609 processor attention at depth, #606's ARM residual, #10, #337. A split's tail only ASKS for JSON (#336).
@@ -90,7 +90,7 @@ storage room), #638 (its residual: a card takes a quiet model's run back), #633.
 model picker), #422 (a picture reader reaches a second computer only by hand), #578 (the dashboard's logs).
 
 **5. Reliability:** #367 (card pool fragmentation: the field read on a native-Linux RTX 3060 first), #617's residual,
-#440 (C) (macOS thermal state), #434.
+#440 (C) (macOS thermal state), #434, #765 (lock a published release's files: right after the first release made with `examples/release.py`).
 
 **6. Reach:** #1 Apple Silicon (needs a Mac to test on), #326 (cards newer than the release), #390 (families people
 run), #228 / #425 / #431 (Qwen 3.5 guessing).
