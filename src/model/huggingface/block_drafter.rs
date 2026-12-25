@@ -196,7 +196,8 @@ enum Guesser {
     /// Beside a model's first layer and its output head: a whole model, or a
     /// split's first segment.
     Block,
-    /// Beside a WHOLE Gemma 4: it reads the cache of the model's last layers.
+    /// Beside the END of a Gemma 4, whole or a split's last segment: it reads
+    /// the caches of the model's last two layers.
     GemmaHelper,
 }
 
@@ -227,19 +228,26 @@ impl Guesser {
 
     /// Where this node stands on the parts it attaches beside.
     fn ends_here(self, state: &SharedState, model_id: &ModelId, tied: bool) -> Ends {
-        let ends = ends_here(state, model_id, tied);
-        let whole = || {
-            state
-                .model_registry
-                .get_manifest(model_id)
-                .is_some_and(|m| state.parts_servable_here(&m).len() == m.shard_count as usize)
-        };
-        // Short of a part it is neither fetched nor given back: parts move,
-        // and a helper fetched again at each move costs more than its disk.
-        if self == Guesser::GemmaHelper && ends == Ends::Held && !whole() {
+        let Some(manifest) = state.model_registry.get_manifest(model_id) else {
             return Ends::Unsure;
+        };
+        let reads = self.reads(&manifest, tied);
+        where_they_stand(&reads, &state.parts_servable_here(&manifest), || {
+            state.parts_landed_here(&manifest)
+        })
+    }
+
+    /// The parts of the model it attaches beside. The helper's are the ones a
+    /// split ends on: held to a WHOLE model before 0.3.361, it was in no split,
+    /// where a guess made at the end saves a trip.
+    fn reads(self, manifest: &crate::types::ModelManifest, tied: bool) -> Vec<u32> {
+        match self {
+            Guesser::Block => vec![0, head_part_for_the_drafter(manifest.shard_count, tied)],
+            Guesser::GemmaHelper => crate::inference::shard_layout::parts_of_the_last(
+                manifest,
+                crate::inference::split::HELPER_READS_LAYERS,
+            ),
         }
-        ends
     }
 }
 
@@ -347,18 +355,18 @@ fn attaches_here(to_a_card: bool, block_count: usize, has: impl Fn(&str) -> bool
     to_a_card || !one_head || block_drafter_on_the_processor_anyway()
 }
 
-/// Where this node stands on the parts a drafter attaches beside: part 0 (the
-/// token table) and the head's part (the output head it reads its guesses
+/// Where this node stands on the parts a guesser attaches beside
+/// ([`Guesser::reads`]). A block drafter's: part 0 (the token table) and the head's part (the output head it reads its guesses
 /// with, `loader::shards::drafter_head_info`) — which, for a weight-tied model
 /// (every Gemma 4), IS part 0: its head is the token table a first segment
 /// holds (#428 stage 4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ends {
-    /// Both whole and checked here, neither being fetched again.
+    /// All whole and checked here, none being fetched again.
     Held,
-    /// Neither has landed here: nothing could attach a drafter.
+    /// None has landed here: nothing could attach the guesser.
     Gone,
-    /// One of them, one being fetched again, or no manifest to say.
+    /// Some of them, one being fetched again, or no manifest to say.
     Unsure,
 }
 
@@ -372,20 +380,15 @@ fn head_part_for_the_drafter(shard_count: u32, head_is_the_table: bool) -> u32 {
     }
 }
 
-fn ends_here(state: &SharedState, model_id: &ModelId, head_is_the_table: bool) -> Ends {
-    let Some(manifest) = state.model_registry.get_manifest(model_id) else {
-        return Ends::Unsure;
-    };
-    let head = head_part_for_the_drafter(manifest.shard_count, head_is_the_table);
-    let servable = state.parts_servable_here(&manifest);
-    if servable.contains(&0) && servable.contains(&head) {
+fn where_they_stand(reads: &[u32], servable: &[u32], landed: impl FnOnce() -> Vec<u32>) -> Ends {
+    if reads.iter().all(|part| servable.contains(part)) {
         return Ends::Held;
     }
-    let landed = state.parts_landed_here(&manifest);
-    if !landed.contains(&0) && !landed.contains(&head) {
-        Ends::Gone
-    } else {
+    let landed = landed();
+    if reads.iter().any(|part| landed.contains(part)) {
         Ends::Unsure
+    } else {
+        Ends::Gone
     }
 }
 
@@ -454,7 +457,7 @@ pub(crate) async fn fetch_for_models_held_end_to_end(state: &std::sync::Arc<Shar
                 }
                 match std::fs::remove_file(&path) {
                     Ok(()) => tracing::info!(model = %model_id,
-                        "Gave back the model's guesser: this computer no longer holds both its ends"),
+                        "Gave back the model's guesser: this computer no longer holds the parts it sits beside"),
                     Err(e) => tracing::debug!(model = %model_id, error = %e,
                         "Could not remove the model's guesser"),
                 }
@@ -646,6 +649,26 @@ mod tests {
             step_for(None, Ends::Held, false, false, true),
             Step::Nothing
         );
+    }
+
+    /// Gemma 4's helper is fetched by whoever can end a split of the model — the
+    /// parts of its last two layers — and goes when the last of those does. A
+    /// block drafter of a tied model still asks for part 0 alone.
+    #[test]
+    fn the_gemma_helper_is_fetched_where_a_split_ends() {
+        let mut manifest = crate::model::registry::servability_tests::manifest("gemma-4", 4, 8);
+        let ranges = [(0, 3), (3, 5), (5, 7), (7, 8)];
+        for (shard, range) in manifest.shards.iter_mut().zip(ranges) {
+            shard.layer_range = range;
+        }
+        let reads = Guesser::GemmaHelper.reads(&manifest, true);
+        assert_eq!(reads, [2, 3], "layers 6 and 7");
+        assert_eq!(Guesser::Block.reads(&manifest, true), [0, 0]);
+        let stand = |held: &[u32]| where_they_stand(&reads, held, || held.to_vec());
+        assert_eq!(stand(&[0, 1, 2, 3]), Ends::Held, "the whole model");
+        assert_eq!(stand(&[2, 3]), Ends::Held, "the end of a split");
+        assert_eq!(stand(&[1, 3]), Ends::Unsure, "one layer short");
+        assert_eq!(stand(&[0, 1]), Ends::Gone, "the split's other computer");
     }
 
     /// A tied model's head is its token table, in part 0: a node holding part

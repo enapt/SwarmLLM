@@ -312,6 +312,14 @@ fn likeliest(logits: &[f32], temperature: f32, k: usize, drawn: Option<u32>) -> 
     out
 }
 
+/// The `k` likeliest words of `logits` with their probabilities, likeliest first ([`likeliest`], no draw).
+pub(crate) fn words_with_odds(logits: &[f32], temperature: f32, k: usize) -> Vec<(u32, f32)> {
+    likeliest(logits, temperature, k, None)
+        .into_iter()
+        .map(|(token, logp)| (token, logp.exp()))
+        .collect()
+}
+
 /// A row's temperature (1 for a greedy request) and log-sum-exp at it; `None`
 /// where nothing is finite.
 fn row_log_sum(logits: &[f32], temperature: f32) -> Option<(f32, f32)> {

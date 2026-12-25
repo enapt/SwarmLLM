@@ -246,23 +246,31 @@ pub fn head_part(shard_count: u32) -> u32 {
 /// request, and nothing kept part 30 (2026-11-05, #408). Ornith-1.5 is cut the
 /// same way. Every "does this node hold the end" asks this.
 pub fn parts_that_finish(manifest: &crate::types::ModelManifest) -> Vec<u32> {
+    parts_of_the_last(manifest, 1)
+}
+
+/// The parts a run of the model's last `layers` layers reads, to its end:
+/// [`parts_that_finish`] is the last one's. Gemma 4's helper reads the caches
+/// of two (`split::shared_kv_head`).
+pub fn parts_of_the_last(manifest: &crate::types::ModelManifest, layers: u32) -> Vec<u32> {
     let parts = manifest
         .shards
         .iter()
         .filter(|s| s.index != crate::types::MMPROJ_SHARD_INDEX)
         .map(|s| (s.index, s.layer_range));
-    parts_that_finish_of(parts, manifest.num_layers, manifest.shard_count)
+    parts_of_the_last_of(parts, layers, manifest.num_layers, manifest.shard_count)
 }
 
-/// [`parts_that_finish`] over any list of parts and the layers in each.
-fn parts_that_finish_of(
+/// [`parts_of_the_last`] over any list of parts and the layers in each.
+fn parts_of_the_last_of(
     parts: impl Iterator<Item = (u32, (u32, u32))>,
+    last: u32,
     num_layers: u32,
     shard_count: u32,
 ) -> Vec<u32> {
     let n = num_layers;
     let mut parts: Vec<u32> = parts
-        .filter(|&(_, layers)| part_serves_layers(layers, n.saturating_sub(1), n, n))
+        .filter(|&(_, layers)| part_serves_layers(layers, n.saturating_sub(last), n, n))
         .map(|(index, _)| index)
         .collect();
     // The head's part always, listed or not: a manifest that leaves it out
@@ -305,7 +313,7 @@ impl HeldParts {
         let parts = layouts
             .iter()
             .map(|l| (l.index, (l.layer_start, l.layer_end)));
-        let finishing = parts_that_finish_of(parts, num_layers, layouts.len() as u32);
+        let finishing = parts_of_the_last_of(parts, 1, num_layers, layouts.len() as u32);
         Self::among(&finishing, held)
     }
 

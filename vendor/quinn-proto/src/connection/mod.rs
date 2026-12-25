@@ -50,6 +50,8 @@ mod datagrams;
 use datagrams::DatagramState;
 pub use datagrams::{Datagrams, SendDatagramError};
 
+mod early_copies;
+use early_copies::EarlyCopies;
 mod mtud;
 mod pacing;
 
@@ -233,6 +235,8 @@ pub struct Connection {
     /// Whether the last `poll_transmit` call yielded no data because there was
     /// no outgoing application data.
     app_limited: bool,
+    /// Second copies of small messages on a path that loses packets (SwarmLLM patch)
+    early_copies: EarlyCopies,
 
     streams: StreamsState,
     /// Surplus remote CIDs for future use on new paths
@@ -346,6 +350,7 @@ impl Connection {
             pto_count: 0,
 
             app_limited: false,
+            early_copies: EarlyCopies::new(config.early_copies),
             receiving_ecn: false,
             total_authed_packets: 0,
 
@@ -487,6 +492,9 @@ impl Connection {
                 space == SpaceId::Data && self.peer_supports_ack_frequency();
             self.spaces[space].maybe_queue_probe(request_immediate_ack, &self.streams);
         }
+        self.probe_with_data();
+        let copies_before = self.early_copies.sent;
+        let packets_before = self.stats.path.sent_packets;
 
         // Check whether we need to send a close message
         let close = match self.state {
@@ -545,7 +553,19 @@ impl Connection {
                 segment_size.saturating_sub(self.predict_1rtt_overhead(Some(pn)));
 
             // Is there data or a close message to send in this space?
-            let can_send = self.space_can_send(space_id, frame_space_1rtt);
+            let mut can_send = self.space_can_send(space_id, frame_space_1rtt);
+            // SwarmLLM patch: nothing else to send is when a second copy may go. After a short
+            // packet it waits for the next batch: every datagram of one is as long as its first.
+            if can_send.is_empty() && space_id == SpaceId::Data && !close {
+                let batch_goes_on = builder_storage.as_ref().is_none_or(|builder| {
+                    const MAX_PADDING: usize = 16;
+                    let end = cmp::max(builder.min_size, buf.len()) + builder.tag_len;
+                    end + MAX_PADDING >= datagram_start + segment_size
+                });
+                if batch_goes_on && self.queue_early_copy(now) {
+                    can_send = self.space_can_send(space_id, frame_space_1rtt);
+                }
+            }
             if can_send.is_empty() && (!close || self.spaces[space_id].crypto.is_none()) {
                 space_idx += 1;
                 continue;
@@ -944,7 +964,15 @@ impl Connection {
             );
         }
 
-        self.app_limited = buf.is_empty() && !congestion_blocked;
+        // SwarmLLM patch: packets that only repeat data are sent for want of anything else
+        let copies = self.early_copies.sent - copies_before;
+        let only_copies =
+            copies > 0 && self.stats.path.sent_packets - packets_before == copies;
+        self.app_limited = (buf.is_empty() || only_copies) && !congestion_blocked;
+        match self.early_copies.due_at(now) {
+            Some(due) => self.timers.set(Timer::EarlyCopy, due),
+            None => self.timers.stop(Timer::EarlyCopy),
+        }
 
         // Send MTU probe if necessary
         if buf.is_empty() && self.state.is_established() {
@@ -1229,6 +1257,7 @@ impl Connection {
                     self.path.challenge_pending = false;
                 }
                 Timer::Pacing => trace!("pacing timer expired"),
+                Timer::EarlyCopy => trace!("a second copy is due"),
                 Timer::PushNewCid => {
                     // Update `retire_prior_to` field in NEW_CONNECTION_ID frame
                     let num_new_cid = self.local_cid_state.on_cid_timeout().into();
@@ -1292,6 +1321,8 @@ impl Connection {
         stats.path.min_rtt = self.path.rtt.min();
         stats.path.cwnd = self.path.congestion.window();
         stats.path.current_mtu = self.path.mtud.current_mtu();
+        stats.path.copied_packets = self.early_copies.sent;
+        stats.path.lost_share = self.early_copies.lost_share();
 
         stats
     }
@@ -1499,6 +1530,10 @@ impl Connection {
         if newly_acked.is_empty() {
             return Ok(());
         }
+        if space == SpaceId::Data {
+            self.early_copies
+                .settled(newly_acked.elts().count(), false);
+        }
 
         let mut ack_eliciting_acked = false;
         for packet in newly_acked.elts() {
@@ -1652,6 +1687,56 @@ impl Connection {
             .set(Timer::KeyDiscard, start + self.pto(space) * 3);
     }
 
+    /// Queue the second copy of the next packet that is due one, if this path wants copies
+    /// (SwarmLLM patch, [`EarlyCopies`]). Whether anything was queued.
+    fn queue_early_copy(&mut self, now: Instant) -> bool {
+        let (rtt, least) = (self.path.rtt.get(), self.path.rtt.min());
+        self.early_copies.none_queued();
+        while let Some(packet) = self.early_copies.next_due(now, rtt, least) {
+            let Some(sent) = self.spaces[SpaceId::Data].sent_packets.get(&packet) else {
+                // Acknowledged, or declared lost and queued already
+                continue;
+            };
+            let mut queued = false;
+            for frame in sent.stream_frames.iter() {
+                queued |= self.streams.copy(frame, early_copies::LONGEST_STREAM);
+            }
+            if queued {
+                self.early_copies.on_queued();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A probe due with nothing to carry but a ping carries the oldest stream data on its way
+    /// instead (SwarmLLM patch). RFC 9002 § 6.2.4 asks for data in a probe: an answered ping only
+    /// tells, a round trip later, that the data it stood in for must be sent again.
+    fn probe_with_data(&mut self) {
+        let space = &mut self.spaces[SpaceId::Data];
+        if !self.early_copies.is_on()
+            || space.loss_probes == 0
+            || !(space.ping_pending || space.immediate_ack_pending)
+            || self.streams.can_send_stream_data()
+        {
+            return;
+        }
+        let mut probes = 0;
+        for sent in space.sent_packets.values() {
+            if probes == space.loss_probes {
+                break;
+            }
+            let mut queued = false;
+            for frame in sent.stream_frames.iter() {
+                queued |= self.streams.copy(frame, u64::MAX);
+            }
+            probes += u32::from(queued);
+        }
+        if probes > 0 {
+            space.ping_pending = false;
+        }
+    }
+
     fn on_loss_detection_timeout(&mut self, now: Instant) {
         if let Some((_, pn_space)) = self.loss_time_and_space() {
             // Time threshold loss Detection
@@ -1768,6 +1853,9 @@ impl Connection {
             let largest_lost_sent = self.spaces[pn_space].sent_packets[&largest_lost].time_sent;
             self.stats.path.lost_packets += lost_packets.len() as u64;
             self.stats.path.lost_bytes += size_of_lost_packets;
+            if pn_space == SpaceId::Data {
+                self.early_copies.settled(lost_packets.len(), true);
+            }
             trace!(
                 "packets lost: {:?}, bytes lost: {}",
                 lost_packets, size_of_lost_packets

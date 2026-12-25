@@ -63,14 +63,13 @@ entry closes on a confirming read; a closed one is reopened only if the read con
   hand-off), #490, #453 (a widening gate arm), #557 (the Intel Mac, offline since 12-07), #660, #637's tail, #656, #658.
 
 **1. Split speed of the models between** (the aim). What v0.3.358 to v0.3.360 built for it waits on the checks above. To build next:
-1. **#762** — the same split writes code at 35-38 tok/s at a quiet hour and 21-22 at a busy one, because a line that LOSES packets is read as
-   one that is full. First the guard; then checks that survive a lost packet without waiting a round trip for it.
+1. **#762** — a line that LOSES packets was read as one that is full: built 2026-12-26, a losing line writes at a clean one's speed on the rig. Left: the real
+   link at a busy hour.
 2. **#763** — most computers end a reply on their processor, and those send no guesses with it: learning them (#751) costs twice the step they
    save. The smallest guesser that pays there, and an asker that prices what it is sent.
 3. **#428 → #437, #436, #435** — a block drafter at the split's far end, 4-5 tokens a round trip on every popular
    model. The 30B's flow test comes first, once one computer holds it whole: prose ≥ 15 or code ≥ 25 tok/s in some arm, else drop it.
-4. **#745** — Gemma 4's own helper at a split's last segment, where a guess costs no trip (one computer: 1.3x story, 1.9x code); then a
-   processor alone and a 12 GB card.
+4. **#745** — Gemma 4's own helper at a split's last segment: 1.8-2.4x on the rig, its file fetched there since 2026-12-26. Left: the real link, the 26B.
 5. **#461**'s other half — a mixture model's experts on the processor beside a card (Australia ran 22 of 24 layers of the 26B that way): built
    2026-12-24, prose +50% here; left: see it there, and size a banked model's guess rounds by its slots (copied replies lost 20%).
 6. **#669** — two of the most-run models between (Gemma 4 26B, gpt-oss-20b) are refused or run at 2-3 tok/s while the
@@ -78,7 +77,6 @@ entry closes on a confirming read; a closed one is reopened only if the read con
 7. **#637** — holdings fragment across far machines: the cluster count stays open.
 8. **#577** — the 70B's first plan leaves a slice loaded that every later plan needs: field check of (a), then (b).
 9. **#427** — re-read the tier table on this release; fix by the tier a fix makes usable (27-35B, then the 70B).
-10. **#761** — a check lost on the way into a chain of several far computers, or through a relay, still holds the reply 30 s.
 
 **2. Agents' long conversations** (OpenClaw, Claude Code: 6-40K-token turns, served mostly by processors): #639's
 split room plan, #609 processor attention at depth, #606's ARM residual, #10, #337. A split's tail only ASKS for JSON (#336).
@@ -234,16 +232,6 @@ match a build some holder or origin names; a truncated file matches none. Verify
 plants another build's manifest on a peer-only node.
 
 ### Reliability and failover
-
-#### #761 — A check lost on the way into a chain of several far computers, or through a relay, still holds the reply 30 s
-`P2` · reliability / split speed · **OPEN** — 2026-12-25 · related: #760, #318
-
-**Now:** #760 sends a lost numbered check again where ONE far computer holds the rest of the model. A chain of two or more passes
-`ResendOnRefusal::Never` (`dsd_flow.rs`, `dsd_stream.rs`): a refusal may be any hop's, and the run is not sent twice. A loss this node itself
-reports on the way to the FIRST hop is not a refusal, and the number makes a second copy safe there too. A loss between two hops is the first
-hop's to send again. A check that travels through a RELAY is a second gap: `network/manager/relay.rs` records it only in `pending_rr_observability`, and
-the failure of that send is logged and told to nobody (`events.rs`), so the wait runs to its limit. **Next:** report a relayed forward's loss through
-`fail_tensor_forward`; read the chain on three computers with `SWARMLLM_FAULT_LOSE_FORWARD` set on the asker, then on the first hop.
 
 #### #610 — A split handed to a head that cannot run it waits up to 14 minutes in silence
 `P3` · reliability / the models between · **FIXED 2026-12-15** (reproduced end to end: 369.6 s → 7.6 s with a reply; left: (3), a head that is really loading says nothing until its first piece) — 2026-12-15 · related: #572, #483 (b), #464, #430
@@ -1588,22 +1576,17 @@ pays: fewer pairs, a chain of 2-4, the head read for the likeliest words alone. 
 asking where they do not pay, whatever the far end is. **Accept:** on three processor nodes no reply slower than without it, at 0 and 130 ms.
 
 #### #762 — A flow reads a link that LOSES packets as one that is full, and sends a third as many checks ahead
-`P1` · split speed / transport · **OPEN — measure first** — 2026-12-25 · related: #642, #411, #760
+`P1` · split speed / transport · **BUILT — field check left** — 2026-12-25 · related: #642, #411, #760
 
-**Now:** the same split (Mistral 7B, TH → AU) wrote code at 35-38 tok/s at 05:25 ICT and 21.5-21.7 at 07:45. At 05:25 and 06:47 under 1% of 3,060 trips were
-late. At 07:45 41% of 667 were, by WHOLE round trips: link times pile up at 140-180 ms (394), 300-380 (226), 500-540 (35), 680-700 (3), with almost
-nothing between. A full queue would smear them; a step of one round trip is a message sent again, or one that did not fit the connection's window after a
-loss. `FlowGuard` (LEDBAT, RFC 6817) sees only delay past the least, takes it for a queue, and cut the checks out from 8 levels of 128 rows to 2 of 32-43
-(7-17 cuts a reply). And each late check holds those numbered after it at the far end.
-**It is loss, not a full line** (`network::quic_loss`, the same logs): this computer's packets to Australia were lost 0 and 0.6% of the time last night, and
-785 of 13,937 (5.6%) and 1,317 of 18,065 (7.3%) at 07:45, the round trip unchanged at 148-165 ms and the window (0.1-20 MB) never short. A check of 7 rows
-is ~24 packets, so at that rate a good part of them wait a round trip for one missing piece, and every check numbered after it waits too.
-**Next:** (1) the guard: a delay on a connection that lost packets in that spell is no queue sample (Karn's rule for a re-sent segment's time); time 8x128
-kept against the cut on `netem loss 6%` at 150 ms, then on the real link. (2) The wait itself: a check cut into k pieces plus m spare ones, any k of
-them enough, so a lost packet costs no round trip. Only checks and answers need it, both computers must speak it (a feature bit), and the spares count
-against the uplink (about a sixth more at 24 + 4). A second whole copy needs no new version at the far end (#760 made a repeated number safe) but doubles
-the upload. **Prior art to read first:** forward error correction for calls (RFC 8854), QUIC DATAGRAM (RFC 9221), coding under congestion control
-(RFC 9265), Karn's algorithm.
+**What it was:** the same split (Mistral 7B, TH → AU) wrote code at 35-38 tok/s at a quiet hour and 21.5-21.7 at a busy one. The round trip was the same
+(148-165 ms) and the window never short; 5.6-7.3% of this computer's packets were lost. `FlowGuard` took each wait for a resend for a queue and cut the
+checks ahead to a third, and one lost packet held its check, and those after it, a round trip.
+**Built 2026-12-26:** (1) the guard allows one loss's wait, 1.25 of the line's least packet round trip, where the QUIC connection loses packets and shows no
+queue (`dsd_flow::LOSS_WAIT`; A/B `SWARMLLM_FLOW_LOSS=0`); (2) on such a line each packet of a small message goes twice, and a probe carries data
+(vendored quinn-proto, sender only, no wire change; A/B `SWARMLLM_QUIC_COPIES=0`). On two nodes at 150 ms and 6% lost, three replies: 53.2 and 48.0 s
+before, 45.3 and 45.3 after, 45.6 on a clean line. Evidence: `docs/invariants/network.md` § "A small message on a line that loses packets is sent twice".
+**Left:** (1) the real link at a busy hour (~07:45 ICT), old against new in one sitting (`~/swarmllm-gate/n1225/linkq.sh`); (2) where the UPLOAD binds, a
+copy of everything is dear: coded pieces (k of k + m) cost a sixth and need both ends to speak them. Prior art: RFC 8854, RFC 9265.
 
 #### #642 — A far split's decode rounds queue behind part uploads on the far computer's uplink: uploads now step aside for a reply; tail loss unmeasured
 `P1` · split speed / transport · **PARTIAL** — 2026-12-20 · 12-21 uploads yield to inference (in v0.3.357) · history: archive § "Entry bodies to 2026-12-21" #642
@@ -4181,17 +4164,11 @@ the processor (#749). With #749's fix, the 12B at Q3_K_S with 36-37 of 48 layers
 story 14.5 / 18.1 / 13.9 / 19.4, code 15.6 / 29.6 / 18.3 / 28.2, edit 19.9 / 25.7 / 21.8 / 27.8. A guess takes 3-4 ms; the card's own takes 34-45.
 **(3), for a whole model, 2026-12-24:** `huggingface/block_drafter.rs` `HELPERS` pins the 12B's, 26B's and 31B's (repo, file, size, SHA-256); fetched only where every part is
 held, attached first, and then no DFlash drafter beside it (`HeadWritesFaster`).
+**(2), a split's last segment:** the code shipped in v0.3.360 (`inference::far_guesses`), the FILE only since 2026-12-26: it is fetched where the parts of the
+model's last two layers are held, not only where all are (`block_drafter::Guesser::reads`). The 12B at Q3_K_S, its first layers on a processor, the rest on a
+card 130 ms away, 120 greedy tokens of story / code / explanation: no guesses 21.9 / 18.1 / 20.4 s, learned guesses 18.2 / 17.1 / 18.1, helper 12.1 / 7.4 / 8.8.
 
-**Next:** (2) a split. A guess head there sits at the ASKING end, fed by rows the far end sends back (`MtpGuesses::for_split`); this one reads the
-last two layers' whole cache, which must not travel, so it guesses where that cache is:
-- the round asks for up to N words (`LayerForward`, a new field), the last segment judges the round itself (it has the guesses sent and its own
-  picks), cuts its cache to the kept rows (what the next forward would do anyway), guesses after its last word, and answers the words beside
-  its picks (`LayerResult`, a new trailer): 4 bytes a guess, no extra trip, its time added once to the far end's work;
-- the asking end checks them in the next round as `By::Head` guesses, its own record kept apart (`far_head_tokens_per_round`), its copies and its
-  block drafter first where they are worth more;
-- a new feature bit in `NodeCapability::features`, asked of the LAST segment before the field is sent; a peer without it is asked as now. A sampled
-  reply's guesses need the noise the last segment already draws with;
-- not for a tree or a flow at first: both send the next check before this one's answer.
+**Next:** (2b) the same on the real link once Australia runs the release that fetches it (12B, 26B).
 (3) the same file for a computer that runs only the last layers. The 26B's experts on a
 processor make its checks dear: measure the 12B and a 26B wholly on cards first.
 (4) from #749: a DFlash drafter kept in system memory beside a card/processor split, against the card's own guesses.
@@ -5448,7 +5425,7 @@ coordinator with `sequence_num == 0` or `truncate_kv_to` clears or cuts the conv
 writes the sender's activations in (`model_worker.rs` `clear_request` / `truncate_request_to`); the
 continuity check guards only a continuation. (3) A superseding streamed forward skips the stream's
 queued turns (`forward_streams`). Each needs the request id, which only a computer of the same chain
-sees.
+sees. (4) The follower table of a reply that ends on a processor (#763) hangs on the same id: such a forward ends it, or is sent its guesses.
 **Fixed — (1)**: this node remembers the coordinator each conversation's FIRST admitted forward names
 (`layer_forward::judged_as`) and a hand-off's originator, and honours a cancel only from that computer
 (`request_owners::RequestOwners`, 4,096 conversations, 30 min after the last forward;
@@ -6239,6 +6216,10 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
+**Closed 2026-12-26** (#761)
+- #761 — A check lost on the way into a chain of far computers, between two, or to a relay held the reply 30 s — FIXED 2026-12-26: whoever sees the loss sends
+  it again, once (`ResendOnRefusal::OnlyIfLost`, `hop_forwards.rs`). Evidence: `docs/invariants/scheduling.md` § "A forward the peer could not open…".
+
 **Closed 2026-12-25** (#750, #760, #764)
 - #750 — Our checks asked for three Macs per push, and a Mac GitHub could not find turned the whole run red (108 of 395 pushes in a month) — FIXED
   2026-12-25: one macOS job on `main`, in a workflow of its own, and a job that never started is asked for again by itself. A pull request keeps all 14
@@ -6248,7 +6229,7 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
   sibling's first read…".
 - #760 — One check lost on the way to a far computer froze the reply for 30 s: the checks numbered after it waited there for it — FIXED 2026-12-25: it is
   sent again under its own number, at once and once, and every lost check of a flow is reported, not only the newest. Prior art: gRPC transparent retries
-  (gRFC A6), QUIC RFC 9000 § 13.3. Evidence: `docs/invariants/scheduling.md` § "A forward the peer could not open…". A chain of several: #761.
+  (gRFC A6), QUIC RFC 9000 § 13.3. Evidence: `docs/invariants/scheduling.md` § "A forward the peer could not open…". A chain of several: #761, closed 12-26.
 
 **Closed 2026-12-24** (#746, #747, #748, #749)
 - #749 — A guesser trained for the model (DFlash, a guess head, Gemma 4's helper) sat loaded and unasked where a model is split between the card and the

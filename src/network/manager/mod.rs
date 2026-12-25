@@ -412,6 +412,10 @@ pub(super) struct PendingRrSend {
     /// relay that leaves it unanswered is passed over for another, once
     /// (`relay_hand_off_again`, #610).
     relayed_hand_off: Option<Box<relay::RelayedHandOff>>,
+    /// A layer forward sent through a relay: whose it is and the step it asks
+    /// for, so its failure ends the wait on it as a direct one's does
+    /// (`fail_tensor_forward`, #761).
+    relayed_forward: Option<(uuid::Uuid, libp2p::PeerId, crate::types::ResultStep)>,
 }
 
 /// The most hops a relay holds open for one peer while their targets answer
@@ -444,6 +448,7 @@ impl PendingRrSend {
             stream_token: None,
             answer_upstream: None,
             relayed_hand_off: None,
+            relayed_forward: None,
         }
     }
 
@@ -1691,6 +1696,22 @@ impl NetworkManager {
                 after_receipt_ms = split.after_receipt_ms().round() as u64,
                 "DIAG: a forward's round trip, split at its receipt"
             );
+        }
+        if crate::inference::pipeline::resends_a_lost_forward() {
+            let now = std::time::Instant::now();
+            if let Some((to, forward)) =
+                self.hop_forwards
+                    .take_the_lost(sender.as_ref(), &result, now)
+            {
+                tracing::info!(
+                    request_id = %result.request_id,
+                    stream_seq = ?forward.stream_seq,
+                    reason = ?result.finish_reason,
+                    "DIAG: chained hop — a check lost on the way to the next hop is handed on again"
+                );
+                self.send_tensor(to, forward, /*again*/ true);
+                return Ok(());
+            }
         }
         if let Some((hop, report)) = self
             .hop_forwards

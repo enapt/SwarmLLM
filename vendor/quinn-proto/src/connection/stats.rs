@@ -157,6 +157,10 @@ pub struct PathStats {
     pub black_holes_detected: u64,
     /// Largest UDP payload size the path currently supports
     pub current_mtu: u16,
+    /// Packets sent only to carry a second copy of stream data (SwarmLLM patch)
+    pub copied_packets: u64,
+    /// The share of packets lost lately, 0 to 1 (SwarmLLM patch)
+    pub lost_share: f32,
 }
 
 /// Connection statistics

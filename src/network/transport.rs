@@ -67,6 +67,21 @@ fn congestion_switch(v: Option<&str>) -> libp2p::quic::Congestion {
     }
 }
 
+/// Whether a QUIC connection that loses packets sends each packet of a small
+/// message a second time, a moment later: on unless `SWARMLLM_QUIC_COPIES=0`
+/// (or `off` / `false`, the A/B). A split's check is ~25 packets and useless
+/// until whole, so at 6% lost four checks in five waited a round trip more, and
+/// held those after them. Sender-side only, and only while the line loses 1-20%
+/// with no queue on it (`quinn_proto`'s `early_copies`, FUTURE_WORK #762).
+pub fn quic_copies() -> bool {
+    copies_switch(std::env::var("SWARMLLM_QUIC_COPIES").ok().as_deref())
+}
+
+/// The switch's reading, apart from the environment so a test can ask it.
+fn copies_switch(v: Option<&str>) -> bool {
+    !matches!(v, Some("0") | Some("off") | Some("false"))
+}
+
 /// What a dial offline mode stopped fails with. Said as an error, never as
 /// "address not supported": an `or_transport` passes an unsupported address on
 /// to the next transport, and the log would read as a missing protocol.
@@ -221,7 +236,9 @@ pub fn swarm_transport(
         )())
         .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)));
     let quic = libp2p::quic::tokio::Transport::new(
-        libp2p::quic::Config::new(key).congestion(quic_congestion()),
+        libp2p::quic::Config::new(key)
+            .congestion(quic_congestion())
+            .early_copies(quic_copies()),
     )
     .map(move |(peer, connection), _| {
         (
@@ -536,6 +553,15 @@ mod tests {
             congestion_switch(Some("cubic")),
             libp2p::quic::Congestion::Cubic
         );
+    }
+
+    #[test]
+    fn a_lossy_line_gets_second_copies_unless_switched_off() {
+        assert!(copies_switch(None));
+        assert!(copies_switch(Some("1")));
+        for off in ["0", "off", "false"] {
+            assert!(!copies_switch(Some(off)));
+        }
     }
 
     #[test]

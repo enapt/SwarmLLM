@@ -474,7 +474,9 @@ libp2p-request-response = { path = "vendor/libp2p-request-response" }
 # a PRUNE naming a topic never joined records no backoff (RUSTSEC-2026-0534,
 # SECURITY.md; the same guard checks it).
 libp2p-gossipsub = { path = "vendor/libp2p-gossipsub" }
-# libp2p-quic 0.13.1 with ONE addition: `Config::congestion` (src/config.rs), so
+# libp2p-quic 0.13.1 with three additions: each connection's path figures
+# (`path_snapshots`), `Config::early_copies` (below, quinn-proto (2)) and
+# `Config::congestion` (src/config.rs), so
 # our QUIC connections run quinn's BBR instead of the Cubic upstream hard-codes
 # — a split's bursts of hidden states never fill Cubic's window, and quinn paces
 # each at window / round trip (+40 ms a hop at 100 ms; `docs/invariants/
@@ -483,7 +485,9 @@ libp2p-gossipsub = { path = "vendor/libp2p-gossipsub" }
 # `network::manager` calls `Config::congestion`, which upstream does not have.
 libp2p-quic = { path = "vendor/libp2p-quic" }
 # quinn-proto 0.11.19 (re-vendored 2026-11-13 for RUSTSEC-2026-0523/-0524) with
-# ONE change: the stream assembler
+# two changes. (2) On a line that loses packets and has no queue, each packet of
+# a small finished stream is sent once more, and a probe carries data instead of
+# a ping (src/connection/early_copies.rs, FUTURE_WORK #762). (1) The stream assembler
 # (src/connection/assembler.rs) merges each run of contiguous data into one
 # buffer and lets the gaps it keeps grow with the data buffered (1,024 to
 # 8,192) — quinn-rs/quinn PR #2976 for issue #2955, unreleased on 2026-11-11.

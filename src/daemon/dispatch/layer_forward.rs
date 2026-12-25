@@ -301,21 +301,15 @@ pub(super) async fn handle_layer_forward(
     let chain = std::mem::take(&mut forward.chain);
     // The caller's sampling, to hand down a chain to the segment that samples.
     let sampling = forward.sampling.clone();
-    // A chained prompt pass that lets each segment keep the prompt between
-    // turns: every hop restores and stores its own part, so the hint goes on.
-    let prompt_cache_onward = (!chain.is_empty())
-        .then(|| forward.prompt_cache.clone())
-        .flatten();
     // This node's worker keeps the prompt under keys bound to the computer
-    // that sent them (#433 (4)). A kept pass is never chained (`distributed`,
-    // `prompt_chunks`), so its sender IS its coordinator, proven by the
-    // connection: a peer that saw the keys on the wire presents them bound to
-    // ITSELF and names none of that coordinator's entries. Never bound to the
-    // named coordinator (`requester_node_id`) — anyone can write that. A sender
-    // with no identity keeps nothing, and a resume it asks for finds nothing:
-    // a miss, which the coordinator answers by sending the prompt whole.
+    // that sent them (#433 (4)): a peer that saw the keys on the wire presents
+    // them bound to ITSELF and names none of that coordinator's entries. A
+    // forward that is somebody else's word keeps nothing ([`keeps_prompts_for`]),
+    // and a resume it asks for finds nothing: a miss, which the coordinator
+    // answers by sending the prompt whole.
     if let Some(hint) = forward.prompt_cache.as_mut() {
-        match crate::network::transport::node_id_of_peer_bytes(&sender_peer_bytes) {
+        let sender = crate::network::transport::node_id_of_peer_bytes(&sender_peer_bytes);
+        match keeps_prompts_for(sender, !chain.is_empty(), requester_node_id) {
             Some(sender) => {
                 crate::inference::pipeline::bind_keys_to_sender(&sender, &mut hint.keys)
             }
@@ -783,13 +777,9 @@ pub(super) async fn handle_layer_forward(
                         // Checked above: only to a hop that runs it in order.
                         stream_seq,
                         truncate_kv_to,
-                        // Only to a hop that reads the `0x0D` trailer: the
-                        // coordinator puts a hint on a plan only when EVERY
-                        // segment advertises it, so this filter states the rule
-                        // rather than deciding anything.
-                        prompt_cache: prompt_cache_onward.clone().filter(|_| {
-                            next_has(swarmllm_types::node::features::SPLIT_PROMPT_CACHE)
-                        }),
+                        // A kept pass is never chained: the next hop would file
+                        // the keys under THIS computer, whose own they are not.
+                        prompt_cache: None,
                         chunk_meta: None,
                         // Handed down so the TAIL samples as the caller asked —
                         // only to a hop that reads the `0x0A` trailer. The
@@ -1106,6 +1096,21 @@ fn requester_of(
     requester_node_id
         .map(crate::types::NodeId)
         .or_else(|| crate::network::transport::node_id_of_peer_bytes(sender_peer_bytes))
+}
+
+/// Whose prompts a forward from `sender` may keep and find here: the sender's,
+/// proven by the connection, where the pass is the sender's own. `None` where it
+/// is `chained` on from here or names another coordinator. A coordinator keeping
+/// a prompt sends each segment its pass itself (`pipeline::distributed`), so such
+/// a hint is no honest one: a computer that once saw a coordinator's keys could
+/// have had THAT computer hand them on, bound to it by the next hop, and read
+/// what it keeps there (security review, 2026-12-26).
+fn keeps_prompts_for(
+    sender: Option<crate::types::NodeId>,
+    chained: bool,
+    named: Option<[u8; 32]>,
+) -> Option<crate::types::NodeId> {
+    sender.filter(|sender| !chained && named.is_none_or(|n| n == sender.0))
 }
 
 /// The computer a forward that starts a request is judged as by the swarm-use
@@ -2223,6 +2228,29 @@ mod chaining_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A prompt is kept, and found again, only for the computer that sent the
+    /// pass as its own: never for a hop that hands on another's.
+    #[test]
+    fn a_pass_handed_on_for_another_computer_keeps_no_prompt() {
+        let coordinator = crate::types::NodeId([1u8; 32]);
+        let own = Some(coordinator.clone());
+        for (sender, chained, named, keeps) in [
+            (own.clone(), false, None, true),
+            (own.clone(), false, Some([1u8; 32]), true),
+            (own.clone(), false, Some([2u8; 32]), false),
+            (own.clone(), true, None, false),
+            (own.clone(), true, Some([1u8; 32]), false),
+            (None, false, None, false),
+        ] {
+            let whose = keeps_prompts_for(sender.clone(), chained, named);
+            assert_eq!(
+                whose,
+                keeps.then(|| coordinator.clone()),
+                "{sender:?} {chained} {named:?}"
+            );
+        }
+    }
 
     /// The exact string an external tester received on 2026-08-22, and what
     /// produced it: the worker's message carries a `Worker: ` prefix, the cap

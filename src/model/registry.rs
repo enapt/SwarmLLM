@@ -5079,11 +5079,12 @@ mod reinstatement_probe_tests {
 }
 
 #[cfg(test)]
-mod servability_tests {
+pub(crate) mod servability_tests {
     use super::*;
     use swarmllm_types::{ModelArchitecture, Quantization};
 
-    fn manifest(id: &str, shards: u32, layers: u32) -> ModelManifest {
+    /// `shards` parts of one layer each, of a model of `layers`.
+    pub(crate) fn manifest(id: &str, shards: u32, layers: u32) -> ModelManifest {
         ModelManifest {
             id: ModelId(id.into()),
             name: id.into(),

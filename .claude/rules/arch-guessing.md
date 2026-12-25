@@ -1,6 +1,7 @@
 ---
 paths:
   - "src/inference/reply_learner.rs"
+  - "src/inference/word_followers.rs"
   - "src/inference/far_guesses.rs"
   - "src/inference/split/learned.rs"
   - "src/inference/split/row_tree.rs"
@@ -37,6 +38,15 @@ what a captured step copies out all ask it. Its price is **`reply_learner::pays_
 saves), nor beside a model whole on a card. A/B `SWARMLLM_LEARNED_PAIRS=0`, `SWARMLLM_LEARNED_ON_PROCESSOR=1`, before the card's own guesses `SWARMLLM_LEARNED_FIRST=0`.
 
 → `docs/invariants/inference.md` § "Every reply teaches its own guesser"
+
+## Where a reply ends on a processor, its guesses come from a table of its own words (#763)
+
+**`word_followers::ReplyTables`**: the 8 likeliest words after each word, and each two, that a check judged, refused guesses included; a lookup a
+guess, no layer. Asked for where neither #745's helper nor #751's learner sits (`SplitModel::guesses_from_a_replys_table`), sent by the same
+`far_guesses`. It is one CONVERSATION's: between turns it waits under the first kept block that holds words of the REPLY (`kept_as`), a key only the
+asking computer can name; never under a block that may be other conversations' opening, never for a tree sent in parts. A/B `SWARMLLM_WORD_FOLLOWERS=0`.
+
+→ `docs/invariants/inference.md` § "A reply that ends on a processor is guessed from a table of its own words"
 
 ## Copies and a guesser's tree go in ONE check
 

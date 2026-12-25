@@ -80,6 +80,21 @@ pub const LATENCY_WINDOW_MIN_SAMPLES: usize = 8;
 /// sample flushes everything stale at once.
 pub const LATENCY_SAMPLE_MAX_AGE_MS: u64 = 1_800_000;
 
+/// The longest exchange that can still be a DISTANCE. Past it the time went to
+/// a stall — a connection being set up again, a lost packet's resends, a busy
+/// computer — and says nothing about where the peer is.
+///
+/// The minimum below cannot drop such a sample when it is a peer's FIRST: the
+/// least of one is that one. On 2026-12-25, minutes after a restart, one
+/// 22.4 s exchange with a peer 180 ms away moved this node's coordinate
+/// ~4,400 ms from everybody, a computer on its own LAN included, and the error
+/// it left kept every chain unpriced until later samples had walked it back.
+///
+/// Prior art: Serf refuses a sample past 10 s (`coordinate/client.go`,
+/// `maxRTT`). Lower here: a satellite hop is ~600 ms, and nothing on Earth is
+/// 3 s away.
+pub const LONGEST_ROUND_TRIP_MS: f32 = 3_000.0;
+
 /// The round trips seen to ONE peer recently, answering with the **minimum**.
 ///
 /// # Why a minimum, when the reference implementation uses a median
@@ -125,7 +140,7 @@ impl LatencyFilter {
     /// `now_ms` is passed in rather than read from a clock so this stays pure
     /// and its window behaviour is testable without sleeping.
     pub fn observe(&mut self, now_ms: u64, rtt_ms: f32) -> Option<f32> {
-        if !(rtt_ms.is_finite() && rtt_ms > 0.0) {
+        if !(rtt_ms.is_finite() && rtt_ms > 0.0 && rtt_ms <= LONGEST_ROUND_TRIP_MS) {
             return self.min();
         }
         self.samples.push_back((now_ms, rtt_ms));
@@ -680,6 +695,23 @@ mod tests {
     const FIELD_SAMPLES: [f32; 14] = [
         4.0, 118.0, 3.0, 3.0, 121.0, 132.0, 120.0, 123.0, 120.0, 120.0, 158.0, 132.0, 8.0, 125.0,
     ];
+
+    /// A stall is not a distance, even as a peer's first sample: 2026-12-25's 22.4 s exchange put this node 4,400 ms from its own LAN.
+    #[test]
+    fn a_stalled_first_exchange_moves_nothing() {
+        let mut filter = LatencyFilter::default();
+        assert_eq!(filter.observe(0, 22_400.0), None);
+        assert_eq!(filter.observe(1_000, 180.0), Some(180.0));
+        assert_eq!(
+            filter.observe(2_000, LONGEST_ROUND_TRIP_MS + 1.0),
+            Some(180.0)
+        );
+        assert_eq!(
+            filter.observe(3_000, 900.0),
+            Some(180.0),
+            "a slow link is still a link"
+        );
+    }
 
     #[test]
     fn the_filter_recovers_the_real_link_from_a_contaminated_majority() {

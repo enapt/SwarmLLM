@@ -69,7 +69,7 @@ use std::sync::{Arc, OnceLock};
 use futures::stream::{FuturesUnordered, StreamExt};
 use futures::FutureExt;
 
-use crate::daemon::state::{ExpectedStep, PendingLayerResult, SharedState, WaiterKey};
+use crate::daemon::state::{PendingLayerResult, SharedState, WaiterKey};
 use crate::error::SwarmError;
 use crate::inference::draft_tree::{
     walk_draws, FlowOp, FlowTree, WalkEnd, MAX_TREE_ROWS, NOT_DRAWN,
@@ -413,6 +413,39 @@ const LIVE_LEAST: u32 = 32;
 /// § 3.4.1 timestamps a packet on arrival for the same reason.
 const DELAY_SAMPLES: usize = 4;
 
+/// What one lost packet adds to an answer, in least round trips of the link: it
+/// is noticed a round trip after it left, by the packets after it, plus an
+/// eighth (RFC 9002 § 6.1.2) and what the last packet of a flight waits.
+///
+/// On a line that loses packets and shows no queue ([`crate::network::quic_loss::Line`])
+/// this much over the target is no queue either (#762). At 6% lost a check of
+/// 30 packets loses one five times in six and holds back the checks behind it,
+/// so the least of four answers is late as well: over a night's checks on the
+/// TH↔AU link (2026-12-25, 31-69% of the answers late) the guard cut 54 times
+/// and kept 0.84 of the window; allowed one loss's wait, once and all of it.
+/// Past it the guard cuts as ever: a line whose limit drops packets makes every
+/// answer wait for more than one.
+///
+/// Prior art: BBR and Copa tell loss from a queue by the packets' own round
+/// trip; LEDBAT (RFC 6817 § 3.4.2) reads one-way delays of single packets, where
+/// this guard reads whole messages, which a resend delays.
+const LOSS_WAIT: f64 = 1.25;
+
+/// How often a flow asks its connections whether they lose packets.
+const LINE_READ_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Whether a loss's wait is told from a queue ([`LOSS_WAIT`]): ON unless
+/// `SWARMLLM_FLOW_LOSS=0` (the A/B).
+fn loss_wait_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("SWARMLLM_FLOW_LOSS").ok().as_deref(),
+            Some("0") | Some("off") | Some("false")
+        )
+    })
+}
+
 /// How long a run's guard is kept for its next reply: LEDBAT's base-delay
 /// window (RFC 6817 § 3.3, 10 minutes).
 const GUARD_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(600);
@@ -477,6 +510,13 @@ struct FlowGuard {
     /// the far's own time, or the whole delay where the far says nothing.
     link: Window,
     link_delays: Delays,
+    /// The least round trip of a line that loses packets and shows no queue: a
+    /// loss's wait on it is allowed for ([`LOSS_WAIT`]). The line's own, never an
+    /// answer's least: over a chain that one holds every computer's work, and
+    /// the allowance would have hidden a queue as long as it.
+    losing_line_ms: Option<f64>,
+    /// Answers read with that allowance.
+    read_as_loss: u32,
     /// The last link cut: a later one needs an answer to a forward sent after it.
     cut_at: Option<std::time::Instant>,
     /// The link window's last change, cut or rise: a rise waits a round trip.
@@ -626,6 +666,8 @@ impl FlowGuard {
             guarded,
             link: full,
             link_delays: Delays::default(),
+            losing_line_ms: None,
+            read_as_loss: 0,
             cut_at: None,
             changed_at: None,
             far: full,
@@ -730,9 +772,14 @@ impl FlowGuard {
         link_ms: f64,
         now: std::time::Instant,
     ) -> bool {
-        let Some(queue) = self.link_delays.queue_after(link_ms) else {
+        let Some(mut queue) = self.link_delays.queue_after(link_ms) else {
             return false;
         };
+        if let Some(least_ms) = self.losing_line_ms {
+            let loss_ms = least_ms * LOSS_WAIT;
+            self.read_as_loss += u32::from(queue > QUEUE_TARGET_MS);
+            queue = (queue - loss_ms).max(0.0);
+        }
         self.queue_ms_most = self.queue_ms_most.max(queue);
         if queue > QUEUE_TARGET_MS {
             if self.cut_at.is_some_and(|c| sent <= c) {
@@ -2143,6 +2190,8 @@ struct FlowRun<'a, 'r> {
     /// The rows a level and the live rows the drafter may keep ahead of the
     /// walk, held down while the forwards queue.
     guard: FlowGuard,
+    /// When the run's connections were last asked whether they lose packets.
+    line_read: Option<std::time::Instant>,
     /// Where each row came from (`copy_ahead`), beside `draws`.
     copied: Vec<Copied>,
     /// When each GUESSED row was made (the drafter's or a copied run's),
@@ -2327,6 +2376,7 @@ impl PipelineExecutor {
             walks_parted: 0,
             bonus_waiting: None,
             guard,
+            line_read: None,
             copied: vec![Copied::No],
             drafted_at: vec![None],
             verdicts: Verdicts::default(),
@@ -2465,6 +2515,7 @@ impl PipelineExecutor {
             least_answer_ms = format_args!("{:.0}", run.least_answer_ms.unwrap_or(0.0)),
             rounds_waited,
             queue_ms_most = format_args!("{:.0}", run.guard.queue_ms_most),
+            read_as_loss = run.guard.read_as_loss,
             served_time = served_time_on(),
             served_read = run.guard.served_read,
             far_least_ms = format_args!("{:.0}", run.guard.far_delays.least.unwrap_or(0.0)),
@@ -3108,24 +3159,9 @@ impl FlowRun<'_, '_> {
         }
         let key = WaiterKey::streamed(request_id, seq);
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let chain_members: Vec<crate::types::NodeId> = if self.shape.chain.is_empty() {
-            Vec::new()
-        } else {
-            std::iter::once(far.node_id.clone())
-                .chain(self.shape.chain.iter().map(|h| h.node_id.clone()))
-                .collect()
-        };
         self.state.pending_layer_results.insert(
             key,
-            PendingLayerResult {
-                tx,
-                awaiting: Some(self.shape.tail().clone()),
-                chain_members,
-                expects_step: Some(ExpectedStep {
-                    index_pos,
-                    layer_ranges: self.shape.far_ranges(),
-                }),
-            },
+            PendingLayerResult::on_forward(tx, &far.node_id, &forward),
         );
         let waiter = StreamWaiter {
             state: self.state.clone(),
@@ -3204,17 +3240,7 @@ impl FlowRun<'_, '_> {
                 activation_bytes,
                 budget,
                 cancel.as_ref(),
-                if chained {
-                    ResendOnRefusal::Never(
-                        "a chained check's refusal may be any hop's, and the run is not re-sent",
-                    )
-                } else {
-                    ResendOnRefusal::SameForward {
-                        network_tx: &network_tx,
-                        target_peer_bytes: &peer,
-                        rebuild: &rebuild,
-                    }
-                },
+                ResendOnRefusal::of_a_numbered_check(chained, &network_tx, &peer, &rebuild),
             )
             .await;
             (result, std::time::Instant::now())
@@ -3713,6 +3739,7 @@ impl FlowRun<'_, '_> {
             let served_ms =
                 believed_served_ms(delay_ms, served_us, floor_ms).filter(|_| !none_drawn);
             let before = self.guard.at();
+            self.read_the_line();
             let (cuts, far_cuts, far_undone) =
                 (self.guard.cuts, self.guard.far_cuts, self.guard.far_undone);
             self.guard.answered(
@@ -3753,6 +3780,42 @@ impl FlowRun<'_, '_> {
             return Ok(Taken::Continue);
         }
         self.walk().await
+    }
+
+    /// Whether a line of this run loses packets with no queue on it, asked of
+    /// its QUIC connections every [`LINE_READ_EVERY`].
+    fn read_the_line(&mut self) {
+        let now = std::time::Instant::now();
+        if !loss_wait_on()
+            || self
+                .line_read
+                .is_some_and(|at| now.duration_since(at) < LINE_READ_EVERY)
+        {
+            return;
+        }
+        self.line_read = Some(now);
+        let here = self.state.identity.node_id();
+        let lines = crate::network::quic_loss::lines_to(
+            &self.state.metrics.peer_links,
+            self.exec
+                .assignment
+                .segments
+                .iter()
+                .map(|s| &s.node_id)
+                .filter(|node| *node != here),
+        );
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+        self.guard.losing_line_ms = lines
+            .iter()
+            .all(|l| ms(l.queue) <= QUEUE_TARGET_MS)
+            .then(|| {
+                lines
+                    .iter()
+                    .filter(|l| l.loses_packets())
+                    .map(|l| ms(l.least))
+                    .reduce(f64::max)
+            })
+            .flatten();
     }
 
     /// Walk the draws from the walk's row, emit, and move the tree.
@@ -4577,6 +4640,32 @@ mod tests {
                 live: 128
             }
         );
+    }
+
+    /// Checks that each wait for a resend are no queue on a line that loses packets: nothing is cut. The same answers on a line that loses
+    /// none are a queue, and so is a wait longer than one loss's on either.
+    #[test]
+    fn a_losss_wait_is_no_queue_on_a_line_that_loses_packets() {
+        let t0 = Instant::now();
+        // The last: a chain whose computers take 350 ms of a 500 ms answer. The
+        // line is still 150 ms long, and 330 ms more is a queue.
+        for (losing_line_ms, least, late, cuts) in [
+            (Some(150.0), 150.0, 330.0, 0),
+            (None, 150.0, 330.0, 1),
+            (Some(150.0), 150.0, 480.0, 1),
+            (Some(150.0), 500.0, 830.0, 1),
+        ] {
+            let mut g = FlowGuard::new(8, 128, true, None);
+            for i in 0..4 {
+                feed(&mut g, t0, i * 10, least);
+            }
+            g.losing_line_ms = losing_line_ms;
+            for i in 0..4 {
+                feed(&mut g, t0, 1000 + i * 10, late);
+            }
+            assert_eq!(g.cuts, cuts, "{losing_line_ms:?}, {late} ms");
+            assert_eq!(g.read_as_loss, u32::from(losing_line_ms.is_some()));
+        }
     }
 
     /// An answer `delay` ms after its forward left, `served` of it the far's

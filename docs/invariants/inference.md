@@ -13680,6 +13680,18 @@ asks 31. Guards: `a_check_never_carries_more_rows_than_its_model_reads`, `a_recu
 - **On the 130 ms rig** (2026-12-24, Llama 3.2 3B, 160 tokens, before that price): a story 25.3 s to 16.5, code 18.3 to 10.6, an explanation 22.5 to 13.9.
 - Prior art: vLLM and SGLang draft on the last pipeline rank, where the logits are.
 
+**Gemma 4's own helper is fetched by whoever can END a split of the model (2026-12-26, #745 (2)).** The helper reads the caches of the model's last two
+layers, so it works beside a split's last segment as beside a whole model, and has since v0.3.360. But its file was fetched only where EVERY part was held, and
+a computer holding every part of a 12B splits it with nobody: no real split had it. `block_drafter::Guesser::reads` now names the parts each guesser sits
+beside (`shard_layout::parts_of_the_last(manifest, HELPER_READS_LAYERS)`); it is fetched once those are held and goes when the last of them does. Gemma 4 12B Q3_K_S, its
+first layers on a processor and the rest on a card 130 ms away, 120 greedy tokens of a story / code / an explanation, ms to write them: the learned guesser
+18,159 / 17,131 / 18,127, the helper 12,111 / 7,435 / 8,796 (guesses kept a round 0.6 against 1.4 / 3.0 / 2.3). Rig: `split_rig.sh` with
+`HELPER_B=<assistant.gguf>`. Test `the_gemma_helper_is_fetched_where_a_split_ends`.
+
+**A guesser reads the cache's VALUES (2026-12-26).** A processor keeps cached keys and values as 8-bit blocks (§ "The processor's KV cache as 8-bit rows"), 34 bytes
+for 32 values. The helper took them with `to_dtype`, so on a processor every guess of v0.3.359 and v0.3.360 failed on a shape (256 against 272), a warning on that
+computer, and the reply went on without. `Seen::of` reads through `kv_write::values_of` like every other reader. Test `rows_kept_in_eight_bits_are_read_as_values`.
+
 ## Every reply teaches its own guesser (2026-12-24, FUTURE_WORK #751)
 
 Before it, a model with no small sibling, guess head or helper guessed only what it could copy from the conversation. The guesser is a kernel ridge
@@ -13706,6 +13718,32 @@ family with a final norm and an output head.
 - **It learns BEFORE it guesses.** Taking in the newest check after the answer is sent, to save its time, keeps 2.06 instead of 2.45.
 - **Learning in batches** (`MOST_WAITING`): one row costs nearly what fifty do, because the update touches the whole inverse; so pairs wait until a guess is asked or 48 have gathered.
 - **Prior art:** Hammal, Zweigenbaum and Corro, "Just-in-Time Speculative Decoding" (arXiv 2612.35758, 2026-12-21), written from the paper alone.
+
+## A reply that ends on a processor is guessed from a table of its own words (2026-12-26, FUTURE_WORK #763)
+
+**Why.** Most computers that end a split have no card, and learning a guesser from the hidden states (#751) costs twice the step it saves there
+(142 ms beside a 67 ms step). Such a node sent no guesses at all, so a reply copied what it could and otherwise took one trip a word.
+
+**What a check has already paid for.** It ends with a score for every word of the vocabulary after EVERY row, refused guesses included, and the walk
+reads only the kept path. `word_followers` keeps the 8 likeliest of each row under the word that row read and under the two words before the next one;
+the next round's tree is grown from them best-first. A lookup a guess: 0.0 ms where the learner took 142.
+
+- **A guess is rated by record, not by its remembered probability.** Those scores were another context's. `Record` counts, over the reply's own kept words, how
+  often a follower remembered at that strength (six bands, and whether two words named it, one, or one beside two) was the next word. The asker prices each
+  guess by that rating, so a table that guesses badly sends little.
+- **A conversation's, never another's.** The table of one person's words must not guess for another. Between turns it waits under a key of the kept prompt,
+  hashed with the asking computer's own secret, and under the first kept block holding words of the REPLY (`kept_as`): an earlier block may be a system prompt
+  that several conversations open with. 16 tables, 30 minutes, 16,384 words and as many pairs each.
+- **Never for a tree sent in parts** (`draft_tree_from`): its rows come in several forwards and the table would lose its place.
+- **A conversation that opens with a short question keeps its reply.** A first prompt under two blocks (128 tokens) was not noted, so its reply was not kept
+  either, the next turn read everything again and the table had no key to wait under. It is noted now (`SWARMLLM_KEEP_SHORT_START=0` for A/B).
+- **The first reply gains little**: it starts with an empty table (Llama 3.2 3B, both ends on a processor, 130 ms, 120 tokens, decode ms before and after:
+  a story 22,210 / 22,318, code 17,678 / 15,222, an explanation 21,925 / 20,022; guesses kept 2 of 99, 44 of 212, 17 of 172).
+- **Not used by a model whole on one processor**: a check of several rows costs there about what the words cost one by one, and the first table is empty.
+- **Prior art:** Token Recycling (Luo et al., arXiv 2408.08696): the table by one word, filled from every judged row. From the kept rows alone its 2.69 words
+  a check fell to 1.63. The table by two words and the rating by record are ours.
+
+A/B `SWARMLLM_WORD_FOLLOWERS=0` on the computer that ends the reply.
 
 ## A computer without a card guesses with the quickest helper, a few rows at a time (2026-12-25, FUTURE_WORK #756)
 

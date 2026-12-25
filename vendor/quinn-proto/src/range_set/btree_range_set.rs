@@ -172,6 +172,17 @@ impl RangeSet {
         }
     }
 
+    /// Remove what `other` holds of `within`, looking at no other range of it (SwarmLLM patch)
+    pub fn subtract_within(&mut self, other: &Self, within: Range<u64>) {
+        let first = match other.pred(within.start) {
+            Some((start, _)) => start,
+            None => within.start,
+        };
+        for (&start, &end) in other.0.range(first..within.end.max(first)) {
+            self.remove(start.max(within.start)..end.min(within.end));
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

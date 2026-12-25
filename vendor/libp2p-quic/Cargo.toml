@@ -155,3 +155,8 @@ priority = -1
 
 [lints.rust]
 unreachable_pub = "warn"
+
+# SwarmLLM patch: this crate reads what our quinn-proto counts, so its own tests build on that copy too. (Cargo reads this table only where
+# this manifest is the root; the binary's is in the repository's Cargo.toml.)
+[patch.crates-io]
+quinn-proto = { path = "../quinn-proto" }

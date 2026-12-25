@@ -526,6 +526,16 @@ impl NetworkManager {
                             "rr-message OutboundFailure — upstream will handle via its own timeout"
                         );
                     }
+                    // A layer forward the relay never took: its wait hears of it
+                    // now, as a direct send's does, and sends it again (#761).
+                    if let Some((uuid, target, step)) = pending.relayed_forward {
+                        self.fail_tensor_forward(
+                            uuid,
+                            &target,
+                            format!("{}: {error}", crate::inference::pipeline::LOST_TO_ITS_RELAY),
+                            step,
+                        );
+                    }
                     // Close the streaming caller's channel immediately so it
                     // sees the failure now, not after FIRST_TOKEN_TIMEOUT —
                     // unless it was a relayed hand-off another relay can still

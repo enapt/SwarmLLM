@@ -4463,3 +4463,200 @@ fn every_other_packet_lost_in_large_window() {
     let _ = chunks.finalize();
     assert_eq!(received, data.len());
 }
+
+/// What 200 messages of 20 KB, one every 30 ms, took to arrive whole over a 150 ms line that
+/// loses `lose` of its packets each way (SwarmLLM patch, `EarlyCopies`).
+fn small_messages_over_a_line(early_copies: bool, lose: f64) -> (Vec<Duration>, ConnectionStats) {
+    use rand::SeedableRng;
+    const MESSAGES: usize = 200;
+    const LENGTH: usize = 20_000;
+    let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+    let mut transport = TransportConfig::default();
+    transport
+        .congestion_controller_factory(Arc::new(congestion::BbrConfig::default()))
+        .early_copies(early_copies);
+    let mut config = client_config();
+    config.transport_config(Arc::new(transport));
+    let mut pair = Pair::default();
+    pair.latency = Duration::from_millis(75);
+    let (client, server) = pair.connect_with(config);
+
+    let start = pair.time;
+    let mut sent = Vec::new();
+    let mut got = std::collections::HashMap::<StreamId, usize>::new();
+    let mut open = Vec::new();
+    let mut took = Vec::new();
+    for ms in 0..20_000u64 {
+        pair.time = start + Duration::from_millis(ms);
+        if ms % 30 == 0 && sent.len() < MESSAGES {
+            let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+            assert_eq!(
+                pair.client_send(client, s).write(&[42; LENGTH]),
+                Ok(LENGTH)
+            );
+            pair.client_send(client, s).finish().unwrap();
+            sent.push((s, pair.time));
+        }
+        a_moment_on_a_line_that_loses(&mut pair, lose, &mut rng);
+        while let Some(s) = pair.server_streams(server).accept(Dir::Uni) {
+            open.push(s);
+        }
+        open.retain(|&s| {
+            let mut recv = pair.server_recv(server, s);
+            let mut chunks = recv.read(true).unwrap();
+            let done = loop {
+                match chunks.next(usize::MAX) {
+                    Ok(Some(chunk)) => *got.entry(s).or_default() += chunk.bytes.len(),
+                    Ok(None) => break true,
+                    Err(ReadError::Blocked) => break false,
+                    Err(e) => panic!("{e}"),
+                }
+            };
+            let _ = chunks.finalize();
+            if done {
+                let at = sent.iter().find(|(id, _)| *id == s).unwrap().1;
+                took.push(pair.time - at);
+            }
+            !done
+        });
+        if took.len() == MESSAGES {
+            break;
+        }
+    }
+    assert_eq!(took.len(), MESSAGES, "every message arrives");
+    assert!(got.values().all(|&n| n == LENGTH), "and whole, once");
+    let stats = pair.client_conn_mut(client).stats();
+    // Every stream was acknowledged and freed: a copy leaves nothing behind.
+    for _ in 0..3_000 {
+        pair.time += Duration::from_millis(1);
+        pair.drive_client();
+        pair.drive_server();
+    }
+    assert_eq!(pair.client_streams(client).send_streams(), 0);
+    (took, stats)
+}
+
+/// Both ends send what they can, and each way loses `lose` of it. Neither end is left with a timer
+/// for a time already past: its driver would ask it again at once, for as long as that stood.
+fn a_moment_on_a_line_that_loses(pair: &mut Pair, lose: f64, rng: &mut rand::rngs::StdRng) {
+    let before = pair.server.inbound.len();
+    pair.drive_client();
+    lose_some(&mut pair.server.inbound, before, lose, rng);
+    let before = pair.client.inbound.len();
+    pair.drive_server();
+    lose_some(&mut pair.client.inbound, before, lose, rng);
+    let next = pair.client.next_wakeup();
+    assert!(next.is_none_or(|t| t > pair.time), "a timer in the past");
+}
+
+/// A long transfer over a line that loses packets always has more to send, held by the window or
+/// the pacer: its packets, waiting for a copy they never get, wake nobody.
+#[test]
+fn a_transfer_that_waits_for_its_window_is_not_asked_again_and_again() {
+    use rand::SeedableRng;
+    let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+    let mut pair = Pair::default();
+    pair.latency = Duration::from_millis(75);
+    let (client, server) = pair.connect();
+    let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+    let (start, data) = (pair.time, vec![42; 64 * 1024]);
+    let mut read = 0;
+    for ms in 0..6_000u64 {
+        pair.time = start + Duration::from_millis(ms);
+        while pair.client_send(client, s).write(&data).is_ok() {}
+        a_moment_on_a_line_that_loses(&mut pair, 0.03, &mut rng);
+        if ms > 200 {
+            let mut recv = pair.server_recv(server, s);
+            let mut chunks = recv.read(true).unwrap();
+            while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+                read += chunk.bytes.len();
+            }
+            let _ = chunks.finalize();
+        }
+    }
+    let path = pair.client_conn_mut(client).stats().path;
+    assert!(path.lost_packets > 5, "{} lost", path.lost_packets);
+    assert!(read > 200_000, "{read} bytes read");
+    assert_eq!(path.copied_packets, 0, "a transfer is not copied");
+}
+
+fn lose_some<T>(
+    inbound: &mut std::collections::VecDeque<T>,
+    before: usize,
+    lose: f64,
+    rng: &mut rand::rngs::StdRng,
+) {
+    use rand::RngExt;
+    let mut i = 0;
+    inbound.retain(|_| {
+        i += 1;
+        i <= before || !rng.random_bool(lose)
+    });
+}
+
+/// One lost packet costs a message a round trip, and at 6% lost most messages of 17 packets lose
+/// one; sent twice, few do.
+#[test]
+fn a_line_that_loses_packets_carries_small_messages_without_a_wait() {
+    let late = |took: &[Duration]| {
+        took.iter()
+            .filter(|t| **t > Duration::from_millis(75 + 100))
+            .count()
+    };
+    let (once, _) = small_messages_over_a_line(false, 0.06);
+    let (twice, stats) = small_messages_over_a_line(true, 0.06);
+    let mean = |took: &[Duration]| took.iter().sum::<Duration>() / took.len() as u32;
+    println!(
+        "late of 200: {} once, {} twice; mean {:?} / {:?}; {} of {} packets were copies",
+        late(&once),
+        late(&twice),
+        mean(&once),
+        mean(&twice),
+        stats.path.copied_packets,
+        stats.path.sent_packets
+    );
+    assert!(late(&once) > 100, "{} late once", late(&once));
+    assert!(late(&twice) < 40, "{} late twice", late(&twice));
+    assert!(stats.path.copied_packets < stats.path.sent_packets * 55 / 100);
+}
+
+/// A line that loses nothing carries every packet once.
+#[test]
+fn a_clean_line_carries_no_copies() {
+    let (took, stats) = small_messages_over_a_line(true, 0.0);
+    assert_eq!(stats.path.copied_packets, 0);
+    assert!(took.iter().all(|t| *t < Duration::from_millis(75 + 60)));
+}
+
+/// A message whose only packet is lost is carried by the probe itself, not sent again once a ping
+/// in its place was answered (RFC 9002 § 6.2.4).
+#[test]
+fn a_probe_carries_the_data_it_stands_in_for() {
+    let _guard = subscribe();
+    let took = |early_copies: bool| {
+        let mut transport = TransportConfig::default();
+        transport.early_copies(early_copies);
+        let mut config = client_config();
+        config.transport_config(Arc::new(transport));
+        let mut pair = Pair::default();
+        pair.latency = Duration::from_millis(75);
+        let (client, server) = pair.connect_with(config);
+        pair.drive();
+        let start = pair.time;
+        let s = pair.client_streams(client).open(Dir::Uni).unwrap();
+        pair.client_send(client, s).write(b"hello").unwrap();
+        pair.client_send(client, s).finish().unwrap();
+        pair.drive_client();
+        assert!(!pair.server.inbound.is_empty());
+        pair.server.inbound.clear();
+        loop {
+            assert!(pair.step(), "the message never arrived");
+            if pair.server_streams(server).accept(Dir::Uni) == Some(s) {
+                return pair.time - start;
+            }
+        }
+    };
+    let (ping, data) = (took(false), took(true));
+    println!("a ping first: {ping:?}; the data itself: {data:?}");
+    assert!(data + Duration::from_millis(90) < ping, "{data:?} against {ping:?}");
+}

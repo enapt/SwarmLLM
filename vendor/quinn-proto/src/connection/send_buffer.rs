@@ -47,6 +47,12 @@ impl SendBuffer {
         range.start = base_offset.max(range.start);
         range.end = base_offset.max(range.end);
 
+        // SwarmLLM patch: a range can be queued a second time while its first copy is still on
+        // its way (`EarlyCopies`), so an acknowledgement can now arrive for data that waits here.
+        // Left in, `get` would find nothing for it and the frame writer would never finish.
+        if range.start < range.end && !self.retransmits.is_empty() {
+            self.retransmits.remove(range.clone());
+        }
         self.acks.insert(range);
 
         while self.acks.min() == Some(self.offset - self.unacked_len as u64) {
@@ -171,7 +177,29 @@ impl SendBuffer {
     /// Queue a range of sent but unacknowledged data to be retransmitted
     pub(super) fn retransmit(&mut self, range: Range<u64>) {
         debug_assert!(range.end <= self.unsent, "unsent data can't be lost");
-        self.retransmits.insert(range);
+        // SwarmLLM patch: the other copy of this data may have been acknowledged already.
+        let base_offset = self.offset - self.unacked_len as u64;
+        let range = range.start.max(base_offset)..range.end;
+        if range.start >= range.end {
+            return;
+        }
+        self.retransmits.insert(range.clone());
+        self.retransmits.subtract_within(&self.acks, range);
+    }
+
+    /// Whether part of `range` is neither acknowledged nor queued to be sent again (SwarmLLM
+    /// patch)
+    pub(super) fn is_in_flight(&self, range: &Range<u64>) -> bool {
+        let base_offset = self.offset - self.unacked_len as u64;
+        let range = range.start.max(base_offset)..range.end;
+        if range.start >= range.end {
+            return false;
+        }
+        let mut left = RangeSet::new();
+        left.insert(range.clone());
+        left.subtract_within(&self.acks, range.clone());
+        left.subtract_within(&self.retransmits, range);
+        !left.is_empty()
     }
 
     pub(super) fn retransmit_all_for_0rtt(&mut self) {

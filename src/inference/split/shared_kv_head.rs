@@ -27,6 +27,9 @@ use crate::inference::residual_norm::RmsNorm;
 /// The helper's file, beside the model's parts.
 pub(crate) const SHARED_KV_HEAD_FILE: &str = "assistant.gguf";
 
+/// How many of the big model's last layers it reads the caches of.
+pub(crate) const HELPER_READS_LAYERS: u32 = 2;
+
 struct Block {
     attn_norm: RmsNorm,
     wq: QMatMul,
@@ -118,10 +121,10 @@ impl Seen {
             })
             .transpose()?;
         // Consecutive in memory: a matrix product takes them, transposed or not, without another copy.
+        // As VALUES (`values_of`): a processor keeps a row as 8-bit blocks (#606), whose bytes are no numbers.
         let taken = |t: Tensor| {
-            t.narrow(2, start, len)?
+            super::kv_write::values_of(&t.narrow(2, start, len)?, DType::F32)?
                 .to_device(device)?
-                .to_dtype(DType::F32)?
                 .contiguous()
         };
         Ok(Self {
@@ -430,7 +433,7 @@ impl SplitModel {
     /// norm and its output head?
     pub(super) fn a_run_the_helper_reads(&self, start: usize) -> bool {
         self.layer_end == self.total_layers
-            && start + 2 <= self.layer_end
+            && start + HELPER_READS_LAYERS as usize <= self.layer_end
             && self.output.is_some()
             && self.norm.is_some()
     }
@@ -861,6 +864,26 @@ mod tests {
         );
         assert_eq!((windowed.positions(), global.positions()), (6, 6));
         assert!(head.guess(&[4], &tensor(&[1, 1, 5], 1), 6, &w, &g).is_err());
+    }
+
+    /// A processor keeps the big model's rows as 8-bit blocks (#606): a guess reads their values, never their bytes. Read as they lie, a row
+    /// of 32 is 34 wide, and every guess of v0.3.359 and v0.3.360 made on a processor failed there.
+    #[test]
+    fn rows_kept_in_eight_bits_are_read_as_values() {
+        let (k, v) = (tensor(&[1, 2, 6, 32], 70), tensor(&[1, 2, 6, 32], 71));
+        let mut kv = LayerKv::with_storage(2, 16, 16, super::super::kv_cache::KvStorage::Q8);
+        kv.append(&k, &v).unwrap();
+        assert_eq!(kv.k().unwrap().unwrap().dtype(), DType::U8);
+        for (window, from) in [(None, 0), (Some(WINDOW), 4)] {
+            let seen = Seen::of(&kv, ReplyRows::all(6), window, &Device::Cpu).unwrap();
+            for (read, said) in [(&seen.k, &k), (&seen.v, &v)] {
+                let said = said.narrow(2, from, 6 - from).unwrap();
+                assert_eq!(read.dims(), said.dims());
+                let apart = (read - said).unwrap().abs().unwrap().flatten_all().unwrap();
+                let worst = apart.max(0).unwrap().to_scalar::<f32>().unwrap();
+                assert!(worst < 0.6 / 127.0, "{worst}");
+            }
+        }
     }
 
     /// A check's refused guesses are still in the cache when the next round's are made: what is read is the rows the reply kept.

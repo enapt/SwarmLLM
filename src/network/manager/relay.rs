@@ -482,6 +482,8 @@ impl NetworkManager {
         encoded: &[u8],
         is_result: bool,
         request_id: uuid::Uuid,
+        // What a forward asks for; `None` for a result, which nobody here waits on.
+        step: Option<crate::types::ResultStep>,
     ) -> bool {
         let local_node = self.shared_state.identity.node_id().clone();
         let learned = self.shared_state.relay_route_for_peer(target_peer_bytes);
@@ -547,8 +549,12 @@ impl NetworkManager {
                 .behaviour_mut()
                 .request_response
                 .send_request(&relay_peer_id, req);
-            self.pending_rr_observability
-                .insert(req_id, super::PendingRrSend::new("relayed_tensor"));
+            let mut pending = super::PendingRrSend::new("relayed_tensor");
+            pending.relayed_forward = step.and_then(|step| {
+                let target = crate::network::transport::node_id_to_peer_id(&target_node)?;
+                Some((request_id, target, step))
+            });
+            self.pending_rr_observability.insert(req_id, pending);
             tracing::debug!(
                 %relay_peer_id,
                 target = %target_node,
@@ -957,7 +963,7 @@ impl NetworkManager {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::Arc;
 
     use tokio::sync::{mpsc, watch};
@@ -1128,7 +1134,9 @@ mod tests {
     }
 
     /// A tensor forward a relayed origin might send: the frame, not the work.
-    fn relayed_forward(request_id: uuid::Uuid) -> crate::types::LayerForward {
+    pub(in crate::network::manager) fn relayed_forward(
+        request_id: uuid::Uuid,
+    ) -> crate::types::LayerForward {
         crate::types::LayerForward {
             request_id,
             sequence_num: 1,

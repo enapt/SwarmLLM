@@ -5838,6 +5838,19 @@ segment gets this by construction; do not add a second resend beside it.
 
 → `docs/invariants/scheduling.md` § "A forward the peer could not open"
 
+**Into a chain, and through a relay, too (2026-12-26, #761).** #760 left out a run of several far computers, whose refusals must never send it
+again: a refusal may be any hop's, after the hops before it ran. A loss this node's OWN network reports is another matter — it is of the way to the
+first hop alone, which runs a number once — so a chained check waits as `ResendOnRefusal::OnlyIfLost`: a loss sends it again, a refusal ends the wait
+as before. The flow and the stream both ask **`ResendOnRefusal::of_a_numbered_check`**; a check without a number is run again unchained instead.
+The copy's wait is read off the forward (**`PendingLayerResult::on_forward`**, the first send's constructor too): its answer comes from the chain's TAIL.
+The first version waited for the hop it was sent to and would have refused that answer until its deadline; its test handed the answer straight to the
+wait and passed (found in review — a test of a wait answers through `resolve_pending_layer_result`). A loss at the relay (`LOST_TO_ITS_RELAY`) is sent
+again though no connection leads to the peer itself. And a forward that travelled through a relay had its failure logged and told to nobody, so the wait ran to its limit:
+`PendingRrSend::relayed_forward` names the forward, and its `OutboundFailure` goes through `fail_tensor_forward` as a direct one's does. A loss
+between two hops is made good by the hop that saw it, before anyone is told (`hop_forwards::take_the_lost`): it keeps a copy of each numbered check it
+hands on for 5 s, 32 MB in all, and tells the coordinator only if the second copy is lost too. Test
+`a_forward_lost_on_the_way_into_a_chain_is_sent_again_and_a_refused_one_is_not`.
+
 ## A peer that went silent is barred from the retry, and the retry happens
 
 (2026-09-12.) Three producers of `SwarmError::PeerUnresponsive`: the ACK
@@ -7631,6 +7644,18 @@ in quinn's send buffer, which a small receipt passes (quinn-proto 0.11.18
 `StreamsState::write_stream_frames`: `send_fairness` defaults on, so streams of one priority take
 turns a packet at a time; this repo sets neither fairness nor a priority) — so the honest split
 needs the far to report its time from receipt to answer sent.
+
+**A lost packet is no queue** (2026-12-26, #762, `dsd_flow::LOSS_WAIT`). The guard sees only how late an answer is past the link's least time.
+On a line that loses packets a check is late by a whole round trip for one packet sent again, and the guard took that for a full line: 7-17 cuts a
+reply to Australia, 8 levels of 128 rows down to 2 of 32-43, 35-38 tok/s down to 21-22. The two look different in QUIC's own figures: a queue
+lengthens the round trip of every PACKET, a loss does not (how BBR and Copa tell them apart; Karn's rule leaves a re-sent segment's time out for the
+same reason). `FlowRun::read_the_line` reads them at most every 250 ms (`quic_loss::lines_to`), and while a line on the way loses at least 0.5% of its
+packets and shows no queue, up to 1.25 of the LINE's least round trips (a packet's, never an answer's: over a chain that one holds every computer's work)
+of an answer's wait are not counted. Past that it is a queue whatever the line loses, so a line
+that is both losing and full is still cut. A line over TCP, or one nothing was read from, is judged as before.
+Replayed over the logs of 2026-12-25's replies to Australia: 54 cuts → 1, mean share of the window kept 0.84 → 1.0. On a rig losing 6% with the second
+copies off: 7 cuts in three replies → 0, 18 waits read as loss (`read_as_loss` in the flow's summary). With the copies on hardly any answer is late, and
+the allowance rarely has work. A/B `SWARMLLM_FLOW_LOSS=0`. Test `a_losss_wait_is_no_queue_on_a_line_that_loses_packets`.
 
 **A far computer's own time is not the link's** (2026-11-01, #388, `FlowGuard`'s two windows). The
 guard above reads one delay per answer, so a far slow on its own read as a queue on the link and

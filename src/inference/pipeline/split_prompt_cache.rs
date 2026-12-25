@@ -47,7 +47,8 @@ fn block_tokens_past_a_picture(end: u32) -> u32 {
         .unwrap_or(BLOCK_TOKENS)
 }
 
-/// The fewest blocks worth keeping: below this a turn's re-read is cheap.
+/// The fewest blocks worth keeping: below this a turn's re-read is cheap. A
+/// shorter prompt's reply is kept with it once both fill as many.
 const MIN_BLOCKS: usize = 2;
 
 /// Chains remembered per (segment, model): a coordinator serving several
@@ -603,6 +604,14 @@ fn keeps_the_reply(setting: ReplyKeeping, matching: ChainMatch) -> bool {
     }
 }
 
+/// `SWARMLLM_KEEP_SHORT_START=0`: a conversation that opens with a prompt under
+/// [`MIN_BLOCKS`] blocks keeps nothing of its first reply, as before 0.3.361,
+/// for A/B inside one binary. Read once.
+fn keeps_after_a_short_prompt() -> bool {
+    static KEEPS: OnceLock<bool> = OnceLock::new();
+    *KEEPS.get_or_init(|| std::env::var("SWARMLLM_KEEP_SHORT_START").as_deref() != Ok("0"))
+}
+
 /// A finished reply's conversation to keep on the segments of the plan as it
 /// ended (FUTURE_WORK #433 (3)): the keys of its whole blocks, prompt and
 /// reply. Registered by the executor as the reply ends (`keep_the_reply`),
@@ -661,11 +670,13 @@ fn hold_keep(map: &DashMap<uuid::Uuid, ReplyKeep>, request_id: uuid::Uuid, keep:
 /// The keys of the conversation a finished reply leaves in every segment's
 /// cache: its prompt and its reply but the reply's last token, whose row no
 /// forward wrote. `None` where that is no whole block past the prompt's own —
-/// the prompt pass stored those — or more than a keep carries.
+/// the prompt pass stored those —, under [`MIN_BLOCKS`] in all, which no turn
+/// resumes from, or more than a keep carries.
 fn reply_keep_keys(prompt: &[u32], reply: &[u32], block_tokens: u32) -> Option<Vec<[u8; 32]>> {
     let bt = block_tokens as usize;
     let written = reply.len().checked_sub(1)?;
-    if bt == 0 || (prompt.len() + written) / bt <= prompt.len() / bt {
+    let blocks = (prompt.len() + written).checked_div(bt)?;
+    if blocks <= prompt.len() / bt || blocks < MIN_BLOCKS {
         return None;
     }
     let ids: Vec<u32> = prompt.iter().chain(&reply[..written]).copied().collect();
@@ -788,8 +799,13 @@ impl super::PipelineExecutor {
     /// a prompt of at least [`MIN_BLOCKS`] blocks. `None` runs the pass as
     /// before. With them, where a first conversation's opening ends for a
     /// model restored only whole (#639, `PrefixCache::opening_save_point`).
+    ///
+    /// A shorter prompt is noted for its reply's end all the same
+    /// ([`Self::keep_the_reply`]): the question a chat opens with is a line,
+    /// and the turn after it read that line and the whole first reply again.
+    /// vLLM and SGLang keep every full block, whichever side wrote it.
     pub(super) fn split_prompt_to_keep(
-        &self,
+        &mut self,
         sequence_num: u32,
         prompt_bytes: &[u8],
         rows: Option<&[u8]>,
@@ -839,6 +855,7 @@ impl super::PipelineExecutor {
             .as_ref()
             .map_or(BLOCK_TOKENS, |p| block_tokens_past_a_picture(p.end));
         if ids.len() < MIN_BLOCKS * block_tokens as usize {
+            self.kept_prompt_ids = keeps_after_a_short_prompt().then_some((ids, block_tokens));
             return None;
         }
         // An opening only where every segment saves one: a new conversation
@@ -1462,6 +1479,12 @@ mod tests {
         assert_eq!(reply_keep_keys(&even, &reply, 64), None);
         assert!(reply_keep_keys(&even, &(500..565).collect::<Vec<_>>(), 64).is_some());
         assert_eq!(reply_keep_keys(&prompt, &[], 64), None, "no reply");
+        // A one-line question keeps its reply once both fill two blocks: the
+        // next turn resumes from no less.
+        let line: Vec<u32> = (0..20).collect();
+        let long: Vec<u32> = (500..609).collect();
+        assert_eq!(reply_keep_keys(&line, &long[..108], 64), None);
+        assert_eq!(reply_keep_keys(&line, &long, 64).map(|k| k.len()), Some(2));
         assert_eq!(reply_keep_keys(&prompt, &reply, 0), None);
     }
 

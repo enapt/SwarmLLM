@@ -39,6 +39,8 @@ pub(crate) struct Losses {
     pub congestion_events: u64,
     pub rtt: Duration,
     pub cwnd: u64,
+    /// Packets that carried a second copy of a small message's data (#762).
+    pub copied: u64,
 }
 
 /// The connections that lost packets since `before`, each with what it sent
@@ -59,9 +61,79 @@ pub(crate) fn losses_since(
                 congestion_events: n.congestion_events.saturating_sub(b.congestion_events),
                 rtt: n.rtt,
                 cwnd: n.cwnd,
+                copied: n.copied_packets.saturating_sub(b.copied_packets),
             })
         })
         .collect()
+}
+
+/// What a direct QUIC connection's own packets say of the line to a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Line {
+    /// Packets in a thousand lost lately.
+    pub lost_per_mille: u32,
+    /// How far a packet's round trip stands over the least one: the queue on
+    /// the way. A lost packet does not raise it — what replaces the packet is
+    /// timed on its own (RFC 9002 § 5.1) — so it tells a line that is full from
+    /// one that loses, which a message's delay cannot (#762).
+    pub queue: Duration,
+    /// The least round trip of a packet: the line alone, no computer's work.
+    pub least: Duration,
+}
+
+/// The share of packets lost, in a thousand, from which a line counts as one
+/// that loses them (`quinn_proto`'s `early_copies` ends its copies under it).
+const LOSES_PER_MILLE: u32 = 5;
+
+impl Line {
+    fn of(path: &PathSnapshot) -> Self {
+        Self {
+            lost_per_mille: path.lost_per_mille,
+            queue: path.rtt.saturating_sub(path.least_rtt),
+            least: path.least_rtt,
+        }
+    }
+
+    pub(crate) fn loses_packets(&self) -> bool {
+        self.lost_per_mille >= LOSES_PER_MILLE
+    }
+}
+
+/// The lines to `nodes`, as their direct QUIC connections read them now; none
+/// for a peer reached another way.
+pub(crate) fn lines_to<'a>(
+    links: &crate::daemon::state::PeerLinks,
+    nodes: impl Iterator<Item = &'a crate::types::NodeId>,
+) -> Vec<Line> {
+    let remotes: Vec<std::net::SocketAddr> = nodes
+        .filter_map(crate::network::transport::node_id_to_peer_id)
+        .flat_map(|peer| links.of(&peer))
+        .filter(|link| !link.relayed)
+        .filter_map(|link| udp_address(&link.remote))
+        .collect();
+    if remotes.is_empty() {
+        return Vec::new();
+    }
+    libp2p::quic::path_snapshots()
+        .iter()
+        .filter(|path| remotes.contains(&path.remote))
+        .map(Line::of)
+        .collect()
+}
+
+/// The UDP address a QUIC multiaddr names.
+fn udp_address(addr: &libp2p::Multiaddr) -> Option<std::net::SocketAddr> {
+    use libp2p::multiaddr::Protocol;
+    let mut parts = addr.iter();
+    let ip: std::net::IpAddr = match parts.next()? {
+        Protocol::Ip4(ip) => ip.into(),
+        Protocol::Ip6(ip) => ip.into(),
+        _ => return None,
+    };
+    match parts.next()? {
+        Protocol::Udp(port) => Some((ip, port).into()),
+        _ => None,
+    }
 }
 
 /// Read every open connection each [`EVERY`] and log those that lost packets,
@@ -90,6 +162,7 @@ pub(crate) fn spawn_loss_log(mut shutdown: watch::Receiver<bool>) {
                     congestion_events = l.congestion_events,
                     rtt_ms = l.rtt.as_millis() as u64,
                     cwnd_kb = l.cwnd / 1024,
+                    sent_twice = l.copied,
                     "DIAG: a QUIC connection lost packets in the last 10 s (#642)"
                 );
             }
@@ -110,7 +183,10 @@ mod tests {
             lost_packets: lost,
             congestion_events: lost / 2,
             rtt: Duration::from_millis(135),
+            least_rtt: Duration::from_millis(128),
             cwnd: 64 * 1024,
+            copied_packets: 0,
+            lost_per_mille: 0,
         }
     }
 
@@ -126,6 +202,34 @@ mod tests {
         let named = losses_since(&before, &now);
         assert_eq!(named.len(), 1, "{named:?}");
         assert_eq!((named[0].sent, named[0].lost), (400, 3));
+    }
+
+    /// A line that loses packets shows no queue in its packets' round trip; a full one does, whatever it loses.
+    #[test]
+    fn a_line_that_loses_is_told_from_one_that_is_full() {
+        let mut path = snap(1, 8800, 1_000, 60);
+        path.lost_per_mille = 60;
+        let line = Line::of(&path);
+        assert!(line.loses_packets());
+        assert_eq!(line.queue, Duration::from_millis(7));
+        path.rtt = Duration::from_millis(330);
+        assert_eq!(Line::of(&path).queue, Duration::from_millis(202));
+        path.lost_per_mille = 1;
+        assert!(!Line::of(&path).loses_packets());
+    }
+
+    #[test]
+    fn a_quic_address_names_its_udp_socket_and_others_none() {
+        let named = |a: &str| udp_address(&a.parse().unwrap());
+        assert_eq!(
+            named("/ip4/192.0.2.7/udp/8800/quic-v1"),
+            Some("192.0.2.7:8800".parse().unwrap())
+        );
+        assert_eq!(
+            named("/ip6/2001:db8::7/udp/8800/quic-v1"),
+            Some("[2001:db8::7]:8800".parse().unwrap())
+        );
+        assert_eq!(named("/ip4/192.0.2.7/tcp/8810"), None);
     }
 
     /// A connection first seen now, or an id quinn handed to a new connection

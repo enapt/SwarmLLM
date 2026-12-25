@@ -675,12 +675,15 @@ impl PipelineExecutor {
         let mut sent_at = std::time::Instant::now();
         let mut resent = false;
         loop {
-            let lost_is_sent_again = |elapsed: Duration| {
+            let lost_is_sent_again = |elapsed: Duration, lost: &LayerResult| {
                 !resent
                     && resends_a_lost_forward()
                     && elapsed <= LOST_FORWARD_RESEND_WITHIN
-                    && state.connected_node_ids.contains(node_id)
+                    // Through a relay there may be no connection to the peer
+                    // itself: the copy is given to a relay again.
+                    && (state.connected_node_ids.contains(node_id) || lost_to_its_relay(lost))
                     && matches!(&resend, ResendOnRefusal::SameForward { rebuild, .. }
+                        | ResendOnRefusal::OnlyIfLost { rebuild, .. }
                         if rebuild().stream_seq.is_some())
             };
             let (result, lost) = Self::wait_for_one_result(
@@ -702,6 +705,12 @@ impl PipelineExecutor {
                     network_tx,
                     target_peer_bytes,
                     rebuild,
+                }
+                | ResendOnRefusal::OnlyIfLost {
+                    network_tx,
+                    target_peer_bytes,
+                    rebuild,
+                    ..
                 },
             ) = (lost, &resend)
             {
@@ -743,7 +752,7 @@ impl PipelineExecutor {
                     );
                     return Ok(result);
                 }
-                ResendOnRefusal::Never(why) => {
+                ResendOnRefusal::Never(why) | ResendOnRefusal::OnlyIfLost { why, .. } => {
                     tracing::info!(
                         request_id = %request_id,
                         segment = segment_idx,
@@ -795,7 +804,7 @@ impl PipelineExecutor {
         activation_bytes: usize,
         budget: SegmentBudget,
         cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
-        lost_is_sent_again: &(dyn Fn(Duration) -> bool + Send + Sync),
+        lost_is_sent_again: &(dyn Fn(Duration, &LayerResult) -> bool + Send + Sync),
     ) -> Result<(LayerResult, bool), SwarmError> {
         // Never about ourselves. A local segment runs in-process and does not
         // come through here, but the guard keeps a future caller from docking
@@ -869,7 +878,7 @@ impl PipelineExecutor {
                 // before the timeout arm below can fire. `locally_constructed`
                 // is the structural discriminator — it cannot survive either
                 // codec, so anything the peer actually sent reads false.
-                if result.locally_constructed && lost_is_sent_again(elapsed) {
+                if result.locally_constructed && lost_is_sent_again(elapsed, &result) {
                     return Ok((result, true));
                 }
                 let outcome = if result.locally_constructed {
@@ -1000,8 +1009,54 @@ pub(crate) enum ResendOnRefusal<'a> {
         target_peer_bytes: &'a [u8],
         rebuild: &'a (dyn Fn() -> crate::types::LayerForward + Send + Sync),
     },
+    /// As [`Self::SameForward`] where THIS node's own network reports the forward
+    /// lost on its way, never on a refusal: a chain's refusal may be any hop's,
+    /// after the hops before it ran, while a loss reported here is of the way to
+    /// the first hop alone, which runs a number once (#761).
+    OnlyIfLost {
+        network_tx: &'a tokio::sync::mpsc::Sender<crate::types::NetworkCommand>,
+        target_peer_bytes: &'a [u8],
+        rebuild: &'a (dyn Fn() -> crate::types::LayerForward + Send + Sync),
+        /// Why a refusal is not answered so, logged if one arrives.
+        why: &'static str,
+    },
     /// This wait must not resend; the reason is logged if a refusal arrives.
     Never(&'static str),
+}
+
+/// How this node reports a forward the relay it was handed to never took.
+pub(crate) const LOST_TO_ITS_RELAY: &str = "OutboundFailure: to its relay";
+
+fn lost_to_its_relay(lost: &LayerResult) -> bool {
+    matches!(&lost.finish_reason, Some(crate::types::NetworkFinishReason::Error(why)) if why.starts_with(LOST_TO_ITS_RELAY))
+}
+
+impl<'a> ResendOnRefusal<'a> {
+    /// How the wait on a check sent under a number (`LayerForward::stream_seq`)
+    /// answers its failure — the one choice for the streamed and the flowing
+    /// checks (`arch-scheduling.md` § "A forward the peer could not open").
+    /// `chained`: the first peer hands it on to others.
+    pub(super) fn of_a_numbered_check(
+        chained: bool,
+        network_tx: &'a tokio::sync::mpsc::Sender<crate::types::NetworkCommand>,
+        target_peer_bytes: &'a [u8],
+        rebuild: &'a (dyn Fn() -> crate::types::LayerForward + Send + Sync),
+    ) -> Self {
+        if chained {
+            Self::OnlyIfLost {
+                network_tx,
+                target_peer_bytes,
+                rebuild,
+                why: "a chained check's refusal may be any hop's, and the run is not re-sent",
+            }
+        } else {
+            Self::SameForward {
+                network_tx,
+                target_peer_bytes,
+                rebuild,
+            }
+        }
+    }
 }
 
 /// A streamed forward this node's own network reports lost within this long of
@@ -1013,11 +1068,11 @@ pub(crate) enum ResendOnRefusal<'a> {
 /// Australia closed beside a second one that stood, one forward went with it,
 /// and the next sat at the peer waiting for it. Past this it is the receipt
 /// sweep's word (10-90 s), which exists to fail over.
-const LOST_FORWARD_RESEND_WITHIN: Duration = Duration::from_secs(5);
+pub(crate) const LOST_FORWARD_RESEND_WITHIN: Duration = Duration::from_secs(5);
 
 /// `SWARMLLM_RESEND_LOST=0` hands a lost numbered forward to its caller, as
 /// before 2026-12-25, for A/B inside one binary.
-fn resends_a_lost_forward() -> bool {
+pub(crate) fn resends_a_lost_forward() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         std::env::var("SWARMLLM_RESEND_LOST").ok().as_deref() != Some("0")
     });
@@ -1123,15 +1178,7 @@ async fn send_the_same_forward(
     let (tx, rx) = tokio::sync::oneshot::channel();
     state.pending_layer_results.insert(
         key,
-        crate::daemon::state::PendingLayerResult {
-            tx,
-            awaiting: Some(node_id.clone()),
-            chain_members: Vec::new(),
-            expects_step: Some(crate::daemon::state::ExpectedStep::one(
-                forward.index_pos,
-                forward.layer_range,
-            )),
-        },
+        crate::daemon::state::PendingLayerResult::on_forward(tx, node_id, &forward),
     );
     if network_tx
         .send(crate::types::NetworkCommand::SendTensor {
@@ -2443,6 +2490,7 @@ mod segment_budget_tests {
         forward: &LayerForward,
         first: LayerResult,
         then: LayerResult,
+        chained: bool,
     ) -> (Result<LayerResult, SwarmError>, Vec<LayerForward>) {
         let b = budget(state, node, &ModelId("m".into()), WorkKind::Decode);
         let (net_tx, mut net_rx) = tokio::sync::mpsc::channel(8);
@@ -2459,11 +2507,7 @@ mod segment_budget_tests {
             8,
             b,
             None,
-            ResendOnRefusal::SameForward {
-                network_tx: &net_tx,
-                target_peer_bytes: &[9, 9],
-                rebuild: &rebuild,
-            },
+            ResendOnRefusal::of_a_numbered_check(chained, &net_tx, &[9, 9], &rebuild),
         );
         tokio::pin!(wait);
         let mut sent = Vec::new();
@@ -2474,13 +2518,21 @@ mod segment_budget_tests {
                     let NetworkCommand::SendTensor { forward, .. } = command else {
                         panic!("only the forward itself is sent");
                     };
-                    let key = crate::daemon::state::WaiterKey::of_forward(&forward);
-                    let (_, waiter) = state
-                        .pending_layer_results
-                        .remove(&key)
-                        .expect("its waiter is there before it is sent");
+                    // Answered by the computer the run ends on, for the layers
+                    // it ran, and heard as the network hears it.
+                    let mut step = forward.step();
+                    let mut from = node.clone();
+                    if let Some(tail) = forward.chain.last() {
+                        step.layer_range = tail.layer_range;
+                        from = tail.node_id.clone();
+                    }
+                    let mut answer = then.clone().answering_step(step);
+                    answer.locally_constructed = then.locally_constructed;
                     sent.push(forward);
-                    waiter.tx.send(then.clone()).unwrap();
+                    assert!(
+                        state.resolve_pending_layer_result(Some(&from), answer),
+                        "the copy's wait takes its answer"
+                    );
                 }
             }
         }
@@ -2503,7 +2555,7 @@ mod segment_budget_tests {
         answer.token_ids = vec![17];
 
         let (got, sent) =
-            wait_on_a_lost_forward(&state, &node, &forward, lost.clone(), answer).await;
+            wait_on_a_lost_forward(&state, &node, &forward, lost.clone(), answer, false).await;
         assert_eq!(got.unwrap().token_ids, vec![17], "the copy's answer is it");
         assert_eq!(sent.len(), 1);
         assert_eq!(
@@ -2518,7 +2570,8 @@ mod segment_budget_tests {
         );
 
         // Lost a second time, it is the caller's, and the peer's.
-        let (got, sent) = wait_on_a_lost_forward(&state, &node, &forward, lost.clone(), lost).await;
+        let (got, sent) =
+            wait_on_a_lost_forward(&state, &node, &forward, lost.clone(), lost, false).await;
         assert!(got.unwrap().locally_constructed);
         assert_eq!(sent.len(), 1, "once");
         assert_eq!(state.peer_delivery_samples(&node), 1);
@@ -2546,13 +2599,65 @@ mod segment_budget_tests {
                 state.connected_node_ids.insert(node.clone());
             }
             let (got, sent) =
-                wait_on_a_lost_forward(&state, &node, forward, first.clone(), lost.clone()).await;
+                wait_on_a_lost_forward(&state, &node, forward, first.clone(), lost.clone(), false)
+                    .await;
             assert!(sent.is_empty(), "{label}");
             assert_eq!(
                 format!("{:?}", got.unwrap().finish_reason),
                 format!("{:?}", first.finish_reason),
                 "{label}"
             );
+        }
+    }
+
+    /// Lost on the way to a relay, a forward is given to one again though no
+    /// connection leads to the peer itself; lost another way, it is not.
+    #[tokio::test]
+    async fn a_forward_its_relay_never_took_is_sent_again_without_a_connection() {
+        let state = test_state();
+        let node = NodeId([15u8; 32]);
+        let request_id = uuid::Uuid::new_v4();
+        let mut forward = a_forward(request_id);
+        forward.stream_seq = Some(5);
+        let answer = as_if_from_the_peer(LayerResult::error(request_id, "the answer"));
+        for (why, copies) in [
+            (format!("{LOST_TO_ITS_RELAY}: timed out"), 1),
+            ("OutboundFailure: connection lost".to_string(), 0),
+        ] {
+            let lost = LayerResult::error(request_id, why);
+            let (_, sent) =
+                wait_on_a_lost_forward(&state, &node, &forward, lost, answer.clone(), false).await;
+            assert_eq!(sent.len(), copies);
+        }
+    }
+
+    /// The way into a chain of far computers: a loss this node saw is made good
+    /// as with one, and a refusal — which may be a later hop's, the ones before
+    /// it having run — never sends the run again.
+    #[tokio::test]
+    async fn a_forward_lost_on_the_way_into_a_chain_is_sent_again_and_a_refused_one_is_not() {
+        let state = test_state();
+        let node = NodeId([13u8; 32]);
+        state.connected_node_ids.insert(node.clone());
+        let request_id = uuid::Uuid::new_v4();
+        let mut forward = a_forward(request_id);
+        forward.stream_seq = Some(5);
+        forward.chain = vec![crate::types::ChainHop {
+            node_id: NodeId([14u8; 32]),
+            layer_range: (90, 95),
+        }];
+        let answer = as_if_from_the_peer(LayerResult::error(request_id, "the answer"));
+        for (first, copies) in [
+            (
+                LayerResult::error(request_id, "OutboundFailure: connection lost"),
+                1,
+            ),
+            (as_if_from_the_peer(refused(request_id)), 0),
+        ] {
+            let (got, sent) =
+                wait_on_a_lost_forward(&state, &node, &forward, first, answer.clone(), true).await;
+            assert_eq!(sent.len(), copies);
+            assert!(!got.unwrap().locally_constructed);
         }
     }
 

@@ -738,11 +738,32 @@ impl StreamsState {
         if stream.is_reset() {
             return;
         }
-        if !stream.is_pending() {
-            self.pending.push_pending(frame.id, stream.priority);
-        }
+        // SwarmLLM patch: asked after the range is queued, not before — where its other copy was
+        // acknowledged (`EarlyCopies`) nothing is left to send, and a stream listed with nothing
+        // to send writes an empty frame.
+        let was_pending = stream.is_pending();
         stream.fin_pending |= frame.fin;
         stream.pending.retransmit(frame.offsets);
+        if !was_pending && stream.is_pending() {
+            self.pending.push_pending(frame.id, stream.priority);
+        }
+    }
+
+    /// Queue a second copy of `frame`, sent and not yet acknowledged, if its stream is finished
+    /// and at most `longest` bytes (SwarmLLM patch, [`super::super::EarlyCopies`]). Whether
+    /// anything was queued.
+    pub(crate) fn copy(&mut self, frame: &frame::StreamMeta, longest: u64) -> bool {
+        let Some(stream) = self.send.get(&frame.id).and_then(|s| s.as_ref()) else {
+            return false;
+        };
+        if !matches!(stream.state, SendState::DataSent { .. })
+            || stream.pending.offset() > longest
+            || !stream.pending.is_in_flight(&frame.offsets)
+        {
+            return false;
+        }
+        self.retransmit(frame.clone());
+        true
     }
 
     pub(crate) fn retransmit_all_for_0rtt(&mut self) {

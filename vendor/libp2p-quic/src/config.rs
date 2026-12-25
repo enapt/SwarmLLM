@@ -93,6 +93,8 @@ pub struct Config {
 
     /// The congestion controller each connection runs (SwarmLLM patch).
     congestion: Congestion,
+    /// Whether a path that loses packets carries small messages twice (SwarmLLM patch).
+    early_copies: bool,
 }
 
 #[expect(deprecated)]
@@ -121,12 +123,21 @@ impl Config {
             keypair: keypair.clone(),
             mtu_discovery_config: Some(Default::default()),
             congestion: Congestion::default(),
+            early_copies: false,
         }
     }
 
     /// Run `congestion` on every connection (SwarmLLM patch).
     pub fn congestion(mut self, congestion: Congestion) -> Self {
         self.congestion = congestion;
+        self
+    }
+
+    /// While a path loses packets, send each packet of a small finished stream a second time a
+    /// moment later, so one lost packet does not cost the message a round trip
+    /// (`quinn_proto`'s `early_copies`, SwarmLLM patch). Off by default.
+    pub fn early_copies(mut self, on: bool) -> Self {
+        self.early_copies = on;
         self
     }
 
@@ -169,6 +180,7 @@ impl From<Config> for QuinnConfig {
             keypair,
             mtu_discovery_config,
             congestion,
+            early_copies,
         } = config;
         let mut transport = quinn::TransportConfig::default();
         // Disable uni-directional streams.
@@ -182,6 +194,7 @@ impl From<Config> for QuinnConfig {
         transport.stream_receive_window(max_stream_data.into());
         transport.receive_window(max_connection_data.into());
         transport.mtu_discovery_config(mtu_discovery_config);
+        transport.early_copies(early_copies);
         match congestion {
             Congestion::Cubic => {}
             Congestion::Bbr => {

@@ -18,6 +18,8 @@
 #          RIG_PROMPT asks that question alone instead (RIG_MAX_TOKENS, default
 #          128; RIG_ASKS times, default 1 — a later ask finds both nodes warm)
 #          — e.g. one the reply copies from, so A's n-gram loop guesses.
+#          RIG_CONVERSATION asks each line of a file as the next turn of ONE
+#          conversation, the replies really given as its history (timings.jsonl).
 #          RIG_PROMPT_FILE asks each line of a file in turn, one question per
 #          line (labels q1, q2, …) — a run of DIFFERENT prompts, so no reply
 #          finds the last one's text to copy. Each ask's wall time and reply
@@ -897,6 +899,11 @@ make_node() { # dir shards bootstrap
   for i in $(echo "$2" | tr ',' ' '); do
     ln "$SRC/$(printf 'shard_%03d.bin' "$i")" "$m/" || { echo "cannot link shard $i (another filesystem?)"; exit 2; }
   done
+  # HELPER_B=<path to assistant.gguf>: Gemma 4's own helper beside B's parts,
+  # where a split that ends on B guesses with it (#745).
+  if [ -n "${HELPER_B:-}" ] && [ "$1" = "$BASE/B" ]; then
+    ln "$HELPER_B" "$m/assistant.gguf" || { echo "cannot link $HELPER_B"; exit 2; }
+  fi
   cat > "$d/config.toml" <<CFG
 [network]
 bootstrap_peers = [$3]
@@ -2102,6 +2109,32 @@ print(f"slices: split:   {s!r}")
 print(f"slices: same reply: {w == s}")
 PY
   exit 0
+fi
+if [ "$MODE" = split ] && [ -n "${RIG_CONVERSATION:-}" ]; then
+  # One conversation, a question a line, its history the replies really given.
+  python3 - "$RIG_CONVERSATION" "$OUT" "$MODEL" "${RIG_MAX_TOKENS:-128}" "$KA" <<'PY'
+import json, sys, time, urllib.request
+questions, out, model, most, key = sys.argv[1:6]
+said = []
+for i, q in enumerate([l.strip() for l in open(questions) if l.strip()], 1):
+    said.append({"role": "user", "content": q})
+    body = {"model": model, "max_tokens": int(most), "temperature": 0, "messages": said}
+    ask = urllib.request.Request("http://localhost:8900/v1/chat/completions", json.dumps(body).encode(),
+                                 {"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
+    t0 = time.monotonic()
+    with urllib.request.urlopen(ask, timeout=900) as r:
+        reply = json.load(r)
+    took = time.monotonic() - t0
+    text = reply["choices"][0]["message"]["content"]
+    said.append({"role": "assistant", "content": text})
+    use = reply.get("usage") or {}
+    print(json.dumps({"label": f"turn{i}", "content": text}), file=open(f"{out}/replies.jsonl", "a"))
+    line = json.dumps({"label": f"turn{i}", "seconds": round(took, 3), "prompt_tokens": use.get("prompt_tokens"),
+                       "completion_tokens": use.get("completion_tokens")})
+    print(line)
+    print(line, file=open(f"{out}/timings.jsonl", "a"))
+PY
+  exit $?
 fi
 if [ "$MODE" = split ] && [ -n "${RIG_PROMPT_FILE:-}" ]; then
   i=0

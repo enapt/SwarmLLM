@@ -43,10 +43,26 @@
 //! [`MAX_HOP_FORWARDS`] are held in all: a peer choosing request ids cannot
 //! grow this without bound.
 
-use std::collections::HashMap;
+//!
+//! **A numbered check lost on the way to the next hop is handed on once more**
+//! (#761), by this node, before anyone is told: the next hop runs a number once
+//! (`daemon::state::forward_streams`), and only this node knows of the loss
+//! while the checks behind it already wait there. Its copy is kept as long as a
+//! loss is repaired at all ([`COPY_KEPT`]), all of them within
+//! [`MOST_COPY_BYTES`].
+
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use crate::types::{LayerResult, NetworkFinishReason, NodeId, ResultStep};
+use crate::types::{LayerForward, LayerResult, NetworkFinishReason, NodeId, ResultStep};
+
+/// How long after it went a lost check is handed on again: the coordinator's
+/// own limit for its first leg.
+pub(super) const COPY_KEPT: Duration = crate::inference::pipeline::LOST_FORWARD_RESEND_WITHIN;
+
+/// The most bytes of copies held at once, over every chain this node is a hop
+/// of; the oldest go first. A flow's window of checks is under 10 MB.
+pub(super) const MOST_COPY_BYTES: usize = 32 << 20;
 
 /// How long a hop remembers a forward it handed on: as long as one may run
 /// (`MAX_TENSOR_FORWARD_SECS`, request-response's own timeout). Past it the
@@ -86,6 +102,17 @@ pub(super) struct HopForward {
 #[derive(Debug, Default)]
 pub(super) struct HopForwards {
     by_request: HashMap<HopKey, HopForward>,
+    /// The numbered checks handed on lately, oldest first.
+    copies: VecDeque<HandedOn>,
+}
+
+/// A numbered check as it was handed on, and to which address.
+#[derive(Debug)]
+struct HandedOn {
+    key: HopKey,
+    at: Instant,
+    to: Vec<u8>,
+    forward: LayerForward,
 }
 
 impl HopForwards {
@@ -110,6 +137,56 @@ impl HopForwards {
             self.forget_oldest(|_| true);
         }
         self.by_request.insert(key, hop);
+    }
+
+    /// Keep a copy of `forward`, a check with a number, as it is handed on.
+    pub(super) fn keep_a_copy(&mut self, to: &[u8], forward: &LayerForward, now: Instant) {
+        if forward.stream_seq.is_none() || forward.activations.len() > MOST_COPY_BYTES {
+            return;
+        }
+        self.copies.push_back(HandedOn {
+            key: (forward.request_id, forward.stream_seq),
+            at: now,
+            to: to.to_vec(),
+            forward: forward.clone(),
+        });
+        let mut held: usize = self
+            .copies
+            .iter()
+            .map(|c| c.forward.activations.len())
+            .sum();
+        while let Some(oldest) = self.copies.front() {
+            if held <= MOST_COPY_BYTES && now.saturating_duration_since(oldest.at) <= COPY_KEPT {
+                break;
+            }
+            held -= oldest.forward.activations.len();
+            self.copies.pop_front();
+        }
+    }
+
+    /// The check whose loss `result` reports — this node's own word about its
+    /// way to `sender`, the next hop — to be handed on again, and to which
+    /// address. Taken: once. `None` for anything the next hop said itself.
+    pub(super) fn take_the_lost(
+        &mut self,
+        sender: Option<&NodeId>,
+        result: &LayerResult,
+        now: Instant,
+    ) -> Option<(Vec<u8>, LayerForward)> {
+        if !result.locally_constructed
+            || !matches!(result.finish_reason, Some(NetworkFinishReason::Error(_)))
+        {
+            return None;
+        }
+        let step = result.answers_step?;
+        let key = (result.request_id, step.stream_seq);
+        let hop = self.by_request.get(&key)?;
+        if sender != Some(&hop.onward) || hop.step != step {
+            return None;
+        }
+        let i = self.copies.iter().rposition(|c| c.key == key)?;
+        let copy = self.copies.remove(i)?;
+        (now.saturating_duration_since(copy.at) <= COPY_KEPT).then_some((copy.to, copy.forward))
     }
 
     fn forget_oldest(&mut self, among: impl Fn(&HopKey) -> bool) {
@@ -157,6 +234,8 @@ impl HopForwards {
 
     /// Forget every record older than [`HOP_FORWARD_KEEP`]; how many went.
     pub(super) fn expire(&mut self, now: Instant) -> usize {
+        self.copies
+            .retain(|c| now.saturating_duration_since(c.at) <= COPY_KEPT);
         let before = self.by_request.len();
         self.by_request
             .retain(|_, h| now.saturating_duration_since(h.sent_at) < HOP_FORWARD_KEEP);
@@ -170,6 +249,7 @@ impl HopForwards {
 
 #[cfg(test)]
 mod tests {
+    use super::super::relay::tests::relayed_forward;
     use super::*;
 
     fn node(b: u8) -> NodeId {
@@ -245,6 +325,92 @@ mod tests {
         let newest =
             LayerResult::error(rid, "x").answering_step(streamed(2 + MAX_STREAM_RECORDS as u32));
         assert!(hops.take_onward_failure(Some(&node(3)), &newest).is_some());
+    }
+
+    /// A numbered check lost on the way to the next hop comes back once, to be
+    /// handed on again; the next hop's own refusal of it, a check without a
+    /// number, another step or a loss heard too late do not.
+    #[test]
+    fn a_lost_check_is_taken_back_once_to_be_handed_on_again() {
+        let mut hops = HopForwards::default();
+        let t0 = Instant::now();
+        let rid = uuid::Uuid::new_v4();
+        let check = |turn: Option<u32>| {
+            let mut f = relayed_forward(rid);
+            f.stream_seq = turn;
+            f
+        };
+        let hand_on = |hops: &mut HopForwards, f: &LayerForward, at| {
+            hops.record(
+                rid,
+                HopForward {
+                    step: f.step(),
+                    sent_at: at,
+                    ..hop(at)
+                },
+            );
+            hops.keep_a_copy(&[3, 3], f, at);
+        };
+        let lost = |f: &LayerForward| {
+            LayerResult::error(rid, "OutboundFailure: gone").answering_step(f.step())
+        };
+        let from = node(3);
+        let (first, second) = (check(Some(1)), check(Some(2)));
+        hand_on(&mut hops, &first, t0);
+        hand_on(&mut hops, &second, t0);
+
+        let mut refused = lost(&first);
+        refused.locally_constructed = false;
+        assert!(
+            hops.take_the_lost(Some(&from), &refused, t0).is_none(),
+            "its own word"
+        );
+        assert!(
+            hops.take_the_lost(Some(&node(9)), &lost(&first), t0)
+                .is_none(),
+            "another peer"
+        );
+        let (to, again) = hops
+            .take_the_lost(Some(&from), &lost(&first), t0)
+            .expect("the first");
+        assert_eq!((to, again.stream_seq), (vec![3, 3], Some(1)));
+        assert!(
+            hops.take_the_lost(Some(&from), &lost(&first), t0).is_none(),
+            "once"
+        );
+        assert!(
+            hops.take_onward_failure(Some(&from), &lost(&first))
+                .is_some(),
+            "lost again, the coordinator is told"
+        );
+        let late = t0 + COPY_KEPT + Duration::from_millis(1);
+        assert!(
+            hops.take_the_lost(Some(&from), &lost(&second), late)
+                .is_none(),
+            "too late"
+        );
+
+        let plain = check(None);
+        hand_on(&mut hops, &plain, t0);
+        assert!(
+            hops.take_the_lost(Some(&from), &lost(&plain), t0).is_none(),
+            "no number"
+        );
+    }
+
+    /// What is kept stays within its bytes, the oldest going first.
+    #[test]
+    fn copies_stay_within_their_bytes() {
+        let mut hops = HopForwards::default();
+        let t0 = Instant::now();
+        for turn in 0..5 {
+            let mut f = relayed_forward(uuid::Uuid::nil());
+            f.stream_seq = Some(turn);
+            f.activations = vec![0; MOST_COPY_BYTES / 4];
+            hops.keep_a_copy(&[1], &f, t0);
+        }
+        let turns: Vec<_> = hops.copies.iter().map(|c| c.key.1).collect();
+        assert_eq!(turns, [Some(1), Some(2), Some(3), Some(4)]);
     }
 
     /// The refusal the next hop sends back on the connection it came in on

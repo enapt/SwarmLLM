@@ -2705,6 +2705,11 @@ B at ~6 min and published (`why=rtt_minima`); B's `/api/admin/peers` then showed
 rounded up) with `both_ends_ms` 61 (B's own window). B samples A about half as often (6 samples at 10 min), so its list
 fills ~15 min in. A first run without the first-fill news rule showed nothing in 15 min.
 
+**A round trip over 3 s is no distance** (2026-12-25; `netcoord::LONGEST_ROUND_TRIP_MS`). A peer's first exchange after a start took 22.4 s — it
+waited behind that computer's loading, not the line — and as the only sample in the window it WAS the minimum: this node's coordinate moved ~4,400 ms
+from a computer on its own network. `LatencyFilter::observe` refuses such a sample; nothing on Earth is 3 s away. HashiCorp's Serf refuses a round
+trip over 10 s for the same reason. Test `a_stalled_first_exchange_moves_nothing`.
+
 ## Gossip volume: what an idle node was actually saying (2026-09-21)
 
 `docs/FUTURE_WORK.md` #91 asked for the idle rate to be re-measured on a build
@@ -4773,6 +4778,39 @@ no per-forward times at INFO to tell them apart. Either way a controller will no
 real connection and asks quinn which controller it runs — red with the BBR
 mapping removed), `quic_connections_run_bbr_unless_switched_back_to_cubic` (red
 with the default flipped). A/B `SWARMLLM_QUIC_CC=cubic`.
+
+## A small message on a line that loses packets is sent twice (2026-12-26, #762)
+
+**What happened.** The same split (Mistral 7B, Thailand → Australia) wrote code at 35-38 tok/s at a quiet hour and 21-22 at a busy one. The
+round trip was the same; 5.6-7.3% of this computer's packets were lost (`network::quic_loss`). A check of 7 rows is ~24 packets, so at that rate
+most checks miss a packet, and one packet short holds the check a round trip — and with it every check numbered after it. QUIC repairs a loss only
+once LATER packets are acknowledged (RFC 9002 § 6.1), and the last packets of a message have none behind them: they wait for the probe timer, and
+quinn's probe was a PING, which carries nothing.
+
+**What is done, all of it on the SENDING side** (vendored quinn-proto, `connection/early_copies.rs`; no wire change, no feature bit, so an
+older computer gains from it too — RFC 9000 § 2.2 lets the same stream data go in more than one packet):
+- `EarlyCopies`: while a path loses 1-20% of its packets and its packet round trip shows no queue, each packet of a small finished stream is sent
+  once more ~5 ms later, when nothing else waits to go. Under the congestion window and the pacer like any other data.
+- A probe carries unacknowledged data (`probe_with_data`), as RFC 9002 § 6.2.4 asks.
+
+**Prior art**: FlEC and QUIC-FEC (coding pays on tails, not bulk); Sunshine and libwebrtc (spares sized by the loss seen; padding that repeats real
+data); Flach et al., SIGCOMM 2013 ("Reactive": the probe carries the last segment); RFC 9265 (repair traffic stays under congestion control).
+Coded pieces (k of k + m, a sixth more upload at 24 + 4) were not built: both computers would have to speak them, and one copy already takes a
+losing line to a clean one's speed. They are the next step where the upload is what binds.
+
+**Measured.** Simulated line in the vendored tests (150 ms, 6% lost each way, 200 messages of 20 KB): 128 messages late → 18, mean delivery 188 →
+94 ms; a clean line sends no copy. Two nodes on one machine, QUIC, 150 ms, `netem loss 6%`, Mistral 7B with a small helper, three replies of 160
+tokens, seconds in all: clean line 45.6; losing line 53.2 and 48.0 as v0.3.360 does it, 45.3 and 45.3 with this and the guard's allowance
+(`scheduling.md` § "A tree that flows", **A lost packet is no queue**). About 60% more packets on that line, none on a clean one.
+
+**What a change must keep:** a copy joins only a datagram batch whose last datagram is FULL — a copy after a short packet starts a second datagram
+as short as the first, and quinn asserts room for a packet (found by the simulation). The connection is woken for a copy only at a time still to COME
+(`due_at(now)`): a copy already due waits for the window, the pacer or other data, and quinn's driver asks again at once for a timer in the past — the
+first version spun a processor core through every transfer on a losing line (found in review; test
+`a_transfer_that_waits_for_its_window_is_not_asked_again_and_again`). A copy is counted (`PathStats::copied_packets`, the log's
+`sent_twice`) and never read as a loss. The guard `quic_runs_on_the_vendored_quinn_proto_that_keeps_a_lossy_stream` pins the call sites. libp2p-quic's
+own tests need our quinn-proto: its `Cargo.toml` has a `[patch.crates-io]` of its own. A/B `SWARMLLM_QUIC_COPIES=0`; rig: `split_rig.sh` with
+`RIG_TRANSPORT=quic RIG_NETNS=1 RIG_LOSS=6%`.
 
 ## A QUIC stream behind lost packets is kept, not closed (2026-11-11, #429)
 
@@ -7175,10 +7213,9 @@ report spent 847 s re-reading.
 `PromptCacheHint::MAX_KEYS` = 8,192 keys; truncated or oversized input decodes as
 no hint) and the result's `0x09` (`prompt_blocks_stored u32`). The forward
 trailer is bound in `build_layer_forward_aad`, so a relay cannot strip or alter
-the keys of an encrypted forward. A chained forward passes the hint onward only
-to a next hop advertising the bit; while a prompt is being kept the pass is not
+the keys of an encrypted forward. While a prompt is being kept the pass is not
 chained, so each segment's answer — and its stored-block count — comes back to
-the coordinator.
+the coordinator; a hop hands no hint onward (2026-12-26, below).
 
 **A miss is a retry, never a penalty.** A segment that no longer holds what it
 was believed to (evicted, restarted, never stored) refuses with
@@ -7220,7 +7257,12 @@ up the replay too.
   a `KeepReply` in `keep_reply_for_its_owner`, honoured only from the request's
   recorded coordinator (`CancelFrom::Owner`; a hand-off originator's keep is a
   cancel). Sound because a kept prompt pass is never chained: its sender IS
-  its coordinator. The keyed secret stops a stranger naming a chain, but every
+  its coordinator — and since 2026-12-26 a hint on a pass that IS chained, or
+  names another coordinator, keeps and finds nothing
+  (`dispatch::layer_forward::keeps_prompts_for`): a hop used to hand it on, and
+  the next one bound it to that HOP, so a computer that had once seen A's keys
+  could send A a chained pass carrying them and be served from what A keeps
+  further on, under A's own name (security review of #763's tables). The keyed secret stops a stranger naming a chain, but every
   segment of A's plan sees A's keys on the wire, and before this one that later
   coordinated through a segment it shared with A could present them: resume
   from A's prompt, or replace A's entry with rows of its own (A's next turn
@@ -7281,6 +7323,10 @@ length, never the reply's.
   128 positions past the prompt the turn before held (`SWARMLLM_KEEP_REPLY=0`: 0), A and B each kept 4 replies (turn 1's
   short reply added no whole block), turns 2-5 took 6.4 / 6.9 / 7.2 / 7.3 s against 6.5 / 7.8 / 9.1 / 9.2 s — the gap
   grows with the conversation — and all five replies were identical between the arms.
+- **A one-line question keeps its reply too** (2026-12-26). A prompt under `MIN_BLOCKS` (128 tokens) is not kept by itself, and nothing behind it
+  was: a chat's second turn read its first reply again, on every machine. `split_prompt_to_keep` now notes such a prompt
+  for the reply's end, and `reply_keep_keys` keeps the two together once they fill `MIN_BLOCKS`. The prompt pass itself carries no hint, as before.
+  vLLM and SGLang keep every full block, whichever side wrote it. A/B `SWARMLLM_KEEP_SHORT_START=0`.
 - **Not for a model whose chains meet only whole** (#643, 2026-12-20; `split_prompt_cache::keeps_the_reply`). A
   segment holding a recurrent layer stores a chain only at its pass's save point (`PrefixCache::plan_chain_insert`
   answers 0 for a state short of its own position), so it keeps nothing of a reply, and the next turn resumes only at a

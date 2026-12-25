@@ -171,7 +171,7 @@ Price a peer's whole-model vertex with no delegated figure by **`NodeCandidate::
 
 ## A forward the peer could not OPEN goes to it again, once the link is re-keyed
 
-**`pipeline::local::wait_for_result` takes a REQUIRED `ResendOnRefusal`**; a chained forward passes `Never`. A NUMBERED one lost goes again once (#760).
+**`pipeline::local::wait_for_result` takes a REQUIRED `ResendOnRefusal`**; a chained check passes `OnlyIfLost`. A NUMBERED one lost goes again once (#761).
 
 → `docs/invariants/scheduling.md` § "A forward the peer could not open goes to it again, once the link is re-keyed"
 

@@ -223,6 +223,11 @@ impl PacketBuilder {
             false => 0,
         };
 
+        // SwarmLLM patch
+        if space_id == SpaceId::Data && !sent.stream_frames.is_empty() {
+            conn.early_copies.on_sent(exact_number, now);
+        }
+
         let packet = SentPacket {
             path_generation: conn.path.generation(),
             largest_acked: sent.largest_acked,

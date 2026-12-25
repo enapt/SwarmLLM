@@ -61,6 +61,7 @@ pub mod vision;
 pub mod vision_card;
 pub mod vision_gemma4;
 pub(crate) mod vision_rows;
+pub(crate) mod word_followers;
 pub mod worker_ipc;
 
 /// The `finish_reason` on a reply that was cut short by a failure rather than

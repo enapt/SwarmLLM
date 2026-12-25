@@ -601,6 +601,37 @@ impl ExpectedStep {
 }
 
 impl PendingLayerResult {
+    /// The wait on `forward`, sent to `to`: read off the forward, so a copy of
+    /// it is waited on as the first was. Its answer comes from the LAST
+    /// computer it names (`LayerForward::chain`), a refusal from any, each
+    /// with its own layer range. A copy into a chain that waited for the first
+    /// hop alone would have refused the tail's answer and sat out its whole
+    /// deadline (found in review, 2026-12-26, #761).
+    pub fn on_forward(
+        tx: tokio::sync::oneshot::Sender<crate::types::LayerResult>,
+        to: &crate::types::NodeId,
+        forward: &crate::types::LayerForward,
+    ) -> Self {
+        let hops = &forward.chain;
+        Self {
+            tx,
+            awaiting: Some(hops.last().map_or(to, |h| &h.node_id).clone()),
+            chain_members: match hops.is_empty() {
+                true => Vec::new(),
+                false => std::iter::once(to)
+                    .chain(hops.iter().map(|h| &h.node_id))
+                    .cloned()
+                    .collect(),
+            },
+            expects_step: Some(ExpectedStep {
+                index_pos: forward.index_pos,
+                layer_ranges: std::iter::once(forward.layer_range)
+                    .chain(hops.iter().map(|h| h.layer_range))
+                    .collect(),
+            }),
+        }
+    }
+
     /// May a `LayerResult` attributed to `sender`, answering `answers_step`,
     /// resolve this waiter?
     ///

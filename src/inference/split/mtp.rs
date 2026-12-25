@@ -1013,6 +1013,14 @@ impl SplitModel {
             .filter(|_| learned_guesses_on() && pays_on(!self.device.is_cpu(), whole_card))
     }
 
+    /// Whether this range ends the model with its scores in the machine's memory, where a reply's own table of followers is filled from them
+    /// at no cost worth counting (#763).
+    pub(crate) fn guesses_from_a_replys_table(&self) -> bool {
+        self.final_layer().is_some()
+            && self.device.is_cpu()
+            && crate::inference::word_followers::on()
+    }
+
     /// The trunk layer whose rows a guess head beside this split's first
     /// segment reads (#425 (a), [`HeadBeside::FirstSegment`]): the model's
     /// last, which another segment runs. `None` where no head sits here so.

@@ -252,6 +252,17 @@ impl NetworkManager {
         target_peer_bytes: Vec<u8>,
         forward: crate::types::LayerForward,
     ) {
+        self.send_tensor(target_peer_bytes, forward, /*again*/ false);
+    }
+
+    /// `again`: a hop's second try of a check lost on its way (#761), of which
+    /// no further copy is kept.
+    pub(super) fn send_tensor(
+        &mut self,
+        target_peer_bytes: Vec<u8>,
+        forward: crate::types::LayerForward,
+        again: bool,
+    ) {
         let Some(peer_id) = Self::resolve_peer_id(&target_peer_bytes, "tensor send") else {
             return;
         };
@@ -269,6 +280,13 @@ impl NetworkManager {
             let coordinator = crate::types::NodeId(requester);
             if coordinator != *self.shared_state.identity.node_id() {
                 if let Some(onward) = crate::network::transport::peer_id_to_node_id(&peer_id) {
+                    if !again {
+                        self.hop_forwards.keep_a_copy(
+                            &target_peer_bytes,
+                            &forward,
+                            std::time::Instant::now(),
+                        );
+                    }
                     self.hop_forwards.record(
                         forward.request_id,
                         super::hop_forwards::HopForward {
@@ -300,6 +318,7 @@ impl NetworkManager {
                         &encoded,
                         /*is_result*/ false,
                         forward.request_id,
+                        Some(step),
                     ) {
                         return;
                     }
@@ -677,6 +696,7 @@ impl NetworkManager {
                         &encoded,
                         /*is_result*/ true,
                         result.request_id,
+                        None,
                     ) {
                         return;
                     }

@@ -109,8 +109,14 @@ pub struct PathSnapshot {
     pub congestion_events: u64,
     /// The smoothed round trip now.
     pub rtt: std::time::Duration,
+    /// The least round trip seen.
+    pub least_rtt: std::time::Duration,
     /// The congestion window now, in bytes.
     pub cwnd: u64,
+    /// Packets sent only to carry a second copy of a small message's data.
+    pub copied_packets: u64,
+    /// Packets in a thousand lost lately.
+    pub lost_per_mille: u32,
 }
 
 /// The path figures of every connection open now (SwarmLLM patch, #642).
@@ -133,7 +139,10 @@ pub fn path_snapshots() -> Vec<PathSnapshot> {
                 lost_packets: path.lost_packets,
                 congestion_events: path.congestion_events,
                 rtt: path.rtt,
+                least_rtt: path.min_rtt,
                 cwnd: path.cwnd,
+                copied_packets: path.copied_packets,
+                lost_per_mille: (path.lost_share * 1000.0).round() as u32,
             }
         })
         .collect()

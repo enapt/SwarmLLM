@@ -3914,7 +3914,21 @@ async fn handle_forward(
                 && prompt_span.is_none_or(|s| s.ends_with(fwd.index_pos, input_positions as u32))
         })
         .filter(|&(count, _)| crate::inference::far_guesses::made_for(&model.arch, count))
-        .filter(|_| model.has_shared_kv_head() || model.a_reply_teaches_from().is_some());
+        .filter(|_| {
+            model.has_shared_kv_head()
+                || model.a_reply_teaches_from().is_some()
+                || model.guesses_from_a_replys_table()
+        });
+    // Where neither of the guessers that read hidden states sits, the reply's
+    // own table does (#763): it reads the scores this forward ends with.
+    let table_here = guesses_here
+        .filter(|_| !model.has_shared_kv_head() && model.a_reply_teaches_from().is_none())
+        // It follows a reply forward by forward: a tree sent in parts is not one.
+        .filter(|_| fwd.draft_tree_from.is_none());
+    let guesses_here = guesses_here.filter(|_| table_here.is_none());
+    // Each row's likeliest next words, kept for that table.
+    let likeliest_here: std::cell::RefCell<Vec<crate::inference::word_followers::Likeliest>> =
+        Default::default();
     let caught_layers = {
         let mut layers = rows_here
             .as_ref()
@@ -4293,6 +4307,12 @@ async fn handle_forward(
             } else {
                 Vec::new()
             };
+            if table_here.is_some() {
+                *likeliest_here.borrow_mut() = crate::inference::word_followers::likeliest_of_rows(
+                    &spec_logits,
+                    fwd.sampling.temperature,
+                );
+            }
             let spec_logits = if fwd.spec_walk_at_tail {
                 Vec::new()
             } else {
@@ -4480,6 +4500,11 @@ async fn handle_forward(
         })?;
 
         if is_last && tp_meta.is_none() {
+            // A prompt's last word is not known here, so its scores name no word's followers.
+            if table_here.is_some() && fwd.sequence_num != 0 {
+                *likeliest_here.borrow_mut() =
+                    last_rows_likeliest(&output, input_positions, fwd.sampling.temperature)?;
+            }
             let (token_id, token_logprob) = if fwd.sampling.logprobs {
                 crate::inference::tensor_util::sample_token_with_logprob_history(
                     &output,
@@ -4739,6 +4764,54 @@ async fn handle_forward(
             Ok(None) => {}
             // The reply is whole without them: the coordinator checks what
             // else it has, or takes a step.
+            Err(e) => tracing::warn!(%request_id, error = %e,
+                "the next round's guesses could not be made here; the reply goes on without them"),
+        }
+    }
+    if let Some((count, _)) = table_here {
+        let kept = want_spec_output
+            .then(|| {
+                crate::inference::sampling::rows_a_walk_kept(
+                    draft_tree.as_ref(),
+                    &fwd.draft_tokens,
+                    input_positions,
+                    &result.token_ids,
+                )
+            })
+            .transpose();
+        let guessed = kept.map_err(SwarmError::Internal).and_then(|kept| {
+            far_runs.tables.guessed_after(
+                request_id,
+                (fwd.sequence_num == 0).then(|| {
+                    prompt_cache
+                        .as_ref()
+                        .map_or(&[][..], |hint| hint.keys.as_slice())
+                }),
+                &crate::inference::word_followers::Judged {
+                    index_pos,
+                    rows: input_positions,
+                    guesses: if want_spec_output {
+                        &fwd.draft_tokens
+                    } else {
+                        &[]
+                    },
+                    tree: draft_tree.as_ref(),
+                    kept: kept.as_deref(),
+                    words: &result.token_ids,
+                    likeliest: &likeliest_here.take(),
+                },
+                count,
+                model.eos_tokens(),
+            )
+        });
+        match guessed {
+            Ok(Some(guesses)) => {
+                result.block_rows = Some(crate::inference::far_guesses::sent_with(
+                    result.block_rows.take(),
+                    &guesses,
+                ));
+            }
+            Ok(None) => {}
             Err(e) => tracing::warn!(%request_id, error = %e,
                 "the next round's guesses could not be made here; the reply goes on without them"),
         }
@@ -15216,6 +15289,8 @@ struct FarRuns {
     /// The guessers replies teach beside the model's last layers (FUTURE_WORK
     /// #751): kept here so whatever ends a request ends both.
     learners: crate::inference::reply_learner::ReplyLearners,
+    /// The tables of followers of replies that end on a processor (#763).
+    tables: crate::inference::word_followers::ReplyTables,
 }
 
 type RangeKey = (usize, usize, usize, usize);
@@ -15237,6 +15312,27 @@ struct FarRun {
     guessed: u64,
     guess_ms: f64,
     rows: u64,
+}
+
+/// The likeliest next words of a forward's last row, for each of its `rows` (none for those before: only the last was scored).
+fn last_rows_likeliest(
+    output: &candle_core::Tensor,
+    rows: usize,
+    temperature: f32,
+) -> Result<Vec<crate::inference::word_followers::Likeliest>, String> {
+    let vocabulary = output.dims().last().copied().unwrap_or(0);
+    let scores: Vec<f32> = output
+        .flatten_all()
+        .and_then(|t| t.to_dtype(candle_core::DType::F32))
+        .and_then(|t| t.to_vec1())
+        .map_err(|e| format!("the last row's scores: {e}"))?;
+    let last = scores[scores.len().saturating_sub(vocabulary)..].to_vec();
+    let mut likeliest = vec![Vec::new(); rows.saturating_sub(1)];
+    likeliest.extend(crate::inference::word_followers::likeliest_of_rows(
+        &[last],
+        temperature,
+    ));
+    Ok(likeliest)
 }
 
 /// Rows a side of a far run holds unkept before the oldest go: a prompt
@@ -15333,6 +15429,7 @@ impl FarRuns {
     /// Fold a finished request's far run into its model's prior.
     fn release(&mut self, request_id: &Uuid, models: &mut HashMap<RangeKey, SplitModel>) {
         self.learners.release(request_id);
+        self.tables.release(request_id);
         let Some(far) = self.runs.remove(request_id) else {
             return;
         };
@@ -15354,6 +15451,7 @@ impl FarRuns {
 
     fn forget_cancelled(&mut self, cancelled: &CancelledSet) {
         self.learners.retain(|id| !cancelled.contains_key(id));
+        self.tables.retain(|id| !cancelled.contains_key(id));
         if !self.runs.is_empty() {
             self.runs.retain(|id, _| !cancelled.contains_key(id));
         }
@@ -17449,6 +17547,9 @@ async fn handle_daemon_msg(
             // queued ahead of it runs first, and the store sees its mark.
             let request_id = keep.request_id;
             let kept = keep_finished_reply(&keep, models, kv_store, prefix_cache);
+            far_runs
+                .tables
+                .kept_as(&request_id, keep.block_tokens, &keep.keys);
             cancelled.insert(request_id, std::time::Instant::now());
             kv_store.cleanup_request_id(&request_id.to_string());
             flow_sessions.release(&request_id);

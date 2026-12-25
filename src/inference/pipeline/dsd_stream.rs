@@ -60,7 +60,7 @@ use std::sync::{Arc, OnceLock};
 use futures::stream::{FuturesOrdered, StreamExt};
 use futures::FutureExt;
 
-use crate::daemon::state::{ExpectedStep, PendingLayerResult, SharedState, WaiterKey};
+use crate::daemon::state::{PendingLayerResult, SharedState, WaiterKey};
 use crate::error::SwarmError;
 use crate::inference::coupled_noise::CoupledNoise;
 use crate::inference::dsd_controller::{AcceptanceEstimate, CheckCost, FarPace, RecentMedian};
@@ -2171,26 +2171,9 @@ impl StreamRun<'_, '_> {
         }
         let key = WaiterKey::streamed(request_id, seq);
         let (tx, rx) = tokio::sync::oneshot::channel();
-        // The tail answers for the run's layers; any hop may refuse with its
-        // own range — the rounds' chained wait (`forward_verify_through_segments`).
-        let chain_members: Vec<crate::types::NodeId> = if self.shape.chain.is_empty() {
-            Vec::new()
-        } else {
-            std::iter::once(far.node_id.clone())
-                .chain(self.shape.chain.iter().map(|h| h.node_id.clone()))
-                .collect()
-        };
         self.state.pending_layer_results.insert(
             key,
-            PendingLayerResult {
-                tx,
-                awaiting: Some(self.shape.tail().clone()),
-                chain_members,
-                expects_step: Some(ExpectedStep {
-                    index_pos,
-                    layer_ranges: self.shape.far_ranges(),
-                }),
-            },
+            PendingLayerResult::on_forward(tx, &far.node_id, &forward),
         );
         let waiter = StreamWaiter {
             state: self.state.clone(),
@@ -2265,18 +2248,7 @@ impl StreamRun<'_, '_> {
                 activation_bytes,
                 budget,
                 cancel.as_ref(),
-                if chained {
-                    // `arch-scheduling.md` § "A forward the peer could not open".
-                    ResendOnRefusal::Never(
-                        "a chained check's refusal may be any hop's, and the run is not re-sent",
-                    )
-                } else {
-                    ResendOnRefusal::SameForward {
-                        network_tx: &network_tx,
-                        target_peer_bytes: &peer,
-                        rebuild: &rebuild,
-                    }
-                },
+                ResendOnRefusal::of_a_numbered_check(chained, &network_tx, &peer, &rebuild),
             )
             .await
         });

@@ -14874,6 +14874,34 @@ fn quic_runs_on_the_vendored_quinn_proto_that_keeps_a_lossy_stream() {
         "the vendored quinn-proto no longer merges contiguous data or scales its gap limit \
          with the data buffered (quinn PR #2976)"
     );
+    // The second patch (#762): small messages sent twice on a line that loses packets, a probe
+    // that carries data. The build fails without its `TransportConfig::early_copies`; these are
+    // the parts it would compile without.
+    let read = |f: &str| {
+        std::fs::read_to_string(
+            repo_root()
+                .join("vendor/quinn-proto/src/connection")
+                .join(f),
+        )
+        .unwrap_or_else(|e| panic!("{f}: {e}"))
+    };
+    let connection = read("mod.rs");
+    for call in [
+        "self.queue_early_copy(now)",
+        "self.probe_with_data();",
+        ".settled(newly_acked.elts().count(), false)",
+        "self.early_copies.settled(lost_packets.len(), true)",
+    ] {
+        assert!(
+            connection.contains(call),
+            "the vendored quinn-proto no longer calls `{call}` (early_copies.rs, #762)"
+        );
+    }
+    assert!(
+        read("send_buffer.rs").contains("fn is_in_flight(")
+            && read("packet_builder.rs").contains("early_copies.on_sent("),
+        "the vendored quinn-proto no longer keeps a copy from outliving its original (#762)"
+    );
 }
 
 /// The planted violation: a registry copy beside (or instead of) the vendored

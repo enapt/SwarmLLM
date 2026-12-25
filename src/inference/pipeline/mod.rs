@@ -24,7 +24,10 @@ pub(crate) use engine_drafter::{
 #[cfg(test)]
 pub(crate) use engine_drafter::{plant_vocabulary_match, DrafterStep};
 mod local;
-pub(crate) use local::{LoadAllowance, PEER_MODEL_WARM_TTL_SECS};
+pub(crate) use local::{
+    resends_a_lost_forward, LoadAllowance, LOST_FORWARD_RESEND_WITHIN, LOST_TO_ITS_RELAY,
+    PEER_MODEL_WARM_TTL_SECS,
+};
 mod local_generate;
 mod ngram_only_spec;
 mod prompt;
@@ -2261,9 +2264,10 @@ pub struct PipelineExecutor {
     /// `forward_through_segments`; `None` otherwise.
     pub(super) prompt_cache_hint: Option<crate::types::PromptCacheHint>,
     /// The prompt's ids, once a split's prompt pass kept them on every segment
-    /// (`prompt_pass_keeping_the_prompt`): what a finished reply is kept after
+    /// (`prompt_pass_keeping_the_prompt`, `split_prompt_to_keep`): what a finished reply is kept after
     /// (`keep_the_reply`, FUTURE_WORK #433 (3)), and the tokens per block its
-    /// keys were made of. `None` where the pass kept nothing.
+    /// keys were made of. A prompt too short to keep by itself is noted here
+    /// too. `None` where the pass kept nothing.
     pub(super) kept_prompt_ids: Option<(Vec<u32>, u32)>,
     /// Every token the standard decode loop generated, recorded at its end.
     /// The guess-checking paths record theirs in [`Self::partial_reply`]
