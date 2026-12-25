@@ -2093,10 +2093,10 @@ For production testing, use native Linux (dual boot or bare metal). WSL2 is suit
 
 | Level | What | Fields |
 |-------|------|--------|
-| DEBUG | `DIAG: encode_images` | `image_count`, `patch_count`, `elapsed_ms` |
+| DEBUG | `DIAG: encode_images` | `image_count`, `row_count`, `elapsed_ms` |
 | INFO  | `DIAG: splice_image_rows` — each image's rows placed at its marker in the prompt; absent on an image request means the picture never reached the model | `markers`, `rows_per_image`, `hidden`, `positions` |
 | INFO  | `DIAG: picture rows attend both ways` — the positions of each picture's rows, for a family whose picture rows see each other in both directions as llama.cpp's do (Gemma 3, since 0.3.245; Gemma 4 but the E2B and E4B, since 0.3.359); logged by the computer leading the request, and every segment of a split applies them. Absent on a Gemma 3 picture request = its rows read in order (an older build, or `SWARMLLM_IMAGE_BOTH_WAYS=0`) | `request_id`, `pictures`, `spans` |
-| INFO  | `DIAG: precompute_vision_embeddings local` | `image_count`, `compressed_bytes` |
+| INFO  | `DIAG: precompute_vision_embeddings local` | one line a picture: `request_id`, `picture` of `pictures`, `compressed_bytes`, `took_ms` |
 | INFO  | `DIAG: precompute_vision_embeddings remote` | `remote_node` |
 
 ### Chat Template (inference/chat_template/)
