@@ -1473,6 +1473,17 @@ carry a fact, so a bound past what a measured request needed is enough and a
 backoff would only delay a plan the facts already allow. Live check (`~/swarmllm-gate/replan446/`, 08:06-08:44Z, the official v0.3.282 then main swapped in, the same ask): the shape did not recur — the swarm had moved on. On main the whole-model refusal (0.6 s) earned the first re-plan; the split after it waited 37 s for the Italian computer to refuse its [0,34) for memory ("its worker is already holding 7979 MB"), past the 5 s line, so no further re-plan was earned — the rule as written. Its peers were full of the tier run's idle workers (#447). Test:
 `a_chain_of_fast_refusals_is_planned_through_to_the_cap` (red at `MAX_REPLANS = 2`).
 
+**A slow attempt that ended on a new answer is planned again too (2026-12-26, #768).** The 5 s line judged the ATTEMPT, not
+the refusal. Qwen3.6 35B from the live node, request `082262dc`: a first plan refused up front (18 of 26 layers fit), the
+second handed to the Belgian computer to lead, which spent 60 s on plans of its own and gave it back; run from here, the
+Italian one answered in 0.36 s that 10 of its 11 layers fit — and the request ended there, 63 s in, with four re-plans left and a
+fact no plan had read. The 11-12 live check above ended the same way after 37 s. Now a refusal earns the next plan where it was fast
+OR where the attempt left a new answer to "how much fits you" (`taught`: `SharedState::peer_prompt_fits` differs from before
+it). An answer only tightens (`note_peer_prompt_refusal` keeps the fewest), so the same one cannot be new twice; silence
+teaches nothing and still earns one re-plan; `MAX_REPLANS` stands. Prior art: Kubernetes' scheduler requeues an
+unschedulable pod when an event could change the verdict (QueueingHint, KEP-4247), not by how long the last attempt
+took. A/B `SWARMLLM_SLOW_REFUSAL=ends`. Test: `a_slow_refusal_that_said_what_fits_is_planned_with_it`.
+
 **From the rules file (moved 2026-10-02):**
 
 **`SwarmError::LocalMemoryUnavailable`** is what this node's own loader returns

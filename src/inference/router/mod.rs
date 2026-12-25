@@ -566,8 +566,8 @@ fn should_retry_after(
 /// (45 layers fit, 0.7 s) and the next by the one in Italy (19 from layer 1,
 /// 0.6 s). The request then had no attempt left, 2.2 s in, with a route those
 /// three answers allowed. Five lets a chain of such answers reach it; a slow
-/// failure still earns no second re-plan, so the worst case adds five fast
-/// refusals (under 5 s each), never another deadline.
+/// failure that taught nothing still earns no second re-plan, so no request
+/// waits out a second deadline on silence.
 ///
 /// Prior art: Petals' client (`client/config.py`) retries a failed route without
 /// a limit by default (`max_retries = None`), backing off 1 s doubling to 60 s
@@ -654,18 +654,35 @@ const A_REFUSAL_THIS_FAST_COSTS_NOTHING_TO_RETRY: std::time::Duration =
 ///    would loop. `docs/FUTURE_WORK_ARCHIVE.md` § "Per-request holder blacklist on
 ///    retry" named exactly that blacklist as the precondition for going past one
 ///    retry; it exists now, which is what makes this safe.
-/// 3. **It said so cheaply.** The same entry's warning about going past one
-///    retry is that "one wasted timeout" becomes "N wasted timeouts". So a slow
-///    failure earns nothing: the extra attempt is paid for out of the previous
-///    one having cost almost nothing.
+/// 3. **It said so cheaply, or said something new.** The same entry's warning
+///    about going past one retry is that "one wasted timeout" becomes "N wasted
+///    timeouts". So a slow failure that taught nothing earns nothing. One that
+///    left a new answer to "how much fits you" (`taught`, read off
+///    `SharedState::peer_prompt_fits`) earns the plan that reads it, whatever
+///    the attempt around it took: Qwen3.6 35B on 2026-12-26 handed its second
+///    plan to a computer that led it for 60 s and gave it back, a peer then
+///    said in 0.36 s that 10 of its 11 layers fit, and the request ended there
+///    (#768). An answer only ever tightens, so the same one cannot be new twice.
+///
+/// Prior art: Kubernetes' scheduler puts an unschedulable pod back in its queue
+/// when an event could change the verdict (QueueingHint, KEP-4247), however
+/// long the last attempt took. A/B `SWARMLLM_SLOW_REFUSAL=ends`.
 fn a_further_replan_is_earned(
     err: &SwarmError,
     used_remote_segment: bool,
     attempt_took: std::time::Duration,
+    taught: bool,
 ) -> bool {
     used_remote_segment
         && (remote_peer_could_not_serve(err) || peer_serves_shorter_context(err))
-        && attempt_took < A_REFUSAL_THIS_FAST_COSTS_NOTHING_TO_RETRY
+        && (taught || attempt_took < A_REFUSAL_THIS_FAST_COSTS_NOTHING_TO_RETRY)
+}
+
+/// `SWARMLLM_SLOW_REFUSAL=ends`: a refusal earns a further re-plan by its speed
+/// alone, for A/B inside one binary.
+fn a_slow_refusal_ends_the_request() -> bool {
+    static ENDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENDS.get_or_init(|| std::env::var("SWARMLLM_SLOW_REFUSAL").as_deref() == Ok("ends"))
 }
 
 /// May a request that failed with `err` after `replans` re-plans be planned
@@ -679,9 +696,11 @@ fn another_replan_is_due(
     err: &SwarmError,
     used_remote_segment: bool,
     attempt_took: std::time::Duration,
+    taught: bool,
 ) -> bool {
     replans < MAX_REPLANS
-        && (replans == 0 || a_further_replan_is_earned(err, used_remote_segment, attempt_took))
+        && (replans == 0
+            || a_further_replan_is_earned(err, used_remote_segment, attempt_took, taught))
 }
 
 /// Hand back the work a definitively-failed request had already done.
@@ -1617,9 +1636,13 @@ impl InferenceRouter {
             // The first re-plan is unconditional, as it has always been. Each
             // later one, up to `MAX_REPLANS`, is earned only by
             // `a_further_replan_is_earned` — a peer that answered "I cannot
-            // serve this" in about a round trip — so a request can never spend
-            // two deadlines waiting on silence (`another_replan_is_due`).
+            // serve this" in about a round trip, or said how much it could —
+            // so a request can never spend two deadlines waiting on silence
+            // (`another_replan_is_due`).
             let mut attempt_took;
+            // What peers have said fits of this request, as the attempt now
+            // running found it.
+            let mut fits_before = shared_state.peer_prompt_fits(request.id);
             // Plans assembled before the attempt now running: the trace's
             // segments are the LAST plan's, so an attempt that failed before
             // assembling one still reads the attempt before it. A further
@@ -1675,6 +1698,9 @@ impl InferenceRouter {
                 let used_remote_segment = snapshot.remote_segments() > 0;
                 let this_attempt_used_a_peer =
                     used_remote_segment && snapshot.assemblies > assemblies_before;
+                let fits_now = shared_state.peer_prompt_fits(request.id);
+                let taught = fits_now != fits_before && !a_slow_refusal_ends_the_request();
+                fits_before = fits_now;
                 let (retry, local_memory) = match &output {
                     Err(err) => {
                         let retryable = should_retry_after(
@@ -1688,6 +1714,7 @@ impl InferenceRouter {
                             err,
                             this_attempt_used_a_peer,
                             attempt_took,
+                            taught,
                         );
                         let local_memory = local_memory_refused_the_load(err);
                         // Not "transient": the re-plan is handed the refusal
@@ -1700,6 +1727,7 @@ impl InferenceRouter {
                                 error = %err,
                                 replan = replans + 1,
                                 attempt_ms = attempt_took.as_millis() as u64,
+                                taught,
                                 "DIAG: this node's memory refused the plan — re-planning with \
                                  fewer layers here"
                             );
@@ -1709,6 +1737,7 @@ impl InferenceRouter {
                                 error = %err,
                                 replan = replans + 1,
                                 attempt_ms = attempt_took.as_millis() as u64,
+                                taught,
                                 "DIAG: inference transient failure — retrying with fresh pipeline"
                             );
                         }

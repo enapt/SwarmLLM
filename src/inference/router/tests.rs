@@ -467,7 +467,12 @@ fn a_peers_context_refusal_is_re_planned_and_the_callers_own_mistake_is_not() {
     // A fast, explicit refusal whose peer is barred earns the further re-plan a
     // second short-context holder would need.
     let quick = std::time::Duration::from_millis(300);
-    assert!(super::a_further_replan_is_earned(&peer_limit, true, quick));
+    assert!(super::a_further_replan_is_earned(
+        &peer_limit,
+        true,
+        quick,
+        false
+    ));
 
     let callers_own = SwarmError::Validation(
         "This conversation is too long for m: 40000 tokens of prompt against a limit of \
@@ -478,7 +483,8 @@ fn a_peers_context_refusal_is_re_planned_and_the_callers_own_mistake_is_not() {
     assert!(!super::a_further_replan_is_earned(
         &callers_own,
         true,
-        quick
+        quick,
+        false
     ));
 
     // To the caller it is still a 400 about length.
@@ -1309,12 +1315,16 @@ fn only_a_prompt_peer_refusal_earns_a_second_replan() {
     let quick = Duration::from_millis(1636);
 
     // The measured case: a remote segment, an explicit refusal, one round trip.
-    assert!(super::a_further_replan_is_earned(&refused, true, quick));
+    assert!(super::a_further_replan_is_earned(
+        &refused, true, quick, false
+    ));
 
     // The same wording from OUR OWN worker, with no remote segment in the
     // attempt. `remote_peer_could_not_serve`'s own doc requires this pairing —
     // without it a local memory refusal would re-plan into itself.
-    assert!(!super::a_further_replan_is_earned(&refused, false, quick));
+    assert!(!super::a_further_replan_is_earned(
+        &refused, false, quick, false
+    ));
 
     // A refusal is only cheap if it actually was. This is the term that stops
     // "one wasted timeout" becoming "N wasted timeouts" — the risk
@@ -1323,7 +1333,8 @@ fn only_a_prompt_peer_refusal_earns_a_second_replan() {
     assert!(!super::a_further_replan_is_earned(
         &refused,
         true,
-        Duration::from_secs(135)
+        Duration::from_secs(135),
+        false
     ));
 
     // A peer that went silent is retryable ONCE, by `should_retry_after`, but
@@ -1333,7 +1344,9 @@ fn only_a_prompt_peer_refusal_earns_a_second_replan() {
         "remote-generate timed out waiting for token (first=true)".into(),
     );
     assert!(super::should_retry_after(&silent, true, false, false));
-    assert!(!super::a_further_replan_is_earned(&silent, true, quick));
+    assert!(!super::a_further_replan_is_earned(
+        &silent, true, quick, false
+    ));
 }
 
 /// A chain of fast refusals, each a fact the next plan reads, is followed to
@@ -1358,7 +1371,7 @@ fn a_chain_of_fast_refusals_is_planned_through_to_the_cap() {
     // fourth attempt, which two re-plans never reached.
     for (replans, took) in fast.iter().enumerate() {
         assert!(
-            super::another_replan_is_due(replans as u32, &refused, true, *took),
+            super::another_replan_is_due(replans as u32, &refused, true, *took, false),
             "re-plan {} after a {took:?} refusal",
             replans + 1
         );
@@ -1367,13 +1380,16 @@ fn a_chain_of_fast_refusals_is_planned_through_to_the_cap() {
     // MAX_REPLANS round trips, never an unbounded walk.
     let quick = Duration::from_millis(600);
     for replans in 0..super::MAX_REPLANS {
-        assert!(super::another_replan_is_due(replans, &refused, true, quick));
+        assert!(super::another_replan_is_due(
+            replans, &refused, true, quick, false
+        ));
     }
     assert!(!super::another_replan_is_due(
         super::MAX_REPLANS,
         &refused,
         true,
-        quick
+        quick,
+        false
     ));
 
     // A slow failure gets the one unconditional re-plan and nothing after it,
@@ -1382,11 +1398,84 @@ fn a_chain_of_fast_refusals_is_planned_through_to_the_cap() {
         "remote-generate timed out waiting for token (first=true)".into(),
     );
     let deadline = Duration::from_secs(600);
-    assert!(super::another_replan_is_due(0, &silent, true, deadline));
-    assert!(!super::another_replan_is_due(1, &silent, true, deadline));
-    assert!(!super::another_replan_is_due(1, &refused, true, deadline));
+    assert!(super::another_replan_is_due(
+        0, &silent, true, deadline, false
+    ));
+    assert!(!super::another_replan_is_due(
+        1, &silent, true, deadline, false
+    ));
+    assert!(!super::another_replan_is_due(
+        1, &refused, true, deadline, false
+    ));
     // Our own worker's identical wording earns nothing past the first.
-    assert!(!super::another_replan_is_due(1, &refused, false, quick));
+    assert!(!super::another_replan_is_due(
+        1, &refused, false, quick, false
+    ));
+}
+
+/// A refusal that says how much would fit earns the plan that reads it, though
+/// the attempt around it was slow (#768): Qwen3.6 35B on 2026-12-26, a peer's
+/// "10 of the 11 layers" after 60 s spent at the computer asked to lead. The
+/// same answer twice is not new, silence still earns nothing, and the cap holds.
+#[test]
+fn a_slow_refusal_that_said_what_fits_is_planned_with_it() {
+    use crate::daemon::state::PeerPromptFit;
+    use crate::error::SwarmError;
+    use std::time::Duration;
+
+    let refused = SwarmError::ServiceUnavailable(
+        "computer 9594e1ffaa2d8156 has room to load 10 of the 11 layers of the model it was \
+         asked for, from layer 21"
+            .into(),
+    );
+    let slow = Duration::from_millis(59_867);
+    let (state, _dir) = make_test_shared_state(crate::config::Config::default());
+    let request = uuid::Uuid::new_v4();
+    let peer = crate::types::NodeId([9; 32]);
+    let said = |layers| PeerPromptFit {
+        from: 21,
+        layers,
+        counted: swarmllm_types::LayersCounted::Loading,
+    };
+    let mut before = state.peer_prompt_fits(request);
+    let mut taught_by = |layers: Option<u32>| {
+        if let Some(layers) = layers {
+            state.note_peer_prompt_refusal(request, &peer, said(layers));
+        }
+        let now = state.peer_prompt_fits(request);
+        let taught = now != before;
+        before = now;
+        taught
+    };
+
+    let first = taught_by(Some(10));
+    assert!(first && super::another_replan_is_due(1, &refused, true, slow, first));
+    let again = taught_by(Some(10));
+    assert!(!super::another_replan_is_due(
+        2, &refused, true, slow, again
+    ));
+    let tighter = taught_by(Some(7));
+    assert!(super::another_replan_is_due(
+        2, &refused, true, slow, tighter
+    ));
+    assert!(!super::another_replan_is_due(
+        super::MAX_REPLANS,
+        &refused,
+        true,
+        slow,
+        true
+    ));
+
+    let nothing_said = taught_by(None);
+    let silent = SwarmError::PeerUnresponsive("timed out waiting for token (first=true)".into());
+    assert!(!super::another_replan_is_due(
+        1,
+        &silent,
+        true,
+        slow,
+        nothing_said
+    ));
+    assert!(!super::another_replan_is_due(1, &silent, true, slow, true));
 }
 
 /// A request's peers are told it is over once, when it is over (#238): one

@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #768**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #769**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -3018,6 +3018,15 @@ Australia); gpt-oss-20b 2.9 / 2.3 (here -> Italy -> Thailand, on processors past
 v0.3.350 on 12-17: 49.8 / 57.0, 62.7 / 39.1, 10.4 / 4.8, gpt-oss 1.3, 35B 1.13-1.19, 70B 503, Gemma 5.8 / 2.2 — it ran
 at 45.1 / 51.1 while Australia held it whole; Australia gave its parts, and gpt-oss's, back for disk (#669). On v0.3.332
 (12-06): the 70B 3.9 / 1.9 on three computers (#484). Usable where ONE computer with room holds a model whole.
+
+**Read again 2026-12-26 from the live node, v0.3.360 and then main `f74b6596d` (warm / code / prose tok/s, first word; peers on v0.3.360, 40 min apart;
+`~/swarmllm-gate/n1226/tiers/`):** Qwen3-30B-A3B 1.9 / 6.0 / 3.2 (19 / 2.4 / **71.5 s**) -> 2.9 / 6.0 / 4.2 (67 / 9.7 / **2.4 s**); Gemma 4 26B
+1.9 / 3.8 / 4.1 -> 2.4 / 5.1 / 4.4; Qwen3.6 35B 0.95 / failed / failed -> 1.2 / failed / 1.9 (154 / — / 126 s). None is near 20. What each failure was: a
+cancelled part ending its computer's other part (fixed on main before this read), a trial that waived every load (#767), a refusal that said what fits and was
+not planned with (#768).
+
+**What holds the 26B down now:** Australia reads one row in ~40 ms and ~49 rows in ~254 (its experts run on the processor), so a word at a time costs 202 ms and a
+wide check 208 ms a word: no width wins, and a line fitted on wide checks alone calls the next row free. The lever is that card's room for experts (#461, #669).
 
 **Why the 35B wrote 1.1 (settled 2026-12-26 from that day's log):** links, not computing. Of a token's 891 ms, 169 went to
 Australia, 257 to Italy and 391 to a third continent for ONE layer, computed in 21; a computer 1 ms away held that layer
@@ -6233,7 +6242,9 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-26** (#761, #763, #766, #767)
+**Closed 2026-12-26** (#761, #763, #766, #767, #768)
+- #768 — A request ended on "10 of the 11 layers fit" with four plans left, because the attempt around that answer had taken a minute (a 35B's reply lost) — FIXED
+  2026-12-26: a new answer to how much fits earns the next plan. Evidence: `docs/invariants/scheduling.md` § "A re-plan is warranted by a changed fact, never…".
 - #767 — The third question to a model could go to computers with minutes of loading to do, past a chain already loaded (first word in 71.5 s for 2.4; a 35B's
   reply lost) — FIXED 2026-12-26: a trial waives 10 s of a computer's load, no more. Evidence: `docs/invariants/scheduling.md` § "A candidate that must first load…".
 - #766 — Every split reply asked the whole swarm about every part of its model as it began: 2 MB in three seconds, used by nothing — FIXED 2026-12-26: only a part

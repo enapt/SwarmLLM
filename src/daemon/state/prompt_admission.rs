@@ -207,6 +207,16 @@ impl SharedState {
             })
     }
 
+    /// Everything peers have said fits of this request. Read before and after
+    /// an attempt by the router: an attempt that changed it ended on a fact the
+    /// next plan reads (`router::another_replan_is_due`).
+    pub fn peer_prompt_fits(&self, request_id: uuid::Uuid) -> HashMap<NodeId, Vec<PeerPromptFit>> {
+        self.peer_prompt_refusals
+            .get(&request_id)
+            .map(|by_peer| by_peer.clone())
+            .unwrap_or_default()
+    }
+
     /// What `peer` said fits of this request, if it refused the prompt when
     /// asked — every verdict kept.
     pub fn peer_prompt_fits_for_request(

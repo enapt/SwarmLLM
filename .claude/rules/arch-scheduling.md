@@ -117,7 +117,7 @@ Under `SharedState::local_embedding_privacy`, **`PipelineExecutor::prompt_embedd
 
 ## A re-plan is warranted by a changed fact, never by a failed attempt
 
-`SwarmError::LocalMemoryUnavailable` is the one local failure `should_retry_after` re-plans (after `SharedState::note_local_memory_refusal`); **`router::another_replan_is_due`** answers "may this request be planned again".
+`SwarmError::LocalMemoryUnavailable` is the one local failure `should_retry_after` re-plans (after `note_local_memory_refusal`); **`router::another_replan_is_due`** grants later ones: a fast refusal or a new "what fits".
 
 → `docs/invariants/scheduling.md` § "A re-plan is warranted by a changed fact, never by a failed attempt"
 
