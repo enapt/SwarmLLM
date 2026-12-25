@@ -3058,6 +3058,7 @@ mod manager_tests {
             held_mb: 100_000,
             spare_mb: 30_000,
             limited_by: StorageLimitKind::ShareOfDisk,
+            kept: Default::default(),
         };
         local_storage_says(&f, full);
         assert!(

@@ -3201,6 +3201,106 @@ mod fetch_what_prune_keeps {
         assert!(held, "prune keeps the card's copy of the quiet model");
     }
 
+    /// The copy a card keeps of a quiet model for being a card goes for a run of
+    /// a model worth more, where a computer could run the quiet one alone — and
+    /// the room told to the other computers counts it. Controls: asked by a part
+    /// of no run, by a model worth nothing, with no other holder, and of a model
+    /// only a split can run, it stays.
+    #[test]
+    fn a_cards_copy_of_a_small_quiet_model_goes_for_a_run_people_want() {
+        use crate::model::auto_manage::coverage::keeps_a_cooled_copy;
+        use crate::model::auto_manage::prune::RoomAsk;
+        use crate::model::auto_manage::unused::Verdict;
+        let (state, manager) = manager_with(Config::default());
+        let local = state.identity.node_id().clone();
+        let others = [NodeId([10; 32]), NodeId([11; 32])];
+        let three = [local.clone(), others[0].clone(), others[1].clone()];
+        let name = (0..256)
+            .map(|i| format!("small-{i}-q4"))
+            .find(|name| {
+                !keeps_a_cooled_copy(&ModelId(name.clone()), &three, &local, &Default::default())
+            })
+            .expect("a model both processors are ranked above this one for");
+        // Before anything asks what it costs: the answer is kept a while.
+        let per_layer: u64 = 100;
+        state
+            .model_process_pool
+            .test_cost_curve
+            .insert(ModelId(name.clone()), (300, per_layer));
+        let mid = model_nobody_runs(&state, &manager, &name, 3);
+        close_peer_holding(&state, 10, &mid, 0);
+        close_peer_holding(&state, 11, &mid, 0);
+        swarm_says(&state, &[]);
+        assert_eq!(manager.unused_verdict(&mid, 0.0), Verdict::Cooled);
+        let holds_at_most = |mb: u64| {
+            let mut own = super::super::test_support::capability(Some(mb), 100_000);
+            own.gpu = Some(crate::types::GpuInfo {
+                name: "card".to_string(),
+                vram_total_mb: mb,
+                vram_available_mb: mb,
+                compute_capability: None,
+                memory_bandwidth_gbps: 0.0,
+            });
+            own.ram_model_budget_mb = None;
+            state.local_capability.store(Some(Arc::new(own)));
+        };
+        let manifest = state.model_registry.get_manifest(&mid).unwrap();
+        let layers = u64::from(manifest.num_layers);
+        holds_at_most(2 * (300 + per_layer * layers));
+        assert!(manager.one_computer_could_run(&manifest));
+        let part = ShardId {
+            model_id: mid.clone(),
+            index: 0,
+        };
+        let wanted = ModelId("wanted-q4".into());
+        let run = RoomAsk {
+            model: Some(&wanted),
+            floor: 2,
+            value: 1.0,
+            advertised: false,
+            placed: true,
+            carries: false,
+            outside_run: false,
+            run_short: Some(0),
+            fills_a_hole: false,
+        };
+        assert!(run.worth_more_than(manager.model_value(&mid)));
+        let kept = |holders: &[NodeId], ask: &RoomAsk<'_>| {
+            manager.copy_kept_because(&part, holders, 0.99, &[], Some(ask))
+        };
+        let goes = |holders: &[NodeId], ask: &RoomAsk<'_>| kept(holders, ask).is_none();
+        assert_eq!(kept(&three, &run), None, "for a run of a model people want");
+        assert!(goes(&three, &RoomAsk::advertised(2)), "and it is told");
+        assert!(
+            !goes(
+                &three,
+                &RoomAsk {
+                    placed: false,
+                    ..run
+                }
+            ),
+            "no run"
+        );
+        let worth_none = RoomAsk { value: 0.0, ..run };
+        assert!(!goes(&three, &worth_none), "worth none");
+        // What the advertised room counted, a carrier takes (#550): the check
+        // as the copy goes has to say what the choice said.
+        let carrier = RoomAsk {
+            carries: true,
+            ..worth_none
+        };
+        assert!(goes(&three, &carrier), "a carrier's ask");
+        for (ask, on_cards) in [(&run, false), (&carrier, false), (&worth_none, true)] {
+            let cards = manager.cards_keeping_a_cooled_copy(&mid, &three, Some(ask));
+            assert_eq!(cards != Default::default(), on_cards, "as it goes");
+        }
+        assert!(goes(&three[..2], &run), "one other keeps it for the week");
+        assert!(!goes(&three[..1], &run), "never the last copy");
+        holds_at_most((300 + per_layer * layers) / 2);
+        assert!(!manager.one_computer_could_run(&manifest));
+        assert!(!goes(&three, &run), "only a split could run it");
+    }
+
     /// The cards plan no run of a popular model this computer has held quiet
     /// through the window (#506, review 2026-11-30): prune cools such a copy
     /// on this computer's own record before it asks a card run's keep, while

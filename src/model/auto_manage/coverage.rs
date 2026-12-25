@@ -772,6 +772,20 @@ impl AutoShardManager {
         })
     }
 
+    /// Does some machine in scope state a ceiling that holds `manifest` whole?
+    /// Unknown is no, as in [`Self::only_a_split_runs`], which is not this
+    /// one's opposite: where neither can be told, both say no.
+    pub(super) fn one_computer_could_run(&self, manifest: &ModelManifest) -> bool {
+        let Some(curve) = self.carry_curve(&manifest.id) else {
+            return false;
+        };
+        manifest.num_layers > 0
+            && self.machines_in_scope().iter().any(|node| {
+                self.ceiling_layers(node, manifest, curve)
+                    .is_some_and(|layers| layers >= manifest.num_layers)
+            })
+    }
+
     /// Is carrying `manifest` wanted (#231, #572)? Somebody asked for it — or
     /// people run it outside the swarm (`SharedState::popular_outside_the_swarm`,
     /// the PUBLIC reading every computer shares, never one owner's asks:
@@ -1439,7 +1453,7 @@ pub(super) fn keeps_the_first_cooled_copy(
 /// What it costs: up to two more copies of a quiet part, where its cards are
 /// not among the hash's two, until a room ask takes them. A/B
 /// `SWARMLLM_COOLED_CARDS_FIRST=0`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(in crate::model::auto_manage) struct OnCards(HashSet<NodeId>);
 
 impl OnCards {
@@ -2262,6 +2276,9 @@ mod tests {
             0,
             "this node's 16 layers carry the model, asked for or not"
         );
+        let kept = manager.kept_from_any_room(0.5, &[]);
+        let both = 2 * PART / (1024 * 1024);
+        assert_eq!((kept.runs_mb, kept.owner_mb), (both, 0), "{kept:?}");
         state
             .models
             .model_request_counts
@@ -2605,6 +2622,7 @@ mod tests {
             held_mb: 25_000,
             spare_mb: 0,
             limited_by: StorageLimitKind::ShareOfDisk,
+            kept: Default::default(),
         };
         says_its_storage(&state, &big, full);
         assert_eq!(

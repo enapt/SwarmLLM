@@ -489,6 +489,7 @@ mod tests {
             held_mb: 8 * PART / MIB,
             spare_mb: 0,
             limited_by: StorageLimitKind::Setting,
+            kept: Default::default(),
         });
         state.local_capability.store(Some(Arc::new(own)));
         holds(&state, &quiet, &local, &[0, 1, 2, 3, 4, 5, 6, 7]);

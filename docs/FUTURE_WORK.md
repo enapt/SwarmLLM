@@ -517,7 +517,15 @@ everyone. On v0.3.358 it goes on (`part_moves`, 03:27Z: a gpt-oss part given bac
 Australia's `part_moves` a few a day, not fifty, and every run it holds without a hole. A run is begun only where the whole
 rest of it fits, the one nearest whole first; the count of copies takes no part of a run; a whole run used or finished
 within the day is given up for no other; an unfinished one gives way to the one being finished, or to a part too few
-computers hold; a computer that fetched nothing of its run is planned what it holds. **Left, by choice:** a full computer
+computers hold; a computer that fetched nothing of its run is planned what it holds.
+**Field read 12-25 (v0.3.360): not fixed there.** Australia traded one part of Gemma 4 12B for one of gpt-oss-20b and back
+every 3-6 minutes from 18:42Z or earlier: a run whole at one part was planned a part wider into its own room, and as half a run it was the
+other's for the taking. Built 12-26, with two more found beside it: a further copy took the room being made for a run
+(Belgium), and ~40 GB of that card's disk is small models no computer ran for two days, kept (read in the code, not there)
+because a card ranks first (#638), so its runs of the models between are planned one to seven layers wide. A run is now judged as it was taken; its room is its own; a quiet small
+model on a card goes for a run worth more. **Read after the next release** (`examples/fleet_report.py`): its `part_moves`, the layers it holds of the 27B, gpt-oss-20b
+and Gemma 4 12B, and `keeps` (new: why it gives back no more; `owner` large means its owner chose those models).
+**Left, by choice:** a full computer
 whose runs are all used daily takes no new run (the freeze below), and a near chain's parts still go by the count at urgent
 pressure.
 
@@ -709,7 +717,8 @@ A holder keeps where EITHER order keeps it, so nothing the hash keeps is ever gi
 older releases without the feature bit this entry weighed (one is left): Raft's joint consensus, both configurations
 during a change. Cost: up to two more copies of a quiet part. A/B `SWARMLLM_COOLED_CARDS_FIRST=0`. Tests
 `a_cooled_part_keeps_its_cards_copies_beside_the_hashs_two`, `a_cooled_models_copy_on_a_card_stays_beside_the_hashs_two`
-(red without it). Evidence: `docs/invariants/memory.md` § the use rule (**Beside the hash's two**). **Residual**: (a)
+(red without it). Evidence: `docs/invariants/memory.md` § the use rule (**Beside the hash's two**). **12-26**: of a model some computer could run alone, a card's
+first copy now yields to a run worth more (#703). **Residual**: (a)
 the card cannot take a cooled model's run BACK until it is asked again (`wanted_on_cards` vetoed by AU's own
 give-back record while the other nodes keep planning it; only the lease lapse corrects them, below); (b) once every
 computer runs it, the hash arm may go (safe: both rules keep the cards' two). Field read: a quiet model's parts
@@ -3042,8 +3051,9 @@ into free room and the room of models worth less, and keeps it while people run 
 **Residual**:
 - *Read it on the fleet* after the big Australian card's first day on a release carrying it: its advertised holdings
   (`/api/admin/peers`: limit 144,816 MB, held 144,782 on 12-22) and its parts of Gemma 4 26B (6 of 30) and gpt-oss-20b (3
-  of 21). No change means no copy there was takeable — its owner may have chosen those models — and its log cannot reach
-  us: the reason would have to travel in a report the owner sends.
+  of 21). Read 12-25 on v0.3.360: it holds 29 of 30 parts of the Gemma 4 26B now, 1 of 21 of gpt-oss-20b, and its disk is
+  as full. Why it gives back no more travels from the next release on (`StorageRoom::kept`, printed by
+  `examples/fleet_report.py`): `owner` large means its owner chose those models, `quiet` that a keep rule still holds them.
 - *Speed once it runs* (ESTIMATE): 14-16 tok/s on code, 8-9 on prose over two cards by the 35B's measured split
   (13.8-16.2 / 7.8-9.0 at 126 ms). Availability, not yet the 20-30 bar; gpt-oss needs a second day and has no pinned drafter.
 - *Not built*: a second advertised figure (it reads what this owner runs, #389 (a)), giving a lower build of a model back
@@ -4035,7 +4045,10 @@ one that reads least and grows a small flowing tree. Mistral 7B at 130 ms: 26.6 
 
 **Prior art:** Sequoia (2402.12374) sizes a tree by the hardware that verifies it; none found by what drafts it.
 
-**Left:** (1) a real link; (2) a slower processor, where a chain may still win (a recurrent run's `the_loop_takes_this_reply` measures both; a dense one does not);
+**On the real link (2026-12-26, asker without its card, the rest on Australia's):** story 15.9 and 16.3 s against 29.3 and 30.3 with the guessing off, code
+13.0 and 13.4 against 26.2 and 27.0.
+
+**Left:** (2) a slower processor, where a chain may still win (a recurrent run's `the_loop_takes_this_reply` measures both; a dense one does not);
 (3) an ARM Mac; (4) the asker's own layers and the helper take turns on one processor: the far end could draft instead (its card, its room).
 
 **Not worth building (2026-12-25, `~/swarmllm-gate/n1225/jit/flow_far_cpu.py`, simulated from Llama 3.2 1B's real chances on Mistral 7B):** the same small
@@ -4100,9 +4113,10 @@ noise untouched.
 Off: `SWARMLLM_SPELLED_DRAFTER=0`.
 
 **Measured on the real link** (2026-12-24, a third here, the rest on Australia's card, 148 ms, Australia still on v0.3.359): Mistral 7B prose 6.4 → 23 tok/s, code
-7.1-7.4 → 35-38; GLM-4 9B 6.1 → 12-14 and 8.0 → 39-41. → `docs/invariants/inference.md` § "A small model guesses for one of another vocabulary".
+7.1-7.4 → 35-38; GLM-4 9B 6.1 → 12-14 and 8.0 → 39-41. Again on 12-26 at temperature 0.7, Australia on v0.3.360: Mistral 7B prose 6.3 → 20-24, code
+6.5-7.2 → 27-34 (new / off / off / new). → `docs/invariants/inference.md` § "A small model guesses for one of another vocabulary".
 
-**Left:** (1) prose where the helper is right least (GLM-4: half of Mistral's gain); (2) an asker without a card (#756) on a real link.
+**Left:** (1) prose where the helper is right least (GLM-4: half of Mistral's gain).
 
 **Dropped after measuring (2026-12-25, `~/swarmllm-gate/n1225/jit/flow_sim.py`, a flow simulated from the helper's real chances at 134 ms):** a faster
 helper gains nothing below ~9 ms a level (27.8 tok/s at 9 ms, 26.6 at 2), nor do more rows kept ahead (27.8 at 128,

@@ -27,6 +27,9 @@ pub struct PartsKeptReport {
     /// part of a model people ask for more (`prune::spare_for_any_room`) —
     /// the `spare_mb` its capability tells other computers (#400).
     pub spare_bytes: u64,
+    /// What it would not give back for that, by the kind of rule keeping it
+    /// (`StorageRoom::kept`).
+    pub kept: swarmllm_types::StorageKept,
     /// Bytes this computer would free for a run of a model people run outside
     /// the swarm (`prune::room_for_an_outside_run`, #669). Never told to
     /// another computer: it reads this owner's own use (#389 (a)).

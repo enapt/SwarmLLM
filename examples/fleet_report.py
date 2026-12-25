@@ -111,8 +111,12 @@ def peer_lines(peer, now, every):
         full = " FULL" if peer.get("storage_full") else ""
         lines.append(
             f"  storage {storage['held_mb'] / 1024:.0f} of {storage['limit_mb'] / 1024:.0f} GB"
-            f" ({storage.get('limited_by')}){full}"
+            f" ({storage.get('limited_by')}){full}, would give back {storage.get('spare_mb', 0) / 1024:.1f}"
         )
+        # From v0.3.361: what it keeps of the rest, and why.
+        kept = storage.get("kept") or {}
+        if kept:
+            lines.append("    keeps " + ", ".join(f"{k[:-3]} {v / 1024:.0f} GB" for k, v in kept.items() if v))
     lines += [f"  loaded: {loaded(e)}" for e in peer.get("resident") or []]
     ends = [e for e in peer.get("worker_ends") or [] if e["how"] != "stopped"]
     lines += [

@@ -181,21 +181,24 @@ pub fn storage_room(
 ) -> swarmllm_types::StorageRoom {
     const MB: u64 = 1024 * 1024;
     let budget = reading.budget_into(FetchInto::RoomKept);
-    let spare_bytes = if state.cfg().auto_manage.prune_enabled {
+    let (spare_bytes, kept) = if state.cfg().auto_manage.prune_enabled {
         state
             .models
             .parts_kept_by
             .load()
             .as_ref()
-            .map_or(0, |report| report.spare_bytes_now())
+            .map_or_else(Default::default, |report| {
+                (report.spare_bytes_now(), report.kept)
+            })
     } else {
-        0
+        Default::default()
     };
     swarmllm_types::StorageRoom {
         limit_mb: budget.bytes / MB,
         held_mb: reading.held_bytes.div_ceil(MB),
         spare_mb: reading.room_giving_back_makes(spare_bytes, FetchInto::RoomKept) / MB,
         limited_by: budget.limited_by.kind(),
+        kept,
     }
 }
 

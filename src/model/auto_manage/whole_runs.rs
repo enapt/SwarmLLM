@@ -88,6 +88,16 @@ impl RunHere {
 #[derive(Default)]
 pub(super) struct RunsHere {
     planned: DashMap<ModelId, (Instant, Vec<u32>)>,
+    /// The run of a model last offered for fetching, its whole rest having
+    /// room, and when: what this computer set out to hold.
+    taken: DashMap<ModelId, (Instant, Vec<u32>)>,
+    /// The run of a model last held whole here, and when it was taken or a plan
+    /// last named it ([`AutoShardManager::whole_run_here`]).
+    whole: DashMap<ModelId, (Instant, Vec<u32>)>,
+    /// The run of a model last taken AND since whole, and when it was taken: no
+    /// plan in it, so the room advertised may read it
+    /// ([`AutoShardManager::in_a_whole_run_taken_lately`]).
+    finished: DashMap<ModelId, (Instant, Vec<u32>)>,
     /// The one run prune makes room for: chosen where the whole rest of it
     /// fits, and preferred to every unfinished run until it is whole or no
     /// longer fits. Judged afresh at each part instead, a run whose room was a
@@ -102,6 +112,11 @@ pub(super) struct RunsHere {
 pub(super) fn whole_runs_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SWARMLLM_WHOLE_RUNS").map_or(true, |v| v != "0"))
+}
+
+/// How long a run held whole stands once taken or named by a plan.
+fn a_day() -> Duration {
+    Duration::from_secs(super::unused::PRESSED_QUIET_WINDOW_SECS.unsigned_abs())
 }
 
 impl RunsHere {
@@ -156,6 +171,50 @@ impl AutoShardManager {
             || self
                 .run_parts_here(&shard_id.model_id)
                 .is_some_and(|parts| parts.contains(&shard_id.index))
+            || self.in_a_whole_run_here(shard_id)
+    }
+
+    /// Is `shard_id` in a run held whole here ([`Self::whole_run_here`])?
+    fn in_a_whole_run_here(&self, shard_id: &ShardId) -> bool {
+        self.whole_run_here(&shard_id.model_id)
+            .is_some_and(|parts| parts.contains(&shard_id.index))
+    }
+
+    /// The parts of the run of `model` this computer holds whole: the one
+    /// planned now, else the one it last took or held whole, where the plan has
+    /// since made a wider one of it, or for a day where it moved.
+    ///
+    /// A plan is made anew every minute, into the room this computer says it
+    /// has, and that room counts the copies it could give back. So a run that
+    /// had just become whole was planned one part wider, into the room of its
+    /// own parts; half a run by that plan, it gave its place to the run of
+    /// another model, which became whole, was planned wider, and gave it back
+    /// (field read 2026-12-25: Australia's full disk fetched a part of Gemma 4
+    /// 12B and one of gpt-oss-20b in turn, every three to six minutes, 15 of its
+    /// 16 last moves). A gang scheduler judges a job by the size it was admitted
+    /// at (Volcano's and Kueue's `minMember`), never by one it was given later.
+    fn whole_run_here(&self, model: &ModelId) -> Option<Vec<u32>> {
+        let runs = &self.runs_here;
+        let taken = self.note_a_finished_run(model);
+        let planned = self.run_parts_here(model);
+        if let Some(parts) = planned.as_ref().filter(|parts| self.is_whole(model, parts)) {
+            runs.whole
+                .insert(model.clone(), (Instant::now(), parts.clone()));
+            return planned;
+        }
+        let stands = |(at, parts): &(Instant, Vec<u32>)| {
+            self.is_whole(model, parts)
+                && (at.elapsed() < a_day()
+                    || planned
+                        .as_ref()
+                        .is_some_and(|wider| parts.iter().all(|part| wider.contains(part))))
+        };
+        if let Some(run) = taken.filter(stands) {
+            runs.whole.insert(model.clone(), run.clone());
+            return Some(run.1);
+        }
+        let held = runs.whole.get(model).map(|run| run.clone());
+        held.filter(stands).map(|(_, parts)| parts)
     }
 
     /// What this computer lacks of its run of `model`; `None` without one.
@@ -167,9 +226,12 @@ impl AutoShardManager {
     /// model whose plan became a chain (`coverage::near_chain`) is placed by
     /// that, whatever run it had here before.
     fn run_planned_here(&self, model: &ModelId) -> Option<RunHere> {
+        self.lacking_of(model, &self.planned_parts_here(model)?)
+    }
+
+    fn planned_parts_here(&self, model: &ModelId) -> Option<Vec<u32>> {
         let manifest = self.shared_state.model_registry.get_manifest(model)?;
-        let parts: Vec<u32> = self.this_nodes_card_run(&manifest)?.into_iter().collect();
-        self.lacking_of(model, &parts)
+        Some(self.this_nodes_card_run(&manifest)?.into_iter().collect())
     }
 
     /// Its card's window alone, where the run planned now carries a tail past
@@ -182,13 +244,20 @@ impl AutoShardManager {
     }
 
     /// The run a copy held here is judged in: its card's window where that is
-    /// whole, else all of its model's run. A tail the processor lacks yet, or
+    /// whole, else the run held whole ([`Self::whole_run_here`]), else all of
+    /// its model's run. A tail the processor lacks yet, or
     /// this disk will not take, makes no whole window half a run: planned one
     /// anew, the window was any other run's for the taking.
-    fn run_of_the_copy(&self, shard_id: &ShardId) -> Option<RunHere> {
+    pub(super) fn run_of_the_copy(&self, shard_id: &ShardId) -> Option<RunHere> {
         self.window_planned_here(&shard_id.model_id)
             .filter(|(parts, window)| window.lacks == 0 && parts.contains(&shard_id.index))
             .map(|(_, window)| window)
+            .or_else(|| {
+                let parts = self
+                    .whole_run_here(&shard_id.model_id)
+                    .filter(|parts| parts.contains(&shard_id.index))?;
+                self.lacking_of(&shard_id.model_id, &parts)
+            })
             .or_else(|| self.run_here(&shard_id.model_id))
     }
 
@@ -259,6 +328,44 @@ impl AutoShardManager {
             && self.in_use_here(&shard_id.model_id)
     }
 
+    /// Is `shard_id` in a run of layers this computer fetched the last part of
+    /// within the day, and holds whole? What of [`Self::in_a_whole_run_in_use`]
+    /// the room it ADVERTISES may read: the fetch was told to every computer
+    /// (`NodeCapability::part_moves`), while a use of the run by its owner is
+    /// not (#389 (a)) — nor is the plan of this minute, which follows what the
+    /// owner asks for, so the run is read as it was taken and never as planned
+    /// (review 2026-12-26). Counted as room, a run that will not be given up had
+    /// every plan made one part wider than this computer has room for.
+    pub(super) fn in_a_whole_run_taken_lately(&self, shard_id: &ShardId) -> bool {
+        if !whole_runs_on() {
+            return false;
+        }
+        let model = &shard_id.model_id;
+        self.note_a_finished_run(model);
+        let run = self.runs_here.finished.get(model).map(|run| run.clone());
+        run.is_some_and(|(at, parts)| {
+            at.elapsed() < a_day()
+                && parts.contains(&shard_id.index)
+                && self.is_whole(model, &parts)
+        })
+    }
+
+    /// The run of `model` last taken here became whole: remembered as that, for
+    /// a wider one may be taken next. Returns it.
+    fn note_a_finished_run(&self, model: &ModelId) -> Option<(Instant, Vec<u32>)> {
+        let taken = self.runs_here.taken.get(model).map(|run| run.clone())?;
+        if !self.is_whole(model, &taken.1) {
+            return None;
+        }
+        self.runs_here.finished.insert(model.clone(), taken.clone());
+        Some(taken)
+    }
+
+    fn is_whole(&self, model: &ModelId, parts: &[u32]) -> bool {
+        self.lacking_of(model, parts)
+            .is_some_and(|run| run.lacks == 0 && run.bytes > 0)
+    }
+
     /// Why a copy in this computer's run ([`Self::in_a_run_here`]) stays when
     /// `room` asks for its place; `None` where this rule lets it go.
     pub(super) fn run_kept_from(
@@ -292,7 +399,9 @@ impl AutoShardManager {
     /// pass and only once no run before it is still being finished, in what
     /// prune would give back for it too. The run nearest whole comes first; runs
     /// as far from whole keep the order offered. A part no
-    /// computer holds is always offered, and parts outside a run are untouched.
+    /// computer holds is always offered. The room of a run being finished is its
+    /// own: a part too few hold and a further copy are offered only where they
+    /// fit beside it ([`Self::leaves_the_runs_their_room`]).
     pub(super) fn runs_worth_fetching(
         &self,
         candidates: Vec<ShardCandidate>,
@@ -328,6 +437,8 @@ impl AutoShardManager {
         let mut one_unfinished = false;
         let mut order: HashMap<ModelId, Option<usize>> = HashMap::new();
         for (model, why, run) in &runs {
+            // Before a wider run takes the place of the last one taken.
+            self.whole_run_here(model);
             let waits = self.a_part_waits(model, &candidates);
             let taken = if waits {
                 if making_room_for.as_ref() == Some(model) {
@@ -356,6 +467,11 @@ impl AutoShardManager {
                 }
             };
             one_unfinished |= (taken || waits) && run.lacks > 0;
+            if let Some(parts) = taken.then(|| self.planned_parts_here(model)).flatten() {
+                self.runs_here
+                    .taken
+                    .insert(model.clone(), (Instant::now(), parts));
+            }
             let place = order.len();
             order.insert(model.clone(), taken.then_some(place));
         }
@@ -365,8 +481,11 @@ impl AutoShardManager {
         let mut offered: Vec<ShardCandidate> = candidates
             .into_iter()
             .filter(|c| {
-                !c.asks_room.is_some_and(RoomFor::is_placed)
-                    || order.get(&c.model_id).is_none_or(Option::is_some)
+                if c.asks_room.is_some_and(RoomFor::is_placed) {
+                    order.get(&c.model_id).is_none_or(Option::is_some)
+                } else {
+                    !one_unfinished || self.leaves_the_runs_their_room(c, free)
+                }
             })
             .collect();
         offered.sort_by_key(|c| {
@@ -377,6 +496,25 @@ impl AutoShardManager {
             (std::cmp::Reverse(c.asks_room), place.unwrap_or(usize::MAX))
         });
         offered
+    }
+
+    /// May `part`, of no run here, be fetched while a run is being finished:
+    /// does it fit in `free`, the room left beside the runs taken? Not asked of
+    /// a part nobody holds, one this computer needs to use the swarm, or a model
+    /// its owner chose. A further copy took the room prune was making for a run
+    /// and was given back for it 67 s later, and two more took what was freed
+    /// next (field read 2026-12-25, a full computer in Belgium).
+    ///
+    /// Prior art: kube-scheduler reserves the room a preemption makes for the
+    /// pod it was made for (`nominatedNodeName`), for all but pods of a higher
+    /// priority; batch schedulers let a later job run early only where it does
+    /// not delay the first one's reservation (EASY backfill, Lifka 1995).
+    fn leaves_the_runs_their_room(&self, part: &ShardCandidate, free: u64) -> bool {
+        part.shard_size_bytes <= free
+            || part.asks_room == Some(RoomFor::Hole)
+            || part.to_use_the_swarm
+            || self.shared_state.owner_chose(&part.model_id)
+            || self.shared_state.parts_short_of_using_the_swarm() > 0
     }
 
     /// `model`'s run has no room here even with what prune would give back. Its
@@ -477,6 +615,7 @@ impl AutoShardManager {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     use super::super::manager::{AutoShardManager, RoomFor, ShardCandidate};
     use super::super::prune::{RoomAsk, PLACED_FOR_A_PLACED_ASK};
@@ -687,6 +826,15 @@ mod tests {
             self.manager.forget_card_ranges();
             self.manager.evaluate_and_prune().await;
             taken.len()
+        }
+
+        /// This computer tells the others its storage, as each health round
+        /// does: what prune last said it would give back is room a plan counts.
+        fn tells_its_room(&self) {
+            let mut own = (**self.state.local_capability.load().as_ref().unwrap()).clone();
+            let reading = super::super::StorageReading::now(&self.state);
+            own.storage = Some(super::super::storage_room(&self.state, &reading));
+            self.state.local_capability.store(Some(Arc::new(own)));
         }
 
         /// Let five minutes pass, as between two rounds that both give back:
@@ -1075,5 +1223,120 @@ mod tests {
         assert_eq!(held.0[0], run, "the run in use stayed whole: {held:?}");
         assert_eq!(f.whole_runs(), 2, "{held:?}");
         assert_eq!(came_late, 0, "and nothing moves any more: {held:?}");
+    }
+
+    /// The Australian card's night (2026-12-25): a full disk with room for one
+    /// part beside what it keeps, and two models planned here. The first part
+    /// that came was a whole run, planned one wider into its own room, so it was
+    /// given back for the other model's, and that one for the first again, for
+    /// hours.
+    #[tokio::test]
+    async fn two_runs_do_not_trade_the_one_room_there_is() {
+        let f = full(1, &["a", "b"]);
+        let mut came = Vec::new();
+        for _ in 0..30 {
+            f.tells_its_room();
+            came.push(f.a_round().await);
+            f.five_minutes_pass().await;
+        }
+        let held: Vec<_> = f.models.iter().map(|m| f.held(m)).collect();
+        assert_eq!(held.iter().map(Vec::len).sum::<usize>(), 1, "{held:?}");
+        assert_eq!(came.iter().sum::<usize>(), 1, "one part came: {came:?}");
+    }
+
+    /// A run held whole stays one when its plan widens or moves, and only for a
+    /// day where it moved; with a part gone it is whole no more. Control: the
+    /// wider run was never whole here.
+    #[tokio::test]
+    async fn a_whole_run_stays_whole_when_its_plan_changes() {
+        let f = full(9, &["mine"]);
+        let mine = &f.models[0];
+        let run = f.run(mine);
+        assert_eq!(f.manager.whole_run_here(mine), None, "nothing held");
+        let plan = |parts: &[u32]| {
+            f.manager.forget_card_ranges();
+            f.manager
+                .pass_over_for_card_range(mine, f.state.identity.node_id());
+            f.manager
+                .runs_here
+                .planned
+                .insert(mine.clone(), (Instant::now(), parts.to_vec()));
+        };
+        f.takes(mine, &run[..2]);
+        plan(&run[..2]);
+        assert_eq!(f.manager.whole_run_here(mine), Some(run[..2].to_vec()));
+        plan(&run);
+        assert_eq!(f.manager.run_here(mine).map(RunHere::short), Some(333));
+        assert_eq!(f.manager.whole_run_here(mine), Some(run[..2].to_vec()));
+
+        // The room advertised reads no plan (#389 (a)): this run was planned
+        // and held, never taken, and once taken and whole a wider one taken
+        // after it changes nothing.
+        let first = ShardId {
+            model_id: mine.clone(),
+            index: run[0],
+        };
+        let told = || f.manager.in_a_whole_run_taken_lately(&first);
+        assert!(!told(), "planned, not taken");
+        for parts in [&run[..2], &run[..]] {
+            let taken = (Instant::now(), parts.to_vec());
+            f.manager.runs_here.taken.insert(mine.clone(), taken);
+            assert!(told(), "taken: {parts:?}");
+        }
+        f.manager.runs_here.taken.clear();
+
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(2 * DAY as u64));
+        if let Some(long_ago) = long_ago {
+            f.manager.runs_here.whole.get_mut(mine).unwrap().0 = long_ago;
+            assert!(f.manager.whole_run_here(mine).is_some(), "wider: no end");
+            let elsewhere: Vec<u32> = (0..8).filter(|i| !run.contains(i)).take(3).collect();
+            plan(&elsewhere);
+            assert_eq!(f.manager.whole_run_here(mine), None, "moved: a day");
+        }
+        plan(&run);
+        f.state
+            .model_registry
+            .remove_shard_holder(&f.part(mine, run[0]), f.state.identity.node_id());
+        assert_eq!(f.manager.whole_run_here(mine), None, "a part is gone");
+    }
+
+    /// While a run is being finished a further copy, and a part one computer
+    /// holds, are offered only into the room beside it; a part nobody holds
+    /// always is. Control: with no run to finish both are.
+    #[tokio::test]
+    async fn the_room_of_a_run_being_finished_is_its_own() {
+        let offered = |limit: u64, asked: bool| {
+            let f = full(limit, &["run", "other"]);
+            let (run, other) = (f.models[0].clone(), f.models[1].clone());
+            if !asked {
+                f.state.region_demand.clear();
+                f.state.models.model_trust.clear();
+            }
+            f.manager.forget_card_ranges();
+            let local = f.state.identity.node_id().clone();
+            let report = f.manager.remaining_budget(&local);
+            let mut parts: Vec<ShardCandidate> = (0..8).map(|i| candidate(&run, i)).collect();
+            for (index, asks_room) in [None, Some(RoomFor::Scarce), Some(RoomFor::Hole)]
+                .into_iter()
+                .enumerate()
+            {
+                parts.push(ShardCandidate {
+                    asks_room,
+                    ..candidate(&other, index as u32)
+                });
+            }
+            let mut of_other: Vec<u32> = f
+                .manager
+                .runs_worth_fetching(parts, &report)
+                .iter()
+                .filter(|c| c.model_id == other)
+                .map(|c| c.shard_index)
+                .collect();
+            of_other.sort_unstable();
+            of_other
+        };
+        assert_eq!(offered(3, true), [2], "the run takes all the room");
+        assert_eq!(offered(4, true), [0, 1, 2], "a part's room is beside it");
+        assert_eq!(offered(3, false), [0, 1, 2], "control: no run here");
     }
 }

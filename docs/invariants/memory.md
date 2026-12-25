@@ -1682,6 +1682,29 @@ next pass fetches the window. And a window held whole IS a whole run (`run_of_th
 it half a run, any other's for the taking. Prior art: Volcano's `minAvailable` — the members a gang needs are placed without
 those it may have. Test `a_tail_without_room_never_costs_the_card_its_window`.
 
+**A run held whole is judged as the run that was taken, not as the plan's latest (2026-12-26).** From 18:42Z on 12-25 (its
+list of moves goes no further back) Australia's full disk fetched a part of Gemma 4 12B and a part of gpt-oss-20b in turn,
+every three to six minutes, 15 of its 16 last moves, for as long as it was watched; no run was ever longer than a part. How:
+a card's run is planned as wide as its disk takes (`Card::disk_bytes`), and the room a computer says it has counts the copies
+it could give back, this run's own among them. So a run whole at one part was planned at two a minute later, into its own
+room; now half a run, with no room for the second part, it gave its place to the other model's one-part run, which became
+whole, was planned at two, and gave it back. Three rules, all in `whole_runs`:
+- `whole_run_here`: the run last TAKEN here (what was offered with its whole rest having room), or last seen whole, stays
+  the run its parts are judged by when a plan widens it; where the plan MOVED it, for a day. `run_of_the_copy`,
+  `in_a_run_here` and prune's order read it.
+- `in_a_whole_run_taken_lately`: a run taken here within the day and since whole (`RunsHere::finished`) is not in the room
+  ADVERTISED. Only that: its fetch was published (`NodeCapability::part_moves`), so it tells no one what this owner runs, which
+  `in_use_here` would (the paragraph on the advertised room above stands for a run kept for its use alone), and so would the
+  plan of the minute, which follows this owner's asks (review 2026-12-26): it reads no plan.
+- `leaves_the_runs_their_room`: while a run is being finished, a further copy and a part too few hold are offered only into
+  the room beside it. Belgium's computer took a further copy of a gpt-oss part into the room being made for its 27B run and
+  gave it back 67 s later; two more copies took what the next give-back freed.
+
+Prior art: Volcano's and Kueue's `minMember` is fixed when a gang is admitted; kube-scheduler's `nominatedNodeName` reserves
+the room a preemption made for the pod it was made for; EASY backfill (Lifka 1995) starts a later job early only where it
+does not delay the first one's reservation. Tests `two_runs_do_not_trade_the_one_room_there_is` (the replay),
+`a_whole_run_stays_whole_when_its_plan_changes`, `the_room_of_a_run_being_finished_is_its_own`.
+
 **The cost, chosen**: a full computer whose runs are all used daily takes no new one. That is the trap of every gang
 scheduler, a big newcomer that never gets in; here a run nobody used for a day is anybody's, a hole still takes a part,
 and the plan moves to another computer.
@@ -1997,6 +2020,19 @@ parts. it needs to be smart".
    `KEPT_AS_THE_FIRST_COOLED_COPY`, re-checked at execution against the live holders — pre-release
    review 2026-11-15: with both keepers full and a room asked on each, the two gave a model's last
    copies back in the same pass; HDFS deletes excess replicas down to its minimum, never the last).
+   **The cards' first copy yields to a run people want (2026-12-26)**: with three cards in the network, each was ranked
+   first of nearly every quiet model's holders, and the largest card's disk was full of small models (12-25, from what
+   each computer tells: ten, ~40 GB of 139, that no computer had run for two days; it said it could give back 0.4 GB, and
+   its runs of the 27B and Gemma 4 12B were planned one to seven layers wide). That the card order is what kept
+   them is read in the code, not on that computer: its `StorageRoom::kept` (below) will say. For a run of layers of a model worth more
+   (`worth_more_than`), and in the advertised room, the card order steps aside, as it does for an outside run (#669):
+   the copy the HASH ranks first still stays, as every release keeps it, and the quiet model
+   must be one some computer could run alone (`one_computer_could_run`; a header not here is "cannot tell", and keeps).
+   What #638 is for, a card's share of a model only a split runs, is untouched. Prior art: HDFS storage policies (cold blocks on
+   the plain tier, the replica count unchanged). `cards_keeping_a_cooled_copy` is the one answer, as a copy is chosen and
+   again as it goes; a carrier's ask (`RoomAsk::carries`) is answered as the advertised room was, or it would be promised a
+   copy the check at deletion keeps (review 2026-12-26). A/B `SWARMLLM_COOLED_CARDS_YIELD=0`. Test
+   `a_cards_copy_of_a_small_quiet_model_goes_for_a_run_people_want`.
    The SECOND goes only for the room a part somebody wants asks for (`RoomAsk`, not of its own
    model), and only where an origin could give it back (`SharedState::can_fetch_shard_from_origin`,
    else `KEPT_NO_ORIGIN`) — `prune::room_order` gives such copies back after what goes anyway and
@@ -2579,6 +2615,8 @@ returned before the room was even asked — a computer full of small whole model
 however few people ran them. Two halves now. (1) **The capability says the room**
 (`NodeCapability::storage`, `StorageRoom`: limit, held, `spare_mb`, what set the limit — built only
 by `auto_manage::storage_room`); `room_to_fetch_bytes` reads `room_mb()` = free under the limit +
+(from v0.3.361 `StorageRoom::kept` too: what it would NOT give back, by the kind of rule — the owner's choice, runs, quiet
+models' copies, too few holders; display only, `kept_from_any_room`)
 what prune would give back for a part asked for more (`prune::spare_for_any_room`, the prune pass's
 `PartsKeptReport::spare_bytes`), and the ring takes a machine only with `RING_ROOM_MB` free under its
 limit (`coverage::takes_ring_places` — a further copy asks no room of prune, so a full machine

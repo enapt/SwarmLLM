@@ -57,9 +57,9 @@ pub use node::{
     features, ContributionLevel, CpuInfo, ExpertBanks, GivesWay, GpuInfo, LatencyObservation,
     ModelServed, NodeCapability, NodeStats, OnProcessorBecause, PartMove, PartMoveKind,
     PartsNotListed, PeerExchangeResponse, PeerInfo, ResidentLayerRange, ResidentModelLayers,
-    RttMinimum, StorageLimitKind, StorageRoom, WorkerEnd, WorkerEndKind, MOST_PART_MOVES,
-    MOST_RTT_MINIMA_KEPT, MOST_RTT_MINIMA_SENT, MOST_RTT_MINIMUM_MS, MOST_WORKER_ENDS,
-    MOST_WORKER_END_MODEL_ID_BYTES, PROTOCOL_VERSION, RTT_MINIMUM_STEP_MS,
+    RttMinimum, StorageKept, StorageLimitKind, StorageRoom, WorkerEnd, WorkerEndKind,
+    MOST_PART_MOVES, MOST_RTT_MINIMA_KEPT, MOST_RTT_MINIMA_SENT, MOST_RTT_MINIMUM_MS,
+    MOST_WORKER_ENDS, MOST_WORKER_END_MODEL_ID_BYTES, PROTOCOL_VERSION, RTT_MINIMUM_STEP_MS,
 };
 pub use pool::{
     BlindedPoolInvitation, ContributionMode, PoolAcceptance, PoolCreditForward, PoolDeviceStats,

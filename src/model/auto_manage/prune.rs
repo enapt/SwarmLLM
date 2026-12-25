@@ -291,6 +291,11 @@ pub(super) const PLACED_FOR_A_PLACED_ASK: &str =
 /// offered for room — and, where it keeps most parts, what the over-budget
 /// notice names ([`over_budget_notice`]).
 const KEPT_PINNED: &str = "the user pinned the model";
+const KEPT_CARRIES_ITS_MODEL: &str = "this copy carries the model";
+/// Told in the advertised room, whose readers know the moves
+/// (`AutoShardManager::in_a_whole_run_taken_lately`).
+const KEPT_IN_A_RUN_TAKEN_TODAY: &str =
+    "this copy is in a run of layers held whole here, taken within the day";
 /// A copy a part of a model nobody ran lately keeps on the swarm
 /// (`unused::Verdict::Cooled`, `coverage::COOLED_COPIES`) — given back only
 /// for room a part asks for.
@@ -570,6 +575,13 @@ impl RoomAsk<'_> {
             && self.value > 0.0
             && value * ASKED_MORE_BY < self.value
     }
+}
+
+/// A/B `SWARMLLM_COOLED_CARDS_YIELD=0` (read once): a card keeps its copy of a
+/// quiet model whatever run asks for the room, as before.
+fn cooled_cards_yield() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_COOLED_CARDS_YIELD").map_or(true, |v| v != "0"))
 }
 
 /// The live holders a copy keeps for a room whose floor is `room_floor`:
@@ -1210,7 +1222,7 @@ impl AutoShardManager {
                         .is_some_and(|room| self.asked_less_than(&shard_id, room)),
                     run_short: self
                         .in_a_run_here(&shard_id)
-                        .then(|| self.run_here(&manifest.id))
+                        .then(|| self.run_of_the_copy(&shard_id))
                         .flatten()
                         .map(super::whole_runs::RunHere::short),
                     past_the_ceiling: None,
@@ -1482,8 +1494,9 @@ impl AutoShardManager {
                             &current_holder_ids,
                             &local_node_id,
                             &self.cards_keeping_a_cooled_copy(
+                                &candidate.model_id,
                                 &current_holder_ids,
-                                room_wanted.as_ref().is_some_and(|room| room.outside_run),
+                                room_wanted.as_ref().map(|room| room.ask()).as_ref(),
                             ),
                         )
                 }
@@ -1934,6 +1947,7 @@ impl AutoShardManager {
                     summary: kept.summary(),
                     uses: uses.summary(),
                     spare_bytes: self.spare_for_any_room(disk_pressure, &shard_pins_cached),
+                    kept: self.kept_from_any_room(disk_pressure, &shard_pins_cached),
                     room_for_an_outside_run: self
                         .room_for_an_outside_run(disk_pressure, &shard_pins_cached),
                     at: std::time::Instant::now(),
@@ -2305,9 +2319,50 @@ impl AutoShardManager {
         pressure: f64,
         shard_pins: &[crate::types::ShardPin],
     ) -> bool {
+        self.kept_from_any_room_because(shard_id, holders, pressure, shard_pins)
+            .is_none()
+    }
+
+    /// The rule that keeps this copy out of the room this computer advertises
+    /// ([`Self::spare_in_the_advertisement`]); `None` where it counts.
+    fn kept_from_any_room_because(
+        &self,
+        shard_id: &ShardId,
+        holders: &[NodeId],
+        pressure: f64,
+        shard_pins: &[crate::types::ShardPin],
+    ) -> Option<&'static str> {
         let ask = RoomAsk::advertised(self.floor_for_room(super::manager::RoomFor::Placed, 0));
         self.copy_kept_because(shard_id, holders, pressure, shard_pins, Some(&ask))
-            .is_none()
+    }
+
+    /// What of the parts held here the advertised room does not count, by the
+    /// kind of rule that keeps them (`StorageRoom::kept`) — for the readers of
+    /// another computer's report, which has no log of this one.
+    pub(super) fn kept_from_any_room(
+        &self,
+        pressure: f64,
+        shard_pins: &[crate::types::ShardPin],
+    ) -> swarmllm_types::StorageKept {
+        const MB: u64 = 1024 * 1024;
+        let mut kept = swarmllm_types::StorageKept::default();
+        for (rule, bytes) in self.held_bytes_by(|part, holders| {
+            self.kept_from_any_room_because(part, holders, pressure, shard_pins)
+        }) {
+            let mb = match rule {
+                KEPT_FOR_ITS_COUNT | KEPT_TO_USE_THE_SWARM => &mut kept.copies_mb,
+                KEPT_AS_A_COOLED_COPY | KEPT_AS_THE_FIRST_COOLED_COPY | KEPT_NO_ORIGIN => {
+                    &mut kept.quiet_mb
+                }
+                KEPT_CARRIES_ITS_MODEL | KEPT_IN_A_RUN_TAKEN_TODAY | KEPT_IN_AN_OUTSIDE_RUN => {
+                    &mut kept.runs_mb
+                }
+                // The first rules asked: the owner's settings, pins and privacy.
+                _ => &mut kept.owner_mb,
+            };
+            *mb += bytes / MB;
+        }
+        kept
     }
 
     /// What of the copies held here this computer would give back for a part
@@ -2354,6 +2409,16 @@ impl AutoShardManager {
     /// The bytes of the parts held here that `counts` says yes of, asked with
     /// each part's live holders. A part a download is writing is not counted.
     pub(super) fn held_bytes_where(&self, counts: impl Fn(&ShardId, &[NodeId]) -> bool) -> u64 {
+        self.held_bytes_by(|part, holders| counts(part, holders).then_some(()))
+            .into_iter()
+            .map(|((), bytes)| bytes)
+            .sum()
+    }
+
+    /// What `sort` says of each part held here, asked with its live holders,
+    /// and the part's bytes; one it says nothing of, or a download is still
+    /// writing, is left out.
+    fn held_bytes_by<K>(&self, sort: impl Fn(&ShardId, &[NodeId]) -> Option<K>) -> Vec<(K, u64)> {
         let local = self.shared_state.identity.node_id().clone();
         let allowed_set = crate::pool::scope::allowed_node_set(&self.shared_state);
         let registry = &self.shared_state.model_registry;
@@ -2368,17 +2433,12 @@ impl AutoShardManager {
             })
             .filter_map(|shard_id| {
                 let holders = self.live_holders_with_us(&shard_id, &allowed_set);
-                counts(&shard_id, &holders)
-                    .then(|| registry.get_manifest(&shard_id.model_id))
-                    .flatten()
-                    .and_then(|m| {
-                        m.shards
-                            .iter()
-                            .find(|s| s.index == shard_id.index)
-                            .map(|s| s.size_bytes)
-                    })
+                let kind = sort(&shard_id, &holders)?;
+                let manifest = registry.get_manifest(&shard_id.model_id)?;
+                let part = manifest.shards.iter().find(|s| s.index == shard_id.index)?;
+                Some((kind, part.size_bytes))
             })
-            .sum()
+            .collect()
     }
 
     /// The live holders, this node among them, a part must have MORE than for
@@ -3069,7 +3129,12 @@ impl AutoShardManager {
         // would say what this owner runs.
         if room.is_some_and(|r| r.advertised) {
             if self.copy_carries_model_whoever_asks(shard_id, local_node_id) {
-                return Some("this copy carries the model");
+                return Some(KEPT_CARRIES_ITS_MODEL);
+            }
+            // Given up for no placed part (`run_kept_from`), and said to every
+            // computer already: its moves are told.
+            if self.in_a_whole_run_taken_lately(shard_id) {
+                return Some(KEPT_IN_A_RUN_TAKEN_TODAY);
             }
             // A model that has cooled, judged on what other computers can
             // see: its copies go — those each part keeps for exactly such a
@@ -3087,7 +3152,7 @@ impl AutoShardManager {
         // Before the replica count, which says nothing about whether any
         // holder can actually run the model.
         if self.copy_carries_model(shard_id, local_node_id) {
-            return Some("this copy carries the model");
+            return Some(KEPT_CARRIES_ITS_MODEL);
         }
         // This computer's segment of the chain its machines plan alike for a
         // model none of them can run whole — named now, or within the day
@@ -3223,21 +3288,58 @@ impl AutoShardManager {
         kept_for_its_copies
     }
 
-    /// The holders whose cards keep a cooled model's copy ahead of the others
-    /// (#638), as room is asked for. For a run nobody asks for (`outside_run`,
-    /// #669) no card counts: the copy the hash ranks first stays, which every
-    /// release keeps. Asked as a copy is chosen AND again as it goes — ranked
-    /// by cards the second time, no such room was ever made.
-    fn cards_keeping_a_cooled_copy(
+    /// The holders whose cards keep a copy of `model`, which has cooled, ahead
+    /// of the others (#638), as `room` is asked for. No card counts, and only the copy the
+    /// hash ranks first stays, which every release keeps:
+    ///
+    /// - for a run nobody asks for ([`RoomAsk::outside_run`], #669);
+    /// - for a run of a model asked for more, where the quiet model needs no
+    ///   split ([`Self::a_run_outweighs_the_cards_copy`]).
+    ///
+    /// Asked as a copy is chosen AND again as it goes — ranked by cards the
+    /// second time, no such room was ever made.
+    pub(super) fn cards_keeping_a_cooled_copy(
         &self,
+        model: &ModelId,
         holders: &[NodeId],
-        outside_run: bool,
+        room: Option<&RoomAsk<'_>>,
     ) -> super::coverage::OnCards {
-        if outside_run {
+        if room.is_some_and(|room| {
+            room.outside_run || self.a_run_outweighs_the_cards_copy(model, room)
+        }) {
             super::coverage::OnCards::default()
         } else {
             self.on_cards(holders)
         }
+    }
+
+    /// Does the run of layers asking for `room` outweigh the copy of `model`,
+    /// quiet for a day, that a card keeps for being a card (#638)? Only of a
+    /// model some computer could run alone, and only for a model worth more; the
+    /// copy the hash ranks first stays all the same, so one always does.
+    ///
+    /// #638 kept a card's share of a 35B only a split can run. But a small model
+    /// runs whole on many computers, and with three cards in the network each
+    /// is ranked first of nearly every quiet model's holders: on 2026-12-25 the
+    /// largest card held ten models, about 40 GB, that no computer had run for
+    /// two days, on a full disk, said it could give back 0.4 GB, and was
+    /// planned one to three layers at a time of the models between, among
+    /// them the 27B it had answered at 20-30 tok/s. A card is what a large
+    /// model's run needs and a quiet small one does not. HDFS's storage
+    /// policies place blocks the same way: hot ones on the fast tier, cold ones
+    /// on the plain one. A carrier's ask takes what the advertised room counted
+    /// (#550), so it is answered the same, as the copy is chosen and as it goes.
+    /// A/B `SWARMLLM_COOLED_CARDS_YIELD=0`.
+    fn a_run_outweighs_the_cards_copy(&self, model: &ModelId, room: &RoomAsk<'_>) -> bool {
+        cooled_cards_yield()
+            && (room.advertised
+                || room.carries
+                || (room.placed && room.worth_more_than(self.model_value(model))))
+            && self
+                .shared_state
+                .model_registry
+                .get_manifest(model)
+                .is_some_and(|manifest| self.one_computer_could_run(&manifest))
     }
 
     /// [`Self::copy_kept_because`] for a copy of a model that has cooled
@@ -3266,7 +3368,8 @@ impl AutoShardManager {
             if room.outside_run && !room.worth_more_than(self.model_value(&shard_id.model_id)) {
                 return Some(KEPT_AS_A_COOLED_COPY);
             }
-            let on_cards = self.cards_keeping_a_cooled_copy(holders, room.outside_run);
+            let on_cards =
+                self.cards_keeping_a_cooled_copy(&shard_id.model_id, holders, Some(room));
             // The first of the two stays for the week whatever the room —
             // a model asked for more too (`ASKED_MORE_BY` thins a model,
             // never holes it): both keepers full at once gave the model's

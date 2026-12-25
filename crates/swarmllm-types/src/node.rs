@@ -1382,6 +1382,34 @@ pub struct StorageRoom {
     /// What set the limit, for display.
     #[serde(default)]
     pub limited_by: StorageLimitKind,
+    /// What it keeps of the rest, by the kind of rule that keeps it — display
+    /// only: a full computer said how little it would give back, and nothing on
+    /// any other computer could say why (2026-12-25).
+    #[serde(default, skip_serializing_if = "StorageKept::is_empty")]
+    pub kept: StorageKept,
+}
+
+/// What a computer would not give back for a part people ask for
+/// ([`StorageRoom::kept`]), in whole megabytes, judged as
+/// [`StorageRoom::spare_mb`] is: on what other computers can see.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct StorageKept {
+    /// Its owner's choice: a model kept, a part locked or pinned, prompt
+    /// privacy, or giving parts back turned off.
+    pub owner_mb: u64,
+    /// What a model needs to run at all, and a run of layers its card holds.
+    pub runs_mb: u64,
+    /// The copies the network keeps of a model nobody ran lately.
+    pub quiet_mb: u64,
+    /// Too few other computers hold the part.
+    pub copies_mb: u64,
+}
+
+impl StorageKept {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl StorageRoom {

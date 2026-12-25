@@ -563,6 +563,14 @@ fn capability_news(
         hold(&mut n.limit_mb, s.limit_mb, CAPABILITY_DISK_DEADBAND_MB);
         hold(&mut n.held_mb, s.held_mb, CAPABILITY_DISK_DEADBAND_MB);
         hold(&mut n.spare_mb, s.spare_mb, CAPABILITY_DISK_DEADBAND_MB);
+        for (n, s) in [
+            (&mut n.kept.owner_mb, s.kept.owner_mb),
+            (&mut n.kept.runs_mb, s.kept.runs_mb),
+            (&mut n.kept.quiet_mb, s.kept.quiet_mb),
+            (&mut n.kept.copies_mb, s.kept.copies_mb),
+        ] {
+            hold(n, s, CAPABILITY_DISK_DEADBAND_MB);
+        }
     }
     // The machine's room beside a card moves with every other program's
     // memory, as the RAM budget does.
@@ -3761,6 +3769,7 @@ pub(crate) mod tests {
             held_mb: 25_000,
             spare_mb: 2_000,
             limited_by: StorageLimitKind::ShareOfDisk,
+            kept: Default::default(),
         };
         let sent = with(Some(full));
         let moved = |storage: StorageRoom| capability_news(&sent, &with(Some(storage)));
@@ -3784,6 +3793,15 @@ pub(crate) mod tests {
             ..full
         })
         .is_empty());
+        let keeps = |owner_mb| StorageRoom {
+            kept: crate::types::StorageKept {
+                owner_mb,
+                ..Default::default()
+            },
+            ..full
+        };
+        assert!(moved(keeps(500)).is_empty(), "inside the deadband");
+        assert!(!moved(keeps(5_000)).is_empty());
         assert!(!moved(StorageRoom {
             limited_by: StorageLimitKind::FreeDisk,
             ..full

@@ -317,7 +317,7 @@ const KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(1800);
 #[derive(Default)]
 pub(crate) struct ReplyTables {
     replies: HashMap<uuid::Uuid, Held>,
-    /// By the last key of the prompt the reply answered ([`ReplyTables::kept_as`] where it had none). A prompt that carries that key goes on
+    /// By the key of the first block that holds words of the reply ([`ReplyTables::kept_as`]). A prompt that carries that key goes on
     /// from it, and the asking computer hashed it with a secret of its own (`PromptCacheHint::keys`): nobody else's prompt names it.
     between_turns: HashMap<[u8; 32], (Learned, std::time::Instant)>,
 }
@@ -348,12 +348,15 @@ impl ReplyTables {
         if let Some(keys) = prompt {
             self.replies.remove(&request_id);
             let learned = self.of_the_conversation(keys, started);
+            // A prompt that goes on from a reply given here names its conversation, and so does all it holds after that reply. A first
+            // prompt may be all opening, the same for every conversation of an agent, and names nobody's.
+            let prompt = keys.last().copied().filter(|_| learned.is_some());
             make_room(&mut self.replies, |h| h.used);
             self.replies.insert(
                 request_id,
                 Held {
                     table: ReplyFollowers::begin(j.index_pos + j.rows, next, learned),
-                    prompt: keys.last().copied(),
+                    prompt,
                     used: started,
                     us: 0,
                 },
@@ -397,8 +400,10 @@ impl ReplyTables {
     }
 
     /// The reply's conversation is kept under `keys`, a block of `block_tokens` each: its table waits under the first block that holds words
-    /// of the reply, which the next turn's prompt carries and no other conversation's does. The prompt's own last block may be all opening — the
-    /// instructions every conversation of an agent begins with — or not there at all, for a question shorter than a block.
+    /// of the reply, which the next turn's prompt carries and no other conversation's does. Where the reply filled no block, it waits where a
+    /// prompt that went on from an earlier reply left it ([`Held::prompt`]), and a first turn's goes with the reply: that prompt's last block may
+    /// be all opening — the instructions every conversation of an agent begins with — and the next one to begin with them was handed the words
+    /// of this one (review 2026-12-26).
     pub(crate) fn kept_as(
         &mut self,
         request_id: &uuid::Uuid,
@@ -604,7 +609,7 @@ mod tests {
     #[test]
     fn a_conversations_next_turn_starts_from_its_table() {
         let mut tables = ReplyTables::default();
-        let (first, second, stranger) = ([1u8; 32], [2u8; 32], [9u8; 32]);
+        let (opening, first, second, stranger) = ([7u8; 32], [1u8; 32], [2u8; 32], [9u8; 32]);
         let begin = |rows| Judged {
             index_pos: 0,
             rows,
@@ -616,7 +621,7 @@ mod tests {
         };
         let one = uuid::Uuid::new_v4();
         let empty = tables
-            .guessed_after(one, Some(&[first]), &begin(5), 8, &[])
+            .guessed_after(one, Some(&[opening]), &begin(5), 8, &[])
             .unwrap()
             .unwrap();
         assert!(empty.grown.tokens.is_empty());
@@ -629,6 +634,7 @@ mod tests {
             };
             tables.guessed_after(one, None, &step, 8, &[]).unwrap();
         }
+        tables.kept_as(&one, 5, &[opening, first]);
         tables.release(&one);
         let mut starts = |keys: &[[u8; 32]]| {
             let grown = tables
@@ -639,20 +645,28 @@ mod tests {
             grown.tokens
         };
         assert!(starts(&[stranger]).is_empty(), "another conversation");
+        assert!(starts(&[opening]).is_empty(), "one that opens the same");
         assert!(starts(&[]).is_empty(), "a prompt too short for a key");
-        assert_eq!(starts(&[first, second])[..3], [2, 3, 4], "the next turn");
-        assert!(starts(&[first, second]).is_empty(), "taken, not copied");
+        let next_turn = [opening, first, second];
+        assert_eq!(starts(&next_turn)[..3], [2, 3, 4], "the next turn");
+        assert!(starts(&next_turn).is_empty(), "taken, not copied");
+        // That turn's reply filled no block: its prompt went on from a reply, so the table waits for the turn after it all the same.
+        tables.replies.retain(|_, held| held.prompt.is_some());
+        let went_on: Vec<_> = tables.replies.keys().copied().collect();
+        assert_eq!(went_on.len(), 1);
+        tables.release(&went_on[0]);
+        assert_eq!(Vec::from_iter(tables.between_turns.keys()), [&second]);
     }
 
     /// A kept conversation's table waits under the first block holding words of the reply: a one-line question has no key of its own, and a longer
-    /// prompt's last whole block may be the opening of other conversations. Where nothing past the prompt was kept, the prompt's own stands.
+    /// prompt's last whole block may be the opening of other conversations. Where nothing past the prompt was kept, a first turn's goes with it.
     #[test]
     fn a_table_waits_under_the_first_block_its_reply_wrote_in() {
         let keys = [[1u8; 32], [2u8; 32], [3u8; 32]];
         for (rows, prompt, kept, waits_under) in [
-            (52, &keys[..0], &keys[..2], keys[0]),
-            (100, &keys[..1], &keys[..3], keys[1]),
-            (130, &keys[..2], &keys[..2], keys[1]),
+            (52, &keys[..0], &keys[..2], Some(keys[0])),
+            (100, &keys[..1], &keys[..3], Some(keys[1])),
+            (130, &keys[..2], &keys[..2], None),
         ] {
             let begin = Judged {
                 index_pos: 0,
@@ -672,7 +686,7 @@ mod tests {
             tables.release(&id);
             assert_eq!(
                 tables.between_turns.keys().copied().collect::<Vec<_>>(),
-                [waits_under],
+                Vec::from_iter(waits_under),
                 "{rows} rows"
             );
         }

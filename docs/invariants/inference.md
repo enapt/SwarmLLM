@@ -13750,7 +13750,8 @@ the next round's tree is grown from them best-first. A lookup a guess: 0.0 ms wh
   guess by that rating, so a table that guesses badly sends little.
 - **A conversation's, never another's.** The table of one person's words must not guess for another. Between turns it waits under a key of the kept prompt,
   hashed with the asking computer's own secret, and under the first kept block holding words of the REPLY (`kept_as`): an earlier block may be a system prompt
-  that several conversations open with. 16 tables, 30 minutes, 16,384 words and as many pairs each.
+  that several conversations open with, so a first turn whose reply filled no block keeps no table (until a review on 2026-12-26 it waited under the
+  prompt's last block, and the next conversation to open the same way was guessed from it). 16 tables, 30 minutes, 16,384 words and as many pairs each.
 - **Never for a tree sent in parts** (`draft_tree_from`): its rows come in several forwards and the table would lose its place.
 - **A conversation that opens with a short question keeps its reply.** A first prompt under two blocks (128 tokens) was not noted, so its reply was not kept
   either, the next turn read everything again and the table had no key to wait under. It is noted now (`SWARMLLM_KEEP_SHORT_START=0` for A/B).
@@ -13818,6 +13819,10 @@ helps next is fewer or cheaper rows there. As shipped, the asker holding BOTH he
 
 **Prior art**: Sequoia (arXiv 2402.12374) fits a tree's size to the hardware that VERIFIES it; llama.cpp and vLLM draft one chain on a processor. The size
 of a tree by what DRAFTS it was found nowhere.
+
+**On the real link (2026-12-26, `n1225/link756.sh`)**: Mistral 7B from this laptop without its card, 2 of its 9 parts here and the rest on
+Australia's card (v0.3.360, ~150 ms there and back), 160 greedy tokens, new / off / off / new: story 15.9 / 30.3 / 29.3 / 16.3 s (10.0-10.3 tok/s against
+5.3-5.5), code 13.0 / 27.0 / 26.2 / 13.4 s (12.2-12.7 against 6.0-6.2); the first word at 0.34-0.43 s in all four.
 
 **A recurrent model's helper too, one row at a time (#758, same day).** Qwen 3.5 and 3.6 guess with a helper only in a tree that flows (their layers take a
 refused guess back nowhere else), and the flow asked for a card at both ends, so an asker without one, or one whose card is full of the model's layers, had
