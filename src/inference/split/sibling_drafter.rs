@@ -293,9 +293,22 @@ pub(crate) struct Decoded {
     pub(crate) tokens: usize,
     /// A plain step's time, once timed.
     pub(crate) step_ms: Option<f64>,
+    /// The most tokens it may still write: its limit less `tokens`.
+    pub(crate) left: usize,
 }
 
 impl Decoded {
+    /// The most the sibling can still save this reply: [`SIBLING_SAVES`] off a
+    /// step for every token its limit leaves (#764, 2026-12-25). `None` before
+    /// a step or a token was timed.
+    fn sibling_can_still_save_ms(self) -> Option<f64> {
+        let step = self
+            .step_ms
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .or_else(|| (self.tokens > 0).then(|| self.ms / self.tokens as f64))?;
+        Some(self.left as f64 * SIBLING_SAVES * step)
+    }
+
     /// What the sibling would have saved so far: the time taken less its
     /// tokens at the sibling's pace — [`SIBLING_SAVES`] off a plain step —
     /// and nothing where the reply ran faster than that already, the
@@ -336,6 +349,13 @@ fn sibling_rent_at_the_pace() -> bool {
 /// llama.cpp's draft model reads every position its target reads
 /// (`common/speculative.cpp`), at once. An unknown cost starts at once, as
 /// before. A/B `SWARMLLM_SIBLING_START=at-once`.
+///
+/// **Never where the reply's own limit leaves too few tokens to repay it**
+/// (#764, 2026-12-25): a 128-token reply of Llama 3.2 3B on the processor had
+/// paid the rent near its end, read some 1,200 positions and stopped, at 13.2
+/// tok/s where the reply before wrote 18.2. Rent-or-buy with the days left
+/// known (Purohit, Svitkina and Kumar 2018): days that cannot cover the price
+/// never buy. A/B `SWARMLLM_SIBLING_HORIZON=0`.
 pub(crate) fn sibling_may_start(
     backlog: usize,
     ms_per_position: Option<f64>,
@@ -344,7 +364,20 @@ pub(crate) fn sibling_may_start(
     let Some(rate) = ms_per_position.filter(|r| r.is_finite() && *r > 0.0) else {
         return true;
     };
-    !sibling_rents_first() || decoded.sibling_would_have_saved_ms() >= backlog as f64 * rate
+    let price = backlog as f64 * rate;
+    !sibling_rents_first()
+        || (decoded.sibling_would_have_saved_ms() >= price
+            && (!sibling_minds_the_limit()
+                || decoded
+                    .sibling_can_still_save_ms()
+                    .is_none_or(|ms| ms >= price)))
+}
+
+/// Whether [`sibling_may_start`] asks what the reply's limit leaves;
+/// `SWARMLLM_SIBLING_HORIZON=0` reads however near its end, as before.
+fn sibling_minds_the_limit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_SIBLING_HORIZON").as_deref() != Ok("0"))
 }
 
 /// Whether [`sibling_may_start`] rents first; `SWARMLLM_SIBLING_START=at-once`
@@ -991,6 +1024,7 @@ mod tests {
             ms,
             tokens: 0,
             step_ms: None,
+            left: 32_768,
         };
         // The processor's 0.5B: 5,027 positions at 2.8 ms, ~14 s to read.
         let rate = Some(2.8);
@@ -1031,6 +1065,7 @@ mod tests {
             ms,
             tokens: (ms / 62.0) as usize,
             step_ms: Some(62.0),
+            left: 32_768,
         };
         let off_the_card = card_prompt.map(|t| t * SIBLING_PRIOR_READ_SHARE);
         assert!(
@@ -1106,6 +1141,7 @@ mod tests {
             ms: ms_a_token * tokens as f64,
             tokens,
             step_ms: Some(52.0),
+            left: 32_768,
         };
         assert!(
             sibling_may_start(backlog, rate, written(52.0, 140)),
@@ -1119,5 +1155,29 @@ mod tests {
             !sibling_may_start(backlog, rate, written(24.0, 5_000)),
             "faster than the sibling already: never"
         );
+    }
+
+    /// **A read the reply's limit leaves no time to repay is never bought**
+    /// (#764): the rent is paid 119 tokens in, 9 of 128 are left, and the read
+    /// costs 2.2 s to save 0.2. With 481 left, or no limit asked for, it is
+    /// bought there as before; before a step is timed the reply's own pace
+    /// says what the rest can save. Red with `SWARMLLM_SIBLING_HORIZON=0`.
+    #[test]
+    fn a_reply_near_its_limit_never_buys_the_siblings_read() {
+        let rate = Some(1.8);
+        let backlog = 1_200; // 2.2 s to read
+        let at = |limit: usize, step_ms: Option<f64>| Decoded {
+            ms: 119.0 * 55.0,
+            tokens: 119,
+            step_ms,
+            left: limit - 119,
+        };
+        for step in [Some(55.0), None] {
+            assert!(!sibling_may_start(backlog, rate, at(128, step)));
+            assert!(sibling_may_start(backlog, rate, at(600, step)));
+            assert!(sibling_may_start(backlog, rate, at(32_768, step)));
+        }
+        // A short prompt's read is still bought where it pays.
+        assert!(sibling_may_start(100, rate, at(140, Some(55.0))));
     }
 }

@@ -13337,6 +13337,16 @@ taken less the tokens written at the sibling's pace (two thirds of a step), noth
 step is timed, a third of the time. A/B `SWARMLLM_SIBLING_RENT=step`. Test
 `a_reply_its_copies_write_fast_earns_the_siblings_read_slowly`, red with it.
 
+**Nor is it bought where the reply's own limit leaves no time to repay it (2026-12-25, #764).** Rent-or-buy knows
+nothing of the end, but a reply's `max_tokens` is one: `Decoded::sibling_can_still_save_ms` is a third of a step for
+every token still allowed, and a read that costs more is never made. **What it replaced**: 128-token replies of Llama 3.2
+3B on the processor over a long text, which since #752 have a helper of another family: the same question wrote 18.2
+tok/s in one sitting and 13.2 in the next, where the rent was paid just before the limit (v0.3.359: 18.0). A reply asked
+for without a limit has 32,768 and is priced as before; one that ends by itself soon after the read still pays up to
+twice. **Prior art**: ski rental with the days left known (Purohit, Svitkina and Kumar, "Improving Online Algorithms via
+ML Predictions", 2018). A/B `SWARMLLM_SIBLING_HORIZON=0`. Test `a_reply_near_its_limit_never_buys_the_siblings_read`,
+red with it.
+
 **The sibling keeps its conversation across replies (2026-12-03, #541 (g)).** A chat re-sends its history each turn;
 the target reads only past its prefix cache, but the sibling's store started empty every reply and read the whole
 history again. `SiblingDrafter::start_a_reply(prompt)` keeps what its last conversation (`held`, the ids its store

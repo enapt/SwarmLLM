@@ -1578,15 +1578,6 @@ holder-set) counter of the first class only, with hysteresis — never a continu
 
 ### Network and transport
 
-#### #764 — A helper reads a long prompt late in a reply that is nearly over
-`P3` · perf-local · **OPEN** — 2026-12-25 · history: #541 (f), #752
-
-**Now:** `sibling_may_start` rents before it buys: the helper reads the prompt once the reply has run long enough to have paid for it, whatever is LEFT of the reply. Llama 3.2 3B
-on the processor over a 1,500-token text, at most 128 words: 15.3 tok/s in one sitting, 11.2 in the next, where the read came near the end. #752 gives a helper to every
-family, so more replies meet it.
-**Next:** the reply's own limit is a known horizon (`max_tokens` less what is written): buy only where the words left, at `SIBLING_SAVES` each, repay the read. **Accept:** the
-same six questions (`wholecpu.py`) at 128 words never slower than without a helper, and none slower at 600.
-
 #### #763 — A computer that finishes a reply on its PROCESSOR sends no guesses with its answers: learning them costs twice the step they save
 `P2` · perf-split, perf-cpu · **OPEN** — 2026-12-25 · history: #751, #756
 
@@ -6245,7 +6236,10 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-25** (#760)
+**Closed 2026-12-25** (#760, #764)
+- #764 — A helper read a long prompt just before the reply reached its limit and never paid it back (13.2 tok/s where the same question wrote 18.2, Llama 3.2 3B
+  on the processor, 128 tokens) — FIXED 2026-12-25: bought only where the tokens still allowed can repay it. Evidence: `docs/invariants/inference.md` § "The
+  sibling's first read…".
 - #760 — One check lost on the way to a far computer froze the reply for 30 s: the checks numbered after it waited there for it — FIXED 2026-12-25: it is
   sent again under its own number, at once and once, and every lost check of a flow is reported, not only the newest. Prior art: gRPC transparent retries
   (gRFC A6), QUIC RFC 9000 § 13.3. Evidence: `docs/invariants/scheduling.md` § "A forward the peer could not open…". A chain of several: #761.

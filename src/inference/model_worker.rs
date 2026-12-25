@@ -6803,12 +6803,14 @@ impl SiblingGuesses {
     /// `ctx_len`? Once it has read the reply's sequence, always; before, only
     /// once the reply has run long enough to pay for reading what its store
     /// lacks (`split::sibling_may_start`), priced by
-    /// `SplitModel::sibling_read_price`.
+    /// `SplitModel::sibling_read_price`, and `limit`, the most tokens the reply
+    /// may have, leaves enough to repay it (#764).
     fn may_start(
         &self,
         model: &SplitModel,
         ctx_len: usize,
         written: usize,
+        limit: usize,
         step_ms: Option<f64>,
     ) -> bool {
         if self.read_once || self.open.is_some() {
@@ -6822,6 +6824,7 @@ impl SiblingGuesses {
                 ms: self.decode_began.elapsed().as_secs_f64() * 1000.0,
                 tokens: written,
                 step_ms,
+                left: limit.saturating_sub(written),
             },
         )
     }
@@ -10766,6 +10769,7 @@ impl LocalSpec {
                         model,
                         self.ctx.len(),
                         self.ctx.len().saturating_sub(self.prompt_len),
+                        sampling.max_tokens as usize,
                         self.step_ms.median(),
                     )
             });
