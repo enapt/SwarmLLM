@@ -14,9 +14,10 @@ on:
     workflows: ["CI", "macOS", "Release", "Cache warm"]
     types: [completed]
     branches: [main]
-  # A repeat asked for with GITHUB_TOKEN may not announce its own end, so the clock asks too.
+  # A repeat asked for with GITHUB_TOKEN may not announce its own end, so the clock asks too. Not on the
+  # hour or the half: GitHub delays and drops timers then (its docs), and `*/30` never fired in its first hour.
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "13,43 * * * *"
   workflow_dispatch:
 
 concurrency:
