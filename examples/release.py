@@ -274,17 +274,17 @@ def api(path, *args, missing=None):
             time.sleep(5 * (attempt + 1))
 
 
-def runs_of(workflow, sha=None, n=5):
-    """Newest first, of `main` only: no pull request's, no branch's, and none of release.yml's rehearsals."""
+def runs_of(workflow, sha=None, n=5, rehearsals=False):
+    """Newest first, of `main` only: no pull request's, no branch's, and unless asked none of release.yml's rehearsals."""
     q = f"repos/{REPO}/actions/workflows/{workflow}/runs?" + (f"per_page=50&head_sha={sha}" if sha
                                                               else f"per_page={n}&branch=main")
     return [r for r in api(q, missing={"workflow_runs": []})["workflow_runs"]
             if r["event"] != "pull_request" and r["head_branch"] == "main"
-            and not (r.get("display_title") or "").startswith("Rehearsal")]
+            and (rehearsals or not (r.get("display_title") or "").startswith("Rehearsal"))]
 
 
-def newest_run(workflow, sha=None):
-    return next(iter(runs_of(workflow, sha)), None)
+def newest_run(workflow, sha=None, rehearsals=False):
+    return next(iter(runs_of(workflow, sha, rehearsals=rehearsals)), None)
 
 
 def judged(run):
@@ -771,7 +771,7 @@ def cmd_regate(a):
 def cmd_rerun_starved(a):
     """The newest run on main of each workflow, if it ended only for want of a machine or of a network."""
     for wf in ("ci.yml", "macos.yml", "release.yml", "cache-warm.yml"):
-        j = judged(newest_run(wf))
+        j = judged(newest_run(wf, rehearsals=True))
         line = f"{wf}: {j['verdict'] + ' — ' + j['detail'] if j else 'never ran'}"
         if j and j["verdict"] in ("starved", "network") and j["attempt"] < MAX_ATTEMPTS:
             asked = "would ask" if a.dry_run else "asked" if rerun(j["id"]) else "already asked"
@@ -936,6 +936,17 @@ class Rules(unittest.TestCase):
         self.assertEqual([s["action"] for s in plan(_facts(**out, ours=True))], [None, ("deploy",)])
         self.assertEqual(self.state("deployed", **out)["state"], FAILED)  # somebody else published it
         self.assertEqual(self.state("published", **{**out, "tag_sha": "b" * 40})["state"], FAILED)
+
+    def test_a_rehearsal_is_repeated_and_never_taken_for_the_release(self):
+        runs = [{"event": "workflow_dispatch", "head_branch": "main", "display_title": f"{kind} of {SHA}"}
+                for kind in ("Rehearsal", "Release")]
+        real = globals()["api"]
+        globals()["api"] = lambda q, missing=None: {"workflow_runs": runs}
+        try:
+            self.assertIs(newest_run("release.yml", SHA), runs[1])
+            self.assertIs(newest_run("release.yml", rehearsals=True), runs[0])
+        finally:
+            globals()["api"] = real
 
     def test_a_signature_counts_only_for_its_own_file_and_version(self):
         good = f"untrusted comment: x\nAAAA\ntrusted comment: swarmllm-release asset:a version:{V}\nBBBB\n"
