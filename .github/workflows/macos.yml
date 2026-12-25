@@ -1,0 +1,71 @@
+name: macOS
+
+# The Apple Silicon half of CI on `main`: one job, in a workflow of its own.
+#
+# GitHub has too few arm64 Mac machines (runner-images #15291; relief is expected in
+# early 2027). In the month to 2026-12-25, 108 of 395 CI runs lost a Mac job that never
+# got a machine, and 75 of the 82 red runs were red for nothing else. There were three
+# such jobs per push, which is also most of the five a free account may run at once.
+# Now there is one, it cannot turn the rest of CI red, and pushes that arrive while it
+# waits share the next run instead of queueing one each.
+#
+# It still guards every release: `examples/release.py` publishes nothing until this
+# workflow is green on the released code. The release BUILD for Apple Silicon is
+# release.yml's own cell, which also starts the program.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "crates/**"
+      - "vendor/**"
+      - "kernels/**"
+      - "frontend/**"
+      - "tests/**"
+      - "build.rs"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/config.toml"
+      - "rust-toolchain.toml"
+      - ".github/workflows/macos.yml"
+  workflow_dispatch:
+
+# Not cancelled by a newer push (a run that has its machine is worth finishing), and
+# only the newest waiting push is kept: exactly the coalescing a scarce machine needs.
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # See ci.yml: CI builds must not inherit `target-cpu=native`.
+  RUSTFLAGS: ""
+
+jobs:
+  macos:
+    name: Lint and test (Apple Silicon)
+    timeout-minutes: 60
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: "1.101.0" # = rust-toolchain.toml
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: macos-15-v3
+          # See ci.yml's clippy job: a cached cargo proxy can be older than rustup.
+          cache-bin: false
+      # Lint first: it is the short half, and both Mac-only failures it found this month
+      # (`neon.rs`) would have been known in six minutes.
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --lib --bins
+      # TCP/QUIC only, no named pipes: the integration tests that spawn processes have
+      # never been run on macOS (ci.yml's Test job says so).
+      - run: cargo test --locked --test yamux_substream
+      - run: cargo test --locked --test repo_consistency --test api_key_side_effects
+      - run: cargo test --locked -p swarmllm-types

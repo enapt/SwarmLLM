@@ -1,0 +1,14 @@
+# The one Rust compiler this project is linted, tested and released with: here, in CI
+# and in the release build. Without it CI followed "stable" to 1.101 on 2026-12-24, in
+# the middle of a release: new lints failed main twice, and every build cache (keyed by
+# the compiler) went cold on the same day. `rust-version` in Cargo.toml is a different
+# promise, the OLDEST compiler the code builds with.
+#
+# To move it: change it here and in the workflows (`every_build_uses_the_pinned_compiler`
+# names each place), as a commit of its own, right AFTER a release and never between a
+# version bump and its publish. Every cache is rebuilt once.
+#
+# No `components` here: rustup would fetch the missing ones inside every CI job. A normal
+# rustup install has rustfmt and clippy; otherwise `rustup component add rustfmt clippy`.
+[toolchain]
+channel = "1.101.0"

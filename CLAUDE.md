@@ -79,8 +79,10 @@ behind it (`completeness.md`).
 
 - Unit tests in-module `#[cfg(test)]`; integration in `tests/`, `--test-threads=1`. Real-model run:
   `SWARMLLM_TEST_MODEL_DIR=… cargo dev-test --test integration_phase10_11 -- --ignored end_to_end`.
-- CI is **14 jobs, all 14 required** by branch protection. `examples/check_ci_gate.sh` reports required-vs-produced
-  drift — run it against a **COMPLETED** run only.
+- CI is **14 jobs, all 14 required** on a pull request. A push to `main` runs the Linux and Windows ones, macOS is one job
+  in `macos.yml` (GitHub is short of Mac machines), and a documents-only push compiles nothing but the guards. A job
+  GitHub never started is repeated by itself (`rerun-starved.yml`): a red run now means something. The compiler is
+  pinned in `rust-toolchain.toml`. `examples/check_ci_gate.sh` reports required-vs-produced drift.
 - **Benches and their traps: `docs/DIAGNOSTICS.md` § Benchmarks.** Pinned models: `docs/REFERENCE_MODELS.md`.
 - **Measurement**: min-of-N on an IDLE box, never live (#367); A/B inside ONE binary via an env switch; **verify the
   mechanism fired**, and check a measuring mechanism against a known answer.
@@ -117,16 +119,19 @@ behind it (`completeness.md`).
 
 - **A release is cut only when its work is FINISHED and its gate can run NOW** (user, 2026-11-01): no open P0/P1
   against work it carries, no follow-up it needs, never on a boot after a driver stop. Otherwise every fix rolls
-  into the next release (`memory/release_gate.md` step 0).
+  into the next release (`release` skill § 1).
 - ⛔ **The release the user signs carries EVERY fix on main, cut at the time the user names, never early** (user,
-  10-30, 11-07, 11-09: an early cut left six hours of speed-ups behind). Finish all tasks, cut the tag from the LAST
-  fix, land NO product code between tag and publish (`release-window-gate.sh` refuses it; a fix that must ship
-  re-cuts). Before asking for the signature, `git diff --stat <tag> origin/main -- src crates vendor frontend` and
-  `git status --short` over them are empty. Never name an unreleased version ("on main, not in a release yet").
-- **Releases are SIGNED; CI leaves a DRAFT.** Read `memory/release_gate.md` first (~2 h bump → publish). A BUILD
-  gate is not a BEHAVIOUR gate (#683): `examples/release_gate.sh` runs on the DOWNLOADED artifact, a rig shares the
-  machine with NOTHING (#708), a reply is judged against llama.cpp (`examples/score_against_reference.py`), never by
-  byte-equality. The gate checks for regressions; a fix is verified when it lands.
+  10-30, 11-07, 11-09: an early cut left six hours of speed-ups behind). Finish all tasks, cut from the LAST fix, land
+  NO product code between cut and publish (`release-window-gate.sh` refuses it; a fix that must ship re-cuts). Never
+  name an unreleased version ("on main, not in a release yet").
+- **A release is made with the `release` skill and `examples/release.py`** (bump → `run` → signature → `run --publish
+  --deploy`; `status` says where one stands). The files are built from the bump commit, gated and signed as a DRAFT, and
+  the tag is made last: **never push a tag, never un-draft by hand, never write a per-night release script** →
+  `docs/plans/release_pipeline.md`.
+- **Releases are SIGNED** by the user. A BUILD gate is not a BEHAVIOUR gate (#683): `examples/release_gate.sh` runs on
+  the DOWNLOADED artifact, a rig shares the machine with NOTHING (#708), a reply is judged against llama.cpp
+  (`examples/score_against_reference.py`), never by byte-equality. The gate checks for regressions; a fix is verified
+  when it lands. Reading its result: `memory/release_gate.md`.
 - ⚠ **Windows code is tested ON Windows before it ships** (`memory/env_windows_test_node.md`); a reproduction must
   FAIL on the broken build first. An outliving child process starts via `spawn_without_inherited_handles` (#769).
 - ⛔ **Eight unclean shutdowns (09-26 → 11-15, #804): after any driver reset, no more card work that boot.** Every

@@ -61,8 +61,8 @@ for me to tell u to update local and proxmox nodes"*).
 
 ⚠ **"Confirm before outward-facing actions" means ANNOUNCE AND DO, not hand
 back.** Sign-off is for the genuinely disruptive and irreversible — force-push,
-history rewrite, tag deletion, publishing something public. A normal tag on a
-release that CI deliberately leaves as a draft is none of those.
+history rewrite, tag deletion, publishing something public. Building a release's
+draft is none of those, and the user's signature on it is the sign-off to publish.
 
 ⚠ **A blocked CHECK is not a blocked TASK.** A denial that stops me inspecting
 an artifact almost never stops the work; diagnose the denial (#675) instead of

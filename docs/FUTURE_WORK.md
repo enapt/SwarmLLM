@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #765**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #766**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -3997,15 +3997,17 @@ has one). The 31B
 has the 12B's layout (60 layers, 16 / 4 key/value heads) and is unchecked. Gemma 4's reference is llama.cpp MASTER
 (`~/llama.cpp-ref/dump_logits`, `tok_cases`); llama-cpp-python 0.3.16 predates it.
 
-#### #750 — Our checks ask for three Macs where two would do
-`P3` · ci · **OPEN** — 2026-12-24
+#### #765 — A published release's archives can still be replaced
+`P2` · security · **OPEN** — 2026-12-25 · history: audit item C1
 
-GitHub cancels a job that finds no `macos-15` machine within 15 minutes (runner-images #15291, open since December 2026; its status page shows
-nothing). v0.3.359's last check, `Clippy (macos-15 / default)`, was cancelled twice so on 12-24 with the other 13 green, and a cancelled job can only be asked for again once the
-whole run has ended. The lint takes 6 minutes and needs a machine of its own.
+What the updater installs is signed. The `.tar.gz`, `.zip`, `.deb` and `.rpm` files that a person downloads are compared with the build's own record until the
+publish (`examples/release.py`), and after it nobody would notice one being replaced by somebody holding a stolen account or token.
 
-**Next:** lint as the first step of `Build (macos-15)`, which is there anyway, and take `Clippy (macos-15 / default)` out of the 14 required
-names in the same change (`examples/check_ci_gate.sh` against a finished run; CLAUDE.md and the comment in `ci.yml` say 14). Not between a bump and its tag.
+**Prior art:** GitHub's immutable releases (a repository setting: files and tag of a release published under it cannot change, and it carries a signed
+attestation); a signed `SHA256SUMS` over every file (Debian, Go, Node).
+
+**Next:** after the first release made with `examples/release.py` has gone out cleanly, turn immutable releases on: our order already fits (everything is
+uploaded and signed as a draft). Know the price first: a withdrawn version's tag can never be used again. Then one signed `SHA256SUMS`, and the README says how to check it.
 
 #### #759 — Gemma's rows are rounded inside every product too
 `P2` · correctness · **OPEN** — 2026-12-25 · history: #757, #325
@@ -6215,9 +6217,10 @@ archive under the named heading. Reopen one only with the evidence its line name
 - **The self-update staging file shared with a manual `swarmllm update`** (#67) — deliberate (the
   apply hand-off); `apply_update` re-hashes before the rename. A cross-process lock is not worth
   it on this evidence.
-- **A release CUDA build that runs cold after a new stable rustc** (#154) — remedy procedural
-  (check Cache warm ran today's stable before tagging, `memory/release_gate.md`); pinning the
-  toolchain would hide new lints until someone remembers to bump it.
+- **A release CUDA build that runs cold after a new stable rustc** (#154) — was left to a check before tagging,
+  because pinning the toolchain would hide new lints until someone remembers to bump it. Decided the other way on
+  2026-12-25, after Rust 1.101 arrived inside a release: the compiler is pinned (`rust-toolchain.toml`) and moves right
+  after a release, and `next-rust.yml` lints with the newest one every week, so the new lints are seen.
 - **Release build time beyond ~16 min** — sccache, larger Windows runners or dropping the
   baseline Windows variant only if it becomes a problem. Archive § "Release build time: what is
   left after the 2026-08-17 fix".
@@ -6236,7 +6239,10 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-25** (#760, #764)
+**Closed 2026-12-25** (#750, #760, #764)
+- #750 — Our checks asked for three Macs per push, and a Mac GitHub could not find turned the whole run red (108 of 395 pushes in a month) — FIXED
+  2026-12-25: one macOS job on `main`, in a workflow of its own, and a job that never started is asked for again by itself. A pull request keeps all 14
+  checks. Evidence: `docs/plans/release_pipeline.md`.
 - #764 — A helper read a long prompt just before the reply reached its limit and never paid it back (13.2 tok/s where the same question wrote 18.2, Llama 3.2 3B
   on the processor, 128 tokens) — FIXED 2026-12-25: bought only where the tokens still allowed can repay it. Evidence: `docs/invariants/inference.md` § "The
   sibling's first read…".

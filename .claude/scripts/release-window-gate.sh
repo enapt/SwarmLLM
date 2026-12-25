@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # PreToolUse hook (Bash): refuse a `git commit` that touches product code
-# (src/, crates/, vendor/, frontend/) while this version's release is TAGGED but
-# not yet PUBLISHED — the window in which a fix lands on main and misses the
-# release the user is about to sign.
+# (src/, crates/, vendor/, frontend/, kernels/, build.rs, Cargo.*) while this version's release has been CUT (a
+# draft exists, or a tag) but is not yet PUBLISHED — the window in which a fix lands
+# on main and misses the release the user is about to sign. The draft is what counts:
+# since 2026-12-25 the tag is made at publish (examples/release.py), so a check that
+# asked for the tag first would never have refused anything again.
 #
 # WHY: the user asked twice for one release carrying all the work ("ship all
 # fixes when releasing. i dont want to make 2 releases", 2026-10-30; "you need
@@ -36,15 +38,13 @@ if [ -n "${RWG_TEST_CHANGED:-}" ]; then
 else
     CHANGED=$( { git diff --cached --name-only; git diff --name-only; } 2>/dev/null | sort -u)
 fi
-PRODUCT=$(printf '%s\n' "$CHANGED" | grep -E '^(src|crates|vendor|frontend)/' | head -8 || true)
+PRODUCT=$(printf '%s\n' "$CHANGED" | grep -E '^((src|crates|vendor|frontend|kernels)/|(build\.rs|Cargo\.(toml|lock))$)' | head -8 || true)
 [ -z "$PRODUCT" ] && exit 0
 
 VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml 2>/dev/null | head -1)
 [ -z "$VER" ] && exit 0
 TAG="v$VER"
-# Not tagged yet: either released work is behind us or the bump is being
-# prepared — a fix now is cut into the tag. Nothing to refuse.
-git rev-parse -q --verify "refs/tags/$TAG" >/dev/null 2>&1 || exit 0
+TAGGED=0; git rev-parse -q --verify "refs/tags/$TAG" >/dev/null 2>&1 && TAGGED=1
 
 if [ -n "${RWG_TEST_STATE:-}" ]; then
     STATE=$RWG_TEST_STATE
@@ -53,7 +53,10 @@ else
     case "$OUT" in
         false) STATE=published ;;
         true) STATE=draft ;;
-        *"not found"*) STATE=missing ;;   # tagged, the Release run has not made the draft yet
+        *"not found"*)
+            # No draft and no tag: the bump is being prepared, a fix now is cut into it.
+            [ "$TAGGED" = 0 ] && exit 0
+            STATE=missing ;;
         *) STATE=unknown ;;
     esac
 fi
@@ -78,13 +81,13 @@ print(json.dumps({"hookSpecificOutput": {
     "hookEventName": "PreToolUse",
     "permissionDecision": "deny",
     "permissionDecisionReason": (
-        f"{tag} is TAGGED and not published ({state}). Product code committed now misses the "
+        f"{tag} is CUT and not published ({state}). Product code committed now misses the "
         "release the user is about to sign — the user's rule (2026-10-30, 2026-11-07): the release "
         "they sign carries EVERY fix on main.\n\nProduct files in this commit:\n" + files + "\n\n"
         "Until the publish: research, measure, write designs, FUTURE_WORK and docs — no product code. "
         "If this fix must ship in the release being signed, RE-CUT: tell the user, commit with "
-        "SWARMLLM_RECUT=1 in the command, abandon the unsigned draft and cut the release again from "
-        "the new HEAD (memory/feedback_batch_releases.md)."
+        "SWARMLLM_RECUT=1 in the command, push, delete the old draft and run `examples/release.py run`: "
+        "it builds the new HEAD (memory/feedback_batch_releases.md)."
     ),
 }}))
 PY

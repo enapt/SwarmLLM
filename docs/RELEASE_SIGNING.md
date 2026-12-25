@@ -31,9 +31,14 @@ fails the build if the updater learns to request something not on it.
 
 **Does:** an attacker who can replace release assets — a stolen account, a
 leaked token with release scope — cannot produce a signature, so a swapped
-binary is refused by every node. That is precisely C1's threat model.
+binary is refused by every node. That is precisely C1's threat model. A swap made
+BEFORE the signature is caught too, since 2026-12-25: each build job records the
+hashes of what it made with its own run, and the signer refuses a file that is not
+in that record (`examples/release.py built`).
 
-**Does not:** a build pipeline that was already compromised when it produced the
+**Does not:** the archives and packages people download by hand. They are checked
+against the same record up to the publish, and nothing guards them after it
+(FUTURE_WORK #765). Nor does it defend against a build pipeline that was already compromised when it produced the
 binary. Signing a hash cannot tell you the hash is of something good. Defending
 that needs reproducible builds, and it is a separate problem — do not let the
 presence of signatures suggest otherwise.
@@ -80,14 +85,19 @@ mean a key rotation, and rotation is slow (see below).
 
 ## Cutting a signed release
 
-CI builds the assets and leaves the release a **draft**. It cannot publish,
-because it cannot sign. One command finishes the job:
+CI builds the assets into a **draft**. It cannot sign, and it has no step that
+publishes. `examples/release.py run` starts that build, runs the checks beside it
+and says when every file is there to be signed:
 
 ```bash
 examples/sign_release.sh v0.3.191-alpha
 ```
 
-That downloads every sidecar and checks the set is complete **before**
+`release.py run --publish` publishes once the checks have passed too, on the
+commit they passed on ([plans/release_pipeline.md](plans/release_pipeline.md)).
+The signing script itself publishes nothing.
+
+It downloads every sidecar and checks the set is complete **before**
 asking for anything, then prompts for the password **once** and signs them
 all. Each signature is verified against the *public* key in the repo before
 it can be uploaded, and the signer refuses outright if the secret key is not

@@ -4833,36 +4833,179 @@ fn an_asset_the_updater_can_ask_for_is_an_asset_we_sign() {
     );
 }
 
-/// The release workflow must not publish a release the field cannot verify.
+/// What in a release workflow could put a file in front of users by itself.
+fn release_publish_violations(yaml: &str) -> Vec<String> {
+    let code: Vec<&str> = yaml
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect();
+    let on_block: Vec<&str> = code
+        .iter()
+        .skip_while(|l| l.trim_end() != "on:")
+        .skip(1)
+        .take_while(|l| l.is_empty() || l.starts_with(' '))
+        .copied()
+        .collect();
+    let mut out = Vec::new();
+    if on_block
+        .iter()
+        .any(|l| l.trim() == "push:" || l.trim() == "release:")
+    {
+        out.push("starts by itself: publishing makes the tag, and that run would replace the files just published".into());
+    }
+    if code
+        .iter()
+        .any(|l| l.contains("--draft=false") || l.contains("draft=false"))
+    {
+        out.push(
+            "un-drafts a release: that is the maintainer's step, after the gate and the signature"
+                .into(),
+        );
+    }
+    let text = code.join("\n");
+    // One `gh release create` with its continuation lines.
+    for call in text.split("gh release create").skip(1) {
+        let mut flags = String::new();
+        for l in call.lines() {
+            flags.push_str(l);
+            if !l.trim_end().ends_with('\\') {
+                break;
+            }
+        }
+        if !flags.contains("--draft") {
+            out.push("creates a release that is not a draft".into());
+        }
+        if !flags.contains("--target \"$GITHUB_SHA\"") {
+            out.push("creates a draft without naming its commit, so its tag would land on whatever main is by then".into());
+        }
+    }
+    out
+}
+
+/// The release workflow builds files into a draft and does nothing else in public.
 ///
-/// The signature check in `publish` is the only thing standing between a build
-/// completing and an unsigned release going out under the `--draft=false` on
-/// the line below it. A revert that drops the check leaves a workflow that
-/// still looks correct — it publishes, and everything is green — while every
-/// node refuses the result.
+/// Nodes refuse an unsigned file, the key is offline, and the gate runs on the draft's
+/// files, so publishing belongs to `examples/release.py`, after all three. Until
+/// 2026-12-25 this workflow un-drafted a release that already had its signatures, so a
+/// repeated Mac job on a signed draft would have published it before its gate passed.
 #[test]
-fn the_release_workflow_refuses_to_publish_without_signatures() {
-    let wf =
-        std::fs::read_to_string(".github/workflows/release.yml").expect("release.yml is missing");
-
+fn the_release_workflow_only_ever_makes_a_draft() {
+    let read = |path: &str| {
+        std::fs::read_to_string(repo_root().join(path)).unwrap_or_else(|e| panic!("{path}: {e}"))
+    };
+    let wf = read(".github/workflows/release.yml");
+    let bad = release_publish_violations(&wf);
+    assert!(bad.is_empty(), "release.yml: {}", bad.join("; "));
     assert!(
-        wf.contains("release_signed_assets.txt"),
-        "the publish job no longer reads the signed-asset list, so it cannot \
-         tell a signed release from an unsigned one"
-    );
-    assert!(
-        wf.contains(".sha256.minisig"),
-        "the publish job no longer looks for signatures"
+        wf.matches("gh release create").count() >= 2 && wf.contains("release_signed_assets.txt"),
+        "release.yml no longer has the shape this guard reads"
     );
 
-    // The check has to come BEFORE the un-draft, not merely exist in the file.
-    let gate = wf.find(".sha256.minisig").expect("checked above");
-    let publish = wf
-        .find("--draft=false")
-        .expect("the workflow must still publish somewhere");
+    // One place in the repository un-drafts a release. The signing script did too until
+    // 2026-12-25, and v0.3.206 and v0.3.224 went out with their gate still running.
+    let mut publishers = Vec::new();
+    for dir in [
+        "examples",
+        ".github/workflows",
+        ".githooks",
+        ".claude/scripts",
+    ] {
+        for e in std::fs::read_dir(repo_root().join(dir))
+            .unwrap_or_else(|e| panic!("{dir}: {e}"))
+            .flatten()
+        {
+            let path = format!("{dir}/{}", e.file_name().to_string_lossy());
+            let Ok(text) = std::fs::read_to_string(e.path()) else {
+                continue;
+            };
+            if text
+                .lines()
+                .any(|l| !l.trim_start().starts_with('#') && l.contains("draft=false"))
+            {
+                publishers.push(path);
+            }
+        }
+    }
+    assert_eq!(
+        publishers,
+        ["examples/release.py"],
+        "what can publish a release"
+    );
+
+    // Each violation planted, and the shape that shipped until v0.3.360.
+    let old = "on:\n  push:\n    tags:\n      - \"v*\"\njobs:\n          gh release create \"$TAG\" \\\n            --draft \\\n            --title x\n          gh release edit \"$TAG\" --draft=false\n";
+    assert_eq!(release_publish_violations(old).len(), 3);
+    let public = "on:\n  workflow_dispatch:\njobs:\n  gh release create \"$TAG\" --target \"$GITHUB_SHA\"\n  # --draft on another line\n";
+    assert_eq!(release_publish_violations(public).len(), 1);
+}
+
+/// One compiler lints, tests and builds the release: `rust-toolchain.toml`'s.
+///
+/// CI followed "stable", so Rust 1.101 arrived in the middle of a release
+/// (2026-12-24): new lints failed main twice while this machine's 1.100 passed them,
+/// and every build cache, keyed by the compiler, went cold on the same day.
+#[test]
+fn every_build_uses_the_pinned_compiler() {
+    let read = |path: &str| {
+        std::fs::read_to_string(repo_root().join(path)).unwrap_or_else(|e| panic!("{path}: {e}"))
+    };
+    let toml = read("rust-toolchain.toml");
+    let pinned = toml
+        .lines()
+        .find_map(|l| l.strip_prefix("channel = "))
+        .map(|v| v.trim().trim_matches('"').to_string())
+        .expect("rust-toolchain.toml names no channel");
     assert!(
-        gate < publish,
-        "the signature check sits AFTER the un-draft, so it cannot prevent one"
+        pinned.split('.').count() == 3 && pinned.split('.').all(|p| p.parse::<u32>().is_ok()),
+        "the pin must be an exact version, not {pinned:?}: a channel name moves by itself"
+    );
+
+    let mut files = vec![".github/actions/gpu-build-env/action.yml".to_string()];
+    for e in std::fs::read_dir(repo_root().join(".github/workflows"))
+        .expect("read .github/workflows")
+        .flatten()
+    {
+        files.push(format!(
+            ".github/workflows/{}",
+            e.file_name().to_string_lossy()
+        ));
+    }
+    let mut seen = 0;
+    let mut wrong = Vec::new();
+    for file in &files {
+        let text = read(file);
+        let lines: Vec<&str> = text.lines().collect();
+        for (i, l) in lines.iter().enumerate() {
+            if !l.contains("uses: dtolnay/rust-toolchain@") {
+                continue;
+            }
+            seen += 1;
+            // Its own `with:` block: the next lines, up to the next step.
+            let named = lines[i + 1..]
+                .iter()
+                .take_while(|n| !n.trim_start().starts_with("- "))
+                .find_map(|n| n.trim_start().strip_prefix("toolchain:"))
+                .map(|v| {
+                    v.split('#')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .trim_matches('"')
+                        .to_string()
+                });
+            if named.as_deref() != Some(pinned.as_str()) {
+                wrong.push(format!("{file}:{} installs {named:?}", i + 1));
+            }
+        }
+    }
+    assert!(
+        seen >= 12,
+        "found only {seen} compiler installs: the scan broke"
+    );
+    assert!(
+        wrong.is_empty(),
+        "these do not install rust-toolchain.toml's {pinned}:\n  {}",
+        wrong.join("\n  ")
     );
 }
 

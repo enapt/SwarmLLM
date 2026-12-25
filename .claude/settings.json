@@ -71,7 +71,8 @@
     "deny": [
       "Bash(cargo publish *)",
       "Read(./.env)",
-      "Read(./.env.*)"
+      "Read(./.env.*)",
+      "Read(~/.swarmllm-release-secret.key)"
     ]
   },
   "includeGitInstructions": false,
@@ -119,6 +120,17 @@
             "command": "bash ${CLAUDE_PROJECT_DIR}/.claude/scripts/release-window-gate.sh",
             "timeout": 30,
             "onFailure": "continue"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo 'Before the first change of a task the research gate wants two things: a look at what this repo already knows (gotchas, FUTURE_WORK, docs/invariants, closed_findings), and, for product code, how others solved it (or a Prior art: line in a tool call).'",
+            "timeout": 5
           }
         ]
       }

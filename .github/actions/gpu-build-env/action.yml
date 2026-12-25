@@ -1,8 +1,7 @@
 # The single definition of the GPU build environment.
 #
 # WHY THIS EXISTS. release.yml and cache-warm.yml build the same thing and share
-# one rust-cache key: cache-warm warms it on `main`, the release restores it on a
-# tag. GitHub puts no trust boundary between workflows, so the release restoring
+# one rust-cache key, both on `main`: each restores what the other saved. GitHub puts no trust boundary between workflows, so the release restoring
 # another workflow's cache makes that cache an INPUT TO THE RELEASE — and
 # correctness depended on two files being kept identical by hand. Both said so in
 # comments. Both drifted anyway, in three separate ways:
@@ -78,14 +77,15 @@ runs:
   using: composite
   steps:
   - name: Install Rust toolchain
-    uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8
+    uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+    with:
+      toolchain: "1.101.0" # = rust-toolchain.toml (guard: every_build_uses_the_pinned_compiler)
   - name: Rust cache
     uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
     with:
-      # Never SAVE on a tag: a tag cannot restore another tag's cache, so a
-      # release-run save is quota no later run can use (two such entries held
-      # ~0.86 GB after v0.3.221). Cache warm, on main, is what saves; a release
-      # restores it. release.yml's `prune-caches` job stays as a backstop.
+      # Never SAVE on a tag: a tag cannot restore another tag's cache, so such a
+      # save is quota no later run can use (two entries held ~0.86 GB after
+      # v0.3.221). Cache warm and release.yml both run on main and both save.
       save-if: ${{ !startsWith(github.ref, 'refs/tags/') }}
       # `gpuarchN` is bumped whenever the GPU build's *meaning* changes without
       # its cache-key inputs changing. That is the case here: `--features cuda`

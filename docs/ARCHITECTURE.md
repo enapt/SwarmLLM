@@ -132,6 +132,9 @@ swarmllm/
 │                 research_gate_probe.py — plants one violation per Bash mutation form
 │                 against `.claude/scripts/research-gate.sh` and reports which are caught;
 │                 check_ci_gate.sh — branch protection vs the jobs CI produces;
+│                 release.py — takes a release from its bump commit to published: starts the
+│                 build, waits for CI, runs the gate, checks the signatures, makes the tag last
+│                 (docs/plans/release_pipeline.md); also decides which CI jobs may be repeated;
 │                 check_card_machine_code.sh — CI: the kernel libraries carry each card
 │                 generation's machine code (#326);
 │                 docs_drift.py — reports docs drifted from the code: cited names that no

@@ -3,18 +3,15 @@
 #
 # Why this workflow exists
 # ------------------------
-# `release.yml` only runs on tag pushes. GitHub scopes Actions caches by
-# ref, and per the docs a workflow run "cannot restore caches created for
-# different tag names" — while tags CAN read caches from the default
-# branch. So a release would write a cache scoped to its own tag that no
-# later release could ever read.
+# GitHub scopes Actions caches by ref. Until 2026-12-25 `release.yml` ran on the tag,
+# and a tag's cache can be read by no other tag: a 1268 MB CUDA cache once sat on
+# `refs/tags/v0.3.4-alpha`, unreadable by v0.3.5, and every release rebuilt the CUDA
+# kernels from scratch.
 #
-# Measured effect before this existed: a 1268 MB CUDA dependency cache sat
-# on `refs/tags/v0.3.4-alpha`, unreadable by v0.3.5, and every release
-# rebuilt candle-kernels + llama.cpp's CUDA kernels from scratch.
-#
-# This workflow runs the same builds on `main` with the same `shared-key`,
-# so the cache lands on `refs/heads/main` where tag runs can restore it.
+# `release.yml` now builds on `main` itself, with the same `shared-key`, so it saves the
+# cache the next release reads and a version bump needs no second build here (the job's
+# `if`). What is left for this workflow is every OTHER change of the dependency graph,
+# so that it is paid for when it lands and not inside a release.
 #
 # It is deliberately NOT on every push: the CUDA build is the long pole.
 # It runs when the dependency graph actually changes, weekly to stay ahead
@@ -47,6 +44,7 @@ on:
       # this trigger the warm cache would have kept the old key and the next
       # release would have built cold — #154's shape, by a different input.
       - ".cargo/config.toml"
+      - "rust-toolchain.toml"
       - ".github/workflows/cache-warm.yml"
       - ".github/workflows/release.yml"
       # The composite action IS the toolchain definition — CUDA, Vulkan, MSVC,
@@ -97,6 +95,9 @@ env:
 jobs:
   warm:
     name: Warm ${{ matrix.name }}
+    # A version bump's own files are built by release.yml on this same commit, with
+    # these cells' caches: compiling them here as well was 25 minutes of nothing.
+    if: "github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'release: v')"
     # Per-entry, mirroring release.yml. The runner image is part of the cache
     # key, so warming on a different image than the release builds on produces
     # a cache the release can never restore — and the CUDA repo we install from

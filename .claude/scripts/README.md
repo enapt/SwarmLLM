@@ -50,12 +50,13 @@ before a `git commit` touching a file whose figures another document restates
 which a stamp file could not.
 
 `release-window-gate.sh` (2026-11-07) refuses a `git commit` touching `src/`,
-`crates/`, `vendor/` or `frontend/` while `Cargo.toml`'s version is TAGGED and
-its release is not yet PUBLISHED (draft, or the Release run still building it).
+`crates/`, `vendor/` or `frontend/` while `Cargo.toml`'s version has been CUT and is
+not yet PUBLISHED: a draft of it exists (since 2026-12-25 the tag is made at publish,
+`examples/release.py`), or a tag does.
 The user asked twice for ONE release carrying all the work (10-30, 11-07) and
-both times fixes landed after the tag; v0.3.276 missed seven. A fix that must
+both times fixes landed after the cut; v0.3.276 missed seven. A fix that must
 ship re-cuts the release: tell the user, put `SWARMLLM_RECUT=1` in the commit
-command, abandon the draft, cut again. It reads the release with `gh` and says
+command, delete the draft, run the tool again. It reads the release with `gh` and says
 so when it cannot. Probe: `RWG_TEST_STATE=draft RWG_TEST_CHANGED=src/main.rs`.
 
 `running-script-gate.sh` (2026-11-21) refuses an IN-PLACE rewrite (Edit/Write, `>`,
@@ -85,6 +86,12 @@ differences. First, a shell call made in a folder arrives as
 `cd` cases; before that, it missed them). Second, a hook that times out or
 fails REFUSES a call made from code, so every project hook sets
 `"onFailure": "continue"` to keep failing open.
+
+## What the research gate asks for is said first
+
+A `UserPromptSubmit` line in `settings.json` names the research gate's two requirements when a task starts
+(2026-12-25). Over the 21 days before it, 603 of the hooks' 1,294 refusals were that gate refusing a task's first
+change, each costing a turn. Count them again after three weeks; if they did not fall, remove the line.
 
 ## Not a hook: `usage-report.py`
 

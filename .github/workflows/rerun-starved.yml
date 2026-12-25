@@ -1,0 +1,44 @@
+name: Repeat jobs GitHub never started
+
+# When GitHub finds no machine for a job within 15 minutes it cancels it, and the run is
+# red although nothing of ours ran. This asks again, by itself, day and night: the
+# laptop that used to do it is not always on.
+#
+# The decision is `judge` in examples/release.py, the same rule a release uses: a job is
+# repeated only if it had no machine, no steps and a 15-minute wait, or (once) if the
+# network failed before our code ran. A job that RAN and failed is never repeated, and a
+# run with one such job is left alone whole. Replayed over a month of runs: all 8 real
+# failures stayed red.
+on:
+  workflow_run:
+    workflows: ["CI", "macOS", "Release", "Cache warm"]
+    types: [completed]
+    branches: [main]
+  # A repeat asked for with GITHUB_TOKEN may not announce its own end, so the clock asks too.
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: rerun-starved
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write # to repeat a run's failed jobs. It could start workflows too: only main's script holds it
+
+jobs:
+  rerun:
+    name: Ask again
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'failure'
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    steps:
+      # main's copy, whatever triggered this: no code from a pull request runs here.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - run: python3 -I examples/release.py rerun-starved
+        env:
+          GH_TOKEN: ${{ github.token }}

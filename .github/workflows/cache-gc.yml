@@ -69,10 +69,9 @@
 #    ever, and nothing else in this repository reclaims them. This is
 #    where the 2.80 GB came from.
 #
-# 3. **Caches for superseded tags.** `release.yml` already prunes these
-#    at the end of every release and deliberately keeps the tag it just
-#    built, for the re-run case. This is the belt to that braces: a
-#    release that never reached its final job leaves them behind.
+# 3. **Caches for superseded tags.** Nothing builds on a tag since
+#    2026-12-25 (`release.yml` builds on `main`), so this only clears what
+#    older releases and a manual run on a tag leave behind.
 #
 # Deliberately conservative:
 #   * Only `v0-rust-*` and `flash-attn-kernels-*` keys are considered
@@ -167,9 +166,8 @@ jobs:
               if m and m.group(1) not in open_prs:
                   mark(cid, int(size), ref, key, f"PR #{m.group(1)} is closed")
 
-          # Sweep 3: tag caches other than the newest tag's. `release.yml`
-          # normally does this and keeps the tag it just built; replicate that
-          # choice here rather than fighting it.
+          # Sweep 3: tag caches other than the newest tag's, which a re-run of
+          # that release could still read.
           tags = {}
           for cid, ref, size, created, key in rows:
               m = re.match(r"refs/(?:heads/)?refs/tags/(.+)$|refs/tags/(.+)$", ref)

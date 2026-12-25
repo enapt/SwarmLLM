@@ -1,0 +1,37 @@
+name: Newest Rust
+
+# What would the newest stable compiler say? Once a week, and it blocks nothing.
+#
+# `rust-toolchain.toml` pins the compiler so that a new one cannot arrive in the middle
+# of a release (it did on 2026-12-24). The price of a pin is that new lints stay unseen
+# until somebody moves it; this run is that somebody. Red means: fix what it lists, then
+# move the pin, right after a release.
+on:
+  schedule:
+    - cron: "20 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # See ci.yml: CI builds must not inherit `target-cpu=native`.
+  RUSTFLAGS: ""
+
+jobs:
+  lint:
+    name: Lint with the newest stable
+    timeout-minutes: 40
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Refresh package indexes
+        uses: ./.github/actions/apt-update
+      - name: Install system dependencies
+        uses: ./.github/actions/apt-install
+        with:
+          packages: libssl-dev pkg-config
+      # `+stable` goes past the pin; no cache, because a new compiler can use none.
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: cargo +stable clippy --locked --all-targets -- -D warnings

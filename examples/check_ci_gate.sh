@@ -89,15 +89,21 @@ if [ -z "${run:-}" ] || [ "$run" = "null" ]; then
   echo "Wait for the current run to finish and try again." >&2
   exit 2
 fi
-gh run view "$run" --repo "$REPO" --json jobs --jq '.jobs[].name' 2>/dev/null \
-  | sort -u > "$actual"
+# Protection binds pull requests, and since 2026-12-25 the macOS jobs run only there (on
+# main they are macos.yml's one job), so the newest pull request's run is read as well.
+pr=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?event=pull_request&status=completed&per_page=20" \
+       --jq '[.workflow_runs[] | select(.conclusion == "success" or .conclusion == "failure")] | .[0].id // empty' 2>/dev/null)
+for r in "$run" $pr; do
+  gh run view "$r" --repo "$REPO" --json jobs --jq '.jobs[].name' 2>/dev/null
+# A documents-only push skips the matrix jobs, which are then listed by their template.
+done | grep -vF '${{' | sort -u > "$actual"
 
 if [ ! -s "$actual" ]; then
   echo "COULD NOT CHECK: CI run $run reported no jobs." >&2
   exit 2
 fi
 
-echo "Required contexts: $(wc -l < "$req")    CI jobs in run $run: $(wc -l < "$actual")"
+echo "Required contexts: $(wc -l < "$req")    CI jobs in run $run and pull-request run ${pr:-none}: $(wc -l < "$actual")"
 echo
 
 phantom=$(comm -23 "$req" "$actual")

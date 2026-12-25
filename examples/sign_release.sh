@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 #
-# Sign a release and publish it — the one step of the release gate that needs
-# the offline key, and the reason a release is not published by CI.
+# Sign a release: the one step that needs the offline key, and the reason a
+# release is not published by CI. It uploads the signatures and publishes NOTHING:
+# `examples/release.py run --publish` does, once the gate has passed too.
 #
 #   examples/sign_release.sh v0.3.191-alpha
+#
+# It used to publish as soon as it had signed unless told `--sign-only`. Two
+# releases (v0.3.206, v0.3.224) went out that way with their gate still running,
+# and publishing first is how v0.3.199 reached the swarm broken (gotcha #683).
+# The option is still accepted and changes nothing.
 #
 # WHAT THIS SIGNS, AND WHY IT IS NOT THE BINARIES
 #
@@ -40,24 +46,15 @@ if [ -z "$TAG" ]; then
   echo "  env SWARMLLM_RELEASE_SECRET_KEY   path to the offline secret key" >&2
   echo "      --verify-artifacts            also download each binary and" >&2
   echo "                                    re-check its hash before signing" >&2
-  echo "      --sign-only                   upload the signatures but leave the" >&2
-  echo "                                    release a DRAFT; publish it later with" >&2
-  echo "                                    gh release edit <tag> --draft=false" >&2
   exit 2
 fi
 shift || true
 
 VERIFY_ARTIFACTS=0
-# Signing needs the maintainer and publishing does not, so they need not happen
-# at the same moment: with --sign-only the key holder can sign as soon as every
-# platform's build exists and walk away, and the release is published — needing
-# no password — only once the downloaded artifact has passed the release gate.
-# Publishing first is how v0.3.199 reached the swarm broken (gotcha #683).
-SIGN_ONLY=0
 for arg in "$@"; do
   case "$arg" in
     --verify-artifacts) VERIFY_ARTIFACTS=1 ;;
-    --sign-only) SIGN_ONLY=1 ;;
+    --sign-only) ;; # what it always does now
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -109,6 +106,13 @@ echo "Signing $TAG (${#ASSETS[@]} assets) with $SECRET_KEY"
 echo "Public key the field trusts: $PUBKEY"
 echo
 
+# The hashes the build's own jobs recorded, which a stolen release token cannot
+# change. Without this the signature would vouch for whatever the draft holds now.
+if ! python3 -I "$ROOT/examples/release.py" built --tag "$TAG" > "$WORK/built"; then
+  echo "Refusing to sign $TAG: there is no record of what its build made." >&2
+  exit 1
+fi
+
 # Fetch every sidecar and check the set is complete BEFORE asking for the
 # password. A release missing a platform is not signable, and finding that out
 # after someone has typed their passphrase is a poor way to learn it.
@@ -118,6 +122,14 @@ for asset in "${ASSETS[@]}"; do
   if ! gh release download "$TAG" --repo "$REPO" --pattern "$sidecar" --dir "$WORK" >/dev/null 2>&1; then
     MISSING+=("$sidecar")
     continue
+  fi
+
+  if ! grep -qxF "$(sha256sum "$WORK/$sidecar" | awk '{print $1}')  $sidecar" "$WORK/built" \
+     || ! grep -qxF "$(awk '{print $1}' "$WORK/$sidecar")  $asset" "$WORK/built"; then
+    echo "REFUSING TO SIGN $asset — the draft's file is not the one the build made." >&2
+    echo "Somebody replaced it, or its build job is not finished. Do not sign by hand:" >&2
+    echo "run  python3 -I examples/release.py status  and find out which." >&2
+    exit 1
   fi
 
   if [ "$VERIFY_ARTIFACTS" = "1" ]; then
@@ -173,20 +185,9 @@ echo
 echo "Uploading ${#ASSETS[@]} signatures…"
 gh release upload "$TAG" --repo "$REPO" --clobber "$WORK"/*.minisig
 
-if [ "$SIGN_ONLY" -eq 1 ]; then
-  echo
-  echo "Signed; $TAG is still a DRAFT (--sign-only). Publish it once the release"
-  echo "gate has passed:"
-  echo "    gh release edit $TAG --repo $REPO --draft=false"
-  exit 0
-fi
-
 echo
-echo "Publishing $TAG"
-gh release edit "$TAG" --repo "$REPO" --draft=false
-
-echo
-echo "Done. $TAG is signed and published."
+echo "Done. $TAG is signed and still a DRAFT: examples/release.py publishes it once"
+echo "the release gate and CI have passed."
 echo "Anyone can verify an asset independently with:"
 echo "    rsign verify <asset>.sha256 -x <asset>.sha256.minisig -P $PUBKEY"
 echo "  (or the minisign CLI; both read this format)"

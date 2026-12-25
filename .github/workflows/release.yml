@@ -1,33 +1,40 @@
 name: Release
+# release.py reads this name: a rehearsal on the same commit is not the release's build.
+run-name: ${{ inputs.rehearsal && 'Rehearsal' || 'Release' }} of ${{ inputs.commit }}
 
+# Builds a release's files from its bump commit on `main`, into a DRAFT, before any
+# tag exists. `examples/release.py run` starts it, beside CI; the gate, the signature
+# and CI then judge this commit's files, and the tag is made last, at publish.
+#
+# WHY NOT ON A TAG (audit 2026-12-25, docs/plans/release_pipeline.md). A tag made every
+# release wait for CI first (median 30 min) and then compile what "Cache warm" had just
+# compiled for the same commit, because a tag's run cannot save a cache another tag can
+# read. A cut that failed its gate left a public tag to delete. Prior art: Firefox's
+# release promotion ships "the same compiled binaries that we've already tested"; uv
+# dispatches its release after the bump merges and creates the tag last.
+#
+# There must be NO `push: tags:` trigger here: publishing makes the tag, and a run
+# started by it would upload over the files that were just published. Guard:
+# `the_release_workflow_only_ever_makes_a_draft`.
 on:
-  push:
-    tags:
-      - "v*"
-  # Re-run a tag's release by hand. A tag push is a one-shot trigger: when a job
-  # fails for a reason that has nothing to do with the code — on 2026-08-06 the
-  # runner could not resolve action downloads, "Internal Server Error" — GitHub
-  # will not re-run the workflow, and the only other way back is to delete and
-  # re-push the tag, which rewrites history in front of users for an
-  # infrastructure blip. Dispatching against the tag ref rebuilds it cleanly.
-  #
-  # `github.ref_name` is the tag name under both triggers, so every step that
-  # derives the version from it works unchanged.
   workflow_dispatch:
+    inputs:
+      commit:
+        description: "The full SHA on main to build. The run refuses any other, so a push in between cannot slip in."
+        required: true
+      rehearsal:
+        description: "Build into a throwaway draft named rehearsal-<sha>: tests this workflow, releases nothing."
+        type: boolean
+        default: false
 
-# One release at a time for a given tag. Both triggers can fire for the same
-# tag — a tag push, and the `workflow_dispatch` that exists to rebuild it — and
-# two runs uploading assets to one draft with `--clobber` would race over the
-# same names. `cancel-in-progress` is deliberately FALSE: a half-cancelled
-# release is worse than a queued one.
+# One candidate at a time. `cancel-in-progress` is FALSE: release.py cancels an
+# abandoned cut's run itself, and a repeat of a starved Mac job must not be cut short.
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.rehearsal && 'rehearsal' || 'candidate' }}
   cancel-in-progress: false
 
 permissions:
   contents: write
-  # Needed by the `prune-caches` job below to delete tag-scoped caches.
-  actions: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -42,8 +49,8 @@ env:
 
 jobs:
   # Pre-create the draft release so each build job can attach assets to it
-  # directly via `gh release upload`, bypassing actions/upload-artifact
-  # (which shares the Actions storage quota). Release assets are stored
+  # directly via `gh release upload`, not through actions/upload-artifact
+  # (which shares the Actions storage quota; only the jobs' lists of hashes go there). Release assets are stored
   # against the repo's release storage quota instead, which is not the
   # same pool that artifact storage saturates.
   create-release:
@@ -53,18 +60,59 @@ jobs:
     # the cold case with room to spare, not for the warm one.
     timeout-minutes: 10
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.draft.outputs.tag }}
+      version: ${{ steps.draft.outputs.version }}
+      id: ${{ steps.draft.outputs.id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Create or reuse draft release
+        id: draft
         env:
           GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ inputs.commit }}
+          REHEARSAL: ${{ inputs.rehearsal }}
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
-          # Build jobs upload with --clobber, so an existing release is fine.
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG exists — build jobs will append/clobber assets"
+          if [ "$GITHUB_REF" != refs/heads/main ] && [ "$REHEARSAL" != true ]; then
+            echo "::error::a release is built from main, not from $GITHUB_REF"
+            exit 1
+          fi
+          if [ "$COMMIT" != "$GITHUB_SHA" ]; then
+            echo "::error::asked for $COMMIT, but main is at $GITHUB_SHA. Start it again for the commit that is to be released."
+            exit 1
+          fi
+          VERSION=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
+          TAG="v$VERSION"
+          [ "$REHEARSAL" = true ] && TAG="rehearsal-${GITHUB_SHA:0:9}"
+          # A tag that exists would be published as it is: GitHub ignores
+          # `target_commitish` when the tag is there. Only this commit's own may be.
+          TAGGED=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha 2>/dev/null || true)
+          if [[ "$TAGGED" =~ ^[0-9a-f]{40}$ ]] && [ "$TAGGED" != "$GITHUB_SHA" ]; then
+            echo "::error::$TAG already exists on $TAGGED. A released version is never built again: bump the version."
+            exit 1
+          fi
+          # Drafts are listed first, and only to a token that may write.
+          FOUND=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" \
+            --jq "[.[] | select(.tag_name == \"$TAG\")][0] // empty | \"\(.id) \(.draft) \(.target_commitish)\"")
+          read -r ID DRAFT TARGET <<<"${FOUND:-none none none}"
+          if [ "$DRAFT" = false ]; then
+            echo "::error::$TAG is published. Its files are never replaced."
+            exit 1
+          fi
+          if [ "$ID" != none ] && [ "$TARGET" != "$GITHUB_SHA" ]; then
+            # An earlier cut: never published, so nobody has it. It goes whole, with
+            # its signatures, rather than file by file: a leftover would be another
+            # commit's file under this one's name.
+            echo "Replacing the unpublished draft of $TARGET"
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$ID"
+            ID=none
+          fi
+          if [ "$ID" != none ]; then
+            echo "$TAG's draft for this commit exists: build jobs replace their own files in it"
           else
             # Deliberately NOT marking alpha tags as prereleases.
             #
@@ -85,7 +133,6 @@ jobs:
             # so the people deciding whether to update — including everyone
             # reading the Discord feed — see a compare link and nothing about
             # what changed or whether it affects them (reported 2026-07-28).
-            VERSION="${TAG#v}"
             NOTES_FILE=$(mktemp)
             awk -v ver="$VERSION" '
               $0 ~ "^## \\[" ver "\\]" { found = 1; next }
@@ -122,6 +169,7 @@ jobs:
               # splitting is the point.
               gh release create "$TAG" \
                 --draft \
+                --target "$GITHUB_SHA" \
                 --title "$TAG" \
                 --notes-file "$NOTES_FILE" \
                 $PRERELEASE
@@ -130,17 +178,34 @@ jobs:
               # shellcheck disable=SC2086 # see above: a flag or nothing.
               gh release create "$TAG" \
                 --draft \
+                --target "$GITHUB_SHA" \
                 --title "$TAG" \
                 --generate-notes \
                 $PRERELEASE
             fi
+            # The list can lag the create by a moment.
+            for _ in 1 2 3 4 5 6; do
+              ID=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" \
+                --jq "[.[] | select(.draft and .tag_name == \"$TAG\")][0].id // empty")
+              [ -n "$ID" ] && break
+              sleep 5
+            done
+            [ -n "$ID" ] || { echo "::error::$TAG's draft was created and is not listed"; exit 1; }
           fi
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "id=$ID"
+          } >> "$GITHUB_OUTPUT"
 
   build:
     name: Build ${{ matrix.name }}
     needs: create-release
     timeout-minutes: 150
     runs-on: ${{ matrix.runner }}
+    env:
+      TAG: ${{ needs.create-release.outputs.tag }}
+      VERSION: ${{ needs.create-release.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
@@ -272,6 +337,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: GPU build environment (toolchain + cache — single definition)
         uses: ./.github/actions/gpu-build-env
@@ -364,8 +431,8 @@ jobs:
           out=$("$BIN" --version)
           echo "$out"
           case "$out" in
-            *"${GITHUB_REF_NAME#v}"*) ;;
-            *) echo "::error::--version says '$out', but this run releases ${GITHUB_REF_NAME}"; exit 1 ;;
+            *"$VERSION"*) ;;
+            *) echo "::error::--version says '$out', but this run builds $VERSION"; exit 1 ;;
           esac
 
       - name: Package archive (Linux/macOS)
@@ -417,6 +484,19 @@ jobs:
           }
           Compress-Archive -Path staging\* -DestinationPath ${{ matrix.archive }}
 
+      # A Mac job can wait hours for a machine and be started again long after its cut
+      # was replaced. The draft is asked for BY ID: a replaced cut's is gone, so the
+      # late job stops here instead of putting an old file into the new draft.
+      - name: The draft is still this commit's, and still a draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT_ID: ${{ needs.create-release.outputs.id }}
+        run: |
+          set -euo pipefail
+          got=$(gh api "repos/$GITHUB_REPOSITORY/releases/$DRAFT_ID" --jq '"\(.draft) \(.target_commitish)"')
+          [ "$got" = "true $GITHUB_SHA" ] || { echo "::error::draft $DRAFT_ID is '$got', not this commit's draft"; exit 1; }
+
       - name: Upload archive to release
         shell: bash
         env:
@@ -430,7 +510,7 @@ jobs:
           # `gh release upload` doesn't auto-retry 5xx, so wrap with three
           # attempts at 15s/30s back-off.
           for i in 1 2 3; do
-            if gh release upload "${GITHUB_REF_NAME}" "${{ matrix.archive }}" --clobber; then
+            if gh release upload "$TAG" "${{ matrix.archive }}" --clobber; then
               break
             fi
             if [ "$i" -eq 3 ]; then
@@ -466,7 +546,7 @@ jobs:
           shasum -a 256 "$BARE" > "${BARE}.sha256"
           # See "Upload archive to release" for the retry rationale.
           for i in 1 2 3; do
-            if gh release upload "${GITHUB_REF_NAME}" "$BARE" "${BARE}.sha256" --clobber; then
+            if gh release upload "$TAG" "$BARE" "${BARE}.sha256" --clobber; then
               break
             fi
             if [ "$i" -eq 3 ]; then exit 1; fi
@@ -494,7 +574,7 @@ jobs:
           shasum -a 256 "$IMG" > "${IMG}.sha256"
           # See "Upload archive to release" for the retry rationale.
           for i in 1 2 3; do
-            if gh release upload "${GITHUB_REF_NAME}" "$IMG" "${IMG}.sha256" --clobber; then
+            if gh release upload "$TAG" "$IMG" "${IMG}.sha256" --clobber; then
               break
             fi
             if [ "$i" -eq 3 ]; then exit 1; fi
@@ -516,7 +596,7 @@ jobs:
           "$hash  $bare" | Out-File -Encoding ascii -NoNewline "${bare}.sha256"
           # See "Upload archive to release" for the retry rationale.
           for ($i = 1; $i -le 3; $i++) {
-            gh release upload "${env:GITHUB_REF_NAME}" $bare "${bare}.sha256" --clobber
+            gh release upload "${env:TAG}" $bare "${bare}.sha256" --clobber
             if ($LASTEXITCODE -eq 0) { break }
             if ($i -eq 3) { exit 1 }
             Start-Sleep -Seconds ($i * 15)
@@ -528,7 +608,7 @@ jobs:
             Copy-Item $bare $alias
             "$hash  $alias" | Out-File -Encoding ascii -NoNewline "${alias}.sha256"
             for ($i = 1; $i -le 3; $i++) {
-              gh release upload "${env:GITHUB_REF_NAME}" $alias "${alias}.sha256" --clobber
+              gh release upload "${env:TAG}" $alias "${alias}.sha256" --clobber
               if ($LASTEXITCODE -eq 0) { break }
               if ($i -eq 3) { exit 1 }
               Start-Sleep -Seconds ($i * 15)
@@ -549,7 +629,7 @@ jobs:
           # `|| true` is still needed for the already-installed case, so the check is
           # on whether the binary EXISTS, not on the exit status.
           for attempt in 1 2 3; do
-            cargo install cargo-deb --locked && break
+            cargo install cargo-deb@3.8.0 --locked && break
             if command -v cargo-deb >/dev/null 2>&1; then
               echo "cargo-deb already present; install reported no work to do."
               break
@@ -562,11 +642,8 @@ jobs:
             sleep $((attempt * 10))
           done
           cargo deb --no-build
-          # GITHUB_REF_NAME is "v0.1.0" but cargo-deb names the file
-          # "swarmllm_0.1.0_amd64.deb" (Debian policy disallows "v" in
-          # version strings). Strip the leading "v" so our upload name
-          # matches the produced artifact convention.
-          VERSION="${GITHUB_REF_NAME#v}"
+          # $VERSION has no leading "v" (Debian policy disallows it), so the
+          # upload name matches the file cargo-deb produces.
           DEB="swarmllm_${VERSION}_amd64.deb"
           cp target/debian/*.deb "$DEB"
           # Checksum sidecar, same form as the bare binaries'. Nothing in the
@@ -578,7 +655,7 @@ jobs:
           shasum -a 256 "$DEB" > "${DEB}.sha256"
           # See "Upload archive to release" for the retry rationale.
           for i in 1 2 3; do
-            if gh release upload "$GITHUB_REF_NAME" "$DEB" "${DEB}.sha256" --clobber; then
+            if gh release upload "$TAG" "$DEB" "${DEB}.sha256" --clobber; then
               break
             fi
             if [ "$i" -eq 3 ]; then exit 1; fi
@@ -599,7 +676,7 @@ jobs:
           # `|| true` is still needed for the already-installed case, so the check is
           # on whether the binary EXISTS, not on the exit status.
           for attempt in 1 2 3; do
-            cargo install cargo-generate-rpm --locked && break
+            cargo install cargo-generate-rpm@0.21.1 --locked && break
             if command -v cargo-generate-rpm >/dev/null 2>&1; then
               echo "cargo-generate-rpm already present; install reported no work to do."
               break
@@ -631,43 +708,68 @@ jobs:
           cargo generate-rpm --set-metadata "version = '${RPM_VERSION}'"
           # Filename keeps the SemVer `-` form (tester-facing artefact
           # name; matches the .deb / archive convention).
-          VERSION="${GITHUB_REF_NAME#v}"
           RPM="swarmllm_${VERSION}.x86_64.rpm"
           cp target/generate-rpm/*.rpm "$RPM"
           # Checksum sidecar — see the .deb step for why.
           shasum -a 256 "$RPM" > "${RPM}.sha256"
           # See "Upload archive to release" for the retry rationale.
           for i in 1 2 3; do
-            if gh release upload "$GITHUB_REF_NAME" "$RPM" "${RPM}.sha256" --clobber; then
+            if gh release upload "$TAG" "$RPM" "${RPM}.sha256" --clobber; then
               break
             fi
             if [ "$i" -eq 3 ]; then exit 1; fi
             sleep $((i * 15))
           done
 
-  # Publish the draft release — only if at least one build succeeded. Uses
-  # `always() && !cancelled()` so a single-platform failure (e.g. macOS flake)
-  # doesn't block shipping the platforms that did build.
-  publish:
-    name: Publish release
+      # What this job made, kept where a stolen release token cannot write: a run's
+      # artifacts come only from the run itself. The draft alone proves nothing, since
+      # whoever can replace a file in it can replace the `.sha256` beside it, BEFORE the
+      # gate and the signature, which would then vouch for the replacement. The gate,
+      # the signer and the publish each compare with this record
+      # (`examples/release.py built`).
+      - name: Record what this job built
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in swarmllm-* swarmllm_*; do
+            [ -f "$f" ] || continue
+            if command -v sha256sum >/dev/null; then sha256sum "$f"; else shasum -a 256 "$f"; fi
+          done > built.txt
+          cat built.txt
+          [ -s built.txt ]
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: built-${{ matrix.archive }}
+          path: built.txt
+          overwrite: true # a repeated job replaces its own
+          retention-days: 30
+          if-no-files-found: error
+
+  # Did every platform ship? Runs even when a build failed (`always() && !cancelled()`),
+  # to name what is missing. It publishes NOTHING: signing needs the maintainer's
+  # offline key, and publishing is `release.py run --publish`, after the gate. (It used
+  # to un-draft a release that already carried its signatures; a repeated Mac job on a
+  # signed draft would have published it before its gate had passed.)
+  complete:
+    name: The draft holds every platform
     needs: [create-release, build]
     if: always() && !cancelled() && needs.create-release.result == 'success'
     timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
-      # Needed for `release_signed_assets.txt` below — the list of assets that
-      # must carry a signature. It is read from the repo rather than repeated
-      # here so the signer, this guard and the updater cannot drift apart.
+      # For `release_signed_assets.txt` below, the one list of assets that must carry
+      # a signature, shared with the signer and the updater.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Mark release as published
+      - name: Check every platform's files
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          TAG: ${{ needs.create-release.outputs.tag }}
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
-          # `--repo` lets gh CLI skip `git remote get-url origin` lookup.
           # Check for each platform's archive BY NAME, not by counting.
           #
           # A raw count cannot tell "every platform shipped" from "one platform
@@ -713,91 +815,24 @@ jobs:
             grep -qxF "$want" <<<"$NAMES" || MISSING+=("$want")
           done
           if [ "${#MISSING[@]}" -gt 0 ]; then
-            echo "Refusing to publish $TAG — these platform archives are missing:"
+            echo "$TAG is not complete — these platform archives are missing:"
             printf '  %s\n' "${MISSING[@]}"
             echo ""
-            echo "The release is left as a DRAFT on purpose. Publishing it would put an"
-            echo "incomplete release in front of users, and the auto-updater cannot fall"
-            echo "back to another platform's binary. Fix the failing build job and re-run,"
-            echo "or publish deliberately by hand if shipping without these is intended."
+            echo "The release stays a DRAFT. The auto-updater cannot fall back to another"
+            echo "platform's binary, so it is not published without them. Repeat the failed"
+            echo "build job; one that GitHub never found a machine for is repeated by itself."
             exit 1
           fi
-          # Every asset the auto-updater can download must carry a detached
-          # signature over its `.sha256`, or nodes refuse to install it
-          # (audit item C1). CI cannot produce those: the key is offline, on
-          # the maintainer's machine, which is the entire point — a workflow
-          # able to sign is a workflow an attacker can sign with.
-          #
-          # So this job no longer publishes by itself. It establishes that the
-          # build is COMPLETE and then hands over: `examples/sign_release.sh`
-          # signs and un-drafts. A draft is the correct resting state for an
-          # unsigned release, not a failure, so this exits 0 either way.
-          UNSIGNED=()
+          # Every asset the auto-updater can download must carry a detached signature
+          # over its `.sha256`, or nodes refuse to install it (audit item C1). CI cannot
+          # produce those: the key is offline, on the maintainer's machine, which is the
+          # entire point — a workflow able to sign is a workflow an attacker can sign
+          # with. So say what is left to sign and stop: a draft is the correct resting
+          # state of an unsigned release, not a failure.
+          echo "$TAG is built and complete ($(wc -l <<<"$NAMES") files), and stays a DRAFT."
+          echo "Still to be signed on the machine holding the release key"
+          echo "(examples/sign_release.sh $TAG):"
           while read -r asset; do
             [ -n "$asset" ] || continue
-            grep -qxF "${asset}.sha256.minisig" <<<"$NAMES" || UNSIGNED+=("$asset")
+            grep -qxF "${asset}.sha256.minisig" <<<"$NAMES" || printf '  %s\n' "$asset"
           done < <(grep -vE '^[[:space:]]*#|^[[:space:]]*$' release_signed_assets.txt)
-
-          if [ "${#UNSIGNED[@]}" -gt 0 ]; then
-            echo "$TAG is built and complete, and is staying a DRAFT until it is signed."
-            echo ""
-            echo "Unsigned so far:"
-            printf '  %s\n' "${UNSIGNED[@]}"
-            echo ""
-            echo "On the machine holding the release key:"
-            echo "    examples/sign_release.sh $TAG"
-            echo ""
-            echo "That signs each checksum file, uploads the signatures and publishes."
-            exit 0
-          fi
-
-          gh release edit "$TAG" --repo "$REPO" --draft=false
-          echo "Published $TAG with all $(wc -l <<<"$NAMES") asset(s), signatures present"
-
-  # Reclaim cache quota from tags that will never restore it again.
-  #
-  # A cache is scoped to the ref that created it, and GitHub will not serve a
-  # cache created for one tag to a run for a different tag. So every release
-  # leaves ~0.8 GB behind that is, by GitHub's own scoping rules, permanently
-  # unreachable — while the repository quota is a hard 10 GB that evicts
-  # least-recently-used entries once exceeded.
-  #
-  # Measured 2026-07-31: 3.22 GB of a 9.69 GB total — a third of the quota —
-  # was dead tag cache from four past releases, crowding out the live caches
-  # the builds actually restore. That is a direct cause of "why was this build
-  # cold": not compile cost, but eviction pressure from garbage.
-  #
-  # The CURRENT tag is deliberately kept. Re-running a release to fix one
-  # failed platform is precisely when a warm cache matters most, and that is
-  # not a hypothetical — v0.3.56-alpha needed exactly that.
-  prune-caches:
-    name: Prune caches from older tags
-    needs: publish
-    # Runs even if publish refused, so a failed release still tidies up.
-    if: always() && !cancelled()
-    timeout-minutes: 10
-    runs-on: ubuntu-latest
-    steps:
-      - name: Delete tag-scoped caches from previous tags
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          KEEP: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          echo "Keeping caches for $KEEP; pruning other tag-scoped caches."
-          freed=0
-          while read -r id ref size; do
-            [ -z "${id:-}" ] && continue
-            case "$ref" in
-              *"refs/tags/$KEEP") echo "  keep  $ref"; continue ;;
-              *refs/tags/*) ;;
-              *) continue ;;
-            esac
-            if gh api -X DELETE "repos/$REPO/actions/caches/$id" >/dev/null 2>&1; then
-              echo "  prune $ref ($((size/1024/1024)) MiB)"
-              freed=$((freed + size))
-            fi
-          done < <(gh api "repos/$REPO/actions/caches?per_page=100" \
-                     --jq '.actions_caches[] | "\(.id) \(.ref) \(.size_in_bytes)"')
-          echo "Reclaimed $((freed/1024/1024)) MiB of cache quota."

@@ -4,7 +4,8 @@ Thanks for your interest in SwarmLLM. This document covers the basics for gettin
 
 ## Building from Source
 
-Requires Rust 1.90+.
+Requires Rust 1.90+. With `rustup` the version we lint and release with is picked by
+itself (`rust-toolchain.toml`).
 
 ```bash
 git clone https://github.com/enapt/SwarmLLM.git

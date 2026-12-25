@@ -4,8 +4,8 @@ on:
   # Run on every PR AND on every direct push to main, so the trunk is
   # always continuously validated. Local pre-push hooks (cargo fmt +
   # cargo clippy) catch obvious issues before the push, but tests,
-  # macOS jobs, the audit job, and the GPU feature-check only run
-  # here. Branch protection (configured via gh API, not in this file)
+  # the audit job, and the GPU feature-check only run here (and macOS,
+  # on main, in macos.yml). Branch protection (configured via gh API, not in this file)
   # makes the same status checks required before a PR can be merged.
   push:
     branches: [main]
@@ -52,10 +52,36 @@ jobs:
     # slow-but-working build.
     timeout-minutes: 10
     runs-on: ubuntu-24.04
+    outputs:
+      code: ${{ steps.what.outputs.code }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # 105 of the 395 pushes in the month to 2026-12-25 changed documents only, and
+      # each compiled the crate fourteen times over. Such a push now runs the checks
+      # that READ documents (repo consistency, in the Test job) and no other compile.
+      #
+      # Only on a push to main. On a pull request every job runs, whatever it changes:
+      # branch protection counts a skipped required check as passed. Anything unclear
+      # (a new branch, a failed lookup, 300 files or more) counts as code. A green
+      # documents-only run says nothing of the commit before it, so a release reads the
+      # run of its own commit, and a version bump always changes Cargo.toml.
+      - name: Does this push change more than documents?
+        id: what
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          code=true
+          if [ "$GITHUB_EVENT_NAME" = push ] \
+             && files=$(gh api "repos/$GITHUB_REPOSITORY/compare/$BEFORE...$GITHUB_SHA" --jq '.files[].filename') \
+             && [ -n "$files" ] && [ "$(wc -l <<<"$files")" -lt 300 ] \
+             && ! grep -qvE '^(docs/|\.claude/|[^/]+\.md$)' <<<"$files"; then
+            code=false
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
+          toolchain: "1.101.0" # = rust-toolchain.toml
           components: rustfmt
       - run: cargo fmt --check
 
@@ -103,6 +129,10 @@ jobs:
         run: |
           shellcheck --version | head -2
           actionlint -color .github/workflows/*.yml
+      # The rules that decide when a release may be published and when a CI job may be
+      # repeated. They need no compiler, so they run here.
+      - name: The release tool's own rules
+        run: python3 -I examples/release.py self-test
 
   # `cargo audit` against the RustSec advisory DB. Every `--ignore` below is
   # documented in SECURITY.md § "Known accepted advisories" with the rationale
@@ -117,6 +147,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: "1.101.0" # = rust-toolchain.toml
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: cargo-audit
@@ -175,6 +207,7 @@ jobs:
   clippy:
     name: Clippy (${{ matrix.os }} / ${{ matrix.features }})
     needs: fmt
+    if: needs.fmt.outputs.code == 'true'
     timeout-minutes: 30
     # Linux runs on a PINNED image, ubuntu-24.04, while `matrix.os` keeps naming
     # the job "ubuntu-latest": branch protection requires these 14 check names
@@ -186,40 +219,32 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Lint both default and dev+claude-subscription feature sets on
-        # Linux. macOS only lints the default feature set — the dev/claude
-        # paths are platform-agnostic, so the redundancy across OSes isn't
-        # worth doubling the macOS minute spend.
+        # Both feature sets on Linux, default features elsewhere: the dev/claude paths
+        # are platform-agnostic.
+        #
+        # macOS here only on a pull request. On main it has its own workflow, macos.yml:
+        # GitHub is short of arm64 Mac machines (108 of 395 runs in a month lost a Mac
+        # job to it), and a job that never started made the whole run red.
+        #
+        # Windows compiles a different crate — anything behind `#[cfg(unix)]` is absent
+        # and anything unix-only that leaked past a gate is a hard error. Nothing else in
+        # CI notices: fmt, clippy and tests all ran green on Linux while v0.3.43 was being
+        # built without Windows binaries, because a Unix socket type does not exist there.
+        # That was found by the release job, i.e. after the release was public.
+        # `cache-warm` builds Windows only when the dependency graph changes. Windows
+        # runners bill at 2x minutes; a platform shipping broken costs more.
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "windows-latest", "macos-15"]') }}
+        features: ["default"]
+        flags: [""]
         include:
-          - os: ubuntu-latest
-            features: "default"
-            flags: ""
           - os: ubuntu-latest
             features: "dev,claude-subscription"
             flags: "--no-default-features --features dev,claude-subscription"
-          - os: macos-15
-            features: "default"
-            flags: ""
-          # Windows compiles a different crate — anything behind `#[cfg(unix)]`
-          # is absent and anything unix-only that leaked past a gate is a hard
-          # error. Nothing else in CI notices: fmt, clippy and tests all ran
-          # green on Linux while v0.3.43 was being built without Windows
-          # binaries, because a Unix socket type does not exist there. That was
-          # found by the release job, i.e. after the release was public.
-          #
-          # `cache-warm` does build Windows, but only when the dependency graph
-          # changes — which a version bump always does, so it fires at the same
-          # moment as the tag rather than before it. This job closes that gap by
-          # running on every push, on the default feature set (no CUDA, so it is
-          # far short of the GPU warm build). Windows runners bill at 2x
-          # minutes; a platform shipping broken costs more.
-          - os: windows-latest
-            features: "default"
-            flags: ""
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
+          toolchain: "1.101.0" # = rust-toolchain.toml
           components: clippy
       - name: Refresh package indexes (Linux)
         if: runner.os == 'Linux'
@@ -275,10 +300,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15]
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-15"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: "1.101.0" # = rust-toolchain.toml
       - name: Refresh package indexes (Linux)
         if: runner.os == 'Linux'
         uses: ./.github/actions/apt-update
@@ -294,6 +321,7 @@ jobs:
           cache-bin: false
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run unit tests
+        if: needs.fmt.outputs.code == 'true'
         run: cargo test --locked --lib --bins
       # Linux only. The feature set differs from the run above in a handful of
       # `cfg(not(feature = "claude-subscription"))` arms and the frontend crate,
@@ -301,22 +329,23 @@ jobs:
       # Linux. On macOS this pass was 5 of the 12 minutes that made macOS the
       # critical path of the whole workflow.
       - name: Run unit tests (dev,claude-subscription features)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && needs.fmt.outputs.code == 'true'
         run: cargo test --locked --no-default-features --features dev,claude-subscription --lib --bins
       # Integration tests use multi-process spawning + named-pipe IPC that
       # has been validated on Linux + Windows but not exercised on macOS.
       # Run them only on Linux until we catch the first failure on macOS
       # and decide whether to fix or skip-list per test.
       - name: Run integration tests (Linux only)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && needs.fmt.outputs.code == 'true'
         run: cargo test --locked --test integration -- --test-threads=1
       - name: Run phase 10/11 integration tests (Linux only)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && needs.fmt.outputs.code == 'true'
         run: cargo test --locked --test integration_phase10_11 -- --test-threads=1
       # yamux_substream tests use TCP/QUIC transport only (no named-pipe IPC),
       # so they're safe to run on macOS — the Linux-only guard was copy-pasted
       # from the multi-process integration tests above.
       - name: Run yamux substream tests
+        if: needs.fmt.outputs.code == 'true'
         run: cargo test --locked --test yamux_substream
 
       # `--lib --bins` above excludes every integration target, and the three
@@ -338,6 +367,7 @@ jobs:
       # reach. It holds the wire types every node shares, so a break here is a
       # break in what peers say to each other.
       - name: Run swarmllm-types tests
+        if: needs.fmt.outputs.code == 'true'
         run: cargo test --locked -p swarmllm-types
 
   build:
@@ -346,15 +376,18 @@ jobs:
     # waiting on it added the whole release build (6.4 min on macOS) to the
     # end of every run.
     needs: fmt
+    if: needs.fmt.outputs.code == 'true'
     timeout-minutes: 40
     runs-on: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-24.04' || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15]
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-15"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: "1.101.0" # = rust-toolchain.toml
       - name: Refresh package indexes (Linux)
         if: runner.os == 'Linux'
         uses: ./.github/actions/apt-update
@@ -401,6 +434,7 @@ jobs:
     # is worse than no job, because it is read as coverage.
     name: Feature compile-check ${{ matrix.features }} (Linux)
     needs: fmt
+    if: needs.fmt.outputs.code == 'true'
     timeout-minutes: 90
     runs-on: ubuntu-24.04
     strategy:
@@ -462,6 +496,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: "1.101.0" # = rust-toolchain.toml
       - name: Refresh package indexes
         uses: ./.github/actions/apt-update
       - name: Install system dependencies
