@@ -1002,14 +1002,15 @@ impl SplitModel {
     }
 
     /// The layer whose rows a reply can teach a guesser of its own with
-    /// (#751): the last, where one sits — never beside a model whole on the
-    /// card, where a check costs what it saves
-    /// ([`crate::inference::reply_learner::beside_a_whole_card`]).
+    /// (#751): the last, where one sits and learning pays on the device the
+    /// final norm and the output head run on
+    /// ([`crate::inference::reply_learner::pays_on`]). A model cut between a
+    /// card and the processor learns on the card, wherever its last layer is.
     pub(crate) fn a_reply_teaches_from(&self) -> Option<usize> {
-        use crate::inference::reply_learner::{beside_a_whole_card, learned_guesses_on};
+        use crate::inference::reply_learner::{learned_guesses_on, pays_on};
         let whole_card = self.is_first() && self.runs_entirely_on_card();
         self.final_layer()
-            .filter(|_| learned_guesses_on() && (!whole_card || beside_a_whole_card()))
+            .filter(|_| learned_guesses_on() && pays_on(!self.device.is_cpu(), whole_card))
     }
 
     /// The trunk layer whose rows a guess head beside this split's first

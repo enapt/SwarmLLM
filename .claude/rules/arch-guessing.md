@@ -33,7 +33,8 @@ state at it), a refused guess's row a pair as good as a kept one's, each after t
 position; a forward that does not go on from the last ends the learner, never the reply. One learner a reply, never carried to another (its pairs
 are the conversation). Rows are taken in together (`MOST_WAITING`), so rounds that carry no guess are not slowed. Its pairs fit the room beside the
 layers (`LearnedShape::within`). **`SplitModel::a_reply_teaches_from`** is the one answer to where: what keeps the rows, what makes the guesses and
-what a captured step copies out all ask it, so a model whole on a card pays nothing. A/B `SWARMLLM_LEARNED_PAIRS=0`, before the card's own guesses `SWARMLLM_LEARNED_FIRST=0`.
+what a captured step copies out all ask it. Its price is **`reply_learner::pays_on`**: never where the final norm runs on the processor (twice the step it
+saves), nor beside a model whole on a card. A/B `SWARMLLM_LEARNED_PAIRS=0`, `SWARMLLM_LEARNED_ON_PROCESSOR=1`, before the card's own guesses `SWARMLLM_LEARNED_FIRST=0`.
 
 → `docs/invariants/inference.md` § "Every reply teaches its own guesser"
 

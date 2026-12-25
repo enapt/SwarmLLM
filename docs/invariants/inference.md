@@ -13687,6 +13687,11 @@ family with a final norm and an output head.
 - **A model whole on a card learns nothing** (`SWARMLLM_LEARNED_ON_CARD=1` to measure): its check there costs too little to save, and the learner made replies 5-24% slower.
   `SplitModel::a_reply_teaches_from` says so to all three who ask: what keeps the rows, what makes the guesses, and what every captured step
   copies out (`layers_every_captured_step_keeps`), which at first copied the last layer's rows on every card decode for nobody.
+- **Nor does one whose final norm and output head run on the processor** (`reply_learner::pays_on`, 2026-12-25; `SWARMLLM_LEARNED_ON_PROCESSOR=1` to measure). The first cut
+  of v0.3.360 taught there too, unmeasured. Its release check caught it (`split_rig.sh failover`, three processor nodes, Llama 3.2 3B, the last 25 of 28 layers): 142 ms of
+  learning and guessing on top of a 67 ms step, 120 words in 15.4 s instead of 7.6 (the same binary, `SWARMLLM_LEARNED_PAIRS=0`). The rounds fell only from 92 to 63, so by
+  arithmetic a 130 ms link would not pay for it either (63 x 347 ms, 92 x 197). A model whole on the processor wrote 5-13% slower with it than v0.3.359 (six questions, twice). A model
+  cut between a card and the processor learns on the card (`mtp_hidden_from` moves the rows there), so it keeps its gain. A cheaper guesser for a processor: FUTURE_WORK #763.
 - **It starts cold.** A tail never receives the prompt's words, and without them it keeps 93% of the gain (2.29 of 2.45): they are not worth sending.
 - **It learns BEFORE it guesses.** Taking in the newest check after the answer is sent, to save its time, keeps 2.06 instead of 2.45.
 - **Learning in batches** (`MOST_WAITING`): one row costs nearly what fifty do, because the update touches the whole inverse; so pairs wait until a guess is asked or 48 have gathered.

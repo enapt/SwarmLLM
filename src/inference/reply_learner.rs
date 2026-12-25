@@ -509,9 +509,28 @@ pub(crate) fn before_the_cards_own() -> bool {
 
 /// Does a model that runs whole on a graphics card learn a guesser too? Its plain step costs less than learning from a check does
 /// (Llama 3.2 3B: 7 ms against 25), so no by default; `SWARMLLM_LEARNED_ON_CARD=1` for a measurement.
-pub(crate) fn beside_a_whole_card() -> bool {
+fn beside_a_whole_card() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SWARMLLM_LEARNED_ON_CARD").as_deref() == Ok("1"))
+}
+
+/// Does a reply learn a guesser where the final norm and the output head run on the processor? Learning from a check and growing the next tree
+/// took 142 ms there beside a plain step of 67 (Llama 3.2 3B, the last 25 of 28 layers of a split, 2026-12-25): 120 words were written in
+/// 15.4 s instead of 7.6, in 63 rounds instead of 92, which by those figures a link of 130 ms would not make up for either. So no by default;
+/// `SWARMLLM_LEARNED_ON_PROCESSOR=1` for a measurement.
+fn on_a_processor() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_LEARNED_ON_PROCESSOR").as_deref() == Ok("1"))
+}
+
+/// Does what a reply teaches its guesser save more than it costs? `on_a_card`: where the model's final norm and output head run, which is where
+/// it learns; `whole_there`: the whole model runs on that card.
+pub(crate) fn pays_on(on_a_card: bool, whole_there: bool) -> bool {
+    if on_a_card {
+        !whole_there || beside_a_whole_card()
+    } else {
+        on_a_processor()
+    }
 }
 
 /// Whether this computer's last layers may teach a reply its guesser.
@@ -567,6 +586,18 @@ mod tests {
                 kept: vec![true, false, false, true],
             }
         );
+    }
+
+    /// v0.3.360's first cut taught a guesser on a processor too, at twice the price of the step it saved. A segment that ends a model there
+    /// keeps no rows and makes no guesses, so an asker goes back to its own after two answers.
+    #[test]
+    fn a_reply_teaches_no_guesser_on_a_processor() {
+        assert!(!pays_on(false, false));
+        assert!(pays_on(true, false), "the end of a split, or a model cut");
+        assert!(!pays_on(true, true), "a model whole on a card");
+        let model = crate::inference::split::tests::drafting::whole_model();
+        assert!(model.final_layer().is_some());
+        assert_eq!(model.a_reply_teaches_from(), None);
     }
 
     /// A reply followed forward by forward: no guess before a pair is learned, then guesses after its last word; a forward from another place

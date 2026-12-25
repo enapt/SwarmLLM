@@ -7,7 +7,7 @@
   families with a small sibling of their own had one. Now one helper guesses for every family: its words are matched to the big model's by how they
   are spelled. Your computer fetches it once, the first time it is needed (0.5 to 1.3 GB). The other computers need no update for this part.
 - Where no helper fits, each reply teaches its own: the computer that finishes the reply learns from it as it writes and sends its next guesses
-  along with every answer. No extra file, any model. That computer needs this version.
+  along with every answer. No extra file, any model. That computer needs this version and a graphics card.
 - Gemma and gpt-oss models could check only one line of guesses a trip; they now check several alternatives at once, like the other families.
   Every computer sharing the model needs this version.
 - Between a laptop in Thailand and a volunteer's computer in Australia still on v0.3.359, in tokens a second: Mistral 7B prose 6.4 → 23, code

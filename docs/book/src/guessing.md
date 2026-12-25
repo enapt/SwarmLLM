@@ -59,7 +59,7 @@ choice, never the guesser's.
 | Guesser | Where it is used | What it needs |
 |---|---|---|
 | **The conversation itself** | Any model, on one computer or split | Nothing: it reuses runs of words already in the prompt or the reply |
-| **What this reply has shown so far** | Any model, on one computer or split | Nothing: it is learned while the reply is written |
+| **What this reply has shown so far** | Any model split across computers, or shared between a graphics card and the processor | Nothing: it is learned while the reply is written |
 | **A small model beside it** | A model split across computers, and one run whole | A small model of the same family, else a small general one, fetched automatically |
 | **The model's own guess head** | Qwen 3.5 and 3.6 models whose file carries one | 120-900 MB more memory on the device it sits on |
 | **The block drafter** | Qwen 3.5, 3.6 and 3.8 and Gemma 4, on a computer with a graphics card | A separate 0.4-2 GB file per model, fetched automatically |
@@ -95,7 +95,8 @@ reply ends. Wrong guesses teach it as well as right ones, so it improves over
 the first few hundred words.
 
 In a split it runs on the computer that finishes each word, so its guesses
-travel back together with the answer and cost no extra trip.
+travel back together with the answer and cost no extra trip. That computer needs a
+graphics card: on a processor the learning takes longer than the words it saves.
 
 ### A small model beside it
 

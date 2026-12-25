@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #763**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #765**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -1577,6 +1577,24 @@ the field, plus a failure class that separates "unreachable / no worker"
 holder-set) counter of the first class only, with hysteresis — never a continuous multiplier.
 
 ### Network and transport
+
+#### #764 — A helper reads a long prompt late in a reply that is nearly over
+`P3` · perf-local · **OPEN** — 2026-12-25 · history: #541 (f), #752
+
+**Now:** `sibling_may_start` rents before it buys: the helper reads the prompt once the reply has run long enough to have paid for it, whatever is LEFT of the reply. Llama 3.2 3B
+on the processor over a 1,500-token text, at most 128 words: 15.3 tok/s in one sitting, 11.2 in the next, where the read came near the end. #752 gives a helper to every
+family, so more replies meet it.
+**Next:** the reply's own limit is a known horizon (`max_tokens` less what is written): buy only where the words left, at `SIBLING_SAVES` each, repay the read. **Accept:** the
+same six questions (`wholecpu.py`) at 128 words never slower than without a helper, and none slower at 600.
+
+#### #763 — A computer that finishes a reply on its PROCESSOR sends no guesses with its answers: learning them costs twice the step they save
+`P2` · perf-split, perf-cpu · **OPEN** — 2026-12-25 · history: #751, #756
+
+**Now:** `reply_learner::pays_on` says no there, after v0.3.360's release check: 142 ms a round for 1,024 pairs and up to 63 guesses beside a 67 ms step (Llama 3.2 3B),
+120 words in 15.4 s instead of 7.6. The asker goes back to what it can copy, as before #751, unless it holds a helper (#752, #756).
+**Next:** time the parts on a processor (the inverse's update, the kernel, the output head over the whole vocabulary for each level), then the smallest guesser that
+pays: fewer pairs, a chain of 2-4, the head read for the likeliest words alone. And let the asker price it: `FarSource` knows `far_ms` and the words kept, and should stop
+asking where they do not pay, whatever the far end is. **Accept:** on three processor nodes no reply slower than without it, at 0 and 130 ms.
 
 #### #762 — A flow reads a link that LOSES packets as one that is full, and sends a third as many checks ahead
 `P1` · split speed / transport · **OPEN — measure first** — 2026-12-25 · related: #642, #411, #760
@@ -4141,7 +4159,7 @@ to the memory left beside the layers.
 cold 93% of it, so the prompt's words are not sent.
 
 **Where:** `split::learned` (the regression), `reply_learner` (one a reply), `far_guesses` + `pipeline::far_source` (the wire and the asking side,
-#745's), `MtpGuesses` (one computer). Switches: `SWARMLLM_LEARNED_PAIRS=0`, `SWARMLLM_FAR_GUESSES=0`, `SWARMLLM_LEARNED_FIRST=0`.
+#745's), `MtpGuesses` (one computer). Only where the final norm runs on a card (#763). Switches: `SWARMLLM_LEARNED_PAIRS=0`, `SWARMLLM_FAR_GUESSES=0`, `SWARMLLM_LEARNED_FIRST=0`.
 
 #### #745 — Gemma 4's own helper model reads the big model's memory: no cost on a long prompt, and it belongs at a split's far end
 `P1` · perf-split, perf-local · **OPEN** — 2026-12-24 · history: #115 (5), #428
