@@ -11,7 +11,7 @@
 - Gemma and gpt-oss models could check only one line of guesses a trip; they now check several alternatives at once, like the other families.
   Every computer sharing the model needs this version.
 - Between a laptop in Thailand and a volunteer's computer in Australia still on v0.3.359, in tokens a second: Mistral 7B prose 6.4 → 23, code
-  7.1-7.4 → 35-38. GLM-4 9B prose 6.1 → 12-14, code 8.0 → 39-41.
+  7.1-7.4 → 35-38. GLM-4 9B prose 6.1 → 12-14, code 8.0 → 39-41. In an hour when that link was poor Mistral wrote 15 and 22.
 - On one desk, the link made 130 ms long, 160 tokens, before and after: Mistral 7B a story 27.0 → 12.4 s, code 21.7 → 5.9 s, an explanation
   24.9 → 8.7 s. Gemma 3 4B 25.6 → 16.6, 20.7 → 5.8, 23.1 → 10.2 s. Llama 3.2 3B with no helper at all 25.9 → 14.1, 18.4 → 9.7, 22.4 → 11.6 s.
 - The words stay the big model's own: a guess is kept only when it is what the model would have written.

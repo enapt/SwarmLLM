@@ -5718,7 +5718,15 @@ out, a closed connection reported only the newest. It now compares the number.
 
 To see it: `SWARMLLM_FAULT_LOSE_FORWARD=<n>` on the asker loses every n-th
 numbered forward (`<n>:arrived`: it arrives, only the receipt is lost); the log says `a streamed forward was lost on the way — sent
-again under its own number`; `SWARMLLM_RESEND_LOST=0` restores the old wait. Not covered: a chain of several far computers
+again under its own number`; `SWARMLLM_RESEND_LOST=0` restores the old wait.
+Measured 2026-12-25 on the real link (Mistral 7B, 3 of 9 parts here, the rest in
+Australia on v0.3.359; `~/swarmllm-gate/n1225/link760.sh`, one check in 25 lost):
+sent again 32 of 32, no wait ran out, prose 12.1 / 11.7 s and code 9.0 / 8.4 s
+for 160 tokens; without, 4 losses made 2 freezes of 30 s, the computer left the
+plans twice, code 38.4 s. With the check arriving and only the receipt lost, 27
+sent again, 26 refused as already run and passed over. In one sitting clean /
+losing / clean: prose 14.6 / 14.5 / 14.8, code 21.5 / 21.7 / 21.7 tokens a
+second. Not covered: a chain of several far computers
 (#761). Guards: `a_numbered_forward_lost_on_the_way_is_sent_again_once`,
 `nothing_else_that_fails_is_sent_again`,
 `the_refusal_of_a_second_copy_leaves_the_wait_for_the_first_ones_answer`,

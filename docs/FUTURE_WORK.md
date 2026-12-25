@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #762**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #763**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -1577,6 +1577,20 @@ the field, plus a failure class that separates "unreachable / no worker"
 holder-set) counter of the first class only, with hysteresis — never a continuous multiplier.
 
 ### Network and transport
+
+#### #762 — A flow reads a link that LOSES packets as one that is full, and sends a third as many checks ahead
+`P1` · split speed / transport · **OPEN — measure first** — 2026-12-25 · related: #642, #411, #760
+
+**Now:** the same split (Mistral 7B, TH → AU) wrote code at 35-38 tok/s at 05:25 ICT and 21.5-21.7 at 07:45. At 05:25 and 06:47 under 1% of 3,060 trips were
+late. At 07:45 41% of 667 were, by WHOLE round trips: link times pile up at 140-180 ms (394), 300-380 (226), 500-540 (35), 680-700 (3), with almost
+nothing between. A full queue would smear them; a step of one round trip is a message sent again, or one that did not fit the connection's window after a
+loss. `FlowGuard` (LEDBAT, RFC 6817) sees only delay past the least, takes it for a queue, and cut the checks out from 8 levels of 128 rows to 2 of 32-43
+(7-17 cuts a reply). And each late check holds those numbered after it at the far end.
+**Next:** (1) log quinn's `PathStats` beside each flow's end (lost packets, congestion events, window), on both computers, and read a poor hour: loss, or a
+window that shrank? (2) If loss: tell the guard (a delay with a loss in it is no queue sample, as TCP's Karn rule drops a re-sent segment's time), and
+time 8x128 against the cut on `netem loss 1%` at 150 ms, then on the real link. (3) If the window: `SWARMLLM_FLOW_*` cannot help, the transport's
+congestion control is the lever. **Prior art to read first:** BBR's loss-tolerant model, QUIC DATAGRAM + forward error correction for small urgent
+messages (RFC 9221), Karn's algorithm.
 
 #### #642 — A far split's decode rounds queue behind part uploads on the far computer's uplink: uploads now step aside for a reply; tail loss unmeasured
 `P1` · split speed / transport · **PARTIAL** — 2026-12-20 · 12-21 uploads yield to inference (in v0.3.357) · history: archive § "Entry bodies to 2026-12-21" #642
