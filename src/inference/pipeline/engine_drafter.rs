@@ -45,6 +45,10 @@ pub(crate) struct DrafterSpec {
     /// The target it guesses for, whose conversation room on the card its
     /// load leaves standing (`ModelProcessPool::draft`'s `beside`).
     pub guesses_for: ModelId,
+    /// It keeps a recurrent state (Qwen 3.5's families), which gives back
+    /// nothing a check kept of its guesses: they are read again
+    /// ([`EngineDrafter::settle`]).
+    pub recurrent: bool,
 }
 
 impl DrafterSpec {
@@ -316,14 +320,16 @@ pub(crate) enum DrafterUse {
     /// Guess chains, trees and flows, and take a refused guess back by cutting
     /// its cache: no recurrent state.
     Anywhere,
-    /// Grow a tree that flows and nothing else (`docs/plans/recurrent_flow.md`
-    /// stage 4): a reply of a RECURRENT target guesses only there. A drafter
-    /// with recurrent state may serve it — its tree is held as a flow too,
-    /// taken back only to a start (`SplitModel::grow_flow`, stage 3 (b)) — and
-    /// any other must read a tree (`ModelArch::reads_draft_trees`), or it would
-    /// fail its first flow. The planner's room and the download pass's fetch
-    /// ask it too, through [`DrafterUse::for_target`].
-    OnlyInAFlow,
+    /// Guess for a RECURRENT target: in a tree that flows
+    /// (`docs/plans/recurrent_flow.md` stage 4), and in rounds of one chain
+    /// where none can (`dsd_flow::SmallModelGuesses`), never in tree rounds or
+    /// the chain stream. A drafter with recurrent state may serve it — taken
+    /// back only to a start in either (`SplitModel::grow_flow`, stage 3 (b);
+    /// `SplitModel::draft_chain`) — and any other must read a tree
+    /// (`ModelArch::reads_draft_trees`), or it would fail its first flow. The
+    /// planner's room and the download pass's fetch ask it too, through
+    /// [`DrafterUse::for_target`].
+    ForARecurrentTarget,
 }
 
 impl DrafterUse {
@@ -351,7 +357,7 @@ impl DrafterUse {
     fn for_target_given(recurrent: bool, flow_on: bool) -> Option<Self> {
         match (recurrent, flow_on) {
             (false, _) => Some(Self::Anywhere),
-            (true, true) => Some(Self::OnlyInAFlow),
+            (true, true) => Some(Self::ForARecurrentTarget),
             (true, false) => None,
         }
     }
@@ -361,7 +367,7 @@ impl DrafterUse {
 fn usable_for(arch: &crate::inference::model_arch::ModelArch, using: DrafterUse) -> bool {
     match using {
         DrafterUse::Anywhere => !arch.is_hybrid_ssm(),
-        DrafterUse::OnlyInAFlow => arch.is_hybrid_ssm() || arch.reads_draft_trees(),
+        DrafterUse::ForARecurrentTarget => arch.is_hybrid_ssm() || arch.reads_draft_trees(),
     }
 }
 
@@ -434,6 +440,7 @@ fn could_draft(
         reads,
         words,
         guesses_for: target.clone(),
+        recurrent: arch.is_hybrid_ssm(),
     })
 }
 
@@ -523,7 +530,8 @@ pub(super) async fn load_the_helper_ahead(
     let Some(spec) = engine_drafter_for(state, target, conversation, &here, using) else {
         return;
     };
-    if using == DrafterUse::OnlyInAFlow
+    if using == DrafterUse::ForARecurrentTarget
+        && !super::dsd_flow::recurrent_rounds_on()
         && !super::dsd_flow::flows_from_this_processor(state, segments, inference.pipeline_chaining)
         && !guesses_on_a_card(state, &spec, conversation, &here)
     {
@@ -2287,9 +2295,17 @@ impl EngineDrafter {
     /// read every guess but the last, so that many of the kept ones are already
     /// in it and stay; the rest of the call's positions are cut next time.
     /// A round drafted elsewhere has no open call and changes nothing here.
+    ///
+    /// A recurrent drafter's state goes back only to where the guesses began
+    /// (`SplitModel::draft_chain` keeps it there): the kept ones are read again.
     pub(super) fn settle(&mut self, kept: usize) {
         if let Some((read_to, guessed)) = self.open.take() {
-            self.valid = read_to + kept.min(guessed.saturating_sub(1));
+            let in_place = if self.spec.recurrent {
+                0
+            } else {
+                kept.min(guessed.saturating_sub(1))
+            };
+            self.valid = read_to + in_place;
         }
     }
 
@@ -2354,6 +2370,7 @@ mod tests {
                 reads: 1000,
                 words: Words::Shared,
                 guesses_for: ModelId("target".into()),
+                recurrent: false,
             },
             uuid::Uuid::nil(),
             prompt.to_vec(),
@@ -2394,6 +2411,20 @@ mod tests {
         assert_eq!(d.valid(), 10);
         d.push(&[30, 31]);
         assert_eq!(&d.seq[d.valid..], &[23, 24, 30, 31]);
+    }
+
+    /// A recurrent drafter keeps nothing it read of its own guesses: its state
+    /// went back to where they began, so the next call reads the kept ones too.
+    #[test]
+    fn a_recurrent_drafter_reads_the_kept_guesses_again() {
+        let mut d = drafter(&[1, 2, 3]);
+        d.spec.recurrent = true;
+        d.push(&[10]);
+        d.open = Some((4, 4));
+        d.settle(2);
+        assert_eq!(d.valid(), 4);
+        d.push(&[11, 12, 13]);
+        assert_eq!(&d.seq[d.valid..], &[11, 12, 13]);
     }
 
     /// A stream drafts on as if every guess were kept, then rewinds to the
@@ -2484,6 +2515,7 @@ mod tests {
             reads: 1,
             words: Words::Shared,
             guesses_for: ModelId("target".into()),
+            recurrent: false,
         }
     }
 
@@ -2499,7 +2531,7 @@ mod tests {
     /// first chose the 1.5B in system memory, no tree flowed, and prose fell
     /// from 19.0 to 7.2 tok/s.
     #[test]
-    fn a_recurrent_drafter_is_chosen_only_to_grow_a_flow() {
+    fn a_recurrent_drafter_is_chosen_only_for_a_recurrent_target() {
         use crate::inference::model_arch::ModelArch;
         let arch = ModelArch::from_gguf_arch;
         // Qwen 3.5's DeltaNet takes a refused guess back only to a tree's
@@ -2510,15 +2542,18 @@ mod tests {
                 "{recurrent}"
             );
             assert!(
-                usable_for(&arch(recurrent), DrafterUse::OnlyInAFlow),
+                usable_for(&arch(recurrent), DrafterUse::ForARecurrentTarget),
                 "{recurrent}"
             );
         }
         // Any other drafter of a flow must read a tree, or its first fails.
-        assert!(usable_for(&arch("qwen2"), DrafterUse::OnlyInAFlow));
-        assert!(usable_for(&arch("llama"), DrafterUse::OnlyInAFlow));
-        assert!(usable_for(&arch("gemma2"), DrafterUse::OnlyInAFlow));
-        assert!(!usable_for(&arch("deepseek2"), DrafterUse::OnlyInAFlow));
+        assert!(usable_for(&arch("qwen2"), DrafterUse::ForARecurrentTarget));
+        assert!(usable_for(&arch("llama"), DrafterUse::ForARecurrentTarget));
+        assert!(usable_for(&arch("gemma2"), DrafterUse::ForARecurrentTarget));
+        assert!(!usable_for(
+            &arch("deepseek2"),
+            DrafterUse::ForARecurrentTarget
+        ));
         assert!(usable_for(&arch("deepseek2"), DrafterUse::Anywhere));
     }
 
@@ -2539,7 +2574,7 @@ mod tests {
         );
         assert_eq!(
             DrafterUse::for_target_given(true, true),
-            Some(DrafterUse::OnlyInAFlow)
+            Some(DrafterUse::ForARecurrentTarget)
         );
         assert_eq!(DrafterUse::for_target_given(true, false), None);
     }
@@ -3710,6 +3745,7 @@ mod tests {
                 reads: 1000,
                 words: Words::Shared,
                 guesses_for: ModelId("target".into()),
+                recurrent: false,
             },
             draft_key(),
             vec![1, 2, 3],
@@ -3759,6 +3795,7 @@ mod tests {
                 reads: 151_936,
                 words: Words::Shared,
                 guesses_for: ModelId("target".into()),
+                recurrent: false,
             })
         };
         let only = |have: &'static [&'static str]| move |m: &ModelId| have.contains(&m.0.as_str());
@@ -3864,6 +3901,7 @@ mod tests {
                 reads: 151_936,
                 words: Words::Shared,
                 guesses_for: ModelId("target".into()),
+                recurrent: false,
             })
         };
         let headers =

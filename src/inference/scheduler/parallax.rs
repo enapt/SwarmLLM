@@ -520,6 +520,25 @@ pub(super) fn led_hop_ms(from: &NodeCandidate, to: &NodeCandidate) -> Option<f32
     Some(one_way * to.led_passes() * attempts(to))
 }
 
+/// What entering the peer `c` a SECOND time in one chain adds to its price
+/// there: a round trip a round, where the figure it is priced by holds one
+/// already. A figure timed on a split's steps spreads ONE visit's trip over its
+/// layers ([`vertex_cost_as`]), so a second run read as a few layers more, and
+/// the cheapest chain cut a far peer's four layers into two visits (the 35B's
+/// candidates of 2026-12-22: 238 ms a token unseen). Zero where the visit is
+/// priced already: an unmeasured peer, a fixed cost a visit, the peer's own
+/// word. Asked by the search and by a plan's price alike.
+fn second_visit_ms(c: &NodeCandidate, range: (u32, u32), ahead: u32, num_layers: u32) -> f32 {
+    let holds_one_trip = c.observed_latency_ms_per_layer.is_some()
+        && c.observed_fixed_ms_per_visit.is_none()
+        && c.observed_latency_timed_on
+            .is_none_or(|t| t.carries_the_round_trip());
+    if !holds_one_trip {
+        return 0.0;
+    }
+    c.latency_ms as f32 * c.rounds_entered(range, ahead, num_layers) * attempts(c)
+}
+
 /// Compute per-vertex cost for a (candidate, range) pair, as a chain this
 /// node drives — every caller but the led chain's pricing — and as the start
 /// of that machine's run (nothing of it ahead, [`layers_ahead_in_run`]).
@@ -1153,8 +1172,12 @@ pub(super) fn chain_cost_terms(
             if here {
                 here_before += width;
             }
+            // Entered before, with another machine between: only a peer whose
+            // visits the search counts ([`capped_peer_takes`]).
+            let again =
+                !led && !here && !same && segments[..i].iter().any(|s| s.node_id == seg.node_id);
             find(&seg.node_id).map(|c| {
-                vertex_cost_as(
+                let mut cost = vertex_cost_as(
                     c,
                     seg.layer_range,
                     local_node_id,
@@ -1162,7 +1185,11 @@ pub(super) fn chain_cost_terms(
                     prompt_tokens,
                     role(i),
                     ahead,
-                )
+                );
+                if again && c.max_hostable_layers.is_some() {
+                    cost.network_ms += second_visit_ms(c, seg.layer_range, ahead, num_layers);
+                }
+                cost
             })
         })
         .fold(VertexCost::default(), |sum, v| VertexCost {
@@ -1291,8 +1318,9 @@ pub(super) fn route_shortest_path(
 /// [`route_shortest_path`] with each capped peer's visits stated: every
 /// pass of it — both tails, both trust settings, the held-range retry — in
 /// the one mode, so a chain entering a peer again can never displace a chain
-/// any pass of the old search found (#614's review). Only the router's last
-/// tries before greedy pass [`PeerVisits::AgainWhereItFits`].
+/// any pass of the old search found (#614's review). The router passes
+/// [`PeerVisits::AgainWhereItFits`] in its last tries before greedy, and once
+/// beside a chain found, to leave a computer out ([`leaves_a_computer_out`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn route_shortest_path_as(
     num_layers: u32,
@@ -1983,10 +2011,62 @@ pub(super) enum PeerVisits {
     /// Again while every range the chain hands it fits its figure together
     /// ([`capped_peer_takes`]). Its price sees the second hop but not the
     /// second worker the peer runs beside the first, so it may rescue a
-    /// request, never displace a chain that keeps peers whole: ranked with
-    /// them, a 70B's fast tail peer took 7 middle layers and the slow peer came
+    /// request, and displace a chain that keeps peers whole only where that
+    /// leaves a computer out ([`leaves_a_computer_out`]): ranked freely, a
+    /// 70B's fast tail peer took 7 middle layers and the slow peer came
     /// back for the last 3 (`a_range_ending_the_model_is_weighed_with_its_output_head`).
     AgainWhereItFits,
+}
+
+/// How much less a chain entering a peer again must cost to be taken for the
+/// computer it leaves out ([`leaves_a_computer_out`]): a tenth, for the second
+/// worker its price does not see.
+const LEFT_OUT_COSTS_AT_MOST: f32 = 0.9;
+
+/// Is `again`, a chain that enters a peer a second time, taken over `once`,
+/// which keeps every peer to one run of layers? Only where it crosses a
+/// computer FEWER and is priced a tenth cheaper: every token then crosses one
+/// long link less, and one computer less can end the reply. A chain over as
+/// many computers is only `once` cut otherwise, which the price cannot rank
+/// ([`PeerVisits::AgainWhereItFits`]).
+///
+/// And only where `once` has this computer's layers between two peers': the
+/// checks of a chain whose peers stand together may stream or flow, those of
+/// one that enters a peer again never do (`dsd_stream::stream_shape`), and no
+/// price here sees that.
+///
+/// Qwen3.6-35B-A3B, 2026-12-22: a peer on this network 1 ms away ran layers
+/// [24, 28) and held the last one too, with room for it — and one run a peer
+/// sent that one layer to a third continent, 391 ms of each token's 891.
+pub(super) fn leaves_a_computer_out(
+    once: &[PipelineSegment],
+    again: &[PipelineSegment],
+    local_node_id: &NodeId,
+    once_ms: f32,
+    again_ms: f32,
+) -> bool {
+    !peers_stand_together(once, local_node_id)
+        && peers_crossed(again, local_node_id) < peers_crossed(once, local_node_id)
+        && again_ms <= once_ms * LEFT_OUT_COSTS_AT_MOST
+}
+
+/// Do a chain's peers follow one another, with none of this computer's layers
+/// between two of them?
+fn peers_stand_together(segments: &[PipelineSegment], local_node_id: &NodeId) -> bool {
+    let here = |s: &PipelineSegment| s.node_id == *local_node_id;
+    let mut rest = segments.iter().skip_while(|s| here(s));
+    rest.by_ref().find(|s| here(s));
+    rest.all(here)
+}
+
+/// Computers other than this one that a chain runs on.
+pub(super) fn peers_crossed(segments: &[PipelineSegment], local_node_id: &NodeId) -> usize {
+    segments
+        .iter()
+        .map(|s| &s.node_id)
+        .filter(|n| *n != local_node_id)
+        .collect::<std::collections::HashSet<_>>()
+        .len()
 }
 
 /// May a chain ever enter a capped peer again? `SWARMLLM_CAPPED_PEER_ONCE=1`
@@ -3192,9 +3272,17 @@ fn route_over(
                         ))
                         .map(|(own, hop)| own + hop),
                 };
-                let Some(step) = step else {
+                let Some(mut step) = step else {
                     continue;
                 };
+                let w_cand = vertices[w_idx].cand_idx;
+                let entered_before = cap_slot
+                    .get(&w_cand)
+                    .is_some_and(|&slot| charged[v_idx][slot].is_some());
+                if entered_before && led_by.is_none() {
+                    let range = vertices[w_idx].range;
+                    step += second_visit_ms(&candidates[w_cand], range, ahead, num_layers);
+                }
                 let new_cost = best_cost[v_idx] + step;
                 if new_cost < best_cost[w_idx] {
                     best_cost[w_idx] = new_cost;
@@ -5090,6 +5178,142 @@ mod tests {
         );
     }
 
+    /// The live node's Qwen3.6-35B-A3B on 2026-12-22 (its own candidate lines):
+    /// the peer on this network runs [24, 28) and holds layer 39 as well, with
+    /// room for both, so the chain needs no third continent for one layer.
+    #[test]
+    fn a_peer_takes_a_second_run_where_that_leaves_a_computer_out() {
+        let local = NodeId([1u8; 32]);
+        let mut here = cand(
+            1,
+            vec![(28, 32), (34, 35), (36, 39)],
+            0,
+            0.0,
+            false,
+            false,
+            56.0,
+        );
+        // The figures count the layers this node's worker would ADD: four more.
+        here.max_hostable_layers = Some(9);
+        let held = Some(crate::daemon::state::TimedOn::HeldSteps { reports: 1 });
+        let steps =
+            |layers| Some(crate::daemon::state::TimedOn::DecodeSteps { samples: 7, layers });
+        let mut lan = cand(
+            2,
+            vec![(0, 1), (15, 16), (21, 28), (32, 33), (39, 40)],
+            1,
+            0.0,
+            true,
+            true,
+            4.4,
+        );
+        lan.max_hostable_layers = Some(7);
+        lan.observed_latency_ms_per_layer = Some(3.25);
+        lan.observed_latency_timed_on = held;
+        let mut card = cand(3, vec![(0, 24)], 138, 0.0, true, false, 45.0);
+        card.max_hostable_layers = Some(40);
+        card.observed_latency_ms_per_layer = Some(0.83);
+        card.observed_latency_timed_on = held;
+        // Both timed on a split's steps, so each figure holds its round trip.
+        let mut far = cand(4, vec![(0, 40)], 396, 0.0, true, true, 19.1);
+        far.max_hostable_layers = Some(13);
+        far.observed_latency_ms_per_layer = Some(716.8);
+        far.observed_latency_timed_on = steps(1);
+        let mut nearer = cand(5, vec![(0, 40)], 238, 0.0, true, true, 2.0);
+        nearer.max_hostable_layers = Some(8);
+        nearer.observed_latency_ms_per_layer = Some(55.5);
+        nearer.observed_latency_timed_on = steps(5);
+        let mut all = [here, lan, card, far, nearer];
+        // The output head, 0.73 of a layer there, which a range ending the
+        // model loads beside itself.
+        for c in &mut all {
+            c.range_weights = Some(range_weights_of(40, 1, 382));
+        }
+        let route = |visits: PeerVisits| {
+            route_shortest_path_as(
+                40,
+                &all,
+                &local,
+                false,
+                true,
+                CapacityBound::Everyone,
+                Some(49),
+                visits,
+            )
+            .expect("a chain")
+        };
+        let price = |s: &[PipelineSegment]| chain_cost_ms(s, &all, &local, 40, Some(49));
+        let once = route(PeerVisits::OnceEach);
+        let ran = |s: &[PipelineSegment]| {
+            s.iter()
+                .map(|s| (s.node_id.0[0], s.layer_range))
+                .collect::<Vec<_>>()
+        };
+        // What ran that day.
+        assert_eq!(
+            ran(&once),
+            [
+                (3, (0, 24)),
+                (2, (24, 28)),
+                (1, (28, 32)),
+                (5, (32, 36)),
+                (1, (36, 39)),
+                (4, (39, 40))
+            ]
+        );
+        let again = route(PeerVisits::AgainWhereItFits);
+        // Never the far peer twice: its second visit is a trip of its own.
+        let visits = ran(&again).iter().filter(|(n, _)| *n == 5).count();
+        assert_eq!(visits, 1, "{:?}", ran(&again));
+        assert_eq!(
+            again.last().unwrap().node_id,
+            NodeId([2u8; 32]),
+            "{again:?}"
+        );
+        assert!(
+            leaves_a_computer_out(&once, &again, &local, price(&once), price(&again)),
+            "once {:?} at {} ms, again {:?} at {} ms",
+            once,
+            price(&once),
+            again,
+            price(&again)
+        );
+    }
+
+    /// [`leaves_a_computer_out`]: never the same computers cut otherwise,
+    /// however cheap it is priced, never for a price about the same, and never
+    /// for a chain whose peers stand together, which may flow.
+    #[test]
+    fn a_second_run_displaces_a_chain_only_for_a_computer_fewer() {
+        let local = NodeId([1u8; 32]);
+        let seg = |byte: u8, from: u32, to: u32| PipelineSegment {
+            shard_id: crate::types::ShardId {
+                model_id: crate::types::ModelId("m".into()),
+                index: 0,
+            },
+            node_id: NodeId([byte; 32]),
+            layer_range: (from, to),
+            fresh_slice: false,
+        };
+        let once = [seg(2, 0, 4), seg(1, 4, 8), seg(3, 8, 12)];
+        let same = [seg(3, 0, 2), seg(2, 2, 4), seg(1, 4, 8), seg(3, 8, 12)];
+        let fewer = [seg(2, 0, 2), seg(1, 2, 8), seg(2, 8, 12)];
+        assert_eq!(peers_crossed(&once, &local), 2);
+        assert!(!leaves_a_computer_out(&once, &same, &local, 100.0, 10.0));
+        assert!(leaves_a_computer_out(&once, &fewer, &local, 100.0, 90.0));
+        assert!(!leaves_a_computer_out(&once, &fewer, &local, 100.0, 95.0));
+        for together in [
+            [seg(1, 0, 4), seg(2, 4, 8), seg(3, 8, 12)],
+            [seg(2, 0, 4), seg(3, 4, 8), seg(1, 8, 12)],
+        ] {
+            assert!(peers_stand_together(&together, &local));
+            assert!(!leaves_a_computer_out(
+                &together, &fewer, &local, 100.0, 50.0
+            ));
+        }
+        assert!(!peers_stand_together(&once, &local));
+    }
+
     /// [`capped_peer_takes`]: a peer's ranges are summed against its figure,
     /// never two back to back, and the A/B switch keeps the rule before #614.
     #[test]
@@ -6106,21 +6330,31 @@ mod tests {
     /// and an 822 MB output head — as a peer's bounds see it, every layer at
     /// the file's average (517 MB).
     fn seventy_b_range_weights() -> crate::inference::process_pool::RangeWeights {
+        range_weights_of(80, 564, 822)
+    }
+
+    /// A model of `layers` layers of 500 MB, its token table and output head
+    /// `table_mb` and `head_mb`, weighed for a processor.
+    fn range_weights_of(
+        layers: u32,
+        table_mb: u64,
+        head_mb: u64,
+    ) -> crate::inference::process_pool::RangeWeights {
         const MB: u64 = 1_048_576;
-        let names: Vec<String> = (0..80)
+        let names: Vec<String> = (0..layers)
             .map(|i| format!("blk.{i}.ffn_down.weight"))
             .collect();
         let mut tensors: Vec<(&str, u64)> = names.iter().map(|n| (n.as_str(), 500 * MB)).collect();
-        tensors.push(("token_embd.weight", 564 * MB));
-        tensors.push(("output.weight", 822 * MB));
+        tensors.push(("token_embd.weight", table_mb * MB));
+        tensors.push(("output.weight", head_mb * MB));
         let total: u64 = tensors.iter().map(|(_, b)| b).sum();
         crate::inference::process_pool::RangeWeights {
             weights: std::sync::Arc::new(
                 crate::inference::process_pool::ModelWeights::of(&tensors).expect("layers named"),
             ),
-            num_layers: 80,
-            average_bytes: total / 80,
-            layer_price_bytes: total / 80,
+            num_layers: layers,
+            average_bytes: total / u64::from(layers),
+            layer_price_bytes: total / u64::from(layers),
             on_card: false,
         }
     }

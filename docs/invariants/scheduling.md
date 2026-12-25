@@ -2006,7 +2006,28 @@ So a revisit may rescue a request, never displace a chain that keeps peers
 whole. Test `a_capped_peer_may_be_entered_again_while_its_ranges_fit_its_figure_together`
 (red under the switch); A/B `SWARMLLM_CAPPED_PEER_ONCE=1`.
 
-That rule alone left the 35B failing in a fresh state: with partial ranges off (#180) its whole ranges met
+**One exception since 2026-12-26 (#427): where the second run leaves a whole computer out.** The same 35B on
+2026-12-22 wrote 1.1 tokens a second over Australia `[0, 24)`, the LAN processor `[24, 28)`, here `[28, 32)`, Italy
+`[32, 36)`, here `[36, 39)` and a US peer `[39, 40)`. A token took 891 ms: 169 to Australia, 257 to Italy, 391 to the
+US peer, which computed 21 of them. The LAN peer, 1 ms away, held layer 39 too and had room for seven; the rule above
+sent that one layer to a third continent. So once a chain with every peer in one run is chosen and crosses two peers or
+more, the router asks for one with a second run allowed, every computer held to its own figure, and takes it only where it crosses a
+computer FEWER and is priced a tenth cheaper (`parallax::leaves_a_computer_out`). A second visit pays its own round trip
+(`second_visit_ms`): a figure timed on a split's steps spreads ONE visit's trip over its layers, so a second run read as
+a few layers more, and over these candidates the cheapest chain cut Italy's four layers into two visits, 238 ms a token
+unseen. Both halves of the rule are needed: the price does
+not see the second worker the peer runs, which is why the 70B's chain above ranked wrongly, and that chain crossed as
+many computers. One computer fewer is also one fewer that can end the reply. Not where the first chain's peers stand
+together, with none of this computer's layers between two of them: its checks may stream or flow, which those of a chain
+entering a peer again never do (`dsd_stream::stream_shape`), and no price sees that. And a computer that runs two parts is
+not cancelled when one of them fails over (`distributed::runs_another_part`): a cancel ends everything of the request
+there, the other part's cache with it (review, before the push). Tests
+`a_peer_takes_a_second_run_where_that_leaves_a_computer_out` (that day's candidates) and
+`a_second_run_displaces_a_chain_only_for_a_computer_fewer`; DIAG "a peer takes a second run of layers"; the same switch.
+**Prior art:** none lets a server appear twice. Petals' chains (`sequence_manager.py`) only move forward over one span a
+server, and Parallax's fixed-pipeline router (`request_routing.py`) refuses a repeat; exo's was not read.
+
+The rule of 2026-12-16 alone left the 35B failing in a fresh state: with partial ranges off (#180) its whole ranges met
 nowhere (Italy's `[0, 14)`, Australia's `[13, 33)`), no rung found a chain, and greedy cut the model past the LAN
 peer's figure. It answered only once failed attempts had loaded `[2, 14)` and `[14, 33)`, whose ends the search
 offers. So where no rung finds a chain, the router widens the search BEFORE greedy, each widening only where every
@@ -2614,7 +2635,7 @@ model, and a chain its head leads, keep `forward_passes()`.
   of the same model too (`split_rounds` module doc).
 - **A flow's yield is credited only where every segment runs all on its card**
   (2026-12-17, gotcha #1321), for a model that guesses ONLY in a flow
-  (`DrafterUse::OnlyInAFlow`, `NodeCandidate::guesses_only_in_a_flow`). The
+  (`DrafterUse::ForARecurrentTarget`, `NodeCandidate::guesses_only_in_a_flow`; since 2026-12-26 in rounds elsewhere). The
   27B on the real fleet: the plan leaving the drafter room — here `[0,1)`,
   Australia `[1,64)` with `card_layers=31`, so 32 layers on its processor — was
   priced 35,975 ms at the 1.31 tokens a round flows had yielded over an
@@ -7486,12 +7507,12 @@ round costs one per check.
   2026-10-22, gotcha #932). A peer
   gone silent is the router's to re-plan, never waited on twice. Fault switch:
   `SWARMLLM_FAULT_FLOW_FAIL=<n>`.
-- **A RECURRENT target guesses only in a flow** (Qwen 3.5's DeltaNet, 2026-11-22,
+- **A RECURRENT target's tree is checked only in a flow** (Qwen 3.5's DeltaNet, 2026-11-22,
   `docs/plans/recurrent_flow.md` stage 4): its segments take a refused guess back only to a
   tree's start, which they keep only while the tree flows. `try_dsd_distributed` asks
   `dsd_flow::recurrent_flow_may_start` before any token (every peer advertising
-  `RECURRENT_FLOW`, the tree line), chooses a drafter `DrafterUse::OnlyInAFlow` that guesses on a
-  card, and otherwise hands the reply to the n-gram loop untouched. Every flowing forward names
+  `RECURRENT_FLOW`, the tree line), chooses a drafter `DrafterUse::ForARecurrentTarget` that guesses on a
+  card, and otherwise guesses in rounds of one chain (2026-12-26) or hands the reply to the n-gram loop untouched. Every flowing forward names
   the walk's row (`walk_on_the_forward`: a rebase's is the path's length). Outside a flow it
   goes a token a round: a failed flow's take-over cuts to the settled start, which every
   recurrent layer keeps, and reads the reply again as a chain. Prior art: vLLM, SGLang and
@@ -8402,7 +8423,7 @@ From the rules file (moved 2026-11-29):
 From the rules file (moved 2026-11-29):
 
 - **With no match in the conversation, the OWNER's earlier replies are looked in** (`inference::owner_replies`, #337): only through `OwnerReplies::for_the_owner` (`InferenceRequest::requested_by` REQUIRED in `::local`, never off the wire; AND `worker_requester`), copied only from a reply EVERY peer of the split served (`owner_replies::Exposure`, `dsd_flow::flow_exposure`, `PipelineExecutor::exposure_of_a_check`, `speculative::ngram_lookup_drafts`'s REQUIRED `earlier`).
-- **A RECURRENT target (Qwen 3.5) guesses ONLY in a flow** (`docs/plans/recurrent_flow.md` stage 4): `dsd_flow::flows_with_the_walk` is the one answer; `recurrent_flow_may_start` is asked before any token (refused → the n-gram loop); `flow_possible`'s `with_the_walk` needs `features::RECURRENT_FLOW` of every peer; the drafter's use is **`engine_drafter::DrafterUse::for_target`** — the ONE answer the reply, the planner's room, the download pass and `note_split_wanting_a_drafter` read (`OnlyInAFlow` for a recurrent target, `None` with its flow off) — and it must guess on a card (`guesses_on_a_card`); every flowing forward names `walk_on_the_forward`; outside a flow, a token a round; a peer's memory refusal is finished in rounds (`rounds_may_finish`).
+- **A RECURRENT target (Qwen 3.5) guesses in a flow, else in rounds of one chain, never in tree rounds or the stream** (`docs/plans/recurrent_flow.md` stage 4, § "Rounds where no tree can flow"): `dsd_flow::a_recurrent_reply_guesses` is asked before any token (`None` → the n-gram loop); `flow_possible`'s `with_the_walk` needs `features::RECURRENT_FLOW` of every peer; the drafter's use is **`engine_drafter::DrafterUse::for_target`** — the ONE answer the reply, the planner's room, the download pass and `note_split_wanting_a_drafter` read (`ForARecurrentTarget` for a recurrent target, `None` with its flow off) — and a flow's must guess on a card (`guesses_on_a_card`) or from a processor on #758's terms; every flowing forward names `walk_on_the_forward`; after a flow that failed, a token a round; a peer's memory refusal is finished in rounds (`rounds_may_finish`).
 - ON since stage 5 measured it (9B TH↔AU: prose 1.86×, code 3.4×); A/B `SWARMLLM_RECURRENT_FLOW=0`.
 - A/B `SWARMLLM_TREE_FLOW=0`; knobs `SWARMLLM_FLOW_ROWS` / `_SIDE_ROWS` (rows a level kept for chains off the trunk, `split::side_rows_a_level`, default 0; measured null 2026-11-28: prose ±2%, code −4%) / `_LEVELS` / `_LIVE` / `_WINDOW` / `_DEPTH` (a call grows a later level only while its last is likely to be reached, `split::FlowStep::depth_floor`; off, measured null 2026-11-23); ⛔ never the drafter's call beside this node's layers while they are two processes on one card (gotcha #759; re-measured 2026-11-23, #228: 14.3 → 8.9 tok/s); faults `SWARMLLM_FAULT_SLOW_TURNS=<from>:<count>:<ms>`, `SWARMLLM_FAULT_FLOW_FAIL=<n>`, `SWARMLLM_FAULT_DRAFT_DELAY_MS=<ms>`.
 - **A failed flow of a recurrent target holds its run off the flow** (#529, 2026-12-01): its rounds guess nothing, so on a run

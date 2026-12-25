@@ -418,20 +418,24 @@ impl PipelineExecutor {
         let request_id = self.request.id;
         // A model with RECURRENT layers (Qwen 3.5's DeltaNet) takes a refused
         // guess back only to a tree's start, which its segments keep only in a
-        // tree that flows (`docs/plans/recurrent_flow.md` stage 4): its reply
-        // guesses ahead here only where one may flow, asked before any token —
-        // a reply refused here falls through to the n-gram loop, one check at
-        // a time. Where it flows, the drafter is chosen for that alone
-        // (`DrafterUse::OnlyInAFlow`) and must guess on a card, or grow the
-        // small tree a processor can (`dsd_flow::flows_from_this_processor`).
+        // tree that flows (`docs/plans/recurrent_flow.md` stage 4), or into its
+        // last check: its reply guesses here in a flow, else in rounds of one
+        // chain, asked before any token (`dsd_flow::a_recurrent_reply_guesses`)
+        // — a reply refused here falls through to the n-gram loop. A flow's
+        // drafter must guess on a card, or grow the small tree a processor can
+        // (`dsd_flow::flows_from_this_processor`); a round's may guess anywhere.
         let recurrent =
             super::dsd_flow::flows_with_the_walk(&self.shared_state, &self.request.model_id);
-        if recurrent && !super::dsd_flow::recurrent_flow_may_start(self) {
-            tracing::debug!(
-                %request_id,
-                "DSD: a recurrent model's tree cannot flow on this plan — the n-gram loop runs it"
-            );
-            return Ok(None);
+        let mut in_rounds = false;
+        if recurrent {
+            let Some(how) = super::dsd_flow::a_recurrent_reply_guesses(self) else {
+                tracing::debug!(
+                    %request_id,
+                    "DSD: no small model guesses for this recurrent model's reply — the n-gram loop runs it"
+                );
+                return Ok(None);
+            };
+            in_rounds = how == super::dsd_flow::SmallModelGuesses::InRounds;
         }
         // A model whose split may end beside its own helper: that end's guesses,
         // which the n-gram loop takes, or the small model here, whichever
@@ -574,28 +578,30 @@ impl PipelineExecutor {
             };
             // The one answer the planner's room and the download pass read
             // too; `None` only for a recurrent target with its flow off, which
-            // `recurrent_flow_may_start` turned away above.
+            // `a_recurrent_reply_guesses` turned away above.
             let Some(using) = DrafterUse::for_target(&self.shared_state, &target) else {
                 return Ok(None);
             };
             let chosen =
                 engine_drafter_for(&self.shared_state, &target, conversation, &here, using);
-            if recurrent
-                && !(chosen.is_some()
-                    && super::dsd_flow::flows_from_this_processor(
-                        &self.shared_state,
-                        &self.assignment.segments,
-                        self.verify_may_chain(),
-                    ))
-                && !chosen.as_ref().is_some_and(|spec| {
-                    super::engine_drafter::guesses_on_a_card(
-                        &self.shared_state,
-                        spec,
-                        conversation,
-                        &here,
-                    )
-                })
-            {
+            let grows_a_flow = chosen.as_ref().is_some_and(|spec| {
+                super::dsd_flow::flows_from_this_processor(
+                    &self.shared_state,
+                    &self.assignment.segments,
+                    self.verify_may_chain(),
+                ) || super::engine_drafter::guesses_on_a_card(
+                    &self.shared_state,
+                    spec,
+                    conversation,
+                    &here,
+                )
+            });
+            if recurrent && !in_rounds && !grows_a_flow {
+                // One held here that grows no flow guesses in rounds.
+                in_rounds = chosen.is_some()
+                    && super::dsd_flow::a_recurrent_reply_may_guess_in_rounds(self);
+            }
+            if recurrent && !in_rounds && !grows_a_flow {
                 // Recorded for the download pass, which fetches one that
                 // could grow the flow (`DrafterUse::for_target`) or keeps the
                 // one held; nothing said: the n-gram loop guesses next.
@@ -936,6 +942,7 @@ impl PipelineExecutor {
         // does not (`dsd_tree::least_round_trip_ms`). `SWARMLLM_TREE_FLOW=0`
         // keeps the tree rounds, and their line.
         let flow_shape_if_trees = (matches!(&drafter, Drafter::Engine(_))
+            && !in_rounds
             && super::dsd_flow::flow_requested())
         .then(|| {
             super::dsd_stream::stream_shape(
@@ -954,10 +961,10 @@ impl PipelineExecutor {
             )
         });
         // A recurrent target's line was asked before its prompt pass
-        // (`dsd_flow::recurrent_flow_may_start`, with the drafter's place where
-        // it would load): its tree flows wherever it can still, since outside a
-        // flow it guesses nothing at all — and nowhere else, never in tree
-        // rounds (its family reads no tree but a flowing one).
+        // (`dsd_flow::a_recurrent_reply_guesses`, with the drafter's place where
+        // it would load): its tree flows wherever it can still, and nowhere
+        // else, never in tree rounds (its family reads no tree but a flowing
+        // one).
         let flow_draws = flow_shape_if_trees.as_ref().map(|shape| {
             if shape.far_walks() {
                 super::dsd_tree::FlowDraws::AtTheFarEnd
@@ -1116,7 +1123,7 @@ impl PipelineExecutor {
                             );
                             tracing::info!(
                                 %request_id,
-                                "DSD: this recurrent model's flow failed on this run — its next replies take the n-gram loop for 10 minutes"
+                                "DSD: this recurrent model's flow failed on this run — its next replies do not flow for 10 minutes"
                             );
                         }
                         last_token = *generated.last().expect("the prompt pass's token");
@@ -1136,14 +1143,14 @@ impl PipelineExecutor {
                 }
             }
         }
-        // Outside a flow a recurrent target's segments cannot take a refused
-        // guess back: what is left of its reply — a failed flow's, or one whose
-        // tree could not flow after all — goes a token a round, its kept tokens
-        // read again first as a chain (`dsd_flow::rounds_take_over`; a
-        // chain-shaped tree runs as an ordinary forward,
-        // `model_worker::handle_forward`). The plan's n-gram loop would guess
-        // here; it cannot take a reply over part-way.
-        if recurrent && !streamed {
+        // What is left of a recurrent target's reply after a flow that failed,
+        // or one whose tree could not flow after all, goes a token a round, its
+        // kept tokens read again first as a chain (`dsd_flow::rounds_take_over`;
+        // a chain-shaped tree runs as an ordinary forward,
+        // `model_worker::handle_forward`). A reply that began in rounds
+        // (`in_rounds`) guesses there, each check taken back as the n-gram
+        // loop's are.
+        if recurrent && !streamed && !in_rounds {
             drafting_off = true;
             trees.refused = true;
         }
@@ -1271,7 +1278,12 @@ impl PipelineExecutor {
             }
             // 0 = a plain round: the controller's answer where guessing costs
             // more than the round trips it saves (`best_gamma_for_check`).
-            let gamma = gamma_now.min(remaining);
+            // None either where a stand-in cannot take a recurrent check back.
+            let gamma = if in_rounds && !super::checks_can_be_taken_back(self) {
+                0
+            } else {
+                gamma_now.min(remaining)
+            };
             let round_start = std::time::Instant::now();
 
             // A tree round (`dsd_tree`). Kept guesses waiting to be read again

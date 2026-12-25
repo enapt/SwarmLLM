@@ -1931,6 +1931,16 @@ impl KvCacheEntry {
         self.truncate_to_with(truncate_mode(), target_len)
     }
 
+    /// Every recurrent layer's state kept as it stands, for a cut back to here
+    /// after any number of steps ([`SsmState::keep_to_come_back`]).
+    fn keep_to_come_back(&mut self) -> Result<(), crate::error::SwarmError> {
+        for s in self.ssm_states.iter_mut().flatten() {
+            s.keep_to_come_back()
+                .map_err(|e| crate::error::SwarmError::Internal(format!("ssm keep: {e}")))?;
+        }
+        Ok(())
+    }
+
     /// Every layer's mirror level with its f32 cache — see
     /// [`LayerKv::catch_up_mirror`].
     pub(crate) fn catch_up_mirrors(&mut self) {
@@ -2911,6 +2921,21 @@ impl KvCacheStore {
                 .and_then(|rows| rows.truncated_to(target_len));
         }
         Ok(())
+    }
+
+    /// Let this request's cache be cut back to where it stands after any number
+    /// of steps: a recurrent layer otherwise gives back its last one alone
+    /// ([`SsmState::keep_to_come_back`]). Nothing for a model without one.
+    pub(crate) fn keep_to_come_back(
+        &self,
+        model_key: &str,
+        request_id: &str,
+    ) -> Result<(), crate::error::SwarmError> {
+        let key = Self::cache_key(model_key, request_id);
+        match self.caches.get_mut(key.as_str()) {
+            Some(mut entry) => entry.keep_to_come_back(),
+            None => Ok(()),
+        }
     }
 
     /// Put a request's cache back to `local_len` positions of ITS OWN — a

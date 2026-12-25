@@ -1447,7 +1447,7 @@ wrote 2.79-2.84 tok/s on every reply, code and prose alike. The whole copy on Au
 code 7.0-8.3 and prose 5.3-6.1. Read in the log, not guessed:
 
 - **The block drafter never guessed.** It is driven only by the plan's one-check loop (`ngram_only_spec`). A
-  recurrent target with an engine drafter on hand goes to the DSD flow instead (`DrafterUse::OnlyInAFlow`), and the
+  recurrent target with an engine drafter on hand goes to the DSD flow instead (`DrafterUse::ForARecurrentTarget`), and the
   0.8B drafted every reply. The block drafter's 2.27 GB only took this card's room.
 - **The flow died for room at both ends within its first 1.5 s, on every reply.** Here, 107 MB of the conversation
   was in use and a flowing forward claimed 96 MB more against a budget of 139 MB. Australia refused with 233 MB in

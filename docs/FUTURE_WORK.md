@@ -3021,7 +3021,13 @@ v0.3.350 on 12-17: 49.8 / 57.0, 62.7 / 39.1, 10.4 / 4.8, gpt-oss 1.3, 35B 1.13-1
 at 45.1 / 51.1 while Australia held it whole; Australia gave its parts, and gpt-oss's, back for disk (#669). On v0.3.332
 (12-06): the 70B 3.9 / 1.9 on three computers (#484). Usable where ONE computer with room holds a model whole.
 
-**Next:** Re-read the table on the next release, one ask at a time (`~/swarmllm-gate/n1217/tiers/run.sh`); fix by
+**Why the 35B wrote 1.1 (settled 2026-12-26 from that day's log):** links, not computing. Of a token's 891 ms, 169 went to
+Australia, 257 to Italy and 391 to a third continent for ONE layer, computed in 21; a computer 1 ms away held that layer
+with room for it, but a peer got one run of layers. And 157 tokens took 157 rounds: its tree cannot flow over such a
+chain, and nothing else guessed. Both are fixed: `docs/invariants/scheduling.md` § "One exception since 2026-12-26 (#427)",
+and a small model that guesses in rounds (`docs/plans/recurrent_flow.md` § "Rounds where no tree can flow").
+
+**Next:** Re-read the table on the next release, one ask at a time (`~/swarmllm-gate/n1226/tiers/run.sh`); fix by
 which tier a fix makes usable (27-35B first, then the 70B; models below the line: the 27B, the 70B, the 30B-A3B at Q4
 with no card holder). The residual of the 11-12 hop timings (`SwarmMessage::HopTimings`, feature bit 40): measure
 Gemma 4 31B live once Denmark holds it whole.
@@ -3938,9 +3944,8 @@ a recurrent state taken back into its last check by replaying kept rows (`SsmRow
 split's n-gram loop (v0.3.253; `features::RECURRENT_REWIND` bit 33): split code 6.5 to 13.9 tok/s.
 
 **Next:** The chain stream, trees and flows stay off for a recurrent model as of this entry's text (one check in
-flight only; later flow work on the 27B is in #574); a drafter with recurrent state is refused (`engine_drafter`), so
-the drafter needs rows kept across its own steps from one checkpoint (MTP, #425; `docs/plans/split_speculation.md` §
-MTP). Gates: `no_speculation_on_a_model_with_recurrent_state`, SWIFT, `split::kv_cache`.
+flight only; later flow work on the 27B is in #574). A drafter with recurrent state guesses for a recurrent target alone,
+in a flow or, since 2026-12-26, in rounds from one state kept a call (`docs/plans/recurrent_flow.md` § "Rounds where no tree can flow"). Gates: `no_speculation_on_a_model_with_recurrent_state`, SWIFT, `split::kv_cache`.
 
 **Keep:**
 - Left on a card: the 4B's 6-11% to llama.cpp (1,540 launches a step against Phi-4-mini's 804; each DeltaNet layer

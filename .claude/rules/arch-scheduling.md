@@ -129,7 +129,7 @@ Under `SharedState::local_embedding_privacy`, **`PipelineExecutor::prompt_embedd
 
 ## The relaxation is scoped to the figures that are actually unreliable
 
-**`parallax::CapacityBound`** is walked `Everyone` → `PeersAtFaceValue` → `PeersAtCeiling` → `LocalUnbounded`; no rung goes past `NodeCapability::model_memory_ceiling_mb` (clamped in `gather_candidates`), held to the room it has had lately (`ceiling_held_to_room_lately`).
+**`parallax::CapacityBound`** is walked `Everyone` → `PeersAtFaceValue` → `PeersAtCeiling` → `LocalUnbounded`; none goes past `NodeCapability::model_memory_ceiling_mb`, held to the room it has had lately (`ceiling_held_to_room_lately`). A capped peer gets a second run of layers only where no chain keeps it to one, or where that leaves a computer out (`parallax::leaves_a_computer_out`; A/B `SWARMLLM_CAPPED_PEER_ONCE=1`).
 
 → `docs/invariants/scheduling.md` § "The relaxation is scoped to the figures that are actually unreliable"
 
@@ -309,7 +309,7 @@ Ask `scheduler::standby_covers` (the one predicate behind `segments_without_stan
 
 ## Every generator ends at a stop as it writes it, where the stop begins (#544, #545)
 
-**`inference::stop_reached`** is the one answer, asked as each piece is appended, by every generator; the completing token gives out its text before the stop. The guessing coordinators ask it in **`pipeline::PartialReply::take_tokens`** (both emit helpers, `stops` REQUIRED), which cuts the round after that token; `emit_streaming_batch` extends `generated` itself; a coordinator finishes through `emit_finish`, which names the stop; a spent budget never overwrites it (`pipeline::note_budget_spent`).
+**`inference::stop_reached`** is the one answer, asked as each piece is appended; the completing token gives out its text before the stop. The guessing coordinators ask it in **`pipeline::PartialReply::take_tokens`** (`stops` REQUIRED), which cuts the round after that token; `emit_streaming_batch` extends `generated` itself; a coordinator finishes through `emit_finish`, which names the stop; a spent budget never overwrites it (`pipeline::note_budget_spent`).
 
 → `docs/invariants/scheduling.md` § "A guessing coordinator ends at a stop as it writes it", § "Every generator ends at a stop where the stop begins"
 
@@ -321,7 +321,7 @@ Ask `scheduler::standby_covers` (the one predicate behind `segments_without_stan
 
 ## Single-source-of-truth helpers — Scheduling, routing and failover
 
-One place per decision (`.claude/rules/architecture.md` § "One invariant, N paths"): `PipelineScheduler::local_speed_off_the_card`, `ModelProcessPool::serves_on_cpu` (→ § "A computer short of its card shares the rest"), `scheduler::weight_bytes_per_layer`, `inference::scheduler::delegation_target`, `inference::router::distributed_exec::failure_is_penalty_worthy`, **`cancel::reader_left`** (its flag, not the result: `Cancelled`, nobody paid or blamed, #724; → § "A request its reader stopped is cancelled, not failed"). A peer that went silent is barred from THIS request's retry, and the retry happens.
+One place per decision: `PipelineScheduler::local_speed_off_the_card`, `ModelProcessPool::serves_on_cpu`, `scheduler::weight_bytes_per_layer`, `inference::scheduler::delegation_target`, `inference::router::distributed_exec::failure_is_penalty_worthy`, **`cancel::reader_left`** (its flag, not the result: `Cancelled`, nobody paid or blamed, #724; → § "A request its reader stopped is cancelled, not failed"). A peer gone silent is barred from THIS request's retry.
 
 → `docs/invariants/scheduling.md` § "Single-source-of-truth helpers — Scheduling, routing and failover"
 
@@ -353,7 +353,7 @@ A block drafter's tree needs `features::BLOCK_TREES` of every peer; a windowed f
 
 ## A tree flows where trees are checked from the start (#134 (b))
 
-**`pipeline::dsd_flow::flow_possible`** is the one answer to "may this reply's tree flow" (every peer advertises `features::DRAFT_TREE_FLOW`, bit 31). A far computer's own time: only `dsd_flow::believed_served_ms`. A recurrent target guesses only in a flow (`dsd_flow::flows_with_the_walk`); a flow of one that FAILED holds its run (`dsd_flow::run_key`) off the flow for 10 min (`note_recurrent_flow_failed`, read by `why_a_recurrent_flow_may_not_start`; A/B `SWARMLLM_FAILED_FLOW_HOLD=0`, #529). A refusal for ROOM halves the run's live rows first (`dsd_flow::note_flow_refused_for_room`, read off `error::refused_room_to_continue`; the hold only at `LIVE_LEAST`). A/B `SWARMLLM_FLOW_ROOM_CUT=0`, #530. A recurrent run, and a Gemma 4's (its helper sits at the far end, #745), keeps whichever of the flow and the n-gram loop WROTE faster on it (`dsd_flow::tried_first`, `note_pace` from both paths, `the_loop_takes_this_reply`); A/B `SWARMLLM_FLOW_BY_PACE=0`.
+**`pipeline::dsd_flow::flow_possible`** is the one answer to "may this reply's tree flow" (every peer advertises `features::DRAFT_TREE_FLOW`, bit 31). A far computer's own time: only `dsd_flow::believed_served_ms`. A recurrent target's small model guesses in a flow, else in rounds of one chain (`dsd_flow::a_recurrent_reply_guesses`; A/B `SWARMLLM_RECURRENT_ROUNDS=0`); a flow of one that FAILED holds its run (`run_key`) off the flow for 10 min (`note_recurrent_flow_failed`; A/B `SWARMLLM_FAILED_FLOW_HOLD=0`, #529). A refusal for ROOM halves the run's live rows first (`dsd_flow::note_flow_refused_for_room`, read off `error::refused_room_to_continue`; the hold only at `LIVE_LEAST`). A/B `SWARMLLM_FLOW_ROOM_CUT=0`, #530. A recurrent run, and a Gemma 4's (its helper sits at the far end, #745), keeps whichever of the flow and the n-gram loop WROTE faster on it (`dsd_flow::tried_first`, `note_pace` from both paths, `the_loop_takes_this_reply`); A/B `SWARMLLM_FLOW_BY_PACE=0`.
 
 → `docs/invariants/scheduling.md` § "A tree that flows"
 

@@ -4173,6 +4173,11 @@ pub(crate) struct SsmState {
     /// after a refusal) — without it the conversation was dropped. Kept until
     /// the next flowing forward begins or the flow ends.
     flow_begun: Option<FlowBegun>,
+    /// The state as it stood where a caller comes back to however many steps
+    /// later ([`Self::keep_to_come_back`]), and the positions it describes: a
+    /// model that guesses keeps it before each run of guesses, none of which
+    /// the reply may hold.
+    kept: Option<(usize, SsmSlot)>,
 }
 
 /// States of one recurrent layer a flowing tree may hold at once: the tree's
@@ -4293,6 +4298,14 @@ pub(crate) struct SsmSlot {
 }
 
 impl SsmSlot {
+    /// Copies `from`'s contents into these buffers, whose shapes are its.
+    fn write(&self, from: &SsmSlot) -> CandleResult<()> {
+        self.conv_state
+            .slice_set(&from.conv_state.contiguous()?, 0, 0)?;
+        self.recurrent_state
+            .slice_set(&from.recurrent_state.contiguous()?, 0, 0)
+    }
+
     /// This state where `once` copies to ([`SsmState::follow`]).
     pub(crate) fn moved(&self, once: &mut MoveOnce<'_>) -> CandleResult<Self> {
         Ok(Self {
@@ -4366,11 +4379,83 @@ impl SsmState {
             branched: false,
             flow: None,
             flow_begun: None,
+            kept: None,
         }
     }
 
     pub(crate) fn current(&self) -> &SsmSlot {
         &self.current
+    }
+
+    /// Keeps the state as it stands, so [`Self::rewind_to`] can come back to
+    /// it after any number of steps — where a rewind otherwise reaches no
+    /// further than the last one. Nothing while a tree's rows stand in it,
+    /// whose starts the flow keeps itself. On a card a copy, into buffers made
+    /// once: steps write into the pair's own, whose addresses a captured step
+    /// needs. On the processor a step makes a fresh state, so this one is
+    /// shared.
+    pub(crate) fn keep_to_come_back(&mut self) -> CandleResult<()> {
+        let in_place = !self.current.recurrent_state.device().is_cpu();
+        self.keep_as(in_place)
+    }
+
+    /// [`Self::keep_to_come_back`] as a device keeps it: `in_place` copied into
+    /// buffers of its own (a card), else shared.
+    fn keep_as(&mut self, in_place: bool) -> CandleResult<()> {
+        if self.flow.is_some() || self.branched {
+            self.kept = None;
+            return Ok(());
+        }
+        let now = &self.current;
+        let slot = if !in_place {
+            now.clone()
+        } else {
+            let alike = |a: &Tensor, b: &Tensor| {
+                a.dims() == b.dims() && a.dtype() == b.dtype() && a.device().same_device(b.device())
+            };
+            let into = match self.kept.take() {
+                Some((_, s))
+                    if alike(&s.conv_state, &now.conv_state)
+                        && alike(&s.recurrent_state, &now.recurrent_state) =>
+                {
+                    s
+                }
+                _ => {
+                    let room = |t: &Tensor| {
+                        candle_core::long_lived::allocating_long_lived(|| {
+                            Tensor::zeros(t.dims(), t.dtype(), t.device())
+                        })
+                    };
+                    SsmSlot {
+                        conv_state: room(&now.conv_state)?,
+                        recurrent_state: room(&now.recurrent_state)?,
+                    }
+                }
+            };
+            into.write(now)?;
+            into
+        };
+        self.kept = Some((self.at, slot));
+        Ok(())
+    }
+
+    /// Puts the state [`Self::keep_to_come_back`] kept at `positions` back;
+    /// `Ok(false)`, nothing changed, where it kept none there. It stays kept.
+    /// `in_place`: written into the current pair's buffers, as a card needs.
+    fn come_back_to(&mut self, positions: usize, in_place: bool) -> CandleResult<bool> {
+        let Some((_, kept)) = self.kept.as_ref().filter(|(at, _)| *at == positions) else {
+            return Ok(false);
+        };
+        if in_place {
+            self.current.write(kept)?;
+        } else {
+            self.current = kept.clone();
+        }
+        self.previous_at = None;
+        self.rows_held = 0;
+        self.at = positions;
+        self.branched = false;
+        Ok(true)
     }
 
     /// Moves the whole state to `device`, where its layer now computes — the
@@ -4434,6 +4519,11 @@ impl SsmState {
             }),
             None => None,
         };
+        let kept = match &self.kept {
+            Some((at, slot)) => Some((*at, slot.moved(&mut once)?)),
+            None => None,
+        };
+        self.kept = kept;
         self.current = current;
         self.previous = previous;
         self.rows = rows;
@@ -4869,6 +4959,7 @@ impl SsmState {
         (self.at == positions && !self.branched)
             || self.previous_at == Some(positions)
             || self.rows_to_replay(positions).is_some()
+            || self.kept.as_ref().is_some_and(|(at, _)| *at == positions)
     }
 
     /// The rows a rewind to `positions` replays: inside the last step (after
@@ -4887,6 +4978,12 @@ impl SsmState {
     /// it read, into the current pair's buffers on a card; the state it read is
     /// kept, so a later rewind to a position before this one still works.
     pub(crate) fn rewind_to(&mut self, positions: usize) -> CandleResult<bool> {
+        // A state kept past here describes words the reply no longer holds;
+        // other words may reach its position next. (llama.cpp's server erases
+        // a sequence's checkpoints past the kept prefix for the same reason.)
+        if self.can_rewind_to(positions) {
+            self.kept.take_if(|(at, _)| *at > positions);
+        }
         // A flowing tree's rows sit in the cache in the order SENT, never the
         // reply's (`pipeline::dsd_flow`): the one cut a flow asks for is back
         // to a tree's start — a rebase, or a failed flow's rounds — and the
@@ -4939,7 +5036,8 @@ impl SsmState {
             return Ok(true);
         }
         if self.previous_at != Some(positions) {
-            return Ok(false);
+            let in_place = !self.current.recurrent_state.device().is_cpu();
+            return self.come_back_to(positions, in_place);
         }
         let Some(read) = self.previous.take() else {
             return Ok(false);
@@ -4967,6 +5065,9 @@ impl SsmState {
         let mut out = vec![&self.current.conv_state, &self.current.recurrent_state];
         if let Some(p) = &self.previous {
             out.extend([&p.conv_state, &p.recurrent_state]);
+        }
+        if let Some((_, kept)) = &self.kept {
+            out.extend([&kept.conv_state, &kept.recurrent_state]);
         }
         if let Some(rows) = &self.rows {
             out.extend(rows.tensors());

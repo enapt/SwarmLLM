@@ -421,8 +421,8 @@ struct NodeCandidate {
     /// one pass a token, as a led chain was always priced: measured only,
     /// never a prior. Read only through [`Self::led_passes`].
     split_tokens_per_round_led: Option<f32>,
-    /// This model's replies guess ahead ONLY in a tree that flows
-    /// (`pipeline::DrafterUse::OnlyInAFlow`: a recurrent target with the flow
+    /// This model's replies guess ahead in a tree that flows wherever one can
+    /// (`pipeline::DrafterUse::ForARecurrentTarget`: a recurrent target with the flow
     /// on); the same on every candidate of a plan. Such a split's yield is a
     /// flow's, which counts the round trips it waited, so it holds only for a
     /// plan whose every segment runs all on its card — the flow's own line
@@ -3726,7 +3726,7 @@ pub(super) fn yields_are_a_flows(
     drafter_room
         && matches!(
             using,
-            Some(crate::inference::pipeline::DrafterUse::OnlyInAFlow)
+            Some(crate::inference::pipeline::DrafterUse::ForARecurrentTarget)
         )
 }
 
@@ -3761,7 +3761,7 @@ pub(super) fn without_the_drafter_prior(
 /// Is the plain plan leaving `using`'s drafter no room ever priced
 /// OPTIMISTICALLY so it runs once and is measured
 /// (`SplitRounds::without_the_drafter_prior_for_request`)? Only for a drafter
-/// that guesses only in a flow ([`DrafterUse::OnlyInAFlow`](crate::inference::pipeline::DrafterUse::OnlyInAFlow), a recurrent
+/// that guesses only in a flow ([`DrafterUse::ForARecurrentTarget`](crate::inference::pipeline::DrafterUse::ForARecurrentTarget), a recurrent
 /// target's) — the 27B the trial was built for (gotcha #1323), where a plain
 /// plan runs the n-gram loop and the block drafter, truly without the drafter.
 /// Measured only for any other (`every_drafter`: `SWARMLLM_PLAIN_TRIAL=all`,
@@ -3796,7 +3796,7 @@ fn plain_plan_is_tried(
     every_drafter: bool,
 ) -> bool {
     match using {
-        Some(crate::inference::pipeline::DrafterUse::OnlyInAFlow) => true,
+        Some(crate::inference::pipeline::DrafterUse::ForARecurrentTarget) => true,
         Some(crate::inference::pipeline::DrafterUse::Anywhere) => every_drafter,
         None => false,
     }
@@ -5679,6 +5679,54 @@ impl PipelineScheduler {
                             Ok(segs)
                         }
                         None => Err(narrow_err),
+                    }
+                }
+                routed => routed,
+            };
+            // A chain over two peers or more is asked for once more with a peer
+            // allowed a second run of layers, and that one taken where it leaves
+            // a whole computer out and gives up no flow
+            // (`parallax::leaves_a_computer_out`; A/B
+            // `SWARMLLM_CAPPED_PEER_ONCE=1`).
+            let routed = match routed {
+                Ok(once) if again && parallax::peers_crossed(&once, local_node_id) > 1 => {
+                    let price = |s: &[PipelineSegment]| {
+                        parallax::chain_cost_ms(
+                            s,
+                            &candidates,
+                            local_node_id,
+                            num_layers,
+                            prompt_tokens,
+                        )
+                    };
+                    let once_priced_on = chosen_priced_on.borrow_mut().take();
+                    match route_with(parallax::CapacityBound::Everyone, partial, AgainWhereItFits) {
+                        Ok(fewer)
+                            if parallax::leaves_a_computer_out(
+                                &once,
+                                &fewer,
+                                local_node_id,
+                                price(&once),
+                                price(&fewer),
+                            ) =>
+                        {
+                            route_info!(purpose,
+                                model = %model_id,
+                                once_ms = price(&once),
+                                again_ms = price(&fewer),
+                                once = ?once
+                                    .iter()
+                                    .map(|s| (s.node_id.to_string(), s.layer_range))
+                                    .collect::<Vec<_>>(),
+                                "DIAG: a peer takes a second run of layers — the chain needs a \
+                                 computer fewer"
+                            );
+                            Ok(fewer)
+                        }
+                        _ => {
+                            *chosen_priced_on.borrow_mut() = once_priced_on;
+                            Ok(once)
+                        }
                     }
                 }
                 routed => routed,

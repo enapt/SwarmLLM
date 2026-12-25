@@ -179,7 +179,7 @@ Shard-0 tensors a later-layer node needs are ONE list, **`GgufTensorMeta::sideca
 
 ## A recurrent state is taken back into its last check by replaying the rows it kept, or not speculated (#228 (5))
 
-`SsmState` keeps its last step's inputs for ≤ `SsmState::MOST_ROWS_KEPT` positions; a truncate into it replays them, a wider one is refused. Every other speculation path asks first: **`pipeline::checks_can_be_taken_back`**.
+`SsmState` keeps its last step's inputs, ≤ `MOST_ROWS_KEPT` positions; a truncate into it replays them, a wider one is refused; a recurrent GUESSER keeps one a call (`keep_to_come_back`). Ask first: **`pipeline::checks_can_be_taken_back`**.
 
 → `docs/invariants/inference.md` § "A recurrent state is taken back into its last check by replaying the rows it kept"
 

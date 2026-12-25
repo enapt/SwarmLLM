@@ -11932,11 +11932,11 @@ fn a_holder_that_refused_a_length_is_planned_by_its_refusal_not_its_advertisemen
 fn a_split_yield_is_a_flows_only_where_a_drafter_has_room() {
     use crate::inference::pipeline::DrafterUse;
     assert!(super::yields_are_a_flows(
-        Some(DrafterUse::OnlyInAFlow),
+        Some(DrafterUse::ForARecurrentTarget),
         true
     ));
     assert!(
-        !super::yields_are_a_flows(Some(DrafterUse::OnlyInAFlow), false),
+        !super::yields_are_a_flows(Some(DrafterUse::ForARecurrentTarget), false),
         "no drafter here: the loop's yield"
     );
     assert!(!super::yields_are_a_flows(Some(DrafterUse::Anywhere), true));
@@ -11956,7 +11956,7 @@ fn a_route_preview_moves_no_exploration_of_the_arm_without_the_drafter() {
         super::without_the_drafter_prior(
             purpose,
             true,
-            Some(crate::inference::pipeline::DrafterUse::OnlyInAFlow),
+            Some(crate::inference::pipeline::DrafterUse::ForARecurrentTarget),
             || rounds.without_the_drafter_prior_for_request("m", uuid::Uuid::new_v4()),
         )
     };
@@ -11978,7 +11978,7 @@ fn a_route_preview_moves_no_exploration_of_the_arm_without_the_drafter() {
         super::without_the_drafter_prior(
             Route,
             false,
-            Some(crate::inference::pipeline::DrafterUse::OnlyInAFlow),
+            Some(crate::inference::pipeline::DrafterUse::ForARecurrentTarget),
             || panic!("not asked")
         ),
         YieldPrior::None,
@@ -12087,15 +12087,15 @@ fn the_plain_plan_is_tried_only_for_a_drafter_that_guesses_only_in_a_flow() {
         );
     }
     assert_eq!(
-        plan("flows", Some(DrafterUse::OnlyInAFlow)),
+        plan("flows", Some(DrafterUse::ForARecurrentTarget)),
         YieldPrior::None
     );
     assert_eq!(
-        plan("flows", Some(DrafterUse::OnlyInAFlow)),
+        plan("flows", Some(DrafterUse::ForARecurrentTarget)),
         YieldPrior::None
     );
     assert_eq!(
-        plan("flows", Some(DrafterUse::OnlyInAFlow)),
+        plan("flows", Some(DrafterUse::ForARecurrentTarget)),
         YieldPrior::Explore,
         "a flow-only drafter's model is tried on its third request"
     );

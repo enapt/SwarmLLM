@@ -881,6 +881,55 @@ fn a_flowing_call_stops_growing_where_its_last_level_is_unlikely_to_be_reached()
     assert_eq!(grown(Some(1e-30)), every);
 }
 
+/// A RECURRENT drafter guesses in rounds (`dsd_flow::SmallModelGuesses`): its
+/// state goes back to before a run of guesses, whatever the check kept of them,
+/// and the next run is the one a model that never guessed makes. Red without
+/// `keep_to_come_back`: the second round's cut is refused.
+///
+/// Needs a real file, as `a_recurrent_drafter_grows_a_tree_that_flows` does.
+#[test]
+#[ignore = "needs a GGUF in SWARMLLM_GUESS_TEST_GGUF"]
+fn a_recurrent_drafter_guesses_in_rounds() {
+    let Ok(path) = std::env::var("SWARMLLM_GUESS_TEST_GGUF") else {
+        eprintln!("SWARMLLM_GUESS_TEST_GGUF not set — skipped");
+        return;
+    };
+    let mut model =
+        SplitModel::load_from_gguf(std::path::Path::new(&path), 0, 999, true, true, true)
+            .expect("load the file");
+    assert!(model.carries_recurrent_state(), "the file is not recurrent");
+    let mut said = model.encode_ids(
+        "fn fibonacci(n: u64) -> u64 {\n    match n {\n        0 => 0,\n        1 => 1,\n",
+    );
+    let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+    let mut read = 0;
+    for kept in [2usize, 0, 5, 1] {
+        let guesses = model
+            .draft_after(
+                &kv,
+                "rounds",
+                read,
+                &said[read..],
+                6,
+                &greedy(),
+                &[],
+                None,
+                0,
+                None,
+            )
+            .unwrap();
+        let fresh = KvCacheStore::new(std::time::Duration::from_secs(60));
+        let alone = model
+            .draft_after(&fresh, "alone", 0, &said, 6, &greedy(), &[], None, 0, None)
+            .unwrap();
+        assert_eq!(guesses, alone, "after {} words", said.len());
+        read = said.len();
+        // What the check kept, and a word of its own.
+        said.extend(&guesses[..kept]);
+        said.push(guesses[(kept + 3) % 6]);
+    }
+}
+
 /// A RECURRENT drafter grows a tree that flows (`docs/plans/recurrent_flow.md`
 /// stage 3 (b)): each read carries the walk's row, so a Qwen 3.5 drafter reads
 /// rows whose parents an earlier call read from its checkpoint there. Every

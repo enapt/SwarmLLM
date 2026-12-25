@@ -1021,6 +1021,12 @@ impl SplitModel {
         let (mut logits, begun) =
             self.read_after(kv, request_id, keep, append, prefill_chunk_tokens)?;
         let first = keep + append.len();
+        // Each guess is read as a step of its own, and a recurrent layer gives
+        // back one step: kept here, where the next call cuts back to (it reads
+        // again what the check kept, `EngineDrafter::settle`).
+        if gamma > 1 && self.carries_recurrent_state() {
+            kv.keep_to_come_back(self.kv_model_key(), request_id)?;
+        }
         if let Some(words) = self.spelled.words.clone() {
             return self.spelled_chain(
                 kv,

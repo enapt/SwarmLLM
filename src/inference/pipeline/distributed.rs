@@ -64,12 +64,12 @@ impl PipelineExecutor {
         // truncating each holder's KV cache. A model with RECURRENT state
         // (Qwen 3.5's DeltaNet) takes back only its last check (FUTURE_WORK
         // #117, #228 (5)), or a tree's start where its tree flows
-        // (`docs/plans/recurrent_flow.md`): the drafter's paths run on it only
-        // for that — `try_dsd_distributed` asks `dsd_flow::
-        // recurrent_flow_may_start` before any token, A/B
-        // `SWARMLLM_RECURRENT_FLOW=0` (on since stage 5 measured it) — asked once, here,
-        // ahead of all three;
-        // the n-gram loop asks `checks_can_be_taken_back` of the plan.
+        // (`docs/plans/recurrent_flow.md`). So `try_dsd_distributed` asks
+        // before any token how a small model may guess for it, in a flow or in
+        // rounds of one chain (`dsd_flow::a_recurrent_reply_guesses`; A/B
+        // `SWARMLLM_RECURRENT_FLOW=0`), and the n-gram loop asks
+        // `checks_can_be_taken_back` of the plan. Asked once, here, ahead of
+        // all three.
         let speculation_allowed = speculation_can_roll_back(
             self.shared_state
                 .gguf_meta_for(&self.request.model_id)
@@ -2758,8 +2758,10 @@ impl PipelineExecutor {
             .model_declared_context(&failed_segment.shard_id.model_id);
 
         loop {
-            self.cancel_segment_on(&abandoned, request_id, failed_idx)
-                .await;
+            if !runs_another_part(&self.assignment.segments, failed_idx, &abandoned) {
+                self.cancel_segment_on(&abandoned, request_id, failed_idx)
+                    .await;
+            }
 
             // What can take this segment's layer range over — one stand-in that
             // holds all of it, or several that cover it between them.
@@ -4209,6 +4211,18 @@ mod composite_takeover_tests {
         assert_eq!((r.all_peers, r.attempts), (3, 1));
     }
 
+    /// A computer that runs two parts of a chain is not told to drop the
+    /// request when one of them moves on: its other part's cache would go too.
+    #[test]
+    fn a_failed_part_leaves_the_same_computers_other_part_alone() {
+        use super::runs_another_part as other;
+        let twice = [seg(2, (0, 2)), seg(1, (2, 8)), seg(2, (8, 12))];
+        assert!(other(&twice, 2, &NodeId([2; 32])) && other(&twice, 0, &NodeId([2; 32])));
+        assert!(!other(&twice, 1, &NodeId([1; 32])));
+        let taken_over = [seg(2, (0, 2)), seg(1, (2, 8)), seg(3, (8, 12))];
+        assert!(!other(&taken_over, 2, &NodeId([3; 32])));
+    }
+
     /// One stand-in rewrites the segment in place; several replace it with one
     /// segment each, in layer order and at the same index.
     #[test]
@@ -4294,6 +4308,21 @@ mod composite_takeover_tests {
         );
         assert_eq!(a.segments[last_stale].layer_range, (16, 24));
     }
+}
+
+/// Does `node` run a part of this chain other than segment `idx`? A cancel
+/// ends everything of the request there (`dispatch::end_request_here`), so one
+/// sent for a failed part would drop the other's cache too, and the reply its
+/// stand-in had just saved with it. A computer may run two parts since #614.
+fn runs_another_part(
+    segments: &[crate::types::PipelineSegment],
+    idx: usize,
+    node: &crate::types::NodeId,
+) -> bool {
+    segments
+        .iter()
+        .enumerate()
+        .any(|(i, s)| i != idx && s.node_id == *node)
 }
 
 /// May a speculative path that takes back more than its last check run on a

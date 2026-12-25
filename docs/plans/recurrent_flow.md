@@ -245,7 +245,7 @@ followers in the same tree read whole; red (checked) without the walk: the secon
   advertises `RECURRENT_FLOW` beside `DRAFT_TREE_FLOW | DRAFT_TREES` (`flow_possible`'s new `with_the_walk`, from
   `dsd_flow::flows_with_the_walk`, the one answer), and the tree line (`trees_wanted`, the drafter taken on a card).
   Refused → `Ok(None)`, and the n-gram loop runs the reply as before. A llama.cpp drafter is refused the same way.
-- **The drafter** (`engine_drafter`): `DrafterUse` is REQUIRED on `engine_drafter_for`. `OnlyInAFlow` (passed only
+- **The drafter** (`engine_drafter`): `DrafterUse` is REQUIRED on `engine_drafter_for`. `ForARecurrentTarget` (then `OnlyInAFlow`; passed only
   for a recurrent target) admits a recurrent drafter, or one whose family reads trees; `Anywhere` (the requester's
   chains, the planner's room, the download pass) keeps refusing recurrent drafters. The chosen one must guess on a
   card where it would load (`guesses_on_a_card`, `admitted`'s place), else `Ok(None)` before the prompt pass. Nothing
@@ -404,9 +404,47 @@ followers in the same tree read whole; red (checked) without the walk: the secon
   as much more. What moves it is the cost of a LEVEL (`level_replay.md`); once a level is replayed, a wider one stays
   nearly free and the shapes should be measured again.
 
+## Rounds where no tree can flow (2026-12-26, FUTURE_WORK #427)
+
+A tree flows only over a run whose far rows are on cards, with one far turn. Any other plan of a recurrent model — a
+segment on a processor, several peers with this computer's own layers between them, a run whose flow failed lately —
+went to the n-gram loop, which has nothing to copy in fresh prose: Qwen3.6-35B-A3B over six segments wrote 157 tokens
+in 157 round trips of ~890 ms (2026-12-22). Now the small model guesses one chain a round there
+(`dsd_flow::SmallModelGuesses::InRounds`), and every segment takes a refused check back by replaying its rows, as for
+the loop's checks.
+
+**The drafter's own state.** It reads its guesses one position a step, and a recurrent layer gives back one step. So
+`SplitModel::draft_chain` keeps the state once a call, after what the reply appended and before the first guess
+(`SsmState::keep_to_come_back`): a copy into buffers made once on a card, whose steps write in place at addresses a
+captured graph needs; shared on the processor, whose steps make a fresh state. The next call comes back to it and reads
+the kept guesses again (`EngineDrafter::settle` counts none as read). A cut to BEFORE the kept place drops it: other
+words may reach its position (llama.cpp's server erases checkpoints past the kept prefix alike).
+
+**Measured** (Qwen 3.5 4B Q4_K_M, its first three parts here, the rest and the head on another computer's PROCESSOR 130 ms away, the
+0.8B Q8_0 guessing here; 120 greedy tokens of story / code / explanation, seconds; the first of each three includes
+loading; one binary, `~/swarmllm-gate/n1226/rr12.sh`):
+
+| Here | n-gram loop, as before | rounds | loop with the model's own block drafter |
+|---|---|---|---|
+| a card | 23.8 / 21.1 / 17.5 | **13.9-16.5 / 10.0-11.4 / 9.5-9.8** | 13.4 / 10.2 / 9.0 |
+| no card | 27.5 / 25.0 / 19.2 | **19.1 / 12.6 / 13.5** | not run |
+
+It kept 76-90 of 124-151 guesses a reply, 10-28 ms each, 3-7 a round. Level with a block drafter, which few models have
+and which has to sit beside the first layers.
+
+Which way a run keeps is measured per run, as for the flow (`dsd_flow::the_loop_takes_this_reply`). A/B
+`SWARMLLM_RECURRENT_ROUNDS=0`. Tests `a_state_kept_before_a_run_of_guesses_comes_back_after_any_number_of_steps`,
+`a_kept_state_is_dropped_by_a_cut_to_before_it`, `a_recurrent_drafter_reads_the_kept_guesses_again`, and on a real file
+`a_recurrent_drafter_guesses_in_rounds` (each round's guesses equal those of a fresh read of the same words).
+
+**Prior art:** vLLM keeps a state per drafted token, SGLang a cache slot per drafted token, ReplaySSM one checkpoint and
+the steps' inputs; "Mamba Drafters for Speculative Decoding" (2506.01206) copies the state per branch of its tree. One
+copy a round and the kept guesses read again costs one state's copy whatever the length, and one read of a few words.
+
+**Left:** the planner still prices such a plan at a token a round (`NodeCandidate::rounds_entered`), so it may pass one
+over that would now win; and one plan's figure holds what flows and rounds wrote alike.
+
 ## Not in this plan
 
-The chain stream (`dsd_stream`) and a recurrent drafter's own γ-step chains: one-position steps run as captured
-graphs, whose writes go to fixed addresses, so keeping their inputs across steps is a different piece of work
-(#228 (5)). A flowing level IS captured (§ Stage 5, "Captured levels"); a tree check that does not flow is not
+The chain stream (`dsd_stream`) for a recurrent model. A flowing level IS captured (§ Stage 5, "Captured levels"); a tree check that does not flow is not
 (`SplitModel::tree_steps_may_be_captured`).

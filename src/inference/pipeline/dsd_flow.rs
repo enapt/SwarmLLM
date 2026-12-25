@@ -1922,14 +1922,14 @@ pub(super) fn flows_with_the_walk(state: &SharedState, model: &crate::types::Mod
     )
 }
 
-/// May a reply of a RECURRENT target guess ahead with a drafter at all: only
-/// in a tree that flows, where its segments take back to the flow's starts
-/// (`docs/plans/recurrent_flow.md` stage 4) — the switch
+/// May the tree of a RECURRENT target's reply flow, where its segments take
+/// back to the flow's starts (`docs/plans/recurrent_flow.md` stage 4) — the
+/// switch
 /// ([`recurrent_flow_on`]) and the flow's own conditions
 /// (`flow_possible` with the walk, trees checked by every segment, the tree
 /// line `dsd_tree::trees_wanted`), asked BEFORE any token by
-/// `try_dsd_distributed`, so a reply refused here still falls through to the
-/// n-gram loop. The drafter is not loaded yet: its place is asked where it
+/// `try_dsd_distributed` ([`a_recurrent_reply_guesses`]): a reply refused here
+/// may still guess in rounds. The drafter is not loaded yet: its place is asked where it
 /// would load (`engine_drafter::guesses_on_a_card`) once it is chosen, and the
 /// line here takes it on a card — and neither are this node's own layers,
 /// whose place is the spawn the plan leads to
@@ -1967,7 +1967,7 @@ fn why_a_recurrent_flow_may_not_start(exec: &PipelineExecutor) -> Option<String>
         .flatten()
     {
         return Some(format!(
-            "a flow on this run failed {} s ago — the n-gram loop runs its replies until {} s",
+            "a flow on this run failed {} s ago — its replies do not flow until {} s",
             ago.as_secs(),
             FAILED_FLOW_HOLDS.as_secs()
         ));
@@ -2005,11 +2005,68 @@ fn why_a_recurrent_flow_may_not_start(exec: &PipelineExecutor) -> Option<String>
              {round_trip_ms:?} ms, drawn {draws:?}"
         ));
     }
-    // Last: every condition above refuses the flow anyway, and this one may
-    // mark a reply given to the loop to measure it (gotcha #943 read: a pace
-    // is the better of two replies, never one cold one).
-    let first = tried_first(state, &exec.request.model_id)?;
-    the_loop_takes_this_reply(&run_key(exec), first, std::time::Instant::now())
+    None
+}
+
+/// How a small model here guesses for a reply of a RECURRENT model
+/// ([`a_recurrent_reply_guesses`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SmallModelGuesses {
+    /// A tree that flows ([`recurrent_flow_may_start`]).
+    InAFlow,
+    /// One chain a round: every segment takes its last check back
+    /// (`checks_can_be_taken_back`), as the n-gram loop's checks need.
+    InRounds,
+}
+
+/// How the small model here guesses for this reply of a recurrent model, asked
+/// before any token; `None`: the n-gram loop runs it.
+///
+/// In rounds where no tree can flow — layers on a processor, several peers with
+/// this computer's own layers between them, a run whose flow failed lately.
+/// Such a reply went a token a round where the loop had nothing to copy and no
+/// head of the model's own: Qwen3.6-35B-A3B over six pieces wrote 157 tokens in
+/// 157 rounds (2026-12-22). `SWARMLLM_RECURRENT_ROUNDS=0` is the A/B arm that
+/// leaves those to the loop.
+///
+/// Which way writes faster is the run's own to say
+/// ([`the_loop_takes_this_reply`]), rounds and flows counted alike as the small
+/// model's.
+pub(super) fn a_recurrent_reply_guesses(exec: &PipelineExecutor) -> Option<SmallModelGuesses> {
+    let how = if recurrent_flow_may_start(exec) {
+        SmallModelGuesses::InAFlow
+    } else if a_recurrent_reply_may_guess_in_rounds(exec) {
+        SmallModelGuesses::InRounds
+    } else {
+        return None;
+    };
+    // Last: every condition above refuses the small model anyway, and this one
+    // may mark a reply given to the loop to measure it (gotcha #943 read: a
+    // pace is the better of two replies, never one cold one).
+    let state = &exec.shared_state;
+    let loop_takes_it = tried_first(state, &exec.request.model_id).and_then(|first| {
+        the_loop_takes_this_reply(&run_key(exec), first, std::time::Instant::now())
+    });
+    loop_takes_it.is_none().then_some(how)
+}
+
+/// May a small model here guess in rounds for this reply of a recurrent model
+/// ([`SmallModelGuesses::InRounds`])?
+pub(super) fn a_recurrent_reply_may_guess_in_rounds(exec: &PipelineExecutor) -> bool {
+    recurrent_flow_on() && recurrent_rounds_on() && super::checks_can_be_taken_back(exec)
+}
+
+/// Whether a small model guesses in rounds for a recurrent model's reply whose
+/// tree cannot flow ([`a_recurrent_reply_guesses`]): ON unless
+/// `SWARMLLM_RECURRENT_ROUNDS=0` (or `off` / `false`). Read once.
+pub(super) fn recurrent_rounds_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("SWARMLLM_RECURRENT_ROUNDS").ok().as_deref(),
+            Some("0") | Some("off") | Some("false")
+        )
+    })
 }
 
 /// May a reply over `segments` flow a small tree from this node's processor

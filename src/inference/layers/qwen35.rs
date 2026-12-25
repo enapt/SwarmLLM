@@ -5794,6 +5794,84 @@ mod tests {
         assert_eq!(two.as_ref().unwrap().positions(), 5);
     }
 
+    /// A model that guesses reads each guess as a step of its own, then goes
+    /// back to before the first and reads what the check kept
+    /// (`SsmState::keep_to_come_back`): it lands bit for bit where reading only
+    /// that does, run after run of guesses, both as a processor keeps the state
+    /// and as a card does. Not kept, a run of steps is refused, never faked.
+    #[test]
+    fn a_state_kept_before_a_run_of_guesses_comes_back_after_any_number_of_steps() {
+        let device = Device::Cpu;
+        let w = weights(&device);
+        let x = Tensor::randn(0f32, 1.0, (1, 12, 8), &device).unwrap();
+        for in_place in [false, true] {
+            let run = |state: &mut Option<SsmState>, from: usize, len: usize| {
+                w.forward_deltanet_into(&x.narrow(1, from, len).unwrap(), state, from, in_place)
+                    .unwrap()
+            };
+            let mut plain = None;
+            run(&mut plain, 0, 3);
+            run(&mut plain, 3, 2);
+            run(&mut plain, 5, 1);
+            let plain_next = run(&mut plain, 6, 1);
+
+            let mut guessing = None;
+            run(&mut guessing, 0, 3);
+            guessing.as_mut().unwrap().keep_as(in_place).unwrap();
+            (3..7).for_each(|t| drop(run(&mut guessing, t, 1)));
+            let held = guessing.as_mut().unwrap();
+            assert!(!held.can_rewind_to(4), "only where it was kept");
+            assert!(held.can_rewind_to(3) && held.come_back_to(3, in_place).unwrap());
+            assert_eq!(held.positions(), 3);
+            // The check kept two; the next run of guesses is one longer.
+            run(&mut guessing, 3, 2);
+            guessing.as_mut().unwrap().keep_as(in_place).unwrap();
+            (5..10).for_each(|t| drop(run(&mut guessing, t, 1)));
+            let held = guessing.as_mut().unwrap();
+            assert!(!held.can_rewind_to(3), "the newer one replaced it");
+            assert!(held.come_back_to(5, in_place).unwrap());
+            run(&mut guessing, 5, 1);
+            let next = run(&mut guessing, 6, 1);
+            assert_eq!(max_abs_diff(&plain_next, &next), 0.0, "in place {in_place}");
+            let (a, b) = (plain.unwrap(), guessing.unwrap());
+            assert_eq!(
+                max_abs_diff(&a.current().recurrent_state, &b.current().recurrent_state),
+                0.0
+            );
+            assert_eq!(
+                max_abs_diff(&a.current().conv_state, &b.current().conv_state),
+                0.0
+            );
+        }
+    }
+
+    /// A state kept further on is gone once the reply is cut to before it:
+    /// other words may reach its position. Red without the drop in
+    /// `rewind_to`: the state of the words cut away came back.
+    #[test]
+    fn a_kept_state_is_dropped_by_a_cut_to_before_it() {
+        let device = Device::Cpu;
+        let w = weights(&device);
+        let x = Tensor::randn(0f32, 1.0, (1, 8, 8), &device).unwrap();
+        let mut state = None;
+        let run = |state: &mut Option<SsmState>, from: usize, at: usize, len: usize| {
+            w.forward_deltanet_into(&x.narrow(1, from, len).unwrap(), state, at, false)
+                .unwrap()
+        };
+        run(&mut state, 0, 0, 3);
+        run(&mut state, 3, 3, 2);
+        let held = state.as_mut().unwrap();
+        held.keep_as(false).unwrap();
+        assert!(held.rewind_to(3).unwrap());
+        // Other words up to the kept position, and past it.
+        run(&mut state, 5, 3, 1);
+        run(&mut state, 6, 4, 1);
+        run(&mut state, 7, 5, 1);
+        run(&mut state, 0, 6, 1);
+        let held = state.as_mut().unwrap();
+        assert!(!held.can_rewind_to(5) && !held.rewind_to(5).unwrap());
+    }
+
     /// The processor writes each step's state into fresh tensors and keeps the
     /// one it read, so a step of several positions — a check of guesses — is
     /// taken back to its start and read again shorter, landing exactly where
