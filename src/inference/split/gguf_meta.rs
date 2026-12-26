@@ -1711,12 +1711,13 @@ const BPE_PRE_TOKENIZERS_THAT_ADD_BOS: &[&str] = &[
     "chameleon",
 ];
 
+    "tekken-num3",
 /// Pre-tokenizers whose models take NO BOS whatever the file declares:
 /// llama.cpp sets `special_bos_id = LLAMA_TOKEN_NULL` for them. GLM-4's GGUF
 /// declares `bos_token_id = <|endoftext|>` — which is also one of its EOS
 /// tokens — and omits `add_bos_token`; prepending it put an end-of-text marker
 /// in front of every prompt (FUTURE_WORK #97).
-const BPE_PRE_TOKENIZERS_WITHOUT_BOS: &[&str] = &["glm4", "chatglm-bpe"];
+const BPE_PRE_TOKENIZERS_WITHOUT_BOS: &[&str] = &["glm4", "glm5", "chatglm-bpe", "inkling2"];
 
 /// Whether a prompt gets a BOS token, by llama.cpp's rules
 /// (`llama_vocab::impl::load`): the file's own `add_bos_token` when present;

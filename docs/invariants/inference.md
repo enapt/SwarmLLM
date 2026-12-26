@@ -1872,6 +1872,24 @@ Every GPT-2-style family (Qwen2.5/3, Phi-4-mini, xLAM, Llama-3) agrees in full.
   its tokenizer will add one (`common/chat.cpp`); llama-cpp-python tokenizes a
   rendered chat with no BOS of its own. Both leave exactly one.
 
+**Every Mistral since Nemo was cut by GPT-2's rule (2026-12-27).** Their files name `tekken`, which `pre_tokenizer_patterns`
+did not have, so the fallback applied (with a warning nobody reads). 31 texts, ten of them long and in ten languages,
+through llama.cpp master's `tok_cases` over the real headers, prompt tokens identical before and after:
+
+| vocabulary | before | after |
+|---|---|---|
+| Mistral Nemo, Mistral Small 3.2, Ministral 3 8B (`tekken`) | 11 of 31 each | 31 of 31 each |
+| gpt-oss-20b, Muse Glimmer (`gpt-4o`, `llama4`) | 24 of 31 each | 31 of 31 each |
+| Llama 3.1 8B (`llama-bpe`) | 29 of 31 | 31 of 31 |
+
+A Rust file read 14% longer to Mistral Small and 17% of its tokens were not the model's; Hindi 59% longer and half of
+them wrong. Three rules were missing, all in llama.cpp's table (`llm_tokenizer_bpe`): `tekken` itself; combining marks kept
+with their letter in the GPT-4o and Tekken patterns (`\p{M}` in the lookaheads, llama.cpp #30845 of 2026-10-20, after ours
+was copied), which cut Thai, Hindi, Bengali and vocalised Arabic at every sign; and `ignore_merges`
+(`tokenizer::whole_words_before_merges`): a word that is itself an entry is that entry. The names of other families an
+engine here can load came along (`tekken-num3`, `deepseek-v3`, `seed-coder`, `glm5`, `qwen4`). **llama.cpp's table moves**:
+when a family is added, diff its names and patterns against ours, not only the new one's.
+
 **What the reference test asserts, and what it only reports.** It ASSERTS that
 special tokens (by `token_type`) and BOS agree for every model, and that a
 GPT-2-style vocabulary agrees in full. It only REPORTS SentencePiece whitespace,
