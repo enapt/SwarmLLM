@@ -83,10 +83,57 @@ pub(crate) const BLOCK_DRAFTER_FILE: &str = "block_drafter.gguf";
 /// eight layers' rows are kept for each, so half as many).
 pub(crate) const BLOCK_PROMPT_ROWS: usize = 2_048;
 
-/// The most positions one request's drafter cache holds. Past it the drafter
-/// stops for that reply. Its whole cache at this length is charged when the
-/// drafter is attached ([`SplitModel::attach_block_drafter`]).
+/// The positions a drafter's rotation table covers and the reservation its
+/// cache may be handed; a cache that does not slide ends here
+/// ([`drafter_cache_ends_at`]).
 pub(crate) const BLOCK_MOST_POSITIONS: usize = 8_192;
+
+/// The newest positions a drafter's layer keeps of a reply where the file gives
+/// it no window, or a wider one: twice the prompt rows it starts from
+/// ([`BLOCK_PROMPT_ROWS`]).
+const DRAFTER_LAYER_KEEPS: usize = 4_096;
+
+/// Does a drafter's cache slide: each layer keeps the positions it can still
+/// read and drops the oldest, as a model's windowed layers do
+/// (`kv_cache::LayerKv::slide_beyond`), so a reply of any length keeps its
+/// drafter? Kept whole, a cache ended the drafter at 8,192 positions, one long
+/// answer of a model that thinks, and all of it was charged beside the model:
+/// 320 MB for Muse Glimmer's, whose every layer reads the last 2,048.
+/// `SWARMLLM_DRAFTER_SLIDES=0` (read once) keeps it whole. Prior art: llama.cpp
+/// keeps a windowed layer's `n_swa + n_ubatch` cells (`llama_kv_cache_iswa`).
+fn drafter_caches_slide() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    super::kv_cache::windowed_caches_slide()
+        && *ON.get_or_init(|| std::env::var("SWARMLLM_DRAFTER_SLIDES").as_deref() != Ok("0"))
+}
+
+/// Where a reply's drafter cache is full and no round fits it any more; `None`
+/// where it slides ([`drafter_caches_slide`]).
+pub(crate) fn drafter_cache_ends_at() -> Option<usize> {
+    (!drafter_caches_slide()).then_some(BLOCK_MOST_POSITIONS)
+}
+
+/// What a sliding cache keeps for a layer whose file gives it `window`.
+fn window_the_cache_keeps(window: Option<usize>) -> usize {
+    window.map_or(DRAFTER_LAYER_KEEPS, |w| w.min(DRAFTER_LAYER_KEEPS))
+}
+
+/// Each layer's sliding window, `None` for one that reads its whole history:
+/// the ONE reading, by the load and by what the cache is charged.
+fn windows_in(ct: &gguf_file::Content, n_layers: usize) -> Vec<Option<usize>> {
+    let md = |key: &str| ct.metadata.get(key);
+    let window = md("dflash.attention.sliding_window")
+        .and_then(meta_u32)
+        .map(|w| w as usize)
+        .filter(|&w| w > 0);
+    let pattern: Vec<bool> = md("dflash.attention.sliding_window_pattern")
+        .and_then(|v| v.to_vec().ok())
+        .map(|v| v.iter().map(|b| b.to_bool().unwrap_or(false)).collect())
+        .unwrap_or_default();
+    (0..n_layers)
+        .map(|l| window.filter(|_| pattern.get(l).copied().unwrap_or(false)))
+        .collect()
+}
 
 /// The rows one draft reads: the context rows it takes in (`[1, n, hidden]`)
 /// and its block, the anchor and `guesses` masks — what `pace::CardStep`
@@ -178,8 +225,8 @@ struct DrafterLayer {
     /// DFlash 2's convolutions around the attention and the feed-forward.
     attn_conv: Option<DynamicConv>,
     ffn_conv: Option<DynamicConv>,
-    /// Reads only the last `window` positions (`sliding_attention`).
-    windowed: bool,
+    /// Reads only this many of the last positions (`sliding_attention`).
+    window: Option<usize>,
     /// A block row sees no later block row.
     one_way: bool,
 }
@@ -568,9 +615,12 @@ pub(crate) struct BlockDrafter {
     n_head: usize,
     n_kv_head: usize,
     head_dim: usize,
+    /// The turns of positions `0..BLOCK_MOST_POSITIONS + block`; later ones are
+    /// made as they come ([`Self::turns`]), from the two figures below.
     cos: Tensor,
     sin: Tensor,
-    window: Option<usize>,
+    rope_base: f32,
+    rope_scaling: super::rope::RopeScaling,
     rule: AttentionRule,
     reads: ReadsItsTarget,
     /// DFlash 2's selector; `None` for DFlash 1, whose guess is a row's
@@ -588,12 +638,33 @@ pub(crate) struct BlockDrafter {
 /// One request's drafter cache: each layer's keys and values of the context
 /// rows taken in. Its positions count from the first row taken in — RoPE is
 /// relative and the mask reads only distances, so a drafter starting
-/// mid-prompt attends as one started at 0 would over the same rows.
+/// mid-prompt attends as one started at 0 would over the same rows — and go on
+/// counting where a layer has dropped its oldest ([`drafter_caches_slide`]).
 #[derive(Default)]
 pub(crate) struct BlockCache {
     kv: Vec<Option<LayerKv>>,
-    /// Context rows held — the next block's first position.
+    /// Context rows taken in — the next block's first position.
     len: usize,
+}
+
+/// Where one forward's rows stand, and how the layers' caches take them: the
+/// same for every layer of it.
+struct Placed {
+    /// The first row's position.
+    base: usize,
+    /// The turns (cos, sin) of every row of the forward.
+    turns: (Tensor, Tensor),
+    /// What the caches' first allocation covers.
+    reserve: usize,
+    /// [`drafter_caches_slide`], asked once a forward.
+    slides: bool,
+}
+
+impl Placed {
+    /// The newest positions `layer`'s cache keeps when it is full, if it slides.
+    fn kept(&self, layer: &DrafterLayer) -> Option<usize> {
+        self.slides.then(|| window_the_cache_keeps(layer.window))
+    }
 }
 
 /// The additive mask of one layer's block rows, `rows` queries from position
@@ -843,6 +914,7 @@ impl BlockDrafter {
             n_head,
             n_kv_head,
             head_dim,
+            positions: _,
         } = shape;
         let block_size = num("block_size").unwrap_or(16) as usize;
         let eps = md("dflash.attention.layer_norm_rms_epsilon")
@@ -963,14 +1035,7 @@ impl BlockDrafter {
                 "block {block_size}, heads {n_head}/{n_kv_head}"
             )));
         }
-        let window = md("dflash.attention.sliding_window")
-            .and_then(meta_u32)
-            .map(|w| w as usize)
-            .filter(|&w| w > 0);
-        let pattern: Vec<bool> = md("dflash.attention.sliding_window_pattern")
-            .and_then(|v| v.to_vec().ok())
-            .map(|v| v.iter().map(|b| b.to_bool().unwrap_or(false)).collect())
-            .unwrap_or_default();
+        let windows = windows_in(&ct, n_layers);
         let rule = attention_rule(md("dflash.attention.causal").and_then(|v| v.to_bool().ok()));
 
         // The model's device, or system memory beside a card that has no
@@ -1041,9 +1106,8 @@ impl BlockDrafter {
         let hidden_norm = norm(tensor("enc.output_norm.weight".into())?)?;
         let out_norm = norm(tensor("output_norm.weight".into())?)?;
         let mut layers = Vec::with_capacity(n_layers);
-        for l in 0..n_layers {
+        for (l, &window) in windows.iter().enumerate() {
             let p = |what: &str| format!("blk.{l}.{what}.weight");
-            let windowed = window.is_some() && pattern.get(l).copied().unwrap_or(false);
             let (attn_conv, ffn_conv) = match dflash2_shape {
                 Some((kernel, group, _, _)) => (
                     Some(
@@ -1085,10 +1149,10 @@ impl BlockDrafter {
                 biases,
                 attn_conv,
                 ffn_conv,
-                windowed,
+                window,
                 one_way: match rule {
                     AttentionRule::BothWays => false,
-                    AttentionRule::SlidingOneWay => windowed,
+                    AttentionRule::SlidingOneWay => window.is_some(),
                     AttentionRule::OneWay => true,
                 },
             });
@@ -1109,7 +1173,7 @@ impl BlockDrafter {
             theta,
             &scaling,
             None,
-            BLOCK_MOST_POSITIONS + block_size,
+            0..BLOCK_MOST_POSITIONS + block_size,
             &device,
         )
         .map_err(|e| fail(format!("rope tables: {e}")))?;
@@ -1147,7 +1211,8 @@ impl BlockDrafter {
             head_dim,
             cos,
             sin,
-            window,
+            rope_base: theta,
+            rope_scaling: scaling,
             rule,
             reads,
             selector,
@@ -1194,7 +1259,8 @@ impl BlockDrafter {
             head_dim: hidden,
             cos: empty.clone(),
             sin: empty,
-            window: None,
+            rope_base: 10_000.0,
+            rope_scaling: super::rope::RopeScaling::NONE,
             rule: AttentionRule::BothWays,
             reads: ReadsItsTarget::default(),
             selector: None,
@@ -1256,9 +1322,8 @@ impl BlockDrafter {
         layer: &DrafterLayer,
         x: &Tensor,
         ctx: Option<&Tensor>,
-        base: usize,
+        at: &Placed,
         kv: &mut Option<LayerKv>,
-        kv_reserve: usize,
     ) -> candle_core::Result<Tensor> {
         let (_, rows, _) = x.dims3()?;
         let (h, kh, d) = (self.n_head, self.n_kv_head, self.head_dim);
@@ -1278,29 +1343,29 @@ impl BlockDrafter {
             Some(c) => Tensor::cat(&[c, &normed], 1)?,
             None => normed.clone(),
         };
-        let (n_in, k, v) = self.keys_and_values(layer, &kv_in, base)?;
-        let start = base + n_in - rows;
+        let (n_in, k, v) = self.keys_and_values(layer, &kv_in, &at.turns)?;
         let q = plus_bias(layer.wq.forward(&normed)?, layer.biases.q.as_ref())?
             .reshape((1, rows, h, d))?;
         let q = layer.q_norm.forward(&q)?.transpose(1, 2)?.contiguous()?;
-        let q = self.rope(&q, start, rows)?;
+        let (cos, sin) = &at.turns;
+        let q = self.rope(
+            &q,
+            &cos.narrow(0, n_in - rows, rows)?,
+            &sin.narrow(0, n_in - rows, rows)?,
+        )?;
         let (k_all, v_all) = crate::inference::layers::append_to_cache(
             kv,
             &k,
             &v,
-            base,
+            at.base,
             KvStorage::F32,
             BLOCK_MOST_POSITIONS,
-            kv_reserve,
-            None,
+            at.reserve,
+            at.kept(layer),
         )?;
-        let mask = block_mask(
-            rows,
-            start,
-            layer.one_way,
-            self.window.filter(|_| layer.windowed),
-            &self.device,
-        )?;
+        // The mask reads distances alone, so it counts from the oldest key held.
+        let start = k_all.dim(2)? - rows;
+        let mask = block_mask(rows, start, layer.one_way, layer.window, &self.device)?;
         let y = crate::inference::layers::matmul_attention(
             &q,
             &k_all,
@@ -1353,7 +1418,7 @@ impl BlockDrafter {
             move |e: candle_core::Error| SwarmError::Internal(format!("block drafter {what}: {e}"))
         };
         let n = context.dim(1).map_err(err("context"))?;
-        if cache.len + n > BLOCK_MOST_POSITIONS {
+        if drafter_cache_ends_at().is_some_and(|most| cache.len + n > most) {
             return Err(SwarmError::Internal(format!(
                 "block drafter: its cache would pass {BLOCK_MOST_POSITIONS} positions"
             )));
@@ -1362,19 +1427,21 @@ impl BlockDrafter {
             cache.kv.resize_with(self.layers.len(), || None);
         }
         let ctx = context.to_device(&self.device).map_err(err("context"))?;
-        let base = cache.len;
+        let at = self
+            .placed(cache.len, n, kv_reserve)
+            .map_err(err("turns"))?;
         crate::inference::cpu_pools::in_phase_pool(n, 1, for_the_owner, false, || {
             for (layer, kv) in self.layers.iter().zip(cache.kv.iter_mut()) {
-                let (_, k, v) = self.keys_and_values(layer, &ctx, base)?;
+                let (_, k, v) = self.keys_and_values(layer, &ctx, &at.turns)?;
                 crate::inference::layers::append_to_cache(
                     kv,
                     &k,
                     &v,
-                    base,
+                    at.base,
                     KvStorage::F32,
                     BLOCK_MOST_POSITIONS,
-                    kv_reserve,
-                    None,
+                    at.reserve,
+                    at.kept(layer),
                 )?;
             }
             Ok::<_, candle_core::Error>(())
@@ -1384,13 +1451,39 @@ impl BlockDrafter {
         Ok(())
     }
 
-    /// `rows` (`[1, n, hidden]`, at positions `base..`) as one layer's keys
+    /// A forward of `n` rows from position `base` on.
+    fn placed(&self, base: usize, n: usize, reserve: usize) -> candle_core::Result<Placed> {
+        Ok(Placed {
+            base,
+            turns: self.turns(base, n)?,
+            reserve,
+            slides: drafter_caches_slide(),
+        })
+    }
+
+    /// The cos and sin of positions `at..at + n`: the table's rows, or made
+    /// here by the same builder where a long reply has passed its end.
+    fn turns(&self, at: usize, n: usize) -> candle_core::Result<(Tensor, Tensor)> {
+        if at + n <= self.cos.dim(0)? {
+            return Ok((self.cos.narrow(0, at, n)?, self.sin.narrow(0, at, n)?));
+        }
+        super::rope::tables_for(
+            self.head_dim,
+            self.rope_base,
+            &self.rope_scaling,
+            None,
+            at..at + n,
+            &self.device,
+        )
+    }
+
+    /// `rows` (`[1, n, hidden]`, their positions' `turns`) as one layer's keys
     /// and values, heads first and turned: `(n, k, v)`.
     fn keys_and_values(
         &self,
         layer: &DrafterLayer,
         rows: &Tensor,
-        base: usize,
+        (cos, sin): &(Tensor, Tensor),
     ) -> candle_core::Result<(usize, Tensor, Tensor)> {
         let (kh, d) = (self.n_kv_head, self.head_dim);
         let n = rows.dim(1)?;
@@ -1401,20 +1494,14 @@ impl BlockDrafter {
             .reshape((1, n, kh, d))?
             .transpose(1, 2)?
             .contiguous()?;
-        let k = self.rope(&k, base, n)?;
+        let k = self.rope(&k, cos, sin)?;
         Ok((n, k, v))
     }
 
-    /// NEOX RoPE over every channel of `t` (`[1, heads, n, d]`) at
-    /// positions `at..at + n`.
-    fn rope(&self, t: &Tensor, at: usize, n: usize) -> candle_core::Result<Tensor> {
-        crate::inference::layers::rope_over_heads(
-            t,
-            &self.cos.narrow(0, at, n)?,
-            &self.sin.narrow(0, at, n)?,
-            self.head_dim,
-            true,
-        )
+    /// NEOX RoPE over every channel of `t` (`[1, heads, n, d]`) by its `n`
+    /// positions' turns.
+    fn rope(&self, t: &Tensor, cos: &Tensor, sin: &Tensor) -> candle_core::Result<Tensor> {
+        crate::inference::layers::rope_over_heads(t, cos, sin, self.head_dim, true)
     }
 
     /// Take in `context` (`[1, n, hidden]`, from [`Self::context_rows`]) at
@@ -1687,7 +1774,7 @@ impl BlockDrafter {
             .map_err(err("context"))?;
         let rows = guesses + 1;
         let start = cache.len + n_ctx;
-        if start + rows > BLOCK_MOST_POSITIONS {
+        if drafter_cache_ends_at().is_some_and(|most| start + rows > most) {
             return Err(SwarmError::Internal(format!(
                 "block drafter: its cache would pass {BLOCK_MOST_POSITIONS} positions"
             )));
@@ -1707,7 +1794,9 @@ impl BlockDrafter {
             .map(|c| c.to_device(&self.device))
             .transpose()
             .map_err(err("context"))?;
-        let base = cache.len;
+        let at = self
+            .placed(cache.len, n_ctx + rows, kv_reserve)
+            .map_err(err("turns"))?;
         let out = crate::inference::cpu_pools::in_phase_pool(
             rows + n_ctx,
             1,
@@ -1717,7 +1806,7 @@ impl BlockDrafter {
                 let mut x = embedded;
                 for (layer, kv) in self.layers.iter().zip(cache.kv.iter_mut()) {
                     x = self
-                        .layer_forward(layer, &x, ctx.as_ref(), base, kv, kv_reserve)
+                        .layer_forward(layer, &x, ctx.as_ref(), &at, kv)
                         .map_err(err("layer"))?;
                 }
                 self.norm
@@ -1745,6 +1834,8 @@ struct DrafterShape {
     n_head: usize,
     n_kv_head: usize,
     head_dim: usize,
+    /// The positions its layers' caches hold at their longest, summed.
+    positions: usize,
 }
 
 impl DrafterShape {
@@ -1758,20 +1849,33 @@ impl DrafterShape {
         };
         let hidden = need("embedding_length")?;
         let n_head = need("attention.head_count")?;
+        let n_layers = need("block_count")?;
+        // The widest forward a cache is handed: a catch-up's piece and a block.
+        let widest = BLOCK_CATCH_UP_CHUNK + num("block_size").unwrap_or(16) as usize;
+        let quantum = crate::inference::layers::kv_growth_quantum(BLOCK_MOST_POSITIONS);
+        let held = |window| {
+            drafter_cache_ends_at().unwrap_or_else(|| {
+                super::kv_cache::most_positions_a_window_holds(
+                    window_the_cache_keeps(window),
+                    quantum,
+                    widest,
+                )
+            })
+        };
         Ok(Self {
             hidden,
-            n_layers: need("block_count")?,
+            n_layers,
             n_head,
             n_kv_head: need("attention.head_count_kv")?,
             head_dim: num("attention.key_length").map_or(hidden / n_head.max(1), |d| d as usize),
+            positions: windows_in(ct, n_layers).into_iter().map(held).sum(),
         })
     }
 
-    /// Its cache at its longest ([`BLOCK_MOST_POSITIONS`]): keys and values,
-    /// f32, every layer.
+    /// Its cache at its longest: keys and values, f32, every layer's
+    /// [`Self::positions`].
     fn cache_at_longest(&self) -> u64 {
-        (self.n_layers as u64)
-            .saturating_mul(2 * 4 * BLOCK_MOST_POSITIONS as u64)
+        (2 * 4 * self.positions as u64)
             .saturating_mul(self.n_kv_head as u64)
             .saturating_mul(self.head_dim as u64)
     }
@@ -2383,8 +2487,26 @@ mod tests {
         buf.set_position(0);
         let ct = gguf_file::Content::read(&mut buf).unwrap();
         let shape = DrafterShape::read(&ct).unwrap();
-        assert_eq!(shape.cache_at_longest(), 384 * MB);
-        assert_eq!(charged(&ct, &shape), 4 * 64 * 4 + 384 * MB);
+        // Six layers with no window: 4,095 positions, 64 to cut back to and a
+        // catch-up's piece with a block, of 8 heads × 128, keys and values, f32.
+        let cache = 6 * (4_095 + 64 + 528) * 8 * 128 * 2 * 4;
+        assert_eq!(shape.cache_at_longest(), cache);
+        assert_eq!(charged(&ct, &shape), 4 * 64 * 4 + cache);
+        // Kept whole it was 384 MB; a window of 2,048 holds 2,639 a layer.
+        assert!(cache < 220 * MB, "{cache}");
+        let mut windowed = md.clone();
+        windowed.push(("dflash.attention.sliding_window", Value::U32(2_048)));
+        let every = Value::Array(vec![Value::Bool(true); 6]);
+        windowed.push(("dflash.attention.sliding_window_pattern", every));
+        let refs: Vec<(&str, &Value)> = windowed.iter().map(|(k, v)| (*k, v)).collect();
+        let mut narrow = std::io::Cursor::new(Vec::new());
+        gguf_file::write(&mut narrow, &refs, &[]).unwrap();
+        narrow.set_position(0);
+        let narrow = gguf_file::Content::read(&mut narrow).unwrap();
+        assert_eq!(
+            DrafterShape::read(&narrow).unwrap().positions,
+            6 * (2_047 + 64 + 528)
+        );
 
         // The probe's figures: the card is refused it, system memory takes it.
         let weights = 1_309 * MB;
@@ -2407,7 +2529,7 @@ mod tests {
         let header = buf.into_inner();
         std::fs::write(&path, &header).unwrap();
         let first = charged_in(&path);
-        assert_eq!(first, Some(4 * 64 * 4 + 384 * MB));
+        assert_eq!(first, Some(4 * 64 * 4 + cache));
         if drafter_charge_kept() {
             let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
             std::fs::write(&path, vec![0u8; header.len()]).unwrap();
@@ -2467,6 +2589,91 @@ mod tests {
             0
         ));
         assert!(fits_beside_one_conversation(None, u64::MAX, u64::MAX));
+    }
+
+    /// **A reply of any length keeps its drafter, in a cache that stays small.**
+    /// A cache that slides holds the newest positions its layer reads and the
+    /// block answers as beside a cache kept whole; one kept whole ends the
+    /// drafter at [`BLOCK_MOST_POSITIONS`], where a long answer of a model that
+    /// thinks lost it (2026-12-27).
+    #[test]
+    fn a_long_replys_drafter_goes_on_in_a_cache_that_slides(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::inference::split::kv_cache::NO_SLIDE_IN_TEST;
+        use candle_core::quantized::{GgmlDType, QTensor};
+        const WIDE: usize = 8;
+        let tensor = |rows: usize, seed: u64| {
+            Tensor::from_vec(values(rows * WIDE, seed), (rows, WIDE), &Device::Cpu).unwrap()
+        };
+        let quantized = |t: &Tensor| QTensor::quantize(t, GgmlDType::F32).unwrap();
+        let norm = || {
+            let ones = Tensor::ones((WIDE,), DType::F32, &Device::Cpu).unwrap();
+            RmsNorm::from_qtensor(quantized(&ones), 1e-6).unwrap()
+        };
+        let drafter = |window: Option<usize>| {
+            let square = |seed| QMatMul::from_qtensor(quantized(&tensor(WIDE, seed))).unwrap();
+            let mut d = BlockDrafter::placeholder(WIDE, vec![0]);
+            d.layers.push(DrafterLayer {
+                attn_norm: norm(),
+                wq: square(1),
+                wk: square(2),
+                wv: square(3),
+                wo: square(4),
+                q_norm: norm(),
+                k_norm: norm(),
+                ffn_norm: norm(),
+                gate: square(5),
+                up: square(6),
+                down: square(7),
+                biases: AttentionBiases::default(),
+                attn_conv: None,
+                ffn_conv: None,
+                window,
+                one_way: false,
+            });
+            d
+        };
+        // A block of four after `upto` rows: its rows out, and the positions held.
+        type Answer = Result<(Vec<f32>, usize), Box<dyn std::error::Error>>;
+        let after = |window: Option<usize>, upto: usize, slides: bool| -> Answer {
+            NO_SLIDE_IN_TEST.with(|c| c.set(!slides));
+            let run = || -> Answer {
+                let d = drafter(window);
+                let mut cache = BlockCache::default();
+                for from in (0..upto).step_by(300) {
+                    let rows = tensor(300usize.min(upto - from), from as u64).unsqueeze(0)?;
+                    d.take_in(&mut cache, &rows, 0, false)?;
+                }
+                let at = d.placed(cache.len, 4, 0)?;
+                let block = tensor(4, 99).unsqueeze(0)?;
+                let out = d.layer_forward(&d.layers[0], &block, None, &at, &mut cache.kv[0])?;
+                let kv = cache.kv[0].as_ref().expect("written");
+                assert_eq!(kv.positions(), upto + 4);
+                Ok((
+                    out.flatten_all()?.to_vec1::<f32>()?,
+                    kv.positions() - kv.held_from(),
+                ))
+            };
+            let answer = run();
+            NO_SLIDE_IN_TEST.with(|c| c.set(false));
+            answer
+        };
+        let (whole, all) = after(Some(6), 1_500, false)?;
+        let (slid, held) = after(Some(6), 1_500, true)?;
+        assert_eq!(all, 1_504);
+        assert!(held < 600, "{held} positions held for a window of 6");
+        for (a, b) in whole.iter().zip(&slid) {
+            assert!((a - b).abs() < 1e-5, "{a} {b}");
+        }
+        // Past the end of a cache kept whole, windowed or not.
+        for window in [Some(2_048), None] {
+            let (rows, held) = after(window, 9_000, true)?;
+            assert!(rows.iter().all(|v| v.is_finite()));
+            assert!(held <= 4_096 + 64 + 528, "{held}");
+            let ended = after(window, 9_000, false);
+            assert!(ended.is_err_and(|e| e.to_string().contains("8192 positions")));
+        }
+        Ok(())
     }
 
     /// Deterministic values in (−1, 1) for a test's tensors.

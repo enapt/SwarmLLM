@@ -9160,8 +9160,9 @@ impl EndDrafts {
                 .map_or(Ok(0), |t| t.dim(1))
                 .map_err(SwarmError::internal)?;
             let block = model.block_drafter().map_or(0, |b| b.block_size());
-            // Full: it starts again from this forward's rows, never from none.
-            let full = d.held + committed + block > crate::inference::split::BLOCK_MOST_POSITIONS;
+            // A cache kept whole and full: it starts again from this forward's rows.
+            let full = crate::inference::split::drafter_cache_ends_at()
+                .is_some_and(|most| d.held + committed + block > most);
             let next = (d.guesses.next_pos > 0 && !full).then_some(d.guesses.next_pos);
             if let Some((from, rows, goes_on)) = rows_for_an_end_drafter(
                 answered.index_pos,

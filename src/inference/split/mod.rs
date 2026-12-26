@@ -61,8 +61,8 @@ pub use super::tokenizer::{BpeTokenizer, SplitTokenizer, SpmTokenizer};
 pub(crate) use self::block_drafter::{
     block_drafter_on, block_drafter_on_the_processor_anyway,
     charged_beside_a_first_segment as block_drafter_charged_beside_a_first_segment,
-    plan_in as block_drafter_plan_in, BlockCache, BlockDrafter, BLOCK_CATCH_UP_CHUNK,
-    BLOCK_DRAFTER_FILE, BLOCK_MOST_POSITIONS, BLOCK_PROMPT_ROWS,
+    drafter_cache_ends_at, plan_in as block_drafter_plan_in, BlockCache, BlockDrafter,
+    BLOCK_CATCH_UP_CHUNK, BLOCK_DRAFTER_FILE, BLOCK_MOST_POSITIONS, BLOCK_PROMPT_ROWS,
 };
 pub(crate) use self::draft::{guesses_through_far_run, words_with_odds, CoupledGuessing};
 pub use self::draft::{FlowGrowth, FlowStep, TreeGrowth};

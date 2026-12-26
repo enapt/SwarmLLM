@@ -7,7 +7,20 @@ pub(super) fn precompute_freqs_cis(
     max_seq_len: usize,
     device: &Device,
 ) -> CandleResult<(Tensor, Tensor)> {
-    precompute_freqs_cis_scaled(head_dim, freq_base, 1.0, max_seq_len, device)
+    precompute_freqs_cis_scaled(head_dim, freq_base, 1.0, 0..max_seq_len, device)
+}
+
+/// Each of `positions` times each pair's angle: `[positions, pairs]`.
+fn angles(
+    theta: &[f32],
+    positions: std::ops::Range<usize>,
+    device: &Device,
+) -> CandleResult<Tensor> {
+    let theta = Tensor::new(theta, device)?;
+    Tensor::arange(positions.start as u32, positions.end as u32, device)?
+        .to_dtype(DType::F32)?
+        .reshape((positions.len(), 1))?
+        .matmul(&theta.reshape((1, theta.elem_count()))?)
 }
 
 /// [`precompute_freqs_cis`] with every position multiplied by `freq_scale`
@@ -17,18 +30,14 @@ pub(super) fn precompute_freqs_cis_scaled(
     head_dim: usize,
     freq_base: f32,
     freq_scale: f32,
-    max_seq_len: usize,
+    positions: std::ops::Range<usize>,
     device: &Device,
 ) -> CandleResult<(Tensor, Tensor)> {
     let theta: Vec<_> = (0..head_dim)
         .step_by(2)
         .map(|i| freq_scale / freq_base.powf(i as f32 / head_dim as f32))
         .collect();
-    let theta = Tensor::new(theta.as_slice(), device)?;
-    let idx_theta = Tensor::arange(0, max_seq_len as u32, device)?
-        .to_dtype(DType::F32)?
-        .reshape((max_seq_len, 1))?
-        .matmul(&theta.reshape((1, theta.elem_count()))?)?;
+    let idx_theta = angles(&theta, positions, device)?;
     Ok((idx_theta.cos()?, idx_theta.sin()?))
 }
 
@@ -37,7 +46,7 @@ pub(super) fn precompute_freqs_cis_scaled(
 pub(super) fn precompute_freqs_cis_longrope(
     head_dim: usize,
     freq_base: f32,
-    max_seq_len: usize,
+    positions: std::ops::Range<usize>,
     rope_factors: &[f32],
     attn_factor: f32,
     device: &Device,
@@ -53,17 +62,13 @@ pub(super) fn precompute_freqs_cis_longrope(
     let theta: Vec<_> = (0..half_dim)
         .map(|i| 1f32 / (rope_factors[i] * freq_base.powf(2.0 * i as f32 / head_dim as f32)))
         .collect();
-    let theta = Tensor::new(theta.as_slice(), device)?;
-    let idx_theta = Tensor::arange(0, max_seq_len as u32, device)?
-        .to_dtype(DType::F32)?
-        .reshape((max_seq_len, 1))?
-        .matmul(&theta.reshape((1, theta.elem_count()))?)?;
+    let idx_theta = angles(&theta, positions, device)?;
     let cos = (idx_theta.cos()? * attn_factor as f64)?;
     let sin = (idx_theta.sin()? * attn_factor as f64)?;
     Ok((cos, sin))
 }
 
-/// The cos/sin tables of `positions` positions over `dim` rotated dimensions
+/// The cos/sin tables of `positions` over `dim` rotated dimensions
 /// at `base`, turned as `scaling` says ([`RopeScaling::per_pair`]) and each
 /// pair's angle also divided by the file's `factors` (`rope_freqs` or LongRoPE,
 /// with their attention factor) where given — the ONE builder of a layer's
@@ -80,7 +85,7 @@ pub(super) fn tables_for(
     base: f32,
     scaling: &RopeScaling,
     factors: Option<(&[f32], f32)>,
-    positions: usize,
+    positions: std::ops::Range<usize>,
     device: &Device,
 ) -> CandleResult<(Tensor, Tensor)> {
     match (factors, scaling) {
@@ -471,7 +476,7 @@ mod tests {
         let dev = Device::Cpu;
         let (c0, s0) = precompute_freqs_cis(64, 500_000.0, 300, &dev).unwrap();
         let (c1, s1) =
-            precompute_freqs_cis_longrope(64, 500_000.0, 300, &[1.0; 32], 1.0, &dev).unwrap();
+            precompute_freqs_cis_longrope(64, 500_000.0, 0..300, &[1.0; 32], 1.0, &dev).unwrap();
         let diff = |a: &Tensor, b: &Tensor| {
             (a - b)
                 .unwrap()
@@ -495,7 +500,8 @@ mod tests {
         let dev = Device::Cpu;
         let mut factors = vec![1.0f32; 4];
         factors[3] = 32.0;
-        let (c, s) = precompute_freqs_cis_longrope(8, 10_000.0, 100, &factors, 1.0, &dev).unwrap();
+        let (c, s) =
+            precompute_freqs_cis_longrope(8, 10_000.0, 0..100, &factors, 1.0, &dev).unwrap();
         let (cp, sp) = precompute_freqs_cis(8, 10_000.0, 100, &dev).unwrap();
         let at = |t: &Tensor, p: usize, i: usize| {
             t.get(p)
@@ -531,11 +537,11 @@ mod tests {
     fn a_scale_multiplies_every_position() {
         let dev = Device::Cpu;
         let (c0, s0) = precompute_freqs_cis(16, 1_000_000.0, 64, &dev).unwrap();
-        let (c1, s1) = precompute_freqs_cis_scaled(16, 1_000_000.0, 1.0, 64, &dev).unwrap();
+        let (c1, s1) = precompute_freqs_cis_scaled(16, 1_000_000.0, 1.0, 0..64, &dev).unwrap();
         assert_eq!(c0.to_vec2::<f32>().unwrap(), c1.to_vec2::<f32>().unwrap());
         assert_eq!(s0.to_vec2::<f32>().unwrap(), s1.to_vec2::<f32>().unwrap());
 
-        let (c8, s8) = precompute_freqs_cis_scaled(16, 1_000_000.0, 0.125, 64, &dev).unwrap();
+        let (c8, s8) = precompute_freqs_cis_scaled(16, 1_000_000.0, 0.125, 0..64, &dev).unwrap();
         let (plain_c, plain_s) = (c0.to_vec2::<f32>().unwrap(), s0.to_vec2::<f32>().unwrap());
         let (scaled_c, scaled_s) = (c8.to_vec2::<f32>().unwrap(), s8.to_vec2::<f32>().unwrap());
         for p in 0..8 {
@@ -732,7 +738,7 @@ mod tests {
         let dev = Device::Cpu;
         let rows = |t: Tensor| t.to_vec2::<f32>().unwrap();
         let (c0, s0) = precompute_freqs_cis(64, 150_000.0, 300, &dev).unwrap();
-        let (c1, s1) = tables_for(64, 150_000.0, &RopeScaling::NONE, None, 300, &dev).unwrap();
+        let (c1, s1) = tables_for(64, 150_000.0, &RopeScaling::NONE, None, 0..300, &dev).unwrap();
         assert_eq!(rows(c0), rows(c1));
         assert_eq!(rows(s0), rows(s1));
 
@@ -745,7 +751,14 @@ mod tests {
         assert!(m[..=8].iter().all(|&x| x == 1.0), "{:?}", &m[..=8]);
         assert!(m[18..].iter().all(|&x| x == 1.0 / 32.0), "{:?}", &m[18..]);
         assert!((lift - (1.0 + 0.1 * 32f32.ln())).abs() < 1e-6, "{lift}");
-        let (c, s) = tables_for(64, 150_000.0, &yarn, None, 1_000, &dev).unwrap();
+        // A run of positions is the same rows of a longer table.
+        for scaling in [&RopeScaling::NONE, &yarn] {
+            let whole = tables_for(64, 150_000.0, scaling, None, 0..9_000, &dev).unwrap();
+            let run = tables_for(64, 150_000.0, scaling, None, 8_190..8_210, &dev).unwrap();
+            assert_eq!(rows(whole.0.narrow(0, 8_190, 20).unwrap()), rows(run.0));
+            assert_eq!(rows(whole.1.narrow(0, 8_190, 20).unwrap()), rows(run.1));
+        }
+        let (c, s) = tables_for(64, 150_000.0, &yarn, None, 0..1_000, &dev).unwrap();
         let (c, s) = (rows(c), rows(s));
         for (p, pair) in [(1usize, 0usize), (37, 5), (999, 12), (999, 31)] {
             let angle = p as f32 * m[pair] / 150_000f32.powf(2.0 * pair as f32 / 64.0);

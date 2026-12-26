@@ -2419,7 +2419,7 @@ impl SplitModel {
                     .as_ref()
                     .filter(|_| file_factors)
                     .map(|(factors, attn_factor)| (factors.as_slice(), *attn_factor));
-                super::rope::tables_for(dim, base, scaling, factors, context_length, &device)
+                super::rope::tables_for(dim, base, scaling, factors, 0..context_length, &device)
                     .map_err(SwarmError::internal)
             };
         let (cos, sin) = rope_table(rope_dim, rope_freq_base, &layer_rope.scaling, true)?;
