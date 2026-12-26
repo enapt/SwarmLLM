@@ -15,6 +15,20 @@ pub(crate) struct RowTree {
     pub nodes: usize,
     /// Guesses asked in one forward. 1 grows a chain: the likeliest follower of the guess before, and nothing beside it.
     pub per_step: usize,
+    /// The log-probability of its path under which a guess's followers are not asked for: a forward of the guesser costs more than they are
+    /// worth. What was read by then stays in the tree. `NEG_INFINITY`: every guess asked for is grown.
+    pub least_path_logp: f32,
+}
+
+impl RowTree {
+    /// `nodes` guesses, `per_step` a forward, however unlikely the last are: a card's forward costs little beside the round trip.
+    pub(crate) fn whole(nodes: usize, per_step: usize) -> Self {
+        Self {
+            nodes,
+            per_step,
+            least_path_logp: f32::NEG_INFINITY,
+        }
+    }
 }
 
 /// A chain is not asked past a guess this unlikely to be reached: a forward of the guesser costs more than such a guess is worth.
@@ -103,18 +117,28 @@ pub(super) fn grown_by_rows(
         }
         asked.clear();
         words.clear();
-        while asked.len() < shape.per_step.max(1) && tokens.len() < nodes {
+        // Does another forward pay? The likeliest guess left decides: a forward costs the same for one guess as for the few beside it.
+        let least = if chain {
+            LEAST_PATH_LOGP
+        } else {
+            shape.least_path_logp
+        };
+        let another = tokens.is_empty() || queue.peek().is_some_and(|c| c.score >= least);
+        // Where it does not, the followers read already are guesses that cost nothing more; a chain has none beside its last.
+        let taken = match (another, chain) {
+            (true, _) => shape.per_step.max(1),
+            (false, true) => 0,
+            (false, false) => nodes,
+        };
+        while asked.len() < taken && tokens.len() < nodes {
             let Some(c) = queue.pop() else { break };
-            if chain && !tokens.is_empty() && c.score < LEAST_PATH_LOGP {
-                break;
-            }
             asked.push(Some(tree.push(c.parent).map_err(SwarmError::Internal)?));
             words.push(c.token);
             tokens.push(c.token);
             path.push(c.score);
             states.push(None);
         }
-        if asked.is_empty() {
+        if asked.is_empty() || !another {
             break;
         }
         // Each starts from the row of the guess it follows; the round's first from the row the root left.
@@ -140,4 +164,89 @@ pub(super) fn grown_by_rows(
     }
     .likeliest_path_first()
     .ok_or_else(|| SwarmError::Internal("tree of guesses: its rows are no tree".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::Device;
+
+    const WORDS: usize = 8;
+
+    /// A guesser whose word after `w` is `w + 1` with chance `sure`, the rest shared by the others; the words of every forward are kept.
+    fn grown(shape: RowTree, sure: f32) -> (GrownTree, Vec<usize>) {
+        let mut forwards = Vec::new();
+        let tree = grown_by_rows(
+            0,
+            &Tensor::zeros((1, 1, 2), candle_core::DType::F32, &Device::Cpu).unwrap(),
+            5,
+            shape,
+            (
+                &crate::types::SamplingParams {
+                    temperature: 0.0,
+                    ..Default::default()
+                },
+                &[],
+                None,
+            ),
+            &mut |words, from| {
+                forwards.push(words.len());
+                let other = ((1.0 - sure) / (WORDS - 1) as f32).ln();
+                let scores: Vec<f32> = words
+                    .iter()
+                    .flat_map(|&w| {
+                        (0..WORDS).map(move |i| {
+                            if i == (w as usize + 1) % WORDS {
+                                sure.ln()
+                            } else {
+                                other
+                            }
+                        })
+                    })
+                    .collect();
+                let scores = Tensor::from_vec(scores, (words.len(), WORDS), &Device::Cpu)
+                    .map_err(rows_err)?;
+                Ok((scores, from.clone()))
+            },
+        )
+        .unwrap();
+        (tree, forwards)
+    }
+
+    /// A forward is taken while the likeliest guess left may still be reached, and no further: an unsure guesser stops early, a sure one grows
+    /// all it is asked for. What was read by then is sent, whatever it is rated: it costs nothing more.
+    #[test]
+    fn a_tree_stops_where_the_next_guess_is_unlikely_to_be_reached() {
+        let shape = |least_path_logp| RowTree {
+            nodes: 12,
+            per_step: 2,
+            least_path_logp,
+        };
+        let whole = vec![1, 2, 2, 2, 2, 2];
+        assert_eq!(grown(RowTree::whole(12, 2), 0.5).1, whole);
+        // 0.5 a word: a path of three has 0.125, under 0.2.
+        let (tree, forwards) = grown(shape(0.2f32.ln()), 0.5);
+        assert_eq!(forwards, [1, 2, 2]);
+        assert_eq!(
+            tree.tokens.len(),
+            12,
+            "the followers read already are guesses"
+        );
+        assert!(tree.path_logp[2] < 0.2f32.ln());
+        assert_eq!(
+            tree.tokens[..3],
+            [1, 2, 3],
+            "its likeliest path comes first"
+        );
+        // 0.95 a word: six deep still has 0.74.
+        assert_eq!(grown(shape(0.2f32.ln()), 0.95).1, whole);
+        // A chain keeps its own limit.
+        let chain = |least_path_logp| RowTree {
+            nodes: 8,
+            per_step: 1,
+            least_path_logp,
+        };
+        assert_eq!(grown(chain(f32::NEG_INFINITY), 0.5).0.tokens.len(), 4);
+        assert_eq!(grown(chain(0.0), 0.5).0.tokens.len(), 4);
+    }
 }

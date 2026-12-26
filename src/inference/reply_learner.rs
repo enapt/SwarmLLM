@@ -411,10 +411,7 @@ impl ReplyLearners {
             if model.eos_tokens().contains(&next) {
                 return Ok(None);
             }
-            let shape = RowTree {
-                nodes: usize::from(count),
-                per_step: usize::from(per_step),
-            };
+            let shape = RowTree::whole(usize::from(count), usize::from(per_step));
             let (sampling, generated) = reply;
             let before = answered.words.split_last().map_or(&[][..], |(_, b)| b);
             let history: Vec<u32> = generated.iter().chain(before).copied().collect();

@@ -187,11 +187,25 @@ impl Seen {
 /// The most guesses a round grows on a processor, and how many of them one forward asks. A forward there reads the whole helper from memory
 /// (428 MB for the 12B's) whatever it asks, and every guess scores 262,144 words: the card's 63 guesses, fifteen a forward, took ~301 ms a
 /// round on 8 cores, more than the plain step they were to save (2026-12-26), while the asking computer sent 6-10 of them. Two a forward buy
-/// the same dozen guesses six words deep.
+/// the same dozen guesses six words deep. And no forward is taken for a guess whose path has less than e^-1 = 37% to be reached (#778): the
+/// followers read by then fill the dozen. Measured: -3 and -2 save nothing, -1 a tenth of a reply, -0.6 no more than that.
 const GUESSES_ON_A_PROCESSOR: super::row_tree::RowTree = super::row_tree::RowTree {
     nodes: 12,
     per_step: 2,
+    least_path_logp: -1.0,
 };
+
+/// [`GUESSES_ON_A_PROCESSOR`]'s `least_path_logp`, or `SWARMLLM_HELPER_STOP` for a measurement (-99: every guess of the dozen is grown).
+fn least_path_logp_on_a_processor() -> f32 {
+    static LEAST: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *LEAST.get_or_init(|| {
+        std::env::var("SWARMLLM_HELPER_STOP")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| *v <= 0.0)
+            .unwrap_or(GUESSES_ON_A_PROCESSOR.least_path_logp)
+    })
+}
 
 pub(crate) struct SharedKvHead {
     /// The big model's token table, and what a row of it is multiplied by: the helper reads each word as that model does.
@@ -230,6 +244,7 @@ impl SharedKvHead {
         super::row_tree::RowTree {
             nodes: shape.nodes.min(GUESSES_ON_A_PROCESSOR.nodes),
             per_step: shape.per_step.min(GUESSES_ON_A_PROCESSOR.per_step),
+            least_path_logp: shape.least_path_logp.max(least_path_logp_on_a_processor()),
         }
     }
 
@@ -985,8 +1000,8 @@ mod tests {
         }
     }
 
-    /// A processor grows a small, deep tree whatever it is asked for, and never more than it is asked for: two guesses a forward, so a dozen
-    /// takes seven forwards and stands six deep where fifteen a forward stood one or two.
+    /// A processor grows a small, deep tree whatever it is asked for, and never more than it is asked for: a dozen guesses, two a forward, so
+    /// it stands up to six deep where fifteen a forward stood one or two.
     #[test]
     fn a_processor_grows_a_smaller_tree_than_a_card() {
         use super::super::row_tree::RowTree;
@@ -1003,7 +1018,7 @@ mod tests {
             let tree = head
                 .grown(
                     (4, &hidden, 6),
-                    RowTree { nodes, per_step },
+                    RowTree::whole(nodes, per_step),
                     (&sampling, &[], None),
                     &mut |words, from| {
                         asked.push(words.len());
@@ -1013,7 +1028,13 @@ mod tests {
                 .unwrap();
             (tree.tokens.len(), asked)
         };
-        assert_eq!(grown(63, 15), (12, vec![1, 2, 2, 2, 2, 2]));
+        let (guesses, forwards) = grown(63, 15);
+        assert_eq!(guesses, 12);
+        // How many of them it takes is `a_tree_stops_where_the_next_guess_is_unlikely_to_be_reached`'s: this helper's words are random.
+        assert!(
+            forwards[0] == 1 && forwards.len() > 1 && forwards[1..].iter().all(|n| *n == 2),
+            "two guesses a forward: {forwards:?}"
+        );
         assert_eq!(grown(3, 1).1, vec![1; 3]);
     }
 

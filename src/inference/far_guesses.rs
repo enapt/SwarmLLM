@@ -191,10 +191,7 @@ pub(crate) fn guessed_after(
                 next,
                 &hidden,
                 rows,
-                RowTree {
-                    nodes: usize::from(count),
-                    per_step: usize::from(per_step),
-                },
+                RowTree::whole(usize::from(count), usize::from(per_step)),
                 sampling,
                 &history,
                 noise,

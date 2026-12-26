@@ -82,10 +82,7 @@ fn arms() -> Vec<Arm> {
                     pairs: pairs as usize,
                     ridge,
                 },
-                tree: RowTree {
-                    nodes: nodes as usize,
-                    per_step: per_step as usize,
-                },
+                tree: RowTree::whole(nodes as usize, per_step as usize),
                 temperature: rest
                     .iter()
                     .find_map(|r| r.strip_prefix('t')?.parse().ok())

@@ -7624,10 +7624,7 @@ impl MtpGuesses {
         ));
         let grown = lesson.guess(
             model,
-            crate::inference::split::RowTree {
-                nodes: gamma,
-                per_step: 1,
-            },
+            crate::inference::split::RowTree::whole(gamma, 1),
             (
                 sampling,
                 history,

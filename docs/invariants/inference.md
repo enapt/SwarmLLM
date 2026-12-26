@@ -13758,6 +13758,28 @@ Whole on one computer without a card, tok/s without / with it: story 6.3 / 8.5, 
 Weighed and not built: a short word list for its table (as the guess heads read, `DRAFT_HOT_ROWS`): ~50 ms of a ~530 ms round, for the one guess in ten on prose
 that lies past the list. Tests `a_processor_grows_a_smaller_tree_than_a_card`, `rows_kept_in_eight_bits_are_read_as_values`.
 
+**And it stops where the next guess is unlikely to be reached (2026-12-26, FUTURE_WORK #778).** The reply waits for every forward of the helper (~18 ms here,
+~14 on the home server), and on prose the last of a dozen guesses were hardly ever kept. Before a forward, the likeliest guess left is asked how likely its whole
+path is; under e^-1 (37%) no forward is taken and the followers read already fill the dozen (`RowTree::least_path_logp`; a card's tree never stops, its forward
+costs little beside the trip). Gemma 4 12B Q4_K_M, a card with the first layers, eight processor threads ending the model, 80 greedy words, ms to write them:
+
+| Limit | link | story | code | explanation | sum |
+|---|---|---|---|---|---|
+| every guess (as before) | 1 ms | 9,322 / 9,622 | 5,529 / 6,013 | 6,549 / 6,062 | 21,400 / 21,697 |
+| -3 | 1 ms | 9,425 | 6,160 | 6,993 | 22,578 |
+| -2 | 1 ms | 9,250 | 5,678 | 7,218 | 22,146 |
+| **-1** | 1 ms | 7,852 | 5,620 | 6,094 | 19,566 |
+| every guess, run 2 | 1 ms | 13,852 / 14,232 | 7,340 / 7,597 | 7,583 / 7,610 | 28,775 / 29,439 |
+| **-1**, run 2 | 1 ms | 11,836 / 11,836 | 7,435 / 7,358 | 7,483 / 7,270 | 26,754 / 26,464 |
+| -0.6, run 2 | 1 ms | 11,735 | 7,268 | 7,514 | 26,517 |
+| every guess | 130 ms | 13,351 | 8,065 | 10,636 | 32,052 |
+| **-1** | 130 ms | 12,342 / 11,943 | 7,922 / 7,922 | 8,640 / 8,742 | 28,904 / 28,607 |
+
+Compare within a run: the second was slower throughout. As many guesses are kept (41-47 of the story's words against 43-48), so nothing is lost where the link is long. `SWARMLLM_HELPER_STOP`
+(-99: never stop) is the A/B switch; `~/swarmllm-gate/n1226day/stop778.sh`. Test `a_tree_stops_where_the_next_guess_is_unlikely_to_be_reached`.
+Prior art: OPT-Tree (arXiv 2406.17276) drafts on while a step still adds more than δ to the words expected to be kept, δ between the cost of a draft step in decode steps and 1,
+best at 0.2 and 0.8 for its two drafters; ours asks the likeliest guess alone, at 0.37. EAGLE-2 (2406.16858) ranks by the path's product, as our queue does, and keeps a fixed number.
+
 ## Every reply teaches its own guesser (2026-12-24, FUTURE_WORK #751)
 
 Before it, a model with no small sibling, guess head or helper guessed only what it could copy from the conversation. The guesser is a kernel ridge
