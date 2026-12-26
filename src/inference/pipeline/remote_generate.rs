@@ -1154,6 +1154,38 @@ const INTER_TOKEN_TIMEOUT: Duration = Duration::from_secs(60);
 /// the wait when a send was genuinely dropped.
 const STRAGGLER_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// The first of `runs` — a computer and the layers it is to run — with a part its computer is not among the `holders` of any more.
+///
+/// A plan is made from what computers say they hold, and a wait can outlive it: on 2026-12-26 a question for a 35B waited 109 s for the head's
+/// answer, a later computer of the plan had given a part back 19 s in and said so, and the plan was driven all the same.
+fn lost_a_part(
+    manifest: &crate::types::ModelManifest,
+    runs: impl Iterator<Item = (crate::types::NodeId, (u32, u32))>,
+    holders: impl Fn(u32) -> Vec<crate::types::NodeId>,
+) -> Option<(crate::types::NodeId, (u32, u32))> {
+    let runs: Vec<_> = runs.collect();
+    manifest
+        .shards
+        .iter()
+        .filter(|part| part.index != crate::types::MMPROJ_SHARD_INDEX)
+        .find_map(|part| {
+            let mut reads = runs
+                .iter()
+                .filter(|(_, (start, end))| {
+                    crate::inference::shard_layout::part_serves_layers(
+                        part.layer_range,
+                        *start,
+                        *end,
+                        manifest.num_layers,
+                    )
+                })
+                .peekable();
+            reads.peek()?;
+            let held_by = holders(part.index);
+            reads.find(|(node, _)| !held_by.contains(node)).cloned()
+        })
+}
+
 impl PipelineExecutor {
     /// Try the remote-generate fast path. Returns `Ok(None)` if preconditions
     /// aren't met (caller falls back to `execute_distributed`'s standard
@@ -1346,6 +1378,26 @@ impl PipelineExecutor {
                     })
                     .flatten()
                     .map(|wait| wait.as_secs());
+                // The wait for the head outlived the plan (#784): one of its computers has said since that a part of its run is gone. Driven
+                // from here, it fails where that part would have been read. The router plans again from what is held now.
+                if let Some((node, layers)) = self.plan_lost_a_part() {
+                    tracing::warn!(
+                        request_id = %self.request.id,
+                        delegate = %head,
+                        error = %e,
+                        passed_over_secs,
+                        gave_back = %node,
+                        layers = format!("[{}..{})", layers.0, layers.1),
+                        "delegated split: a computer of the plan gave back a part of its \
+                         layers while the delegate was asked — planned again rather than \
+                         driving a plan that cannot finish"
+                    );
+                    return Err(SwarmError::SegmentFailoverExhausted(format!(
+                        "computer {node} gave back a part of layers {} to {} while this \
+                         request waited",
+                        layers.0, layers.1
+                    )));
+                }
                 if passed_over_secs.is_some() {
                     tracing::warn!(
                         request_id = %self.request.id,
@@ -1383,6 +1435,27 @@ impl PipelineExecutor {
         self.assignment.segments.iter().any(|s| {
             self.shared_state
                 .holder_blacklisted_for_request(self.request.id, &s.node_id)
+        })
+    }
+
+    /// The first other computer of this attempt's plan that holds less than the run it was given, as the registry stands now ([`lost_a_part`]).
+    fn plan_lost_a_part(&self) -> Option<(crate::types::NodeId, (u32, u32))> {
+        let model = &self.request.model_id;
+        let manifest = self.shared_state.model_registry.get_manifest(model)?;
+        let here = self.shared_state.identity.node_id();
+        let runs = self
+            .assignment
+            .segments
+            .iter()
+            .filter(|s| s.node_id != *here)
+            .map(|s| (s.node_id.clone(), s.layer_range));
+        lost_a_part(&manifest, runs, |index| {
+            self.shared_state
+                .model_registry
+                .shard_holders(&crate::types::ShardId {
+                    model_id: model.clone(),
+                    index,
+                })
         })
     }
 
@@ -4002,5 +4075,43 @@ mod silent_delegate_tests {
         );
         assert!(!state.holder_blacklisted_for_request(request_id, &head));
         assert!(!state.holder_blacklisted_for_request(request_id, &tail));
+    }
+}
+
+#[cfg(test)]
+mod a_plan_outlived_by_a_wait {
+    use super::lost_a_part;
+    use crate::types::NodeId;
+
+    /// A computer that gave back a part of its run is named, one that gave back a part of another run is not, and a plan every computer still
+    /// holds is driven (#784).
+    #[test]
+    fn a_plan_is_not_driven_once_a_part_of_it_was_given_back() {
+        let mut manifest = crate::model::registry::servability_tests::manifest("m", 3, 12);
+        for (part, at) in manifest.shards.iter_mut().zip([0, 4, 8]) {
+            part.layer_range = (at, at + 4);
+        }
+        let [a, b] = [1u8, 2].map(|n| NodeId([n; 32]));
+        let runs = || [(a.clone(), (0, 6)), (b.clone(), (6, 12))].into_iter();
+        let held = |by: [Vec<&NodeId>; 3]| {
+            let by = by.map(|v| v.into_iter().cloned().collect::<Vec<_>>());
+            move |part: u32| by[part as usize].clone()
+        };
+        let all = held([vec![&a], vec![&a, &b], vec![&b]]);
+        assert_eq!(lost_a_part(&manifest, runs(), all), None);
+        let b_lost_its_last = held([vec![&a], vec![&a, &b], vec![&a]]);
+        assert_eq!(
+            lost_a_part(&manifest, runs(), b_lost_its_last),
+            Some((b.clone(), (6, 12)))
+        );
+        // The part two runs read, held by one of the two.
+        let a_lost_the_shared = held([vec![&a], vec![&b], vec![&b]]);
+        assert_eq!(
+            lost_a_part(&manifest, runs(), a_lost_the_shared),
+            Some((a.clone(), (0, 6)))
+        );
+        // `b` holds none of the first part, and runs none of it.
+        let unread = held([vec![&a], vec![&a, &b], vec![&b]]);
+        assert_eq!(lost_a_part(&manifest, runs(), unread), None);
     }
 }

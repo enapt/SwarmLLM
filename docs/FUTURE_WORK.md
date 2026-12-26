@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #783**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #786**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -65,8 +65,8 @@ entry closes on a confirming read; a closed one is reopened only if the read con
 **1. Split speed of the models between** (the aim). What v0.3.358 to v0.3.360 built for it waits on the checks above. To build next:
 1. **#762** — a line that LOSES packets was read as one that is full: built 2026-12-26, a losing line writes at a clean one's speed on the rig. Left: the real
    link at a busy hour.
-2. **#772** (→ #428, #437, #436) — a block drafter at the split's far end: gpt-oss-20b over two cards, ~11 / 9 to ~16 / 13 tok/s, estimated. The probe
-   of 12-26 fell between its two lines: the other card's time for 12 rows, on the next release, decides. Apart from it, the 30B's flow test: prose ≥ 15 or code ≥ 25 tok/s in some arm, else drop it.
+2. **#772** (→ #428, #437, #436) — a block drafter where a split ends: built 2026-12-26, gpt-oss-20b over two computers 140 ms apart from 6.0 / 5.4 to 10.5 / 9.5 tok/s on the rig. Left: the real links on the next release, the
+   near layers' share (~7% more words), more models. Apart from it, the 30B's flow test: prose ≥ 15 or code ≥ 25 tok/s in some arm, else drop it.
 3. **#745** — Gemma 4's own helper at a split's last segment: 1.5-2.4x on the rig, 1.3-1.9x where that computer has no card; its file is fetched there
    since 2026-12-26. Left: the real link, the 26B.
 4. **#461**'s other half — a mixture model's experts on the processor beside a card (Australia ran 22 of 24 layers of the 26B that way): built
@@ -87,7 +87,7 @@ storage room), #638 (its residual: a card takes a quiet model's run back), #633.
 model picker), #422 (a picture reader reaches a second computer only by hand), #578 (the dashboard's logs).
 
 **5. Reliability:** #367 (card pool fragmentation: the field read on a native-Linux RTX 3060 first), #617's residual,
-#440 (C) (macOS thermal state), #434, #765 (check the first locked release, then say in the install guide how to).
+#440 (C) (macOS thermal state), #434.
 
 **6. Reach:** #1 Apple Silicon (needs a Mac to test on), #326 (cards newer than the release), #390 (families people
 run), #228 / #425 / #431 (Qwen 3.5 guessing).
@@ -1402,7 +1402,10 @@ Nothing uses it there (traced in the code): only the daemon that DRIVES a reply 
 
 Docker Desktop's port forwarding, a Windows `portproxy` into WSL and a tunnel ending on this computer hand every inbound connection over from a private or loopback address of ours, so each such peer is a LAN peer
 (`identify::multiaddr_is_local`) and private mode admits it while "computers on my network" is allowed there (the default). Reached only where the owner also opened the port to the internet. On Linux Docker's own forwarding keeps the sender's address. The upload limit is safe: it asks for a round trip under 5 ms too (#775).
-**To do**: count an inbound private address only where it is in a network this computer has an interface in and is not that network's gateway or one of our own; two nodes on one computer (the rigs) reach each other over loopback, so that stays, for a peer whose own addresses name this computer. Look up how Syncthing and Plex tell their proxy apart first.
+**To do** (researched 2026-12-26): count an inbound private address only where it is in a network this computer has an interface in and is not that network's gateway (every default route, IPv4 and IPv6; a failed lookup counts nothing) or one of our own; never a relayed connection. **An address this computer DIALLED and whose peer id answered there is the stronger
+sign**, and is what a home computer refused by the rule gets back by. ⛔ Not "the peer's own addresses name this computer" for loopback, as first planned: a node listening on every address advertises `127.0.0.1` itself, so each peer behind a tunnel would pass; two nodes on one computer (the rigs) need a setting or a shared secret instead.
+Traps: a forwarder on ANOTHER computer of the network passes any address rule; a second Wi-Fi network or VLAN at home counts as remote, so it needs a list of own networks.
+**Prior art:** Syncthing's `isLAN` (`lib/connections/service.go`): own interfaces' networks and a list, no gateway rule, and Docker users see strangers as "LAN"; Jellyfin takes every private address; Home Assistant's `trusted_networks` refuses a known proxy outright.
 
 #### #560 — Nearby machines are chosen for being near, not for being faster: a near chain is never priced against a far one
 `P2` · placement · **PARTIAL — phase 1 SHIPPED in v0.3.335 (2026-12-07)** · seen: the user ("if a user has nodes within a LAN it should utilize them based
@@ -3267,59 +3270,28 @@ wakes no expert on a processor, which is what made gpt-oss no faster on 8 GB.
 - Prior art: SGLang trees on hybrid Qwen3-Next gain ~6% over chains; vLLM drafts on the last pipeline rank; llama.cpp
   `draft-dflash`; FR-Spec; Cascade (arXiv 2506.20675) for MoE checks.
 
-#### #772 — A split's block drafter sits where the first segment has room for it, and on two cards it has none
-`P1` · perf-split · **OPEN** (designed 2026-12-26, nothing on the wire built) — 2026-12-26 · history: #428 (the drafter beside the first segment), #745 (Gemma 4's helper at the last)
+#### #772 — A block drafter where a split ends: the near layers' share, and the models past gpt-oss
+`P1` · perf-split · **PARTIAL — the drafter at the end, short of the near layers' rows, built and measured 2026-12-26 (on main)** · history: #428 (the drafter beside the first segment), #745 (Gemma 4's helper at the last)
 
-**Now:** gpt-oss-20b over this 8 GB card and Australia's 12 GB one writes 8.6 tok/s on code and 8.0 on prose at a question's first asking, ~222 ms a
-round, 1.8-2 tokens in it. Its drafter's authors measure 4.2-4.3 a check. Beside the first segment it needs 1,401 MB with 408 free; the
-last segment has several GB free, the output head the drafter reads with, and the check's answer on hand before the link is crossed.
+**Now:** gpt-oss-20b cut at layer 14, 140 ms apart, first askings: 10.5 / 9.5 tok/s on code / prose against 6.0 / 5.4 with v0.3.362's guesser; 1 ms apart 27.8 / 20.9 against 15.6 / 19.5. No new row on the wire. What was built, the table
+and what bounds it: `docs/invariants/inference.md` § "A block drafter where a split ends".
 
-**Design** (two independent drafts and a judge, 2026-12-26; a cache rule or a figure changes only with a measurement):
-- **Forward:** the drafter's first weight has no bias, so what it makes of its ~5 target layers is a sum. Each earlier segment adds its layers' share
-  and ONE row a word crosses inside the check, at any chain length (#435 the other way round). 16-bit rows first, 8-bit if the probe says they hold.
-  It rides every forward, so plain steps and copied words need no path of their own. The tail stages the rows and commits only the walked
-  path's. Of the prompt, the last 64 (`PROMPT_WINDOW`). On a gap the drafter starts again from what it has, never from zeros.
-- **Loading:** the tail loads the drafter less the earlier segments' share of the first weight and reads its own output head. The token table (two
-  rows a draft) is a file cut from part 0, hash-checked and kept in system memory. Charged by `fits_beside_one_conversation`, let go first, never in
-  the place of a layer.
-- **Cache:** a field of the tail's cache for that conversation and gone with it, named by the authenticated sender and a number the coordinator
-  drew, never by the request id alone; at most 16, a share of bytes a sender. Let go of: no block guesses, never an error.
-- **Return:** the far guesses' own format, which carries a tree already; drafted before the answer leaves. A long copy first, then the block, the reply
-  learner's words as branches on it. Gemma 4 keeps its helper.
-- **Older computers:** every feature bit is taken (bit 63). A second word beside `NodeCapability::features`, as #754 plans; the sender asks it.
-- **The ~140 ms the far end waits** cannot reach the next check without a second message. A second block would travel in the same answer and has
-  to add 0.35 tokens for its ~15 ms.
-
-**The probe, 2026-12-26** (`a_far_drafters_guesses_by_what_reaches_it_of_the_near_layers`, one computer, gpt-oss-20b whole, three code and three chat
-questions in the model's own chat format, low effort; `~/swarmllm-gate/n1226day/fardraft/`). Tokens a check, code / chat:
-
-| what reaches the drafter | a chain of 7 | a tree of 16 |
-|---|---|---|
-| every row exact | 3.33 / 2.46 | 4.10 / 3.21 |
-| the near share at 16, 8, 5 bits | 3.31, 3.34, 3.24 / 2.47, 2.46, 2.47 | |
-| 8 bits and the prompt's last 64 rows only | 3.15 / 2.47 | 3.98 / 3.22 |
-| the boundary row a check carries anyway, for the near layers | 2.88 / 2.37 | |
-| the far layers alone | 3.11 / 2.27 | |
-
-- **8-bit rows cost nothing, so the row goes at 8 bits from the start.** The far layers alone keep 93%: a first version with NO new row on the wire.
-- **The authors' 4.3 / 4.2 is not met by any reader of these files.** llama.cpp (its DFlash graph given the attention biases it lacks) keeps 3.13 / 2.64 on
-  the same six questions, and 3.69, 3.23 (code), 2.80 (chat), 3.81 (arithmetic) at the authors' medium effort: ours is not at fault.
-
-**Estimate, corrected:** 142 ms of link + ~45 this half at 9-12 rows (measured, #771) + ~40 the other (its 117-195 until it runs #771) + ~15 the draft + ~8 for
-8-bit rows = ~250 ms: 16 tok/s on code, 13 on chat, where the reply learner alone should write ~11 / 9 once both halves have #771. 20 is out of its reach
-without the learner's branches on top.
-
-**Next:** between the two lines set before the probe (under 4.0 on both: drop; 4.7 on either: build), so first the timing they ask for: a 9-17 row check on
-BOTH cards, which needs #771 on Australia: `n1226day/nine/run.sh` after the next release, a fresh question an arm. **Build it** if the other half answers 12 rows
-in ≤ 50 ms, in this order: the far layers alone (tail's seat, table and charge; no new wire row; its draft timed on the 3060) → the tree with the learner's branches
-→ the second feature word and the 8-bit row → three computers, then Qwen. Otherwise close it.
+**Left, in order:**
+1. **The real links**, once the release is on Australia and Belgium: laptop + Australia wrote 5.9-6.8 code, 5.8 prose on .362, laptop + Belgium 3.6 / 3.7 (12-26, `~/swarmllm-gate/n1227/f1.out`). The asking computer's line of the reply says who guessed (`far_by`,
+   `far_drafter`: `NoRoom` or `NotHeld` there is the answer to "why not").
+2. **The near layers' share, one 8-bit row a word** (probe: 3.34 against 3.11 words a check of code, 2.46 against 2.27 of chat, a chain of 7). The drafter's first weight has no bias, so each earlier segment adds its layers' share and ONE row crosses inside
+   the check, at any chain length. It rides every forward; the tail stages the rows and commits the walked path's only. Every feature bit is taken (bit 63): a second word beside `NodeCapability::features` first, as #754 plans, asked by the sender.
+3. **The reply learner's words as branches** of the drafter's tree: the learner took one question from 8.6 to 14.5 tok/s over four askings, and where the drafter sits it does not run.
+4. **Three computers**: the middle one's layers are missing too; its share would come with 2.
 
 **Keep:**
 - **Prior art:** vLLM drafts on the last pipeline stage and relays every target layer's raw rows to it (#50514 for EAGLE-3, #66177 for DFlash);
   SGLang's is open (#59043). The partial sum was proposed there and closed for inactivity (#32750), unmeasured. No figure found for a
   pretrained drafter short of its early layers. Their traps: a stage's own layer numbers read as the model's, the newest word has no row yet, a stale
   draft in a reused slot.
-- Judge first askings only (the learner took one question from 8.6 to 14.5 over four). Acceptance falls to 3.0-3.8 past 4,096 tokens.
+- **The authors' 4.3 / 4.2 words a check is not met by any reader of these files.** llama.cpp (its DFlash graph given the attention biases it lacks) keeps 3.13 / 2.64 on the same six questions: ours is not at fault. Every row exact, a tree of 16: 4.10 / 3.21.
+- The ~140 ms the far end waits cannot reach the next check without a second message.
+- Judge first askings only. Acceptance falls to 3.0-3.8 past 4,096 tokens.
 
 #### #435 — A split's far end sends the block drafter one row a position, not one per layer it reads
 `P2` · perf-split · **OPEN** (designed 2026-11-08, not built) · history: #428 stage 3 (the rows come back)
@@ -4098,16 +4070,6 @@ refused by name (`GgufTensorMeta::unbuilt_gemma4_part`; llama.cpp reads them, no
 has one). The 31B
 has the 12B's layout (60 layers, 16 / 4 key/value heads) and is unchecked. Gemma 4's reference is llama.cpp MASTER
 (`~/llama.cpp-ref/dump_logits`, `tok_cases`); llama-cpp-python 0.3.16 predates it.
-
-#### #765 — A published release's archives can still be replaced
-`P3` · security · **NARROWED** — 2026-12-26 · history: audit item C1
-
-GitHub locks the files and the tag of every release published from now on (immutable releases, switched on 2026-12-26; the releases up to v0.3.361 are not
-locked). `examples/release.py` says so if a published one is not. Files are added and signed while the release is a draft, as GitHub advises (the last file of each of the
-six releases before it landed before its publish). A withdrawn release is deleted as before, and its version is never used again.
-
-**Next:** after the first locked release, run `gh release verify <tag>` and `gh release verify-asset <tag> <file>`, and add those two lines to
-`docs/book/src/getting-started/installation.md`. GitHub signs a record of every file, so no signed `SHA256SUMS` of our own is needed.
 
 #### #759 — Gemma's rows are rounded inside every product too
 `P2` · correctness · **OPEN** — 2026-12-25 · history: #757, #325
@@ -6345,7 +6307,15 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-26** (#761, #763, #766, #767, #768, #769, #770, #771, #773, #774, #775, #776, #777, #778, #781)
+**Closed 2026-12-26** (#761, #763, #765, #784, #785, #766, #767, #768, #769, #770, #771, #773, #774, #775, #776, #777, #778, #781)
+- #783 — The computer that ends a split held every answer 13-14 ms to make guesses the reply seldom kept — FIXED 2026-12-26: while they cost more than they save it is asked for one; 6% faster over
+  140 ms, level at home. Evidence: `docs/invariants/inference.md` § "A split's next guesses are made where it ends" (**What they cost**).
+- #785 — A computer asked to lead a split said no only after loading its first layers (109 s, a 35B) — FIXED 2026-12-26: with no copy of the model running, the layers a plan gives a computer are weighed together before any is loaded,
+  by the computer that leads and by one that is asked. On a computer whose card takes part the later layers are still weighed when they load. Evidence: `docs/invariants/memory.md` § "A split's local segments are admitted together".
+- #784 — A question failed on a part its computer had given back: a split was driven though one of its computers had withdrawn a part while the head was asked, and that computer then failed every later
+  run of the model, whose own parts it had, on the missing layer (a 35B: no word in 240 s) — FIXED 2026-12-26: the plan is checked after the wait, a range that could not be read serves nothing.
+  Evidence: `docs/invariants/scheduling.md` § "A plan is checked again after a wait", `memory.md` § "A worker serves any run inside a range it loaded".
+- #765 — A published release's archives could be replaced — CLOSED 2026-12-26: GitHub locks every release from v0.3.362 on, and `gh release verify` and `verify-asset` pass on it (a file with one byte added is refused); both commands are on the installation page.
 - #778 — On a processor Gemma's helper drew a dozen guesses a round, the last ones hardly ever kept — FIXED 2026-12-26: it stops where the next guess is under 37% likely to be reached; a tenth less time a reply, 15% on a story.
 - #781 — One slow question sent the next ones to another continent: a prompt that waited while other layers loaded priced a home computer six times too slow, and nothing corrected
   it (Gemma 4 12B after a restart: 583-740 ms a round for ~300) — FIXED 2026-12-26: such a prompt is not timed, and the checks a computer answers bound what a prompt said of it.

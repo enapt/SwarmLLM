@@ -321,19 +321,19 @@ Ask `scheduler::standby_covers` (the one predicate behind `segments_without_stan
 
 ## Single-source-of-truth helpers — Scheduling, routing and failover
 
-One place per decision: `PipelineScheduler::local_speed_off_the_card`, `ModelProcessPool::serves_on_cpu`, `scheduler::weight_bytes_per_layer`, `inference::scheduler::delegation_target`, `inference::router::distributed_exec::failure_is_penalty_worthy`, **`cancel::reader_left`** (its flag, not the result: `Cancelled`, nobody paid or blamed, #724; → § "A request its reader stopped is cancelled, not failed"). A peer gone silent is barred from THIS request's retry.
+One place each: `PipelineScheduler::local_speed_off_the_card`, `ModelProcessPool::serves_on_cpu`, `scheduler::weight_bytes_per_layer`, `inference::scheduler::delegation_target`, `inference::router::distributed_exec::failure_is_penalty_worthy`, **`cancel::reader_left`** (its flag, not the result: `Cancelled`, nobody paid or blamed, #724; → § "A request its reader stopped is cancelled, not failed"). A peer gone silent is barred from THIS request's retry.
 
 → `docs/invariants/scheduling.md` § "Single-source-of-truth helpers — Scheduling, routing and failover"
 
 ## A peer that fails a model on every request is ejected from its plans
 
-**`daemon::state::peer_outliers`**: two failures in a row (fed only by `record_peer_delivery`) eject a peer per model for a while; refusals are not failures.
+**`daemon::state::peer_outliers`**: two failures in a row (only `record_peer_delivery`'s) eject a peer per model for a while; no refusal does.
 
 → `docs/invariants/scheduling.md` § "A peer that fails a model on every request is left out of its plans for a while"
 
 ## A split none of which is ours is LED by its head
 
-**`remote_generate::delegation_eligible` is the single answer**; local work uses `pipeline::worker_requester`, never a hardcoded `Requester::Owner`. A head's decline is a fact about the head (`SharedState::peer_may_lead`).
+**`remote_generate::delegation_eligible` is the single answer**; local work uses `pipeline::worker_requester`, never a hardcoded `Requester::Owner`. A head's decline is a fact about the head (`SharedState::peer_may_lead`); after one, `plan_lost_a_part` is asked before the plan is driven (#784).
 
 → `docs/invariants/scheduling.md` § "A split none of which is ours is LED by its head, never driven from here"
 
@@ -343,7 +343,7 @@ A requester guesses only where **`SharedState::head_takes_requester_guesses`** s
 
 ## A split can check a TREE of guesses, and each row is checked only while it pays (#134)
 
-**`pipeline::tree_check_possible` is the one answer to "may this check carry a tree"**: every peer segment advertises `features::DRAFT_TREES` and the tail walks; rows are chosen by cost (`draft_tree::worth_checking`).
+**`pipeline::tree_check_possible` is the one answer to "may this check carry a tree"**: every peer has `features::DRAFT_TREES` and the tail walks; rows chosen by cost (`draft_tree::worth_checking`).
 
 → `docs/invariants/scheduling.md` § "A split checks a tree of guesses"
 
@@ -353,7 +353,7 @@ A block drafter's tree needs `features::BLOCK_TREES` of every peer; a windowed f
 
 ## A tree flows where trees are checked from the start (#134 (b))
 
-**`pipeline::dsd_flow::flow_possible`** is the one answer to "may this reply's tree flow" (every peer advertises `features::DRAFT_TREE_FLOW`, bit 31). A far computer's own time: only `dsd_flow::believed_served_ms`. A recurrent target's small model guesses in a flow, else in rounds of one chain (`dsd_flow::a_recurrent_reply_guesses`; A/B `SWARMLLM_RECURRENT_ROUNDS=0`); a flow of one that FAILED holds its run (`run_key`) off the flow for 10 min (`note_recurrent_flow_failed`; A/B `SWARMLLM_FAILED_FLOW_HOLD=0`, #529). A refusal for ROOM halves the run's live rows first (`dsd_flow::note_flow_refused_for_room`, read off `error::refused_room_to_continue`; the hold only at `LIVE_LEAST`). A/B `SWARMLLM_FLOW_ROOM_CUT=0`, #530. A recurrent run, and a Gemma 4's (its helper sits at the far end, #745), keeps whichever of the flow and the n-gram loop WROTE faster on it (`dsd_flow::tried_first`, `note_pace` from both paths, `the_loop_takes_this_reply`); A/B `SWARMLLM_FLOW_BY_PACE=0`.
+**`pipeline::dsd_flow::flow_possible`** is the one answer to "may this tree flow" (every peer has `features::DRAFT_TREE_FLOW`). A far computer's own time: only `dsd_flow::believed_served_ms`. A recurrent target's small model guesses in a flow, else in rounds of one chain (`dsd_flow::a_recurrent_reply_guesses`; A/B `SWARMLLM_RECURRENT_ROUNDS=0`); a flow of one that FAILED holds its run (`run_key`) off the flow for 10 min (`note_recurrent_flow_failed`; A/B `SWARMLLM_FAILED_FLOW_HOLD=0`, #529). A refusal for ROOM halves the run's live rows first (`dsd_flow::note_flow_refused_for_room`, read off `error::refused_room_to_continue`; the hold only at `LIVE_LEAST`). A/B `SWARMLLM_FLOW_ROOM_CUT=0`, #530. A recurrent run, and a Gemma 4's (its helper sits at the far end, #745), keeps whichever of the flow and the n-gram loop WROTE faster on it (`dsd_flow::tried_first`, `note_pace` from both paths, `the_loop_takes_this_reply`); A/B `SWARMLLM_FLOW_BY_PACE=0`.
 
 → `docs/invariants/scheduling.md` § "A tree that flows"
 
@@ -365,7 +365,7 @@ A block drafter's tree needs `features::BLOCK_TREES` of every peer; a windowed f
 
 ## A stream's chunk is as wide as it pays (#374, #375)
 
-**`dsd_stream::StreamWidth` chooses each chunk's width**, at most two (a new shape costs a card a capture). A/B `SWARMLLM_STREAM_WIDTH=fixed`.
+**`dsd_stream::StreamWidth` chooses each chunk's width**, at most two (a new shape costs a capture). A/B `SWARMLLM_STREAM_WIDTH=fixed`.
 
 → `docs/invariants/scheduling.md` § "A chunk is as wide as it pays"
 

@@ -19,7 +19,7 @@ Heading = rule; read its linked section first.
 
 ## What a task took, a task gives back by being dropped — an abort is not a return
 
-A resource taken before an `.await` is returned by a guard releasing on DROP; `cancel::unless_cancelled` and `CancelInference`'s `abort_handle().abort()` skip all after the await. Guards: **`PendingSpawnCharge`**, `InboundForwardSlot`, `ShardDownloadClaim`. Never wrap `pool.generate(..)` in `unless_cancelled` in `local_generate.rs` (#459).
+A resource taken before an `.await` is returned by a guard releasing on DROP; `cancel::unless_cancelled` and `CancelInference`'s `abort_handle().abort()` skip all after the await. Guards: **`PendingSpawnCharge`**, `InboundForwardSlot`, `ShardDownloadClaim`. Never `unless_cancelled` around `pool.generate(..)` in `local_generate.rs` (#459).
 
 → `docs/invariants/memory.md` § "What a task took, a task gives back by being dropped"
 
@@ -49,13 +49,13 @@ The worker's IPC writer is the main loop's; **`IpcWriter::second_handle`** exist
 
 ## A subprocess you are waiting for can die instead, and the graphics stack can go mid-run
 
-A wait on a subprocess handles its death. **`daemon::gpu_support::gpu_runtime_has_failed`** answers "has the graphics stack stopped?"; never say the processor takes over. Guard: `both_inference_outages_withdraw_through_one_predicate`.
+A wait on a subprocess handles its death. **`daemon::gpu_support::gpu_runtime_has_failed`** says if the graphics stack stopped; never say the processor takes over. Guard: `both_inference_outages_withdraw_through_one_predicate`.
 
 → `docs/invariants/memory.md` § "A worker that dies is not a worker that is slow, and the graphics stack can go mid-run"
 
 ## A reply between two forwards is not idle
 
-Idle starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHandle::in_use`**: is it in use (a reply or conversation held)? Guard: `whether_a_worker_is_in_use_is_decided_in_one_place`. A new forward path states its `HoldStamp` (`note_conversation`) and answers a late step of a request `EndedHow::Over` itself (#694). Taking a handle off the map stamps `handed_out_ms`.
+Idle starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHandle::in_use`**: is it in use (a reply or conversation held)? Guard: `whether_a_worker_is_in_use_is_decided_in_one_place`. A new forward path states its `HoldStamp` (`note_conversation`) and answers a late step of a request `EndedHow::Over` itself (#694). Leaving the map stamps `handed_out_ms`.
 
 → `docs/invariants/memory.md` § "A reply between two forwards is in use, and a lost conversation is refused"
 
@@ -67,7 +67,7 @@ Idle starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHandle:
 
 ## A model process holds ONE copy of the output head (#458)
 
-**`split::OutputHeadLent::of`** lends the head to the next load, taken only through `split::lent_output_head`; a borrowing load runs on the LENDER's device (`split::device_of_the_lent_head`). The daemon charges it once (`charge_what_its_guessers_hold`). A/B `SWARMLLM_SHARE_OUTPUT_HEAD=0`.
+**`split::OutputHeadLent::of`** lends the head to the next load, taken only via `split::lent_output_head`; a borrower runs on the LENDER's device (`split::device_of_the_lent_head`). The daemon charges it once (`charge_what_its_guessers_hold`). A/B `SWARMLLM_SHARE_OUTPUT_HEAD=0`.
 
 → `docs/invariants/memory.md` § "A model process holds one copy of the output head", § "The tail's growth is priced at the mean layer"
 
@@ -85,7 +85,7 @@ Idle starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHandle:
 
 ## A flow's step the card had no room for is refused for room, and the worker keeps its card
 
-**`SplitModel::a_flows_step_without_room`** (every error path of `forward_inner_unpaced`, after the rerun): a card's out-of-memory in a forward with `flow_walk` set, its caches put back, answers `NO_ROOM_TO_CONTINUE` with `kv_budget::what_the_card_held` — never fatal, never a pin; any other forward keeps the raw error. A card out-of-memory a worker sends carries the same clause (`model_worker::with_the_card_if_it_ran_out`). A/B `SWARMLLM_FLOW_OUT_OF_MEMORY=fatal`.
+**`SplitModel::a_flows_step_without_room`** (every error path of `forward_inner_unpaced`): a card's out-of-memory with `flow_walk` set, caches put back: answers `NO_ROOM_TO_CONTINUE` with `kv_budget::what_the_card_held` — never fatal, never a pin; others keep the raw error, with that clause (`model_worker::with_the_card_if_it_ran_out`). A/B `SWARMLLM_FLOW_OUT_OF_MEMORY=fatal`.
 
 → `docs/invariants/memory.md` § "A flow's step the card had no room for is refused for room"
 
@@ -97,7 +97,7 @@ Idle starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHandle:
 
 ## A worker serves any run inside a range it loaded (#449)
 
-**`WorkerHandle::serves_segment(segment, RunShape)`** is the ONE answer at every charge, load and residency site (`RunShape` REQUIRED); views via `split::view::view_of`, never of a view; nothing uncharged is loaded (`IpcForward::served_from`); a `fresh_slice` ask (#574): **`ModelProcessPool::give_way_to_a_fresh_slice`** only. A/B `SWARMLLM_ELASTIC_SPANS=0`, `…_FRESH_SLICE=0`.
+**`WorkerHandle::serves_segment(segment, RunShape)`** is the ONE answer at every charge, load and residency site (`RunShape` REQUIRED); views via `split::view::view_of`, never of a view; nothing uncharged is loaded (`IpcForward::served_from`), nothing served from a range that could not be read (`classify_error_of_a_run`, #784); a `fresh_slice` ask (#574): **`ModelProcessPool::give_way_to_a_fresh_slice`** only. A/B `SWARMLLM_ELASTIC_SPANS=0`, `…_FRESH_SLICE=0`.
 
 → `docs/invariants/memory.md` § "A worker serves any run inside a range it loaded"
 
@@ -115,13 +115,13 @@ Chain-keyed entries in the worker's `PrefixCache`, no second store (#440). In `h
 
 ## A prompt pass read in pieces is admitted once, for its whole span (#171)
 
-In `handle_forward` only the FIRST piece of a `prompt_span` is admitted, for the whole span; a later piece is admitted nothing and continues where the cache ends.
+In `handle_forward` only the FIRST piece of a `prompt_span` is admitted, for the whole span; a later one goes on where the cache ends.
 
 → `docs/invariants/memory.md` § "A prompt pass read in pieces is admitted once"
 
 ## A split's local segments are admitted together, before the first forward (#263)
 
-**`ModelProcessPool::admit_prompt`** admits the prompt over every range the plan gives this node, evicting nothing up front. Peers only WEIGH (`Admitting::OnlyWeigh`, REQUIRED), never writing worker state; their answer is awaited only before the pass first SENDS to a peer (`prompt_admission::PeersRoomAnswer`, #649; A/B `SWARMLLM_ROOM_ASK_BESIDE=0`).
+**`ModelProcessPool::admit_prompt`** admits the prompt over every range the plan gives this node, evicting nothing up front; with no worker, asks if they LOAD together (`later_ranges_refused`, #785). Peers only WEIGH (`Admitting::OnlyWeigh`, REQUIRED), writing no worker state; awaited only before the pass first SENDS to a peer (`prompt_admission::PeersRoomAnswer`, #649; A/B `SWARMLLM_ROOM_ASK_BESIDE=0`).
 
 → `docs/invariants/memory.md` § "A split's local segments are admitted together", § "A split's peers are asked about room before the pass too"
 
@@ -157,7 +157,7 @@ In `handle_forward` only the FIRST piece of a `prompt_span` is admitted, for the
 
 ## A card's KV budget is kept whatever the context setting
 
-The loader records the card's KV budget with or without `inference.max_seq_len_override` (#440). A budget refuses one request that does not fit NOW; it never shortens a context.
+The loader records the card's KV budget whatever `inference.max_seq_len_override` says (#440). A budget refuses one request that does not fit NOW; it never shortens a context.
 
 → `docs/invariants/memory.md` § "A card's KV budget is kept whatever the context setting"
 

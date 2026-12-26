@@ -5133,6 +5133,15 @@ THAT range (charged) and serves the run from it, else refuses with
 `ServiceUnavailable` — a run whose copy cannot be cut. An older daemon sends no
 `served_from` (serde default), and the worker behaves as before.
 
+**A charged range that could not be read serves nothing (2026-12-26, FUTURE_WORK #784).** A charge is taken when a range is asked for, and a part can leave
+the disk before it is read. On the real network, v0.3.362: a question for Qwen3.6 35B was planned over six computers, Belgium with `[21..30)`; 19 s later its disk
+took back the part with layer 29. Its load failed on `blk.29.attn_norm.weight` ("a missing region"), and the next question, planned right as `[21..29)`, failed
+on the same tensor: `serving_range` counted the run against the charged `[21..30)`, so the worker went back to the range it could never read, for as long as the
+worker lived. `WorkerHandle::note_range_cannot_be_read` (from `classify_error_of_a_run`, which every forward's and whole reply's error passes) takes the
+range out of `serving_range`; charged afresh, it is tried again. A worker with nothing it could read is replaced in `grow_worker`, not grown beside a charge
+for nothing. Prior art: Go's `singleflight` and tokio's `OnceCell` keep no failed initialisation. Test `a_range_that_could_not_be_read_serves_no_run_inside_it`.
+The asking half: `docs/invariants/scheduling.md` § "A plan is checked again after a wait".
+
 **A tensor-parallel share is charged as itself** (review, same day). As
 first pushed, `serves_segment` took no shape, so a tensor-parallel forward for
 `[c..d)` inside a charged `[a..b)` was handed the worker uncharged — while the
@@ -7946,6 +7955,14 @@ In `handle_forward` the FIRST piece of a `prompt_span` clears, restores and is a
 
 ## A split's local segments are admitted together, before the first forward (2026-10-13, FUTURE_WORK #263)
 
+**With no worker yet, the loads are weighed together too (2026-12-26, FUTURE_WORK #785).** Two places asked whether a plan's layers would load, and neither asked it of
+the plan: a peer's question weighed the first range alone (`peer_load_refusal`), and a computer leading a split itself weighed none (`Admission::NoWorker => Ok`). A question for
+Qwen3.6 35B went to a head given layers 0-4 and 30-40; it loaded 0-4 (2,662 MB), was refused 5,487 MB more for 30-40, and said so after 109 s. `ModelProcessPool::later_ranges_refused` adds
+each later range's growth (`range_growth_mb`, what the growth itself is charged) to the first's fresh spawn (`fresh_spawn_machine_mb`), against the same reading a spawn is admitted by
+(`machine_would_take`), and refuses with the layers that would load, which the re-plan holds this computer to. Processor only: where the card takes part each range is split between the two and
+the split is not known before the first has loaded, so the growth's own ladder answers there. A worker that is running is weighed as before. Prior art: Kubernetes sums a pod's containers before
+it binds the pod to a node. Test `a_plans_runs_are_weighed_together_before_the_first_loads` (room for either run and not for both, asked by a peer and led from here).
+
 `PipelineExecutor::forward_through_segments` — the choke point every prompt pass goes through
 (the kept pass, the pass in pieces, the plain one) — asks this node's worker, before any segment
 runs, to admit the prompt over EVERY range the plan gives this node at once
@@ -7970,8 +7987,8 @@ during it; a prompt that can never fit is `AllocStatus.NEVER`, not a retry.
 
 **Only where a peer takes part** — a plan of this node alone loses nothing to the per-segment
 check, which a first local segment runs before anyone else anyway. A prompt that is not text (an
-image, pre-made embeddings) and a worker not running the model yet are left to the per-segment
-check: nothing loaded can be weighed, and `admit_prompt` answers yes. A refusal cleans the
+image, pre-made embeddings) is left to the per-segment check, and so is a model no worker here
+runs yet, once its ranges would LOAD together (below). A refusal cleans the
 request's bookkeeping at once (a reservation would otherwise hold room until the re-plan) and
 carries `layers_that_fit` — the share of the asked-for cache the room holds, times the plan's
 local layers, rounded down — which the re-plan holds this node's TOTAL layers to

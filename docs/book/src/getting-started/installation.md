@@ -59,6 +59,21 @@ shasum -a 256 -c swarmllm-macos-x86_64.sha256        # Mac (Intel chip)
 Those `.sha256` files are also signed, and the built-in updater refuses an
 update whose signature it cannot verify.
 
+GitHub locks every release from v0.3.362 on when it is published: no file of it
+can be changed afterwards, and GitHub keeps a signed list of them all, the
+`.zip` and `.tar.gz` archives included. With a current version of GitHub's
+[command-line program](https://cli.github.com) (`gh`; versions before 2026 may
+not know these commands), signed in, you can check a release and your download
+against that list:
+
+```bash
+gh release verify v0.3.362-alpha -R enapt/SwarmLLM
+gh release verify-asset v0.3.362-alpha swarmllm-linux-x86_64.tar.gz -R enapt/SwarmLLM
+```
+
+The second line ends with "Verification succeeded!" for the file we published
+and with an error for any other.
+
 ## Install & Run
 
 ### Windows

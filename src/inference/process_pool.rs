@@ -3321,14 +3321,14 @@ impl WorkerHandle {
     /// its own.
     fn serving_range(&self, segment: (u32, u32), shape: RunShape) -> Option<(u32, u32)> {
         let charged = self.charged_segments.lock().ok()?;
-        if charged.iter().any(|c| c.range == segment) {
+        let serves = || charged.iter().filter(|c| !c.cannot_be_read);
+        if serves().any(|c| c.range == segment) {
             return Some(segment);
         }
         if shape == RunShape::TensorParallel || !crate::inference::split::view::elastic_spans_on() {
             return None;
         }
-        charged
-            .iter()
+        serves()
             .map(|c| c.range)
             .filter(|r| {
                 crate::inference::split::view::serves_inside(
@@ -3337,6 +3337,28 @@ impl WorkerHandle {
                 )
             })
             .min_by_key(|r| r.1 - r.0)
+    }
+
+    /// The worker answered that `range`, charged to it, has a part that is not on this disk: it serves nothing from here on, neither itself nor a
+    /// run inside it, until it is charged afresh.
+    ///
+    /// A charge is taken when a range is ASKED for, and the part can go before it is read. Seen 2026-12-26 on the real network: a computer asked
+    /// to load layers 21-30 of a 35B gave back the part with layer 29 nineteen seconds later; planned again for 21-29, whose parts it had, it
+    /// served them from the range it could never load and failed every question for that model on layer 29. Prior art: Go's `singleflight` and
+    /// tokio's `OnceCell` keep no failed initialisation.
+    fn note_range_cannot_be_read(&self, range: (u32, u32)) {
+        if let Ok(mut v) = self.charged_segments.lock() {
+            for c in v.iter_mut().filter(|c| c.range == range) {
+                c.cannot_be_read = true;
+            }
+        }
+    }
+
+    /// Was every range this worker is charged for one it could not read? It holds nothing then, and its charge is for nothing.
+    fn nothing_it_holds_was_read(&self) -> bool {
+        self.charged_segments
+            .lock()
+            .is_ok_and(|v| !v.is_empty() && v.iter().all(|c| c.cannot_be_read))
     }
 
     /// What a forward for `segment` tells the worker it is served from
@@ -3516,13 +3538,16 @@ impl WorkerHandle {
     /// `split` says how many of its layers the card runs ([`Self::layers_on_card`]).
     fn record_charged_range(&self, segment: (u32, u32), cost: RangeCost, split: Option<CardSplit>) {
         if let Ok(mut v) = self.charged_segments.lock() {
-            if v.iter().any(|c| c.range == segment) {
+            if let Some(c) = v.iter_mut().find(|c| c.range == segment) {
+                // Charged already; one that could not be read is tried again.
+                c.cannot_be_read = false;
                 return;
             }
             v.push(RangeCharge {
                 range: segment,
                 cost,
                 split,
+                cannot_be_read: false,
             });
         }
         self.charged_mb.fetch_add(cost.mb, Ordering::AcqRel);
@@ -4215,6 +4240,8 @@ struct RangeCharge {
     /// own, the growth's for a range grown across both devices (#265). `None`:
     /// wholly on the device the worker is charged to.
     split: Option<CardSplit>,
+    /// The worker could not read it: a part of it is not on this disk any more ([`WorkerHandle::note_range_cannot_be_read`]).
+    cannot_be_read: bool,
 }
 
 impl RangeCharge {
@@ -11697,6 +11724,13 @@ impl ModelProcessPool {
         true
     }
 
+    /// Is `handle` still the worker that serves `model_id`? Sends it nothing.
+    fn is_the_live_worker(&self, model_id: &ModelId, handle: &Arc<WorkerHandle>) -> bool {
+        self.workers
+            .get(model_id)
+            .is_some_and(|live| Arc::ptr_eq(live.value(), handle))
+    }
+
     /// Give a live worker a range it has not held before — and when the card
     /// will not take it, do what a fresh spawn does before refusing.
     ///
@@ -11748,6 +11782,23 @@ impl ModelProcessPool {
         requester: Requester,
         shape: RunShape,
     ) -> Result<Growth, SwarmError> {
+        // It holds nothing, so there is nothing to grow beside and no conversation to lose: a fresh one is charged for what it reads.
+        if handle.nothing_it_holds_was_read() {
+            let guard = self.spawn_lock.lock().await;
+            tracing::info!(
+                model = %model_id,
+                layers = format!("[{}..{})", segment.0, segment.1),
+                "This model's worker could read none of the layers it was asked for — replacing it"
+            );
+            let current = self.is_the_live_worker(model_id, &handle);
+            // As the retirement below: our clone must not outlive it.
+            drop(handle);
+            if current {
+                self.unload_model(model_id).await;
+            }
+            drop(guard);
+            return Ok(Growth::Respawn);
+        }
         let mut refused = match self
             .charge_additional_segment(model_id, segment, &handle, requester, shape)
             .await
@@ -13138,9 +13189,10 @@ impl ModelProcessPool {
     /// refusal up front is held to `layers_that_fit` on the re-plan instead
     /// (`note_peer_prompt_refusal`), never barred.
     ///
-    /// Only the first range is weighed: the first forward spawns for it, and a
-    /// later one grows that worker (`grow_worker`), whose own refusal its
-    /// forward meets as before. A range past the model's end, or a model whose
+    /// With a worker here only the first range is weighed: a later one grows
+    /// that worker (`grow_worker`), whose own refusal its forward meets as
+    /// before. With none, they are weighed together
+    /// ([`Self::later_ranges_refused`]). A range past the model's end, or a model whose
     /// size cannot be read, is not weighed — the forward's own checks answer
     /// it. Synchronous header reads: called off the runtime's workers
     /// ([`crate::inference::executor::without_starving_the_runtime`]).
@@ -13171,7 +13223,12 @@ impl ModelProcessPool {
             )
         };
         if takes((start, end)) {
-            return None;
+            let all_in_the_model = layer_ranges
+                .iter()
+                .all(|&(from, to)| from < to && u64::from(to) <= layers);
+            return (worker.is_none() && all_in_the_model)
+                .then(|| self.later_ranges_refused(model_id, layer_ranges, Requester::Swarm(None)))
+                .flatten();
         }
         // The widest run from `start` that would load, by bisection: a run's
         // charge grows with its width. (Growth beside a held range can cost
@@ -13273,6 +13330,72 @@ impl ModelProcessPool {
             ram_refusal_words(&model_id.0, needed_mb, budget, in_use)
         );
         Some((message, layers_that_fit))
+    }
+
+    /// No worker of `model_id` runs here and the first of a plan's `ranges` would load: would a later one be refused beside it (#785)? The refusal's
+    /// words, and how many of the plan's layers would load. `None`: they all would, or the card takes part, whose split of each run is not foreseen here.
+    ///
+    /// Seen 2026-12-26: a computer asked to lead a 35B's split with layers 0-4 and 30-40 loaded the first, was refused the second, and said so after 109 s.
+    fn later_ranges_refused(
+        &self,
+        model_id: &ModelId,
+        ranges: &[(u32, u32)],
+        requester: Requester,
+    ) -> Option<(String, u32)> {
+        let (&first, later) = ranges.split_first()?;
+        if later.is_empty() || self.spawn_may_take_the_card(model_id) {
+            return None;
+        }
+        let fits = |mb: &u64| self.machine_would_take(model_id, *mb, requester, 0);
+        let mut taken_mb = self.fresh_spawn_machine_mb(model_id, first, requester);
+        if !fits(&taken_mb) {
+            // The first range's own refusal.
+            return None;
+        }
+        let mut layers = first.1.saturating_sub(first.0);
+        for &(start, end) in later {
+            let with = |to: u32| {
+                self.range_growth_mb(model_id, (start, to), false, 0)
+                    .map(|more| taken_mb.saturating_add(more))
+            };
+            let whole_mb = with(end)?;
+            if fits(&whole_mb) {
+                taken_mb = whole_mb;
+                layers = layers.saturating_add(end.saturating_sub(start));
+                continue;
+            }
+            let (mut fitting, mut refused) = (start, end);
+            while refused > fitting.saturating_add(1) {
+                let mid = fitting + (refused - fitting) / 2;
+                if with(mid).as_ref().is_some_and(fits) {
+                    fitting = mid;
+                } else {
+                    refused = mid;
+                }
+            }
+            layers = layers.saturating_add(fitting - start);
+            let in_use = self.ram_committed_mb();
+            let budget = self
+                .ram_budget_now(requester)
+                .map_or(0, |b| b.limiting_figure(in_use, whole_mb).0);
+            tracing::info!(
+                model = %model_id,
+                ?ranges,
+                layers_that_fit = layers,
+                needed_mb = whole_mb,
+                ram_budget_mb = budget,
+                ram_in_use_mb = in_use,
+                "DIAG: this node has room for the first layers a plan gives it and not for the later ones beside them — said before any is loaded"
+            );
+            return Some((
+                format!(
+                    "{} Of the layers the plan gives this node, {layers} would load here.",
+                    ram_refusal_words(&model_id.0, whole_mb, budget, in_use)
+                ),
+                layers,
+            ));
+        }
+        None
     }
 
     /// Would a spawn's RAM admission take `host_mb` for `requester` — counting
@@ -13459,7 +13582,8 @@ impl ModelProcessPool {
     /// block manager's `can_allocate` is answered for a sequence group before
     /// it is scheduled for prefill, never per layer during it.
     ///
-    /// `Ok` when no worker is running the model — nothing is loaded to weigh,
+    /// `Ok` when no worker is running the model and the ranges would load here
+    /// together ([`Self::later_ranges_refused`], #785) — no caches to weigh yet,
     /// and each forward admits itself as it always has. A refusal is a
     /// `LocalMemoryUnavailable`, which the router re-plans, with how many of
     /// the ranges' layers fit at this length recorded for that re-plan
@@ -13522,8 +13646,18 @@ impl ModelProcessPool {
             );
             return Ok(());
         }
+        let ranges = admit.layer_ranges.clone();
         match self.send_admission(admit, requester, cancel).await? {
-            Admission::NoWorker => Ok(()),
+            Admission::NoWorker => {
+                let refused = crate::inference::executor::without_starving_the_runtime(|| {
+                    self.later_ranges_refused(&model_id, &ranges, requester)
+                });
+                let Some((message, layers)) = refused else {
+                    return Ok(());
+                };
+                self.note_layers_fitting(request_id, layers);
+                Err(SwarmError::LocalMemoryUnavailable(message))
+            }
             Admission::Busy => {
                 tracing::info!(
                     %request_id,
@@ -16209,6 +16343,7 @@ impl ModelProcessPool {
         };
 
         let served_from = handle.served_from_for(layer_range, RunShape::of(tp_meta.is_some()));
+        let charged = served_from.unwrap_or(layer_range);
         let ipc_fwd = IpcForward {
             request_id,
             sequence_num,
@@ -16370,9 +16505,10 @@ impl ModelProcessPool {
                         } if rid == request_id => {
                             // Worker already reached a terminal state for this id.
                             guard.disarm();
-                            return Err(self.classify_worker_error(
+                            return Err(self.classify_error_of_a_run(
                                 &model_id,
                                 &handle,
+                                charged,
                                 message,
                                 fatal,
                                 local_memory_refusal,
@@ -16791,7 +16927,8 @@ impl ModelProcessPool {
             guards.push(g);
         }
 
-        // Build IPC requests + concatenated activation payload.
+        // Build IPC requests + concatenated activation payload, and note the charged range each runs on.
+        let mut charged: Vec<(u32, u32)> = Vec::with_capacity(n);
         let mut ipc_requests: Vec<IpcForward> = Vec::with_capacity(n);
         let mut activation_lens: Vec<u32> = Vec::with_capacity(n);
         let mut concat_payload: Vec<u8> = Vec::new();
@@ -16849,6 +16986,7 @@ impl ModelProcessPool {
             activation_lens.push(activations.len() as u32);
             concat_payload.extend_from_slice(&activations);
             let served_from = handle.served_from_for(layer_range, RunShape::of(tp_meta.is_some()));
+            charged.push(served_from.unwrap_or(layer_range));
             ipc_requests.push(IpcForward {
                 request_id,
                 sequence_num,
@@ -16912,7 +17050,7 @@ impl ModelProcessPool {
         // Collect results in the original request order. Each receiver fires
         // exactly once (LayerResult or Error) before being dropped.
         let mut results: Vec<crate::types::LayerResult> = Vec::with_capacity(n);
-        for (rid, token, mut rx) in receivers {
+        for ((rid, token, mut rx), charged) in receivers.into_iter().zip(charged) {
             loop {
                 match rx.recv().await {
                     Some((WorkerMsg::LayerResult(r), payload)) if r.request_id == rid => {
@@ -16950,9 +17088,10 @@ impl ModelProcessPool {
                         },
                         _,
                     )) if err_rid == rid => {
-                        return Err(self.classify_worker_error(
+                        return Err(self.classify_error_of_a_run(
                             &model_id,
                             &handle,
+                            charged,
                             message,
                             fatal,
                             local_memory_refusal,
@@ -17388,9 +17527,10 @@ impl ModelProcessPool {
                         // only evict the worker that replaced it).
                         return Err(self.classify_worker_message(message, local_memory_refusal));
                     }
-                    return Err(self.classify_worker_error(
+                    return Err(self.classify_error_of_a_run(
                         model_id,
                         &handle,
+                        layer_range,
                         message,
                         fatal,
                         local_memory_refusal,
@@ -17582,6 +17722,30 @@ impl ModelProcessPool {
             return SwarmError::ServiceUnavailable(format!("worker fatal error: {message}"));
         }
         self.classify_worker_message(message, local_memory_refusal)
+    }
+
+    /// [`Self::classify_worker_error`] for work that ran on `charged`, the range the daemon charged for it (`IpcForward::served_from`, else the
+    /// run itself): where a part of it is not on this disk any more, that range serves nothing from here on.
+    fn classify_error_of_a_run(
+        &self,
+        model_id: &ModelId,
+        worker: &Arc<WorkerHandle>,
+        charged: (u32, u32),
+        message: String,
+        fatal_flag: bool,
+        local_memory_refusal: bool,
+    ) -> SwarmError {
+        if crate::inference::pipeline::remote_error_means_missing_shard(&message) {
+            worker.note_range_cannot_be_read(charged);
+            tracing::warn!(
+                model = %model_id,
+                layers = format!("[{}..{})", charged.0, charged.1),
+                error = %message,
+                "A part of a range this model's worker was to load is not on this disk any \
+                 more — nothing is served from that range until it is loaded afresh"
+            );
+        }
+        self.classify_worker_error(model_id, worker, message, fatal_flag, local_memory_refusal)
     }
 
     /// What a worker's non-fatal error means for the caller, read off its words
@@ -19774,6 +19938,63 @@ mod tests {
             !h.segment_is_charged((14, 40)) && !h.segment_is_charged((0, 2)),
             "the consolidated ranges are gone from the record"
         );
+    }
+
+    /// A charged range with a part that was gone when it was read serves nothing: not a run inside it whose own parts are here, which before
+    /// v0.3.363 failed on the missing layer for as long as the worker lived (#784, a 35B on the real network, 2026-12-26). A worker left with
+    /// nothing it could read is replaced, not grown beside a charge for nothing.
+    #[tokio::test]
+    async fn a_range_that_could_not_be_read_serves_no_run_inside_it() {
+        let gone = "Internal error: blk.29.attn_norm.weight: ShardReader: position 1559 is in a \
+                    missing region (total_size=2228)";
+        let pool = ModelProcessPool::new(std::path::PathBuf::from("/tmp/swarmllm-gone-part"));
+        let model = ModelId("a-part-went".into());
+        pool.set_ram_budget_mb(4300);
+        let h = worker_holding_both_ends(&pool, &model).await;
+        let from = |run| h.served_from_for(run, RunShape::Plain);
+        assert_eq!(from((14, 39)), Some((14, 40)));
+
+        // Another failure leaves the range be.
+        pool.classify_error_of_a_run(&model, &h, (14, 40), "shape mismatch".into(), false, false);
+        assert_eq!(from((14, 39)), Some((14, 40)));
+
+        let err = pool.classify_error_of_a_run(&model, &h, (14, 40), gone.into(), false, false);
+        assert!(crate::inference::pipeline::remote_error_means_missing_shard(&err.to_string()));
+        assert_eq!(from((14, 39)), None);
+        assert!(
+            !h.serves_segment((14, 39), RunShape::Plain),
+            "it is loaded as itself"
+        );
+        assert!(!h.serves_segment((14, 40), RunShape::Plain));
+        assert!(
+            h.serves_segment((0, 2), RunShape::Plain),
+            "the other range was read"
+        );
+        assert!(!h.nothing_it_holds_was_read());
+
+        // Its last readable range gone too, it is replaced for the next one asked of it.
+        h.note_range_cannot_be_read((0, 2));
+        assert!(h.nothing_it_holds_was_read());
+        assert!(
+            pool.workers.contains_key(&model),
+            "the fixture's worker is the model's"
+        );
+        let grown = pool
+            .grow_worker(
+                &model,
+                (14, 39),
+                h.clone(),
+                Requester::Swarm(None),
+                RunShape::Plain,
+            )
+            .await
+            .expect("it steps aside");
+        assert!(matches!(grown, Growth::Respawn));
+        assert!(!pool.workers.contains_key(&model));
+
+        // Charged afresh, the range is tried again.
+        h.record_charged_segment((14, 40), 0);
+        assert!(h.serves_segment((14, 40), RunShape::Plain));
     }
 
     /// #449: a run inside a range the worker was charged for loads nothing —
@@ -23847,6 +24068,63 @@ mod tests {
         assert!(!keeps_the_card(Run, 0, 0, 1));
         assert!(keeps_the_card(Run, 0, 1, 1));
         assert_eq!(ReplacementCardBy::chosen(), Run, "the default");
+    }
+
+    /// The runs a plan gives a computer that has not loaded the model are weighed together: room for either and not for both is said before the first
+    /// is loaded, to a peer that asks and to a request led from here (#785).
+    #[tokio::test]
+    async fn a_plans_runs_are_weighed_together_before_the_first_loads() {
+        let model = ModelId("seventy-b-shaped-two-runs".into());
+        let data_dir = header_only_seventy_b("two-runs", &model, false);
+        let p = ModelProcessPool::new(data_dir.clone());
+        let (first, last) = ((1, 3), (4, 7));
+        let who = Requester::Swarm(None);
+        let one = p.fresh_spawn_machine_mb(&model, first, who);
+        let beside = |run| p.range_growth_mb(&model, run, false, 0).expect("priced");
+        assert!(
+            beside(last) > beside((4, 6)) && beside((4, 6)) > 0,
+            "fixture"
+        );
+        let peer = |ranges: &[(u32, u32)]| p.peer_load_refusal(&model, ranges, Uuid::new_v4());
+
+        p.set_ram_budget_mb(one + beside(last));
+        assert_eq!(peer(&[first, last]), None, "room for both");
+        p.set_ram_budget_mb(one + beside((4, 6)));
+        assert_eq!(peer(&[first]), None);
+        assert_eq!(peer(&[last]), None, "either loads alone");
+        let (words, layers) = peer(&[first, last]).expect("not both");
+        assert_eq!(
+            layers, 4,
+            "the first run and two layers of the last: {words}"
+        );
+        assert_eq!(
+            peer(&[first, (5, 5)]),
+            None,
+            "a run that is none is not weighed"
+        );
+        assert_eq!(
+            peer(&[first, (4, u32::MAX)]),
+            None,
+            "nor one past the model"
+        );
+
+        let request_id = Uuid::new_v4();
+        let admit = |layer_ranges| IpcAdmitPrompt {
+            request_id,
+            model_id: model.clone(),
+            layer_ranges,
+            prompt_tokens: 64,
+            only_weigh: false,
+            weighs_for: None,
+        };
+        assert!(p.admit_prompt(admit(vec![first]), who, None).await.is_ok());
+        let led = p.admit_prompt(admit(vec![first, last]), who, None).await;
+        assert!(
+            matches!(led, Err(SwarmError::LocalMemoryUnavailable(_))),
+            "{led:?}"
+        );
+        assert_eq!(p.take_layers_fitting(request_id), Some(4));
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 
     /// **A coordinator weighs a peer's fresh load as that peer's own up-front

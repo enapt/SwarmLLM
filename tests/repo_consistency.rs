@@ -10555,6 +10555,7 @@ const WORKER_MAP_READERS_THAT_SEND_NO_WORK: &[&str] = &[
     "charge_what_its_guessers_hold",
     "block_drafter_of_live_worker",
     "unload_once_unused",
+    "is_the_live_worker",
 ];
 
 /// How far below the read a hand-out's stamp may sit: `live_worker` reaches it

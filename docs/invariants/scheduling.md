@@ -10059,3 +10059,17 @@ built from others' reports are never disseminated. Petals' client pings the serv
 
 **Guards.** `a_speed_another_computer_timed_prices_nothing_here`,
 `a_figure_stands_still_between_our_own_steps_and_expires_after_the_last`.
+
+## A plan is checked again after a wait (2026-12-26, FUTURE_WORK #784)
+
+A split is planned from what computers say they hold. A question for Qwen3.6 35B on the real network (v0.3.362) then waited 109 s for its head to say it would not lead;
+19 s into that wait another computer of the plan had given back a part and announced it, the registry here had dropped the claim, and the plan was driven all the same:
+28 s until the chained prompt failed on the missing layer, 5 s more to fail again without the chain, then a new plan. The question ended at its 240 s limit without a word.
+
+After a head's refusal, `PipelineExecutor::plan_lost_a_part` asks the registry whether every other computer of the plan still holds every part its run reads
+(`shard_layout::part_serves_layers`); where one does not, the attempt ends as `SegmentFailoverExhausted` and the router plans again. The refusal is noted
+against the head first, so the new plan does not ask it again. Prior art: Petals makes its route anew when a session fails to open; gRPC-Go picks again for a waiting call and
+checks the transport is ready at the moment it is used. Test `a_plan_is_not_driven_once_a_part_of_it_was_given_back`.
+
+That head took 109 s to say no: it had loaded its first run of the plan, layers 0-4, and then lacked the memory for its second, 30-40. Both are weighed before the first loads since (#785,
+`docs/invariants/memory.md` § "A split's local segments are admitted together").
