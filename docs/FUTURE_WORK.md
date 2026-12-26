@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #773**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #774**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -65,8 +65,8 @@ entry closes on a confirming read; a closed one is reopened only if the read con
 **1. Split speed of the models between** (the aim). What v0.3.358 to v0.3.360 built for it waits on the checks above. To build next:
 1. **#762** — a line that LOSES packets was read as one that is full: built 2026-12-26, a losing line writes at a clean one's speed on the rig. Left: the real
    link at a busy hour.
-2. **#772** (→ #428, #437, #436) — a block drafter at the split's far end: gpt-oss-20b over two cards from 8-9 to ~20 tok/s, estimated. The probe
-   that can drop it comes first and needs one computer. Apart from it, the 30B's flow test: prose ≥ 15 or code ≥ 25 tok/s in some arm, else drop it.
+2. **#772** (→ #428, #437, #436) — a block drafter at the split's far end: gpt-oss-20b over two cards, ~11 / 9 to ~16 / 13 tok/s, estimated. The probe
+   of 12-26 fell between its two lines: the other card's time for 12 rows, on the next release, decides. Apart from it, the 30B's flow test: prose ≥ 15 or code ≥ 25 tok/s in some arm, else drop it.
 3. **#745** — Gemma 4's own helper at a split's last segment: 1.5-2.4x on the rig, 1.3-1.9x where that computer has no card; its file is fetched there
    since 2026-12-26. Left: the real link, the 26B.
 4. **#461**'s other half — a mixture model's experts on the processor beside a card (Australia ran 22 of 24 layers of the 26B that way): built
@@ -525,6 +525,9 @@ other's for the taking. Built 12-26, with two more found beside it: a further co
 because a card ranks first (#638), so its runs of the models between are planned one to seven layers wide. A run is now judged as it was taken; its room is its own; a quiet small
 model on a card goes for a run worth more. **Read after the next release** (`examples/fleet_report.py`): its `part_moves`, the layers it holds of the 27B, gpt-oss-20b
 and Gemma 4 12B, and `keeps` (new: why it gives back no more; `owner` large means its owner chose those models).
+**Field read 12-26 (v0.3.361, 4 h up, `fleet_report.py`): Australia's trading has stopped** — no part went round since the update, 17 moves in the day against
+15 of its last 16 before; it keeps 55 GB its owner chose, 23 in runs, 13 quiet, 19 as copies. The computer that now moves most is this project's own (40 taken, 28
+given back over the limit): release builds fill its disk, which is not the node's doing.
 **Left, by choice:** a full computer
 whose runs are all used daily takes no new run (the freeze below), and a near chain's parts still go by the count at urgent
 pressure.
@@ -3030,7 +3033,8 @@ not planned with (#768).
 (0.84 s), **Qwen2.5-14B 32.6 / 68.9 / 49.8** (0.28 s); split, gpt-oss-20b 7.6 / 6.0 / 5.6 (4.1 s), Gemma 4 12B 1.1 / 2.7 / 2.3 (9.9 s), Qwen3.6 35B
 1.2 / 1.7 / failed (18 s; the failure is #769). So what one card holds is far past the bar and no split is near it.
 - **The 12B is placement, not computing**: this computer's card has room for 35-38 of its 48 layers, and its disk was over its limit after a
-  release check (#666 then plans nothing new here for a day); Australia, at its disk limit, holds the last 4. Four computers, two on processors.
+  release check (#666 then plans nothing new here for a day); Australia holds the last 4, where its card has room for all 48 and it could give back 17 GB
+  (05:12Z). Four computers, two on processors. A plan with no memory of the 4 gives it all 48, one that remembers them kept the 4: fixed, #773.
 - **gpt-oss went by a detour**: here `[0,16)`, a processor `[16,18)`, here `[18,19)`, Australia `[19,24)`. Straight over the two cards (`[0,14)` here,
   `[14,24)` there, `n1226day/ossdraft/`) a round took 222 ms against 226, with twice the guesses in each check. Two causes:
   (a) Australia was priced 19.8 ms a layer from steps of 8 layers that hold our 140 ms trip, so 3 layers fewer there looked 60 ms cheaper and
@@ -3257,14 +3261,29 @@ last segment has several GB free, the output head the drafter reads with, and th
 - **The ~140 ms the far end waits** cannot reach the next check without a second message. A second block would travel in the same answer and has
   to add 0.35 tokens for its ~15 ms.
 
-**Estimate:** 142 ms of link + 50-70 for both halves at 9-16 rows (since #771) + ~15 the draft + ~16 for the rows at 50 Mbit/s = 223-243 ms. At 4.2-5.1
-tokens a check that is 17-23 tok/s on prose and ~19 on code; three computers on one continent's 90 ms, ~24. 30 is out of its reach.
+**The probe, 2026-12-26** (`a_far_drafters_guesses_by_what_reaches_it_of_the_near_layers`, one computer, gpt-oss-20b whole, three code and three chat
+questions in the model's own chat format, low effort; `~/swarmllm-gate/n1226day/fardraft/`). Tokens a check, code / chat:
 
-**Next:** the probe, before any wire code: `a_far_drafters_guesses_by_what_reaches_it_of_the_near_layers` (one computer, gpt-oss-20b whole, six
-templated questions). **Drop it** if the best arm keeps under 4.0 tokens a check on code and on chat; build at 4.7 on either; between the two, time a
-9-17 row check on both cards first. If the boundary row a check carries anyway stands in for the near layers at ≥ 95%, the first version
-needs no new row on the wire. Then: the tail's seat, table and charge (its draft timed on the 3060) → the second feature word, the row, the cache and
-a chain back → the tree with the learner's branches → 8-bit rows → three computers, then Qwen.
+| what reaches the drafter | a chain of 7 | a tree of 16 |
+|---|---|---|
+| every row exact | 3.33 / 2.46 | 4.10 / 3.21 |
+| the near share at 16, 8, 5 bits | 3.31, 3.34, 3.24 / 2.47, 2.46, 2.47 | |
+| 8 bits and the prompt's last 64 rows only | 3.15 / 2.47 | 3.98 / 3.22 |
+| the boundary row a check carries anyway, for the near layers | 2.88 / 2.37 | |
+| the far layers alone | 3.11 / 2.27 | |
+
+- **8-bit rows cost nothing, so the row goes at 8 bits from the start.** The far layers alone keep 93%: a first version with NO new row on the wire.
+- **The authors' 4.3 / 4.2 is not met by any reader of these files.** llama.cpp (its DFlash graph given the attention biases it lacks) keeps 3.13 / 2.64 on
+  the same six questions, and 3.69, 3.23 (code), 2.80 (chat), 3.81 (arithmetic) at the authors' medium effort: ours is not at fault.
+
+**Estimate, corrected:** 142 ms of link + ~45 this half at 9-12 rows (measured, #771) + ~40 the other (its 117-195 until it runs #771) + ~15 the draft + ~8 for
+8-bit rows = ~250 ms: 16 tok/s on code, 13 on chat, where the reply learner alone should write ~11 / 9 once both halves have #771. 20 is out of its reach
+without the learner's branches on top.
+
+**Next:** between the two lines set before the probe (under 4.0 on both: drop; 4.7 on either: build), so first the timing they ask for: a 9-17 row check on
+BOTH cards, which needs #771 on Australia: `n1226day/nine/run.sh` after the next release, a fresh question an arm. **Build it** if the other half answers 12 rows
+in ≤ 50 ms, in this order: the far layers alone (tail's seat, table and charge; no new wire row; its draft timed on the 3060) → the tree with the learner's branches
+→ the second feature word and the 8-bit row → three computers, then Qwen. Otherwise close it.
 
 **Keep:**
 - **Prior art:** vLLM drafts on the last pipeline stage and relays every target layer's raw rows to it (#50514 for EAGLE-3, #66177 for DFlash);
@@ -6297,7 +6316,9 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-26** (#761, #763, #766, #767, #768, #769, #770, #771)
+**Closed 2026-12-26** (#761, #763, #766, #767, #768, #769, #770, #771, #773)
+- #773 — A computer that once had little room for a model kept the few layers it was given, however much room it got later — FIXED 2026-12-26: a run held whole grows
+  around what it holds, and never moves. Evidence: `docs/invariants/memory.md` § "A short run held whole grows with the room, and never moves".
 - #771 — A check of nine or more guesses took a mixture-of-experts split six times as long as one of eight, on both computers — FIXED 2026-12-26: a card reads
   9-31 rows of experts with the kernel it reads prompts with. Evidence: `docs/invariants/inference.md` § "A check of 9 rows or more reads its experts with MMQ…".
 - #770 — Fewer layers on a far computer were priced as a shorter way there, so a reply over two cards was sent round by a processor and back — FIXED 2026-12-26:

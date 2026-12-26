@@ -19,19 +19,19 @@ Heading = rule; read its linked section first.
 
 ## What a task took, a task gives back by being dropped — an abort is not a return
 
-A resource taken before an `.await` is returned by a guard that releases on DROP; `cancel::unless_cancelled` and `CancelInference`'s `abort_handle().abort()` skip all after the await. Guards: **`PendingSpawnCharge`**, `InboundForwardSlot`, `ShardDownloadClaim`. Never wrap `pool.generate(..)` in `unless_cancelled` in `local_generate.rs` (#459).
+A resource taken before an `.await` is returned by a guard releasing on DROP; `cancel::unless_cancelled` and `CancelInference`'s `abort_handle().abort()` skip all after the await. Guards: **`PendingSpawnCharge`**, `InboundForwardSlot`, `ShardDownloadClaim`. Never wrap `pool.generate(..)` in `unless_cancelled` in `local_generate.rs` (#459).
 
 → `docs/invariants/memory.md` § "What a task took, a task gives back by being dropped"
 
 ## "Used recently" has four answers, and one of them is never written locally
 
-**`model::auto_manage::prune::effective_idle_secs`** is the single answer to "used recently"; `model_trust.last_request_at` alone is not.
+**`model::auto_manage::prune::effective_idle_secs`** answers "used recently"; `model_trust.last_request_at` alone is not.
 
 → `docs/invariants/memory.md` § ""Used recently" has four answers, and one of them is never written locally"
 
 ## A budget is charged by whatever owns the resource
 
-**`SharedState::committed_memory_mb`** is what is committed (asked of the pool); never sum `split_models` (guard `a_memory_budget_is_charged_by_the_pool_never_by_the_metadata_map`). A spawn's bytes charge their device; `ModelProcessPool::machine_charge` is the ONE machine figure. A spawn's split (and a whole placement) is refit to what its worker READS, its leave kept in the live budget (`refit_split_to_the_load`, #562; A/B `SWARMLLM_SPLIT_READS_CARD=0`, `…_WHOLE_READS_CARD=0`).
+**`SharedState::committed_memory_mb`** is what is committed (asked of the pool); never sum `split_models` (guard `a_memory_budget_is_charged_by_the_pool_never_by_the_metadata_map`). A spawn's bytes charge their device; `ModelProcessPool::machine_charge` is the ONE machine figure. A spawn's split (and a whole placement) is refit to what its worker READS, its leave in the live budget (`refit_split_to_the_load`, #562; A/B `SWARMLLM_SPLIT_READS_CARD=0`, `…_WHOLE_READS_CARD=0`).
 
 → `docs/invariants/memory.md` § "A budget is charged by whatever owns the resource"
 
@@ -262,8 +262,8 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 - Short of `PARTS_TO_USE_THE_SWARM` parts, it fetches them; prune never goes under (`SharedState::parts_short_of_using_the_swarm`, #518).
 - `SharedState::metered_hold` before each auto download. Carrying (#231), card ranges, near chains count a machine by max(loaded layers, PUBLISHED room) (**`carry_layers`**); a carrier takes only parts raising the flow; a roomless SOLE holder keeps (`seeds_a_part`). A/B in the section.
 - A near chain's processor layers stand only through **`near_processors_weighed`** (#560, #667); layers outside it go back after the conversation gap (`loaded_outside_near_segment`; never a far chain's, #671), later per undone give-back (`OffSegmentRelease::after`). A/B `SWARMLLM_NEAR_CHAIN=0`, `…_NEAR_VS_FAR=0`, `…_OFF_SEGMENT_HOLD=fixed`. → `docs/invariants/memory.md` § Nearby machines
-- Card ranges plan a model the cards should split (**`wanted_on_cards`**); an unasked one only into FREE room (`RoomTaken`, #537) — but ONE a day people run outside, past the use rule (`outside_runs`, #669; A/B `…_OUTSIDE_RUNS=0`). A run is sized by **`NodeCapability::card_budget_mb`**, its own processor carrying what no card holds beside it (`processor_tails`, #637); processor runs (#532) follow (`trimmed_to_what_it_lifts`); the end weighs its head (#657). A/B `SWARMLLM_CARD_RANGES=0`, `…_FOR=asked`, `…_PROCESSOR_RUNS=0`, `…_CARD_END_WEIGHED=0`, `…_CARD_TAILS=0`.
-- **The owner's own download comes first** (`scoring::owners_downloads`, ≤3 h; `owner_first`).
+- Card ranges plan a model the cards should split (**`wanted_on_cards`**); an unasked one only into FREE room (`RoomTaken`, #537) — but ONE a day run outside, past the use rule (`outside_runs`, #669; A/B `…_OUTSIDE_RUNS=0`). A run is sized by **`NodeCapability::card_budget_mb`**, its processor carrying what no card holds beside it (`processor_tails`, #637); processor runs (#532) follow (`trimmed_to_what_it_lifts`); the end weighs its head (#657); one held whole grows, never moves (#773). A/B `SWARMLLM_CARD_RANGES=0`, `…_FOR=asked`, `…_PROCESSOR_RUNS=0`, `…_CARD_END_WEIGHED=0`, `…_CARD_TAILS=0`.
+- **The owner's download comes first** (`scoring::owners_downloads`, ≤3 h; `owner_first`).
 
 → `docs/invariants/memory.md` § "`AutoShardManager::would_shed_copy` is the ONE answer"
 

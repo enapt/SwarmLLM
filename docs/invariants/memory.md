@@ -1724,6 +1724,22 @@ holder. With free room and three holders of every part the rules before #703 pas
 part and none is whole. The band test of #620, whose shape was a run's part at the line, now stands on a near chain's
 part (`a_placed_part_is_fetched_only_a_band_below_where_prune_lets_it_go`).
 
+#### A short run held whole grows with the room, and never moves (2026-12-26, FUTURE_WORK #773)
+
+A run is planned as wide as the room of the day (`windows`' `takes`), and the plan keeps the run it gave (`Card::before`), so that a card
+part-way through one is not sent elsewhere because another card settled. What was kept was any run the card held SOME of. A run it held all of
+and that ended the model was then kept for as long as the program ran: `windows` gives the widest window from each start, and from that start none
+is wider than the model's end. Seen in this computer's own plans of 2026-12-26 for Gemma 4 12B and Australia's 12 GB card: planned `[44,48)` at 01:46Z
+with 6.6 GB counted for it, and `[0,48)` at 04:46Z by a process just restarted. (Whether Australia's own process holds the same short run by this
+rule cannot be read from here; it held those four layers and no others for as long as it was watched, with 17 GB it could give back.)
+
+Now a run held whole (`grows`: every layer of it on disk, a fetch still running does not count) is weighed among the windows AROUND it, and takes a
+wider one only where that lifts a layer still short. A processor's likewise, trimmed to what it lifts. **What a change must keep:** it never moves. Free
+to choose, a card with room for two parts of a large model would fetch the two weakest, give back the two it had, and start again. And a run still
+being fetched keeps its size: that is what `Card::before` was for. Prior art: Petals (`block_selection.py`) moves a span and never sizes one again —
+its servers fix `num_blocks` when they start — so it has no such case. Tests: `a_short_run_held_whole_grows_with_the_room_and_never_moves`,
+`a_processors_short_run_held_whole_grows_over_the_layers_nobody_holds`; the older `a_run_the_disk_narrowed_stays_put_while_its_parts_download`.
+
 ### A model nobody chose that has its safety training removed is not hosted automatically (2026-10-15)
 
 > **Hosting part lifted 2026-11-01 (#389 (c))** — the owner's words: "dont filter out uncensored -
