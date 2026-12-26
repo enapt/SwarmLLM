@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #786**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #788**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -535,6 +535,17 @@ pressure.
 **Keep:** Prior art: gang preemption evicts for a whole unit only once the whole unit then fits (kube-scheduler's dry run,
 Kueue, Volcano's commit-if-pipelined); Petals moves a server only for a third more throughput; Denning's cure for thrashing
 is to keep fewer working sets, whole. The trap of all of them is the opposite freeze, where nothing new ever gets in.
+
+#### #787 — A mixture of experts one computer held whole and wrote at 57-68 tokens a second was broken up, and now crosses an ocean at 3-11
+`P1` · placement · **PARTIAL** — 2026-12-27 · measured from this node, v0.3.362 · related: #703, #506, #481, #637
+
+**Now:** Australia's 12 GB card held Gemma 4 26B whole. Its card's run is planned 19 of the 30 layers wide, so the parts outside went for gpt-oss-20b's run on 12-26, and the model is planned over Belgium (8 of 11 layers on
+its processor) and Australia since: 11.2 tok/s of code and 3.3 of prose, 68 and 57 before. Built 12-27: such a model held whole beside a card and used there is one run of all its parts
+(`whole_runs::the_whole_mixture_beside_a_card`). → `docs/invariants/memory.md` § "A card's run of layers is taken whole or not at all".
+
+**Next:** That keeps the next one; it does not bring this one back. (1) After the release: does the same split, now guessing at both ends (#772), reach 20 tok/s? (2) If not: a run of a mixture of experts is planned as if every
+expert must be on the card. A computer with 24 GB beside its card can take the other eleven layers with their experts in system memory (`processor_tails`, #637, plans a tail only for layers no card holds). Weigh it against the
+load it puts on one computer.
 
 #### #577 — A 70B request fails when its first plan leaves a slice loaded on the computer every later plan needs
 `P1` · split / the models between (70B) · **PARTIAL** — 2026-12-10 (measured); (a) built 2026-12-11 · history: `docs/FUTURE_WORK_ARCHIVE.md` § "Entry bodies to 2026-12-21" #577 · related: #574, #484, #461, #252
@@ -1385,17 +1396,9 @@ home computer with one can run the first layers. (4) Guessing: the asker's card,
 the trip. Guessing the round after next during the trip gained 9-14% where measured (`docs/plans/faster_than_local.md`), half of it the card staying clocked.
 
 **Open, what the debate added: leading.** Mistral 7B with Australia ran 20-24 tok/s on prose and 27-34 on code started from this laptop's card, 10.0-10.3 and 12.2-12.7 from its processor. `remote_generate::delegation_eligible` hands a reply over only where the asker holds none of the split. To measure: the home server asks, holding the
-first part, this laptop leading or not. Traps: every home asker handing to one card makes it the queue (price its load); the leader reads the prompt, so never under prompt privacy or outside the pool's trust.
+first part, this laptop leading or not. Asked for its routes on 12-26 it starts almost none itself: gpt-oss-20b, Mistral 7B, Llama 3.1 8B and the 14Bs go whole to Australia, the 27B is led from this laptop; only Gemma 4 12B began there. Traps: every home asker handing to one card makes it the queue (price its load); the leader reads the prompt, so never under prompt privacy or outside the pool's trust.
 
 Prior art: PEARL (2408.11850) drafts during the check on a second device; its gain needs a drafter whose whole window is kept, 5% of 7-word windows at 0.65 a word. Petals and prima.cpp give a slow device fewer layers, not another job.
-
-#### #782 — A computer that only runs the first layers for somebody else loads a guesser it never uses
-`P2` · perf-split, memory · **OPEN** — 2026-12-26 · found with #781 (Closed) · related: #428, #485
-
-The home server ran `[0,9)` of Gemma 4 12B for this laptop and loaded the model's block drafter beside them (`split::block_drafter::try_attach_block_drafter`): 1,155 MB of its 4 GB for models and 1.3 of the 3.6 s its first answer waited.
-Nothing uses it there (traced in the code): only the daemon that DRIVES a reply asks for a block (`DaemonMsg::BlockDraft`, from `pipeline/block_draft.rs`, to its own worker), and `SplitBlockDrafter::for_plan` builds one only where the first segment is the driver's own.
-**To do**: leave it out of a range loaded for another computer's request and attach it before the prompt pass of the first reply led from here (no worker message does that yet; `LoadRange` attaches a sibling the same way). Traps: `attach_block_drafter` also keeps and charges the split's guess head, which must stay; the state must read
-`Unknown` until then, since any other word stops the plan (`block_refused`); views copy it (`split/view.rs`); a drafter attached after the prompt has not read its rows; the room may be taken by then.
 
 #### #560 — Nearby machines are chosen for being near, not for being faster: a near chain is never priced against a far one
 `P2` · placement · **PARTIAL — phase 1 SHIPPED in v0.3.335 (2026-12-07)** · seen: the user ("if a user has nodes within a LAN it should utilize them based
@@ -3264,12 +3267,12 @@ wakes no expert on a processor, which is what made gpt-oss no faster on 8 GB.
 `P1` · perf-split · **PARTIAL — the drafter at the end, short of the near layers' rows, built and measured 2026-12-26 (on main)** · history: #428 (the drafter beside the first segment), #745 (Gemma 4's helper at the last)
 
 **Now:** gpt-oss-20b cut at layer 14, 140 ms apart, first askings: 10.5 / 9.5 tok/s on code / prose against 6.0 / 5.4 with v0.3.362's guesser; 1 ms apart 27.8 / 20.9 against 15.6 / 19.5. Qwen 3.5 4B 18.7 / 21.3 against 7.6 / 7.0, 9B 20.7 / 10.7 against 5.7 / 5.2. No new row on the wire. On a
-PROCESSOR's end too since 2026-12-27: 4B 15.6 / 15.1 s → 8.1 / 7.1 (80 words, 140 ms apart), gpt-oss 14.3 / 15.2 → 12.1 / 12.3. What was built, the tables
+PROCESSOR's end too since 2026-12-27: 4B 15.6 / 15.1 s → 8.1 / 7.1 (80 words, 140 ms apart), gpt-oss 14.3 / 15.2 → 12.1 / 12.3. Qwen3 14B with a DFlash 2 (first layers on a processor): 19.5 / 19.3 s → 9.2 / 12.0 where it ends on a card. What was built, the tables
 and what bounds it: `docs/invariants/inference.md` § "A block drafter where a split ends".
 
 **Left, in order:**
 1. **The real links**, once the release is on Australia and Belgium: laptop + Australia wrote 5.9-6.8 code, 5.8 prose on .362, laptop + Belgium 3.6 / 3.7 (12-26, `~/swarmllm-gate/n1227/f1.out`). The asking computer's line of the reply says who guessed (`far_by`,
-   `far_drafter`: `NoRoom` or `NotHeld` there is the answer to "why not").
+   `far_drafter`: `NoRoom` or `NotHeld` there is the answer to "why not"), and every computer says it of its own ends (`end_guesser` in `examples/fleet_report.py`).
 2. **The near layers' share, one 8-bit row a word** (probe: 3.34 against 3.11 words a check of code, 2.46 against 2.27 of chat, a chain of 7). The drafter's first weight has no bias, so each earlier segment adds its layers' share and ONE row crosses inside
    the check, at any chain length. It rides every forward; the tail stages the rows and commits the walked path's only. Every feature bit is taken (bit 63): a second word beside `NodeCapability::features` first, as #754 plans, asked by the sender.
 3. **The reply learner's words as branches** of the drafter's tree: the learner took one question from 8.6 to 14.5 tok/s over four askings, and where the drafter sits it does not run.
@@ -6298,8 +6301,9 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-27** (#786, #780)
+**Closed 2026-12-27** (#786, #780, #782)
 
+- #782 — A computer that ran a model's first layers for somebody else read a guesser it never used (1,155 MB and 1.3 of 3.6 s on the home server) — FIXED 2026-12-27: it stays on the disk until a reply is led from there. → `docs/invariants/inference.md` § "A first segment read for another computer's reply"
 - #780 — Behind a program that rewrites the sender (Docker Desktop, a Windows `portproxy`, a tunnel) every computer that connected looked like one at home, and private mode admits those by default — FIXED 2026-12-27: an address counts by who opened the connection, one dialled over UDP as one that came in; Linux reads its gateways, natively on Windows and macOS a router that rewrites the sender still passes. → `docs/invariants/network.md` § "LAN membership is decided only from what we observed"
 - #786 — A split's guesser on the asking computer sat idle where the far end guesses too (v0.3.360 to .362) — FIXED 2026-12-27: each round goes to the end whose rounds write faster; Qwen 3.5 4B over two computers 140 ms apart, 80 words in 5.0 / 3.5 s, 7.0 / 6.4 before. → `docs/invariants/inference.md` § "Where both ends of a split guess"
 

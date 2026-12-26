@@ -196,6 +196,9 @@ impl AutoShardManager {
     fn whole_run_here(&self, model: &ModelId) -> Option<Vec<u32>> {
         let runs = &self.runs_here;
         let taken = self.note_a_finished_run(model);
+        if let Some(every_part) = self.the_whole_mixture_beside_a_card(model) {
+            return Some(every_part);
+        }
         let planned = self.run_parts_here(model);
         if let Some(parts) = planned.as_ref().filter(|parts| self.is_whole(model, parts)) {
             runs.whole
@@ -215,6 +218,44 @@ impl AutoShardManager {
         }
         let held = runs.whole.get(model).map(|run| run.clone());
         held.filter(stands).map(|(_, parts)| parts)
+    }
+
+    /// Every part of `model`, a mixture of experts this computer holds whole and
+    /// answers from, where it runs models on a card: all of it is then a run
+    /// held whole here, whatever its card is planned.
+    ///
+    /// A card's run is as wide as the card holds layers, experts and all. But
+    /// such a model runs well with its experts beside the card, a token reading
+    /// few of them: the largest card of the network held Gemma 4 26B whole and
+    /// wrote it at 57-68 tokens a second alone, 19 of its 30 layers planned. On
+    /// 2026-12-26 it gave the parts outside those 19 for another model's run,
+    /// and every reply then crossed an ocean, at 3 tokens a second of prose and
+    /// 11 of code (#787). A dense model that does not fit the card is no such
+    /// thing: its layers on the processor set the pace, and cards of several
+    /// computers beat it.
+    ///
+    /// Every such computer keeps its own: none can know whether another still
+    /// uses its copy, and one that deferred to an idle holder left the network
+    /// with neither.
+    ///
+    /// Prior art: Fiddler (arXiv 2402.07033) and llama.cpp's `--n-cpu-moe` keep
+    /// the experts in system memory for the same reason; Petals moves a
+    /// server's span only where the swarm's throughput gains by it.
+    fn the_whole_mixture_beside_a_card(&self, model: &ModelId) -> Option<Vec<u32>> {
+        let state = &self.shared_state;
+        let has_experts = state
+            .gguf_meta_for(model)
+            .is_some_and(|header| header.expert_count > 0);
+        if !has_experts || !self.in_use_here(model) {
+            return None;
+        }
+        let on_a_card = self
+            .advertised(state.identity.node_id(), |c| c.models_run_on_card())
+            .unwrap_or(false);
+        let manifest = state.model_registry.get_manifest(model)?;
+        let every_part: Vec<u32> = manifest.shards.iter().map(|shard| shard.index).collect();
+        (on_a_card && !every_part.is_empty() && self.is_whole(model, &every_part))
+            .then_some(every_part)
     }
 
     /// What this computer lacks of its run of `model`; `None` without one.
@@ -947,6 +988,96 @@ mod tests {
             Some(PLACED_FOR_A_PLACED_ASK),
             "and still not for a model worth no more"
         );
+    }
+
+    /// A mixture of experts held whole here, in use, and by no other card
+    /// reached is one run of all its parts: none goes for another model's run,
+    /// nor by the count of copies on a full disk. Controls: a dense model, one
+    /// another card holds whole too and ranks first for, one nobody used for a
+    /// day, a part gone, and the part nobody holds, which still takes one.
+    #[tokio::test]
+    async fn a_mixture_held_whole_beside_a_card_stays_whole_while_used() {
+        let f = full(9, &["mine", "other"]);
+        let (mine, other) = (&f.models[0], &f.models[1]);
+        let run = f.run(mine);
+        f.takes(mine, &EVERY_PART);
+        f.used(mine, 3600);
+        let outside = (0..8).find(|index| !run.contains(index)).unwrap();
+        let part = f.part(mine, outside);
+        let kept = |ask: Option<&RoomAsk<'_>>| {
+            let holders = f.holders(mine, outside);
+            f.manager
+                .copy_kept_because(&part, &holders, 1.0, &[], ask)
+                .is_some()
+        };
+        let room = asking(other, 1e9, Some(1));
+        let experts = |count: usize| {
+            f.state.gguf_meta.insert(
+                mine.clone(),
+                crate::inference::split::GgufTensorMeta {
+                    expert_count: count,
+                    ..header()
+                },
+            );
+        };
+        experts(0);
+        assert!(!kept(Some(&room)), "a dense model goes by its card's run");
+        experts(8);
+        assert!(kept(Some(&room)), "a whole copy beside a card");
+        assert!(kept(None), "nor does it go by the count");
+        assert_eq!(f.manager.whole_run_here(mine), Some(EVERY_PART.to_vec()));
+        let hole = RoomAsk {
+            placed: false,
+            fills_a_hole: true,
+            ..asking(other, 1e9, None)
+        };
+        assert!(!kept(Some(&hole)), "a part nobody holds takes it");
+
+        // Whoever else holds it whole: what they use of it is not known here.
+        for other_card in 5..9 {
+            holds(&f.state, mine, &NodeId([other_card; 32]), &EVERY_PART);
+        }
+        assert!(kept(Some(&room)), "it is left to nobody");
+
+        f.used(mine, 2 * DAY);
+        assert!(!kept(Some(&room)), "unused for a day");
+        f.used(mine, 3600);
+        assert!(kept(Some(&room)));
+        let elsewhere = (0..8)
+            .find(|index| *index != outside && !run.contains(index))
+            .unwrap();
+        f.state
+            .model_registry
+            .remove_shard_holder(&f.part(mine, elsewhere), f.state.identity.node_id());
+        assert_ne!(
+            f.manager.whole_run_here(mine),
+            Some(EVERY_PART.to_vec()),
+            "a part is gone"
+        );
+    }
+
+    fn header() -> crate::inference::split::GgufTensorMeta {
+        crate::inference::split::GgufTensorMeta {
+            tensors: Default::default(),
+            tensor_data_offset: 0,
+            model_name: None,
+            head_count: 16,
+            head_count_kv: 8,
+            block_count: 32,
+            embedding_length: 2816,
+            head_dim: 176,
+            rope_dim: 176,
+            rope_freq_base: 1_000_000.0,
+            rms_norm_eps: 1e-6,
+            expert_count: 0,
+            expert_used_count: 0,
+            architecture: "gemma4".into(),
+            context_length: 131_072,
+            pooling_type: 0,
+            kv_layout: None,
+            unbuilt_part: None,
+            shared_kv_layers: 0,
+        }
     }
 
     /// An unfinished run gives way only to one nearer whole, whatever the two

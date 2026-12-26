@@ -1707,6 +1707,16 @@ the room a preemption made for the pod it was made for; EASY backfill (Lifka 199
 does not delay the first one's reservation. Tests `two_runs_do_not_trade_the_one_room_there_is` (the replay),
 `a_whole_run_stays_whole_when_its_plan_changes`, `the_room_of_a_run_being_finished_is_its_own`.
 
+**A mixture of experts held whole beside a card is one run (2026-12-27, #787).** A card's run is as wide as the card holds layers, experts and all: 19 of Gemma 4 26B's 30 on a 12 GB card. But such a
+model runs well with experts in system memory, a token reading few of them, and that computer held all of it: 68 tokens a second of code and 57 of prose alone (12-26 15:53Z). Its plan was layers 11-29, so
+parts 0-10 were in no run; between then and 17:12Z they went, one at a time, for gpt-oss-20b's run (`gave_back_for_room` eight times, `took_its_place` seven). The next reply was planned over Belgium and
+Australia, eight of Belgium's eleven layers on its processor: 11 tokens a second of code, 3.3 of prose (18:54Z, v0.3.362 at both times). So all of it is a run held whole (`the_whole_mixture_beside_a_card`)
+while this computer, which runs models on a card, answered from it within the day. Every such computer keeps its own copy: leaving it to the one all of them rank first (the first draft) let a computer that uses it defer to one that does not,
+and a peer's use is not known (#389 (a)), so neither kept it.
+A hole still takes a part. Not for a dense model wider than its card: its layers on the processor set the pace (the 27B whole on that card wrote 6 tokens a second), and the cards of several computers beat it.
+Prior art: Fiddler (arXiv 2402.07033) and llama.cpp's `--n-cpu-moe` leave the experts in system memory for the same reason; Petals moves a span only where measured throughput gains by it. Test
+`a_mixture_held_whole_beside_a_card_stays_whole_while_used`.
+
 **The cost, chosen**: a full computer whose runs are all used daily takes no new one. That is the trap of every gang
 scheduler, a big newcomer that never gets in; here a run nobody used for a day is anybody's, a hole still takes a part,
 and the plan moves to another computer.
