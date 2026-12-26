@@ -8854,6 +8854,31 @@ needs a floor at low rates. LEDBAT (RFC 6817) backs off on queueing delay.
 `split_rig.sh repeat` with `YIELD_MODEL=<model B holds whole>`. A fetches it from B across the shaped link while
 the asks run, and the run prints B's hold lines and A's decode-round link figures.
 
+### The limit is for the owner's internet connection, so a computer in the same home is not held to it (2026-12-26, FUTURE_WORK #775)
+
+**What it replaced.** Every part was sent under the one limit, whoever asked: a second computer in the house, a millisecond away on
+gigabit Ethernet, got a 500 MB part in seven minutes at the default 10 Mbit/s, and slower than HuggingFace would have sent it over the internet, though parts
+go to peers first. Seen on the live node, 2026-12-26: three parts arrived from Italy at 3.9 Mbit/s together while the computer in the same house, which
+held two of them, ranked at its 10 Mbit/s below a holder "without a limit".
+
+**What it does now.** `SharedState::part_upload_limit_to(peer)` is the one reader of the limit for an upload (a part, a model's header; guard
+`every_upload_of_a_part_asks_whose_connection_the_limit_is_for`): 0 for a computer `is_in_this_home`. An owner's own `max_bandwidth_mbps` counts the same way
+as a level's: the setting's text says "over the internet". The hold while a reply crosses this computer (#642) still applies to it, and so does a metered
+connection's. The downloader learns it from `NodeCapability::home_parts_unlimited` (additive; the 64 feature bits are all taken) and reads such a
+holder, where it is in ITS home too, as one without a limit (`part_upload_share_kbps`): it ties with those and is the nearest.
+
+**Who is in this home.** `is_lan_peer` (only what this node observed: § "LAN membership is decided only from what we observed") AND a least round trip under
+5 ms (`HOME_ROUND_TRIP_MS`). The round trip is a VETO: an overlay network's address (ZeroTier, WireGuard, 10.x) looks local and crosses the internet;
+Syncthing was reported lifting its limits over one. It is wider than private mode's 2.5 ms, which must prove nearness by itself: Wi-Fi takes 2-4 ms, and a wrong yes here
+costs upload, never privacy. The distance to a computer on this network is forgotten when its last connection closes (`forget_the_home_distance`), so a laptop
+that comes back from elsewhere is measured anew (review, 2026-12-26: its old minimum stood for about 16 minutes).
+
+**What a change must keep.** The two ends judge separately and may disagree. The downloader then believes in a gigabit and gets 10 Mbit/s, which only a
+MEASURED rate corrects (#774): never rank by the capability alone. Prior art: libtorrent puts local peers in a peer class of their own, not rate limited by default
+(`session_impl.cpp`); Syncthing's `limitBandwidthInLan` is off, with a test of the interface's own subnet (`lib/connections/service.go`); Windows
+Delivery Optimization's upload caps leave local peers out; qBittorrent limits them unless told otherwise. A/B `SWARMLLM_HOME_PARTS_LIMITED=1`.
+Tests `only_a_computer_in_this_home_is_sent_parts_past_the_upload_limit`, `a_holder_in_this_home_is_asked_first_where_its_limit_is_not_for_us`.
+
 ## A part is asked of the holder with the most upload to spare for it (2026-11-29, FUTURE_WORK #517)
 
 **What it replaced.** `SharedState::select_best_allowed_peer` ranked a part's holders LAN first,

@@ -1294,7 +1294,7 @@
   "settings.language_label": "语言",
   "settings.load_failed": "加载设置失败",
   "settings.max_auto_storage": "最大自动下载存储",
-  "settings.max_bandwidth_help": "限制此电脑向他人发送模型部分的速度。不会限制推理，也不会限制维持电脑连接的后台流量——仪表板上的「网络」数值会分别显示上传和下载。「自动」取决于贡献级别：最小 为 10 Mbps，适中 为 50，最大 不限制。",
+  "settings.max_bandwidth_help": "限制此电脑通过互联网向他人发送模型部分的速度。不会限制推理，也不会限制维持电脑连接的后台流量——仪表板上的「网络」数值会分别显示上传和下载。「自动」取决于贡献级别：最小 为 10 Mbps，适中 为 50，最大 不限制。您局域网中的电脑不受限制。",
   "settings.max_bandwidth_short": "模型共享上传限速",
   "settings.max_disk_short": "最大磁盘",
   "settings.max_requests": "最大并发请求数",

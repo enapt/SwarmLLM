@@ -1294,7 +1294,7 @@
   "settings.language_label": "Språk",
   "settings.load_failed": "Kunde inte ladda inställningar",
   "settings.max_auto_storage": "Max auto-nedladdningslagring",
-  "settings.max_bandwidth_help": "Begränsar hur snabbt datorn skickar modelldelar till andra. Den begränsar inte inferens eller bakgrundstrafiken som håller datorn ansluten — Nätverk-siffran på översikten visar uppladdning och nedladdning var för sig. Automatiskt följer din bidragsnivå: 10 Mbps vid Minimal, 50 vid Måttlig, ingen gräns vid Maximal.",
+  "settings.max_bandwidth_help": "Begränsar hur snabbt datorn skickar modelldelar till andra över internet. Den begränsar inte inferens eller bakgrundstrafiken som håller datorn ansluten — Nätverk-siffran på översikten visar uppladdning och nedladdning var för sig. Automatiskt följer din bidragsnivå: 10 Mbps vid Minimal, 50 vid Måttlig, ingen gräns vid Maximal. Datorer i ditt lokala nätverk begränsas inte.",
   "settings.max_bandwidth_short": "Uppladdningsgräns för modelldelning",
   "settings.max_disk_short": "Max lagring",
   "settings.max_requests": "Max parallella förfrågningar",

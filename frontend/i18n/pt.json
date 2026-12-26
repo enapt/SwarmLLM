@@ -1294,7 +1294,7 @@
   "settings.language_label": "Idioma",
   "settings.load_failed": "Falha ao carregar configurações",
   "settings.max_auto_storage": "Máx. armazenamento para download automático",
-  "settings.max_bandwidth_help": "Limita a velocidade com que este computador envia partes de modelos a outros. Não limita a inferência nem o tráfego de fundo que mantém este computador conectado — o valor de Rede no painel mostra o envio e a recepção separadamente. Automático segue o seu nível de contribuição: 10 Mbps em Mínimo, 50 em Moderado, sem limite em Máximo.",
+  "settings.max_bandwidth_help": "Limita a velocidade com que este computador envia partes de modelos a outros pela internet. Não limita a inferência nem o tráfego de fundo que mantém este computador conectado — o valor de Rede no painel mostra o envio e a recepção separadamente. Automático segue o seu nível de contribuição: 10 Mbps em Mínimo, 50 em Moderado, sem limite em Máximo. Os computadores da sua rede local não têm limite.",
   "settings.max_bandwidth_short": "Limite de envio ao compartilhar modelos",
   "settings.max_disk_short": "Disco Máximo",
   "settings.max_requests": "Máx. Requisições Simultâneas",

@@ -15273,6 +15273,26 @@ fn no_request_privilege_is_decided_by_a_bare_loopback_check() {
     );
 }
 
+/// The upload limit is read for ONE computer, by
+/// `SharedState::part_upload_limit_to` (#775): it is for the owner's internet
+/// connection, and an upload path reading the setting itself would hold a
+/// computer in the same home to it. The network code books every upload.
+#[test]
+fn every_upload_of_a_part_asks_whose_connection_the_limit_is_for() {
+    let offenders: Vec<String> = walk_rs_files("src/network")
+        .into_iter()
+        .filter(|p| {
+            std::fs::read_to_string(repo_root().join(p))
+                .unwrap_or_default()
+                .contains(".shard_upload_mbps(")
+        })
+        .collect();
+    assert!(
+        offenders.is_empty(),
+        "read the limit with `SharedState::part_upload_limit_to(peer)`: {offenders:?}"
+    );
+}
+
 #[test]
 fn the_loopback_guard_sees_a_check_and_skips_a_comment() {
     let planted = "    if !addr.ip().is_loopback() {\n        return Err(e);\n    }";

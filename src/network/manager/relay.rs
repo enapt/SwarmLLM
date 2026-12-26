@@ -1704,6 +1704,7 @@ pub(super) mod tests {
             hosted_shards: Default::default(),
             max_contribution: crate::types::ContributionLevel::Moderate,
             part_upload_mbps: None,
+            home_parts_unlimited: false,
             uptime_seconds: 0,
             version: env!("CARGO_PKG_VERSION").into(),
             region: None,

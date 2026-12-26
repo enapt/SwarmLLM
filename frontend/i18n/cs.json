@@ -1294,7 +1294,7 @@
   "settings.language_label": "Jazyk",
   "settings.load_failed": "Načtení nastavení selhalo",
   "settings.max_auto_storage": "Max úložiště pro automatické stahování",
-  "settings.max_bandwidth_help": "Omezuje rychlost, jakou tento počítač posílá části modelů ostatním. Neomezuje inferenci ani provoz na pozadí, který počítač udržuje připojený — údaj Síť na přehledu ukazuje odesílání a stahování zvlášť. Automaticky se řídí úrovní příspěvku: 10 Mb/s při úrovni Minimální, 50 při Střední, bez omezení při Maximální.",
+  "settings.max_bandwidth_help": "Omezuje rychlost, jakou tento počítač posílá části modelů ostatním přes internet. Neomezuje inferenci ani provoz na pozadí, který počítač udržuje připojený — údaj Síť na přehledu ukazuje odesílání a stahování zvlášť. Automaticky se řídí úrovní příspěvku: 10 Mb/s při úrovni Minimální, 50 při Střední, bez omezení při Maximální. Počítače ve vaší místní síti omezeny nejsou.",
   "settings.max_bandwidth_short": "Limit odesílání při sdílení modelů",
   "settings.max_disk_short": "Maximální disk",
   "settings.max_requests": "Max souběžných požadavků",

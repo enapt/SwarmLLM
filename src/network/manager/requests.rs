@@ -365,11 +365,8 @@ impl NetworkManager {
                     self.answer_part_request_busy(channel, &peer, BUSY_QUEUE_FULL_RETRY);
                     return;
                 }
-                let bw_limit = self
-                    .shared_state
-                    .cfg()
-                    .resources
-                    .shard_upload_mbps(self.shared_state.contribution());
+                let to = self.peer_to_node.get(&peer).map(|n| n.clone());
+                let bw_limit = self.shared_state.part_upload_limit_to(to.as_ref());
                 // ONE upload limit for every part served (#335): the answer
                 // books its share on the node's one timeline and goes when its
                 // share ends — fewer bytes than asked where the limit is low,
@@ -728,25 +725,9 @@ impl NetworkManager {
                                 if says_lan && !peer_info.is_lan_peer {
                                     peer_info.is_lan_peer = true;
                                     drop(peer_info);
-                                    let count = self
-                                        .shared_state
-                                        .lan_peer_count
-                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                                        + 1;
-                                    let msg = format!(
-                                        "Found {} peer{} on your local network",
-                                        count,
-                                        if count == 1 { "" } else { "s" }
-                                    );
-                                    tracing::info!(%peer, rtt_ms, lan_peers = count, message = %msg, "LAN peer discovery update");
-                                    self.shared_state.emit_activity(
-                                        crate::daemon::state::ActivityEvent::new(
-                                            "network",
-                                            "lan_peer_discovered",
-                                            msg,
-                                        )
-                                        .with_detail_num(count as i64)
-                                        .with_toast("success", 8000),
+                                    self.shared_state.note_lan_peer_found(
+                                        &node_id,
+                                        "a round trip behind this router",
                                     );
                                 } else {
                                     tracing::debug!(%peer, rtt_ms, "Peer RTT measured");

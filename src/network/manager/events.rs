@@ -1111,27 +1111,7 @@ impl NetworkManager {
                             if !peer.is_lan_peer {
                                 peer.is_lan_peer = true;
                                 drop(peer);
-                                // Increment LAN peer count and notify via unified activity event
-                                let count = self
-                                    .shared_state
-                                    .lan_peer_count
-                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                                    + 1;
-                                let msg = format!(
-                                    "Found {} peer{} on your local network",
-                                    count,
-                                    if count == 1 { "" } else { "s" }
-                                );
-                                tracing::info!(lan_peers = count, message = %msg, "LAN peer discovery update");
-                                self.shared_state.emit_activity(
-                                    crate::daemon::state::ActivityEvent::new(
-                                        "network",
-                                        "lan_peer_discovered",
-                                        msg,
-                                    )
-                                    .with_detail_num(count as i64)
-                                    .with_toast("success", 8000),
-                                );
+                                self.shared_state.note_lan_peer_found(&node_id, "mdns");
                             }
                         }
                     }
@@ -1143,29 +1123,10 @@ impl NetworkManager {
             ))) => {
                 for (peer_id, _addr) in peers {
                     tracing::debug!(%peer_id, "mDNS: peer expired");
-                    // Decrement LAN peer count if this was a tracked LAN peer
                     if let Some(node_id) = self.peer_to_node.get(&peer_id) {
                         if let Some(mut peer) = self.shared_state.peer_registry.get_mut(&*node_id) {
                             if peer.is_lan_peer {
                                 peer.is_lan_peer = false;
-                                drop(peer);
-                                // Decrement, never below zero. A plain
-                                // compare-exchange loop: `fetch_update` is
-                                // deprecated from Rust 1.99 and its successor
-                                // `try_update` does not exist at our MSRV.
-                                let count = &self.shared_state.lan_peer_count;
-                                let mut current = count.load(std::sync::atomic::Ordering::Relaxed);
-                                while current > 0 {
-                                    match count.compare_exchange_weak(
-                                        current,
-                                        current - 1,
-                                        std::sync::atomic::Ordering::Relaxed,
-                                        std::sync::atomic::Ordering::Relaxed,
-                                    ) {
-                                        Ok(_) => break,
-                                        Err(actual) => current = actual,
-                                    }
-                                }
                             }
                         }
                     }

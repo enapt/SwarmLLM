@@ -1294,7 +1294,7 @@
   "settings.language_label": "Ngôn ngữ",
   "settings.load_failed": "Tải cài đặt thất bại",
   "settings.max_auto_storage": "Dung lượng tự động tải tối đa",
-  "settings.max_bandwidth_help": "Giới hạn tốc độ máy tính này gửi phần của mô hình cho người khác. Nó không giới hạn suy luận hay lưu lượng nền giữ cho máy tính luôn kết nối — con số Mạng trên bảng điều khiển hiển thị tải lên và tải xuống riêng biệt. Tự động theo mức đóng góp của bạn: 10 Mbps ở mức Tối thiểu, 50 ở mức Vừa phải, không giới hạn ở mức Tối đa.",
+  "settings.max_bandwidth_help": "Giới hạn tốc độ máy tính này gửi phần của mô hình cho người khác qua internet. Nó không giới hạn suy luận hay lưu lượng nền giữ cho máy tính luôn kết nối — con số Mạng trên bảng điều khiển hiển thị tải lên và tải xuống riêng biệt. Tự động theo mức đóng góp của bạn: 10 Mbps ở mức Tối thiểu, 50 ở mức Vừa phải, không giới hạn ở mức Tối đa. Các máy tính trong mạng nội bộ của bạn không bị giới hạn.",
   "settings.max_bandwidth_short": "Giới hạn tải lên khi chia sẻ mô hình",
   "settings.max_disk_short": "Đĩa Tối đa",
   "settings.max_requests": "Số yêu cầu đồng thời tối đa",

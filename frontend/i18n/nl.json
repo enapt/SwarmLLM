@@ -1294,7 +1294,7 @@
   "settings.language_label": "Taal",
   "settings.load_failed": "Instellingen laden mislukt",
   "settings.max_auto_storage": "Max. automatische downloadopslag",
-  "settings.max_bandwidth_help": "Beperkt hoe snel deze computer modeldelen naar anderen stuurt. Het beperkt niet de inferentie of het achtergrondverkeer dat deze computer verbonden houdt — het Netwerk-cijfer op het dashboard toont upload en download apart. Automatisch volgt je bijdrageniveau: 10 Mbps bij Minimaal, 50 bij Gematigd, geen limiet bij Maximaal.",
+  "settings.max_bandwidth_help": "Beperkt hoe snel deze computer modeldelen via internet naar anderen stuurt. Het beperkt niet de inferentie of het achtergrondverkeer dat deze computer verbonden houdt — het Netwerk-cijfer op het dashboard toont upload en download apart. Automatisch volgt je bijdrageniveau: 10 Mbps bij Minimaal, 50 bij Gematigd, geen limiet bij Maximaal. Voor computers in je lokale netwerk geldt geen limiet.",
   "settings.max_bandwidth_short": "Uploadlimiet voor het delen van modellen",
   "settings.max_disk_short": "Max Schijf",
   "settings.max_requests": "Max. gelijktijdige verzoeken",

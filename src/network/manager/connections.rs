@@ -118,6 +118,7 @@ impl NetworkManager {
     pub(super) fn forget_connected_node(&self, nid: &crate::types::NodeId) -> bool {
         self.shared_state.connected_networks.remove(nid);
         self.shared_state.forget_peers_own_version(nid);
+        self.shared_state.forget_the_home_distance(nid);
         let was_connected = self.shared_state.connected_node_ids.remove(nid).is_some();
         if was_connected {
             // A pool device seen to go is off line from now (`member_is_online`).

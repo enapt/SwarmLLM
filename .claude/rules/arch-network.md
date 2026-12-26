@@ -363,7 +363,7 @@ Read `SharedState::metered_hold_now`; relaying: **`relay_forwarding_enabled`** (
 
 ## Every part this node serves shares ONE upload limit (#335)
 
-**`UploadPacer`** is the one timeline; BUSY to a `features::SHARD_BUSY` downloader. A/B `…_UPLOAD_SHARE=0`. Inference crossing this node holds it (`upload_pacer::uploads_yield`, #642); an answer is sized by how the last fared, only via `UploadPacer::grant` (`next_answer_bytes`).
+**`UploadPacer`** is the one timeline; BUSY to a `features::SHARD_BUSY` downloader. Read it by `SharedState::part_upload_limit_to`: none in one home (#775). A reply crossing here holds it (`upload_pacer::uploads_yield`, #642); `UploadPacer::grant` sizes each answer.
 
 → `docs/invariants/network.md` § "Every part this node serves shares ONE upload limit", § "A reply crossing…"
 

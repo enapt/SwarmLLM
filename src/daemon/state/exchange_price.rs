@@ -110,6 +110,19 @@ impl super::SharedState {
             .note(Instant::now(), ms);
     }
 
+    /// `peer`'s last connection closed: what was measured to a computer on this
+    /// network goes at once, not with its age like any other's. A laptop that
+    /// leaves the home and comes back over an overlay network would else be a
+    /// millisecond away for another quarter of an hour, and be sent parts past
+    /// the owner's upload limit (`SharedState::is_in_this_home`, #775). Nothing
+    /// is lost by it: such a computer is measured again by its first exchange.
+    pub fn forget_the_home_distance(&self, peer: &crate::types::NodeId) {
+        let on_this_network = self.peer_registry.get(peer).is_some_and(|p| p.is_lan_peer);
+        if on_this_network {
+            self.metrics.network_coord_samples.remove(peer);
+        }
+    }
+
     /// Drop the round-trip records of peers that have gone (#616's residual,
     /// pre-release review 2026-12-17): `exchange_samples` gained an entry per
     /// peer ever heard — PEX answers included, outside the registry check —

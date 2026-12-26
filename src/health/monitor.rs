@@ -1688,6 +1688,8 @@ impl HealthMonitor {
                     .resources
                     .shard_upload_mbps(self.shared_state.contribution()),
             ),
+            // What a computer on this network may ask past that limit (#775).
+            home_parts_unlimited: crate::daemon::state::home_parts_are_unlimited(),
             uptime_seconds,
             version: env!("CARGO_PKG_VERSION").to_string(),
             region: self.shared_state.effective_region().await,
@@ -3637,6 +3639,7 @@ pub(crate) mod tests {
             hosted_shards: Default::default(),
             max_contribution: crate::types::ContributionLevel::Moderate,
             part_upload_mbps: None,
+            home_parts_unlimited: false,
             uptime_seconds: 600,
             version: "0.3.233-alpha".into(),
             region: Some("asia".into()),

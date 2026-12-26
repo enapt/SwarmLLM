@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #775**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #777**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -6316,7 +6316,11 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-26** (#761, #763, #766, #767, #768, #769, #770, #771, #773, #774)
+**Closed 2026-12-26** (#761, #763, #766, #767, #768, #769, #770, #771, #773, #774, #775, #776)
+- #776 — One computer on the local network was announced as "12 computers": every reconnect counted — FIXED 2026-12-26: its owner is told once a computer, with how
+  many are there now (`SharedState::note_lan_peer_found`).
+- #775 — A second computer in the same home was sent model parts at the limit meant for the internet connection — FIXED 2026-12-26: between two computers of one home
+  there is none. Evidence: `docs/invariants/network.md` § "The limit is for the owner's internet connection…".
 - #774 — A part being fetched stayed with a slow computer for as long as it took, though another could send it several times as fast — FIXED 2026-12-26: a slow
   computer's small answers are summed into a reading of its speed; since v0.3.357 only a fast one was ever measured. Evidence: `docs/invariants/network.md` § "A part is
   asked of the holder with the most upload to spare for it".

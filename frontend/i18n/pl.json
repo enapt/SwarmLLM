@@ -1294,7 +1294,7 @@
   "settings.language_label": "Język",
   "settings.load_failed": "Nie udało się załadować ustawień",
   "settings.max_auto_storage": "Maks. miejsce dla auto-pobierania",
-  "settings.max_bandwidth_help": "Ogranicza szybkość wysyłania części modeli do innych. Nie ogranicza wnioskowania ani ruchu w tle, który utrzymuje połączenie komputera — wartość Sieć na pulpicie pokazuje wysyłanie i pobieranie osobno. Automatycznie zależy od poziomu udziału: 10 Mb/s przy poziomie Minimalny, 50 przy Umiarkowany, bez limitu przy Maksymalny.",
+  "settings.max_bandwidth_help": "Ogranicza szybkość wysyłania części modeli do innych przez internet. Nie ogranicza wnioskowania ani ruchu w tle, który utrzymuje połączenie komputera — wartość Sieć na pulpicie pokazuje wysyłanie i pobieranie osobno. Automatycznie zależy od poziomu udziału: 10 Mb/s przy poziomie Minimalny, 50 przy Umiarkowany, bez limitu przy Maksymalny. Komputery w Twojej sieci lokalnej nie są ograniczane.",
   "settings.max_bandwidth_short": "Limit wysyłania przy udostępnianiu modeli",
   "settings.max_disk_short": "Maksymalny dysk",
   "settings.max_requests": "Maks. równoległych żądań",

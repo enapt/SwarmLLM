@@ -957,6 +957,12 @@ pub struct NodeCapability {
     /// owner's own setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part_upload_mbps: Option<u64>,
+    /// Parts this node sends to a computer on its own local network are not
+    /// held to `part_upload_mbps` (#775): the limit is there for its owner's
+    /// internet connection, which they never touch. What a downloader on the
+    /// same network reads to ask it first. An older node says nothing: false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub home_parts_unlimited: bool,
     pub uptime_seconds: u64,
     pub version: String,
     /// Voluntary ISO 3166-1 alpha-2 country code (e.g. "US", "DE").

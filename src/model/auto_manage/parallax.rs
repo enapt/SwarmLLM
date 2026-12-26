@@ -346,6 +346,7 @@ mod tests {
                     hosted_shards: Default::default(),
                     max_contribution: crate::types::ContributionLevel::Moderate,
                     part_upload_mbps: None,
+                    home_parts_unlimited: false,
                     uptime_seconds: 3600,
                     version: "0.1.0".into(),
                     region: None,

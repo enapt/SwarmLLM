@@ -1294,7 +1294,7 @@
   "settings.language_label": "Lingua",
   "settings.load_failed": "Caricamento impostazioni fallito",
   "settings.max_auto_storage": "Max storage auto-download",
-  "settings.max_bandwidth_help": "Limita la velocità con cui questo computer invia parti di modelli agli altri. Non limita l'inferenza né il traffico di fondo che tiene connesso il computer: il valore Rete nella dashboard mostra invio e ricezione separatamente. Automatico segue il livello di contributo: 10 Mbps con Minimo, 50 con Moderato, nessun limite con Massimo.",
+  "settings.max_bandwidth_help": "Limita la velocità con cui questo computer invia parti di modelli agli altri tramite Internet. Non limita l'inferenza né il traffico di fondo che tiene connesso il computer: il valore Rete nella dashboard mostra invio e ricezione separatamente. Automatico segue il livello di contributo: 10 Mbps con Minimo, 50 con Moderato, nessun limite con Massimo. I computer della tua rete locale non hanno limiti.",
   "settings.max_bandwidth_short": "Limite di invio per la condivisione dei modelli",
   "settings.max_disk_short": "Disco massimo",
   "settings.max_requests": "Max richieste simultanee",

@@ -99,11 +99,8 @@ impl NetworkManager {
             .size_bytes
             .saturating_sub(req.offset)
             .min(MODEL_HEADER_PIECE_BYTES);
-        let bw_limit = self
-            .shared_state
-            .cfg()
-            .resources
-            .shard_upload_mbps(self.shared_state.contribution());
+        let to = self.peer_to_node.get(&peer).map(|n| n.clone());
+        let bw_limit = self.shared_state.part_upload_limit_to(to.as_ref());
         let from = super::upload_pacer::network_share_on().then(|| {
             self.peer_remote_addrs
                 .get(&peer)

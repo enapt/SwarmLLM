@@ -1041,7 +1041,9 @@ pub struct SharedState {
     // Network & crypto
     pub session_manager: Arc<crate::crypto::SessionManager>,
     pub gossip_sealer: Arc<crate::crypto::GossipSealer>,
-    pub lan_peer_count: std::sync::atomic::AtomicUsize,
+    /// The computers on this node's local network its owner was told of
+    /// ([`SharedState::note_lan_peer_found`], the one writer).
+    lan_peers_told: dashmap::DashSet<NodeId>,
     /// Live snapshot of the swarm's current listen multiaddrs, each terminated
     /// with `/p2p/<local_peer_id>` so they can be dialed directly. Updated by
     /// NetworkManager on `NewListenAddr` / `ExpiredListenAddr` events. Read by
@@ -2018,7 +2020,7 @@ impl SharedState {
             adapter_registry: Arc::new(crate::model::lora::AdapterRegistry::new(
                 &config.node.data_dir,
             )),
-            lan_peer_count: std::sync::atomic::AtomicUsize::new(0),
+            lan_peers_told: dashmap::DashSet::new(),
             listen_multiaddrs: arc_swap::ArcSwap::from_pointee(Vec::new()),
             privacy_cost_reported: dashmap::DashMap::new(),
             observed_inbound_connection: std::sync::atomic::AtomicBool::new(
@@ -6154,6 +6156,8 @@ impl SharedState {
         let mut scored: Vec<_> = permitted
             .iter()
             .filter_map(|nid| {
+                // Before the registry's guard below: it takes one of its own.
+                let at_home = self.is_in_this_home(nid);
                 // Read under the registry's guard: the share reads only
                 // `part_rate_from`, and nothing holds that while it reads here.
                 self.peer_registry.get(*nid).map(|p| {
@@ -6162,7 +6166,7 @@ impl SharedState {
                     let trust = (10000.0 - p.trust_score * 100.0) as u64;
                     let sending_us = ours_from.get(*nid).copied().unwrap_or(0);
                     let share = if spread {
-                        self.part_source_share_kbps(nid, p.capability.as_ref(), sending_us)
+                        self.part_source_share_kbps(nid, p.capability.as_ref(), at_home, sending_us)
                     } else {
                         0
                     };
@@ -6187,9 +6191,10 @@ impl SharedState {
         &self,
         holder: &crate::types::NodeId,
         capability: Option<&crate::types::NodeCapability>,
+        at_home: bool,
         sending_us: usize,
     ) -> u64 {
-        let advertised = part_upload_share_kbps(capability, sending_us);
+        let advertised = part_upload_share_kbps(capability, at_home, sending_us);
         match self
             .models
             .part_rate_kbps_from(holder)
@@ -6256,6 +6261,68 @@ impl SharedState {
                     && (slow || self.models.part_rate_kbps_from(nid).is_some())
             })
             .map(|(nid, _, _)| nid)
+    }
+
+    /// Is `peer` in the same home as this node, so that nothing sent between
+    /// them touches the owner's internet connection (#775)? Its connection
+    /// runs over a local address or this network's own router
+    /// (`PeerInfo::is_lan_peer`: only what this node observed), AND it is a
+    /// home network's round trip away ([`HOME_ROUND_TRIP_MS`]). The second is
+    /// a veto: an overlay network's address (ZeroTier, WireGuard) looks local
+    /// and crosses the internet — Syncthing was reported lifting its limits
+    /// over one. Unknown is not at home. Never a privacy boundary: that is
+    /// `pool::scope::allowed_node_set`.
+    ///
+    /// Reads `peer_registry`: never call it while holding one of its guards.
+    pub fn is_in_this_home(&self, peer: &NodeId) -> bool {
+        self.peer_registry.get(peer).is_some_and(|p| p.is_lan_peer)
+            && self
+                .pair_min_rtt_ms(self.identity.node_id(), peer)
+                .is_some_and(|ms| ms < HOME_ROUND_TRIP_MS)
+    }
+
+    /// The upload limit, Mbit/s, this node sends model parts to `peer` under;
+    /// 0 is none. **The one reader of it for an upload** (#775): the owner's
+    /// setting, or their contribution level's, is for the internet connection,
+    /// so a computer in the same home is sent parts at the speed of the home's
+    /// own network. Prior art: libtorrent (its `local` peer class) and
+    /// Syncthing (`limitBandwidthInLan`, off) limit no local peer by default.
+    pub fn part_upload_limit_to(&self, peer: Option<&NodeId>) -> u64 {
+        if home_parts_are_unlimited() && peer.is_some_and(|p| self.is_in_this_home(p)) {
+            return 0;
+        }
+        self.cfg().resources.shard_upload_mbps(self.contribution())
+    }
+
+    /// `peer` turned out to be on this node's local network: its owner is told
+    /// once a computer, with how many are there now. Until 2026-12-26 three
+    /// places each counted up a number nothing but mDNS counted down, so one
+    /// computer that reconnected twelve times was "12 computers".
+    pub fn note_lan_peer_found(&self, peer: &NodeId, how: &'static str) {
+        /// Computers remembered as told; only a bound.
+        const MOST_REMEMBERED: usize = 1024;
+        let now = self
+            .peer_registry
+            .iter()
+            .filter(|p| p.is_lan_peer)
+            .count()
+            .max(1);
+        tracing::info!(peer = %peer, how, lan_peers = now, "LAN peer found");
+        if self.lan_peers_told.len() >= MOST_REMEMBERED {
+            self.lan_peers_told.clear();
+        }
+        if !self.lan_peers_told.insert(peer.clone()) {
+            return;
+        }
+        let msg = format!(
+            "Found {now} peer{} on your local network",
+            if now == 1 { "" } else { "s" }
+        );
+        self.emit_activity(
+            ActivityEvent::new("network", "lan_peer_discovered", msg)
+                .with_detail_num(now as i64)
+                .with_toast("success", 8000),
+        );
     }
 
     /// The holders a part may be fetched from: never this node, and only
@@ -6329,10 +6396,12 @@ impl SharedState {
             })
             .map(|nid| {
                 let sending_us = ours_from.get(nid).copied().unwrap_or(0);
+                let at_home = self.is_in_this_home(nid);
                 let peer = self.peer_registry.get(nid);
                 self.part_source_share_kbps(
                     nid,
                     peer.as_ref().and_then(|p| p.capability.as_ref()),
+                    at_home,
                     sending_us,
                 )
             })
@@ -7404,6 +7473,111 @@ mod shard_peer_scope_tests {
         );
     }
 
+    /// `ms` as the least round trip measured to `node` lately.
+    fn away(state: &crate::daemon::SharedState, node: &NodeId, ms: f32) {
+        state.connected_node_ids.insert(node.clone());
+        state.metrics.network_coord_samples.remove(node);
+        state
+            .metrics
+            .network_coord_samples
+            .entry(node.clone())
+            .or_default()
+            .observe(chrono::Utc::now().timestamp_millis() as u64, ms);
+    }
+
+    /// #775: the upload limit is for the owner's internet connection. A
+    /// computer in the same home is sent parts past it; one whose address looks
+    /// local but is a city away (an overlay network) is not, nor one not timed
+    /// yet, nor one nobody named.
+    #[test]
+    fn only_a_computer_in_this_home_is_sent_parts_past_the_upload_limit() {
+        let state = test_state();
+        let limit = state
+            .cfg()
+            .resources
+            .shard_upload_mbps(state.contribution());
+        assert!(limit > 0);
+        let (home, overlay, untimed, far) = (
+            NodeId([1u8; 32]),
+            NodeId([2u8; 32]),
+            NodeId([3u8; 32]),
+            NodeId([4u8; 32]),
+        );
+        register(&state, &home, 1, true);
+        away(&state, &home, 1.0);
+        register(&state, &overlay, 12, true);
+        away(&state, &overlay, 9.0);
+        register(&state, &untimed, 1, true);
+        register(&state, &far, 1, false);
+        away(&state, &far, 1.0);
+        assert_eq!(state.part_upload_limit_to(Some(&home)), 0);
+        for other in [&overlay, &untimed, &far] {
+            assert_eq!(state.part_upload_limit_to(Some(other)), limit);
+        }
+        assert_eq!(state.part_upload_limit_to(None), limit);
+        // It leaves, and comes back over an overlay network: what was measured
+        // to it at home says nothing of where it is now.
+        state.forget_the_home_distance(&home);
+        assert_eq!(state.part_upload_limit_to(Some(&home)), limit);
+        state.forget_the_home_distance(&far);
+        assert!(state.metrics.network_coord_samples.contains_key(&far));
+    }
+
+    /// #775, the downloader's half: the computer in the same home that says its
+    /// limit is not for it is asked before one elsewhere advertising none. An
+    /// older one there is held to its limit, and so is one that says it from
+    /// somewhere else.
+    #[test]
+    fn a_holder_in_this_home_is_asked_first_where_its_limit_is_not_for_us() {
+        let state = test_state();
+        let (home, open) = (NodeId([1u8; 32]), NodeId([2u8; 32]));
+        register(&state, &home, 1, true);
+        away(&state, &home, 1.0);
+        register(&state, &open, 300, false);
+        away(&state, &open, 300.0);
+        let level = || crate::types::ContributionLevel::Minimal;
+        advertise(&state, &home, level(), Some(10));
+        advertise(&state, &open, level(), Some(0));
+        let holders = [home.clone(), open.clone()];
+        let asked = || state.select_best_allowed_peer(&holders, &part(0));
+        assert_eq!(asked(), Some(open.clone()), "an older one: 10 Mbit/s");
+        let says_so = |yes| {
+            let mut peer = state.peer_registry.get_mut(&home).unwrap();
+            peer.capability.as_mut().unwrap().home_parts_unlimited = yes;
+        };
+        says_so(true);
+        assert_eq!(asked(), Some(home.clone()));
+        away(&state, &home, 40.0);
+        assert_eq!(asked(), Some(open), "not in this home after all");
+    }
+
+    /// One computer that comes back is one computer: its owner is told of it
+    /// once, with how many there are now.
+    #[test]
+    fn a_computer_found_again_on_this_network_is_not_another_one() {
+        let state = test_state();
+        let (a, b) = (NodeId([1u8; 32]), NodeId([2u8; 32]));
+        let told = || {
+            state
+                .events
+                .activity_history
+                .lock()
+                .iter()
+                .filter(|e| e.kind == "lan_peer_discovered")
+                .map(|e| e.detail_num)
+                .collect::<Vec<_>>()
+        };
+        register(&state, &a, 1, true);
+        for _ in 0..12 {
+            state.note_lan_peer_found(&a, "test");
+        }
+        assert_eq!(told(), vec![Some(1)]);
+        register(&state, &b, 1, true);
+        state.note_lan_peer_found(&b, "test");
+        assert_eq!(told().len(), 2);
+        assert!(told().contains(&Some(2)));
+    }
+
     /// #670: the comparison with the origin counts a holder on this network at
     /// what it advertises, before anything came from it; one elsewhere is
     /// counted once measured.
@@ -7597,12 +7771,15 @@ const NO_LIMIT_STANDS_FOR_MBPS: u64 = 1000;
 /// default level's. A claim above `NO_LIMIT_STANDS_FOR_MBPS` is read as no
 /// limit: the figure is the peer's own word, and a peer that names a larger
 /// one must not outrank an honest unlimited holder (it ties, and nearness —
-/// measured here, not claimed — decides).
+/// measured here, not claimed — decides). `at_home` (`is_in_this_home`): a
+/// holder in this home that says its limit is not for it has none (#775).
 fn part_upload_share_kbps(
     capability: Option<&crate::types::NodeCapability>,
+    at_home: bool,
     sending_us: usize,
 ) -> u64 {
     let limit = match capability {
+        Some(c) if at_home && c.home_parts_unlimited => 0,
         Some(c) => c
             .part_upload_mbps
             .unwrap_or_else(|| crate::config::part_upload_mbps_at(c.max_contribution.clone())),
@@ -7638,6 +7815,23 @@ fn newcomer_trusts_advertised_upload() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("SWARMLLM_NEWCOMER_TRUSTS_ADVERTISED").is_ok_and(|v| v.trim() == "1")
+    })
+}
+
+/// The least round trip under which a computer with a local address is in the
+/// same home ([`SharedState::is_in_this_home`]). Wider than
+/// `LAN_PHYSICAL_RTT_MS`, which must PROVE a computer near by its distance
+/// alone and opens private mode: here the address has already said it, Wi-Fi
+/// takes 2 to 4 ms, and a wrong yes costs upload, never privacy.
+const HOME_ROUND_TRIP_MS: f32 = 5.0;
+
+/// Whether a computer in the same home is sent parts past this node's upload
+/// limit ([`SharedState::part_upload_limit_to`], #775). A/B:
+/// `SWARMLLM_HOME_PARTS_LIMITED=1` holds it to the limit, as before.
+pub fn home_parts_are_unlimited() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SWARMLLM_HOME_PARTS_LIMITED").map_or(true, |v| v.trim() != "1")
     })
 }
 
