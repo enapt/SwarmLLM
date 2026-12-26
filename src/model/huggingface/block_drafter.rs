@@ -92,6 +92,24 @@ const QWEN35_35B: PinnedDrafter = PinnedDrafter {
     sha256: "137520fa4fcd6964d0683189638dc1389bd9f26ddeaac66e642ea439c4bb2029",
 };
 
+/// Qwen's own upload of Qwen3 14B; everybody else's is [`QWEN3_14B`]. A DFlash 2
+/// (5 layers, block 16, target layers 2, 11, 20, 29 and 38 of 40; header read
+/// 2026-12-27), Q4_K_M: the publisher's fastest and smallest.
+const QWEN3_14B_OWN: PinnedDrafter = PinnedDrafter {
+    target_name: "Qwen3 14B Awq Compatible Instruct",
+    target_architecture: "qwen3",
+    target_width: 5120,
+    repo: "oneiron-dev/Qwen3-14B-DFlash2-GGUF",
+    file: "qwen3-14b-dflash2-Q4_K_M.gguf",
+    size_bytes: 1_110_237_248,
+    sha256: "f74c484e4bacdf91cc9da4e1717c3dad08e65ac3d810f3ba45c02130b8bd8813",
+};
+
+const QWEN3_14B: PinnedDrafter = PinnedDrafter {
+    target_name: "Qwen3 14B",
+    ..QWEN3_14B_OWN
+};
+
 /// DFlash drafters for the models people run (#427's ranking), Q8_0, one
 /// publisher's llama.cpp conversions of z-lab's weights (Anbeeld, read
 /// 2026-11-08: each header checked — width, target layers inside the model,
@@ -111,6 +129,19 @@ pub(crate) const PINNED: &[PinnedDrafter] = &[
     QWEN35_9B,
     QWEN35_4B,
     QWEN35_35B,
+    QWEN3_14B_OWN,
+    QWEN3_14B,
+    // z-lab's weights again, block 10, target layers 2, 9, 16, 23 and 30 of 32
+    // (header read 2026-12-27; every tensor written with four dimensions).
+    PinnedDrafter {
+        target_name: "Meta Llama 3.1 8B Instruct",
+        target_architecture: "llama",
+        target_width: 4096,
+        repo: "nerun/Llama-3.1-8B-Instruct-DFlash-GGUF",
+        file: "Llama-3.1-8B-Instruct-DFlash-Q4_K_M.gguf",
+        size_bytes: 625_968_608,
+        sha256: "9cd2fbde5c64651d9a506c892e3a6f1f13c66e4a734e140589327915d8e013e4",
+    },
     PinnedDrafter {
         target_name: "Qwen3.5 122B A10B",
         target_architecture: "qwen35moe",
@@ -222,6 +253,8 @@ pub(crate) const AT_THE_END: &[PinnedDrafter] = &[
     QWEN36_27B,
     QWEN35_9B,
     QWEN35_4B,
+    QWEN3_14B_OWN,
+    QWEN3_14B,
 ];
 
 /// The model's last layers whose parts a drafter at the end is fetched beside: the last of the layers a DFlash drafter reads is the third from
@@ -902,6 +935,13 @@ mod tests {
             pinned_for(PINNED, Some("Qwen3.5 27B"), "qwen35", 5120),
             None
         );
+        // Qwen3 14B: Qwen's own upload carries a name of its own.
+        for name in ["Qwen3 14B Awq Compatible Instruct", "Qwen3-14B"] {
+            for pins in [PINNED, AT_THE_END] {
+                let p = pinned_for(pins, Some(name), "qwen3", 5120).expect(name);
+                assert_eq!(p.repo, "oneiron-dev/Qwen3-14B-DFlash2-GGUF");
+            }
+        }
         // Gemma 4, as bartowski's and Google's uploads name it.
         let g = pinned_for(PINNED, Some("Gemma 4 12B It"), "gemma4", 3840).expect("the 12B");
         assert_eq!(g.repo, "Anbeeld/gemma4-12B-it-DFlash-GGUF");

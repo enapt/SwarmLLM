@@ -13803,6 +13803,32 @@ Measured (gpt-oss 20B, layers 0-13 on the processor and 14-23 on the 3070, the l
 time for its guesses went from 13.5 ms to 3. Across 1 ms, 80 words: 9.5 s for two replies off, 9.2 on, within the noise.
 Tests `guesses_that_cost_more_than_they_save_are_asked_for_one_at_a_time`, `an_unpriced_reply_asks_for_all_of_them`.
 
+### A first segment read for another computer's reply (2026-12-27, FUTURE_WORK #782)
+
+Only the computer that leads a reply asks what sits beside its first segment (`DaemonMsg::BlockDraft`, from `pipeline/block_draft.rs`, to its own worker). A computer that ran the first layers for
+somebody else read it all the same: the home server's `[0,9)` of Gemma 4 12B took 1,155 MB of its 4 GB for models and 1.3 of the 3.6 s its first answer waited (2026-12-26).
+
+So a load says what it is for (`model_worker::LoadFor`). `leads` is true for a forward this computer's own pipeline made (`LayerForward::sender_peer_bytes` empty, `IpcForward::leads`) and for a load ahead
+of its owner's question. Without it the loader leaves out the guess head and the output head read for it (`ShardLoadParams::with_guessers`) and the worker attaches no block drafter; the model says so
+(`SplitModel::guessers_left_out`), only where one of them is on the disk.
+
+**The first reply led from here reads the range again**, whole, before its first forward (`loaded_without_its_guessers`): attached later, a drafter has not read the prompt's rows. Not while any conversation has its
+cache on the range or on a run served from it. While its owner types, it is read then (`first_layers_lack_their_guessers`), not after they send. A reply that meets one goes without a guesser, and its refusal is that reply's own (`SwarmError::Inference`): held as a missing guesser is
+(`block_draft::REFUSAL_HOLDS`), one busy moment would cost the owner ten minutes of guesses.
+
+**A computer warmed to LEAD is told so.** The question that warms a route (`PromptAdmissionAsk`, #516) reaches the peer with the first layers, and where the asker holds nothing of the model that peer is
+then handed the split to lead. Loaded as another's, it read its layers twice, the second time with the question waiting (review, before it was pushed). So the ask says `asker_leads` where the asker does
+(`remote_generate::a_question_would_be_led_there` decides, by what the hand-off itself asks); not said, as by every version before it, the guessers are read.
+
+**Two forms that would have passed the tests.** Read off the rows a forward asks for (`block_rows_wanted`): a prompt read in pieces asks only on its last piece, and by then its own cache is on the range, so
+every long question would have gone without. Told from the state `Unknown` alone: a model with no guesser on the disk would have been read twice for nothing.
+
+**Measured** 2026-12-26, two nodes on one computer, Qwen 3.5 4B `[0,15)` on the processor, one run a build, the old one first (so part of its longer load may be a cold file cache): for another computer's
+reply the range loaded in 1.55 s with 1,092 MB less, 2.70 s before. The owner's own first question then took 4.65 s against 2.66: the range was read again, 2.0 s, which a warm-up while they type takes off
+the wait. The question after it 1.83 s against 1.73.
+
+Prior art: none found for leaving a drafter out by who leads the request. vLLM and SGLang have one coordinator that owns every stage; Petals' servers hold no drafter.
+
 ### A block drafter where a split ends (2026-12-26, FUTURE_WORK #772)
 
 Beside the first segment a drafter needs room on the card of whoever asks, and the far layers' rows back over the link every round (§ "On a split: the drafter beside the first segment").
@@ -13851,6 +13877,17 @@ second to the 30th of 32):
 | the reply learner | 7.6 / 7.0 | | | 5.7 / 5.2 |
 | the block drafter | 18.7 / 21.3 | 12.4 / 16.4 | 10.0 / 13.1 | 20.7 / 10.7 |
 
+**Qwen3 14B, with a DFlash 2** (`oneiron-dev/Qwen3-14B-DFlash2-GGUF`, 5 layers, block 16, reading layers 2, 11, 20, 29 and 38 of 40; the same rig, 2026-12-27, first layers on the processor, 80 words, seconds after the first word):
+
+| at the far end | on the card, it runs 22-39 (2 of the 5 layers) | on the processor, it runs 19-39 (3 of 5) |
+|---|---|---|
+| the reply learner / word table | 19.5 / 19.3 | 19.6 / 21.9 |
+| the block drafter | 9.2 / 12.0 | 14.3 / 19.1 |
+
+It takes 1,373 MB, 13 ms a draft on the card and 170 on the processor. One part more at the end (19-39) left no room for it on this 8 GB card beside one conversation: the layers come first.
+
+**Llama 3.1 8B whole on a processor, with a DFlash** (5 layers, block 10, 1,014 MB; 2026-12-27, tokens a second, off / on, first words unchanged): a story 8.5 / 14.0, code 10.3 / 30.0, an explanation 8.8 / 17.0, a summary of a long text 9.6 / 13.2, a list from it 14.2 / 17.6, a question about it 8.6 / 11.4. On this 8 GB card it finds no room beside the model, and the reply runs as before (57-88 off and on). It is pinned beside a whole model only; at a split's end it was not measured. Qwen3 14B whole on this 15 GB processor finds no room either (1,373 MB wanted, 1,295 left beside a 680 MB conversation).
+
 So a chain of three or four computers, whose last runs few layers, still gains, and `LEAST_LAYERS_READ` is one. The drafter there took 1,026 MB of the card (4B, 6.5 ms a draft) and 1,693 (9B, 10 ms).
 
 **On a processor's end too (2026-12-27).** A draft there takes 85-113 ms instead of 7-10, and between computers far apart it still more than pays. 80 words, code / prose, seconds; Qwen 3.5 4B in two halves on
@@ -13861,23 +13898,28 @@ one processor, 15-31 at the end; gpt-oss-20b with 0-12 on the card and 13-23 on 
 | the reply's word table (#763) | 15.6 / 15.1 | 44.0 / 43.7 | 6.2 / 5.9 | 14.3 / 15.2 | 4.6 / 4.4 |
 | the block drafter | 8.1 / 7.1 | 16.5 / 14.7 | 4.8 / 6.0 | 12.1 / 12.3 | 5.5 / 4.8, before what follows |
 
+With it, gpt-oss 1 ms apart, five questions in a row, seconds a reply after the first word: 4.5, 4.6, 4.4, 4.2, 4.3 with the word table; 5.1, 4.7, 4.5, 4.8, 4.5 with the drafter, which made 13 drafts for the
+first reply and two for the other four.
+
 Three things follow from a slow draft:
 - *What it costs is judged by itself and remembered* (`far_source::AskedFor`). A check's fixed time holds the wait for the next draft, so a draft of 290 ms that saved one round of 200 read as worth 490: a kept
   guess is worth a round WITHOUT the making in it. A reply that has lost three rounds' time to drafts stops there, not after twelve answers. And the verdict goes on from one reply to the next on the same model
   and machines for ten minutes (`pipeline::plan_key`, as DSD's), rests and trials included: begun afresh, each reply tried again what the last had shown not to pay, 19% of a short one between two computers
-  of a home. Simulated (`~/swarmllm-gate/n1227/sim/weigh_between.py`, eight replies of 80 words in a row, seconds a reply):
+  of a home. Simulated (`~/swarmllm-gate/n1227/sim/weigh_over.py`, eight replies of 80 words in a row, seconds a reply):
 
   | A draft, a round without it, words kept a draft | never asked | always | judged afresh each reply | now |
   |---|---|---|---|---|
   | 113 ms, 90 ms (one home), 3.2 | 6.35 | 4.33 | 4.39 | 4.34 |
-  | 85, 70 (one home), 1.5 | 4.99 | 5.53 | 5.25 | 5.09 |
+  | 85, 70 (one home), 1.5 | 4.99 | 5.53 | 5.25 | 5.11 |
   | 85, 210, 1.5 | 14.49 | 10.01 | 10.05 | 10.02 |
   | 600, 100 (one home), 1.8 | 7.03 | 20.65 | 9.85 | 7.32 |
-  | 600, 400, 2.4 | 27.39 | 23.85 | 24.52 | 24.66 |
-  | the reply learner's 14, 55 (one home), 0.4 | 3.97 | 4.75 | 4.32 | 4.07 |
+  | 600, 400, 2.4 | 27.39 | 23.85 | 24.52 | 24.49 |
+  | the reply learner's 14, 55 (one home), 0.4 | 3.97 | 4.75 | 4.32 | 4.11 |
 
+  Two things keep one bad spell from standing: a trial that pays starts the waits over (TCP drops its backed-off timer at a fresh sample, RFC 6298), and a verdict's ten minutes run from the last TRIAL,
+  so replies that only rest never renew it.
 - *The word table follows the reply beside the drafter* and answers the rounds that is asked for one guess in, or drafts nothing in (`model_worker::the_guesses_that_go`), as it did alone.
-- *Memory.* The worker reports the drafter with its other guessers in the machine's memory (`SplitModel::guessers_machine_bytes`), so the ledger charges it, and its file is fetched only where it is a quarter
+- *Memory.* The worker reports the drafter with its other guessers in the machine's memory (`SplitModel::guessers_machine_bytes`), once however many runs it guesses for, so the ledger charges it, and its file is fetched only where it is a quarter
   of the memory this computer gives its models at most (`huggingface::block_drafter::fits_the_models_memory`): the layers come first.
 
 A/B `SWARMLLM_END_DRAFTER=0`, `=card` (on a card only) — the ending computer's switch.

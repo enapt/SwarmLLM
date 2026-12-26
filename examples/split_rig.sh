@@ -23,7 +23,8 @@
 #          RIG_PROMPT_FILE asks each line of a file in turn, one question per
 #          line (labels q1, q2, …) — a run of DIFFERENT prompts, so no reply
 #          finds the last one's text to copy. Each ask's wall time and reply
-#          length go to $OUT/timings.jsonl.
+#          length go to $OUT/timings.jsonl. RIG_THEN_ASK_B=<n>: then B asks the
+#          first line n times itself (labels b1, …), leading a split of its own.
 #   reasoning  one greedy question to a reasoning model (default qwen3-1.7b-q8-0)
 #          through the split, streamed and not: the finished scratchpad must be
 #          the same in message.reasoning_content and delta.reasoning_content,
@@ -99,7 +100,9 @@
 #          beside A's parts of MODEL (#428 stage 3) — A must hold part 0 and the part
 #          with the output head (`SHARDS_A=0,1,9` on Qwen3.5-9B). A's first segment
 #          then guesses whole blocks from rows the segments send back. Off in one arm:
-#          ENV_A=SWARMLLM_BLOCK_DRAFTER=0.
+#          ENV_A=SWARMLLM_BLOCK_DRAFTER=0. BLOCK_DRAFTER_ON=B puts it beside B's parts
+#          instead: with B holding part 0, B runs the first layers for A's replies and
+#          must leave it on the disk (#782); RIG_THEN_ASK_B leads one from there.
 #   softunload  A holds the WHOLE model, larger than its card, with auto-manage at
 #          its defaults (a 30 s cycle); B holds every part but the first and last,
 #          on the processor. One question, two of A's prune passes, a second
@@ -899,6 +902,10 @@ make_node() { # dir shards bootstrap
   for i in $(echo "$2" | tr ',' ' '); do
     ln "$SRC/$(printf 'shard_%03d.bin' "$i")" "$m/" || { echo "cannot link shard $i (another filesystem?)"; exit 2; }
   done
+  if [ -n "${BLOCK_DRAFTER:-}" ] && [ "$1" = "$BASE/${BLOCK_DRAFTER_ON:-A}" ]; then
+    ln "$BLOCK_DRAFTER" "$m/block_drafter.gguf" || cp "$BLOCK_DRAFTER" "$m/block_drafter.gguf" \
+      || { echo "no block drafter at $BLOCK_DRAFTER"; exit 2; }
+  fi
   # HELPER_B=<path to assistant.gguf>: Gemma 4's own helper beside B's parts,
   # where a split that ends on B guesses with it (#745).
   if [ -n "${HELPER_B:-}" ] && [ "$1" = "$BASE/B" ]; then
@@ -1046,11 +1053,6 @@ if [ -n "${DRAFTER:-}" ]; then
     mkdir -p "$BASE/B/models/$DRAFTER"
     for f in "$DSRC"/*; do ln "$f" "$BASE/B/models/$DRAFTER/" || { echo "cannot link $f"; exit 2; }; done
   fi
-fi
-if [ -n "${BLOCK_DRAFTER:-}" ]; then
-  [ -f "$BLOCK_DRAFTER" ] || { echo "no block drafter at $BLOCK_DRAFTER"; exit 2; }
-  ln "$BLOCK_DRAFTER" "$BASE/A/models/$MODEL/block_drafter.gguf" \
-    || cp "$BLOCK_DRAFTER" "$BASE/A/models/$MODEL/block_drafter.gguf" || exit 2
 fi
 if [ "$MODE" = peerload ] || [ "$MODE" = givesway ]; then
   # What keeps B busy: another model, held whole there. givesway: one A does
@@ -2157,6 +2159,17 @@ u=json.load(open(sys.argv[1])).get("usage") or {}
 print(json.dumps({"label":sys.argv[2],"seconds":round(float(sys.argv[4])-float(sys.argv[3]),3),"prompt_tokens":u.get("prompt_tokens"),"completion_tokens":u.get("completion_tokens")}))' \
       "$OUT/q$i.body" "q$i" "$t0" "$(date +%s.%N)" 2>/dev/null | tee -a "$OUT/timings.jsonl"
   done < "$RIG_PROMPT_FILE"
+  for i in $(seq 1 "${RIG_THEN_ASK_B:-0}"); do
+    python3 -c 'import json,sys
+print(json.dumps({"model":sys.argv[1],"max_tokens":int(sys.argv[2]),"temperature":0,"messages":[{"role":"user","content":open(sys.argv[3]).readline().strip()}]}))' \
+      "$MODEL" "${RIG_MAX_TOKENS:-128}" "$RIG_PROMPT_FILE" > "$OUT/b$i.ask"
+    took=$(curl -s -m 900 -H "Authorization: Bearer $(cat "$BASE/B/api_key")" -H "Content-Type: application/json" \
+      -X POST localhost:8920/v1/chat/completions -d @"$OUT/b$i.ask" -o "$OUT/b$i.body" -w '%{time_total}')
+    python3 -c 'import json,sys
+r=json.load(open(sys.argv[1])); u=r.get("usage") or {}
+print(json.dumps({"label":sys.argv[2],"seconds":float(sys.argv[3]),"prompt_tokens":u.get("prompt_tokens"),"completion_tokens":u.get("completion_tokens")}))' \
+      "$OUT/b$i.body" "b$i" "$took" | tee -a "$OUT/timings.jsonl"
+  done
   exit 0
 fi
 if [ "$MODE" = split ] && [ -n "${RIG_PROMPT:-}" ]; then
