@@ -711,6 +711,9 @@ pub(super) async fn forward_verify_through_segments(
         };
         let forward = rebuild_forward();
 
+        // What the round took the segment that ends the model (#777), kept once
+        // its answer is known to be one: a refusal's time is no round's.
+        let mut ended_the_model_in = None;
         let result = if let Some(peer_bytes) = target_peer_bytes {
             let (rx, mut pending_guard) = register_pending_layer_result(
                 &shared_state.pending_layer_results,
@@ -862,6 +865,11 @@ pub(super) async fn forward_verify_through_segments(
                     true,
                 );
             }
+            // One computer's round, however many rows: a chained run's time is
+            // several's.
+            if is_last && num_segments > 1 && chain.is_empty() {
+                ended_the_model_in = Some(seg_start.elapsed());
+            }
             result
         } else {
             // A verify step of a request this node coordinates: the owner's,
@@ -890,6 +898,9 @@ pub(super) async fn forward_verify_through_segments(
                     true,
                 );
             }
+            if is_last && num_segments > 1 {
+                ended_the_model_in = Some(seg_start.elapsed());
+            }
             result
         };
 
@@ -903,6 +914,14 @@ pub(super) async fn forward_verify_through_segments(
                 crate::error::reclassify_flattened_error(msg).unwrap_or_else(|| {
                     SwarmError::Inference(format!("spec verify segment {idx}: {msg}"))
                 }),
+            );
+        }
+        if let Some(took) = ended_the_model_in {
+            shared_state.note_split_tail_round(
+                &segment.node_id,
+                &segment.shard_id.model_id,
+                segment.layer_range.1 - segment.layer_range.0,
+                took.as_secs_f32() * 1000.0,
             );
         }
         far_source::note_answer(
@@ -5962,6 +5981,114 @@ mod tests {
              recorded — without this the scheduler ranks a peer on the speed it \
              advertises about itself no matter how slowly it actually answered"
         );
+    }
+
+    /// Two peers in a row, `last` ending the model: one check of three rows, the
+    /// first answered with hidden states and `last` with its rows, `last` only
+    /// after `held_for` — or with a refusal, where `refused`.
+    async fn run_one_two_peer_round(
+        state: &Arc<SharedState>,
+        segments: &[PipelineSegment],
+        held_for: std::time::Duration,
+        refused: bool,
+    ) {
+        let (tx, mut rx) = mpsc::channel::<NetworkCommand>(8);
+        let request_id = uuid::Uuid::new_v4();
+        let (s2, segs) = (state.clone(), segments.to_vec());
+        let round = tokio::spawn(async move {
+            forward_verify_through_segments(
+                &s2,
+                &tx,
+                request_id,
+                0,
+                &segs,
+                &[7, 8, 9],
+                None,
+                None,
+                crate::inference::process_pool::Requester::Owner,
+                false,
+                &mut false,
+                None,
+                None,
+            )
+            .await
+        });
+        for ends in [false, true] {
+            let _forward = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .expect("a forward must be dispatched")
+                .expect("channel open");
+            let mut reply = LayerResult::error(request_id, "unused");
+            reply.finish_reason = None;
+            if ends {
+                tokio::time::sleep(held_for).await;
+                if refused {
+                    reply = LayerResult::error(request_id, "no room for this check");
+                }
+                reply.spec_logits = vec![vec![0.0f32; 4]; 3];
+            } else {
+                reply.activations = vec![0u8; 3 * 16];
+            }
+            let (_, waiter) = state
+                .pending_layer_results
+                .remove(&WaiterKey::request(request_id))
+                .expect("the waiter registers before the send");
+            let _ = waiter.tx.send(reply);
+        }
+        let answer = round.await.expect("joined");
+        assert_eq!(answer.is_err(), refused, "{:?}", answer.err());
+    }
+
+    /// FUTURE_WORK #777: a check of SEVERAL rows says nothing of a layer's
+    /// speed, and everything of what a round costs at the end of the model:
+    /// the last peer's is kept, whole and beside its figure per layer, the
+    /// round trip taken out. The first peer's is not: it ends nothing.
+    #[tokio::test]
+    async fn a_check_of_several_rows_times_the_peer_that_ends_the_model() {
+        let state = make_test_state();
+        let model = ModelId("test-model".into());
+        let (first, last) = (NodeId([44u8; 32]), NodeId([45u8; 32]));
+        let segments: Vec<PipelineSegment> = [(&first, (0, 8)), (&last, (8, 12))]
+            .into_iter()
+            .map(|(peer, layer_range)| {
+                state.peer_id_map.insert(peer.clone(), peer.0.to_vec());
+                let mut info = peer_advertising(peer, 0);
+                info.latency_ms = Some(20);
+                state.peer_registry.insert(peer.clone(), info);
+                PipelineSegment {
+                    node_id: peer.clone(),
+                    shard_id: ShardId {
+                        model_id: model.clone(),
+                        index: 0,
+                    },
+                    layer_range,
+                    fresh_slice: false,
+                }
+            })
+            .collect();
+        assert_eq!(state.observed_tail_round(&last, &model), None);
+        let held_for = std::time::Duration::from_millis(120);
+        for _ in 0..3 {
+            run_one_two_peer_round(&state, &segments, held_for, true).await;
+        }
+        assert_eq!(
+            state.observed_tail_round(&last, &model),
+            None,
+            "a refusal's time is no round's"
+        );
+        for _ in 0..3 {
+            run_one_two_peer_round(&state, &segments, held_for, false).await;
+        }
+        let timed = state
+            .observed_tail_round(&last, &model)
+            .expect("three rounds were timed");
+        assert_eq!(timed.layers, 4);
+        assert!(
+            (99.0..120.0).contains(&timed.ms),
+            "120 ms held less the 20 ms the planner charges for the link: {timed:?}"
+        );
+        assert_eq!(state.observed_tail_round(&first, &model), None);
+        assert_eq!(state.observed_latency_ms_per_layer(&last, &model), None);
     }
 
     /// ...but a MULTI-token batch must NOT be, and that is deliberate.

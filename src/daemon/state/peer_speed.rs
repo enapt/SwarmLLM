@@ -389,8 +389,34 @@ pub struct ModelSpeed {
     /// own clock — it never refreshes `updated_at`, so it cannot keep a figure
     /// this node measured alive past its expiry. See [`Self::note_held_steps`].
     held: Option<(f32, u32, Instant)>,
+    /// What this computer's rounds as the LAST segment of a split took. See
+    /// [`Self::note_tail_round`].
+    tail_rounds: Option<TailRounds>,
     updated_at: Instant,
 }
+
+/// The recent rounds of one computer running a split's last layers, all of
+/// one width ([`ModelSpeed::note_tail_round`]).
+#[derive(Debug, Clone)]
+struct TailRounds {
+    layers: u32,
+    ms: crate::inference::dsd_controller::RecentMedian,
+    counted: u32,
+    at: Instant,
+}
+
+/// What a round took a computer that ran a split's last `layers` layers, our
+/// round trip to it taken out ([`ModelSpeed::tail_round`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TailRound {
+    pub ms: f32,
+    pub layers: u32,
+}
+
+/// Rounds timed before a last segment's figure is priced: the first after a
+/// prompt may wait for the worker's copy of it (#433), and the median of three
+/// passes one such by.
+const TAIL_ROUNDS_BEFORE_PRICED: u32 = 3;
 
 impl Default for ModelSpeed {
     fn default() -> Self {
@@ -407,8 +433,25 @@ impl Default for ModelSpeed {
             decode_samples: 0,
             delegated_samples: 0,
             held: None,
+            tail_rounds: None,
             updated_at: Instant::now(),
         }
+    }
+}
+
+impl TailRounds {
+    /// A full window is believed as long as [`WHOLE_PROMPT_FLOOR_FOR`] and for
+    /// its reason: it steers requests AWAY, so nothing times this end again
+    /// while it holds. Fewer rounds may all have met one busy moment or a load
+    /// and are believed no longer than a ranking figure.
+    fn fresh(&self, now: Instant) -> bool {
+        let window = crate::inference::dsd_controller::RecentMedian::WINDOW as u32;
+        let believed_for = if self.counted >= window {
+            WHOLE_PROMPT_FLOOR_FOR
+        } else {
+            RANKING_STALE_AFTER
+        };
+        now.saturating_duration_since(self.at) < believed_for
     }
 }
 
@@ -439,6 +482,56 @@ impl ModelSpeed {
             ),
             None => (ms_per_layer, 1, now),
         });
+    }
+
+    /// One round of checks by this computer as the LAST segment of a split
+    /// this node drives, on this node's clock with the round trip taken out
+    /// (FUTURE_WORK #777).
+    ///
+    /// Kept whole and apart from the figure per layer, because what is dear in
+    /// it does not grow with the layers: the output head, and the next guesses
+    /// where a small model draws them there. The home server's processor took
+    /// 296 ms for the last 4 layers of a 12B and 84 for its first 9; four
+    /// times its ms a layer is 34, so the planner led three replies of four
+    /// over it, past a card abroad that ends the model in 26.
+    ///
+    /// Of the last few rounds, the median: a round's rows differ and a stall
+    /// is not the rate. Another width starts over.
+    pub fn note_tail_round(&mut self, layers: u32, ms: f32, now: Instant) {
+        if layers == 0 || !ms.is_finite() || ms < 0.0 {
+            return;
+        }
+        let kept = self
+            .tail_rounds
+            .take()
+            .filter(|t| t.layers == layers && t.fresh(now));
+        let mut rounds = kept.unwrap_or(TailRounds {
+            layers,
+            ms: Default::default(),
+            counted: 0,
+            at: now,
+        });
+        rounds.ms.record(f64::from(ms));
+        rounds.counted = rounds.counted.saturating_add(1);
+        rounds.at = now;
+        self.tail_rounds = Some(rounds);
+    }
+
+    /// What such a round takes, once [`TAIL_ROUNDS_BEFORE_PRICED`] were timed
+    /// and while they are fresh ([`TailRounds::fresh`]).
+    pub fn tail_round(&self) -> Option<TailRound> {
+        self.tail_round_at(Instant::now())
+    }
+
+    fn tail_round_at(&self, now: Instant) -> Option<TailRound> {
+        let t = self.tail_rounds.as_ref()?;
+        (t.counted >= TAIL_ROUNDS_BEFORE_PRICED && t.fresh(now))
+            .then(|| t.ms.median())
+            .flatten()
+            .map(|ms| TailRound {
+                ms: ms as f32,
+                layers: t.layers,
+            })
     }
 
     /// The hops' own figure while it is fresh, and how many reports it holds.
@@ -785,6 +878,7 @@ impl ModelSpeed {
             .flatten()
             .map(|(_, at)| at)
             .chain(self.held.map(|(_, _, at)| at))
+            .chain(self.tail_rounds.as_ref().map(|t| t.at))
             .fold(self.updated_at, std::cmp::max)
     }
 
@@ -1601,6 +1695,40 @@ mod ranking_trusts_only_what_it_measured {
     /// [`WHOLE_PROMPT_FLOOR_FOR`] after the last — and while believed it keeps
     /// its model's entry, whose other figures may have aged out: nothing
     /// re-measures a peer the floor steers requests from.
+    #[test]
+    fn a_last_segments_round_is_the_median_of_its_own_width_and_lasts_an_hour() {
+        let mut s = ModelSpeed::default();
+        let now = Instant::now();
+        // The first round waited for the copy of the prompt.
+        s.note_tail_round(4, 630.0, now);
+        s.note_tail_round(4, 296.0, now);
+        assert_eq!(s.tail_round_at(now), None, "two rounds say too little");
+        s.note_tail_round(4, 281.0, now);
+        let at_four = TailRound {
+            ms: 296.0,
+            layers: 4,
+        };
+        assert_eq!(s.tail_round_at(now), Some(at_four));
+        assert_eq!(s.ranking(), None, "it never ranks a computer's layers");
+        for bad in [f32::NAN, -1.0] {
+            s.note_tail_round(4, bad, now);
+        }
+        assert_eq!(s.tail_round_at(now), Some(at_four));
+        // A few rounds are believed as a ranking figure is; a full window
+        // past its ten minutes, not past the hour.
+        let later = now + RANKING_STALE_AFTER * 2;
+        assert_eq!(s.tail_round_at(later), None);
+        for _ in 0..5 {
+            s.note_tail_round(4, 296.0, now);
+        }
+        assert_eq!(s.tail_round_at(later), Some(at_four));
+        assert_eq!(s.tail_round_at(now + WHOLE_PROMPT_FLOOR_FOR), None);
+        assert!(s.last_touched() >= now);
+        // Another width is another figure.
+        s.note_tail_round(9, 400.0, now);
+        assert_eq!(s.tail_round_at(now), None);
+    }
+
     #[test]
     fn a_whole_prompt_floor_lasts_an_hour_and_keeps_its_entry() {
         let t0 = Instant::now();

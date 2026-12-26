@@ -567,6 +567,54 @@ pub(super) fn vertex_cost(
     )
 }
 
+/// What a round takes `c` beyond `per_layer_ms` a layer where `range` ENDS the
+/// model in a split (FUTURE_WORK #777): the output head, and the next guesses
+/// where a small model draws them there. 0 for any other range — a whole run is
+/// timed whole.
+///
+/// Timed ([`SharedState::observed_tail_round`](crate::daemon::state::SharedState::observed_tail_round)):
+/// the round, and the trip to it (`round_trip_ms`), less what this vertex is
+/// charged already: its layers at the figure it is priced with, and its visit
+/// (`visit_ms`). So a figure or a fitted cost a visit that holds some of it (a
+/// one-row step this computer ended a split with) is not charged twice, and
+/// the width it was timed at is priced at what it took.
+///
+/// Until then, the output head as its weight in average layers — but not beside
+/// a figure timed on decode steps, which may hold it. The guesses have no
+/// prior: an end never timed reads cheaper than it may be, is taken once, and
+/// is then known; read dearer, it would never be timed.
+///
+/// Prior art: Parallax adds the `lm_head` once beside `layers × decoder`
+/// (`scheduling/node.py`), prima.cpp charges the output layer to the head
+/// device alone (Eq. 12), and speculative decoding charges the drafting a round
+/// (Leviathan § 3.8, Sequoia's `t(n) + d·c`). None spreads either over layers:
+/// that is wrong at every other width.
+fn tail_beyond_its_layers_ms(
+    c: &NodeCandidate,
+    range: (u32, u32),
+    num_layers: u32,
+    per_layer_ms: f32,
+    visit_ms: f32,
+    round_trip_ms: f32,
+) -> f32 {
+    if range.1 != num_layers || range.0 == 0 || !super::tail_work_is_priced() {
+        return 0.0;
+    }
+    if let Some(timed) = c.observed_tail_round {
+        let charged = visit_ms + timed.layers as f32 * per_layer_ms;
+        return (timed.ms + round_trip_ms - charged).max(0.0);
+    }
+    if c.observed_latency_timed_on
+        .is_some_and(|t| t.carries_the_round_trip())
+    {
+        return 0.0;
+    }
+    let head_in_layers = c.range_weights.as_ref().map_or(0.0, |w| {
+        w.excess_layers((num_layers.saturating_sub(1), num_layers), &[])
+    });
+    head_in_layers.max(0.0) as f32 * per_layer_ms
+}
+
 /// Compute per-vertex cost for a (candidate, range) pair in `role`.
 ///
 /// Cost priority for `compute_ms`:
@@ -818,7 +866,27 @@ fn vertex_cost_as(
         ChainRole::DrivenFromHere => c.rounds_entered(range, ahead, num_layers),
         ChainRole::LeadsTheChain | ChainRole::InLedChain => c.led_passes(),
     };
-    let compute_ms = per_layer_ms * layers * passes;
+    // A chain its head leads keeps its own: what such chains yielded was timed
+    // against the led pass as it is priced (`led_pass_ms`, #492).
+    let beyond_its_layers = if role == ChainRole::DrivenFromHere {
+        // A run's second part is entered with its first: its visit is paid.
+        let visit_ms = if ahead == 0 {
+            base_network_ms
+        } else {
+            round_trip_a_pass
+        };
+        tail_beyond_its_layers_ms(
+            c,
+            range,
+            num_layers,
+            per_layer_ms,
+            visit_ms,
+            round_trip_a_pass,
+        )
+    } else {
+        0.0
+    };
+    let compute_ms = (per_layer_ms * layers + beyond_its_layers) * passes;
 
     // The asymmetry the model was missing. Every remote segment short of the
     // whole model is round-tripped into for every token; only a delegated whole
@@ -3553,6 +3621,7 @@ mod tests {
             max_hostable_layers_at_ceiling: None,
             observed_prompt_rate: None,
             observed_whole_prompt_floor_ms_per_layer_token: None,
+            observed_tail_round: None,
             has_gpu: false,
             held_ranges: Vec::new(),
             ran_for_us: Vec::new(),
@@ -3602,6 +3671,108 @@ mod tests {
             leads_splits: true,
             chains_forwards: true,
         };
+    }
+
+    /// FUTURE_WORK #777, 2026-12-26, Gemma 4 12B from the live node: a home
+    /// server without a card starts the model `[0,9)`, this laptop runs
+    /// `[9,44)`, and the last four layers are held by the home server and by a
+    /// card in Australia. Ended abroad a round took 299-310 ms, ended at home
+    /// 385-459, and the planner took the home in the last three asks.
+    fn the_12b_of_1226(
+        home_ends_in: Option<f32>,
+        abroad_ends_in: Option<f32>,
+    ) -> [NodeCandidate; 3] {
+        let timed = |ms: f32| crate::daemon::state::TailRound { ms, layers: 4 };
+        let on_prompts = |mut c: NodeCandidate, ms_per_layer: f32| {
+            c.observed_latency_ms_per_layer = Some(ms_per_layer);
+            c.observed_latency_timed_on = Some(crate::daemon::state::TimedOn::PromptPasses);
+            c.split_tokens_per_round_far_head_far_tail = Some(4.295);
+            c
+        };
+        let mut home = on_prompts(
+            cand(2, vec![(0, 9), (44, 48)], 1, 0.0, true, true, 0.0),
+            8.617,
+        );
+        let laptop = on_prompts(cand(1, vec![(9, 44)], 0, 0.0, false, false, 0.0), 0.646);
+        let mut abroad = on_prompts(cand(3, vec![(44, 48)], 143, 0.0, false, true, 0.0), 0.804);
+        home.observed_tail_round = home_ends_in.map(timed);
+        abroad.observed_tail_round = abroad_ends_in.map(timed);
+        [home, laptop, abroad]
+    }
+
+    fn ends_at(candidates: &[NodeCandidate]) -> u8 {
+        let chain = route_shortest_path(
+            48,
+            candidates,
+            &NodeId([1; 32]),
+            false,
+            false,
+            CapacityBound::Everyone,
+            Some(37),
+        )
+        .expect("a route");
+        assert_eq!(chain.len(), 3, "{chain:?}");
+        chain[2].node_id.0[0]
+    }
+
+    #[test]
+    fn a_split_ends_where_the_end_of_the_model_is_really_cheap() {
+        let (home, abroad) = (2, 3);
+        // As it was: by layers alone the home server's four cost 34 ms.
+        assert_eq!(ends_at(&the_12b_of_1226(None, None)), home);
+        assert_eq!(ends_at(&the_12b_of_1226(Some(296.0), Some(26.0))), abroad);
+        // Abroad was never timed: what is known of the home is enough.
+        assert_eq!(ends_at(&the_12b_of_1226(Some(296.0), None)), abroad);
+        // A home computer that ends it quickly (a card, say) keeps it.
+        assert_eq!(ends_at(&the_12b_of_1226(Some(60.0), Some(26.0))), home);
+    }
+
+    /// The round a computer was timed at is what that width is priced at, a
+    /// wider run adds its layers, and what the figure per layer holds already
+    /// is not charged again. Only a split's last range pays it.
+    #[test]
+    fn the_end_of_a_model_is_priced_at_the_round_it_was_timed_at() {
+        let beyond = |c: &NodeCandidate, range, per_layer| {
+            super::tail_beyond_its_layers_ms(c, range, 48, per_layer, 1.0, 1.0)
+        };
+        let [home, ..] = the_12b_of_1226(Some(296.0), None);
+        let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+        assert!(near(beyond(&home, (44, 48), 8.0) + 4.0 * 8.0, 296.0));
+        assert!(near(beyond(&home, (41, 48), 8.0) + 7.0 * 8.0, 320.0));
+        assert_eq!(beyond(&home, (44, 48), 80.0), 0.0);
+        for elsewhere in [(0, 9), (9, 44), (0, 48)] {
+            assert_eq!(beyond(&home, elsewhere, 8.0), 0.0, "{elsewhere:?}");
+        }
+        let cost = |c: &NodeCandidate, range| {
+            super::vertex_cost(c, range, &NodeId([1; 32]), 48, None).compute_ms
+        };
+        let [untimed, ..] = the_12b_of_1226(None, None);
+        assert!(cost(&home, (44, 48)) > 8.0 * cost(&untimed, (44, 48)));
+        assert!(near(cost(&home, (0, 9)), cost(&untimed, (0, 9))));
+    }
+
+    /// However a computer's steps were timed, a round that ends the model
+    /// there is charged what it took and the trip to it, once: beside a fitted
+    /// cost a visit, and beside a figure whose layers carry the trip.
+    #[test]
+    fn a_timed_end_is_charged_once_beside_every_kind_of_figure() {
+        let a_round = |c: &NodeCandidate| {
+            let cost = super::vertex_cost(c, (44, 48), &NodeId([1; 32]), 48, None);
+            (cost.compute_ms + cost.network_ms) / c.forward_passes()
+        };
+        let [mut prompts, ..] = the_12b_of_1226(Some(296.0), None);
+        prompts.split_tokens_per_round_far_head_far_tail = None;
+        let mut fitted = prompts.clone();
+        fitted.observed_fixed_ms_per_visit = Some(100.0);
+        let steps = |layers| crate::daemon::state::TimedOn::DecodeSteps { samples: 9, layers };
+        fitted.observed_latency_timed_on = Some(steps(4));
+        let mut spread = prompts.clone();
+        spread.observed_latency_ms_per_layer = Some(40.0);
+        spread.observed_latency_timed_on = Some(steps(4));
+        for (figure, c) in [("prompts", prompts), ("fitted", fitted), ("spread", spread)] {
+            let ms = a_round(&c);
+            assert!((ms - 297.0).abs() < 0.1, "{figure}: {ms} for 296 + 1");
+        }
     }
 
     /// A flow-only model's plan is held to every segment running all on its
@@ -8932,6 +9103,7 @@ mod transfer_cost_tests {
             observed_delegated_ms_per_layer: None,
             observed_prompt_rate: None,
             observed_whole_prompt_floor_ms_per_layer_token: None,
+            observed_tail_round: None,
             expected_attempts: 1.0,
             goodput_bytes_per_sec: goodput,
             is_pool_member: false,

@@ -325,6 +325,10 @@ struct NodeCandidate {
     /// (`parallax::prefill_ms_per_layer`); `None` for this node, which is never
     /// handed off to.
     observed_whole_prompt_floor_ms_per_layer_token: Option<f32>,
+    /// What a round took this candidate as the LAST segment of a split
+    /// (`SharedState::observed_tail_round`, #777): charged to a range that ends
+    /// the model beyond its layers (`parallax::tail_beyond_its_layers_ms`).
+    observed_tail_round: Option<crate::daemon::state::TailRound>,
     /// Whether this candidate's first device is a graphics card
     /// (`NodeCapability::models_run_on_card` for a peer). Used ONLY to pick
     /// which prefill-to-decode prior applies before a real measurement exists,
@@ -1115,6 +1119,7 @@ impl NodeCandidate {
         fresh.observed_delegated_ms_per_layer = None;
         fresh.observed_prompt_rate = None;
         fresh.observed_whole_prompt_floor_ms_per_layer_token = None;
+        fresh.observed_tail_round = None;
         fresh.split_openings.clear();
         Some(fresh)
     }
@@ -3974,6 +3979,14 @@ pub(super) fn yield_by_placement() -> bool {
     *ON.get_or_init(|| {
         std::env::var("SWARMLLM_YIELD_BY_PLACEMENT").map_or(true, |v| v.trim() != "0")
     })
+}
+
+/// `SWARMLLM_TAIL_PRICE=0` prices a split's last segment by its layers alone —
+/// the rule before #777, for an A/B inside one binary
+/// (`parallax::tail_beyond_its_layers_ms`). Read once.
+pub(super) fn tail_work_is_priced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_TAIL_PRICE").map_or(true, |v| v.trim() != "0"))
 }
 
 /// `SWARMLLM_FLOW_BALANCE=0` plans every flowing split as the sum prices it,
@@ -7273,6 +7286,9 @@ impl PipelineScheduler {
                 self.shared_state
                     .observed_whole_prompt_floor_ms_per_layer_token(&node_id, &manifest.id)
             };
+            let observed_tail_round = self
+                .shared_state
+                .observed_tail_round(&node_id, &manifest.id);
             // Which prefill prior applies — a card reads a prompt ~40x faster
             // than it writes a reply, a processor ~4.5x. It follows the device
             // the request would use, not the device the node owns: for a split
@@ -8020,6 +8036,7 @@ impl PipelineScheduler {
                     max_hostable_layers_at_ceiling,
                     observed_prompt_rate,
                     observed_whole_prompt_floor_ms_per_layer_token,
+                    observed_tail_round,
                     has_gpu,
                     held_ranges,
                     ran_for_us,
@@ -8144,6 +8161,9 @@ impl PipelineScheduler {
                 observed_prompt_rate = ?c.observed_prompt_rate.map(|r| (r.least, r.most)),
                 observed_whole_prompt_floor_ms_per_layer_token =
                     ?c.observed_whole_prompt_floor_ms_per_layer_token,
+                // A round of its as a split's last segment (#777): the layers it
+                // ran and the ms, our round trip taken out.
+                observed_tail_round = ?c.observed_tail_round.map(|t| (t.layers, t.ms)),
                 // The passes the per-token costs below are charged for: 64, or
                 // fewer where the reply may not use that many tokens (#3).
                 forward_passes = c.forward_passes(),

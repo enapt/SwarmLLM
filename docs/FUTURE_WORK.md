@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #777**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #780**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -1375,6 +1375,26 @@ node's ceiling, of a model somebody asked for and trusted; (b) ten near machines
 exact plan up to ~10^7 memo steps, once a `CHAIN_ANSWERS_FOR` minute per model, on the
 download pass — measure it before bounding it.
 
+#### #778 — On a processor the helper draws a dozen guesses a round and about six are sent
+`P2` · perf-split, perf-local · **OPEN** — 2026-12-26 · found with #777 (Closed) · related: #745
+
+A draw costs ~14 ms on the home server and the reply waits for each. Over 12 asks 5.0-6.3 guesses a round were sent of the dozen drawn, 1.4-3.4 kept. Stopping where the next guess would not be sent saves up to ~85 of ~430 ms a round (ESTIMATE).
+Every guessing change passes `n1226/procheck.sh` first.
+
+#### #779 — A home computer without a card: guess for the reply, or hand it to the home computer that has one
+`P2` · perf-split, placement · **OPEN, guesser NOT to be built** — 2026-12-26 · seen: the user (home computers as guessers where they cannot compete on layers, far cards to fill) · related: #560, #752, #143
+
+**Decided** (design debate, then measured): the job goes by measured figures, in this order. (1) Layers: cards first, home or far; a home processor only what no card in reach holds. (2) The end of the model: the lowest measured end (#777). (3) Leading the reply: where the asker has no card and a trusted
+home computer with one can run the first layers. (4) Guessing: the asker's card, its processor, then a faster home computer. (5) Nothing, where no job gains 10%.
+
+**A home processor guessing for a computer that asks is not worth building.** The home server's i5-10500T takes 19.5-20.3 ms a word with Qwen2.5 0.5B Q8 and 37.3-37.6 with Qwen3.5 0.8B (alone and offline, `~/swarmllm-gate/n1226day/homeguess/RESULT.md`); the laptop's own processor takes 15 (`docs/invariants/inference.md`), and is as idle during
+the trip. Guessing the round after next during the trip gained 9-14% where measured (`docs/plans/faster_than_local.md`), half of it the card staying clocked.
+
+**Open, what the debate added: leading.** Mistral 7B with Australia ran 20-24 tok/s on prose and 27-34 on code started from this laptop's card, 10.0-10.3 and 12.2-12.7 from its processor. `remote_generate::delegation_eligible` hands a reply over only where the asker holds none of the split. To measure: the home server asks, holding the
+first part, this laptop leading or not. Traps: every home asker handing to one card makes it the queue (price its load); the leader reads the prompt, so never under prompt privacy or outside the pool's trust.
+
+Prior art: PEARL (2408.11850) drafts during the check on a second device; its gain needs a drafter whose whole window is kept, 5% of 7-word windows at 0.65 a word. Petals and prima.cpp give a slow device fewer layers, not another job.
+
 #### #560 — Nearby machines are chosen for being near, not for being faster: a near chain is never priced against a far one
 `P2` · placement · **PARTIAL — phase 1 SHIPPED in v0.3.335 (2026-12-07)** · seen: the user ("if a user has nodes within a LAN it should utilize them based
 on speed vs using wan devices, or it should intelligently split between") · history: placement by distance above (#192,
@@ -1415,7 +1435,7 @@ lease; near hops at half the pair's measured round trip (`pair_min_rtt_ms`; an u
 through this node — not in the plan, found when the flat-bound unknown pair stopped a complete chain moving onto cards)
 + 5 ms; one info `DIAG:` line per verdict. Guards (each red with its mechanism off): the K1 tests in
 `near_chain::tests` on the 12-02/12-06 planner figures. A/B `SWARMLLM_NEAR_VS_FAR=0`.
-**Residual**: (1) the field verdicts on this laptop + its home server (the `DIAG: nearby machines' processors were
+**Residual**: (0) a near chain ending on a processor is still weighed by its layers alone, though its end takes ~260 ms a round more there (#777, 2026-12-26); (1) the field verdicts on this laptop + its home server (the `DIAG: nearby machines' processors were
 weighed` line) — read from a build of main run as the live node (`main_live.sh`) the day it lands, and again after the
 release that carries it (releases go out about twice a day, so the check fits one cycle, not 48 h); (2) K3 — the
 processor half's source is fixed (#493, closed 12-07: card nodes re-measure, the probe times the decode kernel, the
@@ -6316,7 +6336,9 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-26** (#761, #763, #766, #767, #768, #769, #770, #771, #773, #774, #775, #776)
+**Closed 2026-12-26** (#761, #763, #766, #767, #768, #769, #770, #771, #773, #774, #775, #776, #777)
+- #777 — A computer without a graphics card at the END of a split was priced a ninth of what it takes, so a slower route through the home was chosen (Gemma 4 12B: 385-459 ms a round for 299-310) — FIXED 2026-12-26: the end costs what a round took there.
+  Evidence: `docs/invariants/scheduling.md` § "The end of a split is priced at what a round took there…". Left: placement still judges a home chain by layers (#560).
 - #776 — One computer on the local network was announced as "12 computers": every reconnect counted — FIXED 2026-12-26: its owner is told once a computer, with how
   many are there now (`SharedState::note_lan_peer_found`).
 - #775 — A second computer in the same home was sent model parts at the limit meant for the internet connection — FIXED 2026-12-26: between two computers of one home

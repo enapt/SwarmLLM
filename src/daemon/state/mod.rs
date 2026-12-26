@@ -79,7 +79,7 @@ pub use models::{
 };
 pub use peer_links::{PeerLink, PeerLinks, Reached};
 pub use peer_outliers::PeerOutliers;
-pub use peer_speed::{PeerSpeed, PromptRate, PromptRead, Ranking, TimedOn, WorkKind};
+pub use peer_speed::{PeerSpeed, PromptRate, PromptRead, Ranking, TailRound, TimedOn, WorkKind};
 pub use prompt_admission::PeerPromptFit;
 pub use relay::{
     LocalMemoryRefusal, PeerServe, RelayForwardCounter, RelayProvenFeatures, RelayRoute, ServeKind,
@@ -4360,6 +4360,52 @@ impl SharedState {
             .or_default()
             .model_mut(model_id)
             .note_whole_prompt_read(ms_per_layer_token, ran_out, std::time::Instant::now());
+    }
+
+    /// One round of checks answered by `node_id` running the last `layers`
+    /// layers of `model_id` for a split this node drives, `elapsed_ms` on this
+    /// node's clock ([`ModelSpeed::note_tail_round`](peer_speed::ModelSpeed::note_tail_round)).
+    /// The round trip the planner charges a pass is taken out here, so the two
+    /// are never charged twice; the peer's own word for its time is not read
+    /// (`LayerResult::served_us` is another computer's number).
+    pub fn note_split_tail_round(
+        &self,
+        node_id: &crate::types::NodeId,
+        model_id: &crate::types::ModelId,
+        layers: u32,
+        elapsed_ms: f32,
+    ) {
+        // A peer whose link is not measured says nothing of its work.
+        let round_trip_ms = if node_id == self.identity.node_id() {
+            0.0
+        } else {
+            let measured = self
+                .peer_registry
+                .get(node_id)
+                .and_then(|peer| self.priced_round_trip_ms(&peer));
+            let Some(ms) = measured else { return };
+            ms as f32
+        };
+        self.metrics
+            .peer_speed
+            .entry(node_id.clone())
+            .or_default()
+            .model_mut(model_id)
+            .note_tail_round(
+                layers,
+                (elapsed_ms - round_trip_ms).max(0.0),
+                std::time::Instant::now(),
+            );
+    }
+
+    /// What a round takes `node_id` as the last segment of a split of
+    /// `model_id` ([`ModelSpeed::tail_round`](peer_speed::ModelSpeed::tail_round)).
+    pub fn observed_tail_round(
+        &self,
+        node_id: &crate::types::NodeId,
+        model_id: &crate::types::ModelId,
+    ) -> Option<TailRound> {
+        self.peer_model_speed(node_id, model_id, |s| s.tail_round())
     }
 
     /// The least a whole-model run of `model_id` on `node_id` has been seen to
