@@ -3267,7 +3267,8 @@ wakes no expert on a processor, which is what made gpt-oss no faster on 8 GB.
 `P1` · perf-split · **PARTIAL — the drafter at the end, short of the near layers' rows, built and measured 2026-12-26 (on main)** · history: #428 (the drafter beside the first segment), #745 (Gemma 4's helper at the last)
 
 **Now:** gpt-oss-20b cut at layer 14, 140 ms apart, first askings: 10.5 / 9.5 tok/s on code / prose against 6.0 / 5.4 with v0.3.362's guesser; 1 ms apart 27.8 / 20.9 against 15.6 / 19.5. Qwen 3.5 4B 18.7 / 21.3 against 7.6 / 7.0, 9B 20.7 / 10.7 against 5.7 / 5.2. No new row on the wire. On a
-PROCESSOR's end too since 2026-12-27: 4B 15.6 / 15.1 s → 8.1 / 7.1 (80 words, 140 ms apart), gpt-oss 14.3 / 15.2 → 12.1 / 12.3. Qwen3 14B with a DFlash 2 (first layers on a processor): 19.5 / 19.3 s → 9.2 / 12.0 where it ends on a card. What was built, the tables
+PROCESSOR's end too since 2026-12-27: 4B 15.6 / 15.1 s → 8.1 / 7.1 (80 words, 140 ms apart), gpt-oss 14.3 / 15.2 → 12.1 / 12.3. Qwen3 14B with a DFlash 2 (first layers on a processor): 19.5 / 19.3 s → 9.2 / 12.0 where it ends on a card, Qwen3 8B 11.8 / 12.1 → 3.3 / 4.6, Ornith 1.5 9B 13.9 / 14.7 → 5.2 / 7.0 and its uncensored copy
+13.1 / 12.3 → 5.8 / 5.0; an uncensored copy takes the drafter of the model it was. What was built, the tables
 and what bounds it: `docs/invariants/inference.md` § "A block drafter where a split ends".
 
 **Left, in order:**
@@ -3277,6 +3278,8 @@ and what bounds it: `docs/invariants/inference.md` § "A block drafter where a s
    the check, at any chain length. It rides every forward; the tail stages the rows and commits the walked path's only. Every feature bit is taken (bit 63): a second word beside `NodeCapability::features` first, as #754 plans, asked by the sender.
 3. **The reply learner's words as branches** of the drafter's tree: the learner took one question from 8.6 to 14.5 tok/s over four askings, and where the drafter sits it does not run.
 4. **Three computers**: the middle one's layers are missing too; its share would come with 2.
+5. **More models, each measured before it is pinned** (`block_drafter::{PINNED, AT_THE_END}`): Ornith 1.5 35B A3B (4.5 million downloads; `na0x2c6/Ornith-1.5-35B-A3B-DFlash-GGUF` Q8_0, 421 MB, SHA-256 fe60bd77ad7eb65a1357c8b959d053ef528e38a4b883a8f175afa8698ce83a6a,
+   header read 2026-12-27: 6 layers, block 16, target layers 2-38 of 40, the shape of the pinned Qwen 3.5 35B's), Qwen3-Coder-30B-A3B (`Anbeeld/Qwen3-Coder-30B-A3B-DFlash-GGUF`). The 35B does not fit the test laptop: measure it over two computers.
 
 **Keep:**
 - **Prior art:** vLLM drafts on the last pipeline stage and relays every target layer's raw rows to it (#50514 for EAGLE-3, #66177 for DFlash);
