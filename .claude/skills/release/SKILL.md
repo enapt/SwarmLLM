@@ -37,7 +37,7 @@ asks GitHub again for jobs that never got a machine, and stops with one of:
 
 | Exit | Meaning | You |
 |---|---|---|
-| 20 `signed` | every file is in the draft, unsigned | ask the user at once, visibly: `! examples/sign_release.sh <tag>` (it signs and publishes nothing). Start `run` again straight away, the gate goes on meanwhile |
+| 20 `signed` | every file is in the draft, unsigned | ask the user at once, visibly: `! examples/sign_release.sh <tag>` (it signs and publishes nothing, and refuses any tag that is not a waiting draft). Start `run` again straight away, the gate goes on meanwhile |
 | 20 `gate` | the gate says REVIEW | read it (`memory/release_gate.md` § Judging the gate), then `release.py reviewed "<why it is fine>"`, or stop the release |
 | 1 | something failed; the last lines say what | find the cause. A failed CI job is a real failure: GitHub's own were already repeated. A gate the MACHINE stopped (heat, a harness fault, never a driver reset) runs again with `release.py regate "<why>"` |
 | 3 | time ran out | start it again |

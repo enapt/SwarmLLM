@@ -76,6 +76,23 @@ VERSION="${TAG#v}"
 # seven prompts. `rsign` is still the tool anyone else uses to VERIFY a release.
 command -v cargo >/dev/null 2>&1 || { echo "cargo not found (needed to build the signer)" >&2; exit 1; }
 command -v gh >/dev/null 2>&1 || { echo "gh CLI not found" >&2; exit 1; }
+
+# Only a waiting draft is signed. A tag recalled from the shell's history once
+# replaced the signatures of the release everybody was running (v0.3.361,
+# 2026-12-26): they were valid, and the new release was still unsigned. Asked
+# before the key is looked for, so a wrong tag never reaches the password.
+DRAFT="$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq .isDraft 2>/dev/null || true)"
+if [ "$DRAFT" != "true" ]; then
+  if [ "$DRAFT" = "false" ]; then
+    echo "$TAG is already published: there is nothing to sign." >&2
+  else
+    echo "There is no release $TAG on $REPO (or GitHub did not answer)." >&2
+  fi
+  WAITING="$(gh release list --repo "$REPO" --limit 10 --json tagName,isDraft \
+    --jq '.[] | select(.isDraft) | .tagName' 2>/dev/null | head -1 || true)"
+  [ -n "$WAITING" ] && echo "Waiting for a signature:  examples/sign_release.sh $WAITING" >&2
+  exit 1
+fi
 [ -f "$SECRET_KEY" ] || {
   echo "No secret key at $SECRET_KEY" >&2
   echo "Generate one ONCE, and keep it off this repository and off GitHub:" >&2
