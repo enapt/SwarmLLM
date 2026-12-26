@@ -288,8 +288,8 @@ struct Card {
     rank: [u8; 32],
     /// The run the last plan gave it, where this node planned one: kept while
     /// it fetches into it (Petals' incumbency — a card part-way through its
-    /// run is never re-windowed because another card settled meanwhile), and
-    /// once held whole kept or grown, never moved ([`grows`]).
+    /// run is never re-windowed because another card settled meanwhile); past
+    /// that it grows and shrinks around what it holds ([`keeps`]).
     before: Option<(u32, u32)>,
     /// Places its parts by the ranges (`features::CARD_RANGES`; for a model
     /// nobody asks for now, `features::CARD_RANGES_BY_USE`). A machine that
@@ -388,18 +388,42 @@ fn windows(
     out
 }
 
-/// May a card kept in the run `[x, e)` be planned a wider one around it? Once
-/// it HOLDS every layer of it: nothing is part-way any more. Kept as it stood
-/// until 2026-12-26, a run the room of its day made short, and that ended the
-/// model, stayed that short however much room came — the widest window from its
-/// start ends where the model does, so it was always one the card may take —
-/// and a card with room for a 12B's 48 layers kept its last four. It GROWS and
-/// never moves: free to choose again, a card with room for two parts would
-/// take the weakest two, give back the two it had, and go on for ever. (Petals
-/// moves a span and never sizes one again: its servers fix `num_blocks` when
-/// they start.)
-fn grows(parts: &[Part], card: &Card, (x, e): (u32, u32)) -> bool {
-    layers_held(parts, &card.held, x, e) == e - x
+/// What a new plan keeps of the run the last one gave a card (`Card::before`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Keeps {
+    /// The run as it stood: part-way through, and still one the card may take.
+    Run(u32, u32),
+    /// These layers, which it has, inside whatever run it is given now: it
+    /// holds every layer of the run it was given, or can no longer fetch the
+    /// rest of it.
+    Around(u32, u32),
+}
+
+/// What `card` keeps of its last run, `[x, e)`; `None` where it has nothing of
+/// it yet. `takes_it`: may it still take that run?
+///
+/// A run GROWS and shrinks with the room, around what the card holds of it,
+/// and never moves off that. Until 2026-12-26 a run held whole was kept as it
+/// stood where it ended the model (the widest window from its start ends where
+/// the model does, so it was always one the card may take): a card with room
+/// for a 12B's 48 layers kept its last four for as long as the program ran.
+/// Anywhere else more room, and everywhere less of it, left the card free to
+/// choose again: a card with room for two parts would take the weakest two,
+/// give back the two it had, and go on for ever. (Petals moves a span and
+/// never sizes one again: its servers fix `num_blocks` when they start.)
+fn keeps(parts: &[Part], card: &Card, (x, e): (u32, u32), takes_it: bool) -> Option<Keeps> {
+    if layers_held(parts, &card.has, x, e) == 0 {
+        return None;
+    }
+    if takes_it && layers_held(parts, &card.held, x, e) < e - x {
+        return Some(Keeps::Run(x, e));
+    }
+    let of_the_run: Vec<bool> = parts
+        .iter()
+        .zip(&card.has)
+        .map(|(p, &h)| h && (x..e).contains(&p.start))
+        .collect();
+    longest_held_window(parts, &of_the_run, e, e - x).map(|(a, b)| Keeps::Around(a, b))
 }
 
 /// The bytes of the parts `[x, e)` reads that `has` lacks — a part past the
@@ -709,16 +733,15 @@ fn plan_runs(layers: u32, parts: &[Part], cards: &[Card], copies: u32) -> Vec<Op
             lacking_bytes(parts, &c.has, x, e, layers).saturating_add(in_flight) <= c.disk_bytes
         })
     };
-    // The run the last plan gave a card it is fetching into, where that
-    // window is still one it may take: kept (`Card::before`).
-    // A processor's run is trimmed to what it lifts, so it is kept while some
-    // window it may take still contains it (#532).
+    // What a card keeps of the run the last plan gave it (`Card::before`).
+    // A processor's run is trimmed to what it lifts, so it may still take it
+    // while some window it may take contains it (#532).
     let committed = |c: &Card| {
-        c.before.filter(|&(x, e)| {
-            layers_held(parts, &c.has, x, e) > 0
-                && windows_of(c)
-                    .iter()
-                    .any(|&(wx, we)| (wx, we) == (x, e) || (c.processor && wx <= x && e <= we))
+        c.before.and_then(|(x, e)| {
+            let takes_it = windows_of(c)
+                .iter()
+                .any(|&(wx, we)| (wx, we) == (x, e) || (c.processor && wx <= x && e <= we));
+            keeps(parts, c, (x, e), takes_it)
         })
     };
     // Settled first, the shortest held runs first; then the cards part-way
@@ -795,14 +818,17 @@ fn plan_runs(layers: u32, parts: &[Part], cards: &[Card], copies: u32) -> Vec<Op
                 *l -= 1;
             }
         }
-        let grown = kept.filter(|&k| grows(parts, card, k));
+        let holds = match kept {
+            Some(Keeps::Around(x, e)) => Some((x, e)),
+            _ => None,
+        };
         let candidates = match (kept, marked[i]) {
-            (Some((x, e)), _) if grown.is_some() => windows_of(card)
+            (Some(Keeps::Around(x, e)), _) => windows_of(card)
                 .into_iter()
                 .chain(std::iter::once((x, e)))
                 .filter(|&(wx, we)| wx <= x && e <= we)
                 .collect(),
-            (Some(k), _) => vec![k],
+            (Some(Keeps::Run(x, e)), _) => vec![(x, e)],
             (None, Some((mx, me))) => windows_of(card)
                 .into_iter()
                 .chain(std::iter::once((mx, me)))
@@ -820,7 +846,7 @@ fn plan_runs(layers: u32, parts: &[Part], cards: &[Card], copies: u32) -> Vec<Op
                 // with memory for the model was planned all of it wherever a
                 // card covered part of it — a 64 GB computer all of a 70B.
                 let target = if card.processor { 1 } else { copies };
-                let (x, e) = if card.processor && (kept.is_none() || grown.is_some()) {
+                let (x, e) = if card.processor && !matches!(kept, Some(Keeps::Run(..))) {
                     trimmed_to_what_it_lifts(parts, &card.has, &on_any, target, w, layers)
                 } else {
                     w
@@ -829,7 +855,7 @@ fn plan_runs(layers: u32, parts: &[Part], cards: &[Card], copies: u32) -> Vec<Op
                 let short = shortfall(own, x, e, target, end_weight);
                 let around = shortfall(&on_any, x, e, copies, end_weight);
                 let held = layers_held(parts, &card.has, x, e);
-                let again = card.before == Some((x, e));
+                let again = holds.or(card.before) == Some((x, e));
                 let lacking = lacking_bytes(parts, &card.has, x, e, layers);
                 // #657: a settled card may move to END the model where no
                 // card planned before it holds the end — its head stands on
@@ -858,7 +884,7 @@ fn plan_runs(layers: u32, parts: &[Part], cards: &[Card], copies: u32) -> Vec<Op
                             .then_with(|| ha.cmp(hb))
                             .then_with(|| ra.cmp(rb))
                             .then_with(|| sa.cmp(sb))
-                    } else if grown.is_some() {
+                    } else if holds.is_some() {
                         // Wider only where that lifts a layer still short.
                         sa.cmp(sb).then_with(|| ra.cmp(rb))
                     } else {
@@ -2119,6 +2145,20 @@ mod tests {
             Some((28, 32)),
             "nothing beside it is short, and it never moves"
         );
+        // The same in the middle of the model, where the widest window from its
+        // start is another one. Layers 8-20 stand on another card, so 16-32
+        // lifts twelve and no window around its own part more than eight.
+        let mut c = card(1, 16, &[3]);
+        c.before = Some((12, 16));
+        let mut beside = card(2, 12, &[2, 3, 4]);
+        beside.before = Some((8, 20));
+        let run = plan_card_ranges(32, &parts(), &[c.clone(), beside.clone()], 1)[0].unwrap();
+        assert!(run.0 <= 12 && 16 <= run.1 && run.1 - run.0 == 16, "{run:?}");
+        c.disk_bytes = 0;
+        assert_eq!(
+            plan_card_ranges(32, &parts(), &[c, beside], 1)[0],
+            Some((12, 16))
+        );
         // Part-way through its run it keeps it, whatever the room.
         let mut c = card(1, 16, &[7]);
         c.disk_bytes = 3 * GB;
@@ -2127,6 +2167,25 @@ mod tests {
             plan_card_ranges(32, &parts(), &[c], 1),
             vec![Some((24, 32))],
             "part 6 is still to come"
+        );
+    }
+
+    /// The room falls while a run is being fetched, and the rest of it no
+    /// longer fits: the card is planned what does around the part it has, not
+    /// the weakest layers of the model — there it would give that part back.
+    #[test]
+    fn a_run_the_room_no_longer_takes_shrinks_around_what_is_held() {
+        let mut c = card(1, 16, &[7]);
+        c.before = Some((16, 32));
+        c.disk_bytes = 2 * GB;
+        // Layers 20-28 stand on another card, 0-20 on none.
+        let beside = card(2, 12, &[5, 6]);
+        let run = plan_card_ranges(32, &parts(), &[c.clone(), beside.clone()], 1)[0];
+        assert!(run.is_some_and(|(x, e)| x <= 28 && e == 32), "{run:?}");
+        c.disk_bytes = 0;
+        assert_eq!(
+            plan_card_ranges(32, &parts(), &[c, beside], 1)[0],
+            Some((28, 32))
         );
     }
 

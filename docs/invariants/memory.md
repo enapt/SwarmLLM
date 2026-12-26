@@ -1724,20 +1724,25 @@ holder. With free room and three holders of every part the rules before #703 pas
 part and none is whole. The band test of #620, whose shape was a run's part at the line, now stands on a near chain's
 part (`a_placed_part_is_fetched_only_a_band_below_where_prune_lets_it_go`).
 
-#### A short run held whole grows with the room, and never moves (2026-12-26, FUTURE_WORK #773)
+#### A run grows and shrinks with the room, around what is held of it, and never moves off that (2026-12-26, FUTURE_WORK #773)
 
 A run is planned as wide as the room of the day (`windows`' `takes`), and the plan keeps the run it gave (`Card::before`), so that a card
-part-way through one is not sent elsewhere because another card settled. What was kept was any run the card held SOME of. A run it held all of
-and that ended the model was then kept for as long as the program ran: `windows` gives the widest window from each start, and from that start none
-is wider than the model's end. Seen in this computer's own plans of 2026-12-26 for Gemma 4 12B and Australia's 12 GB card: planned `[44,48)` at 01:46Z
-with 6.6 GB counted for it, and `[0,48)` at 04:46Z by a process just restarted. (Whether Australia's own process holds the same short run by this
-rule cannot be read from here; it held those four layers and no others for as long as it was watched, with 17 GB it could give back.)
+part-way through one is not sent elsewhere because another card settled. Two things went wrong with that. **A run held whole that ended the model
+stayed as it was for as long as the program ran**: `windows` gives the widest window from each start, and from that start none is wider than the
+model's end, so the run was always one the card may take. Seen in this computer's own plans of 2026-12-26 for Gemma 4 12B and Australia's 12 GB card:
+planned `[44,48)` at 01:46Z with 6.6 GB counted for it, and `[0,48)` at 04:46Z by a process just restarted. (Whether Australia's own process holds the
+same short run by this rule cannot be read from here; it held those four layers and no others for as long as it was watched, with 17 GB it could give
+back.) **And a run that was no longer one of the windows was forgotten**, by more room anywhere but at the model's end (the widest window from its start
+is then another), and by less room anywhere (the room counted moves between 1 and 17 GB within an hour): the card chose freely, so one with room for
+two parts took the two weakest of the model, gave back the two it had, and could go on so.
 
-Now a run held whole (`grows`: every layer of it on disk, a fetch still running does not count) is weighed among the windows AROUND it, and takes a
-wider one only where that lifts a layer still short. A processor's likewise, trimmed to what it lifts. **What a change must keep:** it never moves. Free
-to choose, a card with room for two parts of a large model would fetch the two weakest, give back the two it had, and start again. And a run still
-being fetched keeps its size: that is what `Card::before` was for. Prior art: Petals (`block_selection.py`) moves a span and never sizes one again —
-its servers fix `num_blocks` when they start — so it has no such case. Tests: `a_short_run_held_whole_grows_with_the_room_and_never_moves`,
+`keeps` is the one answer: a run part-way through and still one the card may take stays as it stood; otherwise the longest stretch the card holds OF
+that run stays, inside whatever window does most now — the stretch itself where it can fetch nothing. A wider window is taken only where it lifts a
+layer still short; a processor's is trimmed to what it lifts. **What a change must keep:** no plan leaves out what the card holds of its run, and a run
+still being fetched keeps its size — that is what `Card::before` was for. A card that holds NOTHING of its run yet chooses freely. Found in two steps:
+the first version (`bf04c48b7`) covered only a run held whole; its review the same day named the other two cases. Prior art: Petals
+(`block_selection.py`) moves a span and never sizes one again — its servers fix `num_blocks` when they start — so it has no such case. Tests:
+`a_short_run_held_whole_grows_with_the_room_and_never_moves` (at the model's end and in its middle), `a_run_the_room_no_longer_takes_shrinks_around_what_is_held`,
 `a_processors_short_run_held_whole_grows_over_the_layers_nobody_holds`; the older `a_run_the_disk_narrowed_stays_put_while_its_parts_download`.
 
 ### A model nobody chose that has its safety training removed is not hosted automatically (2026-10-15)
