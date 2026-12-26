@@ -1099,8 +1099,8 @@ fn a_sibling_gives_its_room_back_only_while_lending_is_switched_on() {
         "a budget this large holds the whole context beside it either way"
     );
     let home = model.kv_home();
-    let lent = model.room_the_sibling_lends_in(home);
-    let given = model.give_back_the_sibling();
+    let lent = model.room_a_guesser_lends_in(home);
+    let given = model.give_back_the_lent_room();
     if lending_switched_on() {
         assert!(
             lent > 0 && given == Some(lent),

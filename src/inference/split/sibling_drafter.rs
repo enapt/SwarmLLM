@@ -26,7 +26,7 @@
 //! parts in a second, so it takes only room nobody is promised: beside the
 //! conversations held now and one of half the context
 //! ([`SIBLING_LEAVES_CONTEXT_OVER`]), and a prompt that would not fit beside it
-//! gets its room back ([`SplitModel::give_back_the_sibling`], asked by the
+//! gets its room back ([`SplitModel::give_back_the_lent_room`], asked by the
 //! worker's admission) — attached again at the next reply it fits beside. Held
 //! to the whole context, an 8 GB card's 7B — the commonest consumer pairing —
 //! never had one at the default 8,192 positions (176 MB short), and gave up
@@ -96,7 +96,12 @@ pub(crate) struct SiblingBeside {
 }
 
 impl SiblingBeside {
-    fn fits(self, takes: u64) -> bool {
+    /// How far `held` is over the budget: what saved prompts give up for it.
+    pub(super) fn over_by(self, held: u64) -> u64 {
+        self.budget.map_or(0, |b| held.saturating_sub(b))
+    }
+
+    pub(super) fn fits(self, takes: u64) -> bool {
         super::block_drafter::fits_beside_one_conversation(self.budget, takes, self.keeps)
     }
 }
@@ -120,7 +125,7 @@ pub(crate) struct SiblingDrafter {
     /// vocabulary is another (`SiblingDrafterAsk::spelled_for`, #752).
     pub(crate) words: Option<std::sync::Arc<super::SpelledWords>>,
     /// What it took of the target's conversation budget in [`Self::home`].
-    takes: u64,
+    pub(super) takes: u64,
     /// Its weights' bytes, which price its read on the processor before it
     /// has timed one ([`read_price`]).
     weight_bytes: u64,
@@ -594,7 +599,7 @@ impl SplitModel {
     }
 
     /// Does every layer of this model run on `device`?
-    fn runs_whole_on(&self, device: &candle_core::Device) -> bool {
+    pub(super) fn runs_whole_on(&self, device: &candle_core::Device) -> bool {
         self.device.same_device(device) && self.layer_devices.iter().all(|d| d.same_device(device))
     }
 
@@ -710,31 +715,34 @@ impl SplitModel {
     /// gives its room back before a view of this model is made
     /// (`model_worker::serve_from_a_loaded_copy`): the view's budget is a copy
     /// of this one, taken once, and its admission cannot ask for the room.
-    pub(crate) fn sibling_leaves_the_whole_context(&self) -> bool {
-        self.sibling_drafter.as_ref().is_none_or(|s| {
-            super::block_drafter::fits_beside_one_conversation(
-                self.budget_without_the_sibling(),
-                s.takes,
-                self.growth_in(s.home).bytes_for(self.planned_seq_len()),
-            )
-        })
+    pub(crate) fn guessers_leave_the_whole_context(&self) -> bool {
+        self.room_the_drafter_lends_in(self.kv_home()) == 0
+            && self.sibling_drafter.as_ref().is_none_or(|s| {
+                super::block_drafter::fits_beside_one_conversation(
+                    self.budget_without_the_sibling(),
+                    s.takes,
+                    self.growth_in(s.home).bytes_for(self.planned_seq_len()),
+                )
+            })
     }
 
-    /// The room the attached sibling holds in `home` and would give back
-    /// ([`Self::give_back_the_sibling`]) — what a peer's question counts as
+    /// The room an attached guesser, a sibling or a block drafter that lends
+    /// ([`Self::attach_the_waiting_drafter`]), holds in `home` and would give back
+    /// ([`Self::give_back_the_lent_room`]) — what a peer's question counts as
     /// free (`model_worker::admit_prompt_in`, `Admitting::OnlyWeigh`) and a
     /// refused prompt takes back (`model_worker::admit_this_prompt`, asked in
     /// the memory the refusal was short in). Its own memory only: the machine's
     /// beside a card/processor split, where a card's refusal gets nothing from
     /// it. Nothing under `SWARMLLM_SIBLING_LENDS=0`.
-    pub(crate) fn room_the_sibling_lends_in(&self, home: KvHome) -> u64 {
+    pub(crate) fn room_a_guesser_lends_in(&self, home: KvHome) -> u64 {
         match &self.sibling_drafter {
             Some(s) if home == s.home && lending_switched_on() => s.takes,
-            _ => 0,
+            // Never both: a sibling sits only where no block drafter does.
+            _ => self.room_the_drafter_lends_in(home),
         }
     }
 
-    /// Give the attached sibling's room back to this model's conversations
+    /// Give the room a guesser lends, a sibling's or a block drafter's, back to this model's conversations
     /// (#541 (c)): asked by an admission that refused a prompt
     /// (`model_worker::admit_this_prompt`), which then weighs it again. The
     /// bytes given back, `None` where no sibling was attached. The next reply
@@ -747,7 +755,10 @@ impl SplitModel {
     /// switch held only the attach rule. Prior art: none needed beyond the
     /// lending's own (Nightjar, PyTorch's caching allocator); an A/B arm
     /// restores the whole old behaviour, as every switch here does.
-    pub(crate) fn give_back_the_sibling(&mut self) -> Option<u64> {
+    pub(crate) fn give_back_the_lent_room(&mut self) -> Option<u64> {
+        if let Some(given_back) = self.give_back_the_block_drafter() {
+            return Some(given_back);
+        }
         if !lending_switched_on() {
             return None;
         }
@@ -965,8 +976,8 @@ fn sibling_lends(serving_runs: bool) -> bool {
 
 /// Whether `SWARMLLM_SIBLING_LENDS=0` is unset: the attach rule
 /// ([`sibling_lends`]) and both give-backs
-/// ([`SplitModel::give_back_the_sibling`],
-/// [`SplitModel::room_the_sibling_lends_in`]) read it. Read once.
+/// ([`SplitModel::give_back_the_lent_room`],
+/// [`SplitModel::room_a_guesser_lends_in`]) read it. Read once.
 pub(crate) fn lending_switched_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SWARMLLM_SIBLING_LENDS").map_or(true, |v| v.trim() != "0"))

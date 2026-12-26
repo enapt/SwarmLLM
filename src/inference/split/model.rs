@@ -117,6 +117,9 @@ pub struct SplitModel {
     /// beside one is on this computer's disk and was not read (#782,
     /// `ShardLoadParams::with_guessers`).
     pub(super) guessers_left_out: bool,
+    /// The room a block drafter beside this model lends its conversations, or
+    /// waits for ([`Self::attach_the_waiting_drafter`]).
+    pub(super) drafter_room: super::block_drafter::DrafterRoom,
     /// The first rows of the head a block drafter reads (`output`, else
     /// `drafter_head`), where that head is on the processor and no guess head
     /// keeps them already (`MtpHead::hot`): its guesses read them and the

@@ -2300,13 +2300,13 @@ impl SplitModel {
                 // admission reserves a reply's first quantum only, so a long
                 // reply claims the rest here, mid-reply; the sibling's guesses
                 // stop with it (`sibling_drafter_mut` answers none).
-                if claimed.is_err() && self.room_the_sibling_lends_in(home) > 0 {
-                    let given_back = self.give_back_the_sibling().unwrap_or(0);
+                if claimed.is_err() && self.room_a_guesser_lends_in(home) > 0 {
+                    let given_back = self.give_back_the_lent_room().unwrap_or(0);
                     tracing::info!(
                         request_id,
                         total_seq,
                         given_back_mb = given_back >> 20,
-                        "sibling drafter gave its room back to a reply that grew past it; \
+                        "the small model that guesses gave its room back to a reply that grew past it; \
                          claiming again (#541 (c))"
                     );
                     let occ = kv_cache_store.occupancy();

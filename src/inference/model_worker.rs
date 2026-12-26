@@ -1513,13 +1513,13 @@ fn serve_from_a_loaded_copy(
     // root keeps the whole-context rule while it serves runs of itself
     // (`ConversationsHold::serving_runs`).
     if let Some(root_model) = models.get_mut(&(root.0, root.1, 0, 1)) {
-        if !root_model.sibling_leaves_the_whole_context() {
-            if let Some(given_back) = root_model.give_back_the_sibling() {
+        if !root_model.guessers_leave_the_whole_context() {
+            if let Some(given_back) = root_model.give_back_the_lent_room() {
                 tracing::info!(
                     model = %model_id,
                     given_back_mb = given_back >> 20,
                     run = format!("[{layer_start}..{layer_end})"),
-                    "sibling drafter gave its room back: this model now serves a run of \
+                    "the small model that guesses gave its room back: this model now serves a run of \
                      itself for a split (#541 (c))"
                 );
                 if let Some(again) = root_model.view_of(layer_start, layer_end) {
@@ -6690,6 +6690,36 @@ fn conversations_hold(
     }
 }
 
+/// The block drafter that gave its room back, or found none, attached before a
+/// reply it fits beside (`SplitModel::room_for_the_waiting_drafter`): asked
+/// after the reply's own admission, so its promise is counted. Saved prompts
+/// give way to it as they do to a prompt.
+fn attach_the_waiting_drafter(
+    model: &mut SplitModel,
+    dir: &std::path::Path,
+    kv_store: &KvCacheStore,
+    prefix_cache: &PrefixCache,
+    serving_runs: bool,
+) {
+    let holds = conversations_hold(model, kv_store, prefix_cache, serving_runs);
+    let Some(over) = model.room_for_the_waiting_drafter(holds) else {
+        return;
+    };
+    if over > 0 {
+        prefix_cache.release(usize::try_from(over).unwrap_or(usize::MAX), model.kv_home());
+        reserve_beside_live(kv_store, prefix_cache);
+    }
+    let began = std::time::Instant::now();
+    let holds = conversations_hold(model, kv_store, prefix_cache, serving_runs);
+    model.attach_the_waiting_drafter(dir, holds);
+    tracing::info!(
+        state = ?model.block_drafter_state(),
+        released_mb = over >> 20,
+        load_ms = began.elapsed().as_millis() as u64,
+        "DIAG: block drafter: room again beside this conversation"
+    );
+}
+
 /// Does this worker serve runs of the model loaded at `range` for a split
 /// (`split::view`, #449)?
 fn serves_runs_of(
@@ -8320,6 +8350,8 @@ impl BlockGuesses {
             self.stopped = Some(why);
             self.waiting.clear();
             self.raw.clear();
+            // Charged with the drafter, whose room may just have been given back.
+            self.cache = Default::default();
         }
     }
 
@@ -8340,9 +8372,11 @@ impl BlockGuesses {
         kept: &HashMap<usize, candle_core::Tensor>,
         n: usize,
     ) -> Result<(), SwarmError> {
-        let drafter = model
-            .block_drafter()
-            .ok_or_else(|| SwarmError::Internal("block drafter: none attached".into()))?;
+        let drafter = model.block_drafter().ok_or_else(|| {
+            SwarmError::Internal(
+                "block drafter: none here now, its room went back to the conversations".into(),
+            )
+        })?;
         let layers: Vec<candle_core::Tensor> = drafter
             .target_layers()
             .iter()
@@ -8507,9 +8541,11 @@ impl BlockGuesses {
 fn attached_block_drafter(
     model: &crate::inference::split::SplitModel,
 ) -> Result<&crate::inference::split::BlockDrafter, SwarmError> {
-    model
-        .block_drafter()
-        .ok_or_else(|| SwarmError::Internal("block drafter: none attached".into()))
+    model.block_drafter().ok_or_else(|| {
+        SwarmError::Internal(
+            "block drafter: none here now, its room went back to the conversations".into(),
+        )
+    })
 }
 
 /// Kept row pieces (each one tensor per capture layer, `[1, len, hidden]`, in
@@ -13219,7 +13255,7 @@ fn ensure_room_for_prompt(
 /// this placement wanted ([`tell_the_room_a_prompt_wanted`], #454).
 ///
 /// A prompt refused while a sibling drafter lends its room is weighed again
-/// with the room given back (#541 (c), `SplitModel::give_back_the_sibling`):
+/// with the room given back (#541 (c), `SplitModel::give_back_the_lent_room`):
 /// every admission that writes reaches a model through here, so none can keep
 /// a sibling a prompt needs the room of.
 fn admit_this_prompt(
@@ -13252,18 +13288,18 @@ fn admit_this_prompt(
     };
     // Only where the room it lends would close the gap: a prompt too long
     // without it keeps the sibling for the next reply.
-    let lent = model.room_the_sibling_lends_in(refused.home);
+    let lent = model.room_a_guesser_lends_in(refused.home);
     if lent == 0 || refused.short_by > lent {
         return Err(refused);
     }
-    let Some(given_back) = model.give_back_the_sibling() else {
+    let Some(given_back) = model.give_back_the_lent_room() else {
         return Err(refused);
     };
     tracing::info!(
         request_id,
         prompt_tokens,
         given_back_mb = given_back >> 20,
-        "sibling drafter gave its room back to a prompt that did not fit beside it; \
+        "the small model that guesses gave its room back to a prompt that did not fit beside it; \
          weighing the prompt again (#541 (c))"
     );
     admit(model)
@@ -13362,7 +13398,7 @@ struct PromptRefusal {
     needed: u64,
     short_by: u64,
     /// The memory it was short in: the room a sibling lends is given back
-    /// only there (`SplitModel::room_the_sibling_lends_in`, #541 (i) — beside
+    /// only there (`SplitModel::room_a_guesser_lends_in`, #541 (i) — beside
     /// a card/processor split it lends the machine's, never the card's).
     home: KvHome,
     /// Why — only [`Shortfall::TooLong`] is helped by a placement with more
@@ -13509,7 +13545,7 @@ fn lent_once<'a>(models: impl Iterator<Item = &'a SplitModel>, home: KvHome) -> 
                 true
             }
         })
-        .map(|m| m.room_the_sibling_lends_in(home))
+        .map(|m| m.room_a_guesser_lends_in(home))
         .fold(0, u64::saturating_add)
 }
 
@@ -13761,7 +13797,7 @@ fn admit_prompt_in(
 /// [`admit_this_prompt`] does for a forward: a forward admitted up front does
 /// not admit itself again, so it could never take the room back. A peer's
 /// question counts the lent room instead and writes nothing
-/// (`SplitModel::room_the_sibling_lends_in`).
+/// (`SplitModel::room_a_guesser_lends_in`).
 fn admit_prompt_up_front(
     models: &mut HashMap<(usize, usize, usize, usize), SplitModel>,
     kv_store: &KvCacheStore,
@@ -13859,15 +13895,15 @@ fn admit_prompt_up_front(
             let lent: u64 = holders
                 .iter()
                 .filter_map(|key| models.get(key))
-                .map(|m| m.room_the_sibling_lends_in(refused.home))
+                .map(|m| m.room_a_guesser_lends_in(refused.home))
                 .fold(0, u64::saturating_add);
             if admitting == Admitting::UpFront && lent > 0 && refused.short_by <= lent {
                 let given_back = holders
                     .iter()
                     .filter_map(|key| {
                         let model = models.get_mut(key)?;
-                        (model.room_the_sibling_lends_in(refused.home) > 0)
-                            .then(|| model.give_back_the_sibling())
+                        (model.room_a_guesser_lends_in(refused.home) > 0)
+                            .then(|| model.give_back_the_lent_room())
                             .flatten()
                     })
                     .fold(0u64, u64::saturating_add);
@@ -13876,7 +13912,7 @@ fn admit_prompt_up_front(
                         request_id,
                         prompt_tokens = admit.prompt_tokens,
                         given_back_mb = given_back >> 20,
-                        "sibling drafter gave its room back to a prompt admitted up front; \
+                        "the small model that guesses gave its room back to a prompt admitted up front; \
                          weighing the prompt again (#541 (c))"
                     );
                     return admit_prompt_up_front(models, kv_store, prefix_cache, admit);
@@ -14971,6 +15007,10 @@ async fn handle_generate(
     // loaded once, before the prompt pass, into room this reply's admission
     // left nobody promised (#541 (c)).
     if speculating {
+        let dir = crate::model::shard::model_dir(data_dir, &model_id.0);
+        tokio::task::block_in_place(|| {
+            attach_the_waiting_drafter(model, &dir, kv_store, prefix_cache, serving_runs)
+        });
         let holds = conversations_hold(model, kv_store, prefix_cache, serving_runs);
         tokio::task::block_in_place(|| {
             attach_sibling_drafter(model, data_dir, gen.sibling_drafter.as_ref(), holds)
@@ -22989,7 +23029,88 @@ mod up_front_admission_tests {
             "what is held is left"
         );
         // The fetch filter reads the same rule: room past half the context.
-        assert!(!model.sibling_leaves_the_whole_context());
+        assert!(!model.guessers_leave_the_whole_context());
+    }
+
+    /// **A block drafter lends its room as a sibling does** (2026-12-27): beside
+    /// half the context it attaches, a prompt that needs the room gets it back,
+    /// and it waits to be attached again. Beside the whole context it lends
+    /// nothing, and beside a model serving runs of itself it is not attached
+    /// again. Llama 3.1 8B on an 8 GB card was refused its own by 211 MB.
+    #[test]
+    fn a_block_drafter_lends_its_room_and_waits_for_it() {
+        use crate::inference::split::ConversationsHold;
+        let growth = KvGrowth::flat(1000);
+        let (half, whole) = (growth.bytes_for(4096), growth.bytes_for(8192));
+        let takes = 3 << 20;
+        let model_of =
+            |budget: u64| whole_windowed_model_with_budget(8192, &[None, None], growth, budget);
+        let admit = |model: &mut SplitModel, prompt: usize| {
+            let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+            let pc = PrefixCache::new(true, 8, 0, 4, 8192, 0);
+            admit_this_prompt(model, &kv, &pc, "r", prompt, REPLY_RESERVE_POSITIONS, 0).is_ok()
+        };
+        let holding = |live: u64, cached: u64| ConversationsHold {
+            live,
+            cached,
+            ..Default::default()
+        };
+
+        let budget = takes + half + 4096;
+        assert!(
+            budget < takes + whole,
+            "fixture: short of the whole context"
+        );
+        let mut model = model_of(budget);
+        assert!(model.a_placeholder_drafter_beside(takes));
+        assert_eq!(model.room_a_guesser_lends_in(model.kv_home()), takes);
+        assert!(!model.guessers_leave_the_whole_context());
+        assert_eq!(model.room_for_the_waiting_drafter(holding(0, 0)), None);
+        assert!(admit(&mut model, 1000));
+        assert!(
+            model.block_drafter().is_some(),
+            "a prompt that fits leaves it"
+        );
+        assert!(admit(&mut model, 5000), "admitted once the room is back");
+        assert!(model.block_drafter().is_none());
+        assert_eq!(
+            model.block_drafter_state(),
+            swarmllm_types::BlockDrafterState::NoRoom
+        );
+        assert_eq!(model.kv_budget(model.kv_home()).0, Some(budget));
+        assert_eq!(model.room_a_guesser_lends_in(model.kv_home()), 0);
+
+        // It waits: back beside a short conversation, not beside a long one,
+        // and saved prompts give way to it.
+        assert_eq!(model.room_for_the_waiting_drafter(holding(0, 0)), Some(0));
+        assert_eq!(
+            model.room_for_the_waiting_drafter(holding(half + 8192, 0)),
+            None
+        );
+        assert_eq!(
+            model.room_for_the_waiting_drafter(holding(half, 100_000)),
+            Some(100_000 - 4096)
+        );
+        assert_eq!(
+            model.room_for_the_waiting_drafter(ConversationsHold {
+                serving_runs: true,
+                ..Default::default()
+            }),
+            None
+        );
+
+        // Beside the whole context it is the model's own, and no prompt takes it.
+        let mut roomy = model_of(takes + whole);
+        assert!(roomy.a_placeholder_drafter_beside(takes));
+        assert_eq!(roomy.room_a_guesser_lends_in(roomy.kv_home()), 0);
+        assert!(!admit(&mut roomy, 9000));
+        assert!(roomy.block_drafter().is_some());
+
+        // A split's segment keeps the whole-context rule and waits for nothing.
+        let mut segment = model_of(budget);
+        segment.total_layers += 1;
+        assert!(!segment.a_placeholder_drafter_beside(takes));
+        assert_eq!(segment.room_for_the_waiting_drafter(holding(0, 0)), None);
     }
 
     /// **A prompt that needs the room a sibling drafter lends gets it back**
@@ -23011,7 +23132,7 @@ mod up_front_admission_tests {
             admit_this_prompt(model, &kv, &pc, "r", prompt, REPLY_RESERVE_POSITIONS, 0).is_ok()
         };
         let (mut model, budget) = whole_model_beside_a_lending_sibling(per_position, 2 << 20, 4096);
-        let lent = model.room_the_sibling_lends_in(model.kv_home());
+        let lent = model.room_a_guesser_lends_in(model.kv_home());
         // Fits beside the sibling: kept.
         assert!(
             positions(1000) <= budget - lent,

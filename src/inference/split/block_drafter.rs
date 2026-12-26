@@ -2011,7 +2011,140 @@ fn drafter_home(
     }
 }
 
+/// What a whole model's drafter lends of its conversations' room, or waits for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DrafterRoom {
+    /// What the attached drafter takes and gives back to a conversation that
+    /// needs it: 0 where one of the whole context fits beside it.
+    lent: u64,
+    /// What one refused for room, or that gave it back, would take.
+    waits_for: Option<u64>,
+}
+
+/// `SWARMLLM_DRAFTER_LENDS=0`: a block drafter sits beside a whole model only
+/// where a conversation of the whole context still fits, as before 2026-12-27
+/// (for A/B inside one binary). Read once.
+fn drafter_lends_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_DRAFTER_LENDS").map_or(true, |v| v.trim() != "0"))
+}
+
 impl SplitModel {
+    /// May this model's drafter take room beside half the context and give it
+    /// back (`DrafterRoom`)? A whole model on one device alone: a split's
+    /// segment is admitted by its asker, and a view's budget is a copy.
+    fn drafter_may_lend(&self) -> bool {
+        drafter_lends_on()
+            && self.layer_start == 0
+            && self.layer_end == self.total_layers
+            && self.output.is_some()
+            && self.viewed_from().is_none()
+            && self.runs_whole_on(&self.device)
+    }
+
+    /// What the attached drafter lends in `home`
+    /// ([`Self::room_a_guesser_lends_in`]).
+    pub(super) fn room_the_drafter_lends_in(&self, home: super::KvHome) -> u64 {
+        if home == self.kv_home() {
+            self.drafter_room.lent
+        } else {
+            0
+        }
+    }
+
+    /// Let a drafter that lends go ([`Self::give_back_the_lent_room`]): its
+    /// guesses stop for the reply (`model_worker::BlockGuesses::stop`), and the
+    /// next reply it fits beside attaches it again.
+    pub(super) fn give_back_the_block_drafter(&mut self) -> Option<u64> {
+        let lent = std::mem::take(&mut self.drafter_room.lent);
+        if lent == 0 {
+            return None;
+        }
+        self.block_drafter = None;
+        self.drop_drafter_head();
+        if let Some(b) = self.kv_budget_bytes.as_mut() {
+            *b = b.saturating_add(lent);
+        }
+        self.drafter_room.waits_for = Some(lent);
+        self.block_drafter_state = swarmllm_types::BlockDrafterState::NoRoom;
+        Some(lent)
+    }
+
+    /// Would the drafter that waits for room fit now, beside what `holds`? The
+    /// bytes of saved prompts that must go first; `None` where none waits or it
+    /// would not fit. A sibling guessing meanwhile gives way to it.
+    pub(crate) fn room_for_the_waiting_drafter(
+        &self,
+        holds: super::ConversationsHold,
+    ) -> Option<u64> {
+        let takes = self
+            .drafter_room
+            .waits_for
+            .filter(|_| self.drafter_may_lend())?;
+        let more = takes.saturating_sub(self.sibling_drafter().map_or(0, |s| s.takes));
+        let beside = self.sibling_beside(holds);
+        beside.fits(more).then(|| {
+            let held = holds.live.saturating_add(holds.promised);
+            beside.over_by(held.saturating_add(holds.cached).saturating_add(more))
+        })
+    }
+
+    /// Attach the drafter that waits for room
+    /// ([`Self::room_for_the_waiting_drafter`] said it fits).
+    pub(crate) fn attach_the_waiting_drafter(
+        &mut self,
+        dir: &Path,
+        holds: super::ConversationsHold,
+    ) {
+        self.detach_sibling_drafter();
+        self.attach_block_drafter_beside(dir, holds);
+    }
+
+    /// Take `takes` off the conversation budget a drafter sits in, where it
+    /// leaves one conversation of the whole context, or else the room `beside`
+    /// says, which it then lends. `false`: it does not fit, nothing is taken.
+    fn takes_the_room(
+        &mut self,
+        takes: u64,
+        in_system_memory: bool,
+        beside: Option<super::sibling_drafter::SiblingBeside>,
+    ) -> bool {
+        let planned = self.planned_seq_len();
+        let (budget, growth) = if in_system_memory {
+            (&mut self.host_kv_budget_bytes, &self.host_kv_growth)
+        } else {
+            (&mut self.kv_budget_bytes, &self.kv_growth)
+        };
+        let whole = (!in_system_memory || budget.is_some())
+            && fits_beside_one_conversation(*budget, takes, growth.bytes_for(planned));
+        let lends = !whole && beside.is_some_and(|b| b.fits(takes));
+        if whole || lends {
+            if let Some(b) = budget.as_mut() {
+                *b = b.saturating_sub(takes);
+            }
+        }
+        self.drafter_room = DrafterRoom {
+            lent: if lends { takes } else { 0 },
+            waits_for: beside.filter(|_| !whole && !lends).map(|_| takes),
+        };
+        whole || lends
+    }
+
+    /// A drafter of `takes` bytes beside this model, weighed as a real one is.
+    #[cfg(test)]
+    pub(crate) fn a_placeholder_drafter_beside(&mut self, takes: u64) -> bool {
+        let beside = self
+            .drafter_may_lend()
+            .then(|| self.sibling_beside(super::ConversationsHold::default()));
+        let fits = self.takes_the_room(takes, false, beside);
+        if fits {
+            let drafter = BlockDrafter::placeholder(self.hidden_dim, vec![0]);
+            self.block_drafter = Some(std::sync::Arc::new(drafter));
+            self.block_drafter_state = swarmllm_types::BlockDrafterState::Attached;
+        }
+        fits
+    }
+
     /// Attach the block drafter in `dir` ([`BLOCK_DRAFTER_FILE`]), where
     /// there is one and the switch is on. What it takes — its weights, its
     /// cache at its longest and, beside a split's first segment, the output
@@ -2041,8 +2174,19 @@ impl SplitModel {
             && self.device().is_cpu()
     }
 
+    ///
+    /// **Whole on one device, it may lend instead** (2026-12-27): refused beside
+    /// the whole context, it takes room beside HALF of it
+    /// ([`Self::sibling_beside`], the sibling's rule, #541 (c)) and gives it
+    /// back to a prompt or a growing reply that needs it. Llama 3.1 8B on an
+    /// 8 GB card was 211 MB short of the helper it writes 1.6-3.5x faster with.
     pub(crate) fn attach_block_drafter(&mut self, dir: &Path) {
-        self.block_drafter_state = self.try_attach_block_drafter(dir);
+        self.attach_block_drafter_beside(dir, super::ConversationsHold::default());
+    }
+
+    fn attach_block_drafter_beside(&mut self, dir: &Path, holds: super::ConversationsHold) {
+        self.drafter_room = DrafterRoom::default();
+        self.block_drafter_state = self.try_attach_block_drafter(dir, holds);
         // Weighed last, in the room every other guesser left.
         self.copy_the_guess_head_beside(0, 0, 0);
     }
@@ -2062,7 +2206,11 @@ impl SplitModel {
     }
 
     /// [`Self::attach_block_drafter`]'s work, answering what came of it.
-    fn try_attach_block_drafter(&mut self, dir: &Path) -> swarmllm_types::BlockDrafterState {
+    fn try_attach_block_drafter(
+        &mut self,
+        dir: &Path,
+        holds: super::ConversationsHold,
+    ) -> swarmllm_types::BlockDrafterState {
         use swarmllm_types::BlockDrafterState;
         // A guess head beside a split's first segment keeps the output head
         // it reads, charged before any drafter, which then shares it.
@@ -2117,6 +2265,9 @@ impl SplitModel {
         // (field report v0.3.280, 2026-11-11). Prior art: llama.cpp's
         // `common/fit.cpp` sizes what a load takes before it allocates.
         let mut home = DrafterHome::OwnDevice;
+        // Read before the load: after it, the device's free memory would count
+        // the drafter's own weights against it.
+        let beside = self.drafter_may_lend().then(|| self.sibling_beside(holds));
         if let Some(drafter_charged) = charged_in(&path) {
             let takes = drafter_charged.saturating_add(if head_charged {
                 0
@@ -2129,7 +2280,8 @@ impl SplitModel {
                 (self.kv_budget_bytes, one_conversation),
                 self.drafter_may_sit_in_system_memory(),
             );
-            if home == DrafterHome::NoRoom {
+            if home == DrafterHome::NoRoom && !beside.is_some_and(|b| b.fits(takes)) {
+                self.drafter_room.waits_for = beside.map(|_| takes);
                 tracing::info!(
                     mb = takes >> 20,
                     budget_mb = ?self.kv_budget_bytes.map(|b| b >> 20),
@@ -2189,20 +2341,13 @@ impl SplitModel {
         // system memory beside a card/processor split, the split's
         // processor-side one (`host_kv_budget_bytes`), which must be known.
         let in_system_memory = home == DrafterHome::SystemMemory;
-        let planned = self.planned_seq_len();
+        let fits = self.takes_the_room(takes, in_system_memory, beside);
         let (budget, growth) = if in_system_memory {
-            (&mut self.host_kv_budget_bytes, &self.host_kv_growth)
+            (self.host_kv_budget_bytes, self.host_kv_growth)
         } else {
-            (&mut self.kv_budget_bytes, &self.kv_growth)
+            (self.kv_budget_bytes, self.kv_growth)
         };
-        let one_conversation = growth.bytes_for(planned);
-        let fits = (!in_system_memory || budget.is_some())
-            && fits_beside_one_conversation(*budget, takes, one_conversation);
-        if fits {
-            if let Some(b) = budget.as_mut() {
-                *b -= takes;
-            }
-        }
+        let one_conversation = growth.bytes_for(self.planned_seq_len());
         tracing::info!(
             mb = takes >> 20,
             head_mb = self.drafter_head_bytes >> 20,
@@ -2215,6 +2360,7 @@ impl SplitModel {
             rule = ?drafter.rule,
             in_system_memory,
             attached = fits,
+            lends = self.drafter_room.lent > 0,
             "block drafter (#428)"
         );
         if fits {

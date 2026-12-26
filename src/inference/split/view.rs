@@ -291,6 +291,8 @@ impl SplitModel {
             // view reads nothing.
             block_drafter_takes_the_card: false,
             guessers_left_out: starts_model && self.guessers_left_out,
+            // A copy that lends gave the room back before this view was made.
+            drafter_room: Default::default(),
             drafter_hot: self.drafter_hot.clone().filter(|_| guesses),
             plain_steps: Default::default(),
             masks: None,

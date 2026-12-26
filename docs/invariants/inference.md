@@ -13208,6 +13208,15 @@ A DFlash drafter (`block_drafter.gguf` beside a WHOLE model) is loaded by **`spl
   772 for Llama 3.1 8B's. Muse in two halves, its end on the card with layers 32-51, had been refused its drafter by 29 MB: 80 words in 7.3 and 11.0 s, 14.2 and 18.6 refused. Positions go on
   counting; turns past the table are made as they come (`BlockDrafter::turns`), the mask counts from the oldest key held. Test
   `a_long_replys_drafter_goes_on_in_a_cache_that_slides`; A/B `SWARMLLM_DRAFTER_SLIDES=0`. Prior art: llama.cpp keeps a windowed layer's `n_swa + n_ubatch` cells.
+- **Beside a whole model it lends its room** (`block_drafter::DrafterRoom`, 2026-12-27), as a sibling does (§ "A whole model guesses with a small sibling" →
+  "A sibling lends its room", #541 (c); one answer for both, `room_a_guesser_lends_in`, and one hand-back, `give_back_the_lent_room`): refused beside a conversation of the whole
+  8,192 positions, it takes room beside half of them and gives it back to a prompt or a growing reply that needs more. It then waits: a later reply it fits beside, after that
+  reply's own admission, loads it again (`room_for_the_waiting_drafter`; saved prompts give way to it). Not beside a split's segment, a card/processor split, or a model serving
+  runs of itself. Llama 3.1 8B Q4_K_M on an RTX 3070 8 GB, default context, 772 MB of drafter against 1,598 MB of budget and 1,024 MB for a whole conversation, tok/s, lending
+  / refused, two runs each: story 99, 92 / 60, 60; code 251, 254 / 77, 74; explaining 137, 131 / 56, 60; three questions on a long text 146, 144 / 64, 69, then 176, 175 / 84, 86 and
+  87, 74 / 56, 58. A 7,241-token prompt took the room back and was answered as fast as before; a reply took it back at position 6,145 and finished (2,300 tokens, 215 against 226
+  tok/s); a short chat beside a long one the same. Loading it again took 0.2 s. A/B `SWARMLLM_DRAFTER_LENDS=0`; test
+  `a_block_drafter_lends_its_room_and_waits_for_it`. Prior art: Nightjar (arXiv 2512.22420); vLLM and SGLang hold a draft model's room for good.
 - **Processor**: guesses read the guess head's hot rows and the conversation's words (`DraftWords`, `SplitModel::mtp_guesses`); with no hot rows it keeps its own (`SplitModel::drafter_hot`, `IpcBlockDraft::words`); A/B `SWARMLLM_MTP_VOCAB=full`. **A whole model on the processor with its own guess head attaches NO block drafter** (`SplitModel::head_guesses_better_here`); A/B `SWARMLLM_BLOCK_DRAFTER=processor`.
 
 - **Split** (stage 3): beside the coordinator's FIRST segment (range starts at layer 0, head part on disk, `loader::shards::drafter_head_info`), fed the rows the segments send back (`arch-network.md` § "A block drafter's rows come back") by the n-gram loop (`pipeline::block_draft::SplitBlockDrafter`, γ 0 included), joined by `model_worker::block_rows_for_the_drafter` (contiguous: `fc` refuses a strided join); a gap or refusal stops it for the reply. **Priced as one computer's**: own step, own line from checks only (`dsd_controller::Step::OverTheChecksRoute`), probed again after `FIRST_PROBE_AFTER` declines (`arch-scheduling.md` § "Speculation that does not pay").
@@ -13366,10 +13375,10 @@ after it, the card's free memory would count the sibling's own weights against i
 it NOW (`kv_budget_now`), less what conversations hold (allocated or promised — read after the reply's own admission,
 `model_worker::conversations_hold`) or one conversation of half the context (`SIBLING_LEAVES_CONTEXT_OVER`: 4,096 of
 8,192, where the card table above was measured), whichever is more. A prompt refused beside it gets the room back
-(`SplitModel::give_back_the_sibling`) where the room closes the gap — in `admit_this_prompt`, which every writing
+(`SplitModel::give_back_the_lent_room`) where the room closes the gap — in `admit_this_prompt`, which every writing
 admission of one model goes through (both generate paths, a forward's, a draft's, a flow's), and in
 `admit_prompt_up_front`, whose forwards never admit themselves again; a peer's question counts the lent room and
-writes nothing (`room_the_sibling_lends_in`, added to the budget: it is not in `live`). **A reply growing past its
+writes nothing (`room_a_guesser_lends_in`, added to the budget: it is not in `live`). **A reply growing past its
 reserve takes it back too**: admission reserves a reply's first quantum only, and the rest is claimed mid-reply by
 `SplitModel::claim_room_for_forward` — which gives the lent room back before it refuses, because its refusal CLEARS
 the conversation's cache (the review of the design, 12-03: "a relaxed rule must reserve the reply's whole length at
@@ -13532,7 +13541,7 @@ of its family guesses in a few percent of that.
 before), `OnTheProcessor` beside a card/processor split (`SWARMLLM_SIBLING_ON_HYBRID=0` refuses it). The sibling is
 loaded on the processor (`sibling_device`, `force_cpu`), and everything about its room is asked in `sibling_home` —
 the machine's memory, the split's second budget (#262): `sibling_beside`, `conversations_hold`, the attach's charge
-and the detach's give-back (each sibling records its `home`), `room_the_sibling_lends_in` (a prompt refused for room
+and the detach's give-back (each sibling records its `home`), `room_a_guesser_lends_in` (a prompt refused for room
 names the memory it was short in, `PromptRefusal::home`, so a card refusal never takes a processor sibling's room).
 The room it reports (`sibling_room` → `WorkerMsg::CardBeside`) reads the machine NOW: the loader takes the machine's
 figure before the processor weights load (`loader::machine_room_bytes`), ~33 GB over for the 70B. The pool folds its
