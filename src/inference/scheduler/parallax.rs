@@ -532,7 +532,9 @@ fn second_visit_ms(c: &NodeCandidate, range: (u32, u32), ahead: u32, num_layers:
     let holds_one_trip = c.observed_latency_ms_per_layer.is_some()
         && c.observed_fixed_ms_per_visit.is_none()
         && c.observed_latency_timed_on
-            .is_none_or(|t| t.carries_the_round_trip());
+            .is_none_or(|t| t.carries_the_round_trip())
+        // Priced as a visit and its layers, each run pays its own trip.
+        && c.visit_and_layer_ms(range, ahead).is_none();
     if !holds_one_trip {
         return 0.0;
     }
@@ -669,12 +671,20 @@ fn vertex_cost_as(
         } else {
             None
         };
+    // A segment entered from here each pass crosses our link each pass, once
+    // whatever its width: the trip its figure spreads over the layers it was
+    // timed at is charged as the visit it is, and to a run's first part only.
+    let entered = entered_per_token
+        .then(|| c.visit_and_layer_ms(range, ahead))
+        .flatten();
     let observation = if delegated_whole_model || in_led_chain || own_whole_run {
         c.observed_delegated_ms_per_layer
             .or(off_our_link)
             .or(c.observed_latency_ms_per_layer)
     } else {
-        c.observed_latency_ms_per_layer
+        entered
+            .map(|(_, layer)| layer)
+            .or(c.observed_latency_ms_per_layer)
     };
 
     // ONE round trip a pass: `latency_ms` is already a round trip
@@ -715,15 +725,19 @@ fn vertex_cost_as(
         // than one at 643 — so it cannot be derived from `latency_ms` and is
         // measured instead.
         //
-        // `None` keeps the previous behaviour exactly: the observation is then
-        // the proportional EMA, which already carries the round trip inside it,
-        // and adding a network term beside it would double-count.
+        // With no fit the observation is the proportional EMA, which carries
+        // the round trip inside it: taken out and charged here where the width
+        // it was timed at is known (`visit_and_layer_ms`), else left in it, and
+        // adding a network term beside that would double-count.
         //
         // In a led chain the visit is the predecessor's, not ours: what is
         // left of the fixed cost once OUR round trip to the peer is taken out
         // of it is that peer's own per-visit work, and the hop into it is
         // priced by `led_hop_ms` (#3 (a)).
-        let fixed = c.observed_fixed_ms_per_visit.unwrap_or(0.0);
+        let fixed = c
+            .observed_fixed_ms_per_visit
+            .or(entered.map(|(visit, _)| if ahead == 0 { visit } else { 0.0 }))
+            .unwrap_or(0.0);
         let per_visit = if in_led_chain {
             (fixed - c.latency_ms as f32).max(0.0)
         } else {
@@ -5649,6 +5663,121 @@ mod tests {
         assert_eq!(d.compute_ms, v.compute_ms);
     }
 
+    /// The live node's gpt-oss-20b on 2026-12-26, its own candidate lines: this
+    /// computer's card runs `[0, 16)` and holds layer 18, Australia runs
+    /// `[16, 24)` 142 ms away, timed at 19.8 ms a layer over steps of 8, and a
+    /// processor on this network could take 16 and 17.
+    fn gpt_oss_over_two_cards() -> [NodeCandidate; 3] {
+        let held = |range| {
+            vec![crate::inference::process_pool::HeldRange {
+                range,
+                releasable_layers: 0,
+                serves_slices: true,
+                card_layers: None,
+            }]
+        };
+        let mut here = cand(9, vec![(0, 16), (18, 19)], 0, 0.0, true, false, 56.0);
+        here.max_hostable_layers = Some(24);
+        here.card_layers = Some(13);
+        here.processor_tokens_per_sec = 7.84;
+        here.held_ranges = held((0, 16));
+        let mut far = cand(2, vec![(14, 24)], 142, 0.0, false, true, 45.0);
+        far.max_hostable_layers = Some(24);
+        far.card_layers = Some(22);
+        far.processor_tokens_per_sec = 6.94;
+        far.held_ranges = held((16, 24));
+        far.observed_latency_ms_per_layer = Some(19.818);
+        far.observed_latency_timed_on = Some(crate::daemon::state::TimedOn::DecodeSteps {
+            samples: 10,
+            layers: 8,
+        });
+        let mut lan = cand(3, vec![(16, 24)], 1, 0.0, false, true, 4.36);
+        lan.max_hostable_layers = Some(7);
+        let mut all = [here, far, lan];
+        for c in &mut all {
+            c.layer_work = 0.699;
+            c.experts_share = 0.55;
+        }
+        all
+    }
+
+    /// **Fewer layers on a far computer do not shorten the way there.** Read
+    /// spread over its layers, the trip made five of them cost 99 ms a pass
+    /// against 158 for eight, and the plan sent three layers round by a
+    /// processor and back here to save 59 ms that were never spent. Red with
+    /// `SWARMLLM_VISIT_TRIP=spread`.
+    #[test]
+    fn a_narrower_segment_far_away_still_pays_the_whole_trip() {
+        let local = NodeId([9u8; 32]);
+        let all = gpt_oss_over_two_cards();
+        let far = &all[1];
+        let a_pass =
+            |range| vertex_cost(far, range, &local, 24, None).total() / ASSUMED_FORWARD_PASSES;
+        // At the width it was timed at, what it was timed at.
+        assert!((a_pass((16, 24)) - 19.818 * 8.0).abs() < 0.5);
+        // Five layers: the trip whole and 2.07 ms for each. Its fit, once a
+        // second width was timed, read 155.6 + 1.24 a layer: 161.8.
+        assert!(
+            (a_pass((19, 24)) - (142.0 + 2.07 * 5.0)).abs() < 1.0,
+            "{}",
+            a_pass((19, 24))
+        );
+
+        let segments = route_shortest_path(
+            24,
+            &all,
+            &local,
+            false,
+            true,
+            CapacityBound::Everyone,
+            Some(49),
+        )
+        .expect("a chain");
+        let ran: Vec<_> = segments
+            .iter()
+            .map(|s| (s.node_id.0[0], s.layer_range))
+            .collect();
+        assert_eq!(
+            ran,
+            [(9, (0, 16)), (2, (16, 24))],
+            "straight over the two cards"
+        );
+    }
+
+    /// A run this search cut in two on one far computer is one visit, and a
+    /// computer entered again after another is two.
+    #[test]
+    fn a_trip_is_charged_once_a_visit_however_its_run_is_cut() {
+        let local = NodeId([9u8; 32]);
+        let all = gpt_oss_over_two_cards();
+        let seg = |byte: u8, range: (u32, u32)| PipelineSegment {
+            node_id: NodeId([byte; 32]),
+            shard_id: ShardId {
+                model_id: ModelId("m".into()),
+                index: 0,
+            },
+            layer_range: range,
+            fresh_slice: false,
+        };
+        let price = |s: &[PipelineSegment]| chain_cost_ms(s, &all, &local, 24, None);
+        let trip = 142.0 * ASSUMED_FORWARD_PASSES;
+        let whole = price(&[seg(9, (0, 16)), seg(2, (16, 24))]);
+        let cut = price(&[seg(9, (0, 16)), seg(2, (16, 20)), seg(2, (20, 24))]);
+        assert!((whole - cut).abs() < 0.01 * trip, "{whole} against {cut}");
+        let again = [
+            seg(9, (0, 14)),
+            seg(2, (14, 16)),
+            seg(3, (16, 18)),
+            seg(2, (18, 24)),
+        ];
+        let visits = chain_cost_terms(&again, &all, &local, 24, None).network_ms;
+        let on_this_network = 1.0 * ASSUMED_FORWARD_PASSES;
+        assert!(
+            (visits - 2.0 * trip - on_this_network).abs() < 0.01 * trip,
+            "two trips, no third: {visits}"
+        );
+    }
+
     /// A peer timed only as a split's segment is handed the WHOLE model at
     /// what it costs without our link a step: the split's steps crossed the
     /// round trip each time, a hand-off crosses it once a reply. The live
@@ -5679,10 +5808,11 @@ mod tests {
         );
         assert_eq!(whole.network_ms, 132.0, "and the hand-off's one trip");
 
-        // A segment is still entered every step: the figure as it was timed.
+        // A segment is still entered every step: what the figure says at the
+        // width it was timed at, the trip apart from the layers.
         let segment = vertex_cost(&c, (14, 40), &local, 40, None);
-        assert!((segment.compute_ms - 5.86 * 26.0 * ASSUMED_FORWARD_PASSES).abs() < 1.0);
-        assert_eq!(segment.network_ms, 0.0);
+        assert!((segment.total() - 5.86 * 26.0 * ASSUMED_FORWARD_PASSES).abs() < 1.0);
+        assert!((segment.network_ms - 132.0 * ASSUMED_FORWARD_PASSES).abs() < 1.0);
 
         // Never under the per-device prior of what the whole run would load:
         // a link figure as large as the step leaves nothing to price it by.

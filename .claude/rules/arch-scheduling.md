@@ -147,7 +147,7 @@ Under `SharedState::local_embedding_privacy`, **`PipelineExecutor::prompt_embedd
 
 ## What a peer costs per VISIT is not what it costs per layer
 
-`PeerSpeed::decode_terms` fits `fixed + slope × layers`; `NodeCandidate::observed_fixed_ms_per_visit` feeds `vertex_cost` with `observed_latency_ms_per_layer`. The fixed cost is not the round trip.
+`PeerSpeed::decode_terms` fits `fixed + slope × layers`; without a fit **`NodeCandidate::visit_and_layer_ms`** charges our round trip once a visit (#770). The fixed cost is more than the trip.
 
 → `docs/invariants/scheduling.md` § "What a peer costs per VISIT is not what it costs per layer"
 

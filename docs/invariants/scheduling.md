@@ -2480,6 +2480,24 @@ one shard of one model never does — and `None` prices it exactly as before.
 TOGETHER: the slope beside a zero fixed cost prices a peer lower than either
 model alone.
 
+**Until a fit has two widths, the one certain part of the visit is taken out: our round trip (2026-12-26, #770).** The proportional
+EMA holds the trip spread over the layers it was timed at, so every OTHER width was priced wrong, a narrower one too cheap. gpt-oss-20b
+from this laptop: Australia, 142 ms away, timed at 19.8 ms a layer over steps of 8, was priced 99 ms a pass for five layers against 158
+for eight, and the plan bought those 59 ms with a processor for layers 16-17 and a second visit here for 18. It served the five layers
+in 21 ms and the eight in 22: the way there is crossed whole. Once it had been timed at both widths its fit read 155.6 ms a visit and
+1.24 a layer, but only after the detour had been run. Straight over the two cards a round took 222 ms with 14 + 10 layers, and 226 on the
+detour with half the guesses in a check.
+
+`NodeCandidate::visit_and_layer_ms` splits the figure in (ms a visit, ms a layer) with what `decode_figure_off_our_link` takes out;
+at the width it was timed at the two add up to the figure. `vertex_cost_as` charges the visit as network, to the first part of a run on
+that computer only; `second_visit_ms` then adds the trip for a later part of one run no more (each run already pays its own); greedy's
+`estimated_cost_per_layer` takes the layers' figure alone, since it adds the trip itself (a measured far peer paid it twice). What
+the peer spends on a visit beyond the trip stays in the layers until a fit finds it (#659: the fixed cost is not the round trip). Not
+for a figure that never held the trip: a prompt pass's, a hop's own report, a fit's slope. Tests
+`a_narrower_segment_far_away_still_pays_the_whole_trip` (the live candidates; red under the switch) and
+`a_trip_is_charged_once_a_visit_however_its_run_is_cut`. A/B `SWARMLLM_VISIT_TRIP=spread`.
+Prior art: Petals prices a server's blocks and the ping into its span apart, the ping once an entry (`sequence_manager.py`).
+
 → `docs/invariants/scheduling.md`
 
 ## A whole hand-off is priced off our link, not by a split's round trips (2026-11-19)

@@ -867,6 +867,44 @@ impl NodeCandidate {
         Some(off_the_link.max(floor).min(figure))
     }
 
+    /// This peer's decode figure for a segment entered from here every pass, as
+    /// (ms a VISIT, ms a LAYER), where the figure holds both in one: decode
+    /// steps timed at a single width, our round trip spread over it
+    /// ([`Self::decode_figure_off_our_link`] says what the layers cost without
+    /// it, the visit is what that took out). At the width it was timed at the
+    /// two add up to the figure as it stands. `None` where nothing is spread: a
+    /// fit already holds the visit apart, or the figure never carried the trip.
+    ///
+    /// Read as it stood, a narrower segment there paid for less of a trip that
+    /// is crossed whole: gpt-oss-20b on 2026-12-26, Australia 142 ms away timed
+    /// at 19.8 ms a layer over steps of 8, was given 5 layers for "99 ms a pass"
+    /// instead of 8 for 158, and a processor and a second visit here took the 3
+    /// between — for a computer that answers 5 layers in 21 ms and 8 in 22. Two
+    /// widths later its own fit read 156 ms a visit and 1.2 a layer.
+    ///
+    /// ⚠ The trip is PART of what a visit costs, never the whole of it: what
+    /// else the peer spends on one stays in the layers until a fit finds it
+    /// (`observed_fixed_ms_per_visit`, gotcha #659).
+    ///
+    /// Prior art: Petals prices a server's blocks and the ping into its span as
+    /// separate terms, the ping once an entry whatever the width
+    /// (`sequence_manager.py`). A/B `SWARMLLM_VISIT_TRIP=spread`.
+    pub(super) fn visit_and_layer_ms(&self, range: (u32, u32), ahead: u32) -> Option<(f32, f32)> {
+        static SPREAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SPREAD.get_or_init(|| std::env::var("SWARMLLM_VISIT_TRIP").as_deref() == Ok("spread")) {
+            return None;
+        }
+        let figure = self.observed_latency_ms_per_layer?;
+        let layer =
+            self.decode_figure_off_our_link(figure, self.prior_ms_per_layer_over(range, ahead))?;
+        let Some(crate::daemon::state::TimedOn::DecodeSteps { layers, .. }) =
+            self.observed_latency_timed_on
+        else {
+            return None;
+        };
+        Some(((figure - layer) * layers as f32, layer))
+    }
+
     /// The same prior for a layer this candidate runs on its PROCESSOR beside a
     /// card ([`Self::card_layers`]), from `processor_tokens_per_sec`; its own
     /// timing is a floor here too.
@@ -8377,8 +8415,12 @@ impl PipelineScheduler {
     ) -> f32 {
         let covered = range.1.saturating_sub(current_layer).max(1) as f32;
 
+        // Without our round trip where the figure holds one: this price adds it
+        // over the coverage below, and a measured far peer paid it twice.
         let measured = candidate
-            .observed_latency_ms_per_layer
+            .visit_and_layer_ms((current_layer, range.1), 0)
+            .map(|(_, layer)| layer)
+            .or(candidate.observed_latency_ms_per_layer)
             .filter(|v| v.is_finite() && *v > 0.0);
         // No measurement. Fall back to the advertised capability, priced as one
         // of THIS model's layers (#250) on the device each runs on, then to a

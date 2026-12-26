@@ -3032,10 +3032,9 @@ not planned with (#768).
 - **The 12B is placement, not computing**: this computer's card has room for 35-38 of its 48 layers, and its disk was over its limit after a
   release check (#666 then plans nothing new here for a day); Australia, at its disk limit, holds the last 4. Four computers, two on processors.
 - **gpt-oss went by a detour**: here `[0,16)`, a processor `[16,18)`, here `[18,19)`, Australia `[19,24)`. Straight over the two cards (`[0,14)` here,
-  `[14,24)` there, `n1226day/ossdraft/`) a round took 222 ms against 226, with twice the guesses in each check. Two causes, neither built:
+  `[14,24)` there, `n1226day/ossdraft/`) a round took 222 ms against 226, with twice the guesses in each check. Two causes:
   (a) Australia was priced 19.8 ms a layer from steps of 8 layers that hold our 140 ms trip, so 3 layers fewer there looked 60 ms cheaper and
-  are not (it served 5 layers in 21 ms and 8 in 22); the trip belongs to the visit (`observed_fixed_ms_per_visit`), known only once two widths
-  were timed. (b) Its answer jumps from 29 ms for 8 rows to 80-90 for 9, 5 layers: the widest check an experts' layer reads by its one-row
+  are not (it served 5 layers in 21 ms and 8 in 22): fixed, #770. (b) Its answer jumps from 29 ms for 8 rows to 80-90 for 9, 5 layers: the widest check an experts' layer reads by its one-row
   kernel or in a captured graph (`MOE_CARD_ONE_ROW_MAX_TOKENS`); read from the code, not yet measured apart.
 
 **What holds the 26B down now:** Australia reads one row in ~40 ms and ~49 rows in ~254 (its experts run on the processor), so a word at a time costs 202 ms and a
@@ -6259,7 +6258,9 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-26** (#761, #763, #766, #767, #768, #769)
+**Closed 2026-12-26** (#761, #763, #766, #767, #768, #769, #770)
+- #770 — Fewer layers on a far computer were priced as a shorter way there, so a reply over two cards was sent round by a processor and back — FIXED 2026-12-26:
+  the round trip is charged once a visit. Evidence: `docs/invariants/scheduling.md` § "What a peer costs per VISIT is not what it costs per layer".
 - #769 — A computer sent more layers than it had room for was left out of the next plan altogether, and a 35B's reply was lost with room for ten layers unused — FIXED
   2026-12-26: it is held to what its refusal says would fit. Evidence: `docs/invariants/scheduling.md` § "A re-plan is warranted by a changed fact, never…".
 - #768 — A request ended on "10 of the 11 layers fit" with four plans left, because the attempt around that answer had taken a minute (a 35B's reply lost) — FIXED
