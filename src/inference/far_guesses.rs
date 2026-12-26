@@ -4,8 +4,8 @@
 //! has all of it at a split's far end, the moment the last check is walked. So it guesses there, and the guesses cross with the tokens
 //! that check kept: ten bytes each, where a guesser beside the first segment is fed a hidden state a position over the same link.
 //!
-//! Prior art: SGLang and vLLM draft on the last pipeline rank, where the logits are; `pipeline::block_draft` drafts at the head because a
-//! block drafter needs the token table a tail holds only where the model's output head is that table, which every Gemma 4's is.
+//! Prior art: SGLang and vLLM draft on the last pipeline rank, where the logits are. A block drafter guesses there too, short of the near
+//! layers' rows and with a token table of its own (`split::end_drafter`, #772); `pipeline::block_draft` drafts at the head, with every row.
 //!
 //! On the wire they ride in [`BlockRows`]: asked by a number among the layers wanted that is no layer
 //! ([`BlockRowsWanted::guesses`]), answered as the LAST thing in the rows' bytes, the same mark last among their layers. A peer that
@@ -13,6 +13,7 @@
 
 use crate::inference::draft_tree::GrownTree;
 use crate::types::{BlockRows, BlockRowsWanted};
+use swarmllm_types::BlockDrafterState;
 
 /// Bytes a guess takes: its word (`u32`), what it follows (`u16`: 0 the round's next word, k guess k - 1), its path's log-probability
 /// (`f32`), all LE.
@@ -28,6 +29,70 @@ pub(crate) struct FarGuesses {
     pub grown: GrownTree,
     /// What making them took.
     pub ms: f64,
+    pub who: Who,
+}
+
+/// Which guesser made an answer's guesses, and what became of the block drafter there: how the asking computer's log says why a far end guesses
+/// as it does. Two bytes ahead of the guesses where the answer carries no rows; a reader from before them skips what lies there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Who {
+    pub by: MadeBy,
+    pub drafter: BlockDrafterState,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MadeBy {
+    /// An older computer, or a word this build does not know.
+    #[default]
+    Unsaid,
+    GemmaHelper,
+    BlockDrafter,
+    ReplyLearner,
+    WordTable,
+}
+
+/// [`Who`]'s words by their number on the wire: append only.
+const MAKERS: [MadeBy; 5] = [
+    MadeBy::Unsaid,
+    MadeBy::GemmaHelper,
+    MadeBy::BlockDrafter,
+    MadeBy::ReplyLearner,
+    MadeBy::WordTable,
+];
+const DRAFTER_STATES: [BlockDrafterState; 9] = [
+    BlockDrafterState::Unknown,
+    BlockDrafterState::Attached,
+    BlockDrafterState::AttachedInSystemMemory,
+    BlockDrafterState::NotHeld,
+    BlockDrafterState::Off,
+    BlockDrafterState::NotThisSegment,
+    BlockDrafterState::HeadWritesFaster,
+    BlockDrafterState::NoRoom,
+    BlockDrafterState::FailedToLoad,
+];
+
+impl Who {
+    fn sent(self) -> [u8; 2] {
+        let at = |i: Option<usize>| i.unwrap_or(0) as u8;
+        [
+            at(MAKERS.iter().position(|m| *m == self.by)),
+            at(DRAFTER_STATES.iter().position(|s| *s == self.drafter)),
+        ]
+    }
+
+    /// What `ahead`, the bytes before the guesses of an answer with no rows, says.
+    fn read(ahead: &[u8]) -> Self {
+        match *ahead {
+            [by, drafter] => Self {
+                by: MAKERS.get(usize::from(by)).copied().unwrap_or_default(),
+                drafter: DRAFTER_STATES
+                    .get(usize::from(drafter))
+                    .copied()
+                    .unwrap_or_default(),
+            },
+            _ => Self::default(),
+        }
+    }
 }
 
 /// `rows` with `guesses` after them; the guesses alone where no rows were asked.
@@ -35,7 +100,7 @@ pub(crate) fn sent_with(rows: Option<BlockRows>, guesses: &FarGuesses) -> BlockR
     let mut rows = rows.unwrap_or(BlockRows {
         layers: Vec::new(),
         from: guesses.after,
-        data: Vec::new(),
+        data: guesses.who.sent().to_vec(),
     });
     let grown = &guesses.grown;
     rows.data
@@ -101,7 +166,8 @@ pub(crate) fn read_from(
         grown.parents.push(parent);
         grown.path_logp.push(logp.min(above));
     }
-    let rows = (!layers.is_empty()).then(|| BlockRows {
+    let rows_came = !layers.is_empty();
+    let rows = rows_came.then(|| BlockRows {
         layers: layers.to_vec(),
         from: rows.from,
         data: before[..at].to_vec(),
@@ -112,6 +178,11 @@ pub(crate) fn read_from(
             after,
             grown,
             ms: f64::from(us) / 1000.0,
+            who: if rows_came {
+                Who::default()
+            } else {
+                Who::read(&before[..at])
+            },
         },
     ))
 }
@@ -207,6 +278,7 @@ pub(crate) fn guessed_after(
         after: rows.at() as u32,
         grown: grown?,
         ms: started.elapsed().as_secs_f64() * 1000.0,
+        who: Default::default(),
     }))
 }
 
@@ -229,7 +301,31 @@ mod tests {
                 path_logp: vec![-0.1, -0.5, -2.0],
             },
             ms: 12.5,
+            who: Default::default(),
         }
+    }
+
+    /// Who guessed comes back with guesses alone, an older computer's answer says nothing, and an older reader finds the same guesses.
+    #[test]
+    fn an_answer_says_which_guesser_made_it() {
+        for (by, drafter) in MAKERS
+            .into_iter()
+            .flat_map(|m| DRAFTER_STATES.map(|s| (m, s)))
+        {
+            let said = FarGuesses {
+                who: Who { by, drafter },
+                ..guesses()
+            };
+            assert_eq!(read_from(&sent_with(None, &said), 3).unwrap().1, said);
+        }
+        // v0.3.362 sent nothing ahead of the guesses.
+        let mut older = sent_with(None, &guesses());
+        older.data.drain(..2);
+        assert_eq!(read_from(&older, 3).unwrap(), (None, guesses()));
+        // And read the guesses from the end, whatever came first.
+        let mut newer = sent_with(None, &guesses());
+        newer.data.splice(..2, [200, 201]);
+        assert_eq!(read_from(&newer, 3).unwrap(), (None, guesses()));
     }
 
     /// Alone or behind a block drafter's rows, packed or not, both come back as they went.
@@ -268,18 +364,18 @@ mod tests {
         };
         assert!(with(&|s| s.data.truncate(8)).is_err());
         assert!(with(&|s| {
-            s.data.drain(..GUESS_BYTES);
+            s.data.drain(..GUESS_BYTES + 2);
         })
         .is_err());
         assert!(with(&|s| s.layers = vec![3]).is_err());
         assert!(
-            with(&|s| s.data[4] = 1).is_err(),
+            with(&|s| s.data[2 + 4] = 1).is_err(),
             "a guess that follows itself"
         );
-        assert!(with(&|s| s.data[6..10].copy_from_slice(&f32::NAN.to_le_bytes())).is_err());
-        assert!(with(&|s| s.data[6..10].copy_from_slice(&0.5f32.to_le_bytes())).is_err());
+        assert!(with(&|s| s.data[2 + 6..2 + 10].copy_from_slice(&f32::NAN.to_le_bytes())).is_err());
+        assert!(with(&|s| s.data[2 + 6..2 + 10].copy_from_slice(&0.5f32.to_le_bytes())).is_err());
         assert!(
-            with(&|s| s.data[16..20].copy_from_slice(&(-0.01f32).to_le_bytes())).is_err(),
+            with(&|s| s.data[2 + 16..2 + 20].copy_from_slice(&(-0.01f32).to_le_bytes())).is_err(),
             "rated above the guess it follows"
         );
     }

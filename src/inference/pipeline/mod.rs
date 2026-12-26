@@ -37,6 +37,7 @@ pub(crate) mod remote_generate;
 mod requester_guesses;
 mod speculative;
 mod split_prompt_cache;
+mod whose_round;
 pub(crate) use split_prompt_cache::{
     believes_any_of, bind_keys_to_sender, forget_what_a_node_held, held_openings, keep_reply_here,
     note_reply_kept, take_reply_keep, ChainMatch, HeldOpening, ReplyKeep,

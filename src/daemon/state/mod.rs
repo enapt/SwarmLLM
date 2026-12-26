@@ -1922,6 +1922,7 @@ impl SharedState {
                 stated_room: Default::default(),
                 shard_download_claims: Arc::new(dashmap::DashSet::new()),
                 parts_promised: Arc::new(dashmap::DashMap::new()),
+                guesser_room: Default::default(),
                 room_lost: Default::default(),
                 part_moves: Default::default(),
                 planned_runs: Default::default(),

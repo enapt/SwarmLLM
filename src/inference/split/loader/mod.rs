@@ -4146,6 +4146,8 @@ impl SplitModel {
             },
             mtp,
             block_drafter: None,
+            end_words: None,
+            table_on_disk: None,
             shared_kv_head: None,
             block_drafter_state: swarmllm_types::BlockDrafterState::Unknown,
             sibling_drafter: None,

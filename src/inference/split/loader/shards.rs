@@ -332,6 +332,16 @@ impl SplitModel {
         // A weight-tied model's head IS its token table (every Gemma 4), which
         // a first segment holds already: the drafter reads its guesses through
         // that table (#428 stage 4).
+        let table_in_a_part_here = ct
+            .tensor_infos
+            .get(super::super::TOKEN_TABLE_TENSOR)
+            .and_then(|info| {
+                reader.whole_on_disk(
+                    ct.tensor_data_offset + info.offset,
+                    super::super::tensor_byte_size(info),
+                )
+            })
+            .map(|(path, at)| (path, Some(at)));
         let drafter_reads_the_table = is_first
             && !is_last
             && drafter_beside(model_dir)
@@ -384,6 +394,9 @@ impl SplitModel {
         );
         let mut model = model?;
         note_shard_load(read_bytes, started.elapsed());
+        if model.ends_a_split() {
+            model.table_on_disk = table_in_a_part_here;
+        }
         // The head a range ending the model already holds here, where this
         // process loaded one first (#458): shared, it adds nothing to charge.
         let lent = drafter_head

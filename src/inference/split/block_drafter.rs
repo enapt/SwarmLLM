@@ -580,6 +580,8 @@ pub(crate) struct BlockDrafter {
     /// codebooks included, though they sit in system memory whatever the
     /// device (an over-count of the card by their size, never an under-count).
     pub(crate) bytes: u64,
+    /// Of [`Self::bytes`], one reply's cache at its longest.
+    pub(crate) cache_bytes: u64,
 }
 
 /// One request's drafter cache: each layer's keys and values of the context
@@ -732,7 +734,12 @@ pub(crate) fn plan_in(dir: &Path) -> Option<BlockPlan> {
     if !block_drafter_on() {
         return None;
     }
-    let file = std::fs::File::open(dir.join(BLOCK_DRAFTER_FILE)).ok()?;
+    plan_of(&dir.join(BLOCK_DRAFTER_FILE))
+}
+
+/// [`BlockPlan`] of the drafter at `path`, off its header.
+pub(super) fn plan_of(path: &Path) -> Option<BlockPlan> {
+    let file = std::fs::File::open(path).ok()?;
     let ct = gguf_file::Content::read(&mut std::io::BufReader::new(file)).ok()?;
     let target_layers = target_layers_in(&ct).filter(|l| !l.is_empty())?;
     let block_size = ct
@@ -772,10 +779,12 @@ impl BlockDrafter {
         // The block is embedded by the model's token table and read by its
         // head: a whole model, or a first segment beside the head's part
         // (`SplitModel::drafter_head`), whose other layers' rows its peers
-        // send (#428 stage 3).
-        if target.layer_start != 0
-            || target.tok_embeddings.is_none()
-            || (target.output.is_none() && target.drafter_head.is_none())
+        // send (#428 stage 3), or a split's last segment with the table on
+        // disk beside it (`super::end_drafter`, #772).
+        let head_here = target.output.is_some() || target.drafter_head.is_some();
+        if (target.layer_start != 0 && !target.ends_a_split())
+            || target.words_a_drafter_looks_up().is_none()
+            || !head_here
         {
             return Err(fail(
                 "the model's token table and output head are not both here".into(),
@@ -904,7 +913,7 @@ impl BlockDrafter {
             )));
         }
         if target
-            .embedding_rows()
+            .words_a_drafter_looks_up()
             .is_none_or(|rows| mask_token as usize >= rows)
         {
             return Err(fail(format!(
@@ -941,7 +950,7 @@ impl BlockDrafter {
                         .map_err(fail)?;
                 let successor = Codebook::read(&ct, &mut file, "selector_successor.weight", rank)
                     .map_err(fail)?;
-                let words = target.embedding_rows().unwrap_or(0);
+                let words = target.words_a_drafter_looks_up().unwrap_or(0);
                 if predecessor.words < words || successor.words < words {
                     return Err(fail(format!(
                         "selector codebooks of {} and {} words, the model's head has {words}",
@@ -1105,6 +1114,7 @@ impl BlockDrafter {
             selector,
             device,
             bytes,
+            cache_bytes: shape.cache_at_longest(),
         })
     }
 
@@ -1150,6 +1160,7 @@ impl BlockDrafter {
             selector: None,
             device: Device::Cpu,
             bytes: 0,
+            cache_bytes: 0,
         }
     }
 
@@ -1645,7 +1656,7 @@ impl BlockDrafter {
             .chain(std::iter::repeat_n(i64::from(self.mask_token), guesses))
             .collect();
         let embedded = target
-            .embed_ids(&ids)?
+            .embedded_for_a_drafter(&ids)?
             .to_device(&self.device)
             .and_then(|t| t.to_dtype(DType::F32))
             .map_err(err("block embedding"))?;

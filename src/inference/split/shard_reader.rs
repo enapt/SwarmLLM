@@ -226,6 +226,12 @@ impl ShardReader {
         (self.read_time, self.read_bytes)
     }
 
+    /// The file, and the byte in it, where the `size` bytes at virtual position `pos` lie whole.
+    pub(crate) fn whole_on_disk(&self, pos: u64, size: u64) -> Option<(PathBuf, u64)> {
+        let (file, at, held) = self.find_shard(pos)?;
+        (held >= size).then(|| (self.shards[file].path.clone(), at))
+    }
+
     /// Find which shard (if any) contains the given virtual file position,
     /// returning (shard_vec_index, offset_within_shard_file, remaining_bytes_in_tensor).
     pub(crate) fn find_shard(&self, pos: u64) -> Option<(usize, u64, u64)> {

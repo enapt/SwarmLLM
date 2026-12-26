@@ -571,7 +571,30 @@ fn counts_bytes_to_come() -> bool {
 /// total; libtorrent's `storage_mode_allocate` reserves a file's whole size at
 /// its start. Preallocating does not fit here — a HuggingFace resume reads a
 /// `.tmp`'s length as how far it got — so the reading charges the remainder.
+///
+/// A guesser waiting for room here is to come as well (`ModelMgmt::guesser_room`, #772).
 pub fn bytes_still_to_come(state: &crate::daemon::SharedState) -> u64 {
+    parts_still_to_come(state).saturating_add(guessers_waiting_bytes(state))
+}
+
+fn guessers_waiting_bytes(state: &crate::daemon::SharedState) -> u64 {
+    state.models.guesser_room.iter().map(|e| *e.value()).sum()
+}
+
+/// What the disk lacks for the guessers waiting for room here to land beside the reserve it always keeps free: what prune gives copies back for,
+/// though this computer is within its limit. 0 where none waits.
+fn room_guessers_lack(state: &crate::daemon::SharedState) -> u64 {
+    let waiting = guessers_waiting_bytes(state);
+    models_disk(&state.config.node.data_dir)
+        .filter(|_| waiting > 0)
+        .map_or(0, |disk| {
+            waiting
+                .saturating_add(disk.reserve_bytes())
+                .saturating_sub(disk.free_bytes)
+        })
+}
+
+fn parts_still_to_come(state: &crate::daemon::SharedState) -> u64 {
     let mut parts: std::collections::HashMap<crate::types::ShardId, Option<u64>> = state
         .models
         .parts_promised

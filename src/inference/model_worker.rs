@@ -2501,6 +2501,7 @@ fn ensure_model_loaded(
         // A split's last segment: it reads only the model's last two layers,
         // and guesses there for whoever leads the split (`far_guesses`).
         model.attach_shared_kv_head(&model_dir);
+        model.attach_end_drafter(&model_dir);
     }
     give_back_what_the_load_freed(model.device());
     // Weighed again beside the new range, for the one here that guesses.
@@ -3916,13 +3917,18 @@ async fn handle_forward(
         .filter(|&(count, _)| crate::inference::far_guesses::made_for(&model.arch, count))
         .filter(|_| {
             model.has_shared_kv_head()
+                || model.drafts_at_the_end()
                 || model.a_reply_teaches_from().is_some()
                 || model.guesses_from_a_replys_table()
         });
-    // Where neither of the guessers that read hidden states sits, the reply's
+    // Where none of the guessers that read hidden states sits, the reply's
     // own table does (#763): it reads the scores this forward ends with.
     let table_here = guesses_here
-        .filter(|_| !model.has_shared_kv_head() && model.a_reply_teaches_from().is_none())
+        .filter(|_| {
+            !model.has_shared_kv_head()
+                && !model.drafts_at_the_end()
+                && model.a_reply_teaches_from().is_none()
+        })
         // It follows a reply forward by forward: a tree sent in parts is not one.
         .filter(|_| fwd.draft_tree_from.is_none());
     let guesses_here = guesses_here.filter(|_| table_here.is_none());
@@ -3934,6 +3940,10 @@ async fn handle_forward(
             .as_ref()
             .map_or_else(Default::default, |h| h.set.clone());
         layers.extend(guesses_here.and(model.final_layer()));
+        // What the block drafter at the split's end reads of this run (#772).
+        if guesses_here.is_some() {
+            layers.extend(model.end_drafter_layers());
+        }
         layers
     };
     // A check keeps as many rows as the ask allows, or none; its guesses are
@@ -3947,6 +3957,8 @@ async fn handle_forward(
                 0
             } else if want_spec_output {
                 crate::inference::draft_tree::MAX_TREE_ROWS
+            } else if fwd.sequence_num == 0 && model.drafts_at_the_end() {
+                crate::inference::pipeline::block_draft::PROMPT_WINDOW as usize
             } else if fwd.sequence_num == 0 && !model.has_shared_kv_head() && rows_here.is_none() {
                 // A prompt teaches the reply's own guesser (#751). Beside a
                 // block drafter's rows, only as many as those: a result
@@ -4708,6 +4720,13 @@ async fn handle_forward(
             .zip(model.final_layer())
             .and_then(|(c, layer)| c.get(&layer)),
     ) {
+        let by_the_drafter = far_runs.end_drafts.has_a_place(
+            model,
+            kv_store,
+            request_id,
+            fwd.sequence_num == 0,
+            far_runs.learners.follows(&request_id),
+        );
         let guessed = kept.map_err(SwarmError::Internal).and_then(|kept| {
             tokio::task::block_in_place(|| {
                 let answered = crate::inference::far_guesses::Answered {
@@ -4731,6 +4750,19 @@ async fn handle_forward(
                         reply,
                         noise.as_ref(),
                     )
+                } else if by_the_drafter {
+                    far_runs.end_drafts.guessed_after(
+                        model,
+                        kv_store,
+                        request_id,
+                        &answered,
+                        caught.as_ref().ok_or_else(|| {
+                            SwarmError::Internal("no rows were kept for the drafter".into())
+                        })?,
+                        usize::from(asked.0),
+                    )
+                } else if model.a_reply_teaches_from().is_none() {
+                    Ok(None)
                 } else {
                     far_runs.learners.guessed_after(
                         model,
@@ -4755,7 +4787,8 @@ async fn handle_forward(
             })
         });
         match guessed {
-            Ok(Some(guesses)) => {
+            Ok(Some(mut guesses)) => {
+                guesses.who = who_guesses_here(model, by_the_drafter);
                 result.block_rows = Some(crate::inference::far_guesses::sent_with(
                     result.block_rows.take(),
                     &guesses,
@@ -4805,7 +4838,8 @@ async fn handle_forward(
             )
         });
         match guessed {
-            Ok(Some(guesses)) => {
+            Ok(Some(mut guesses)) => {
+                guesses.who = who_guesses_here(model, false);
                 result.block_rows = Some(crate::inference::far_guesses::sent_with(
                     result.block_rows.take(),
                     &guesses,
@@ -8196,13 +8230,22 @@ impl BlockGuesses {
         let drafter = model
             .block_drafter()
             .ok_or_else(|| SwarmError::Internal("block drafter: none attached".into()))?;
-        let layers: Vec<&candle_core::Tensor> = drafter
+        let layers: Vec<candle_core::Tensor> = drafter
             .target_layers()
             .iter()
-            .map(|l| {
-                kept.get(l).ok_or_else(|| {
-                    SwarmError::Internal(format!("block drafter: the forward kept no layer {l}"))
-                })
+            .map(|l| match kept.get(l) {
+                Some(rows) => Ok(rows.clone()),
+                // Where a split ends, the layers before its run add nothing
+                // (`split::end_drafter`).
+                None if model.ends_a_split() && *l < model.layer_start => kept
+                    .values()
+                    .next()
+                    .ok_or_else(|| SwarmError::Internal("block drafter: no rows".into()))?
+                    .zeros_like()
+                    .map_err(SwarmError::internal),
+                None => Err(SwarmError::Internal(format!(
+                    "block drafter: the forward kept no layer {l}"
+                ))),
             })
             .collect::<Result<_, _>>()?;
         let chunk = crate::inference::split::BLOCK_CATCH_UP_CHUNK;
@@ -8657,6 +8700,396 @@ impl SplitBlockDrafts {
             }
         }
         any
+    }
+}
+
+/// Which guesser this last segment's guesses are of, as its answers tell the asking computer (`far_guesses::Who`). `by_the_drafter`: this
+/// reply has a place with the drafter at this end ([`EndDrafts::has_a_place`]).
+fn who_guesses_here(
+    model: &SplitModel,
+    by_the_drafter: bool,
+) -> crate::inference::far_guesses::Who {
+    use crate::inference::far_guesses::MadeBy;
+    crate::inference::far_guesses::Who {
+        by: if model.has_shared_kv_head() {
+            MadeBy::GemmaHelper
+        } else if by_the_drafter {
+            MadeBy::BlockDrafter
+        } else if model.a_reply_teaches_from().is_some() {
+            MadeBy::ReplyLearner
+        } else {
+            MadeBy::WordTable
+        },
+        drafter: model.block_drafter_state(),
+    }
+}
+
+/// The most guesses a block drafter at a split's end sends with an answer (#772): a tree of 16 kept 4.10 words a check of code and 3.21 of chat
+/// where the block's chain alone kept 3.33 and 2.46 (gpt-oss-20b, 2026-12-26).
+const END_TREE_MOST: usize = 16;
+
+/// The block drafters of replies whose split ends here (FUTURE_WORK #772, `SplitModel::attach_end_drafter`), one a reply: each answer's rows go
+/// in as it is made, and a tree of guesses after its last word goes out with it. Gone with the request.
+///
+/// Whose replies end here is other computers' choice, so how many are drafted for is bounded: [`MOST_END_DRAFTS`], and past the one the load made
+/// room for only where the memory is there now ([`room_for_a_guesser`]). A reply that finds neither teaches its own guesser instead (#751), as
+/// every one did before; it never takes the place of a reply that is running ([`END_DRAFT_OVER_AFTER`]).
+#[derive(Default)]
+struct EndDrafts(HashMap<Uuid, EndDraft>);
+
+/// Replies with a block drafter's cache of their own at a time, as many as `ReplyLearners` keep.
+const MOST_END_DRAFTS: usize = 4;
+
+/// A reply whose split sent nothing for this long gives its place to another: a step over the slowest links takes a second or two.
+const END_DRAFT_OVER_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// May one more reply have a drafter's cache, beside those last `used` this long ago? The first always: the load set room aside for one.
+/// `Some(which)`: yes, once that one is dropped (`None` in it: none has to go).
+fn a_place_among_end_drafts(
+    used: impl Iterator<Item = (Uuid, std::time::Duration)>,
+    room_for_another: impl FnOnce() -> bool,
+) -> Option<Option<Uuid>> {
+    let used: Vec<_> = used.collect();
+    let over = used
+        .iter()
+        .filter(|(_, ago)| *ago >= END_DRAFT_OVER_AFTER)
+        .max_by_key(|(_, ago)| *ago)
+        .map(|(id, _)| *id);
+    match over {
+        Some(over) => Some(Some(over)),
+        None if used.is_empty() => Some(None),
+        None => (used.len() < MOST_END_DRAFTS && room_for_another()).then_some(None),
+    }
+}
+
+struct EndDraft {
+    guesses: BlockGuesses,
+    /// Positions its cache holds or waits to take in.
+    held: usize,
+    used: std::time::Instant,
+}
+
+impl EndDraft {
+    fn new(model: &SplitModel, kv_store: &KvCacheStore, request_id: &Uuid) -> Option<Self> {
+        BlockGuesses::for_model(model, kv_store, &request_id.to_string()).map(|guesses| Self {
+            guesses,
+            held: 0,
+            used: std::time::Instant::now(),
+        })
+    }
+}
+
+/// Of a forward answered here, the reply's own rows not taken in yet: the position of the first, and where each sits among the rows kept
+/// (`caught` of the forward's `rows`, its last ones). `next`: the position a drafter's rows end at, `None` for one that holds none.
+///
+/// `None` where nothing is left to take. Where the rows do not go on from `next` (a round it did not see, a reply cut back) they are the whole
+/// of what a new drafter starts from, and the answer says so: `(from, rows, goes_on)`.
+fn rows_for_an_end_drafter(
+    index_pos: usize,
+    rows: usize,
+    kept: Option<&[usize]>,
+    caught: usize,
+    next: Option<usize>,
+) -> Option<(usize, Vec<u32>, bool)> {
+    let gone = rows.checked_sub(caught)?;
+    let mut at: Vec<(usize, u32)> = match kept {
+        Some(kept) => kept.iter().copied().enumerate().collect::<Vec<_>>(),
+        None => (0..rows).map(|row| (row, row)).collect(),
+    }
+    .into_iter()
+    .filter(|&(_, row)| row >= gone && row < rows)
+    .map(|(place, row)| (index_pos + place, (row - gone) as u32))
+    .collect();
+    let end = at.last()?.0 + 1;
+    // One unbroken run up to the answer's end.
+    let broken = at.windows(2).rposition(|w| w[0].0 + 1 != w[1].0);
+    if let Some(i) = broken {
+        at.drain(..=i);
+    }
+    let goes_on = next.is_some_and(|next| next <= end && at[0].0 <= next);
+    if let Some(next) = next.filter(|_| goes_on) {
+        at.retain(|&(place, _)| place >= next);
+    }
+    let from = at.first()?.0;
+    Some((from, at.into_iter().map(|(_, row)| row).collect(), goes_on))
+}
+
+#[cfg(test)]
+mod end_draft_tests {
+    use super::rows_for_an_end_drafter as rows;
+    use super::{a_place_among_end_drafts, END_DRAFT_OVER_AFTER, MOST_END_DRAFTS};
+
+    /// Other computers choose how many replies end here: the first has the room the load set aside, a few more only what is free now, and
+    /// none takes the place of a reply that is running.
+    #[test]
+    fn other_computers_replies_never_fill_the_card_with_drafters() {
+        use std::time::Duration;
+        let running: Vec<_> = (0..MOST_END_DRAFTS)
+            .map(|i| (uuid::Uuid::new_v4(), Duration::from_secs(i as u64)))
+            .collect();
+        let of =
+            |n: usize, room: bool| a_place_among_end_drafts(running[..n].iter().copied(), || room);
+        assert_eq!(of(0, false), Some(None), "the load set room aside for one");
+        assert_eq!(of(1, false), None, "no room for a second");
+        assert_eq!(of(1, true), Some(None));
+        assert_eq!(of(MOST_END_DRAFTS - 1, true), Some(None));
+        assert_eq!(of(MOST_END_DRAFTS, true), None, "all of them are running");
+        let mut one_over = running.clone();
+        one_over[2].1 = END_DRAFT_OVER_AFTER;
+        assert_eq!(
+            a_place_among_end_drafts(one_over.iter().copied(), || false),
+            Some(Some(one_over[2].0)),
+            "a reply that is over gives its place, and its memory with it"
+        );
+    }
+
+    /// A reply that finds no place teaches its own guesser instead, from its prompt to its end: that one cannot start later, and a drafter that
+    /// began in the middle would know nothing of what came before. Without it such a reply had no guesses at all (review 2026-12-27).
+    #[test]
+    fn a_reply_without_a_place_keeps_to_the_guesser_it_teaches() {
+        use crate::inference::split::tests::a_split_end;
+        let end = a_split_end(Some(vec![5, 6]));
+        let kv = super::KvCacheStore::new(std::time::Duration::from_secs(60));
+        let mut drafts = super::EndDrafts::default();
+        let ids: Vec<_> = (0..=MOST_END_DRAFTS)
+            .map(|_| uuid::Uuid::new_v4())
+            .collect();
+        let (last, first) = ids.split_last().unwrap();
+        for id in first {
+            assert!(drafts.has_a_place(&end, &kv, *id, true, false));
+        }
+        assert!(
+            !drafts.has_a_place(&end, &kv, *last, true, false),
+            "all are taken"
+        );
+        assert!(
+            drafts.has_a_place(&end, &kv, first[1], false, true),
+            "it has one"
+        );
+        drafts.release(&first[0]);
+        assert!(!drafts.has_a_place(&end, &kv, *last, false, true));
+        // One that asks for the first time after its prompt has no such guesser.
+        assert!(drafts.has_a_place(&end, &kv, *last, false, false));
+        let bare = a_split_end(None);
+        assert!(!super::EndDrafts::default().has_a_place(&bare, &kv, *last, true, false));
+    }
+
+    /// A prompt's last rows begin a drafter; each round's own rows go on from there, the walked path's of a tree.
+    #[test]
+    fn a_drafter_takes_each_position_of_the_reply_once() {
+        // A prompt of 100, its last 64 rows kept.
+        let (from, at, goes_on) = rows(0, 100, None, 64, None).unwrap();
+        assert_eq!((from, at.len(), goes_on), (36, 64, false));
+        assert_eq!((at[0], at[63]), (0, 63));
+        // One plain step after it.
+        assert_eq!(rows(100, 1, None, 1, Some(100)), Some((100, vec![0], true)));
+        // A tree of eight rows of which the walk kept its word, the fourth and the sixth.
+        assert_eq!(
+            rows(101, 8, Some(&[0, 3, 5]), 8, Some(101)),
+            Some((101, vec![0, 3, 5], true))
+        );
+    }
+
+    /// Positions it holds already are not taken again, and none of them leaves nothing to take.
+    #[test]
+    fn a_position_already_taken_is_left_out() {
+        assert_eq!(rows(10, 4, None, 4, Some(12)), Some((12, vec![2, 3], true)));
+        assert_eq!(rows(10, 4, None, 4, Some(14)), None);
+    }
+
+    /// After a round it did not see, or a reply cut back, it starts again from the rows at hand: rows past a hole would be read as following.
+    #[test]
+    fn a_drafter_that_missed_a_round_starts_again() {
+        assert_eq!(
+            rows(20, 2, None, 2, Some(15)),
+            Some((20, vec![0, 1], false))
+        );
+        assert_eq!(
+            rows(20, 2, None, 2, Some(40)),
+            Some((20, vec![0, 1], false))
+        );
+        // A walk of which only the last rows were kept: the run after the hole.
+        assert_eq!(
+            rows(30, 10, Some(&[0, 1, 7, 8]), 3, Some(30)),
+            Some((32, vec![0, 1], false))
+        );
+        // More rows said to be kept than ran.
+        assert_eq!(rows(30, 2, None, 3, Some(30)), None);
+    }
+}
+
+impl EndDrafts {
+    /// Is this reply drafted for here: a place is looked for where its prompt ends, or where it first asks. `taught`: it has gone to the
+    /// guesser its own words teach, which starts at a prompt only, and stays there.
+    fn has_a_place(
+        &mut self,
+        model: &SplitModel,
+        kv_store: &KvCacheStore,
+        request_id: Uuid,
+        of_the_prompt: bool,
+        taught: bool,
+    ) -> bool {
+        if !model.drafts_at_the_end() {
+            return false;
+        }
+        if of_the_prompt {
+            self.0.remove(&request_id);
+        } else if self.0.contains_key(&request_id) {
+            return true;
+        } else if taught {
+            return false;
+        }
+        let cache = model.block_drafter().map_or(0, |b| b.cache_bytes);
+        let Some(goes) =
+            a_place_among_end_drafts(self.0.iter().map(|(id, d)| (*id, d.used.elapsed())), || {
+                room_for_a_guesser(model, kv_store) >= cache
+            })
+        else {
+            return false;
+        };
+        if let Some(over) = goes {
+            self.0.remove(&over);
+        }
+        let Some(d) = EndDraft::new(model, kv_store, &request_id) else {
+            return false;
+        };
+        self.0.insert(request_id, d);
+        true
+    }
+
+    /// `answered`'s rows (`caught`, a tensor a layer) taken in, then a tree of up to `count` guesses after its last word. Asked for ONE guess —
+    /// the asker's word for "they do not pay now" (`pipeline::far_source::AskedFor`) — it takes the rows and drafts nothing: a draft costs the
+    /// same whatever it guesses. `None` where there is nothing to guess after, this reply has no place ([`Self::has_a_place`]), or its drafter stopped.
+    #[allow(clippy::too_many_arguments)]
+    fn guessed_after(
+        &mut self,
+        model: &SplitModel,
+        kv_store: &KvCacheStore,
+        request_id: Uuid,
+        answered: &crate::inference::far_guesses::Answered<'_>,
+        caught: &HashMap<usize, candle_core::Tensor>,
+        count: usize,
+    ) -> Result<Option<crate::inference::far_guesses::FarGuesses>, SwarmError> {
+        let started = std::time::Instant::now();
+        let Some(&next_word) = answered.words.last() else {
+            return Ok(None);
+        };
+        let Some(d) = self.0.get_mut(&request_id) else {
+            return Ok(None);
+        };
+        d.used = std::time::Instant::now();
+        if !d.guesses.active() {
+            return Ok(None);
+        }
+        let committed = answered.kept.map_or(answered.rows, <[usize]>::len);
+        let at = answered.index_pos + committed;
+        let mut round = || -> Result<crate::inference::draft_tree::GrownTree, SwarmError> {
+            let layers = model.end_drafter_layers();
+            let rows_caught = layers
+                .first()
+                .and_then(|l| caught.get(l))
+                .map_or(Ok(0), |t| t.dim(1))
+                .map_err(SwarmError::internal)?;
+            let block = model.block_drafter().map_or(0, |b| b.block_size());
+            // Full: it starts again from this forward's rows, never from none.
+            let full = d.held + committed + block > crate::inference::split::BLOCK_MOST_POSITIONS;
+            let next = (d.guesses.next_pos > 0 && !full).then_some(d.guesses.next_pos);
+            if let Some((from, rows, goes_on)) = rows_for_an_end_drafter(
+                answered.index_pos,
+                answered.rows,
+                answered.kept,
+                rows_caught,
+                next,
+            ) {
+                let mut mine = HashMap::with_capacity(layers.len());
+                for layer in &layers {
+                    let kept = caught.get(layer).ok_or_else(|| {
+                        SwarmError::Internal(format!("no rows of layer {layer} were kept"))
+                    })?;
+                    let picked = candle_core::Tensor::new(rows.as_slice(), kept.device())
+                        .and_then(|at| kept.index_select(&at, 1))
+                        .map_err(SwarmError::internal)?;
+                    mine.insert(*layer, picked);
+                }
+                if !goes_on && d.guesses.next_pos > 0 {
+                    if let Some(again) = EndDraft::new(model, kv_store, &request_id) {
+                        *d = again;
+                    }
+                }
+                if goes_on {
+                    d.guesses
+                        .take_the_round(model, from, rows.len(), Some(&mine))?;
+                } else {
+                    d.guesses.take_the_prompt(model, at, &mine, from)?;
+                }
+                d.held += rows.len();
+            }
+            if count <= 1 || model.eos_tokens().contains(&next_word) {
+                return Ok(Default::default());
+            }
+            let most = d.guesses.most(model);
+            let gamma = most.min(count);
+            let ranked = d.guesses.ranked(
+                model,
+                next_word,
+                at,
+                block_tree_positions(gamma, most, block_tree_depth()),
+                crate::inference::split::GuessOver::Everything,
+                crate::inference::draft_tree::MARGINAL_WORDS,
+            )?;
+            d.guesses.rounds += 1;
+            Ok(crate::inference::draft_tree::GrownTree::from_marginals(
+                &ranked,
+                gamma,
+                count.min(END_TREE_MOST),
+            ))
+        };
+        // Paced as a card step (#440), like every guesser there.
+        let step = crate::inference::pace::Step::begin(crate::inference::pace::CardStep::of(
+            count,
+            model.runs_entirely_on_card(),
+        ));
+        let grown = round();
+        step.end(
+            || {
+                let _ = model.device().synchronize();
+            },
+            || false,
+        );
+        match grown {
+            Ok(grown) => {
+                let ms = started.elapsed().as_secs_f64() * 1000.0;
+                d.guesses.proposed += grown.tokens.len() as u64;
+                if !grown.tokens.is_empty() {
+                    d.guesses.draft_ms.record(ms);
+                }
+                Ok(Some(crate::inference::far_guesses::FarGuesses {
+                    after: at as u32,
+                    grown,
+                    ms,
+                    who: Default::default(),
+                }))
+            }
+            Err(e) => {
+                d.guesses.stop(e.to_string());
+                Err(e)
+            }
+        }
+    }
+
+    fn release(&mut self, request_id: &Uuid) {
+        let Some(d) = self.0.remove(request_id) else {
+            return;
+        };
+        tracing::info!(
+            %request_id,
+            rounds = d.guesses.rounds,
+            guessed = d.guesses.proposed,
+            rows = d.held,
+            draft_ms = ?d.guesses.draft_ms.median().map(|m| (m * 10.0).round() / 10.0),
+            stopped = d.guesses.stopped.as_deref().unwrap_or(""),
+            "DIAG: a block drafter at the split's end complete"
+        );
     }
 }
 
@@ -15288,6 +15721,8 @@ struct FarRuns {
     learners: crate::inference::reply_learner::ReplyLearners,
     /// The tables of followers of replies that end on a processor (#763).
     tables: crate::inference::word_followers::ReplyTables,
+    /// The block drafters of replies whose split ends on a card here (#772).
+    end_drafts: EndDrafts,
 }
 
 type RangeKey = (usize, usize, usize, usize);
@@ -15427,6 +15862,7 @@ impl FarRuns {
     fn release(&mut self, request_id: &Uuid, models: &mut HashMap<RangeKey, SplitModel>) {
         self.learners.release(request_id);
         self.tables.release(request_id);
+        self.end_drafts.release(request_id);
         let Some(far) = self.runs.remove(request_id) else {
             return;
         };
@@ -15449,6 +15885,9 @@ impl FarRuns {
     fn forget_cancelled(&mut self, cancelled: &CancelledSet) {
         self.learners.retain(|id| !cancelled.contains_key(id));
         self.tables.retain(|id| !cancelled.contains_key(id));
+        self.end_drafts
+            .0
+            .retain(|id, _| !cancelled.contains_key(id));
         if !self.runs.is_empty() {
             self.runs.retain(|id, _| !cancelled.contains_key(id));
         }

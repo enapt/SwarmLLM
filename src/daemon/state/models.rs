@@ -11,7 +11,7 @@ pub type HealPassTimes = (
 );
 use tokio::sync::RwLock;
 
-use crate::types::NodeId;
+use crate::types::{ModelId, NodeId};
 
 use super::hf::{HfProbeInfo, HfSource};
 
@@ -447,6 +447,10 @@ pub struct ModelMgmt {
     /// [`ModelMgmt::promise_parts`], whose guard takes them back; read only by
     /// `auto_manage::bytes_still_to_come`.
     pub parts_promised: Arc<dashmap::DashMap<crate::types::ShardId, u64>>,
+    /// The guessers for a split's end this computer is to fetch and has no room for, by model and file, each with its bytes (#772). Written only by
+    /// `huggingface::block_drafter`'s pass; counted among the bytes still to come (`auto_manage::bytes_still_to_come`), so no part takes the room,
+    /// and read by prune, which gives back the least used copies for it (`auto_manage::room_guessers_lack`).
+    pub(crate) guesser_room: DashMap<(ModelId, &'static str), u64>,
     /// The room this computer's disk had for models at each give-back it
     /// forced, over the last day (#666). Written only by prune
     /// (`AutoShardManager::note_room_lost`), read only by
@@ -1734,6 +1738,7 @@ mod tests {
             stated_room: Default::default(),
             shard_download_claims: Arc::new(dashmap::DashSet::new()),
             parts_promised: Arc::new(dashmap::DashMap::new()),
+            guesser_room: Default::default(),
             room_lost: Default::default(),
             part_moves: Default::default(),
             planned_runs: Default::default(),

@@ -382,6 +382,7 @@ impl ReplyTables {
             after: held.table.at() as u32,
             grown,
             ms: took.as_secs_f64() * 1000.0,
+            who: Default::default(),
         }))
     }
 
@@ -579,6 +580,7 @@ mod tests {
             after: t.at() as u32,
             grown,
             ms: 0.1,
+            who: Default::default(),
         };
         let sent = crate::inference::far_guesses::sent_with(None, &far);
         let (rows, read) = crate::inference::far_guesses::read_from(&sent, 63).unwrap();

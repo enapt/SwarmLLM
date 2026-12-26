@@ -479,6 +479,8 @@ fn test_llama4_moe_layer_forward() {
         mtp: None,
         shared_kv_head: None,
         block_drafter: None,
+        end_words: None,
+        table_on_disk: None,
         block_drafter_state: swarmllm_types::BlockDrafterState::Unknown,
         sibling_drafter: None,
         sibling_state: Default::default(),

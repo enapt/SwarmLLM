@@ -13781,6 +13781,102 @@ Compare within a run: the second was slower throughout. As many guesses are kept
 Prior art: OPT-Tree (arXiv 2406.17276) drafts on while a step still adds more than δ to the words expected to be kept, δ between the cost of a draft step in decode steps and 1,
 best at 0.2 and 0.8 for its two drafters; ours asks the likeliest guess alone, at 0.37. EAGLE-2 (2406.16858) ranks by the path's product, as our queue does, and keeps a fixed number.
 
+**What they cost (2026-12-26, FUTURE_WORK #783).** The answer waits while the far end makes its guesses. Beside an ocean that is nothing; between two computers of one
+home it is a fifth of a round. gpt-oss 20B over this laptop's card and a home server 1 ms away, v0.3.362: 13-14 ms of every ~70 ms round went into 63 guesses, of 9,324
+made 35 were worth a row and 10 were kept. `far_source::AskedFor` sums what making them held back and what the kept ones saved (a round each, less the rows' time), over
+about the last ten answers; after 12 answers at a loss the reply asks for ONE guess for 32 rounds, then tries again, each rest twice the last, to 256. One, never none:
+an answer not asked at ends what the guesser there learned. No price yet, no verdict.
+Simulated (`~/swarmllm-gate/n1227/sim/weigh.py`, 160 words, 400 replies a cell; seconds a reply, always asking against this rule):
+
+| A round, and how often it keeps a run of guesses | always | weighed |
+|---|---|---|
+| 55 ms + 14 for guesses, 1 in 100 | 11.26 | 9.45 |
+| the same, 1 in 3 | 7.78 | 7.23 |
+| 200 ms + 14, 1 in 10 | 30.40 | 29.70 |
+| 200 ms + 14, 1 in 5 | 27.02 | 26.96 |
+| 200 ms + 5, 1 in 5 | 25.90 | 25.99 |
+
+A longer memory (0.95-0.97 a round, 24-32 answers before the first verdict) was worse in every home row and gained at most 0.09 s in an ocean one. A/B `SWARMLLM_FAR_GUESSES_WEIGHED=0`.
+
+Measured (gpt-oss 20B, layers 0-13 on the processor and 14-23 on the 3070, the learner alone at the far end, one binary, off / on / on / off, two replies an arm). Across 140 ms, 200 words:
+37.2 and 36.9 s off, 34.2 and 33.8 on, 36.2 and 36.1 on, 36.3 and 38.7 off: 37.3 against 35.1 s a reply, so resting costs nothing where a round is long either. The far end's median
+time for its guesses went from 13.5 ms to 3. Across 1 ms, 80 words: 9.5 s for two replies off, 9.2 on, within the noise.
+Tests `guesses_that_cost_more_than_they_save_are_asked_for_one_at_a_time`, `an_unpriced_reply_asks_for_all_of_them`.
+
+### A block drafter where a split ends (2026-12-26, FUTURE_WORK #772)
+
+Beside the first segment a drafter needs room on the card of whoever asks, and the far layers' rows back over the link every round (§ "On a split: the drafter beside the first segment").
+gpt-oss-20b's needs 1,401 MB there with 408 free. Where the split ENDS there is room, the output head it reads with, and the answer it guesses after before that answer has crossed
+anything. So it is loaded there (`split::end_drafter`, `SplitModel::attach_end_drafter`), and its tree of 16 goes out as the far guesses do.
+
+**What the end does not have.**
+- *The near layers' rows.* The drafter's first weight has no bias, so what it makes of its layers is a sum of a share a layer, and a layer another computer runs adds nothing (`BlockDrafter::fused`).
+  Probed on one computer with the whole model, six questions, cut at layer 14 of 24 (`a_far_drafters_guesses_by_what_reaches_it_of_the_near_layers`), words a check of code / chat, a chain of 7:
+  every row 3.33 / 2.46, the far layers alone 3.11 / 2.27, the boundary row in the near layers' place 2.88 / 2.37. The near share as one 8-bit row a word costs nothing against exact rows and is the
+  next step; it needs a wire field and a feature bit, and all 64 are taken.
+- *The token table.* 200,000 words, 380 MB, of which a draft reads two rows: a file of its own beside the parts (`TOKEN_TABLE_FILE`), read a row at a time and never held in memory. Cut out of the model's
+  file by range and checked by its size alone: a wrong table makes useless guesses, and every guess is checked by the model.
+
+**What bounds it.** Whose replies end here is other computers' choice (`model_worker::a_place_among_end_drafts`): at most four replies have a drafter's cache, past the first only where the memory is free
+now, since the load sets room aside for one. A reply that finds no place takes only that of one that sent nothing for 30 s; else it teaches its own guesser (#751) from its prompt to its end, as every
+reply did before (`EndDrafts::has_a_place`): answered with nothing, the asking computer stops asking after two rounds and has no guesses at all (review, 2026-12-27). The
+first form took the 16 of the flows a coordinator drives for itself and weighed none of them (review, 2026-12-26). A drafter's cache holds 8,192 positions and starts again from the rows at hand when full or after a
+round it did not see: rows past a hole would be read as following. It is attached only where one conversation of the whole context still fits beside it.
+
+**Room on the disk.** The pinned file and the table are fetched where the end's parts are held. A computer whose disk is at its reserve notes what it waits for (`ModelMgmt::guesser_room`): no part takes that room,
+and prune gives spare copies back for it, only of models nobody is known to run, never a part's last copy and never a part of the model that waits. The note ends with its reason (the drafter gone, the model gone).
+Test `a_guesser_waiting_for_room_is_made_some_by_the_least_used_copies`.
+
+**The answer says who guessed.** Two bytes ahead of the guesses (`far_guesses::Who`: which guesser, and what became of the drafter there), only where the answer carries no rows. A reader from before them slices
+the guesses off the end and skips what lies ahead, so no feature bit is needed; `far_by` and `far_drafter` in the asking computer's line of the reply.
+
+**Measured (2026-12-26, one binary, layers 0-13 on the processor of one node and 14-23 on this 3070 as another, 80-word replies in the model's own format, the rig in `~/swarmllm-gate/n1227/end/`, tokens a
+second after the first word, code / prose):**
+
+| at the far end | 140 ms apart | in the other order | 1 ms apart |
+|---|---|---|---|
+| no guesses | 6.2 / 5.8 | | |
+| the reply learner (v0.3.362) | 6.0 / 5.4 | 6.1 / 5.4 | 15.6 / 19.5 |
+| the block drafter | 10.5 / 9.5 | 10.2 / 9.9 | 27.8 / 20.9 |
+
+2.8 / 2.4 words a round, 8 ms a draft on the card, 814 MB there with its cache. A reply this short teaches the learner next to nothing, which is what a question's first asking looks like. The near half
+ran on a processor, so a round was ~260 ms, 140 of them the link.
+
+**Qwen 3.5, the family of the 27B and the 35Bs** (the same rig and night, 140 ms apart, the first computer on its processor, the last on the card, 80-word replies, code / prose; its drafter reads 8 layers, spread from the
+second to the 30th of 32):
+
+| at the far end | 4B, it runs 15-31 (4 of the 8 layers) | 4B, 22-31 (2 of 8) | 4B, 29-31 (1 of 8) | 9B, 17-31 (4 of 8) |
+|---|---|---|---|---|
+| no guesses | 5.9 / 6.4 | | | 5.2 / 4.8 |
+| the reply learner | 7.6 / 7.0 | | | 5.7 / 5.2 |
+| the block drafter | 18.7 / 21.3 | 12.4 / 16.4 | 10.0 / 13.1 | 20.7 / 10.7 |
+
+So a chain of three or four computers, whose last runs few layers, still gains, and `LEAST_LAYERS_READ` is one. The drafter there took 1,026 MB of the card (4B, 6.5 ms a draft) and 1,693 (9B, 10 ms).
+
+A/B `SWARMLLM_END_DRAFTER=0` (the ending computer's switch).
+
+### Where both ends of a split guess (2026-12-27, FUTURE_WORK #786)
+
+Beside a split's first segment sit guessers of the asking computer (a block drafter, the model's own guess head); at its end the far guesses are made. Since v0.3.360 the far end had something for nearly every
+round, and the near guessers took none: a judged one is priced against a one-token round of the reply, which no round was any more (`block_step_ms: None`, one block round of 32). It read as "the far end
+goes first"; in the code the near one was ASKED first and declined. A source that always has something starves every guesser that needs an idle round to be priced.
+
+`pipeline::whose_round::WhoseRound` gives each round to the end whose last eight rounds wrote more words a millisecond, all of the round counted (the draft, the check, the rows it needs). The near end starts, four rounds
+each; the loser is tried again after 16, 32, 64 rounds; near guessers that lose two verdicts running are dropped for the reply, and the rows they read stop crossing. One round is left plain for the price
+(`SplitBlockDrafter::waits_for_a_step`). While the next round is surely decided here the far end is asked for one guess (#783's ask), never while the near ones have nothing to say: a first form
+counted only the winner's own rounds towards the next trial, so a winner that fell silent kept the far end at one guess for the rest of the reply (review, before it was pushed).
+
+**Measured (one binary, Qwen 3.5 4B, layers 0-14 and 15-31 as two nodes on this 3070 140 ms apart, its drafter beside the first, 80-word replies, ms after the first word, code / prose):**
+
+| | the far end learns from the reply | the far end has the drafter too |
+|---|---|---|
+| choice off (v0.3.360 to .362) | 6,996 / 6,395 | 3,830 / 3,005 |
+| choice on | 4,961 / 3,479 | 3,872 / 2,478 |
+| the far end not asked at all | 4,709 / 2,420 | |
+
+The choice costs the far end's four trial rounds, which is what separates the last two lines on so short a reply. Prior art: MetaSD and BanditSpec (one figure a drafter, chosen within a request), HedgeSpec
+(arXiv 2510.20064). A/B `SWARMLLM_WHOSE_ROUND=0`.
+
 ## Every reply teaches its own guesser (2026-12-24, FUTURE_WORK #751)
 
 Before it, a model with no small sibling, guess head or helper guessed only what it could copy from the conversation. The guesser is a kernel ridge

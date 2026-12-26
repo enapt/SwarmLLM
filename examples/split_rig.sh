@@ -904,6 +904,14 @@ make_node() { # dir shards bootstrap
   if [ -n "${HELPER_B:-}" ] && [ "$1" = "$BASE/B" ]; then
     ln "$HELPER_B" "$m/assistant.gguf" || { echo "cannot link $HELPER_B"; exit 2; }
   fi
+  # END_DRAFTER_B=<a block drafter's gguf> TABLE_B=<the model's token_embd.weight,
+  # cut out>: a block drafter beside B's parts, where a split that ends on B's card
+  # guesses with it (#772). ENV_B=SWARMLLM_END_DRAFTER=0 is the arm without.
+  if [ -n "${END_DRAFTER_B:-}" ] && [ "$1" = "$BASE/B" ]; then
+    ln "$END_DRAFTER_B" "$m/end_drafter.gguf" \
+      && { [ -z "${TABLE_B:-}" ] || ln "$TABLE_B" "$m/token_table.bin"; } \
+      || { echo "cannot link $END_DRAFTER_B or ${TABLE_B:-}"; exit 2; }
+  fi
   cat > "$d/config.toml" <<CFG
 [network]
 bootstrap_peers = [$3]

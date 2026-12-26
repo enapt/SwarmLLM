@@ -1305,6 +1305,8 @@ pub(super) struct SplitBlockDrafter {
     pub(super) shadow_kept: u32,
     /// Judged in a row that the block would not have written faster.
     losing_run: u32,
+    /// The round about to run is the far end's ([`Self::the_far_end_has_it`]).
+    far_has_it: bool,
     /// The trunk layer the head reads, and whether the block was set aside
     /// since the caller last asked ([`Self::rows_now_read`]).
     head_layer: Option<u32>,
@@ -1400,6 +1402,7 @@ impl SplitBlockDrafter {
             shadows: 0,
             shadow_kept: 0,
             losing_run: 0,
+            far_has_it: false,
             head_layer,
             set_aside: false,
             set_aside_at: None,
@@ -1554,7 +1557,7 @@ impl SplitBlockDrafter {
     /// drafted and been timed, with every guess it may make — one forward
     /// whatever it guesses. Its rows were taken in by the round's own call.
     async fn shadow_the_block(&mut self, exec: &PipelineExecutor, upto: usize, token: u32) {
-        if self.shadow.is_some() {
+        if self.shadow.is_some() || self.far_has_it {
             return;
         }
         let Some(most) = self
@@ -1879,6 +1882,23 @@ impl SplitBlockDrafter {
 
     pub(super) fn step_ms(&self) -> Option<f64> {
         self.step_ms.median()
+    }
+
+    /// Has a guesser here drafted, and no one-token round been timed to price it against ([`Guesser::gamma`])? Until one is, a guesser judged
+    /// by the reply asks for no round, however good its guesses.
+    pub(super) fn waits_for_a_step(&self) -> bool {
+        self.step_ms.median().is_none()
+            && self
+                .block
+                .iter()
+                .chain(self.head.iter())
+                .any(|g| g.draft_ms.median().is_some())
+    }
+
+    /// Does the far end's tree take the round about to run (`whose_round`)? Then nothing is drafted beside it ([`Self::shadow_the_block`]): the
+    /// two are weighed by the rounds each wrote, and a draft held every one of the far end's 10 ms.
+    pub(super) fn the_far_end_has_it(&mut self, has: bool) {
+        self.far_has_it = has;
     }
 
     /// For the log: rounds the head's kept chain was judged at and answered,

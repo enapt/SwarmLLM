@@ -3273,7 +3273,7 @@ wakes no expert on a processor, which is what made gpt-oss no faster on 8 GB.
 #### #772 — A block drafter where a split ends: the near layers' share, and the models past gpt-oss
 `P1` · perf-split · **PARTIAL — the drafter at the end, short of the near layers' rows, built and measured 2026-12-26 (on main)** · history: #428 (the drafter beside the first segment), #745 (Gemma 4's helper at the last)
 
-**Now:** gpt-oss-20b cut at layer 14, 140 ms apart, first askings: 10.5 / 9.5 tok/s on code / prose against 6.0 / 5.4 with v0.3.362's guesser; 1 ms apart 27.8 / 20.9 against 15.6 / 19.5. No new row on the wire. What was built, the table
+**Now:** gpt-oss-20b cut at layer 14, 140 ms apart, first askings: 10.5 / 9.5 tok/s on code / prose against 6.0 / 5.4 with v0.3.362's guesser; 1 ms apart 27.8 / 20.9 against 15.6 / 19.5. Qwen 3.5 4B 18.7 / 21.3 against 7.6 / 7.0, 9B 20.7 / 10.7 against 5.7 / 5.2. No new row on the wire. What was built, the tables
 and what bounds it: `docs/invariants/inference.md` § "A block drafter where a split ends".
 
 **Left, in order:**
@@ -6307,7 +6307,11 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-26** (#761, #763, #765, #784, #785, #766, #767, #768, #769, #770, #771, #773, #774, #775, #776, #777, #778, #781)
+**Closed 2026-12-27** (#786)
+
+- #786 — A split's guesser on the asking computer sat idle where the far end guesses too (v0.3.360 to .362) — FIXED 2026-12-27: each round goes to the end whose rounds write faster; Qwen 3.5 4B over two computers 140 ms apart, 80 words in 5.0 / 3.5 s, 7.0 / 6.4 before. → `docs/invariants/inference.md` § "Where both ends of a split guess"
+
+**Closed 2026-12-26** (#761, #763, #765, #784, #785, #766, #767, #768, #769, #770, #771, #773, #774, #775, #776, #777, #778, #781, #783)
 - #783 — The computer that ends a split held every answer 13-14 ms to make guesses the reply seldom kept — FIXED 2026-12-26: while they cost more than they save it is asked for one; 6% faster over
   140 ms, level at home. Evidence: `docs/invariants/inference.md` § "A split's next guesses are made where it ends" (**What they cost**).
 - #785 — A computer asked to lead a split said no only after loading its first layers (109 s, a 35B) — FIXED 2026-12-26: with no copy of the model running, the layers a plan gives a computer are weighed together before any is loaded,

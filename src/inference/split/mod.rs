@@ -7,6 +7,7 @@
 
 mod block_drafter;
 mod draft;
+mod end_drafter;
 mod entry;
 mod executor;
 mod gguf_meta;
@@ -65,6 +66,9 @@ pub(crate) use self::block_drafter::{
 };
 pub(crate) use self::draft::{guesses_through_far_run, words_with_odds, CoupledGuessing};
 pub use self::draft::{FlowGrowth, FlowStep, TreeGrowth};
+pub(crate) use self::end_drafter::{
+    end_drafter_on, END_DRAFTER_FILE, TOKEN_TABLE_FILE, TOKEN_TABLE_TENSOR,
+};
 pub use self::entry::BatchItem;
 pub use self::entry::{trim_split_model_cache, SplitModelEntry, SplitModelKey};
 pub use self::executor::{Capture, SkipBridge};

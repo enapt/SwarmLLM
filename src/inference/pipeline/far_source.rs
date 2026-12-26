@@ -1,9 +1,10 @@
 //! Guesses for a split's next round made by the segment that ENDS it, taken from that segment's own answers (FUTURE_WORK #745).
 //!
 //! The asking side of [`crate::inference::far_guesses`]: what every forward asks of the last segment while a reply runs, the guesses its
-//! answers brought, and which of them a check carries. They cost this computer nothing and cross the link with the answer the round waits
-//! for anyway, so unlike a guesser beside the first segment they are priced by the check alone: a row more, against how often a guess rated
-//! so is kept (`dsd_tree::TreeRounds::check`).
+//! answers brought, and which of them a check carries. They cross the link with the answer the round waits for anyway, so a check prices a
+//! guess by its row alone, against how often one rated so is kept (`dsd_tree::TreeRounds::check`). MAKING them is time the round waits too:
+//! nothing beside an ocean, a fifth of a round between two computers of one home, so how many are asked for follows what they save
+//! ([`AskedFor`]).
 
 use super::dsd_tree::TreeRounds;
 use super::PipelineExecutor;
@@ -44,10 +45,90 @@ pub(super) fn taught_by_a_guess() -> f64 {
 /// a version that does not know the ask.
 const UNANSWERED_MOST: u32 = 2;
 
+/// Answers after which the guesses asked for are judged by what they cost and what they saved, and how fast older answers are forgotten.
+/// A memory this short rests a guesser that pays by a little now and then; that costs a reply under 1%, since the one guess still asked for is
+/// the first word of the run it would have kept, and a longer one leaves a home split paying for twice as long (simulated, #783).
+const JUDGED_AFTER: u32 = 12;
+const REMEMBERED: f64 = 0.9;
+/// Rounds a reply asks for one word a round before the full number is tried again, and the most that wait grows to: twice as long after each
+/// trial that did not pay.
+const FIRST_REST: u32 = 32;
+const LONGEST_REST: u32 = 256;
+
+/// How many guesses a reply asks of its far end: all a check may carry while the words they save are worth the time making them holds each
+/// answer back, else one. One, never none: the guesser there follows a reply answer by answer, and an answer it is not asked at ends what it
+/// learned (`reply_learner`).
+///
+/// Seen 2026-12-26, gpt-oss-20b over this card and a processor 1 ms away: 13-14 ms of every ~70 ms round went into 63 guesses, 35 of 9,324
+/// were worth a row and 10 were kept.
+#[derive(Debug, Default)]
+pub(super) struct AskedFor {
+    /// Milliseconds spent making guesses and saved by the kept ones, older answers counting less.
+    spent_ms: f64,
+    saved_ms: f64,
+    judged: u32,
+    /// Rounds left at one guess a round, and how long the last such rest was.
+    resting: u32,
+    last_rest: u32,
+    /// Rounds that asked for one guess, for the reply's log line.
+    pub rested: u32,
+}
+
+impl AskedFor {
+    /// `SWARMLLM_FAR_GUESSES_WEIGHED=0`: every answer is asked for all of them, as before (A/B in one binary).
+    fn weighed() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("SWARMLLM_FAR_GUESSES_WEIGHED").as_deref() != Ok("0"))
+    }
+
+    /// An answer brought guesses that took `ms` to make.
+    fn made(&mut self, ms: f64) {
+        if !Self::weighed() {
+            return;
+        }
+        if self.resting > 0 {
+            self.resting -= 1;
+            self.rested += 1;
+            return;
+        }
+        self.spent_ms = self.spent_ms * REMEMBERED + ms;
+        self.saved_ms *= REMEMBERED;
+        self.judged += 1;
+        if self.judged >= JUDGED_AFTER && self.saved_ms < self.spent_ms {
+            self.last_rest = (self.last_rest * 2).clamp(FIRST_REST, LONGEST_REST);
+            *self = Self {
+                resting: self.last_rest,
+                last_rest: self.last_rest,
+                rested: self.rested,
+                ..Self::default()
+            };
+        }
+    }
+
+    /// A check of `rows` guesses kept `kept`: each is a round not run, less what the rows took. `price`: a check's fixed time and a row's.
+    fn settled(&mut self, kept: u32, rows: u32, price: Option<(f64, f64)>) {
+        // Rounds not priced yet: worth asking on.
+        let Some((fixed_ms, per_row_ms)) = price else {
+            self.judged = 0;
+            return;
+        };
+        if self.resting == 0 {
+            self.saved_ms += f64::from(kept) * fixed_ms - f64::from(rows) * per_row_ms.max(0.0);
+        }
+    }
+
+    /// Is the next answer asked for one guess only?
+    fn one_is_enough(&self) -> bool {
+        self.resting > 0
+    }
+}
+
 /// What this reply asks of its last segment, and what it last answered.
 pub(crate) struct FarAsk {
     count: u8,
     per_step: u8,
+    /// One guess this round, not `count` ([`AskedFor`]).
+    one: bool,
     got: std::sync::Mutex<Option<FarGuesses>>,
 }
 
@@ -59,9 +140,11 @@ impl FarAsk {
             most_rows: 1,
         });
         if wanted.layers.len() < crate::network::protocol::MOST_BLOCK_ROW_LAYERS {
-            wanted
-                .layers
-                .push(BlockRowsWanted::guesses(self.count, self.per_step));
+            wanted.layers.push(if self.one {
+                BlockRowsWanted::guesses(1, 1)
+            } else {
+                BlockRowsWanted::guesses(self.count, self.per_step)
+            });
         }
         Some(wanted)
     }
@@ -139,6 +222,9 @@ pub(super) struct FarSource {
     pub guessed: u32,
     pub kept: u32,
     pub far_ms: crate::inference::dsd_controller::RecentMedian,
+    /// Which guesser the far end last said it guesses with.
+    pub who: crate::inference::far_guesses::Who,
+    pub asked_for: AskedFor,
 }
 
 impl FarSource {
@@ -176,6 +262,8 @@ impl FarSource {
                     guessed: 0,
                     kept: 0,
                     far_ms: Default::default(),
+                    who: Default::default(),
+                    asked_for: Default::default(),
                 },
                 FarAsk {
                     count: if trees {
@@ -184,6 +272,7 @@ impl FarSource {
                         CHAIN_MOST
                     },
                     per_step: if trees { TREE_PER_STEP } else { 1 },
+                    one: false,
                     got: Default::default(),
                 },
             )
@@ -195,13 +284,25 @@ impl FarSource {
     }
 
     /// Take what the round's answer brought, for the word at `current_pos`. Guesses that follow another position, or name a word the model
-    /// has not, are no guesses. False once the last segment has shown it makes none.
-    pub(super) fn take_in(&mut self, ask: &FarAsk, current_pos: usize, vocab: usize) -> bool {
+    /// has not, are no guesses. False once the last segment has shown it makes none. Sets how many the next answer is asked for: one, too,
+    /// where the round after this asks the guessers here first (`next_is_near`). A round that does (`near_first`) is no judgement of these.
+    pub(super) fn take_in(
+        &mut self,
+        ask: &mut FarAsk,
+        current_pos: usize,
+        vocab: usize,
+        near_first: bool,
+        next_is_near: bool,
+    ) -> bool {
         match ask.take() {
             Some(g) => {
                 self.unanswered = 0;
                 self.answered += 1;
                 self.far_ms.record(g.ms);
+                self.who = g.who;
+                if !near_first {
+                    self.asked_for.made(g.ms);
+                }
                 self.next = Some(g.grown).filter(|grown| {
                     g.after as usize == current_pos
                         && !grown.tokens.is_empty()
@@ -213,7 +314,15 @@ impl FarSource {
                 self.unanswered += 1;
             }
         }
+        ask.one = next_is_near || self.asked_for.one_is_enough();
         self.unanswered < UNANSWERED_MOST
+    }
+
+    /// A check carried `sent` of the far end's guesses and kept `kept`; `price` is this reply's own, for a check and for a row more.
+    pub(super) fn settle(&mut self, kept: u32, sent: u32, price: Option<(f64, f64)>) {
+        self.guessed += sent;
+        self.kept += kept;
+        self.asked_for.settled(kept, sent, price);
     }
 
     /// The guesses for this round, taken.
@@ -283,6 +392,53 @@ pub(super) fn asks_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rounds of `ms` a check and 1 ms a row, each answer's guesses taking `made`, `kept` of ten sent kept: how many of them asked for one.
+    fn rested(rounds: u32, ms: f64, made: f64, kept: u32) -> (u32, AskedFor) {
+        let mut a = AskedFor::default();
+        for _ in 0..rounds {
+            a.made(if a.resting > 0 { 0.1 } else { made });
+            a.settled(kept, 10, Some((ms, 1.0)));
+        }
+        (a.rested, a)
+    }
+
+    /// Guesses that cost 14 ms a round and are never kept are asked for one at a time, tried again ever more rarely; ones that save more than
+    /// they cost are always asked for.
+    #[test]
+    fn guesses_that_cost_more_than_they_save_are_asked_for_one_at_a_time() {
+        let (one, a) = rested(400, 55.0, 14.0, 0);
+        assert!(one >= 340, "{one} of 400 rounds rested");
+        assert!(a.last_rest > FIRST_REST, "each trial waits longer");
+        assert_eq!(
+            rested(400, 55.0, 14.0, 1).0,
+            0,
+            "one kept of every check pays at home too"
+        );
+        // Kept every `n`th round of `ms`, one row a check.
+        let every = |n: u32, ms: f64| {
+            let mut a = AskedFor::default();
+            for round in 0..400 {
+                a.made(14.0);
+                a.settled(u32::from(round % n == 0), 1, Some((ms, 1.0)));
+            }
+            a.rested
+        };
+        assert_eq!(every(2, 200.0), 0, "100 ms a round saved for 14");
+        assert!(every(10, 55.0) >= 300, "5 ms a round saved for 14");
+    }
+
+    /// Before a round is priced nothing is judged, and one guess a round is never none: the guesser there follows the reply.
+    #[test]
+    fn an_unpriced_reply_asks_for_all_of_them() {
+        let mut a = AskedFor::default();
+        for _ in 0..100 {
+            a.made(14.0);
+            a.settled(0, 4, None);
+        }
+        assert_eq!(a.rested, 0);
+        assert!(!a.one_is_enough());
+    }
 
     /// v0.3.359 asks 63 guesses of every family's last segment and checks all it gets: where a recurrent layer would refuse them it gets
     /// none, while this version asks for what one check carries.

@@ -59,6 +59,12 @@ pub struct SplitModel {
     /// Shared, weights and all, with a view of a first segment from its
     /// first layer (`SplitModel::view_of`): its caches are each reply's own.
     pub(super) block_drafter: Option<std::sync::Arc<super::block_drafter::BlockDrafter>>,
+    /// The model's token table on disk, for a block drafter beside a range that ends a split and holds none (#772,
+    /// `SplitModel::attach_end_drafter`).
+    pub(super) end_words: Option<std::sync::Arc<super::end_drafter::TokenTable>>,
+    /// Where the token table lies on this disk for a range that ends a split: a part of the model and the byte it begins at. `None` where no part
+    /// here holds it whole.
+    pub(super) table_on_disk: Option<(std::path::PathBuf, Option<u64>)>,
     /// Gemma 4's own helper beside the whole model (#745, [`Self::attach_shared_kv_head`]).
     pub(super) shared_kv_head: Option<std::sync::Arc<super::shared_kv_head::SharedKvHead>>,
     /// What [`Self::attach_block_drafter`] made of the drafter: attached, or

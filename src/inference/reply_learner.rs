@@ -440,6 +440,7 @@ impl ReplyLearners {
                     after: learner.at() as u32,
                     grown,
                     ms,
+                    who: Default::default(),
                 }))
             }
             Ok(None) => Ok(None),
@@ -448,6 +449,11 @@ impl ReplyLearners {
                 Err(e)
             }
         }
+    }
+
+    /// Has this reply a learner here, one that stopped included?
+    pub(crate) fn follows(&self, request_id: &uuid::Uuid) -> bool {
+        self.0.contains_key(request_id)
     }
 
     fn make_room(&mut self) {

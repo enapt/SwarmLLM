@@ -3354,6 +3354,16 @@ impl WorkerHandle {
         }
     }
 
+    /// `segment` is a range this worker could not read and whose memory its base already pays for: it is tried again as it stands, charged nothing.
+    fn tried_again_for_nothing(&self, segment: (u32, u32)) -> bool {
+        self.charged_segments.lock().is_ok_and(|mut v| {
+            let again = v
+                .iter_mut()
+                .find(|c| c.range == segment && c.cannot_be_read && c.cost == RangeCost::default());
+            again.map(|c| c.cannot_be_read = false).is_some()
+        })
+    }
+
     /// Was every range this worker is charged for one it could not read? It holds nothing then, and its charge is for nothing.
     fn nothing_it_holds_was_read(&self) -> bool {
         self.charged_segments
@@ -3419,11 +3429,11 @@ impl WorkerHandle {
         };
         let mut freed = RangeCost::default();
         v.retain(|c| {
-            let subsumed = strictly_subsumes(incoming, c.range);
-            if subsumed {
+            let goes = c.gives_way_to(incoming);
+            if goes {
                 freed = freed.plus(c.cost);
             }
-            !subsumed
+            !goes
         });
         // Saturating, always: an under-run wraps the budget to 18 exabytes and
         // admits everything for ever (the rule `release_reserved` already
@@ -3451,7 +3461,7 @@ impl WorkerHandle {
             .lock()
             .map(|v| {
                 v.iter()
-                    .filter(|c| strictly_subsumes(incoming, c.range))
+                    .filter(|c| c.gives_way_to(incoming))
                     .fold(RangeCost::default(), |acc, c| acc.plus(c.cost))
             })
             .unwrap_or_default()
@@ -3509,7 +3519,7 @@ impl WorkerHandle {
         self.charged_segments
             .lock()
             .map(|v| {
-                v.iter().any(|c| {
+                v.iter().filter(|c| !c.cannot_be_read).any(|c| {
                     layers_shared(incoming, c.range) > 0
                         && !strictly_subsumes(incoming, c.range)
                         && !(c.range.0 <= incoming.0 && incoming.1 <= c.range.1)
@@ -4245,6 +4255,14 @@ struct RangeCharge {
 }
 
 impl RangeCharge {
+    /// Does this charge end where `incoming` is charged: the worker drops the range for it, or never held it — a range it could not read is
+    /// charged for nothing, and stood beside its own second charge until the worker left (#784, review 2026-12-27)? One recorded at no cost is
+    /// the spawn's own, whose memory is in the worker's base: it stays, to be tried again for nothing ([`WorkerHandle::tried_again_for_nothing`]).
+    fn gives_way_to(&self, incoming: (u32, u32)) -> bool {
+        strictly_subsumes(incoming, self.range)
+            || (self.cannot_be_read && self.cost != RangeCost::default())
+    }
+
     /// Layers of this range on the card, for a worker charged to the card:
     /// a split's `on_card` (`--gpu-layers` counted within the range; which
     /// ones, `hybrid::processor_run`), else all of them.
@@ -10777,7 +10795,7 @@ impl ModelProcessPool {
         // the admission gates already rely on.
         let _guard = self.spawn_lock.lock().await;
         self.charge_what_its_guessers_hold(model_id, handle);
-        if handle.serves_segment(segment, shape) {
+        if handle.serves_segment(segment, shape) || handle.tried_again_for_nothing(segment) {
             return Ok(());
         }
         // Which budget this worker is charged against was decided ONCE, at
@@ -10880,19 +10898,20 @@ impl ModelProcessPool {
                 )),
             });
         }
-        handle.record_charged_segment(segment, delta_mb);
         // The worker drops the ranges this one covers before loading it, so the
         // charge follows. Done AFTER admission, never before: if admission
         // refuses, the forward is never sent and the worker never drops
         // anything — releasing first would free a charge for memory the worker
-        // still holds.
+        // still holds. Before the new record: a range it could not read may be
+        // this very one, charged for nothing.
         let released = handle.release_subsumed_segments(segment);
+        handle.record_charged_segment(segment, delta_mb);
         let released_mb = released.mb;
         // The POOL was charged the net figure above, so what the dropped ranges
         // held is already off it — releasing it again would free it twice.
-        // Only a difference between what was discounted and what was actually
-        // released (none, under the lock both run under) goes back.
-        let unaccounted_mb = released_mb.saturating_sub(subsumed_mb);
+        // Only what was released beyond the discount goes back: a range that
+        // could not be read may have been charged more than this one costs.
+        let unaccounted_mb = released_mb.saturating_sub(delta_mb.saturating_sub(net_mb));
         if unaccounted_mb > 0 {
             if on_gpu {
                 self.release_vram_charge(model_id, unaccounted_mb);
@@ -11586,13 +11605,15 @@ impl ModelProcessPool {
                 )),
             });
         }
-        handle.record_charged_range(segment, cost, Some(split));
         // As `charge_additional_segment`: the net was admitted, so only what
         // the dropped ranges held beyond the discount goes back.
         let released = handle.release_subsumed_segments(segment);
+        handle.record_charged_range(segment, cost, Some(split));
         let unaccounted = RangeCost {
-            mb: released.mb.saturating_sub(subsumed.mb),
-            host_mb: released.host_mb.saturating_sub(subsumed.host_mb),
+            mb: released.mb.saturating_sub(cost.mb.saturating_sub(net.mb)),
+            host_mb: released
+                .host_mb
+                .saturating_sub(cost.host_mb.saturating_sub(net.host_mb)),
         };
         if unaccounted.mb > 0 {
             self.release_vram_charge(model_id, unaccounted.mb);
@@ -11783,8 +11804,12 @@ impl ModelProcessPool {
         shape: RunShape,
     ) -> Result<Growth, SwarmError> {
         // It holds nothing, so there is nothing to grow beside and no conversation to lose: a fresh one is charged for what it reads.
-        if handle.nothing_it_holds_was_read() {
-            let guard = self.spawn_lock.lock().await;
+        let guard = match handle.nothing_it_holds_was_read() {
+            true => Some(self.spawn_lock.lock().await),
+            false => None,
+        };
+        // Asked again under the lock: another request may have been charged a range it can read meanwhile.
+        if guard.is_some() && handle.nothing_it_holds_was_read() {
             tracing::info!(
                 model = %model_id,
                 layers = format!("[{}..{})", segment.0, segment.1),
@@ -11799,6 +11824,7 @@ impl ModelProcessPool {
             drop(guard);
             return Ok(Growth::Respawn);
         }
+        drop(guard);
         let mut refused = match self
             .charge_additional_segment(model_id, segment, &handle, requester, shape)
             .await
@@ -12539,7 +12565,10 @@ impl ModelProcessPool {
         self.live_worker(model_id).is_some_and(|h| {
             h.charged_segments
                 .lock()
-                .map(|v| v.iter().any(|c| c.range.0 == 0 && c.range.1 >= num_layers))
+                .map(|v| {
+                    v.iter()
+                        .any(|c| c.range.0 == 0 && c.range.1 >= num_layers && !c.cannot_be_read)
+                })
                 .unwrap_or(false)
         })
     }
@@ -12580,9 +12609,11 @@ impl ModelProcessPool {
     /// the releasable figure would let a peer plan a consolidation this node's
     /// loader then refuses.
     fn ranges_held_by(&self, model_id: &ModelId, handle: &WorkerHandle) -> Vec<HeldRange> {
-        let Ok(segments) = handle.charged_segments.lock().map(|s| s.clone()) else {
+        let Ok(mut segments) = handle.charged_segments.lock().map(|s| s.clone()) else {
             return Vec::new();
         };
+        // Charged is not held: a part of it was gone when it was read (#784).
+        segments.retain(|c| !c.cannot_be_read);
         // The per-layer figure is only needed to convert a range that was
         // recorded at a cost, and `segment_cost_curve` parses the GGUF header
         // off disk. A worker holding only the range it was spawned with — the
@@ -13343,7 +13374,9 @@ impl ModelProcessPool {
         requester: Requester,
     ) -> Option<(String, u32)> {
         let (&first, later) = ranges.split_first()?;
-        if later.is_empty() || self.spawn_may_take_the_card(model_id) {
+        // Charged with no worker yet: a load of this model is under way, and its own charge would be weighed as another model's.
+        let loading = self.ram_reserved_mb.get(model_id).is_some_and(|mb| *mb > 0);
+        if later.is_empty() || loading || self.spawn_may_take_the_card(model_id) {
             return None;
         }
         let fits = |mb: &u64| self.machine_would_take(model_id, *mb, requester, 0);
@@ -19997,6 +20030,53 @@ mod tests {
         assert!(h.serves_segment((14, 40), RunShape::Plain));
     }
 
+    /// A range that could not be read is charged for nothing, so what is charged next takes its place: the same range tried again, or a shorter
+    /// one, as #784's second question asked. Before, the old charge stood beside the new one, and the pool kept an amount no worker's leaving
+    /// gave back (review 2026-12-27).
+    #[tokio::test]
+    async fn a_range_that_could_not_be_read_is_paid_for_once() {
+        let pool = ModelProcessPool::new(std::path::PathBuf::from("/tmp/swarmllm-paid-once"));
+        let model = ModelId("paid-once".into());
+        // Room for what it holds, not for its long range twice.
+        pool.set_ram_budget_mb(4300);
+        let h = worker_holding_both_ends(&pool, &model).await;
+        let who = Requester::Swarm(None);
+        let owed = || {
+            (
+                pool.ram_committed_mb(),
+                h.charged_mb.load(Ordering::Acquire),
+            )
+        };
+        let ask = |run| pool.charge_additional_segment(&model, run, &h, who, RunShape::Plain);
+        let held = || -> Vec<_> {
+            let ranges = pool.ranges_held_by(&model, &h);
+            ranges.into_iter().map(|r| r.range).collect()
+        };
+        assert_eq!((owed(), held()), ((2850, 2850), vec![(0, 2), (14, 40)]));
+
+        h.note_range_cannot_be_read((14, 40));
+        assert_eq!(held(), vec![(0, 2)], "charged is not held");
+        assert!(
+            pool.growth_would_be_admitted(&model, (14, 40), &h, who),
+            "a peer is told what the charge will do"
+        );
+        ask((14, 40)).await.expect("in its own place");
+        assert_eq!((owed(), held()), ((2850, 2850), vec![(0, 2), (14, 40)]));
+
+        h.note_range_cannot_be_read((14, 40));
+        ask((14, 39)).await.expect("in the long one's place");
+        assert_eq!((owed(), held()), ((2750, 2750), vec![(0, 2), (14, 39)]));
+
+        // The spawn's own range: its memory is in the worker's base, and is not charged again.
+        h.note_range_cannot_be_read((0, 2));
+        ask((0, 2)).await.expect("as it stands");
+        assert_eq!((owed(), held()), ((2750, 2750), vec![(0, 2), (14, 39)]));
+
+        drop(h);
+        pool.unload_model(&model).await;
+        assert_eq!(pool.ram_committed_mb(), 0, "nothing stays charged");
+    }
+
     /// #449: a run inside a range the worker was charged for loads nothing —
     /// its worker serves it from that range's weights (`split::view`) — so it
     /// is neither charged nor grown for; a run reaching outside every charged
@@ -24124,6 +24204,13 @@ mod tests {
             "{led:?}"
         );
         assert_eq!(p.take_layers_fitting(request_id), Some(4));
+
+        // A load of this model under way is charged before it is a worker: its charge is not another model's, so nothing is weighed beside it.
+        assert!(p
+            .later_ranges_refused(&model, &[first, last], who)
+            .is_some());
+        p.ram_reserved_mb.insert(model.clone(), 1);
+        assert_eq!(p.later_ranges_refused(&model, &[first, last], who), None);
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 

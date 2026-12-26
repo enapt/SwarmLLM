@@ -3561,6 +3561,101 @@ mod room_wanted {
         assert_eq!(manager.ceiling_excess_bytes(), 0, "under its limit again");
     }
 
+    /// A guesser for a split's end that waits for room on a disk at its reserve (#772): a spare copy of a model nobody runs goes for it, never
+    /// a part's last one nor a copy of a model people ask for. The computer is within its limit throughout, so nothing says it is over.
+    #[tokio::test]
+    async fn a_guesser_waiting_for_room_is_made_some_by_the_least_used_copies() {
+        let disk = |state: &Arc<SharedState>, free_over_the_reserve: u64| {
+            let whole = 1_000 * PART;
+            let mut disk = super::super::DiskSpace {
+                free_bytes: 0,
+                total_bytes: whole,
+            };
+            disk.free_bytes = disk.reserve_bytes() + free_over_the_reserve;
+            super::super::fixture_disk::set(&state.config.node.data_dir, disk);
+        };
+        let waits = |state: &Arc<SharedState>, model: &ModelId| {
+            state
+                .models
+                .guesser_room
+                .insert((model.clone(), "end_drafter.gguf"), PART / 2);
+        };
+        // Which holder keeps a part last goes by rank, and this computer's identity is drawn anew each time: `ours` of the quiet model's two
+        // parts are for this computer to keep last.
+        let drawn = |ours: usize| loop {
+            let f = over_its_limit(1_500);
+            let kept = (0..2).filter(|&index| {
+                let part = ShardId {
+                    model_id: f.2.clone(),
+                    index,
+                };
+                let holders = f.0.model_registry.shard_holders(&part);
+                f.1.keeps_the_parts_last_copy(&part, &holders)
+            });
+            if kept.count() == ours {
+                break f;
+            }
+        };
+        // Room for it already: nothing goes.
+        let (state, manager, quiet, asked) = drawn(0);
+        disk(&state, PART);
+        waits(&state, &asked);
+        manager.evaluate_and_prune().await;
+        assert_eq!(parts_here(&state, &quiet), vec![0, 1]);
+
+        let (state, manager, quiet, asked) = drawn(1);
+        disk(&state, PART / 4);
+        assert_eq!(super::super::room_guessers_lack(&state), 0, "none waits");
+        waits(&state, &asked);
+        assert_eq!(super::super::room_guessers_lack(&state), PART / 4);
+        assert_eq!(super::super::bytes_still_to_come(&state), PART / 2);
+        assert_eq!(manager.ceiling_excess_bytes(), 0, "within its limit");
+        manager.evaluate_and_prune().await;
+        assert_eq!(
+            (parts_here(&state, &quiet).len(), parts_here(&state, &asked)),
+            (1, vec![0]),
+            "one copy of the model nobody asks for goes"
+        );
+
+        // The quiet model's own guesser waits: it would sit beside the copy that went.
+        let (state, manager, quiet, _) = drawn(1);
+        disk(&state, PART / 4);
+        waits(&state, &quiet);
+        manager.evaluate_and_prune().await;
+        assert_eq!(parts_here(&state, &quiet), vec![0, 1]);
+
+        // Both quiet copies are this computer's to keep last: the asked model's spare one stays too, whoever ranks first for it.
+        for _ in 0..4 {
+            let (state, manager, quiet, asked) = drawn(2);
+            disk(&state, PART / 4);
+            waits(&state, &asked);
+            manager.evaluate_and_prune().await;
+            assert_eq!(
+                (parts_here(&state, &quiet), parts_here(&state, &asked)),
+                (vec![0, 1], vec![0])
+            );
+        }
+
+        // The only copies there are stay.
+        let (state, manager, quiet, asked) = over_its_limit(1_500);
+        for (model, index) in [(&quiet, 0), (&quiet, 1), (&asked, 0)] {
+            let part = ShardId {
+                model_id: model.clone(),
+                index,
+            };
+            state
+                .model_registry
+                .remove_shard_holder(&part, &NodeId([30; 32]));
+        }
+        disk(&state, 0);
+        waits(&state, &asked);
+        manager.evaluate_and_prune().await;
+        assert_eq!(
+            (parts_here(&state, &quiet), parts_here(&state, &asked)),
+            (vec![0, 1], vec![0])
+        );
+    }
+
     /// Room the disk took a part back for is not filled again when it returns
     /// (#666): this laptop gave parts 36 and 37 of a 35B back three times and
     /// fetched them twice in 45 minutes while other programs' files came and

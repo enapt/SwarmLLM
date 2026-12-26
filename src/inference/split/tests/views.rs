@@ -217,6 +217,38 @@ fn a_first_segment_cut_from_a_whole_model_guesses_through_its_head() {
     assert!(whole.guessers_left_behind(&short));
 }
 
+/// A run that ends the model, cut from one that ends it too, keeps the drafter at that end while it still runs a layer the drafter reads; a
+/// run past the last of them, or one short of the end, has none (#772).
+#[test]
+fn a_run_that_ends_the_model_keeps_the_drafter_at_its_end() {
+    let hidden = 64;
+    let bare = super::a_split_end(None);
+    assert!(bare.ends_a_split() && !bare.drafts_at_the_end());
+    assert!(bare.end_drafter_layers().is_empty());
+    let end = super::a_split_end(Some(vec![1, 3, 5, 6]));
+    assert_eq!(end.end_drafter_layers(), [5, 6]);
+
+    let view = end.view_of(6, 8).expect("a run inside the loaded range");
+    assert!(view.drafts_at_the_end());
+    assert_eq!(view.end_drafter_layers(), [6]);
+    assert_eq!(
+        view.block_drafter_state(),
+        swarmllm_types::BlockDrafterState::Attached
+    );
+    let past = end.view_of(7, 8).unwrap();
+    assert!(!past.drafts_at_the_end() && past.block_drafter.is_none());
+    let short = end.view_of(4, 7).unwrap();
+    assert!(!short.ends_a_split() && short.block_drafter.is_none());
+
+    // A whole model's drafter is not one at a split's end.
+    let mut whole = first_segment_with_guessers(hidden);
+    whole.total_layers = 4;
+    whole.output = whole.drafter_head.take();
+    assert!(!whole.ends_a_split() && !whole.drafts_at_the_end());
+    assert!(whole.end_drafter_layers().is_empty());
+    assert!(whole.view_of(2, 4).unwrap().block_drafter.is_none());
+}
+
 /// What a view is never made of: the range itself, a range reaching outside
 /// it, an empty one — and a model whose layers read each other's caches,
 /// which runs only whole.

@@ -6,7 +6,9 @@ paths:
   - "src/inference/split/learned.rs"
   - "src/inference/split/row_tree.rs"
   - "src/inference/split/shared_kv_head.rs"
+  - "src/inference/split/end_drafter.rs"
   - "src/inference/pipeline/far_source.rs"
+  - "src/inference/pipeline/whose_round.rs"
   - "src/inference/split/spelled.rs"
   - "src/inference/pipeline/engine_drafter.rs"
   - "src/inference/pipeline/dsd_tree.rs"
@@ -27,6 +29,35 @@ asked (`SharedKvHead::shape_here`) and reads the cache's rows in place (`Seen::a
 `SWARMLLM_FAR_GUESSES=0`.
 
 → `docs/invariants/inference.md` § "A split's next guesses are made where it ends"
+
+## A block drafter sits where a split ENDS too, short of the near layers' rows (#772)
+
+**`SplitModel::attach_end_drafter`** (`split::end_drafter`), on a card, after Gemma's helper and before the reply learner: file `end_drafter.gguf`, never
+`block_drafter.gguf`, which whole loads and first segments take. A layer another computer runs adds nothing (`BlockGuesses::make_rows`); the token table is read
+off the disk, from a part held here or `token_table.bin`, and never kept in memory. A reply's state is **`model_worker::EndDrafts`**: only the walked path's
+rows go in, and after a round it did not see it starts again (`rows_for_an_end_drafter`). Pinned per model measured there (`huggingface::block_drafter::AT_THE_END`).
+A full disk makes it room through prune (`ModelMgmt::guesser_room`): only from spare copies of models nobody is known to run. A/B `SWARMLLM_END_DRAFTER=0`.
+
+**An answer says who guessed** (`far_guesses::Who`, `far_by` and `far_drafter` in the asker's closing line): two bytes ahead of the guesses, which a reader
+from before them skips. New guesser or drafter state: append to its table, never renumber.
+
+→ `docs/invariants/inference.md` § "A block drafter where a split ends"
+
+## A far end is asked for one guess while more do not pay (#783)
+
+**`far_source::AskedFor`** weighs what making them held each answer back against the rounds the kept ones saved. One, never none: the guesser there follows
+the reply answer by answer. A/B `SWARMLLM_FAR_GUESSES_WEIGHED=0`.
+
+→ `docs/invariants/inference.md` § "A split's next guesses are made where it ends" (**What they cost**)
+
+## Where both ends guess, the round goes to the end whose rounds write faster (#786)
+
+**`pipeline::whose_round::WhoseRound`** is the one choice between the far end's guesses and those of the guessers beside the first segment: words a millisecond
+of whole rounds, a figure each, the loser tried again after 16, 32, 64 rounds; the near ones dropped for the reply (their rows stop crossing) after two lost
+verdicts. A guesser priced against a one-token round must be LEFT one (`SplitBlockDrafter::waits_for_a_step`): a source that always has something fills
+them all. A/B `SWARMLLM_WHOSE_ROUND=0`.
+
+→ `docs/invariants/inference.md` § "Where both ends of a split guess"
 
 ## Every reply teaches its own guesser (#751)
 

@@ -5140,6 +5140,11 @@ on the same tensor: `serving_range` counted the run against the charged `[21..30
 worker lived. `WorkerHandle::note_range_cannot_be_read` (from `classify_error_of_a_run`, which every forward's and whole reply's error passes) takes the
 range out of `serving_range`; charged afresh, it is tried again. A worker with nothing it could read is replaced in `grow_worker`, not grown beside a charge
 for nothing. Prior art: Go's `singleflight` and tokio's `OnceCell` keep no failed initialisation. Test `a_range_that_could_not_be_read_serves_no_run_inside_it`.
+Its charge goes with it: `RangeCharge::gives_way_to` is the one answer to which charges a new one takes the place of (the ranges the worker drops, and those it
+could not read), asked by the discount an admission is given and by the release after it. As first written the range was admitted a second time and recorded once,
+so each try left its price in the pool, more than any worker's leaving gave back (found in review before it was pushed, 2026-12-27). The spawn's own range is
+recorded at no cost, its memory in the worker's base: it is tried again as it stands (`tried_again_for_nothing`). `ranges_held_by` and `hosts_whole_model` leave
+an unread range out: charged is not held. Test `a_range_that_could_not_be_read_is_paid_for_once`.
 The asking half: `docs/invariants/scheduling.md` § "A plan is checked again after a wait".
 
 **A tensor-parallel share is charged as itself** (review, same day). As

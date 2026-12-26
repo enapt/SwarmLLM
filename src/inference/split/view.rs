@@ -230,7 +230,12 @@ impl SplitModel {
         // with the instance (`guessers_card_bytes`).
         let guessers = self.guessers_a_view_shares(start);
         let mtp = guessers.then(|| self.view_guess_head()).flatten();
-        let block_drafter = self.block_drafter.clone().filter(|_| guessers);
+        // The one beside a split's end reads the layers of whatever run ends it (#772).
+        let at_the_end = ends_model && self.an_end_the_drafter_reads(start);
+        let block_drafter = self
+            .block_drafter
+            .clone()
+            .filter(|_| guessers || at_the_end);
         let guesses = mtp.is_some() || block_drafter.is_some();
         let from = start - self.layer_start;
         let to = end - self.layer_start;
@@ -257,13 +262,15 @@ impl SplitModel {
             },
             mtp,
             block_drafter,
+            end_words: self.end_words.clone().filter(|_| at_the_end),
+            table_on_disk: None,
             // Its caches are the reply's own, counted from the view's first
             // layer; the weights are the instance's.
             shared_kv_head: self
                 .shared_kv_head
                 .clone()
                 .filter(|_| ends_model && self.a_run_the_helper_reads(start)),
-            block_drafter_state: if guessers {
+            block_drafter_state: if guessers || at_the_end {
                 self.block_drafter_state
             } else {
                 swarmllm_types::BlockDrafterState::Unknown

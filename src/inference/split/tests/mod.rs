@@ -35,6 +35,24 @@ pub(crate) fn plain_test_model(num_layers: usize, hidden_dim: usize) -> super::S
     common::make_test_split_model(num_layers, hidden_dim)
 }
 
+/// Layers 4 to 8 of 8 with the output head, a split's end, and beside it a drafter that reads layers 1, 3, 5 and 6; `None` for the drafter's
+/// layers: none sits there.
+pub(crate) fn a_split_end(drafter_reads: Option<Vec<usize>>) -> super::SplitModel {
+    let (hidden, cpu) = (64, candle_core::Device::Cpu);
+    let mut end = common::make_test_split_model(4, hidden);
+    (end.layer_start, end.layer_end, end.total_layers) = (4, 8, 8);
+    end.tok_embeddings = None;
+    end.norm = Some(common::make_rms_norm_dim(hidden, &cpu));
+    end.output = Some(common::make_qmatmul(hidden, 32, &cpu));
+    if let Some(layers) = drafter_reads {
+        end.block_drafter = Some(std::sync::Arc::new(
+            super::block_drafter::BlockDrafter::placeholder(hidden, layers),
+        ));
+        end.block_drafter_state = swarmllm_types::BlockDrafterState::Attached;
+    }
+    end
+}
+
 /// Make layer `layer` (an index into the model's own layers) attend layer
 /// `from`'s cache, as Gemma 4 E2B/E4B's shared layers do — a model that runs
 /// only whole (`view_of` refuses it).

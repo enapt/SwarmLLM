@@ -1380,7 +1380,10 @@ impl PipelineExecutor {
                     .map(|wait| wait.as_secs());
                 // The wait for the head outlived the plan (#784): one of its computers has said since that a part of its run is gone. Driven
                 // from here, it fails where that part would have been read. The router plans again from what is held now.
-                if let Some((node, layers)) = self.plan_lost_a_part() {
+                let lost = (!self.request.is_cancelled())
+                    .then(|| self.plan_lost_a_part())
+                    .flatten();
+                if let Some((node, layers)) = lost {
                     tracing::warn!(
                         request_id = %self.request.id,
                         delegate = %head,

@@ -15,7 +15,7 @@ replaced, what it was measured at, what a change must keep — lives in
 | `src/api/`, `src/error.rs`, `chat_template/` | `arch-api-surfaces.md` | `docs/invariants/api-surfaces.md` |
 | `src/network/`, `src/daemon/dispatch/`, `src/pool/`, `src/crypto/` | `arch-network.md` | `docs/invariants/network.md` |
 | `src/inference/{split,layers}/`, kernels, `vendor/candle*/` | `arch-inference.md` | `docs/invariants/inference.md` |
-| `reply_learner.rs`, `far_guesses.rs`, `pipeline/far_source.rs`, `split/learned.rs` | `arch-guessing.md` | `docs/invariants/inference.md` |
+| `reply_learner.rs`, `far_guesses.rs`, `pipeline/{far_source,whose_round}.rs`, `split/learned.rs` | `arch-guessing.md` | `docs/invariants/inference.md` |
 | `process_pool.rs`, `model_worker.rs`, `kv_*`, `auto_manage/` | `arch-worker-memory.md` | `docs/invariants/memory.md` |
 | `src/daemon/state/`, `src/config/`, `src/credit/`, `src/storage/` | `arch-state-and-config.md` | `docs/invariants/state-and-config.md` |
 | `frontend/` | `arch-frontend.md` | `docs/invariants/frontend.md` |

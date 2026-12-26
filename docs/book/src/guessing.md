@@ -63,7 +63,8 @@ choice, never the guesser's.
 | **A small model beside it** | A model split across computers, and one run whole | A small model of the same family, else a small general one, fetched automatically |
 | **The model's own guess head** | Qwen 3.5 and 3.6 models whose file carries one | 120-900 MB more memory on the device it sits on |
 | **The block drafter** | Qwen 3.5, 3.6 and 3.8 and Gemma 4, on a computer with a graphics card | A separate 0.4-2 GB file per model, fetched automatically |
-| **Gemma 4's own helper** | Gemma 4 12B, 26B and 31B, where one computer runs the whole model | A separate file of about 0.5 GB per model, fetched automatically |
+| **A block drafter where the split ends** | gpt-oss-20b, Qwen 3.5 4B, 9B and 35B, Qwen 3.6 27B and 35B, when the computer that finishes each word has a graphics card | A separate file of 0.4 to 1.8 GB and a word list of 0.3 to 0.7 GB, fetched automatically |
+| **Gemma 4's own helper** | Gemma 4 12B, 26B and 31B, where one computer runs the whole model or the last part of it | A separate file of about 0.5 GB per model, fetched automatically |
 
 ### The conversation itself
 
@@ -145,11 +146,17 @@ Some newer models come with their own guessers:
   last 10%, and it is deleted with the model. A computer that runs models only
   on its processor does not fetch it for a model with a guess head: the head
   is faster there.
+- **Where a split ends**, a block drafter sits on the computer that
+  finishes each word, if that computer has a graphics card. It reads the
+  layers that run there, and its guesses travel back with the answer, so they
+  cost no extra trip. Beside it goes the model's word list, cut from the model's
+  own file. If the disk is full, the computer first gives back spare
+  copies of models nobody runs, never the last copy of anything.
 - **Gemma 4's own helper** is four small layers that Google publishes for each
   size. It reads the big model's memory of the conversation instead of the
   conversation itself, so a long prompt costs it nothing. It comes from the same
-  kind of fixed list, under the same rules, and only where one computer holds the
-  whole model; the block drafter is not loaded beside it. A Gemma 4 12B with 36 of
+  kind of fixed list, under the same rules, on a computer that holds the whole
+  model or its last part; the block drafter is not loaded beside it. A Gemma 4 12B with 36 of
   its 48 layers on an 8 GB card wrote a story 1.3 times and code 1.8-1.9 times as
   fast with it.
 
@@ -225,6 +232,9 @@ guesses the likeliest word), `SWARMLLM_BLOCK_DRAFTER=0` (no block drafter),
 `SWARMLLM_GEMMA_HELPER=0` (no Gemma 4 helper), `SWARMLLM_LEARNED_PAIRS=0` (no
 guessing from what the reply has shown), `SWARMLLM_FAR_GUESSES=0` (no guesses from
 the computer that finishes each word),
+`SWARMLLM_FAR_GUESSES_WEIGHED=0` (always ask that computer for the full number of
+guesses, whether or not they pay), `SWARMLLM_END_DRAFTER=0` (no block drafter
+where a split ends),
 `SWARMLLM_SPELLED_DRAFTER=0` (no helper of another family),
 `SWARMLLM_HELPER_PRELOAD=0` (the helper loads with the question, not while you
 type), `SWARMLLM_PROCESSOR_GUESSING=0` (a computer without a graphics card picks

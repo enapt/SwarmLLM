@@ -1321,9 +1321,19 @@ impl AutoShardManager {
                 .then(|| reading.disk_room().zip(reading.disk_size()))
                 .flatten()
         };
-        let (mut past_the_ceiling_bytes, last_copies_may_go) = self.ceiling_excess();
+        let (past_the_limit, last_copies_may_go) = self.ceiling_excess();
+        // A computer within its limit gives copies back for a guesser that waits
+        // for room here too (#772): only of models nobody is known to run, and
+        // never a part's last one.
+        let for_a_guesser = past_the_limit == 0;
+        let last_copies_may_go = last_copies_may_go && !for_a_guesser;
+        let mut past_the_ceiling_bytes = if for_a_guesser {
+            super::room_guessers_lack(&self.shared_state)
+        } else {
+            past_the_limit
+        };
         if past_the_ceiling_bytes > 0 {
-            let past = self.copies_past_the_ceiling(
+            let mut past = self.copies_past_the_ceiling(
                 &active_pipeline_shards,
                 &allowed_set,
                 disk_pressure,
@@ -1331,6 +1341,20 @@ impl AutoShardManager {
                 last_copies_may_go,
                 &mut kept_past_the_ceiling,
             );
+            if for_a_guesser {
+                let run = use_rank(super::unused::Verdict::Served);
+                // Nor of the model that waits: its guesser sits beside its parts.
+                let waits = |model: &ModelId| {
+                    self.shared_state
+                        .models
+                        .guesser_room
+                        .iter()
+                        .any(|e| e.key().0 == *model)
+                };
+                past.retain(|c| {
+                    c.past_the_ceiling.is_some_and(|v| v.use_rank < run) && !waits(&c.model_id)
+                });
+            }
             prune_candidates.extend(past);
         }
 

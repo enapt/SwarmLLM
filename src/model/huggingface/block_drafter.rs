@@ -41,6 +41,57 @@ pub(crate) struct PinnedDrafter {
 /// `MOST_DRAFTER_BYTES_TO_FETCH`, 2 GiB).
 pub(crate) const MOST_DRAFTER_BYTES: u64 = 2 << 30;
 
+// Pinned for more than one seat: beside a first segment or a whole model ([`PINNED`]), and beside a model's end ([`AT_THE_END`]).
+const QWEN36_35B: PinnedDrafter = PinnedDrafter {
+    target_name: "Qwen3.6 35B A3B",
+    target_architecture: "qwen35moe",
+    target_width: 2048,
+    repo: "Anbeeld/Qwen3.6-35B-A3B-DFlash-GGUF",
+    file: "qwen36-35b-a3b-dflash-Q8_0.gguf",
+    size_bytes: 421_060_320,
+    sha256: "b9749d1793b8c90706168ec6b7cfedee74d3c76e67c4c61cf477e08ea478761c",
+};
+
+const QWEN36_27B: PinnedDrafter = PinnedDrafter {
+    target_name: "Qwen3.6 27B",
+    target_architecture: "qwen35",
+    target_width: 5120,
+    repo: "Anbeeld/Qwen3.6-27B-DFlash-GGUF",
+    file: "Qwen3.6-27B-DFlash-Q8_0.gguf",
+    size_bytes: 1_849_481_312,
+    sha256: "1a13e32db05bac10ce6d060370f5c5006178f19c60955ab619c669bfb67c760d",
+};
+
+const QWEN35_9B: PinnedDrafter = PinnedDrafter {
+    target_name: "Qwen3.5 9B",
+    target_architecture: "qwen35",
+    target_width: 4096,
+    repo: "Anbeeld/Qwen3.5-9B-DFlash-GGUF",
+    file: "qwen35-9b-dflash-Q8_0.gguf",
+    size_bytes: 1_383_767_744,
+    sha256: "a745a9cbad9a9869954643aa24fb800068003c452c5b85c91958b8008aa44957",
+};
+
+const QWEN35_4B: PinnedDrafter = PinnedDrafter {
+    target_name: "Qwen3.5 4B",
+    target_architecture: "qwen35",
+    target_width: 2560,
+    repo: "Anbeeld/Qwen3.5-4B-DFlash-GGUF",
+    file: "qwen35-4b-dflash-Q8_0.gguf",
+    size_bytes: 685_133_504,
+    sha256: "9b6ffdd36bd9cb88a694461fe0aef68f6983ea1c3a79d63e0da552b326013a02",
+};
+
+const QWEN35_35B: PinnedDrafter = PinnedDrafter {
+    target_name: "Qwen3.5 35B A3B",
+    target_architecture: "qwen35moe",
+    target_width: 2048,
+    repo: "Anbeeld/Qwen3.5-35B-A3B-DFlash-GGUF",
+    file: "Qwen3.5-35B-A3B-DFlash-Q8_0.gguf",
+    size_bytes: 421_060_928,
+    sha256: "137520fa4fcd6964d0683189638dc1389bd9f26ddeaac66e642ea439c4bb2029",
+};
+
 /// DFlash drafters for the models people run (#427's ranking), Q8_0, one
 /// publisher's llama.cpp conversions of z-lab's weights (Anbeeld, read
 /// 2026-11-08: each header checked — width, target layers inside the model,
@@ -55,51 +106,11 @@ pub(crate) const MOST_DRAFTER_BYTES: u64 = 2 << 30;
 /// llama.cpp's PR #29802) and are embedded as their target embeds, √hidden —
 /// the scale that PR measured kept more.
 pub(crate) const PINNED: &[PinnedDrafter] = &[
-    PinnedDrafter {
-        target_name: "Qwen3.6 35B A3B",
-        target_architecture: "qwen35moe",
-        target_width: 2048,
-        repo: "Anbeeld/Qwen3.6-35B-A3B-DFlash-GGUF",
-        file: "qwen36-35b-a3b-dflash-Q8_0.gguf",
-        size_bytes: 421_060_320,
-        sha256: "b9749d1793b8c90706168ec6b7cfedee74d3c76e67c4c61cf477e08ea478761c",
-    },
-    PinnedDrafter {
-        target_name: "Qwen3.6 27B",
-        target_architecture: "qwen35",
-        target_width: 5120,
-        repo: "Anbeeld/Qwen3.6-27B-DFlash-GGUF",
-        file: "Qwen3.6-27B-DFlash-Q8_0.gguf",
-        size_bytes: 1_849_481_312,
-        sha256: "1a13e32db05bac10ce6d060370f5c5006178f19c60955ab619c669bfb67c760d",
-    },
-    PinnedDrafter {
-        target_name: "Qwen3.5 9B",
-        target_architecture: "qwen35",
-        target_width: 4096,
-        repo: "Anbeeld/Qwen3.5-9B-DFlash-GGUF",
-        file: "qwen35-9b-dflash-Q8_0.gguf",
-        size_bytes: 1_383_767_744,
-        sha256: "a745a9cbad9a9869954643aa24fb800068003c452c5b85c91958b8008aa44957",
-    },
-    PinnedDrafter {
-        target_name: "Qwen3.5 4B",
-        target_architecture: "qwen35",
-        target_width: 2560,
-        repo: "Anbeeld/Qwen3.5-4B-DFlash-GGUF",
-        file: "qwen35-4b-dflash-Q8_0.gguf",
-        size_bytes: 685_133_504,
-        sha256: "9b6ffdd36bd9cb88a694461fe0aef68f6983ea1c3a79d63e0da552b326013a02",
-    },
-    PinnedDrafter {
-        target_name: "Qwen3.5 35B A3B",
-        target_architecture: "qwen35moe",
-        target_width: 2048,
-        repo: "Anbeeld/Qwen3.5-35B-A3B-DFlash-GGUF",
-        file: "Qwen3.5-35B-A3B-DFlash-Q8_0.gguf",
-        size_bytes: 421_060_928,
-        sha256: "137520fa4fcd6964d0683189638dc1389bd9f26ddeaac66e642ea439c4bb2029",
-    },
+    QWEN36_35B,
+    QWEN36_27B,
+    QWEN35_9B,
+    QWEN35_4B,
+    QWEN35_35B,
     PinnedDrafter {
         target_name: "Qwen3.5 122B A10B",
         target_architecture: "qwen35moe",
@@ -190,6 +201,33 @@ pub(crate) const HELPERS: &[PinnedDrafter] = &[
     },
 ];
 
+/// Block drafters that sit beside a model's END, on a card, and guess for whoever leads the split (#772, `split::end_drafter`), short of the
+/// near layers' rows. Measured there: gpt-oss-20b, Qwen 3.5 4B and 9B. The 35Bs' and Qwen 3.6 27B's are the same drafter of the same family,
+/// taken on that: where one guesses badly for a split, the asker's own choice (`pipeline::whose_round`, #786) stops paying for it. Not Qwen 3.8
+/// 27B's, a DFlash 2, measured in no split's end.
+/// gpt-oss-20b's is a Q5_K_M conversion of z-lab's weights (8 layers, block 8, target layers 1, 6, 11, 16, 21 of 24), the file itself hashed
+/// 2026-12-26. It does not go beside a whole model or a first segment (measured nowhere, and a first segment on an 8 GB card has no room for it).
+pub(crate) const AT_THE_END: &[PinnedDrafter] = &[
+    PinnedDrafter {
+        target_name: "gpt-oss-20b",
+        target_architecture: "gpt-oss",
+        target_width: 2880,
+        repo: "EntityDeletr/gpt-oss-20b-DFlash-GGUF",
+        file: "gpt-oss-20b-DFlash.gguf",
+        size_bytes: 598_561_600,
+        sha256: "e3079ecf53ed30dcb3c09bfaacbf50b791c3fb9a84100e167873ea61d3b8130b",
+    },
+    QWEN36_35B,
+    QWEN35_35B,
+    QWEN36_27B,
+    QWEN35_9B,
+    QWEN35_4B,
+];
+
+/// The model's last layers whose parts a drafter at the end is fetched beside: the last of the layers a DFlash drafter reads is the third from
+/// the model's end (z-lab spreads them from the second layer to that one).
+const LAST_LAYERS_FOR_THE_END: u32 = 3;
+
 /// The guessers fetched for a model, each a file of its own beside its parts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Guesser {
@@ -199,15 +237,18 @@ enum Guesser {
     /// Beside the END of a Gemma 4, whole or a split's last segment: it reads
     /// the caches of the model's last two layers.
     GemmaHelper,
+    /// Beside the end of a model, for the splits that end here on a card.
+    AtTheEnd,
 }
 
 impl Guesser {
-    const ALL: [Guesser; 2] = [Guesser::GemmaHelper, Guesser::Block];
+    const ALL: [Guesser; 3] = [Guesser::GemmaHelper, Guesser::Block, Guesser::AtTheEnd];
 
     fn pins(self) -> &'static [PinnedDrafter] {
         match self {
             Guesser::Block => PINNED,
             Guesser::GemmaHelper => HELPERS,
+            Guesser::AtTheEnd => AT_THE_END,
         }
     }
 
@@ -215,6 +256,15 @@ impl Guesser {
         match self {
             Guesser::Block => crate::inference::split::BLOCK_DRAFTER_FILE,
             Guesser::GemmaHelper => crate::inference::split::SHARED_KV_HEAD_FILE,
+            Guesser::AtTheEnd => crate::inference::split::END_DRAFTER_FILE,
+        }
+    }
+
+    /// Does it sit where a split ENDS, guessing for whoever leads it?
+    fn at_the_end(self) -> bool {
+        match self {
+            Guesser::GemmaHelper | Guesser::AtTheEnd => true,
+            Guesser::Block => false,
         }
     }
 
@@ -223,6 +273,7 @@ impl Guesser {
         match self {
             Guesser::Block => crate::inference::split::block_drafter_on(),
             Guesser::GemmaHelper => crate::inference::split::gemma_helper_on(),
+            Guesser::AtTheEnd => crate::inference::split::end_drafter_on(),
         }
     }
 
@@ -247,6 +298,19 @@ impl Guesser {
                 manifest,
                 crate::inference::split::HELPER_READS_LAYERS,
             ),
+            Guesser::AtTheEnd => {
+                crate::inference::shard_layout::parts_of_the_last(manifest, LAST_LAYERS_FOR_THE_END)
+            }
+        }
+    }
+
+    /// Would a load of this model here attach it? `to_a_card`: this computer's models go to one.
+    fn attaches(self, to_a_card: bool, block_count: usize, has: impl Fn(&str) -> bool) -> bool {
+        match self {
+            Guesser::AtTheEnd => {
+                to_a_card || crate::inference::split::block_drafter_on_the_processor_anyway()
+            }
+            Guesser::Block | Guesser::GemmaHelper => attaches_here(to_a_card, block_count, has),
         }
     }
 }
@@ -410,12 +474,14 @@ fn where_they_stand(reads: &[u32], servable: &[u32], landed: impl FnOnce() -> Ve
 /// One download-pass step: fetch the pinned guessers of every model this node
 /// holds what they attach beside, one at a time, and give back one whose
 /// model's ends have gone. A download nobody asked for: it waits on a metered
-/// connection, and it leaves the disk's reserve free.
+/// connection, and it leaves the disk's reserve free: one for a split's end
+/// waits for prune to make its room ([`room_on_disk_or_wait`]).
 pub(crate) async fn fetch_for_models_held_end_to_end(state: &std::sync::Arc<SharedState>) {
     let Some(_slot) = FetchSlot::take() else {
         return;
     };
     let models = crate::model::auto_manage::canonical::models_kept_on_disk(state);
+    drop_what_waits_for_a_model_gone(state, &models);
     let each = models
         .iter()
         .flat_map(|m| Guesser::ALL.map(|g| (m, g)))
@@ -434,7 +500,7 @@ pub(crate) async fn fetch_for_models_held_end_to_end(state: &std::sync::Arc<Shar
                             &m.architecture,
                             m.embedding_length,
                         ),
-                        attaches_here(
+                        guesser.attaches(
                             crate::model::auto_manage::vram::models_go_to_the_card(state),
                             m.block_count,
                             |name| m.tensors.contains_key(name),
@@ -447,14 +513,23 @@ pub(crate) async fn fetch_for_models_held_end_to_end(state: &std::sync::Arc<Shar
             .unwrap_or_else(|e| e.into_inner())
             .get(&(model_id.clone(), guesser.file_here()))
             .is_some_and(|at| at.elapsed() < TRY_AGAIN_AFTER);
-        match step_for(
+        let step = step_for(
             pinned,
             guesser.ends_here(state, model_id, tied),
             path.is_file(),
             failed_lately,
             attaches,
-        ) {
-            Step::Nothing => {}
+        );
+        if !matches!(step, Step::Fetch(_)) {
+            let waited = (model_id.clone(), guesser.file_here());
+            state.models.guesser_room.remove(&waited);
+        }
+        match step {
+            Step::Nothing => {
+                if guesser == Guesser::AtTheEnd {
+                    token_table_beside(state, model_id, path.is_file()).await;
+                }
+            }
             Step::NotUsedHere => {
                 if state.model_is_in_use(model_id) {
                     continue;
@@ -478,14 +553,30 @@ pub(crate) async fn fetch_for_models_held_end_to_end(state: &std::sync::Arc<Shar
                 }
             }
             Step::Fetch(p) => {
+                if linked_from_another_seat(&dir, guesser, p) {
+                    state
+                        .models
+                        .guesser_room
+                        .remove(&(model_id.clone(), guesser.file_here()));
+                    tracing::info!(model = %model_id, file = guesser.file_here(),
+                        "The model's guesser is already here for another place beside it: one copy serves both");
+                    continue;
+                }
                 if state.metered_hold().await {
                     return;
                 }
                 let Some(disk) = crate::model::auto_manage::disk_space_for(&dir) else {
                     continue;
                 };
-                if disk.free_bytes < p.size_bytes.saturating_add(disk.reserve_bytes()) {
-                    tracing::debug!(model = %model_id, "No room on disk for the model's guesser");
+                // A split's guesses are worth more than the copy this computer uses
+                // least: it waits for prune to give that back (#772).
+                let waits = guesser.at_the_end().then_some(p.size_bytes);
+                if !room_on_disk_or_wait(
+                    state,
+                    (model_id, guesser.file_here()),
+                    (p.size_bytes, waits),
+                    disk,
+                ) {
                     continue;
                 }
                 let Ok(sha256) = hex::decode(p.sha256)
@@ -527,15 +618,220 @@ pub(crate) async fn fetch_for_models_held_end_to_end(state: &std::sync::Arc<Shar
     }
 }
 
+/// The same file, already in `dir` for another place it sits beside the model ([`Guesser::file_here`]), given `guesser`'s name too: a computer that
+/// holds both ends of a 27B would else fetch and keep 1.8 GB twice. Each name is given back on its own.
+fn linked_from_another_seat(
+    dir: &std::path::Path,
+    guesser: Guesser,
+    wanted: &PinnedDrafter,
+) -> bool {
+    Guesser::ALL
+        .into_iter()
+        .filter(|g| *g != guesser && g.pins().iter().any(|p| p.sha256 == wanted.sha256))
+        .map(|g| dir.join(g.file_here()))
+        .filter(|there| {
+            std::fs::metadata(there).is_ok_and(|m| m.is_file() && m.len() == wanted.size_bytes)
+        })
+        .any(|there| std::fs::hard_link(there, dir.join(guesser.file_here())).is_ok())
+}
+
+/// A model that left the disk waits for no guesser: `kept` are those still on it.
+fn drop_what_waits_for_a_model_gone(state: &SharedState, kept: &[ModelId]) {
+    state
+        .models
+        .guesser_room
+        .retain(|(model, _), _| kept.contains(model));
+}
+
+/// Is there room on `disk` for `what`, of `size` bytes, beside the reserve it always keeps free? Where there is none, one that `waits` for it is
+/// noted with the bytes it waits for (`ModelMgmt::guesser_room`): no part takes them, and prune gives the least used copies back.
+fn room_on_disk_or_wait(
+    state: &SharedState,
+    what: (&ModelId, &'static str),
+    (size, waits): (u64, Option<u64>),
+    disk: crate::model::auto_manage::DiskSpace,
+) -> bool {
+    let key = (what.0.clone(), what.1);
+    if disk.free_bytes >= size.saturating_add(disk.reserve_bytes()) {
+        state.models.guesser_room.remove(&key);
+        return true;
+    }
+    let noted = waits.is_some_and(|bytes| state.models.guesser_room.insert(key, bytes).is_none());
+    if noted {
+        tracing::info!(model = %what.0, file = what.1, mb = size >> 20, free_mb = disk.free_bytes >> 20,
+            reserve_mb = disk.reserve_bytes() >> 20,
+            "DIAG: no room on disk for the model's guesser yet: it waits for the least used copies here to go (#772)");
+    }
+    false
+}
+
+/// What to do about the model's token table beside a drafter at its end (`split::TOKEN_TABLE_FILE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Table {
+    Fetch,
+    GiveBack,
+    Leave,
+}
+
+/// Fetched where the drafter is and no part here holds the table; given back where the drafter went, or the table's part came.
+fn table_step(drafter: bool, in_a_part_here: bool, on_disk: bool, failed_lately: bool) -> Table {
+    match (drafter && !in_a_part_here, on_disk) {
+        (true, false) if !failed_lately => Table::Fetch,
+        (false, true) => Table::GiveBack,
+        _ => Table::Leave,
+    }
+}
+
+/// The token table a drafter at this model's end looks its words up in, cut out of the model's own file (gpt-oss-20b's: 200,000 words) and never
+/// a part of the model: nothing waits for it, and a load without it runs with no drafter.
+async fn token_table_beside(
+    state: &std::sync::Arc<SharedState>,
+    model_id: &ModelId,
+    drafter: bool,
+) {
+    use crate::inference::split::{TIED_OUTPUT_FILENAME, TOKEN_TABLE_FILE, TOKEN_TABLE_TENSOR};
+    let dir = state.model_dir(&model_id.0);
+    let path = dir.join(TOKEN_TABLE_FILE);
+    let on_disk = path.is_file();
+    let key = (model_id.clone(), TOKEN_TABLE_FILE);
+    if !drafter {
+        state.models.guesser_room.remove(&key);
+        if !on_disk {
+            return;
+        }
+    }
+    let Some(manifest) = state.model_registry.get_manifest(model_id) else {
+        return;
+    };
+    let in_a_part_here = state.parts_servable_here(&manifest).contains(&0)
+        || dir.join(TIED_OUTPUT_FILENAME).is_file();
+    let failed_lately = FAILED_LATELY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .is_some_and(|at| at.elapsed() < TRY_AGAIN_AFTER);
+    match table_step(drafter, in_a_part_here, on_disk, failed_lately) {
+        Table::Leave => {
+            state.models.guesser_room.remove(&key);
+        }
+        Table::GiveBack => {
+            state.models.guesser_room.remove(&key);
+            if !state.model_is_in_use(model_id) && std::fs::remove_file(&path).is_ok() {
+                tracing::info!(model = %model_id,
+                    "Gave back the token table kept beside the model's end: nothing here reads it");
+            }
+        }
+        Table::Fetch => {
+            if state.metered_hold().await {
+                return;
+            }
+            let Some(at) = state.gguf_meta_for(model_id).and_then(|m| {
+                let table = m.tensors.get(TOKEN_TABLE_TENSOR)?;
+                let offset = m.tensor_data_offset.checked_add(table.offset)?;
+                Some((offset, table.size))
+            }) else {
+                return;
+            };
+            let Some(source) = state.models.hf_sources.get(model_id).map(|s| s.clone()) else {
+                return;
+            };
+            let room = crate::model::auto_manage::disk_space_for(&dir).is_some_and(|disk| {
+                room_on_disk_or_wait(
+                    state,
+                    (model_id, TOKEN_TABLE_FILE),
+                    (at.1, Some(at.1)),
+                    disk,
+                )
+            });
+            if !room {
+                return;
+            }
+            let from = (
+                source.repo_id.as_str(),
+                source.filename.as_str(),
+                manifest.total_size_bytes,
+            );
+            if let Err(e) = super::probe::download_side_file(from, &dir, TOKEN_TABLE_FILE, at).await
+            {
+                tracing::warn!(model = %model_id, error = %e,
+                    "Could not fetch the token table for the drafter at the model's end");
+                FAILED_LATELY
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, std::time::Instant::now());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Room noted for a guesser is held from the parts and made by prune, so a note ends with its reason: a drafter gone from beside its
+    /// table, a model gone from the disk (review 2026-12-26).
+    #[test]
+    fn one_file_serves_both_places_a_drafter_sits_beside_a_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let pin = PinnedDrafter {
+            size_bytes: 4,
+            ..QWEN35_9B
+        };
+        let (first, end) = (
+            dir.path().join(Guesser::Block.file_here()),
+            dir.path().join(Guesser::AtTheEnd.file_here()),
+        );
+        let link =
+            |pin: &PinnedDrafter| linked_from_another_seat(dir.path(), Guesser::AtTheEnd, pin);
+        assert!(!link(&pin), "nothing here to link");
+        std::fs::write(&first, b"cut").unwrap();
+        assert!(!link(&pin), "a file of another size is not it");
+        std::fs::write(&first, b"file").unwrap();
+        assert!(
+            !link(&PinnedDrafter {
+                size_bytes: 4,
+                ..AT_THE_END[0]
+            }),
+            "gpt-oss-20b's is pinned for no other place"
+        );
+        assert!(link(&pin));
+        // Giving one back leaves the other.
+        std::fs::remove_file(&first).unwrap();
+        assert_eq!(std::fs::read(&end).unwrap(), b"file");
+    }
+
+    #[tokio::test]
+    async fn a_guesser_nothing_here_would_use_waits_for_no_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) = SharedState::new(
+            crate::config::Config::default(),
+            crate::identity::Identity::generate(),
+            crate::storage::db::Database::open(dir.path()).unwrap(),
+            std::sync::Arc::new(tokio::sync::Mutex::new(
+                crate::inference::executor::ModelExecutor::new(),
+            )),
+            None,
+        );
+        let model = ModelId("gone-from-here".into());
+        let waiting = |file: &'static str| {
+            state
+                .models
+                .guesser_room
+                .insert((model.clone(), file), 1 << 20);
+        };
+        waiting(crate::inference::split::TOKEN_TABLE_FILE);
+        token_table_beside(&state, &model, false).await;
+        assert!(state.models.guesser_room.is_empty(), "its drafter is gone");
+        waiting(crate::inference::split::TOKEN_TABLE_FILE);
+        drop_what_waits_for_a_model_gone(&state, &[]);
+        assert!(state.models.guesser_room.is_empty(), "its model is gone");
+    }
 
     /// Every pin names a file of a checkable size and a whole SHA-256, under
     /// the size a user is asked to hold, and no two pins claim one target.
     #[test]
     fn every_pin_is_checkable_and_names_one_target() {
-        for (pins, p) in [PINNED, HELPERS]
+        for (pins, p) in [PINNED, HELPERS, AT_THE_END]
             .into_iter()
             .flat_map(|t| t.iter().map(move |p| (t, p)))
         {
@@ -622,6 +918,47 @@ mod tests {
             pinned_for(HELPERS, Some("Qwen3.5 9B"), "qwen35", 4096),
             None
         );
+    }
+
+    /// gpt-oss-20b by its header's name, and never its larger sibling. Fetched where a split of it can end, whether or not part 0 is there, and
+    /// only where models go to a card.
+    #[test]
+    fn a_drafter_for_a_models_end_is_fetched_where_a_split_ends_on_a_card() {
+        let p = pinned_for(AT_THE_END, Some("Gpt-Oss-20B"), "gpt-oss", 2880).expect("the 20B");
+        assert_eq!(p.repo, "EntityDeletr/gpt-oss-20b-DFlash-GGUF");
+        assert_eq!(
+            pinned_for(AT_THE_END, Some("gpt-oss-120b"), "gpt-oss", 2880),
+            None
+        );
+        assert_eq!(
+            pinned_for(PINNED, Some("gpt-oss-20b"), "gpt-oss", 2880),
+            None,
+            "not beside a whole model"
+        );
+        let mut manifest = crate::model::registry::servability_tests::manifest("gpt-oss", 4, 8);
+        let ranges = [(0, 3), (3, 5), (5, 7), (7, 8)];
+        for (shard, range) in manifest.shards.iter_mut().zip(ranges) {
+            shard.layer_range = range;
+        }
+        assert_eq!(
+            Guesser::AtTheEnd.reads(&manifest, false),
+            [2, 3],
+            "layers 5 to 7"
+        );
+        assert!(Guesser::AtTheEnd.attaches(true, 24, |_| false));
+        assert!(!Guesser::AtTheEnd.attaches(false, 24, |_| false));
+    }
+
+    /// The table comes once the drafter has, unless a part here holds it, and goes with either.
+    #[test]
+    fn the_token_table_follows_the_drafter_and_gives_way_to_the_models_own_part() {
+        assert_eq!(table_step(true, false, false, false), Table::Fetch);
+        assert_eq!(table_step(true, false, false, true), Table::Leave);
+        assert_eq!(table_step(true, false, true, false), Table::Leave);
+        assert_eq!(table_step(true, true, false, false), Table::Leave);
+        assert_eq!(table_step(true, true, true, false), Table::GiveBack);
+        assert_eq!(table_step(false, false, true, false), Table::GiveBack);
+        assert_eq!(table_step(false, false, false, false), Table::Leave);
     }
 
     #[test]
