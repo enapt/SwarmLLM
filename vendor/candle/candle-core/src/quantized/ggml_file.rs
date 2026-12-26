@@ -295,8 +295,10 @@ fn zeroed_blocks<T: super::GgmlType>(n: usize) -> Result<Vec<T>> {
         .map_err(|e| crate::Error::Msg(format!("{n} blocks: {e}")))?;
     // SAFETY: a layout of non-zero size; a null answer is handled below.
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) } as *mut T;
+    // SwarmLLM patch: the count is a file's word (its tensor's shape), and
+    // `handle_alloc_error` ends the process over one that lies.
     if ptr.is_null() {
-        std::alloc::handle_alloc_error(layout);
+        crate::bail!("a tensor of {} bytes is more than this computer can hold", layout.size());
     }
     // SAFETY: allocated by the global allocator with `T`'s layout for `n`
     // elements, every one initialised: all-zero bytes are a block.

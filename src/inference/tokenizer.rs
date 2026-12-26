@@ -30,11 +30,30 @@ const PRE_GPT4O: &str = r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L
 /// GPT-4o's runs of case, no contractions, one digit at a time.
 const PRE_TEKKEN: &str = r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
-/// Tekken with digits in groups of three, counted from the right.
-const PRE_TEKKEN_NUM3: &str = r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// Tekken with digits in groups of three, counted from the right: a run of them
+/// is cut in [`in_threes_from_the_right`]. The model's own rule looks ahead to
+/// the run's end at every group, 4 s for 30,000 digits (2026-12-27).
+const PRE_TEKKEN_NUM3: &str = r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 /// DeepSeek-V3's, last of its three passes; Hunyuan's and JoyAI's too.
 const PRE_DEEPSEEK3: &str = r##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"##;
+
+/// Is `pre_type`'s run of digits one piece until it is cut in threes?
+fn digits_in_threes(pre_type: &str) -> bool {
+    pre_type == "tekken-num3"
+}
+
+/// `digits`, one or two (or three) first and then threes.
+fn in_threes_from_the_right(digits: &str) -> Vec<&str> {
+    let starts: Vec<usize> = digits.char_indices().map(|(at, _)| at).collect();
+    let first = (starts.len() + 2) % 3 + 1;
+    let cuts = std::iter::once(0).chain((first..starts.len()).step_by(3).map(|n| starts[n]));
+    let ends = (first..starts.len())
+        .step_by(3)
+        .map(|n| starts[n])
+        .chain(std::iter::once(digits.len()));
+    cuts.zip(ends).map(|(from, to)| &digits[from..to]).collect()
+}
 
 /// Seed-Coder: Llama-3's with one digit at a time, and a newline never joined
 /// to the punctuation before it.
@@ -219,6 +238,8 @@ pub struct BpeTokenizer {
     pre_tok_res: Vec<fancy_regex::Regex>,
     /// [`whole_words_before_merges`].
     whole_words: bool,
+    /// [`digits_in_threes`].
+    digits_in_threes: bool,
     /// Special tokens sorted by length descending (for matching)
     special_tokens: Vec<(String, u32)>,
     /// Whether this is a SentencePiece tokenizer (uses ▁ for spaces, no byte encoding)
@@ -319,6 +340,7 @@ impl BpeTokenizer {
             byte_encoder,
             pre_tok_res,
             whole_words: !is_sentencepiece && whole_words_before_merges(pre_type),
+            digits_in_threes: digits_in_threes(pre_type),
             special_tokens,
             is_sentencepiece,
             gemma4,
@@ -417,6 +439,19 @@ impl BpeTokenizer {
                 }
             }
             fragments = next;
+        }
+        if self.digits_in_threes {
+            let a_run = |f: &str| f.starts_with(char::is_numeric);
+            return fragments
+                .into_iter()
+                .flat_map(|f| {
+                    if a_run(f) {
+                        in_threes_from_the_right(f)
+                    } else {
+                        vec![f]
+                    }
+                })
+                .collect();
         }
         fragments
     }
@@ -1576,7 +1611,33 @@ mod pre_tokenizer_tests {
             ["x", ":", " ", "1", "2", ";\n\n", "HTTPServer", " it", "'s"]
         );
         assert_eq!(words("tekken-num3", "1234567"), ["1", "234", "567"]);
-        // A vowel sign stays with its letter: one word, not one a sign.
+        // Cut as the model's own rule cuts, whatever is around the digits.
+        let own_rule = fancy_regex::Regex::new(&PRE_TEKKEN_NUM3.replace(
+            r"\p{N}+|",
+            r"\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}|",
+        ))
+        .unwrap();
+        for text in [
+            "",
+            "1",
+            "12",
+            "123",
+            "1234",
+            "a12345678 b",
+            "  90123\n4",
+            "x1y22z4444",
+            "٣٤٥٦٧ और १२३४",
+            "3.14159265, 1,000,000 and v0.3.363-alpha",
+            "²³¼ 10½",
+        ] {
+            let expected: Vec<&str> = own_rule
+                .find_iter(text)
+                .map(|m| m.unwrap().as_str())
+                .collect();
+            assert_eq!(words("tekken-num3", text), expected, "{text}");
+        }
+        // The rule itself looked to the run's end at every group.
+        assert_eq!(words("tekken-num3", &"7".repeat(300_000)).len(), 100_000);
         for pre in ["tekken", "gpt-4o"] {
             assert_eq!(words(pre, "हिन्दी भाषा"), ["हिन्दी", " भाषा"], "{pre}");
         }

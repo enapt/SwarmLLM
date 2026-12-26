@@ -2877,6 +2877,27 @@ mod refusal_tests {
         ]
         .concat();
         assert!(header(1, 0, &huge).is_err());
+        // A size that does fit a number and no computer: read, then refused
+        // where the tensor is.
+        let mut file = std::io::Cursor::new(
+            [
+                &b"GGUF"[..],
+                &3u32.to_le_bytes()[..],
+                &1u64.to_le_bytes()[..],
+                &0u64.to_le_bytes()[..],
+                &string("t")[..],
+                &2u32.to_le_bytes()[..],
+                &4096u64.to_le_bytes()[..],
+                &(1u64 << 40).to_le_bytes()[..],
+                &0u32.to_le_bytes()[..],
+                &0u64.to_le_bytes()[..],
+            ]
+            .concat(),
+        );
+        let ct = gguf_file::Content::read(&mut file).expect("the header alone says nothing wrong");
+        assert!(ct
+            .tensor(&mut file, "t", &candle_core::Device::Cpu)
+            .is_err());
         assert!(header(0, 0, &[]).is_ok());
     }
 
