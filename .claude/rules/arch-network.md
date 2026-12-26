@@ -116,7 +116,7 @@ Streaming rr sends MUST set `SendDirectMessage.delivery_request_id` for the `RR_
 
 ## A split keeps its conversation's prompt between turns (#10; reply: #433 (3))
 
-**`pipeline::split_prompt_cache`** decides, only if EVERY segment advertises `features::SPLIT_PROMPT_CACHE`; trailers `0x0D` (AAD-bound), `0x09`. A reply's end sends `KeepReply` for the cancel (`KEEPS_REPLY`, owner-checked), not for a recurrent model (#643). A/B `…_SPLIT_PROMPT_CACHE=0`, `…_KEEP_REPLY=0|always`. A recurrent first conversation saves its opening too (#639): `0x18`, only if EVERY segment advertises `features::SPLIT_OPENING_SAVE`; `model_worker::split_opening_point` bounds it, `PrefixCache::mark_chain_opening` keeps it. A/B `…_SPLIT_OPENING_SAVE=0`.
+**`pipeline::split_prompt_cache`** decides, if EVERY segment advertises `features::SPLIT_PROMPT_CACHE`; trailers `0x0D` (AAD-bound), `0x09`. A reply's end sends `KeepReply` for the cancel (`KEEPS_REPLY`, owner-checked), not for a recurrent model (#643). A/B `…_SPLIT_PROMPT_CACHE=0`, `…_KEEP_REPLY=0|always`. A recurrent first conversation saves its opening too (#639): `0x18`, if EVERY segment advertises `features::SPLIT_OPENING_SAVE`; `model_worker::split_opening_point` bounds it, `PrefixCache::mark_chain_opening` keeps it. A/B `…_SPLIT_OPENING_SAVE=0`.
 
 → `docs/invariants/network.md` § "A split keeps its conversation's prompt between turns"
 
@@ -279,7 +279,7 @@ Peer-exchange answers are built ONLY by **`helpers::pex_answer`**; lost peers ar
 
 ## Whether a peer is on our LAN is decided only from what WE observed
 
-Never derive `is_lan_peer` from `identify::Info`; a round trip counts only behind our own router (**`exchange_says_lan`**, #656). Guard `lan_membership_is_never_decided_from_what_a_peer_told_us`.
+Never derive `is_lan_peer` from `identify::Info` or a 2+ hop address (`multiaddr_is_local`), a round trip only behind our router (`exchange_says_lan`). Guard `lan_membership_is_never_decided_from_what_a_peer_told_us`.
 
 → `docs/invariants/network.md` § "LAN membership is decided only from what we observed"
 

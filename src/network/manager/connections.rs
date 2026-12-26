@@ -351,6 +351,12 @@ impl NetworkManager {
             .metrics
             .peer_links
             .down(&peer_id, connection_id);
+        // One of several is enough: a laptop carried out of the home is back
+        // over a relay before its connection here times out, and that close is
+        // then not its last (security review, 2026-12-26).
+        if let Some(nid) = self.peer_to_node.get(&peer_id).map(|n| n.clone()) {
+            self.shared_state.forget_the_home_distance(&nid);
+        }
         // Drop the failure count with the connection it described. Also the
         // only place the map shrinks, so cap it against a churn storm.
         self.rr_failures.remove(&peer_id);

@@ -2221,12 +2221,31 @@ misdirected.
 not persisted, so restarting on a fixed build clears any bad classification.
 
 **What a change must keep.** The three legitimate inputs are ours: the
-connection's remote address, mDNS, and a measured RTT. A relayed connection
-carries no `ip4`/`ip6` hop at all, so `multiaddr_is_local` answers false for it,
-which is correct. `an_asset…`-style scans are not enough here — the guard
+connection's remote address, mDNS, and a measured RTT. That address must be ONE
+hop (next paragraph). `an_asset…`-style scans are not enough here — the guard
 inspects the statements that COMPUTE the decision (`let addr_is_lan =` /
 `let is_lan =`), because the `PeerInfo` literal legitimately stores
 `addresses: info.listen_addrs` in the same statement as `is_lan_peer: is_lan`.
+
+**An address this node dialled is text the peer wrote (security review,
+2026-12-26).** This section said a relayed connection has no `ip4` hop. True of
+an INBOUND circuit (`/p2p/<peer>` alone); for one this node dials, the recorded
+address is the dialled one, relay and all, and `multiaddr_is_local` answered yes
+for a private hop ANYWHERE in it. Two ways in, neither needing a computer at that
+address: `/ip4/192.168.1.9/tcp/8810/p2p/<relay>/p2p-circuit/p2p/<peer>` where this
+node is connected to that relay already (libp2p-relay's client then never dials
+the relay's address), and `/ip4/192.168.1.9/ip4/<public>/tcp/8810` (libp2p-tcp's
+`multiaddr_to_socketaddr` pops from the END and ignores the rest). A stranger this
+node dialled so was a LAN peer: inside private mode while
+`private_mode_allow_lan` is on, and since #775 past the upload limit if it was
+also under 5 ms away. Now the address counts only if it is one hop, and that hop
+private. Test `a_private_hop_beside_another_is_not_a_local_connection`. Every
+release up to v0.3.361 has it. Found by reading; no such peer was seen.
+
+⚠ **Still open** (#780): where a program on this computer stands between it and
+the internet and rewrites the sender (Docker Desktop's port forwarding, a Windows
+`portproxy` into WSL, a tunnel ending on this host), every inbound peer comes from
+a private address of ours.
 
 ⚠ **Still open**: the flag is sticky (`was_lan || addr_is_lan`, cleared only by
 mDNS `Expired`), so a single spurious sub-5 ms RTT sample latches LAN for the

@@ -110,7 +110,7 @@ impl super::SharedState {
             .note(Instant::now(), ms);
     }
 
-    /// `peer`'s last connection closed: what was measured to a computer on this
+    /// A connection to `peer` closed: what was measured to a computer on this
     /// network goes at once, not with its age like any other's. A laptop that
     /// leaves the home and comes back over an overlay network would else be a
     /// millisecond away for another quarter of an hour, and be sent parts past
