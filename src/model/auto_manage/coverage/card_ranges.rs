@@ -733,14 +733,14 @@ fn plan_runs(layers: u32, parts: &[Part], cards: &[Card], copies: u32) -> Vec<Op
             lacking_bytes(parts, &c.has, x, e, layers).saturating_add(in_flight) <= c.disk_bytes
         })
     };
-    // What a card keeps of the run the last plan gave it (`Card::before`).
-    // A processor's run is trimmed to what it lifts, so it may still take it
-    // while some window it may take contains it (#532).
+    // What a card keeps of the run the last plan gave it (`Card::before`). It
+    // may still take it while some window it may take contains it: a
+    // processor's run is trimmed to what it lifts (#532), and a card's room
+    // may have grown since. The run is fetched as it was given and grows
+    // after, rather than move to one side of its first parts (#773).
     let committed = |c: &Card| {
         c.before.and_then(|(x, e)| {
-            let takes_it = windows_of(c)
-                .iter()
-                .any(|&(wx, we)| (wx, we) == (x, e) || (c.processor && wx <= x && e <= we));
+            let takes_it = windows_of(c).iter().any(|&(wx, we)| wx <= x && e <= we);
             keeps(parts, c, (x, e), takes_it)
         })
     };
@@ -2194,6 +2194,25 @@ mod tests {
         assert_eq!(
             plan_card_ranges(32, &parts(), &[c, beside], 1)[0],
             Some((28, 32))
+        );
+    }
+
+    /// The room GROWS while a run is being fetched, so every window the card
+    /// may take is wider than the run it was given: it finishes that run. Freed
+    /// to choose, it went to the side that lifted most and gave the first parts
+    /// it had fetched back (pre-release review, 2026-12-26).
+    #[test]
+    fn a_run_being_fetched_is_finished_when_the_room_grows() {
+        // Given layers 12-20 when its card took eight, and part 3 has landed.
+        let mut c = card(1, 16, &[3]);
+        c.before = Some((12, 20));
+        // Layers 0-16 stand on another card: 16-32 would lift the most, and
+        // leaves part 3 out.
+        let mut beside = card(2, 16, &[0, 1, 2, 3]);
+        beside.before = Some((0, 16));
+        assert_eq!(
+            plan_card_ranges(32, &parts(), &[c, beside], 1)[0],
+            Some((12, 20))
         );
     }
 
