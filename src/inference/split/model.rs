@@ -101,6 +101,10 @@ pub struct SplitModel {
     /// head there, so the head is read onto the card for it even where a
     /// guess head's block went to the machine's memory (`shards`, #485).
     pub(super) block_drafter_takes_the_card: bool,
+    /// A split's first segment read for another computer's reply: what guesses
+    /// beside one is on this computer's disk and was not read (#782,
+    /// `ShardLoadParams::with_guessers`).
+    pub(super) guessers_left_out: bool,
     /// The first rows of the head a block drafter reads (`output`, else
     /// `drafter_head`), where that head is on the processor and no guess head
     /// keeps them already (`MtpHead::hot`): its guesses read them and the

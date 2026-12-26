@@ -76,6 +76,7 @@ impl LocalEmbedder {
                 is_last: false,
                 manifest: &manifest,
                 force_cpu: true,
+                with_guessers: false,
             },
         )?;
         tracing::info!(
@@ -272,6 +273,7 @@ mod tests {
                 is_last: false,
                 manifest: &manifest,
                 force_cpu: true,
+                with_guessers: false,
             },
         )
         .unwrap();

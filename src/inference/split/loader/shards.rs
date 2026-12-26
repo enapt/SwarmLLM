@@ -68,6 +68,7 @@ impl SplitModel {
             is_first,
             is_last,
             true,
+            true,
         )
     }
 
@@ -101,11 +102,13 @@ impl SplitModel {
             is_first,
             is_last,
             false,
+            true,
         )
     }
 
+    /// `with_guessers`: `ShardLoadParams::with_guessers`.
     #[allow(clippy::too_many_arguments)]
-    fn load_from_shards_inner(
+    pub(crate) fn load_from_shards_inner(
         model_dir: &Path,
         shard_files: Vec<(u32, PathBuf)>,
         tensor_entries: &[Vec<crate::types::ShardTensorEntry>],
@@ -115,6 +118,7 @@ impl SplitModel {
         is_first: bool,
         is_last: bool,
         force_cpu: bool,
+        with_guessers: bool,
     ) -> Result<Self, SwarmError> {
         let header_path = model_dir.join(crate::model::shard::HEADER_FILENAME);
         if !header_path.exists() {
@@ -324,9 +328,18 @@ impl SplitModel {
         // A guess head beside a first segment reads the trunk through the same
         // head (#425 (a)): where its parts are here too, the head is loaded
         // beside the segment and the output head read for it.
+        // Neither where another computer leads the reply: only the one that
+        // leads it asks a guesser beside its first segment (#782). Said on the
+        // model, so a reply led from here later reads them.
+        let first_that_guesses = is_first && !is_last && with_guessers;
+        let guessers_left_out = is_first
+            && !is_last
+            && !with_guessers
+            && (drafter_beside(model_dir)
+                || (layer_start == 0 && guess_head_parts_held(&ct, &reader)));
         let guess_head_beside_first =
-            is_first && !is_last && layer_start == 0 && guess_head_parts_held(&ct, &reader);
-        let drafter_head = (is_first && !is_last)
+            first_that_guesses && layer_start == 0 && guess_head_parts_held(&ct, &reader);
+        let drafter_head = first_that_guesses
             .then(|| drafter_head_info(model_dir, &ct, &reader, guess_head_beside_first))
             .flatten();
         // A weight-tied model's head IS its token table (every Gemma 4), which
@@ -342,8 +355,7 @@ impl SplitModel {
                 )
             })
             .map(|(path, at)| (path, Some(at)));
-        let drafter_reads_the_table = is_first
-            && !is_last
+        let drafter_reads_the_table = first_that_guesses
             && drafter_beside(model_dir)
             && !ct.tensor_infos.contains_key("output.weight");
         // This range's own placement where the daemon sent one
@@ -375,7 +387,9 @@ impl SplitModel {
                     // A block drafter beside it that will be attached on the
                     // card reads the same output head there (#485): the load
                     // weighs whether it will (`mtp::drafter_takes_the_card`).
-                    block_drafter_charged: drafter_charged_beside(model_dir),
+                    block_drafter_charged: (!guessers_left_out)
+                        .then(|| drafter_charged_beside(model_dir))
+                        .flatten(),
                 },
             )
         });
@@ -397,6 +411,7 @@ impl SplitModel {
         if model.ends_a_split() {
             model.table_on_disk = table_in_a_part_here;
         }
+        model.guessers_left_out = guessers_left_out;
         // The head a range ending the model already holds here, where this
         // process loaded one first (#458): shared, it adds nothing to charge.
         let lent = drafter_head

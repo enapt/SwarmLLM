@@ -601,8 +601,28 @@ mod tests {
             .peer_registry
             .insert(d.clone(), peer_advertising(&d, 0));
         let local = state.identity.node_id().clone();
+        // The warm-up asks the same before there is a request, and of the
+        // model whole on one peer too (#782).
+        let warmed_as_led = |segments: &[PipelineSegment]| {
+            let model = &executor_for(state.clone(), segments.to_vec())
+                .request
+                .model_id;
+            crate::inference::pipeline::remote_generate::a_question_would_be_led_there(
+                &state,
+                model,
+                segments,
+                crate::types::KeepAsked::Unasked,
+            )
+        };
+        assert!(warmed_as_led(&[segment(b.clone(), (0, 32))]));
+        assert!(!warmed_as_led(&[segment(local.clone(), (0, 32))]));
+        assert!(!warmed_as_led(&[]));
         let delegated = |segments: Vec<PipelineSegment>| {
-            delegation_eligible(&executor_for(state.clone(), segments))
+            let led = delegation_eligible(&executor_for(state.clone(), segments.clone()));
+            if segments.len() > 1 {
+                assert_eq!(warmed_as_led(&segments), led, "{segments:?}");
+            }
+            led
         };
 
         assert!(

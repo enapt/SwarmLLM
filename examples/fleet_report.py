@@ -67,6 +67,8 @@ def loaded(entry):
         text += f" — {entry['layers'] - card} of {entry['layers']} layers on its PROCESSOR"
     if entry.get("on_processor_because"):
         text += f" ({entry['on_processor_because']})"
+    if entry.get("end_guesser"):
+        text += f", guesser at its end: {entry['end_guesser']}"
     if entry.get("card_free_at_load_mb"):
         text += f", {entry['card_free_at_load_mb']} MB of card free at load"
     return text

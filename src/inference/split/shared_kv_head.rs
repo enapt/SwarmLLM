@@ -577,6 +577,7 @@ impl SplitModel {
                 beside_a_card,
                 "Gemma 4 helper not attached: no room beside one conversation"
             );
+            self.no_helper_here(swarmllm_types::BlockDrafterState::NoRoom);
             return;
         }
         let table = (table, self.embedding_scale());
@@ -599,7 +600,18 @@ impl SplitModel {
                 );
                 self.shared_kv_head = Some(std::sync::Arc::new(head));
             }
-            Err(e) => tracing::warn!(error = %e, "Gemma 4 helper not attached"),
+            Err(e) => {
+                tracing::warn!(error = %e, "Gemma 4 helper not attached");
+                self.no_helper_here(swarmllm_types::BlockDrafterState::FailedToLoad);
+            }
+        }
+    }
+
+    /// Why no helper sits where a split ends here ([`SplitModel::guesser_at_the_end`]). Beside a whole model the block drafter's own word
+    /// stands: its replies say how they were guessed.
+    fn no_helper_here(&mut self, why: swarmllm_types::BlockDrafterState) {
+        if self.ends_a_split() {
+            self.block_drafter_state = why;
         }
     }
 

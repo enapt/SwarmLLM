@@ -773,6 +773,7 @@ fn a_peer_running_another_model_is_a_candidate_whose_room_may_come_back() {
             card_free_at_load_mb: None,
             on_processor_because: None,
             expert_banks: None,
+            end_guesser: None,
         }];
         state.peer_registry.insert(
             holder.clone(),
@@ -919,6 +920,7 @@ fn a_peers_room_held_by_this_nodes_own_last_use_is_counted_once_its_floor_has_pa
             card_free_at_load_mb: None,
             on_processor_because: None,
             expert_banks: None,
+            end_guesser: None,
         }];
         state.peer_registry.insert(
             holder.clone(),
@@ -1070,6 +1072,7 @@ fn a_run_inside_a_peers_loaded_range_costs_no_load_where_it_serves_slices() {
             card_free_at_load_mb: None,
             on_processor_because: None,
             expert_banks: None,
+            end_guesser: None,
         }];
         state.peer_registry.insert(
             peer.clone(),
@@ -1182,6 +1185,7 @@ fn a_peer_idle_since_our_own_use_is_offered_a_fresh_slice() {
         card_free_at_load_mb: None,
         on_processor_because: None,
         expert_banks: None,
+        end_guesser: None,
     }];
     state.peer_registry.insert(
         peer.clone(),
@@ -1306,6 +1310,7 @@ fn a_warm_peers_card_layers_are_the_ones_its_card_runs() {
             card_free_at_load_mb: None,
             on_processor_because: None,
             expert_banks: None,
+            end_guesser: None,
         }];
         state.peer_registry.insert(
             peer.clone(),
@@ -5191,6 +5196,7 @@ fn a_peer_that_publishes_its_ranges_is_priced_by_them() {
             card_free_at_load_mb: None,
             on_processor_because: None,
             expert_banks: None,
+            end_guesser: None,
         }];
         state.peer_registry.insert(
             node.clone(),
@@ -5575,6 +5581,7 @@ fn a_peers_idle_workers_of_other_models_are_room_for_this_one() {
         card_free_at_load_mb: None,
         on_processor_because: None,
         expert_banks: None,
+        end_guesser: None,
     }];
     let bytes_per_layer = 100 * 1_048_576;
     let bound = |model: &str| {
@@ -10921,6 +10928,7 @@ fn publish_resident(state: &SharedState, node: &NodeId, model: &ModelId, range: 
         card_free_at_load_mb: None,
         on_processor_because: None,
         expert_banks: None,
+        end_guesser: None,
     }];
 }
 

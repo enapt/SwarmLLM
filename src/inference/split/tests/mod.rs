@@ -35,6 +35,14 @@ pub(crate) fn plain_test_model(num_layers: usize, hidden_dim: usize) -> super::S
     common::make_test_split_model(num_layers, hidden_dim)
 }
 
+/// Layers 0 to 4 of 6, a split's first segment; `left_out`: read for another
+/// computer's reply, without the guessers on this computer's disk (#782).
+pub(crate) fn a_first_segment(left_out: bool) -> super::SplitModel {
+    let mut first = common::make_test_split_model(4, 64);
+    first.guessers_left_out = left_out;
+    first
+}
+
 /// Layers 4 to 8 of 8 with the output head, a split's end, and beside it a drafter that reads layers 1, 3, 5 and 6; `None` for the drafter's
 /// layers: none sits there.
 pub(crate) fn a_split_end(drafter_reads: Option<Vec<usize>>) -> super::SplitModel {

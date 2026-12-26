@@ -115,6 +115,7 @@ pub(super) fn on_ask(
                 &ask.layer_ranges,
             );
         let (model_id, ranges) = (ask.model_id.clone(), ask.layer_ranges.clone());
+        let leads = !ask.asker_leads;
         // The authenticated sender: the coordinator asking for itself (#553).
         let asked_by = crate::inference::process_pool::Requester::from_peer(Some(asker.clone()));
         answer(network_tx, asker, asker_peer_bytes, ask, verdict).await;
@@ -125,7 +126,7 @@ pub(super) fn on_ask(
             shared_state.side_files_for_a_load(&model_id).await;
             shared_state
                 .model_process_pool
-                .load_ahead_for_a_peer(&model_id, &ranges, asked_by)
+                .load_ahead_for_a_peer(&model_id, &ranges, asked_by, leads)
                 .await;
         }
     });
@@ -259,6 +260,7 @@ mod tests {
             model_id: crate::types::ModelId("m".into()),
             layer_ranges: ranges,
             prompt_tokens,
+            asker_leads: true,
         }
     }
 

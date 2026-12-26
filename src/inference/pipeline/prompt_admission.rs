@@ -145,6 +145,8 @@ pub(crate) fn warm_the_route_ahead(
     let (shared, model) = (shared_state.clone(), model_id.clone());
     tokio::spawn(async move { shared.model_header_here(&model).await });
     let local = shared_state.identity.node_id().clone();
+    // There is no request yet to read an instruction from.
+    let keep = crate::types::KeepAsked::Unasked;
     let plan = crate::inference::scheduler::PipelineScheduler::new(shared_state.clone())
         .assemble_pipeline_for(
             model_id,
@@ -152,7 +154,7 @@ pub(crate) fn warm_the_route_ahead(
             uuid::Uuid::new_v4(),
             crate::inference::scheduler::Purpose::Preview,
             None,
-            crate::types::KeepAsked::Unasked,
+            keep,
         );
     let (segments, may_guess) = match plan {
         Ok(plan) => (plan.segments, plan.supports_speculative),
@@ -193,11 +195,23 @@ pub(crate) fn warm_the_route_ahead(
             }
         });
     }
+    let led_by = segments
+        .first()
+        .filter(|_| {
+            super::remote_generate::a_question_would_be_led_there(
+                shared_state,
+                model_id,
+                &segments,
+                keep,
+            )
+        })
+        .map(|head| head.node_id.clone());
     let peers_asked = ask_peers_to_warm(
         shared_state,
         network_tx,
         model_id,
         each_peer_with_its_ranges(&segments, &local),
+        led_by.as_ref(),
     );
     tracing::info!(
         model_id = %model_id,
@@ -225,12 +239,14 @@ fn run_whole_here(segments: &[PipelineSegment], local: &NodeId) -> Option<(u32, 
 
 /// Send each peer that understands it a warm-up question for its ranges, over
 /// a live connection only, without waiting: a full network queue drops the
-/// question, as a dropped answer would. Returns how many were sent.
+/// question, as a dropped answer would. Returns how many were sent. `led_by`:
+/// the peer that would lead the reply, if one would.
 fn ask_peers_to_warm(
     shared_state: &SharedState,
     network_tx: &mpsc::Sender<NetworkCommand>,
     model_id: &ModelId,
     peers: Vec<(NodeId, Vec<(u32, u32)>)>,
+    led_by: Option<&NodeId>,
 ) -> usize {
     // One id for the warm-up; each question its own (`ask_id`), as `ask_peers`
     // keys them. Nothing here or there is kept under either.
@@ -251,6 +267,7 @@ fn ask_peers_to_warm(
             model_id: model_id.clone(),
             layer_ranges,
             prompt_tokens: WARM_UP_PROMPT_TOKENS,
+            asker_leads: led_by != Some(&node_id),
         });
         let queued = network_tx.try_send(NetworkCommand::SendDirectMessage {
             target_peer_bytes,
@@ -441,6 +458,7 @@ pub(super) async fn ask_peers(
             model_id: model_id.clone(),
             layer_ranges,
             prompt_tokens,
+            asker_leads: true,
         });
         let sent = network_tx
             .send(NetworkCommand::SendDirectMessage {
@@ -900,6 +918,7 @@ mod tests {
                 (c.clone(), vec![(10, 20)]),
                 (d.clone(), vec![(10, 20)]),
             ],
+            None,
         );
         assert_eq!(sent, 1);
         let Ok(NetworkCommand::SendDirectMessage {
@@ -914,7 +933,32 @@ mod tests {
         assert_eq!(ask.model_id, model);
         assert_eq!(ask.layer_ranges, vec![(0, 10), (20, 32)]);
         assert_eq!(ask.prompt_tokens, WARM_UP_PROMPT_TOKENS);
+        assert!(ask.asker_leads, "this node leads: nothing guesses there");
         assert!(rx.try_recv().is_err(), "nobody else was asked");
+
+        ask_peers_to_warm(
+            &state,
+            &tx,
+            &model,
+            vec![(b.clone(), vec![(0, 10)])],
+            Some(&b),
+        );
+        let Ok(NetworkCommand::SendDirectMessage {
+            message: SwarmMessage::PromptAdmissionAsk(ask),
+            ..
+        }) = rx.try_recv()
+        else {
+            panic!("the peer that would lead was not asked");
+        };
+        assert!(
+            !ask.asker_leads,
+            "the peer that leads reads its guessers too"
+        );
+        // A version before the word leaves it out, and its peer may lead.
+        let mut older = serde_json::to_value(&ask).unwrap();
+        older.as_object_mut().unwrap().remove("asker_leads");
+        let read: PromptAdmissionAsk = serde_json::from_value(older).unwrap();
+        assert!(!read.asker_leads);
     }
 
     /// A peer's refusal is repeated without the prefix its error type printed,

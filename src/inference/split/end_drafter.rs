@@ -161,11 +161,28 @@ impl SplitModel {
         self.ends_a_split() && self.block_drafter.is_some()
     }
 
-    /// What the drafter at a split's end takes of the machine's memory, weights and cache, where that end runs on the processor.
-    pub(super) fn end_drafter_machine_bytes(&self) -> u64 {
+    /// Where a split ends at this range: whether something guesses there for whoever leads it, this drafter or Gemma 4's own helper, and
+    /// if not why. `None` for any other range.
+    pub(crate) fn guesser_at_the_end(&self) -> Option<swarmllm_types::BlockDrafterState> {
+        use swarmllm_types::BlockDrafterState;
+        // A view's guesser is the loaded copy's, which speaks for itself.
+        if !self.ends_a_split() || self.viewed_from().is_some() {
+            return None;
+        }
+        Some(match self.block_drafter_state {
+            _ if self.has_shared_kv_head() => BlockDrafterState::Attached,
+            // Nothing tried to read one.
+            BlockDrafterState::Unknown => BlockDrafterState::NotHeld,
+            said => said,
+        })
+    }
+
+    /// What the drafter at a split's end takes of the machine's memory, weights and cache, where that end runs on the processor. 0 for a
+    /// view, whose drafter is the loaded copy's, as [`SplitModel::guessers_card_bytes`] counts one.
+    pub(crate) fn end_drafter_machine_bytes(&self) -> u64 {
         self.block_drafter
             .as_ref()
-            .filter(|d| self.ends_a_split() && d.device().is_cpu())
+            .filter(|d| self.viewed_from().is_none() && self.ends_a_split() && d.device().is_cpu())
             .map_or(0, |d| d.bytes)
     }
 

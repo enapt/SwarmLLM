@@ -3838,6 +3838,7 @@ pub(crate) mod tests {
                 card_free_at_load_mb: None,
                 on_processor_because: None,
                 expert_banks: None,
+                end_guesser: None,
             }];
             c
         };
@@ -3921,6 +3922,7 @@ pub(crate) mod tests {
                         card_free_at_load_mb: None,
                         on_processor_because: None,
                         expert_banks: None,
+                        end_guesser: None,
                     })
                 }),
             ),

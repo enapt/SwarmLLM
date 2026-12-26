@@ -828,6 +828,12 @@ pub struct PromptAdmissionAsk {
     pub layer_ranges: Vec<(u32, u32)>,
     /// The prompt's length in positions.
     pub prompt_tokens: u32,
+    /// The asker leads the reply itself, so what guesses beside the model's
+    /// first layers is not read with them there (FUTURE_WORK #782). Not said —
+    /// the asked computer will lead, or the asker is a version before this —
+    /// it is.
+    #[serde(default)]
+    pub asker_leads: bool,
 }
 
 /// A peer's answer to a [`PromptAdmissionAsk`].

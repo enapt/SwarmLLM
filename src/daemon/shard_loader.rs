@@ -23,6 +23,10 @@ pub struct ShardLoadParams<'a> {
     /// setting entirely — configuring `gpu_layers = 0` (the documented
     /// "CPU only" value, and the shipped default) still ran on the GPU.
     pub force_cpu: bool,
+    /// Read what only a guesser beside a split's FIRST segment needs too: the
+    /// guess head and the output head it and a block drafter read through.
+    /// Only for the computer that leads the reply (#782).
+    pub with_guessers: bool,
 }
 
 /// Map an `inference.gpu_layers` value to the loader's `force_cpu` flag.
@@ -190,7 +194,7 @@ pub fn try_load_from_shards(
     );
 
     if params.force_cpu {
-        return crate::inference::split::SplitModel::load_from_shards_cpu(
+        return crate::inference::split::SplitModel::load_from_shards_inner(
             model_dir,
             shard_files,
             &tensor_entries,
@@ -199,10 +203,12 @@ pub fn try_load_from_shards(
             layer_end,
             is_first,
             is_last,
+            true,
+            params.with_guessers,
         );
     }
 
-    let result = crate::inference::split::SplitModel::load_from_shards(
+    let result = crate::inference::split::SplitModel::load_from_shards_inner(
         model_dir,
         shard_files.clone(),
         &tensor_entries,
@@ -211,6 +217,8 @@ pub fn try_load_from_shards(
         layer_end,
         is_first,
         is_last,
+        false,
+        params.with_guessers,
     );
 
     // GPU OOM fallback: retry on CPU so the model is still usable (slower but functional)
@@ -220,7 +228,7 @@ pub fn try_load_from_shards(
                 model = %model_id,
                 "GPU OOM — retrying model load on CPU"
             );
-            crate::inference::split::SplitModel::load_from_shards_cpu(
+            crate::inference::split::SplitModel::load_from_shards_inner(
                 model_dir,
                 shard_files,
                 &tensor_entries,
@@ -229,6 +237,8 @@ pub fn try_load_from_shards(
                 layer_end,
                 is_first,
                 is_last,
+                true,
+                params.with_guessers,
             )
         }
         _ => result,

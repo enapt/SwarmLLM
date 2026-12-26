@@ -1815,6 +1815,17 @@ pub struct ResidentModelLayers {
     /// older node and from a worker with no banks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expert_banks: Option<ExpertBanks>,
+    /// Where these layers END a split: whether a guesser sits beside them for
+    /// whoever leads it (#772, Gemma 4's own #745), and if not why —
+    /// diagnostic only: nothing plans on it. A far end that guesses for nobody
+    /// looks from here like one that guesses badly; only the leader of a split
+    /// hears it from the end's answers. Never said of a model's first layers:
+    /// what guesses beside those is read only for a reply led from that
+    /// computer (#782), so it would tell a peer that its owner had asked
+    /// (#389 (a)). `None` from an older node and where no range held ends the
+    /// model without starting it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_guesser: Option<crate::BlockDrafterState>,
 }
 
 /// A worker's expert banks as its node tells peers
@@ -2520,6 +2531,7 @@ mod version_compat_tests {
             card_free_at_load_mb: None,
             on_processor_because: None,
             expert_banks: None,
+            end_guesser: None,
         };
         cap.resident_layers = vec![
             resident(
@@ -2594,6 +2606,7 @@ mod version_compat_tests {
             card_free_at_load_mb: None,
             on_processor_because: None,
             expert_banks: None,
+            end_guesser: None,
         }];
         assert_eq!(cap.card_room_for("m"), Some(7900 + 3000));
         assert_eq!(cap.card_room_for("idle"), Some(7900), "its own worker");
@@ -2623,6 +2636,7 @@ mod version_compat_tests {
                 card_free_at_load_mb: None,
                 on_processor_because: None,
                 expert_banks: None,
+                end_guesser: None,
             };
         // Nothing resident (also what an older build states): nothing held.
         assert!(!cap.room_held_by_other_models("planned"));
@@ -3133,6 +3147,7 @@ mod resident_ranges_tests {
             card_free_at_load_mb: Some(5_748),
             on_processor_because: Some(OnProcessorBecause::NotEnoughVram),
             expert_banks: None,
+            end_guesser: None,
         };
         let back: ResidentModelLayers =
             serde_json::from_str(&serde_json::to_string(&entry).unwrap()).unwrap();
@@ -3162,6 +3177,7 @@ mod resident_ranges_tests {
         assert_eq!(old.resident_layers[0].card_free_at_load_mb, None);
         assert_eq!(old.resident_layers[0].on_processor_because, None);
         assert_eq!(old.resident_layers[0].expert_banks, None);
+        assert_eq!(old.resident_layers[0].end_guesser, None);
         let unmeasured = ResidentModelLayers {
             decode_us_per_layer: None,
             card_layers: None,
@@ -3169,6 +3185,7 @@ mod resident_ranges_tests {
             card_free_at_load_mb: None,
             on_processor_because: None,
             expert_banks: None,
+            end_guesser: None,
             ..entry
         };
         let sent = serde_json::to_string(&unmeasured).unwrap();
@@ -3178,6 +3195,7 @@ mod resident_ranges_tests {
         assert!(!sent.contains("card_free_at_load_mb"));
         assert!(!sent.contains("on_processor_because"));
         assert!(!sent.contains("expert_banks"));
+        assert!(!sent.contains("end_guesser"));
 
         // A peer's expert banks (#366 (5)) cross whole, a share a later build
         // leaves out reads as none, and a field it adds is read past.
@@ -3193,6 +3211,18 @@ mod resident_ranges_tests {
         let back: ResidentModelLayers =
             serde_json::from_str(&serde_json::to_string(&banked).unwrap()).unwrap();
         assert_eq!(back, banked);
+        // What guesses where a split ends there: a word a later build adds is
+        // read as unknown, never a refused capability.
+        let guesses: ResidentModelLayers = serde_json::from_value(serde_json::json!({
+            "model_id": "q", "layers": 18, "end_guesser": "no_room"
+        }))
+        .unwrap();
+        assert_eq!(guesses.end_guesser, Some(crate::BlockDrafterState::NoRoom));
+        let later: ResidentModelLayers = serde_json::from_value(serde_json::json!({
+            "model_id": "q", "layers": 18, "end_guesser": "asleep"
+        }))
+        .unwrap();
+        assert_eq!(later.end_guesser, Some(crate::BlockDrafterState::Unknown));
         let sparse: ResidentModelLayers = serde_json::from_value(serde_json::json!({
             "model_id": "q", "layers": 48,
             "expert_banks": { "banked_layers": 48, "slots": 18, "pinned_mb": 10008 }

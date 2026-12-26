@@ -235,6 +235,7 @@ where the spawn would now put at least half its layers on the card: the same ret
 processor anyway, the WARN `a worker retired so this model could move to the graphics card was
 replaced on the processor` follows, and that worker is never retired for a split again. A peer's
 reason for a slice on its processor is in `/api/admin/peers` → `resident[].on_processor_because`.
+Whether a guesser sits where a split ends there, and if not why, is in `resident[].end_guesser` (from v0.3.363; `examples/fleet_report.py` prints it).
 
 A worker already running a model that is handed a LATER run of layers its card cannot hold
 whole (v0.3.241+, #265) places that run across the card and the processor instead of failing

@@ -2448,6 +2448,7 @@ async fn reader_actor(
                     machine_guessers_bytes,
                     sibling_room_bytes,
                     block_drafter,
+                    end_guesser,
                     lent_bytes,
                 } = msg
                 {
@@ -2456,6 +2457,7 @@ async fn reader_actor(
                     card_beside.note_machine(machine_guessers_bytes);
                     card_beside.note_sibling_room(sibling_room_bytes);
                     card_beside.note_block_drafter(block_drafter);
+                    card_beside.note_end_guesser(end_guesser);
                     tracing::debug!(
                         model = %model_id,
                         guessers_mb = guessers_bytes >> 20,
@@ -4514,9 +4516,25 @@ pub(crate) struct CardBeside {
     /// [`ModelProcessPool::block_drafter_of_live_worker`] before it asks a
     /// peer for the drafter's rows.
     block_drafter: std::sync::Mutex<swarmllm_types::BlockDrafterState>,
+    /// The guesser where a split ends here, as reported
+    /// (`SplitModel::guesser_at_the_end`): told to other computers.
+    end_guesser: std::sync::Mutex<Option<swarmllm_types::BlockDrafterState>>,
 }
 
 impl CardBeside {
+    fn note_end_guesser(&self, said: Option<swarmllm_types::BlockDrafterState>) {
+        if let Ok(mut word) = self.end_guesser.lock() {
+            *word = said;
+        }
+    }
+
+    fn end_guesser(&self) -> Option<swarmllm_types::BlockDrafterState> {
+        self.end_guesser
+            .lock()
+            .map(|word| *word)
+            .unwrap_or_default()
+    }
+
     fn note_block_drafter(&self, said: swarmllm_types::BlockDrafterState) {
         if let Ok(mut word) = self.block_drafter.lock() {
             *word = said;
@@ -12456,6 +12474,8 @@ impl ModelProcessPool {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .and_then(crate::inference::worker_ipc::ExpertBankTotals::for_peers),
+                    // Whether a guesser sits where a split ends here (#772).
+                    end_guesser: handle.card_beside.end_guesser(),
                 });
             }
         }
@@ -13815,14 +13835,17 @@ impl ModelProcessPool {
     /// spawn measured 43.7 s, the serial figure), and the forward queues
     /// behind that load and finds it done. Nothing is keyed by the asker's
     /// request id. A refusal is left to the forward, which meets it as it
-    /// always has.
+    /// always has. `leads`: this computer will lead the reply, so the first
+    /// layers are read with what guesses beside them (#782).
     pub(crate) async fn load_ahead_for_a_peer(
         &self,
         model_id: &ModelId,
         ranges: &[(u32, u32)],
         asked_by: Requester,
+        leads: bool,
     ) {
-        self.load_ranges_ahead(model_id, ranges, asked_by).await;
+        self.load_ranges_ahead(model_id, ranges, asked_by, leads)
+            .await;
     }
 
     /// Load the range the OWNER's next question would run here, before they
@@ -13839,7 +13862,7 @@ impl ModelProcessPool {
     /// loads nothing the question would not, and is refused where the
     /// question would be. The idle unload still applies to what it loads.
     pub(crate) async fn load_ahead_for_the_owner(&self, model_id: &ModelId, ranges: &[(u32, u32)]) {
-        self.load_ranges_ahead(model_id, ranges, Requester::Owner)
+        self.load_ranges_ahead(model_id, ranges, Requester::Owner, true)
             .await;
     }
 
@@ -13854,8 +13877,15 @@ impl ModelProcessPool {
         sibling: Option<crate::inference::worker_ipc::SiblingDrafterAsk>,
     ) {
         if !self.holds_range(model_id, range) {
-            self.load_range_ahead(model_id, range, Tenancy::Tenant, Requester::Owner, sibling)
-                .await;
+            self.load_range_ahead(
+                model_id,
+                range,
+                Tenancy::Tenant,
+                Requester::Owner,
+                sibling,
+                true,
+            )
+            .await;
         }
     }
 
@@ -13971,17 +14001,31 @@ impl ModelProcessPool {
         model_id: &ModelId,
         ranges: &[(u32, u32)],
         requester: Requester,
+        leads: bool,
     ) {
         if ranges.len() >= 2 {
             self.planned_here
                 .note(model_id, ranges, std::time::Instant::now());
         }
         for &range in ranges {
-            if !self.holds_range(model_id, range) {
-                self.load_range_ahead(model_id, range, Tenancy::Tenant, requester, None)
+            if !self.holds_range(model_id, range)
+                || (leads && self.first_layers_lack_their_guessers(model_id, range))
+            {
+                self.load_range_ahead(model_id, range, Tenancy::Tenant, requester, None, leads)
                     .await;
             }
         }
+    }
+
+    /// Were the model's first layers read here for another computer's reply,
+    /// without what guesses beside them (#782)? A worker that read them for a
+    /// reply led here says how that went, if only that nothing is on the disk;
+    /// one still reading them says nothing yet, and the ask is then a no-op.
+    fn first_layers_lack_their_guessers(&self, model_id: &ModelId, range: (u32, u32)) -> bool {
+        range.0 == 0
+            && self.live_worker_has_loaded(model_id)
+            && self.block_drafter_of_live_worker(model_id)
+                == swarmllm_types::BlockDrafterState::Unknown
     }
 
     /// Load `helper` — a small model held whole here — before the owner's next
@@ -14007,7 +14051,7 @@ impl ModelProcessPool {
         };
         let requester = drafter_requester(Requester::Owner);
         if let Some(handle) = self
-            .load_range_ahead(helper, layers, tenancy, requester, None)
+            .load_range_ahead(helper, layers, tenancy, requester, None, false)
             .await
         {
             // Memory taken back from idle models tells a guest by this.
@@ -14024,6 +14068,7 @@ impl ModelProcessPool {
         tenancy: Tenancy,
         requester: Requester,
         sibling_drafter: Option<crate::inference::worker_ipc::SiblingDrafterAsk>,
+        leads: bool,
     ) -> Option<Arc<WorkerHandle>> {
         let handle = match self
             .get_or_spawn(model_id, range, tenancy, requester, RunShape::Plain)
@@ -14050,6 +14095,7 @@ impl ModelProcessPool {
             layer_start: range.0 as usize,
             layer_end: range.1 as usize,
             sibling_drafter,
+            leads,
         };
         // Before the send: from here its retirement waits for the card
         // memory the load takes (`DepartedWorker::card_mb_it_frees`).
@@ -16358,6 +16404,7 @@ impl ModelProcessPool {
             // Read where the worker is chosen, before this point (#574).
             fresh_slice: _,
         } = forward;
+        let leads = sender_peer_bytes.is_none();
         let pass_parties = PassParties::of(sender_peer_bytes.as_deref(), requester_node_id);
 
         // Split vision embeddings out of the JSON header into the binary
@@ -16386,6 +16433,7 @@ impl ModelProcessPool {
             layer_range,
             tp_meta,
             served_from,
+            leads,
             vision_embeddings_len: vision_len,
             requester_node_id,
             pre_embedded,
@@ -17029,6 +17077,8 @@ impl ModelProcessPool {
                 layer_range,
                 tp_meta,
                 served_from,
+                // Decode steps of ranges loaded by their prompt pass.
+                leads: false,
                 vision_embeddings_len: 0,
                 requester_node_id,
                 pre_embedded,
@@ -23384,6 +23434,35 @@ mod tests {
         assert!(pool.holds_segment(&m, (0, 24)));
     }
 
+    /// First layers read for another computer's reply are read again, with what guesses beside them, while their owner types (#782): known by the
+    /// worker having said nothing of a drafter since it loaded. A worker that said anything of it, one still loading, and a later range are left be.
+    #[tokio::test]
+    async fn first_layers_without_their_guessers_are_told_from_the_rest() {
+        use swarmllm_types::BlockDrafterState;
+        let pool = ModelProcessPool::new(std::path::PathBuf::from("/tmp/swarmllm-lack-guessers"));
+        pool.set_gpu_layers(-1);
+        pool.set_vram_budget_mb(6000);
+        let m = ModelId("split-0.5b".into());
+        pool.test_cost_curve.insert(m.clone(), (300, 50));
+        let h = admit_and_insert_gpu_worker(&pool, &m, 350, std::time::Duration::ZERO).await;
+        let first = (0, 12);
+        h.record_charged_segment(first, 0);
+        h.has_loaded.store(false, Ordering::Release);
+        assert!(!pool.first_layers_lack_their_guessers(&m, first), "loading");
+        h.has_loaded.store(true, Ordering::Release);
+        assert!(pool.first_layers_lack_their_guessers(&m, first));
+        assert!(!pool.first_layers_lack_their_guessers(&m, (12, 24)));
+        for said in [BlockDrafterState::NotHeld, BlockDrafterState::Attached] {
+            pool.with_the_live_worker_saying_of_its_drafter(&m, said);
+            assert!(
+                !pool.first_layers_lack_their_guessers(&m, first),
+                "{said:?}"
+            );
+        }
+        let other = ModelId("not-here".into());
+        assert!(!pool.first_layers_lack_their_guessers(&other, first));
+    }
+
     /// **A load ahead notes the plan's ranges for its spawn** (#481 (5),
     /// 2026-12-19): the route warmed while the owner types names this node's
     /// ranges together, so the spawn of the first leaves the card room for the
@@ -27701,6 +27780,7 @@ mod tests {
                 machine_guessers_bytes: 0,
                 sibling_room_bytes: 0,
                 block_drafter: swarmllm_types::BlockDrafterState::NoRoom,
+                end_guesser: Some(swarmllm_types::BlockDrafterState::Attached),
                 lent_bytes: (358 << 20) + 5,
             },
             &[],
@@ -27721,6 +27801,11 @@ mod tests {
         assert_eq!(
             card_beside.block_drafter(),
             swarmllm_types::BlockDrafterState::NoRoom
+        );
+        assert_eq!(
+            card_beside.end_guesser(),
+            Some(swarmllm_types::BlockDrafterState::Attached),
+            "and the word on what guesses where a split ends"
         );
         reader.abort();
         let _ = std::fs::remove_file(&name);
@@ -27836,6 +27921,7 @@ mod tests {
             machine_guessers_bytes: 0,
             sibling_room_bytes: 0,
             block_drafter: swarmllm_types::BlockDrafterState::Unknown,
+            end_guesser: None,
             lent_bytes: 0,
         };
         send_worker(&mut worker_end, &marker, &[])

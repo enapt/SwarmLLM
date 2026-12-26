@@ -52,6 +52,15 @@ the reply answer by answer. A/B `SWARMLLM_FAR_GUESSES_WEIGHED=0`.
 
 → `docs/invariants/inference.md` § "A split's next guesses are made where it ends" (**What they cost**)
 
+## What guesses beside a split's first segment is read only where the reply is led (#782)
+
+**`model_worker::LoadFor::leads`** says it at every load: a forward no peer sent (`IpcForward::leads`), or the owner's load ahead. For another computer's
+reply the guess head, its output head and the block drafter stay on the disk (`SplitModel::guessers_left_out`), the state stays `Unknown`, and the first
+reply led from here reads the range again (`loaded_without_its_guessers`), never under a running conversation. Never infer it from the rows a forward asks for: a
+long prompt's first piece asks for none. A warm-up's ask says `asker_leads` unless the asked peer would lead (`remote_generate::a_question_would_be_led_there`). A guesser added beside a first segment goes through `with_guessers`.
+
+→ `docs/invariants/inference.md` § "A first segment read for another computer's reply"
+
 ## Where both ends guess, the round goes to the end whose rounds write faster (#786)
 
 **`pipeline::whose_round::WhoseRound`** is the one choice between the far end's guesses and those of the guessers beside the first segment: words a millisecond

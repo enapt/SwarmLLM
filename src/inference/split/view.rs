@@ -290,6 +290,7 @@ impl SplitModel {
             // Read only where a load places the head it borrows (`shards`); a
             // view reads nothing.
             block_drafter_takes_the_card: false,
+            guessers_left_out: starts_model && self.guessers_left_out,
             drafter_hot: self.drafter_hot.clone().filter(|_| guesses),
             plain_steps: Default::default(),
             masks: None,

@@ -76,9 +76,11 @@ pub(super) struct AskedFor {
     round_ms: f64,
     /// The same read off rounds that asked for one guess, until the fit has forgotten them.
     plain_ms: Option<f64>,
-    /// Rounds left at one guess a round, and how long the last such rest was.
+    /// Rounds left at one guess a round, and how long the last such rest was: 0 once a trial has paid.
     resting: u32,
     last_rest: u32,
+    /// When a priced round last tried them. A rest teaches nothing, so replies that only rest leave a verdict its age, and it ends.
+    tried_at: Option<std::time::Instant>,
     /// Rounds that asked for one guess, for the reply's log line.
     pub rested: u32,
 }
@@ -110,6 +112,7 @@ impl AskedFor {
         self.spent_ms = self.spent_ms * REMEMBERED + ms;
         self.saved_ms *= REMEMBERED;
         self.judged += 1;
+        self.tried_at = Some(std::time::Instant::now());
         let lost_ms = self.spent_ms - self.saved_ms;
         let much = self.round_ms > 0.0 && lost_ms > LOST_ROUNDS * self.round_ms;
         let judged = self.judged >= JUDGED_AFTER;
@@ -118,11 +121,14 @@ impl AskedFor {
             *self = Self {
                 resting: self.last_rest,
                 last_rest: self.last_rest,
+                tried_at: self.tried_at,
                 rested: self.rested,
                 ..Self::default()
             };
         } else if judged {
             self.plain_ms = None;
+            // They pay again, so the next time they do not is a first time.
+            self.last_rest = 0;
         }
     }
 
@@ -248,15 +254,8 @@ pub(super) struct FarSource {
     plan: String,
 }
 
-/// What the replies of a plan learned of asking its far end, and when.
-type Verdicts = std::collections::HashMap<
-    String,
-    (
-        AskedFor,
-        swarmllm_types::BlockDrafterState,
-        std::time::Instant,
-    ),
->;
+/// What the replies of a plan learned of asking its far end, and beside which drafter there.
+type Verdicts = std::collections::HashMap<String, (AskedFor, swarmllm_types::BlockDrafterState)>;
 
 fn verdicts() -> std::sync::MutexGuard<'static, Verdicts> {
     static KEPT: std::sync::OnceLock<std::sync::Mutex<Verdicts>> = std::sync::OnceLock::new();
@@ -274,11 +273,15 @@ impl Drop for FarSource {
         let Some(beside) = self.judged_beside.filter(|_| self.answered > 0) else {
             return;
         };
+        // No round priced yet: nothing learned, and what an earlier reply learned stands.
+        if self.asked_for.tried_at.is_none() {
+            return;
+        }
         let mut kept = verdicts();
         if kept.len() >= VERDICTS_MOST && !kept.contains_key(&self.plan) {
             let oldest = kept
                 .iter()
-                .min_by_key(|(_, (_, _, at))| *at)
+                .min_by_key(|(_, (learned, _))| learned.tried_at)
                 .map(|(k, _)| k.clone());
             oldest.map(|k| kept.remove(&k));
         }
@@ -286,19 +289,23 @@ impl Drop for FarSource {
             rested: 0,
             ..std::mem::take(&mut self.asked_for)
         };
-        kept.insert(
-            std::mem::take(&mut self.plan),
-            (learned, beside, std::time::Instant::now()),
-        );
+        kept.insert(std::mem::take(&mut self.plan), (learned, beside));
     }
 }
 
 /// What earlier replies on `plan` learned, while links and loads are still what they were.
-fn learned_on(plan: &str) -> Option<(AskedFor, swarmllm_types::BlockDrafterState)> {
+fn learned_on(
+    plan: &str,
+    now: std::time::Instant,
+) -> Option<(AskedFor, swarmllm_types::BlockDrafterState)> {
     verdicts()
         .get(plan)
-        .filter(|(_, _, at)| at.elapsed() < crate::inference::dsd_controller::REPROBE_AFTER)
-        .map(|(learned, beside, _)| (learned.clone(), *beside))
+        .filter(|(learned, _)| {
+            learned.tried_at.is_some_and(|at| {
+                now.saturating_duration_since(at) < crate::inference::dsd_controller::REPROBE_AFTER
+            })
+        })
+        .cloned()
 }
 
 impl FarSource {
@@ -324,7 +331,7 @@ impl FarSource {
         });
         may.then(|| {
             let plan = super::plan_key(exec);
-            let (asked_for, judged_beside) = learned_on(&plan).unzip();
+            let (asked_for, judged_beside) = learned_on(&plan, std::time::Instant::now()).unzip();
             let asked_for: AskedFor = asked_for.unwrap_or_default();
             let one = asked_for.one_is_enough();
             let mut chains = TreeRounds::new(family.most_tree_rows());
@@ -565,8 +572,9 @@ mod tests {
     #[test]
     fn a_verdict_outlives_its_reply() {
         use swarmllm_types::BlockDrafterState;
+        let now = std::time::Instant::now;
         let reply = |plan: &str, answered: u32| {
-            let (asked_for, judged_beside) = learned_on(plan).unzip();
+            let (asked_for, judged_beside) = learned_on(plan, now()).unzip();
             FarSource {
                 in_trees: true,
                 chains: TreeRounds::new(8),
@@ -600,6 +608,19 @@ mod tests {
         assert!(second.asked_for.one_is_enough());
         assert!(!reply("another plan", 0).asked_for.one_is_enough());
 
+        // A reply that only rests goes on with the rest and leaves the verdict its age: replies in a row never hold it past its time.
+        let tried_at = second.asked_for.tried_at;
+        assert!(tried_at.is_some());
+        go_on(&mut second.asked_for, 1, 360.0, 290.0, 1);
+        drop(second);
+        let mut second = reply(plan, 1);
+        assert_eq!(
+            (second.asked_for.resting, second.asked_for.tried_at),
+            (left - 1, tried_at)
+        );
+        let later = now() + crate::inference::dsd_controller::REPROBE_AFTER;
+        assert!(learned_on(plan, later).is_none(), "tried afresh");
+
         let mut ask = FarAsk {
             count: 31,
             per_step: 15,
@@ -621,6 +642,20 @@ mod tests {
         *ask.got.lock().unwrap() = Some(answer(BlockDrafterState::NoRoom));
         second.take_in(&mut ask, 7, 100, false, false, None);
         assert!(!ask.one, "the drafter it was judged by is gone");
+    }
+
+    /// Guesses that pay again end the waits that grew while they did not: the next bad spell starts at the first wait.
+    #[test]
+    fn a_trial_that_pays_starts_the_waits_over() {
+        let mut a = AskedFor::default();
+        go_on(&mut a, 400, 55.0, 14.0, 0);
+        assert!(a.last_rest > FIRST_REST);
+        go_on(&mut a, LONGEST_REST + 2 * JUDGED_AFTER, 55.0, 14.0, 5);
+        assert_eq!((a.resting, a.last_rest), (0, 0));
+        while a.resting == 0 {
+            go_on(&mut a, 1, 55.0, 14.0, 0);
+        }
+        assert_eq!(a.last_rest, FIRST_REST);
     }
 
     /// Before a round is priced nothing is judged, and one guess a round is never none: the guesser there follows the reply.

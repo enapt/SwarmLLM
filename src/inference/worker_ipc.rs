@@ -95,6 +95,10 @@ pub enum DaemonMsg {
         layer_end: usize,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sibling_drafter: Option<SiblingDrafterAsk>,
+        /// Read ahead for a question of this computer's owner, who leads the
+        /// reply: with what guesses beside a split's first segment (#782).
+        #[serde(default)]
+        leads: bool,
     },
     /// Item 8 Phase 2b: daemon's reply to a `WorkerMsg::PrefixFetchProbe`.
     /// When `present == true`, the BLAKE3-verified `KvSnapshot` bytes are
@@ -502,6 +506,11 @@ pub enum WorkerMsg {
         sibling_room_bytes: u64,
         #[serde(default)]
         block_drafter: swarmllm_types::BlockDrafterState,
+        /// The guesser beside a held range that ends the model without starting
+        /// it (`SplitModel::guesser_at_the_end`), told to other computers
+        /// (`ResidentModelLayers::end_guesser`).
+        #[serde(default)]
+        end_guesser: Option<swarmllm_types::BlockDrafterState>,
         /// What of `guessers_bytes` a new range gets back: a guess head's copy
         /// (#481 (3c)), let go before the range loads.
         #[serde(default)]
@@ -679,6 +688,12 @@ pub struct IpcForward {
     /// is, or tensor-parallel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served_from: Option<(u32, u32)>,
+    /// This computer leads the reply: the forward is its own pipeline's, not
+    /// one a peer sent (`LayerForward::sender_peer_bytes`). On every forward —
+    /// a long prompt's first piece loads the range, and only its last asks for
+    /// rows — so a split's first segment is read with its guessers (#782).
+    #[serde(default)]
+    pub leads: bool,
     /// Byte length of the vision-embedding prefix at the head of the IPC
     /// binary payload (zero when absent). Vision embeddings used to live
     /// inside this JSON header as `Option<Vec<u8>>`, but serde_json encodes
@@ -1918,6 +1933,7 @@ mod tests {
                 machine_guessers_bytes: 644 << 20,
                 sibling_room_bytes: 512 << 20,
                 block_drafter: swarmllm_types::BlockDrafterState::NoRoom,
+                end_guesser: Some(swarmllm_types::BlockDrafterState::NotHeld),
                 lent_bytes: 358 << 20,
             },
             WorkerMsg::Drafted {
@@ -2147,6 +2163,7 @@ mod tests {
             layer_range: (0, 4),
             tp_meta: None,
             served_from: None,
+            leads: false,
             vision_embeddings_len: 0,
             requester_node_id: None,
             pre_embedded: false,
@@ -2196,6 +2213,7 @@ mod tests {
             layer_range: (0, 4),
             tp_meta: None,
             served_from: None,
+            leads: false,
             vision_embeddings_len: 0,
             requester_node_id: None,
             pre_embedded: false,
@@ -2247,6 +2265,7 @@ mod tests {
             layer_range: (0, 4),
             tp_meta: None,
             served_from: None,
+            leads: false,
             vision_embeddings_len: 12345,
             requester_node_id: None,
             pre_embedded: false,

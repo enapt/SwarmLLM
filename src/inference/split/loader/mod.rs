@@ -4156,6 +4156,7 @@ impl SplitModel {
             drafter_head_bytes: 0,
             mtp_card_bytes,
             block_drafter_takes_the_card,
+            guessers_left_out: false,
             drafter_hot: None,
             plain_steps: Default::default(),
             stand_in_prior: None,

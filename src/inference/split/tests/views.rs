@@ -225,12 +225,27 @@ fn a_run_that_ends_the_model_keeps_the_drafter_at_its_end() {
     let bare = super::a_split_end(None);
     assert!(bare.ends_a_split() && !bare.drafts_at_the_end());
     assert!(bare.end_drafter_layers().is_empty());
-    let end = super::a_split_end(Some(vec![1, 3, 5, 6]));
+    // What other computers are told of it (`ResidentModelLayers::end_guesser`).
+    use swarmllm_types::BlockDrafterState::{Attached, NoRoom, NotHeld};
+    let mut told = bare;
+    assert_eq!(told.guesser_at_the_end(), Some(NotHeld));
+    told.block_drafter_state = NoRoom;
+    assert_eq!(told.guesser_at_the_end(), Some(NoRoom));
+    let mut end = super::a_split_end(Some(vec![1, 3, 5, 6]));
+    let drafter = end.block_drafter.as_mut().and_then(std::sync::Arc::get_mut);
+    drafter.expect("its own").bytes = 700;
     assert_eq!(end.end_drafter_layers(), [5, 6]);
 
     let view = end.view_of(6, 8).expect("a run inside the loaded range");
     assert!(view.drafts_at_the_end());
+    assert_eq!(
+        (end.guessers_machine_bytes(), view.guessers_machine_bytes()),
+        (700, 0),
+        "one drafter in memory, charged once however many runs it guesses for"
+    );
     assert_eq!(view.end_drafter_layers(), [6]);
+    assert_eq!(end.guesser_at_the_end(), Some(Attached));
+    assert_eq!(view.guesser_at_the_end(), None, "the loaded copy tells it");
     assert_eq!(
         view.block_drafter_state(),
         swarmllm_types::BlockDrafterState::Attached
@@ -245,6 +260,7 @@ fn a_run_that_ends_the_model_keeps_the_drafter_at_its_end() {
     whole.total_layers = 4;
     whole.output = whole.drafter_head.take();
     assert!(!whole.ends_a_split() && !whole.drafts_at_the_end());
+    assert_eq!(whole.guesser_at_the_end(), None, "it starts the model too");
     assert!(whole.end_drafter_layers().is_empty());
     assert!(whole.view_of(2, 4).unwrap().block_drafter.is_none());
 }

@@ -688,6 +688,40 @@ fn nothing_keeps_it_from_its_head(
     crate::pool::scope::request_scope(state, &request.model_id, request.keep).is_none()
 }
 
+/// Would a plain question planned as `segments` be led by the computer with the
+/// first layers — a split handed to it ([`delegation_eligible`]) or the model
+/// whole there? Asked before there is a request, of what stands whatever it
+/// says, so that computer reads what guesses beside those layers with them
+/// (#782); one that says otherwise costs a read there or the room of a guesser
+/// nobody asks.
+pub(super) fn a_question_would_be_led_there(
+    state: &crate::daemon::SharedState,
+    model_id: &crate::types::ModelId,
+    segments: &[crate::types::PipelineSegment],
+    keep: crate::types::KeepAsked,
+) -> bool {
+    let me = state.identity.node_id();
+    let [head, rest @ ..] = segments else {
+        return false;
+    };
+    if head.layer_range.0 != 0 || segments.iter().any(|s| &s.node_id == me) {
+        return false;
+    }
+    if rest.is_empty() {
+        return true;
+    }
+    !delegation_switched_off()
+        && state
+            .privacy_refuses_a_whole_hand_off(model_id, state.encrypted_pipeline_for(model_id))
+            .is_none()
+        && crate::pool::scope::request_scope(state, model_id, keep).is_none()
+        && state.peer_may_lead(
+            &head.node_id,
+            model_id,
+            crate::types::features::DELEGATED_SPLIT,
+        )
+}
+
 /// The first release that holds a reply to its JSON AFTER the thinking its
 /// prompt opened (#712). An earlier one holds the thinking itself to it, and
 /// the JSON or the tool call goes with the scratchpad no reader is shown, so it

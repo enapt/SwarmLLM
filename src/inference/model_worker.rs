@@ -852,6 +852,7 @@ pub async fn run_worker(
                         sibling_room_bytes: beside.3,
                         block_drafter: beside.4,
                         lent_bytes: beside.5,
+                        end_guesser: beside.6,
                     };
                     match send_worker(&mut writer, &msg, &[]).await {
                         Ok(()) => card_beside_sent = Some(beside),
@@ -1053,7 +1054,15 @@ fn give_back_what_the_load_freed(device: &candle_core::Device) {
 /// the first figure is only lent ([`guess_copy_on_the_card`]).
 fn card_beside(
     models: &HashMap<(usize, usize, usize, usize), SplitModel>,
-) -> (u64, u64, u64, u64, swarmllm_types::BlockDrafterState, u64) {
+) -> (
+    u64,
+    u64,
+    u64,
+    u64,
+    swarmllm_types::BlockDrafterState,
+    u64,
+    Option<swarmllm_types::BlockDrafterState>,
+) {
     let lent = guess_copy_on_the_card(models);
     let guessers = models
         .values()
@@ -1082,7 +1091,26 @@ fn card_beside(
         sibling_room,
         first_range_block_drafter(models),
         lent,
+        last_range_guesser(models),
     )
+}
+
+/// The guesser beside a held range that ends the model without starting it
+/// ([`SplitModel::guesser_at_the_end`]): attached where any has one, else the
+/// word one gave for having none, `None` where no such range is held.
+fn last_range_guesser(
+    models: &HashMap<(usize, usize, usize, usize), SplitModel>,
+) -> Option<swarmllm_types::BlockDrafterState> {
+    use swarmllm_types::BlockDrafterState::Attached;
+    let words = || {
+        models
+            .iter()
+            .filter(|((_, _, _, ranks), _)| *ranks == 1)
+            .filter_map(|(_, m)| m.guesser_at_the_end())
+    };
+    words()
+        .find(|word| *word == Attached)
+        .or_else(|| words().next())
 }
 
 /// What a guess head's copy holds of the card (#481 (3c)): one for every range
@@ -2200,7 +2228,7 @@ fn load_for_a_forward(
     tp_rank: usize,
     tp_size: usize,
     shard_window: &Option<Vec<u32>>,
-    served_from: Option<(usize, usize)>,
+    load_for: LoadFor,
 ) -> Result<crate::types::HowServed, SwarmError> {
     let key = (layer_start, layer_end, tp_rank, tp_size);
     let held = models.contains_key(&key);
@@ -2222,7 +2250,7 @@ fn load_for_a_forward(
         tp_rank,
         tp_size,
         shard_window,
-        served_from,
+        load_for,
     )?;
     let load_us = u32::try_from(started.elapsed().as_micros()).unwrap_or(u32::MAX);
     Ok(crate::types::HowServed {
@@ -2275,6 +2303,50 @@ fn layers_from(
     }
 }
 
+/// What a range is loaded for.
+#[derive(Clone, Copy, Debug, Default)]
+struct LoadFor {
+    /// The range the daemon counted the run against (`IpcForward::served_from`).
+    served_from: Option<(usize, usize)>,
+    /// This computer leads the reply, so its guessers sit beside its first
+    /// segment (#782). For another computer's reply they are 0.4 to 1.9 GB
+    /// nobody asks, and 1.3 of the 3.6 s its first answer waited (Gemma 4 12B's
+    /// `[0,9)` on a computer with 4 GB for models, 2026-12-26).
+    leads: bool,
+}
+
+impl LoadFor {
+    fn a_forward(fwd: &IpcForward) -> Self {
+        Self {
+            served_from: fwd.served_from.map(|(a, b)| (a as usize, b as usize)),
+            leads: fwd.leads,
+        }
+    }
+}
+
+/// The range held here from the model's first layer that would serve
+/// `[0, end)` and was read for another computer's reply, without its guessers:
+/// a reply led from here loads it again with them. Not while a conversation
+/// runs on it: its caches sit where this load put the layers.
+fn loaded_without_its_guessers(
+    models: &HashMap<(usize, usize, usize, usize), SplitModel>,
+    kv_store: &KvCacheStore,
+    end: usize,
+) -> Option<(usize, usize)> {
+    let root = models
+        .iter()
+        .find(|((ls, le, _, ts), m)| {
+            *ls == 0 && *le >= end && *ts == 1 && m.viewed_from().is_none() && m.guessers_left_out()
+        })
+        .map(|((ls, le, _, _), _)| (*ls, *le))?;
+    let in_use = models.iter().any(|((ls, le, _, ts), m)| {
+        *ts == 1
+            && ((*ls, *le) == root || m.viewed_from() == Some(root))
+            && kv_store.holds_a_conversation_of(m.kv_model_key())
+    });
+    (!in_use).then_some(root)
+}
+
 #[allow(clippy::too_many_arguments)]
 /// Ensure a SplitModel is loaded for the given model_id, layer range, and TP config.
 /// Non-TP uses (0, 1). TP uses the actual (rank, size).
@@ -2289,9 +2361,36 @@ fn ensure_model_loaded(
     tp_rank: usize,
     tp_size: usize,
     shard_window: &Option<Vec<u32>>,
-    served_from: Option<(usize, usize)>,
+    load_for: LoadFor,
 ) -> Result<(), SwarmError> {
     let key = (layer_start, layer_end, tp_rank, tp_size);
+    if load_for.leads && layer_start == 0 && tp_size == 1 {
+        if let Some(root) = loaded_without_its_guessers(models, kv_store, layer_end) {
+            tracing::info!(
+                model = %model_id,
+                layers = format!("[{}..{})", root.0, root.1),
+                "model-worker: these layers were read for another computer's reply; read again \
+                 with what guesses for one led from here (#782)"
+            );
+            models.remove(&(root.0, root.1, 0, 1));
+            drop_views_of(models, root);
+            ensure_model_loaded(
+                models,
+                kv_store,
+                data_dir,
+                model_id,
+                root.0,
+                root.1,
+                0,
+                1,
+                shard_window,
+                LoadFor {
+                    served_from: None,
+                    leads: true,
+                },
+            )?;
+        }
+    }
     if let Some(model) = models.get_mut(&key) {
         // A view's place goes to the least recently used (`VIEW_BUSY_FOR`).
         model.note_view_used();
@@ -2307,7 +2406,10 @@ fn ensure_model_loaded(
         // served from it. Never the run read from disk on its own: nobody
         // charged that memory, and runs named one after another, each
         // overlapping the last, would each be loaded beside the others.
-        if let Some(root) = served_from.filter(|r| *r != (layer_start, layer_end)) {
+        if let Some(root) = load_for
+            .served_from
+            .filter(|r| *r != (layer_start, layer_end))
+        {
             if !crate::inference::split::view::serves_inside(root, (layer_start, layer_end)) {
                 return Err(SwarmError::Internal(format!(
                     "a forward for layers [{layer_start}..{layer_end}) was counted against \
@@ -2325,7 +2427,10 @@ fn ensure_model_loaded(
                 0,
                 1,
                 shard_window,
-                None,
+                LoadFor {
+                    served_from: None,
+                    ..load_for
+                },
             )?;
             return if serve_from_a_loaded_copy(models, kv_store, model_id, key)? {
                 Ok(())
@@ -2481,6 +2586,7 @@ fn ensure_model_loaded(
         is_last,
         manifest: &manifest,
         force_cpu: worker_force_cpu(),
+        with_guessers: load_for.leads,
     })?;
 
     // The load itself, before anything attaches a second model to it.
@@ -2496,7 +2602,9 @@ fn ensure_model_loaded(
         // a split whose first segment this is, beside the head's part (#428).
         // Gemma 4's helper first: a block drafter beside it is not attached.
         model.attach_shared_kv_head(&model_dir);
-        model.attach_block_drafter(&model_dir);
+        if !model.guessers_left_out() {
+            model.attach_block_drafter(&model_dir);
+        }
     } else if is_last {
         // A split's last segment: it reads only the model's last two layers,
         // and guesses there for whoever leads the split (`far_guesses`).
@@ -2751,7 +2859,7 @@ async fn run_fused_batch_forward(
         0,
         1,
         shard_window,
-        first.served_from.map(|(a, b)| (a as usize, b as usize)),
+        LoadFor::a_forward(first),
     )?;
 
     // Build per-request input tensors + decode BatchItems.
@@ -3445,7 +3553,7 @@ async fn handle_forward(
         tp_rank,
         tp_size,
         shard_window,
-        fwd.served_from.map(|(a, b)| (a as usize, b as usize)),
+        LoadFor::a_forward(&fwd),
     )?;
     tell_of_loads(writer).await;
 
@@ -6715,6 +6823,7 @@ fn sibling_attached(
                 is_last: true,
                 manifest: &manifest,
                 force_cpu: seat.is_cpu(),
+                with_guessers: false,
             },
         )?;
         Ok(Some((drafter, weight_bytes, words)))
@@ -9389,6 +9498,16 @@ async fn handle_block_draft(
             let block = BlockGuesses::for_model(model, kv_store, &req);
             let head = SplitHead::for_model(model, kv_store, &req, &d.words, upto);
             if block.is_none() && head.is_none() {
+                // Read for another computer's reply and in use since: this
+                // reply goes without, and the next one asks again — a refusal
+                // would be held for ten minutes (`block_draft::note_refusal`).
+                if model.guessers_left_out() {
+                    return Err(SwarmError::Inference(
+                        "these layers were read without their guessers, and another reply \
+                         is running on them"
+                            .into(),
+                    ));
+                }
                 return Err(SwarmError::ServiceUnavailable(
                     "no block drafter or guess head beside this segment".into(),
                 ));
@@ -12029,6 +12148,7 @@ const _: () = assert!(DRAFT_MARGIN_POSITIONS > crate::inference::ngram_lookup::C
 /// so the two arms can be compared inside ONE binary. Read once.
 #[cfg(test)]
 mod subsumption_tests {
+    use super::LoadFor;
     use super::{drop_views_of, ensure_model_loaded, subsumed_segment_keys, KvCacheStore};
     use crate::error::SwarmError;
     use crate::inference::split::view::{MOST_VIEWS_A_COPY, VIEW_BUSY_FOR};
@@ -12086,6 +12206,51 @@ mod subsumption_tests {
         assert!(subsumed_segment_keys(loaded.iter(), (0, 48, 0, 1)).is_empty());
     }
 
+    /// A split's first segment read for another computer's reply holds no
+    /// guessers (#782). It goes on serving every such reply, and is read again
+    /// — here, from a directory holding no model, so the read fails — by the
+    /// first reply led from here, unless a conversation is running on it. A
+    /// segment that had nothing to leave out is never read twice.
+    #[test]
+    fn layers_read_for_another_computers_reply_are_read_again_with_their_guessers() {
+        let empty = tempfile::tempdir().unwrap();
+        let id = crate::types::ModelId("m".into());
+        let led = LoadFor {
+            leads: true,
+            ..Default::default()
+        };
+        let load = |left_out: bool, kv: &KvCacheStore, end: usize, load_for: LoadFor| {
+            let mut models = HashMap::new();
+            models.insert(
+                (0, 4, 0, 1),
+                crate::inference::split::tests::a_first_segment(left_out),
+            );
+            ensure_model_loaded(
+                &mut models,
+                kv,
+                empty.path(),
+                &id,
+                0,
+                end,
+                0,
+                1,
+                &None,
+                load_for,
+            )
+        };
+        for end in [4, 2] {
+            let kv = store();
+            load(true, &kv, end, LoadFor::default()).expect("another computer's: served as it is");
+            load(true, &kv, end, led).expect_err("led from here: read again");
+            load(false, &kv, end, led).expect("nothing was left out");
+
+            let busy = crate::inference::split::tests::a_first_segment(true);
+            drop(kv.get_or_create(busy.kv_model_key(), "another reply", 4));
+            assert!(kv.holds_a_conversation_of(busy.kv_model_key()));
+            load(true, &kv, end, led).expect("not under a running conversation");
+        }
+    }
+
     /// #449: a range inside one this worker loaded is served from that copy's
     /// weights — nothing read from disk (this data directory holds no model,
     /// so a load fails) — always as a view of the copy that LOADED them, and
@@ -12101,25 +12266,66 @@ mod subsumption_tests {
             crate::inference::split::tests::plain_test_model(4, 64),
         );
         let kv = store();
-        ensure_model_loaded(&mut models, &kv, empty.path(), &id, 1, 3, 0, 1, &None, None)
-            .expect("served from the loaded copy, not read from disk");
+        ensure_model_loaded(
+            &mut models,
+            &kv,
+            empty.path(),
+            &id,
+            1,
+            3,
+            0,
+            1,
+            &None,
+            LoadFor::default(),
+        )
+        .expect("served from the loaded copy, not read from disk");
         assert!(crate::inference::split::view::shares_weights_with(
             &models[&(1, 3, 0, 1)],
             &models[&(0, 4, 0, 1)]
         ));
         // Inside the view too, and still from the loaded copy.
-        ensure_model_loaded(&mut models, &kv, empty.path(), &id, 2, 3, 0, 1, &None, None).unwrap();
+        ensure_model_loaded(
+            &mut models,
+            &kv,
+            empty.path(),
+            &id,
+            2,
+            3,
+            0,
+            1,
+            &None,
+            LoadFor::default(),
+        )
+        .unwrap();
         assert_eq!(models[&(2, 3, 0, 1)].viewed_from(), Some((0, 4)));
         // A tensor-parallel shape is never a view: it would load (and here fail).
-        assert!(
-            ensure_model_loaded(&mut models, &kv, empty.path(), &id, 1, 3, 0, 2, &None, None)
-                .is_err()
-        );
+        assert!(ensure_model_loaded(
+            &mut models,
+            &kv,
+            empty.path(),
+            &id,
+            1,
+            3,
+            0,
+            2,
+            &None,
+            LoadFor::default()
+        )
+        .is_err());
         // Reaching outside the loaded copy loads (and here fails).
-        assert!(
-            ensure_model_loaded(&mut models, &kv, empty.path(), &id, 2, 5, 0, 1, &None, None)
-                .is_err()
-        );
+        assert!(ensure_model_loaded(
+            &mut models,
+            &kv,
+            empty.path(),
+            &id,
+            2,
+            5,
+            0,
+            1,
+            &None,
+            LoadFor::default()
+        )
+        .is_err());
 
         // The copy goes, and its views with it.
         models.retain(|&(ls, le, _, _), _| !(ls == 0 && le == 4));
@@ -12143,9 +12349,20 @@ mod subsumption_tests {
         );
         let kv = store();
         let mut load = |a, b| {
-            super::load_for_a_forward(&mut models, &kv, empty.path(), &id, a, b, 0, 1, &None, None)
-                .unwrap()
-                .layers
+            super::load_for_a_forward(
+                &mut models,
+                &kv,
+                empty.path(),
+                &id,
+                a,
+                b,
+                0,
+                1,
+                &None,
+                LoadFor::default(),
+            )
+            .unwrap()
+            .layers
         };
         assert_eq!(load(1, 3), LayersFrom::Copy, "a view built now");
         assert_eq!(load(1, 3), LayersFrom::Copy, "the same view, already built");
@@ -12211,7 +12428,18 @@ mod subsumption_tests {
             v
         };
         let serve = |models: &mut HashMap<_, _>, (a, b): (usize, usize)| {
-            ensure_model_loaded(models, &kv, empty.path(), &id, a, b, 0, 1, &None, None)
+            ensure_model_loaded(
+                models,
+                &kv,
+                empty.path(),
+                &id,
+                a,
+                b,
+                0,
+                1,
+                &None,
+                LoadFor::default(),
+            )
         };
         for run in &runs[..8] {
             serve(&mut models, *run).unwrap();
@@ -12311,7 +12539,10 @@ mod subsumption_tests {
             0,
             1,
             &None,
-            Some((0, 4)),
+            LoadFor {
+                served_from: Some((0, 4)),
+                ..Default::default()
+            },
         )
         .expect("served from the range it was counted against");
         assert_eq!(models[&(1, 3, 0, 1)].viewed_from(), Some((0, 4)));
@@ -12331,7 +12562,10 @@ mod subsumption_tests {
             0,
             1,
             &None,
-            Some((0, 4)),
+            LoadFor {
+                served_from: Some((0, 4)),
+                ..Default::default()
+            },
         ) {
             Err(SwarmError::ServiceUnavailable(msg)) => {
                 assert!(msg.contains("only as the whole range"), "{msg}")
@@ -12352,7 +12586,10 @@ mod subsumption_tests {
                 0,
                 1,
                 &None,
-                Some((0, 4)),
+                LoadFor {
+                    served_from: Some((0, 4)),
+                    ..Default::default()
+                },
             ),
             Err(SwarmError::Internal(_))
         ));
@@ -14580,7 +14817,7 @@ async fn handle_generate(
         0,
         1,
         shard_window,
-        None,
+        LoadFor::default(),
     )?;
     tell_of_loads(writer).await;
 
@@ -15522,7 +15759,7 @@ async fn handle_draft(
         0,
         1,
         shard_window,
-        None,
+        LoadFor::default(),
     )?;
     let key = (layer_start, layer_end, 0, 1);
     ensure_whole_model_for_generate(models, key, &d.model_id)?;
@@ -16685,7 +16922,7 @@ async fn try_register_generate_slot(
         0,
         1,
         shard_window,
-        None,
+        LoadFor::default(),
     ) {
         return Err(SlotAdmitError::Fatal(e));
     }
@@ -18107,6 +18344,7 @@ async fn handle_daemon_msg(
             layer_start,
             layer_end,
             sibling_drafter,
+            leads,
         } => {
             // A peer's split will send this range its forwards; read it now so
             // the machines before this one in the split are not loading first
@@ -18124,7 +18362,10 @@ async fn handle_daemon_msg(
                 0,
                 1,
                 shard_window,
-                None,
+                LoadFor {
+                    served_from: None,
+                    leads,
+                },
             ) {
                 Ok(()) => {
                     tracing::info!(
@@ -19081,6 +19322,7 @@ mod local_speculation_tests {
                         is_last: true,
                         manifest: &manifest,
                         force_cpu: !on_card,
+                        with_guessers: true,
                     },
                 )
                 .unwrap()
