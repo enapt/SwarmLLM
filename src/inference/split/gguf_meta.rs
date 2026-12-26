@@ -2779,6 +2779,107 @@ mod refusal_tests {
             Some(ModelRefusal::Architecture("starcoder2".into())),
             "a family this build has no loader for is still refused for that"
         );
+    /// A file whose converter wrote four dimensions of every tensor is read
+    /// like one that wrote only those it has (`Content::read`, patched): its
+    /// token table is a matrix whose rows are read on demand. Muse Glimmer's
+    /// uploads are written so (2026-12-27), and so is a drafter of Llama 3.1's;
+    /// the table went onto the card whole, at f16. Three dimensions a tensor
+    /// has stay three, and a shape of two is kept as written.
+    #[test]
+    fn dimensions_of_one_a_converter_added_are_not_read() {
+        use candle_core::quantized::{GgmlDType, QTensor};
+        use candle_core::{DType, Device, Tensor};
+        let read = |written: &[(&str, Vec<usize>, GgmlDType)]| {
+            let tensors: Vec<(&str, QTensor)> = written
+                .iter()
+                .map(|(name, dims, dtype)| {
+                    let zeros = Tensor::zeros(dims.clone(), DType::F32, &Device::Cpu).unwrap();
+                    (*name, QTensor::quantize(&zeros, *dtype).unwrap())
+                })
+                .collect();
+            let refs: Vec<(&str, &QTensor)> = tensors.iter().map(|(n, t)| (*n, t)).collect();
+            let mut buf = std::io::Cursor::new(Vec::new());
+            gguf_file::write(&mut buf, &[], &refs).unwrap();
+            buf.set_position(0);
+            gguf_file::Content::read(&mut buf)
+        };
+        let f32s = GgmlDType::F32;
+        let ct = read(&[
+            ("token_embd.weight", vec![1, 1, 3, 512], GgmlDType::Q4K),
+            ("output_norm.weight", vec![1, 1, 1, 8], f32s),
+            ("blk.0.attn_conv_base", vec![2, 2, 8], f32s),
+            ("blk.0.ffn_gate_exps.weight", vec![1, 4, 2, 8], f32s),
+            ("blk.0.attn_k.weight", vec![4, 8], f32s),
+            ("blk.0.ffn_down.weight", vec![1, 8], f32s),
+        ])
+        .unwrap();
+        let dims = |name: &str| ct.tensor_infos[name].shape.dims().to_vec();
+        assert_eq!(dims("token_embd.weight"), [3, 512]);
+        assert!(crate::inference::split::table_supports_row_gather(
+            GgmlDType::Q4K,
+            &dims("token_embd.weight")
+        ));
+        assert_eq!(dims("output_norm.weight"), [8]);
+        assert_eq!(dims("blk.0.attn_conv_base"), [2, 2, 8]);
+        assert_eq!(dims("blk.0.ffn_gate_exps.weight"), [4, 2, 8]);
+        assert_eq!(dims("blk.0.attn_k.weight"), [4, 8]);
+        assert_eq!(dims("blk.0.ffn_down.weight"), [1, 8]);
+        // More than the format holds is refused before it sizes a read.
+        assert!(read(&[("x", vec![1, 1, 1, 1, 8], f32s)]).is_err());
+    }
+
+    /// A header whose numbers say more than its bytes hold is an error, not the
+    /// end of the process: it may have come from another computer. Each of
+    /// these aborted or panicked before 2026-12-27 (a buffer or a list made at
+    /// the stated size, a call a level, a division by zero).
+    #[test]
+    fn a_header_whose_numbers_lie_is_refused_and_ends_nothing() {
+        let header = |tensors: u64, keys: u64, body: &[u8]| {
+            let mut b = b"GGUF".to_vec();
+            b.extend(3u32.to_le_bytes());
+            b.extend(tensors.to_le_bytes());
+            b.extend(keys.to_le_bytes());
+            b.extend(body);
+            gguf_file::Content::read(&mut std::io::Cursor::new(b)).map(|_| ())
+        };
+        let string = |s: &str| [&(s.len() as u64).to_le_bytes()[..], s.as_bytes()].concat();
+        let value =
+            |kind: u32, bytes: &[u8]| [&string("k")[..], &kind.to_le_bytes()[..], bytes].concat();
+        const STRING: u32 = 8;
+        const ARRAY: u32 = 9;
+        const U32: u32 = 4;
+        // The key's own length, a string's, an array's.
+        for len in [u64::MAX, 1 << 62, 1 << 45] {
+            let len = len.to_le_bytes();
+            assert!(header(0, 1, &len).is_err());
+            assert!(header(0, 1, &value(STRING, &len)).is_err());
+            let array = [&U32.to_le_bytes()[..], &len[..]].concat();
+            assert!(header(0, 1, &value(ARRAY, &array)).is_err());
+        }
+        // Arrays of one array each, a hundred thousand deep.
+        let level = [&ARRAY.to_le_bytes()[..], &1u64.to_le_bytes()[..]].concat();
+        assert!(header(0, 1, &value(ARRAY, &level.repeat(100_000))).is_err());
+        // An alignment of zero, and a shape whose size does not fit a number.
+        let zero = [
+            &string("general.alignment")[..],
+            &U32.to_le_bytes()[..],
+            &0u32.to_le_bytes()[..],
+        ]
+        .concat();
+        assert!(header(0, 1, &zero).is_err());
+        let huge = [
+            &string("t")[..],
+            &2u32.to_le_bytes()[..],
+            &(1u64 << 40).to_le_bytes()[..],
+            &(1u64 << 40).to_le_bytes()[..],
+            &0u32.to_le_bytes()[..],
+            &0u64.to_le_bytes()[..],
+        ]
+        .concat();
+        assert!(header(1, 0, &huge).is_err());
+        assert!(header(0, 0, &[]).is_ok());
+    }
+
     }
 
     /// A Gemma 4 size whose layers this build does not run yet is refused by

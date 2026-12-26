@@ -108,6 +108,13 @@ pub struct Content {
     pub tensor_data_offset: u64,
 }
 
+/// A string up to this many bytes is read into a buffer of its stated size.
+const SMALL_STRING: usize = 64 * 1024;
+
+/// Array elements room is made for before any is read (SwarmLLM patch); a
+/// longer array grows as its elements arrive.
+const ARRAY_ROOM_AHEAD: usize = 64 * 1024;
+
 fn read_string<R: std::io::Read>(reader: &mut R, magic: &VersionedMagic) -> Result<String> {
     let len = match magic {
         VersionedMagic::GgufV1 => reader.read_u32::<LittleEndian>()? as usize,
@@ -115,8 +122,23 @@ fn read_string<R: std::io::Read>(reader: &mut R, magic: &VersionedMagic) -> Resu
             reader.read_u64::<LittleEndian>()? as usize
         }
     };
-    let mut v = vec![0u8; len];
-    reader.read_exact(&mut v)?;
+    // SwarmLLM patch: a header may come from another computer, and its length
+    // field sized this buffer unread — one wrong number ended the process
+    // (`handle_alloc_error` aborts). A long string grows with the bytes that
+    // are really there, as llama.cpp reads one in chunks.
+    let mut v = if len <= SMALL_STRING {
+        let mut v = vec![0u8; len];
+        reader.read_exact(&mut v)?;
+        v
+    } else {
+        let mut v = Vec::new();
+        let mut stated = std::io::Read::take(&mut *reader, len as u64);
+        let read = std::io::Read::read_to_end(&mut stated, &mut v)?;
+        if read != len {
+            crate::bail!("a string of {len} bytes ends after {read}")
+        }
+        v
+    };
     // GGUF strings are supposed to be non-null terminated but in practice this happens.
     while let Some(0) = v.last() {
         v.pop();
@@ -316,13 +338,19 @@ impl Value {
             ValueType::Array => {
                 let value_type = reader.read_u32::<LittleEndian>()?;
                 let value_type = ValueType::from_u32(value_type)?;
+                // SwarmLLM patch: an array of arrays is not in the format
+                // (llama.cpp refuses it), and each level is a call deeper: 12
+                // bytes a level, so a small file could end the stack.
+                if value_type == ValueType::Array {
+                    crate::bail!("an array of arrays is not read")
+                }
                 let len = match magic {
                     VersionedMagic::GgufV1 => reader.read_u32::<LittleEndian>()? as usize,
                     VersionedMagic::GgufV2 | VersionedMagic::GgufV3 => {
                         reader.read_u64::<LittleEndian>()? as usize
                     }
                 };
-                let mut vs = Vec::with_capacity(len);
+                let mut vs = Vec::with_capacity(len.min(ARRAY_ROOM_AHEAD));
                 for _ in 0..len {
                     vs.push(Value::read(reader, value_type, magic)?)
                 }
@@ -440,6 +468,11 @@ impl Content {
         for _idx in 0..tensor_count {
             let tensor_name = read_string(reader, &magic)?;
             let n_dimensions = reader.read_u32::<LittleEndian>()?;
+            // SwarmLLM patch: the format holds four (`GGML_MAX_DIMS`), and the
+            // count sizes the read below.
+            if n_dimensions > 4 {
+                crate::bail!("tensor {tensor_name} has {n_dimensions} dimensions, at most 4 are read")
+            }
 
             let mut dimensions: Vec<usize> = match magic {
                 VersionedMagic::GgufV1 => {
@@ -455,6 +488,22 @@ impl Content {
             };
 
             dimensions.reverse();
+            // SwarmLLM patch: outer dimensions of 1 are not counted, as
+            // llama.cpp does not count them (`ggml_n_dims`). Some converters
+            // write all four of every tensor, a matrix as [1, 1, rows, width],
+            // and everything that asks for a matrix by its two dimensions then
+            // missed it: Muse Glimmer's token table was dequantized whole onto
+            // the card, 2.5 GB in place of 0.4. A shape of one or two
+            // dimensions is kept as written.
+            if dimensions.len() > 2 {
+                let ones = dimensions.iter().take_while(|&&d| d == 1).count();
+                dimensions.drain(..ones.min(dimensions.len() - 1));
+            }
+            // SwarmLLM patch: every size below is a product of these.
+            let elements = dimensions.iter().try_fold(1usize, |n, &d| n.checked_mul(d));
+            if elements.and_then(|n| n.checked_mul(8)).is_none() {
+                crate::bail!("tensor {tensor_name} has an impossible shape {dimensions:?}")
+            }
             let ggml_dtype = reader.read_u32::<LittleEndian>()?;
             let ggml_dtype = GgmlDType::from_u32(ggml_dtype)?;
             let offset = reader.read_u64::<LittleEndian>()?;
@@ -477,6 +526,10 @@ impl Content {
             Some(Value::I32(v)) if *v >= 0 => *v as u64,
             _ => DEFAULT_ALIGNMENT,
         };
+        // SwarmLLM patch: the division below ended the process on a zero.
+        if !alignment.is_power_of_two() {
+            crate::bail!("general.alignment is {alignment}, not a power of two")
+        }
         let tensor_data_offset = position.div_ceil(alignment) * alignment;
         Ok(Self {
             magic,

@@ -3417,6 +3417,18 @@ and it runs since 2026-11-02 — checked on the real gpt-oss-20b against llama.c
 an exact forward of the file (`docs/invariants/inference.md` § "gpt-oss: the whole forward
 against llama.cpp's"; FUTURE_WORK #390).
 
+### A weight's outer dimensions of 1 are not counted (2026-12-27)
+
+`vendor/candle/candle-core/src/quantized/gguf_file.rs::Content::read` drops them from a shape of more than two
+dimensions, as llama.cpp does (`ggml_n_dims`), and refuses more than four before the count sizes a read. Some converters
+write all four of every tensor, a matrix as `[1, 1, rows, width]`; whatever asks for a matrix by its two dimensions
+missed it. On Muse Glimmer 30B at Q2_K the token table went onto the card whole at f16, 2,565 MB in place of 421
+(`token_embedding`), which is five of its layers. Guard `dimensions_of_one_a_converter_added_are_not_read`.
+
+**No number in a header sizes memory or a recursion unread**, since a header may come from another computer: a long string
+or array grows with the bytes that are there, an array of arrays, a zero alignment and a shape whose size overflows are refused,
+as llama.cpp's `gguf.cpp` does. Guard `a_header_whose_numbers_lie_is_refused_and_ends_nothing`.
+
 ### A weight is read into the memory it stays in (2026-11-07)
 
 `vendor/candle/candle-core/src/quantized/gguf_file.rs::TensorInfo::read` — every load from a

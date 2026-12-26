@@ -241,21 +241,6 @@ fn attention_biases(
     })
 }
 
-/// Take the outer dimensions of 1 off every tensor of more than two, as
-/// llama.cpp counts them (`ggml_n_dims`): one converter writes all four
-/// dimensions of every tensor (Llama 3.1 8B's drafter, nerun's, a matrix as
-/// `[1, 1, rows, width]`), and the shapes checked below are the plain ones.
-fn without_dimensions_of_one(ct: &mut gguf_file::Content) {
-    for info in ct.tensor_infos.values_mut() {
-        let dims = info.shape.dims();
-        if dims.len() > 2 {
-            let ones = dims.iter().take_while(|&&d| d == 1).count();
-            let plain = dims[ones.min(dims.len() - 1)..].to_vec();
-            info.shape = plain.into();
-        }
-    }
-}
-
 /// The RoPE scaling a drafter's file names, refused where this build would
 /// turn it otherwise than the file says: a type other than none, linear or
 /// YaRN, or YaRN ramps other than `RopeScaling::per_pair`'s (`beta_fast` 32,
@@ -807,8 +792,7 @@ impl BlockDrafter {
         }
         let file = std::fs::File::open(path).map_err(|e| fail(e.to_string()))?;
         let mut file = std::io::BufReader::new(file);
-        let mut ct = gguf_file::Content::read(&mut file).map_err(|e| fail(e.to_string()))?;
-        without_dimensions_of_one(&mut ct);
+        let ct = gguf_file::Content::read(&mut file).map_err(|e| fail(e.to_string()))?;
         let md = |key: &str| ct.metadata.get(key);
         let arch = md("general.architecture")
             .and_then(|v| v.to_string().ok())
@@ -2720,35 +2704,6 @@ mod tests {
         );
         read.insert("blk.0.attn_q.bias".into());
         assert_eq!(unread_tensors(names.iter(), &read), None);
-    }
-
-    /// A file whose converter wrote four dimensions of every tensor is read
-    /// like one that wrote only those it has; a convolution's three stay.
-    #[test]
-    fn dimensions_of_one_a_converter_added_are_not_read() {
-        use crate::inference::split::gguf_meta::sliding_window_tests::header;
-        let mut file = header("dflash", vec![]);
-        let written: [(&str, Vec<usize>, Vec<usize>); 5] = [
-            ("fc.weight", vec![1, 1, 8, 40], vec![8, 40]),
-            ("output_norm.weight", vec![1, 1, 1, 8], vec![8]),
-            ("blk.0.attn_conv_base", vec![2, 2, 8], vec![2, 2, 8]),
-            ("blk.0.attn_k.weight", vec![4, 8], vec![4, 8]),
-            ("blk.0.ffn_down.weight", vec![1, 8], vec![1, 8]),
-        ];
-        for (name, dims, _) in &written {
-            file.tensor_infos.insert(
-                (*name).into(),
-                gguf_file::TensorInfo {
-                    ggml_dtype: candle_core::quantized::GgmlDType::F32,
-                    shape: dims.clone().into(),
-                    offset: 0,
-                },
-            );
-        }
-        without_dimensions_of_one(&mut file);
-        for (name, _, plain) in &written {
-            assert_eq!(file.tensor_infos[*name].shape.dims(), &plain[..], "{name}");
-        }
     }
 
     /// gpt-oss's drafter names its target's YaRN (EntityDeletr's

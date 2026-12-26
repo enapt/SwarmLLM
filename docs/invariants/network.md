@@ -9747,6 +9747,14 @@ is the one bound: the cut-only figure, or the manifest's own larger size for the
 `MOST_PART_BYTES` (4 GiB, the vision-encoder pin's ceiling); the manifest is read only for a claim
 past the cut. Never stricter than before. Test `a_part_is_bounded_by_its_manifests_size_not_only_the_cut`.
 
+**A fifth site, the model header (2026-12-27).** `gguf_file::Content::read` (vendored candle) made a buffer of a string's stated
+length and a list of an array's before reading a byte of either, went a call deeper for each array inside an array, and divided by
+the file's own alignment. A header comes from HuggingFace or from another computer (`network/manager/model_header.rs`), so one wrong
+number ended the whole program: a failed allocation aborts, it does not unwind. Found while reading why Muse Glimmer's token table
+was unpacked. Now each grows with the bytes that are there or is refused (`docs/ARCHITECTURE.md` § "A weight's outer dimensions of 1
+are not counted"; `a_header_whose_numbers_lie_is_refused_and_ends_nothing`). Prior art: llama.cpp's `gguf.cpp` caps both and reads in
+chunks.
+
 ## The models peers name are bounded, and one in good standing is never displaced (2026-10-24, #333)
 
 **The defect.** A manifest under a model id new to this node was adopted whatever it named
