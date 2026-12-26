@@ -381,8 +381,8 @@ pub(crate) fn choose(
 
 /// The file of an upload the swarm holds: Q4_K_M, or Q8_0 for a model of
 /// `Q8_AT_MOST_PARAMS` or fewer — one quantisation per model, so the 0.5B is
-/// not held four times (#389 (e)). Never a projector (`mmproj`) or a multi-token
-/// prediction head (`mtp-`) — `search::is_the_model_file` — nor a file no node could host by its name
+/// not held four times (#389 (e)). Never a file uploaded beside the model
+/// (`search::is_the_model_file`), nor one no node could host by its name
 /// (`search::cannot_host`: one file of a split upload, a file in a folder);
 /// only a name the download path takes (`is_valid_hf_filename`: letters,
 /// digits, `-`, `_`, `.`); of several matches, the shortest name.

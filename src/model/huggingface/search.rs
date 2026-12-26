@@ -87,8 +87,16 @@ pub fn cannot_host(filename: &str) -> Option<CannotHost> {
         .map(|_| CannotHost::UnreadableQuantization)
 }
 
-/// Is `filename` the model itself — not a vision projector (`mmproj`) or a
-/// multi-token-prediction head (`mtp-`) uploaded beside it? The one answer for
+/// How the files uploaded BESIDE a model begin: a multi-token-prediction head,
+/// or a small helper that guesses ahead for it. llama.cpp's `sidecars`
+/// (`common/download.cpp`, read 2026-12-27).
+const COMPANION_PREFIXES: &[&str] = &["mtp-", "dflash-", "eagle3-", "dspark-"];
+
+/// Is `filename` the model itself — not a vision projector (`mmproj`), a head or
+/// helper ([`COMPANION_PREFIXES`]), a quantizer's calibration (`imatrix`) or a
+/// LoRA patch uploaded beside it? unsloth's Muse Glimmer 1.5 30B, 3.5 million
+/// downloads, has ONE file tagged Q4_K_M, its 1.9 GB `dflash-` helper, and that
+/// was the file chosen (2026-12-27). The one answer for
 /// every path that offers a repo's files: the search's file list
 /// (`model_files`, so its recommendation and its variants), the trending list's
 /// size (`offered_quant`) and the daily list of what people run
@@ -98,7 +106,11 @@ pub fn cannot_host(filename: &str) -> Option<CannotHost> {
 pub fn is_the_model_file(filename: &str) -> bool {
     let lower = filename.to_ascii_lowercase();
     let name = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
-    !name.contains("mmproj") && !name.starts_with("mtp-")
+    let stem = name.strip_suffix(".gguf").unwrap_or(name);
+    !name.contains("mmproj")
+        && !name.contains("imatrix")
+        && !stem.ends_with("-lora")
+        && !COMPANION_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
 /// The files of a repo's listing the search offers: GGUF files that are the

@@ -381,6 +381,28 @@ fn the_search_lists_only_the_model_files_of_a_repo() {
             "Q8_0/Qwen_Qwen3.5-4B-Q8_0.gguf"
         ]
     );
+    // Beside the models of the Hub's 100 most downloaded uploads, 2026-12-27.
+    for beside in [
+        "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+        "dspark-Inkling-2-Mini-Q8_0.gguf",
+        "eagle3-m-Q8_0.gguf",
+        "imatrix_unsloth.gguf",
+        "Diplodocus-preview.imatrix.gguf",
+        "Qwen4-35B-A3B-Uncensored-LoRA.gguf",
+    ] {
+        assert!(!is_the_model_file(beside), "{beside}");
+    }
+    // The one Q4_K_M of this upload is the helper: the model is the other file.
+    let unsloth = [
+        "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+        "Muse-Glimmer-1.5-30B-UD-Q5_K_M.gguf",
+        "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+    ];
+    assert_eq!(
+        super::search::choose_file("unsloth/Muse", &unsloth, None).as_deref(),
+        Ok("Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf")
+    );
+    assert_eq!(super::popular::pick_file(unsloth, 30_000_000_000), None);
     assert!(!is_the_model_file("sub/mmproj-m-F16.gguf"));
     assert!(!is_the_model_file("sub\\mtp-m-Q4_K_M.gguf"));
     assert!(is_the_model_file("m-Q4_K_M.gguf"));

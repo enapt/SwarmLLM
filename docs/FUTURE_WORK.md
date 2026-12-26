@@ -3910,8 +3910,8 @@ build has no loader for is said too (`family_unsupported`: `gguf.architecture` f
 file-list reply, `ModelArch::is_supported`; the reporter's model was `qwen4exp`, #390 (4)). The
 "Trending this week" strip lists only what a computer here can take since 2026-12-24 (#732). The
 header probe is still the real check (#394: a K-quant name can hide IQ4_NL tensors). **Since the
-same day's .271 report**: a vision projector (`mmproj`) or a multi-token-prediction head (`mtp-`) is
-never listed, recommended or offered as the model — `model::huggingface::is_the_model_file`, the one
+same day's .271 report**: a vision projector (`mmproj`), a multi-token-prediction head (`mtp-`) or, since
+2026-12-27, a guessing helper (`dflash-`, `eagle3-`, `dspark-`), an `imatrix` or a LoRA patch is never listed, recommended or offered as the model — `model::huggingface::is_the_model_file`, the one
 rule the search's file list (`search::model_files`), the trending size and the daily pick all ask
 (two had their own words for it and the search had none) — and a family this build cannot load
 offers no file and fits nowhere here (`admin_hf::search::offered_here`: it said `fits_vram: true` and
