@@ -598,15 +598,16 @@ impl SplitModel {
         self.device.same_device(device) && self.layer_devices.iter().all(|d| d.same_device(device))
     }
 
-    /// What the attached sibling drafter takes of the machine's memory — its
-    /// weights and its cache's charge, where it sits on the processor —
-    /// reported to the daemon, which folds it into the worker's RAM charge
+    /// What the attached sibling drafter and a drafter at a split's end (#772)
+    /// take of the machine's memory — weights and the cache's charge, where
+    /// they sit on the processor — reported to the daemon, which folds it into the worker's RAM charge
     /// (`WorkerMsg::CardBeside`).
     pub(crate) fn guessers_machine_bytes(&self) -> u64 {
         self.sibling_drafter
             .as_ref()
             .filter(|s| s.model.device().is_cpu())
             .map_or(0, |s| s.takes)
+            .saturating_add(self.end_drafter_machine_bytes())
     }
 
     /// The same where it sits on a card: part of

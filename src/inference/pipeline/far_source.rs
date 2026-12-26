@@ -50,6 +50,9 @@ const UNANSWERED_MOST: u32 = 2;
 /// the first word of the run it would have kept, and a longer one leaves a home split paying for twice as long (simulated, #783).
 const JUDGED_AFTER: u32 = 12;
 const REMEMBERED: f64 = 0.9;
+/// Judged sooner where they have cost this many rounds' time more than they saved: a draft on a processor takes 100 to 300 ms, and twelve of them on
+/// a home network would cost a reply seconds (#772). One that alone costs more than this many rounds is not made twice.
+const LOST_ROUNDS: f64 = 3.0;
 /// Rounds a reply asks for one word a round before the full number is tried again, and the most that wait grows to: twice as long after each
 /// trial that did not pay.
 const FIRST_REST: u32 = 32;
@@ -61,12 +64,18 @@ const LONGEST_REST: u32 = 256;
 ///
 /// Seen 2026-12-26, gpt-oss-20b over this card and a processor 1 ms away: 13-14 ms of every ~70 ms round went into 63 guesses, 35 of 9,324
 /// were worth a row and 10 were kept.
-#[derive(Debug, Default)]
+///
+/// It goes on from one reply to the next on the same plan ([`FarSource`]'s drop): begun afresh, every reply would try a draft that does not pay.
+#[derive(Debug, Default, Clone)]
 pub(super) struct AskedFor {
     /// Milliseconds spent making guesses and saved by the kept ones, older answers counting less.
     spent_ms: f64,
     saved_ms: f64,
     judged: u32,
+    /// What a round takes without the making of guesses. A check's fixed time holds it: the answer waits for the next guesses.
+    round_ms: f64,
+    /// The same read off rounds that asked for one guess, until the fit has forgotten them.
+    plain_ms: Option<f64>,
     /// Rounds left at one guess a round, and how long the last such rest was.
     resting: u32,
     last_rest: u32,
@@ -81,20 +90,30 @@ impl AskedFor {
         *ON.get_or_init(|| std::env::var("SWARMLLM_FAR_GUESSES_WEIGHED").as_deref() != Ok("0"))
     }
 
-    /// An answer brought guesses that took `ms` to make.
-    fn made(&mut self, ms: f64) {
+    /// An answer brought guesses that took `ms` to make. `price`: this reply's own, for a check and for a row more.
+    fn made(&mut self, ms: f64, price: Option<(f64, f64)>) {
         if !Self::weighed() {
             return;
         }
         if self.resting > 0 {
             self.resting -= 1;
             self.rested += 1;
+            self.plain_ms = price.map(|(fixed_ms, _)| fixed_ms).or(self.plain_ms);
             return;
         }
+        // Rounds not priced yet: worth asking on.
+        let Some((fixed_ms, _)) = price else {
+            return;
+        };
+        // Counted with the making in it, a draft of 290 ms that saved one round of 200 read as worth 490.
+        self.round_ms = self.plain_ms.unwrap_or_else(|| (fixed_ms - ms).max(0.0));
         self.spent_ms = self.spent_ms * REMEMBERED + ms;
         self.saved_ms *= REMEMBERED;
         self.judged += 1;
-        if self.judged >= JUDGED_AFTER && self.saved_ms < self.spent_ms {
+        let lost_ms = self.spent_ms - self.saved_ms;
+        let much = self.round_ms > 0.0 && lost_ms > LOST_ROUNDS * self.round_ms;
+        let judged = self.judged >= JUDGED_AFTER;
+        if much || (judged && lost_ms > 0.0) {
             self.last_rest = (self.last_rest * 2).clamp(FIRST_REST, LONGEST_REST);
             *self = Self {
                 resting: self.last_rest,
@@ -102,18 +121,16 @@ impl AskedFor {
                 rested: self.rested,
                 ..Self::default()
             };
+        } else if judged {
+            self.plain_ms = None;
         }
     }
 
-    /// A check of `rows` guesses kept `kept`: each is a round not run, less what the rows took. `price`: a check's fixed time and a row's.
+    /// A check of `rows` guesses kept `kept`: each is a round not run, less what the rows took. `price`: as [`Self::made`]'s.
     fn settled(&mut self, kept: u32, rows: u32, price: Option<(f64, f64)>) {
-        // Rounds not priced yet: worth asking on.
-        let Some((fixed_ms, per_row_ms)) = price else {
-            self.judged = 0;
-            return;
-        };
-        if self.resting == 0 {
-            self.saved_ms += f64::from(kept) * fixed_ms - f64::from(rows) * per_row_ms.max(0.0);
+        if let Some((_, per_row_ms)) = price.filter(|_| self.resting == 0) {
+            self.saved_ms +=
+                f64::from(kept) * self.round_ms - f64::from(rows) * per_row_ms.max(0.0);
         }
     }
 
@@ -225,6 +242,63 @@ pub(super) struct FarSource {
     /// Which guesser the far end last said it guesses with.
     pub who: crate::inference::far_guesses::Who,
     pub asked_for: AskedFor,
+    /// The drafter its last answer named beside the guesser there, which `asked_for` judged.
+    judged_beside: Option<swarmllm_types::BlockDrafterState>,
+    /// The model and the plan's machines, in order.
+    plan: String,
+}
+
+/// What the replies of a plan learned of asking its far end, and when.
+type Verdicts = std::collections::HashMap<
+    String,
+    (
+        AskedFor,
+        swarmllm_types::BlockDrafterState,
+        std::time::Instant,
+    ),
+>;
+
+fn verdicts() -> std::sync::MutexGuard<'static, Verdicts> {
+    static KEPT: std::sync::OnceLock<std::sync::Mutex<Verdicts>> = std::sync::OnceLock::new();
+    KEPT.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Plans remembered; past it the oldest goes.
+const VERDICTS_MOST: usize = 64;
+
+impl Drop for FarSource {
+    /// However the reply ended, the next on the same plan goes on from what it learned.
+    fn drop(&mut self) {
+        let Some(beside) = self.judged_beside.filter(|_| self.answered > 0) else {
+            return;
+        };
+        let mut kept = verdicts();
+        if kept.len() >= VERDICTS_MOST && !kept.contains_key(&self.plan) {
+            let oldest = kept
+                .iter()
+                .min_by_key(|(_, (_, _, at))| *at)
+                .map(|(k, _)| k.clone());
+            oldest.map(|k| kept.remove(&k));
+        }
+        let learned = AskedFor {
+            rested: 0,
+            ..std::mem::take(&mut self.asked_for)
+        };
+        kept.insert(
+            std::mem::take(&mut self.plan),
+            (learned, beside, std::time::Instant::now()),
+        );
+    }
+}
+
+/// What earlier replies on `plan` learned, while links and loads are still what they were.
+fn learned_on(plan: &str) -> Option<(AskedFor, swarmllm_types::BlockDrafterState)> {
+    verdicts()
+        .get(plan)
+        .filter(|(_, _, at)| at.elapsed() < crate::inference::dsd_controller::REPROBE_AFTER)
+        .map(|(learned, beside, _)| (learned.clone(), *beside))
 }
 
 impl FarSource {
@@ -249,6 +323,10 @@ impl FarSource {
             super::tree_check_possible(state, &exec.assignment.segments, needs)
         });
         may.then(|| {
+            let plan = super::plan_key(exec);
+            let (asked_for, judged_beside) = learned_on(&plan).unzip();
+            let asked_for: AskedFor = asked_for.unwrap_or_default();
+            let one = asked_for.one_is_enough();
             let mut chains = TreeRounds::new(family.most_tree_rows());
             chains.taught = taught_by_a_guess();
             (
@@ -263,7 +341,9 @@ impl FarSource {
                     kept: 0,
                     far_ms: Default::default(),
                     who: Default::default(),
-                    asked_for: Default::default(),
+                    asked_for,
+                    judged_beside,
+                    plan,
                 },
                 FarAsk {
                     count: if trees {
@@ -272,7 +352,7 @@ impl FarSource {
                         CHAIN_MOST
                     },
                     per_step: if trees { TREE_PER_STEP } else { 1 },
-                    one: false,
+                    one,
                     got: Default::default(),
                 },
             )
@@ -286,6 +366,7 @@ impl FarSource {
     /// Take what the round's answer brought, for the word at `current_pos`. Guesses that follow another position, or name a word the model
     /// has not, are no guesses. False once the last segment has shown it makes none. Sets how many the next answer is asked for: one, too,
     /// where the round after this asks the guessers here first (`next_is_near`). A round that does (`near_first`) is no judgement of these.
+    /// `price`: this reply's own, for a check and for a row more.
     pub(super) fn take_in(
         &mut self,
         ask: &mut FarAsk,
@@ -293,6 +374,7 @@ impl FarSource {
         vocab: usize,
         near_first: bool,
         next_is_near: bool,
+        price: Option<(f64, f64)>,
     ) -> bool {
         match ask.take() {
             Some(g) => {
@@ -300,8 +382,13 @@ impl FarSource {
                 self.answered += 1;
                 self.far_ms.record(g.ms);
                 self.who = g.who;
+                // Another guesser than the one it was judged by, a drafter fetched since: judged afresh.
+                if self.judged_beside.is_some_and(|was| was != g.who.drafter) {
+                    self.asked_for = AskedFor::default();
+                }
+                self.judged_beside = Some(g.who.drafter);
                 if !near_first {
-                    self.asked_for.made(g.ms);
+                    self.asked_for.made(g.ms, price);
                 }
                 self.next = Some(g.grown).filter(|grown| {
                     g.after as usize == current_pos
@@ -393,25 +480,36 @@ pub(super) fn asks_at(
 mod tests {
     use super::*;
 
-    /// Rounds of `ms` a check and 1 ms a row, each answer's guesses taking `made`, `kept` of ten sent kept: how many of them asked for one.
-    fn rested(rounds: u32, ms: f64, made: f64, kept: u32) -> (u32, AskedFor) {
-        let mut a = AskedFor::default();
+    /// `rounds` of `ms` a check and 1 ms a row, `made` of them the making of the next guesses, `kept` of ten sent kept, on `a`: how many asked for
+    /// one guess. Such a round is that much shorter, as the reply's own price of a check says after a few of them.
+    fn go_on(a: &mut AskedFor, rounds: u32, ms: f64, made: f64, kept: u32) -> u32 {
+        let before = a.rested;
         for _ in 0..rounds {
-            a.made(if a.resting > 0 { 0.1 } else { made });
+            let (made, ms) = if a.resting > 0 {
+                (0.1, ms - made)
+            } else {
+                (made, ms)
+            };
+            a.made(made, Some((ms, 1.0)));
             a.settled(kept, 10, Some((ms, 1.0)));
         }
-        (a.rested, a)
+        a.rested - before
+    }
+
+    fn rested(ms: f64, made: f64, kept: u32) -> u32 {
+        go_on(&mut AskedFor::default(), 400, ms, made, kept)
     }
 
     /// Guesses that cost 14 ms a round and are never kept are asked for one at a time, tried again ever more rarely; ones that save more than
     /// they cost are always asked for.
     #[test]
     fn guesses_that_cost_more_than_they_save_are_asked_for_one_at_a_time() {
-        let (one, a) = rested(400, 55.0, 14.0, 0);
+        let mut a = AskedFor::default();
+        let one = go_on(&mut a, 400, 55.0, 14.0, 0);
         assert!(one >= 340, "{one} of 400 rounds rested");
         assert!(a.last_rest > FIRST_REST, "each trial waits longer");
         assert_eq!(
-            rested(400, 55.0, 14.0, 1).0,
+            rested(55.0, 14.0, 1),
             0,
             "one kept of every check pays at home too"
         );
@@ -419,7 +517,7 @@ mod tests {
         let every = |n: u32, ms: f64| {
             let mut a = AskedFor::default();
             for round in 0..400 {
-                a.made(14.0);
+                a.made(14.0, Some((ms, 1.0)));
                 a.settled(u32::from(round % n == 0), 1, Some((ms, 1.0)));
             }
             a.rested
@@ -428,12 +526,109 @@ mod tests {
         assert!(every(10, 55.0) >= 300, "5 ms a round saved for 14");
     }
 
+    /// A draft on a processor holds each answer back for hundreds of ms, and every round it is in takes that much longer: it is weighed against a
+    /// round WITHOUT it, and one that costs seconds is not waited on for twelve answers.
+    #[test]
+    fn a_slow_draft_is_weighed_against_a_round_without_it_and_given_up_soon() {
+        // Rounds of 200 ms apart, a draft of 290 in each: three words kept save more than it costs, one does not.
+        assert_eq!(rested(490.0, 290.0, 3), 0);
+        assert!(rested(490.0, 290.0, 1) >= 340);
+        let full_before_the_first_rest = |ms: f64, made: f64, kept: u32| {
+            let mut a = AskedFor::default();
+            let mut asked = 0;
+            while !a.one_is_enough() && asked < 100 {
+                a.made(made, Some((ms, 1.0)));
+                a.settled(kept, 10, Some((ms, 1.0)));
+                asked += 1;
+            }
+            asked
+        };
+        assert_eq!(
+            full_before_the_first_rest(360.0, 290.0, 7),
+            1,
+            "one draft costs four of these rounds"
+        );
+        assert_eq!(
+            full_before_the_first_rest(490.0, 290.0, 1),
+            6,
+            "100 ms lost a round, each draft's own words not in yet"
+        );
+        assert_eq!(
+            full_before_the_first_rest(69.0, 14.0, 0),
+            JUDGED_AFTER,
+            "a cheap one gets its twelve answers"
+        );
+    }
+
+    /// A reply goes on from what the last one on the same plan learned, however that one ended, unless another drafter sits there now; one that
+    /// asked for nothing leaves it as it was.
+    #[test]
+    fn a_verdict_outlives_its_reply() {
+        use swarmllm_types::BlockDrafterState;
+        let reply = |plan: &str, answered: u32| {
+            let (asked_for, judged_beside) = learned_on(plan).unzip();
+            FarSource {
+                in_trees: true,
+                chains: TreeRounds::new(8),
+                next: None,
+                unanswered: 0,
+                answered,
+                rounds: 0,
+                guessed: 0,
+                kept: 0,
+                far_ms: Default::default(),
+                who: Default::default(),
+                asked_for: asked_for.unwrap_or_default(),
+                judged_beside,
+                plan: plan.into(),
+            }
+        };
+        let plan = "a_verdict_outlives_its_reply";
+        let mut first = reply(plan, 1);
+        first.judged_beside = Some(BlockDrafterState::Attached);
+        go_on(&mut first.asked_for, 5, 360.0, 290.0, 1);
+        let left = first.asked_for.resting;
+        assert!(left > 0 && first.asked_for.rested > 0);
+        drop(first);
+        drop(reply(plan, 0));
+        let mut second = reply(plan, 1);
+        assert_eq!(
+            (second.asked_for.resting, second.asked_for.rested),
+            (left, 0),
+            "it goes on, its own count begun"
+        );
+        assert!(second.asked_for.one_is_enough());
+        assert!(!reply("another plan", 0).asked_for.one_is_enough());
+
+        let mut ask = FarAsk {
+            count: 31,
+            per_step: 15,
+            one: true,
+            got: Default::default(),
+        };
+        let answer = |drafter| FarGuesses {
+            after: 7,
+            grown: Default::default(),
+            ms: 290.0,
+            who: crate::inference::far_guesses::Who {
+                by: Default::default(),
+                drafter,
+            },
+        };
+        *ask.got.lock().unwrap() = Some(answer(BlockDrafterState::Attached));
+        second.take_in(&mut ask, 7, 100, false, false, None);
+        assert!(ask.one, "the same drafter: still resting");
+        *ask.got.lock().unwrap() = Some(answer(BlockDrafterState::NoRoom));
+        second.take_in(&mut ask, 7, 100, false, false, None);
+        assert!(!ask.one, "the drafter it was judged by is gone");
+    }
+
     /// Before a round is priced nothing is judged, and one guess a round is never none: the guesser there follows the reply.
     #[test]
     fn an_unpriced_reply_asks_for_all_of_them() {
         let mut a = AskedFor::default();
         for _ in 0..100 {
-            a.made(14.0);
+            a.made(14.0, None);
             a.settled(0, 4, None);
         }
         assert_eq!(a.rested, 0);

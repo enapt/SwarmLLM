@@ -3922,16 +3922,18 @@ async fn handle_forward(
                 || model.guesses_from_a_replys_table()
         });
     // Where none of the guessers that read hidden states sits, the reply's
-    // own table does (#763): it reads the scores this forward ends with.
+    // own table does (#763): it reads the scores this forward ends with. On a
+    // processor it follows beside a drafter too, for the rounds that makes
+    // nothing for (#772).
     let table_here = guesses_here
         .filter(|_| {
-            !model.has_shared_kv_head()
-                && !model.drafts_at_the_end()
+            model.guesses_from_a_replys_table()
+                && !model.has_shared_kv_head()
                 && model.a_reply_teaches_from().is_none()
         })
         // It follows a reply forward by forward: a tree sent in parts is not one.
         .filter(|_| fwd.draft_tree_from.is_none());
-    let guesses_here = guesses_here.filter(|_| table_here.is_none());
+    let guesses_here = guesses_here.filter(|_| table_here.is_none() || model.drafts_at_the_end());
     // Each row's likeliest next words, kept for that table.
     let likeliest_here: std::cell::RefCell<Vec<crate::inference::word_followers::Likeliest>> =
         Default::default();
@@ -4713,6 +4715,7 @@ async fn handle_forward(
                 "a block drafter's rows could not be kept; the reply goes on without them"),
         }
     }
+    let mut guesses_made: Option<crate::inference::far_guesses::FarGuesses> = None;
     if let (Some(asked), Some(last_layer)) = (
         guesses_here,
         caught
@@ -4789,10 +4792,7 @@ async fn handle_forward(
         match guessed {
             Ok(Some(mut guesses)) => {
                 guesses.who = who_guesses_here(model, by_the_drafter);
-                result.block_rows = Some(crate::inference::far_guesses::sent_with(
-                    result.block_rows.take(),
-                    &guesses,
-                ));
+                guesses_made = Some(guesses);
             }
             Ok(None) => {}
             // The reply is whole without them: the coordinator checks what
@@ -4838,17 +4838,21 @@ async fn handle_forward(
             )
         });
         match guessed {
-            Ok(Some(mut guesses)) => {
-                guesses.who = who_guesses_here(model, false);
-                result.block_rows = Some(crate::inference::far_guesses::sent_with(
-                    result.block_rows.take(),
-                    &guesses,
-                ));
+            Ok(mut of_the_table) => {
+                if let Some(guesses) = of_the_table.as_mut() {
+                    guesses.who = who_guesses_here(model, false);
+                }
+                guesses_made = the_guesses_that_go(guesses_made.take(), of_the_table);
             }
-            Ok(None) => {}
             Err(e) => tracing::warn!(%request_id, error = %e,
                 "the next round's guesses could not be made here; the reply goes on without them"),
         }
+    }
+    if let Some(guesses) = &guesses_made {
+        result.block_rows = Some(crate::inference::far_guesses::sent_with(
+            result.block_rows.take(),
+            guesses,
+        ));
     }
     if let (Some(run), Some(near)) = (far_run, far_side) {
         let kept = if near {
@@ -8703,6 +8707,21 @@ impl SplitBlockDrafts {
     }
 }
 
+/// Of two guessers that both followed a reply, the guesses that go out with its answer: the drafter's, else the table's — a drafter asked for one
+/// guess drafts nothing (#783) — and what both took to make held the answer back.
+fn the_guesses_that_go(
+    drafted: Option<crate::inference::far_guesses::FarGuesses>,
+    of_the_table: Option<crate::inference::far_guesses::FarGuesses>,
+) -> Option<crate::inference::far_guesses::FarGuesses> {
+    match (drafted, of_the_table) {
+        (Some(drafted), Some(mut table)) if drafted.grown.tokens.is_empty() => {
+            table.ms += drafted.ms;
+            Some(table)
+        }
+        (drafted, of_the_table) => drafted.or(of_the_table),
+    }
+}
+
 /// Which guesser this last segment's guesses are of, as its answers tell the asking computer (`far_guesses::Who`). `by_the_drafter`: this
 /// reply has a place with the drafter at this end ([`EndDrafts::has_a_place`]).
 fn who_guesses_here(
@@ -8840,6 +8859,47 @@ mod end_draft_tests {
             a_place_among_end_drafts(one_over.iter().copied(), || false),
             Some(Some(one_over[2].0)),
             "a reply that is over gives its place, and its memory with it"
+        );
+    }
+
+    /// On a processor's end two guessers follow a reply (#772): the drafter's guesses go out where it made some, the word table's where it was
+    /// asked for one and drafted nothing, and the time of both is told.
+    #[test]
+    fn the_word_table_answers_where_the_drafter_drafted_nothing() {
+        use crate::inference::draft_tree::GrownTree;
+        use crate::inference::far_guesses::FarGuesses;
+        use crate::inference::model_worker::the_guesses_that_go;
+        let made = |tokens: &[u32], ms: f64| FarGuesses {
+            after: 7,
+            grown: GrownTree {
+                tokens: tokens.to_vec(),
+                parents: vec![None; tokens.len()],
+                path_logp: vec![-0.5; tokens.len()],
+            },
+            ms,
+            who: Default::default(),
+        };
+        let went = |drafted, table| {
+            the_guesses_that_go(drafted, table).map(|g: FarGuesses| (g.grown.tokens, g.ms))
+        };
+        assert_eq!(
+            went(Some(made(&[1, 2], 110.0)), Some(made(&[3], 0.1))),
+            Some((vec![1, 2], 110.0))
+        );
+        assert_eq!(
+            went(Some(made(&[], 2.0)), Some(made(&[3], 0.5))),
+            Some((vec![3], 2.5)),
+            "a drafter asked for one guess drafts nothing"
+        );
+        assert_eq!(
+            went(None, Some(made(&[3], 0.5))),
+            Some((vec![3], 0.5)),
+            "a reply with no place at the drafter"
+        );
+        assert_eq!(
+            went(Some(made(&[], 2.0)), None),
+            Some((vec![], 2.0)),
+            "an answer without guesses is still one: the asker asks on"
         );
     }
 

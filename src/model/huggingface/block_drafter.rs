@@ -201,7 +201,7 @@ pub(crate) const HELPERS: &[PinnedDrafter] = &[
     },
 ];
 
-/// Block drafters that sit beside a model's END, on a card, and guess for whoever leads the split (#772, `split::end_drafter`), short of the
+/// Block drafters that sit beside a model's END, on a card or a processor, and guess for whoever leads the split (#772, `split::end_drafter`), short of the
 /// near layers' rows. Measured there: gpt-oss-20b, Qwen 3.5 4B and 9B. The 35Bs' and Qwen 3.6 27B's are the same drafter of the same family,
 /// taken on that: where one guesses badly for a split, the asker's own choice (`pipeline::whose_round`, #786) stops paying for it. Not Qwen 3.8
 /// 27B's, a DFlash 2, measured in no split's end.
@@ -237,7 +237,7 @@ enum Guesser {
     /// Beside the END of a Gemma 4, whole or a split's last segment: it reads
     /// the caches of the model's last two layers.
     GemmaHelper,
-    /// Beside the end of a model, for the splits that end here on a card.
+    /// Beside the end of a model, for the splits that end here.
     AtTheEnd,
 }
 
@@ -307,9 +307,7 @@ impl Guesser {
     /// Would a load of this model here attach it? `to_a_card`: this computer's models go to one.
     fn attaches(self, to_a_card: bool, block_count: usize, has: impl Fn(&str) -> bool) -> bool {
         match self {
-            Guesser::AtTheEnd => {
-                to_a_card || crate::inference::split::block_drafter_on_the_processor_anyway()
-            }
+            Guesser::AtTheEnd => to_a_card || crate::inference::split::end_drafter_on_processors(),
             Guesser::Block | Guesser::GemmaHelper => attaches_here(to_a_card, block_count, has),
         }
     }
@@ -416,6 +414,12 @@ fn step_for(
     }
 }
 
+/// Is the drafter `p` small enough for a computer whose models run on its processor, `models_mb` its memory for them (`None`: they go to a card,
+/// whose load weighs it)? A quarter of it at most: the layers come first, and one that would not load beside them is a download for nothing.
+fn fits_the_models_memory(models_mb: Option<u64>, p: &PinnedDrafter) -> bool {
+    models_mb.is_none_or(|mb| p.size_bytes >> 20 <= mb / 4)
+}
+
 /// Would a load of this model here attach a block drafter? Not where this
 /// computer's models never go to a card
 /// (`auto_manage::vram::models_go_to_the_card`) and the file carries its own
@@ -520,6 +524,16 @@ pub(crate) async fn fetch_for_models_held_end_to_end(state: &std::sync::Arc<Shar
             failed_lately,
             attaches,
         );
+        // On a processor it sits in the memory this computer's models share.
+        let models_mb = crate::model::auto_manage::vram::node_ram_model_budget_mb(state);
+        let step = match step {
+            Step::Fetch(p)
+                if guesser == Guesser::AtTheEnd && !fits_the_models_memory(models_mb, p) =>
+            {
+                Step::Nothing
+            }
+            step => step,
+        };
         if !matches!(step, Step::Fetch(_)) {
             let waited = (model_id.clone(), guesser.file_here());
             state.models.guesser_room.remove(&waited);
@@ -920,10 +934,10 @@ mod tests {
         );
     }
 
-    /// gpt-oss-20b by its header's name, and never its larger sibling. Fetched where a split of it can end, whether or not part 0 is there, and
-    /// only where models go to a card.
+    /// gpt-oss-20b by its header's name, and never its larger sibling. Fetched where a split of it can end, whether or not part 0 is there, on a
+    /// computer without a card too where its models' memory has the room.
     #[test]
-    fn a_drafter_for_a_models_end_is_fetched_where_a_split_ends_on_a_card() {
+    fn a_drafter_for_a_models_end_is_fetched_where_a_split_can_end() {
         let p = pinned_for(AT_THE_END, Some("Gpt-Oss-20B"), "gpt-oss", 2880).expect("the 20B");
         assert_eq!(p.repo, "EntityDeletr/gpt-oss-20b-DFlash-GGUF");
         assert_eq!(
@@ -946,7 +960,20 @@ mod tests {
             "layers 5 to 7"
         );
         assert!(Guesser::AtTheEnd.attaches(true, 24, |_| false));
-        assert!(!Guesser::AtTheEnd.attaches(false, 24, |_| false));
+        assert!(Guesser::AtTheEnd.attaches(false, 24, |_| false));
+        assert!(
+            fits_the_models_memory(None, &QWEN36_27B),
+            "a card's load weighs it"
+        );
+        assert!(
+            fits_the_models_memory(Some(2_240), &QWEN36_35B),
+            "401 MB of 2.2 GB"
+        );
+        assert!(
+            !fits_the_models_memory(Some(4_542), &QWEN36_27B),
+            "1.8 GB of 4.4"
+        );
+        assert!(!fits_the_models_memory(Some(0), &QWEN35_4B));
     }
 
     /// The table comes once the drafter has, unless a part here holds it, and goes with either.

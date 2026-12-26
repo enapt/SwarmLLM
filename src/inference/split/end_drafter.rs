@@ -48,6 +48,15 @@ pub(crate) fn end_drafter_on() -> bool {
     })
 }
 
+/// Where the split ends on a processor too (`SWARMLLM_END_DRAFTER=card`: on a card only, for A/B in one binary). A draft takes 110 ms there
+/// instead of 7, and still more than halves a reply between computers far apart: Qwen 3.5 4B in two, both halves on one processor, 80 words in
+/// 8.1 / 7.1 s against 15.6 / 15.1 with 140 ms between them, 16.5 / 14.7 against 44.0 / 43.7 with 600 (2026-12-27). Where it does not pay the
+/// asking computer asks for one guess, which the reply's own table of words answers (`pipeline::far_source::AskedFor`).
+pub(crate) fn end_drafter_on_processors() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_END_DRAFTER").as_deref() != Ok("card"))
+}
+
 /// A model's token table on disk, read a row at a time.
 pub(crate) struct TokenTable {
     file: parking_lot::Mutex<std::fs::File>,
@@ -152,6 +161,14 @@ impl SplitModel {
         self.ends_a_split() && self.block_drafter.is_some()
     }
 
+    /// What the drafter at a split's end takes of the machine's memory, weights and cache, where that end runs on the processor.
+    pub(super) fn end_drafter_machine_bytes(&self) -> u64 {
+        self.block_drafter
+            .as_ref()
+            .filter(|d| self.ends_a_split() && d.device().is_cpu())
+            .map_or(0, |d| d.bytes)
+    }
+
     /// Of the layers the drafter at this split's end reads, those that run here, in order. None for any other range.
     pub(crate) fn end_drafter_layers(&self) -> Vec<usize> {
         self.block_drafter
@@ -201,16 +218,15 @@ impl SplitModel {
     }
 
     /// Attach the block drafter in `dir` beside a split's last segment, where its file and the model's token table are there, the segment runs
-    /// layers it reads, and one conversation of the whole context still fits beside it (the rule of [`Self::attach_block_drafter`]). Only on a
-    /// card: a draft reads the whole drafter, 290 ms on a processor (gpt-oss-20b's, 2026-12-26), where a reply's own table of words costs
-    /// nothing (#763). Gemma 4's own helper comes first.
+    /// layers it reads, and one conversation of the whole context still fits beside it (the rule of [`Self::attach_block_drafter`]). On a
+    /// processor too ([`end_drafter_on_processors`]), beside the reply's own table of words (#763), which answers the rounds this one is not
+    /// worth its time in. Gemma 4's own helper comes first.
     pub(crate) fn attach_end_drafter(&mut self, dir: &Path) {
         use swarmllm_types::BlockDrafterState;
         self.block_drafter = None;
         self.end_words = None;
         let path = dir.join(END_DRAFTER_FILE);
-        let on_the_processor =
-            self.device.is_cpu() && !super::block_drafter_on_the_processor_anyway();
+        let on_the_processor = self.device.is_cpu() && !end_drafter_on_processors();
         if !end_drafter_on()
             || !self.ends_a_split()
             || self.has_shared_kv_head()

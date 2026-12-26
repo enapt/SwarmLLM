@@ -2157,6 +2157,17 @@ pub(crate) fn split_guess_head_here(state: &SharedState, model_id: &ModelId) -> 
     opening_here && !head_parts.is_empty() && head_parts.iter().all(|i| here.contains(i))
 }
 
+/// What a reply learned of guessing is kept for the next one under: the model and the plan's machines, in order — what a check costs is theirs.
+pub(super) fn plan_key(exec: &PipelineExecutor) -> String {
+    let machines: Vec<String> = exec
+        .assignment
+        .segments
+        .iter()
+        .map(|s| s.node_id.to_string())
+        .collect();
+    format!("{}|{}", exec.request.model_id.0, machines.join(","))
+}
+
 /// May a check of guesses on this plan be taken back INTO — truncated to its
 /// last accepted token? Always for a model without recurrent state. One with
 /// (Qwen 3.5's DeltaNet) takes back only its last check, by replaying the rows

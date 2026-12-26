@@ -13784,7 +13784,7 @@ best at 0.2 and 0.8 for its two drafters; ours asks the likeliest guess alone, a
 **What they cost (2026-12-26, FUTURE_WORK #783).** The answer waits while the far end makes its guesses. Beside an ocean that is nothing; between two computers of one
 home it is a fifth of a round. gpt-oss 20B over this laptop's card and a home server 1 ms away, v0.3.362: 13-14 ms of every ~70 ms round went into 63 guesses, of 9,324
 made 35 were worth a row and 10 were kept. `far_source::AskedFor` sums what making them held back and what the kept ones saved (a round each, less the rows' time), over
-about the last ten answers; after 12 answers at a loss the reply asks for ONE guess for 32 rounds, then tries again, each rest twice the last, to 256. One, never none:
+about the last ten answers; after 12 answers at a loss, or three rounds' time lost, the reply asks for ONE guess for 32 rounds, then tries again, each rest twice the last, to 256. One, never none:
 an answer not asked at ends what the guesser there learned. No price yet, no verdict.
 Simulated (`~/swarmllm-gate/n1227/sim/weigh.py`, 160 words, 400 replies a cell; seconds a reply, always asking against this rule):
 
@@ -13853,7 +13853,34 @@ second to the 30th of 32):
 
 So a chain of three or four computers, whose last runs few layers, still gains, and `LEAST_LAYERS_READ` is one. The drafter there took 1,026 MB of the card (4B, 6.5 ms a draft) and 1,693 (9B, 10 ms).
 
-A/B `SWARMLLM_END_DRAFTER=0` (the ending computer's switch).
+**On a processor's end too (2026-12-27).** A draft there takes 85-113 ms instead of 7-10, and between computers far apart it still more than pays. 80 words, code / prose, seconds; Qwen 3.5 4B in two halves on
+one processor, 15-31 at the end; gpt-oss-20b with 0-12 on the card and 13-23 on the processor:
+
+| at the far end | 4B, 140 ms apart | 4B, 600 ms | 4B, 1 ms | gpt-oss, 140 ms | gpt-oss, 1 ms |
+|---|---|---|---|---|---|
+| the reply's word table (#763) | 15.6 / 15.1 | 44.0 / 43.7 | 6.2 / 5.9 | 14.3 / 15.2 | 4.6 / 4.4 |
+| the block drafter | 8.1 / 7.1 | 16.5 / 14.7 | 4.8 / 6.0 | 12.1 / 12.3 | 5.5 / 4.8, before what follows |
+
+Three things follow from a slow draft:
+- *What it costs is judged by itself and remembered* (`far_source::AskedFor`). A check's fixed time holds the wait for the next draft, so a draft of 290 ms that saved one round of 200 read as worth 490: a kept
+  guess is worth a round WITHOUT the making in it. A reply that has lost three rounds' time to drafts stops there, not after twelve answers. And the verdict goes on from one reply to the next on the same model
+  and machines for ten minutes (`pipeline::plan_key`, as DSD's), rests and trials included: begun afresh, each reply tried again what the last had shown not to pay, 19% of a short one between two computers
+  of a home. Simulated (`~/swarmllm-gate/n1227/sim/weigh_between.py`, eight replies of 80 words in a row, seconds a reply):
+
+  | A draft, a round without it, words kept a draft | never asked | always | judged afresh each reply | now |
+  |---|---|---|---|---|
+  | 113 ms, 90 ms (one home), 3.2 | 6.35 | 4.33 | 4.39 | 4.34 |
+  | 85, 70 (one home), 1.5 | 4.99 | 5.53 | 5.25 | 5.09 |
+  | 85, 210, 1.5 | 14.49 | 10.01 | 10.05 | 10.02 |
+  | 600, 100 (one home), 1.8 | 7.03 | 20.65 | 9.85 | 7.32 |
+  | 600, 400, 2.4 | 27.39 | 23.85 | 24.52 | 24.66 |
+  | the reply learner's 14, 55 (one home), 0.4 | 3.97 | 4.75 | 4.32 | 4.07 |
+
+- *The word table follows the reply beside the drafter* and answers the rounds that is asked for one guess in, or drafts nothing in (`model_worker::the_guesses_that_go`), as it did alone.
+- *Memory.* The worker reports the drafter with its other guessers in the machine's memory (`SplitModel::guessers_machine_bytes`), so the ledger charges it, and its file is fetched only where it is a quarter
+  of the memory this computer gives its models at most (`huggingface::block_drafter::fits_the_models_memory`): the layers come first.
+
+A/B `SWARMLLM_END_DRAFTER=0`, `=card` (on a card only) — the ending computer's switch.
 
 ### Where both ends of a split guess (2026-12-27, FUTURE_WORK #786)
 

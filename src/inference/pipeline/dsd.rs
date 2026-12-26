@@ -465,16 +465,7 @@ impl PipelineExecutor {
         // machines learned (`dsd_controller::recall`) — including γ = 0, "plain
         // rounds", where guessing does not pay — rather than re-proving it from
         // the configured length every time.
-        let learned_key = format!(
-            "{}|{}",
-            self.request.model_id.0,
-            self.assignment
-                .segments
-                .iter()
-                .map(|s| s.node_id.to_string())
-                .collect::<Vec<_>>()
-                .join(",")
-        );
+        let learned_key = super::plan_key(self);
         let recalled = crate::inference::dsd_controller::recall(&learned_key);
         if recalled.as_ref().is_some_and(|l| {
             crate::inference::dsd_controller::steps_aside(l, std::time::Instant::now())

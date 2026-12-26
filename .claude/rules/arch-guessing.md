@@ -32,11 +32,12 @@ asked (`SharedKvHead::shape_here`) and reads the cache's rows in place (`Seen::a
 
 ## A block drafter sits where a split ENDS too, short of the near layers' rows (#772)
 
-**`SplitModel::attach_end_drafter`** (`split::end_drafter`), on a card, after Gemma's helper and before the reply learner: file `end_drafter.gguf`, never
+**`SplitModel::attach_end_drafter`** (`split::end_drafter`), on a card or a processor, after Gemma's helper and before the reply learner: file `end_drafter.gguf`, never
 `block_drafter.gguf`, which whole loads and first segments take. A layer another computer runs adds nothing (`BlockGuesses::make_rows`); the token table is read
 off the disk, from a part held here or `token_table.bin`, and never kept in memory. A reply's state is **`model_worker::EndDrafts`**: only the walked path's
 rows go in, and after a round it did not see it starts again (`rows_for_an_end_drafter`). Pinned per model measured there (`huggingface::block_drafter::AT_THE_END`).
-A full disk makes it room through prune (`ModelMgmt::guesser_room`): only from spare copies of models nobody is known to run. A/B `SWARMLLM_END_DRAFTER=0`.
+A full disk makes it room through prune (`ModelMgmt::guesser_room`): only from spare copies of models nobody is known to run. On a processor, where a draft takes 110-290 ms, the word table follows
+the reply beside it and answers the rounds it drafts nothing in (`the_guesses_that_go`). A/B `SWARMLLM_END_DRAFTER=0`, `=card`.
 
 **An answer says who guessed** (`far_guesses::Who`, `far_by` and `far_drafter` in the asker's closing line): two bytes ahead of the guesses, which a reader
 from before them skips. New guesser or drafter state: append to its table, never renumber.
@@ -45,7 +46,8 @@ from before them skips. New guesser or drafter state: append to its table, never
 
 ## A far end is asked for one guess while more do not pay (#783)
 
-**`far_source::AskedFor`** weighs what making them held each answer back against the rounds the kept ones saved. One, never none: the guesser there follows
+**`far_source::AskedFor`** weighs what making them held each answer back against the rounds the kept ones saved, a round WITHOUT the making in it: the check's
+measured time holds it. Its verdict outlives the reply (`FarSource`'s drop, by `pipeline::plan_key`). One, never none: the guesser there follows
 the reply answer by answer. A/B `SWARMLLM_FAR_GUESSES_WEIGHED=0`.
 
 → `docs/invariants/inference.md` § "A split's next guesses are made where it ends" (**What they cost**)

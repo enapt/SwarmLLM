@@ -1029,7 +1029,8 @@ impl PipelineExecutor {
             // last segment that shows it makes none is asked no more.
             if let (Some(f), Some(ask)) = (far.as_mut(), self.far_guesses.as_mut()) {
                 let next_is_near = whose.as_ref().is_some_and(|w| w.stays_near());
-                if !f.take_in(ask, current_pos, vocab, near_first, next_is_near) {
+                let price = check_cost.fit_for_rows();
+                if !f.take_in(ask, current_pos, vocab, near_first, next_is_near, price) {
                     self.far_guesses = None;
                 }
             }
