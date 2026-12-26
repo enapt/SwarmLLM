@@ -6471,6 +6471,8 @@ Made to happen on purpose (`n1226day/repro781.sh`: a fresh node, one short quest
 3.8 s behind the load of `[44,48)`, then three free ones). v0.3.361 believed 93.5 ms a layer of the home server and began the three in
 Italy, 595-662 ms a round, 4.9 tok/s on code and 4.4 on prose. With the two rules the same wait priced nothing, the three began at the
 home server, 290-311 ms a round, 11.0 and 8.4 tok/s, and its next figure was 5.9 ms a layer.
+These tok/s are the daemon's `tok_per_sec`, the wait for the first word included. Writing alone, timed by the client on the raw clock:
+6.5 and 4.6 before, 12.3 and 9.1 after; the README and the release notes quote that kind.
 
 Tests `a_prompt_is_timed_only_where_every_run_it_was_given_was_loaded`, `what_a_prompt_said_of_a_layer_is_bounded_by_the_checks_since`,
 `a_check_of_several_rows_times_the_peer_that_ends_the_model` (its last part).

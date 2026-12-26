@@ -13775,6 +13775,7 @@ costs little beside the trip). Gemma 4 12B Q4_K_M, a card with the first layers,
 | every guess | 130 ms | 13,351 | 8,065 | 10,636 | 32,052 |
 | **-1** | 130 ms | 12,342 / 11,943 | 7,922 / 7,922 | 8,640 / 8,742 | 28,904 / 28,607 |
 
+Whole on one processor (Q4_K_M, 96 words, -1 / every guess / -1, tok/s): prose 8.8 / 8.1 / 8.5, code 13.7 / 13.6 / 13.1, edit 13.3 / 12.7 / 12.8 (`n1226day/whole778.sh`).
 Compare within a run: the second was slower throughout. As many guesses are kept (41-47 of the story's words against 43-48), so nothing is lost where the link is long. `SWARMLLM_HELPER_STOP`
 (-99: never stop) is the A/B switch; `~/swarmllm-gate/n1226day/stop778.sh`. Test `a_tree_stops_where_the_next_guess_is_unlikely_to_be_reached`.
 Prior art: OPT-Tree (arXiv 2406.17276) drafts on while a step still adds more than δ to the words expected to be kept, δ between the cost of a draft step in decode steps and 1,

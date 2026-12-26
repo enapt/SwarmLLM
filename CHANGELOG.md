@@ -1,5 +1,50 @@
 # Changelog
 
+## [0.3.362-alpha] — 2026-12-26
+
+**A shared model now finishes on the computer that finishes it fastest.** (#777)
+- The last computer of a shared model does the most work in every round: it picks the next words and guesses the ones after. That work was not counted, so a
+  slower route could be chosen. It is now timed and counted.
+- Gemma 4 12B between a laptop, a home server and a computer in Australia: 12 to 15 tokens a second of code and 8 to 9 of prose where the reply finishes
+  on the graphics card in Australia, against 10 and 7 where it finishes on the home server's processor.
+
+**One slow question no longer sends the next ones to a farther computer.** (#781)
+- A question that had to wait while a computer loaded more of the model was taken for that computer being slow. The next replies went elsewhere, and nothing
+  could show it was wrong. It could happen after any restart, so after any update.
+- Gemma 4 12B, made to happen on purpose: 6.5 tokens a second of code and 4.6 of prose before, 12.3 and 9.1 now.
+
+**Gemma 4 answers faster where a computer without a graphics card finishes the reply.** (#778)
+- Its small helper stops guessing when the next guess would hardly be used: about a tenth less time a reply, 15% on a story.
+
+**A piece of a model being fetched moves off a slow computer.** (#774)
+- A piece used to stay with the computer it started from, though another could send it several times as fast. On a test network one slow sender held a piece
+  for 349 seconds; now it is there after 23.
+
+**A graphics card that gets more room uses it.** (#773)
+- A computer that once had little room for a model kept the few layers it was given then. Its share now grows with the room, around what it already holds.
+
+**Two computers in the same home share pieces at the full speed of the home network.** (#775)
+- The upload limit is for your internet connection. It used to slow down copies between your own computers too.
+
+**Private mode no longer lets a stranger in as "a computer on my network".** (#775)
+- A computer elsewhere could write its address so that yours took it for one in your home. Private mode allows those by default. We found this by reading the
+  code and saw nobody use it. It affects every earlier version: if you use private mode, please update.
+
+**Mixture-of-experts models check more guesses at once.** (#771)
+- A card checked eight guesses in about 35 ms and nine in about 180, because the ninth took an old path meant for long prompts. Now nine to twelve take 42 to 45 ms
+  on a laptop's RTX 3070, sharing gpt-oss 20B with a second card. Both computers need this version.
+
+**You are told about a new computer on your network once, not at every reconnect.** (#776)
+
+**A far computer that runs few layers is priced right.** (#770)
+- The way there was spread over its layers, so fewer layers looked like a shorter way, and a reply could go round by a third computer for nothing.
+
+**We can see more of why a shared model is slow.**
+- Each computer now says which layers it was given, how much room it has and how fast its pieces arrived. Only figures about the program, never your chats.
+
+**A published release can no longer be changed.** (#765)
+- GitHub now locks the files of every release from this one on.
+
 ## [0.3.361-alpha] — 2026-12-26
 
 **Gemma 4 shared by several computers writes up to twice as fast.** (#745)
