@@ -81,8 +81,10 @@ Two rehearsals on 2026-12-25 built every file into a private draft (`release.yml
 | Intel Mac | 32 min | 26 min |
 | Apple Silicon, once a machine was found | 21 min | 12 min |
 
-- **Expected push → published: about 60 minutes against 105**: the gate needs the Linux files (~23 min) and takes ~34, with
-  everything else beside it. This stays an estimate until the first release made this way; its times belong here.
+- **Measured on the first release made this way (v0.3.361, 26 December)**: from the start to the Linux files 23 minutes, to the
+  complete draft 31, to the end of the gate 56 (33 of them the gate itself, beside the last builds). With the signature there, a
+  release is public within the hour, against 105 minutes before. This one waited 86 minutes for its signature, then was published
+  2 seconds after the signatures were checked, and both of our own computers were updated 2.5 minutes later. No machine was lost.
 - The gate is kept whole (23 of its 34 minutes are the speed comparison): it is the step that caught the releases that should
   not ship.
 - **Both rehearsals lost their Apple Silicon job to GitHub's shortage** (over the month before: 5 of 54 release builds). GitHub lets a job be repeated only once its whole run has
