@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #769**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #772**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -3034,8 +3034,8 @@ not planned with (#768).
 - **gpt-oss went by a detour**: here `[0,16)`, a processor `[16,18)`, here `[18,19)`, Australia `[19,24)`. Straight over the two cards (`[0,14)` here,
   `[14,24)` there, `n1226day/ossdraft/`) a round took 222 ms against 226, with twice the guesses in each check. Two causes:
   (a) Australia was priced 19.8 ms a layer from steps of 8 layers that hold our 140 ms trip, so 3 layers fewer there looked 60 ms cheaper and
-  are not (it served 5 layers in 21 ms and 8 in 22): fixed, #770. (b) Its answer jumps from 29 ms for 8 rows to 80-90 for 9, 5 layers: the widest check an experts' layer reads by its one-row
-  kernel or in a captured graph (`MOE_CARD_ONE_ROW_MAX_TOKENS`); read from the code, not yet measured apart.
+  are not (it served 5 layers in 21 ms and 8 in 22): fixed, #770. (b) Past 8 rows
+  each half took ~180 ms for a check it answers in ~30 at 8: experts fell to an old kernel between two fast ones: fixed, #771.
 
 **What holds the 26B down now:** Australia reads one row in ~40 ms and ~49 rows in ~254 (its experts run on the processor), so a word at a time costs 202 ms and a
 wide check 208 ms a word: no width wins, and a line fitted on wide checks alone calls the next row free. The lever is that card's room for experts (#461, #669).
@@ -6258,7 +6258,9 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-26** (#761, #763, #766, #767, #768, #769, #770)
+**Closed 2026-12-26** (#761, #763, #766, #767, #768, #769, #770, #771)
+- #771 — A check of nine or more guesses took a mixture-of-experts split six times as long as one of eight, on both computers — FIXED 2026-12-26: a card reads
+  9-31 rows of experts with the kernel it reads prompts with. Evidence: `docs/invariants/inference.md` § "A check of 9 rows or more reads its experts with MMQ…".
 - #770 — Fewer layers on a far computer were priced as a shorter way there, so a reply over two cards was sent round by a processor and back — FIXED 2026-12-26:
   the round trip is charged once a visit. Evidence: `docs/invariants/scheduling.md` § "What a peer costs per VISIT is not what it costs per layer".
 - #769 — A computer sent more layers than it had room for was left out of the next plan altogether, and a 35B's reply was lost with room for ten layers unused — FIXED

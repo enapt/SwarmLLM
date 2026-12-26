@@ -2225,3 +2225,131 @@ fn a_dense_branch_beside_the_experts_runs_and_each_branch_is_normed() {
         "a layer with a dense branch answered without it"
     );
 }
+
+/// What each of a card's three kernels takes to multiply a few rows by the
+/// experts they picked, on real layers: the one-row kernel, candle's f16 one
+/// and llama.cpp's MMQ, by row count. Prints min and median ms a layer.
+///
+/// `SWARMLLM_EXPERTS_DIR=<model folder> SWARMLLM_EXPERTS_LAYERS=1..3 cargo test
+/// --release --features cuda --lib experts_by_width -- --ignored --nocapture`.
+#[cfg(feature = "candle-cuda")]
+#[test]
+#[ignore = "a timing probe: needs a mixture-of-experts folder in SWARMLLM_EXPERTS_DIR and a card"]
+fn experts_by_width_and_kernel() {
+    use crate::inference::layers::{ExpertKernel, EXPERT_KERNEL_ARM};
+    let Ok(dir) = std::env::var("SWARMLLM_EXPERTS_DIR") else {
+        eprintln!("SKIPPED experts by width: SWARMLLM_EXPERTS_DIR not set");
+        return;
+    };
+    let dir = std::path::Path::new(&dir);
+    let layers = std::env::var("SWARMLLM_EXPERTS_LAYERS").unwrap_or_else(|_| "1..3".into());
+    let (start, end) = layers.split_once("..").expect("a..b");
+    let (start, end): (usize, usize) = (start.parse().unwrap(), end.parse().unwrap());
+    let manifest: serde_json::Value =
+        serde_json::from_reader(std::fs::File::open(dir.join("manifest.json")).unwrap()).unwrap();
+    let (mut paths, mut tensors) = (Vec::new(), Vec::new());
+    for shard in manifest["shards"].as_array().unwrap() {
+        let index = shard["index"].as_u64().unwrap() as u32;
+        let path = dir.join(format!("shard_{index:03}.bin"));
+        if path.exists() {
+            paths.push((index, path));
+            tensors.push(
+                serde_json::from_value::<Vec<crate::types::ShardTensorEntry>>(
+                    shard["tensors"].clone(),
+                )
+                .unwrap(),
+            );
+        }
+    }
+    let model = SplitModel::load_from_shards(
+        dir,
+        paths,
+        &tensors,
+        manifest["total_size_bytes"].as_u64().unwrap(),
+        start,
+        end,
+        false,
+        false,
+    )
+    .expect("the layers load");
+    assert!(model.device.is_cuda(), "the layers are not on a card");
+    let experts: Vec<_> = model
+        .layers
+        .iter()
+        .filter_map(|layer| match layer {
+            LayerVariant::Dense(lw) => match &lw.ffn {
+                FfnVariant::MoE(moe) if moe.stacked.is_some() => Some(moe),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert!(!experts.is_empty(), "no layer has its experts stacked");
+    let hidden = experts[0].gate.dim(1).unwrap();
+    let most = 512;
+    let rows = Tensor::randn(0f32, 1.0, (1, most, hidden), &model.device).unwrap();
+    let arms = [
+        ("one row", ExpertKernel::OneRow),
+        ("f16", ExpertKernel::F16),
+        ("mmq", ExpertKernel::Mmq),
+    ];
+    let forward = |x: &Tensor, arm: ExpertKernel| -> (f64, Tensor) {
+        EXPERT_KERNEL_ARM.set(Some(arm));
+        model.device.synchronize().unwrap();
+        let at = std::time::Instant::now();
+        let mut out = None;
+        for moe in &experts {
+            out = Some(moe.forward(x).unwrap());
+        }
+        model.device.synchronize().unwrap();
+        let ms = at.elapsed().as_secs_f64() * 1e3 / experts.len() as f64;
+        EXPERT_KERNEL_ARM.set(None);
+        (ms, out.unwrap())
+    };
+    eprintln!(
+        "{} layers, {hidden} wide, {} experts",
+        experts.len(),
+        experts[0].gate.dim(0).unwrap()
+    );
+    for width in [1, 4, 8, 9, 12, 16, 24, 31, 64, 128, 192, 256, 512] {
+        let x = rows.narrow(1, 0, width).unwrap().copy().unwrap();
+        let mut times = vec![Vec::new(); arms.len()];
+        let products = candle_core::quantized::cuda::expert_mmq_products();
+        for round in 0..23 {
+            for (arm, (_, kernel)) in arms.iter().enumerate() {
+                let (ms, _) = forward(&x, *kernel);
+                // The first three instantiate kernels and buffers.
+                if round >= 3 {
+                    times[arm].push(ms);
+                }
+            }
+        }
+        let fired = candle_core::quantized::cuda::expert_mmq_products() - products;
+        let reference = forward(&x, ExpertKernel::OneRow).1;
+        let gap = |arm| {
+            let other = forward(&x, arm).1;
+            let largest = |t: Tensor| {
+                let top = t.abs().unwrap().max_all().unwrap();
+                top.to_dtype(DType::F32)
+                    .unwrap()
+                    .to_scalar::<f32>()
+                    .unwrap()
+            };
+            largest((&other - &reference).unwrap()) / largest(reference.clone())
+        };
+        let line: Vec<String> = arms
+            .iter()
+            .zip(&mut times)
+            .map(|((name, ..), t)| {
+                t.sort_by(f64::total_cmp);
+                format!("{name} {:.2}/{:.2}", t[0], t[t.len() / 2])
+            })
+            .collect();
+        eprintln!(
+            "{width:3} rows: {} ms a layer; mmq products {fired}; off the one-row answer: f16 {:.1e}, mmq {:.1e}",
+            line.join(", "),
+            gap(ExpertKernel::F16),
+            gap(ExpertKernel::Mmq),
+        );
+    }
+}

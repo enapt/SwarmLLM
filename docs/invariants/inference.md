@@ -3864,7 +3864,7 @@ a graph capture, where planning's shared-memory call must not run). Vendored can
 `quantized::cuda::ExpertPairs` wraps them; `layers::moe_card::MmqPairs` reads a chunk's picks
 as the router made them, quantizes the layer's input once for gate and up where their types
 share a scale layout, and runs down over the pairs' own rows, the routing weight applied after,
-as llama.cpp's graph does (`ggml_mul`). `MoeFfn::stacked_products` sends a prompt (≥ 32 tokens)
+as llama.cpp's graph does (`ggml_mul`). `MoeFfn::stacked_products` sends a prompt (≥ 32 tokens; ≥ 9 since #771)
 there in pieces of up to `MMQ_PAIRS_PER_CALL` (16,384 pairs, 2,048 tokens at top-8) — no sort,
 so the 4,096 limit is gone, and the more pairs an expert has in one launch the fuller its
 128-wide tiles; a piece MMQ does not take (no room, a refusal) runs the older way, cut at
@@ -3894,6 +3894,55 @@ speculation off** (`[inference] ngram_num_pred_tokens = 0`): then both prompts g
 twice. With it on, two runs parted at a near-tie 135 tokens in — the controller chooses check
 widths from measured times, and a card's check is not bit-identical to a step (§ "A row's
 attention on the processor…" names the paths that are).
+
+### A check of 9 rows or more reads its experts with MMQ, not the f16 kernel (2026-12-26, #771)
+
+**What it replaced.** MMQ took a card's stacked experts from `PROMPT_ON_CARD_MIN_TOKENS` (32) rows, a figure borrowed from llama.cpp's rule
+for sending a processor's work over the bus, and the one-row kernel stopped at 8, the widest a graph carries. A forward of 9-31 rows
+fell between them to candle's f16 kernel, which makes every picked expert's weights f16 for a handful of rows. A split's
+coordinator asks for up to 16 guesses a check, so a reply that guesses well met it most.
+
+**Seen on the real split** (v0.3.361, gpt-oss-20b, this RTX 3070 Laptop `[0,14)` + Australia's RTX 3060 `[14,24)`, 499 rounds,
+`~/swarmllm-gate/n1226day/ossdraft/`; median ms, near half / far half): 1-4 rows 14 / 24, 5-8 rows 26 / 32, **9-12 rows 180 / 181**,
+13-18 rows 198 / 193. Every layer on a card, no bank. The wide rounds' excess was 14% of all the replies' time.
+
+**Measured apart** (`experts_by_width_and_kernel`, three real layers on the RTX 3070 Laptop, synced, min of 20, ms a layer):
+
+| rows | gpt-oss-20b Q4_K_M: one-row / f16 / MMQ | Qwen3-30B-A3B Q2_K: one-row / f16 / MMQ |
+|---|---|---|
+| 1 | 0.25 / 4.38 / 0.40 | 0.12 / 1.64 / 0.22 |
+| 4 | 0.72 / 11.64 / 0.89 | 0.34 / 4.81 / 0.41 |
+| 8 | 1.32 / 17.25 / 1.20 | 0.64 / 8.18 / 0.60 |
+| 9 | 1.46 / 18.42 / 1.39 | 0.76 / 9.87 / 0.79 |
+| 12 | 1.90 / 21.76 / 1.65 | 0.96 / 11.30 / 0.90 |
+| 16 | 2.51 / 24.83 / 1.82 | 1.22 / 13.45 / 0.99 |
+| 31 | 4.72 / 30.33 / 2.59 | 2.39 / 19.91 / 1.78 |
+| 64 | 9.69 / 33.75 / 3.40 | 4.60 / 22.87 / 2.97 |
+| 128 | 23.20 / 36.41 / 5.38 | 11.41 / 26.73 / 5.55 |
+| 256 | 53.33 / 55.68 / 5.90 | 25.80 / 29.32 / 5.89 |
+| 512 | 116.00 / 87.63 / 7.13 | 50.69 / 36.14 / 5.74 |
+
+The one-row kernel and the f16 one cross at ~256 rows on both. Off the one-row answer, of the largest output: f16 2-5e-3 and 4-7e-3, MMQ
+0.5-1.0e-3 and 1.2-1.9e-2 (a Q2_K weight's per-block min).
+
+**The rule.** `layers::expert_kernel(tokens, mmq)` is the one answer: the one-row kernel to `MOE_CARD_ONE_ROW_MAX_TOKENS` (8), MMQ from the
+ninth row (where a dense product goes to it too), and where MMQ takes none (a card without int8 tensor cores, a type it does not read, a
+refusal) the one-row kernel to `ONE_ROW_WITHOUT_MMQ_MAX_TOKENS` before the f16 one. A bank keeps its own limit (`BANK_MOST_TOKENS`), so
+that a wide check does not churn its slots; the stack such a check makes from it takes MMQ like any other.
+Tests: `a_checks_experts_never_reach_the_f16_kernel` (no card needed), and on a card
+`a_card_layer_keeps_32_block_experts_stacked_and_reads_them_right` (12 rows, MMQ's counter). A/B `SWARMLLM_MOE_CARD_PROMPT=wmma` (the f16
+kernel from the ninth row).
+
+**On the real link** (gpt-oss-20b, this RTX 3070 `[0,14)` + Australia's 3060 `[14,24)` on v0.3.361, the same build with and without the switch,
+`~/swarmllm-gate/n1226day/nine/`): this half's median for a check of 9-12 rows 173-195 -> 42-45 ms, of 13-18 rows 189-229 -> 50-52, 5-8 rows unchanged
+(31-39); Australia's half, still the old kernel, 117-195 -> 121-195. The replies' own speeds are no measure of it: each arm asked questions the far end's
+learner had met before (61 rounds against 45 for one text).
+
+**Not done**: a check of 9-16 rows of experts is still not captured (`SplitModel::wide_check_may_be_captured`): MMQ for experts refuses inside a
+capture. The one-row kernel could be, and at 9-12 rows costs what MMQ does.
+
+**Prior art**: llama.cpp's `ggml_cuda_mul_mat_id` (0bc838c7): MMVQ to 5-8 rows by type (`get_mmvq_mmid_max_batch`), a few-row MMQ to 24 columns on
+some cards, MMQ above, no third kernel between.
 
 ### A processor-held layer's experts cross beside the card's work (2026-12-18, #138 (1i))
 
@@ -4854,7 +4903,7 @@ which was ~3 syncs and ~k+5 launches per token per layer on a card.
 
 → `docs/invariants/inference.md` § "A mixture-of-experts layer keeps its experts quantized"
 
-**Moved from `arch-inference.md` (trimmed 2026-11-17):** Off the card, routing is one host copy (`topk_host`) and ONE `index_add` for the layer. Card kernels: one-row kernel <= 8 tokens, tensor-core kernel for a prompt, which needs the vendored candle-kernels barrier. On the processor one region is llama.cpp's `mul_mat_id` shape: a task is 64 rows of one expert's weight x all of that expert's tokens; `MOE_PAIRS_PER_REGION` pairs a region. `MoeFfn::forward` refuses a dense-beside-experts layer, and tensor parallelism does too. gpt-oss's `swiglu_oai` is ONE card launch because candle's scalar `minimum`/`clamp` copy their scalar host -> device, which a CUDA graph capture refuses. At decisive attention llama.cpp's processor and card builds disagree with each other as much as with us; the decisive file is soft attention with every expert used (`N_EXPERT_USED=8`).
+**Moved from `arch-inference.md` (trimmed 2026-11-17):** Off the card, routing is one host copy (`topk_host`) and ONE `index_add` for the layer. Card kernels: `layers::expert_kernel` (#771); the f16 one needs the vendored candle-kernels barrier. On the processor one region is llama.cpp's `mul_mat_id` shape: a task is 64 rows of one expert's weight x all of that expert's tokens; `MOE_PAIRS_PER_REGION` pairs a region. `MoeFfn::forward` refuses a dense-beside-experts layer, and tensor parallelism does too. gpt-oss's `swiglu_oai` is ONE card launch because candle's scalar `minimum`/`clamp` copy their scalar host -> device, which a CUDA graph capture refuses. At decisive attention llama.cpp's processor and card builds disagree with each other as much as with us; the decisive file is soft attention with every expert used (`N_EXPERT_USED=8`).
 
 From the rules file (moved 2026-11-29):
 

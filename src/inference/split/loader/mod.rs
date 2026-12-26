@@ -4694,6 +4694,8 @@ mod expert_stack_tests {
         // llama.cpp's MMQ may land: 2.5x, against 1.6-2.04x measured, where a
         // misread block lands ~100x off or NaN.
         const MMQ_OVER_THE_PROCESSOR: f32 = 2.5;
+        const A_CHECK: usize = 12;
+        const A_PROMPT: usize = 40;
         use super::MoeFfn;
         use crate::inference::layers::{ExpertFfn, QMatMul, MOE_CARD_ONE_ROW_MAX_TOKENS};
         use GgmlDType as G;
@@ -4793,8 +4795,10 @@ mod expert_stack_tests {
             gap / largest(want)
         };
         // (tokens, gap, ceiling): 1 and 5 tokens against one matrix per expert
-        // on the card; 40 against the exact answer, no further off than the
-        // processor's own product is.
+        // on the card; a check's 12 against the same rows inside the prompt's
+        // 40 (a row's sum does not depend on the rows beside it, #771); those
+        // against the exact answer, no further off than the processor's own
+        // product is.
         let gaps = |dtypes: [G; 3]| -> Vec<(usize, f32, f32)> {
             let processor = load(dtypes, &Device::Cpu);
             let on_card = load(dtypes, &card);
@@ -4826,7 +4830,7 @@ mod expert_stack_tests {
                     .collect(),
                 ..processor.clone()
             };
-            [1usize, 5, 40]
+            [1usize, 5, A_CHECK, A_PROMPT]
                 .into_iter()
                 .map(|tokens| {
                     let x = Tensor::from_vec(
@@ -4851,7 +4855,23 @@ mod expert_stack_tests {
                     let products = candle_core::quantized::cuda::expert_mmq_products();
                     let got = on_card.forward(&on).unwrap();
                     let on_mmq = candle_core::quantized::cuda::expert_mmq_products() > products;
-                    if tokens > MOE_CARD_ONE_ROW_MAX_TOKENS {
+                    // #771: past a captured step's rows, a check's as a prompt's.
+                    assert_eq!(
+                        on_mmq,
+                        tokens > MOE_CARD_ONE_ROW_MAX_TOKENS,
+                        "{dtypes:?}, {tokens} tokens: read by another kernel"
+                    );
+                    if tokens == A_CHECK {
+                        // The first rows of the prompt below, read alone.
+                        let prompt = Tensor::from_vec(
+                            hashed(A_PROMPT * hidden, 5),
+                            (1, A_PROMPT, hidden),
+                            &card,
+                        );
+                        let want = on_card.forward(&prompt.unwrap()).unwrap();
+                        let want = want.narrow(1, 0, tokens).unwrap();
+                        (tokens, relative_gap(&got, &want), 1e-4)
+                    } else if tokens > MOE_CARD_ONE_ROW_MAX_TOKENS {
                         let truth = exact.forward(&x).unwrap();
                         let processor_gap = relative_gap(&processor.forward(&x).unwrap(), &truth);
                         // MMQ's Q8_1 activations keep each block's scale and
@@ -5037,7 +5057,7 @@ mod expert_stack_tests {
             gap / largest(want)
         };
         let mut failures = Vec::new();
-        for tokens in [1usize, 5, 40] {
+        for tokens in [1usize, 5, 12, 40] {
             let x = Tensor::from_vec(
                 hashed(tokens * hidden, 5),
                 (1, tokens, hidden),

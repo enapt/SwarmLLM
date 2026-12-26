@@ -699,9 +699,9 @@ const MLP_INTERMEDIATE_BUDGET_ELEMS: usize = 16 * 1024 * 1024;
 /// they always did.
 const MLP_MIN_TOKENS_TO_BLOCK: usize = 512;
 
-/// Most tokens a card's stacked experts run through `moe_gemm_gguf`'s one-row
-/// kernel (`MoeFfn::experts_on_the_card`): a decoded token or a speculative check.
-/// A prompt chunk takes its tensor-core kernel.
+/// Most tokens a card's stacked experts always run through `moe_gemm_gguf`'s
+/// one-row kernel: a decoded token or a speculative check a graph may carry.
+/// Wider forwards take [`expert_kernel`]'s choice.
 pub(crate) const MOE_CARD_ONE_ROW_MAX_TOKENS: usize = 8;
 
 /// (token, expert) pairs the processor's experts run per region
@@ -1720,20 +1720,89 @@ impl<'a> ArrivingExperts<'a> {
     }
 }
 
-/// Does a stacked layer send a prompt's experts to `moe_gemm_gguf`'s
-/// tensor-core kernel? Yes, with the vendored candle-kernels patch: that kernel
-/// (`moe_wmma_gguf.cu`, candle-kernels 0.10.2 and candle main on 2026-10-11)
-/// refilled its input tile for the next k step with no barrier while a slower
-/// warp could still be multiplying the previous one. On Qwen3-30B-A3B three
-/// runs of one 31-token prompt gave three different replies; the one-row kernel
-/// gave one reply three times, the per-expert path's. The one-row kernel —
-/// a row per (token, pick) — re-reads an expert's weights for every token, so
-/// on a 681-token prompt it took ~1.5x the card time of a kernel that reads
-/// them once per tile. `SWARMLLM_MOE_CARD_PROMPT=rows` runs every token count
-/// on the one-row kernel (the A/B arm).
-fn prompt_on_tensor_cores() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SWARMLLM_MOE_CARD_PROMPT").as_deref() != Ok("rows"))
+/// The kernel a card multiplies `tokens` rows by their picked experts with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExpertKernel {
+    /// `moe_gemm_gguf`'s one-row kernel: a warp per output row of each
+    /// (token, pick), so an expert's weights are read once for every row.
+    OneRow,
+    /// llama.cpp's MMQ, the pairs grouped by expert (`moe_card::MmqPairs`).
+    Mmq,
+    /// candle's f16 tensor-core kernel, the pairs sorted by expert — with the
+    /// barrier the vendored copy adds, without which a fast warp overwrote the
+    /// tile a slower one was reading (`moe_wmma_gguf.cu`, 2026-10-11).
+    F16,
+}
+
+/// Most tokens the one-row kernel takes where MMQ takes none: an expert's
+/// weights read again for every row still cost less than the f16 kernel's
+/// making them f16 (RTX 3070 Laptop, 64 rows: gpt-oss-20b 9.8 ms a layer
+/// against 33.8, Qwen3-30B-A3B Q2_K 4.6 against 22.2). A 681-token prompt was
+/// the f16 kernel's, 1.55 s against 5.56 (2026-10-11).
+const ONE_ROW_WITHOUT_MMQ_MAX_TOKENS: usize = 128;
+
+#[cfg(test)]
+thread_local! {
+    /// The kernel every width takes on this thread, for a timing probe's arms.
+    pub(crate) static EXPERT_KERNEL_ARM: std::cell::Cell<Option<ExpertKernel>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Which kernel a card's stacked experts read `tokens` rows with, `mmq` saying
+/// whether MMQ would take them (`moe_card::mmq_may_take`).
+///
+/// MMQ from the ninth row, where a dense product goes to it too
+/// (`mmq_few_rows_line`): until 2026-12-26 it began at
+/// [`PROMPT_ON_CARD_MIN_TOKENS`], a rule about copies over the bus, and a
+/// check of 9-31 rows ran on the f16 kernel — 18.5 ms a gpt-oss-20b layer at 9
+/// rows where the one-row kernel takes 1.5 and MMQ 1.4, so a split's check of 9
+/// guesses cost each half ~180 ms and one of 8 ~30 (#771).
+///
+/// `SWARMLLM_MOE_CARD_PROMPT=wmma` is the f16 kernel from the ninth row, as
+/// 9-31 rows had it; `rows` the one-row kernel at every width.
+///
+/// Prior art: llama.cpp's `ggml_cuda_mul_mat_id` (0bc838c7) — MMVQ to 5-8 rows
+/// by type, MMQ for every wider forward, and no third kernel between them.
+fn expert_kernel(tokens: usize, mmq: bool) -> ExpertKernel {
+    #[cfg(test)]
+    if let Some(arm) = EXPERT_KERNEL_ARM.get() {
+        return arm;
+    }
+    match moe_card::prompt_kernel_asked() {
+        _ if tokens <= MOE_CARD_ONE_ROW_MAX_TOKENS => ExpertKernel::OneRow,
+        Some(asked) => asked,
+        None if mmq => ExpertKernel::Mmq,
+        None if tokens <= ONE_ROW_WITHOUT_MMQ_MAX_TOKENS => ExpertKernel::OneRow,
+        None => ExpertKernel::F16,
+    }
+}
+
+#[cfg(test)]
+mod expert_kernel_tests {
+    use super::{expert_kernel, ExpertKernel};
+
+    /// No width a check can have falls between two kernels to the f16 one: 9
+    /// to 31 rows did, at ten times the cost of either (#771).
+    #[test]
+    fn a_checks_experts_never_reach_the_f16_kernel() {
+        for rows in 1..=64 {
+            let few = rows <= super::MOE_CARD_ONE_ROW_MAX_TOKENS;
+            let with_mmq = if few {
+                ExpertKernel::OneRow
+            } else {
+                ExpertKernel::Mmq
+            };
+            assert_eq!(expert_kernel(rows, true), with_mmq, "{rows} rows");
+            assert_eq!(
+                expert_kernel(rows, false),
+                ExpertKernel::OneRow,
+                "{rows} rows"
+            );
+        }
+        // A prompt: MMQ, and without it the kernel that reads a weight once.
+        assert_eq!(expert_kernel(512, true), ExpertKernel::Mmq);
+        assert_eq!(expert_kernel(512, false), ExpertKernel::F16);
+    }
 }
 
 /// The fewest tokens for which a processor-held layer sends a prompt's work to
@@ -3494,11 +3563,9 @@ impl MoeFfn {
 
     /// The routed experts of a layer holding them [`StackedExperts`]: routed on
     /// the device ([`topk_on_device`]) and run as ONE launch per projection for
-    /// every token (`moe_card::moe_gemm_gguf` — its one-row kernel, a row
-    /// per (token, pick) on the input quantized to q8_1, for up to
-    /// `MOE_CARD_ONE_ROW_MAX_TOKENS` tokens; its tensor-core kernel in f16 for a
-    /// prompt, [`prompt_on_tensor_cores`]), the down projection scaled by each
-    /// pick's weight and the picks summed per token. No host copy, so the card
+    /// every token, by the kernel [`expert_kernel`] names for the width, the
+    /// down projection scaled by each pick's weight and the picks summed per
+    /// token. No host copy, so the card
     /// never waits for the processor between layers.
     ///
     /// The ids are grouped by candle's arg-sort, which holds a row in 48 KB of
@@ -3556,13 +3623,12 @@ impl MoeFfn {
         const STACKED_IDS_PER_CALL: usize = 4096;
         let num_tokens = x_flat.dim(0)?;
         let chunk = (STACKED_IDS_PER_CALL / k).max(1);
-        // A prompt's experts go to llama.cpp's MMQ (`moe_card::MmqPairs`, ~3x
-        // the forward of candle's f16 kernel on a 30B-A3B prompt), which needs
-        // no sort and so takes up to `MMQ_PAIRS_PER_CALL` pairs at once — the
-        // more pairs each expert has, the fuller its tiles. A piece it does
-        // not take goes the older way. `SWARMLLM_MOE_CARD_PROMPT=wmma` is the A/B.
-        let through_mmq = num_tokens >= PROMPT_ON_CARD_MIN_TOKENS
-            && prompt_on_tensor_cores()
+        // More than a graph's rows go to llama.cpp's MMQ ([`expert_kernel`];
+        // ~3x the forward of candle's f16 kernel on a 30B-A3B prompt), which
+        // needs no sort and so takes up to `MMQ_PAIRS_PER_CALL` pairs at once —
+        // the more pairs each expert has, the fuller its tiles. A piece it
+        // does not take goes to the other two.
+        let mmq = num_tokens > MOE_CARD_ONE_ROW_MAX_TOKENS
             && moe_card::mmq_may_take(
                 [source.weights(0), source.weights(1), source.weights(2)],
                 x_flat.device(),
@@ -3572,7 +3638,7 @@ impl MoeFfn {
         let mut start = 0;
         while start < num_tokens {
             let rest = num_tokens - start;
-            if through_mmq && rest >= PROMPT_ON_CARD_MIN_TOKENS {
+            if expert_kernel(rest, mmq) == ExpertKernel::Mmq {
                 let len = mmq_chunk.min(rest);
                 if let Some(part) =
                     self.experts_through_mmq(x_flat, source, k, &pick, start, len)?
@@ -3668,8 +3734,8 @@ impl MoeFfn {
     }
 
     /// Tokens `start..start + len` through candle-kernels' grouped kernels:
-    /// the one-row kernel for a decode step's few rows, the f16 tensor-core
-    /// one for a prompt's (its pairs sorted by expert, at most 4,096 a call).
+    /// the one-row kernel, or for a prompt MMQ does not take the f16
+    /// tensor-core one (its pairs sorted by expert, at most 4,096 a call).
     fn stacked_chunk(
         &self,
         x_flat: &Tensor,
@@ -3699,7 +3765,7 @@ impl MoeFfn {
         for p in 0..3 {
             source.ready(p)?;
         }
-        let prompt = len > MOE_CARD_ONE_ROW_MAX_TOKENS && prompt_on_tensor_cores();
+        let prompt = expert_kernel(len, false) == ExpertKernel::F16;
         // The prompt kernel reads the pairs grouped by expert; the one-row
         // kernel reads each pair on its own, so it takes the picks as they
         // are — the same bits without a sort (3.7 µs a layer of a 30B-A3B

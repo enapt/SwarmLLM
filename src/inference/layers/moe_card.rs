@@ -235,19 +235,19 @@ pub(crate) fn moe_gemm_gguf(
     candle_core::bail!("moe_gemm_gguf runs on a card only")
 }
 
-/// `SWARMLLM_MOE_CARD_PROMPT=wmma` sends a prompt's experts back to candle's
-/// f16 tensor-core kernel (`moe_gemm_gguf` with `prompt`) instead of
-/// llama.cpp's MMQ ([`MmqPairs`]) — the A/B inside one binary; `rows` sends
-/// them to the one-row kernel (`layers::prompt_on_tensor_cores`). Read once.
-#[cfg_attr(not(feature = "candle-cuda"), allow(dead_code))] // read by the card build only
-fn prompt_through_mmq() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("SWARMLLM_MOE_CARD_PROMPT").as_deref(),
-            Ok("wmma") | Ok("rows")
-        )
-    })
+/// The kernel `SWARMLLM_MOE_CARD_PROMPT` asks for past the one-row kernel's
+/// widths, `None` where [`super::expert_kernel`] chooses: `wmma` candle's f16
+/// tensor-core kernel (`moe_gemm_gguf` with `prompt`), `rows` its one-row one —
+/// the A/B inside one binary. Read once.
+pub(crate) fn prompt_kernel_asked() -> Option<super::ExpertKernel> {
+    static ASKED: std::sync::OnceLock<Option<super::ExpertKernel>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(
+        || match std::env::var("SWARMLLM_MOE_CARD_PROMPT").as_deref() {
+            Ok("wmma") => Some(super::ExpertKernel::F16),
+            Ok("rows") => Some(super::ExpertKernel::OneRow),
+            _ => None,
+        },
+    )
 }
 
 /// Which input row a pair reads in [`MmqPairs::product`].
@@ -294,7 +294,7 @@ pub(crate) fn mmq_may_take(weights: [ExpertWeights<'_>; 3], device: &candle_core
     let Ok(dev) = device.as_cuda_device() else {
         return false;
     };
-    prompt_through_mmq()
+    prompt_kernel_asked().is_none()
         && weights.iter().all(|w| match w {
             ExpertWeights::Stack(q) => ExpertPairs::takes(dev, q.dtype()),
             ExpertWeights::At { .. } => false,

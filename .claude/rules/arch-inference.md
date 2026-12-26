@@ -77,7 +77,7 @@ Bytes leave via `QStorage::data()` or `QTensor::rows_bytes`, never `as_ptr`. One
 
 ## Several rows on a card go to llama.cpp's int8 tensor-core MMQ (#325)
 
-Vendored `dequantize_matmul` sends ≥ 9 rows to llama.cpp's MMQ where `swarm_mmq_available()` (`mmq_few_rows_line(dtype)`: fewer); a prompt's experts go to it too (`moe_card::MmqPairs`, no sort, ≤ `MMQ_PAIRS_PER_CALL`; A/B `…_MOE_CARD_PROMPT=wmma`). Keep it in `namespace swarm_ggml` (guard `the_vendored_mmq_keeps_its_own_namespace`); nothing may reach llama.cpp's `CUDA_CHECK` / `GGML_ASSERT`. A/B `…_QMATMUL_MMQ=dp4a`; `mmq_mma_products()` / `expert_mmq_products()` prove it fired. Few rows of large k-quant weights go to `mul_mat_via_rows_tc` first (`rows_tc_takes`). MMQ's library keeps its 8.6 machine code (`MMQ_ALSO_FOR_CONSUMER_AMPERE`); never add 12.x.
+Vendored `dequantize_matmul` sends ≥ 9 rows to llama.cpp's MMQ where `swarm_mmq_available()` (`mmq_few_rows_line(dtype)`: fewer); so do experts (**`layers::expert_kernel`**, #771; `moe_card::MmqPairs`; A/B `…_MOE_CARD_PROMPT=wmma`). Keep it in `namespace swarm_ggml` (guard `the_vendored_mmq_keeps_its_own_namespace`); nothing may reach llama.cpp's `CUDA_CHECK` / `GGML_ASSERT`. A/B `…_QMATMUL_MMQ=dp4a`; `mmq_mma_products()` / `expert_mmq_products()` prove it fired. Few rows of large k-quant weights go to `mul_mat_via_rows_tc` first (`rows_tc_takes`). MMQ's library keeps its 8.6 machine code (`MMQ_ALSO_FOR_CONSUMER_AMPERE`); never add 12.x.
 
 → `docs/invariants/inference.md` § "A card multiplies several rows with llama.cpp's int8 tensor-core MMQ" and its subsections
 
