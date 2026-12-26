@@ -3063,6 +3063,10 @@ the timed width costs what it took, a wider one adds its layers, and a figure or
 
 **What a change must keep.**
 - Our clock less our round trip, never `served_us`: another computer's number is logged, never priced.
+- The timed round holds ONE visit, and the way to it is charged once: a fitted visit is charged in place of the trip only for the
+  computer's own run further on (`entered` with nothing timed for the visit itself), and a second visit that ends the model on a
+  timed figure adds nothing (`second_visit_ms`). Before the pre-release review (2026-12-26) the same end cut in two adjacent runs
+  cost 128 ms less than whole, and a computer entered twice 128 ms more. Test `a_timed_end_pays_the_way_there_once_a_visit`.
 - A chained run is not timed (its time is several computers'), nor a flow's (a queue is in it). A chain its head leads is not charged: its yield was timed against `led_pass_ms` as it is priced.
 - An answer, never a refusal: the time is kept only past the error check.
 - A full window of 8 rounds stands an hour, as `WHOLE_PROMPT_FLOOR_FOR` and for its reason: it steers requests AWAY, so nothing times that end again while it holds. Fewer (one busy moment, a load) stand ten minutes.
@@ -6446,6 +6450,30 @@ this card's price stayed unset until the next pass. All three paths ask: a whole
 read in pieces. Prior art: Ollama and llama.cpp report load time apart from prompt evaluation; Karn's algorithm (RFC 6298)
 takes no sample from a segment that was sent twice. Tests `a_pass_that_loaded_its_layers_prices_no_prompt`,
 `layers_are_loaded_there_only_where_they_ran`.
+
+**One such prompt still sent every reply to another continent (2026-12-26, FUTURE_WORK #781).** Gemma 4 12B from a node just
+restarted (`~/swarmllm-gate/n1226day/live777/`). The second question gave the home server `[0,9)`, which it held, and `[44,48)`,
+which it did not. A worker does one thing at a time: the 36-token prompt through the nine waited 3.7 s behind the load of the
+four, was answered after 4.4 s as "loaded, 0 ms of loading", and priced that computer at 54 ms a layer. Its next 35 rounds took
+67-206 ms for the same nine (7-23 a layer), but a check of several rows prices no layer, so nothing read them. A processor in Italy
+never timed (9.7 ms a layer by what it advertises, 217 ms away) won the next six questions: 583-740 ms a round, 3.1-7.6 tok/s,
+against ~300 ms and 13 with the home server first. Nothing timed the home server again, so nothing could correct it. Any node is
+in this state after an update. Two rules:
+- **A prompt is timed only where the computer held EVERY run the plan gives it** (`PipelineExecutor::had_its_layers`), not only
+  the one the pass is for. Read from the plan, so it holds whatever release the other computer runs.
+- **Checks bound what a prompt said** (`ModelSpeed::note_check_round`, `most_a_layer_by_checks`): one row takes no longer
+  through those layers than the several of a check, link included. The median of the last rounds, after 3, for as long as the
+  figure itself stands. An upper bound and never a price: how many rows a check has is the guesser's choice, and a far
+  computer's rounds hold the link, which only makes the bound loose. The link is NOT taken out: a figure for it a few ms too high
+  would bound a card's layers at nothing.
+
+Made to happen on purpose (`n1226day/repro781.sh`: a fresh node, one short question, one held to this home so that its prompt waits
+3.8 s behind the load of `[44,48)`, then three free ones). v0.3.361 believed 93.5 ms a layer of the home server and began the three in
+Italy, 595-662 ms a round, 4.9 tok/s on code and 4.4 on prose. With the two rules the same wait priced nothing, the three began at the
+home server, 290-311 ms a round, 11.0 and 8.4 tok/s, and its next figure was 5.9 ms a layer.
+
+Tests `a_prompt_is_timed_only_where_every_run_it_was_given_was_loaded`, `what_a_prompt_said_of_a_layer_is_bounded_by_the_checks_since`,
+`a_check_of_several_rows_times_the_peer_that_ends_the_model` (its last part).
 
 Test: `a_cold_prefill_sample_times_a_load_and_does_not_rank` (the live
 numbers; red with the fallback pointed back at the cold-inclusive coefficient),

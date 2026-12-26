@@ -4398,6 +4398,24 @@ impl SharedState {
             );
     }
 
+    /// One round of checks answered by `node_id` running `layers` layers of
+    /// `model_id` that do not end it, `elapsed_ms` on this node's clock, the
+    /// link included ([`ModelSpeed::note_check_round`](peer_speed::ModelSpeed::note_check_round)).
+    pub fn note_split_check_round(
+        &self,
+        node_id: &crate::types::NodeId,
+        model_id: &crate::types::ModelId,
+        layers: u32,
+        elapsed_ms: f32,
+    ) {
+        self.metrics
+            .peer_speed
+            .entry(node_id.clone())
+            .or_default()
+            .model_mut(model_id)
+            .note_check_round(layers, elapsed_ms, std::time::Instant::now());
+    }
+
     /// What a round takes `node_id` as the last segment of a split of
     /// `model_id` ([`ModelSpeed::tail_round`](peer_speed::ModelSpeed::tail_round)).
     pub fn observed_tail_round(

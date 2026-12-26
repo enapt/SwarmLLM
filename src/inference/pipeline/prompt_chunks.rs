@@ -587,7 +587,7 @@ impl PipelineExecutor {
             let final_piece = k + 1 == cuts.len();
             let input_bytes = activations.len();
             let turn = local_turn.lock().await;
-            let had_its_layers = self.had_its_layers(segment);
+            let had_its_layers = self.had_its_layers(&segment.node_id);
             let started = Instant::now();
             let result = self
                 .run_local_forward(
@@ -688,7 +688,7 @@ impl PipelineExecutor {
         // one before it on the link moves time between two pieces, not out
         // of the pass.
         let mut pass = PassTimed::default();
-        let had_its_layers = self.had_its_layers(segment);
+        let had_its_layers = self.had_its_layers(&segment.node_id);
         let mut sent = 0usize;
         let mut answered = 0usize;
         let mut input_open = true;
@@ -998,14 +998,24 @@ impl PipelineExecutor {
         }))
     }
 
-    /// Were `segment`'s layers loaded before the prompt pass about to begin
-    /// (`SharedState::layers_were_loaded`)?
-    pub(super) fn had_its_layers(&self, segment: &PipelineSegment) -> bool {
-        self.shared_state.layers_were_loaded(
-            &segment.node_id,
-            &segment.shard_id.model_id,
-            segment.layer_range,
-        )
+    /// Were `node`'s layers loaded before the prompt pass about to begin
+    /// (`SharedState::layers_were_loaded`) — EVERY run this plan gives it, not
+    /// only the one the pass is for? A computer loads one at a time, and a pass
+    /// through layers it holds waits behind the others: nine layers of a 12B
+    /// took a 36-token prompt 4.4 s while four more loaded, said "loaded", and
+    /// priced that computer six times too slow (#781, 2026-12-26).
+    pub(super) fn had_its_layers(&self, node: &crate::types::NodeId) -> bool {
+        self.assignment
+            .segments
+            .iter()
+            .filter(|s| s.node_id == *node)
+            .all(|s| {
+                self.shared_state.layers_were_loaded(
+                    &s.node_id,
+                    &s.shard_id.model_id,
+                    s.layer_range,
+                )
+            })
     }
 
     /// Pieces' time, for their segment's prompt PRICE

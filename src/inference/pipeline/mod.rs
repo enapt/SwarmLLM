@@ -711,9 +711,10 @@ pub(super) async fn forward_verify_through_segments(
         };
         let forward = rebuild_forward();
 
-        // What the round took the segment that ends the model (#777), kept once
-        // its answer is known to be one: a refusal's time is no round's.
-        let mut ended_the_model_in = None;
+        // What the round took this one computer, kept once its answer is known
+        // to be one: a refusal's time is no round's. Where it ends the model
+        // that prices its end (#777), elsewhere it bounds its layers (#781).
+        let mut answered_in = None;
         let result = if let Some(peer_bytes) = target_peer_bytes {
             let (rx, mut pending_guard) = register_pending_layer_result(
                 &shared_state.pending_layer_results,
@@ -867,8 +868,8 @@ pub(super) async fn forward_verify_through_segments(
             }
             // One computer's round, however many rows: a chained run's time is
             // several's.
-            if is_last && num_segments > 1 && chain.is_empty() {
-                ended_the_model_in = Some(seg_start.elapsed());
+            if num_segments > 1 && chain.is_empty() {
+                answered_in = Some(seg_start.elapsed());
             }
             result
         } else {
@@ -898,8 +899,8 @@ pub(super) async fn forward_verify_through_segments(
                     true,
                 );
             }
-            if is_last && num_segments > 1 {
-                ended_the_model_in = Some(seg_start.elapsed());
+            if num_segments > 1 {
+                answered_in = Some(seg_start.elapsed());
             }
             result
         };
@@ -916,12 +917,14 @@ pub(super) async fn forward_verify_through_segments(
                 }),
             );
         }
-        if let Some(took) = ended_the_model_in {
+        let segment_layers = segment.layer_range.1 - segment.layer_range.0;
+        let answered_in_ms = answered_in.map(|took| took.as_secs_f32() * 1000.0);
+        if let (true, Some(ms)) = (is_last, answered_in_ms) {
             shared_state.note_split_tail_round(
                 &segment.node_id,
                 &segment.shard_id.model_id,
-                segment.layer_range.1 - segment.layer_range.0,
-                took.as_secs_f32() * 1000.0,
+                segment_layers,
+                ms,
             );
         }
         far_source::note_answer(
@@ -949,6 +952,15 @@ pub(super) async fn forward_verify_through_segments(
         // Intermediate: feed hidden state to next segment.
         check_intermediate_activations(idx, &activation_bytes, &result.activations)
             .map_err(|e| SwarmError::Inference(format!("spec verify {e}")))?;
+        // Only of an answer that can be fed on: an empty one came at once.
+        if let Some(ms) = answered_in_ms {
+            shared_state.note_split_check_round(
+                &segment.node_id,
+                &segment.shard_id.model_id,
+                segment_layers,
+                ms,
+            );
+        }
         activation_bytes = result.activations;
         idx = run_end + 1;
     }
@@ -4674,6 +4686,7 @@ mod tests {
                 resident_layers: Vec::new(),
                 worker_ends: Vec::new(),
                 part_moves: Vec::new(),
+                planned_runs: Vec::new(),
                 rtt_minima: Vec::new(),
                 context_ceiling_tokens: None,
                 model_load_ms_per_gib: None,
@@ -6089,6 +6102,24 @@ mod tests {
         );
         assert_eq!(state.observed_tail_round(&first, &model), None);
         assert_eq!(state.observed_latency_ms_per_layer(&last, &model), None);
+        // The first peer's checks bound what a prompt that waited for a load
+        // says of its layers (#781): 5 s for its eight.
+        for _ in 0..2 {
+            state.record_peer_segment_latency(
+                &first,
+                &model,
+                crate::daemon::state::WorkKind::Prefill,
+                5_000,
+                8,
+                16_384,
+                None,
+                true,
+            );
+        }
+        let a_layer = state
+            .observed_latency_ms_per_layer(&first, &model)
+            .expect("a prompt was read");
+        assert!(a_layer < 50.0, "{a_layer} ms, 625 by the prompt alone");
     }
 
     /// ...but a MULTI-token batch must NOT be, and that is deliberate.

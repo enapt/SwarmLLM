@@ -51,7 +51,7 @@ Plan with the bound cut to leave the drafter room (**`PipelineScheduler::candida
 
 ## A node is ranked on warm work only — including this node
 
-Rank on `PeerSpeed::ranking_ms_per_layer` only, ours too; hold a prompt's price to **`ModelSpeed::prompt_rate`**, a range per token, no pass that loaded (`layers_were_loaded`); a hop's own report (`SharedState::note_hop_report`) never enters the ranking.
+Rank on `ranking_ms_per_layer` only; hold a prompt's price to **`ModelSpeed::prompt_rate`**, a range per token, no pass that waited for a load (`had_its_layers`); its checks bound it (`note_check_round`); a hop's own report (`SharedState::note_hop_report`) never enters the ranking.
 
 → `docs/invariants/scheduling.md` § "A node is ranked on warm work only — including this node", § "A prompt is priced from warm forwards that carried enough to measure a rate", § "This node's whole run is priced from what it delivered"
 

@@ -1289,7 +1289,7 @@ impl PipelineExecutor {
 
             // Standard pipeline execution (no TP)
             // Only a prompt pass loads layers.
-            let had_its_layers = sequence_num != 0 || self.had_its_layers(segment);
+            let had_its_layers = sequence_num != 0 || self.had_its_layers(&segment.node_id);
             let segment_start = std::time::Instant::now();
             // If this is the local node, process locally — move the activation
             // buffer in instead of cloning. We replace `activations` with
@@ -2111,13 +2111,9 @@ impl PipelineExecutor {
                                     ),
                                     had_its_layers
                                         && (sequence_num != 0
-                                            || chain.iter().all(|hop| {
-                                                self.shared_state.layers_were_loaded(
-                                                    &hop.node_id,
-                                                    &segment.shard_id.model_id,
-                                                    hop.layer_range,
-                                                )
-                                            })),
+                                            || chain
+                                                .iter()
+                                                .all(|hop| self.had_its_layers(&hop.node_id))),
                                 );
                             }
                             // Every hop of a run that answered has its layers
@@ -3789,6 +3785,38 @@ mod salvage_tests {
             supports_speculative: false,
         };
         PipelineExecutor::new(state, tx, request, assignment)
+    }
+
+    /// A computer given two runs of the model loads one while a pass through
+    /// the other waits (#781): its prompt is timed only where it held both.
+    /// One given a single run is asked about that alone.
+    #[test]
+    fn a_prompt_is_timed_only_where_every_run_it_was_given_was_loaded() {
+        let state = crate::inference::pipeline::tests::make_test_state();
+        let mut exec = executor(state.clone());
+        let model = ModelId("m".into());
+        let (home, abroad) = (crate::types::NodeId([7; 32]), crate::types::NodeId([8; 32]));
+        exec.assignment.segments = [(&home, (0, 9)), (&abroad, (9, 44)), (&home, (44, 48))]
+            .into_iter()
+            .map(|(node, layer_range)| PipelineSegment {
+                node_id: node.clone(),
+                shard_id: ShardId {
+                    model_id: model.clone(),
+                    index: 0,
+                },
+                layer_range,
+                fresh_slice: false,
+            })
+            .collect();
+        for node in [&home, &abroad] {
+            state.note_peer_model_resident(node, &model);
+        }
+        state.note_peer_ran(&home, &model, vec![(0, 9)]);
+        state.note_peer_ran(&abroad, &model, vec![(9, 44)]);
+        assert!(!exec.had_its_layers(&home), "44-48 are still to load");
+        assert!(exec.had_its_layers(&abroad));
+        state.note_peer_ran(&home, &model, vec![(0, 9), (44, 48)]);
+        assert!(exec.had_its_layers(&home));
     }
 
     /// Emit three tokens the way a speculative coordinator does on a

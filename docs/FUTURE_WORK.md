@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #780**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #783**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -1375,12 +1375,6 @@ node's ceiling, of a model somebody asked for and trusted; (b) ten near machines
 exact plan up to ~10^7 memo steps, once a `CHAIN_ANSWERS_FOR` minute per model, on the
 download pass — measure it before bounding it.
 
-#### #778 — On a processor the helper draws a dozen guesses a round and about six are sent
-`P2` · perf-split, perf-local · **OPEN** — 2026-12-26 · found with #777 (Closed) · related: #745
-
-A draw costs ~14 ms on the home server and the reply waits for each. Over 12 asks 5.0-6.3 guesses a round were sent of the dozen drawn, 1.4-3.4 kept. Stopping where the next guess would not be sent saves up to ~85 of ~430 ms a round (ESTIMATE).
-Every guessing change passes `n1226/procheck.sh` first.
-
 #### #779 — A home computer without a card: guess for the reply, or hand it to the home computer that has one
 `P2` · perf-split, placement · **OPEN, guesser NOT to be built** — 2026-12-26 · seen: the user (home computers as guessers where they cannot compete on layers, far cards to fill) · related: #560, #752, #143
 
@@ -1394,6 +1388,21 @@ the trip. Guessing the round after next during the trip gained 9-14% where measu
 first part, this laptop leading or not. Traps: every home asker handing to one card makes it the queue (price its load); the leader reads the prompt, so never under prompt privacy or outside the pool's trust.
 
 Prior art: PEARL (2408.11850) drafts during the check on a second device; its gain needs a drafter whose whole window is kept, 5% of 7-word windows at 0.65 a word. Petals and prima.cpp give a slow device fewer layers, not another job.
+
+#### #782 — A computer that only runs the first layers for somebody else loads a guesser it never uses
+`P2` · perf-split, memory · **OPEN** — 2026-12-26 · found with #781 (Closed) · related: #428, #485
+
+The home server ran `[0,9)` of Gemma 4 12B for this laptop and loaded the model's block drafter beside them (`split::block_drafter::try_attach_block_drafter`): 1,155 MB of its 4 GB for models and 1.3 of the 3.6 s its first answer waited.
+Nothing uses it there (traced in the code): only the daemon that DRIVES a reply asks for a block (`DaemonMsg::BlockDraft`, from `pipeline/block_draft.rs`, to its own worker), and `SplitBlockDrafter::for_plan` builds one only where the first segment is the driver's own.
+**To do**: leave it out of a range loaded for another computer's request and attach it before the prompt pass of the first reply led from here (no worker message does that yet; `LoadRange` attaches a sibling the same way). Traps: `attach_block_drafter` also keeps and charges the split's guess head, which must stay; the state must read
+`Unknown` until then, since any other word stops the plan (`block_refused`); views copy it (`split/view.rs`); a drafter attached after the prompt has not read its rows; the room may be taken by then.
+
+#### #780 — Behind a program that rewrites the sender, every computer looks like one at home
+`P2` · security, networking · **OPEN** — 2026-12-26 · found by the security review of #775 · related: #656, #775
+
+Docker Desktop's port forwarding, a Windows `portproxy` into WSL and a tunnel ending on this computer hand every inbound connection over from a private or loopback address of ours, so each such peer is a LAN peer
+(`identify::multiaddr_is_local`) and private mode admits it while "computers on my network" is allowed there (the default). Reached only where the owner also opened the port to the internet. On Linux Docker's own forwarding keeps the sender's address. The upload limit is safe: it asks for a round trip under 5 ms too (#775).
+**To do**: count an inbound private address only where it is in a network this computer has an interface in and is not that network's gateway or one of our own; two nodes on one computer (the rigs) reach each other over loopback, so that stays, for a peer whose own addresses name this computer. Look up how Syncthing and Plex tell their proxy apart first.
 
 #### #560 — Nearby machines are chosen for being near, not for being faster: a near chain is never priced against a far one
 `P2` · placement · **PARTIAL — phase 1 SHIPPED in v0.3.335 (2026-12-07)** · seen: the user ("if a user has nodes within a LAN it should utilize them based
@@ -6336,7 +6345,11 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-26** (#761, #763, #766, #767, #768, #769, #770, #771, #773, #774, #775, #776, #777)
+**Closed 2026-12-26** (#761, #763, #766, #767, #768, #769, #770, #771, #773, #774, #775, #776, #777, #778, #781)
+- #778 — On a processor Gemma's helper drew a dozen guesses a round, the last ones hardly ever kept — FIXED 2026-12-26: it stops where the next guess is under 37% likely to be reached; a tenth less time a reply, 15% on a story.
+- #781 — One slow question sent the next ones to another continent: a prompt that waited while other layers loaded priced a home computer six times too slow, and nothing corrected
+  it (Gemma 4 12B after a restart: 583-740 ms a round for ~300) — FIXED 2026-12-26: such a prompt is not timed, and the checks a computer answers bound what a prompt said of it.
+  Evidence: `docs/invariants/scheduling.md` § "**One such prompt still sent every reply to another continent**".
 - #777 — A computer without a graphics card at the END of a split was priced a ninth of what it takes, so a slower route through the home was chosen (Gemma 4 12B: 385-459 ms a round for 299-310) — FIXED 2026-12-26: the end costs what a round took there.
   Evidence: `docs/invariants/scheduling.md` § "The end of a split is priced at what a round took there…". Left: placement still judges a home chain by layers (#560).
 - #776 — One computer on the local network was announced as "12 computers": every reconnect counted — FIXED 2026-12-26: its owner is told once a computer, with how

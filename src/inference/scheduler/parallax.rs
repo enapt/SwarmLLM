@@ -536,7 +536,8 @@ fn second_visit_ms(c: &NodeCandidate, range: (u32, u32), ahead: u32, num_layers:
         && c.observed_fixed_ms_per_visit.is_none()
         && c.observed_latency_timed_on
             .is_none_or(|t| t.carries_the_round_trip());
-    if !holds_one_trip {
+    // An end that was timed is priced at its round and the whole trip to it.
+    if !holds_one_trip || (is_a_splits_end(range, num_layers) && c.observed_tail_round.is_some()) {
         return 0.0;
     }
     let paid = c
@@ -565,6 +566,12 @@ pub(super) fn vertex_cost(
         ChainRole::DrivenFromHere,
         0,
     )
+}
+
+/// Does `range` end the model in a split, where that is priced at what it takes
+/// ([`tail_beyond_its_layers_ms`])?
+fn is_a_splits_end(range: (u32, u32), num_layers: u32) -> bool {
+    range.1 == num_layers && range.0 != 0 && super::tail_work_is_priced()
 }
 
 /// What a round takes `c` beyond `per_layer_ms` a layer where `range` ENDS the
@@ -597,7 +604,7 @@ fn tail_beyond_its_layers_ms(
     visit_ms: f32,
     round_trip_ms: f32,
 ) -> f32 {
-    if range.1 != num_layers || range.0 == 0 || !super::tail_work_is_priced() {
+    if !is_a_splits_end(range, num_layers) {
         return 0.0;
     }
     if let Some(timed) = c.observed_tail_round {
@@ -869,11 +876,11 @@ fn vertex_cost_as(
     // A chain its head leads keeps its own: what such chains yielded was timed
     // against the led pass as it is priced (`led_pass_ms`, #492).
     let beyond_its_layers = if role == ChainRole::DrivenFromHere {
-        // A run's second part is entered with its first: its visit is paid.
-        let visit_ms = if ahead == 0 {
-            base_network_ms
-        } else {
-            round_trip_a_pass
+        // A run's second part is entered with its first, which paid the visit:
+        // that much of it, not the whole trip where the layers kept the rest.
+        let visit_ms = match entered {
+            Some((visit, _)) if ahead > 0 && c.observed_fixed_ms_per_visit.is_none() => visit,
+            _ => base_network_ms,
         };
         tail_beyond_its_layers_ms(
             c,
@@ -3773,6 +3780,49 @@ mod tests {
             let ms = a_round(&c);
             assert!((ms - 297.0).abs() < 0.1, "{figure}: {ms} for 296 + 1");
         }
+    }
+
+    /// A far computer that ends the model pays the way there once a visit,
+    /// whether its run is one piece or was cut in two, and no more of it where
+    /// the chain was there before (pre-release review, 2026-12-26: 128 ms a
+    /// round too little for the cut run, 128 too much for the second visit).
+    #[test]
+    fn a_timed_end_pays_the_way_there_once_a_visit() {
+        let [_, _, mut abroad] = the_12b_of_1226(None, Some(26.0));
+        abroad.split_tokens_per_round_far_head_far_tail = None;
+        abroad.latency_ms = 142;
+        // Four layers' steps, whose own floor keeps most of the trip in them.
+        abroad.observed_latency_ms_per_layer = Some(40.0);
+        abroad.observed_latency_timed_on = Some(crate::daemon::state::TimedOn::DecodeSteps {
+            samples: 9,
+            layers: 4,
+        });
+        let a_round = |range, ahead| {
+            let cost = super::vertex_cost_as(
+                &abroad,
+                range,
+                &NodeId([1; 32]),
+                48,
+                None,
+                super::ChainRole::DrivenFromHere,
+                ahead,
+            );
+            (cost.compute_ms + cost.network_ms) / abroad.forward_passes()
+        };
+        let whole = a_round((44, 48), 0);
+        assert!((whole - 168.0).abs() < 0.1, "{whole} for 26 + 142");
+        assert_eq!(super::second_visit_ms(&abroad, (44, 48), 0, 48), 0.0);
+        let (visit, layer) = abroad.visit_and_layer_ms((44, 48), 0).expect("a visit");
+        assert!(
+            visit < 142.0,
+            "the case: {visit} of the trip is the visit's"
+        );
+        // Four more layers before the same end: what they add, and no more.
+        let cut = a_round((40, 44), 0) + a_round((44, 48), 4);
+        assert!(
+            (cut - whole - 4.0 * layer).abs() < 0.5,
+            "{cut} cut, {whole} whole, {layer} a layer"
+        );
     }
 
     /// A flow-only model's plan is held to every segment running all on its

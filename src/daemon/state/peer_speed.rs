@@ -392,11 +392,15 @@ pub struct ModelSpeed {
     /// What this computer's rounds as the LAST segment of a split took. See
     /// [`Self::note_tail_round`].
     tail_rounds: Option<TailRounds>,
+    /// What its rounds through layers that do NOT end the model took. See
+    /// [`Self::note_check_round`].
+    check_rounds: Option<TailRounds>,
     updated_at: Instant,
 }
 
-/// The recent rounds of one computer running a split's last layers, all of
-/// one width ([`ModelSpeed::note_tail_round`]).
+/// The recent rounds of one computer running a split's last layers, or others
+/// of it, all of one width ([`ModelSpeed::note_tail_round`],
+/// [`ModelSpeed::note_check_round`]).
 #[derive(Debug, Clone)]
 struct TailRounds {
     layers: u32,
@@ -434,12 +438,34 @@ impl Default for ModelSpeed {
             delegated_samples: 0,
             held: None,
             tail_rounds: None,
+            check_rounds: None,
             updated_at: Instant::now(),
         }
     }
 }
 
 impl TailRounds {
+    /// Take one more round into `kept`; another width, or a gap past
+    /// [`Self::fresh`], starts over.
+    fn note(kept: &mut Option<TailRounds>, layers: u32, ms: f32, now: Instant) {
+        if layers == 0 || !ms.is_finite() || ms < 0.0 {
+            return;
+        }
+        let mut rounds = kept
+            .take()
+            .filter(|t| t.layers == layers && t.fresh(now))
+            .unwrap_or(TailRounds {
+                layers,
+                ms: Default::default(),
+                counted: 0,
+                at: now,
+            });
+        rounds.ms.record(f64::from(ms));
+        rounds.counted = rounds.counted.saturating_add(1);
+        rounds.at = now;
+        *kept = Some(rounds);
+    }
+
     /// A full window is believed as long as [`WHOLE_PROMPT_FLOOR_FOR`] and for
     /// its reason: it steers requests AWAY, so nothing times this end again
     /// while it holds. Fewer rounds may all have met one busy moment or a load
@@ -498,23 +524,36 @@ impl ModelSpeed {
     /// Of the last few rounds, the median: a round's rows differ and a stall
     /// is not the rate. Another width starts over.
     pub fn note_tail_round(&mut self, layers: u32, ms: f32, now: Instant) {
-        if layers == 0 || !ms.is_finite() || ms < 0.0 {
-            return;
-        }
-        let kept = self
-            .tail_rounds
-            .take()
-            .filter(|t| t.layers == layers && t.fresh(now));
-        let mut rounds = kept.unwrap_or(TailRounds {
-            layers,
-            ms: Default::default(),
-            counted: 0,
-            at: now,
-        });
-        rounds.ms.record(f64::from(ms));
-        rounds.counted = rounds.counted.saturating_add(1);
-        rounds.at = now;
-        self.tail_rounds = Some(rounds);
+        TailRounds::note(&mut self.tail_rounds, layers, ms, now);
+    }
+
+    /// One round of checks through `layers` layers of this computer's that do
+    /// not end the model, `ms` on this node's clock, the way there and back
+    /// INCLUDED (FUTURE_WORK #781).
+    ///
+    /// It bounds a figure scaled from prompt passes from above
+    /// ([`Self::ranking`]): one row takes no longer through those layers than
+    /// the several of a check did, link and all. A bound, never a price — how
+    /// many rows a check has is the guesser's choice.
+    ///
+    /// One prompt that waited while four other layers loaded priced a home
+    /// server at 54 ms a layer; the next 35 rounds took 7-23, nothing read
+    /// them, and three replies went to another continent instead (2026-12-26).
+    pub fn note_check_round(&mut self, layers: u32, ms: f32, now: Instant) {
+        TailRounds::note(&mut self.check_rounds, layers, ms, now);
+    }
+
+    /// The most one row can take this computer a layer, by the checks it
+    /// answered lately ([`Self::note_check_round`]).
+    fn most_a_layer_by_checks(&self, now: Instant) -> Option<f32> {
+        let rounds = self.check_rounds.as_ref()?;
+        // As fresh as the figure it bounds, however many were timed: a computer
+        // that has since become slower is priced by what it does now.
+        (rounds.counted >= TAIL_ROUNDS_BEFORE_PRICED
+            && now.saturating_duration_since(rounds.at) < RANKING_STALE_AFTER)
+            .then(|| rounds.ms.median())
+            .flatten()
+            .map(|ms| ms as f32 / rounds.layers as f32)
     }
 
     /// What such a round takes, once [`TAIL_ROUNDS_BEFORE_PRICED`] were timed
@@ -765,8 +804,15 @@ impl ModelSpeed {
         // ⚠ It does NOT carry the round trip: a prompt pass crosses it once for
         // every position it carries, so scaled to one position it is nearly
         // gone (gotcha #1073 — a 5090 217 ms away read 3.0 ms a layer).
+        //
+        // Nor may it say more than this peer's own rounds since allow: one
+        // sample that held something else than reading stood for ten minutes
+        // and sent every reply elsewhere, so nothing corrected it (#781).
+        let most = self
+            .most_a_layer_by_checks(Instant::now())
+            .unwrap_or(f32::INFINITY);
         self.warm_prefill_ms_per_layer_byte.map(|c| Ranking {
-            ms_per_layer: c * NOMINAL_DECODE_ACTIVATION_BYTES as f32,
+            ms_per_layer: (c * NOMINAL_DECODE_ACTIVATION_BYTES as f32).min(most),
             timed_on: TimedOn::PromptPasses,
         })
     }
@@ -879,6 +925,7 @@ impl ModelSpeed {
             .map(|(_, at)| at)
             .chain(self.held.map(|(_, _, at)| at))
             .chain(self.tail_rounds.as_ref().map(|t| t.at))
+            .chain(self.check_rounds.as_ref().map(|t| t.at))
             .fold(self.updated_at, std::cmp::max)
     }
 
@@ -1727,6 +1774,46 @@ mod ranking_trusts_only_what_it_measured {
         // Another width is another figure.
         s.note_tail_round(9, 400.0, now);
         assert_eq!(s.tail_round_at(now), None);
+    }
+
+    /// #781, the home server of 2026-12-26: a 36-token prompt through nine
+    /// layers waited 3.7 s while four others loaded, and priced it at 54 ms a
+    /// layer. The checks it answered since say it takes no more than theirs:
+    /// what a prompt said is held under it, and never raised to it.
+    #[test]
+    fn what_a_prompt_said_of_a_layer_is_bounded_by_the_checks_since() {
+        // 36 positions of 4,080 bytes, as they crossed.
+        let read = |ms| {
+            let mut s = ModelSpeed::default();
+            s.observe(WorkKind::Prefill, ms, 9, 146_900, None, true);
+            s
+        };
+        let figure = |s: &ModelSpeed| s.ranking().expect("a prompt was read").ms_per_layer;
+        let now = Instant::now();
+        let mut home = read(4_360);
+        assert!((figure(&home) - 54.0).abs() < 0.1, "{}", figure(&home));
+        for ms in [160.0, 67.0] {
+            home.note_check_round(9, ms, now);
+        }
+        assert!(figure(&home) > 50.0, "two checks say too little");
+        home.note_check_round(9, 109.0, now);
+        assert!((figure(&home) - 109.0 / 9.0).abs() < 0.01);
+        assert_eq!(home.ranking().unwrap().timed_on, TimedOn::PromptPasses);
+        assert_eq!(home.tail_round(), None, "no price of the model's end");
+        // A figure under it stands: a far computer's checks hold the link.
+        let mut far = read(400);
+        let before = figure(&far);
+        for _ in 0..3 {
+            far.note_check_round(9, 300.0, now);
+        }
+        assert_eq!(figure(&far), before);
+        // Checks alone price nothing, and old ones bound nothing.
+        let mut unread = ModelSpeed::default();
+        for _ in 0..3 {
+            unread.note_check_round(9, 109.0, now);
+        }
+        assert_eq!(unread.ranking(), None);
+        assert_eq!(home.most_a_layer_by_checks(now + RANKING_STALE_AFTER), None);
     }
 
     #[test]
