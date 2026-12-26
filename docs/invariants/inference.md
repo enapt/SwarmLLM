@@ -13961,6 +13961,18 @@ second to the 30th of 32):
 | the reply learner | 7.6 / 7.0 | | | 5.7 / 5.2 |
 | the block drafter | 18.7 / 21.3 | 12.4 / 16.4 | 10.0 / 13.1 | 20.7 / 10.7 |
 
+**Ornith 1.5 9B, its makers' own DFlash** (`aminya/Ornith-1.5-9B-DFlash-GGUF` Q4_K_M, 766 MB, 6 layers, reading 8 of 32; the same rig, 2026-12-27, 80 words, seconds after the first word, code / prose, two runs each):
+
+| the first computer runs 0-16, the last 17-31 | the end on the card | the first layers on the card |
+|---|---|---|
+| no drafter (at the end the reply learner; beside the first layers the file's guess head) | 13.4, 14.4 / 14.7, 14.7 | 8.2, 7.7 / 8.9, 9.2 |
+| the makers' DFlash | 5.0, 5.3 / 7.1, 6.8 | 5.9, 6.6 / 7.4, 9.7 |
+| a DFlash 2 trained by others (`oneiron-dev/Ornith-1.5-9B-DFlash2-GGUF`, 867 MB) | 4.9, 5.0 / 6.8, 6.7 | 7.9, 7.3 / 7.8, 8.8 |
+
+The DFlash 2 kept no more and takes 97 MB more, so the makers' is pinned.
+
+**A model whose refusals were taken out takes the drafter of the model it was** (`huggingface::block_drafter::the_model_it_is`): the name is read up to its first word that names a quantisation or says so ("Uncensored", "Abliterated", "Heretic", "Obliterated"), Huihui's name before it left out; where the header's name finds none, or there is none (the most downloaded uncensored Muse Glimmer and Qwen 3.8 27B, 4.1 and 6.1 million), the model's id, its file's name, is read the same way. Measured on `mradermacher/Ornith-1.5-9B-uncensored-GGUF`, the end on the card as above: 5.7, 5.9 / 5.0, 5.0 s with it, 12.4, 13.7 / 12.3, 12.3 with the reply learner; it kept 59-62 of 92-136 guesses, as for the makers' own weights. Where one of them guesses badly after all, the reply is no slower for long: `whose_round` and `one_is_enough` stop asking a guesser that does not pay.
+
 **Qwen3 14B, with a DFlash 2** (`oneiron-dev/Qwen3-14B-DFlash2-GGUF`, 5 layers, block 16, reading layers 2, 11, 20, 29 and 38 of 40; the same rig, 2026-12-27, first layers on the processor, 80 words, seconds after the first word):
 
 | at the far end | on the card, it runs 22-39 (2 of the 5 layers) | on the processor, it runs 19-39 (3 of 5) |
@@ -13970,7 +13982,20 @@ second to the 30th of 32):
 
 It takes 1,373 MB, 13 ms a draft on the card and 170 on the processor. One part more at the end (19-39) left no room for it on this 8 GB card beside one conversation: the layers come first.
 
-**Llama 3.1 8B whole on a processor, with a DFlash** (5 layers, block 10, 1,014 MB; 2026-12-27, tokens a second, off / on, first words unchanged): a story 8.5 / 14.0, code 10.3 / 30.0, an explanation 8.8 / 17.0, a summary of a long text 9.6 / 13.2, a list from it 14.2 / 17.6, a question about it 8.6 / 11.4. On this 8 GB card it finds no room beside the model, and the reply runs as before (57-88 off and on). It is pinned beside a whole model only; at a split's end it was not measured. Qwen3 14B whole on this 15 GB processor finds no room either (1,373 MB wanted, 1,295 left beside a 680 MB conversation).
+**Qwen3 8B and 4B, with a DFlash 2** (`oneiron-dev/Qwen3-{8B,4B}-DFlash2-GGUF`, Q4_K_M, 693 and 376 MB; 2026-12-27). The 8B in two halves as above, its end (17-35) on the card, code / prose, two runs each: 3.5, 3.0 / 4.9, 4.2 s with it, 12.7, 10.9 / 11.9, 12.3 with the reply learner; 838 MB, 11.5 ms a draft, 58-67 of 85-117 guesses kept. Whole on an RTX 3070 8 GB, default context, 128 tokens (Qwen3 thinks first, so mostly its thinking), tokens a second, two runs each:
+
+| | 4B: none | z-lab's DFlash (b16) | DFlash 2 | 8B: none | z-lab's DFlash (b16) | DFlash 2 |
+|---|---|---|---|---|---|---|
+| a story | 95, 86 | 114, 110 | 132, 155 | 61, 66 | 66, 66 | 99, 95 |
+| code | 116, 98 | 193, 171 | 189, 209 | 70, 71 | 99, 107 | 161, 118 |
+| an explanation | 107, 110 | 129, 136 | 117, 130 | 62, 64 | 99, 96 | 124, 116 |
+| a summary of a long text | 88, 95 | 124, 125 | 131, 124 | 66, 60 | 77, 77 | 115, 115 |
+| a list from it | 132, 125 | 126, 125 | 141, 140 | 72, 73 | 73, 84 | 83, 111 |
+| a question about it | 91, 89 | 99, 100 | 118, 123 | 65, 59 | 68, 71 | 81, 84 |
+
+It took 456 MB beside the 4B and 838 beside the 8B, where it lends its room. The 4B's was not measured at a split's end.
+
+**Llama 3.1 8B whole on a processor, with a DFlash** (5 layers, block 10, 1,014 MB; 2026-12-27, tokens a second, off / on, first words unchanged): a story 8.5 / 14.0, code 10.3 / 30.0, an explanation 8.8 / 17.0, a summary of a long text 9.6 / 13.2, a list from it 14.2 / 17.6, a question about it 8.6 / 11.4. On an 8 GB card it lends its room (`DrafterRoom`, § "A block drafter"). It is pinned beside a whole model only; at a split's end it was not measured. Qwen3 14B whole on this 15 GB processor finds no room either (1,373 MB wanted, 1,295 left beside a 680 MB conversation).
 
 So a chain of three or four computers, whose last runs few layers, still gains, and `LEAST_LAYERS_READ` is one. The drafter there took 1,026 MB of the card (4B, 6.5 ms a draft) and 1,693 (9B, 10 ms).
 

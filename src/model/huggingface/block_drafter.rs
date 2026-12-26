@@ -92,11 +92,11 @@ const QWEN35_35B: PinnedDrafter = PinnedDrafter {
     sha256: "137520fa4fcd6964d0683189638dc1389bd9f26ddeaac66e642ea439c4bb2029",
 };
 
-/// Qwen's own upload of Qwen3 14B; everybody else's is [`QWEN3_14B`]. A DFlash 2
+/// Qwen3 14B, a DFlash 2
 /// (5 layers, block 16, target layers 2, 11, 20, 29 and 38 of 40; header read
 /// 2026-12-27), Q4_K_M: the publisher's fastest and smallest.
-const QWEN3_14B_OWN: PinnedDrafter = PinnedDrafter {
-    target_name: "Qwen3 14B Awq Compatible Instruct",
+const QWEN3_14B: PinnedDrafter = PinnedDrafter {
+    target_name: "Qwen3 14B",
     target_architecture: "qwen3",
     target_width: 5120,
     repo: "oneiron-dev/Qwen3-14B-DFlash2-GGUF",
@@ -105,9 +105,35 @@ const QWEN3_14B_OWN: PinnedDrafter = PinnedDrafter {
     sha256: "f74c484e4bacdf91cc9da4e1717c3dad08e65ac3d810f3ba45c02130b8bd8813",
 };
 
-const QWEN3_14B: PinnedDrafter = PinnedDrafter {
-    target_name: "Qwen3 14B",
-    ..QWEN3_14B_OWN
+/// Qwen3 8B and 4B, by the publisher of the 14B's: DFlash 2, 5 layers, block 16,
+/// target layers 2, 10, 18, 26 and 34 of 36 for the 8B, 1, 9, 17, 25 and 33 for
+/// the 4B (the files hashed, 2026-12-27). Both kept more than z-lab's own
+/// (`*-DFlash-b16`) of the same size (`docs/invariants/inference.md` § "A block
+/// drafter where a split ends").
+const QWEN3_8B: PinnedDrafter = PinnedDrafter {
+    target_name: "Qwen3 8B",
+    target_architecture: "qwen3",
+    target_width: 4096,
+    repo: "oneiron-dev/Qwen3-8B-DFlash2-GGUF",
+    file: "qwen3-8b-dflash2-Q4_K_M.gguf",
+    size_bytes: 692_674_528,
+    sha256: "5c2537df6b0631576ff397d130fb54938e55533966bf6e80e0ebc124be578e3a",
+};
+
+const QWEN3_4B: PinnedDrafter = PinnedDrafter {
+    target_name: "Qwen3 4B",
+    target_architecture: "qwen3",
+    target_width: 2560,
+    repo: "oneiron-dev/Qwen3-4B-DFlash2-GGUF",
+    file: "qwen3-4b-dflash2-v2-swa-Q4_K_M.gguf",
+    size_bytes: 376_295_584,
+    sha256: "76f01014b876ba451a81c5eadcc45e357ddfad64308e549d26bb5f0383b57928",
+};
+
+/// Qwen's own upload of the 4B is "Qwen3 4B Instruct Awq".
+const QWEN3_4B_OWN: PinnedDrafter = PinnedDrafter {
+    target_name: "Qwen3 4B Instruct",
+    ..QWEN3_4B
 };
 
 /// Meta's own drafter of Muse Glimmer 1.5, a DFlash 2 (5 layers, block 16,
@@ -158,8 +184,10 @@ pub(crate) const PINNED: &[PinnedDrafter] = &[
     QWEN35_9B,
     QWEN35_4B,
     QWEN35_35B,
-    QWEN3_14B_OWN,
     QWEN3_14B,
+    QWEN3_8B,
+    QWEN3_4B,
+    QWEN3_4B_OWN,
     MUSE_GLIMMER_15_30B,
     ORNITH_15_9B,
     // z-lab's weights again, block 10, target layers 2, 9, 16, 23 and 30 of 32
@@ -264,7 +292,7 @@ pub(crate) const HELPERS: &[PinnedDrafter] = &[
 ];
 
 /// Block drafters that sit beside a model's END, on a card or a processor, and guess for whoever leads the split (#772, `split::end_drafter`), short of the
-/// near layers' rows. Measured there: gpt-oss-20b, Qwen 3.5 4B and 9B, Qwen3 14B, Muse Glimmer 1.5 30B. The 35Bs' and Qwen 3.6 27B's are the same drafter of the same family,
+/// near layers' rows. Measured there: gpt-oss-20b, Qwen 3.5 4B and 9B, Qwen3 14B and 8B, Muse Glimmer 1.5 30B, Ornith 1.5 9B. The Qwen3 4B's, the 35Bs' and Qwen 3.6 27B's are the same drafter of the same family,
 /// taken on that: where one guesses badly for a split, the asker's own choice (`pipeline::whose_round`, #786) stops paying for it. Not Qwen 3.8
 /// 27B's, a DFlash 2, measured in no split's end.
 /// gpt-oss-20b's is a Q5_K_M conversion of z-lab's weights (8 layers, block 8, target layers 1, 6, 11, 16, 21 of 24), the file itself hashed
@@ -284,8 +312,10 @@ pub(crate) const AT_THE_END: &[PinnedDrafter] = &[
     QWEN36_27B,
     QWEN35_9B,
     QWEN35_4B,
-    QWEN3_14B_OWN,
     QWEN3_14B,
+    QWEN3_8B,
+    QWEN3_4B,
+    QWEN3_4B_OWN,
     MUSE_GLIMMER_15_30B,
     ORNITH_15_9B,
 ];
@@ -388,33 +418,30 @@ fn folded(name: &str) -> String {
         .collect()
 }
 
-/// `name` without the quantisation some uploads end it with: Meta's own is
-/// "Muse Glimmer 1.5 30B INT4 (Q4_K)", LM Studio's "…-30B-INT4 Q4_K" (headers
-/// read 2026-12-27) — and without the word that says its refusals were taken
-/// out ([`super::says_its_refusals_are_gone`]): "Ornith 1.5 9B Uncensored",
-/// "Huihui Qwen3.5 9B Abliterated". The weights are the same model's or all but,
-/// so its drafter is too (AtomicChat ships Meta's own beside its uncensored
-/// Muse, the same SHA-256); any other fine-tune's word stays and matches no pin.
+/// The model `name` is a copy of: the name up to its first word that names a
+/// quantisation (Meta's own "Muse Glimmer 1.5 30B INT4 (Q4_K)", Qwen's "Qwen3 8B
+/// Awq Compatible Instruct") or says its refusals were taken out
+/// ([`super::says_its_refusals_are_gone`]: "Ornith 1.5 9B Uncensored",
+/// "Huihui Qwen3 8B Abliterated v2", "Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive";
+/// headers read 2026-12-27). The weights are the same model's or all but, so its
+/// drafter is too (AtomicChat ships Meta's own beside its uncensored Muse, the
+/// same SHA-256); any other fine-tune's word stays and matches no pin.
 fn the_model_it_is(name: &str) -> String {
-    let is_one = |w: &&str| {
-        super::extract_quant_tag(w).is_some()
+    let ends_the_name = |w: &&str| {
+        let lower = w.to_ascii_lowercase();
+        let a_quant = lower.strip_prefix(['i', 't']).unwrap_or(&lower);
+        a_quant
+            .strip_prefix('q')
+            .is_some_and(|bits| bits.starts_with(|c: char| c.is_ascii_digit()))
+            || super::extract_quant_tag(w).is_some()
             || super::says_its_refusals_are_gone(w)
-            || ["INT4", "INT8", "QAT", "GGUF"].contains(&w.to_ascii_uppercase().as_str())
+            || ["int4", "int8", "qat", "awq", "gguf", "ud"].contains(&lower.as_str())
     };
-    let words: Vec<&str> = name
-        .split(|c: char| c.is_whitespace() || matches!(c, '-' | '(' | ')'))
+    name.split(|c: char| c.is_whitespace() || matches!(c, '-' | '(' | ')'))
         .filter(|w| !w.is_empty())
-        .collect();
-    let last = words.iter().rposition(|w| !is_one(w));
-    let first = usize::from(
-        words
-            .first()
-            .is_some_and(|w| w.eq_ignore_ascii_case("huihui")),
-    );
-    words
-        .get(first..last.map_or(0, |i| i + 1))
-        .unwrap_or_default()
-        .concat()
+        .skip_while(|w| w.eq_ignore_ascii_case("huihui"))
+        .take_while(|w| !ends_the_name(w))
+        .collect()
 }
 
 /// The one of `pins` made for a model with this header, if any.
@@ -432,13 +459,30 @@ fn pinned_for(
     })
 }
 
+/// [`pinned_for`] by the header's name or, where that finds none, by the model's
+/// id, which is its file's name: the headers of the most downloaded uncensored
+/// Muse Glimmer and Qwen3.8 27B hold no name at all (4.1 and 6.1 million
+/// downloads, read 2026-12-27).
+fn pinned_for_model(
+    pins: &'static [PinnedDrafter],
+    model_id: &ModelId,
+    header_name: Option<&str>,
+    architecture: &str,
+    width: usize,
+) -> Option<&'static PinnedDrafter> {
+    [header_name, Some(model_id.0.as_str())]
+        .into_iter()
+        .find_map(|name| pinned_for(pins, name, architecture, width))
+}
+
 /// Whether the family's own helper for a model's END is pinned for
 /// `model_id`: the computer that ends a split of it may hold one
 /// ([`Guesser::GemmaHelper`]). Whether it does, only its answers say.
 pub(crate) fn a_helper_is_made_for(state: &SharedState, model_id: &ModelId) -> bool {
     state.gguf_meta_for(model_id).is_some_and(|m| {
-        pinned_for(
+        pinned_for_model(
             HELPERS,
+            model_id,
             m.model_name.as_deref(),
             &m.architecture,
             m.embedding_length,
@@ -593,8 +637,9 @@ pub(crate) async fn fetch_for_models_held_end_to_end(state: &std::sync::Arc<Shar
                 .gguf_meta_for(model_id)
                 .map_or((None, true, false), |m| {
                     (
-                        pinned_for(
+                        pinned_for_model(
                             guesser.pins(),
+                            model_id,
                             m.model_name.as_deref(),
                             &m.architecture,
                             m.embedding_length,
@@ -983,7 +1028,8 @@ mod tests {
         for name in [
             "Ornith-1.5-9B",
             "Ornith 1.5 9B Uncensored",
-            "Huihui Ornith 1.5 9B Abliterated",
+            "Huihui Ornith 1.5 9B Abliterated v2",
+            "Ornith-1.5-9B-Uncensored-HauhauCS-Aggressive",
         ] {
             for pins in [PINNED, AT_THE_END] {
                 assert_eq!(
@@ -1002,6 +1048,28 @@ mod tests {
             None
         );
         assert_eq!(pinned_for(PINNED, Some("Uncensored"), "qwen35", 4096), None);
+        // By its id where the header holds no name, or one of its own.
+        for (id, header_name, architecture, width, sha256) in [
+            (
+                "muse-glimmer-1.5-30b-uncensored-q4-k-m",
+                None,
+                "muse-glimmer",
+                6656,
+                MUSE_GLIMMER_15_30B.sha256,
+            ),
+            (
+                "ornith-1.5-9b-q4-k-m",
+                Some("Abl 9b"),
+                "qwen35",
+                4096,
+                ORNITH_15_9B.sha256,
+            ),
+            ("qwen3-8b-ud-q4-k-xl", None, "qwen3", 4096, QWEN3_8B.sha256),
+        ] {
+            let id = ModelId(id.into());
+            let found = pinned_for_model(PINNED, &id, header_name, architecture, width);
+            assert_eq!(found.map(|p| p.sha256), Some(sha256), "{id:?}");
+        }
         assert_eq!(
             pinned_for(PINNED, Some("Qwen3.6 35B A3B"), "qwen35", 2048),
             None
@@ -1027,6 +1095,23 @@ mod tests {
                 assert_eq!(p.repo, "oneiron-dev/Qwen3-14B-DFlash2-GGUF");
             }
         }
+        for name in [
+            "Qwen3 8B Awq Compatible Instruct",
+            "Qwen3-8B",
+            "Qwen3 8B Abliterated",
+        ] {
+            for pins in [PINNED, AT_THE_END] {
+                assert_eq!(pinned_for(pins, Some(name), "qwen3", 4096), Some(&QWEN3_8B));
+            }
+        }
+        for name in ["Qwen3 4B Instruct Awq", "Qwen3-4B"] {
+            let p = pinned_for(PINNED, Some(name), "qwen3", 2560).expect(name);
+            assert_eq!(p.sha256, QWEN3_4B.sha256);
+        }
+        assert_eq!(
+            pinned_for(PINNED, Some("Qwen3-4B-Thinking-2507"), "qwen3", 2560),
+            None
+        );
         // Gemma 4, as bartowski's and Google's uploads name it.
         for pins in [PINNED, AT_THE_END] {
             let muse = pinned_for(pins, Some("Muse-Glimmer-1.5-30B"), "muse-glimmer", 6656);
