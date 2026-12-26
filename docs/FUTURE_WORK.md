@@ -87,7 +87,7 @@ storage room), #638 (its residual: a card takes a quiet model's run back), #633.
 model picker), #422 (a picture reader reaches a second computer only by hand), #578 (the dashboard's logs).
 
 **5. Reliability:** #367 (card pool fragmentation: the field read on a native-Linux RTX 3060 first), #617's residual,
-#440 (C) (macOS thermal state), #434, #765 (lock a published release's files: right after the first release made with `examples/release.py`).
+#440 (C) (macOS thermal state), #434, #765 (check the first locked release, then say in the install guide how to).
 
 **6. Reach:** #1 Apple Silicon (needs a Mac to test on), #326 (cards newer than the release), #390 (families people
 run), #228 / #425 / #431 (Qwen 3.5 guessing).
@@ -3995,16 +3995,14 @@ has the 12B's layout (60 layers, 16 / 4 key/value heads) and is unchecked. Gemma
 (`~/llama.cpp-ref/dump_logits`, `tok_cases`); llama-cpp-python 0.3.16 predates it.
 
 #### #765 — A published release's archives can still be replaced
-`P2` · security · **OPEN** — 2026-12-25 · history: audit item C1
+`P3` · security · **NARROWED** — 2026-12-26 · history: audit item C1
 
-What the updater installs is signed. The `.tar.gz`, `.zip`, `.deb` and `.rpm` files that a person downloads are compared with the build's own record until the
-publish (`examples/release.py`), and after it nobody would notice one being replaced by somebody holding a stolen account or token.
+GitHub locks the files and the tag of every release published from now on (immutable releases, switched on 2026-12-26; the releases up to v0.3.361 are not
+locked). `examples/release.py` says so if a published one is not. Files are added and signed while the release is a draft, as GitHub advises (the last file of each of the
+six releases before it landed before its publish). A withdrawn release is deleted as before, and its version is never used again.
 
-**Prior art:** GitHub's immutable releases (a repository setting: files and tag of a release published under it cannot change, and it carries a signed
-attestation); a signed `SHA256SUMS` over every file (Debian, Go, Node).
-
-**Next:** after the first release made with `examples/release.py` has gone out cleanly, turn immutable releases on: our order already fits (everything is
-uploaded and signed as a draft). Know the price first: a withdrawn version's tag can never be used again. Then one signed `SHA256SUMS`, and the README says how to check it.
+**Next:** after the first locked release, run `gh release verify <tag>` and `gh release verify-asset <tag> <file>`, and add those two lines to
+`docs/book/src/getting-started/installation.md`. GitHub signs a record of every file, so no signed `SHA256SUMS` of our own is needed.
 
 #### #759 — Gemma's rows are rounded inside every product too
 `P2` · correctness · **OPEN** — 2026-12-25 · history: #757, #325

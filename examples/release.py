@@ -640,6 +640,10 @@ def do(action, f):
         if now["draft"] or now["assets"] != seen["assets"] or tag_commit(tag) != sha:
             raise RuntimeError(f"{tag} is not published as it was checked: look at the release page NOW")
         write_note(tag, published=sha)
+        # The repository locks a release's files and tag as it is published (GitHub's immutable releases, on since
+        # 2026-12-26); switched off, a stolen account could replace a file and nobody would notice.
+        if not api(path).get("immutable"):
+            say(f"{tag} is published but its files are NOT locked: is the repository's immutable releases setting off?")
         sh(["git", "fetch", "-q", "origin", "tag", tag], timeout=120)
     elif kind == "deploy":
         out = GATE_ROOT / f"{f['tag']}-deploy.out"
