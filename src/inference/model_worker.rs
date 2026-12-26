@@ -20161,6 +20161,236 @@ mod local_speculation_tests {
         assert!(chain_kept > 0, "the chain kept nothing");
     }
 
+    /// What a block drafter seated at a split's FAR end would keep a check, by
+    /// what reaches it of the layers the NEAR side runs (#772). Its first
+    /// weight is a plain sum over the layers it reads
+    /// (`BlockDrafter::fused`), so the near side can send its share of that sum,
+    /// one row a word. Arms, each walking the same replies by its own checks:
+    /// every row exact; the near share at 16, 8 and 5 bits a value; the
+    /// boundary row a check carries anyway in place of the near layers' own
+    /// (nothing new on the wire); the far layers alone; the prompt's last 64
+    /// or 256 rows for all of them; and the block as a tree of 16.
+    ///
+    /// `SWARMLLM_FAR_TEST_PROMPTS`: a JSON list of `[kind, prompt]`, each prompt
+    /// as the model's chat template writes it (a bare text flatters or starves
+    /// a chat model's drafter). The replies, up to 256 tokens or
+    /// `SWARMLLM_FAR_TEST_STOP` (gpt-oss's `<|return|>` by default), are kept in
+    /// `<that file>.texts.json` and read back by the next run.
+    /// `SWARMLLM_FAR_TEST_SPLIT` (default 14) layers are the near side's.
+    /// `cargo dev-test --lib far_drafters_guesses -- --ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a model in SWARMLLM_GUESS_TEST_GGUF, a drafter and SWARMLLM_FAR_TEST_PROMPTS"]
+    async fn a_far_drafters_guesses_by_what_reaches_it_of_the_near_layers() {
+        use crate::inference::draft_tree::{GrownTree, MARGINAL_WORDS};
+        use crate::inference::quant;
+        use candle_core::{DType, Tensor};
+        const MOST_WRITTEN: usize = 256;
+        const TREE: usize = 16;
+        let number = |name: &str, or: usize| {
+            std::env::var(name)
+                .ok()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(or)
+        };
+        let Ok(asked) = std::env::var("SWARMLLM_FAR_TEST_PROMPTS") else {
+            eprintln!("SWARMLLM_FAR_TEST_PROMPTS not set — skipped");
+            return;
+        };
+        let split = number("SWARMLLM_FAR_TEST_SPLIT", 14);
+        let stop = number("SWARMLLM_FAR_TEST_STOP", 200_002) as u32;
+        let prompts: Vec<(String, String)> =
+            serde_json::from_str(&std::fs::read_to_string(&asked).unwrap()).unwrap();
+        let Some(mut model) = guess_test_model() else {
+            return;
+        };
+        let kv = crate::inference::split::KvCacheStore::new(std::time::Duration::from_secs(600));
+        // (the prompt's length, the prompt and its reply)
+        let written = format!("{asked}.texts.json");
+        let mut texts: Vec<(usize, Vec<u32>)> = std::fs::read_to_string(&written)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        for (i, (kind, prompt)) in prompts.iter().enumerate().skip(texts.len()) {
+            let started = std::time::Instant::now();
+            let mut text = model.encode_ids(prompt);
+            let (read, key) = (text.len(), format!("far-plain-{i}"));
+            let mut input = model.tensor_from_ids(&text).unwrap();
+            while text.len() < read + MOST_WRITTEN {
+                let at = text.len() - input.dim(1).unwrap();
+                let logits = model.forward(&input, at, &kv, &key).unwrap();
+                let row: Vec<f32> = logits
+                    .flatten_all()
+                    .and_then(|l| l.to_dtype(DType::F32))
+                    .and_then(|l| l.to_vec1())
+                    .unwrap();
+                let next = crate::inference::sampling::argmax(&row);
+                text.push(next);
+                if next == stop {
+                    break;
+                }
+                input = model.token_tensor(next).unwrap();
+            }
+            let mut carry = Vec::new();
+            let said: String = text[read..]
+                .iter()
+                .map(|&t| decode_token(&model, t, &mut carry))
+                .collect();
+            eprintln!(
+                "{kind}: {read} read, {} written in {:.0} s: {said:?}",
+                text.len() - read,
+                started.elapsed().as_secs_f64()
+            );
+            texts.push((read, text));
+            std::fs::write(&written, serde_json::to_string(&texts).unwrap()).unwrap();
+        }
+        let targets: Vec<usize> = model
+            .block_drafter()
+            .expect("the drafter was not attached")
+            .target_layers()
+            .to_vec();
+        let mut totals: std::collections::BTreeMap<(String, usize, &str), (usize, usize)> =
+            Default::default();
+        for (i, ((kind, _), (read, text))) in prompts.iter().zip(&texts).enumerate() {
+            let layers = targets.iter().copied().chain([split - 1]).collect();
+            let (_, caught) = model
+                .forward_keeping(
+                    &model.tensor_from_ids(text).unwrap(),
+                    0,
+                    &kv,
+                    &format!("far-whole-{i}"),
+                    crate::inference::split::Capture {
+                        layers: &layers,
+                        last: text.len(),
+                    },
+                    false,
+                )
+                .unwrap();
+            let drafter = model.block_drafter().unwrap();
+            let block = drafter.block_size() - 1;
+            let nothing = caught[&targets[0]].zeros_like().unwrap();
+            // Each target layer's rows, the near side's as `near` gives them.
+            let fused = |near: &dyn Fn(usize) -> Tensor, far: bool| {
+                let kept: Vec<Tensor> = targets
+                    .iter()
+                    .map(|&l| match l < split {
+                        true => near(l),
+                        false if far => caught[&l].clone(),
+                        false => nothing.clone(),
+                    })
+                    .collect();
+                drafter.fused(&kept).unwrap()
+            };
+            let own = |l: usize| caught[&l].clone();
+            let near = fused(&own, false);
+            let far = fused(&|_| nothing.clone(), true);
+            let (_, n, width) = near.dims3().unwrap();
+            let sent = |back: Tensor| drafter.normed(&back.broadcast_add(&far).unwrap()).unwrap();
+            let values: Vec<f32> = near.flatten_all().and_then(|r| r.to_vec1()).unwrap();
+            let tensor = |v: Vec<f32>| Tensor::from_vec(v, (1, n, width), near.device()).unwrap();
+            let halves = near
+                .to_dtype(DType::BF16)
+                .and_then(|r| r.to_dtype(DType::F32))
+                .unwrap();
+            let bytes =
+                quant::dequantize_q8_0(&quant::quantize_q8_0(&values), values.len()).unwrap();
+            let five_bits: Vec<f32> = values
+                .chunks(8 * width)
+                .flat_map(|c| {
+                    let sent = quant::rotated::encode(c, width, 5).unwrap();
+                    quant::rotated::decode(&sent, c.len() / width, width).unwrap()
+                })
+                .collect();
+            let exact = drafter.normed(&fused(&own, true)).unwrap();
+            let bytes = sent(tensor(bytes));
+            let boundary = |_: usize| caught[&(split - 1)].clone();
+            let boundary = drafter.normed(&fused(&boundary, true)).unwrap();
+            let last = |rows: usize| read.saturating_sub(rows);
+            let arms: [(&str, &Tensor, usize, bool); 11] = [
+                ("exact", &exact, 0, false),
+                ("exact, a tree of 16", &exact, 0, true),
+                ("exact, the prompt's last 256", &exact, last(256), false),
+                ("exact, the prompt's last 64", &exact, last(64), false),
+                ("near share at 16 bits", &sent(halves), 0, false),
+                ("near share at 8 bits", &bytes, 0, false),
+                ("8 bits, last 64", &bytes, last(64), false),
+                ("8 bits, last 64, a tree of 16", &bytes, last(64), true),
+                ("near share at 5 bits", &sent(tensor(five_bits)), 0, false),
+                ("the boundary row for the near", &boundary, 0, false),
+                (
+                    "the far layers alone",
+                    &drafter.normed(&far).unwrap(),
+                    0,
+                    false,
+                ),
+            ];
+            for (at, (arm, rows, from, tree)) in arms.into_iter().enumerate() {
+                let started = std::time::Instant::now();
+                let mut cache = crate::inference::split::BlockCache::default();
+                let (mut p, mut fed, mut checks, mut tokens) = (*read, from, 0usize, 0usize);
+                while p + block + 1 < text.len() {
+                    let scores: Vec<Vec<f32>> = drafter
+                        .draft_scores(
+                            &model,
+                            &mut cache,
+                            Some(&rows.narrow(1, fed, p - fed).unwrap()),
+                            text[p],
+                            block,
+                            text.len() + block + 1,
+                        )
+                        .unwrap()
+                        .to_dtype(DType::F32)
+                        .and_then(|s| s.squeeze(0))
+                        .and_then(|s| s.to_vec2())
+                        .unwrap();
+                    fed = p;
+                    let ranked: Vec<Vec<(u32, f32)>> = scores
+                        .iter()
+                        .map(|r| {
+                            let most = r.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                            let sum: f64 = r.iter().map(|&x| f64::from(x - most).exp()).sum();
+                            let norm = most + sum.ln() as f32;
+                            let mut ids: Vec<usize> = (0..r.len()).collect();
+                            let best = |&a: &usize, &b: &usize| r[b].total_cmp(&r[a]);
+                            ids.select_nth_unstable_by(MARGINAL_WORDS, best);
+                            ids.truncate(MARGINAL_WORDS);
+                            ids.sort_by(|a, b| best(a, b).then(a.cmp(b)));
+                            ids.iter().map(|&t| (t as u32, r[t] - norm)).collect()
+                        })
+                        .collect();
+                    let grown =
+                        GrownTree::from_marginals(&ranked, block, if tree { TREE } else { block });
+                    let (mut row, mut k) = (None, 0);
+                    while let Some(next) = (0..grown.tokens.len()).find(|&g| {
+                        grown.parents[g] == row && Some(&grown.tokens[g]) == text.get(p + 1 + k)
+                    }) {
+                        row = Some(next as u16);
+                        k += 1;
+                    }
+                    checks += 1;
+                    tokens += k + 1;
+                    p += k + 1;
+                }
+                let total = totals.entry((kind.clone(), at, arm)).or_default();
+                *total = (total.0 + checks, total.1 + tokens);
+                eprintln!(
+                    "{i} {kind}, {arm}: {:.2} tokens a check over {checks}, {:.0} ms a draft",
+                    tokens as f64 / checks.max(1) as f64,
+                    started.elapsed().as_secs_f64() * 1000.0 / checks.max(1) as f64
+                );
+            }
+        }
+        for ((kind, _, arm), (checks, tokens)) in &totals {
+            eprintln!(
+                "TOTAL {kind}, {arm}: {:.2} tokens a check over {checks} checks",
+                *tokens as f64 / (*checks).max(1) as f64
+            );
+        }
+        assert!(
+            totals.values().any(|(checks, tokens)| tokens > checks),
+            "no guess kept"
+        );
+    }
+
     /// What a TREE from the model's own guess head keeps a check against its
     /// chain, over one fixed text (as
     /// [`a_block_drafters_tree_from_its_marginals`]). Three shapes, each

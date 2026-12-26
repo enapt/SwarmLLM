@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #772**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #773**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -65,8 +65,8 @@ entry closes on a confirming read; a closed one is reopened only if the read con
 **1. Split speed of the models between** (the aim). What v0.3.358 to v0.3.360 built for it waits on the checks above. To build next:
 1. **#762** — a line that LOSES packets was read as one that is full: built 2026-12-26, a losing line writes at a clean one's speed on the rig. Left: the real
    link at a busy hour.
-2. **#428 → #437, #436, #435** — a block drafter at the split's far end, 4-5 tokens a round trip on every popular
-   model. The 30B's flow test comes first, once one computer holds it whole: prose ≥ 15 or code ≥ 25 tok/s in some arm, else drop it.
+2. **#772** (→ #428, #437, #436) — a block drafter at the split's far end: gpt-oss-20b over two cards from 8-9 to ~20 tok/s, estimated. The probe
+   that can drop it comes first and needs one computer. Apart from it, the 30B's flow test: prose ≥ 15 or code ≥ 25 tok/s in some arm, else drop it.
 3. **#745** — Gemma 4's own helper at a split's last segment: 1.5-2.4x on the rig, 1.3-1.9x where that computer has no card; its file is fetched there
    since 2026-12-26. Left: the real link, the 26B.
 4. **#461**'s other half — a mixture model's experts on the processor beside a card (Australia ran 22 of 24 layers of the 26B that way): built
@@ -3233,6 +3233,45 @@ wakes no expert on a processor, which is what made gpt-oss no faster on 8 GB.
   lost layers to other programs, never to the drafter (it loads after the layers).
 - Prior art: SGLang trees on hybrid Qwen3-Next gain ~6% over chains; vLLM drafts on the last pipeline rank; llama.cpp
   `draft-dflash`; FR-Spec; Cascade (arXiv 2506.20675) for MoE checks.
+
+#### #772 — A split's block drafter sits where the first segment has room for it, and on two cards it has none
+`P1` · perf-split · **OPEN** (designed 2026-12-26, nothing on the wire built) — 2026-12-26 · history: #428 (the drafter beside the first segment), #745 (Gemma 4's helper at the last)
+
+**Now:** gpt-oss-20b over this 8 GB card and Australia's 12 GB one writes 8.6 tok/s on code and 8.0 on prose at a question's first asking, ~222 ms a
+round, 1.8-2 tokens in it. Its drafter's authors measure 4.2-4.3 a check. Beside the first segment it needs 1,401 MB with 408 free; the
+last segment has several GB free, the output head the drafter reads with, and the check's answer on hand before the link is crossed.
+
+**Design** (two independent drafts and a judge, 2026-12-26; a cache rule or a figure changes only with a measurement):
+- **Forward:** the drafter's first weight has no bias, so what it makes of its ~5 target layers is a sum. Each earlier segment adds its layers' share
+  and ONE row a word crosses inside the check, at any chain length (#435 the other way round). 16-bit rows first, 8-bit if the probe says they hold.
+  It rides every forward, so plain steps and copied words need no path of their own. The tail stages the rows and commits only the walked
+  path's. Of the prompt, the last 64 (`PROMPT_WINDOW`). On a gap the drafter starts again from what it has, never from zeros.
+- **Loading:** the tail loads the drafter less the earlier segments' share of the first weight and reads its own output head. The token table (two
+  rows a draft) is a file cut from part 0, hash-checked and kept in system memory. Charged by `fits_beside_one_conversation`, let go first, never in
+  the place of a layer.
+- **Cache:** a field of the tail's cache for that conversation and gone with it, named by the authenticated sender and a number the coordinator
+  drew, never by the request id alone; at most 16, a share of bytes a sender. Let go of: no block guesses, never an error.
+- **Return:** the far guesses' own format, which carries a tree already; drafted before the answer leaves. A long copy first, then the block, the reply
+  learner's words as branches on it. Gemma 4 keeps its helper.
+- **Older computers:** every feature bit is taken (bit 63). A second word beside `NodeCapability::features`, as #754 plans; the sender asks it.
+- **The ~140 ms the far end waits** cannot reach the next check without a second message. A second block would travel in the same answer and has
+  to add 0.35 tokens for its ~15 ms.
+
+**Estimate:** 142 ms of link + 50-70 for both halves at 9-16 rows (since #771) + ~15 the draft + ~16 for the rows at 50 Mbit/s = 223-243 ms. At 4.2-5.1
+tokens a check that is 17-23 tok/s on prose and ~19 on code; three computers on one continent's 90 ms, ~24. 30 is out of its reach.
+
+**Next:** the probe, before any wire code: `a_far_drafters_guesses_by_what_reaches_it_of_the_near_layers` (one computer, gpt-oss-20b whole, six
+templated questions). **Drop it** if the best arm keeps under 4.0 tokens a check on code and on chat; build at 4.7 on either; between the two, time a
+9-17 row check on both cards first. If the boundary row a check carries anyway stands in for the near layers at ≥ 95%, the first version
+needs no new row on the wire. Then: the tail's seat, table and charge (its draft timed on the 3060) → the second feature word, the row, the cache and
+a chain back → the tree with the learner's branches → 8-bit rows → three computers, then Qwen.
+
+**Keep:**
+- **Prior art:** vLLM drafts on the last pipeline stage and relays every target layer's raw rows to it (#50514 for EAGLE-3, #66177 for DFlash);
+  SGLang's is open (#59043). The partial sum was proposed there and closed for inactivity (#32750), unmeasured. No figure found for a
+  pretrained drafter short of its early layers. Their traps: a stage's own layer numbers read as the model's, the newest word has no row yet, a stale
+  draft in a reused slot.
+- Judge first askings only (the learner took one question from 8.6 to 14.5 over four). Acceptance falls to 3.0-3.8 past 4,096 tokens.
 
 #### #435 — A split's far end sends the block drafter one row a position, not one per layer it reads
 `P2` · perf-split · **OPEN** (designed 2026-11-08, not built) · history: #428 stage 3 (the rows come back)

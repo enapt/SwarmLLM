@@ -1167,6 +1167,14 @@ impl BlockDrafter {
     /// Context rows (`[1, n, hidden]`) from the target's kept outputs — one
     /// `[1, n, hidden]` per [`Self::target_layers`] entry, in that order.
     pub(crate) fn context_rows(&self, kept: &[Tensor]) -> Result<Tensor, SwarmError> {
+        self.normed(&self.fused(kept)?)
+    }
+
+    /// The target's kept outputs through the drafter's first weight, which has
+    /// no bias: the sum over the layers of what each adds, so the layers one
+    /// computer runs and the layers another runs may be fused apart (zeros for
+    /// the other's) and added.
+    pub(crate) fn fused(&self, kept: &[Tensor]) -> Result<Tensor, SwarmError> {
         let err = |what: &'static str| {
             move |e: candle_core::Error| SwarmError::Internal(format!("block drafter {what}: {e}"))
         };
@@ -1179,8 +1187,14 @@ impl BlockDrafter {
             .collect::<Result<_, _>>()
             .map_err(err("context to its device"))?;
         let joined = Tensor::cat(&on, 2).map_err(err("context rows"))?;
-        let x = self.fc.forward(&joined).map_err(err("fc"))?;
-        self.hidden_norm.forward(&x).map_err(err("hidden norm"))
+        self.fc.forward(&joined).map_err(err("fc"))
+    }
+
+    /// Fused rows ([`Self::fused`]) as the drafter's layers read them.
+    pub(crate) fn normed(&self, fused: &Tensor) -> Result<Tensor, SwarmError> {
+        self.hidden_norm
+            .forward(fused)
+            .map_err(|e| SwarmError::Internal(format!("block drafter hidden norm: {e}")))
     }
 
     /// One layer over the block `x` (`[1, rows, hidden]`), its context rows
