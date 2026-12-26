@@ -37,6 +37,11 @@ fn a_family_no_real_file_loads_is_recognised_but_not_offered() {
     assert_eq!(gpt_oss.default_activation(), Activation::SwigluOai);
     assert!(gpt_oss.use_rope_contiguous(), "LLAMA_ROPE_TYPE_NEOX");
     assert!(!gpt_oss.accumulates_outputs_in_f32());
+    // Muse Glimmer the same way, its real 30B checked on 2026-12-27.
+    let muse = ModelArch::from_gguf_arch("muse-glimmer");
+    assert_eq!(muse, ModelArch::MuseGlimmer);
+    assert!(muse.is_supported());
+    assert!(ModelArch::supported_list().contains(&"muse-glimmer"));
     // Qwen 3.5's MoE was refused the same way until checked (#228 (1)); the
     // list must carry it now that the predicate admits it.
     assert!(ModelArch::supported_list().contains(&"qwen35moe"));

@@ -25,20 +25,36 @@
 //! an unstreamed reply split the same way on every surface. Text that does not
 //! open with a harmony header passes untouched — a model that ignored its
 //! format, or text this already rewrote — so a second pass changes nothing.
+//!
+//! **Muse Glimmer's replies are read here too**: the same
+//! `<|start|>assistant` turn, but a message names only WHOM it is for —
+//! ` to=self<|message|>…<|eom|><|start|>assistant to=user<|message|>…<|eot|>`
+//! — with no channel. llama.cpp master (`common/parsers/muse-glimmer.cpp`,
+//! read 2026-12-27): `self` is reasoning, `user` the answer, a tool's name a
+//! call written in its ATEM markup ([`atem_call`]); the model's own template
+//! adds `commentary`, said to the person between calls. `<|eom|>` ends a
+//! message, `<|eot|>` the turn (a stop token).
 
 /// The turn a harmony prompt hands the model: what [`super::PromptOpened::of`]
 /// recognises at a rendered prompt's end.
 pub(crate) const TURN: &str = "<|start|>assistant";
 
-/// A harmony reply's scratchpad as `scratchpad_budget` holds it (#587): the
-/// analysis message's header, the `<|end|>` that closes it, and the header of
-/// the final channel written after it when the budget is spent — so the model
-/// answers rather than opening a second analysis message.
-pub(crate) const ANALYSIS_MARKERS: (&str, &str, &str) = (
-    "<|channel|>analysis<|message|>",
-    "<|end|>",
-    "<|start|>assistant<|channel|>final<|message|>",
-);
+/// Such a reply's scratchpad as `scratchpad_budget` holds it (#587): the
+/// reasoning message's header, the marker that closes it, and the header of
+/// the answer written after it when the budget is spent — so the model answers
+/// rather than opening a second reasoning message. gpt-oss's, then Muse's.
+pub(crate) const SCRATCHPADS: [(&str, &str, &str); 2] = [
+    (
+        "<|channel|>analysis<|message|>",
+        END,
+        "<|start|>assistant<|channel|>final<|message|>",
+    ),
+    (
+        " to=self<|message|>",
+        EOM,
+        "<|start|>assistant to=user<|message|>",
+    ),
+];
 
 const START: &str = "<|start|>";
 const END: &str = "<|end|>";
@@ -47,10 +63,13 @@ const CHANNEL: &str = "<|channel|>";
 const CONSTRAIN: &str = "<|constrain|>";
 const RETURN: &str = "<|return|>";
 const CALL: &str = "<|call|>";
+/// Muse's end of a message, and of its turn.
+const EOM: &str = "<|eom|>";
+const EOT: &str = "<|eot|>";
 
 /// What ends a message's body. `<|start|>` without an `<|end|>` before it
 /// opens the next header all the same.
-const BODY_ENDS: [&str; 4] = [END, START, RETURN, CALL];
+const BODY_ENDS: [&str; 6] = [END, START, RETURN, CALL, EOM, EOT];
 
 /// What a header can open with: after the prompt's `<|start|>assistant`, a
 /// channel or a recipient; after an `<|end|>`, the next `<|start|>`.
@@ -68,7 +87,7 @@ enum Body {
     Reasoning,
     /// `final`, or a preamble on `commentary`: the answer.
     Content,
-    /// A call's JSON arguments, gathered until the call ends.
+    /// A call's arguments — JSON, or Muse's markup — gathered until it ends.
     Call,
     /// A message to a recipient that is not a function the caller offered, or
     /// reasoning after the answer began: consumed, as llama.cpp does.
@@ -182,7 +201,7 @@ impl Reply {
                             };
                             self.held.drain(..consumed);
                             self.write(kind, &body, &mut out);
-                            self.close(kind, marker == END, &mut out);
+                            self.close(kind, matches!(marker, END | EOM), &mut out);
                             self.state = State::Header;
                         }
                         None => {
@@ -318,6 +337,10 @@ impl Reply {
             return;
         };
         let args = args.trim();
+        if args.starts_with(ATEM_OPEN) {
+            atem_call(args, &name, out);
+            return;
+        }
         let name = serde_json::Value::String(name).to_string();
         let arguments = match serde_json::from_str::<serde_json::Value>(args) {
             Ok(_) => args.to_string(),
@@ -376,6 +399,14 @@ fn read_header(header: &str) -> Header {
         .filter(|r| !r.is_empty() && r != "assistant")
         .last();
     if let Some(recipient) = recipient {
+        // Muse names whom a message is for, and no channel.
+        if !header.contains(CHANNEL) && !recipient.starts_with("functions.") {
+            return match recipient.as_str() {
+                "self" => Header::Reasoning,
+                "user" | "commentary" => Header::Content,
+                _ => Header::Call(recipient),
+            };
+        }
         return match recipient.strip_prefix("functions.") {
             Some(name) if !name.is_empty() => Header::Call(name.to_string()),
             _ => Header::Unseen,
@@ -390,6 +421,104 @@ fn read_header(header: &str) -> Header {
     } else {
         Header::Content
     }
+}
+
+const ATEM_OPEN: &str = "<atem:";
+
+/// Muse's call markup, rewritten as Hermes' calls into `out`:
+///
+/// ```text
+/// <atem:function_calls>
+/// <atem:invoke name="get_weather">
+/// <atem:parameter name="city">Paris</atem:parameter>
+/// </atem:invoke>
+/// </atem:function_calls>
+/// ```
+///
+/// Every value is written as the text it is, "spaces are not stripped"; the
+/// request's schema types it afterwards, as it does any call's
+/// (`tool_parse::RequestTools::type_the_arguments`). A call the reply was cut
+/// off inside is left as open as it was, like a JSON one
+/// ([`Reply::write_call`]). `named` is the header's recipient, for an invoke
+/// with no name of its own.
+fn atem_call(body: &str, named: &str, out: &mut String) {
+    const INVOKE: &str = "<atem:invoke";
+    const INVOKE_END: &str = "</atem:invoke>";
+    const PARAMETER: &str = "<atem:parameter";
+    const PARAMETER_END: &str = "</atem:parameter>";
+    let json = |s: &str| serde_json::Value::String(s.to_string()).to_string();
+    // A tag's `name` and what follows its `>`; `None` where it never closed.
+    let tag = |after: &str| -> Option<(String, usize)> {
+        let end = after.find('>')?;
+        let name = after[..end]
+            .split_once("name=\"")
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(name, _)| unescaped(name))
+            .unwrap_or_default();
+        Some((name, end + 1))
+    };
+    let mut rest = body;
+    let mut invokes = 0;
+    while let Some(at) = rest.find(INVOKE) {
+        let after = &rest[at + INVOKE.len()..];
+        let Some((name, from)) = tag(after) else {
+            break;
+        };
+        invokes += 1;
+        let name = if name.is_empty() { named } else { &name };
+        out.push_str(&format!(
+            "<tool_call>\n{{\"name\": {}, \"arguments\": {{",
+            json(name)
+        ));
+        rest = &after[from..];
+        let mut arguments = 0;
+        loop {
+            let next = rest.find(PARAMETER);
+            let end = rest.find(INVOKE_END);
+            match (next, end) {
+                (Some(next), end) if end.is_none_or(|end| next < end) => {
+                    let after = &rest[next + PARAMETER.len()..];
+                    let Some((key, from)) = tag(after) else {
+                        return;
+                    };
+                    let comma = if arguments == 0 { "" } else { ", " };
+                    arguments += 1;
+                    out.push_str(&format!("{comma}{}: ", json(&key)));
+                    let value = &after[from..];
+                    let Some(to) = value.find(PARAMETER_END) else {
+                        // Cut inside the value: its closing quote with it.
+                        let open = json(value);
+                        out.push_str(&open[..open.len() - 1]);
+                        return;
+                    };
+                    out.push_str(&json(&value[..to]));
+                    rest = &value[to + PARAMETER_END.len()..];
+                }
+                (_, Some(end)) => {
+                    out.push_str("}}\n</tool_call>");
+                    rest = &rest[end + INVOKE_END.len()..];
+                    break;
+                }
+                _ => return,
+            }
+        }
+    }
+    if invokes == 0 {
+        // Cut before its first invoke: a call to the one it was written to.
+        out.push_str(&format!(
+            "<tool_call>\n{{\"name\": {}, \"arguments\": {{",
+            json(named)
+        ));
+    }
+}
+
+/// An attribute as Muse's template escapes it (`esc_attr`), read back.
+fn unescaped(name: &str) -> String {
+    name.replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
 }
 
 /// How much of `text`'s end may be the start of a marker that ends a body.
@@ -583,5 +712,74 @@ mod tests {
         );
         // A body keeps what only looks like the start of a marker.
         assert_eq!(both_ways("<|channel|>final<|message|>a <| b"), "a <| b");
+    }
+
+    /// Muse Glimmer names whom a message is for and no channel: `self` is the
+    /// scratchpad, `user` the answer, `commentary` a word to the person before
+    /// a call, and a tool's name a call in its own markup.
+    #[test]
+    fn muse_names_a_recipient_for_every_message() {
+        assert_eq!(
+            both_ways(
+                " to=self<|message|>The user greets.<|eom|>\
+                 <|start|>assistant to=user<|message|>Hello!"
+            ),
+            "<think>The user greets.</think>\n\nHello!"
+        );
+        assert_eq!(both_ways(" to=user<|message|>Hi.<|eot|>"), "Hi.");
+        assert_eq!(
+            both_ways(" to=self<|message|>Still thinking"),
+            "<think>Still thinking"
+        );
+        assert_eq!(
+            both_ways(
+                " to=self<|message|>Look it up.<|eom|><|start|>assistant to=commentary<|message|>\
+                 One moment.<|eom|><|start|>assistant to=get_weather<|message|>\
+                 <atem:function_calls>\n<atem:invoke name=\"get_weather\">\n\
+                 <atem:parameter name=\"city\">Paris</atem:parameter>\n\
+                 <atem:parameter name=\"days\">3</atem:parameter>\n\
+                 </atem:invoke>\n</atem:function_calls>"
+            ),
+            "<think>Look it up.</think>\n\nOne moment.<tool_call>\n{\"name\": \"get_weather\", \
+             \"arguments\": {\"city\": \"Paris\", \"days\": \"3\"}}\n</tool_call>"
+        );
+    }
+
+    /// Two calls are two messages; a value keeps its lines, quotes and spaces;
+    /// a call without arguments is one; a cut call stays as open as it was.
+    #[test]
+    fn muse_calls_become_hermes_calls() {
+        let call = |name: &str, inside: &str| {
+            format!(
+                " to={name}<|message|><atem:function_calls>\n<atem:invoke name=\"{name}\">\n{inside}"
+            )
+        };
+        let done = "</atem:invoke>\n</atem:function_calls>";
+        let two = format!(
+            "{}{done}<|eom|><|start|>assistant{}{done}",
+            call(
+                "write",
+                "<atem:parameter name=\"text\"> a \"b\"\n\tc </atem:parameter>\n"
+            ),
+            call("now", "")
+        );
+        assert_eq!(
+            both_ways(&two),
+            "<tool_call>\n{\"name\": \"write\", \"arguments\": {\"text\": \" a \\\"b\\\"\\n\\tc \"}}\n</tool_call>\
+             <tool_call>\n{\"name\": \"now\", \"arguments\": {}}\n</tool_call>"
+        );
+        assert_eq!(
+            both_ways(&call("write", "<atem:parameter name=\"text\">half a lin")),
+            "<tool_call>\n{\"name\": \"write\", \"arguments\": {\"text\": \"half a lin"
+        );
+        assert_eq!(
+            both_ways(" to=write<|message|><atem:function_calls>"),
+            "<tool_call>\n{\"name\": \"write\", \"arguments\": {"
+        );
+        // gpt-oss's own tools keep their channel, and stay unseen.
+        assert_eq!(
+            both_ways("<|channel|>commentary to=browser.search<|message|>{\"q\":1}"),
+            ""
+        );
     }
 }

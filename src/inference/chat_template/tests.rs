@@ -3332,6 +3332,78 @@ fn gpt_oss_renders_as_jinja2_renders_it() {
     );
 }
 
+/// Muse Glimmer's own template (AtomicChat's `Muse-Glimmer-1.5-30B-Q4_K_M.gguf`,
+/// 2026-12-27) against jinja2's render of the same conversations, byte for byte
+/// (`fixtures/muse_glimmer_renders.json`; `TODAY` stands for the date): bare, with a
+/// system turn, at a low effort, and with tools, a call and its answer. Its
+/// assistant turns stand in `{% generation %}`, which no Jinja but
+/// `transformers`' knows.
+#[test]
+fn muse_glimmer_renders_as_jinja2_renders_it() {
+    let template = include_str!("fixtures/muse_glimmer_gguf_shipped.jinja");
+    let expected: std::collections::HashMap<String, String> =
+        serde_json::from_str(include_str!("fixtures/muse_glimmer_renders.json")).unwrap();
+    let today = super::strftime_now("%Y-%m-%d".into()).unwrap();
+    let expected = |name: &str| expected[name].replace("TODAY", &today);
+    let render = |messages: &[ChatMessage],
+                  tools: Option<&[serde_json::Value]>,
+                  vars: Option<&TemplateVars>| {
+        super::build_prompt_with_model(
+            messages,
+            Some(template),
+            "<|begin_of_text|>",
+            "<|end_of_text|>",
+            None,
+            tools,
+            vars,
+        )
+    };
+    assert_eq!(render(&bare_user(), None, None), expected("plain"));
+    let mut with_system = bare_user();
+    with_system.insert(
+        0,
+        ChatMessage {
+            role: Role::System,
+            content: "You are helpful.".into(),
+            images: vec![],
+            tool: Default::default(),
+        },
+    );
+    assert_eq!(render(&with_system, None, None), expected("system"));
+    let (messages, tools) = weather_tool_conversation();
+    assert_eq!(render(&messages, Some(&tools), None), expected("tools"));
+
+    // Asked not to think, or hardly, it is told its least: it has no switch.
+    for effort in ["low", "minimal", "none"] {
+        let vars = super::vars::from_openai(None, Some(&serde_json::json!(effort))).unwrap();
+        assert_eq!(
+            render(&bare_user(), None, vars.as_ref()),
+            expected("low"),
+            "{effort}"
+        );
+    }
+    assert_eq!(
+        crate::inference::PromptOpened::of(&expected("plain")),
+        crate::inference::PromptOpened::Harmony
+    );
+    // Its messages end inside a reply: no stop string may cut one there.
+    assert!(!extract_stop_strings(Some(template)).contains(&"<|eom|>".to_string()));
+}
+
+/// `{% generation %}` renders its body with the tag's own whitespace marks,
+/// and nothing else that names the word is touched.
+#[test]
+fn a_generation_block_renders_its_body() {
+    let same = "{% if add_generation_prompt %}generation{% endif %}";
+    assert_eq!(super::without_generation_tags(same), same);
+    let render = |t: &str| super::apply_chat_template(t, &bare_user(), "", "", true, None, None);
+    assert_eq!(
+        render("{% for m in messages %}a {%- generation %} {{ m.content }} {% endgeneration -%} b{% endfor %}")
+            .as_deref(),
+        Some("a Hi b")
+    );
+}
+
 /// A streamed reply holds back the start of every stop a template can add,
 /// because the stream exists before the prompt is rendered (#542). A marker
 /// [`extract_stop_strings`] adds and that list lacks would leak its first
@@ -3352,6 +3424,7 @@ fn every_stop_a_template_adds_is_listed() {
         Some(include_str!("fixtures/gptoss_gguf_shipped.jinja")),
         Some(include_str!("fixtures/granite42_gguf_shipped.jinja")),
         Some(include_str!("fixtures/llama3_official.jinja")),
+        Some(include_str!("fixtures/muse_glimmer_gguf_shipped.jinja")),
         Some(include_str!("fixtures/qwen35_4b_gguf_shipped.jinja")),
         Some(include_str!("fixtures/qwen35_gguf_shipped.jinja")),
         Some(include_str!("fixtures/qwen3_gguf_shipped.jinja")),

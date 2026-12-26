@@ -83,8 +83,11 @@ impl ScratchpadBudget {
         let usable = |b: &BlockIds| !b.open.is_empty() && !b.close.is_empty();
         let (blocks, at) = match opened {
             PromptOpened::Harmony => {
-                let (open, close, after) = super::harmony::ANALYSIS_MARKERS;
-                (vec![block(open, close, after)], Where::Opening(Vec::new()))
+                let blocks = super::harmony::SCRATCHPADS
+                    .iter()
+                    .map(|(open, close, after)| block(open, close, after))
+                    .collect();
+                (blocks, Where::Opening(Vec::new()))
             }
             PromptOpened::Inside(inside) => (
                 vec![block(inside.open, inside.close, "")],

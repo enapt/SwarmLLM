@@ -620,6 +620,25 @@ fn attention_output_bias<R: std::io::Read + std::io::Seek>(
         .map_err(|e| SwarmError::Internal(format!("{name}: {e}")))
 }
 
+/// The gate on the attention's output (`attn_gate.weight`: Muse Glimmer), where
+/// the file has one. A present tensor that fails to read is an error, never an
+/// absence.
+fn attention_gate<R: std::io::Read + std::io::Seek>(
+    ct: &gguf_file::Content,
+    reader: &mut R,
+    prefix: &str,
+    device: &Device,
+) -> Result<Option<QMatMul>, SwarmError> {
+    let name = format!("{prefix}.attn_gate.weight");
+    if !ct.tensor_infos.contains_key(&name) {
+        return Ok(None);
+    }
+    ct.tensor(reader, &name, device)
+        .and_then(QMatMul::from_qtensor)
+        .map(Some)
+        .map_err(|e| SwarmError::Internal(format!("{name}: {e}")))
+}
+
 /// What [`load_standard_ffn`] needs of the model, beside the layer.
 #[derive(Clone, Copy)]
 struct StandardFfn {
@@ -2353,6 +2372,19 @@ impl SplitModel {
             .and_then(|v| v.to_f32().ok())
             .filter(|&v| v > 0.0);
 
+        // The layers that turn nothing by position (Muse Glimmer), off the
+        // file's own pattern whatever the window's A/B arm says.
+        let turned = model_arch
+            .turns_windowed_layers_only()
+            .then(|| super::SlidingWindow::from_file(&ct))
+            .flatten();
+        let turns_nothing = |layer_idx: usize| {
+            turned
+                .as_ref()
+                .is_some_and(|w| w.for_layer(layer_idx).is_none())
+        };
+        let output_norm_eps = model_arch.output_norm_eps().unwrap_or(rms_norm_eps);
+
         let use_rope_contiguous = model_arch.use_rope_contiguous();
         let activation = model_arch.default_activation();
 
@@ -2588,6 +2620,22 @@ impl SplitModel {
             per_layer_inputs(&ct, &mut file, arch, block_count, &device, rms_norm_eps)?
         } else {
             None
+        };
+
+        let figures = super::model::FamilyFigures {
+            embedding_norm: model_arch
+                .norms_its_embeddings()
+                .then(|| {
+                    candle_core::Tensor::ones(embedding_length, candle_core::DType::F32, &device)
+                        .map(|ones| RmsNorm::new(ones, rms_norm_eps))
+                })
+                .transpose()
+                .map_err(SwarmError::internal)?,
+            logit_scale: matches!(model_arch, ModelArch::MuseGlimmer)
+                .then(|| md_get("logit_scale").ok())
+                .flatten()
+                .and_then(|v| v.to_f32().ok())
+                .map(f64::from),
         };
 
         // Load output norm and LM head only for last segment
@@ -2872,6 +2920,7 @@ impl SplitModel {
                         attention_bk,
                         attention_bv,
                         attention_bo: attention_output_bias(&ct, &mut file, &prefix, &device)?,
+                        attn_gate: None,
                         attn_sinks: attention_sinks(&ct, &mut file, &prefix, &device)?,
                         attention_norm: make_norm(attn_norm, rms_norm_eps)?,
                         attn_q_norm: None,
@@ -3018,6 +3067,7 @@ impl SplitModel {
                     attention_bk,
                     attention_bv,
                     attention_bo: attention_output_bias(&ct, &mut file, &prefix, &device)?,
+                    attn_gate: None,
                     attn_sinks: attention_sinks(&ct, &mut file, &prefix, &device)?,
                     attention_norm: make_norm(attn_norm, rms_norm_eps)?,
                     attn_q_norm: None,
@@ -3533,6 +3583,7 @@ impl SplitModel {
                                     sliding_window.as_ref().and_then(|w| w.for_layer(layer_idx));
                                 let shape = shape_of(layer_idx);
                                 let query_scale = query_scale_of(layer_idx);
+                                let skip_rope = turns_nothing(layer_idx);
                                 // Borrowed into the thread: a mixture-of-experts
                                 // layer asks it where its experts go.
                                 let placement = &placement;
@@ -3714,7 +3765,7 @@ impl SplitModel {
                                         )
                                         .ok()
                                         .filter(|_| norm_names.sandwich)
-                                        .map(|t| make_norm(t, rms_norm_eps))
+                                        .map(|t| make_norm(t, output_norm_eps))
                                         .transpose()?;
                                     let post_ffw_norm = ct_ref
                                         .tensor(
@@ -3724,7 +3775,7 @@ impl SplitModel {
                                         )
                                         .ok()
                                         .filter(|_| norm_names.sandwich)
-                                        .map(|t| make_norm(t, rms_norm_eps))
+                                        .map(|t| make_norm(t, output_norm_eps))
                                         .transpose()?;
 
                                     let output_scale =
@@ -3751,6 +3802,12 @@ impl SplitModel {
                                             &prefix,
                                             device_ref,
                                         )?,
+                                        attn_gate: attention_gate(
+                                            ct_ref,
+                                            &mut cursor,
+                                            &prefix,
+                                            device_ref,
+                                        )?,
                                         attn_sinks: attention_sinks(
                                             ct_ref,
                                             &mut cursor,
@@ -3772,7 +3829,7 @@ impl SplitModel {
                                         use_rope_contiguous,
                                         attn_logit_softcap,
                                         rope_dim: shape.rope_dim,
-                                        skip_rope: false,
+                                        skip_rope,
                                         qk_rms_norm_after_rope: None,
                                         sliding_window: window,
                                         query_scale,
@@ -3908,6 +3965,7 @@ impl SplitModel {
                         attention_bk: bk,
                         attention_bv: bv,
                         attention_bo: attention_output_bias(&ct, file, &prefix, &device)?,
+                        attn_gate: attention_gate(&ct, file, &prefix, &device)?,
                         attn_sinks: attention_sinks(&ct, file, &prefix, &device)?,
                         attention_norm: make_norm(attn_norm, rms_norm_eps)?,
                         attn_q_norm: attn_q_norm
@@ -3919,10 +3977,10 @@ impl SplitModel {
                         ffn,
                         ffn_norm: make_norm(ffn_norm_t, rms_norm_eps)?,
                         post_attention_norm: post_attn_norm
-                            .map(|t| make_norm(t, rms_norm_eps))
+                            .map(|t| make_norm(t, output_norm_eps))
                             .transpose()?,
                         post_ffw_norm: post_ffw_norm
-                            .map(|t| make_norm(t, rms_norm_eps))
+                            .map(|t| make_norm(t, output_norm_eps))
                             .transpose()?,
                         n_head: head_count,
                         n_kv_head: shape.n_kv_head,
@@ -3932,7 +3990,7 @@ impl SplitModel {
                         use_rope_contiguous,
                         attn_logit_softcap,
                         rope_dim: shape.rope_dim,
-                        skip_rope: false,
+                        skip_rope: turns_nothing(layer_idx),
                         qk_rms_norm_after_rope: None,
                         sliding_window: sliding_window
                             .as_ref()
@@ -4133,6 +4191,7 @@ impl SplitModel {
             viewed_from: None,
             guess_copy: Default::default(),
             final_logit_softcap,
+            figures,
             suppressed_logits,
             batch_calls: 0,
             batch_fellback: 0,

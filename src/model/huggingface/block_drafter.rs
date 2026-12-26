@@ -110,6 +110,27 @@ const QWEN3_14B: PinnedDrafter = PinnedDrafter {
     ..QWEN3_14B_OWN
 };
 
+/// Meta's own drafter of Muse Glimmer 1.5, a DFlash 2 (5 layers, block 16,
+/// target layers 1, 13, 25, 37 and 49 of 52; header read and the file hashed
+/// 2026-12-27) at Q4_0, the one size of its upload under the bound. It reads
+/// the model's bare table and head (`split::block_drafter::ReadsItsTarget`).
+const MUSE_GLIMMER_15_30B: PinnedDrafter = PinnedDrafter {
+    target_name: "Muse Glimmer 1.5 30B",
+    target_architecture: "muse-glimmer",
+    target_width: 6656,
+    repo: "AtomicChat/Muse-Glimmer-1.5-30B-GGUF",
+    file: "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf",
+    size_bytes: 1_573_620_736,
+    sha256: "ade49be1cfe1eb9c697431ebd0c86533529207ce19bebc8b98d1ecabe755611a",
+};
+
+/// The most downloaded Muse upload (4.1 million, 2026-12-27), its refusals
+/// ablated: its maker ships this very file beside it (the same SHA-256).
+const MUSE_GLIMMER_15_30B_UNCENSORED: PinnedDrafter = PinnedDrafter {
+    target_name: "Muse Glimmer 1.5 30B Uncensored",
+    ..MUSE_GLIMMER_15_30B
+};
+
 /// DFlash drafters for the models people run (#427's ranking), Q8_0, one
 /// publisher's llama.cpp conversions of z-lab's weights (Anbeeld, read
 /// 2026-11-08: each header checked — width, target layers inside the model,
@@ -131,6 +152,8 @@ pub(crate) const PINNED: &[PinnedDrafter] = &[
     QWEN35_35B,
     QWEN3_14B_OWN,
     QWEN3_14B,
+    MUSE_GLIMMER_15_30B,
+    MUSE_GLIMMER_15_30B_UNCENSORED,
     // z-lab's weights again, block 10, target layers 2, 9, 16, 23 and 30 of 32
     // (header read 2026-12-27; every tensor written with four dimensions).
     PinnedDrafter {
@@ -233,7 +256,7 @@ pub(crate) const HELPERS: &[PinnedDrafter] = &[
 ];
 
 /// Block drafters that sit beside a model's END, on a card or a processor, and guess for whoever leads the split (#772, `split::end_drafter`), short of the
-/// near layers' rows. Measured there: gpt-oss-20b, Qwen 3.5 4B and 9B. The 35Bs' and Qwen 3.6 27B's are the same drafter of the same family,
+/// near layers' rows. Measured there: gpt-oss-20b, Qwen 3.5 4B and 9B, Qwen3 14B, Muse Glimmer 1.5 30B. The 35Bs' and Qwen 3.6 27B's are the same drafter of the same family,
 /// taken on that: where one guesses badly for a split, the asker's own choice (`pipeline::whose_round`, #786) stops paying for it. Not Qwen 3.8
 /// 27B's, a DFlash 2, measured in no split's end.
 /// gpt-oss-20b's is a Q5_K_M conversion of z-lab's weights (8 layers, block 8, target layers 1, 6, 11, 16, 21 of 24), the file itself hashed
@@ -255,6 +278,8 @@ pub(crate) const AT_THE_END: &[PinnedDrafter] = &[
     QWEN35_4B,
     QWEN3_14B_OWN,
     QWEN3_14B,
+    MUSE_GLIMMER_15_30B,
+    MUSE_GLIMMER_15_30B_UNCENSORED,
 ];
 
 /// The model's last layers whose parts a drafter at the end is fetched beside: the last of the layers a DFlash drafter reads is the third from
@@ -355,6 +380,23 @@ fn folded(name: &str) -> String {
         .collect()
 }
 
+/// `name` without the quantisation some uploads end it with: Meta's own is
+/// "Muse Glimmer 1.5 30B INT4 (Q4_K)", LM Studio's "…-30B-INT4 Q4_K" (headers
+/// read 2026-12-27). The weights are the same model's, so its drafter is too; a
+/// fine-tune's own word stays and matches no pin.
+fn without_its_quantisation(name: &str) -> String {
+    let is_one = |w: &&str| {
+        super::extract_quant_tag(w).is_some()
+            || ["INT4", "INT8", "QAT", "GGUF"].contains(&w.to_ascii_uppercase().as_str())
+    };
+    let words: Vec<&str> = name
+        .split(|c: char| c.is_whitespace() || matches!(c, '-' | '(' | ')'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let last = words.iter().rposition(|w| !is_one(w));
+    words[..last.map_or(0, |i| i + 1)].concat()
+}
+
 /// The one of `pins` made for a model with this header, if any.
 fn pinned_for(
     pins: &'static [PinnedDrafter],
@@ -362,7 +404,7 @@ fn pinned_for(
     architecture: &str,
     width: usize,
 ) -> Option<&'static PinnedDrafter> {
-    let name = folded(name?);
+    let name = folded(&without_its_quantisation(name?));
     pins.iter().find(|p| {
         folded(p.target_name) == name
             && p.target_architecture == architecture
@@ -943,6 +985,39 @@ mod tests {
             }
         }
         // Gemma 4, as bartowski's and Google's uploads name it.
+        for pins in [PINNED, AT_THE_END] {
+            let muse = pinned_for(pins, Some("Muse-Glimmer-1.5-30B"), "muse-glimmer", 6656);
+            assert_eq!(muse.map(|p| p.file), Some(MUSE_GLIMMER_15_30B.file));
+            // The names in the headers of the five most downloaded uploads that
+            // run here, the quantisation in some of them left out.
+            for name in [
+                "Muse Glimmer 1.5 30B INT4 (Q4_K)",
+                "Muse-Glimmer-1.5-30B-INT4 Q4_K",
+                "Muse-Glimmer-1.5-30B-Uncensored",
+            ] {
+                let found = pinned_for(pins, Some(name), "muse-glimmer", 6656);
+                assert_eq!(
+                    found.map(|p| p.sha256),
+                    Some(MUSE_GLIMMER_15_30B.sha256),
+                    "{name}"
+                );
+            }
+            // A fine-tune's own word is no quantisation.
+            assert_eq!(
+                pinned_for(
+                    pins,
+                    Some("Muse-Glimmer-1.5-30B-Storyteller-Q4_K_M"),
+                    "muse-glimmer",
+                    6656
+                ),
+                None
+            );
+            // The first Muse Glimmer has a drafter of its own, trained apart.
+            assert_eq!(
+                pinned_for(pins, Some("Muse-Glimmer-30B"), "muse-glimmer", 6656),
+                None
+            );
+        }
         let g = pinned_for(PINNED, Some("Gemma 4 12B It"), "gemma4", 3840).expect("the 12B");
         assert_eq!(g.repo, "Anbeeld/gemma4-12B-it-DFlash-GGUF");
         assert!(pinned_for(PINNED, Some("gemma-4-26B-A4B-it"), "gemma4", 2816).is_some());

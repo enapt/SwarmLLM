@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #788**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #789**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -89,7 +89,7 @@ model picker), #422 (a picture reader reaches a second computer only by hand), #
 **5. Reliability:** #367 (card pool fragmentation: the field read on a native-Linux RTX 3060 first), #617's residual,
 #440 (C) (macOS thermal state), #434.
 
-**6. Reach:** #1 Apple Silicon (needs a Mac to test on), #326 (cards newer than the release), #390 (families people
+**6. Reach:** **#788** (Qwen4 35B-A3B, the most downloaded open model, is refused here: the next large piece of work), #1 Apple Silicon (needs a Mac to test on), #326 (cards newer than the release), #390 (families people
 run), #228 / #425 / #431 (Qwen 3.5 guessing).
 
 **Watch — nothing to build until it recurs:** #217, #220, #90, #49. Everything else is ranked by its own `P` line.
@@ -3938,6 +3938,43 @@ gaps behind it**:
    path safety. Most such uploads are split files too, so this waits for (2); the fix is a vetted
    repo-relative path, never a raw join.
 
+#### #788 — Qwen4 35B-A3B, the most downloaded open model, does not run here
+`P1` · models · reach · **OPEN** — 2026-12-27 · found reading HuggingFace's download counts · related: #390, #228, #330
+
+**Now:** `unsloth/Qwen4-35B-A3B-GGUF` alone had 45 million downloads in the last month, its variants as many again. Its architecture
+`qwen4exp` (Qwen3.8-Flash-Next's too) is refused here. It is Qwen 3.5's hybrid with four additions, all in llama.cpp master's
+`src/models/qwen4exp.cpp` (1,518 lines, read whole; header read off the real file, `~/swarmllm-gate/n1227/qwen4/head.txt`):
+1. **Four residual streams** (`hyper_connection.count` 4, low rank 256) in place of layer norms. Before each half of a layer:
+   RMS norm per stream × weight, `down_inject` [8192 → 256 + 4] ÷ 4, SiLU, `up` [256 → 8192], sigmoid gate × the normed streams, mean
+   over the streams = the half's input; after it, each stream adds the output × 2·sigmoid(inject). The head has one more
+   (`output_hc_*`), which is the output norm. What crosses a split is 4 × 2,048 values a token.
+2. **The recurrent layers' output gate is a sigmoid**, not SiLU; Q|K|V|gate and beta|alpha are one matrix each (`attn_qkv_gate`,
+   `ssm_beta_alpha`), as our own joining makes them.
+3. **Sparse attention on every fourth layer** (`indexer.*`, blocks of `compress_ratios`, a budget of 2,048 positions): a conversation
+   under the budget attends everything, so the first version may stop there and refuse longer ones by name.
+4. **A table of word triples** (`per_layer_token_embd`: 160 M rows × 128, 11.5 GB at IQ4_NL; 16 rows a token, hashed from the last
+   three tokens) read by ONE layer, the second. Read from disk as asked, never loaded: it is one part, wanted only where layer 1
+   runs. That layer needs the tokens (as Gemma 4's E2B does) and keeps three positions of a causal convolution.
+Also: a guess head (`nextn`, sparse attention too) and a DFlash of 240 MB beside it; uploads come in two files (`-00001-of-00002`,
+the table in the second), which `popular.rs` and the search skip; pre-tokenizer `qwen4` is known since 2026-12-27.
+
+**Designed, not built (2026-12-27).** A tiny random file and llama.cpp master's scores for it exist outside the repo
+(`~/swarmllm-gate/n1227/qwen4/make_tiny_qwen4exp_gguf.py`, `t*.gguf` with `*.ref.f32`: whole, without the table, with 8 attended
+positions, with the matrices apart; each variant parts from the first, so each piece is exercised).
+- *The streams*: `LayerVariant::Qwen35Attn` / `Qwen35Ssm` carry an input type, a norm or a mixer, in place of `attention_norm` and
+  `post_attention_norm`; it hands back what the half's output joins (`Residual::Pending`, or the streams with their weights). The
+  executor's two paths (single, batched) read it at four sites. The embedding repeated four times is `as_the_first_layer_reads`'s.
+- *The table's state*: its convolution looks back 9 positions, its key 3 tokens. Kept as extra CHANNELS of layer 1's recurrent
+  window (row p = q|k|v, then the normed rows of p-6, p-3 and p, then the token + 1, 0 for none), the 3-row window holds all of it,
+  so rewinds, saved prompts, flows and moves between devices need no change. The convolution must then read its own channels only
+  (`conv_silu_norm_on_the_processor` asserts the count; the card's `ConvSilu` too).
+- *A split*: its first segment must hold layers 0 and 1, which read the tokens; a boundary row is four times as wide.
+
+**Next:** (a) that file into `examples/` and the forward on the processor against llama.cpp master, whole and split; (b) the table as a part of its own, read by row from the disk; (c) one upload of several files as one model; (d) the card:
+the mix is ordinary kernels, its cost a token has to be measured; (e) a real file's reply, then `supported_list`.
+
+**Keep:** no design may load the table into memory or count it as room a computer needs.
+
 #### #390 — Families people run that this build cannot load: Qwen3-Coder-Next, gpt-oss, GLM-4.5-Air, Qwen3.8-Flash-Next, GLM-5.3-Flash
 `P2` · models · **OPEN** (gpt-oss done; two families loaded but unchecked) — 2026-11-01 · history: `docs/FUTURE_WORK_ARCHIVE.md` § "Entry bodies to 2026-12-21" #390; user-raised with #389
 
@@ -3945,8 +3982,9 @@ gaps behind it**:
 (processor and card kernels), sinks, biases, `swiglu_oai`, harmony reply and template, tokenizer 17/17; replies match
 llama.cpp. Granite 4.2 runs; Qwen3-VL and Qwen2.5-VL run text only. `qwen3next` (Qwen3-Coder-Next 80B-A3B) and
 `glm4moe` (GLM-4.5-Air) have loaders but are refused until a real file's reply is checked against llama.cpp.
-`qwen4exp` (Qwen3.8-Flash-Next) needs hyper-connections, sparse attention and n-gram embeddings; `glm5-next` is held
-(no reference to port). `spark2_5` is a family, not a mapping.
+`qwen4exp` (Qwen4, Qwen3.8-Flash-Next) is #788; `glm5-next` is held (no reference to port). `spark2_5` is a family, not a
+mapping. **Muse Glimmer 30B** (`muse-glimmer`) runs since 2026-12-27, its replies llama.cpp's on the real file (`docs/invariants/inference.md` § "Muse Glimmer"). Other families much downloaded in December 2026 and
+unknown here: Inkling-2-Mini (`inkling2_loop`: layers run more than once), DeepSeek-V4.1-Flash, NemoChonk.
 
 **Next:** One REAL qwen3next file's reply against llama.cpp (bartowski Q2_K 28.2 GB or larger, on two cards or swarm
 peers, never this 15 GB machine; `SWARMLLM_UNCHECKED_FAMILIES=qwen3next`), then its card split and `supported_list`;

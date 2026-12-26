@@ -474,7 +474,7 @@ unpacked and the folder where it keeps models: `%APPDATA%\swarmllm` on Windows,
 on Linux.
 
 **Which models can I run?** Popular open models — Llama, Qwen, Gemma, gpt-oss,
-Mistral, Phi, GLM and more, from small ones that run on a laptop up to a
+Mistral, Phi, GLM, Muse and more, from small ones that run on a laptop up to a
 70-billion-parameter Llama shared across the swarm. The app shows which ones
 your computer, or the swarm, can actually run.
 

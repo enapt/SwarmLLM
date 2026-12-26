@@ -4023,6 +4023,7 @@ impl LayerVariant {
                 held.extend(w.attention_wk.as_mut());
                 held.extend(w.attention_wv.as_mut());
                 held.push(&mut w.attention_wo);
+                held.extend(w.attn_gate.as_mut());
                 if let Some(e) = w.per_layer_embedding.as_mut() {
                     held.push(&mut e.inp_gate);
                     held.push(&mut e.proj);
@@ -5403,6 +5404,11 @@ pub(crate) struct LayerWeights {
     /// `build_attn` adds `wo_b` — in [`Self::output_projection`], the one place
     /// both attention paths project. `None` for most families.
     pub(crate) attention_bo: Option<Tensor>,
+    /// `blk.N.attn_gate`: read off the layer's normed INPUT, its sigmoid
+    /// multiplies the attention's output before [`Self::attention_wo`] — Muse
+    /// Glimmer (llama.cpp `muse-glimmer.cpp`, as `afmoe.cpp`). Applied in
+    /// [`Self::output_projection`]. `None` for every other family here.
+    pub(crate) attn_gate: Option<QMatMul>,
     /// The layer's attention sinks ([`AttentionSinks`]: gpt-oss), handed to
     /// every attention call the layer makes. `None` for most families.
     pub(crate) attn_sinks: Option<AttentionSinks>,
@@ -5665,6 +5671,11 @@ impl LayerWeights {
             if let Some(w) = kv.as_ref() {
                 *kv = Some(w.narrow_tp(1, kv_offset, kv_len, device)?);
             }
+        }
+
+        // Column-parallel too: the gate has one value for each head's output.
+        if let Some(gate) = &self.attn_gate {
+            self.attn_gate = Some(gate.narrow_tp(1, head_offset, head_len, device)?);
         }
 
         // Row-parallel: output projection (split input dim = dim 0)
@@ -8816,19 +8827,30 @@ impl LayerWeights {
             P::AttnShape,
             y.transpose(1, 2)?.reshape(&[b_sz, seq_len, attn_out_dim])
         )?;
-        self.output_projection(&y, lora)
+        self.output_projection(x, y, lora)
     }
 
     /// The attention's output projection of `y` `[b, seq, n_head * head_dim]`:
+    /// the gate `x`, the attention's own input, opens ([`Self::attn_gate`]),
     /// `attention_wo`, any adapter's delta, then the output bias
     /// ([`Self::attention_bo`]) — the ONE place both attention paths
     /// ([`Self::attend`], [`Self::forward_attn_batched`]) project, so neither
-    /// can drop the bias.
+    /// can drop the gate or the bias.
     fn output_projection(
         &self,
-        y: &Tensor,
+        x: &Tensor,
+        y: Tensor,
         lora: Option<(&LoraAdapter, usize)>,
     ) -> CandleResult<Tensor> {
+        let y = match &self.attn_gate {
+            Some(gate) => crate::inference::prof::timed!(P::AttnOut, {
+                gate.forward(x)
+                    .and_then(|g| candle_nn::ops::sigmoid(&g))
+                    .and_then(|open| y * open)
+            })?,
+            None => y,
+        };
+        let y = &y;
         let mut wo_out = crate::inference::prof::timed!(P::AttnOut, self.attention_wo.forward(y))?;
         if let Some((adapter, abs_layer)) = lora {
             if let Some(lw) = adapter.weights.get(&format!("blk.{abs_layer}.attn_output")) {
@@ -9013,7 +9035,7 @@ impl LayerWeights {
             P::AttnShape,
             y.transpose(1, 2)?.reshape(&[b_sz, seq_len, attn_out_dim])
         )?;
-        self.output_projection(&y, lora)
+        self.output_projection(x, y, lora)
     }
 }
 
@@ -9101,6 +9123,7 @@ mod batched_attention_tests {
             attention_bk: None,
             attention_bv: None,
             attention_bo: None,
+            attn_gate: None,
             attn_sinks: None,
             attention_norm: rms(hidden, dev),
             attn_q_norm: None,
@@ -9183,6 +9206,51 @@ mod batched_attention_tests {
         };
         let got = batched(&with).to_vec3::<f32>().unwrap();
         assert_eq!(got, plus_bias(&batched(&plain)), "a batch");
+    }
+
+    /// Muse Glimmer's gate: the sigmoid of a projection of the layer's INPUT
+    /// multiplies the attention's output before `attention_wo`, for one
+    /// conversation and for a batch — and it is one of the projections a
+    /// processor-held layer takes to a card.
+    #[test]
+    fn a_gate_opens_the_attentions_output_before_its_projection() {
+        let dev = Device::Cpu;
+        // `attention_wo` the identity, so an ungated layer's output is what
+        // the gate multiplies.
+        let mut open = test_layer_weights(2, 1, 32, &dev);
+        let eye = Tensor::eye(64, DType::F32, &dev).unwrap();
+        open.attention_wo =
+            QMatMul::from_qtensor(QTensor::quantize(&eye, GgmlDType::F32).unwrap()).unwrap();
+        let mut gated = open.clone();
+        gated.attn_gate = Some(qmm(64, 64, &dev));
+        let gate = |x: &Tensor| {
+            candle_nn::ops::sigmoid(
+                &(gated.attn_gate.as_ref().unwrap().forward(x).unwrap() * 1.0).unwrap(),
+            )
+            .unwrap()
+        };
+        let close = |got: &Tensor, want: &Tensor| {
+            let off = (got - want).unwrap().abs().unwrap().max_all().unwrap();
+            assert!(off.to_scalar::<f32>().unwrap() < 1e-6, "{off}");
+        };
+        let x = Tensor::randn(0f32, 1.0, (1, 5, 64), &dev).unwrap();
+        let one = |lw: &LayerWeights| {
+            lw.forward_attn(&x, None, 0, &mut None, 64, 0, None)
+                .unwrap()
+        };
+        close(&one(&gated), &(one(&open) * gate(&x)).unwrap());
+
+        let xb = Tensor::randn(0f32, 1.0, (2, 1, 64), &dev).unwrap();
+        let batch = |lw: &LayerWeights| {
+            let (mut a, mut b) = (None, None);
+            let mut refs = vec![&mut a, &mut b];
+            lw.forward_attn_batched(&xb, None, &[0, 0], &mut refs, 64, &[], None)
+                .unwrap()
+        };
+        close(&batch(&gated), &(batch(&open) * gate(&xb)).unwrap());
+
+        let count = |lw: LayerWeights| LayerVariant::Dense(lw).projections_mut().len();
+        assert_eq!(count(gated.clone()), count(open.clone()) + 1);
     }
 
     /// A layer with attention sinks (gpt-oss) is never flash's, so a forward

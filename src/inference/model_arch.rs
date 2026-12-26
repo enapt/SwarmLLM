@@ -66,6 +66,15 @@ pub enum ModelArch {
     /// product, the sinks in the decode kernel's merge); its reply channels
     /// are read by `inference::harmony`.
     GptOss,
+    /// Meta's Muse Glimmer (`muse-glimmer`, llama.cpp `muse-glimmer.cpp`), a
+    /// dense 30B: Gemma's sandwich norms over a SwiGLU, per-head Q/K norms,
+    /// and a sigmoid gate read off the layer's input on the attention's output
+    /// (`layers::LayerWeights::attn_gate`). Three layers in four attend a
+    /// 2,048-position window and turn by RoPE; every fourth attends everything
+    /// and turns nothing. The embeddings pass an RMS norm with no weight, the
+    /// logits a scale before their soft cap (`split::FamilyFigures`). Its
+    /// replies name a recipient per message, read by `inference::harmony`.
+    MuseGlimmer,
     /// Architecture not recognized — falls back to Llama-like behavior
     Unknown(String),
 }
@@ -110,6 +119,7 @@ impl ModelArch {
             "qwen35moe" | "qwen3_5moe" => ModelArch::Qwen35Moe,
             "qwen3next" => ModelArch::Qwen3Next,
             "gpt-oss" => ModelArch::GptOss,
+            "muse-glimmer" => ModelArch::MuseGlimmer,
             other => ModelArch::Unknown(other.to_string()),
         }
     }
@@ -131,7 +141,8 @@ impl ModelArch {
     /// ⚠ Llama-4 and DeepSeek-2 are matched to the reference and NOT run here —
     /// no such model is on the test fleet.
     pub fn use_rope_contiguous(&self) -> bool {
-        // Interleaved (NORM): Llama, Mistral, GLM-4, Llama-4, DeepSeek-2
+        // Interleaved (NORM): Llama, Mistral, GLM-4, Llama-4, DeepSeek-2,
+        // Muse Glimmer
         // Contiguous (NEOX): everything else
         !matches!(
             self,
@@ -140,8 +151,29 @@ impl ModelArch {
                 | ModelArch::Glm4
                 | ModelArch::Llama4
                 | ModelArch::DeepSeek2
+                | ModelArch::MuseGlimmer
                 | ModelArch::Unknown(_)
         )
+    }
+
+    /// Whether only the layers with a sliding window turn their queries and
+    /// keys by position, the others leaving them as they are (llama.cpp:
+    /// `rope_pattern = is_swa_impl`).
+    pub(crate) fn turns_windowed_layers_only(&self) -> bool {
+        matches!(self, ModelArch::MuseGlimmer)
+    }
+
+    /// The epsilon of the norms on a layer's attention and feed-forward
+    /// outputs, where it is not the file's own (llama.cpp `muse-glimmer.cpp`,
+    /// `post_norm_eps`).
+    pub(crate) fn output_norm_eps(&self) -> Option<f64> {
+        matches!(self, ModelArch::MuseGlimmer).then_some(1e-8)
+    }
+
+    /// Whether the embeddings pass an RMS norm with no weight before the first
+    /// layer.
+    pub(crate) fn norms_its_embeddings(&self) -> bool {
+        matches!(self, ModelArch::MuseGlimmer)
     }
 
     /// Whether a card keeps this architecture's attention output and
@@ -239,6 +271,10 @@ impl ModelArch {
     /// forward over the file's own numbers (`examples/gptoss_exact_reference.py`)
     /// puts this engine as near as llama.cpp, nearer at the one position the
     /// two disagree on. Its reply channels are read (`inference::harmony`).
+    ///
+    /// **Muse Glimmer passed its own** (2026-12-27): on the real 30B at Q2_K
+    /// its greedy replies are llama.cpp master's word for word (62 and 60
+    /// tokens), and card, processor and llama.cpp stand equally far apart.
     pub fn is_supported(&self) -> bool {
         !matches!(
             self,
@@ -255,7 +291,7 @@ impl ModelArch {
     /// Every architecture this build knows by name, `Unknown` aside — what
     /// [`Self::manifest_architecture_is_refused`] reads a manifest's coarse
     /// variant against.
-    const NAMED: [ModelArch; 17] = [
+    const NAMED: [ModelArch; 18] = [
         ModelArch::Llama,
         ModelArch::Qwen2,
         ModelArch::Gemma,
@@ -273,6 +309,7 @@ impl ModelArch {
         ModelArch::Qwen35Moe,
         ModelArch::Qwen3Next,
         ModelArch::GptOss,
+        ModelArch::MuseGlimmer,
     ];
 
     /// Does a manifest that says `arch` describe a model this build refuses?
@@ -327,6 +364,7 @@ impl ModelArch {
             "qwen35",
             "qwen35moe",
             "gpt-oss",
+            "muse-glimmer",
         ]
     }
 
@@ -366,7 +404,11 @@ impl ModelArch {
     pub fn attends_a_sliding_window(&self) -> bool {
         matches!(
             self,
-            ModelArch::Gemma2 | ModelArch::Gemma3 | ModelArch::Gemma4 | ModelArch::GptOss
+            ModelArch::Gemma2
+                | ModelArch::Gemma3
+                | ModelArch::Gemma4
+                | ModelArch::GptOss
+                | ModelArch::MuseGlimmer
         )
     }
 
@@ -452,6 +494,7 @@ impl ModelArch {
             | Self::Glm4Moe
             | Self::Llama4
             | Self::GptOss
+            | Self::MuseGlimmer
             | Self::Unknown(_) => ModelArchitecture::Llama,
         }
     }
@@ -477,6 +520,7 @@ impl std::fmt::Display for ModelArch {
             ModelArch::Qwen35Moe => write!(f, "qwen35moe"),
             ModelArch::Qwen3Next => write!(f, "qwen3next"),
             ModelArch::GptOss => write!(f, "gpt-oss"),
+            ModelArch::MuseGlimmer => write!(f, "muse-glimmer"),
             ModelArch::Unknown(s) => write!(f, "{s}"),
         }
     }
@@ -570,6 +614,7 @@ mod tests {
                 ModelArch::Qwen35Moe => Some(14),
                 ModelArch::Qwen3Next => Some(15),
                 ModelArch::GptOss => Some(16),
+                ModelArch::MuseGlimmer => Some(17),
                 ModelArch::Unknown(_) => None,
             }
         }

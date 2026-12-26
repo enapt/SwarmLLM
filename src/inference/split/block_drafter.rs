@@ -572,6 +572,7 @@ pub(crate) struct BlockDrafter {
     sin: Tensor,
     window: Option<usize>,
     rule: AttentionRule,
+    reads: ReadsItsTarget,
     /// DFlash 2's selector; `None` for DFlash 1, whose guess is a row's
     /// likeliest word.
     selector: Option<Selector>,
@@ -680,6 +681,39 @@ impl DrafterFigures {
             return Some(format!("dflash.logit_scale = {v} is not built"));
         }
         None
+    }
+}
+
+/// How a drafter reads the model it sits beside, where that model norms its
+/// embeddings or scales its logits (Muse Glimmer): the bare table and the bare
+/// head, as it was trained. A/B `SWARMLLM_DRAFTER_READS_MODELS=norm,scale`
+/// (either; the scale where the whole head is read).
+///
+/// Prior art: transformers' `candidate_generator.py` goes past the target's
+/// embedding norm for DFlash ("which should not be used"); z-lab's `model.py`
+/// looks the block up in the target's weight and scales or caps the head's
+/// scores only as the drafter's own config says, and Meta's names neither.
+/// Bare scores matter past their order: a DFlash 2 selector adds its pair
+/// score to them, and a tree is grown from their probabilities.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ReadsItsTarget {
+    /// The block is the token table's own rows, not the first layer's input.
+    bare_rows: bool,
+    /// The guesses are the output head's own scores, before the model's scale
+    /// and cap ([`SplitModel::logits_from`]).
+    bare_scores: bool,
+}
+
+impl ReadsItsTarget {
+    fn beside(figures: &super::model::FamilyFigures) -> Self {
+        let named = |arm: &str| {
+            std::env::var("SWARMLLM_DRAFTER_READS_MODELS")
+                .is_ok_and(|v| v.split(',').any(|v| v.trim() == arm))
+        };
+        Self {
+            bare_rows: figures.embedding_norm.is_some() && !named("norm"),
+            bare_scores: figures.logit_scale.is_some() && !named("scale"),
+        }
     }
 }
 
@@ -841,6 +875,10 @@ impl BlockDrafter {
             figures.refusal_beside(target.embedding_scale(), target.final_logit_softcap)
         {
             return Err(fail(why));
+        }
+        let reads = ReadsItsTarget::beside(&target.figures);
+        if reads.bare_scores && figures.final_softcap.is_some_and(|v| v != 0.0) {
+            return Err(fail("a soft cap over bare scores is not built".into()));
         }
         if let Some(sections) = md("dflash.rope.dimension_sections").and_then(|v| v.to_vec().ok()) {
             let s: Vec<u32> = sections.iter().filter_map(meta_u32).collect();
@@ -1111,6 +1149,7 @@ impl BlockDrafter {
             sin,
             window,
             rule,
+            reads,
             selector,
             device,
             bytes,
@@ -1157,6 +1196,7 @@ impl BlockDrafter {
             sin: empty,
             window: None,
             rule: AttentionRule::BothWays,
+            reads: ReadsItsTarget::default(),
             selector: None,
             device: Device::Cpu,
             bytes: 0,
@@ -1616,6 +1656,9 @@ impl BlockDrafter {
         };
         match (&target.output, &target.drafter_head) {
             (None, Some(head)) => head.forward(&out).map_err(err("output head")),
+            (Some(head), _) if self.reads.bare_scores => {
+                head.forward(&out).map_err(err("output head"))
+            }
             _ => target.logits_from(&out),
         }
     }
@@ -1656,7 +1699,7 @@ impl BlockDrafter {
             .chain(std::iter::repeat_n(i64::from(self.mask_token), guesses))
             .collect();
         let embedded = target
-            .embedded_for_a_drafter(&ids)?
+            .embedded_for_a_drafter(&ids, self.reads.bare_rows)?
             .to_device(&self.device)
             .and_then(|t| t.to_dtype(DType::F32))
             .map_err(err("block embedding"))?;
@@ -2257,6 +2300,24 @@ mod tests {
             ..DrafterFigures::default()
         };
         refused(scaled_logits.refusal_beside(1.0, None), "logit_scale");
+    }
+
+    /// Muse Glimmer norms its embeddings and scales its logits; its drafter was
+    /// trained on neither. Every other model's reads them as the model does.
+    #[test]
+    fn a_drafter_reads_the_bare_table_and_head_of_a_model_that_norms_them() {
+        use crate::inference::split::model::FamilyFigures;
+        let ones = Tensor::ones(4, DType::F32, &Device::Cpu).unwrap();
+        let muse = FamilyFigures {
+            embedding_norm: Some(RmsNorm::new(ones, 1e-5)),
+            logit_scale: Some(0.196),
+        };
+        let bare = ReadsItsTarget::beside(&muse);
+        assert!(bare.bare_rows && bare.bare_scores, "{bare:?}");
+        assert_eq!(
+            ReadsItsTarget::beside(&FamilyFigures::default()),
+            ReadsItsTarget::default()
+        );
     }
 
     /// A drafter its card has no room for goes to system memory only where

@@ -29,6 +29,18 @@ impl PlainSteps {
     pub(crate) const RETIME_AFTER: u32 = crate::inference::dsd_controller::MOST_PROBE_AFTER;
 }
 
+/// What a family does to every row of its embeddings and logits besides
+/// Gemma's scale and soft cap; nothing for most. Applied where those are:
+/// [`SplitModel::as_the_first_layer_reads`] and [`SplitModel::logits_from`].
+#[derive(Clone, Default)]
+pub(super) struct FamilyFigures {
+    /// An RMS norm with a weight of ones, which Muse Glimmer's embeddings pass
+    /// (`ModelArch::norms_its_embeddings`).
+    pub(super) embedding_norm: Option<crate::inference::residual_norm::RmsNorm>,
+    /// `{arch}.logit_scale`: the logits times this, before the soft cap.
+    pub(super) logit_scale: Option<f64>,
+}
+
 pub struct SplitModel {
     /// Token embedding table (only loaded by the first segment).
     ///
@@ -219,6 +231,8 @@ pub struct SplitModel {
     pub(super) guess_copy: super::mtp::CardCopyCell,
     /// Gemma 2 final logit soft-capping value (e.g. 30.0).
     pub(super) final_logit_softcap: Option<f32>,
+    /// What the family does to its embeddings and logits besides.
+    pub(super) figures: FamilyFigures,
     /// What the head adds to every row of logits so the tokens the model file
     /// lists in `tokenizer.ggml.suppress_tokens` are never chosen (#282) — a
     /// vocabulary-wide row on the head's device, [`SUPPRESSED_LOGIT`] at each

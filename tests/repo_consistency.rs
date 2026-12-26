@@ -17113,7 +17113,7 @@ fn the_capacity_snapshot_built_on_the_network_loop_reads_nothing_from_the_card()
 /// through ITS `embed_tokens` — or to a reply's guesser, `SplitModel::word_rows`,
 /// whose one reader widens too, #751). Anything else reads it.
 fn token_table_reads_outside_embed_tokens(text: &str) -> Vec<(usize, String)> {
-    let body = method_body(text, "fn embed_tokens(").unwrap_or("");
+    let body = method_body(text, "fn table_rows(").unwrap_or("");
     // Blank the one method out, keeping its line breaks so a reported line
     // is the file's own.
     let blank = "\n".repeat(body.matches('\n').count());
@@ -17182,6 +17182,16 @@ fn every_token_lookup_goes_through_embed_tokens() {
         for (line_no, st) in token_table_reads_outside_embed_tokens(&text) {
             offenders.push(format!("{rel}:{line_no}: {st}"));
         }
+        // The rows before the model's scale or norm: a drafter trained on them
+        // reads them, a forward never does.
+        let bare = ["fn embed_tokens(", "fn rows_for_a_drafter("]
+            .iter()
+            .filter_map(|name| method_body(&text, name))
+            .map(|body| body.matches("self.table_rows(").count())
+            .sum::<usize>();
+        if text.matches("self.table_rows(").count() != bare {
+            offenders.push(format!("{rel}: `self.table_rows(` in a forward"));
+        }
     }
     assert!(
         offenders.is_empty(),
@@ -17199,7 +17209,7 @@ fn every_token_lookup_goes_through_embed_tokens() {
 /// clone, or a clone kept in a variable, is.
 #[test]
 fn the_token_lookup_guard_catches_both_shapes_that_shipped() {
-    let planted = "impl SplitModel {\n    fn embed_tokens(&self, input: &Tensor) -> Result<Tensor, SwarmError> {\n        let emb = self\n            .tok_embeddings\n            .as_ref()\n            .unwrap()\n            .forward(input)?;\n        Ok(emb)\n    }\n    fn splice(&self) {\n        let is_first = self.tok_embeddings.is_some();\n        let tok_emb_layer = self\n            .tok_embeddings\n            .as_ref()\n            .unwrap();\n    }\n    fn tp(&mut self) {\n        if let Some(ref emb) = self.tok_embeddings {\n            emb.forward(&input);\n        }\n        let t = self.tok_embeddings.take();\n        self.tok_embeddings = t;\n    }\n    fn rows(&self) -> Option<usize> {\n        self.tok_embeddings\n            .as_ref()\n            .map(TokenEmbedding::rows)\n    }\n    fn mapped(&self) {\n        let e = self.tok_embeddings.as_ref().map(|t| t.forward(&input));\n    }\n    fn view(&self) -> Self {\n        Self {\n            tok_embeddings: if first {\n                self.tok_embeddings.clone()\n            } else {\n                None\n            },\n        }\n    }\n    fn cloned_lookup(&self) {\n        let e = self.tok_embeddings.clone().unwrap().forward(&input);\n    }\n    fn handed_on(&self) {\n        if self.tok_embeddings.is_some() {\n            return self.tok_embeddings.clone();\n        }\n    }\n    fn kept_for_a_lookup(&self) {\n        let t = self.tok_embeddings.clone();\n    }\n}\n";
+    let planted = "impl SplitModel {\n    fn table_rows(&self, input: &Tensor) -> Result<Tensor, SwarmError> {\n        let emb = self\n            .tok_embeddings\n            .as_ref()\n            .unwrap()\n            .forward(input)?;\n        Ok(emb)\n    }\n    fn splice(&self) {\n        let is_first = self.tok_embeddings.is_some();\n        let tok_emb_layer = self\n            .tok_embeddings\n            .as_ref()\n            .unwrap();\n    }\n    fn tp(&mut self) {\n        if let Some(ref emb) = self.tok_embeddings {\n            emb.forward(&input);\n        }\n        let t = self.tok_embeddings.take();\n        self.tok_embeddings = t;\n    }\n    fn rows(&self) -> Option<usize> {\n        self.tok_embeddings\n            .as_ref()\n            .map(TokenEmbedding::rows)\n    }\n    fn mapped(&self) {\n        let e = self.tok_embeddings.as_ref().map(|t| t.forward(&input));\n    }\n    fn view(&self) -> Self {\n        Self {\n            tok_embeddings: if first {\n                self.tok_embeddings.clone()\n            } else {\n                None\n            },\n        }\n    }\n    fn cloned_lookup(&self) {\n        let e = self.tok_embeddings.clone().unwrap().forward(&input);\n    }\n    fn handed_on(&self) {\n        if self.tok_embeddings.is_some() {\n            return self.tok_embeddings.clone();\n        }\n    }\n    fn kept_for_a_lookup(&self) {\n        let t = self.tok_embeddings.clone();\n    }\n}\n";
     let hits = token_table_reads_outside_embed_tokens(planted);
     let lines: Vec<usize> = hits.iter().map(|(l, _)| *l).collect();
     assert_eq!(lines, vec![12, 18, 30, 42, 50], "found {hits:?}");

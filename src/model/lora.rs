@@ -136,6 +136,7 @@ pub fn check_fits(meta: &AdapterMetadata, model: &AdapterTarget<'_>) -> Result<(
             | ModelArch::Qwen35Moe
             | ModelArch::Qwen3Next
             | ModelArch::GptOss
+            | ModelArch::MuseGlimmer
             | ModelArch::Unknown(_)
     ) {
         return Err(format!(

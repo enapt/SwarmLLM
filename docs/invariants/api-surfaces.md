@@ -929,6 +929,30 @@ requests, returned "Thinking Process: …" as the content of all six — the
 null control. Its raw reply (`…51.cw\n</think>\n\n51`, 258 tokens) is the same text
 the fixed build split: the `cw` before the closer is the model's own.
 
+### Muse Glimmer's reply: harmony's turns with a recipient in place of a channel (2026-12-27, #390)
+
+Its template also ends the prompt `<|start|>assistant`, so the same reader takes it. Each message names whom it is
+for: ` to=self<|message|>` its thinking, ` to=commentary` a remark before a call, ` to=user` the answer, ` to=NAME` a
+call, whose body is `<atem:function_calls><atem:invoke name="NAME"><atem:parameter name="P">value</atem:parameter>…`.
+A message inside a turn ends in `<|eom|>`, the turn in `<|eot|>`, so `<|eom|>` is no end of generation and `<|eot|>` is
+(`gguf_meta::END_OF_GENERATION_TOKENS`). Read as llama.cpp reads it (`common/parsers/muse-glimmer.cpp`, 2026-12-27):
+
+- **A header with a channel is gpt-oss's, one with only a recipient is Muse's** — told by the header, not by the model.
+- **A call becomes the Hermes call** every reader takes; parameter values are strings there and `tool_parse::typed_by`
+  gives them their types from the tool's schema, as for Qwen's XML. The body is not XML: values are taken as written,
+  only the five entities undone. A call cut short stays open, so it is never run.
+- **The scratchpad budget** (`scratchpad_budget::SCRATCHPADS`) knows both families' markers.
+
+**Its template** carries HuggingFace's `{% generation %}` … `{% endgeneration %}`, which marks what the assistant wrote and
+renders its body unchanged; no Jinja but `transformers`' parses it, and an unparsed template meant the fallback chain:
+a prompt in a shape the model never saw. `chat_template::without_generation_tags` turns each into an `if true` with the
+same whitespace marks. Checked byte for byte against jinja2 with that tag added
+(`muse_glimmer_renders_as_jinja2_renders_it`: bare, a system turn, a low effort, tools with a call and its answer).
+
+**Effort**: the template raises on a word but `low`, `medium`, `high`, `xhigh`, and unset means its MOST (512). A template
+that reads `reasoning_effort` and has no `enable_thinking` is therefore told `low` where the caller asked for none or
+`minimal` (`vars::for_render`) — gpt-oss too, which was left at its own default there.
+
 ### A harmony turn: gpt-oss's reply is channels (2026-11-02, #390 item 2 step 6)
 
 **gpt-oss writes no `<think>` block.** Its template (the real file's, fixture

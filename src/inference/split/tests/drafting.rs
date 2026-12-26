@@ -2045,3 +2045,31 @@ fn a_word_the_other_model_writes_in_two_goes_on_wherever_it_is_guessed() {
         assert_eq!(proposed, [(0, end)]);
     });
 }
+
+/// The rows a drafter is handed beside a model that norms its embeddings
+/// (Muse Glimmer): the table's own, or — every other drafter — what the first
+/// layer reads, normed to a mean square of 1.
+#[test]
+fn a_drafter_can_be_handed_the_tables_own_rows() {
+    let (mut model, hidden) = (whole_model(), 128);
+    let table = Tensor::randn(0f32, 3.0, (VOCAB, hidden), &Device::Cpu).unwrap();
+    model.tok_embeddings = Some(TokenEmbedding::Dense(candle_nn::Embedding::new(
+        table, hidden,
+    )));
+    let ones = Tensor::ones(hidden, candle_core::DType::F32, &Device::Cpu).unwrap();
+    model.figures.embedding_norm = Some(crate::inference::residual_norm::RmsNorm::new(ones, 1e-5));
+    let rows = |bare| {
+        let t = model.embedded_for_a_drafter(&[1, 3], bare).unwrap();
+        t.squeeze(0).unwrap().to_vec2::<f32>().unwrap()
+    };
+    let power = |row: &[f32]| row.iter().map(|v| v * v).sum::<f32>() / row.len() as f32;
+    for (own, normed) in rows(true).iter().zip(&rows(false)) {
+        assert!((power(normed) - 1.0).abs() < 1e-3, "{}", power(normed));
+        let by = power(own).sqrt();
+        assert!(by > 2.0, "already normed: {by}");
+        assert!(own
+            .iter()
+            .zip(normed)
+            .all(|(o, n)| (o / by - n).abs() < 1e-3));
+    }
+}

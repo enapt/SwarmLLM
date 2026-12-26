@@ -1097,6 +1097,11 @@ impl SplitModel {
         let mut logits = output
             .forward(x)
             .map_err(|e| SwarmError::Internal(format!("output_proj: {e}")))?;
+        // Muse Glimmer's, before its soft cap (llama.cpp `f_logit_scale`).
+        if let Some(scale) = self.figures.logit_scale {
+            logits =
+                (logits * scale).map_err(|e| SwarmError::Internal(format!("logit_scale: {e}")))?;
+        }
         // Gemma's final logit soft cap: tanh(logits / cap) * cap.
         if let Some(cap) = self.final_logit_softcap {
             logits = crate::inference::fast_math::softcap(&logits, cap)
@@ -3204,6 +3209,13 @@ impl SplitModel {
     /// Widening the result rather than the table costs a few KB per step
     /// instead of gigabytes of residency.
     fn embed_tokens(&self, input: &Tensor) -> Result<Tensor, SwarmError> {
+        self.as_the_first_layer_reads(self.table_rows(input)?)
+    }
+
+    /// The token table's own rows for `input`, widened to f32: what
+    /// [`Self::embed_tokens`] scales or norms, and what a drafter trained on
+    /// the bare table reads ([`Self::rows_for_a_drafter`]). Nothing else.
+    fn table_rows(&self, input: &Tensor) -> Result<Tensor, SwarmError> {
         let table = self
             .tok_embeddings
             .as_ref()
@@ -3233,13 +3245,25 @@ impl SplitModel {
                 .to_dtype(candle_core::DType::F32)
                 .map_err(|e| SwarmError::Internal(format!("Embedding cast failed: {e}")))?;
         }
-        let scale = self.embedding_scale();
-        if scale != 1.0 {
-            emb = emb
-                .affine(scale, 0.0)
-                .map_err(|e| SwarmError::Internal(format!("Embedding scale failed: {e}")))?;
-        }
         Ok(emb)
+    }
+
+    /// Rows of the token table, f32, as the first layer reads them: scaled
+    /// ([`Self::embedding_scale`]) or normed ([`super::model::FamilyFigures`]).
+    pub(super) fn as_the_first_layer_reads(&self, rows: Tensor) -> Result<Tensor, SwarmError> {
+        let scale = self.embedding_scale();
+        let rows = if scale == 1.0 {
+            rows
+        } else {
+            rows.affine(scale, 0.0)
+                .map_err(|e| SwarmError::Internal(format!("Embedding scale failed: {e}")))?
+        };
+        match &self.figures.embedding_norm {
+            Some(norm) => norm
+                .forward(&rows)
+                .map_err(|e| SwarmError::Internal(format!("Embedding norm failed: {e}"))),
+            None => Ok(rows),
+        }
     }
 
     /// Is the token table kept in the machine's memory while the segment
@@ -3271,15 +3295,29 @@ impl SplitModel {
     /// computer reads as if it had looked them up itself, so they must be
     /// this lookup's, bit for bit (FUTURE_WORK #316).
     pub(crate) fn embed_ids(&self, ids: &[i64]) -> Result<Tensor, SwarmError> {
+        self.embed_tokens(&self.ids_beside_the_table(ids)?)
+    }
+
+    /// [`Self::embed_ids`] as a drafter beside this model reads them: the
+    /// first layer's input, or the bare table's rows (`bare`).
+    pub(super) fn rows_for_a_drafter(&self, ids: &[i64], bare: bool) -> Result<Tensor, SwarmError> {
+        let ids = self.ids_beside_the_table(ids)?;
+        if bare {
+            self.table_rows(&ids)
+        } else {
+            self.embed_tokens(&ids)
+        }
+    }
+
+    fn ids_beside_the_table(&self, ids: &[i64]) -> Result<Tensor, SwarmError> {
         let at = if self.token_table_at_home() {
             candle_core::Device::Cpu
         } else {
             self.device.clone()
         };
-        let input = Tensor::new(ids, &at)
+        Tensor::new(ids, &at)
             .and_then(|t| t.unsqueeze(0))
-            .map_err(|e| SwarmError::Internal(format!("Token tensor: {e}")))?;
-        self.embed_tokens(&input)
+            .map_err(|e| SwarmError::Internal(format!("Token tensor: {e}")))
     }
 
     /// Every layer's per-layer input for this forward (`[b, seq, layers,

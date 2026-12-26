@@ -130,7 +130,8 @@ pub fn apply_chat_template(
     // — and says why, at the same level: a missing engine feature (`macros`,
     // gotcha #798) failed here in silence while the caller's "chat template
     // failed" warning named no cause.
-    if let Err(e) = env.add_template("chat", template) {
+    let source = without_generation_tags(template);
+    if let Err(e) = env.add_template("chat", &source) {
         tracing::debug!(error = %e, "chat template did not parse");
         return None;
     }
@@ -150,7 +151,7 @@ pub fn apply_chat_template(
     // The caller's variables (#391) go UNDER ours: `context!` keeps the first
     // value a key has, and `vars::for_render` leaves the renderer's own names
     // out besides.
-    let context = match vars.and_then(|vars| vars::for_render(vars, &env)) {
+    let context = match vars.and_then(|vars| vars::for_render(vars, template, &env)) {
         Some(theirs) => minijinja::context! { ..ours, ..theirs },
         None => ours,
     };
@@ -180,6 +181,43 @@ pub fn apply_chat_template(
         return None;
     }
     Some(rendered)
+}
+
+/// `{% generation %}…{% endgeneration %}` as the block it renders as.
+///
+/// `transformers`' own tag (`AssistantTracker`): it marks which part of a
+/// training text the assistant wrote and renders its body unchanged. Neither
+/// jinja2 nor minijinja knows it, so a template carrying one (Muse Glimmer's)
+/// did not parse and its model was asked in a shape it was never trained on.
+/// Each tag becomes an `if true` with the same whitespace marks.
+fn without_generation_tags(template: &str) -> std::borrow::Cow<'_, str> {
+    if !template.contains("endgeneration") {
+        return template.into();
+    }
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(at) = rest.find("{%") {
+        let Some(len) = rest[at..].find("%}") else {
+            break;
+        };
+        let inside = &rest[at + 2..at + len];
+        let word = inside.trim_matches(['-', '+']).trim();
+        let block = match word {
+            "generation" => "if true",
+            "endgeneration" => "endif",
+            _ => "",
+        };
+        out.push_str(&rest[..at + 2]);
+        if block.is_empty() {
+            out.push_str(inside);
+        } else {
+            out.push_str(&inside.replacen(word, &format!(" {block} "), 1));
+        }
+        out.push_str("%}");
+        rest = &rest[at + len + 2..];
+    }
+    out.push_str(rest);
+    out.into()
 }
 
 /// `strftime_now("%d %b %Y")` — the current date, as Llama-3.x templates ask

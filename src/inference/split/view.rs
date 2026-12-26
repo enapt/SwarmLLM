@@ -322,6 +322,7 @@ impl SplitModel {
             kv_layout: self.kv_layout.clone(),
             kv_model_key: format!("{start}-{end}-{}", self.total_layers),
             final_logit_softcap: self.final_logit_softcap,
+            figures: self.figures.clone(),
             // Read by the head, and by the guessers scoring through it.
             suppressed_logits: if ends_model || guesses {
                 self.suppressed_logits.clone()

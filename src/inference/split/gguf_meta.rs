@@ -562,6 +562,9 @@ impl SlidingWindow {
             // (`openai-moe.cpp`). llama.cpp requires the window's key; 128 is
             // the only figure gpt-oss ships with.
             "gpt-oss" => (128, 2),
+            // Muse Glimmer: `load_swa_pattern(ml, 4)`, every fourth layer
+            // attends everything; the file must name the window.
+            "muse-glimmer" => (0, 4),
             _ => return None,
         };
         let size = ct
@@ -1708,10 +1711,10 @@ const BPE_PRE_TOKENIZERS_THAT_ADD_BOS: &[&str] = &[
     "lfm2",
     "jina-v5-nano",
     "tekken",
+    "tekken-num3",
     "chameleon",
 ];
 
-    "tekken-num3",
 /// Pre-tokenizers whose models take NO BOS whatever the file declares:
 /// llama.cpp sets `special_bos_id = LLAMA_TOKEN_NULL` for them. GLM-4's GGUF
 /// declares `bos_token_id = <|endoftext|>` — which is also one of its EOS
@@ -1812,6 +1815,9 @@ pub(crate) fn special_token_spacing_for(architecture: &str) -> SpecialTokenSpaci
 const END_OF_GENERATION_TOKENS: &[&str] = &[
     "<|end|>",
     "<|eot_id|>",
+    // Muse closes its turn with `<|eot|>`; its `<|eom|>` ends a message INSIDE
+    // a reply (`inference::harmony`) and is not on this list or llama.cpp's.
+    "<|eot|>",
     "<|eom_id|>",
     "<|im_end|>",
     "<|endoftext|>",
@@ -2477,6 +2483,20 @@ mod eos_fallback_tests {
         );
     }
 
+    /// Muse Glimmer closes each message of a reply with `<|eom|>` (its thinking,
+    /// a remark before a call) and the reply itself with `<|eot|>`.
+    #[test]
+    fn a_message_that_ends_does_not_end_muse_glimmers_reply() {
+        let mut v = vec!["!", "\"", "#"];
+        v.resize(201_000, "tok");
+        v[200_001] = "<|end_of_text|>";
+        v[200_007] = "<|eom|>";
+        v[200_008] = "<|eot|>";
+        let ids = meta(v, vec![200_001]).eos_tokens_with_arch_fallback("muse-glimmer");
+        assert!(!ids.contains(&200_007), "{ids:?}");
+        assert!(ids.contains(&200_001) && ids.contains(&200_008), "{ids:?}");
+    }
+
     /// An empty vocabulary yields no name matches, and must not change what the
     /// architecture fallbacks already did.
     #[test]
@@ -2759,27 +2779,6 @@ mod refusal_tests {
         GgufTensorMeta::from_content(&gguf_file::Content::read(&mut buf).unwrap()).unwrap()
     }
 
-    /// Field report 2026-10-15: Qwen3-Embedding-0.6B's header is a `qwen3`
-    /// with `qwen3.pooling_type = 3` (LAST) — read off the real file. Ollama
-    /// classes any GGUF naming a pooling type as an embedding model; NONE (0)
-    /// or no key is a model that writes replies.
-    #[test]
-    fn a_header_that_names_a_pooling_type_is_an_embedding_model() {
-        let embedding = header("qwen3", Some(3));
-        assert_eq!(embedding.pooling_type, 3);
-        assert_eq!(embedding.refusal(), Some(ModelRefusal::EmbeddingModel));
-        assert!(matches!(
-            ModelRefusal::EmbeddingModel.into_error(),
-            SwarmError::Validation(m) if m.contains("embedding model")
-        ));
-
-        assert_eq!(header("qwen3", None).refusal(), None, "a chat model");
-        assert_eq!(header("qwen3", Some(0)).refusal(), None, "NONE is not said");
-        assert_eq!(
-            header("starcoder2", None).refusal(),
-            Some(ModelRefusal::Architecture("starcoder2".into())),
-            "a family this build has no loader for is still refused for that"
-        );
     /// A file whose converter wrote four dimensions of every tensor is read
     /// like one that wrote only those it has (`Content::read`, patched): its
     /// token table is a matrix whose rows are read on demand. Muse Glimmer's
@@ -2881,6 +2880,27 @@ mod refusal_tests {
         assert!(header(0, 0, &[]).is_ok());
     }
 
+    /// Field report 2026-10-15: Qwen3-Embedding-0.6B's header is a `qwen3`
+    /// with `qwen3.pooling_type = 3` (LAST) — read off the real file. Ollama
+    /// classes any GGUF naming a pooling type as an embedding model; NONE (0)
+    /// or no key is a model that writes replies.
+    #[test]
+    fn a_header_that_names_a_pooling_type_is_an_embedding_model() {
+        let embedding = header("qwen3", Some(3));
+        assert_eq!(embedding.pooling_type, 3);
+        assert_eq!(embedding.refusal(), Some(ModelRefusal::EmbeddingModel));
+        assert!(matches!(
+            ModelRefusal::EmbeddingModel.into_error(),
+            SwarmError::Validation(m) if m.contains("embedding model")
+        ));
+
+        assert_eq!(header("qwen3", None).refusal(), None, "a chat model");
+        assert_eq!(header("qwen3", Some(0)).refusal(), None, "NONE is not said");
+        assert_eq!(
+            header("starcoder2", None).refusal(),
+            Some(ModelRefusal::Architecture("starcoder2".into())),
+            "a family this build has no loader for is still refused for that"
+        );
     }
 
     /// A Gemma 4 size whose layers this build does not run yet is refused by
@@ -2984,6 +3004,21 @@ pub(super) mod sliding_window_tests {
             )],
         ))
         .expect("gpt-oss has a window");
+        // Muse Glimmer names its window: three layers in four attend it.
+        assert_eq!(SlidingWindow::read(&header("muse-glimmer", vec![])), None);
+        let muse = SlidingWindow::read(&header(
+            "muse-glimmer",
+            vec![(
+                "muse-glimmer.attention.sliding_window",
+                gguf_file::Value::U32(2048),
+            )],
+        ))
+        .expect("Muse Glimmer has a window");
+        let windows: Vec<_> = (0..5).map(|il| muse.for_layer(il)).collect();
+        assert_eq!(
+            windows,
+            [Some(2048), Some(2048), Some(2048), None, Some(2048)]
+        );
         assert_eq!(w.size, 128);
         assert_eq!(windowed_layers(&w, 24).len(), 12);
         assert_eq!(windowed_layers(&w, 5), vec![0, 2, 4]);

@@ -134,17 +134,33 @@ pub fn from_anthropic(thinking: Option<&Value>) -> Option<TemplateVars> {
 /// `range`, `dict` and `namespace` among them: a context value is looked up
 /// before a global, so `{"namespace": 1}` would fail every template that
 /// calls `namespace()` (security review of #391).
+///
+/// A template that takes an effort and has no switch (gpt-oss, Muse Glimmer)
+/// is asked for its least where the caller asked for none or `"minimal"`: left
+/// out, `"none"` was read as the template's own default — Muse's is its MOST —
+/// and `"minimal"`, a word Muse does not know, fails its whole render.
 pub(super) fn for_render(
     vars: &TemplateVars,
+    template: &str,
     env: &minijinja::Environment<'_>,
 ) -> Option<minijinja::Value> {
-    let theirs: serde_json::Map<String, Value> = vars
+    let mut theirs: serde_json::Map<String, Value> = vars
         .0
         .iter()
         .filter(|(name, _)| !RESERVED.contains(&name.as_str()))
         .filter(|(name, _)| !env.globals().any(|(global, _)| global == name.as_str()))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
+    let takes = ThinkingControl::of(template);
+    if takes.effort && !takes.switch {
+        let least = match theirs.get(REASONING_EFFORT) {
+            Some(effort) => effort == "minimal",
+            None => theirs.get(ENABLE_THINKING) == Some(&Value::Bool(false)),
+        };
+        if least {
+            theirs.insert(REASONING_EFFORT.into(), "low".into());
+        }
+    }
     (!theirs.is_empty()).then(|| minijinja::Value::from_serialize(&theirs))
 }
 
@@ -159,7 +175,8 @@ pub struct ThinkingControl {
     /// The template reads `enable_thinking`: thinking can be turned off
     /// (`reasoning_effort: "none"`, [`from_openai`]).
     pub switch: bool,
-    /// The template reads `reasoning_effort`: low / medium / high (gpt-oss).
+    /// The template reads `reasoning_effort`: low / medium / high (gpt-oss,
+    /// Muse Glimmer).
     pub effort: bool,
 }
 
@@ -272,9 +289,9 @@ mod tests {
             map.insert(name.into(), json!("from the caller"));
         }
         let env = minijinja::Environment::new();
-        assert!(for_render(&TemplateVars(map.clone()), &env).is_none());
+        assert!(for_render(&TemplateVars(map.clone()), "", &env).is_none());
         map.insert(ENABLE_THINKING.into(), json!(false));
-        let value = for_render(&TemplateVars(map), &env).unwrap();
+        let value = for_render(&TemplateVars(map), "", &env).unwrap();
         assert_eq!(value.len(), Some(1));
     }
 
@@ -287,8 +304,11 @@ mod tests {
         for name in ["namespace", "range", "dict"] {
             map.insert(name.into(), json!(1));
         }
-        assert!(for_render(&TemplateVars(map.clone()), &env).is_none());
+        assert!(for_render(&TemplateVars(map.clone()), "", &env).is_none());
         map.insert(ENABLE_THINKING.into(), json!(false));
-        assert_eq!(for_render(&TemplateVars(map), &env).unwrap().len(), Some(1));
+        assert_eq!(
+            for_render(&TemplateVars(map), "", &env).unwrap().len(),
+            Some(1)
+        );
     }
 }

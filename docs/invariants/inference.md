@@ -11406,6 +11406,57 @@ reading our prompt in one pass instead of 512-token chunks changes nothing. Test
 `linear_and_yarn_scaling_are_read_and_nothing_else`, `yarn_ramps_the_slow_pairs_to_the_factor`
 (Qwen3's 128K setting worked by hand: ramp from pair 23 to 40, lift 1 + 0.1 ln 4).
 
+## Muse Glimmer: a gate on attention's output, three windowed layers in four, global layers that turn nothing (2026-12-27, FUTURE_WORK #390)
+
+**What it is.** `muse-glimmer`, a dense 30B (52 layers, 6,656 wide, 32 heads of 128 over TWO key/value heads), 16.9 GB at
+Q4_K_M: more than most home cards hold, so a model a split is for. Ported from llama.cpp master
+(`src/models/muse-glimmer.cpp`, read 2026-12-27) and the real file's header.
+
+What differs from Llama, and where it lives:
+
+- **The gate**: `blk.N.attn_gate` reads the layer's normed INPUT; its sigmoid multiplies the attention's output before
+  `attn_output`. In `LayerWeights::output_projection`, the one place both attention paths project
+  (`a_gate_opens_the_attentions_output_before_its_projection`).
+- **A window of 2,048 on three layers in four; the fourth attends everything and is NOT turned by RoPE** — llama.cpp sets
+  `rope_pattern = is_swa_impl`, one line that is easy to miss (`ModelArch::turns_windowed_layers_only`). The file's own
+  pattern array is read, period 4 where it has none.
+- **Norms**: a weightless RMS norm on the embeddings (`FamilyFigures::embedding_norm`, applied by
+  `as_the_first_layer_reads`), sandwich norms on both branches read at 1e-8 where every other norm has the file's 1e-5
+  (`output_norm_eps`), Q and K normed per head (Q's weight carries the family's `qk_scale_factor`).
+- **Logits** × `logit_scale` (0.196), then the soft cap at 20.
+
+**Checked.** A tiny random-weight file (`examples/make_tiny_muse_glimmer_gguf.py`: 8 layers, a window of 6) against llama.cpp
+master, whole and as two segments: worst cosine 0.99960, median 0.99987 over 24 positions, as GLM-4.5's tiny file reads
+with the same tools (0.9998). That the comparison sees the rules: with every layer windowed and turned in the file, both
+engines move together (0.73 from the first file, 0.99964 from each other); without the gate, 0.34.
+
+**The real 30B** (Q2_K, 10.7 GB, 2026-12-27). Along llama.cpp master's own greedy replies our first choice is its next word 62 of
+62 and 60 of 60 times with 22 layers on the card, 61 of 62 on the processor alone (the miss 0.07 logits behind). Over every position
+card, processor and llama.cpp stand equally far apart: median cosine 0.9976 for each of the three pairs, the worst 0.982-0.983 at the
+same prompt position. What separates them is rounding at 2 bits, no rule. Through a node: fetched in 19 parts, 27 of 52 layers on an
+8 GB card, 6.3 tokens a second alone, the thinking apart from the reply. The first run did not fit the card at all: the file writes
+every shape with four numbers and its token table was unpacked (`docs/ARCHITECTURE.md` § "A weight's outer dimensions of 1 are not
+counted").
+
+**Its drafter reads the BARE model** (`block_drafter::ReadsItsTarget`): a DFlash 2 (5 layers, block 16, reading layers 1, 13, 25,
+37 and 49 of 52) whose file names neither the norm on the embeddings nor the 0.196 on the logits nor the cap, so it is handed the
+token table's own rows and the head's own scores. Prior art, read 2026-12-27: transformers' `candidate_generator.py` ("bypassing its
+optional embedding normalization, which should not be used for DFlash"), z-lab's `dflash/model.py` (a multiplier and a cap only where
+the DRAFTER's config names them), exllamav3 PR 803 (going raw gave 28-63%). A/B `SWARMLLM_DRAFTER_READS_MODELS=norm,scale`. z-lab's
+drafter of the FIRST Muse 30B does name them, and is not pinned. One lookup makes both kinds of row (`executor::table_rows`; guard in
+`tests/repo_consistency.rs`).
+
+Measured (2026-12-27, Q2_K, two nodes on one computer 140 ms apart, first 80 words of a reply, seconds after the first word, code / prose):
+
+| where the helper sits | with it | the same split without it |
+|---|---|---|
+| at the end, on the card, layers 35-51 there (2 of the 5 it reads) | 7.8 / 11.4 | 18.5 / 19.7 |
+| beside the first layers, on the card, all 5 | 14.7 / 17.3 | 17.0 / 25.5 |
+
+At the end 61 of 81 and 50 of 96 guesses kept, 18 ms a draft, 1,808 MB; beside the first layers 2,860 MB, the head it borrows
+included. The other half ran on a processor, 280 ms a round, which bounds both. One part more on that card (32-51) left it 29 MB short
+of room, and the split wrote as before.
+
 ## Gemma 4: each layer's attention has a shape of its own (2026-10-16, FUTURE_WORK #115 (3))
 
 **What llama.cpp master does** (`src/models/gemma4.cpp`, `llama_model_gemma4::load_arch_hparams`,
