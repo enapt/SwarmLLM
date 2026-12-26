@@ -3025,6 +3025,19 @@ at 45.1 / 51.1 while Australia held it whole; Australia gave its parts, and gpt-
 cancelled part ending its computer's other part (fixed on main before this read), a trial that waived every load (#767), a refusal that said what fits and was
 not planned with (#768).
 
+**Read on v0.3.361, 2026-12-26 01:45-02:10Z, every peer on it, one ask at a time** (warm / code / prose tok/s; first word on code;
+`~/swarmllm-gate/n1226/field361/`): whole on Australia's card **Gemma 4 26B 14.9 / 50.3 / 54.2** (0.87 s), **Qwen3-30B-A3B 14.5 / 44.5 / 69.9**
+(0.84 s), **Qwen2.5-14B 32.6 / 68.9 / 49.8** (0.28 s); split, gpt-oss-20b 7.6 / 6.0 / 5.6 (4.1 s), Gemma 4 12B 1.1 / 2.7 / 2.3 (9.9 s), Qwen3.6 35B
+1.2 / 1.7 / failed (18 s; the failure is #769). So what one card holds is far past the bar and no split is near it.
+- **The 12B is placement, not computing**: this computer's card has room for 35-38 of its 48 layers, and its disk was over its limit after a
+  release check (#666 then plans nothing new here for a day); Australia, at its disk limit, holds the last 4. Four computers, two on processors.
+- **gpt-oss went by a detour**: here `[0,16)`, a processor `[16,18)`, here `[18,19)`, Australia `[19,24)`. Straight over the two cards (`[0,14)` here,
+  `[14,24)` there, `n1226day/ossdraft/`) a round took 222 ms against 226, with twice the guesses in each check. Two causes, neither built:
+  (a) Australia was priced 19.8 ms a layer from steps of 8 layers that hold our 140 ms trip, so 3 layers fewer there looked 60 ms cheaper and
+  are not (it served 5 layers in 21 ms and 8 in 22); the trip belongs to the visit (`observed_fixed_ms_per_visit`), known only once two widths
+  were timed. (b) Its answer jumps from 29 ms for 8 rows to 80-90 for 9, 5 layers: the widest check an experts' layer reads by its one-row
+  kernel or in a captured graph (`MOE_CARD_ONE_ROW_MAX_TOKENS`); read from the code, not yet measured apart.
+
 **What holds the 26B down now:** Australia reads one row in ~40 ms and ~49 rows in ~254 (its experts run on the processor), so a word at a time costs 202 ms and a
 wide check 208 ms a word: no width wins, and a line fitted on wide checks alone calls the next row free. The lever is that card's room for experts (#461, #669).
 
@@ -3187,6 +3200,12 @@ on code, 3.21 on prose), drafting head-side beside a split's first segment with 
 13.8-16.2, prose 7.8-9.0 tok/s against ~5.5-6.2 plain (about 2.2x code, 1.3x prose), but the planner handed the whole
 model to AU (35-36 tok/s) when free to choose. gpt-oss-20b drafter loads but is not pinned: on an 8 GB card the check
 grows with positions (a decode step 43.9 ms, 8 positions 223 ms) and it was no faster.
+
+**gpt-oss over two cards, 2026-12-26 (v0.3.361, this 8 GB card `[0,14)` + Australia `[14,24)`, 140 ms; `~/swarmllm-gate/n1226day/ossdraft/`): the
+drafter was never attached** — beside the first segment it needs 1,401 MB (its weights 571, the rest its cache and the borrowed output head) and 408 were
+free, and Australia holds no layer before 14 that this card could give up. Its last segment has the head and several GB free. The four arms
+measured something else: the same two questions asked four times wrote 8.6 -> 11.2 -> 12.8 -> 14.5 tok/s on code and 8.0 -> 10.1 -> 13.4 -> 12.1 on prose,
+drafter file or not, as the learned guesses from Australia's end kept 71 -> 98 -> 106 -> 116 of ~240. **A repeated question measures the learner.**
 
 **Next:** Stage 2's all-card chain (this card, AU [8..20), US RTX 5080 [20..60)), once US is not held for heat;
 measure gpt-oss only on a card holding it whole (>= 16 GB) before any pin. Prose lever across a split is a tree of
@@ -6240,7 +6259,9 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-26** (#761, #763, #766, #767, #768)
+**Closed 2026-12-26** (#761, #763, #766, #767, #768, #769)
+- #769 — A computer sent more layers than it had room for was left out of the next plan altogether, and a 35B's reply was lost with room for ten layers unused — FIXED
+  2026-12-26: it is held to what its refusal says would fit. Evidence: `docs/invariants/scheduling.md` § "A re-plan is warranted by a changed fact, never…".
 - #768 — A request ended on "10 of the 11 layers fit" with four plans left, because the attempt around that answer had taken a minute (a 35B's reply lost) — FIXED
   2026-12-26: a new answer to how much fits earns the next plan. Evidence: `docs/invariants/scheduling.md` § "A re-plan is warranted by a changed fact, never…".
 - #767 — The third question to a model could go to computers with minutes of loading to do, past a chain already loaded (first word in 71.5 s for 2.4; a 35B's

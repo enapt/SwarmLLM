@@ -5079,11 +5079,34 @@ impl HeldRange {
 /// What a spawn refused system memory says when no itemised footprint can be
 /// given — the spawn's own words, and a peer's answer when it weighs the same
 /// spawn before the prompt pass (`ModelProcessPool::peer_load_refusal`).
-fn ram_refusal_words(model: &str, needed_mb: u64, budget_mb: u64, in_use_mb: u64) -> String {
+pub(crate) fn ram_refusal_words(
+    model: &str,
+    needed_mb: u64,
+    budget_mb: u64,
+    in_use_mb: u64,
+) -> String {
     format!(
         "{model} needs about {needed_mb} MB of memory but this node's budget allows \
          {budget_mb} MB and {in_use_mb} MB is already in use. Raise `resources.max_ram_mb`, \
          or free memory by unloading another model."
+    )
+}
+
+/// What a live worker's growth refused memory says ([`ModelProcessPool`]'s
+/// `grow_worker`). A coordinator reads it as "what this node has loaded still
+/// runs" (`router::a_worker_had_no_room_to_grow`), so the two change together.
+pub(crate) fn growth_refusal_words(
+    model: &str,
+    segment: (u32, u32),
+    needed_mb: u64,
+    held_mb: u64,
+) -> String {
+    let (start, end) = segment;
+    format!(
+        "{} layers {start}..{end} of {model} need about {needed_mb} MB more than this node has \
+         left (its worker is already holding {held_mb} MB) — another holder will have to take \
+         that part",
+        end.saturating_sub(start),
     )
 }
 
@@ -10734,7 +10757,6 @@ impl ModelProcessPool {
         // spawn, by `charges_ram`, and every later charge must reach the same
         // accountant — `WorkerHandle::holds_gpu_memory` is that answer.
         let on_gpu = handle.holds_gpu_memory();
-        let layers = u64::from(segment.1.saturating_sub(segment.0)).max(1);
         // Still "admission before release", which is the property that
         // matters: nothing is released here, so a refusal leaves every charge
         // standing for memory the worker still holds. The discount is read
@@ -10823,11 +10845,11 @@ impl ModelProcessPool {
                 needed_mb: net_mb,
                 on_gpu,
                 worker_charged_mb: handle.charged_mb.load(Ordering::Acquire),
-                error: SwarmError::LocalMemoryUnavailable(format!(
-                    "{} layers {}..{} of {} need about {} MB more than this node has left \
-                     (its worker is already holding {} MB) — another holder will have to \
-                     take that part",
-                    layers, segment.0, segment.1, model_id.0, net_mb, held_mb,
+                error: SwarmError::LocalMemoryUnavailable(growth_refusal_words(
+                    &model_id.0,
+                    segment,
+                    net_mb,
+                    held_mb,
                 )),
             });
         }

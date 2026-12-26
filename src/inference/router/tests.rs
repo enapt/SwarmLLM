@@ -2038,3 +2038,77 @@ fn a_re_plan_gives_back_what_the_refused_attempt_held_here_first() {
         "the re-plan starts its next attempt with the refused attempt still holding this node's worker"
     );
 }
+
+/// **What a refused load says would fit is read from the refusal's own words**,
+/// as their writers write them (2026-12-26). The live case: a Mac sent 12 of
+/// Qwen3.6 35B's layers needed 6,076 MB and allowed itself 5,460, so it has
+/// room for ten.
+#[test]
+fn a_refused_load_says_how_many_layers_have_room() {
+    use super::{a_worker_had_no_room_to_grow, layers_a_refused_load_has_room_for as room};
+    use crate::inference::process_pool::{growth_refusal_words, ram_refusal_words};
+    use crate::model::auto_manage::vram::{
+        describe_cpu_refusal, describe_experts_refusal, ContextSource, ResidentFootprint,
+    };
+    const MB: u64 = 1024 * 1024;
+    let itemised = |note: &str, budget_mb: u64, in_use_mb: u64| {
+        let f = ResidentFootprint {
+            weights_bytes: 5775 * MB,
+            embedding_bytes: 38 * MB,
+            kv_bytes: 12 * MB,
+            rope_bytes: 0,
+            kv_context: 4096,
+            weights_expanded: false,
+        };
+        let said = describe_cpu_refusal(
+            "m",
+            &f,
+            131_072,
+            ContextSource::Override,
+            budget_mb,
+            note,
+            in_use_mb,
+        );
+        format!("Worker: Service unavailable: {said}")
+    };
+    // The Mac's words, its budget's note naming other figures on the way.
+    let note = "auto-sized to 13107 MB from 16384 MB of RAM; right now 7853 MB of memory is free \
+                and SwarmLLM uses at most 70% of that (5460 MB) so loading a model cannot push \
+                the machine into swap";
+    assert_eq!(room(&itemised(note, 5460, 0), (4, 16)), Some(10));
+    // What other models hold there is not room.
+    assert_eq!(room(&itemised(note, 5460, 3000), (4, 16)), Some(4));
+    assert_eq!(
+        room(&itemised("", 5460, 5460), (4, 16)),
+        None,
+        "no room at all"
+    );
+    // The shorter words of a spawn with no itemised footprint.
+    let short = ram_refusal_words("m", 10_374, 8_890, 0);
+    assert_eq!(room(&short, (0, 48)), Some(41));
+    // Refused by a hair, or by a figure that rounds to it: fewer than asked.
+    assert_eq!(
+        room(&ram_refusal_words("m", 1000, 1000, 0), (0, 8)),
+        Some(7)
+    );
+    assert_eq!(room(&ram_refusal_words("m", 1000, 900, 0), (0, 1)), None);
+    // A count the peer gave itself is taken as given, for the run it is about.
+    let counted = format!("{short} Of layers 4..16 of the model, 9 would load here.");
+    assert_eq!(room(&counted, (4, 16)), Some(9));
+    assert_eq!(room(&counted, (0, 16)), None);
+
+    // No count to be had: another kind of memory, or no refusal of a load.
+    let experts = describe_experts_refusal("m", 9000, 30, 6000, "", 0);
+    assert_eq!(room(&experts, (0, 40)), None);
+    let grow = growth_refusal_words("m", (0, 16), 5263, 7078);
+    assert_eq!(room(&grow, (0, 16)), None);
+    assert!(a_worker_had_no_room_to_grow(&grow));
+    for other in [
+        "Worker: Service unavailable: CUDA_ERROR_OUT_OF_MEMORY",
+        "Service unavailable: spawn worker: No such file or directory",
+        "Not enough free memory on this node for a 30-token prompt right now",
+    ] {
+        assert_eq!(room(other, (0, 16)), None, "{other}");
+        assert!(!a_worker_had_no_room_to_grow(other), "{other}");
+    }
+}

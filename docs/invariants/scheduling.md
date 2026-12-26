@@ -1484,6 +1484,34 @@ teaches nothing and still earns one re-plan; `MAX_REPLANS` stands. Prior art: Ku
 unschedulable pod when an event could change the verdict (QueueingHint, KEP-4247), not by how long the last attempt
 took. A/B `SWARMLLM_SLOW_REFUSAL=ends`. Test: `a_slow_refusal_that_said_what_fits_is_planned_with_it`.
 
+**A computer refused at its FORWARD is held to what it has room for, not barred (2026-12-26, #769).** The two other
+refusals already were: one asked up front (#252 (b)), one handed the whole model (#378). A split's part was not:
+`failover_segment`, out of stand-ins, barred every computer it had tried for the rest of the request. Qwen3.6 35B from the
+live node, v0.3.361, request `0cf9ce9b`: Italy's i7 had no room to grow from 13 layers to the 16 it was sent, two stand-ins
+covered them between them, and the second, a Mac sent `[4..16)`, answered "needs about 6076 MB … this node's budget allows
+5460 MB". The re-plan left the Mac out ("failed this request"), the others had room for 36 of the 40 layers, and the
+request failed after 41 s, with room for ten layers unused on the Mac.
+
+`remote_generate::a_refused_part_is_held_to_what_fits` notes what the refusal says instead, for the holder and for each
+stand-in, the moment it refuses (so a stand-in taking over does not lose the fact):
+
+- **A refused load states what it needs, what is allowed and what is in use.** The layers take that room in proportion,
+  rounded down and always fewer than were asked (`router::layers_a_refused_load_has_room_for`): 12 × 5460 / 6076 = 10. It
+  counts as `Loading`, from the first layer asked for, as the up-front answer does.
+- **A worker that could not grow names no room left**, so the one count it bears out is what it has loaded, any of it.
+- **Anything else is barred as before**: a card out of memory, a dead worker, a peer gone silent. So is a load refused for
+  the experts it keeps in memory beside a card: that figure is not in proportion to the layers.
+- **Once a request.** A peer that had counted already and refuses again is barred, so a figure that does not hold costs one
+  plan. The whole-model hold is no count (`Unsaid`), so a peer handed the model and then a part may still say what fits.
+
+The figures are read from the peer's words because the peer is on a released version; both writers
+(`process_pool::{ram_refusal_words, growth_refusal_words}`, `vram::describe_cpu_refusal`) are read by the test, so a change
+of wording fails it. **Prior art:** a kubelet that turns a pod away says what was asked, used and allowed, and its node stays
+schedulable; a scheduler with a stale cache then picks that node again (Red Hat bug 2022507), which is why the figures go
+into the next plan. Petals bans the whole server for 15 s, the shape this replaces. A/B `SWARMLLM_FORWARD_REFUSAL=bar`. Tests:
+`a_part_too_big_for_a_computer_does_not_cost_the_replan_that_computer`,
+`a_refused_load_says_how_many_layers_have_room`, `a_peer_with_no_room_to_grow_keeps_the_layers_it_has_loaded`.
+
 **From the rules file (moved 2026-10-02):**
 
 **`SwarmError::LocalMemoryUnavailable`** is what this node's own loader returns

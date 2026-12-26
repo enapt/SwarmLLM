@@ -27,7 +27,7 @@ Plan with **`ModelProcessPool::max_hostable_layers_for_planning`** (+ `held_laye
 
 ## A split leaves room for the model that guesses for it (#275)
 
-Plan with the bound cut to leave the drafter room (**`PipelineScheduler::candidates_leaving_room_for_the_drafter`**), only where every peer is held to what it offers; the drafter: `engine_drafter::chosen`, from the DISK (#717). A plain plan leaving it no room: the yield without it (`SplitGuesser`, A/B `SWARMLLM_YIELD_BY_GUESSER=0`), tried only for a flow-only drafter (`plain_plan_is_tried`; A/B `SWARMLLM_PLAIN_TRIAL=all`). A LIVE drafter keeps its memory (`max_hostable_layers_beside_live_guest`, `GuestIs::Live`; A/B `SWARMLLM_LIVE_DRAFTER_ROOM=0`).
+Plan with the bound cut to leave the drafter room (**`PipelineScheduler::candidates_leaving_room_for_the_drafter`**), only where every peer is held to what it offers; the drafter: `engine_drafter::chosen`, from the DISK (#717). A plain plan leaving it no room: the yield without it (`SplitGuesser`, A/B `SWARMLLM_YIELD_BY_GUESSER=0`), tried only for a flow-only drafter (`plain_plan_is_tried`). A LIVE drafter keeps its memory (`max_hostable_layers_beside_live_guest`, `GuestIs::Live`).
 
 → `docs/invariants/scheduling.md` § "A split leaves room for the model that guesses for it"
 
@@ -117,7 +117,7 @@ Under `SharedState::local_embedding_privacy`, **`PipelineExecutor::prompt_embedd
 
 ## A re-plan is warranted by a changed fact, never by a failed attempt
 
-`SwarmError::LocalMemoryUnavailable` is the one local failure `should_retry_after` re-plans (after `note_local_memory_refusal`); **`router::another_replan_is_due`** grants later ones: a fast refusal or a new "what fits".
+`SwarmError::LocalMemoryUnavailable` is the one local failure `should_retry_after` re-plans; **`router::another_replan_is_due`** grants later ones: a fast refusal or a new "what fits". A peer short of memory is HELD to what fits, never barred (`a_refused_part_is_held_to_what_fits`, #769).
 
 → `docs/invariants/scheduling.md` § "A re-plan is warranted by a changed fact, never by a failed attempt"
 

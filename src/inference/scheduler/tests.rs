@@ -11537,6 +11537,48 @@ fn a_peer_that_refused_the_whole_model_is_held_short_of_it_not_barred() {
     assert!(state.peer_prompt_fits_for_request(rid, &b).is_empty());
 }
 
+/// A peer whose worker had no room to GROW is still a candidate for as many
+/// layers as it has loaded, and one that has nothing loaded, or refuses a
+/// second time, is not held but barred by the caller (2026-12-26, the 35B whose
+/// first holder ran 13 layers and was sent 16).
+#[test]
+fn a_peer_with_no_room_to_grow_keeps_the_layers_it_has_loaded() {
+    let (state, local, b, c, model) = two_whole_model_card_peers();
+    publish_resident(&state, &b, &model, (0, 13));
+    let scheduler =
+        PipelineScheduler::with_local_processor_speed(state.clone(), LOCAL_PROCESSOR_TPS);
+    let manifest = state.model_registry.get_manifest(&model).unwrap();
+    let rid = uuid::Uuid::new_v4();
+    let words = crate::inference::process_pool::growth_refusal_words(&model.0, (0, 16), 5263, 7078);
+    let held = |node: &NodeId| {
+        crate::inference::pipeline::remote_generate::a_refused_part_is_held_to_what_fits(
+            &state,
+            rid,
+            node,
+            &model,
+            (0, 16),
+            &words,
+        )
+    };
+    assert!(!held(&c), "nothing loaded there that it said: no count");
+    assert!(held(&b));
+    let after = scheduler
+        .gather_candidates(
+            &manifest,
+            &local,
+            rid,
+            None.into(),
+            super::Purpose::Route,
+            &|| true,
+            crate::types::KeepAsked::Unasked,
+        )
+        .into_iter()
+        .find(|x| x.node_id == b)
+        .expect("still a candidate on the re-plan");
+    assert_eq!(after.max_hostable_layers_at_ceiling, Some(13), "{after:?}");
+    assert!(!held(&b), "a second refusal is not planned around again");
+}
+
 /// **A peer's count of what fits is weighed in its own unit** (2026-10-26,
 /// v0.3.255's 70B field check). The bounds count AVERAGE layers and weigh a
 /// range as what it loads (#353); a refusal's count is of REAL layers. Here a

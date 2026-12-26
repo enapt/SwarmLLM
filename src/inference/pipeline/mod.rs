@@ -4395,6 +4395,92 @@ mod tests {
         );
     }
 
+    /// **A computer that had no room for the part it was sent is held to what it
+    /// has room for on the re-plan, not barred** — the holder and a stand-in
+    /// alike. Barred, Qwen3.6 35B's re-plan on 2026-12-26 lost the Mac that had
+    /// room for ten layers, the rest held 36 of 40, and the request failed.
+    ///
+    /// A card out of memory states no count and is barred as before, and so is
+    /// a peer whose count did not hold: it refuses once more and is gone. Red
+    /// with `SWARMLLM_FORWARD_REFUSAL=bar`.
+    #[tokio::test]
+    async fn a_part_too_big_for_a_computer_does_not_cost_the_replan_that_computer() {
+        const NO_ROOM: &str = "Worker: Service unavailable: m needs about 6076 MB of memory: 5775 \
+             MB of weights, 12 MB of KV cache for a 4096-token context (its declared context, \
+             capped at the default), 288 MB of embeddings, tables and overhead. This node's \
+             budget allows 5460 MB and 0 MB is already in use.";
+        let state = make_test_state();
+        let (tx, rx) = mpsc::channel::<NetworkCommand>(64);
+        let request = make_test_request(&state);
+        let request_id = request.id;
+        let (a, b, c) = (NodeId([0xA1; 32]), NodeId([0xB2; 32]), NodeId([0xC3; 32]));
+        let mut peers = std::collections::HashMap::new();
+        for (node, byte) in [(&a, 0xA1u8), (&b, 0xB2), (&c, 0xC3)] {
+            state.peer_id_map.insert(node.clone(), vec![byte]);
+            peers.insert(vec![byte], node.clone());
+        }
+        let segment = remote_segment(&a, (0, 16));
+        let model = segment.shard_id.model_id.clone();
+        let assignment = PipelineAssignment {
+            request_id,
+            segments: vec![segment, remote_segment(&c, (16, 32))],
+            standbys: vec![remote_segment(&b, (0, 16)), remote_segment(&c, (0, 16))],
+            tp_groups: vec![],
+            supports_speculative: false,
+        };
+        let mut executor = PipelineExecutor::new(state.clone(), tx, request, assignment);
+        let c2 = c.clone();
+        let peers = spawn_peers(state.clone(), rx, peers, move |node| {
+            PeerReply::Error(if *node == c2 {
+                "Worker: Service unavailable: CUDA_ERROR_OUT_OF_MEMORY"
+            } else {
+                NO_ROOM
+            })
+        });
+        let result = executor
+            .forward_through_segments(request_id, 0, 0, b"hello".to_vec(), None, false, &[])
+            .await;
+        drop(executor);
+        let _ = peers.await.unwrap();
+        result.expect_err("nobody took the segment");
+
+        for node in [&a, &b] {
+            assert!(
+                !state.holder_blacklisted_for_request(request_id, node),
+                "{node} has room for 14 of the 16 layers"
+            );
+            let fits = state.peer_prompt_fits_for_request(request_id, node);
+            assert_eq!(fits.len(), 1);
+            assert_eq!((fits[0].from, fits[0].layers), (0, 14));
+            assert_eq!(fits[0].counted, swarmllm_types::LayersCounted::Loading);
+        }
+        assert!(
+            state.holder_blacklisted_for_request(request_id, &c),
+            "a card out of memory says nothing about how much would fit"
+        );
+
+        // Refused again by the same words: its count did not hold.
+        assert!(
+            !super::remote_generate::a_refused_part_is_held_to_what_fits(
+                &state,
+                request_id,
+                &a,
+                &model,
+                (0, 14),
+                NO_ROOM
+            )
+        );
+        // Another request starts from nothing.
+        assert!(super::remote_generate::a_refused_part_is_held_to_what_fits(
+            &state,
+            uuid::Uuid::new_v4(),
+            &a,
+            &model,
+            (0, 16),
+            NO_ROOM
+        ));
+    }
+
     /// With more than one standby, a refusal moves the segment on to the next
     /// one, and the loop resumes with what THAT standby computed; the segment
     /// is re-pointed at it for the rest of the request.

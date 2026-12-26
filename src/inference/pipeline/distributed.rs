@@ -2564,6 +2564,20 @@ impl PipelineExecutor {
         // then each standby that failed in turn.
         let mut abandoned = failed_segment.node_id.clone();
         let mut last_failure: Option<String> = Some(original_failure.to_string());
+        // Those of them held, on a re-plan, to the layers they have room for
+        // (`a_refused_part_is_held_to_what_fits`): the rest are barred. Noted
+        // as each refuses, so a stand-in taking over does not lose the fact.
+        let mut held_to_what_fits: Vec<crate::types::NodeId> = Vec::new();
+        if super::remote_generate::a_refused_part_is_held_to_what_fits(
+            &self.shared_state,
+            request_id,
+            &failed_segment.node_id,
+            &failed_segment.shard_id.model_id,
+            failed_segment.layer_range,
+            original_failure,
+        ) {
+            held_to_what_fits.push(failed_segment.node_id.clone());
+        }
 
         // A stand-in cannot continue a reply that is already under way.
         //
@@ -2845,7 +2859,9 @@ impl PipelineExecutor {
                 // Scoped to this request id, so nothing here is held against
                 // the peer for anyone else's traffic — it may be perfectly
                 // healthy and merely full.
-                for node in std::iter::once(&failed_segment.node_id).chain(tried.iter()) {
+                // Except one that only had no room for THIS much: it is held to
+                // what it has room for, which changes the routing input too.
+                for node in tried.iter().filter(|n| !held_to_what_fits.contains(n)) {
                     self.shared_state
                         .blacklist_holder_for_request(request_id, node);
                 }
@@ -3238,6 +3254,16 @@ impl PipelineExecutor {
                         r.limit,
                     );
                     context_refusal = widest_context_refusal(context_refusal, r);
+                }
+                if super::remote_generate::a_refused_part_is_held_to_what_fits(
+                    &self.shared_state,
+                    request_id,
+                    &backup.node_id,
+                    &backup.shard_id.model_id,
+                    backup.layer_range,
+                    err_msg,
+                ) {
+                    held_to_what_fits.push(backup.node_id.clone());
                 }
                 tracing::warn!(
                     request_id = %request_id,

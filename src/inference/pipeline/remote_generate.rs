@@ -437,6 +437,90 @@ pub(crate) fn after_the_whole_model_was_refused(
     );
 }
 
+/// A peer refused, for memory, to load the part of a split it was sent. Is it
+/// held to the layers it does have room for on the re-plan, rather than barred
+/// (`true`), as one that refuses up front is (#252 (b)) and one handed the
+/// whole model is ([`after_the_whole_model_was_refused`])?
+///
+/// Barred, the re-plan lost a computer that had said "12 layers need 6,076 MB,
+/// my budget is 5,460": Qwen3.6 35B on 2026-12-26 took a Mac's room for ten
+/// layers with it, the others held 36 of the 40 between them, and the request
+/// failed with a chain through that Mac still open.
+///
+/// - The refusal's own figures say how many of the asked layers would load
+///   (`router::layers_a_refused_load_has_room_for`).
+/// - A worker that could not GROW still runs what it has loaded, any of it: the
+///   layers the peer last said it holds.
+/// - Anything else — a dead worker, a card out of memory, silence — states no
+///   count, and the caller bars the peer as before.
+///
+/// **Once a request.** A peer that had already counted for this request and
+/// refuses again is barred: its count did not hold, and a third plan around a
+/// fourth count is a slow way to the same end. Never this computer, whose own
+/// loader's verdict has its own path (`note_local_memory_refusal`).
+///
+/// Prior art: a kubelet that turns a pod away states what was asked for, used
+/// and allowed, and the node stays schedulable; a scheduler reading a stale
+/// cache then picks it again (Red Hat bug 2022507) — so the figures go into the
+/// next plan here. Petals bans the whole server for 15 s, which is the shape
+/// this replaces. A/B `SWARMLLM_FORWARD_REFUSAL=bar`.
+pub(crate) fn a_refused_part_is_held_to_what_fits(
+    state: &crate::daemon::SharedState,
+    request_id: uuid::Uuid,
+    node: &crate::types::NodeId,
+    model: &crate::types::ModelId,
+    asked: (u32, u32),
+    refusal: &str,
+) -> bool {
+    use crate::daemon::state::PeerPromptFit;
+    use swarmllm_types::LayersCounted;
+    if node == state.identity.node_id()
+        || std::env::var("SWARMLLM_FORWARD_REFUSAL").is_ok_and(|v| v.trim() == "bar")
+        || state
+            .peer_prompt_fits_for_request(request_id, node)
+            .iter()
+            .any(|fit| fit.counted != LayersCounted::Unsaid)
+    {
+        return false;
+    }
+    let (layers, counted) = if let Some(fit) =
+        crate::inference::router::layers_a_refused_load_has_room_for(refusal, asked)
+    {
+        (fit, LayersCounted::Loading)
+    } else if crate::inference::router::a_worker_had_no_room_to_grow(refusal) {
+        let loaded = state
+            .peer_registry
+            .get(node)
+            .and_then(|p| p.capability.as_ref().map(|c| c.layers_loaded_of(&model.0)))
+            .unwrap_or(0);
+        (loaded, LayersCounted::Caches)
+    } else {
+        return false;
+    };
+    if layers == 0 {
+        return false;
+    }
+    state.note_peer_prompt_refusal(
+        request_id,
+        node,
+        PeerPromptFit {
+            from: asked.0,
+            layers,
+            counted,
+        },
+    );
+    tracing::info!(
+        %request_id,
+        peer = %node,
+        asked = format!("[{}..{})", asked.0, asked.1),
+        layers_that_fit = layers,
+        ?counted,
+        "DIAG: a peer had no room for the part it was sent — a re-plan holds it to the layers it \
+         has room for, not barred"
+    );
+    true
+}
+
 /// `SWARMLLM_DELEGATE_SPLIT=0` keeps every split coordinated here — the
 /// control arm for measuring the delegated split in one binary. Read once.
 fn delegation_switched_off() -> bool {

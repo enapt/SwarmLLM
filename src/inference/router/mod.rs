@@ -371,6 +371,53 @@ fn layers_that_would_load(text: &str) -> Option<(u32, u32, u32)> {
         .then_some((from, end, fit))
 }
 
+/// The number that ends `text` before `marker`.
+fn number_before(text: &str, marker: &str) -> Option<u32> {
+    let before = &text[..text.find(marker)?];
+    let digits = before
+        .bytes()
+        .rev()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    before[before.len() - digits..].parse().ok()
+}
+
+/// How many of the `asked` layers a peer that refused to LOAD them at their
+/// forward has room for, from the figures its refusal carries — `None` where
+/// the words are no such refusal, name no figure, or leave room for none.
+///
+/// A refusal asked for up front states the count; one met at the forward is an
+/// error's text, and says what the load needs, what the budget allows and what
+/// is in use (`process_pool::ram_refusal_words`, `vram::describe_cpu_refusal`).
+/// The layers take the room in proportion, rounded down and always fewer than
+/// were refused. A load whose memory is the EXPERTS' of some layers on a card
+/// (`vram::describe_experts_refusal`) is not in proportion to the layers.
+pub(crate) fn layers_a_refused_load_has_room_for(words: &str, asked: (u32, u32)) -> Option<u32> {
+    let width = asked.1.saturating_sub(asked.0);
+    let fit = match layers_that_would_load(words) {
+        Some((from, end, fit)) if (from, end) == asked => fit,
+        Some(_) => return None,
+        None => {
+            if !words.contains(" MB of memory") || words.contains(" for the experts of ") {
+                return None;
+            }
+            let needed = number_after(words, "needs about ").filter(|&mb| mb > 0)?;
+            let allowed = number_after(words, "budget allows ")?;
+            let in_use = number_before(words, " MB is already in use")?;
+            let room = u64::from(allowed.saturating_sub(in_use));
+            u32::try_from(u64::from(width) * room / u64::from(needed)).unwrap_or(u32::MAX)
+        }
+    };
+    Some(fit.min(width.saturating_sub(1))).filter(|&fit| fit > 0)
+}
+
+/// Did a peer refuse to ADD a range to the worker it already runs
+/// (`ModelProcessPool::grow_worker`)? It names what the range needs, never how
+/// much is left, so the one count it bears out is what that worker holds.
+pub(crate) fn a_worker_had_no_room_to_grow(words: &str) -> bool {
+    words.contains(" MB more than this node has left")
+}
+
 /// What the caller hears when a re-plan after a refusal failed too — `first`
 /// is our own memory shortfall, a peer's context limit, or a peer that said no.
 ///
