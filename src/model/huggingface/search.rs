@@ -93,8 +93,8 @@ pub fn cannot_host(filename: &str) -> Option<CannotHost> {
 const COMPANION_PREFIXES: &[&str] = &["mtp-", "dflash-", "eagle3-", "dspark-"];
 
 /// Is `filename` the model itself — not a vision projector (`mmproj`), a head or
-/// helper ([`COMPANION_PREFIXES`]), a quantizer's calibration (`imatrix`) or a
-/// LoRA patch uploaded beside it? unsloth's Muse Glimmer 1.5 30B, 3.5 million
+/// helper ([`COMPANION_PREFIXES`]), a quantizer's calibration
+/// ([`is_a_calibration`]) or a LoRA patch uploaded beside it? unsloth's Muse Glimmer 1.5 30B, 3.5 million
 /// downloads, has ONE file tagged Q4_K_M, its 1.9 GB `dflash-` helper, and that
 /// was the file chosen (2026-12-27). The one answer for
 /// every path that offers a repo's files: the search's file list
@@ -108,9 +108,18 @@ pub fn is_the_model_file(filename: &str) -> bool {
     let name = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
     let stem = name.strip_suffix(".gguf").unwrap_or(name);
     !name.contains("mmproj")
-        && !name.contains("imatrix")
+        && !is_a_calibration(stem)
         && !stem.ends_with("-lora")
         && !COMPANION_PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+/// Is `stem`, a file's lower-case name without its ending, a quantizer's
+/// calibration? Such a file begins with `imatrix`, or ends with it and names no
+/// quantisation; with one, or with the word in the middle, it is a model made
+/// with a calibration (`Qwen3.8-27B-iMatrix-NVFP4`, 1.2 million downloads). Read
+/// off the 130 pages most downloaded or found by the word, 2026-12-27.
+fn is_a_calibration(stem: &str) -> bool {
+    stem.starts_with("imatrix") || (stem.ends_with("imatrix") && extract_quant_tag(stem).is_none())
 }
 
 /// The files of a repo's listing the search offers: GGUF files that are the

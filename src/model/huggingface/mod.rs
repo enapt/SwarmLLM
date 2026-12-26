@@ -172,9 +172,17 @@ pub fn offered_quant<'a>(filenames: impl IntoIterator<Item = &'a str>) -> Option
 
 /// What a model's name carries when its safety training was removed —
 /// "abliterated" (the refusal direction ablated out of the weights),
-/// "uncensored", "heretic" (the tool that ablates it by itself) — or when it is
+/// "obliterated", "uncensored", "heretic" (tools that ablate it by themselves) — or when it is
 /// marked as adult content.
-const UNCENSORED_MARKS: &[&str] = &["abliterat", "uncensored", "heretic", "nsfw"];
+const UNCENSORED_MARKS: &[&str] = &["abliterat", "obliterat", "uncensored", "heretic", "nsfw"];
+
+/// Does `word` of a model's name say its refusals were taken out of the weights,
+/// which are otherwise the model's own ([`UNCENSORED_MARKS`], adult content
+/// aside: that is trained in)?
+fn says_its_refusals_are_gone(word: &str) -> bool {
+    let word = word.to_ascii_lowercase();
+    word != "nsfw" && UNCENSORED_MARKS.iter().any(|mark| word.starts_with(mark))
+}
 
 /// HuggingFace's own mark for such a repo. The Hub shows a warning a person
 /// clicks through before the model card: a choice they make, not a ban.

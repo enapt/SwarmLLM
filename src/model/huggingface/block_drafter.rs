@@ -124,11 +124,19 @@ const MUSE_GLIMMER_15_30B: PinnedDrafter = PinnedDrafter {
     sha256: "ade49be1cfe1eb9c697431ebd0c86533529207ce19bebc8b98d1ecabe755611a",
 };
 
-/// The most downloaded Muse upload (4.1 million, 2026-12-27), its refusals
-/// ablated: its maker ships this very file beside it (the same SHA-256).
-const MUSE_GLIMMER_15_30B_UNCENSORED: PinnedDrafter = PinnedDrafter {
-    target_name: "Muse Glimmer 1.5 30B Uncensored",
-    ..MUSE_GLIMMER_15_30B
+/// The most downloaded model that fits one consumer card (5.7 million,
+/// 2026-12-27): its makers' own drafter (6 layers, block 16, target layers 1 to
+/// 29 of 32), converted by llama.cpp's script. Measured where a split ends and
+/// beside its first layers (`docs/invariants/inference.md` § "A block drafter
+/// where a split ends").
+const ORNITH_15_9B: PinnedDrafter = PinnedDrafter {
+    target_name: "Ornith 1.5 9B",
+    target_architecture: "qwen35",
+    target_width: 4096,
+    repo: "aminya/Ornith-1.5-9B-DFlash-GGUF",
+    file: "Ornith-1.5-9B-DFlash-Q4_K_M.gguf",
+    size_bytes: 765_960_448,
+    sha256: "6e982d27fcc4f9f5fd9fa38f13cbfd067c5ef503d51dff9fd190223367ff7c0d",
 };
 
 /// DFlash drafters for the models people run (#427's ranking), Q8_0, one
@@ -153,7 +161,7 @@ pub(crate) const PINNED: &[PinnedDrafter] = &[
     QWEN3_14B_OWN,
     QWEN3_14B,
     MUSE_GLIMMER_15_30B,
-    MUSE_GLIMMER_15_30B_UNCENSORED,
+    ORNITH_15_9B,
     // z-lab's weights again, block 10, target layers 2, 9, 16, 23 and 30 of 32
     // (header read 2026-12-27; every tensor written with four dimensions).
     PinnedDrafter {
@@ -279,7 +287,7 @@ pub(crate) const AT_THE_END: &[PinnedDrafter] = &[
     QWEN3_14B_OWN,
     QWEN3_14B,
     MUSE_GLIMMER_15_30B,
-    MUSE_GLIMMER_15_30B_UNCENSORED,
+    ORNITH_15_9B,
 ];
 
 /// The model's last layers whose parts a drafter at the end is fetched beside: the last of the layers a DFlash drafter reads is the third from
@@ -382,11 +390,15 @@ fn folded(name: &str) -> String {
 
 /// `name` without the quantisation some uploads end it with: Meta's own is
 /// "Muse Glimmer 1.5 30B INT4 (Q4_K)", LM Studio's "…-30B-INT4 Q4_K" (headers
-/// read 2026-12-27). The weights are the same model's, so its drafter is too; a
-/// fine-tune's own word stays and matches no pin.
-fn without_its_quantisation(name: &str) -> String {
+/// read 2026-12-27) — and without the word that says its refusals were taken
+/// out ([`super::says_its_refusals_are_gone`]): "Ornith 1.5 9B Uncensored",
+/// "Huihui Qwen3.5 9B Abliterated". The weights are the same model's or all but,
+/// so its drafter is too (AtomicChat ships Meta's own beside its uncensored
+/// Muse, the same SHA-256); any other fine-tune's word stays and matches no pin.
+fn the_model_it_is(name: &str) -> String {
     let is_one = |w: &&str| {
         super::extract_quant_tag(w).is_some()
+            || super::says_its_refusals_are_gone(w)
             || ["INT4", "INT8", "QAT", "GGUF"].contains(&w.to_ascii_uppercase().as_str())
     };
     let words: Vec<&str> = name
@@ -394,7 +406,15 @@ fn without_its_quantisation(name: &str) -> String {
         .filter(|w| !w.is_empty())
         .collect();
     let last = words.iter().rposition(|w| !is_one(w));
-    words[..last.map_or(0, |i| i + 1)].concat()
+    let first = usize::from(
+        words
+            .first()
+            .is_some_and(|w| w.eq_ignore_ascii_case("huihui")),
+    );
+    words
+        .get(first..last.map_or(0, |i| i + 1))
+        .unwrap_or_default()
+        .concat()
 }
 
 /// The one of `pins` made for a model with this header, if any.
@@ -404,7 +424,7 @@ fn pinned_for(
     architecture: &str,
     width: usize,
 ) -> Option<&'static PinnedDrafter> {
-    let name = folded(&without_its_quantisation(name?));
+    let name = folded(&the_model_it_is(name?));
     pins.iter().find(|p| {
         folded(p.target_name) == name
             && p.target_architecture == architecture
@@ -956,9 +976,32 @@ mod tests {
             pinned_for(PINNED, Some("Qwen3.6 35B A3B"), "qwen35moe", 2048).expect("bartowski's");
         assert_eq!(moe.size_bytes, 421_060_320);
         assert_eq!(
-            pinned_for(PINNED, Some("Ornith-1.5-35B"), "qwen35moe", 2048),
+            pinned_for(PINNED, Some("Ornith-1.5-122B"), "qwen35moe", 3072),
             None
         );
+        // Ornith 1.5 9B, as its makers and those who took its refusals out name it.
+        for name in [
+            "Ornith-1.5-9B",
+            "Ornith 1.5 9B Uncensored",
+            "Huihui Ornith 1.5 9B Abliterated",
+        ] {
+            for pins in [PINNED, AT_THE_END] {
+                assert_eq!(
+                    pinned_for(pins, Some(name), "qwen35", 4096),
+                    Some(&ORNITH_15_9B)
+                );
+            }
+        }
+        assert_eq!(
+            pinned_for(
+                PINNED,
+                Some("Cyber Ornith 1.5 9B OBLITERATED"),
+                "qwen35",
+                4096
+            ),
+            None
+        );
+        assert_eq!(pinned_for(PINNED, Some("Uncensored"), "qwen35", 4096), None);
         assert_eq!(
             pinned_for(PINNED, Some("Qwen3.6 35B A3B"), "qwen35", 2048),
             None

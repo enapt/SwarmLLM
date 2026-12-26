@@ -1838,6 +1838,10 @@ struct DrafterShape {
     positions: usize,
 }
 
+/// The most layers a drafter's header may name: theirs have 5 to 8. A larger
+/// count is a damaged file's, refused before it sizes anything.
+const MOST_DRAFTER_LAYERS: usize = 256;
+
 impl DrafterShape {
     /// The widths, or the key a drafter must carry and this header does not.
     fn read(ct: &gguf_file::Content) -> Result<Self, String> {
@@ -1850,6 +1854,9 @@ impl DrafterShape {
         let hidden = need("embedding_length")?;
         let n_head = need("attention.head_count")?;
         let n_layers = need("block_count")?;
+        if n_layers > MOST_DRAFTER_LAYERS {
+            return Err(format!("dflash.block_count is {n_layers}"));
+        }
         // The widest forward a cache is handed: a catch-up's piece and a block.
         let widest = BLOCK_CATCH_UP_CHUNK + num("block_size").unwrap_or(16) as usize;
         let quantum = crate::inference::layers::kv_growth_quantum(BLOCK_MOST_POSITIONS);
@@ -2653,6 +2660,18 @@ mod tests {
             DrafterShape::read(&narrow).unwrap().positions,
             6 * (2_047 + 64 + 528)
         );
+
+        // A damaged count is refused before it sizes a list of layers.
+        let mut damaged = md.clone();
+        damaged.push(("dflash.block_count", Value::U32(u32::MAX)));
+        let refs: Vec<(&str, &Value)> = damaged.iter().map(|(k, v)| (*k, v)).collect();
+        let mut far = std::io::Cursor::new(Vec::new());
+        gguf_file::write(&mut far, &refs, &[]).unwrap();
+        far.set_position(0);
+        let far = gguf_file::Content::read(&mut far).unwrap();
+        assert!(DrafterShape::read(&far)
+            .unwrap_err()
+            .contains("block_count"));
 
         // The probe's figures: the card is refused it, system memory takes it.
         let weights = 1_309 * MB;

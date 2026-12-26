@@ -197,7 +197,7 @@ fn without_generation_tags(template: &str) -> std::borrow::Cow<'_, str> {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(at) = rest.find("{%") {
-        let Some(len) = rest[at..].find("%}") else {
+        let Some(len) = rest[at + 2..].find("%}").map(|n| n + 2) else {
             break;
         };
         let inside = &rest[at + 2..at + len];

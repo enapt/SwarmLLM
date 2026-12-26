@@ -14001,7 +14001,11 @@ fn whole_model_context_fits(
             let live = occupancy
                 .allocated_in(home)
                 .saturating_add(kv_store.outstanding_admission_bytes(home));
-            model.kv_budget_now(home, live, prefix_cache.bytes_on(home) as u64)
+            let (budget, growth) =
+                model.kv_budget_now(home, live, prefix_cache.bytes_on(home) as u64);
+            // A guesser's lent room goes back to a prompt that needs it.
+            let lent = model.room_a_guesser_lends_in(home);
+            (budget.map(|b| b.saturating_add(lent)), growth)
         }),
         draft_margin,
     )
@@ -23066,6 +23070,17 @@ mod up_front_admission_tests {
         assert_eq!(model.room_a_guesser_lends_in(model.kv_home()), takes);
         assert!(!model.guessers_leave_the_whole_context());
         assert_eq!(model.room_for_the_waiting_drafter(holding(0, 0)), None);
+        // The context told to a client counts the room a prompt would get back.
+        let told = |model: SplitModel| {
+            let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+            let pc = PrefixCache::new(true, 8, 0, 4, 8192, 0);
+            let models = HashMap::from([((0, model.layer_end, 0, 1), model)]);
+            let fits = whole_model_context_fits(&models, &kv, &pc, 0);
+            (fits, models.into_values().next().unwrap())
+        };
+        let (beside, back) = told(model);
+        model = back;
+        assert_eq!(beside, told(model_of(budget)).0);
         assert!(admit(&mut model, 1000));
         assert!(
             model.block_drafter().is_some(),

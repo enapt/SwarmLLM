@@ -299,6 +299,7 @@ fn an_uncensored_model_is_told_by_its_name_or_its_tag() {
         &[]
     ));
     assert!(is_uncensored_model("Llama-3-8B-Lexi-Uncensored", &[]));
+    assert!(is_uncensored_model("Cyber-Ornith-1.5-9B-OBLITERATED", &[]));
     assert!(is_uncensored_model("some-model-NSFW-3B", &[]));
     assert!(is_uncensored_model(
         "someone/roleplay-12b",
@@ -406,6 +407,14 @@ fn the_search_lists_only_the_model_files_of_a_repo() {
     assert!(!is_the_model_file("sub/mmproj-m-F16.gguf"));
     assert!(!is_the_model_file("sub\\mtp-m-Q4_K_M.gguf"));
     assert!(is_the_model_file("m-Q4_K_M.gguf"));
+    // Models made with a calibration, named so by their makers.
+    for model in [
+        "Qwen3.8-27B-iMatrix-NVFP4-MTP.gguf",
+        "Qwen3.8-27B-Uncensored-Cyber-IQ4_XS-imatrix-fromq8.gguf",
+        "m-Q4_K_M-imatrix.gguf",
+    ] {
+        assert!(is_the_model_file(model), "{model}");
+    }
 }
 
 /// **A file no node could host is known by its name** (field report

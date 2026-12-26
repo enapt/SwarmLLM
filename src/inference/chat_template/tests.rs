@@ -3396,6 +3396,9 @@ fn muse_glimmer_renders_as_jinja2_renders_it() {
 fn a_generation_block_renders_its_body() {
     let same = "{% if add_generation_prompt %}generation{% endif %}";
     assert_eq!(super::without_generation_tags(same), same);
+    // An opening whose own last letter would close it is no tag.
+    let odd = "{%} {% endgeneration %}";
+    assert_eq!(super::without_generation_tags(odd), odd);
     let render = |t: &str| super::apply_chat_template(t, &bare_user(), "", "", true, None, None);
     assert_eq!(
         render("{% for m in messages %}a {%- generation %} {{ m.content }} {% endgeneration -%} b{% endfor %}")
