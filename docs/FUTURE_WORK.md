@@ -1397,16 +1397,6 @@ Nothing uses it there (traced in the code): only the daemon that DRIVES a reply 
 **To do**: leave it out of a range loaded for another computer's request and attach it before the prompt pass of the first reply led from here (no worker message does that yet; `LoadRange` attaches a sibling the same way). Traps: `attach_block_drafter` also keeps and charges the split's guess head, which must stay; the state must read
 `Unknown` until then, since any other word stops the plan (`block_refused`); views copy it (`split/view.rs`); a drafter attached after the prompt has not read its rows; the room may be taken by then.
 
-#### #780 — Behind a program that rewrites the sender, every computer looks like one at home
-`P2` · security, networking · **OPEN** — 2026-12-26 · found by the security review of #775 · related: #656, #775
-
-Docker Desktop's port forwarding, a Windows `portproxy` into WSL and a tunnel ending on this computer hand every inbound connection over from a private or loopback address of ours, so each such peer is a LAN peer
-(`identify::multiaddr_is_local`) and private mode admits it while "computers on my network" is allowed there (the default). Reached only where the owner also opened the port to the internet. On Linux Docker's own forwarding keeps the sender's address. The upload limit is safe: it asks for a round trip under 5 ms too (#775).
-**To do** (researched 2026-12-26): count an inbound private address only where it is in a network this computer has an interface in and is not that network's gateway (every default route, IPv4 and IPv6; a failed lookup counts nothing) or one of our own; never a relayed connection. **An address this computer DIALLED and whose peer id answered there is the stronger
-sign**, and is what a home computer refused by the rule gets back by. ⛔ Not "the peer's own addresses name this computer" for loopback, as first planned: a node listening on every address advertises `127.0.0.1` itself, so each peer behind a tunnel would pass; two nodes on one computer (the rigs) need a setting or a shared secret instead.
-Traps: a forwarder on ANOTHER computer of the network passes any address rule; a second Wi-Fi network or VLAN at home counts as remote, so it needs a list of own networks.
-**Prior art:** Syncthing's `isLAN` (`lib/connections/service.go`): own interfaces' networks and a list, no gateway rule, and Docker users see strangers as "LAN"; Jellyfin takes every private address; Home Assistant's `trusted_networks` refuses a known proxy outright.
-
 #### #560 — Nearby machines are chosen for being near, not for being faster: a near chain is never priced against a far one
 `P2` · placement · **PARTIAL — phase 1 SHIPPED in v0.3.335 (2026-12-07)** · seen: the user ("if a user has nodes within a LAN it should utilize them based
 on speed vs using wan devices, or it should intelligently split between") · history: placement by distance above (#192,
@@ -3273,7 +3263,8 @@ wakes no expert on a processor, which is what made gpt-oss no faster on 8 GB.
 #### #772 — A block drafter where a split ends: the near layers' share, and the models past gpt-oss
 `P1` · perf-split · **PARTIAL — the drafter at the end, short of the near layers' rows, built and measured 2026-12-26 (on main)** · history: #428 (the drafter beside the first segment), #745 (Gemma 4's helper at the last)
 
-**Now:** gpt-oss-20b cut at layer 14, 140 ms apart, first askings: 10.5 / 9.5 tok/s on code / prose against 6.0 / 5.4 with v0.3.362's guesser; 1 ms apart 27.8 / 20.9 against 15.6 / 19.5. Qwen 3.5 4B 18.7 / 21.3 against 7.6 / 7.0, 9B 20.7 / 10.7 against 5.7 / 5.2. No new row on the wire. What was built, the tables
+**Now:** gpt-oss-20b cut at layer 14, 140 ms apart, first askings: 10.5 / 9.5 tok/s on code / prose against 6.0 / 5.4 with v0.3.362's guesser; 1 ms apart 27.8 / 20.9 against 15.6 / 19.5. Qwen 3.5 4B 18.7 / 21.3 against 7.6 / 7.0, 9B 20.7 / 10.7 against 5.7 / 5.2. No new row on the wire. On a
+PROCESSOR's end too since 2026-12-27: 4B 15.6 / 15.1 s → 8.1 / 7.1 (80 words, 140 ms apart), gpt-oss 14.3 / 15.2 → 12.1 / 12.3. What was built, the tables
 and what bounds it: `docs/invariants/inference.md` § "A block drafter where a split ends".
 
 **Left, in order:**
@@ -6307,8 +6298,9 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-27** (#786)
+**Closed 2026-12-27** (#786, #780)
 
+- #780 — Behind a program that rewrites the sender (Docker Desktop, a Windows `portproxy`, a tunnel) every computer that connected looked like one at home, and private mode admits those by default — FIXED 2026-12-27: an address counts by who opened the connection, one dialled over UDP as one that came in; Linux reads its gateways, natively on Windows and macOS a router that rewrites the sender still passes. → `docs/invariants/network.md` § "LAN membership is decided only from what we observed"
 - #786 — A split's guesser on the asking computer sat idle where the far end guesses too (v0.3.360 to .362) — FIXED 2026-12-27: each round goes to the end whose rounds write faster; Qwen 3.5 4B over two computers 140 ms apart, 80 words in 5.0 / 3.5 s, 7.0 / 6.4 before. → `docs/invariants/inference.md` § "Where both ends of a split guess"
 
 **Closed 2026-12-26** (#761, #763, #765, #784, #785, #766, #767, #768, #769, #770, #771, #773, #774, #775, #776, #777, #778, #781, #783)

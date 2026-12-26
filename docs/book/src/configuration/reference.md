@@ -293,7 +293,7 @@ what gets *stored* where, not about how work is distributed.
 | `rate_limit_per_hour` | integer | `10` | Max pool operations per hour |
 | `gossip_interval_secs` | integer | `600` | Pool state gossip interval |
 | `private_mode` | bool | `false` | Restrict inference to pool members only. Toggleable at runtime via API/UI |
-| `private_mode_allow_lan` | bool | `true` | Also allow LAN peers (mDNS-discovered) when private mode is on |
+| `private_mode_allow_lan` | bool | `true` | Also allow other SwarmLLM computers on your own network when private mode is on. In a container or behind a port forwarder they are often not recognised: link them with a device group |
 | `offline_mode` | bool | `false` | The Dashboard's "Local network only" switch: requests use only this computer, your linked devices and the computers on your network (a VPN such as Tailscale counts as your network), and nothing reaches the internet — no bootstrap peers, no HuggingFace downloads, no update checks, no country lookup, no cloud providers; discovery by mDNS. Needs no device pool |
 | `state_diff_gossip` | boolean | `false` | Send pool membership changes as signed differences between full broadcasts, instead of always resending the whole member list |
 | `share_model_catalog` | boolean | `false` | Let the pool owner advertise which models the pool can serve, so other pools can discover it |

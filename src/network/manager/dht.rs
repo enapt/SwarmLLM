@@ -806,6 +806,7 @@ mod proven_wrong_tests {
             bridge,
             super::super::PeerRemote {
                 addr: came_from.clone(),
+                dialled: false,
                 group: crate::network::helpers::NetGroup::Direct(
                     crate::network::helpers::Network::Ipv4Slash16([203, 0]),
                 ),

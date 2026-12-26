@@ -279,7 +279,7 @@ Peer-exchange answers are built ONLY by **`helpers::pex_answer`**; lost peers ar
 
 ## Whether a peer is on our LAN is decided only from what WE observed
 
-Never derive `is_lan_peer` from `identify::Info` or a 2+ hop address (`multiaddr_is_local`), a round trip only behind our router (`exchange_says_lan`). Guard `lan_membership_is_never_decided_from_what_a_peer_told_us`.
+Never from `identify::Info` or a 2+ hop address; one hop by who opened it (`at_home`, #780); a round trip only behind our router (`exchange_says_lan`). Guard `lan_membership_is_never_decided_from_what_a_peer_told_us`.
 
 → `docs/invariants/network.md` § "LAN membership is decided only from what we observed"
 

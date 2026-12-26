@@ -19,6 +19,7 @@ use crate::network::protocol::{SwarmRequest, SwarmResponse};
 use crate::network::transport;
 use crate::types::{NetworkCommand, SwarmMessage};
 
+mod at_home;
 mod before_identify;
 mod bulk_window;
 mod commands;
@@ -293,6 +294,8 @@ const MAX_PEER_REMOTE_ADDRS: usize = 1024;
 pub(super) struct PeerRemote {
     /// Its remote address — for an inbound circuit, a bare `/p2p/<source>`.
     pub(super) addr: Multiaddr,
+    /// Did this node open it: was the peer reached AT that address?
+    pub(super) dialled: bool,
     /// The network it reaches this node from, read from the whole endpoint.
     pub(super) group: crate::network::helpers::NetGroup,
     /// The network of its most recent DIRECT connection, kept while any
@@ -318,6 +321,7 @@ pub(super) fn record_peer_remote(
         peer,
         PeerRemote {
             addr: endpoint.get_remote_address().clone(),
+            dialled: endpoint.is_dialer(),
             group,
             direct,
         },

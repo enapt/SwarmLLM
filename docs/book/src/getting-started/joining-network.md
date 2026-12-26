@@ -71,6 +71,10 @@ handed out, and it is the only thing that decides where your prompts go. Use
 both together for a private cluster: `gossip_network_id` to keep the
 announcements separate, Private Mode to keep the work in.
 
+Leaving `private_mode_allow_lan` on is not enough where SwarmLLM runs in a
+container or behind a port forwarder: there a computer of yours that connects
+cannot be told from a stranger by its address, so it is treated as one. Link it.
+
 `private_mode_allow_lan` applies without a restart: edit `config.toml` and
 reload it (`POST /api/admin/config/reload`).
 

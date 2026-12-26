@@ -548,11 +548,16 @@ impl NetworkManager {
         // address only when it corroborates something already advertised, and
         // only after repeated sightings. We need none of that here, because the
         // connection's own remote address is evidence we gather ourselves.
-        let addr_is_lan = self
-            .peer_remote_addrs
-            .get(&peer_id)
-            .map(|remote| multiaddr_is_local(&remote.addr))
-            .unwrap_or(false);
+        // One the peer opened shows who handed it over, a forwarder on this
+        // computer included (#780).
+        let addr_is_lan = !was_lan
+            && self.peer_remote_addrs.get(&peer_id).is_some_and(|remote| {
+                super::at_home::shows_a_computer_at_home(
+                    &remote.addr,
+                    remote.dialled,
+                    super::at_home::OwnNetworks::now,
+                )
+            });
         let is_lan = was_lan || addr_is_lan;
         let peer_info = PeerInfo {
             node_id: node_id.clone(),
@@ -798,44 +803,6 @@ impl NetworkManager {
     }
 }
 
-/// Does this connection's address show that it runs over a local network: is it
-/// ONE hop, and that hop a private / loopback / link-local address? Applied by
-/// the identify handler to the ACTUAL connection address only — never to the
-/// peer's observed view of us (its claim) nor its advertised listen_addrs (those
-/// include 127.0.0.1 for any 0.0.0.0-bound node, which would mislabel remote
-/// peers as LAN).
-///
-/// ⚠ **One hop, because the text of an address this node DIALLED is the peer's
-/// own.** An address with more than one proves nothing by any of them, and a
-/// private one anywhere in it used to be enough (security review, 2026-12-26):
-/// - `/ip4/192.168.1.9/tcp/8810/p2p/<relay>/p2p-circuit/p2p/<peer>`: libp2p's
-///   relay client never dials the relay's address where it is connected to the
-///   relay already, so the made-up one is never tried;
-/// - `/ip4/192.168.1.9/ip4/<public>/tcp/8810`: the TCP transport reads an
-///   address from its END and ignores what stands before (`libp2p-tcp`,
-///   `multiaddr_to_socketaddr`).
-///
-/// Either put a stranger inside private mode, which admits every LAN peer.
-fn multiaddr_is_local(a: &libp2p::Multiaddr) -> bool {
-    use libp2p::multiaddr::Protocol;
-    let mut hops = a.iter().filter(|proto| {
-        !matches!(
-            proto,
-            Protocol::Tcp(_)
-                | Protocol::Udp(_)
-                | Protocol::Quic
-                | Protocol::QuicV1
-                | Protocol::P2p(_)
-        )
-    });
-    let local = match hops.next() {
-        Some(Protocol::Ip4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
-        Some(Protocol::Ip6(ip)) => ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00,
-        _ => false,
-    };
-    local && hops.next().is_none()
-}
-
 /// `SWARMLLM_HOLDINGS_CATCH_UP=0` sends a newly connected peer no parts list,
 /// leaving it to gossip and the DHT — the behaviour before 2026-10-27, for A/B
 /// inside one binary.
@@ -931,58 +898,6 @@ mod peer_map_tests {
         map.insert(libp2p::PeerId::random(), node(2));
         assert!(map_within_cap(&map, known, &node(1), 2, |_| true));
         assert_eq!(map.len(), 2);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::multiaddr_is_local;
-
-    fn a(s: &str) -> libp2p::Multiaddr {
-        s.parse().unwrap()
-    }
-
-    #[test]
-    fn public_addr_is_not_local() {
-        // The bug this fixes: a public relay anchor reached over its public IP
-        // must NOT be classified as LAN.
-        assert!(!multiaddr_is_local(&a("/ip4/212.132.104.177/tcp/8810")));
-        assert!(!multiaddr_is_local(&a("/ip4/8.8.8.8/udp/8800/quic-v1")));
-        assert!(!multiaddr_is_local(&a("/ip6/2001:db8::1/tcp/8810")));
-    }
-
-    #[test]
-    fn private_and_loopback_are_local() {
-        assert!(multiaddr_is_local(&a("/ip4/192.168.1.5/tcp/8810")));
-        assert!(multiaddr_is_local(&a("/ip4/10.0.0.7/tcp/8810")));
-        assert!(multiaddr_is_local(&a("/ip4/127.0.0.1/tcp/8810")));
-        assert!(multiaddr_is_local(&a("/ip6/::1/tcp/8810")));
-        assert!(multiaddr_is_local(&a("/ip6/fc00::1/tcp/8810")));
-        assert!(multiaddr_is_local(&a("/ip4/192.168.1.5/udp/8800/quic-v1")));
-        let peer = libp2p::PeerId::random();
-        assert!(multiaddr_is_local(&a(&format!(
-            "/ip4/192.168.1.5/tcp/8810/p2p/{peer}"
-        ))));
-    }
-
-    /// A peer writes the addresses this node dials it at, so a private hop
-    /// beside another one says nothing: the transport takes the last address,
-    /// and a circuit's relay is not dialled where it is connected already.
-    /// Either was enough to be taken for a computer at home (2026-12-26).
-    #[test]
-    fn a_private_hop_beside_another_is_not_a_local_connection() {
-        let (relay, peer) = (libp2p::PeerId::random(), libp2p::PeerId::random());
-        for made_up in [
-            format!("/ip4/192.168.1.9/tcp/8810/p2p/{relay}/p2p-circuit/p2p/{peer}"),
-            format!("/ip4/192.168.1.9/udp/8800/quic-v1/p2p/{relay}/p2p-circuit/p2p/{peer}"),
-            "/ip4/192.168.1.9/ip4/212.132.104.177/tcp/8810".to_string(),
-            "/ip4/212.132.104.177/ip4/192.168.1.9/tcp/8810".to_string(),
-            "/ip4/192.168.1.9/ip4/192.168.1.8/tcp/8810".to_string(),
-            "/dns4/example.com/ip4/192.168.1.9/tcp/8810".to_string(),
-            format!("/p2p/{peer}"),
-        ] {
-            assert!(!multiaddr_is_local(&a(&made_up)), "{made_up}");
-        }
     }
 }
 

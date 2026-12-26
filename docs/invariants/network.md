@@ -2230,7 +2230,7 @@ inspects the statements that COMPUTE the decision (`let addr_is_lan =` /
 **An address this node dialled is text the peer wrote (security review,
 2026-12-26).** This section said a relayed connection has no `ip4` hop. True of
 an INBOUND circuit (`/p2p/<peer>` alone); for one this node dials, the recorded
-address is the dialled one, relay and all, and `multiaddr_is_local` answered yes
+address is the dialled one, relay and all, and the rule then answered yes
 for a private hop ANYWHERE in it. Two ways in, neither needing a computer at that
 address: `/ip4/192.168.1.9/tcp/8810/p2p/<relay>/p2p-circuit/p2p/<peer>` where this
 node is connected to that relay already (libp2p-relay's client then never dials
@@ -2242,10 +2242,29 @@ also under 5 ms away. Now the address counts only if it is one hop, and that hop
 private. Test `a_private_hop_beside_another_is_not_a_local_connection`. Every
 release up to v0.3.361 has it. Found by reading; no such peer was seen.
 
-⚠ **Still open** (#780): where a program on this computer stands between it and
-the internet and rewrites the sender (Docker Desktop's port forwarding, a Windows
-`portproxy` into WSL, a tunnel ending on this host), every inbound peer comes from
-a private address of ours.
+**Who opened the connection decides what its address says (2026-12-27, #780).**
+Where a program stands between this computer and the internet and rewrites the
+sender (Docker Desktop's port forwarding, a Windows `portproxy` into WSL, a
+router that does the same, a tunnel ending on this host), every inbound peer
+comes from a private or loopback address of ours, and each was a LAN peer. Now
+`network::manager::at_home` counts an INBOUND address only inside a network this
+computer has an interface in, never that network's gateway, this computer's own
+address or loopback; one this computer DIALLED over TCP counts as before, the peer's
+identity having been proven at it. Over UDP it is held to the inbound rule: the
+stranger is told by Identify what address the forwarder showed it at, advertises
+that as its own, and the QUIC dial there, sent from the listening socket, is the
+reply the forwarder still waits to hand on (security review). Turned away so: a
+home computer that connects to a node in a container or behind WSL's NAT, whose
+address there says nothing; it counts once the node inside dials it over TCP, and
+a pool needs none of this. Where Linux's routes cannot be read no inbound address
+counts; a reading is good for 5 s, since strangers set how often it is asked. Prior art and the dropped rule
+(loopback where the peer names our address: every node listening on all addresses
+names `127.0.0.1`) are in the module's header. Left: the gateways are read on
+Linux only, where containers and WSL run, so natively on Windows and macOS a
+router that rewrites the sender still reads as a computer at home; and a
+forwarder on ANOTHER computer of the network passes any address rule. Test
+`a_stranger_handed_over_by_a_forwarder_is_not_at_home`,
+`an_address_dialled_over_udp_says_no_more_than_one_that_came_in`.
 
 ⚠ **Still open**: the flag is sticky (`was_lan || addr_is_lan`, cleared only by
 mDNS `Expired`), so a single spurious sub-5 ms RTT sample latches LAN for the
