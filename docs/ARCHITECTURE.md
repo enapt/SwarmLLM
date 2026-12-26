@@ -3089,7 +3089,11 @@ User guide: `docs/book/src/api/claude-subscription.md` (configuration, setup, re
   seconds, `ran_secs`, `how`: `stopped` / `exited` / `fatal` / `lost_contact` /
   `unknown`; empty from a release before 0.3.332, #551) — shown, never planned by. `part_moves` is the last 16 parts its
   own rules took or gave back in the past day, with the rule (`took_…` / `gave_back_…`, #682), never its owner's
-  downloads or removals; `examples/fleet_report.py` reads both for every peer. `rtt_minima` is the minimum
+  downloads or removals — a part that came from other computers with `kbps` and `from_several`. `planned_runs` is the
+  run of each model its own placement gave it (`model_id`, `start`, `end`; at most 8, `coverage::card_ranges`), beside
+  `room`: what it plans and loads by in its own word (`card_budget_mb`, `card_room_mb`, `beside_card_mb`,
+  `memory_ceiling_mb`; each `null` from a release that does not say). `active_requests` is what it was running at its last
+  health answer. Display only; `examples/fleet_report.py` reads them for every peer. `rtt_minima` is the minimum
   round trip the peer published to each of its nearest peers (`peer`, `ms` rounded up to 5 ms, `samples`) with
   `both_ends_ms`, the pair as a region reads it (`SharedState::pair_min_rtt_ms`: the larger of both ends' word, or
   ours where we are the other end; `null` unless both spoke, #540). The WebSocket `peer_list`

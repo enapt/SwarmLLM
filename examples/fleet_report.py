@@ -88,8 +88,20 @@ def moves_lines(moves, now, every):
     for (model, part), seen in went_round(moves).items():
         path = " > ".join(f"{m['how']} {ago(m['at'], now)} ago" for m in seen)
         lines.append(f"A PART THAT WENT ROUND: {model} part {part}: {path}")
+    came = [m for m in moves if m.get("kbps")]
+    if came:
+        speeds = sorted(m["kbps"] / 1000 for m in came)
+        several = sum(bool(m.get("from_several")) for m in came)
+        lines.append(
+            f"{len(came)} came at {speeds[0]:.0f}-{speeds[-1]:.0f} Mbit/s (middle {speeds[len(speeds) // 2]:.0f}),"
+            f" {several} from more than one computer"
+        )
     if every:
-        lines += [f"  {ago(m['at'], now)} ago {m['how']} {m['model_id']} part {m['part']}" for m in moves]
+        lines += [
+            f"  {ago(m['at'], now)} ago {m['how']} {m['model_id']} part {m['part']}"
+            + (f" at {m['kbps'] / 1000:.0f} Mbit/s" if m.get("kbps") else "")
+            for m in moves
+        ]
     return lines
 
 
@@ -117,6 +129,15 @@ def peer_lines(peer, now, every):
         kept = storage.get("kept") or {}
         if kept:
             lines.append("    keeps " + ", ".join(f"{k[:-3]} {v / 1024:.0f} GB" for k, v in kept.items() if v))
+    # From this node's v0.3.362: the room a peer plans and loads by, in its own word.
+    room = {k[:-3].replace("_", " "): v for k, v in (peer.get("room") or {}).items() if v is not None}
+    if room:
+        lines.append("  room: " + ", ".join(f"{k} {v / 1024:.1f} GB" for k, v in room.items()))
+    if peer.get("active_requests"):
+        lines.append(f"  busy: {peer['active_requests']} request(s) now")
+    runs = peer.get("planned_runs") or []
+    if runs:
+        lines.append("  planned: " + ", ".join(f"{r['model_id']} [{r['start']}..{r['end']})" for r in runs))
     lines += [f"  loaded: {loaded(e)}" for e in peer.get("resident") or []]
     ends = [e for e in peer.get("worker_ends") or [] if e["how"] != "stopped"]
     lines += [

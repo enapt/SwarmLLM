@@ -66,6 +66,8 @@ pub(crate) fn capability_as_kept(
     cap.keep_worker_ends_bounded();
     // And the parts it says it moved.
     cap.keep_part_moves_bounded();
+    // And the runs it says it was planned.
+    cap.keep_planned_runs_bounded();
     // Its round-trip minima too (#540): finite, in range, none about itself.
     cap.keep_rtt_minima_bounded();
     cap.issued_at_ms = crate::daemon::state::swarm_use::issued_at_as_kept(
@@ -108,6 +110,9 @@ fn resident_entry_json(r: &crate::types::ResidentModelLayers) -> serde_json::Val
         "layers": r.layers,
         "ranges": r.ranges.iter().map(|g| [g.start, g.end]).collect::<Vec<_>>(),
         "card_layers": r.card_layers,
+        // Range by range, in the order of `ranges`: one may sit whole on the
+        // card and another partly beside it, which the sum cannot say.
+        "card_layers_by_range": r.ranges.iter().map(|g| g.card_layers).collect::<Vec<_>>(),
         "decode_us_per_layer": r.decode_us_per_layer,
         // The card's free memory its load read (#3 (j13)).
         "card_free_at_load_mb": r.card_free_at_load_mb,
@@ -355,6 +360,31 @@ pub fn serialize_peer_to_json(
         o.insert(
             "part_moves".into(),
             serde_json::json!(peer.capability.as_ref().map(|c| &c.part_moves)),
+        );
+        // The run of each model its own placement gave it
+        // (`NodeCapability::planned_runs`), beside the room it plans and loads
+        // by, all in its own word: the most its models may take of the card,
+        // the room for a load now, on the card and in memory beside it, and
+        // the most its models may take of its memory. Display only.
+        let cap = peer.capability.as_ref();
+        o.insert(
+            "planned_runs".into(),
+            serde_json::json!(cap.map(|c| &c.planned_runs)),
+        );
+        o.insert(
+            "room".into(),
+            serde_json::json!({
+                "card_budget_mb": cap.and_then(|c| c.card_budget_mb),
+                "card_room_mb": cap.and_then(|c| c.card_room_mb),
+                "beside_card_mb": cap.and_then(|c| c.machine_room_beside_card_mb),
+                "memory_ceiling_mb": cap.and_then(|c| c.model_memory_ceiling_mb),
+            }),
+        );
+        // Requests it runs now, its owner's and the swarm's together, by its
+        // last health answer: a figure timed on it is read beside this.
+        o.insert(
+            "active_requests".into(),
+            serde_json::json!(peer.active_request_count),
         );
         o.insert("priced_rtt_ms".into(), serde_json::json!(priced_rtt_ms));
         // How this node reaches it now (`PeerLinks::reached`, #578 (3)):
@@ -4123,6 +4153,11 @@ mod tests {
         let moves: Vec<serde_json::Value> = (0..40)
             .map(|i| json!({"model_id": "m", "part": i, "at": i, "how": "gave_back_for_room"}))
             .collect();
+        // The first of its planned runs names a model no store could hold.
+        let runs: Vec<serde_json::Value> = (0..20)
+            .map(|i| if i == 0 { "x".repeat(5000) } else { "m".into() })
+            .map(|m: String| json!({"model_id": m, "start": 0, "end": 4}))
+            .collect();
         let cap: crate::types::NodeCapability = serde_json::from_value(json!({
             "node_id": vec![7u8; 32],
             "ram_total_mb": 0,
@@ -4134,11 +4169,14 @@ mod tests {
             "uptime_seconds": 0,
             "version": "0.3.358-alpha",
             "part_moves": moves,
+            "planned_runs": runs,
         }))
         .expect("a capability as a peer sends it");
         let kept = capability_as_kept(cap);
         let at: Vec<i64> = kept.part_moves.iter().map(|m| m.at).collect();
         assert_eq!(at, (24..40).collect::<Vec<_>>());
+        assert_eq!(kept.planned_runs.len(), crate::types::MOST_PLANNED_RUNS);
+        assert!(kept.planned_runs.iter().all(|r| r.model_id == "m"));
     }
 
     /// This computer's own region is read from the LIVE config and as a

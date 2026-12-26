@@ -459,6 +459,10 @@ pub struct ModelMgmt {
     /// (`NodeCapability::part_moves`) and `/api/admin/prune-history`; kept
     /// across restarts.
     pub(crate) part_moves: crate::model::auto_manage::part_moves::PartMoves,
+    /// The run of each model this computer's own placement gave it, as last
+    /// planned. Written only by `AutoShardManager::card_ranges`; read only for
+    /// `NodeCapability::planned_runs`.
+    pub(crate) planned_runs: DashMap<crate::types::ModelId, (u32, u32)>,
     /// R111: latest computed Wishlist snapshot. ArcSwap so the dashboard +
     /// REST + future HfWatcher all read a lock-free snapshot. Refreshed on
     /// every WS stats build (cheap pass over the model registry) and on
@@ -1152,6 +1156,32 @@ impl ModelMgmt {
         true
     }
 
+    /// This computer's planned runs as it tells them
+    /// (`NodeCapability::planned_runs`): of the models `told` names, the ones
+    /// others already know it holds parts of; the widest runs first.
+    pub fn published_planned_runs(
+        &self,
+        told: impl Fn(&crate::types::ModelId) -> bool,
+    ) -> Vec<crate::types::PlannedRun> {
+        let mut runs: Vec<_> = self
+            .planned_runs
+            .iter()
+            .filter(|r| told(r.key()))
+            .map(|r| crate::types::PlannedRun {
+                model_id: r.key().0.clone(),
+                start: r.value().0,
+                end: r.value().1,
+            })
+            .collect();
+        runs.sort_by(|a, b| {
+            (b.end - b.start)
+                .cmp(&(a.end - a.start))
+                .then_with(|| a.model_id.cmp(&b.model_id))
+        });
+        runs.truncate(crate::types::MOST_PLANNED_RUNS);
+        runs
+    }
+
     /// Clear a shard's download backoff after a successful completion.
     pub fn clear_shard_download_backoff(&self, shard_id: &crate::types::ShardId) {
         self.shard_download_backoff.remove(shard_id);
@@ -1706,6 +1736,7 @@ mod tests {
             parts_promised: Arc::new(dashmap::DashMap::new()),
             room_lost: Default::default(),
             part_moves: Default::default(),
+            planned_runs: Default::default(),
             wishlist: arc_swap::ArcSwap::from_pointee(
                 crate::model::auto_manage::wishlist::Wishlist::default(),
             ),

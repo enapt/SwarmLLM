@@ -1724,6 +1724,7 @@ pub(super) mod tests {
             resident_layers: Vec::new(),
             worker_ends: Vec::new(),
             part_moves: Vec::new(),
+            planned_runs: Vec::new(),
             rtt_minima: Vec::new(),
             context_ceiling_tokens: None,
             model_load_ms_per_gib: None,

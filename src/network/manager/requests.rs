@@ -1957,6 +1957,24 @@ impl NetworkManager {
             index = shard_id.index,
             "P2P shard download complete — registered and announced"
         );
+        let bytes = self
+            .shared_state
+            .model_registry
+            .get_manifest(&shard_id.model_id)
+            .and_then(|m| {
+                m.shards
+                    .iter()
+                    .find(|s| s.index == shard_id.index)
+                    .map(|s| s.size_bytes)
+            });
+        if let Some(bytes) = bytes {
+            self.shared_state.models.part_moves.landed(
+                &shard_id,
+                bytes,
+                sole_sender.is_none(),
+                chrono::Utc::now().timestamp(),
+            );
+        }
         let mname = self
             .shared_state
             .model_registry

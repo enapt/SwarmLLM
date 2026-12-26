@@ -1226,6 +1226,20 @@ pub struct NodeCapability {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub part_moves: Vec<PartMove>,
 
+    /// The run of each model this node's OWN placement last gave it
+    /// (`coverage::card_ranges`), at most [`MOST_PLANNED_RUNS`]. Shown, never
+    /// planned by: every node plans for itself.
+    ///
+    /// Why: a 12 GB card with room for a 12B's 48 layers held its last four
+    /// for days, and from here "it was planned four", "it cannot fetch the
+    /// rest" and "it plans nothing for it" read alike (#773, 2026-12-26).
+    ///
+    /// `#[serde(default)]` (empty) for an older build, and where nothing is
+    /// planned; a reader keeps at most [`MOST_PLANNED_RUNS`]
+    /// ([`NodeCapability::keep_planned_runs_bounded`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planned_runs: Vec<PlannedRun>,
+
     /// The longest conversation this node serves for ANY model, before each
     /// model's own declared limit: its `inference.max_seq_len_override`, or the
     /// shipped default cap when that is unset. What it serves for a given model
@@ -1573,6 +1587,29 @@ pub struct PartMove {
     /// give-back as the file went.
     pub at: i64,
     pub how: PartMoveKind,
+    /// Of a part fetched from other computers and checked: how fast it came,
+    /// in kbit/s from [`Self::at`] until it had landed, its wait for a sender
+    /// included. `None` while it is on its way, for a part from its origin,
+    /// and from an older build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kbps: Option<u32>,
+    /// Did more than one computer send it — it moved off a slow one (#774), or
+    /// was begun again from what an earlier attempt had left?
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_several: bool,
+}
+
+/// The most planned runs a node publishes, and a reader keeps
+/// ([`NodeCapability::planned_runs`]).
+pub const MOST_PLANNED_RUNS: usize = 8;
+
+/// The layers `[start, end)` of one model a node's own placement gave it
+/// ([`NodeCapability::planned_runs`]).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct PlannedRun {
+    pub model_id: String,
+    pub start: u32,
+    pub end: u32,
 }
 
 /// The rule that moved a part ([`PartMove::how`]): `took_…` began a fetch,
@@ -1624,6 +1661,14 @@ impl NodeCapability {
             .retain(|m| m.model_id.len() <= MOST_WORKER_END_MODEL_ID_BYTES);
         let over = self.part_moves.len().saturating_sub(MOST_PART_MOVES);
         self.part_moves.drain(..over);
+    }
+
+    /// A peer's [`Self::planned_runs`] as a reader keeps them: the first
+    /// [`MOST_PLANNED_RUNS`], none naming an over-long model id.
+    pub fn keep_planned_runs_bounded(&mut self) {
+        self.planned_runs
+            .retain(|r| r.model_id.len() <= MOST_WORKER_END_MODEL_ID_BYTES);
+        self.planned_runs.truncate(MOST_PLANNED_RUNS);
     }
 
     /// A peer's [`Self::worker_ends`] as a reader keeps them: the newest

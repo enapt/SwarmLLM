@@ -90,8 +90,28 @@ impl PartMoves {
             part: part.index,
             at: now,
             how,
+            kbps: None,
+            from_several: false,
         });
         true
+    }
+
+    /// `part`, `bytes` long, came from other computers and passed its check at
+    /// `now`: how fast, for the swarm to read (`PartMove::kbps`). Nothing where
+    /// this computer's own rules did not fetch it.
+    pub(crate) fn landed(&self, part: &ShardId, bytes: u64, from_several: bool, now: i64) {
+        let mut moves = self.lock();
+        let Some(took) = moves
+            .iter_mut()
+            .rev()
+            .find(|m| is_of(m, part))
+            .filter(|m| !m.how.gave_back() && m.kbps.is_none())
+        else {
+            return;
+        };
+        let secs = now.abs_diff(took.at).max(1);
+        took.kbps = Some(u32::try_from(bytes.saturating_mul(8) / 1000 / secs).unwrap_or(u32::MAX));
+        took.from_several = from_several;
     }
 
     /// How long ago, in seconds, this computer gave `part` back, and how many
@@ -297,6 +317,25 @@ mod tests {
         assert!(!took(4 * HOUR), "given back since");
         moves.note(&part(1), PartMoveKind::TookAHole, 5 * HOUR);
         assert!(took(6 * HOUR));
+    }
+
+    /// What is told of a part's fetch is the last one's: its speed once it
+    /// landed, once; nothing of a part no rule here fetched.
+    #[test]
+    fn a_part_that_landed_says_how_fast_it_came() {
+        let moves = PartMoves::default();
+        moves.landed(&part(3), 1_000_000, false, 5);
+        assert!(moves.published(5).is_empty());
+        moves.note(&part(0), PartMoveKind::TookItsPlace, 100);
+        assert_eq!(moves.published(101)[0].kbps, None, "on its way");
+        // 250 MB in 20 s.
+        moves.landed(&part(0), 250_000_000, true, 120);
+        moves.landed(&part(0), 1, false, 121);
+        let told = &moves.published(130)[0];
+        assert_eq!((told.kbps, told.from_several), (Some(100_000), true));
+        moves.note(&part(0), PartMoveKind::GaveBackForRoom, 200);
+        moves.landed(&part(0), 1_000_000, false, 201);
+        assert_eq!(moves.published(202)[1].kbps, None);
     }
 
     /// A give-back is remembered until the part is taken again; a fetch begun

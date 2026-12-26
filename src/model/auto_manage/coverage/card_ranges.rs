@@ -1129,6 +1129,14 @@ impl AutoShardManager {
         }
         book.plans
             .insert(manifest.id.clone(), (now + PLAN_ANSWERS_FOR, plan.clone()));
+        let told = &self.shared_state.models.planned_runs;
+        match plan
+            .as_ref()
+            .and_then(|p| p.run_of(self.shared_state.identity.node_id()))
+        {
+            Some(run) => told.insert(manifest.id.clone(), run),
+            None => told.remove(&manifest.id).map(|(_, run)| run),
+        };
         plan
     }
 

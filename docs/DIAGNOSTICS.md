@@ -805,6 +805,20 @@ for more: N MB` under the storage lines, and an activity entry (`storage_full_pa
 room. Planners read `storage` (`coverage::room_to_fetch_bytes`), so a full computer is planned only
 what it can make room for and is left out of the download ring (`takes_ring_places`).
 
+## "A far computer holds too few parts of a model, and will not take more" (2026-12-26, #773)
+
+`python3 examples/fleet_report.py` prints, for each computer, three lines that tell the causes apart, all in its own word:
+- `planned:` the run its own placement gave it (`planned_runs`, from v0.3.362 on that computer). Planned few: its plan is the
+  cause. Planned many and holding few: its fetches are.
+- `room:` what it plans and loads by: the most its models may take of its card (`card budget`), the room there for a load now
+  (`card room`), the memory beside the card and the most of its memory. No `card budget` where a card is shown: an older release,
+  or a card its owner turned off.
+- `N came at …` how fast the parts it fetched came from other computers, and how many came from more than one
+  (`kbps`, `from_several` of `part_moves`; #774 moves a part off a slow sender).
+
+An empty `planned:` on v0.3.362 or later means its placement gives it no run of a model it holds a part of. At that computer,
+the log line is `DIAG: card ranges planned`.
+
 ## "A far computer runs our model with too few layers on its card" (2026-11-14, #3 (j13))
 
 Each `resident` entry in the peer list (`/api/admin/peers`) says how the far computer placed
