@@ -20,8 +20,25 @@ const PRE_QWEN2: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[d
 /// Qwen3.5 — like Qwen2 but combining marks stay attached to their base letter.
 const PRE_QWEN35: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
-/// GPT-4o, and Llama-4. Splits runs of case so `SCREAMINGCase` breaks sensibly.
-const PRE_GPT4O: &str = r"[^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))*((?=[\p{L}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?((?=[\p{L}])([^a-z]))+((?=[\p{L}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// GPT-4o, Llama-4 and Muse Glimmer. Splits runs of case so `SCREAMINGCase`
+/// breaks sensibly. A combining mark stays with its letter (`\p{M}`), as in the
+/// models' own `tokenizer.json`: without it every Thai, Hindi, Bengali or
+/// vocalised Arabic word was cut at each vowel sign (llama.cpp #30845).
+const PRE_GPT4O: &str = r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+/// Tekken: every Mistral model since Nemo (Small 3.x, Ministral, Devstral).
+/// GPT-4o's runs of case, no contractions, one digit at a time.
+const PRE_TEKKEN: &str = r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+/// Tekken with digits in groups of three, counted from the right.
+const PRE_TEKKEN_NUM3: &str = r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+/// DeepSeek-V3's, last of its three passes; Hunyuan's and JoyAI's too.
+const PRE_DEEPSEEK3: &str = r##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"##;
+
+/// Seed-Coder: Llama-3's with one digit at a time, and a newline never joined
+/// to the punctuation before it.
+const PRE_SEED_CODER: &str = r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}\r\n]+|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 /// Pre-tokenizer regex patterns for a GGUF `tokenizer.ggml.pre` value.
 ///
@@ -41,13 +58,18 @@ fn pre_tokenizer_patterns(pre_type: &str) -> Option<&'static [&'static str]> {
     Some(match pre_type {
         // The Llama-3 pattern and everything llama.cpp routes to it.
         "llama3" | "llama-v3" | "llama-bpe" | "falcon3" | "falcon-h1" | "pixtral" | "midm-2.0"
-        | "lfm2" | "jina-v5-nano" | "dbrx" | "smaug-bpe" | "glm4" | "chatglm-bpe" | "jais-2" => {
-            &[PRE_LLAMA3]
-        }
+        | "lfm2" | "jina-v5-nano" | "dbrx" | "smaug-bpe" | "glm4" | "glm5" | "chatglm-bpe"
+        | "jais-2" => &[PRE_LLAMA3],
         "qwen2" | "deepseek-r1-qwen" | "kormo" | "f2llmv2" | "megrez" | "stablelm2" | "hunyuan"
         | "solar-open" => &[PRE_QWEN2],
-        "qwen35" => &[PRE_QWEN35],
-        "gpt-4o" | "llama4" | "kanana2" | "talkie" | "minimax-m2" => &[PRE_GPT4O],
+        "qwen35" | "qwen4" => &[PRE_QWEN35],
+        "gpt-4o" | "llama4" | "kanana2" | "talkie" | "minimax-m2" | "inkling2" => &[PRE_GPT4O],
+        "tekken" => &[PRE_TEKKEN],
+        "tekken-num3" => &[PRE_TEKKEN_NUM3],
+        "deepseek-v3" | "hunyuan-dense" | "joyai-llm" => {
+            &[r"\p{N}{1,3}", r"[一-龥぀-ゟ゠-ヿ]+", PRE_DEEPSEEK3]
+        }
+        "seed-coder" => &[PRE_SEED_CODER],
         "gpt-2" | "gpt2" | "phi-2" | "jina-es" | "jina-de" | "gigachat" | "jina-v2-es"
         | "jina-v2-de" | "a.x-4.0" | "mellum" | "modern-bert" | "exaone4" | "jina-v1-en"
         | "jina-v2-code" | "roberta-bpe" | "mpt" | "olmo" | "jais" | "trillion"
@@ -72,6 +94,31 @@ fn pre_tokenizer_patterns(pre_type: &str) -> Option<&'static [&'static str]> {
         "whitespace" => &[r"\S+|\s+"],
         _ => return None,
     })
+}
+
+/// Is a word (one fragment of [`pre_tokenizer_patterns`]) that is itself an
+/// entry taken as that entry, whatever the merges would make of it? llama.cpp's
+/// `ignore_merges`, for the families whose `tokenizer.json` sets it: some of
+/// their entries are reached by no order of merges.
+fn whole_words_before_merges(pre_type: &str) -> bool {
+    matches!(
+        pre_type,
+        "llama3"
+            | "llama-v3"
+            | "llama-bpe"
+            | "falcon3"
+            | "falcon-h1"
+            | "midm-2.0"
+            | "jina-v5-nano"
+            | "lfm2"
+            | "pixtral"
+            | "tekken"
+            | "tekken-num3"
+            | "qwen4"
+            | "glm4"
+            | "glm5"
+            | "inkling2"
+    )
 }
 
 /// Does the vocabulary itself declare token `id` special — a CONTROL (3) or
@@ -170,6 +217,8 @@ pub struct BpeTokenizer {
     /// Pre-tokenization regex patterns, applied in sequence: each pass
     /// re-splits the fragments the previous pass produced.
     pre_tok_res: Vec<fancy_regex::Regex>,
+    /// [`whole_words_before_merges`].
+    whole_words: bool,
     /// Special tokens sorted by length descending (for matching)
     special_tokens: Vec<(String, u32)>,
     /// Whether this is a SentencePiece tokenizer (uses ▁ for spaces, no byte encoding)
@@ -269,6 +318,7 @@ impl BpeTokenizer {
             merge_ranks,
             byte_encoder,
             pre_tok_res,
+            whole_words: !is_sentencepiece && whole_words_before_merges(pre_type),
             special_tokens,
             is_sentencepiece,
             gemma4,
@@ -444,6 +494,11 @@ impl BpeTokenizer {
 
         if chars.is_empty() {
             return vec![];
+        }
+        if self.whole_words {
+            if let Some(&id) = self.token_to_id.get(chars.concat().as_str()) {
+                return vec![id as i64];
+            }
         }
 
         // Single char: direct lookup
@@ -1502,6 +1557,48 @@ mod pre_tokenizer_tests {
         assert_eq!(encode_with("llama-bpe", "123"), vec!["123"]);
     }
 
+    /// How Mistral's own tokenizer cuts text: a newline stays with the
+    /// punctuation before it, a digit stands alone, runs of case part. Every
+    /// Mistral since Nemo names this rule, which was missing here, so code and
+    /// lists reached the model in pieces it was not trained on (2026-12-27; 11
+    /// of 20 texts as llama.cpp cuts them, 20 of 20 since).
+    #[test]
+    fn tekken_cuts_text_as_mistrals_tokenizer_does() {
+        let words = |pre: &str, text: &str| -> Vec<String> {
+            BpeTokenizer::from_gguf(&bpe_vocab(), &merges(), pre, "gpt2", &[])
+                .pre_tokenize(text)
+                .into_iter()
+                .map(String::from)
+                .collect()
+        };
+        assert_eq!(
+            words("tekken", "x: 12;\n\nHTTPServer it's"),
+            ["x", ":", " ", "1", "2", ";\n\n", "HTTPServer", " it", "'s"]
+        );
+        assert_eq!(words("tekken-num3", "1234567"), ["1", "234", "567"]);
+        // A vowel sign stays with its letter: one word, not one a sign.
+        for pre in ["tekken", "gpt-4o"] {
+            assert_eq!(words(pre, "हिन्दी भाषा"), ["हिन्दी", " भाषा"], "{pre}");
+        }
+    }
+
+    /// A word that is an entry is that entry where the family's tokenizer says
+    /// so, though no merge makes it.
+    #[test]
+    fn a_word_the_merges_cannot_reach_is_its_own_entry() {
+        let mut vocab = bpe_vocab();
+        vocab.push("hew".into());
+        let first = |pre: &str| {
+            let ids = BpeTokenizer::from_gguf(&vocab, &merges(), pre, "gpt2", &[]).encode("hew");
+            ids.iter()
+                .map(|id| vocab[*id as usize].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(first("tekken"), ["hew"]);
+        assert_eq!(first("llama-bpe"), ["hew"]);
+        assert_eq!(first("qwen2"), ["he", "w"]);
+    }
+
     /// Pre-tokenizer patterns need not cover their whole input — the GPT-2 one
     /// does not match interior whitespace runs. Fragments between matches must
     /// survive; dropping them deleted characters from the prompt outright.
@@ -1540,6 +1637,10 @@ mod pre_tokenizer_tests {
             "qwen35",
             "gpt-4o",
             "llama4",
+            "tekken",
+            "tekken-num3",
+            "deepseek-v3",
+            "seed-coder",
             "gpt-2",
             "default",
             "falcon",
