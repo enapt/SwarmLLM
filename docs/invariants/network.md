@@ -8925,9 +8925,21 @@ asks for both at once — both went to the same holder, every time.
   re-fetch comes whole from one holder, which a second failure blames. And the computer that sent the last chunk of a
   failed mixed part is never moved to again for a day (`NO_MOVE_TO_AFTER_A_FAILED_PART`, `bar_part_moves_to`). That is
   not a trust dock, since it may be honest and the earlier sender not; it loses only the move, so it costs this node at
-  most one part a day. Leaving a mixed part by answering "busy" (#335) predates the move and is unchanged. A rate is
-  read only off a WHOLE 8 MiB chunk: a part's last chunk is mostly the round trip that asked for it
-  (`PART_RATE_SMALLEST_CHUNK`).
+  most one part a day. Leaving a mixed part by answering "busy" (#335) predates the move and is unchanged.
+  **A rate is read off 8 MiB, or off 5 seconds, of one computer's answers — whichever comes first (#774, 2026-12-26).** It
+  used to need one WHOLE 8 MiB chunk, because a part's last chunk is mostly the round trip that asked for it. Since #642
+  (v0.3.357) a holder makes each answer no larger than its link carries in half a second (`next_answer_bytes`), so a whole
+  chunk comes only over ~70 Mbit/s and more — and the move is for holders under 50. The two ranges do not meet: the rate was
+  read only where it is not needed. This computer's log: 51 moves on 12-21, then one in the three days after, and 9 off one
+  fast holder on 12-25; on 12-26 three parts came from one Mac in Italy at 3.9 Mbit/s together (pieces of 64-256 KB), still
+  ranked at the gigabit "no limit" stands for, while the computer in the same house, which held two of them, was asked for
+  none. Now `PartTransfer::rate_reading` sums a transfer's answers until they are a reading (`is_a_part_rate_reading`);
+  another sender starts the sum over, and what is left at a part's end is dropped, so a short last chunk is still no reading
+  alone. The time counted is ask to landing, round trips included: that IS what one more part would get. Prior art: aria2
+  (`SpeedCalc.cc`) divides the bytes of the last 10 s by their time, whatever the pieces; two readings of 5 s are that window.
+  **What a change to either side must keep:** the holder's sizing and the downloader's reading are one mechanism —
+  `a_holder_too_slow_for_a_whole_chunk_is_still_measured` runs the one against the other on every link the move is for.
+  A/B `SWARMLLM_PART_RATE_SMALL_ANSWERS=0`.
   Known and left: a rate is end to end, so on a computer whose own downlink is under 50 Mbit/s every holder reads
   under it. Each unmeasured holder is then tried once for two chunks (again 10 min after its reading goes stale), and
   the newcomer's origin-first check (`most_upload_to_spare_kbps`) prefers HuggingFace, which that link cannot fetch

@@ -682,11 +682,28 @@ pub const PART_RATE_STANDS_FOR: std::time::Duration = std::time::Duration::from_
 /// start (a fresh stream, a pacer's empty bucket) as well as the link.
 pub const PART_RATE_SAMPLES_BELIEVED: u32 = 2;
 
-/// Only a whole chunk is a reading of a link: a part's last chunk, 1 to 8 MiB,
-/// carries the same round trip that asked for it, so a 1 MiB tail at
-/// 100 Mbit/s over 200 ms reads ~3.5x slow and, half the smoothed figure,
-/// could move the next part off a holder that never slowed down.
-pub const PART_RATE_SMALLEST_CHUNK: u64 = crate::network::protocol::SHARD_CHUNK_SIZE;
+/// The bytes that make a reading of a holder's rate at once: a whole chunk. A
+/// part's last chunk alone is none — 1 to 8 MiB, it carries the same round trip
+/// that asked for it, so a 1 MiB tail at 100 Mbit/s over 200 ms reads ~3.5x
+/// slow and, half the smoothed figure, could move the next part off a holder
+/// that never slowed down.
+pub const PART_RATE_READING_BYTES: u64 = crate::network::protocol::SHARD_CHUNK_SIZE;
+
+/// The time that makes one, however few bytes came in it: answers summed until
+/// they took this long (`PartTransfer::rate_reading`, #774). A holder makes its
+/// answers no larger than its link carries in half a second
+/// (`upload_pacer::ANSWER_DELAY_TARGET`, #642), so a whole chunk comes only
+/// from a link of ~70 Mbit/s and up — and until 2026-12-26 only a whole chunk
+/// was a reading: no holder a part should move away from was ever measured.
+/// Two readings ([`PART_RATE_SAMPLES_BELIEVED`]) are the 10 s window aria2
+/// reads a server's speed over (`SpeedCalc.cc`), whatever its pieces' sizes.
+pub const PART_RATE_READING_LASTS: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Are `bytes` that took `secs` to come a reading of their holder's rate?
+pub fn is_a_part_rate_reading(bytes: u64, secs: f64) -> bool {
+    secs > 0.001
+        && (bytes >= PART_RATE_READING_BYTES || secs >= PART_RATE_READING_LASTS.as_secs_f64())
+}
 
 /// A holder's rate after one more chunk at `sample_kbps`: the mean of the two
 /// while the last stands ([`PART_RATE_STANDS_FOR`]), else the chunk alone.
@@ -870,10 +887,10 @@ impl ModelMgmt {
         }
     }
 
-    /// A chunk of `bytes` from `holder` took `secs` from its ask to its landing,
-    /// while `holder` was sending this node `transfers` parts, this one
-    /// included (#517 C). A chunk smaller than [`PART_RATE_SMALLEST_CHUNK`], or
-    /// one timed at nothing, is no reading.
+    /// `bytes` from `holder` took `secs` from their ask to their landing (one
+    /// answer, or several: `PartTransfer::rate_reading`), while `holder` was
+    /// sending this node `transfers` parts, this one included (#517 C). Too few
+    /// of both are no reading ([`is_a_part_rate_reading`]).
     pub fn note_part_rate_from(
         &self,
         holder: &crate::types::NodeId,
@@ -881,7 +898,7 @@ impl ModelMgmt {
         secs: f64,
         transfers: usize,
     ) {
-        if bytes < PART_RATE_SMALLEST_CHUNK || secs <= 0.001 {
+        if !is_a_part_rate_reading(bytes, secs) {
             return;
         }
         let kbps = (bytes as f64 * 8.0 / 1000.0 / secs) * transfers.max(1) as f64;

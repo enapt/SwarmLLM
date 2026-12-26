@@ -1185,9 +1185,14 @@ impl NetworkManager {
         // What this holder delivered, for the ranking of this
         // part's holders and of every next part's (#517 C): the
         // chunk's rate times the parts it is sending us, this one
-        // included — its delivery to this node as a whole.
+        // included — its delivery to this node as a whole. A slow
+        // holder answers in small pieces, so they are summed (#774).
         let holder = self.peer_to_node.get(&peer).map(|r| r.clone());
-        if let Some(holder) = &holder {
+        let reading = self
+            .shard_download_progress
+            .get_mut(&shard_id)
+            .and_then(|t| t.rate_reading(peer, chunk_len, chunk_secs));
+        if let (Some(holder), Some((bytes, secs))) = (&holder, reading) {
             let from_it = self
                 .shared_state
                 .models
@@ -1198,7 +1203,7 @@ impl NetworkManager {
                 + 1;
             self.shared_state
                 .models
-                .note_part_rate_from(holder, chunk_len, chunk_secs, from_it);
+                .note_part_rate_from(holder, bytes, secs, from_it);
         }
 
         // Update acquisition_progress so the frontend download bar moves

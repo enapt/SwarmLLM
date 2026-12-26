@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #774**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #775**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -6316,9 +6316,12 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-26** (#761, #763, #766, #767, #768, #769, #770, #771, #773)
-- #773 — A computer that once had little room for a model kept the few layers it was given, however much room it got later — FIXED 2026-12-26: a run held whole grows
-  around what it holds, and never moves. Evidence: `docs/invariants/memory.md` § "A short run held whole grows with the room, and never moves".
+**Closed 2026-12-26** (#761, #763, #766, #767, #768, #769, #770, #771, #773, #774)
+- #774 — A part being fetched stayed with a slow computer for as long as it took, though another could send it several times as fast — FIXED 2026-12-26: a slow
+  computer's small answers are summed into a reading of its speed; since v0.3.357 only a fast one was ever measured. Evidence: `docs/invariants/network.md` § "A part is
+  asked of the holder with the most upload to spare for it".
+- #773 — A computer that once had little room for a model kept the few layers it was given, however much room it got later — FIXED 2026-12-26: a run grows and
+  shrinks around what the computer holds of it, and never moves off that. Evidence: `docs/invariants/memory.md` § "A run grows and shrinks with the room…".
 - #771 — A check of nine or more guesses took a mixture-of-experts split six times as long as one of eight, on both computers — FIXED 2026-12-26: a card reads
   9-31 rows of experts with the kernel it reads prompts with. Evidence: `docs/invariants/inference.md` § "A check of 9 rows or more reads its experts with MMQ…".
 - #770 — Fewer layers on a far computer were priced as a shorter way there, so a reply over two cards was sent round by a processor and back — FIXED 2026-12-26:

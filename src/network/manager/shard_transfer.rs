@@ -869,7 +869,7 @@ pub(super) enum PartAsk {
 /// differed ("smart ban", blog.libtorrent.org, 2011). A part here has one
 /// hash, of the whole file, so a part with several senders blames none: a
 /// failed check implicates a computer only when every byte came from it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct PartTransfer {
     /// The offset the next chunk is asked for; the bytes before it are on disk.
     pub(super) next_offset: u64,
@@ -877,6 +877,19 @@ pub(super) struct PartTransfer {
     /// The figure last told the swarm, and when (#620) — `None` until the
     /// transfer has said it is under way.
     announced: Option<(u32, std::time::Instant)>,
+    /// What has come since its sender's rate was last read
+    /// ([`PartTransfer::rate_reading`]): who sends, the bytes, their seconds.
+    unread: Option<(libp2p::PeerId, u64, f64)>,
+}
+
+/// Whether answers smaller than a whole chunk are summed into a reading of
+/// their holder's rate (#774). A/B: `SWARMLLM_PART_RATE_SMALL_ANSWERS=0` reads
+/// a whole chunk alone, as before.
+fn reads_small_answers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("SWARMLLM_PART_RATE_SMALL_ANSWERS").map_or(true, |v| v.trim() != "0")
+    })
 }
 
 /// How far a part moves before this node says so again (#620) — the HF
@@ -920,7 +933,37 @@ impl PartTransfer {
                 PartSenders::Several
             },
             announced: None,
+            unread: None,
         }
+    }
+
+    /// An answer of `bytes` from `peer` took `secs` from its ask to its
+    /// landing: what this and the answers before it amount to, once they are a
+    /// reading of its rate (`is_a_part_rate_reading`), and the count starts
+    /// over. Another sender's answers start it over too, and what is left at a
+    /// part's end is dropped with this record.
+    pub(super) fn rate_reading(
+        &mut self,
+        peer: libp2p::PeerId,
+        bytes: u64,
+        secs: f64,
+    ) -> Option<(u64, f64)> {
+        use crate::daemon::state::is_a_part_rate_reading;
+        let (before, took) = match self.unread.take() {
+            Some((from, bytes, secs)) if from == peer && reads_small_answers() => (bytes, secs),
+            _ => (0, 0.0),
+        };
+        // An answer nobody timed counts for neither.
+        let (bytes, secs) = if secs > 0.001 {
+            (before.saturating_add(bytes), took + secs)
+        } else {
+            (before, took)
+        };
+        if is_a_part_rate_reading(bytes, secs) {
+            return Some((bytes, secs));
+        }
+        self.unread = Some((peer, bytes, secs));
+        None
     }
 
     /// The figure to tell the swarm now that `received` of `total` bytes are
@@ -1125,6 +1168,74 @@ pub(super) fn next_ask(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #774: the holders a part should move away from are the slow ones, and a
+    /// slow holder never answers with a whole chunk: it makes each answer as
+    /// large as its link carries in half a second (#642). For three days only a
+    /// whole chunk was a reading, so none of them was ever measured, and a part
+    /// stayed with one at 4 Mbit/s for as long as it took. Here the holder's
+    /// sizing runs against the downloader's readings, on every link the move is
+    /// for: each is measured within half a minute of its first answer.
+    #[test]
+    fn a_holder_too_slow_for_a_whole_chunk_is_still_measured() {
+        use crate::network::manager::upload_pacer::{next_answer_bytes, ANSWER_FIRST_BYTES};
+        let peer = libp2p::PeerId::random();
+        let trip = 0.3;
+        for mbps in [
+            1u64,
+            4,
+            12,
+            30,
+            crate::model::auto_manage::ORIGIN_FIRST_BELOW_MBPS,
+        ] {
+            let link = mbps as f64 * 1e6 / 8.0;
+            let mut t = PartTransfer::starting_at(0);
+            let (mut size, mut clock, mut readings) = (ANSWER_FIRST_BYTES, 0.0, Vec::new());
+            while readings.len() < 2 {
+                let on_the_link = size as f64 / link;
+                let secs = trip + on_the_link;
+                clock += secs;
+                assert!(
+                    clock < 30.0,
+                    "{mbps} Mbit/s: {readings:?} after {clock:.0} s"
+                );
+                assert!(size < crate::network::protocol::SHARD_CHUNK_SIZE);
+                if let Some((bytes, took)) = t.rate_reading(peer, size, secs) {
+                    readings.push(bytes as f64 / took);
+                }
+                size =
+                    next_answer_bytes(size, size, std::time::Duration::from_secs_f64(on_the_link));
+            }
+            // What reached this computer, round trips included: one answer at a
+            // time never fills the link, and never exceeds it.
+            for got in readings {
+                assert!(
+                    (0.35 * link..link).contains(&got),
+                    "{mbps} Mbit/s read as {:.1}",
+                    got * 8.0 / 1e6
+                );
+            }
+        }
+    }
+
+    /// What is summed is one computer's: another's answers start the sum over.
+    /// A whole chunk is a reading by itself, a part's short last answer none.
+    #[test]
+    fn a_rate_reading_is_of_one_computers_answers() {
+        let (a, b) = (libp2p::PeerId::random(), libp2p::PeerId::random());
+        const MIB: u64 = 1024 * 1024;
+        let mut t = PartTransfer::starting_at(0);
+        assert_eq!(t.rate_reading(a, 8 * MIB, 0.7), Some((8 * MIB, 0.7)));
+        assert_eq!(t.rate_reading(a, MIB, 0.3), None);
+        assert_eq!(t.rate_reading(b, MIB, 4.9), None);
+        assert_eq!(t.rate_reading(b, MIB, 0.0), None, "nobody timed it");
+        assert_eq!(t.rate_reading(b, MIB, 0.5), Some((2 * MIB, 5.4)));
+        assert_eq!(
+            t.rate_reading(b, MIB, 0.5),
+            None,
+            "each reading starts anew"
+        );
+    }
 
     /// #620: a fetch says it is under way at its first ask, then every 5 %,
     /// and on a slow link any movement after 45 s quiet — receivers forget a
