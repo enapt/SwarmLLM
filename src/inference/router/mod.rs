@@ -389,6 +389,10 @@ fn number_before(text: &str, marker: &str) -> Option<u32> {
 /// A refusal asked for up front states the count; one met at the forward is an
 /// error's text, and says what the load needs, what the budget allows and what
 /// is in use (`process_pool::ram_refusal_words`, `vram::describe_cpu_refusal`).
+/// Where the budget's note says what is free "right now", that is the figure it
+/// allowed (`vram::RamBudget::limiting_figure`) and what is in use has left it
+/// already; otherwise the figure is the cap on everything together. The shorter
+/// words carry no note and are read as the cap, the smaller room of the two.
 /// The layers take the room in proportion, rounded down and always fewer than
 /// were refused. A load whose memory is the EXPERTS' of some layers on a card
 /// (`vram::describe_experts_refusal`) is not in proportion to the layers.
@@ -404,7 +408,11 @@ pub(crate) fn layers_a_refused_load_has_room_for(words: &str, asked: (u32, u32))
             let needed = number_after(words, "needs about ").filter(|&mb| mb > 0)?;
             let allowed = number_after(words, "budget allows ")?;
             let in_use = number_before(words, " MB is already in use")?;
-            let room = u64::from(allowed.saturating_sub(in_use));
+            let room = if words.contains("; right now ") {
+                u64::from(allowed)
+            } else {
+                u64::from(allowed.saturating_sub(in_use))
+            };
             u32::try_from(u64::from(width) * room / u64::from(needed)).unwrap_or(u32::MAX)
         }
     };

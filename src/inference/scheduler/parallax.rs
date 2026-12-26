@@ -527,18 +527,23 @@ pub(super) fn led_hop_ms(from: &NodeCandidate, to: &NodeCandidate) -> Option<f32
 /// the cheapest chain cut a far peer's four layers into two visits (the 35B's
 /// candidates of 2026-12-22: 238 ms a token unseen). Zero where the visit is
 /// priced already: an unmeasured peer, a fixed cost a visit, the peer's own
-/// word. Asked by the search and by a plan's price alike.
+/// word. Where a figure is priced as a visit and its layers
+/// ([`NodeCandidate::visit_and_layer_ms`]) each run pays that visit, which is
+/// less than the trip where the layers' own floor kept some of it: the rest is
+/// added here. Asked by the search and by a plan's price alike.
 fn second_visit_ms(c: &NodeCandidate, range: (u32, u32), ahead: u32, num_layers: u32) -> f32 {
     let holds_one_trip = c.observed_latency_ms_per_layer.is_some()
         && c.observed_fixed_ms_per_visit.is_none()
         && c.observed_latency_timed_on
-            .is_none_or(|t| t.carries_the_round_trip())
-        // Priced as a visit and its layers, each run pays its own trip.
-        && c.visit_and_layer_ms(range, ahead).is_none();
+            .is_none_or(|t| t.carries_the_round_trip());
     if !holds_one_trip {
         return 0.0;
     }
-    c.latency_ms as f32 * c.rounds_entered(range, ahead, num_layers) * attempts(c)
+    let paid = c
+        .visit_and_layer_ms(range, ahead)
+        .map_or(0.0, |(visit, _)| visit);
+    let unpaid = (c.latency_ms as f32 - paid).max(0.0);
+    unpaid * c.rounds_entered(range, ahead, num_layers) * attempts(c)
 }
 
 /// Compute per-vertex cost for a (candidate, range) pair, as a chain this
@@ -5775,6 +5780,44 @@ mod tests {
         assert!(
             (visits - 2.0 * trip - on_this_network).abs() < 0.01 * trip,
             "two trips, no third: {visits}"
+        );
+    }
+
+    /// Where the layers' own floor keeps part of the trip in their price, the
+    /// visit taken out is less than the trip — and a second visit still costs
+    /// a whole one. Charged the visit again it was 14 ms for 142, and cutting a
+    /// far computer's layers into two visits looked nearly free.
+    #[test]
+    fn a_second_visit_costs_the_whole_trip_where_the_layers_kept_part_of_it() {
+        let local = NodeId([9u8; 32]);
+        let mut all = gpt_oss_over_two_cards();
+        all[1].stated_ms_per_layer = Some(18.0);
+        let (visit, layer) = all[1].visit_and_layer_ms((14, 16), 0).expect("a visit");
+        assert!(
+            (layer - 18.0).abs() < 0.01 && visit < 20.0,
+            "{visit} {layer}"
+        );
+        let seg = |byte: u8, range: (u32, u32)| PipelineSegment {
+            node_id: NodeId([byte; 32]),
+            shard_id: ShardId {
+                model_id: ModelId("m".into()),
+                index: 0,
+            },
+            layer_range: range,
+            fresh_slice: false,
+        };
+        let again = [
+            seg(9, (0, 14)),
+            seg(2, (14, 16)),
+            seg(3, (16, 18)),
+            seg(2, (18, 24)),
+        ];
+        let a_pass =
+            chain_cost_terms(&again, &all, &local, 24, None).network_ms / ASSUMED_FORWARD_PASSES;
+        let on_this_network = 1.0;
+        assert!(
+            (a_pass - (visit + 142.0 + on_this_network)).abs() < 1.0,
+            "the first visit's {visit}, then a trip: {a_pass}"
         );
     }
 

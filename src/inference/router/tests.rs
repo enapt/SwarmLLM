@@ -2076,8 +2076,12 @@ fn a_refused_load_says_how_many_layers_have_room() {
                 and SwarmLLM uses at most 70% of that (5460 MB) so loading a model cannot push \
                 the machine into swap";
     assert_eq!(room(&itemised(note, 5460, 0), (4, 16)), Some(10));
-    // What other models hold there is not room.
-    assert_eq!(room(&itemised(note, 5460, 3000), (4, 16)), Some(4));
+    // What other models hold has left the memory that is free already.
+    assert_eq!(room(&itemised(note, 5460, 3000), (4, 16)), Some(10));
+    assert_eq!(room(&itemised(note, 5460, 6000), (4, 16)), Some(10));
+    // It is part of a cap on everything together, and so not room.
+    let cap = "`resources.max_ram_mb` is 5460 MB";
+    assert_eq!(room(&itemised(cap, 5460, 3000), (4, 16)), Some(4));
     assert_eq!(
         room(&itemised("", 5460, 5460), (4, 16)),
         None,

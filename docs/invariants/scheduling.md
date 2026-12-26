@@ -1498,7 +1498,11 @@ stand-in, the moment it refuses (so a stand-in taking over does not lose the fac
 - **A refused load states what it needs, what is allowed and what is in use.** The layers take that room in proportion,
   rounded down and always fewer than were asked (`router::layers_a_refused_load_has_room_for`): 12 × 5460 / 6076 = 10. It
   counts as `Loading`, from the first layer asked for, as the up-front answer does.
-- **A worker that could not grow names no room left**, so the one count it bears out is what it has loaded, any of it.
+  Where free memory was the limit ("right now … MB of memory is free") the figure IS the room: what is in use has left it
+  already. Only a cap on everything together has that taken off (the first version took it off both, and left out a computer
+  with room; review of the same day).
+- **A worker that could not grow names no room left**, so the one count it bears out is what it has loaded, any of it — and
+  only where that is fewer than were asked: a count that rules nothing out sends the same part again, so it is barred.
 - **Anything else is barred as before**: a card out of memory, a dead worker, a peer gone silent. So is a load refused for
   the experts it keeps in memory beside a card: that figure is not in proportion to the layers.
 - **Once a request.** A peer that had counted already and refuses again is barred, so a figure that does not hold costs one
@@ -2490,12 +2494,16 @@ detour with half the guesses in a check.
 
 `NodeCandidate::visit_and_layer_ms` splits the figure in (ms a visit, ms a layer) with what `decode_figure_off_our_link` takes out;
 at the width it was timed at the two add up to the figure. `vertex_cost_as` charges the visit as network, to the first part of a run on
-that computer only; `second_visit_ms` then adds the trip for a later part of one run no more (each run already pays its own); greedy's
+that computer only; `second_visit_ms` adds what a second run's own visit leaves of the trip: nothing as a rule, but nearly all of it
+where the layers' floor (`prior_ms_per_layer_over`) kept the trip in their price; greedy's
 `estimated_cost_per_layer` takes the layers' figure alone, since it adds the trip itself (a measured far peer paid it twice). What
 the peer spends on a visit beyond the trip stays in the layers until a fit finds it (#659: the fixed cost is not the round trip). Not
 for a figure that never held the trip: a prompt pass's, a hop's own report, a fit's slope. Tests
 `a_narrower_segment_far_away_still_pays_the_whole_trip` (the live candidates; red under the switch) and
-`a_trip_is_charged_once_a_visit_however_its_run_is_cut`. A/B `SWARMLLM_VISIT_TRIP=spread`.
+`a_trip_is_charged_once_a_visit_however_its_run_is_cut`, `a_second_visit_costs_the_whole_trip_where_the_layers_kept_part_of_it`. A/B
+`SWARMLLM_VISIT_TRIP=spread`.
+Seen on the real link the same day: with the switch the planner sent the two questions round by the processor (4 segments, 5.7 and 5.5 tok/s),
+without it straight over the two cards `[0,16)` + `[16,24)` (7.5 and 6.3).
 Prior art: Petals prices a server's blocks and the ping into its span apart, the ping once an entry (`sequence_manager.py`).
 
 → `docs/invariants/scheduling.md`

@@ -493,6 +493,11 @@ pub(crate) fn a_refused_part_is_held_to_what_fits(
             .get(node)
             .and_then(|p| p.capability.as_ref().map(|c| c.layers_loaded_of(&model.0)))
             .unwrap_or(0);
+        // As many as were asked, or more, rules nothing out: the same part
+        // would be sent again.
+        if loaded >= asked.1.saturating_sub(asked.0) {
+            return false;
+        }
         (loaded, LayersCounted::Caches)
     } else {
         return false;

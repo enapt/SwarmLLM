@@ -11561,6 +11561,11 @@ fn a_peer_with_no_room_to_grow_keeps_the_layers_it_has_loaded() {
         )
     };
     assert!(!held(&c), "nothing loaded there that it said: no count");
+    publish_resident(&state, &c, &model, (16, 32));
+    assert!(
+        !held(&c),
+        "as many layers as it was asked for: the same part would be sent again"
+    );
     assert!(held(&b));
     let after = scheduler
         .gather_candidates(
