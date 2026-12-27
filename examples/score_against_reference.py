@@ -59,6 +59,7 @@ reply for a 3B model.
 """
 import datetime
 import json
+import re
 import sys
 
 import numpy as np
@@ -111,6 +112,13 @@ def main():
         add_generation_prompt=True,
         bos_token=llm.detokenize([llm.token_bos()], special=True).decode(),
         eos_token=llm.detokenize([llm.token_eos()], special=True).decode())
+    # Phi-3/3.5 mark their turn tags `rstrip`: the newline the template writes
+    # after one is never a token. llama.cpp follows that only where the file's
+    # NAME holds "phi-3" or "phi3" (llama-vocab.cpp), and ours says "Phi 3.5":
+    # 22 prompt tokens where the node has 16, and gaps of 19 on replies that
+    # take the model's first choice 95 times in 96 (2026-12-27).
+    if llm.metadata.get("general.architecture") == "phi3":
+        rendered = re.sub(r"(<\|(?:system|user|assistant|end)\|>)\s+", r"\1", rendered)
     ptoks = llm.tokenize(rendered.encode(), add_bos=False, special=True)
     print(f"prompt tokens: {len(ptoks)}")
 

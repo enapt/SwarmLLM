@@ -40,14 +40,15 @@ residual).
 
 ## ▶ PRIORITIES — read this first
 
-**Ranked 2026-12-25 (evening), with every computer in the swarm on v0.3.360.** ONE list, rewritten in place when the order changes; the text it replaces goes
+**Ranked 2026-12-25, read again at the v0.3.363 publish (2026-12-27).** ONE list, rewritten in place when the order changes; the text it replaces goes
 to the archive's § "PRIORITIES as they stood". The order follows the user's standing directions: fast splits of the
 models between (~14B, 27-35B, 70B) at 20-30 tok/s are THE aim, cards first, the load spread thin, new users first,
 and a model-independent speed lever every night that reaches processors and the Mac.
 
 **0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** An open
 entry closes on a confirming read; a closed one is reopened only if the read contradicts it.
-- **All of these can be read now**: the seven other computers have run v0.3.360 since 2026-12-25 05:51Z, Australia's 12 GB card included.
+- **Owed from v0.3.363, first**: #772 on real links (gpt-oss-20b, Ornith 1.5 9B, Qwen3 8B in halves; `end_guesser` in the fleet report), #787 (a mixture model stays whole),
+  #786 (`whose_round`), #783 (`far_rested`), Llama 3.1 8B whole on an 8 GB card (`lends=true`), #390 (does a split of Muse 30B form?).
 - **Owed from v0.3.360**: #751 (learned guesses from ITS end: any split with no helper here), #753 (Gemma, gpt-oss-20b in trees), #757
   (whole replies of a Gemma 4 split), #755 (a split's first reply after typing), #756/#758 (an asker without a card), #461 (3) (a far card that was full
   when a model loaded takes it back). #752 is confirmed there already.
@@ -63,9 +64,9 @@ entry closes on a confirming read; a closed one is reopened only if the read con
   hand-off), #490, #453 (a widening gate arm), #557 (the Intel Mac, offline since 12-07), #660, #637's tail, #656, #658.
 
 **1. Split speed of the models between** (the aim). What v0.3.358 to v0.3.360 built for it waits on the checks above. To build next:
-1. **#762** — a line that LOSES packets was read as one that is full: built 2026-12-26, a losing line writes at a clean one's speed on the rig. Left: the real
-   link at a busy hour.
-2. **#772** (→ #428, #437, #436) — a block drafter where a split ends: built 2026-12-26, gpt-oss-20b over two computers 140 ms apart from 6.0 / 5.4 to 10.5 / 9.5 tok/s on the rig. Left: the real links on the next release, the
+1. **#762** — a line that LOSES packets was read as one that is full: built 2026-12-26, a losing line writes at a clean one's speed on the rig. Left: a real
+   line that loses 5% or more (two sittings of 2026-12-27 had under 1%).
+2. **#772** (→ #428, #437, #436) — a block drafter where a split ends: built 2026-12-26, gpt-oss-20b over two computers 140 ms apart from 6.0 / 5.4 to 10.5 / 9.5 tok/s on the rig. In v0.3.363. Left: the real links, the
    near layers' share (~7% more words), more models. Apart from it, the 30B's flow test: prose ≥ 15 or code ≥ 25 tok/s in some arm, else drop it.
 3. **#745** — Gemma 4's own helper at a split's last segment: 1.5-2.4x on the rig, 1.3-1.9x where that computer has no card; its file is fetched there
    since 2026-12-26. Left: the real link, the 26B.
@@ -3266,7 +3267,7 @@ wakes no expert on a processor, which is what made gpt-oss no faster on 8 GB.
   `draft-dflash`; FR-Spec; Cascade (arXiv 2506.20675) for MoE checks.
 
 #### #772 — A block drafter where a split ends: the near layers' share, and the models past gpt-oss
-`P1` · perf-split · **PARTIAL — the drafter at the end, short of the near layers' rows, built and measured 2026-12-26 (on main)** · history: #428 (the drafter beside the first segment), #745 (Gemma 4's helper at the last)
+`P1` · perf-split · **PARTIAL — the drafter at the end, short of the near layers' rows, in v0.3.363** · history: #428 (the drafter beside the first segment), #745 (Gemma 4's helper at the last)
 
 **Now:** gpt-oss-20b cut at layer 14, 140 ms apart, first askings: 10.5 / 9.5 tok/s on code / prose against 6.0 / 5.4 with v0.3.362's guesser; 1 ms apart 27.8 / 20.9 against 15.6 / 19.5. Qwen 3.5 4B 18.7 / 21.3 against 7.6 / 7.0, 9B 20.7 / 10.7 against 5.7 / 5.2. No new row on the wire. On a
 PROCESSOR's end too since 2026-12-27: 4B 15.6 / 15.1 s → 8.1 / 7.1 (80 words, 140 ms apart), gpt-oss 14.3 / 15.2 → 12.1 / 12.3. Qwen3 14B with a DFlash 2 (first layers on a processor): 19.5 / 19.3 s → 9.2 / 12.0 where it ends on a card, Qwen3 8B 11.8 / 12.1 → 3.3 / 4.6, Qwen3 4B 8.1 / 7.7 → 3.6 / 3.7, Ornith 1.5 9B 13.9 / 14.7 → 5.2 / 7.0 and its uncensored copy
@@ -3274,7 +3275,7 @@ PROCESSOR's end too since 2026-12-27: 4B 15.6 / 15.1 s → 8.1 / 7.1 (80 words, 
 and what bounds it: `docs/invariants/inference.md` § "A block drafter where a split ends".
 
 **Left, in order:**
-1. **The real links**, once the release is on Australia and Belgium: laptop + Australia wrote 5.9-6.8 code, 5.8 prose on .362, laptop + Belgium 3.6 / 3.7 (12-26, `~/swarmllm-gate/n1227/f1.out`). The asking computer's line of the reply says who guessed (`far_by`,
+1. **The real links**, now that v0.3.363 is out (2026-12-27), as soon as Australia and Belgium run it: laptop + Australia wrote 5.9-6.8 code, 5.8 prose on .362, laptop + Belgium 3.6 / 3.7 (12-26, `~/swarmllm-gate/n1227/f1.out`). The asking computer's line of the reply says who guessed (`far_by`,
    `far_drafter`: `NoRoom` or `NotHeld` there is the answer to "why not"), and every computer says it of its own ends (`end_guesser` in `examples/fleet_report.py`).
 2. **The near layers' share, one 8-bit row a word** (probe: 3.34 against 3.11 words a check of code, 2.46 against 2.27 of chat, a chain of 7). The drafter's first weight has no bias, so each earlier segment adds its layers' share and ONE row crosses inside
    the check, at any chain length. It rides every forward; the tail stages the rows and commits the walked path's only. Every feature bit is taken (bit 63): a second word beside `NodeCapability::features` first, as #754 plans, asked by the sender.
