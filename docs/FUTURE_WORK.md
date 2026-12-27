@@ -47,7 +47,7 @@ and a model-independent speed lever every night that reaches processors and the 
 
 **0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** An open
 entry closes on a confirming read; a closed one is reopened only if the read contradicts it.
-- **Owed from v0.3.364, first**: #793 (the reported virtual machine still offered 55-76 MB eight minutes after its update: why?), #791 (a day after:
+- **Owed from v0.3.364, first**: #793 (read 12-27: no better on that machine, the ask stops before the shortage its host answers to; the fix is in the entry), #791 (a day after:
   do requests gather on the upload that runs?), #790 on a 12 GB card (a 9B with its drafter at 1 / 2 / 4 / 8 chats).
 - **Owed from v0.3.363**: #772 on real links (gpt-oss-20b, Ornith 1.5 9B, Qwen3 8B in halves; `end_guesser` in the fleet report),
   #786 (`whose_round`), #783 (`far_rested`), Llama 3.1 8B whole on an 8 GB card (`lends=true`), #390 (does a split of Muse 30B form?).
@@ -2694,9 +2694,10 @@ code items are small (below); take one only with an `nsys` before/after.
   the cast back; skip the output head on all but the last chunk; one untraced single-row `mul_mat_vec_q4_K` per layer;
   int8 tensor-core MMQ port (large).
 - DEAD on this card: "share the f16 activation cast across q/k/v" (MMQ is used, one quantize already shared).
-- Not checked at long context: Qwen 3.5 and a MoE model whole on the card. GLM-4-9B disagrees with llama.cpp at a few
-  positions on every path (tokenizer lead, pre-existing). 2026-12-27: the factorial reply scores 87-88 of 95 first
-  choices with ONE token 17.8 behind (rank 3 at worst) in v0.3.363 and v0.3.364 alike: find that token first.
+- Not checked at long context: Qwen 3.5 and a MoE model whole on the card. GLM-4-9B's factorial reply scores 87-88 of 95 first
+  choices, the misses near-ties. Its ONE token 17.8 behind is no fault (found 2026-12-27): it is the first. GLM-4's prompt ends at
+  `<|assistant|>`, the model writes the newline first and the node trims it (it counts 96 tokens, the text has 95), so the scorer judged
+  "Certainly" where the model had chosen the newline. `score_against_reference.py` now scores that newline too.
 - A/B: `SWARMLLM_QMATMUL_CUBLAS_ACC=32`, `SWARMLLM_SILU_ROWS=divided`, `SWARMLLM_BSHD_HALF=compose`,
   `SWARMLLM_HEADS_FIRST=divided`, `SWARMLLM_FLASH_OUT=copied`.
 
@@ -5002,13 +5003,21 @@ that end where the balloon stands still or the machine swaps, and gives way to a
 balloon's size; a load fetches it just before it is charged, and is refused where it does not come. Machines without a balloon never run any of it. The refusal's hint no longer
 advises a higher contribution level where it is at Maximum. No wire change: an older requester sees the room too.
 `docs/invariants/memory.md` § "Memory a virtual machine's host holds".
-**Field, 2026-12-27 14:01Z:** that machine ran v0.3.364 for 8.5 minutes, idle, and offered 55-76 MB (`ram_model_budget_mb`; `ram_room_stood_mb` 146): 1 of 36
-layers, no better than before. The first ask is due within 30 s of the start and lasts at most 3 minutes, so it ran and brought nothing, ended early, or never
-ran; nothing on the wire says which. Not yet known, to be told apart: the host gives only when free memory falls below the 192 MB an ask leaves
-(`LEFT_FREE_MB`), the machine swaps more than 64 MB (`MOST_SWAPPED_MB`), or the balloon stands still for 12 s first (`STILL_FOR`).
-**Next:** (1) say it over the wire: the last ask's `returned_mb`, `took_ms`, `ended` and what the host holds, additive in `NodeCapability`, shown in
-`/api/admin/peers`; (2) replay the report's own test in the test guests (512 MB touched at once with 388 MB free brought 192 MB in 1 s and 384 MB in 4 s) against a
-host that answers only to need; (3) then its log's "asked for it back" line and its offered room beside `Balloon:`. If its host returns less than 100 MB a second, a 5 GB model needs more than the 60 s a load waits: then fetch while loading, part by part.
+**Field, 2026-12-27:** that machine ran v0.3.364 idle for over 16 minutes and offered 0-76 MB (`ram_model_budget_mb`; `ram_room_stood_mb` 146), no better
+than before. **Read off the code the same day: the ask as built cannot repeat the report's own test.** An offer of 73 MB means ~483 MB available
+(`available − 410`), so the ask takes four steps of 64 MB, stops with ~230 free (`LEFT_FREE_MB` 192), waits 12 s, ends as `StoodStill`, and
+`Learned::after` takes that as the host's answer for six hours (`COUNTED_FOR`). Below 256 MB available (the report read 220-340) it takes NOTHING and
+draws the same conclusion. The report touched 512 MB with 388 available, 124 more than there was, and only that moved the balloon. `Vm::reported` and
+`balloon_vm/host.py` did not show it because both hosts give without a shortage. Not yet proven on the machine itself: nothing on the wire says how the ask ended.
+**Prior art (2026-12-27):** the guest's driver takes memory back by itself only when the kernel is about to kill something (`virtio_balloon.c`, an OOM
+notifier, 1 MiB a call); every other return is the host's own policy. `MemTotal` still reads 8 GB, so that feature is on. But the balloon went on shrinking with 304 MB available, and there was
+swap left, so it was most likely the host answering a shortage. No published controller names a threshold or 192 MB steps (Proxmox: host usage, 100 MB per 10 s).
+**Next:** (1) an ask that stood still without having pressed is no answer: never keep it for six hours; (2) where the gentle ask moved nothing, press once,
+bounded: go on past what is free by no more than a part of `SwapFree`, for a few seconds, watching `Balloon`, `SwapFree` and `/proc/pressure/memory`,
+only when learning, never without swap. ⚠ Never by a child process left to be killed: under systemd's `OOMPolicy=stop` that stops the whole node, and this one is a
+systemd service; (3) say it over the wire: the last ask's `returned_mb`, `took_ms`, `ended`, additive in `NodeCapability`, shown in `/api/admin/peers`;
+(4) a test host in `balloon_vm` that answers only to a shortage, on which today's ask must FAIL first. If its host returns less than 100 MB a second, a 5 GB
+model needs more than the 60 s a load waits: then fetch while loading, part by part.
 
 #### #624 — Concurrent requests to one remote holder wait end to end
 `P4` · scheduling · **built 2026-12-19**, residual: the across-computer measurement · from a field report's measurements (2026-12-12, v0.3.341)

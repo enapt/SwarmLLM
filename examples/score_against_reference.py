@@ -67,6 +67,24 @@ from jinja2 import Environment
 from llama_cpp import Llama
 
 
+def written_before_a_reply(asked, answered):
+    """The whitespace the chat template puts between the end of the prompt and
+    an assistant's text, or "". GLM-4's prompt ends at `<|assistant|>` and its
+    turns read `<|assistant|>\\n` + text, so the model writes the newline as its
+    first token, which the node trims. Scored without it, the reply's first word
+    stood where the model had chosen the newline: 17.773 logits behind on every
+    release, read as a defect of ours twice (2026-12-27)."""
+    mark = "\x00reply\x00"
+    try:
+        whole = answered({"role": "assistant", "content": mark})
+    except Exception:  # a template that takes no such turn
+        return ""
+    if not whole.startswith(asked) or mark not in whole:
+        return ""
+    between = whole[len(asked):whole.index(mark)]
+    return between if between.isspace() else ""
+
+
 def main():
     args = sys.argv[1:]
     lora = None
@@ -106,12 +124,17 @@ def main():
         raise Exception(message)
 
     env.globals["raise_exception"] = raise_exception
-    rendered = env.from_string(llm.metadata["tokenizer.chat_template"]).render(
-        messages=([{"role": "system", "content": system}] if system else [])
-        + (conversation or [{"role": "user", "content": prompt}]),
-        add_generation_prompt=True,
-        bos_token=llm.detokenize([llm.token_bos()], special=True).decode(),
-        eos_token=llm.detokenize([llm.token_eos()], special=True).decode())
+    messages = (([{"role": "system", "content": system}] if system else [])
+                + (conversation or [{"role": "user", "content": prompt}]))
+
+    def render(turns, ask):
+        return env.from_string(llm.metadata["tokenizer.chat_template"]).render(
+            messages=turns, add_generation_prompt=ask,
+            bos_token=llm.detokenize([llm.token_bos()], special=True).decode(),
+            eos_token=llm.detokenize([llm.token_eos()], special=True).decode())
+
+    rendered = render(messages, True)
+    lead = written_before_a_reply(rendered, lambda turn: render(messages + [turn], False))
     # Phi-3/3.5 mark their turn tags `rstrip`: the newline the template writes
     # after one is never a token. llama.cpp follows that only where the file's
     # NAME holds "phi-3" or "phi3" (llama-vocab.cpp), and ours says "Phi 3.5":
@@ -153,6 +176,11 @@ def main():
                 rtoks = marker("<think>") + text("\n" + reasoning)
         else:
             rtoks = text(reply)
+            # The node trims a reply's leading whitespace. Where its own count
+            # says the model wrote the template's newline first, score that too.
+            if lead and len(text(lead + reply)) == row.get("tokens"):
+                rtoks = text(lead + reply)
+                print(f"    ({label}: scored with the {lead!r} the model wrote first)")
         if not rtoks:
             print(f"--- {label}: empty reply")
             continue
