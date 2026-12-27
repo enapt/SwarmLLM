@@ -126,7 +126,7 @@ struct OneFile {
 
 impl UploadFiles {
     /// An upload that is one file, read as it is.
-    fn whole(url: String) -> Self {
+    pub fn whole(url: String) -> Self {
         UploadFiles(vec![OneFile {
             url,
             bytes: None,

@@ -3979,8 +3979,9 @@ split is cut behind that layer. llama.cpp's numbers again (1.000000 on 48 tokens
 
 **And its upload**, two files of 24 and 12 GB (UD-Q4_K_M), is one model of 35 GB here (#404).
 
-**Next:** (c) its first part is 12 GB, 11.5 of them ONE tensor: a broken download starts that again from zero, so a part resumes in the
-middle of a range; (d) the card: the mix is ordinary kernels, its cost a token has to be measured, and
+Its first part is 12 GB, 11.5 of them ONE tensor; since the same day a download that breaks goes on at the byte it ended at.
+
+**Next:** (d) the card: the mix is ordinary kernels, its cost a token has to be measured, and
 so has the table's on a slow disk (16 reads a word); (e) a real file's reply, then `supported_list`. Later: trees of guesses, pictures and
 conversations past 2,048 positions, each refused by name today.
 

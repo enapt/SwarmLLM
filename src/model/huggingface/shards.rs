@@ -1,5 +1,6 @@
 use std::time::SystemTime;
 
+use super::landing::Landing;
 use super::{hf_headers, DownloadProgress, BYTE_RANGE_COALESCE_GAP, HF_DOWNLOAD_CLIENT};
 
 pub fn parse_retry_after(value: &str) -> Option<u64> {
@@ -158,7 +159,11 @@ pub struct DownloadedPart {
 /// Coalesces nearby byte ranges into fewer HTTP Range requests, then packs
 /// the tensor data sequentially into `shard_{idx:03}.bin`.
 ///
-/// Connection errors are retried up to 3 times with backoff.
+/// **A connection that ends is gone on with where it ended**, however often:
+/// only three tries in a row that bring nothing give the download up, and what
+/// came is kept for the next one, over a restart too ([`Landing`]). Until
+/// 2026-12-27 a line that broke in the middle of a request — most parts are one
+/// — threw the part away, some 500 MB, and an unsteady line never finished it.
 ///
 /// **The bytes on disk are the bytes received, or this fails.** The bytes are
 /// hashed as they arrive; once written, the file is synced (`sync_all`) and
@@ -178,477 +183,241 @@ pub async fn download_shard(
     progress_tx: Option<tokio::sync::mpsc::Sender<DownloadProgress>>,
     cancel_flag: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<DownloadedPart, String> {
-    let client = &*HF_DOWNLOAD_CLIENT;
-
     // An upload in several files is read as one (`several_files`): each request
     // goes to the file that holds its bytes.
     let files =
         super::probe::files_of(repo_id, filename, super::probe::Credentials::IfConfigured).await?;
+    let delays = &crate::config::NETWORK_RETRY_DELAYS;
+    download_from(&files, dest_dir, layout, progress_tx, cancel_flag, delays).await
+}
+
+/// Why a connection brought no more of a part.
+enum Stopped {
+    /// The line, or the server for now: what came stays and the rest is asked
+    /// for again, after `wait` seconds where the server named them.
+    Broke {
+        why: String,
+        wait: Option<u64>,
+    },
+    /// Asked again it would be the same, or the disk refused.
+    ForGood(String),
+    Cancelled,
+}
+
+/// The byte of the upload a part goes on at, `written` bytes of its `tensors`
+/// (offset and size, ascending) being here; `None` once all are.
+pub(super) fn goes_on_at(tensors: &[(u64, u64)], mut written: u64) -> Option<u64> {
+    for &(offset, size) in tensors {
+        if written < size {
+            return Some(offset + written);
+        }
+        written -= size;
+    }
+    None
+}
+
+/// Fetch `request` from byte `at` of the upload to its end, writing the bytes of
+/// `tensors` as they arrive and leaving out the gaps between them. `seen` is
+/// told how far into the request the download has come.
+async fn fetch_from(
+    landing: &mut Landing,
+    request: &super::several_files::Request<'_>,
+    at: u64,
+    tensors: &[(u64, u64)],
+    cancelled: &(dyn Fn() -> bool + Sync),
+    seen: &(dyn Fn(u64) + Sync),
+) -> Result<(), Stopped> {
+    use futures::StreamExt;
+    let broke = |why: String| Stopped::Broke { why, wait: None };
+    let in_file = |at: u64| request.place.at + (at - request.start);
+    let asked = format!("bytes={}-{}", in_file(at), in_file(request.end) - 1);
+    let resp = hf_headers(HF_DOWNLOAD_CLIENT.get(request.place.url))
+        .header("Range", asked)
+        .send()
+        .await
+        .map_err(|e| broke(format!("the request failed: {e}")))?;
+    let status = resp.status();
+    if status.is_server_error() || status.as_u16() == 429 {
+        let wait = (resp.headers().get("retry-after"))
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_retry_after);
+        return Err(Stopped::Broke {
+            why: format!("HuggingFace answered {status}"),
+            wait,
+        });
+    }
+    // 200 is the whole file from its first byte: not the bytes asked for.
+    if status.as_u16() != 206 {
+        return Err(Stopped::ForGood(format!(
+            "Shard download returned {status}"
+        )));
+    }
+    let mut pos = at;
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        if cancelled() {
+            return Err(Stopped::Cancelled);
+        }
+        let data = chunk.map_err(|e| broke(format!("the line broke: {e}")))?;
+        // Never past what was asked for, whatever was sent.
+        let len = (data.len() as u64).min(request.end - pos) as usize;
+        for (s, l) in tensor_slices_in_chunk(tensors, pos, len) {
+            landing
+                .write(&data[s..s + l])
+                .await
+                .map_err(Stopped::ForGood)?;
+        }
+        pos += len as u64;
+        seen(pos - request.start);
+        if len < data.len() {
+            break;
+        }
+    }
+    if pos < request.end {
+        return Err(broke(format!(
+            "the line ended {} bytes early",
+            request.end - pos
+        )));
+    }
+    Ok(())
+}
+
+/// [`download_shard`] of an upload whose files are known. `delays`: the seconds
+/// waited before each try after one that brought nothing.
+async fn download_from(
+    files: &super::several_files::UploadFiles,
+    dest_dir: &std::path::Path,
+    layout: &crate::inference::split::LayerShardLayout,
+    progress_tx: Option<tokio::sync::mpsc::Sender<DownloadProgress>>,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
+    delays: &[u64],
+) -> Result<DownloadedPart, String> {
     let shard_index = layout.index;
+    let cancelled = || cancel_flag.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire));
 
     std::fs::create_dir_all(dest_dir).map_err(|e| format!("Failed to create dir: {e}"))?;
-
-    // Pre-flight disk space check
-    crate::model::check_disk_space(dest_dir, layout.size_bytes).map_err(|e| e.to_string())?;
-
     let dest_path = dest_dir.join(crate::model::shard::shard_filename(shard_index));
     let tmp_path = dest_dir.join(format!(
         "{}.tmp",
         crate::model::shard::shard_filename(shard_index)
     ));
-    // R138 (closes R105 deferral): sidecar that binds the on-disk
-    // partial .tmp to the layout it was downloaded against. Without
-    // this, an HF tensor layout change between a partial download
-    // (V1 offsets) and a resume attempt (V2 offsets) could coincidentally
-    // size-match and resume by APPENDING V2 bytes to V1 prefix — silently
-    // corrupting the shard. We hash the (offset, size) pairs sorted by
-    // offset and refuse to resume if the layout drifted. The sidecar is
-    // tiny (32 bytes hex + a u64) and lives alongside the .tmp file; it
-    // is removed on successful rename to dest_path AND on any error
-    // cleanup of the .tmp.
-    let layout_path = dest_dir.join(format!(
-        "{}.tmp.layout",
-        crate::model::shard::shard_filename(shard_index)
-    ));
 
-    // Build byte ranges from tensor locations (gguf_offset, size)
-    let tensor_ranges: Vec<(u64, u64)> = layout
+    // The part is its tensors' bytes, one after another in file order.
+    let mut tensors: Vec<(u64, u64)> = layout
         .tensors
         .iter()
         .map(|(_, offset, size)| (*offset, *size))
         .collect();
-
-    // Compute a stable layout hash over the (offset, size) ordered list.
-    // Tensor names omitted on purpose: the bytes we write only depend on
-    // (offset, size). Two different tensor namings with identical offsets
-    // would produce identical bytes; one HF revision that renamed a
-    // tensor without changing offsets is safe to resume.
+    tensors.sort_by_key(|(offset, _)| *offset);
+    let expected_size: u64 = tensors.iter().map(|(_, size)| size).sum();
+    // What the bytes of a partial file depend on, and so what it is kept for.
+    // Not the tensors' names: a revision that renamed one and moved none gives
+    // the same bytes.
     let layout_hash: [u8; 32] = {
-        let mut sorted = tensor_ranges.clone();
-        sorted.sort_by_key(|(off, _)| *off);
         let mut hasher = blake3::Hasher::new();
-        for (off, sz) in &sorted {
-            hasher.update(&off.to_le_bytes());
-            hasher.update(&sz.to_le_bytes());
+        for (offset, size) in &tensors {
+            hasher.update(&offset.to_le_bytes());
+            hasher.update(&size.to_le_bytes());
         }
         hasher.finalize().into()
     };
 
     // Coalesce nearby ranges (4MB gap tolerance) to reduce HTTP requests
-    let requests = files.requests(&tensor_ranges, BYTE_RANGE_COALESCE_GAP)?;
-    let coalesced: Vec<(u64, u64)> = requests.iter().map(|r| (r.start, r.end)).collect();
-    let total_download_bytes: u64 = coalesced.iter().map(|(s, e)| e - s).sum();
-    let expected_tensor_bytes: u64 = layout.tensors.iter().map(|(_, _, sz)| sz).sum();
+    let requests = files.requests(&tensors, BYTE_RANGE_COALESCE_GAP)?;
+    let total_download_bytes: u64 = requests.iter().map(|r| r.end - r.start).sum();
 
-    // Pre-compute how many tensor bytes each coalesced range contributes for resume support
-    let mut range_tensor_bytes: Vec<u64> = Vec::with_capacity(coalesced.len());
-    for (range_start, range_end) in &coalesced {
-        let bytes: u64 = layout
-            .tensors
-            .iter()
-            .filter(|(_, off, sz)| *off >= *range_start && *off + *sz <= *range_end)
-            .map(|(_, _, sz)| sz)
-            .sum();
-        range_tensor_bytes.push(bytes);
-    }
-
-    // Resume support: check if tmp file exists with partial data
-    let existing_bytes = tokio::fs::metadata(&tmp_path)
-        .await
-        .map(|m| m.len())
-        .unwrap_or(0);
-    let mut ranges_to_skip: usize = 0;
-    if existing_bytes > 0 {
-        // R138 (closes R105 deferral) — guard the resume against an HF
-        // tensor layout change between the prior partial download and
-        // this attempt. We refuse to resume unless the sidecar layout
-        // hash exists AND matches the current layout. Mismatch or
-        // missing sidecar → discard both files and restart.
-        // Two very different things can put us on the restart path — the
-        // layout genuinely changed, or the sidecar could not be read — and a
-        // bare `.ok()` reports both as "missing", including a permission or
-        // I/O error that says nothing about the layout at all. Say which,
-        // because this line is the only evidence a field report can carry
-        // about why a shard restarted from zero.
-        let sidecar = match tokio::fs::read(&layout_path).await {
-            Ok(raw) => Some(raw),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => {
-                tracing::warn!(
-                    shard = shard_index,
-                    path = %layout_path.display(),
-                    error = %e,
-                    "Could not read the layout sidecar — treating it as absent, \
-                     so this shard restarts from the beginning"
-                );
-                None
-            }
-        };
-        let layout_matches = sidecar
-            .as_deref()
-            .map(|raw| raw == layout_hash.as_slice())
-            .unwrap_or(false);
-        if !layout_matches {
-            let why = match sidecar.as_deref() {
-                None => "no layout sidecar alongside the .tmp",
-                Some(_) => "the remote file's tensor layout changed",
-            };
-            tracing::info!(
-                shard = shard_index,
-                existing_bytes,
-                sidecar_present = sidecar.is_some(),
-                why,
-                "Cannot resume this partial shard — discarding .tmp and restarting"
-            );
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-            let _ = tokio::fs::remove_file(&layout_path).await;
-        } else {
-            // Determine how many complete ranges are already in the tmp file
-            let mut cumulative = 0u64;
-            for &rb in &range_tensor_bytes {
-                if cumulative + rb <= existing_bytes {
-                    cumulative += rb;
-                    ranges_to_skip += 1;
-                } else {
-                    break;
-                }
-            }
-            if ranges_to_skip > 0 && cumulative == existing_bytes {
-                tracing::info!(
-                    shard = shard_index,
-                    existing_bytes,
-                    ranges_complete = ranges_to_skip,
-                    ranges_total = coalesced.len(),
-                    "Resuming shard download from partial .tmp file"
-                );
-            } else if cumulative != existing_bytes {
-                // Partial range — can't resume cleanly, restart
-                ranges_to_skip = 0;
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                let _ = tokio::fs::remove_file(&layout_path).await;
-                tracing::info!(
-                    shard = shard_index,
-                    existing_bytes,
-                    expected_boundary = cumulative,
-                    "Partial .tmp file doesn't align to range boundary, restarting download"
-                );
-            }
-        }
-    }
-
+    let mut landing = Landing::open(tmp_path.clone(), layout_hash).await?;
+    let missing = layout.size_bytes.saturating_sub(landing.written());
+    crate::model::check_disk_space(dest_dir, missing).map_err(|e| e.to_string())?;
     tracing::info!(
         shard = shard_index,
-        tensors = layout.tensors.len(),
-        ranges = coalesced.len(),
+        tensors = tensors.len(),
+        requests = requests.len(),
         download_bytes = total_download_bytes,
-        tensor_bytes = expected_tensor_bytes,
-        resuming_from_range = ranges_to_skip,
+        tensor_bytes = expected_size,
+        already_here = landing.written(),
         "Starting shard download"
     );
 
-    use tokio::io::AsyncWriteExt;
-    let mut file = if ranges_to_skip > 0 {
-        // Append mode — open existing tmp file for appending. Sidecar
-        // already exists and matched (we checked above), so no rewrite.
-        tokio::fs::OpenOptions::new()
-            .append(true)
-            .open(&tmp_path)
-            .await
-            .map_err(|e| format!("Failed to open tmp file for resume: {e}"))?
-    } else {
-        let f = tokio::fs::File::create(&tmp_path)
-            .await
-            .map_err(|e| format!("Failed to create tmp file: {e}"))?;
-        // Pin the layout to the new .tmp by writing the sidecar BEFORE
-        // any bytes land in .tmp — a subsequent resume can only match
-        // the layout if the data we're about to write was produced by
-        // THIS run's `layout`.
-        tokio::fs::write(&layout_path, layout_hash)
-            .await
-            .map_err(|e| format!("Failed to write layout sidecar: {e}"))?;
-        f
-    };
-
-    // What this download stands behind, hashed as it arrives. A resumed
-    // download stands behind the bytes of its earlier attempt too, read back
-    // from the partial file.
-    let mut as_sent = if ranges_to_skip > 0 {
-        let partial = tmp_path.clone();
-        tokio::task::spawn_blocking(move || -> std::io::Result<blake3::Hasher> {
-            let mut hasher = blake3::Hasher::new();
-            std::io::copy(&mut std::fs::File::open(&partial)?, &mut hasher)?;
-            Ok(hasher)
-        })
-        .await
-        .map_err(|e| format!("Hashing the partial download failed: {e}"))?
-        .map_err(|e| format!("Could not read the partial download back: {e}"))?
-    } else {
-        blake3::Hasher::new()
-    };
-
-    // Account for already-downloaded bytes in progress tracking
-    let mut downloaded: u64 = if ranges_to_skip > 0 {
-        coalesced[..ranges_to_skip].iter().map(|(s, e)| e - s).sum()
-    } else {
-        0
-    };
-
-    // Download each coalesced range and write to file (skip already-completed ranges)
-    for (range_idx, (range_start, range_end)) in coalesced.iter().enumerate() {
-        if range_idx < ranges_to_skip {
-            continue;
-        }
-        let place = requests[range_idx].place;
-        let asked = format!(
-            "bytes={}-{}",
-            place.at,
-            place.at + (range_end - range_start) - 1
-        );
-        let http_retry_delays = crate::config::NETWORK_RETRY_DELAYS;
-        let mut resp = None;
-
-        for attempt in 0..=3u32 {
-            let result = hf_headers(client.get(place.url))
-                .header("Range", &asked)
-                .send()
-                .await;
-
-            match result {
-                Ok(r) => {
-                    let status = r.status().as_u16();
-                    if status == 429 || status == 503 {
-                        if attempt < 3 {
-                            let retry_secs = r
-                                .headers()
-                                .get("retry-after")
-                                .and_then(|v| v.to_str().ok())
-                                .and_then(parse_retry_after)
-                                .unwrap_or(http_retry_delays[attempt as usize])
-                                .min(600);
-                            tracing::warn!(
-                                status,
-                                retry_after_secs = retry_secs,
-                                attempt = attempt + 1,
-                                "HF rate limited, retrying"
-                            );
-                            tokio::time::sleep(std::time::Duration::from_secs(retry_secs)).await;
-                            continue;
-                        }
-                        return Err(format!("Shard download returned {} after retries", status));
-                    }
-                    resp = Some(r);
-                    break;
-                }
-                Err(e) => {
-                    if attempt < 3 {
-                        tracing::warn!(error = %e, attempt = attempt + 1, "Shard range request failed, retrying");
-                        tokio::time::sleep(std::time::Duration::from_secs(
-                            http_retry_delays[attempt as usize],
-                        ))
-                        .await;
-                        continue;
-                    }
-                    return Err(format!("Shard download failed after retries: {e}"));
-                }
-            }
-        }
-        let resp = resp.ok_or("Shard download failed: no response")?;
-
-        if resp.status().as_u16() != 206 && !resp.status().is_success() {
-            return Err(format!("Shard download returned {}", resp.status()));
-        }
-
-        // Write tensor data straight to disk as it arrives, skipping the gap
-        // bytes a coalesced range carries between tensors. (Writing the raw HTTP
-        // response would include those gaps and break `ShardReader`'s
-        // shard_offset arithmetic.)
-        //
-        // Streamed rather than buffered: holding a whole coalesced range in
-        // memory was measured live at 159 MB for one 353 MB shard, which is both
-        // an OOM risk on a small node downloading several shards and the reason
-        // the file sat at zero bytes for tens of seconds before anything landed.
-        // Now memory is one chunk and the file grows continuously.
-        use futures::StreamExt;
-        // Tensor spans inside this range, in file order — the order they must be
-        // written in. Same membership test as the old extract loop.
-        let range_tensors: Vec<(u64, u64)> = {
-            let mut v: Vec<(u64, u64)> = layout
-                .tensors
-                .iter()
-                .filter(|(_, off, size)| *off >= *range_start && *off + *size <= *range_end)
-                .map(|(_, off, size)| (*off, *size))
-                .collect();
-            v.sort_unstable_by_key(|(off, _)| *off);
-            v
-        };
-        // Where to rewind to if this range fails: buffering used to give
-        // per-range atomicity for free, streaming has to restore it explicitly.
-        //
-        // **Flush before asking how long the file is.** `tokio::fs::File`
-        // buffers writes, and `metadata()` reports what the OS has, not what
-        // is still sitting in that buffer — so without this the length reads
-        // SHORT by however much of the previous ranges had not been written
-        // out yet. That number is then used as a truncation target on the
-        // retry path below, so a single incomplete range would rewind the file
-        // past its own start and destroy ranges that had already succeeded,
-        // leaving a download that reports far fewer bytes than it wrote.
-        //
-        // The retry path already flushes for exactly this reason before its
-        // `set_len`; capturing the length without the same flush was the half
-        // that was missed. Reported from the field 2026-08-31 as
-        // `Shard 14 size mismatch: expected 523493376 bytes ... wrote 0 bytes`
-        // following a `Coalesced range received incomplete data, retrying`.
-        file.flush()
-            .await
-            .map_err(|e| format!("Flush before range checkpoint failed: {e}"))?;
-        let file_len_before_range = file
-            .metadata()
-            .await
-            .map(|m| m.len())
-            .map_err(|e| format!("Failed to stat tmp file: {e}"))?;
-        let as_sent_before_range = as_sent.clone();
-        let mut range_pos = *range_start;
-        let mut range_bytes_written = 0u64;
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            // Check cancel flag every chunk
-            if let Some(flag) = cancel_flag {
-                if flag.load(std::sync::atomic::Ordering::Acquire) {
-                    // Clean up tmp file AND its R138 layout sidecar.
-                    // Keeping the sidecar alone would mismatch a future
-                    // fresh-download's data; removing the .tmp without
-                    // the sidecar would let the next attempt resume
-                    // against stale bytes — both files move as a unit.
-                    drop(file);
-                    let _ = tokio::fs::remove_file(&tmp_path).await;
-                    let _ = tokio::fs::remove_file(&layout_path).await;
-                    return Err("Download cancelled".to_string());
-                }
-            }
-            let data = chunk.map_err(|e| format!("Stream error: {e}"))?;
-            for (s, l) in tensor_slices_in_chunk(&range_tensors, range_pos, data.len()) {
-                file.write_all(&data[s..s + l])
-                    .await
-                    .map_err(|e| format!("Write error: {e}"))?;
-                as_sent.update(&data[s..s + l]);
-                range_bytes_written += l as u64;
-            }
-            range_pos += data.len() as u64;
-            downloaded += data.len() as u64;
-
-            if let Some(ref tx) = progress_tx {
+    // A connection that brought something is followed by another a second later,
+    // with a fresh count; only tries in a row that bring nothing end the download.
+    let mut in_vain = 0;
+    while let Some(at) = goes_on_at(&tensors, landing.written()) {
+        let i = requests.partition_point(|r| r.end <= at);
+        let request = (requests.get(i))
+            .filter(|r| r.start <= at)
+            .ok_or_else(|| format!("Part {shard_index}: no request covers byte {at}"))?;
+        let before: u64 = requests[..i].iter().map(|r| r.end - r.start).sum();
+        let seen = |into_the_request: u64| {
+            if let Some(tx) = &progress_tx {
                 let _ = tx.try_send(DownloadProgress {
-                    downloaded_bytes: downloaded,
+                    downloaded_bytes: before + into_the_request,
                     total_bytes: total_download_bytes,
                 });
             }
-        }
-
-        // Verify we received the expected number of bytes for this range
-        let expected_range_bytes = *range_end - *range_start;
-        let received = range_pos - *range_start;
-        if received != expected_range_bytes {
-            tracing::warn!(
-                shard = shard_index,
-                expected = expected_range_bytes,
-                received,
-                range_start = range_start,
-                range_end = range_end,
-                "Coalesced range received incomplete data, retrying"
-            );
-            // Rewind the partial writes. Buffering used to make a failed range a
-            // no-op on disk; streaming has to undo it explicitly or the retry
-            // would append a second copy of the bytes it already wrote.
-            file.flush()
-                .await
-                .map_err(|e| format!("Flush before rewind failed: {e}"))?;
-            file.set_len(file_len_before_range)
-                .await
-                .map_err(|e| format!("Failed to rewind partial range: {e}"))?;
-            {
-                use tokio::io::AsyncSeekExt as _;
-                file.seek(std::io::SeekFrom::End(0))
-                    .await
-                    .map_err(|e| format!("Failed to seek after rewind: {e}"))?;
+        };
+        let had = landing.written();
+        let stopped = if cancelled() {
+            Err(Stopped::Cancelled)
+        } else {
+            fetch_from(&mut landing, request, at, &tensors, &cancelled, &seen).await
+        };
+        match stopped {
+            Ok(()) => in_vain = 0,
+            Err(Stopped::Cancelled) => {
+                landing.discard().await;
+                return Err("Download cancelled".to_string());
             }
-            // Adjust progress for the discarded bytes
-            downloaded = downloaded.saturating_sub(received);
-            range_bytes_written = 0;
-            range_pos = *range_start;
-            as_sent = as_sent_before_range;
-
-            let retry_resp = hf_headers(client.get(place.url))
-                .header("Range", &asked)
-                .send()
-                .await
-                .map_err(|e| format!("Range retry failed: {e}"))?;
-            if !retry_resp.status().is_success() {
-                return Err(format!(
-                    "Range retry returned HTTP {} for shard {}",
-                    retry_resp.status(),
-                    shard_index
-                ));
+            Err(Stopped::ForGood(why)) => {
+                let _ = landing.note().await;
+                return Err(why);
             }
-            let mut stream = retry_resp.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                let data = chunk.map_err(|e| format!("Stream error on retry: {e}"))?;
-                for (s, l) in tensor_slices_in_chunk(&range_tensors, range_pos, data.len()) {
-                    file.write_all(&data[s..s + l])
-                        .await
-                        .map_err(|e| format!("Write error on retry: {e}"))?;
-                    as_sent.update(&data[s..s + l]);
-                    range_bytes_written += l as u64;
+            Err(Stopped::Broke { why, wait }) => {
+                landing.note().await?;
+                let delay = if landing.written() > had {
+                    in_vain = 0;
+                    delays.first().map_or(0, |&first| first.min(1))
+                } else {
+                    let Some(&delay) = delays.get(in_vain) else {
+                        return Err(format!(
+                            "Part {shard_index} stopped at {} of {expected_size} bytes, which \
+                             are kept for the next try: {why}",
+                            landing.written()
+                        ));
+                    };
+                    in_vain += 1;
+                    delay
+                };
+                let wait = wait.unwrap_or(delay).min(600);
+                tracing::warn!(
+                    shard = shard_index,
+                    here = landing.written(),
+                    of = expected_size,
+                    brought = landing.written() - had,
+                    why,
+                    wait_secs = wait,
+                    "A part's download stopped — going on from where it is"
+                );
+                for _ in 0..wait {
+                    if cancelled() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }
-                range_pos += data.len() as u64;
-                downloaded += data.len() as u64;
-            }
-            if range_pos - *range_start != expected_range_bytes {
-                return Err(format!(
-                    "Shard {} range {}-{}: expected {} bytes but got {} after retry",
-                    shard_index,
-                    range_start,
-                    range_end,
-                    expected_range_bytes,
-                    range_pos - *range_start
-                ));
             }
         }
-
-        let tensors_extracted = range_tensors.len() as u32;
-        let bytes_written = range_bytes_written;
-        tracing::debug!(
-            shard = shard_index,
-            tensors_extracted,
-            bytes_written,
-            "Range extraction complete"
-        );
     }
 
-    file.flush()
-        .await
-        .map_err(|e| format!("Flush error: {e}"))?;
-    // The disk's word that it holds what was written. An error here is the
-    // only report a failed write-back gets (see the doc comment).
-    if let Err(e) = file.sync_all().await {
-        drop(file);
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        let _ = tokio::fs::remove_file(&layout_path).await;
-        return Err(format!(
-            "Part {shard_index} could not be saved: the disk did not confirm the write ({e})"
-        ));
-    }
-    drop(file);
+    let sent = (landing.finish().await)
+        .map_err(|e| format!("Part {shard_index} could not be saved: {e}"))?;
 
     // Verify file size matches expected tensor data total
-    let expected_size: u64 = layout.tensors.iter().map(|(_, _, sz)| sz).sum();
     let actual_size = tokio::fs::metadata(&tmp_path)
         .await
         .map(|m| m.len())
         .unwrap_or(0);
     if actual_size != expected_size {
-        // Clean up the incomplete file AND its R138 layout sidecar.
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        let _ = tokio::fs::remove_file(&layout_path).await;
+        super::landing::discard(&tmp_path).await;
         return Err(format!(
             "Shard {} size mismatch: expected {} bytes (from {} tensors) but wrote {} bytes",
             shard_index,
@@ -659,7 +428,6 @@ pub async fn download_shard(
     }
 
     // The file must hold exactly the bytes that arrived.
-    let sent: [u8; 32] = *as_sent.finalize().as_bytes();
     let stamp_before = crate::model::parts_checked::FileStamp::of(&tmp_path);
     let on_disk = {
         let path = tmp_path.clone();
@@ -669,8 +437,7 @@ pub async fn download_shard(
             .map_err(|e| format!("Could not read the downloaded part back: {e}"))?
     };
     if on_disk != sent {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-        let _ = tokio::fs::remove_file(&layout_path).await;
+        super::landing::discard(&tmp_path).await;
         tracing::warn!(
             shard = shard_index,
             received = %hex::encode(&sent[..8]),
@@ -686,9 +453,7 @@ pub async fn download_shard(
     tokio::fs::rename(&tmp_path, &dest_path)
         .await
         .map_err(|e| format!("Failed to rename tmp to final shard file: {e}"))?;
-    // Remove the R138 layout sidecar — the .bin file is the new source
-    // of truth; the sidecar only existed to guard partial-resume.
-    let _ = tokio::fs::remove_file(&layout_path).await;
+    super::landing::forget_the_note(&tmp_path).await;
     // A rename keeps the file — its inode and modification time — so the
     // stamp read before the hash still describes the bytes now in place.
     let stamp = crate::model::parts_checked::FileStamp::unchanged(
@@ -711,46 +476,228 @@ pub async fn download_shard(
     })
 }
 
-// ---- HF API response types ----
-
-/// The rewind checkpoint rests on a property of `tokio::fs::File`.
+/// A part fetched over lines that end where they like (#404's 12 GB part; any
+/// part on an unsteady line).
 #[cfg(test)]
-mod rewind_checkpoint {
-    /// **`metadata()` reports what the OS has, not what is still in the write
-    /// buffer, and whether those agree is a RACE** — tokio's writes complete on
-    /// a background pool. Observed both ways on the same machine minutes apart:
-    /// after two writes totalling 64 KiB, `metadata()` returned **8192** on one
-    /// run and the full **65536** on the next.
-    ///
-    /// That is why the download loop flushes before capturing the file length
-    /// it will later use as a `set_len` truncation target. Reading it short
-    /// means the retry rewinds past ranges that had already succeeded and
-    /// destroys them, so the finished file is smaller than the tensors it was
-    /// built from and fails its size check having actually received the bytes.
-    /// The retry path already flushed before its own `set_len`; capturing the
-    /// checkpoint without the same flush was the half that was missed.
-    ///
-    /// The race itself cannot be asserted without flakiness — this pins the
-    /// property the flush GUARANTEES, which is what the fix relies on.
+mod going_on {
+    use super::super::several_files::UploadFiles;
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// What the server does with one request.
+    #[derive(Clone, Copy)]
+    enum Answer {
+        /// All that was asked, and this many bytes more.
+        AllAnd(usize),
+        /// The headers of a whole answer, this many bytes, and the line ends.
+        Cut(usize),
+        Status(u16),
+    }
+
+    /// A server of `body` that does `answers` in turn, then answers whole.
+    /// Returns its address and the ranges asked for, last byte included.
+    async fn serve(body: Vec<u8>, answers: Vec<Answer>) -> (String, Arc<Mutex<Vec<(u64, u64)>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/m.gguf", listener.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        tokio::spawn(async move {
+            let mut answers = answers.into_iter();
+            while let Ok((mut line, _)) = listener.accept().await {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(line.read_u8().await.unwrap());
+                }
+                let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+                let range = head.split("range: bytes=").nth(1).unwrap();
+                let (first, last) = range.lines().next().unwrap().split_once('-').unwrap();
+                let (first, last): (u64, u64) = (first.parse().unwrap(), last.parse().unwrap());
+                log.lock().unwrap().push((first, last));
+                let whole = &body[first as usize..=last as usize];
+                let (status, len, sent) = match answers.next().unwrap_or(Answer::AllAnd(0)) {
+                    Answer::AllAnd(more) => {
+                        let sent = &body[first as usize..=last as usize + more];
+                        (206, sent.len(), sent)
+                    }
+                    Answer::Cut(at) => (206, whole.len(), &whole[..at]),
+                    Answer::Status(status) => (status, 0, &whole[..0]),
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n"
+                );
+                line.write_all(head.as_bytes()).await.unwrap();
+                line.write_all(sent).await.unwrap();
+                line.shutdown().await.unwrap();
+            }
+        });
+        (url, asked)
+    }
+
+    fn upload() -> Vec<u8> {
+        (0..100_000u32).map(|i| (i * 7 % 251) as u8).collect()
+    }
+
+    /// Two tensors with a gap between them, not in the order of the file.
+    fn part() -> crate::inference::split::LayerShardLayout {
+        crate::inference::split::LayerShardLayout {
+            tensors: vec![("b".into(), 40_000, 30_000), ("a".into(), 1_000, 30_000)],
+            size_bytes: 60_000,
+            index: 0,
+            layer_start: 0,
+            layer_end: 1,
+        }
+    }
+
+    fn part_bytes() -> Vec<u8> {
+        let body = upload();
+        [&body[1_000..31_000], &body[40_000..70_000]].concat()
+    }
+
+    async fn fetch(url: &str, dir: &std::path::Path) -> Result<DownloadedPart, String> {
+        let files = UploadFiles::whole(url.into());
+        download_from(&files, dir, &part(), None, None, &[0, 0, 0]).await
+    }
+
+    fn partial(dir: &std::path::Path) -> std::path::PathBuf {
+        dir.join("shard_000.bin.tmp")
+    }
+
+    /// However often the line ends, what came is not asked for again — five
+    /// times here, more than the three tries that may bring nothing — and the
+    /// part is the upload's bytes, its gaps left out.
     #[tokio::test]
-    async fn a_flushed_file_reports_everything_written_to_it() {
-        use tokio::io::AsyncWriteExt;
-        let dir = std::env::temp_dir().join(format!("swarm_rewind_probe_{}", std::process::id()));
-        let _ = tokio::fs::create_dir_all(&dir).await;
-        let path = dir.join("probe.bin");
-        let mut f = tokio::fs::File::create(&path).await.unwrap();
+    async fn a_broken_line_goes_on_where_it_stopped() {
+        let cut = Answer::Cut;
+        let answers = vec![cut(10_000), cut(1), cut(19_999), cut(12_000), cut(5_000)];
+        let (url, asked) = serve(upload(), answers).await;
+        let dir = tempfile::tempdir().unwrap();
+        let landed = fetch(&url, dir.path()).await.unwrap();
+        assert_eq!(std::fs::read(&landed.path).unwrap(), part_bytes());
+        assert_eq!(landed.hash, *blake3::hash(&part_bytes()).as_bytes());
+        // The third line ended on the first tensor's last byte, so the fourth
+        // begins behind the gap.
+        let firsts: Vec<u64> = asked.lock().unwrap().iter().map(|r| r.0).collect();
+        assert_eq!(firsts, [1_000, 11_000, 11_001, 40_000, 52_000, 57_000]);
+        assert!(asked.lock().unwrap().iter().all(|r| r.1 == 69_999));
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().collect();
+        assert_eq!(left.len(), 1, "neither the partial file nor its note stays");
+    }
 
-        f.write_all(&[7u8; 100]).await.unwrap();
-        f.write_all(&vec![7u8; 64 * 1024 - 100]).await.unwrap();
-        f.flush().await.unwrap();
-
-        let flushed = f.metadata().await.unwrap().len();
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-        assert_eq!(
-            flushed,
-            64 * 1024,
-            "after a flush the checkpoint must be the whole file, or the rewind \
-             target is short and a retry truncates good ranges away"
+    /// Four tries in a row that bring nothing end the download; what came before
+    /// them is kept, and the next download goes on behind it.
+    #[tokio::test]
+    async fn a_download_given_up_is_gone_on_with() {
+        let down = Answer::Status(503);
+        let answers = vec![Answer::Cut(10_000), down, down, down, down];
+        let (url, asked) = serve(upload(), answers).await;
+        let dir = tempfile::tempdir().unwrap();
+        let why = fetch(&url, dir.path()).await.unwrap_err();
+        assert!(
+            why.contains("10000 of 60000") && why.contains("503"),
+            "{why}"
         );
+        assert_eq!(asked.lock().unwrap().len(), 5);
+        // A process that ended in the middle left more than its note says.
+        let mut longer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(partial(dir.path()))
+            .unwrap();
+        std::io::Write::write_all(&mut longer, &[9; 500]).unwrap();
+        let landed = fetch(&url, dir.path()).await.unwrap();
+        assert_eq!(asked.lock().unwrap()[5].0, 11_000);
+        assert_eq!(std::fs::read(&landed.path).unwrap(), part_bytes());
+        assert_eq!(landed.hash, *blake3::hash(&part_bytes()).as_bytes());
+    }
+
+    /// A partial file is gone on with only where it holds the very bytes that
+    /// arrived, for this layout. Anything else begins again: a power cut's
+    /// zeroes, a peer's bytes under the same name, a note of an older release.
+    #[tokio::test]
+    async fn a_partial_file_is_worth_what_its_note_says() {
+        type Spoil = fn(&std::path::Path);
+        let cases: [(&str, Spoil, u64); 6] = [
+            ("untouched", |_| {}, 11_000),
+            (
+                "one byte changed",
+                |p| {
+                    let mut bytes = std::fs::read(p).unwrap();
+                    bytes[77] ^= 1;
+                    std::fs::write(p, bytes).unwrap();
+                },
+                1_000,
+            ),
+            (
+                "shorter than noted",
+                |p| std::fs::write(p, &std::fs::read(p).unwrap()[..9_999]).unwrap(),
+                1_000,
+            ),
+            (
+                "no note",
+                |p| std::fs::remove_file(p.with_extension("tmp.layout")).unwrap(),
+                1_000,
+            ),
+            (
+                "an older release's note: the layout alone",
+                |p| {
+                    let note = p.with_extension("tmp.layout");
+                    std::fs::write(&note, &std::fs::read(&note).unwrap()[..32]).unwrap();
+                },
+                1_000,
+            ),
+            (
+                "another layout",
+                |p| {
+                    let note = p.with_extension("tmp.layout");
+                    let mut bytes = std::fs::read(&note).unwrap();
+                    bytes[0] ^= 1;
+                    std::fs::write(note, bytes).unwrap();
+                },
+                1_000,
+            ),
+        ];
+        for (what, spoil, goes_on) in cases {
+            let gone = Answer::Status(404);
+            let (url, asked) = serve(upload(), vec![Answer::Cut(10_000), gone]).await;
+            let dir = tempfile::tempdir().unwrap();
+            // A refusal ends it at once: asked again it would be the same.
+            assert!(fetch(&url, dir.path()).await.unwrap_err().contains("404"));
+            assert_eq!(asked.lock().unwrap().len(), 2);
+            spoil(&partial(dir.path()));
+            let landed = fetch(&url, dir.path()).await.unwrap();
+            assert_eq!(asked.lock().unwrap()[2].0, goes_on, "{what}");
+            assert_eq!(std::fs::read(&landed.path).unwrap(), part_bytes(), "{what}");
+        }
+    }
+
+    /// Bytes nobody asked for are not written, and a server that sends the file
+    /// from its beginning is refused.
+    #[tokio::test]
+    async fn only_the_bytes_asked_for_are_taken() {
+        let (url, _) = serve(upload(), vec![Answer::AllAnd(20_000)]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let landed = fetch(&url, dir.path()).await.unwrap();
+        assert_eq!(std::fs::read(&landed.path).unwrap(), part_bytes());
+
+        let (url, asked) = serve(upload(), vec![Answer::Status(200)]).await;
+        let dir = tempfile::tempdir().unwrap();
+        assert!(fetch(&url, dir.path()).await.unwrap_err().contains("200"));
+        assert_eq!(asked.lock().unwrap().len(), 1);
+    }
+
+    /// Told to stop, a download takes its files with it.
+    #[tokio::test]
+    async fn a_cancelled_download_leaves_nothing() {
+        let (url, _) = serve(upload(), vec![Answer::Cut(10_000), Answer::Status(404)]).await;
+        let dir = tempfile::tempdir().unwrap();
+        fetch(&url, dir.path()).await.unwrap_err();
+        assert!(partial(dir.path()).exists());
+        let stop = std::sync::atomic::AtomicBool::new(true);
+        let files = UploadFiles::whole(url);
+        let why = download_from(&files, dir.path(), &part(), None, Some(&stop), &[0])
+            .await
+            .unwrap_err();
+        assert_eq!(why, "Download cancelled");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }

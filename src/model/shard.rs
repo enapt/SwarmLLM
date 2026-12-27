@@ -766,7 +766,8 @@ impl ShardStore {
         Ok(())
     }
 
-    /// Clean up leftover .tmp files from interrupted downloads on startup.
+    /// Clean up leftover .tmp files from interrupted downloads on startup — but
+    /// a partial download that can be gone on with ([`PARTIAL_KEPT_FOR`]).
     pub fn cleanup_tmp_files(&self) {
         let models_dir = self.models_dir();
         if !models_dir.exists() {
@@ -790,6 +791,11 @@ impl ShardStore {
     /// same reason. Leaving it behind littered the model directory with files
     /// nothing would ever read again, and made the pair of them look like a
     /// resumable download to anyone reading the directory.
+    ///
+    /// A pair written to within [`PARTIAL_KEPT_FOR`] stays: the sidecar vouches
+    /// for what the partial holds, byte for byte (`huggingface::landing`), so
+    /// the next download goes on behind it. Every restart, an update's too, threw
+    /// such parts away until 2026-12-27.
     pub fn cleanup_tmp_files_in_dir(dir: &std::path::Path) {
         if !dir.exists() {
             return;
@@ -800,7 +806,9 @@ impl ShardStore {
                 let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                if name.ends_with(".tmp") {
+                if can_be_gone_on_with(&path) {
+                    tracing::info!(path = %path.display(), "Keeping a partial download to go on with");
+                } else if name.ends_with(".tmp") {
                     tracing::info!(path = %path.display(), "Cleaning up leftover .tmp shard file");
                     let _ = std::fs::remove_file(&path);
                 } else if name.ends_with(".tmp.layout") {
@@ -821,6 +829,27 @@ impl ShardStore {
             std::fs::remove_file(&path).map_err(SwarmError::Io)?;
         }
         Ok(())
+    }
+}
+
+/// How long the startup sweep keeps a partial download nothing went on with: a
+/// laptop shut over the weekend goes on where it was, and a model given up on
+/// does not hold its bytes for good. Over its storage budget a node takes one
+/// sooner (`daemon::background::reclaim_failed_downloads_in`).
+pub const PARTIAL_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Is `path` half of a partial download worth keeping: the `.tmp` of a part, or
+/// its `.tmp.layout`, with the other half beside it and written to lately?
+fn can_be_gone_on_with(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let partial = path.with_file_name(name.strip_suffix(".layout").unwrap_or(name));
+    let note = path.with_file_name(format!("{}.layout", name.trim_end_matches(".layout")));
+    let written = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    match (written(&partial), written(&note)) {
+        (Some(_), Some(noted)) => noted.elapsed().is_ok_and(|since| since < PARTIAL_KEPT_FOR),
+        _ => false,
     }
 }
 
@@ -2167,6 +2196,49 @@ mod cancel_cleanup_tests {
         let removed = cleanup_tmp_files_no_one_is_writing(dir.path(), &mid, &claims);
         assert_eq!(removed, 1, "only the shard partial should have gone");
         assert!(dir.path().join("manifest.json.4242.7.tmp").exists());
+    }
+
+    /// A restart keeps a partial download that its note vouches for, and clears
+    /// what nothing can go on with: either half alone, a pair nobody touched for
+    /// a week, any other staging file.
+    #[test]
+    fn a_restart_keeps_the_download_it_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "shard_001.bin.tmp",
+            "shard_001.bin.tmp.layout",
+            "shard_002.bin.tmp",
+            "shard_003.bin.tmp.layout",
+            "shard_004.bin.tmp",
+            "shard_004.bin.tmp.layout",
+            "gguf_header.bin.tmp",
+            "shard_005.bin",
+        ] {
+            touch(dir.path(), name);
+        }
+        let old = std::time::SystemTime::now() - PARTIAL_KEPT_FOR;
+        for name in ["shard_004.bin.tmp", "shard_004.bin.tmp.layout"] {
+            let file = std::fs::File::options()
+                .write(true)
+                .open(dir.path().join(name))
+                .unwrap();
+            file.set_modified(old).unwrap();
+        }
+        ShardStore::cleanup_tmp_files_in_dir(dir.path());
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "shard_001.bin.tmp",
+                "shard_001.bin.tmp.layout",
+                "shard_005.bin"
+            ]
+        );
     }
 
     /// #419: a staging file no part owns has no claim to ask, so the sweep

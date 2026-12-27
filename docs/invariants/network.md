@@ -5479,6 +5479,43 @@ release holds and serves such parts like any other.
 (`ggml-org/models`), all 57 tensors byte for byte through the real probe and part downloads
 (`a_real_upload_in_three_files_is_the_file_it_was_cut_from`, `#[ignore]`d: it needs the network).
 
+## A part's download goes on where it ended (2026-12-27, FUTURE_WORK #788 (c))
+
+**What it replaced.** `download_shard` fetches a part in one or a few range requests, and most
+parts are one. A line that broke in the middle of a request returned an error and left the
+partial file; the next try found that it ended at no request's boundary and began from zero. So
+an unsteady line fetched the same 500 MB again and again and never finished, and Qwen4's first
+part, 12 GB of which 11.5 are one tensor, would have had to come in one piece. Every restart, an
+update's included, deleted the partials as well (`ShardStore::cleanup_tmp_files`).
+
+**The rule.** A download asks for the bytes it does not have, from the exact byte
+(`shards::goes_on_at`). Every connection that brought something is followed by another a second
+later with a fresh count of tries; only three tries in a row that bring nothing end it
+(5, 30, 120 s), and what came is kept.
+
+**A partial file is worth what its note vouches for** (`huggingface::landing`): the layout it was
+fetched for, how many bytes, and their BLAKE3 as they ARRIVED, written every 64 MB and whenever a
+connection ends. The next download reads those bytes back, compares, cuts off what is behind them
+and goes on, or begins again. The hash is what makes it safe: a part fetched for the first time
+has no known hash, this node vouches for it afterwards (`accept_origin_part`), and a file's length
+says nothing. A power cut can keep the length and lose the bytes, and a transfer from a peer
+(`ShardStore::write_chunk`) goes on in the same file, whose bytes are not the origin's. The startup
+sweep keeps such a pair a week (`PARTIAL_KEPT_FOR`); over the storage budget the reclaim pass takes
+it sooner.
+
+**Prior art.** `huggingface_hub`'s `http_get` goes on with a Range request and counts retries
+afresh after any data; llama.cpp keeps the server's ETag beside the partial file; aria2 its
+control file. None checks the bytes, since each has the file's hash to hold them to at the end.
+
+**Also.** Only `206` is taken: a server that ignores the range answers `200` with the file from
+its first byte. Bytes past what was asked for are dropped. Tests: `shards::going_on`
+(a server that ends the line on cue), `a_restart_keeps_the_download_it_interrupted`.
+
+**Through a node** (2026-12-27, a fresh private node): Qwen2.5-7B's official Q4_K_M upload, two files of
+3.99 and 0.69 GB. Killed with `kill -9` at 201,358,922 bytes of its first part and started again, it asked
+for the rest from that byte (`already_here=201358922`); all eight parts landed, one of them cut across the
+two files, and the model answered a question correctly.
+
 ## A key derived while ANSWERING an exchange waits until the peer proves it has it
 
 A rekey is two messages and the second can be lost, so a responder that installs

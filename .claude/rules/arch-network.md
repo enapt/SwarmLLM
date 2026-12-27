@@ -37,7 +37,7 @@ Headings are the rules; read the pointed `docs/invariants/network.md` section be
 
 ## A key derived while ANSWERING an exchange waits until the peer proves it has it
 
-A responder parks the key in `unconfirmed`; `open` promotes it. Gated on `features::SESSION_KEY_CONFIRM`.
+A responder parks the key in `unconfirmed`; `open` promotes it (`features::SESSION_KEY_CONFIRM`).
 
 → `docs/invariants/network.md` § "A key derived while ANSWERING an exchange…"
 
@@ -55,9 +55,9 @@ No disk wait, header parse, or `peer_registry` guard across a write; commit via 
 
 ## One writer per shard file, and finishing one shard says nothing about the others
 
-Claim with `ModelMgmt::claim_shard_download` from the first byte; blame only a sole sender (`PartTransfer::sole_sender`).
+Claim with `ModelMgmt::claim_shard_download` from the first byte; blame only a sole sender (`PartTransfer::sole_sender`). A partial from HuggingFace is worth what its note vouches for (`huggingface::landing`).
 
-→ `docs/invariants/network.md` § "One writer per shard file, and finishing one…"
+→ `docs/invariants/network.md` § "One writer per shard file…", § "A part's download goes on where it ended"
 
 ## Destroying a shard we hold needs better evidence than a stranger's claim
 
@@ -67,7 +67,7 @@ Claim with `ModelMgmt::claim_shard_download` from the first byte; blame only a s
 
 ## A holder claim means VERIFIED, not transferred
 
-Record a holder only after its BLAKE3 check passed (`progress_claims_the_peer_holds_it`); **`SharedState::parts_servable_here`** says what is served.
+Record a holder only after its BLAKE3 check (`progress_claims_the_peer_holds_it`); **`SharedState::parts_servable_here`** says what is served.
 
 → `docs/invariants/network.md` § "A holder claim means VERIFIED, not transferred"
 
@@ -471,10 +471,8 @@ Two OTHER computers' distance: **`SharedState::pair_min_rtt_ms`** (both ends' wo
 - `update::PeerVersionWatch`: a peer's version only brings the check forward.
 - `update::SelfUpdateBlocker`: why this node cannot update itself.
 - `update::InstallTarget`: the file an update replaces, restarts and asks the asset for (#538).
-- `ModelRegistry::manifests_to_gossip`: re-broadcast.
+- `ModelRegistry::manifests_to_gossip`.
 - `model::manifest::{merge_known_shard_hashes, keep_known_hashes_over_contradicting_ones}`: hashes go unknown to known.
-- `types::slugify_model_name`: id from name.
-- `huggingface::is_trusted_publisher`: allowlist.
 - `SharedState::resolve_connected_peer_id_bytes`: sender when `network::manager::relay::is_relay_eligible` refuses.
 - `ModelRegistry::describes_a_different_build`: another build under the name; shape, not hashes.
 - `model::manifest::is_backup_artifact_id`: backup ids.
