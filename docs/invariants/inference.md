@@ -437,7 +437,9 @@ the short one 3.0-3.1 → 3.7 s (it guesses alone, then joins); replies identica
 **Rule:** a reply keeps its guessers for as long as it is a slot
 (`model_worker::SlotGuesses`), and each tick `guessing_turns::who_guesses` says
 which replies run a round of their own and which share one step — by times
-measured on this machine, never by a count of requests. Every position a reply
+measured on this machine, never by a count of requests — or every reply's
+guesses are checked in ONE pass, where that wrote more
+(`SharedSteps::everybody_in_one_pass`, below). Every position a reply
 commits goes through `LocalSpec::take_the_rows`, whoever ran the forward.
 
 **What it replaces.** A reply's guesser went the moment a second request
@@ -505,7 +507,36 @@ The 9B's fresh chats share (182-194 of 200 words written in a shared step); its 
 (73; the others 86-94 against 85-106). Before the price came from the quickest quarter of its times the same two
 chats read 69 (one arm 58).
 
-The same on the processor alone (`gpu_layers = 0`, the laptop's Ryzen, four arms each, `cpu{3,4}.out`):
+**Everybody's guesses in one pass** (2026-12-28, `model_worker::checked_together`). In turns, each reply's check reads the weights by itself.
+With every request's rows in one stack (§ "Several requests' rows go through a layer as ONE stack") all the checks are one reading: each
+reply at its round's end makes its guesses (`LocalSpec::propose`), the model reads all their rows, each keeps what it would have kept of a
+check of its own (`words_of_a_check`, `LocalSpec::settle`). One that cannot guess is in the pass with its last word alone.
+
+- *Tried, then judged by what it wrote.* A pass's worth depends on how much of each reply's guesses is kept, so it is not priced from parts:
+  for a set of replies, once each has a price of its own, it runs for eight passes (the first two not counted; four where it is already a quarter
+  dearer) and stays where it wrote more words a millisecond than the best tick of turns and shared steps, 5% either way before it changes. Another set of replies is tried anew. A figure not
+  measured any more ages like every price here.
+- *It teaches no reply a price* (`ItsCheck::WithOthers`): the time of a pass others' rows were read in is no price of a check or a step of one's own.
+  The reply's records are charged what its round would have cost it alone.
+- *Its words go out in one tick* (`next_word_of_the_pass`). Handed out one a tick, as a reply's own rounds are, the replies would come to their
+  round's end at different ticks and no pass would find them together.
+
+Tokens a second in all after the last first word, questions asked for the first time, turns → one pass, two arms each in the order new old old new
+(`SWARMLLM_CHECKS_IN_ONE_PASS=0` the old, a fresh node an arm, `~/swarmllm-gate/n1227/batch/onepass_*.out`):
+
+| | 2 at once | 3 at once |
+|---|---|---|
+| RTX 3070 Laptop: Qwen3.5 4B with its drafter, code, 400 tokens a reply | 244, 231 → 294, 292 | 257, 266 → 327, 300 |
+| the same, prose, 200 tokens | 219, 183 → 203 (one arm lost to a clock step) | 176, 159 → 221, 231 |
+| Qwen2.5 Coder 7B, code, 300 | 103, 105 → 118, 132 | 140, 155 → 178, 171 |
+| Llama 3.2 3B, prose, 300 | 172, 167 → 171, 172 | 217, 220 → 235, 251 |
+| Processor alone: Qwen3.5 4B, code, 120 | 18.3, 18.5 → 22.9, 21.4 | 24.4, 22.4 → 31.6, 29.1 |
+| Llama 3.2 3B, code, 120 | 32.5, 32.5 → 31.3, 32.5 | 45.5, 44.5 → 40.9, 42.1 |
+
+One alone is unchanged. The last row is the price of trying it where it loses, on a short reply; it was measured before a losing way was given up
+after four passes. The same question asked again copies nearly all of its reply, and how many rounds that takes differs from run to run by more than
+the two ways do.
+The turns on the processor alone (`gpu_layers = 0`, the laptop's Ryzen, four arms each, `cpu{3,4}.out`):
 
 | | 1 at once | 2 at once | 3 at once |
 |---|---|---|---|
@@ -516,12 +547,12 @@ The same on the processor alone (`gpu_layers = 0`, the laptop's Ryzen, four arms
 
 Tests: `guessing_turns::tests`;
 `replies_that_guess_in_turns_are_each_the_reply_read_one_token_at_a_time` (a real
-file, the prices set so that three replies change ways every twelve ticks; a reply may
+file, the prices set so that three replies go through all three ways again and again; a reply may
 part from the one-token-at-a-time one only at a near tie, as a lone guessed reply
 does too: checks of 16 rows round otherwise than steps of one, on a processor as
 on a card);
 `a_batch_keeps_each_requests_rows_as_a_forward_of_its_own_does`. Prior art, and
-the ragged pass that comes next: FUTURE_WORK #790.
+what comes next: FUTURE_WORK #790.
 
 **A shared step reads the output head once** (`SplitModel::last_scores_of_a_batch`, 2026-12-28). The layers' projections were read once for the
 batch, the final norm and the head once a REQUEST, and the head is often a step's largest weight. Tokens a second in all on the RTX 3070 Laptop, one
@@ -1827,7 +1858,7 @@ composition makes only where one is needed (none for a decoded token: `transpose
 position is already contiguous). The first build fused it and ADDED a launch a layer to every
 bias-free family's decode (TinyLlama: +3 `heads_first_f32`, −2 `rope_i_f32`; `kernel_count_ab.sh`). A
 per-head norm before RoPE (Qwen 3, Gemma 3) is folded in since 2026-12-12 (below); out of scope, composed
-as before: Gemma 4's V norm, `forward_attn_batched` (`projected`), the processor.
+as before: Gemma 4's V norm, several requests' rows in one stack (`forward_attn_of_requests`), the processor.
 A fused-QKV family (Phi-3/3.5/4) takes it after `forward_shared`'s narrow copies. A/B
 `SWARMLLM_HEADS_FIRST=compose`.
 
@@ -10568,7 +10599,7 @@ stacked kernel added none and `StackedExperts::fit` refused a biased layer; sinc
 `stacked_products` adds them — § "gpt-oss on a card".) A projection the file
 leaves unbiased adds zeros. An output scale beside biases is refused: folded into the routing weight
 (`ExpertScales`), it would scale the down bias too. (c) `LayerWeights::output_projection`, the one
-place both attention paths (`attend`, `forward_attn_batched`) project, adds `attention_bo`; it is
+place both attention paths (`attend`, `forward_attn_of_requests`) project, adds `attention_bo`; it is
 read for any family whose file carries one (`attention_output_bias`), as llama.cpp reads `wo_b`.
 Under tensor parallelism only rank 0 keeps it — the ranks' outputs are partial sums (Megatron-LM
 adds a row-parallel layer's bias after the reduction).
@@ -10930,30 +10961,42 @@ Ornith-1.0-9B and Ornith-1.5-35B-A3B lack parts nobody holds yet (one holder eac
 through). The listing's `healthy` counts a holder per part across machines, so a route held to
 one peer is refused where that peer lacks one.
 
-## A batch of requests goes through a hybrid layer's projections once (2026-12-27, FUTURE_WORK #790)
+## Several requests' rows go through a layer as ONE stack, laid end to end (2026-12-28, FUTURE_WORK #790)
 
-**What it replaced.** `SplitModel::forward_batch` stacks N requests' decode rows into `[N, 1, hidden]`, and a dense layer
-projects the stack once (`LayerWeights::forward_attn_batched`). The two Qwen 3.5 arms (attention, DeltaNet) ran the whole
-layer once a REQUEST and shared only the feed-forward, so two chats cost two attentions' and two recurrences' projections:
-on a card each is a read of the weights, which is what a decode step is bound by.
+**Rule:** a forward for several requests is `[1, every request's rows, hidden]`, their rows one after another, each request
+with as many as it has. What multiplies weights (norms, projections, feed-forward, experts, the output head) reads the stack
+once. What belongs to one conversation (RoPE at its positions, its cache or recurrent state, its mask, the attention) reads
+that request's rows, named by a `layers::RequestInStack` and cut out by `layers::rows_of`. There is no other shape.
 
-**What runs now.** `Qwen35AttnWeights::forward_attn_batched` and `DeltaNetWeights::forward_deltanet_batched`: the
-projections in and out once for the stack; the cache write, RoPE and attention, or the gates and the delta rule, per request
-over its own cache or state. The single-request calls are the same pieces (`heads` / `attend` / `gated_projection`;
-`through_the_state` / `projected_out`), so there is one arithmetic, not two. A tree of guesses is never batched, and
-`forward_deltanet_batched` refuses one. A/B inside one binary: `SWARMLLM_BATCH_HYBRID=apart`.
+**What it replaced.** `SplitModel::forward_batch` stacked N requests as `[N, 1, hidden]`. Requests of unequal lengths could
+not be stacked at all and ran one after another; those at unequal positions went another way inside each layer than those at
+equal ones; and until 2026-12-27 a Qwen 3.5 layer ran whole once a REQUEST, so two chats cost two readings of its weights
+(two chats at once on the 4B 63-76 → 90-98 tokens a second in all once it was read once, three 70-83 → 93-113; RTX 3070 Laptop).
+A check of guesses has as many rows as its reply guessed, so no two replies' checks could share a pass.
 
-**Measured** (RTX 3070 Laptop, Qwen 3.5 4B Q4_K_M, a private node, order old new new old, tokens a second in all after
-the last first word): two chats 63-76 → 90-98, three chats 70-83 → 93-113, 0 driver events. One chat alone is not
-batched and is unchanged. Replies differ slightly between the arms on a card: other kernels multiply one row and
-several.
+**What runs now.** `forward_attn_of_requests` (`LayerWeights`, `Qwen35AttnWeights`) and
+`DeltaNetWeights::forward_deltanet_of_requests`. A single request's forward uses the same pieces (`unbiased_projections`,
+`attended`, `output_projection`; `through_the_state`, `projected_out`), so there is one arithmetic and not two.
+`forward_batch_keeping(.., every_row)` answers each request's last scores or all of them, and the hidden states its guessers read.
+A stack its requests do not fill one after another is refused (`fills_the_stack`): a row would be nobody's, or be written to
+another conversation's cache. A tree of guesses is never in one. A/B inside one binary: `SWARMLLM_BATCH_DECODE=0`, one request after another.
 
-**What it does not fix.** One chat alone writes 154-172 because it guesses; a batch does not guess (#790). A batch's step is
-also no captured CUDA graph: ~20 ms for two rows where one captured step takes ~11.
+**Measured** (RTX 3070 Laptop, `prefill_bench`, 600 tokens of history each). Plain steps of 1, 2, 4 requests are as fast as in the
+old shape (Qwen3.5 4B, order old new new old: 83/84/82/83, 129/129/129/129, 202/207/214/215 tokens a second in all). Checks,
+the best of 16, milliseconds:
 
-**What a change must keep.** Each request's position goes with its own row (`index_positions`): requests stand at
-different places in their conversations. Tests: `requests_read_together_read_their_own_word_groups` (processor) and
-`requests_read_together_on_a_card_are_each_llama_cpps`, both against llama.cpp's scores with prompts of different lengths.
+| replies x rows each | Qwen3.5 4B, one pass | one after another | Llama 3.2 3B, one pass | one after another |
+|---|---|---|---|---|
+| 2 x 5 | 19.8 | 25.2 | 12.8 | 18.7 |
+| 3 x 5 | 23.4 | 38.1 | 14.5 | 28.1 |
+| 4 x 5 | 27.2 | 50.4 | 16.6 | 37.4 |
+
+A pass of several is no captured CUDA graph, where a check alone is one: that is why two replies gain less than the weights' share.
+
+**What a change must keep.** Each request's position, mask and cache go with its own rows. Tests:
+`requests_of_unequal_rows_share_one_pass_and_read_as_if_alone`, `a_stack_its_requests_do_not_fill_is_refused`,
+`requests_read_together_read_their_own_word_groups` (a pass of 3, 1 and 2 rows against llama.cpp's scores) and
+`requests_read_together_on_a_card_are_each_llama_cpps`.
 
 ## Qwen 3.5's decode steps are captured too: a DeltaNet state is written into a second pair of buffers (2026-10-11, FUTURE_WORK #228 (4))
 
@@ -11100,7 +11143,7 @@ attention is a different rule (FUTURE_WORK #114 (b)).
   `LayerWeights::sliding_window` from `for_layer(il)` (`il` in the WHOLE model,
   so a segment starting at an odd layer gets the right parity).
 - `LayerWeights::keys_in_window` is the one place a window meets the cache, for
-  both attention entry points (`attend`, `forward_attn_batched`). It narrows the
+  every request's attention (`attended`, for `attend` and `forward_attn_of_requests`). It narrows the
   K/V views (BHSD dim 2) and the f16 mirror (BSHD dim 1) to the window's start —
   a view, no copy. The start comes from the cache's LENGTH (its last `seq_len`
   positions are the queries), the same reading the forward's masks are built on
@@ -11426,8 +11469,8 @@ head (256), and llama.cpp scales it by the head.
 
 `split::query_scale` is the one reading; the loader sets `LayerWeights::query_scale` to
 `sqrt(head_dim / (n_embd / n_head))` and `scaled_queries` multiplies the queries by it — after
-RoPE in `attend`, as llama.cpp's `ggml_scale(Qcur, f_attention_scale)`; before it in
-`forward_attn_batched`, where RoPE may run per row (a rotation is linear). Multiplying the
+RoPE, as llama.cpp's `ggml_scale(Qcur, f_attention_scale)`, in the one place a request's queries are
+made (`LayerWeights::attended`). Multiplying the
 queries rather than threading a scale through every kernel (standard, grouped, both flash
 arms, the decode kernels) keeps one site: one elementwise launch per layer, against ~27 a
 decode layer already makes (tinyllama's count, § "Projections that share an activation must

@@ -18,7 +18,7 @@ use super::kv_cache::KvCacheStore;
 use super::model::SplitModel;
 use super::token_embedding::TokenEmbedding;
 use super::{FfnVariant, LayerVariant, SsmState};
-use crate::inference::layers::{LayerOnTheCard, LayerWeights};
+use crate::inference::layers::{rows_of, LayerOnTheCard, LayerWeights, RequestInStack};
 use crate::inference::residual_norm::Residual;
 use crate::inference::residual_streams::every_stream_starts_as;
 use candle_core::Device;
@@ -3520,18 +3520,21 @@ impl SplitModel {
         items: &[BatchItem<'_>],
         kv_cache_store: &KvCacheStore,
     ) -> Result<Vec<Tensor>, SwarmError> {
-        let out = self.forward_batch_keeping(items, kv_cache_store, None)?;
+        let out = self.forward_batch_keeping(items, kv_cache_store, None, false)?;
         Ok(out.into_iter().map(|(out, _)| out).collect())
     }
 
     /// [`Self::forward_batch`], each request handed the hidden states `capture`
     /// names too, as [`Self::forward_keeping`] hands a request that runs by
     /// itself: what lets a reply's guessers go on where a batch left it (#790).
+    /// `every_row`: the scores of every row, `[1, rows, vocab]` a request, as
+    /// [`Self::forward_verify_all_positions`] answers one: a check of guesses.
     pub(crate) fn forward_batch_keeping(
         &mut self,
         items: &[BatchItem<'_>],
         kv_cache_store: &KvCacheStore,
         capture: Option<Capture<'_>>,
+        every_row: bool,
     ) -> Result<Vec<ForwardOut>, SwarmError> {
         // One paced step for the whole batch (`inference::pace`, #440 step 4);
         // a batch of one goes through `forward`, which does not pause again.
@@ -3540,7 +3543,7 @@ impl SplitModel {
             items.iter().map(|i| rows_in(i.input)).sum(),
             self.runs_entirely_on_card(),
         ));
-        let out = self.forward_batch_unpaced(items, kv_cache_store, capture);
+        let out = self.forward_batch_unpaced(items, kv_cache_store, capture, every_row);
         step.end(
             || {
                 let _ = self.device.synchronize();
@@ -3561,10 +3564,14 @@ impl SplitModel {
         item: &BatchItem<'_>,
         kv_cache_store: &KvCacheStore,
         capture: Option<Capture<'_>>,
+        every_row: bool,
     ) -> Result<ForwardOut, SwarmError> {
         let (input, at, request) = (item.input, item.index_pos, item.request_id);
         match capture {
-            Some(c) => self.forward_keeping(input, at, kv_cache_store, request, c, false),
+            Some(c) => self.forward_keeping(input, at, kv_cache_store, request, c, every_row),
+            None if every_row => self
+                .forward_verify_all_positions(input, at, kv_cache_store, request)
+                .map(|out| (out, HashMap::new())),
             None => self
                 .forward(input, at, kv_cache_store, request)
                 .map(|out| (out, HashMap::new())),
@@ -3576,20 +3583,16 @@ impl SplitModel {
         items: &[BatchItem<'_>],
         kv_cache_store: &KvCacheStore,
         capture: Option<Capture<'_>>,
+        every_row: bool,
     ) -> Result<Vec<ForwardOut>, SwarmError> {
-        if items.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Single-item fast path: no stacking benefit. Goes via `forward`, so it
-        // picks up the phase pool at the usual choke point — and its own run
-        // again after the card's saved prompts go.
-        if items.len() == 1 {
-            return Ok(vec![self.forward_one_of_a_batch(
-                &items[0],
-                kv_cache_store,
-                capture,
-            )?]);
+        // One request has nothing to share. It goes via `forward`, so it picks
+        // up the phase pool at the usual choke point — and its own run again
+        // after the card's saved prompts go.
+        if items.len() < 2 || every_request_by_itself() {
+            return items
+                .iter()
+                .map(|i| self.forward_one_of_a_batch(i, kv_cache_store, capture, every_row))
+                .collect();
         }
 
         // A step the card ran out of memory for, with every item's caches put
@@ -3618,12 +3621,12 @@ impl SplitModel {
                 .zip(held_now)
                 .all(|(&before, now)| worth_running_again(e, on_card, before, now))
         };
-        let mut e = match self.forward_batch_once(items, kv_cache_store, capture) {
+        let mut e = match self.forward_batch_once(items, kv_cache_store, capture, every_row) {
             Err(e) if worth_it(&e, positions_held(kv_cache_store)) => e,
             other => return other,
         };
         while let Some((let_go, freed)) = self.let_lent_room_go(kv_cache_store) {
-            let again = self.forward_batch_once(items, kv_cache_store, capture);
+            let again = self.forward_batch_once(items, kv_cache_store, capture, every_row);
             tracing::info!(
                 batch_size = items.len(),
                 let_go,
@@ -3644,8 +3647,14 @@ impl SplitModel {
             "The graphics card ran out of memory in a batched step; it is run again as two halves"
         );
         let (first_half, second_half) = items.split_at(items.len() / 2);
-        let mut outputs = self.forward_batch_keeping(first_half, kv_cache_store, capture)?;
-        outputs.extend(self.forward_batch_keeping(second_half, kv_cache_store, capture)?);
+        let mut outputs =
+            self.forward_batch_keeping(first_half, kv_cache_store, capture, every_row)?;
+        outputs.extend(self.forward_batch_keeping(
+            second_half,
+            kv_cache_store,
+            capture,
+            every_row,
+        )?);
         Ok(outputs)
     }
 
@@ -3656,6 +3665,7 @@ impl SplitModel {
         items: &[BatchItem<'_>],
         kv_cache_store: &KvCacheStore,
         capture: Option<Capture<'_>>,
+        every_row: bool,
     ) -> Result<Vec<ForwardOut>, SwarmError> {
         // A batch is a decode step only when EVERY item contributes one query
         // position — batched prefill chunks come through here too, and they
@@ -3678,7 +3688,7 @@ impl SplitModel {
             cpu_layers,
             for_the_owner,
             experts_in_ram,
-            || self.forward_batch_body(items, kv_cache_store, capture),
+            || self.forward_batch_body(items, kv_cache_store, capture, every_row),
         )
     }
 
@@ -3687,6 +3697,7 @@ impl SplitModel {
         items: &[BatchItem<'_>],
         kv_cache_store: &KvCacheStore,
         capture: Option<Capture<'_>>,
+        every_row: bool,
     ) -> Result<Vec<ForwardOut>, SwarmError> {
         // The batched path had NO profiling, which is why a flat aggregate
         // throughput curve sat in `docs/FUTURE_WORK.md` as "MEASURED, NOT
@@ -3729,75 +3740,43 @@ impl SplitModel {
             per_request.push(hidden);
         }
 
-        // Homogeneity check: batching only kicks in when every item shares
-        // (seq_len, index_pos). Mixed batches fall back to sequential forwards
-        // so a slow slot doesn't block the fast ones.
-        let first_seq_len = per_request[0].dim(1).unwrap_or(0);
-        let first_index_pos = items[0].index_pos;
-        let all_same_seq = per_request
+        // The requests' rows lie end to end in one stack, `[1, every request's
+        // rows, hidden]`: as many as each has, wherever it stands in its
+        // conversation. What reads the model's weights runs once for the stack;
+        // RoPE, the masks, the caches and the recurrent states are each
+        // request's own (`layers::RequestInStack`). Stacked `[requests, rows,
+        // hidden]`, as this was until 2026-12-28, they had to have as many rows
+        // each and, for more than one, to stand at the same position: anything
+        // else ran one request after another (#790).
+        let mut stacked = 0;
+        let rows = per_request
             .iter()
-            .all(|t| t.dim(1).unwrap_or(0) == first_seq_len);
-        let all_same_pos = items.iter().all(|i| i.index_pos == first_index_pos);
-        // **Decode does NOT require a common position.** Only two things in the
-        // batched path depend on where a request sits in its conversation: the
-        // causal mask, which is `None` when `seq_len == 1`, and RoPE, which
-        // `forward_attn_batched` applies per row when the positions differ.
-        // Everything else — the qkv projections, the FFN, the output
-        // projection — is position-independent and shares its weights.
-        //
-        // Requiring a common position made batching essentially unreachable in
-        // production: concurrent conversations start at different prompt
-        // lengths and drift further apart with every token. Measured on a real
-        // node with four requests of DIFFERENT prompt lengths (2026-08-09):
-        // **0 batched forwards against 156 sequential ones.** With identical
-        // prompts it managed 2 batched decode steps out of ~540. That is the
-        // root of the flat aggregate-throughput curve — not the cost of the
-        // batched path, which was rarely being taken at all.
-        //
-        // Prefill still requires it: there the mask depends on `kv_offset`,
-        // which is derived from `index_pos`, so a mixed batch would need a
-        // different mask per row.
-        // `SWARMLLM_BATCH_DECODE=0` restores the pre-2026-08-09 behaviour, in
-        // which a decode step batched only when every request sat at the same
-        // position with the same cache length — i.e. essentially never. Kept
-        // for two reasons: it is the A/B switch the gain was measured with
-        // (two builds differ in more than these gates), and it is a kill
-        // switch for a change to the hottest path if a node ever misbehaves.
-        let decode_batching = std::env::var("SWARMLLM_BATCH_DECODE").as_deref() != Ok("0");
-        let positions_ok = all_same_pos || (first_seq_len == 1 && decode_batching);
-        let homogeneous = first_seq_len > 0 && all_same_seq && positions_ok;
-
-        self.note_batch_attempt(!homogeneous);
+            .map(|t| {
+                let from = stacked;
+                stacked += t.dim(1).map_err(SwarmError::internal)?;
+                Ok(from..stacked)
+            })
+            .collect::<Result<Vec<std::ops::Range<usize>>, SwarmError>>()?;
+        self.note_shared_pass(items.len(), stacked);
 
         // Timed so the batched path is comparable against the per-item
         // `forward()` line below it ("SplitModel forward pass complete").
         // Without both, the only way to price batching was to assume it.
         let batch_started = std::time::Instant::now();
 
-        if !homogeneous {
-            // Mixed seq_lens or differing index_pos: fall back to sequential.
-            let mut results = Vec::with_capacity(items.len());
-            for item in items {
-                results.push(self.forward_one_of_a_batch(item, kv_cache_store, capture)?);
-            }
-            return Ok(results);
-        }
-
-        let seq_len = first_seq_len;
         // See the same snapshot in `forward_inner_impl`: how many times a
         // cache grew by concatenation during THIS batch forward.
         let growth_before = super::kv_cache::kv_growth_steps();
         let slides_before = super::kv_cache::kv_slides();
         let moves_before = super::kv_cache::kv_caches_moved();
 
-        // Context window check: reject any item whose index_pos + seq_len
-        // exceeds max_seq_len (same guard as forward_inner_impl, prevents RoPE
-        // table out-of-bounds).
-        for item in items {
-            if item.index_pos + seq_len > self.max_seq_len {
+        // Context window check: reject any item whose rows go past max_seq_len
+        // (same guard as forward_inner_impl, prevents RoPE table out-of-bounds).
+        for (item, own) in items.iter().zip(&rows) {
+            if item.index_pos + own.len() > self.max_seq_len {
                 return Err(SwarmError::Validation(format!(
                     "Batch item index_pos+seq_len ({}) exceeds model context window ({})",
-                    item.index_pos + seq_len,
+                    item.index_pos + own.len(),
                     self.max_seq_len
                 )));
             }
@@ -3846,60 +3825,6 @@ impl SplitModel {
             })
             .collect();
 
-        // Build one causal mask for the whole batch when seq_len > 1. Every
-        // slot shares (seq_len, index_pos) at this point — but a partial /
-        // mismatched prefix-cache hydration could leave a slot with the same
-        // `index_pos` but a layer-0 KV length that differs from its peers,
-        // which would silently mask the wrong key positions. Verify per-slot
-        // `kv_offset` actually matches before sharing one mask, and fall back
-        // to sequential when it doesn't.
-        let kv_offset_for = |slot: &Vec<Option<LayerKv>>| -> usize {
-            slot.first()
-                .and_then(|l| l.as_ref())
-                .map(|c| c.current_seq_len())
-                .unwrap_or(0)
-        };
-        let first_kv_offset = all_kv_caches.first().map(kv_offset_for).unwrap_or(0);
-        let kv_offset_homogeneous = all_kv_caches
-            .iter()
-            .all(|s| kv_offset_for(s) == first_kv_offset);
-        // The gate above protects the SHARED MASK, and a decode step has no
-        // mask — `seq_len == 1` sets it to `None` a few lines below, and each
-        // slot attends to its own cache inside `forward_attn_batched`. So
-        // differing cache lengths are not merely tolerable at decode, they are
-        // the normal case: concurrent conversations have different histories by
-        // definition.
-        //
-        // This was the SECOND of two gates keeping batched decode unreachable
-        // in production. Relaxing only the index_pos gate changed nothing
-        // measurable, because every concurrent decode still fell out here.
-        if !kv_offset_homogeneous && (seq_len > 1 || !decode_batching) {
-            // Restore the moved-out KV caches before the sequential fallback
-            // so each item's per-request entry is intact when forward() loads it.
-            //
-            // SAFETY: write `layers` and `ssm_states` in a single
-            // get_or_create_keyed per item. The previous two-pass version
-            // could lose `layers` if a TTL eviction fired between the two
-            // loops — the second pass would create a fresh empty entry and
-            // overwrite the just-restored layers with `Vec::new()`.
-            for ((item, kv), ssm) in items.iter().zip(all_kv_caches).zip(all_ssm_states) {
-                let key = KvCacheStore::cache_key(&model_key, item.request_id);
-                let mut entry = kv_cache_store.get_or_create_keyed(&key, num_layers);
-                entry.layers = kv;
-                entry.ssm_states = ssm;
-            }
-            tracing::debug!(
-                model_key = %model_key,
-                first_kv_offset,
-                batch_size,
-                "DIAG: forward_batch kv_offset mismatch — falling back to sequential"
-            );
-            let mut results = Vec::with_capacity(items.len());
-            for item in items {
-                results.push(self.forward_one_of_a_batch(item, kv_cache_store, capture)?);
-            }
-            return Ok(results);
-        }
         // Where each request's caches stand before the step — the single
         // path's `kv_offset`, per item: a failed step puts them back there.
         let kv_offsets: Vec<usize> = all_kv_caches
@@ -3918,26 +3843,40 @@ impl SplitModel {
         // The step runs as one closure so that ANY failure in it reaches the
         // one error arm below with every item's caches still in hand.
         let stepped = (|| -> Result<Tensor, SwarmError> {
-            // `mut` for the same reason as the single-request path: a split
-            // segment carries the mask across the device boundary with the batch.
-            let mut masks = self
-                .attention_masks(seq_len, first_kv_offset, &[])
-                .map_err(SwarmError::internal)?;
+            // Each request's own masks, where a kernel reads one. `mut` as in the
+            // single-request path: a split segment carries them across the
+            // device boundary with the stack. Two prompts' chunks at one place
+            // share one.
+            let masked = self.mask_is_read();
+            let mut masks: Vec<ForwardMasks> = Vec::with_capacity(batch_size);
+            for i in 0..batch_size {
+                let shape = |i: usize| (rows[i].len(), kv_offsets[i]);
+                masks.push(if !masked {
+                    ForwardMasks::default()
+                } else if i > 0 && shape(i - 1) == shape(i) {
+                    masks[i - 1].clone()
+                } else {
+                    let (own, at) = shape(i);
+                    self.attention_masks(own, at, &[])
+                        .map_err(SwarmError::internal)?
+                });
+            }
 
-            // Stack all hidden states into a single batch tensor:
-            // [batch, seq_len, hidden_dim] (seq_len is 1 for decode, >1 for prefill chunks).
-            let batch_refs: Vec<&Tensor> = per_request.iter().collect();
-            let batched = Tensor::cat(&batch_refs, 0)
+            let batched = Tensor::cat(&per_request, 1)
                 .map_err(|e| SwarmError::Internal(format!("Batch stack: {e}")))?;
-            // The items' per-layer inputs stacked the same way, row for row.
+            // The items' per-layer inputs laid out the same way, row for row.
             let per_layer_inputs = (!per_layer_per_request.is_empty())
-                .then(|| Tensor::cat(&per_layer_per_request, 0))
+                .then(|| Tensor::cat(&per_layer_per_request, 1))
                 .transpose()
                 .map_err(|e| SwarmError::Internal(format!("Batch per-layer stack: {e}")))?;
             // Carried between norm points exactly as in `forward_inner_impl`, so
             // the batched path fuses the same add+norm pairs.
             let mut hidden = Residual::Ready(batched);
-            let index_positions: Vec<usize> = items.iter().map(|i| i.index_pos).collect();
+            // The guessers' rows are cut from the stack request by request below.
+            let whole = capture.map(|c| Capture {
+                last: usize::MAX,
+                ..c
+            });
 
             // Process through layers
             for (layer_idx, layer) in self.layers.iter().enumerate() {
@@ -3960,9 +3899,11 @@ impl SplitModel {
                                 ))
                             })?;
                         hidden = Residual::Ready(moved);
-                        masks = masks.to_device(target).map_err(|e| {
-                            SwarmError::Internal(format!("batch mask to device: {e}"))
-                        })?;
+                        for own in masks.iter_mut() {
+                            *own = own.to_device(target).map_err(|e| {
+                                SwarmError::Internal(format!("batch mask to device: {e}"))
+                            })?;
+                        }
                     }
                 }
                 match layer {
@@ -3971,28 +3912,22 @@ impl SplitModel {
                             .add_norm(&lw.attention_norm)
                             .map_err(|e| SwarmError::Internal(format!("attn_norm: {e}")))?;
 
-                        // One call for the whole batch: the qkv projections, RoPE
-                        // and the output projection share their weights across
-                        // requests and are done ONCE, while the KV append and the
-                        // attention still loop per conversation. Every item here
-                        // shares `index_pos` (checked above — a mixed batch fell
-                        // back to sequential `forward` before reaching this loop),
-                        // which is what makes a single RoPE call correct.
+                        // The projections once for the stack, the cache and
+                        // the attention per conversation.
                         let slot = lw.kv_slot(layer_idx);
-                        let mut layer_caches: Vec<&mut Option<LayerKv>> = all_kv_caches
+                        let requests = all_kv_caches
                             .iter_mut()
-                            .map(|per_req| &mut per_req[slot])
+                            .enumerate()
+                            .map(|(i, caches)| RequestInStack {
+                                rows: rows[i].clone(),
+                                index_pos: items[i].index_pos,
+                                own: &mut caches[slot],
+                                mask: masks[i].for_layer(lw),
+                                kv_reserve: kv_reserves[i],
+                            })
                             .collect();
                         let mut attn_batched = lw
-                            .forward_attn_batched(
-                                &normed,
-                                masks.for_layer(lw),
-                                &index_positions,
-                                &mut layer_caches,
-                                max_seq_len,
-                                &kv_reserves,
-                                None,
-                            )
+                            .forward_attn_of_requests(&normed, requests, max_seq_len)
                             .map_err(|e| SwarmError::Internal(format!("attn batched: {e}")))?;
                         if let Some(ref post_norm) = lw.post_attention_norm {
                             attn_batched = post_norm.forward(&attn_batched).map_err(|e| {
@@ -4031,13 +3966,12 @@ impl SplitModel {
 
                         let mut attn_outputs: Vec<Tensor> = Vec::with_capacity(batch_size);
                         for (req_idx, item) in items.iter().enumerate() {
-                            let x_i = normed
-                                .narrow(0, req_idx, 1)
+                            let x_i = rows_of(&normed, &rows[req_idx])
                                 .map_err(|e| SwarmError::Internal(format!("narrow: {e}")))?;
                             let attn_out = attention
                                 .forward_mla(
                                     &x_i,
-                                    masks.causal.as_ref(),
+                                    masks[req_idx].causal.as_ref(),
                                     item.index_pos,
                                     &mut all_kv_caches[req_idx][layer_idx],
                                     max_seq_len,
@@ -4047,8 +3981,7 @@ impl SplitModel {
                             attn_outputs.push(attn_out);
                         }
 
-                        let attn_refs: Vec<&Tensor> = attn_outputs.iter().collect();
-                        let attn_batched = Tensor::cat(&attn_refs, 0)
+                        let attn_batched = Tensor::cat(&attn_outputs, 1)
                             .map_err(|e| SwarmError::Internal(format!("mla restack: {e}")))?;
                         let (residual, normed) = Residual::pending(attn_batched, residual)
                             .add_norm(ffn_norm)
@@ -4069,20 +4002,20 @@ impl SplitModel {
                         let (joins, normed) = attention_norm
                             .read(hidden)
                             .map_err(|e| SwarmError::Internal(format!("q35b_attn_norm: {e}")))?;
-                        self.keep_what_attention_reads(layer_idx, &normed, capture, &mut kept)?;
-                        let mut layer_caches: Vec<&mut Option<LayerKv>> = all_kv_caches
+                        self.keep_what_attention_reads(layer_idx, &normed, whole, &mut kept)?;
+                        let requests = all_kv_caches
                             .iter_mut()
-                            .map(|per_req| &mut per_req[layer_idx])
+                            .enumerate()
+                            .map(|(i, caches)| RequestInStack {
+                                rows: rows[i].clone(),
+                                index_pos: items[i].index_pos,
+                                own: &mut caches[layer_idx],
+                                mask: masks[i].causal.as_ref(),
+                                kv_reserve: kv_reserves[i],
+                            })
                             .collect();
                         let attn_batched = weights
-                            .forward_attn_batched(
-                                &normed,
-                                masks.causal.as_ref(),
-                                &index_positions,
-                                &mut layer_caches,
-                                max_seq_len,
-                                &kv_reserves,
-                            )
+                            .forward_attn_of_requests(&normed, requests, max_seq_len)
                             .map_err(|e| SwarmError::Internal(format!("q35b_attn: {e}")))?;
                         let (joins, normed2) = joins
                             .with(attn_batched)
@@ -4111,8 +4044,7 @@ impl SplitModel {
                             for (req_idx, req_ssm) in all_ssm_states.iter().enumerate() {
                                 let (one, kept) = join_word_groups(
                                     words,
-                                    &streams
-                                        .narrow(0, req_idx, 1)
+                                    &rows_of(&streams, &rows[req_idx])
                                         .and_then(|one| one.contiguous())
                                         .map_err(SwarmError::internal)?,
                                     word_ids[req_idx].as_deref(),
@@ -4123,7 +4055,7 @@ impl SplitModel {
                                 beside.push(kept);
                             }
                             hidden = Residual::Ready(
-                                Tensor::cat(&joined, 0).map_err(SwarmError::internal)?,
+                                Tensor::cat(&joined, 1).map_err(SwarmError::internal)?,
                             );
                         }
                         // The projections once for the batch, the recurrence
@@ -4131,18 +4063,20 @@ impl SplitModel {
                         let (joins, normed) = attention_norm
                             .read(hidden)
                             .map_err(|e| SwarmError::Internal(format!("q35b_ssm_norm: {e}")))?;
-                        self.keep_what_attention_reads(layer_idx, &normed, capture, &mut kept)?;
-                        let mut layer_states: Vec<&mut Option<SsmState>> = all_ssm_states
+                        self.keep_what_attention_reads(layer_idx, &normed, whole, &mut kept)?;
+                        let requests = all_ssm_states
                             .iter_mut()
-                            .map(|per_req| &mut per_req[layer_idx])
+                            .enumerate()
+                            .map(|(i, states)| RequestInStack {
+                                rows: rows[i].clone(),
+                                index_pos: items[i].index_pos,
+                                own: &mut states[layer_idx],
+                                mask: None,
+                                kv_reserve: 0,
+                            })
                             .collect();
                         let ssm_batched = weights
-                            .forward_deltanet_batched(
-                                &normed,
-                                &beside,
-                                &mut layer_states,
-                                &index_positions,
-                            )
+                            .forward_deltanet_of_requests(&normed, &beside, requests)
                             .map_err(|e| SwarmError::Internal(format!("q35b_deltanet: {e}")))?;
                         let (joins, normed2) = joins
                             .with(ssm_batched)
@@ -4158,10 +4092,9 @@ impl SplitModel {
                 }
                 // As the single path keeps them (`forward_inner_body`).
                 let abs_layer = self.layer_start + layer_idx;
-                if let Some(capture) = capture.filter(|c| self.keeps_a_layers_output(*c, abs_layer))
-                {
+                if let Some(whole) = whole.filter(|c| self.keeps_a_layers_output(*c, abs_layer)) {
                     let taken = hidden.into_tensor().map_err(SwarmError::internal)?;
-                    kept.insert(abs_layer, capture.kept_on(&taken, &self.device)?);
+                    kept.insert(abs_layer, whole.kept_on(&taken, &self.device)?);
                     hidden = Residual::Ready(taken);
                 }
             }
@@ -4218,11 +4151,11 @@ impl SplitModel {
         // Held caches that followed their layers to another device (a worker
         // re-placed under a standing conversation) — as rare as a slide.
         let moved = super::kv_cache::kv_caches_moved().saturating_sub(moves_before);
-        if seq_len > 1 || slid > 0 || moved > 0 {
+        if stacked > batch_size || slid > 0 || moved > 0 {
             let grew = super::kv_cache::kv_growth_steps().saturating_sub(growth_before);
             tracing::debug!(
                 batch_size,
-                chunk_positions = seq_len,
+                chunk_positions = stacked,
                 index_pos = items.first().map(|i| i.index_pos).unwrap_or(0),
                 reserved_positions = ?kv_reserves,
                 growth_steps = grew,
@@ -4233,41 +4166,42 @@ impl SplitModel {
         }
 
         let scores = is_last
-            .then(|| self.last_scores_of_a_batch(&batched))
+            .then(|| self.scores_of_a_stack(&batched, &rows, every_row))
             .transpose()?;
 
         // Split batch back into per-request outputs
         let mut results: Vec<ForwardOut> = Vec::with_capacity(batch_size);
-        for req_idx in 0..batch_size {
+        for (req_idx, own) in rows.iter().enumerate() {
+            let last = capture.map_or(own.len(), |c| c.last.min(own.len()));
             let own_rows = kept
                 .iter()
-                .map(|(&layer, rows)| Ok((layer, rows.narrow(0, req_idx, 1)?)))
+                .map(|(&layer, t)| Ok((layer, rows_of(t, &(own.end - last..own.end))?)))
                 .collect::<candle_core::Result<HashMap<_, _>>>()
                 .map_err(SwarmError::internal)?;
-            let rows = scores.as_ref().unwrap_or(&batched);
-            let mut own = rows
-                .narrow(0, req_idx, 1)
-                .map_err(|e| SwarmError::Internal(format!("split: {e}")))?;
-            // A row of its own: what brings scores to the host copies all of the
-            // buffer they lie in, the other requests' too.
-            if scores.is_some() && batch_size > 1 {
-                own = own.force_contiguous().map_err(SwarmError::internal)?;
+            // Scores a request's own: what brings them to the host copies all of
+            // the buffer they lie in, the other requests' too.
+            let out = match &scores {
+                None => rows_of(&batched, own),
+                Some(s) if every_row => s
+                    .narrow(0, own.start, own.len())
+                    .and_then(|s| s.unsqueeze(0)?.force_contiguous()),
+                Some(s) => s.narrow(0, req_idx, 1).and_then(|s| s.force_contiguous()),
             }
-            results.push((own, own_rows));
+            .map_err(|e| SwarmError::Internal(format!("split: {e}")))?;
+            results.push((out, own_rows));
         }
 
         tracing::debug!(
             model_key = %model_key,
             batch_size,
-            seq_len,
-            index_pos = first_index_pos,
+            rows = stacked,
             batch_ms = batch_started.elapsed().as_millis() as u64,
             "DIAG: SplitModel batched forward complete"
         );
         if let Some(start) = forward_start {
             if crate::inference::prof::enabled() {
                 crate::inference::prof::dump_and_reset(
-                    &format!("BATCH batch_size={batch_size} seq_len={seq_len} index_pos={first_index_pos}"),
+                    &format!("BATCH batch_size={batch_size} rows={stacked}"),
                     start.elapsed().as_secs_f64() * 1000.0,
                     self.card(),
                 );
@@ -4277,15 +4211,21 @@ impl SplitModel {
         Ok(results)
     }
 
-    /// The scores of each request's last position, `[b, vocab]`, from a batch's
-    /// closing states `[b, seq, hidden]`: the final norm and the output head
-    /// once for all of them, as every projection of the layers is. Row by row
+    /// The scores of a stack's rows, `[scored rows, vocab]`, from its closing
+    /// states `[1, every request's rows, hidden]`: every row's (`every_row`), or
+    /// each request's last. The final norm and the output head run once for all
+    /// of them, as every projection of the layers does. Row by row
     /// (`SWARMLLM_BATCH_HEAD=apart`, the A/B in one binary) the head's weight,
     /// often the largest a step reads, was read once a request (#790).
     ///
     /// Prior art: llama.cpp gathers the rows a batch wants scores of
     /// (`inp_out_ids`) and runs its head on them in one product.
-    fn last_scores_of_a_batch(&self, batched: &Tensor) -> Result<Tensor, SwarmError> {
+    fn scores_of_a_stack(
+        &self,
+        stack: &Tensor,
+        rows: &[std::ops::Range<usize>],
+        every_row: bool,
+    ) -> Result<Tensor, SwarmError> {
         static APART: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let apart =
             *APART.get_or_init(|| std::env::var("SWARMLLM_BATCH_HEAD").as_deref() == Ok("apart"));
@@ -4293,19 +4233,27 @@ impl SplitModel {
             .norm
             .as_ref()
             .ok_or_else(|| SwarmError::Internal("Missing final norm".into()))?;
+        let scored = if every_row || rows.iter().all(|r| r.len() == 1) {
+            stack.clone()
+        } else {
+            rows.iter()
+                .map(|r| stack.narrow(1, r.end - 1, 1))
+                .collect::<candle_core::Result<Vec<_>>>()
+                .and_then(|last| Tensor::cat(&last, 1))
+                .map_err(SwarmError::internal)?
+        };
         let scores_of = |rows: &Tensor| -> Result<Tensor, SwarmError> {
-            let rows = rows
-                .narrow(1, rows.dim(1).map_err(SwarmError::internal)? - 1, 1)
-                .and_then(|last| last.contiguous())
-                .and_then(|last| norm.forward(&last)?.i((.., 0, ..)))
+            let rows = norm
+                .forward(rows)
+                .and_then(|normed| normed.squeeze(0))
                 .map_err(|e| SwarmError::Internal(format!("final_norm: {e}")))?;
             self.logits_from(&rows)
         };
         if !apart {
-            return scores_of(batched);
+            return scores_of(&scored);
         }
-        let each = (0..batched.dim(0).map_err(SwarmError::internal)?)
-            .map(|i| scores_of(&batched.narrow(0, i, 1).map_err(SwarmError::internal)?))
+        let each = (0..scored.dim(1).map_err(SwarmError::internal)?)
+            .map(|i| scores_of(&scored.narrow(1, i, 1).map_err(SwarmError::internal)?))
             .collect::<Result<Vec<_>, SwarmError>>()?;
         Tensor::cat(&each, 0).map_err(SwarmError::internal)
     }
@@ -4503,6 +4451,14 @@ impl SplitModel {
 
         Ok(result)
     }
+}
+
+/// `SWARMLLM_BATCH_DECODE=0`: every request of a batch runs by itself. The A/B
+/// of sharing a pass at all, and a switch to turn off the path every computer
+/// that serves several people takes. Read once.
+fn every_request_by_itself() -> bool {
+    static APART: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *APART.get_or_init(|| std::env::var("SWARMLLM_BATCH_DECODE").as_deref() == Ok("0"))
 }
 
 /// One request's streams once `words` has joined them, and what its state is to

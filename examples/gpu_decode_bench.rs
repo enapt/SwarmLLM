@@ -117,7 +117,7 @@ fn main() -> anyhow::Result<()> {
 
     // ── Batched decode: N launches vs one varlen launch ──
     //
-    // `forward_attn_batched` batches every stage except the attention core,
+    // `forward_attn_of_requests` batches every stage except the attention core,
     // which loops per slot because each request has its own KV cache and its own
     // history length. On a launch-bound card that loop is the batched path's
     // remaining cost. `flash_attn_varlen` computes all of them in ONE call, at

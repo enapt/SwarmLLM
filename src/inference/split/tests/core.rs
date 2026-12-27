@@ -689,7 +689,7 @@ fn a_batch_keeps_each_requests_rows_as_a_forward_of_its_own_does() {
         })
         .collect();
     let batch = model
-        .forward_batch_keeping(&items, &kv_store, Some(capture))
+        .forward_batch_keeping(&items, &kv_store, Some(capture), false)
         .unwrap();
     assert_eq!(batch.len(), 3);
     for ((out, kept), (own_out, own_kept)) in batch.iter().zip(&alone) {
@@ -707,7 +707,7 @@ fn a_batch_keeps_each_requests_rows_as_a_forward_of_its_own_does() {
         }
     }
     // Nothing asked, nothing kept.
-    let plain = model.forward_batch_keeping(&items, &kv_store, None);
+    let plain = model.forward_batch_keeping(&items, &kv_store, None, false);
     assert!(plain.unwrap().iter().all(|(_, kept)| kept.is_empty()));
 }
 
@@ -936,156 +936,103 @@ fn forward_batch_prefill_chunks_match_sequential() {
     assert!(db < 1e-4, "prefill batch B differs: max_diff={db}");
 }
 
+/// Requests with unequal rows at unequal places in their conversations share
+/// ONE pass, and each is answered as a forward of its own answers it: its last
+/// scores, or every row's, and the hidden states kept for its guessers. A step
+/// beside a check, a prompt's chunk and a conversation's first words: until
+/// 2026-12-28 any of these made the batch run one request after another (#790).
 #[test]
-fn forward_batch_mixed_seq_len_falls_back() {
-    // Heterogeneous seq_len: one item seq_len=1 (decode), one item seq_len=4
-    // (prefill). Batching is unsafe — fall back to sequential forwards.
-    let hidden_dim = 128;
-    let mut model = make_test_split_model(2, hidden_dim);
-    let kv_store = KvCacheStore::new(std::time::Duration::from_secs(600));
-
-    let decode_input = Tensor::randn(0f32, 1.0, (1, 1, hidden_dim), &Device::Cpu).unwrap();
-    let prefill_input = Tensor::randn(0f32, 1.0, (1, 4, hidden_dim), &Device::Cpu).unwrap();
-
-    let items = vec![
-        BatchItem {
-            input: &decode_input,
-            index_pos: 0,
-            request_id: "decoder",
-        },
-        BatchItem {
-            input: &prefill_input,
-            index_pos: 0,
-            request_id: "prefiller",
-        },
-    ];
-    let out = model.forward_batch(&items, &kv_store).unwrap();
-    assert_eq!(out.len(), 2);
-    // Intermediate segment returns hidden states; shape is
-    // [1, seq_len, hidden_dim] per item.
-    assert_eq!(out[0].dims(), &[1, 1, hidden_dim]);
-    assert_eq!(out[1].dims(), &[1, 4, hidden_dim]);
+fn requests_of_unequal_rows_share_one_pass_and_read_as_if_alone() {
+    let (hidden_dim, vocab) = (128, 40);
+    let mut model = make_test_split_model(3, hidden_dim);
+    model.norm = Some(make_rms_norm_dim(hidden_dim, &Device::Cpu).into());
+    model.output = Some(make_qmatmul(hidden_dim, vocab, &Device::Cpu));
+    let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+    // Positions already read, and the rows read now.
+    let asked = [(5usize, 1usize), (2, 4), (0, 3), (9, 1), (5, 2)];
+    let rows_of = |n: usize| Tensor::randn(0f32, 1.0, (1, n, hidden_dim), &Device::Cpu).unwrap();
+    let histories = asked.map(|(at, _)| (at > 0).then(|| rows_of(at)));
+    let inputs = asked.map(|(_, n)| rows_of(n));
+    let layers = std::collections::HashSet::from([0, 2]);
+    let capture = Capture {
+        layers: &layers,
+        last: 2,
+    };
+    let name = |with: &str, i: usize, model: &mut SplitModel| {
+        let request = format!("{with}-{i}");
+        if let Some(history) = &histories[i] {
+            model.forward(history, 0, &kv, &request).unwrap();
+        }
+        request
+    };
+    for every_row in [false, true] {
+        let mut alone = Vec::new();
+        for (i, (at, _)) in asked.into_iter().enumerate() {
+            let request = name(&format!("alone-{every_row}"), i, &mut model);
+            alone.push(
+                model
+                    .forward_keeping(&inputs[i], at, &kv, &request, capture, every_row)
+                    .unwrap(),
+            );
+        }
+        let together: Vec<String> = (0..asked.len())
+            .map(|i| name(&format!("together-{every_row}"), i, &mut model))
+            .collect();
+        let items: Vec<BatchItem> = together
+            .iter()
+            .enumerate()
+            .map(|(i, request_id)| BatchItem {
+                input: &inputs[i],
+                index_pos: asked[i].0,
+                request_id,
+            })
+            .collect();
+        let before = model.shared_so_far();
+        let batch = model
+            .forward_batch_keeping(&items, &kv, Some(capture), every_row)
+            .unwrap();
+        let now = model.shared_so_far();
+        assert_eq!(
+            (now.0 - before.0, now.1 - before.1, now.2 - before.2),
+            (1, 5, 11),
+            "one pass, five requests, eleven rows"
+        );
+        for (i, ((out, kept), (own_out, own_kept))) in batch.iter().zip(&alone).enumerate() {
+            let mut pairs = vec![("scores", out, own_out)];
+            for layer in [0, 2] {
+                pairs.push(("kept rows", &kept[&layer], &own_kept[&layer]));
+            }
+            for (what, got, want) in pairs {
+                assert_eq!(got.dims(), want.dims(), "request {i}, {what}");
+                let off = (got - want).unwrap().abs().unwrap().max_all().unwrap();
+                let off = off.to_scalar::<f32>().unwrap();
+                assert!(
+                    off < 1e-3,
+                    "request {i}, {what}, every row {every_row}: {off}"
+                );
+            }
+        }
+        // And each cache stands where a forward of its own leaves it.
+        for (i, (at, n)) in asked.into_iter().enumerate() {
+            let held = kv.request_positions(model.kv_model_key(), &together[i]);
+            assert_eq!(held, at + n, "request {i}");
+        }
+    }
 }
 
+/// One request shares its pass with nobody, and is not counted as if it did.
 #[test]
-fn forward_batch_mixed_index_pos_falls_back() {
-    // Heterogeneous index_pos at seq_len > 1: mask would differ per item, so
-    // batching is unsafe. Must fall back and still produce per-item output.
-    let hidden_dim = 128;
-    let mut model = make_test_split_model(2, hidden_dim);
-    let kv_store = KvCacheStore::new(std::time::Duration::from_secs(600));
-
-    let input_a = Tensor::randn(0f32, 1.0, (1, 4, hidden_dim), &Device::Cpu).unwrap();
-    let input_b = Tensor::randn(0f32, 1.0, (1, 4, hidden_dim), &Device::Cpu).unwrap();
-
-    let items = vec![
-        BatchItem {
-            input: &input_a,
-            index_pos: 0,
-            request_id: "pos-0",
-        },
-        BatchItem {
-            input: &input_b,
-            index_pos: 3,
-            request_id: "pos-3",
-        },
-    ];
-    let out = model.forward_batch(&items, &kv_store).unwrap();
-    assert_eq!(out.len(), 2);
-    assert_eq!(out[0].dims(), &[1, 4, hidden_dim]);
-    assert_eq!(out[1].dims(), &[1, 4, hidden_dim]);
-}
-
-/// The fallback inside `forward_batch` is silent, and without a count there is
-/// no way to tell a node that is batching from one that has been running
-/// sequentially all along.
-///
-/// It was worth having: the counters are what showed the batched path being
-/// taken **0 times out of 156** on a live node, because the gate required every
-/// request to sit at the same position with the same history. Decode no longer
-/// asks for either (it has no shared mask, and each slot attends to its own
-/// cache), so a batch of ONE-token steps now fuses whatever positions the
-/// requests are at — measured at 1.99x on a graphics card and 1.27x on a
-/// processor, not the ~20% once recorded in `docs/FUTURE_WORK.md`.
-///
-/// Prompt processing still requires alignment, and that is what this test
-/// drives: its inputs are four positions long, so a mismatched `index_pos`
-/// must still fall back.
-#[test]
-fn forward_batch_counts_how_often_it_actually_batched() {
-    let hidden_dim = 128;
-    let mut model = make_test_split_model(2, hidden_dim);
-    let kv_store = KvCacheStore::new(std::time::Duration::from_secs(600));
-    assert_eq!(model.batch_stats(), (0, 0), "starts unrecorded");
-
-    let a = Tensor::randn(0f32, 1.0, (1, 4, hidden_dim), &Device::Cpu).unwrap();
-    let b = Tensor::randn(0f32, 1.0, (1, 4, hidden_dim), &Device::Cpu).unwrap();
-
-    // Same position: this one really batches.
-    model
-        .forward_batch(
-            &[
-                BatchItem {
-                    input: &a,
-                    index_pos: 0,
-                    request_id: "same-a",
-                },
-                BatchItem {
-                    input: &b,
-                    index_pos: 0,
-                    request_id: "same-b",
-                },
-            ],
-            &kv_store,
-        )
-        .unwrap();
-    assert_eq!(
-        model.batch_stats(),
-        (1, 0),
-        "a homogeneous batch is not a fallback"
-    );
-
-    // Different positions: silently runs its items one at a time.
-    model
-        .forward_batch(
-            &[
-                BatchItem {
-                    input: &a,
-                    index_pos: 0,
-                    request_id: "drift-a",
-                },
-                BatchItem {
-                    input: &b,
-                    index_pos: 3,
-                    request_id: "drift-b",
-                },
-            ],
-            &kv_store,
-        )
-        .unwrap();
-    assert_eq!(
-        model.batch_stats(),
-        (2, 1),
-        "a mixed-position batch must be counted as a fallback"
-    );
-
-    // A single item takes the fast path above the counter and is not a batch
-    // attempt at all — counting it would understate the fallback rate.
-    model
-        .forward_batch(
-            &[BatchItem {
-                input: &a,
-                index_pos: 0,
-                request_id: "solo",
-            }],
-            &kv_store,
-        )
-        .unwrap();
-    assert_eq!(
-        model.batch_stats(),
-        (2, 1),
-        "a one-item call is not a batch attempt"
-    );
+fn a_batch_of_one_is_no_shared_pass() {
+    let mut model = make_test_split_model(2, 128);
+    let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+    let input = Tensor::randn(0f32, 1.0, (1, 4, 128), &Device::Cpu).unwrap();
+    let items = [BatchItem {
+        input: &input,
+        index_pos: 0,
+        request_id: "solo",
+    }];
+    model.forward_batch(&items, &kv).unwrap();
+    assert_eq!(model.shared_so_far(), (0, 0, 0));
 }
 
 // ── Flash-attention CPU verification ──

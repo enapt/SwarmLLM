@@ -247,19 +247,13 @@ pub struct SplitModel {
     ///
     /// [`SUPPRESSED_LOGIT`]: super::executor::SUPPRESSED_LOGIT
     pub(super) suppressed_logits: Option<Tensor>,
-    /// How often `forward_batch` actually batched, versus fell back to running
-    /// its items one at a time.
-    ///
-    /// The fallback is silent and its conditions are easy to meet by accident —
-    /// requests only share an `index_pos` while they stay in lockstep, which
-    /// concurrent requests stop doing as soon as one starts a token earlier
-    /// than another. Without a count there is no way to tell a node that is
-    /// batching from one that has been running sequentially all along, and
-    /// measured throughput does not distinguish them either: batching four
-    /// streams was worth about 20% here, which is well inside the noise of a
-    /// single benchmark (`docs/FUTURE_WORK.md`).
-    pub(super) batch_calls: u64,
-    pub(super) batch_fellback: u64,
+    /// Passes several requests shared (`forward_batch`), the requests in them and
+    /// the rows they read: whether a computer serving several people shares its
+    /// passes shows nowhere else (`docs/FUTURE_WORK.md`: 0 of 156 on a live
+    /// node once, unseen).
+    pub(super) shared_passes: u64,
+    pub(super) shared_requests: u64,
+    pub(super) shared_rows: u64,
     /// When the counters above were last reported. `None` until the first
     /// multi-request call, so an idle model never reports.
     pub(super) batch_stats_reported_at: Option<std::time::Instant>,
@@ -1251,33 +1245,20 @@ impl SplitModel {
             .unwrap_or(crate::model::lora::QkRowOrder::AsTrained)
     }
 
-    /// Record one `forward_batch` call and periodically report how much of the
-    /// batching is real.
-    ///
-    /// Reported at INFO, not debug: nodes run at info, and a metric nobody sees
-    /// is the same as no metric — the whole reason this fallback went unnoticed
-    /// is that it is silent.
-    ///
-    /// **Paced by time, not only by call count.** It used to report every 256
-    /// calls, and a realistic session never gets there: four people asking one
-    /// question each is around 96, so the counter reset with the worker and the
-    /// line never appeared. Verifying the batching fix on a real node found
-    /// exactly that — the answers were right, and the one diagnostic that could
-    /// have said whether the batched path ran at all printed nothing.
-    ///
-    /// A diagnostic that cannot fire during normal use is not a diagnostic. It
-    /// now reports on whichever comes first, so a short burst is visible and a
-    /// busy node still gets at most one line per `BATCH_STATS_MIN_GAP`.
-    pub(super) fn note_batch_attempt(&mut self, fell_back: bool) {
+    /// Count one pass that `requests` requests shared, `rows` rows in all, and
+    /// report the counts now and then: at INFO, as nodes run at info, and on
+    /// whichever comes first of so many passes and so much time, so that a short
+    /// burst is seen and a busy node writes one line a few seconds
+    /// at most.
+    pub(super) fn note_shared_pass(&mut self, requests: usize, rows: usize) {
         /// Roughly one line per few seconds of steady decoding.
         const BATCH_STATS_EVERY: u64 = 256;
         /// Floor on spacing, so a busy node cannot be flooded.
         const BATCH_STATS_MIN_GAP: std::time::Duration = std::time::Duration::from_secs(20);
 
-        self.batch_calls += 1;
-        if fell_back {
-            self.batch_fellback += 1;
-        }
+        self.shared_passes += 1;
+        self.shared_requests += requests as u64;
+        self.shared_rows += rows as u64;
         let now = std::time::Instant::now();
         let due_by_time = match self.batch_stats_reported_at {
             // First multi-request call since load: start the clock rather than
@@ -1288,27 +1269,24 @@ impl SplitModel {
             }
             Some(last) => now.duration_since(last) >= BATCH_STATS_MIN_GAP,
         };
-        if !due_by_time && !self.batch_calls.is_multiple_of(BATCH_STATS_EVERY) {
+        if !due_by_time && !self.shared_passes.is_multiple_of(BATCH_STATS_EVERY) {
             return;
         }
         self.batch_stats_reported_at = Some(now);
-        let batched = self.batch_calls - self.batch_fellback;
+        let a_pass = |n: u64| format!("{:.1}", n as f64 / self.shared_passes as f64);
         tracing::info!(
             model_key = %self.kv_model_key,
-            calls = self.batch_calls,
-            batched,
-            fell_back = self.batch_fellback,
-            batched_pct = (batched as f64 * 100.0 / self.batch_calls as f64).round() as u32,
-            "DIAG: forward_batch — share of multi-request calls that actually batched \
-             (the rest ran their items one at a time because the requests were not at \
-             the same position)"
+            passes = self.shared_passes,
+            requests_a_pass = %a_pass(self.shared_requests),
+            rows_a_pass = %a_pass(self.shared_rows),
+            "DIAG: passes shared by several requests since the model was loaded"
         );
     }
 
-    /// `(calls, fell_back)` for `forward_batch` since this model was loaded.
+    /// `(passes, requests, rows)` shared since this model was loaded.
     #[cfg(test)]
-    pub fn batch_stats(&self) -> (u64, u64) {
-        (self.batch_calls, self.batch_fellback)
+    pub fn shared_so_far(&self) -> (u64, u64, u64) {
+        (self.shared_passes, self.shared_requests, self.shared_rows)
     }
 
     /// This model's recent plain decode steps for the owner's requests or the

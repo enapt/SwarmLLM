@@ -137,7 +137,7 @@ Never re-derive a decision from `q_len == 1`; ask **`layers::flash_handles_offse
 
 ## A row's attention on the processor is ONE arithmetic, whatever forward carries it (#179)
 
-**`inference::attn_rows`** computes a row for both processor kernels, `key_origin` REQUIRED. A faster kernel joins `the_vector_kernels_are_the_portable_arithmetic_exactly`. Guard `a_row_s_attention_does_not_depend_on_the_forward_it_is_in`. The matmul paths and every card are NOT invariant. Decode sums values blocked like a prompt, six-row tiles (A/B `SWARMLLM_DECODE_PV=keys`, `…_QK_ROWS=4`, `…_PV_ROWS=4`).
+**`inference::attn_rows`** computes a row for both processor kernels, `key_origin` REQUIRED. A faster kernel joins `the_vector_kernels_are_the_portable_arithmetic_exactly`. The matmul paths and every card are NOT invariant. Decode sums values blocked like a prompt, six-row tiles (A/B `SWARMLLM_DECODE_PV=keys`, `…_QK_ROWS=4`, `…_PV_ROWS=4`).
 
 → `docs/invariants/inference.md` § "A row's attention on the processor does not depend on the forward it is in"
 
@@ -149,9 +149,9 @@ On ARM `gemm` multiplies one row and several differently: make every matmul it r
 
 ## Local speculative decoding — `inference::model_worker::ngram_spec_eligible`
 
-The single answer to "may this request be speculated?" (admission AND the loop); a solo request guesses via `diverts_to_guess`; check rows read once: `CheckRows`. A request queued behind a guessing reply moves it into the batch at a round's end (`ReplyEnd::JoinedTheBatch`); there replies guess in turns by measured prices (`guessing_turns`).
+The single answer to "may this request be speculated?" (admission AND the loop); a solo request guesses via `diverts_to_guess`; check rows read once: `CheckRows`. A request queued behind a guessing reply moves it into the batch at a round's end (`ReplyEnd::JoinedTheBatch`); there replies guess in turns or are all checked in one pass, as measured (`guessing_turns`). Several requests' rows are ONE stack, end to end (`layers::RequestInStack`).
 
-→ `docs/invariants/inference.md` § "A guessing reply joins the batch", § "Replies that share a worker guess in turns"
+→ `docs/invariants/inference.md` § "A guessing reply joins the batch", § "Replies that share a worker guess in turns", § "Several requests' rows go through a layer as ONE stack"
 
 ## A prompt's length in tokens is a POSITION, not a statistic
 
@@ -299,7 +299,7 @@ A forward of ≥ `PROMPT_ON_CARD_MIN_TOKENS` copies each processor-held weight t
 
 ## Single-source-of-truth helpers
 
-- `k_quants::vec_dot_rows_chosen`, `decode_attn::gqa_decode_attention_cpu`, `prefill_attn::gqa_prefill_attention_cpu`; `layers::standard_attention` never `repeat_kv`s for `q_len == 1`; vendored `rayon-core` (guard `rayon_core_is_the_vendored_copy_that_spins_before_sleeping`).
+- `k_quants::vec_dot_rows_chosen`, `decode_attn::gqa_decode_attention_cpu`, `prefill_attn::gqa_prefill_attention_cpu`; `layers::standard_attention` never `repeat_kv`s for `q_len == 1`.
 - `layers::new_kv_cache`, `LayerKv`, `SeqCache`: no rollback copy. `sampling::argmax` + `tree_rank::greedy_picks` (guard `no_reply_is_picked_by_candles_argmax`); `cancel::unless_cancelled`.
 - `SplitModel::embed_tokens` (guard `every_token_lookup_goes_through_embed_tokens`), `SplitModel::logits_from`; `shard_layout::part_serves_layers` (guard `no_production_code_judges_a_models_end_by_part_number`).
 

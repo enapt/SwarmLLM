@@ -26,15 +26,24 @@
 //! whose rounds took 18-23 ms a word, a lone step 19 and one of two 30, kept two
 //! chats guessing at 41 ms a tick).
 //!
+//! **And there is a third way: every reply's guesses checked in ONE pass**
+//! (`model_worker::checked_together`), the weights read once for all of their
+//! rows. What it writes depends on how much each reply's guesses are kept, so
+//! it is not priced from parts: it is tried for the replies there are, a few
+//! passes, and kept where it wrote more words a millisecond than the tick
+//! above ([`SharedSteps::everybody_in_one_pass`]).
+//!
 //! Prior art: SmartSpec (arXiv 2406.14066) chooses by tokens a unit of time,
 //! no guesses among the choices, from a linear price fitted beforehand; Nightjar
 //! (arXiv 2512.22420) learns the price per batch size while serving; vLLM and
 //! SGLang choose one count for the whole batch. llama.cpp's server checks every
 //! request's guesses in one batch. Requests taking turns with rounds of their
-//! own: none found. It is what fits here first, because a round alone runs as
-//! one captured graph on a card and a batch's step does not.
+//! own: none found. It is weighed against the one pass here because a round
+//! alone runs as one captured graph on a card and a batch's step does not.
 
 use std::collections::VecDeque;
+
+use crate::inference::dsd_controller::Delivered;
 
 /// Ticks after which a price that was not measured again counts half.
 const HALVES_AFTER: f64 = 256.0;
@@ -99,6 +108,53 @@ pub(crate) struct SharedSteps {
     by_replies: Vec<(StepTimes, u64)>,
     /// Ticks counted ([`Self::tick`]).
     now: u64,
+    /// The way in which everybody's guesses are checked in one pass.
+    one_pass: OnePass,
+}
+
+/// What checking every reply's guesses in one pass wrote, for the replies that
+/// share the worker now.
+#[derive(Debug, Clone, Default)]
+struct OnePass {
+    /// The replies it was tried for. Another set guesses with other luck.
+    of: Vec<uuid::Uuid>,
+    /// Passes run for them.
+    ran: u32,
+    wrote: Delivered,
+    /// The tick it was last timed in.
+    at: u64,
+    /// Is it the way that runs?
+    runs: bool,
+    /// Has it been tried enough to be judged ([`Self::is_judged`])?
+    judged: bool,
+}
+
+impl OnePass {
+    /// Passes run before the way is judged, and the first of them not counted:
+    /// they pay for what the card does once, and find replies still handing out
+    /// a round of their own.
+    const TRIED: u32 = 8;
+    const NOT_COUNTED: u32 = 2;
+
+    /// Passes after which a way this much dearer is given up without the rest:
+    /// on a processor each pass too many is a tenth of a second.
+    const GIVEN_UP_AFTER: u32 = 4;
+    const FAR_DEARER: f64 = 1.25;
+
+    /// Settles whether it has been tried enough, a word for each reply taking
+    /// `ms` in it (`None`: not known yet) and `tick` by the other ways.
+    fn is_judged(&mut self, ms: Option<f64>, tick: f64) -> bool {
+        self.judged |= self.ran >= Self::TRIED
+            || (self.ran >= Self::GIVEN_UP_AFTER
+                && ms.is_some_and(|ms| ms > tick * Self::FAR_DEARER));
+        self.judged
+    }
+}
+
+/// A/B switch: `SWARMLLM_CHECKS_IN_ONE_PASS=0` leaves replies to take turns.
+fn checks_in_one_pass() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_CHECKS_IN_ONE_PASS").map_or(true, |v| v != "0"))
 }
 
 impl SharedSteps {
@@ -152,6 +208,84 @@ impl SharedSteps {
             .take(replies)
             .filter_map(|(m, at)| Some(aged(m.price()?, self.now.saturating_sub(*at))))
             .max_by(f64::total_cmp)
+    }
+
+    /// Are the guesses of `replies` (the requests `who`) all checked in one
+    /// pass this tick, in place of `guess` ([`who_guesses`])? Tried for a set
+    /// of replies once each of them has a price of its own, then by which way
+    /// writes more words a millisecond; the way that does not run is tried
+    /// again as its figure grows old, like every price here.
+    pub(crate) fn everybody_in_one_pass(
+        &mut self,
+        who: &[uuid::Uuid],
+        replies: &[Reply],
+        guess: &[bool],
+    ) -> bool {
+        let guessers = replies.iter().any(|r| matches!(r, Reply::MayGuess { .. }));
+        if replies.len() < 2 || !guessers || !checks_in_one_pass() {
+            return false;
+        }
+        if self.one_pass.of != who {
+            self.one_pass = OnePass {
+                of: who.to_vec(),
+                ..Default::default()
+            };
+        }
+        let Some(tick) = self.tick_ms(replies, guess) else {
+            return false;
+        };
+        let now = self.now;
+        let pass = &mut self.one_pass;
+        // What a word for each of them takes in it.
+        let ms = pass
+            .wrote
+            .per_ms()
+            .map(|rate| aged(replies.len() as f64 / rate, now.saturating_sub(pass.at)));
+        let margin = if pass.runs {
+            1.0 / WORTH_A_CHANGE
+        } else {
+            WORTH_A_CHANGE
+        };
+        let runs = !pass.is_judged(ms, tick) || ms.is_some_and(|ms| ms < tick * margin);
+        if runs != pass.runs {
+            tracing::debug!(
+                replies = replies.len(),
+                runs,
+                tried = pass.ran,
+                words_a_ms = pass.wrote.per_ms(),
+                apart_words_a_ms = replies.len() as f64 / tick,
+                "DIAG: whether the replies' guesses are checked in one pass changed (#790)"
+            );
+        }
+        pass.runs = runs;
+        runs
+    }
+
+    /// A pass that checked everybody's guesses ran: the words the replies wrote
+    /// in it and what it took, their guesses' own time included; `None` where
+    /// not every reply was in it.
+    pub(crate) fn a_pass_ran(&mut self, timed: Option<(usize, f64)>) {
+        let pass = &mut self.one_pass;
+        pass.ran = pass.ran.saturating_add(1);
+        if let Some((words, ms)) = timed.filter(|_| pass.ran > OnePass::NOT_COUNTED) {
+            pass.wrote.record(words, ms);
+            pass.at = self.now;
+        }
+    }
+
+    /// What a tick takes, a word for each of `replies`, with those of `guess`
+    /// guessing by themselves and the rest in one step. `None` while a reply
+    /// has no price yet, or the step none.
+    fn tick_ms(&self, replies: &[Reply], guess: &[bool]) -> Option<f64> {
+        let mut own_ms = 0.0;
+        for (reply, _) in replies.iter().zip(guess).filter(|(_, guess)| **guess) {
+            match *reply {
+                Reply::MayGuess { ms, ago, .. } => own_ms += aged(ms, ago),
+                Reply::Shares | Reply::OnTrial => return None,
+            }
+        }
+        let sharing = guess.iter().filter(|g| !**g).count();
+        Some(own_ms + self.price(sharing)?)
     }
 
     /// The figures, for the log: `n:ms` for every number of replies timed.
@@ -376,6 +510,60 @@ mod tests {
             s.record(2, 25.0);
         }
         assert_eq!(s.price(2), Some(25.0));
+    }
+
+    /// Replies that write a word each every `tick` ms by themselves, and `pass`
+    /// words a pass of `ms` together: which way runs, after `ticks` more.
+    fn ways(s: &mut SharedSteps, who: &[uuid::Uuid], own: f64, pass: (usize, f64)) -> Vec<bool> {
+        let replies = vec![may(own, true); who.len()];
+        (0..40)
+            .map(|_| {
+                s.tick();
+                let guess = who_guesses(&replies, |n| s.price(n));
+                let together = s.everybody_in_one_pass(who, &replies, &guess);
+                if together {
+                    s.a_pass_ran(Some(pass));
+                }
+                together
+            })
+            .collect()
+    }
+
+    /// Everybody's guesses in one pass is tried for a few passes, stays where it
+    /// writes more words a millisecond, goes where it does not, and is tried
+    /// anew for another set of replies.
+    #[test]
+    fn one_pass_for_everybody_is_tried_and_kept_where_it_writes_more() {
+        let ids: Vec<uuid::Uuid> = (0..3).map(|_| uuid::Uuid::new_v4()).collect();
+        let tried = OnePass::TRIED as usize;
+        // Two replies of 6 ms a word by themselves: 0.167 words a ms.
+        let mut s = steps(&[(1, 11.0), (2, 20.0), (3, 27.0)]);
+        let ran = ways(&mut s, &ids[..2], 6.0, (8, 32.0));
+        assert!(ran.iter().all(|r| *r), "0.25 a ms: {ran:?}");
+        let mut s = steps(&[(1, 11.0), (2, 20.0), (3, 27.0)]);
+        let ran = ways(&mut s, &ids[..2], 6.0, (8, 64.0));
+        let soon = OnePass::GIVEN_UP_AFTER as usize;
+        assert!(ran[..soon].iter().all(|r| *r), "tried: {ran:?}");
+        assert!(!ran[soon..].iter().any(|r| *r), "0.125 a ms: {ran:?}");
+        // The third arrives: another set, tried again. 18 ms a word each apart,
+        // 20 in one pass: too close to give up early.
+        let ran = ways(&mut s, &ids, 6.0, (12, 80.0));
+        assert_eq!(ran.iter().take_while(|r| **r).count(), tried, "{ran:?}");
+    }
+
+    /// Not before every reply has a price, not for one reply, not where nobody
+    /// guesses; and a step nobody timed leaves nothing to weigh it against.
+    #[test]
+    fn one_pass_waits_until_there_is_something_to_weigh_it_against() {
+        let ids: Vec<uuid::Uuid> = (0..2).map(|_| uuid::Uuid::new_v4()).collect();
+        let mut s = steps(&[(1, 11.0), (2, 20.0)]);
+        let m = may(6.0, true);
+        assert!(!s.everybody_in_one_pass(&ids, &[m, Reply::OnTrial], &[true, true]));
+        assert!(!s.everybody_in_one_pass(&ids[..1], &[m], &[true]));
+        assert!(!s.everybody_in_one_pass(&ids, &[Reply::Shares; 2], &[false, false]));
+        assert!(s.everybody_in_one_pass(&ids, &[m, Reply::Shares], &[true, false]));
+        let mut never = SharedSteps::default();
+        assert!(!never.everybody_in_one_pass(&ids, &[m, Reply::Shares], &[true, false]));
     }
 
     /// The way that does not run is tried again, sooner the closer it was.

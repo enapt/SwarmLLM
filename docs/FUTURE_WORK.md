@@ -4946,30 +4946,28 @@ stall per layer; TP off by default). (An image-encode refusal is answered since 
 ### API surface
 
 #### #790 — Two chats at once on one card write no faster than one: every reply stops guessing when a second arrives
-`P2` · perf / model-independent · **BUILT 2026-12-27** (the hybrid's layers batched, replies guess in turns), residual: one pass for everybody's guesses — found by a field report's parallel test on v0.3.363; related: #624, #148, #428
+`P2` · perf / model-independent · **BUILT 2026-12-28** (one stack for all requests' rows, replies guess in turns or are checked in one pass), residual: a shared pass as a captured graph — found by a field report's parallel test on v0.3.363; related: #624, #148, #428
 
 **Now:** A field report's RTX 3060 (tokens a second in all, 1 / 2 / 4 / 8 at once): Qwen3.5 9B 86 / 68 / 85 / 97, Qwen2.5 14B 55 / 56 / 93 / 142,
-where one alone with its drafter writes 144 and 102. Two causes, both fixed:
-1. **The hybrid's layers were read once a request.** `forward_deltanet_batched`, `Qwen35AttnWeights::forward_attn_batched`; the 4B on an RTX 3070 Laptop
-   62-75 → 88-95 for two, 69-81 → 92-110 for three. A/B `SWARMLLM_BATCH_HYBRID=apart`.
+where one alone with its drafter writes 144 and 102. Three causes, all fixed (figures: RTX 3070 Laptop, tokens a second in all):
+1. **Requests shared a pass only with as many rows each, and the hybrid's layers were read once a request.** Now every request's rows lie end to end in
+   one stack (`forward_attn_of_requests`, `forward_deltanet_of_requests`), whatever their number and place; the output head is read once a step.
+   A/B `SWARMLLM_BATCH_DECODE=0`, `SWARMLLM_BATCH_HEAD=apart`.
 2. **Nobody guessed in a batch.** Every reply keeps its guesser, and each tick `guessing_turns::who_guesses` says who runs a round of its own and who
-   shares one step, by measured prices. The 4B: two chats 102 → 199, three 124 → 182, one alone as before (~165). A 9B whose drafter does not fit: fresh
-   chats as before (75 → 74 for two, 92 → 86 for three), repeated ones 72 → 108 and 85 → 110. On a processor nothing is lost: the 4B
-   18.5 → 20.9 for two, Llama 3.2 3B as before, its repeated questions 32 → 104. A/B `SWARMLLM_GUESSING_TURNS=0`.
-   `docs/invariants/inference.md` § "Replies that share a worker guess in turns".
+   shares one step, by measured prices. The 4B: two chats 102 → 199, three 124 → 182, one alone as before (~165). A/B `SWARMLLM_GUESSING_TURNS=0`.
+3. **Each reply's guesses were read in a pass of their own.** All of them in one (`model_worker::checked_together`), where that is measured to write
+   more: the 4B on code 237 → 293 for two and 261 → 313 for three, a 7B coder 104 → 125 and 147 → 174, on a processor the 4B 18 → 22 and 23 → 30. A/B `SWARMLLM_CHECKS_IN_ONE_PASS=0`.
+   `docs/invariants/inference.md` § "Replies that share a worker guess in turns", § "Several requests' rows go through a layer as ONE stack".
 
 **Prior art** (read 2026-12-27): nobody turns guessing off at 2-8 requests. llama.cpp's server puts every slot's token and its guesses in ONE
 `llama_batch` (PR 22838); vLLM lays all requests' rows end to end (`cu_num_draft_tokens`) and picks the count per batch-size band; SGLang one count a batch
 from measured acceptance; SmartSpec (arXiv 2406.14066) the count by tokens a unit of time, a linear price of a step; Nightjar (arXiv 2512.22420) learns
 that price while running, zero guesses among the choices. The trap: a price is only refreshed for the way that runs, so the other must be tried again.
 
-**Next** (the larger gain at 4 and more at once, where a tick of turns grows with every reply that guesses):
-(a) `forward_batch` over rows laid END TO END (`[1, every request's rows, hidden]`): projections and feed-forward once, attention and recurrence per
-request over its own rows, whatever their number, with the layer outputs guessers read (`Capture`). It replaces the "same length or one after another" rule, so
-a prompt's chunk and others' steps can share a pass too.
-(b) Each tick every reply proposes; the checks run in one pass or in turns (each a captured graph), whichever the measured prices say.
-(c) A batch's step as a captured graph: 15.5 ms for two rows of the 4B where one captured step takes ~11. The output head is read once a step
-since 2026-12-28 (two at once 112-116 → 125-129 tokens a second in all, four 152-184 → 215).
+**Next:**
+(a) A shared pass as a captured graph, as a lone step and a lone check are.
+(b) The count of guesses is still chosen by what a check of the reply's OWN costs; a row in a shared pass is cheaper.
+(c) A prompt's chunk and the others' steps in one pass: the stack takes them, the tick still runs two.
 (d) Read it on the reporting card (12 GB, the 9B's drafter fits there) once it runs the release: its own test at 1 / 2 / 4 / 8.
 
 #### #791 — A model people run stands as three uploads, each with one holder, and a request finds the one that cannot run

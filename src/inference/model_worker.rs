@@ -6245,7 +6245,7 @@ fn ngram_spec_round(
     sampling: &crate::types::SamplingParams,
     force_attn: bool,
     capture: Option<&std::collections::HashSet<usize>>,
-    mut held: Option<&mut crate::inference::reply_grammar::HeldReply>,
+    held: Option<&mut crate::inference::reply_grammar::HeldReply>,
     coupling: Option<(&crate::inference::coupled_noise::CoupledNoise, u64)>,
 ) -> Result<SpecRound, SwarmError> {
     let started = std::time::Instant::now();
@@ -6300,27 +6300,10 @@ fn ngram_spec_round(
         }
     })?;
 
-    let rows = CheckRows::read(&all, sampling, held.is_some())?;
-    let mut hist: Vec<u32> = generated.to_vec();
-    let mut produced: Vec<u32> = Vec::with_capacity(draft.len() + 1);
-    let mut accepted = 0usize;
-    for i in 0..=draft.len() {
-        // Row `i` draws the token at `first + i` (`LocalSpec::coupling`).
-        let coupled = coupling.map(|(noise, first)| (noise, first + i as u64));
-        let tok = rows.draw(&all, i, sampling, &hist, held.as_deref_mut(), coupled)?;
-        produced.push(tok);
-        // The last position has no draft to check — its token is the round's
-        // bonus and always ends it.
-        if i < draft.len() && tok == draft[i] {
-            accepted += 1;
-            hist.push(tok);
-        } else {
-            break;
-        }
-    }
-
+    let (produced, read_whole) =
+        words_of_a_check(&all, draft, generated, sampling, held, coupling)?;
     let ms = started.elapsed().as_secs_f64() * 1000.0;
-    let kept = 1 + accepted;
+    let kept = produced.len();
     // Drop the cache entries written for drafts that were not accepted. Without
     // this the next forward would attend over positions holding tokens the
     // reply does not contain — a silent corruption, not an error.
@@ -6331,10 +6314,42 @@ fn ngram_spec_round(
         positions: ids.len(),
         ms,
         proposed: draft.len(),
-        accepted,
+        accepted: kept - 1,
         caught,
-        read_whole: rows.read_whole(),
+        read_whole,
     })
+}
+
+/// The words a check wrote, from its scores `[1, 1 + guesses, vocab]`: every
+/// guess the reply's own draw agrees with, then the word drawn after them — so
+/// one more than the guesses kept. And whether its rows came back whole
+/// ([`CheckRows::read_whole`]). The ONE walk of a chain's check, whether its
+/// forward was the reply's own ([`ngram_spec_round`]) or read other replies'
+/// guesses too ([`checked_together`]).
+fn words_of_a_check(
+    all: &candle_core::Tensor,
+    draft: &[u32],
+    generated: &[u32],
+    sampling: &crate::types::SamplingParams,
+    mut held: Option<&mut crate::inference::reply_grammar::HeldReply>,
+    coupling: Option<(&crate::inference::coupled_noise::CoupledNoise, u64)>,
+) -> Result<(Vec<u32>, bool), SwarmError> {
+    let rows = CheckRows::read(all, sampling, held.is_some())?;
+    let mut hist: Vec<u32> = generated.to_vec();
+    let mut produced: Vec<u32> = Vec::with_capacity(draft.len() + 1);
+    for i in 0..=draft.len() {
+        // Row `i` draws the token at `first + i` (`LocalSpec::coupling`).
+        let coupled = coupling.map(|(noise, first)| (noise, first + i as u64));
+        let tok = rows.draw(all, i, sampling, &hist, held.as_deref_mut(), coupled)?;
+        produced.push(tok);
+        // The last position has no draft to check — its token is the round's
+        // bonus and always ends it.
+        if draft.get(i) != Some(&tok) {
+            break;
+        }
+        hist.push(tok);
+    }
+    Ok((produced, rows.read_whole()))
 }
 
 /// What one [`ngram_spec_round`] did.
@@ -11378,12 +11393,95 @@ impl LocalSpec {
         force_attn: bool,
         mut held: Option<&mut crate::inference::reply_grammar::HeldReply>,
     ) -> Result<u32, SwarmError> {
+        if let Some(tok) = self.hand_out(model, next_token) {
+            return Ok(tok);
+        }
+        let proposed = self.propose(
+            model,
+            kv_store,
+            req_id_str,
+            *index_pos,
+            next_token,
+            generated,
+            sampling,
+            force_attn,
+            held.as_deref_mut(),
+            ItsCheck::Alone,
+        )?;
+        // The rows the head, the block drafter and the card's stand-in read,
+        // kept by the check.
+        let capture = self.rows_wanted();
+        let round = ngram_spec_round(
+            model,
+            kv_store,
+            model_key,
+            req_id_str,
+            *index_pos,
+            next_token,
+            &proposed.draft,
+            generated,
+            sampling,
+            force_attn,
+            capture.as_ref(),
+            held,
+            self.noise_of_the_next_word(),
+        )?;
+        self.settle(
+            model,
+            index_pos,
+            next_token,
+            proposed,
+            round,
+            ItsCheck::Alone,
+        )
+    }
+
+    /// The reply's shared noise and the place its next word is drawn at
+    /// ([`Self::coupling`]), once `propose` has read the word before it.
+    fn noise_of_the_next_word(
+        &self,
+    ) -> Option<(&crate::inference::coupled_noise::CoupledNoise, u64)> {
+        self.coupling
+            .as_ref()
+            .map(|noise| (noise, self.ctx.len() as u64))
+    }
+
+    /// The word after `next_token` where a round already verified it; `None`
+    /// at a round's end, and nothing is moved.
+    fn hand_out(
+        &mut self,
+        model: &mut crate::inference::split::SplitModel,
+        next_token: u32,
+    ) -> Option<u32> {
+        let tok = self.pending.pop_front()?;
         self.ctx.push(next_token);
         if let Some(card) = self.card.as_mut() {
             card.take_the_prompt(model);
         }
-        if let Some(tok) = self.pending.pop_front() {
-            return Ok(tok);
+        Some(tok)
+    }
+
+    /// The first part of a round: what its check is to read after `next_token`,
+    /// from whichever guesser the reply's record says, or nothing. Its check
+    /// follows, by itself ([`ngram_spec_round`]) or in one pass with other
+    /// replies' ([`checked_together`]), then [`Self::settle`].
+    #[allow(clippy::too_many_arguments)]
+    fn propose(
+        &mut self,
+        model: &mut crate::inference::split::SplitModel,
+        kv_store: &crate::inference::split::KvCacheStore,
+        req_id_str: &str,
+        index_pos: usize,
+        next_token: u32,
+        generated: &[u32],
+        sampling: &crate::types::SamplingParams,
+        force_attn: bool,
+        held: Option<&mut crate::inference::reply_grammar::HeldReply>,
+        check: ItsCheck,
+    ) -> Result<Proposed, SwarmError> {
+        self.ctx.push(next_token);
+        if let Some(card) = self.card.as_mut() {
+            card.take_the_prompt(model);
         }
         let round_started = std::time::Instant::now();
         // Until the processor's decode width has settled, step plainly: the
@@ -11396,7 +11494,8 @@ impl LocalSpec {
         let settling = settling && self.script.is_none();
         // A step not timed for a while is timed again: where every round
         // guesses, nothing else re-times it ([`SplitModel::plain_step_due`](crate::inference::split::SplitModel::plain_step_due)).
-        let retime = !self.fixed && model.plain_step_due(self.owner);
+        // A pass read with other replies' rows times no step of this one.
+        let retime = !self.fixed && check == ItsCheck::Alone && model.plain_step_due(self.owner);
         #[cfg(test)]
         let retime = retime && self.script.is_none();
         let plain_now = settling || retime;
@@ -11562,7 +11661,7 @@ impl LocalSpec {
                         }
                         _ => crate::inference::split::GuessOver::Everything,
                     };
-                    block.guesses(model, next_token, *index_pos, gamma, over)
+                    block.guesses(model, next_token, index_pos, gamma, over)
                 });
                 block.words = own;
                 match guessed {
@@ -11570,7 +11669,7 @@ impl LocalSpec {
                         block_draft_ms = started.elapsed().as_secs_f64() * 1000.0;
                         block.draft_ms.record(block_draft_ms);
                         block.shadow = Some(BlockShadow {
-                            from: *index_pos + 1,
+                            from: index_pos + 1,
                             guesses,
                             followed: 0,
                             draft_ms: block_draft_ms,
@@ -11628,7 +11727,7 @@ impl LocalSpec {
                         mtp.lesson_guesses(
                             model,
                             next_token,
-                            *index_pos,
+                            index_pos,
                             gamma,
                             (sampling, generated),
                             coupled_head,
@@ -11639,12 +11738,12 @@ impl LocalSpec {
                             kv_store,
                             req_id_str,
                             next_token,
-                            *index_pos,
+                            index_pos,
                             gamma,
                             coupled_head,
                         )
                     } else {
-                        mtp.guesses(model, next_token, *index_pos, gamma, coupled_head)
+                        mtp.guesses(model, next_token, index_pos, gamma, coupled_head)
                     }
                 });
                 match guessed {
@@ -11733,8 +11832,6 @@ impl LocalSpec {
             }
         }
         let one_offs_before = model.one_off_forwards();
-        #[cfg(test)]
-        let began_at = *index_pos;
         // Nothing to copy: the card guesses on its own, where it can.
         let mut card_round = false;
         let mut card_declined = false;
@@ -11786,7 +11883,7 @@ impl LocalSpec {
                         model.card_guesses(
                             kv_store,
                             req_id_str,
-                            *index_pos,
+                            index_pos,
                             next_token,
                             gamma,
                             &card.skips,
@@ -11808,7 +11905,7 @@ impl LocalSpec {
         }
         // A reply held to JSON checks only the guesses its grammar could take
         // next (#336): one it rules out can never be drawn.
-        if let Some(held) = held.as_deref_mut() {
+        if let Some(held) = held {
             worth = worth.min(held.guesses_it_allows(&found[..worth]));
             // Every guess ruled out: the round is a plain step, neither a
             // probe of the check's price nor a round of the card's guesses.
@@ -11818,26 +11915,75 @@ impl LocalSpec {
             block_round &= worth > 0;
             sibling_round &= worth > 0;
         }
-        // The rows the head, the block drafter and the card's stand-in read,
-        // kept by the check.
-        let capture = self.rows_wanted();
-        let round = ngram_spec_round(
-            model,
-            kv_store,
-            model_key,
-            req_id_str,
-            *index_pos,
-            next_token,
-            &found[..worth],
-            generated,
-            sampling,
-            force_attn,
-            capture.as_ref(),
-            held,
-            self.coupling
-                .as_ref()
-                .map(|noise| (noise, self.ctx.len() as u64)),
-        )?;
+        found.truncate(worth);
+        Ok(Proposed {
+            draft: found,
+            began: round_started,
+            one_offs_before,
+            settling,
+            long_copy,
+            declined,
+            probe,
+            mtp_round,
+            mtp_declined,
+            mtp_guessed,
+            mtp_probe,
+            block_round,
+            block_declined,
+            block_probe,
+            block_draft_ms,
+            sibling_round,
+            sibling_declined,
+            sibling_guessed,
+            sibling_probe,
+            card_round,
+            card_declined,
+            card_probe,
+        })
+    }
+
+    /// The last part of a round: its guessers take in what the check read and
+    /// kept, every record is brought up to date, and the first word of the round
+    /// comes back, the rest waiting to be handed out. `index_pos` moves past the
+    /// positions kept.
+    fn settle(
+        &mut self,
+        model: &mut crate::inference::split::SplitModel,
+        index_pos: &mut usize,
+        next_token: u32,
+        proposed: Proposed,
+        round: SpecRound,
+        check: ItsCheck,
+    ) -> Result<u32, SwarmError> {
+        let Proposed {
+            draft,
+            began: round_started,
+            one_offs_before,
+            settling,
+            long_copy,
+            declined,
+            probe,
+            mtp_round,
+            mtp_declined,
+            mtp_guessed,
+            mtp_probe,
+            block_round,
+            block_declined,
+            block_probe,
+            block_draft_ms,
+            sibling_round,
+            sibling_declined,
+            sibling_guessed,
+            sibling_probe,
+            card_round,
+            card_declined,
+            card_probe,
+        } = proposed;
+        // A pass other replies' rows were read in says nothing of what a check
+        // of this one's takes: no price is learned from it.
+        let priced_here = check == ItsCheck::Alone;
+        #[cfg(test)]
+        let began_at = *index_pos;
         let committed: Vec<u32> = std::iter::once(next_token)
             .chain(round.produced.iter().copied())
             .take(round.committed)
@@ -11851,16 +11997,16 @@ impl LocalSpec {
             *index_pos,
             &committed,
             round.produced.last().copied(),
-            &found[..worth],
+            &draft,
             round.caught.as_ref(),
         );
         *index_pos += round.committed;
-        let one_off = model.one_off_forwards() > one_offs_before;
+        let one_off = priced_here && model.one_off_forwards() > one_offs_before;
         self.one_offs += u64::from(one_off);
         #[cfg(test)]
         self.trace.push(Traced {
             at: began_at,
-            checked: worth,
+            checked: draft.len(),
             ms: round.ms,
             one_off,
             accepted: round.accepted,
@@ -11877,7 +12023,7 @@ impl LocalSpec {
         self.read_whole += u64::from(round.read_whole);
         match round.positions {
             // A long copy's width is not one the price is fitted at.
-            _ if one_off || settling || long_copy => {}
+            _ if one_off || settling || long_copy || !priced_here => {}
             1 => {
                 self.step_ms.record_trusting_a_faster(round.ms);
                 model.note_plain_step(self.owner, round.ms);
@@ -11894,7 +12040,7 @@ impl LocalSpec {
         // What the round took outside its forward (and a block's draft).
         let rest =
             (round_started.elapsed().as_secs_f64() * 1000.0 - round.ms - block_draft_ms).max(0.0);
-        if !one_off && !settling {
+        if priced_here && !one_off && !settling {
             if block_round {
                 if let Some(block) = self.block.as_mut() {
                     block.rest_ms.record(rest);
@@ -12054,6 +12200,44 @@ impl LocalSpec {
         self.pending.extend(it);
         Ok(first)
     }
+}
+
+/// Whose rows a round's check reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ItsCheck {
+    /// This reply's alone: the round's time is its price.
+    Alone,
+    /// Other replies' too, in one pass ([`checked_together`]).
+    WithOthers,
+}
+
+/// A round between its guesses and its check ([`LocalSpec::propose`]): what
+/// the check reads after the reply's last word, and what the guessers did for
+/// it, for [`LocalSpec::settle`]. Of each guesser: did the guesses come from
+/// it, did it decline, was it asked only to learn whether it pays again.
+struct Proposed {
+    draft: Vec<u32>,
+    began: std::time::Instant,
+    one_offs_before: u64,
+    settling: bool,
+    long_copy: bool,
+    declined: bool,
+    probe: bool,
+    mtp_round: bool,
+    mtp_declined: bool,
+    mtp_guessed: usize,
+    mtp_probe: bool,
+    block_round: bool,
+    block_declined: bool,
+    block_probe: bool,
+    block_draft_ms: f64,
+    sibling_round: bool,
+    sibling_declined: bool,
+    sibling_guessed: usize,
+    sibling_probe: bool,
+    card_round: bool,
+    card_declined: bool,
+    card_probe: bool,
 }
 
 /// A shadow probe the reply has decided: guesses it kept, guesses made, what
@@ -14910,6 +15094,11 @@ pub(crate) struct SlotGuesses {
     trial: u8,
     /// Does it guess by itself at present?
     guessing: bool,
+    /// Were its last guesses checked in one pass with the others' (`#790`)? The
+    /// words of such a round are sent in one tick ([`next_word_of_the_pass`]).
+    together: bool,
+    /// Rounds checked so.
+    passes: u64,
     /// Steps shared since its last round, and in all.
     shared_since: u32,
     shared: u64,
@@ -14950,6 +15139,8 @@ impl SlotGuesses {
             last_round: 0,
             trial: Self::TRIAL,
             guessing: true,
+            together: false,
+            passes: 0,
             shared_since: 0,
             shared: 0,
         }
@@ -15005,6 +15196,7 @@ impl SlotGuesses {
             self.trial = self.trial.max(Self::TRIED_AGAIN);
         }
         self.guessing = guesses;
+        self.together = false;
     }
 
     /// A round of its own wrote `tokens` in `ms`; `one_off`: the card paid for
@@ -15106,6 +15298,7 @@ impl SlotGuesses {
                 wrote = spec.produced,
                 accepted = spec.accepted,
                 shared_steps = self.shared,
+                checked_with_others = self.passes,
                 ms_a_word = self.own.per_ms().map(|r| 1.0 / r),
                 "DIAG: a reply's guessing in the batch ended"
             );
@@ -17675,7 +17868,8 @@ async fn try_register_generate_slot(
 
 /// What one request got from a step it shared with others ([`step_each`]).
 enum Stepped {
-    /// The scores of its last position, and the rows asked for (`capture`).
+    /// The scores of its last position, or of every one (`every_row`), and the
+    /// hidden states asked for (`capture`).
     Scores(candle_core::Tensor, HashMap<usize, candle_core::Tensor>),
     /// Its reader left while the step ran: the next cancel sweep
     /// (`apply_cancels`) takes its slot, before another step.
@@ -17704,6 +17898,7 @@ fn step_each(
     kv_store: &KvCacheStore,
     items: &[BatchItem<'_>],
     capture: Option<&std::collections::HashSet<usize>>,
+    every_row: bool,
     force_standard_attn: bool,
 ) -> Result<Vec<Stepped>, SwarmError> {
     let capture = capture.map(|layers| crate::inference::split::Capture {
@@ -17714,7 +17909,7 @@ fn step_each(
         let outs = tokio::task::block_in_place(|| {
             let _g =
                 crate::inference::attn_kernel::ForceStandardAttnGuard::new(force_standard_attn);
-            model.forward_batch_keeping(items, kv_store, capture)
+            model.forward_batch_keeping(items, kv_store, capture, every_row)
         })?;
         if outs.len() == items.len() {
             Ok(outs)
@@ -17976,7 +18171,7 @@ async fn step_decode_pool(
                             request_id: steps[i].req_id_str.as_str(),
                         })
                         .collect();
-                    match step_each(model, kv_store, &items, None, force_standard_attn) {
+                    match step_each(model, kv_store, &items, None, false, force_standard_attn) {
                         Ok(outs) => {
                             tracing::debug!(
                                 batch_size = indices.len(),
@@ -18143,67 +18338,123 @@ async fn step_decode_pool(
     {
         let active = slot_table.active();
         for slot in active.iter_mut() {
-            if !slot.is_decoding() || slot.is_finished() {
-                continue;
-            }
-            let (last_token, last_logprob) = match &slot.state {
-                crate::inference::slot_table::SlotState::Decoding {
-                    last_token,
-                    last_token_logprob,
-                    ..
-                } => (*last_token, *last_token_logprob),
-                _ => continue,
-            };
-            if slot.eos.contains(&last_token) {
-                slot.finish_stop();
-                continue;
-            }
-            let piece_from = slot.accumulated_text.len();
-            let mut text = decode_token(model, last_token, &mut slot.utf8_carry);
-            slot.accumulated_text.push_str(&text);
-            // The token that completes a stop still sends what it wrote
-            // before the stop (#545), then the slot finishes.
-            let matched = crate::inference::stop_reached(
-                &slot.accumulated_text,
-                piece_from,
-                &slot.stop_sequences,
-            )
-            .map(|reached| {
-                text = reached.shown_of(&slot.accumulated_text).to_string();
-                reached.stop.to_string()
-            });
-            let logprob = if slot.use_logprobs {
-                last_logprob
-            } else {
-                None
-            };
-            let request_id = slot.request_id;
-            send_worker(
-                writer,
-                &WorkerMsg::Token {
-                    request_id,
-                    token_id: last_token,
-                    text,
-                    is_eos: false,
-                    logprob,
-                },
-                &[],
-            )
-            .await
-            .map_err(|e| SwarmError::Internal(format!("send Token: {e}")))?;
-            if let crate::inference::slot_table::SlotState::Decoding {
-                generated_count, ..
-            } = &mut slot.state
-            {
-                *generated_count += 1;
-            }
-            if let Some(matched) = matched {
-                slot.finish_stop_with_match(matched);
-            }
+            while send_the_drawn_word(model, writer, slot).await?
+                && next_word_of_the_pass(model, slot)
+            {}
         }
     }
 
     step_the_replies(model, kv_store, slot_table, force_standard_attn)
+}
+
+/// Send the word a decoding slot drew last, and end the slot where that word
+/// ends its reply. `false` where nothing was sent or nothing follows.
+async fn send_the_drawn_word(
+    model: &mut SplitModel,
+    writer: &mut IpcWriter,
+    slot: &mut Slot,
+) -> Result<bool, SwarmError> {
+    if slot.is_finished() {
+        return Ok(false);
+    }
+    let (last_token, last_logprob) = match &slot.state {
+        crate::inference::slot_table::SlotState::Decoding {
+            last_token,
+            last_token_logprob,
+            ..
+        } => (*last_token, *last_token_logprob),
+        _ => return Ok(false),
+    };
+    if slot.eos.contains(&last_token) {
+        slot.finish_stop();
+        return Ok(false);
+    }
+    let piece_from = slot.accumulated_text.len();
+    let mut text = decode_token(model, last_token, &mut slot.utf8_carry);
+    slot.accumulated_text.push_str(&text);
+    // The token that completes a stop still sends what it wrote
+    // before the stop (#545), then the slot finishes.
+    let matched =
+        crate::inference::stop_reached(&slot.accumulated_text, piece_from, &slot.stop_sequences)
+            .map(|reached| {
+                text = reached.shown_of(&slot.accumulated_text).to_string();
+                reached.stop.to_string()
+            });
+    let logprob = if slot.use_logprobs {
+        last_logprob
+    } else {
+        None
+    };
+    let request_id = slot.request_id;
+    send_worker(
+        writer,
+        &WorkerMsg::Token {
+            request_id,
+            token_id: last_token,
+            text,
+            is_eos: false,
+            logprob,
+        },
+        &[],
+    )
+    .await
+    .map_err(|e| SwarmError::Internal(format!("send Token: {e}")))?;
+    if let crate::inference::slot_table::SlotState::Decoding {
+        generated_count, ..
+    } = &mut slot.state
+    {
+        *generated_count += 1;
+    }
+    if let Some(matched) = matched {
+        slot.finish_stop_with_match(matched);
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// The next word of a round that was checked in one pass with other replies'
+/// ([`checked_together`]): the slot moves on to it, to be sent in the same
+/// tick. Handed out one a tick, as a reply's own rounds are, the replies would
+/// each come to their round's end at another tick, and no pass would find them
+/// all there. `false` where there is none.
+fn next_word_of_the_pass(model: &mut SplitModel, slot: &mut Slot) -> bool {
+    if slot.is_finished() {
+        return false;
+    }
+    let guesses = slot.guesses.as_mut().filter(|g| g.together);
+    let Some(spec) = guesses.and_then(|g| g.spec.as_mut()) else {
+        return false;
+    };
+    let crate::inference::slot_table::SlotState::Decoding { last_token, .. } = &slot.state else {
+        return false;
+    };
+    let Some(next) = spec.hand_out(model, *last_token) else {
+        return false;
+    };
+    goes_on_with(slot, next, None);
+    !slot.is_finished()
+}
+
+/// A decoding slot's next word is `next`: kept with its reply, to be sent at
+/// the next tick — unless the reply already has all it may, and `next` is one
+/// too many.
+fn goes_on_with(slot: &mut Slot, next: u32, logprob: Option<f32>) {
+    let crate::inference::slot_table::SlotState::Decoding {
+        last_token,
+        last_token_logprob,
+        generated_count,
+        ..
+    } = &mut slot.state
+    else {
+        return;
+    };
+    *last_token = next;
+    *last_token_logprob = logprob;
+    let reached = *generated_count >= slot.max_tokens as usize;
+    slot.generated_ids.push(next);
+    if reached {
+        slot.finish_length();
+    }
 }
 
 /// The words sent, every decoding slot's next one is drawn: by its own guessing
@@ -18239,7 +18490,7 @@ fn step_the_replies(
         shared_steps,
         &still_active_indices,
         force_standard_attn,
-    );
+    )?;
     let still_active_indices: Vec<usize> = still_active_indices
         .into_iter()
         .filter(|i| !guessed.contains(i))
@@ -18306,7 +18557,7 @@ fn step_the_replies(
         .collect();
     let capture = (guessing_in_turns() && !wanted.is_empty()).then_some(&wanted);
     let step_began = std::time::Instant::now();
-    let outputs = step_each(model, kv_store, &items, capture, force_standard_attn)?;
+    let outputs = step_each(model, kv_store, &items, capture, false, force_standard_attn)?;
     let replies = outputs.len();
     let mut all_stepped = true;
 
@@ -18391,6 +18642,11 @@ fn step_the_replies(
 /// alone always guesses, its rounds weighing a plain step themselves.
 /// The token it hands over was sent this tick (Phase B's emit, above), so the
 /// history it reads ends with it, as the lone loop's does.
+///
+/// Or every reply's guesses are checked in one pass ([`checked_together`]),
+/// where that was measured to write faster; then every slot is stepped here.
+///
+/// `Err` only where the device is lost, as [`step_each`]'s.
 fn guessing_steps(
     model: &mut SplitModel,
     kv_store: &KvCacheStore,
@@ -18398,7 +18654,7 @@ fn guessing_steps(
     steps: &mut crate::inference::guessing_turns::SharedSteps,
     decoding: &[usize],
     force_attn: bool,
-) -> Vec<usize> {
+) -> Result<Vec<usize>, SwarmError> {
     use crate::inference::guessing_turns::{who_guesses, Reply};
     let now = steps.tick();
     let turns = guessing_in_turns();
@@ -18415,7 +18671,12 @@ fn guessing_steps(
                 guesses.map_or(Reply::Shares, |g| g.weighed(now))
             })
             .collect();
-        who_guesses(&replies, |n| steps.price(n))
+        let guess = who_guesses(&replies, |n| steps.price(n));
+        let who: Vec<uuid::Uuid> = decoding.iter().map(|&i| active[i].request_id).collect();
+        if steps.everybody_in_one_pass(&who, &replies, &guess) {
+            return checked_together(model, kv_store, active, steps, decoding, force_attn);
+        }
+        guess
     };
     let changed = decoding.iter().zip(&guess).any(|(&i, &guess)| {
         let guesses = active[i].guesses.as_ref();
@@ -18444,9 +18705,8 @@ fn guessing_steps(
         }
         let crate::inference::slot_table::SlotState::Decoding {
             last_token,
-            last_token_logprob,
-            generated_count,
             index_pos,
+            ..
         } = &mut slot.state
         else {
             continue;
@@ -18498,14 +18758,7 @@ fn guessing_steps(
                     }
                     guesses.wrote_a_round(wrote, ms, one_off, now);
                 }
-                *last_token = next;
-                *last_token_logprob = None;
-                let reached = *generated_count >= slot.max_tokens as usize;
-                slot.generated_ids.push(next);
-                // As the batch's step: `next` past the limit is never sent.
-                if reached {
-                    slot.finish_length();
-                }
+                goes_on_with(slot, next, None);
             }
             // Its reader left while the round ran: the next cancel sweep takes
             // the slot, as one whose shared step stopped ([`Stepped::Cancelled`]).
@@ -18516,7 +18769,242 @@ fn guessing_steps(
             }
         }
     }
-    stepped
+    Ok(stepped)
+}
+
+/// One reply in a pass read for several: the slot, what the pass reads for it
+/// and where, and its round so far (`None`: it cannot guess).
+struct InThePass {
+    slot: usize,
+    input: candle_core::Tensor,
+    rows: usize,
+    index_pos: usize,
+    proposed: Option<Proposed>,
+}
+
+/// A tick in which every decoding reply's guesses are checked in ONE pass
+/// (#790): each at its round's end makes its guesses, the model reads all of
+/// their rows end to end, its weights once, and each reply keeps what it would
+/// have kept of a check of its own. One that has nothing to guess, or cannot,
+/// is in the pass with its last word alone. A reply still handing out a round
+/// of its own goes on with that. Every slot of `decoding` is stepped here.
+///
+/// Prior art: llama.cpp's server puts every slot's word and its guesses in one
+/// `llama_batch` (PR 22838); vLLM and SGLang lay every request's rows end to
+/// end. Ours weighs that against turns ([`SharedSteps::everybody_in_one_pass`]):
+/// a check alone is one captured graph on a card, and this pass is not.
+///
+/// [`SharedSteps::everybody_in_one_pass`]: crate::inference::guessing_turns::SharedSteps::everybody_in_one_pass
+fn checked_together(
+    model: &mut SplitModel,
+    kv_store: &KvCacheStore,
+    active: &mut [Slot],
+    steps: &mut crate::inference::guessing_turns::SharedSteps,
+    decoding: &[usize],
+    force_attn: bool,
+) -> Result<Vec<usize>, SwarmError> {
+    use crate::inference::slot_table::SlotState;
+    let began = std::time::Instant::now();
+    let mut pass: Vec<InThePass> = Vec::with_capacity(decoding.len());
+    for &i in decoding {
+        let slot = &mut active[i];
+        let SlotState::Decoding {
+            last_token,
+            index_pos,
+            ..
+        } = &slot.state
+        else {
+            continue;
+        };
+        let (last_token, index_pos) = (*last_token, *index_pos);
+        let guesses = slot.guesses.as_mut().map(|g| {
+            g.together = true;
+            g
+        });
+        let proposed = match guesses.and_then(|g| g.spec.as_mut()) {
+            None => Ok(None),
+            Some(spec) => {
+                if let Some(next) = spec.hand_out(model, last_token) {
+                    goes_on_with(slot, next, None);
+                    continue;
+                }
+                spec.propose(
+                    model,
+                    kv_store,
+                    &slot.req_id_str,
+                    index_pos,
+                    last_token,
+                    &slot.generated_ids,
+                    &slot.sampling,
+                    force_attn,
+                    slot.held.as_mut(),
+                    ItsCheck::WithOthers,
+                )
+                .map(Some)
+            }
+        };
+        let entered = proposed.and_then(|proposed| {
+            let mut ids = vec![last_token];
+            ids.extend(proposed.iter().flat_map(|p| &p.draft));
+            Ok(InThePass {
+                slot: i,
+                input: model.tensor_from_ids(&ids)?,
+                rows: ids.len(),
+                index_pos,
+                proposed,
+            })
+        });
+        match entered {
+            Ok(entered) => pass.push(entered),
+            Err(e) => {
+                tracing::warn!(request_id = %slot.request_id, error = %e, "DIAG: a reply's guesses for a shared pass failed — slot errored");
+                slot.finish_error(format!("guessing round: {e}"));
+            }
+        }
+    }
+    // What the replies' guessers read of the pass.
+    let wanted: std::collections::HashSet<usize> = pass
+        .iter()
+        .filter_map(|p| {
+            active[p.slot]
+                .guesses
+                .as_ref()?
+                .spec
+                .as_ref()?
+                .rows_wanted()
+        })
+        .flatten()
+        .collect();
+    let items: Vec<BatchItem<'_>> = pass
+        .iter()
+        .map(|p| BatchItem {
+            input: &p.input,
+            index_pos: p.index_pos,
+            request_id: active[p.slot].req_id_str.as_str(),
+        })
+        .collect();
+    let capture = (!wanted.is_empty()).then_some(&wanted);
+    let read = std::time::Instant::now();
+    let outputs = step_each(model, kv_store, &items, capture, true, force_attn)?;
+    let rows: usize = pass.iter().map(|p| p.rows).sum();
+    let mut everybody = pass.len() == decoding.len();
+    let mut words = 0;
+    for (p, stepped) in pass.into_iter().zip(outputs) {
+        let slot = &mut active[p.slot];
+        let (scores, kept) = match stepped {
+            Stepped::Scores(scores, kept) => (scores, kept),
+            Stepped::Cancelled => {
+                everybody = false;
+                continue;
+            }
+            Stepped::Failed(e) => {
+                everybody = false;
+                tracing::warn!(request_id = %slot.request_id, error = %e, "DIAG: a pass shared by several replies' guesses failed — slot errored");
+                slot.finish_error(format!("BatchGenerate decode failed: {e}"));
+                continue;
+            }
+        };
+        let share_ms = read.elapsed().as_secs_f64() * 1000.0 * p.rows as f64 / rows as f64;
+        match settle_its_share(model, kv_store, slot, p, scores, kept, share_ms) {
+            Ok((next, logprob, wrote)) => {
+                words += wrote;
+                goes_on_with(slot, next, logprob);
+            }
+            Err(e) => {
+                everybody = false;
+                tracing::warn!(request_id = %slot.request_id, error = %e, "DIAG: a reply's share of a shared pass failed — slot errored");
+                slot.finish_error(format!("guessing round: {e}"));
+            }
+        }
+    }
+    // Every word drawn, so the card has answered.
+    let ms = began.elapsed().as_secs_f64() * 1000.0;
+    steps.a_pass_ran(everybody.then_some((words, ms)));
+    Ok(decoding.to_vec())
+}
+
+/// One reply's share of a pass read for several ([`checked_together`]): the
+/// words its rows wrote, its cache cut to what it keeps, its guessers brought
+/// up to date. Answers its next word, that word's log-probability where the
+/// reply asked for them, and how many words the round wrote.
+fn settle_its_share(
+    model: &mut SplitModel,
+    kv_store: &KvCacheStore,
+    slot: &mut Slot,
+    p: InThePass,
+    scores: candle_core::Tensor,
+    kept: HashMap<usize, candle_core::Tensor>,
+    share_ms: f64,
+) -> Result<(u32, Option<f32>, usize), SwarmError> {
+    let crate::inference::slot_table::SlotState::Decoding {
+        last_token,
+        index_pos,
+        ..
+    } = &mut slot.state
+    else {
+        return Err(SwarmError::Internal("a slot in a pass decodes".into()));
+    };
+    let guesser = slot.guesses.as_mut().and_then(|g| {
+        g.passes += 1;
+        g.spec.as_mut()
+    });
+    let draft: &[u32] = p.proposed.as_ref().map_or(&[], |p| &p.draft);
+    if draft.is_empty() {
+        let last = scores.squeeze(0).map_err(SwarmError::internal)?;
+        let (next, logprob) = crate::inference::tensor_util::sample_token_with_logprob_history(
+            &last,
+            &slot.sampling,
+            &slot.generated_ids,
+            slot.held.as_mut(),
+        )?;
+        let (Some(spec), Some(proposed)) = (guesser, p.proposed) else {
+            *index_pos += 1;
+            return Ok((next, logprob, 1));
+        };
+        let mut round = SpecRound {
+            produced: vec![next],
+            committed: 1,
+            positions: 1,
+            ms: share_ms,
+            proposed: 0,
+            accepted: 0,
+            caught: Some(kept),
+            read_whole: false,
+        };
+        round.ms = spec.check_price(&round);
+        let check = ItsCheck::WithOthers;
+        spec.settle(model, index_pos, *last_token, proposed, round, check)?;
+        return Ok((next, logprob, 1));
+    }
+    let (Some(spec), Some(proposed)) = (guesser, p.proposed) else {
+        return Err(SwarmError::Internal("guesses nobody made".into()));
+    };
+    let (produced, read_whole) = words_of_a_check(
+        &scores,
+        &proposed.draft,
+        &slot.generated_ids,
+        &slot.sampling,
+        slot.held.as_mut(),
+        spec.noise_of_the_next_word(),
+    )?;
+    let wrote = produced.len();
+    // As a check of its own: the caches forget the guesses refused.
+    kv_store.truncate_request_to(&slot.model_key, &slot.req_id_str, *index_pos + wrote)?;
+    let mut round = SpecRound {
+        produced,
+        committed: wrote,
+        positions: proposed.draft.len() + 1,
+        ms: share_ms,
+        proposed: proposed.draft.len(),
+        accepted: wrote - 1,
+        caught: Some(kept),
+        read_whole,
+    };
+    // Its records weigh the round as one of its own would have been.
+    round.ms = spec.check_price(&round);
+    let check = ItsCheck::WithOthers;
+    let next = spec.settle(model, index_pos, *last_token, proposed, round, check)?;
+    Ok((next, None, wrote))
 }
 
 /// Copy the prompt snapshot a slot's pass left for when its reply is done
@@ -22255,11 +22743,13 @@ mod local_speculation_tests {
     }
 
     /// Three replies that share the worker, each now guessing by itself, now
-    /// stepped with the others (#790), are each the reply read one token at a
-    /// time — whichever guessers go with them: the model's own head or a block
-    /// drafter is handed the rows of every shared step, and goes on guessing
-    /// after it. The prices are set, not measured: a few ticks in which a
-    /// shared step costs nothing, a few in which it costs everything. Red where
+    /// stepped with the others, now all with their guesses checked in one pass
+    /// (#790), are each the reply read one token at a time — whichever guessers
+    /// go with them: the model's own head or a block drafter is handed the rows
+    /// of every shared step, and goes on guessing after it. The prices are set,
+    /// not measured: a few ticks in which a shared step costs nothing, a few in
+    /// which it costs everything, and at the start of each of them the one pass
+    /// is tried anew. Red where
     /// a shared step's rows, word or position reach a guesser wrong: a guesser
     /// that lost its place stops, and the trained ones must still be there.
     ///
@@ -22329,21 +22819,24 @@ mod local_speculation_tests {
         let mut ticks = 0;
         while table.active().iter().any(|s| !s.is_finished()) {
             for (slot, sent) in table.active().iter_mut().zip(&mut sent) {
-                if slot.is_finished() {
-                    continue;
-                }
-                if let crate::inference::slot_table::SlotState::Decoding {
-                    last_token,
-                    generated_count,
-                    ..
-                } = &mut slot.state
-                {
-                    sent.push(*last_token);
-                    *generated_count += 1;
+                // As phase B sends: the words of a pass in one tick.
+                while !slot.is_finished() {
+                    if let crate::inference::slot_table::SlotState::Decoding {
+                        last_token,
+                        generated_count,
+                        ..
+                    } = &mut slot.state
+                    {
+                        sent.push(*last_token);
+                        *generated_count += 1;
+                    }
+                    if !next_word_of_the_pass(&mut model, slot) {
+                        break;
+                    }
                 }
             }
-            if ticks % 12 == 0 {
-                let ms = if ticks % 24 == 0 { 1e-6 } else { 1e6 };
+            if ticks % 14 == 0 {
+                let ms = if ticks % 28 == 0 { 1e-6 } else { 1e6 };
                 let mut set = crate::inference::guessing_turns::SharedSteps::default();
                 for n in (1..=prompts.len()).flat_map(|n| [n, n]) {
                     set.record(n, ms * n as f64);
@@ -22364,16 +22857,18 @@ mod local_speculation_tests {
             let guesses = slot.guesses.as_ref().unwrap();
             let spec = guesses.spec.as_ref().unwrap();
             eprintln!(
-                "{} words: {} rounds, {} guesses accepted, {} steps shared, block drafter {:?}, \
-                 own head {:?}",
+                "{} words: {} rounds, {} of them in a pass with the others, {} guesses accepted, \
+                 {} steps shared, block drafter {:?}, own head {:?}",
                 sent.len(),
                 spec.rounds,
+                guesses.passes,
                 spec.accepted,
                 guesses.shared,
                 spec.block.as_ref().map(|b| b.active()),
                 spec.mtp.as_ref().map(|m| m.active()),
             );
-            assert!(guesses.shared > 0 && spec.rounds > 0, "it did both");
+            assert!(guesses.shared > 0 && guesses.passes > 0, "it did all three");
+            assert!(spec.rounds > guesses.passes, "and rounds of its own");
             assert!(!trained || spec.holds_a_trained_guesser());
             assert!(spec.block.as_ref().is_none_or(|b| b.active()), "kept up");
             assert!(spec.mtp.as_ref().is_none_or(|m| m.active()), "kept up");
@@ -22522,7 +23017,7 @@ mod local_speculation_tests {
                 &[0],
                 false,
             );
-            assert_eq!(stepped, vec![0], "alone, it takes the step itself");
+            assert_eq!(stepped.unwrap(), vec![0], "alone, it takes the step itself");
             rounds += 1;
         }
         assert_eq!(slot.finish_reason, Some("length"));
@@ -22566,10 +23061,10 @@ mod local_speculation_tests {
             index_pos: 0,
             request_id,
         };
-        let stepped = step_each(&mut model, &kv, &[item("left")], None, false).unwrap();
+        let stepped = step_each(&mut model, &kv, &[item("left")], None, false, false).unwrap();
         assert!(matches!(stepped[..], [Stepped::Cancelled]));
         // Control: the same step for a reader who stayed.
-        let stepped = step_each(&mut model, &kv, &[item("stayed")], None, false).unwrap();
+        let stepped = step_each(&mut model, &kv, &[item("stayed")], None, false, false).unwrap();
         assert!(matches!(stepped[..], [Stepped::Scores(..)]));
     }
 
@@ -22594,7 +23089,7 @@ mod local_speculation_tests {
         let together = tokio::task::block_in_place(|| model.forward_batch(&both, &kv));
         assert!(together.is_err(), "precondition: the shared step fails");
 
-        let stepped = step_each(&mut model, &kv, &both, None, false).unwrap();
+        let stepped = step_each(&mut model, &kv, &both, None, false, false).unwrap();
         let [Stepped::Scores(got, _), Stepped::Failed(_)] = &stepped[..] else {
             panic!("only the broken one fails");
         };

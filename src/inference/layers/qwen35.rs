@@ -11,8 +11,8 @@ use rayon::prelude::*;
 
 use super::key_index::{Attended, IndexRows, Turns};
 use super::{
-    run_attention, DeltaNetWeights, OutputGate, QMatMul, Qwen35AttnWeights, SsmRows, SsmSlot,
-    SsmState,
+    run_attention, DeltaNetWeights, OutputGate, QMatMul, Qwen35AttnWeights, RequestInStack,
+    SsmRows, SsmSlot, SsmState,
 };
 
 // ── Qwen 3.5 full-attention layer forward ──
@@ -50,48 +50,30 @@ impl Qwen35AttnWeights {
         self.gated_projection(&y, &heads.gate)
     }
 
-    /// [`Self::forward_attn`] for a batch of requests, `x` `[b, seq, hidden]`
-    /// with a position, a cache and a reserve a row: the projections and the
-    /// head norms once for the stack, RoPE, the cache and the attention per
-    /// request — as an ordinary layer's `LayerWeights::forward_attn_batched`.
-    pub(crate) fn forward_attn_batched(
+    /// [`Self::forward_attn`] for several requests whose rows lie end to end in
+    /// `x`: the projections and the head norms once for the stack; RoPE, the
+    /// cache and the attention per request, over its own rows — as an ordinary
+    /// layer's `LayerWeights::forward_attn_of_requests`.
+    pub(crate) fn forward_attn_of_requests(
         &self,
         x: &Tensor,
-        mask: Option<&Tensor>,
-        index_positions: &[usize],
-        caches: &mut [&mut Option<LayerKv>],
+        requests: Vec<RequestInStack<'_, Option<LayerKv>>>,
         max_seq_len: usize,
-        kv_reserves: &[usize],
     ) -> CandleResult<Tensor> {
-        let b_sz = x.dim(0)?;
-        if [index_positions.len(), caches.len(), kv_reserves.len()] != [b_sz; 3] {
-            candle_core::bail!(
-                "a batch of {b_sz} rows with {} positions, {} caches and {} reserves",
-                index_positions.len(),
-                caches.len(),
-                kv_reserves.len()
-            );
+        super::fills_the_stack(x, requests.iter().map(|r| &r.rows))?;
+        let heads = self.heads(x)?;
+        let mut each = Vec::with_capacity(requests.len());
+        for r in requests {
+            each.push(self.attend(
+                &heads.of_request(&r.rows)?,
+                r.mask,
+                r.index_pos,
+                r.own,
+                max_seq_len,
+                r.kv_reserve,
+            )?);
         }
-        let heads = (!super::batch_rows_apart())
-            .then(|| self.heads(x))
-            .transpose()?;
-        let mut ys = Vec::with_capacity(b_sz);
-        for (i, cache) in caches.iter_mut().enumerate() {
-            let (at, reserve) = (index_positions[i], kv_reserves[i]);
-            ys.push(match &heads {
-                Some(heads) => {
-                    self.attend(&heads.of_request(i)?, mask, at, cache, max_seq_len, reserve)?
-                }
-                None => {
-                    self.forward_attn(&x.narrow(0, i, 1)?, mask, at, cache, max_seq_len, reserve)?
-                }
-            });
-        }
-        let y = Tensor::cat(&ys, 0)?;
-        match &heads {
-            Some(heads) => self.gated_projection(&y, &heads.gate),
-            None => Ok(y),
-        }
+        self.gated_projection(&Tensor::cat(&each, 1)?, &heads.gate)
     }
 
     /// The projections and per-head norms of `x` `[b, seq, hidden]`: what
@@ -122,11 +104,9 @@ impl Qwen35AttnWeights {
             let k = k.reshape((b_sz, seq_len, self.n_kv_head, hd))?;
             Ok(AttnHeads {
                 // Per-head RMSNorm with weights, BEFORE RoPE.
-                q: self.q_norm.forward(&q)?.transpose(1, 2)?.contiguous()?,
-                k: self.k_norm.forward(&k)?.transpose(1, 2)?.contiguous()?,
-                v: v.reshape((b_sz, seq_len, self.n_kv_head, hd))?
-                    .transpose(1, 2)?
-                    .contiguous()?,
+                q: self.q_norm.forward(&q)?,
+                k: self.k_norm.forward(&k)?,
+                v: v.reshape((b_sz, seq_len, self.n_kv_head, hd))?,
                 gate,
                 index,
             })
@@ -144,11 +124,13 @@ impl Qwen35AttnWeights {
         max_seq_len: usize,
         kv_reserve: usize,
     ) -> CandleResult<Tensor> {
-        let (b_sz, _, seq_len, hd) = heads.q.dims4()?;
-        let (q, k) = crate::inference::prof::timed!(crate::inference::prof::Stage::AttnShape, {
+        let (b_sz, seq_len, _, hd) = heads.q.dims4()?;
+        let by_head = |t: &Tensor| t.transpose(1, 2)?.contiguous();
+        let (q, k, v) = crate::inference::prof::timed!(crate::inference::prof::Stage::AttnShape, {
             (
-                self.apply_rotary_emb(&heads.q, index_pos)?,
-                self.apply_rotary_emb(&heads.k, index_pos)?,
+                self.apply_rotary_emb(&by_head(&heads.q)?, index_pos)?,
+                self.apply_rotary_emb(&by_head(&heads.k)?, index_pos)?,
+                by_head(&heads.v)?,
             )
         });
 
@@ -174,7 +156,7 @@ impl Qwen35AttnWeights {
         let (kept, v) = super::append_to_cache(
             kv_cache,
             &k,
-            &heads.v,
+            &v,
             index_pos,
             storage,
             max_seq_len,
@@ -187,7 +169,7 @@ impl Qwen35AttnWeights {
             if super::tree_visibility_in_scope() {
                 candle_core::bail!("a tree of guesses on a layer that chooses what it reads");
             }
-            let queries = self.apply_rotary_emb(&rows.queries, index_pos)?;
+            let queries = self.apply_rotary_emb(&rows.queries_by_head()?, index_pos)?;
             let beyond = kept.narrow(1, self.n_kv_head, kept.dim(1)? - self.n_kv_head)?;
             let over = Attended {
                 q: &q,
@@ -235,8 +217,9 @@ impl Qwen35AttnWeights {
     }
 }
 
-/// [`Qwen35AttnWeights::heads`]: q, k and v `[b, heads, seq, head_dim]`, normed
-/// and not yet turned, and the output's gate `[b, seq, n_head · head_dim]`.
+/// [`Qwen35AttnWeights::heads`]: q, k and v `[b, seq, heads, head_dim]`, normed
+/// and not yet turned — rows first, so that one request's of a stack are a
+/// view — and the output's gate `[b, seq, n_head · head_dim]`.
 struct AttnHeads {
     q: Tensor,
     k: Tensor,
@@ -246,15 +229,19 @@ struct AttnHeads {
 }
 
 impl AttnHeads {
-    /// Request `i`'s share.
-    fn of_request(&self, i: usize) -> CandleResult<Self> {
-        let of = |t: &Tensor| t.narrow(0, i, 1)?.contiguous();
+    /// One request's share of a stack ([`RequestInStack`]).
+    fn of_request(&self, rows: &std::ops::Range<usize>) -> CandleResult<Self> {
+        let of = |t: &Tensor| super::rows_of(t, rows);
         Ok(Self {
             q: of(&self.q)?,
             k: of(&self.k)?,
             v: of(&self.v)?,
             gate: of(&self.gate)?,
-            index: self.index.as_ref().map(|r| r.of_request(i)).transpose()?,
+            index: self
+                .index
+                .as_ref()
+                .map(|r| r.of_request(rows))
+                .transpose()?,
         })
     }
 }
@@ -627,10 +614,10 @@ impl DeltaNetWeights {
         self.projected_out(&out, &z)
     }
 
-    /// [`Self::forward_deltanet`] for a batch of requests, `x` `[b, seq,
-    /// hidden]` with a state and a position a row: the projections in and out,
-    /// which read the layer's weights, once for the stack; the recurrence per
-    /// request, each over its own state. `beside`: a row a request, or none.
+    /// [`Self::forward_deltanet`] for several requests whose rows lie end to
+    /// end in `x`: the projections in and out, which read the layer's weights,
+    /// once for the stack; the recurrence per request, over its own rows and
+    /// its own state. `beside`: a request's rows each, or none.
     ///
     /// Prior art: llama.cpp runs a ubatch of several sequences through one
     /// graph (`build_rs` gathers each sequence's state by `s_copy`), and vLLM's
@@ -638,61 +625,48 @@ impl DeltaNetWeights {
     /// step whoever asks. Read apart, a layer's two projections cost every
     /// further conversation their whole read, and two chats wrote no faster
     /// than one.
-    pub(crate) fn forward_deltanet_batched(
+    pub(crate) fn forward_deltanet_of_requests(
         &self,
         x: &Tensor,
         beside: &[Tensor],
-        states: &mut [&mut Option<SsmState>],
-        index_positions: &[usize],
+        requests: Vec<RequestInStack<'_, Option<SsmState>>>,
     ) -> CandleResult<Tensor> {
-        let (b_sz, seq_len, _hidden) = x.dims3()?;
-        if states.len() != b_sz
-            || index_positions.len() != b_sz
-            || !(beside.is_empty() || beside.len() == b_sz)
-        {
+        super::fills_the_stack(x, requests.iter().map(|r| &r.rows))?;
+        if !(beside.is_empty() || beside.len() == requests.len()) {
             candle_core::bail!(
-                "a batch of {b_sz} rows with {} states, {} positions and {} rows beside",
-                states.len(),
-                index_positions.len(),
+                "{} requests with {} rows beside",
+                requests.len(),
                 beside.len()
             );
         }
-        if super::flow_walk_now().is_some() || tree_parents_now(seq_len)?.is_some() {
+        if super::flow_walk_now().is_some() || tree_parents_now(x.dim(1)?)?.is_some() {
             candle_core::bail!("a tree of guesses in a batch of requests");
-        }
-        if super::batch_rows_apart() {
-            let mut outs = Vec::with_capacity(b_sz);
-            for (i, state) in states.iter_mut().enumerate() {
-                let x = x.narrow(0, i, 1)?;
-                outs.push(self.forward_deltanet(&x, beside.get(i), state, index_positions[i])?);
-            }
-            return Tensor::cat(&outs, 0);
         }
         let [mixed, z] = crate::inference::prof::timed!(
             crate::inference::prof::Stage::DeltaIn,
             self.projected(x)?
         );
-        let mut outs = Vec::with_capacity(b_sz);
-        for (i, state) in states.iter_mut().enumerate() {
-            if let Some(held) = state.as_mut() {
+        let mut outs = Vec::with_capacity(requests.len());
+        for (i, r) in requests.into_iter().enumerate() {
+            if let Some(held) = r.own.as_mut() {
                 held.follow(x.device())?;
             }
             // The gates' own weights are a few rows, and one request's in one
             // launch are written as its delta rule reads them ([`Gates`]).
             let gates = crate::inference::prof::timed!(
                 crate::inference::prof::Stage::DeltaIn,
-                self.gates(&x.narrow(0, i, 1)?.contiguous()?)?
+                self.gates(&super::rows_of(x, &r.rows)?.contiguous()?)?
             );
             outs.push(self.through_the_state(
-                mixed.narrow(0, i, 1)?.contiguous()?,
+                super::rows_of(&mixed, &r.rows)?.contiguous()?,
                 gates,
                 beside.get(i),
-                state,
-                index_positions[i],
+                r.own,
+                r.index_pos,
                 !x.device().is_cpu(),
             )?);
         }
-        self.projected_out(&Tensor::cat(&outs, 0)?, &z)
+        self.projected_out(&Tensor::cat(&outs, 1)?, &z)
     }
 
     /// The delta rule's outputs, gated by `z`, through `ssm_out`.

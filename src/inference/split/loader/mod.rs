@@ -4442,8 +4442,9 @@ impl SplitModel {
             final_logit_softcap,
             figures,
             suppressed_logits,
-            batch_calls: 0,
-            batch_fellback: 0,
+            shared_passes: 0,
+            shared_requests: 0,
+            shared_rows: 0,
             batch_stats_reported_at: None,
             decode_graph: Default::default(),
             prompt_room: super::model::PromptRoom {

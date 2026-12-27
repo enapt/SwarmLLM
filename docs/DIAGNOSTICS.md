@@ -975,13 +975,15 @@ A guessing reply that a request came to wait behind joins the batch at a round's
 says so at info. Replies that share a worker then guess in turns, by the prices this machine measured (#790):
 
 ```bash
-grep -a "joined the batch\|guess by themselves changed\|guessing in the batch ended\|gave their room" node.log
+grep -a "joined the batch\|guess by themselves changed\|in one pass changed\|guessing in the batch ended\|gave their room" node.log
 # DIAG: a guessing reply joined the batch — a request was waiting behind it (#624) generated=23 rounds=13
 # DIAG: which replies guess by themselves changed (#790)                              (debug)
-# DIAG: a reply's guessing in the batch ended rounds=57 wrote=181 accepted=124 shared_steps=19 ms_a_word=13.4
+# DIAG: whether the replies' guesses are checked in one pass changed (#790) runs=false tried=8 words_a_ms=0.21 apart_words_a_ms=0.26   (debug)
+# DIAG: a reply's guessing in the batch ended rounds=57 wrote=181 accepted=124 shared_steps=19 checked_with_others=31 ms_a_word=13.4
 ```
 
 `rounds=0` on every reply means the shared step was the cheaper way throughout; `shared_steps=0` that it never was.
+`checked_with_others` counts the rounds whose guesses were read in one pass with the other replies' (off: `SWARMLLM_CHECKS_IN_ONE_PASS=0`).
 The old rule (a reply guesses only as the batch's only one, "guesses again" in the log): `SWARMLLM_GUESSING_TURNS=0`.
 
 No `joined the batch` while requests queue behind a guessing reply: `SWARMLLM_GUESSING_YIELDS=0`

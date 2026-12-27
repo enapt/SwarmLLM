@@ -4164,20 +4164,6 @@ pub(crate) struct Qwen35AttnWeights {
     pub(crate) index: Option<KeyIndex>,
 }
 
-/// `SWARMLLM_BATCH_HYBRID=apart` → a batch's requests go through a Qwen 3.5
-/// layer's projections one after another, as before 2026-12-27: the A/B switch
-/// of [`Qwen35AttnWeights::forward_attn_batched`] and
-/// [`DeltaNetWeights::forward_deltanet_batched`]. Read once.
-fn batch_rows_apart() -> bool {
-    static APART: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *APART.get_or_init(|| {
-        matches!(
-            std::env::var("SWARMLLM_BATCH_HYBRID").as_deref(),
-            Ok("apart")
-        )
-    })
-}
-
 /// Qwen 3.5 Gated DeltaNet ("linear attention") layer weights (llama.cpp
 /// `build_layer_attn_linear`; `docs/plans/qwen35_support.md`).
 #[derive(Debug, Clone)]
@@ -5534,7 +5520,7 @@ pub(crate) struct LayerWeights {
     pub(crate) per_layer_embedding: Option<Box<PerLayerEmbedding>>,
     /// A layer that keeps no KV cache and attends another layer's instead —
     /// the SEGMENT-LOCAL index of that layer (`split::kv_sources`, the E2B/E4B's
-    /// shared layers). Its K and V weights are never read ([`Self::projected`]);
+    /// shared layers). Its K and V weights are never read ([`Self::unbiased_projections`]);
     /// the executor hands its attention the source's slot ([`Self::kv_slot`]),
     /// which the source filled earlier in the same forward ([`shared_history`]).
     /// `None` for every layer that keeps its own.
@@ -5629,8 +5615,7 @@ impl LayerWeights {
 
     /// The keys this layer's queries may see, cut to its window where it
     /// binds — the ONE place a sliding window is applied to the cache, for
-    /// both attention entry points ([`Self::attend`],
-    /// [`Self::forward_attn_batched`]). Answers the flash kernel's left window
+    /// every request's attention ([`Self::attended`]). Answers the flash kernel's left window
     /// beside: every other path reads the window from the mask the forward
     /// built for it (`ForwardMasks`), over the same keys. The queries are the
     /// cache's LAST `seq_len` positions — the reading the forward's masks are
@@ -8423,41 +8408,18 @@ impl LayerWeights {
         }
     }
 
-    // Eight arguments, like `forward_attn_batched`: the cache's shape,
-    // reservation and window travel together with the tensors they size.
-    /// The layer's Q, K and V projections of `x`, with any adapter's deltas
-    /// and the biases added — for both attention entry points. K and V only
-    /// for a layer that keeps its own cache: one that reads another's
-    /// ([`Self::kv_source`]) never reads its K and V weights, as llama.cpp
-    /// skips them (`hparams.has_kv(il)`, `models/gemma4.cpp`).
+    /// The layer's Q, K and V projections of `x`, with any adapter's deltas,
+    /// before their biases: [`Self::attended`] adds those in
+    /// [`Self::heads_first`], where a card adds them inside the one launch that
+    /// also lays the heads out and rotates them. K and V only for a layer that
+    /// keeps its own cache: one that reads another's ([`Self::kv_source`])
+    /// never reads its K and V weights, as llama.cpp skips them
+    /// (`hparams.has_kv(il)`, `models/gemma4.cpp`).
     ///
     /// Q, K and V are three matmuls against the SAME `x`, so the activation is
     /// quantized once for all three rather than once each — 2 fewer GPU
     /// launches per layer on the quantized CUDA path. Identical results and a
     /// plain loop everywhere else.
-    #[allow(clippy::type_complexity)]
-    fn projected(
-        &self,
-        x: &Tensor,
-        lora: Option<(&LoraAdapter, usize)>,
-    ) -> CandleResult<(Tensor, Option<(Tensor, Tensor)>)> {
-        let (q, kv) = self.unbiased_projections(x, lora)?;
-        let q = biased(q, self.attention_bq.as_ref())?;
-        let kv = kv
-            .map(|(k, v)| {
-                CandleResult::Ok((
-                    biased(k, self.attention_bk.as_ref())?,
-                    biased(v, self.attention_bv.as_ref())?,
-                ))
-            })
-            .transpose()?;
-        Ok((q, kv))
-    }
-
-    /// [`Self::projected`] before the biases: the matmuls and any adapter's
-    /// deltas. [`Self::attend`] adds the biases in [`Self::heads_first`],
-    /// where a card adds them inside the one launch that also lays the heads
-    /// out and rotates them.
     #[allow(clippy::type_complexity)]
     fn unbiased_projections(
         &self,
@@ -8651,28 +8613,6 @@ impl LayerWeights {
         .map(Some)
     }
 
-    /// K and V for `b_sz × seq_len` positions shaped as the cache keeps them
-    /// (BHSD): K normalised by `attn_k_norm` (Qwen3, per head, before RoPE),
-    /// V by [`Self::v_rms_norm`]. Not yet turned: each entry point applies
-    /// RoPE to K itself.
-    fn keys_and_values(
-        &self,
-        k: Tensor,
-        v: Tensor,
-        b_sz: usize,
-        seq_len: usize,
-    ) -> CandleResult<(Tensor, Tensor)> {
-        let mut k = k.reshape((b_sz, seq_len, self.n_kv_head, self.head_dim))?;
-        let v = self
-            .normed_values(v.reshape((b_sz, seq_len, self.n_kv_head, self.head_dim))?)?
-            .transpose(1, 2)?
-            .contiguous()?;
-        if let Some(ref kn) = self.attn_k_norm {
-            k = kn.forward(&k)?;
-        }
-        Ok((k.transpose(1, 2)?.contiguous()?, v))
-    }
-
     /// Where this layer's attention reads and writes its cache, among a
     /// forward's per-layer slots: its own (`layer_idx`, segment-local) or, for
     /// a layer that keeps none, its source's ([`Self::kv_source`]). The ONE
@@ -8719,8 +8659,39 @@ impl LayerWeights {
         kv_reserve: usize,
         lora: Option<(&LoraAdapter, usize)>,
     ) -> CandleResult<Tensor> {
-        let (b_sz, seq_len, _n_embd) = x.dims3()?;
-        let (q, kv) = self.unbiased_projections(x, lora)?;
+        let projections = self.unbiased_projections(x, lora)?;
+        let y = self.attended(
+            projections,
+            x.device(),
+            mask,
+            index_pos,
+            kv_cache,
+            cache_home,
+            max_seq_len,
+            kv_reserve,
+        )?;
+        self.output_projection(x, y, lora)
+    }
+
+    /// The part of the attention that is one request's own: its heads laid out
+    /// and turned to its position, written to its cache and attended, from its
+    /// rows of [`Self::unbiased_projections`]' outputs, on `device`. Answers
+    /// `[b, seq, n_head * head_dim]` for [`Self::output_projection`]. The ONE
+    /// way there for a lone request ([`Self::attend`]) and for each of a stack
+    /// of them ([`Self::forward_attn_of_requests`]).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn attended(
+        &self,
+        (q, kv): (Tensor, Option<(Tensor, Tensor)>),
+        device: &Device,
+        mask: Option<&Tensor>,
+        index_pos: usize,
+        kv_cache: &mut Option<LayerKv>,
+        cache_home: Option<&Device>,
+        max_seq_len: usize,
+        kv_reserve: usize,
+    ) -> CandleResult<Tensor> {
+        let (b_sz, seq_len, _) = q.dims3()?;
 
         let __shape_t = std::time::Instant::now();
         // K and V straight into a half cache on the card where one launch can,
@@ -8732,7 +8703,7 @@ impl LayerWeights {
                 (&q, k, v),
                 (index_pos, seq_len),
                 kv_cache,
-                x.device(),
+                device,
                 (max_seq_len, kv_reserve),
             )? {
                 Some((history, q_made)) => (Some(history), q_made),
@@ -8802,7 +8773,7 @@ impl LayerWeights {
                         &k,
                         &v,
                         index_pos,
-                        self.kv_storage_on(x.device()),
+                        self.kv_storage_on(device),
                         max_seq_len,
                         kv_reserve,
                         self.sliding_window,
@@ -8817,7 +8788,7 @@ impl LayerWeights {
                 let held_from = kv_cache.as_ref().map_or(0, LayerKv::held_from);
                 let (k, v, mirror, window_left, key_origin) =
                     self.keys_in_window(seq_len, k, v, mirror, held_from)?;
-                let (k, v, mirror) = history_beside_queries((k, v, mirror), x.device())?;
+                let (k, v, mirror) = history_beside_queries((k, v, mirror), device)?;
                 (k, v, mirror, window_left, key_origin)
             }
             // The cache stays on its layer's own device: the new rows go down
@@ -8854,11 +8825,11 @@ impl LayerWeights {
                 // every 8-bit value times its scale, and the answer would
                 // move.
                 let up = |t: &Tensor| -> CandleResult<Tensor> {
-                    if t.dtype() == DType::U8 && !x.device().is_cpu() {
+                    if t.dtype() == DType::U8 && !device.is_cpu() {
                         let half = crate::inference::split::kv_write::values_of(t, DType::F16)?;
-                        return sent_to_card(&half, x.device());
+                        return sent_to_card(&half, device);
                     }
-                    sent_to_card(&t.force_contiguous()?, x.device())
+                    sent_to_card(&t.force_contiguous()?, device)
                 };
                 (up(&k)?, up(&v)?, None, window_left, key_origin)
             }
@@ -8885,18 +8856,17 @@ impl LayerWeights {
         )?;
 
         let attn_out_dim = self.n_head * self.head_dim;
-        let y = crate::inference::prof::timed!(
+        crate::inference::prof::timed!(
             P::AttnShape,
             y.transpose(1, 2)?.reshape(&[b_sz, seq_len, attn_out_dim])
-        )?;
-        self.output_projection(x, y, lora)
+        )
     }
 
     /// The attention's output projection of `y` `[b, seq, n_head * head_dim]`:
     /// the gate `x`, the attention's own input, opens ([`Self::attn_gate`]),
     /// `attention_wo`, any adapter's delta, then the output bias
     /// ([`Self::attention_bo`]) — the ONE place both attention paths
-    /// ([`Self::attend`], [`Self::forward_attn_batched`]) project, so neither
+    /// ([`Self::attend`], [`Self::forward_attn_of_requests`]) project, so neither
     /// can drop the gate or the bias.
     fn output_projection(
         &self,
@@ -8929,176 +8899,82 @@ impl LayerWeights {
         biased(wo_out, self.attention_bo.as_ref())
     }
 
-    /// Attention for a whole batch of requests that share `index_pos` and
-    /// sequence length, with the weight-shared projections done ONCE.
+    /// The attention of several requests whose rows lie end to end in `x`,
+    /// `[1, every request's rows, hidden]`: the projections, which read the
+    /// layer's weights, once for the stack; each request's own part
+    /// ([`Self::attended`]) over its own rows, however many it has and wherever
+    /// it stands in its conversation (#790).
     ///
-    /// # Why this exists
-    ///
-    /// The batched decode path used to narrow the stacked hidden state to one
-    /// row and call [`Self::forward_attn`] per request, which meant the qkv
-    /// projections, RoPE and the output projection each ran `batch` times at
-    /// one row apiece. Those three share their weights across every request in
-    /// the batch and had no reason to be split. Measured per generated token on
-    /// llama-3.2-3b (CPU, 4 threads, 260 KV), batch 1 against batch 8:
-    ///
-    /// ```text
-    ///   ffn up + gate       39.3 -> 19.4 ms   amortised (already batched)
-    ///   ffn down            22.9 -> 10.9      amortised (already batched)
-    ///   qkv projections     18.7 -> 20.3      NOT amortised
-    ///   output projection   10.8 -> 11.0      NOT amortised
-    ///   rope / transpose     6.0 ->  6.2      NOT amortised
-    /// ```
-    ///
-    /// Only the KV-cache append and the attention itself are genuinely
-    /// per-request — each conversation has its own cache — so those still loop.
-    ///
-    /// # Contract
-    ///
-    /// `caches` has one entry per row of `x`, in the same order, and every
-    /// request must share `index_pos` (the caller checks this; a mixed batch
-    /// falls back to sequential `forward` before reaching here). RoPE depends
-    /// only on `index_pos`, which is what lets it be applied to the stack.
-    ///
-    /// Numerically identical to looping [`Self::forward_attn`], asserted by
-    /// `batched_attention_matches_per_request`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn forward_attn_batched(
+    /// Prior art: vLLM and SGLang hand attention every request's rows end to
+    /// end with a table of where each begins; llama.cpp's `llama_batch` is one
+    /// list of tokens, each with its sequence and position. Stacked `[requests,
+    /// rows, hidden]`, as this was until 2026-12-28, requests had to have as
+    /// many rows each, so a check of guesses never shared a pass.
+    pub(crate) fn forward_attn_of_requests(
         &self,
         x: &Tensor,
-        mask: Option<&Tensor>,
-        index_positions: &[usize],
-        caches: &mut [&mut Option<LayerKv>],
+        requests: Vec<RequestInStack<'_, Option<LayerKv>>>,
         max_seq_len: usize,
-        kv_reserves: &[usize],
-        lora: Option<(&LoraAdapter, usize)>,
     ) -> CandleResult<Tensor> {
-        let (b_sz, seq_len, _n_embd) = x.dims3()?;
-        if b_sz != index_positions.len() {
-            return Err(candle_core::Error::Msg(format!(
-                "forward_attn_batched: {b_sz} rows but {} positions",
-                index_positions.len()
-            )));
-        }
-        if b_sz != caches.len() {
-            return Err(candle_core::Error::Msg(format!(
-                "forward_attn_batched: {b_sz} rows but {} caches",
-                caches.len()
-            )));
-        }
-
-        // ── Batched: projections, biases, norms, RoPE ──
-        // One quantization of `x` for all three projections — see the note on
-        // the single-position path above.
-        let (q, kv) = self.projected(x, lora)?;
-
-        let __shape_t = std::time::Instant::now();
-        let mut q = q.reshape((b_sz, seq_len, self.n_head, self.head_dim))?;
-        let kv = kv
-            .map(|(k, v)| self.keys_and_values(k, v, b_sz, seq_len))
-            .transpose()?;
-        if let Some(ref qn) = self.attn_q_norm {
-            q = qn.forward(&q)?;
-        }
-        let q = q.transpose(1, 2)?.contiguous()?;
-        // A rotation is linear, so the queries' scale is taken before it here:
-        // one call for the stack, whichever way RoPE goes below.
-        let q = self.scaled_queries(q)?;
-        // RoPE is the ONE step here that depends on where each request is in
-        // its own conversation. When every row happens to sit at the same
-        // position — a batch of prefills, or aligned decodes — one call covers
-        // the stack and is ~7x cheaper than eight. When they differ, which is
-        // the normal case for concurrent chats, it is applied per row inside
-        // the loop below. Everything else in this function is position-
-        // independent and stays batched either way.
-        let uniform_pos = index_positions.iter().all(|p| *p == index_positions[0]);
-        let (q, kv) = if uniform_pos {
-            (
-                self.apply_rotary_emb(&q, index_positions[0])?,
-                kv.map(|(k, v)| {
-                    CandleResult::Ok((self.apply_rotary_emb(&k, index_positions[0])?, v))
-                })
-                .transpose()?,
-            )
-        } else {
-            (q, kv)
-        };
-        crate::inference::prof::add(P::AttnShape, __shape_t.elapsed().as_nanos() as u64);
-
-        // ── Per request: KV cache append and attention ──
-        let mut heads: Vec<Tensor> = Vec::with_capacity(b_sz);
-        for (i, cache_slot) in caches.iter_mut().enumerate() {
-            let cache_slot: &mut Option<LayerKv> = cache_slot;
-            let qi = q.narrow(0, i, 1)?.contiguous()?;
-            let kvi = kv
+        fills_the_stack(x, requests.iter().map(|r| &r.rows))?;
+        let (q, kv) = self.unbiased_projections(x, None)?;
+        let mut each = Vec::with_capacity(requests.len());
+        for r in requests {
+            let kv = kv
                 .as_ref()
-                .map(|(k, v)| {
-                    CandleResult::Ok((
-                        k.narrow(0, i, 1)?.contiguous()?,
-                        v.narrow(0, i, 1)?.contiguous()?,
-                    ))
-                })
+                .map(|(k, v)| CandleResult::Ok((rows_of(k, &r.rows)?, rows_of(v, &r.rows)?)))
                 .transpose()?;
-            let index_pos = index_positions[i];
-            let (qi, kvi) = if uniform_pos {
-                (qi, kvi)
-            } else {
-                let __t = std::time::Instant::now();
-                let r = (
-                    self.apply_rotary_emb(&qi, index_pos)?,
-                    kvi.map(|(ki, vi)| {
-                        CandleResult::Ok((self.apply_rotary_emb(&ki, index_pos)?, vi))
-                    })
-                    .transpose()?,
-                );
-                crate::inference::prof::add(P::AttnShape, __t.elapsed().as_nanos() as u64);
-                r
-            };
-            let (ki, vi) = match kvi {
-                Some((ki, vi)) => append_to_cache(
-                    cache_slot,
-                    &ki,
-                    &vi,
-                    index_pos,
-                    self.kv_storage_on(x.device()),
-                    max_seq_len,
-                    kv_reserves.get(i).copied().unwrap_or(0),
-                    self.sliding_window,
-                )?,
-                None => shared_history(cache_slot, index_pos, seq_len)?,
-            };
-            let mirror = cache_slot.as_ref().and_then(|c| c.flash_operands());
-            let held_from = cache_slot.as_ref().map_or(0, LayerKv::held_from);
-            let (ki, vi, mirror, window_left, key_origin) =
-                self.keys_in_window(seq_len, ki, vi, mirror, held_from)?;
-            let (ki, vi, mirror) = history_beside_queries((ki, vi, mirror), qi.device())?;
-            heads.push(crate::inference::prof::timed!(
-                P::AttnCore,
-                run_attention_windowed(
-                    &qi,
-                    &ki,
-                    &vi,
-                    mask,
-                    self.n_head,
-                    self.n_kv_head,
-                    self.head_dim,
-                    self.attn_logit_softcap,
-                    mirror.as_ref().map(|(k, v)| (k, v)),
-                    window_left,
-                    key_origin,
-                    self.attn_sinks.as_ref(),
-                )
+            each.push(self.attended(
+                (rows_of(&q, &r.rows)?, kv),
+                x.device(),
+                r.mask,
+                r.index_pos,
+                r.own,
+                None,
+                max_seq_len,
+                r.kv_reserve,
             )?);
         }
-        let y = Tensor::cat(&heads, 0)?;
-
-        // ── Batched again: output projection ──
-        let attn_out_dim = self.n_head * self.head_dim;
-        let y = crate::inference::prof::timed!(
-            P::AttnShape,
-            y.transpose(1, 2)?.reshape(&[b_sz, seq_len, attn_out_dim])
-        )?;
-        self.output_projection(x, y, lora)
+        self.output_projection(x, Tensor::cat(&each, 1)?, None)
     }
+}
+
+/// One request's place in a stack that holds several requests' rows end to
+/// end, `[1, every request's rows, …]`, and what a layer reads and writes for
+/// it alone: `own` is its KV cache, or its recurrent state (#790).
+pub(crate) struct RequestInStack<'a, Own> {
+    pub(crate) rows: std::ops::Range<usize>,
+    pub(crate) index_pos: usize,
+    pub(crate) own: &'a mut Own,
+    /// For its rows alone; `None` where no kernel reads one
+    /// (`SplitModel::mask_is_read`) and for a single row.
+    pub(crate) mask: Option<&'a Tensor>,
+    pub(crate) kv_reserve: usize,
+}
+
+/// The rows `rows` of a stack: a view, contiguous where the stack is.
+pub(crate) fn rows_of(stack: &Tensor, rows: &std::ops::Range<usize>) -> CandleResult<Tensor> {
+    stack.narrow(1, rows.start, rows.len())
+}
+
+/// Refuses a stack its requests do not fill one after another: a row nobody
+/// owns, or one read as another conversation's, is a caller's mistake.
+fn fills_the_stack<'a>(
+    x: &Tensor,
+    rows: impl Iterator<Item = &'a std::ops::Range<usize>>,
+) -> CandleResult<()> {
+    let (one, stacked, _) = x.dims3()?;
+    let mut at = 0;
+    for r in rows {
+        if r.start != at || r.is_empty() {
+            candle_core::bail!("a request's rows {r:?} in a stack filled to {at}");
+        }
+        at = r.end;
+    }
+    if one != 1 || at != stacked {
+        candle_core::bail!("requests of {at} rows in a stack of {one} x {stacked}");
+    }
+    Ok(())
 }
 
 mod key_index;
@@ -9119,7 +8995,7 @@ pub(crate) fn flow_store_growths() -> u64 {
 
 #[cfg(test)]
 mod batched_attention_tests {
-    //! `forward_attn_batched` must be numerically identical to looping
+    //! `forward_attn_of_requests` must be numerically identical to looping
     //! `forward_attn`, or a node serving several users quietly answers them
     //! differently from a node serving one.
 
@@ -9264,12 +9140,8 @@ mod batched_attention_tests {
         assert_eq!(got, plus_bias(&single(&plain)), "one request");
 
         let xb = Tensor::randn(0f32, 1.0, (2, 1, 64), &dev).unwrap();
-        let batched = |lw: &LayerWeights| {
-            let (mut a, mut b) = (None, None);
-            let mut refs = vec![&mut a, &mut b];
-            lw.forward_attn_batched(&xb, None, &[0, 0], &mut refs, 64, &[], None)
-                .unwrap()
-        };
+        let batched =
+            |lw: &LayerWeights| in_one_stack(lw, &xb, &[0, 0], &mut [None, None], 64).unwrap();
         let got = batched(&with).to_vec3::<f32>().unwrap();
         assert_eq!(got, plus_bias(&batched(&plain)), "a batch");
     }
@@ -9307,12 +9179,8 @@ mod batched_attention_tests {
         close(&one(&gated), &(one(&open) * gate(&x)).unwrap());
 
         let xb = Tensor::randn(0f32, 1.0, (2, 1, 64), &dev).unwrap();
-        let batch = |lw: &LayerWeights| {
-            let (mut a, mut b) = (None, None);
-            let mut refs = vec![&mut a, &mut b];
-            lw.forward_attn_batched(&xb, None, &[0, 0], &mut refs, 64, &[], None)
-                .unwrap()
-        };
+        let batch =
+            |lw: &LayerWeights| in_one_stack(lw, &xb, &[0, 0], &mut [None, None], 64).unwrap();
         close(&batch(&gated), &(batch(&open) * gate(&xb)).unwrap());
 
         let count = |lw: LayerWeights| LayerVariant::Dense(lw).projections_mut().len();
@@ -9370,9 +9238,7 @@ mod batched_attention_tests {
 
         // The batched path ropes per row when the rows disagree on position.
         let xb = Tensor::randn(0f32, 1., (2usize, 1usize, hidden), &dev).unwrap();
-        let mut owned: Vec<Option<LayerKv>> = vec![None, None];
-        let mut refs: Vec<&mut Option<LayerKv>> = owned.iter_mut().collect();
-        lw.forward_attn_batched(&xb, None, &[0, 5], &mut refs, 64, &[], None)
+        in_one_stack(&lw, &xb, &[0, 5], &mut [None, None], 64)
             .expect("partial-RoPE batched decode at mixed positions");
     }
 
@@ -9495,6 +9361,32 @@ mod batched_attention_tests {
         assert!(gap < scale * 0.05, "{gap} against outputs up to {scale}");
     }
 
+    /// `x` `[requests, rows, hidden]` through `lw` as one stack, each request
+    /// at its own position over its own cache; answered as `x` is laid out.
+    fn in_one_stack(
+        lw: &LayerWeights,
+        x: &Tensor,
+        positions: &[usize],
+        caches: &mut [Option<LayerKv>],
+        max_seq_len: usize,
+    ) -> CandleResult<Tensor> {
+        let (requests, rows, hidden) = x.dims3()?;
+        let own = caches
+            .iter_mut()
+            .zip(positions)
+            .enumerate()
+            .map(|(i, (own, &index_pos))| RequestInStack {
+                rows: i * rows..(i + 1) * rows,
+                index_pos,
+                own,
+                mask: None,
+                kv_reserve: 0,
+            })
+            .collect();
+        lw.forward_attn_of_requests(&x.reshape((1, requests * rows, hidden))?, own, max_seq_len)?
+            .reshape((requests, rows, hidden))
+    }
+
     /// Batching the weight-shared projections must change speed and nothing
     /// else. Compares a 3-request batch against three separate calls, with
     /// each side given its own fresh caches.
@@ -9511,17 +9403,7 @@ mod batched_attention_tests {
 
             // Batched.
             let mut owned: Vec<Option<LayerKv>> = (0..batch).map(|_| None).collect();
-            let mut caches: Vec<&mut Option<LayerKv>> = owned.iter_mut().collect();
-            let got = lw
-                .forward_attn_batched(
-                    &x,
-                    None,
-                    &vec![index_pos; batch],
-                    &mut caches,
-                    max_seq,
-                    &[],
-                    None,
-                )
+            let got = in_one_stack(&lw, &x, &vec![index_pos; batch], &mut owned, max_seq)
                 .expect("batched attention");
 
             // One request at a time, each with its own cache.
@@ -9572,9 +9454,7 @@ mod batched_attention_tests {
         let max_seq = 64;
 
         let mut owned: Vec<Option<LayerKv>> = (0..batch).map(|_| None).collect();
-        let mut caches: Vec<&mut Option<LayerKv>> = owned.iter_mut().collect();
-        let got = lw
-            .forward_attn_batched(&x, None, &positions, &mut caches, max_seq, &[], None)
+        let got = in_one_stack(&lw, &x, &positions, &mut owned, max_seq)
             .expect("mixed-position batched attention");
 
         let mut rows = Vec::with_capacity(batch);
@@ -9658,9 +9538,7 @@ mod batched_attention_tests {
         let positions: Vec<usize> = histories.to_vec();
         let x = Tensor::randn(0f32, 1., (batch, 1usize, hidden), &dev).unwrap();
 
-        let mut refs: Vec<&mut Option<LayerKv>> = batched_caches.iter_mut().collect();
-        let got = lw
-            .forward_attn_batched(&x, None, &positions, &mut refs, max_seq, &[], None)
+        let got = in_one_stack(&lw, &x, &positions, &mut batched_caches, max_seq)
             .expect("batched decode over unequal histories");
 
         let mut rows = Vec::with_capacity(batch);
@@ -9687,33 +9565,37 @@ mod batched_attention_tests {
         );
     }
 
-    /// A position count that does not match the batch must be refused rather
-    /// than applying another request's rotation.
+    /// A stack its requests do not fill one after another is refused: a row
+    /// would be nobody's, or be written to another conversation's cache.
     #[test]
-    fn a_mismatched_position_count_is_refused() {
+    fn a_stack_its_requests_do_not_fill_is_refused() {
         let dev = Device::Cpu;
         let lw = test_layer_weights(4, 2, 8, &dev);
-        let x = Tensor::randn(0f32, 1., (3usize, 1usize, 32usize), &dev).unwrap();
-        let mut owned: Vec<Option<LayerKv>> = vec![None, None, None];
-        let mut caches: Vec<&mut Option<LayerKv>> = owned.iter_mut().collect();
-        assert!(lw
-            .forward_attn_batched(&x, None, &[0, 1], &mut caches, 64, &[], None)
-            .is_err());
-    }
-
-    /// A cache count that does not match the batch is a caller bug, and must
-    /// be refused rather than silently attending with the wrong conversation's
-    /// history.
-    #[test]
-    fn a_mismatched_cache_count_is_refused() {
-        let dev = Device::Cpu;
-        let lw = test_layer_weights(4, 2, 8, &dev);
-        let x = Tensor::randn(0f32, 1., (3usize, 1usize, 32usize), &dev).unwrap();
-        let mut owned: Vec<Option<LayerKv>> = vec![None, None]; // 2 for 3 rows
-        let mut caches: Vec<&mut Option<LayerKv>> = owned.iter_mut().collect();
-        assert!(lw
-            .forward_attn_batched(&x, None, &[0, 0, 0], &mut caches, 64, &[], None)
-            .is_err());
+        let x = Tensor::randn(0f32, 1., (1usize, 3usize, 32usize), &dev).unwrap();
+        let attend = |rows: &[std::ops::Range<usize>]| {
+            let mut owned: Vec<Option<LayerKv>> = rows.iter().map(|_| None).collect();
+            let requests = owned
+                .iter_mut()
+                .zip(rows)
+                .map(|(own, rows)| RequestInStack {
+                    rows: rows.clone(),
+                    index_pos: 0,
+                    own,
+                    mask: None,
+                    kv_reserve: 0,
+                })
+                .collect();
+            lw.forward_attn_of_requests(&x, requests, 64)
+        };
+        assert!(attend(&[0..1, 1..3]).is_ok());
+        for wrong in [
+            &[0..1, 1..2][..],
+            &[0..2, 1..3],
+            &[0..1, 1..1, 1..3],
+            &[0..1, 1..4],
+        ] {
+            assert!(attend(wrong).is_err(), "{wrong:?}");
+        }
     }
 
     /// A projection of `dtype` from `in_d` to `out_d`: a real quantized weight

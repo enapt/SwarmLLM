@@ -146,21 +146,25 @@ pub(crate) struct KeyIndex {
     pub(crate) k_norm: RmsNorm,
 }
 
-/// What a forward's rows ask the index and leave in it: queries `[b, heads, seq,
+/// What a forward's rows ask the index and leave in it: queries `[b, seq, heads,
 /// width]`, normed and not yet turned, and keys `[b, seq, width]` as projected.
 pub(super) struct IndexRows {
-    pub(super) queries: Tensor,
+    queries: Tensor,
     keys: Tensor,
 }
 
 impl IndexRows {
-    /// Request `i`'s share of a batch.
-    pub(super) fn of_request(&self, i: usize) -> Result<Self> {
-        let of = |t: &Tensor| t.narrow(0, i, 1)?.contiguous();
+    /// One request's share of a stack ([`super::RequestInStack`]).
+    pub(super) fn of_request(&self, rows: &std::ops::Range<usize>) -> Result<Self> {
         Ok(Self {
-            queries: of(&self.queries)?,
-            keys: of(&self.keys)?,
+            queries: super::rows_of(&self.queries, rows)?,
+            keys: super::rows_of(&self.keys, rows)?.contiguous()?,
         })
+    }
+
+    /// The queries as attention reads them, `[b, heads, seq, width]`.
+    pub(super) fn queries_by_head(&self) -> Result<Tensor> {
+        self.queries.transpose(1, 2)?.contiguous()
     }
 }
 
@@ -192,11 +196,7 @@ impl KeyIndex {
         let IndexShape { heads, width, .. } = self.shape;
         let queries = self.q_proj.forward(x)?.reshape((b, seq, heads, width))?;
         Ok(IndexRows {
-            queries: self
-                .q_norm
-                .forward(&queries)?
-                .transpose(1, 2)?
-                .contiguous()?,
+            queries: self.q_norm.forward(&queries)?,
             keys: self.k_proj.forward(x)?,
         })
     }

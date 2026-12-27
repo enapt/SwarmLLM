@@ -506,11 +506,85 @@ fn run_bench() -> anyhow::Result<()> {
     if let Ok(widths) = std::env::var("SWARM_BENCH_SPEC_WIDTHS") {
         spec_width_sweep(&mut model, &device, &widths, prompt_tokens, decode_tokens)?;
     }
+    if let Ok(shapes) = std::env::var("SWARM_BENCH_JOINT") {
+        joint_checks(&mut model, &device, &shapes, prompt_tokens)?;
+    }
     if let Ok(grow) = std::env::var("SWARM_BENCH_GROW") {
         tree_growth(&mut model, &device, &grow, prompt_tokens)?;
     }
     if let Ok(spec) = std::env::var("SWARM_BENCH_LATE_SHAPE") {
         late_shape(&mut model, &device, &spec, prompt_tokens)?;
+    }
+    Ok(())
+}
+
+/// `SWARM_BENCH_JOINT=2x3,2x5,4x3`: what a check of `rows` rows for each of `replies`
+/// replies takes in ONE pass (`forward_batch`, every reply at one position: the one
+/// shape of several rows it takes), beside one reply's check of as many rows and a
+/// plain step of all of them (FUTURE_WORK #790). Each forward is taken back, so every
+/// arm reads the same history. The score of the last row alone, in every arm.
+fn joint_checks(
+    model: &mut SplitModel,
+    device: &Device,
+    shapes: &str,
+    prompt_tokens: usize,
+) -> anyhow::Result<()> {
+    let shapes: Vec<(usize, usize)> = shapes
+        .split(',')
+        .filter_map(|s| s.trim().split_once('x'))
+        .map(|(b, w)| Ok((b.parse()?, w.parse()?)))
+        .collect::<anyhow::Result<_>>()?;
+    let most = shapes.iter().map(|s| s.0).max().unwrap_or(0);
+    let store = KvCacheStore::new(std::time::Duration::from_secs(600));
+    let reqs: Vec<String> = (0..most).map(|b| format!("joint-{b}")).collect();
+    let ids: Vec<i64> = (0..prompt_tokens).map(|i| (i % 20000) as i64 + 1).collect();
+    let input = Tensor::from_vec(ids, &[1, prompt_tokens], &Device::Cpu)?;
+    for r in &reqs {
+        store.set_reserved_positions(r, prompt_tokens + 64);
+        model
+            .forward(&input, 0, &store, r)
+            .map_err(|e| anyhow::anyhow!("joint prompt: {e}"))?;
+    }
+    sync(device);
+    let key = model.kv_model_key().to_string();
+    let mut timed = |replies: usize, rows: usize| -> anyhow::Result<f64> {
+        let step = Tensor::from_vec(spec_row_ids(prompt_tokens, rows), &[1, rows], &Device::Cpu)?;
+        let items: Vec<swarmllm::inference::split::BatchItem<'_>> = reqs[..replies]
+            .iter()
+            .map(|r| swarmllm::inference::split::BatchItem {
+                input: &step,
+                index_pos: prompt_tokens,
+                request_id: r,
+            })
+            .collect();
+        let t = Instant::now();
+        let out = model
+            .forward_batch(&items, &store)
+            .map_err(|e| anyhow::anyhow!("joint check: {e}"))?;
+        sync(device);
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        drop(out);
+        for r in &reqs[..replies] {
+            store
+                .truncate_request_to(&key, r, prompt_tokens)
+                .map_err(|e| anyhow::anyhow!("joint take-back: {e}"))?;
+        }
+        sync(device);
+        Ok(ms)
+    };
+    println!("\nJOINT CHECKS at {prompt_tokens} positions, best ms of each");
+    for (replies, rows) in shapes {
+        let (mut joint, mut alone, mut step) = (f64::MAX, f64::MAX, f64::MAX);
+        for _ in 0..env_usize("SWARM_BENCH_SPEC_REPS", 24) {
+            joint = joint.min(timed(replies, rows)?);
+            alone = alone.min(timed(1, rows)?);
+            step = step.min(timed(replies, 1)?);
+        }
+        println!(
+            "  {replies} replies x {rows} rows: in one pass {joint:.1}   one after another {:.1} \
+             ({alone:.1} each)   a plain step of {replies} {step:.1}",
+            alone * replies as f64
+        );
     }
     Ok(())
 }

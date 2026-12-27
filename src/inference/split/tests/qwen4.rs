@@ -375,7 +375,7 @@ fn a_drafters_rows_are_what_the_next_layer_reads_of_the_streams() {
         index_pos: 31,
     });
     for (_, kept) in whole
-        .forward_batch_keeping(&items, &store, Some(capture(1)))
+        .forward_batch_keeping(&items, &store, Some(capture(1)), false)
         .unwrap()
     {
         same(
@@ -433,7 +433,9 @@ fn a_check_taken_back_forgets_the_word_groups_it_read() {
 
 /// Requests read in one step hash their own words and go on from their own
 /// states, at the same place in their conversations or not: two prompts of one
-/// length read together, a longer one alone, then all three a word at a time.
+/// length read together, a longer one alone, then a pass in which each has
+/// another number of rows and every row's scores are asked for, as guesses are
+/// checked, then all three a word at a time.
 fn read_three_together(mut model: SplitModel) {
     let store = store();
     let prompt = ids(&TOKENS[..12]);
@@ -446,8 +448,26 @@ fn read_three_together(mut model: SplitModel) {
         assert_llama_cpp_scores("two prompts together", 11, &scores);
     }
     model.forward(&ids(&TOKENS[..25]), 0, &store, "c").unwrap();
-    for step in 0..6 {
-        let next = [12, 12, 25].map(|at| (at + step, ids(&TOKENS[at + step..=at + step])));
+    let rows = [("a", 12, 3), ("b", 12, 1), ("c", 25, 2)];
+    let inputs = rows.map(|(_, at, n)| ids(&TOKENS[at..at + n]));
+    let items = [0, 1, 2].map(|i| BatchItem {
+        input: &inputs[i],
+        index_pos: rows[i].1,
+        request_id: rows[i].0,
+    });
+    let checked = model
+        .forward_batch_keeping(&items, &store, None, true)
+        .unwrap();
+    for ((request, at, n), (scores, _)) in rows.into_iter().zip(&checked) {
+        let scores = scores.to_device(&Device::Cpu).unwrap();
+        assert_eq!(scores.dims()[..2], [1, n]);
+        for row in 0..n {
+            let what = format!("{request}'s row {row} of a shared check");
+            assert_llama_cpp_scores(&what, at + row, &scores.i((0, row)).unwrap());
+        }
+    }
+    for step in 0..5 {
+        let next = [15, 13, 27].map(|at| (at + step, ids(&TOKENS[at + step..=at + step])));
         let items =
             [("a", &next[0]), ("b", &next[1]), ("c", &next[2])].map(|(request_id, (at, input))| {
                 BatchItem {
