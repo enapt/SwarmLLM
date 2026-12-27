@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.3.364-alpha] — 2026-12-27
+
+**Several chats at once are faster than one after another.** (#790)
+- The model that guesses ahead worked for one reply at a time: when a second chat began, both wrote without it. The chats now take turns with it whenever that is faster, measured as they run.
+- Qwen 3.5 4B on an 8 GB graphics card: two chats write 177 to 219 tokens a second between them, 97 to 106 before; three chats 154 to 217, 120 to 129 before (a token is a word or part of one). One chat alone is unchanged.
+- On a processor, two chats that ask again about something already written (the same question, the same document) write about 3 times as fast with Llama 3.2 3B, 104 tokens a second against 32; new questions as before.
+
+**Models packed as IQ4_NL and IQ4_XS run on the graphics card.**
+- These files ran on the processor only. Llama 3.2 3B as IQ4_XS on an 8 GB card: 116 to 183 tokens a second, 19 to 24 before; it starts answering a document of 1,100 to 1,700 tokens after a third of a second, 23 to 34 seconds before.
+
+**Models that come in several files can be used like any other.**
+- HuggingFace takes no file past 50 GB, so large models are uploaded as "00001-of-00003". They were marked "not supported yet". They now show up once, at their full size, and are fetched part by part. Nothing is joined on your disk.
+
+**An interrupted download goes on where it stopped.**
+- A part of a model is about 500 MB. When the connection dropped, it began from zero, again and again on an unsteady line, and stopping or updating the program threw it away. It now goes on from the exact byte, for up to a week. A file replaced on HuggingFace in the meantime begins again.
+- A very large part no longer cancels its own download while it is being checked.
+
+**A virtual machine offers the memory it really has.** (#793)
+- A host such as Proxmox takes back memory a virtual machine does not use, and gives it back when it is needed. SwarmLLM counted that memory as gone and refused models that fit. It now asks for it before it loads a model, and offers only what came back when it asked. Computers without such a host are unchanged.
+
+**"No room" now says which version of the model has room.** (#791)
+- A popular model often exists as several uploads, each held by other computers. When the one you picked has no room, the message names another upload of the same model that does.
+- The model list puts models that are too large at the moment last, and says why. It was meant to since 0.3.359, and never did.
+
 ## [0.3.363-alpha] — 2026-12-27
 
 **Llama 3.1 8B writes 1.3 to 3.4 times faster on an 8 GB graphics card.**

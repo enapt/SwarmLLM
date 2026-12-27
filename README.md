@@ -240,23 +240,23 @@ For the technically curious — the details are in the
 
 ## How fast is it?
 
-<!-- speeds:begin, reviewed for 0.3.363-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
+<!-- speeds:begin, reviewed for 0.3.364-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
 Speed is in **tokens a second**: a token is a word or part of one, and most
 people read about 5 a second. The figures are from the project's test laptop,
 with an 8 GB NVIDIA RTX 3070 graphics card and an 8-core AMD Ryzen 7 5800H
 processor, on its own or teamed up with volunteers' computers.
 
 <!-- release-check:begin -->
-<!-- from the v0.3.362 release check, timed on the downloaded release -->
+<!-- from the v0.3.363 release check, timed on the downloaded release -->
 **On one computer.** Each model reads a 1,800-token document and writes 128
 tokens about it.
 
 | Model | Runs on | Writing (tokens a second) | Reading (tokens a second) |
 |---|---|---|---|
-| Qwen2.5 Coder 7B | the graphics card | 91–95 | 2,160–2,240 |
-| Qwen2.5 14B | card and processor (too big for the card) | 14.6–15.2 | 690–790 |
-| Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 39–40 | 1,070 |
-| Llama 3.2 3B | the processor only | 19.9–20.7 | 150 |
+| Qwen2.5 Coder 7B | the graphics card | 92 | 2,000–2,120 |
+| Qwen2.5 14B | card and processor (too big for the card) | 14.2–14.9 | 720 |
+| Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 37–39 | 1,040–1,060 |
+| Llama 3.2 3B | the processor only | 19.1–19.7 | 140 |
 <!-- release-check:end -->
 
 **With a helper.** For many popular models SwarmLLM also fetches a small helper
@@ -271,6 +271,11 @@ reply to a short question:
 | Qwen3 4B, the graphics card | 189–209 | 98–116 | 132–155 | 86–95 |
 | Llama 3.1 8B, the processor only | 30.0 | 10.3 | 14.0 | 8.5 |
 <!-- measured on: main's CUDA builds of 12-27 (the code v0.3.363 ships), wholecpu.py under iso.sh (~/swarmllm-gate/n1227/end/whole8.sh), greedy, streamed, first to last token, two runs an arm in the order off/on/on/off, live node stopped, Q4_K_M, default context: Llama 3.1 8B on the card 12-26 21:41-21:43Z (batchlend.sh, DFlash 626 MB, lending its room), Qwen3 8B and 4B 12-26 22:22-22:28Z (batchq3b.sh, DFlash 2; Qwen3 thinks first, so these are mostly its thinking), Llama 3.1 8B on the processor 12-27 (one run an arm). -->
+
+**Several chats at once** take turns with the helper. Qwen3.5 4B on the same
+graphics card writes 161–167 for one chat, 177–219 for two between them and
+154–217 for three.
+<!-- measured on: Qwen3.5 4B: main's CUDA build of 12-27 (the code v0.3.364 ships), ~/swarmllm-gate/n1227/batch/par.sh, turns4h.out, greedy, streamed, 200 tokens a reply, the four new arms of eight, a question asked first. -->
 
 **Across computers.** The same laptop, in Thailand, asking a volunteer's
 computer in Australia with a 12 GB RTX 3060 card, 130 to 150 ms there and back.
@@ -562,7 +567,7 @@ SwarmLLM is built by a human developer working with Claude Code, an AI
 programming assistant: the human sets the direction, tests and reviews, and
 Claude writes the code. We say so openly so you can judge the project on its
 merits. Every change is checked by thousands of automated tests
-(5967 lib tests + 80 integration tests) before it ships, and regular
+(6032 lib tests + 80 integration tests) before it ships, and regular
 automated audits are logged in the repository. Scrutiny and contributions are
 welcome.
 
