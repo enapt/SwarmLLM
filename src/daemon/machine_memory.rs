@@ -64,7 +64,21 @@ impl MachineMemory {
 /// The memory this process may use right now, or `None` if the machine's
 /// figures could not be read. Cheap (a few small reads), never cached here: a
 /// caller on a hot path caches it itself.
+///
+/// What this node holds for the moment to have its host return memory
+/// (`balloon`) counts as free: it is let go of for whatever needs it.
 pub fn machine_memory() -> Option<MachineMemory> {
+    let mut memory = machine_memory_beside_an_ask()?;
+    memory.available_bytes = memory
+        .available_bytes
+        .saturating_add(super::balloon::taken_bytes())
+        .min(memory.total_bytes);
+    Some(memory)
+}
+
+/// [`machine_memory`] without what an ask of this node's host holds: what the
+/// ask itself goes by.
+pub(super) fn machine_memory_beside_an_ask() -> Option<MachineMemory> {
     let mut sys = sysinfo::System::new();
     sys.refresh_memory();
     let host = MachineMemory {

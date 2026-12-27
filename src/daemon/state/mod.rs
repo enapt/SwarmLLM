@@ -2174,8 +2174,9 @@ impl SharedState {
             state
                 .model_process_pool
                 .set_ram_budget_provider(Box::new(move || {
-                    weak.upgrade()
-                        .and_then(|s| crate::model::auto_manage::vram::ram_budget_now(&s))
+                    weak.upgrade().and_then(|s| {
+                        crate::model::auto_manage::vram::ram_budget_with_the_hosts(&s)
+                    })
                 }));
         }
         // A worker's saved prompts go with it, so this node no longer holds

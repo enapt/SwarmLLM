@@ -7561,7 +7561,9 @@ impl PipelineScheduler {
                 // Our own held ranges say what is resident here exactly;
                 // our own loads say how fast the rest would arrive.
                 let load = cold_load_ms_per_layer(
-                    self.shared_state.model_process_pool.load_ms_per_gib(),
+                    crate::daemon::balloon::with_the_wait(
+                        self.shared_state.model_process_pool.load_ms_per_gib(),
+                    ),
                     bytes_per_layer,
                 );
                 // What this node OFFERS, read by "room for about N of its L

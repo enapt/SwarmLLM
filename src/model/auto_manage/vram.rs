@@ -701,6 +701,10 @@ pub struct RamBudget {
     /// Whether `cap_mb` is the owner's — set by [`Self::judging`], for the
     /// refusal's note.
     pub judges_the_owner: bool,
+    /// Of `available_mb`, what the host of this virtual machine holds and has
+    /// to return first (`daemon::balloon`): 0 on every other machine. Offers
+    /// and plans count it; an admission that charges asks [`Self::standing`].
+    pub from_host_mb: u64,
 }
 
 /// How much a NEW model may take right now without pushing the machine into
@@ -765,6 +769,12 @@ pub fn live_headroom_mb(available_mb: u64, total_mb: u64, with_floor: bool) -> u
     live.min(available_mb.saturating_sub(worker_margin_mb(total_mb)))
 }
 
+/// The least that must be free for [`live_headroom_mb`] to give `needed_mb`.
+fn free_for_mb(needed_mb: u64, total_mb: u64) -> u64 {
+    let by_share = needed_mb.div_ceil(FREE_RAM_HEADROOM_PCT) * 100;
+    by_share.max(needed_mb.saturating_add(worker_margin_mb(total_mb)))
+}
+
 /// The memory a worker always leaves free on a machine of `total_mb`
 /// (`kv_budget::device_free_margin_bytes`: 5 % of it, at least 256 MB), in
 /// whole MB rounded UP — truncating it offered 1 MB more than the worker
@@ -809,7 +819,46 @@ impl RamBudget {
             live_headroom_mb,
             owners_cap_mb: cap_mb,
             judges_the_owner: false,
+            from_host_mb: 0,
         }
+    }
+
+    /// This budget counting `mb` that the machine's host holds and returns when
+    /// asked, as the memory of an idle model is counted
+    /// ([`Self::after_unloading`]).
+    pub fn with_the_hosts(self, mb: u64) -> Self {
+        let with = self.after_unloading(mb);
+        Self {
+            from_host_mb: with.available_mb - self.available_mb,
+            ..with
+        }
+    }
+
+    /// This budget as the machine stands: without what its host would have to
+    /// return first. What an admission that charges memory judges by — a caller
+    /// that did not fetch it is refused, never let past what is free.
+    pub fn standing(&self) -> Self {
+        Self {
+            from_host_mb: 0,
+            ..self.after_loading(self.from_host_mb)
+        }
+    }
+
+    /// How much the host must return before `needed_mb` may be loaded: 0 where
+    /// it fits as the machine stands, and where all of it would not be enough.
+    pub fn host_must_return_mb(&self, committed_mb: u64, needed_mb: u64) -> u64 {
+        let standing = self.standing();
+        if self.from_host_mb == 0
+            || standing.allows(committed_mb, needed_mb)
+            || !self.allows(committed_mb, needed_mb)
+        {
+            return 0;
+        }
+        // A little more: what is free moves while the host gives.
+        const TO_SPARE_MB: u64 = 128;
+        (free_for_mb(needed_mb, self.total_mb) + TO_SPARE_MB)
+            .saturating_sub(standing.available_mb)
+            .min(self.from_host_mb)
     }
 
     /// A cap with no knowledge of the machine (tests, and the fallback when no
@@ -823,6 +872,7 @@ impl RamBudget {
             live_headroom_mb: u64::MAX,
             owners_cap_mb: cap_mb,
             judges_the_owner: false,
+            from_host_mb: 0,
         }
     }
 
@@ -868,7 +918,9 @@ impl RamBudget {
         if loading_mb == 0 || self.available_mb == 0 {
             return *self;
         }
-        let available_mb = self.available_mb.saturating_sub(loading_mb);
+        // Never 0, which reads as a machine whose memory cannot be read: a
+        // load that takes all there is would leave "no limit" behind it.
+        let available_mb = self.available_mb.saturating_sub(loading_mb).max(1);
         Self {
             available_mb,
             live_headroom_mb: live_headroom_mb(
@@ -2015,7 +2067,38 @@ pub fn system_memory_mb() -> (u64, u64) {
 /// `None` means "do not judge": no cap could be derived (unreadable total with
 /// no configured value).
 pub fn ram_budget_now(shared: &crate::daemon::SharedState) -> Option<RamBudget> {
-    let (total_mb, available_mb) = system_memory_mb();
+    let budget = ram_budget_with_the_hosts(shared)?;
+    Some(
+        shared
+            .model_process_pool
+            .counting_what_may_be_asked_for(budget),
+    )
+}
+
+/// [`ram_budget_now`] with what this virtual machine's host would return,
+/// whether or not it may be asked for it now.
+pub(crate) fn ram_budget_with_the_hosts(shared: &crate::daemon::SharedState) -> Option<RamBudget> {
+    let hosts = crate::daemon::balloon::hosts_memory();
+    ram_budget_on(shared, system_memory_mb(), hosts)
+}
+
+/// [`ram_budget_with_the_hosts`] for a machine with `(total, available)` MB.
+/// What the host holds is part of the machine, whether its total says so or not.
+fn ram_budget_on(
+    shared: &crate::daemon::SharedState,
+    (total_mb, available_mb): (u64, u64),
+    hosts: crate::daemon::balloon::HostsMemory,
+) -> Option<RamBudget> {
+    let budget = ram_budget_of(shared, total_mb + hosts.outside_total_mb, available_mb)?;
+    Some(budget.with_the_hosts(hosts.returnable_mb))
+}
+
+/// The budget of a machine of `total_mb` with `available_mb` free.
+fn ram_budget_of(
+    shared: &crate::daemon::SharedState,
+    total_mb: u64,
+    available_mb: u64,
+) -> Option<RamBudget> {
     // "Has a GPU" here must mean "the GPU will actually run the models", not
     // merely that one is installed. A node with `inference.gpu_layers = 0` runs
     // everything on the CPU regardless of its hardware, so it is in exactly the
@@ -2043,9 +2126,154 @@ pub fn ram_budget_now(shared: &crate::daemon::SharedState) -> Option<RamBudget> 
     )
 }
 
+/// How much this machine's host would have to return for the largest model this
+/// node holds parts of, as far as the contribution level lets one grow: what
+/// the node asks for to learn what comes back (`daemon::balloon::learn`). 0 on
+/// a node whose models go to a card, and where the memory suffices as it is.
+pub(crate) fn host_should_return_mb(shared: &crate::daemon::SharedState) -> u64 {
+    if models_go_to_the_card(shared) {
+        return 0;
+    }
+    // The cap as if all the host holds were in the machine's total: whether it
+    // is shows only once some of it comes back.
+    let (total_mb, available_mb) = system_memory_mb();
+    let whole_mb = total_mb + crate::daemon::balloon::held_mb();
+    let Some(budget) = ram_budget_of(shared, whole_mb, available_mb) else {
+        return 0;
+    };
+    let returnable_mb = crate::daemon::balloon::hosts_memory().returnable_mb;
+    let registry = &shared.model_registry;
+    let mut held: std::collections::HashMap<crate::types::ModelId, u64> = Default::default();
+    for part in registry.shards_for_node(shared.identity.node_id()) {
+        let bytes = registry
+            .get_manifest(&part.model_id)
+            .and_then(|m| {
+                m.shards
+                    .iter()
+                    .find(|s| s.index == part.index)
+                    .map(|s| s.size_bytes)
+            })
+            .unwrap_or(0);
+        *held.entry(part.model_id).or_default() += bytes;
+    }
+    // A quarter more than its parts: the conversation and the worker beside them.
+    let largest_mb = held.values().max().map_or(0, |bytes| (bytes / 4 * 5) >> 20);
+    let may_take = budget
+        .cap_mb
+        .saturating_sub(shared.model_process_pool.ram_committed_mb());
+    host_short_by_mb(&budget, returnable_mb, largest_mb.min(may_take))
+}
+
+/// What the host must return in all for `needed_mb` to fit: 0 where it does
+/// with what is free and the `returnable_mb` counted on already.
+fn host_short_by_mb(budget: &RamBudget, returnable_mb: u64, needed_mb: u64) -> u64 {
+    if needed_mb == 0 || budget.available_mb == 0 {
+        return 0;
+    }
+    let missing = free_for_mb(needed_mb, budget.total_mb).saturating_sub(budget.available_mb);
+    if missing <= returnable_mb {
+        0
+    } else {
+        missing
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The report's machine (2026-12-27): 8 GB, 396 MB free, its host holding
+    /// 5.5 GB of which it returned 5 when asked. The offer counts that; the
+    /// admission does not until it came back; and what must come is what makes
+    /// the load fit, no more.
+    #[test]
+    fn a_host_that_returns_memory_is_offered_and_not_loaded_into() {
+        let machine = RamBudget::from_machine(6_400, 0, 7_997, 396);
+        assert_eq!(machine.live_headroom_mb, 0, "as it was refused");
+        assert_eq!(machine.with_the_hosts(0), machine);
+
+        let offer = machine.with_the_hosts(5_000);
+        assert_eq!(offer.live_headroom_mb, 5_396 / 100 * 70);
+        assert_eq!(offer.standing().live_headroom_mb, 0);
+        assert_eq!(offer.standing().available_mb, 396);
+        assert!(offer.allows(0, 3_000) && !offer.standing().allows(0, 3_000));
+
+        let must = offer.host_must_return_mb(0, 3_000);
+        let after = RamBudget::from_machine(6_400, 0, 7_997, 396 + must);
+        assert!(after.allows(0, 3_000), "{must} MB make it fit");
+        // 4,300 MB free give 3,000 at 70%, 396 are, and 128 to spare.
+        assert_eq!(must, 4_300 - 396 + 128);
+        let less = RamBudget::from_machine(6_400, 0, 7_997, 396 + must - 128 - 100);
+        assert!(!less.allows(0, 3_000));
+        // Nothing is asked for where it fits already, nor where it never would:
+        // the model's 5 GB against 70% of 5.4, or a cap that says no.
+        assert_eq!(offer.host_must_return_mb(0, 5_027), 0);
+        assert_eq!(offer.host_must_return_mb(6_000, 3_000), 0);
+        let free = RamBudget::from_machine(6_400, 0, 7_997, 6_000).with_the_hosts(1_000);
+        assert_eq!(free.host_must_return_mb(0, 3_000), 0);
+
+        // To learn, it is asked for all that is missing, and for nothing where
+        // what it returned before would do.
+        assert_eq!(host_short_by_mb(&machine, 0, 3_000), 3_904);
+        assert_eq!(host_short_by_mb(&machine, 3_903, 3_000), 3_904);
+        assert_eq!(host_short_by_mb(&machine, 3_904, 3_000), 0);
+    }
+
+    /// What this node offers counts what its host would return, on a machine
+    /// whose total leaves that out as on one whose total holds it.
+    #[test]
+    fn the_offer_counts_what_the_host_returned() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.resources.max_ram_mb = 6_400;
+        let (state, _, _) = crate::daemon::SharedState::new(
+            config,
+            crate::identity::Identity::generate(),
+            crate::storage::db::Database::open(temp.path()).unwrap(),
+            std::sync::Arc::new(tokio::sync::Mutex::new(
+                crate::inference::executor::ModelExecutor::new(),
+            )),
+            None,
+        );
+        let offer = |machine, returnable_mb, outside_total_mb| {
+            let hosts = crate::daemon::balloon::HostsMemory {
+                returnable_mb,
+                outside_total_mb,
+                ms_per_gib: 0,
+            };
+            ram_budget_on(&state, machine, hosts).unwrap()
+        };
+        let none = offer((7_997, 396), 0, 0);
+        assert_eq!((none.live_headroom_mb, none.from_host_mb), (0, 0));
+        let with = offer((7_997, 396), 5_000, 0);
+        assert_eq!((with.available_mb, with.from_host_mb), (5_396, 5_000));
+        assert!(with.allows(0, 3_000));
+        let outside = offer((2_997, 396), 5_000, 5_000);
+        assert_eq!(outside, with);
+    }
+
+    /// The free memory a load wants is the inverse of the headroom.
+    #[test]
+    fn the_free_memory_a_load_wants_is_just_enough() {
+        for total in [4_096, 8_000, 32_000] {
+            for needed in [1, 69, 70, 71, 400, 3_000, 9_999] {
+                let free = free_for_mb(needed, total);
+                assert!(live_headroom_mb(free, total, false) >= needed);
+                assert!(live_headroom_mb(free - 100, total, false) < needed);
+            }
+        }
+    }
+
+    /// A load that takes all the free memory leaves none, not "unreadable,
+    /// so no limit": a drafter was let past an exhausted machine that way.
+    #[test]
+    fn a_load_that_takes_everything_leaves_nothing() {
+        let b = RamBudget::from_machine(20_000, 0, 16_000, 5_000);
+        for loading in [5_000, 6_000] {
+            assert_eq!(b.after_loading(loading).live_headroom_mb, 0);
+            assert!(!b.after_loading(loading).allows(loading, 500));
+        }
+    }
 
     /// The card budget a run is sized by reads the LEAST other programs held
     /// lately: a higher reading inside the window keeps the low, a lower one

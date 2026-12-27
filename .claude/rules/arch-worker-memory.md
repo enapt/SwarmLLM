@@ -11,11 +11,12 @@ paths:
   - "src/daemon/shard_loader.rs"
   - "src/daemon/gpu_support.rs"
   - "src/daemon/machine_memory.rs"
+  - "src/daemon/balloon.rs"
 ---
 
 # Worker memory: graphics, RAM and the KV cache
 
-Heading = rule; read its linked section first.
+Heading = rule; read its section first.
 
 ## What a task took, a task gives back by being dropped — an abort is not a return
 
@@ -181,13 +182,13 @@ The loader records the card's KV budget whatever `inference.max_seq_len_override
 
 ## A card full of our own model is not pressure (#035)
 
-Prune's soft-unload narrows only the largest idle model, by its own charge, only when our CHARGED memory exceeds `compute_vram_budget` — never a share of the card.
+Prune's soft-unload narrows only the largest idle model, only when our CHARGED memory exceeds `compute_vram_budget` — never a share of the card.
 
 → `docs/invariants/memory.md` § "A card full of our own model is not pressure"
 
 ## A memory pin ends, and it ends in `cpu_reason`
 
-**`process_pool::CpuPins`**: a card that FAILED a model holds it on the processor for a doubling hold (`PIN_HOLD_FIRST`), then `cpu_reason` stops reporting it. `ArchitectureTooOld` never ends.
+**`process_pool::CpuPins`**: a model whose card FAILED stays on the processor for a doubling hold (`PIN_HOLD_FIRST`). `ArchitectureTooOld` never ends.
 
 → `docs/invariants/memory.md` § "Graphics memory has ONE owner" (**A memory pin ENDS**)
 
@@ -199,15 +200,15 @@ Prune's soft-unload narrows only the largest idle model, by its own charge, only
 
 ## A hot computer's own work is slowed, never refused (#440 step 4)
 
-**`inference::pace::Step`** is the one place a worker's work is paced, opened at the top of each forward entry point; only the OUTERMOST on a thread pauses; a timer judging a step reads `pace::Stopwatch::worked()`. Never fewer threads.
+**`inference::pace::Step`** alone paces a worker, opened at the top of each forward entry point; only the OUTERMOST on a thread pauses; a step's timer reads `pace::Stopwatch::worked()`. Never fewer threads.
 
 → `docs/invariants/memory.md` § "A hot computer's own work is slowed, never refused"
 
 ## Machine memory is read in one place, under the cgroup's limit
 
-**`daemon::machine_memory::machine_memory()`** alone reads the memory this process may use. Guard: `machine_memory_is_read_in_one_place`.
+**`daemon::machine_memory::machine_memory()`** alone reads the memory this process may use. Guard: `machine_memory_is_read_in_one_place`. What a VM's host holds (`daemon::balloon`, #793) is offered as far as it came back; a charge judges `RamBudget::standing()`, after `fetch_from_the_host`.
 
-→ `docs/invariants/memory.md` § "Machine memory is read in one place, and a container's limit counts"
+→ `docs/invariants/memory.md` § "Machine memory is read in one place…", § "Memory a virtual machine's host holds"
 
 ## A card's pool keeps what the worker frees until it is idle
 
@@ -243,9 +244,9 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 
 ## A lone decode stream is never held for a batch
 
-**`process_pool::collection_target`** waits for a batch only when ANOTHER request is decoding on the same model (`ActiveStreams`). A failed or cancelled shared step ends only its own request: `model_worker::step_each` (#722).
+**`process_pool::collection_target`** waits only when ANOTHER request decodes the same model (`ActiveStreams`). A failed shared step ends only its own request: `model_worker::step_each` (#722).
 
-→ `docs/invariants/memory.md` § "A lone decode stream is never held for a batch", § "A shared step that fails…"
+→ `docs/invariants/memory.md` § "A lone decode stream…", § "A shared step that fails…"
 
 ## The download pass fetches only what prune would keep
 
@@ -284,4 +285,4 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 - An admitted prompt is RECORDED (`forget_request_bookkeeping`); `kv_budget::admit_prompt` + `PrefixCache::release` make ONE decision per prompt (`SWARMLLM_KV_RESERVE=0`).
 - `process_pool::worker_socket_path` (the IPC socket); a new spawn path calls `process_pool::end_with_this_daemon` (#153) and pipes through `logging::forward_worker_output`.
 
-→ `docs/invariants/memory.md` § "Single-source-of-truth helpers — Worker memory: graphics, RAM and the KV cache"
+→ `docs/invariants/memory.md` § "Single-source-of-truth helpers — Worker memory…"

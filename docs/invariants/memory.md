@@ -8896,6 +8896,70 @@ From the rules file (moved 2026-11-29):
 Where the far end of a flowing tree skips dead rows (`draft_tree::LiveRows`, kept on `KvCacheEntry::live_rows`), its cache holds only the rows it ran: **`KvCacheStore::local_position`** is the ONE translation of a requester's position into it — the continuity check and `truncate_request_to` read it, and so does any new check of a forward's position against the cache. **A draw goes back only for a row live AND sound** (computed after its whole path); `NOT_DRAWN` is never a word at the requester. **The first draw sent for a row stands at BOTH ends** (`draft_tree::SentBefore`, kept across a rebase's cut): a rebase's forward reads rows again in another row count and a card's near-tie can flip, so a far walking by the second draw parts from the requester (2 replies of 5, 2026-11-28). A walk standing on `NOT_DRAWN` rebases there (`FlowRun::rebase_where_the_walks_parted`), never hands the reply to the rounds. A tree's first forward (a rebase's too) runs whole. A/B `SWARMLLM_FLOW_LIVE_ROWS=0`.
 
 
+## Memory a virtual machine's host holds is offered as far as it came back, and fetched before a load (2026-12-27, FUTURE_WORK #793)
+
+**Rule.** `daemon::balloon` alone knows what the host of this virtual machine holds of its memory. Offers and plans
+count what the host RETURNED when last asked and has taken again since (`RamBudget::with_the_hosts`, in
+`vram::ram_budget_now`); an admission that charges a load judges the machine as it stands (`RamBudget::standing`), after
+`ModelProcessPool::fetch_from_the_host` had the memory back for real. A path that does not fetch is refused, as before;
+none is let past what is free.
+
+**What it replaces.** A host takes an idle guest's memory through a balloon, and `MemAvailable` then reads a few hundred
+MB. A field report's 8 GB machine (kernel 7.0, 5.5 GB in the balloon, 396 MB available) held an 8B whole, was its only
+visible holder, and offered room for 0 of 36 layers: the live headroom is `min(70 %, available − margin)`, 0 there. The
+memory comes back as soon as something uses it (384 MB within 4 s of 512 MB touched), but the request was refused before
+anything could. Its contribution was at Maximum already, and our refusal advised raising it: the hint now names other
+programs first, and the level only "if it isn't at Maximum yet", in 21 languages.
+
+**What a change must keep:**
+- *Never the balloon's size.* Nothing in the guest says what comes back: the host decides, and a full host gives nothing.
+  The node asks (`learn`, from the health tick, for what the largest model it holds is short of) and remembers how far DOWN
+  the balloon went. What came is free memory from then on; only what the host holds beyond that level is still to come.
+  Counted as "what came, at most what it holds now", 3,000 MB returned of 5,538 were offered twice.
+- *No more than comes in the minute a load waits*, at the pace measured: a host that moves 100 MB in ten seconds gives a
+  load 600, however much three minutes of learning brought.
+- *Only where no model runs or loads* (`host_may_be_asked`), and offered only then: asking takes the free memory a
+  running reply grows into, and an offer nobody may fetch is refused at every request. A request for a model that IS
+  loaded ends a fetch for another (`asks_give_way`, where a worker is handed out and in `send_admission`).
+- *An ask that came short is the new figure*, so a host that stops giving ends the offer after one refused load; the
+  requester then goes to another holder (`LocalMemoryUnavailable`). One cut short by this machine's own doings (it swapped,
+  something needed its last memory, work came) says nothing against the host: the figure stands, asked again in ten minutes.
+- *Asking is taking, in small steps*: 64 MB at a time, never below 192 MB free, waiting while the balloon shrinks; over
+  after 12 s without movement, at 64 MB swapped out, below 96 MB free, or after 60 s (180 s when only learning).
+- *An ask that learns is invisible.* What it took counts as free (`machine_memory` adds `balloon::taken_bytes`), and every
+  request and load ends it before it gets its worker (`learning_gives_way` in `get_or_spawn`), because the worker reads
+  the machine's memory itself. Without that a machine that served a small model before refused its requests for three
+  minutes every six hours.
+- *It runs on a thread of its own*: the runtime waits for `spawn_blocking` work when the node stops.
+- *A guest model fetches nothing* (`Tenancy::Guest`: a drafter takes only what is free), so it is CHOSEN by what is free too
+  (`ram_verdict_of_a_guest`), or it is chosen and refused at every request (#275).
+- *The wait is said*: `model_load_ms_per_gib` counts what a GiB took to come back, so a requester prices it.
+- *0 available means unreadable, not empty.* `RamBudget::after_loading` could reach 0 by subtraction, which every reader
+  takes as "no limit": a drafter beside a load that took all the free memory was let through. Never below 1 now.
+
+Measured in a real guest (QEMU's virtio balloon, 3 GB, Linux 7.3, ~490 MB available, ~2,100 held; 1,200 MB asked for,
+2026-12-27, `this_machines_host_is_asked`). A learning ask of 256 MB was let go 20-27 ms after work came (200 with three such
+machines on one processor), a load's 128 MB in ~30, the memory read as free throughout. What was learned, then the host took it
+again, then a fetch of half of what was counted on:
+
+| Host | Came back | Free after it | Counted on then | Once taken again | Fetched |
+|---|---|---|---|---|---|
+| gives 150 MB a second | 1,350 MB | 1,782 | 0 | 1,173 | 613 |
+| keeps it | 0 (12 s) | 482 | 0 | 0 | 0 |
+| gives 500 MB in all | 500 | 970 | 0 | 300 | 238 |
+| the first, `deflate-on-oom=off` (its total read 812 of 3,072 MB) | 1,351 | 1,819 | 0 | 1,182, outside the total | 733 |
+
+No page was swapped out in any of them. Null controls: each of six rules removed fails its test alone.
+
+Where the balloon is read: `Balloon:` in `/proc/meminfo` (Linux 6.15 and later, every driver), before it
+`balloon_inflate − balloon_deflate` in `/proc/vmstat` (virtio and VMware). Prior art: none asks before a load. Ollama trusts
+`MemAvailable`, llama.cpp reports a processor's whole memory as free, the kubelet reads its working set. virtio's own
+`DEFLATE_ON_OOM` returns memory only when the guest is out of it; Proxmox moves a balloon every 10 s by at most 100 MB.
+Tests: `daemon::balloon::tests`, `a_load_fetches_what_the_host_holds_before_it_is_charged`,
+`the_hosts_memory_is_not_offered_beside_a_running_reply`, `the_offer_counts_what_the_host_returned`,
+`a_host_that_returns_memory_is_offered_and_not_loaded_into`, `a_load_that_takes_everything_leaves_nothing`; inside a real
+guest `this_machines_host_is_asked` (`~/swarmllm-gate-common/balloon_vm/vm.sh`).
+
 ## Machine memory is read in one place, and a container's limit counts (2026-10-09)
 
 `daemon::machine_memory::machine_memory()` is the one reading of how much memory this process

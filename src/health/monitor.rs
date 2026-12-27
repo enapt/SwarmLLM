@@ -883,6 +883,24 @@ impl HealthMonitor {
         }
     }
 
+    /// On a virtual machine whose host holds much of its memory: ask for what
+    /// the largest model held here is short of, to learn what comes back
+    /// (`daemon::balloon`). What came is offered from then on. Runs beside the
+    /// tick, while no model runs or loads here, and gives way to one that does.
+    fn maybe_ask_the_host_for_memory(&self) {
+        let idle = |s: &SharedState| s.model_process_pool.host_may_be_asked();
+        if !crate::daemon::balloon::time_to_learn() || !idle(&self.shared_state) {
+            return;
+        }
+        let want_mb = crate::model::auto_manage::vram::host_should_return_mb(&self.shared_state);
+        if want_mb > 0 {
+            let state = Arc::downgrade(&self.shared_state);
+            crate::daemon::balloon::learn(want_mb, move || {
+                state.upgrade().is_none_or(|s| !idle(&s))
+            });
+        }
+    }
+
     /// Compute how many base ticks (30s each) between heavy gossip broadcasts.
     /// Re-measure this machine's memory bandwidth while it is idle, keeping the
     /// higher figure.
@@ -1055,6 +1073,7 @@ impl HealthMonitor {
                     self.maybe_warn_slow_card();
 
                     self.maybe_remeasure_memory_bandwidth(nonce).await;
+                    self.maybe_ask_the_host_for_memory();
 
                     // What this computer may give a model, read here — off the
                     // network loop — for the capacity snapshot's "Runs locally"
@@ -1775,7 +1794,11 @@ impl HealthMonitor {
             ),
             // How fast this node's own loads have been (#129), so a
             // coordinator can price waiting for it to load a model.
-            model_load_ms_per_gib: self.shared_state.model_process_pool.load_ms_per_gib(),
+            // On a virtual machine whose host holds memory, what fetching it
+            // first takes counts too (`daemon::balloon`).
+            model_load_ms_per_gib: crate::daemon::balloon::with_the_wait(
+                self.shared_state.model_process_pool.load_ms_per_gib(),
+            ),
             // The most a model could ever be given here, which a coordinator
             // never plans past (a tester's report, 2026-10-07).
             model_memory_ceiling_mb: crate::model::auto_manage::vram::node_model_memory_ceiling_mb(

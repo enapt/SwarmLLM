@@ -1701,6 +1701,9 @@ struct WorkerHandle {
     /// by the reader)? Until then the request it was spawned for is loading,
     /// not reading ([`ModelProcessPool::live_worker_has_loaded`]).
     has_loaded: Arc<AtomicBool>,
+    /// When it was last told to read a further range ahead of its first use,
+    /// milliseconds since the spawn; 0 = never ([`Self::reads_a_model`]).
+    told_to_read_more_ms: AtomicU64,
     /// Requests whose conversation cache this worker holds BETWEEN forwards,
     /// and when each last sent one.
     ///
@@ -3689,6 +3692,32 @@ impl WorkerHandle {
 
     fn millis_since_spawn(&self) -> u64 {
         u64::try_from(self.spawned_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Is it reading a model's weights: asked to, and not done yet? One that
+    /// was not handed out for five minutes failed at it. A further range told
+    /// to a worker that had loaded before ([`Self::note_told_to_read_more`]) is
+    /// taken to be read for two minutes: its end is not told apart.
+    fn reads_a_model(&self) -> bool {
+        const FIRST: std::time::Duration = std::time::Duration::from_secs(300);
+        const MORE_MS: u64 = 120_000;
+        if self.dead.load(Ordering::Acquire) {
+            return false;
+        }
+        let told = self.told_to_read_more_ms.load(Ordering::Acquire);
+        let reads_more = told > 0 && self.millis_since_spawn().saturating_sub(told) < MORE_MS;
+        reads_more
+            || (self.asked_to_load.load(Ordering::Acquire)
+                && !self.has_loaded.load(Ordering::Acquire)
+                && self.since_handed_out() < FIRST)
+    }
+
+    /// It is about to be told to read a range ahead of any request for it.
+    fn note_told_to_read_more(&self) {
+        if self.has_loaded.load(Ordering::Acquire) {
+            self.told_to_read_more_ms
+                .store(self.millis_since_spawn().max(1), Ordering::Release);
+        }
     }
 
     /// The pool handed this worker to a caller just now. Called ONLY under the
@@ -6479,6 +6508,9 @@ pub struct ModelProcessPool {
     ram_budget_provider: std::sync::OnceLock<
         Box<dyn Fn() -> Option<crate::model::auto_manage::vram::RamBudget> + Send + Sync>,
     >,
+    /// What asks this machine's host for memory: `daemon::balloon::fetch`
+    /// unless a test put its own here.
+    fetch_from_host: std::sync::OnceLock<fn(u64) -> u64>,
     /// Told the model of every worker whose process is gone, whichever way it
     /// went ([`Self::after_worker_gone_charge`]): what this node believed of
     /// that worker's memory is no longer so. Installed once, by
@@ -6820,6 +6852,7 @@ impl ModelProcessPool {
             vram_reserved_mb: dashmap::DashMap::new(),
             ram_budget_mb: std::sync::atomic::AtomicU64::new(0),
             ram_budget_provider: std::sync::OnceLock::new(),
+            fetch_from_host: std::sync::OnceLock::new(),
             worker_gone_hook: std::sync::OnceLock::new(),
             gpu_detected: std::sync::atomic::AtomicBool::new(!cfg!(test)),
             cpu_kv_budget_bytes: dashmap::DashMap::new(),
@@ -8005,7 +8038,10 @@ impl ModelProcessPool {
                 .and_then(|v| v.to_u32().ok())
                 .map(u64::from)
         };
-        let declared_ctx = md_u32("context_length").unwrap_or(4096);
+        let declared_ctx = crate::inference::split::attends_everything_up_to(
+            ct,
+            md_u32("context_length").unwrap_or(4096) as usize,
+        ) as u64;
         // The KV cache is sized to the EFFECTIVE context, which is the override
         // when set and otherwise the shipped default cap — not the GGUF value.
         // The daemon holds the override in its own atomic (the worker's global
@@ -9900,6 +9936,12 @@ impl ModelProcessPool {
             .store(budget_mb, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Fetch through `fetch` instead of from this machine's host.
+    #[cfg(test)]
+    fn set_fetch_from_host(&self, fetch: fn(u64) -> u64) {
+        let _ = self.fetch_from_host.set(fetch);
+    }
+
     /// Install what is told of each worker gone ([`Self::worker_gone_hook`]).
     /// Installed once; later calls are ignored.
     pub fn set_worker_gone_hook(&self, hook: Box<dyn Fn(&ModelId) + Send + Sync>) {
@@ -9925,7 +9967,45 @@ impl ModelProcessPool {
     /// spawn's admission, its reclaim, the processor-side cache grant and the
     /// planner's bound on this node — names whose request it weighs, through
     /// [`crate::model::auto_manage::vram::RamBudget::judging`].
+    ///
+    /// It counts what the host of a virtual machine holds and would return
+    /// (`RamBudget::from_host_mb`) while it may be asked for
+    /// ([`Self::host_may_be_asked`]); offered beside a running reply, it would
+    /// be refused as soon as somebody came for it.
     fn ram_budget_now(
+        &self,
+        requester: Requester,
+    ) -> Option<crate::model::auto_manage::vram::RamBudget> {
+        let budget = self.ram_budget_with_the_hosts(requester)?;
+        Some(self.counting_what_may_be_asked_for(budget))
+    }
+
+    /// `budget` without what the host would have to return, where it may not be
+    /// asked now.
+    pub(crate) fn counting_what_may_be_asked_for(
+        &self,
+        budget: crate::model::auto_manage::vram::RamBudget,
+    ) -> crate::model::auto_manage::vram::RamBudget {
+        if budget.from_host_mb > 0 && !self.host_may_be_asked() {
+            return budget.standing();
+        }
+        budget
+    }
+
+    /// May this virtual machine's host be asked for memory now? Asking takes the
+    /// free memory a running reply grows into, and a model being read was
+    /// promised: so not beside either, whichever model it is.
+    pub(crate) fn host_may_be_asked(&self) -> bool {
+        let window = self.conversation_window();
+        !self
+            .workers
+            .iter()
+            .any(|e| e.value().reads_a_model() || e.value().in_use(window))
+    }
+
+    /// [`Self::ram_budget_now`] with the host's memory whether or not it may be
+    /// asked for now.
+    fn ram_budget_with_the_hosts(
         &self,
         requester: Requester,
     ) -> Option<crate::model::auto_manage::vram::RamBudget> {
@@ -9988,7 +10068,7 @@ impl ModelProcessPool {
         requester: Requester,
         kv: KvCharge,
     ) {
-        let Some(budget) = self.ram_budget_now(requester) else {
+        let Some(budget) = self.ram_budget_standing(requester) else {
             self.cpu_kv_budget_bytes.remove(model_id);
             return;
         };
@@ -10021,7 +10101,11 @@ impl ModelProcessPool {
     /// but degrades every other request on the machine, and does so without
     /// anything in the API response explaining why.
     fn admit_to_cpu(&self, model_id: &ModelId, estimated_mb: u64, requester: Requester) -> bool {
-        let (budget, committed, admitted) = match self.ram_verdict(estimated_mb, requester) {
+        // As the machine stands: what a virtual machine's host holds is no
+        // memory to load into until it came back (`fetch_from_the_host`).
+        let verdict =
+            self.ram_verdict_against(self.ram_budget_standing(requester), estimated_mb, 0);
+        let (budget, committed, admitted) = match verdict {
             Verdict::Unjudged => {
                 add_reserved(&self.ram_reserved_mb, model_id, estimated_mb);
                 return true;
@@ -10079,20 +10163,47 @@ impl ModelProcessPool {
         estimated_mb: u64,
         requester: Requester,
     ) -> Verdict<crate::model::auto_manage::vram::RamBudget> {
-        self.ram_verdict_after_loading(estimated_mb, requester, 0)
+        self.ram_verdict_against(self.ram_budget_now(requester), estimated_mb, 0)
     }
 
-    /// [`Self::ram_verdict`] once `loading_first_mb` more is loaded first — a
-    /// plan's layers before the drafter that guesses for them: charged
-    /// (`committed`) and taken from what is available
+    /// [`Self::ram_verdict`] for a guest (a drafter), once `loading_first_mb`
+    /// more is loaded first — a plan's layers before the drafter that guesses
+    /// for them: charged (`committed`) and taken from what is available
     /// ([`RamBudget::after_loading`](crate::model::auto_manage::vram::RamBudget::after_loading)).
-    fn ram_verdict_after_loading(
+    /// Against the machine as it stands: a guest's spawn asks no host for
+    /// memory ([`Self::fetch_from_the_host`]), so one chosen by what the host
+    /// would return would be refused at every request (#275).
+    fn ram_verdict_of_a_guest(
         &self,
         estimated_mb: u64,
         requester: Requester,
         loading_first_mb: u64,
     ) -> Verdict<crate::model::auto_manage::vram::RamBudget> {
-        let Some(budget) = self.ram_budget_now(requester) else {
+        self.ram_verdict_against(
+            self.ram_budget_standing(requester),
+            estimated_mb,
+            loading_first_mb,
+        )
+    }
+
+    /// The budget an admission that charges memory judges by: the machine as it
+    /// stands, whatever its host would return when asked.
+    fn ram_budget_standing(
+        &self,
+        requester: Requester,
+    ) -> Option<crate::model::auto_manage::vram::RamBudget> {
+        Some(self.ram_budget_with_the_hosts(requester)?.standing())
+    }
+
+    /// The one arithmetic behind the verdicts on system memory: `estimated_mb`
+    /// against `budget`, `loading_first_mb` loaded before it.
+    fn ram_verdict_against(
+        &self,
+        budget: Option<crate::model::auto_manage::vram::RamBudget>,
+        estimated_mb: u64,
+        loading_first_mb: u64,
+    ) -> Verdict<crate::model::auto_manage::vram::RamBudget> {
+        let Some(budget) = budget else {
             return Verdict::Unjudged;
         };
         if estimated_mb == 0 {
@@ -10169,9 +10280,10 @@ impl ModelProcessPool {
         if !self.guest_charges_ram(model_id, segment, kv, self.room_a_guest_leaves_mb(beside)) {
             return GuestFit::OnCard;
         }
-        match self.ram_verdict(
+        match self.ram_verdict_of_a_guest(
             self.estimate_cpu_footprint_mb(model_id, Some(segment), kv),
             drafter_requester(requester),
+            0,
         ) {
             Verdict::Refused { .. } => GuestFit::Refused,
             _ => GuestFit::InSystemMemory,
@@ -10425,7 +10537,7 @@ impl ModelProcessPool {
         if in_ram_beside_a_card_plan {
             let plan_mb = self.machine_mb_a_plan_adds(target, ranges, &held, requester);
             let in_ram = !matches!(
-                self.ram_verdict_after_loading(
+                self.ram_verdict_of_a_guest(
                     self.estimate_cpu_footprint_mb(guest, Some(guest_range), kv),
                     drafter_requester(requester),
                     plan_mb,
@@ -10462,6 +10574,36 @@ impl ModelProcessPool {
         }
     }
 
+    /// Ask the host of this virtual machine for the memory `needed_mb` wants
+    /// beyond what is free now (`daemon::balloon`), just before the load is
+    /// charged. Nothing to do on any other machine, where it fits as it is, and
+    /// where all the host returned before would not be enough. Not while a
+    /// model runs or loads here ([`Self::host_may_be_asked`]), and over as soon
+    /// as a request comes for one that is loaded (`balloon::asks_give_way`).
+    async fn fetch_from_the_host(&self, model_id: &ModelId, needed_mb: u64, requester: Requester) {
+        let want_mb = self
+            .ram_budget_with_the_hosts(requester)
+            .map_or(0, |budget| {
+                budget.host_must_return_mb(self.ram_committed_mb(), needed_mb)
+            });
+        if want_mb == 0 {
+            return;
+        }
+        if !self.host_may_be_asked() {
+            tracing::info!(
+                model = %model_id,
+                want_mb,
+                "The host of this virtual machine holds memory this model needs, but a model \
+                 runs or loads here — not asking for it now"
+            );
+            return;
+        }
+        match self.fetch_from_host.get() {
+            Some(fetch) => fetch(want_mb),
+            None => crate::daemon::balloon::fetch(want_mb).await,
+        };
+    }
+
     /// Make room in the RAM budget by unloading models nothing is using.
     ///
     /// Called when [`Self::admit_to_cpu`] refuses, BEFORE the refusal reaches
@@ -10493,7 +10635,7 @@ impl ModelProcessPool {
         let mut freed = 0u64;
         // Re-read each round: unloading a model frees real memory, which the
         // live headroom sees.
-        while let Some(budget) = self.ram_budget_now(requester) {
+        while let Some(budget) = self.ram_budget_standing(requester) {
             let committed = self.ram_committed_mb();
             if budget.allows(committed, needed_mb) {
                 break;
@@ -10823,6 +10965,7 @@ impl ModelProcessPool {
         let admitted = if on_gpu {
             self.admit_to_gpu_reusing(model_id, net_mb, reusing_mb)
         } else {
+            self.fetch_from_the_host(model_id, net_mb, requester).await;
             self.admit_to_cpu(model_id, net_mb, requester)
         };
         if !admitted && on_gpu {
@@ -14072,6 +14215,7 @@ impl ModelProcessPool {
         // Before the send: from here its retirement waits for the card
         // memory the load takes (`DepartedWorker::card_mb_it_frees`).
         handle.asked_to_load.store(true, Ordering::Release);
+        handle.note_told_to_read_more();
         let mut writer = handle.writer.lock().await;
         match send_daemon(&mut *writer, &msg, &[]).await {
             Ok(()) if tenancy.is_guest() => tracing::info!(
@@ -14121,6 +14265,8 @@ impl ModelProcessPool {
         let Some(handle) = self.live_worker(&admit.model_id) else {
             return Ok(Admission::NoWorker);
         };
+        // As where a worker is handed out: it weighs by the memory free now.
+        crate::daemon::balloon::asks_give_way().await;
         let request_id = admit.request_id;
         let model_id = admit.model_id.clone();
         let (resp_tx, mut resp_rx) = mpsc::channel(RESPONSE_CHANNEL_CAPACITY);
@@ -14662,6 +14808,10 @@ impl ModelProcessPool {
         tenancy: Tenancy,
         requester: Requester,
     ) -> bool {
+        if tenancy == Tenancy::Tenant {
+            self.fetch_from_the_host(model_id, estimated, requester)
+                .await;
+        }
         let mut admitted = self.admit_to_cpu(model_id, estimated, requester);
         if !admitted && tenancy == Tenancy::Tenant {
             let freed = self
@@ -14673,6 +14823,9 @@ impl ModelProcessPool {
                     freed_mb = freed,
                     "Reclaimed memory from unused models; retrying admission"
                 );
+                // With that memory back, the host's may now be enough.
+                self.fetch_from_the_host(model_id, estimated, requester)
+                    .await;
             }
             admitted = self.admit_to_cpu(model_id, estimated, requester);
         }
@@ -14695,6 +14848,9 @@ impl ModelProcessPool {
         requester: Requester,
         shape: RunShape,
     ) -> Result<Arc<WorkerHandle>, SwarmError> {
+        // Every load and every request comes by here for its worker, and reads
+        // how much memory is free, as the worker itself does.
+        crate::daemon::balloon::learning_gives_way().await;
         // A round ends without a worker only when another task put one in the
         // map, while this one waited for the spawn lock, that does not hold this
         // range — the next round grows it through the fast path. Bounded, so
@@ -14762,6 +14918,8 @@ impl ModelProcessPool {
                 .is_none()
             {
                 if handle.serves_segment(segment, shape) {
+                    // Its worker weighs the prompt by the memory it finds free.
+                    crate::daemon::balloon::asks_give_way().await;
                     return Ok(Some(handle));
                 }
                 if guest {
@@ -15223,7 +15381,7 @@ impl ModelProcessPool {
                 // The figure the model was judged against RIGHT NOW, and why —
                 // the cap, or the live anti-swap headroom.
                 let (budget, note) = self
-                    .ram_budget_now(requester)
+                    .ram_budget_standing(requester)
                     .map(|b| b.limiting_figure(in_use, estimated))
                     .unwrap_or_else(|| {
                         (
@@ -16082,6 +16240,7 @@ impl ModelProcessPool {
             ran_a_request: AtomicBool::new(false),
             owner_last_used: AtomicU64::new(NEVER_USED),
             handed_out_ms: AtomicU64::new(0),
+            told_to_read_more_ms: AtomicU64::new(0),
             promotion_refused_ms: AtomicU64::new(NEVER_USED),
             promotion_missed: false,
             recent_users: std::sync::Mutex::new(Vec::new()),
@@ -22209,6 +22368,118 @@ mod tests {
         }
     }
 
+    /// On a virtual machine whose host holds memory the load needs, it is
+    /// fetched just before the load is charged; where it does not come, or a
+    /// request is running here, the load is refused as the machine stands.
+    #[tokio::test]
+    async fn a_load_fetches_what_the_host_holds_before_it_is_charged() {
+        use std::sync::atomic::AtomicU64;
+        static FREE_MB: AtomicU64 = AtomicU64::new(396);
+        static HELD_MB: AtomicU64 = AtomicU64::new(5_500);
+        static GIVES_MB: AtomicU64 = AtomicU64::new(5_500);
+        static ASKED: AtomicU64 = AtomicU64::new(0);
+        fn fetch(want: u64) -> u64 {
+            ASKED.fetch_add(1, Ordering::Relaxed);
+            let got = want.min(GIVES_MB.load(Ordering::Relaxed));
+            HELD_MB.fetch_sub(got, Ordering::Relaxed);
+            FREE_MB.fetch_add(got, Ordering::Relaxed);
+            got
+        }
+        let pool = ModelProcessPool::new(std::env::temp_dir());
+        pool.set_fetch_from_host(fetch);
+        pool.set_ram_budget_provider(Box::new(|| {
+            let free = FREE_MB.load(Ordering::Relaxed);
+            Some(
+                crate::model::auto_manage::vram::RamBudget::from_machine(6_400, 0, 7_997, free)
+                    .with_the_hosts(HELD_MB.load(Ordering::Relaxed)),
+            )
+        }));
+        let model = ModelId("m".into());
+        let who = Requester::Swarm(None);
+        // The planner counts it; a charge on its own never does, nor does the
+        // choice of a drafter, whose spawn asks no host for memory.
+        assert!(matches!(pool.ram_verdict(3_000, who), Verdict::Fits { .. }));
+        assert!(!pool.admit_to_cpu(&model, 3_000, who));
+        assert!(matches!(
+            pool.ram_verdict_of_a_guest(300, who, 0),
+            Verdict::Refused { .. }
+        ));
+        assert!(
+            !pool
+                .admit_to_cpu_as(
+                    &model,
+                    300,
+                    Tenancy::Guest {
+                        conversation: 0,
+                        leaves_mb: 0
+                    },
+                    who
+                )
+                .await
+        );
+        assert_eq!(ASKED.load(Ordering::Relaxed), 0);
+
+        // A host that keeps it: asked, and refused.
+        GIVES_MB.store(0, Ordering::Relaxed);
+        assert!(
+            !pool
+                .admit_to_cpu_as(&model, 3_000, Tenancy::Tenant, who)
+                .await
+        );
+        assert_eq!(ASKED.load(Ordering::Relaxed), 1);
+        assert_eq!(pool.ram_committed_mb(), 0);
+
+        GIVES_MB.store(5_500, Ordering::Relaxed);
+        assert!(
+            pool.admit_to_cpu_as(&model, 3_000, Tenancy::Tenant, who)
+                .await
+        );
+        assert_eq!(ASKED.load(Ordering::Relaxed), 2);
+        assert_eq!(pool.ram_committed_mb(), 3_000);
+        // Nothing is asked for a load that fits.
+        assert!(
+            pool.admit_to_cpu_as(&ModelId("s".into()), 100, Tenancy::Tenant, who)
+                .await
+        );
+        assert_eq!(ASKED.load(Ordering::Relaxed), 2);
+    }
+
+    /// The host is asked, and its memory offered, only while no model runs or
+    /// loads here: asking takes the free memory a running reply grows
+    /// into, and an offer nobody may fetch is refused at every request.
+    #[tokio::test]
+    async fn the_hosts_memory_is_not_offered_beside_a_running_reply() {
+        let pool = ModelProcessPool::new(std::env::temp_dir());
+        pool.set_ram_budget_provider(Box::new(|| {
+            Some(
+                crate::model::auto_manage::vram::RamBudget::from_machine(6_400, 0, 7_997, 396)
+                    .with_the_hosts(5_000),
+            )
+        }));
+        let who = Requester::Swarm(None);
+        let offered = || pool.ram_budget_now(who).unwrap().available_mb;
+        let running = ModelId("running".into());
+        let h = admit_and_insert_gpu_worker(&pool, &running, 350, std::time::Duration::ZERO).await;
+        h.has_loaded.store(true, Ordering::Release);
+        assert_eq!((offered(), pool.host_may_be_asked()), (5_396, true));
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let reply = h.register_response(Uuid::new_v4(), tx, false, who);
+        assert_eq!((offered(), pool.host_may_be_asked()), (396, false));
+        drop(reply);
+        assert_eq!(offered(), 5_396);
+
+        // Told to read a model ahead of any request: the memory is promised.
+        h.has_loaded.store(false, Ordering::Release);
+        h.note_handed_out();
+        assert!(!pool.host_may_be_asked());
+        h.has_loaded.store(true, Ordering::Release);
+        assert!(pool.host_may_be_asked());
+        // And a second range, told to a worker that had loaded its first.
+        h.note_told_to_read_more();
+        assert!(!pool.host_may_be_asked());
+    }
+
     /// **A drafter guessing for the owner's reply is weighed against the
     /// owner's memory cap, one guessing for the swarm's against the swarm's**
     /// (#351). The live node's case, 2026-10-25: the owner's Llama-3.3-70B held
@@ -25890,6 +26161,7 @@ mod tests {
             ran_a_request: AtomicBool::new(false),
             owner_last_used: AtomicU64::new(NEVER_USED),
             handed_out_ms: AtomicU64::new(0),
+            told_to_read_more_ms: AtomicU64::new(0),
             promotion_refused_ms: AtomicU64::new(NEVER_USED),
             promotion_missed: false,
             recent_users: std::sync::Mutex::new(Vec::new()),

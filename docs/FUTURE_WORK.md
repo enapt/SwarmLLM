@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #790**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #794**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -64,7 +64,7 @@ entry closes on a confirming read; a closed one is reopened only if the read con
 - Older, still unread: #642's rounds while a computer serves parts, #517 (D)/(E) on a real newcomer's log, #541 (a sibling beside a
   hand-off), #490, #453 (a widening gate arm), #557 (the Intel Mac, offline since 12-07), #660, #637's tail, #656, #658.
 
-**0b. Now:** **#790** — two chats at once on one card write no faster than one, for every model with a guesser: all of it in one pass.
+**0b. Now:** **#790** — several chats at once on one card: guessing in turns is built (two chats 1.9x). Left: everybody's guesses in ONE pass, for four and more.
 
 **1. Split speed of the models between** (the aim). What v0.3.358 to v0.3.360 built for it waits on the checks above. To build next:
 1. **#762** — a line that LOSES packets was read as one that is full: built 2026-12-26, a losing line writes at a clean one's speed on the rig. Left: a real
@@ -4939,40 +4939,68 @@ stall per layer; TP off by default). (An image-encode refusal is answered since 
 ### API surface
 
 #### #790 — Two chats at once on one card write no faster than one: every reply stops guessing when a second arrives
-`P1` · perf / model-independent · **PARTIAL** (the hybrid's projections batched 2026-12-27; the guesses are the larger half) — 2026-12-27 · found by a field report's parallel test on v0.3.363; related: #624, #148, #428
+`P2` · perf / model-independent · **BUILT 2026-12-27** (the hybrid's layers batched, replies guess in turns), residual: one pass for everybody's guesses — found by a field report's parallel test on v0.3.363; related: #624, #148, #428
 
 **Now:** A field report's RTX 3060 (tokens a second in all, 1 / 2 / 4 / 8 at once): Qwen3.5 9B 86 / 68 / 85 / 97, Qwen2.5 14B 55 / 56 / 93 / 142,
-where one alone with its drafter writes 144 and 102. Reproduced on an RTX 3070 Laptop, Qwen3.5 4B (`~/swarmllm-gate/n1227/batch/par.sh`, one
-binary, ABBA): 1 at once 146-164 (a second time 260-312, copying), 2 at once 62-75, 3 at once 69-81. Two causes:
-1. **The hybrid's layers were read once a request.** `forward_batch` shared only the feed-forward of a Qwen 3.5 layer. Fixed 2026-12-27:
-   `forward_deltanet_batched`, `Qwen35AttnWeights::forward_attn_batched`; 2 at once 88-95, 3 at once 92-110. A/B `SWARMLLM_BATCH_HYBRID=apart`.
-   The rows of a batch still take ~20 ms for two where one captured step takes ~11: a batch's step is no CUDA graph.
-2. **Nobody guesses in a batch** (`lone_guessing_steps`: a reply guesses only as the batch's only one), which costs more than sharing gains.
+where one alone with its drafter writes 144 and 102. Two causes, both fixed:
+1. **The hybrid's layers were read once a request.** `forward_deltanet_batched`, `Qwen35AttnWeights::forward_attn_batched`; the 4B on an RTX 3070 Laptop
+   62-75 → 88-95 for two, 69-81 → 92-110 for three. A/B `SWARMLLM_BATCH_HYBRID=apart`.
+2. **Nobody guessed in a batch.** Every reply keeps its guesser, and each tick `guessing_turns::who_guesses` says who runs a round of its own and who
+   shares one step, by measured prices. The 4B: two chats 102 → 199, three 124 → 182, one alone as before (~165). A 9B whose drafter does not fit: fresh
+   chats as before (75 → 74 for two, 92 → 86 for three), repeated ones 72 → 108 and 85 → 110. On a processor nothing is lost: the 4B
+   18.5 → 20.9 for two, Llama 3.2 3B as before, its repeated questions 32 → 104. A/B `SWARMLLM_GUESSING_TURNS=0`.
+   `docs/invariants/inference.md` § "Replies that share a worker guess in turns".
 
 **Prior art** (read 2026-12-27): nobody turns guessing off at 2-8 requests. llama.cpp's server puts every slot's token and its guesses in ONE
 `llama_batch` (PR 22838); vLLM lays all requests' rows end to end (`cu_num_draft_tokens`) and picks the count per batch-size band; SGLang one count a batch
 from measured acceptance; SmartSpec (arXiv 2406.14066) the count by tokens a unit of time, a linear price of a step; Nightjar (arXiv 2512.22420) learns
 that price while running, zero guesses among the choices. The trap: a price is only refreshed for the way that runs, so the other must be tried again.
 
-**Next**, each shippable alone:
+**Next** (the larger gain at 4 and more at once, where a tick of turns grows with every reply that guesses):
 (a) `forward_batch` over rows laid END TO END (`[1, every request's rows, hidden]`): projections and feed-forward once, attention and recurrence per
 request over its own rows, whatever their number, with the layer outputs guessers read (`Capture`). It replaces the "same length or one after another" rule, so
 a prompt's chunk and others' steps can share a pass too.
-(b) `LocalSpec::next` in its two halves, propose and take: a round's forward can then be anybody's.
-(c) A slot builds its guesser from its own prompt pass (the drafter's rows kept there), not only a reply that ran alone, and keeps it while others run.
-(d) Each tick: every reply proposes; the checks run in one pass or one after another (each a captured graph), whichever the measured prices say.
-**Keep:** a guesser's rows must follow EVERY step of its reply, a batch's too, or it is lost for the reply.
+(b) Each tick every reply proposes; the checks run in one pass or in turns (each a captured graph), whichever the measured prices say.
+(c) A batch's step as a captured graph: ~20 ms for two rows of the 4B where one captured step takes ~11.
+(d) Read it on the reporting card (12 GB, the 9B's drafter fits there) once it runs the release: its own test at 1 / 2 / 4 / 8.
 
 #### #791 — A model people run stands as three uploads, each with one holder, and a request finds the one that cannot run
-`P2` · placement / the models between · **OPEN** — 2026-12-27 · found by the same field report ("nothing of 27B or more answers"); related: #427, #669, #577, #637
+`P2` · placement / the models between · **PARTIAL** (the refusal names the upload that runs, and the picker marks the ones that do not, 2026-12-27) — 2026-12-27 · found by the same field report ("nothing of 27B or more answers"); related: #427, #669, #577, #637
 
-**Now:** Read from the live node 2026-12-27 07:50Z. Qwen3.6 35B-A3B is three model ids: one with three near-complete holders, two whole on ONE Mac each
-(room for 23 of 40 layers). The 27B, the 31B, gpt-oss-20b's second upload: whole on that same Mac alone, whose memory holds 8.8 GB. Every
-request for them ends `SwarmShortOfMemory` / `HoldersDeclined`. Both computers with a card were full: one keeps 57 GB its owner chose
-and 27 GB nobody asked for lately, the other (ours) held its disk with test files, moved off the same day.
-**Next:** (1) a refusal for want of ROOM names another upload of the same model that has it, as `ModelPartialInSwarm` does
-(`quant::same_model_other_build` has that one caller); (2) `auto` hosting counts what is asked of a MODEL over its uploads and copies the one with the
-most holders; (3) read the holdings again once this node hosts (its card and the other one are 20 GB together: any of these fits two cards).
+**Now:** Read from the live node 2026-12-27 07:50Z. Qwen3.6 35B-A3B is three model ids: one with several near-complete holders and a route,
+two whole on ONE Mac each (room for 23 of 40 layers). The 27B, the 31B, gpt-oss-20b's second upload: whole on that same Mac alone, whose memory holds
+8.8 GB. Both computers with a card were full: one keeps 57 GB its owner chose and 27 GB nobody asked for lately, the other (ours) held its disk with
+test files, moved off the same day. Fixed the same day: `SwarmShortOfMemory` / `HoldersDeclined` name another upload there is room for
+(`PipelineScheduler::another_build_with_a_route`: planned inside what the computers offer, `Purpose::WithinOffers`, and
+without those that turned the request down), gpt-oss's `-mxfp4` upload counts as the same model, and `/api/admin/models/outlook` sends the refusal
+itself: from 2026-12-23, when it was added, it sent null, and the picker never put a model last as "too large now".
+**Next:** (1) read what is asked for and held again a day after the release: do requests gather on the upload that runs? Only if not: hosting counts what is
+asked of a MODEL over its uploads and copies the one with the most holders (`coverage::demand_for`; pruning reads it too, and rarity pulls the other
+way); (2) read the holdings again once this node hosts (its card and the other one are 20 GB together: any of these fits two cards).
+
+#### #792 — A model whose only fast start is on a slow disk: 70-114 s to the first word of a 12B
+`P3` · placement / first word · **OPEN** — 2026-12-27 · found by the same field report ("peer-only small models are slow to start"); related: #129, #427, #482
+
+**Now:** Gemma 4 12B's first word took 71 s there and 114 s from here (cold; 1.1-1.3 s for the next three requests, warm). Its holder is one Mac
+that reads 1 GiB of a model in 14.0 s by its own measurement (`model_load_ms_per_gib`, ~75 MB/s: a slow disk), against 4.2 s on a ten-year-old desktop, so
+the planner priced this load at 93 s and had no other holder to choose. The 26B-A4B's request that crossed this computer waited on a computer upstream: ours
+was loaded 1.8 s after it was asked and saw its first forward 62 s later. Llama 3.2 3B went to a processor at 8 tokens a second, its
+usual pace; the only other whole holder is that Mac, with about 30 s of loading.
+**Next:** (1) hosting weighs a holder by the wait it means: a model asked for, whose every whole holder loads slower than, say, 30 s, counts as short of a
+holder; (2) a computer that loads this slowly keeps the models it is asked for in memory longer than one that reloads in 2 s; (3) the wait line names the
+load ("that computer is loading the model, about 90 s"): the price is known when the request is sent.
+
+#### #793 — A virtual machine whose host took back its idle memory offers room for nothing, though the memory returns when used
+`P2` · placement / memory · **built 2026-12-27**, residual: the reported machine itself · from a field report (v0.3.363); related: #219, #372, #791
+
+**Now:** An 8 GB virtual machine, the only visible holder of an 8B, read 396 MB available with 5.5 GB in the host's balloon, and offered 0 of 36 layers;
+384 MB came back within 4 s of 512 MB being touched. Built: `daemon::balloon` asks the host for what the largest held model is short of, in small steps
+that end where the balloon stands still or the machine swaps, and gives way to any request; the offer counts what came back and was taken again, never the
+balloon's size; a load fetches it just before it is charged, and is refused where it does not come. Machines without a balloon never run any of it. The refusal's hint no longer
+advises a higher contribution level where it is at Maximum. No wire change: an older requester sees the room too.
+`docs/invariants/memory.md` § "Memory a virtual machine's host holds".
+**Next:** once that machine runs the release, read its log for "asked for it back" (`returned_mb`, `took_ms`, `ended`) and its offered room beside
+`Balloon:`. If its host returns less than 100 MB a second, a 5 GB model needs more than the 60 s a load waits: then fetch while loading, part by part.
 
 #### #624 — Concurrent requests to one remote holder wait end to end
 `P4` · scheduling · **built 2026-12-19**, residual: the across-computer measurement · from a field report's measurements (2026-12-12, v0.3.341)
@@ -5004,8 +5032,8 @@ comment saying a generate holds the worker's socket lock for its whole decode wa
 **Built 2026-12-19:** a diverted reply yields. The worker's reader task counts each queued `Generate`
 (`REPLIES_QUEUED`); at a round's end (`LocalSpec::at_a_rounds_end`) the guessing loop hands its state to a decode
 slot when one waits and the batch could take it (`JoinTheBatch`, `ReplyEnd::JoinedTheBatch`, admitted by the
-dispatch), and the newcomer decodes beside it. Alone again, the slot guesses again (`LoneGuesses`,
-`lone_guessing_steps`, a fresh n-gram guesser over the prompt and the sent tokens). Its last frame says Plain (#389
+dispatch), and the newcomer decodes beside it. Alone again, the slot guesses again (since 2026-12-27
+it goes on guessing in turns with the others, #790). Its last frame says Plain (#389
 (a)). Measured on one computer (dev build, Qwen2.5-0.5B on the processor, a 400-token copy reply and a question sent
 1 s into it, ONE binary, A/B `SWARMLLM_GUESSING_YIELDS=0`, old new new old): the question's first word 6.4-8.0 s →
 0.19-0.40 s; the copy reply 9.7-10.0 s → 10.8-12.2 s (14.6-14.7 s before the resume was added); every reply
@@ -5017,7 +5045,7 @@ before). `docs/invariants/inference.md` § "A guessing reply joins the batch whe
 one, counting `joined the batch` on the holder — to confirm the field report's 8x first-token wait is gone across the
 wire; (b) and (c) BUILT 2026-12-19 — (b) the "overlapped lately" memory (`OVERLAP_REMEMBERED`) is read only where a
 guessing reply does not yield (`remembers_overlaps`), so a lone request after a burst guesses again at once; (c) a slot
-the batch took from its prompt guesses once it is the batch's only reply (`guesses_when_left_alone`), as one that
+the batch took from its prompt guesses once it is the batch's only reply, as one that
 guessed first already did. Rig `~/swarmllm-gate/n1219/overlap` (dev build, Qwen2.5-0.5B on the processor, ONE binary,
 base = `SWARMLLM_OVERLAP_MEMORY=1 SWARMLLM_BATCH_SLOTS_GUESS_ALONE=0`, order base new new base): three copy replies
 after two prose replies overlapped 16.2-16.9 → 12.3-13.2 s each; a copy reply sent beside a short prose one ended

@@ -15,6 +15,7 @@ use crate::storage::db::Database;
 use crate::types::{AuthenticatedMessage, NetworkCommand, RebalanceEvent};
 
 mod background;
+pub(crate) mod balloon;
 pub(crate) mod dispatch;
 pub mod gpu_support;
 mod helpers;
