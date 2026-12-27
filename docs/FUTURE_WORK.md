@@ -3913,7 +3913,7 @@ lacks parts of (red today). Prior art: Kubernetes' scheduler fits a pod against 
 already requested — the one figure the kubelet admits by; Ceph's CRUSH weight is the one capacity both placement and
 backfill read.
 
-#### #404 — IQ/TQ quantizations: the IQ4 types run on the processor only, the others not at all
+#### #404 — IQ/TQ quantizations: IQ4_NL and IQ4_XS run, the others not at all
 `P3` · models · **PARTIAL** — 2026-11-04 · field report 2026-11-03 (the model browser recommended an IQ2_XS inside a repo folder)
 
 **The search half is done (2026-11-04)**: `model::huggingface::cannot_host` reads a file's NAME and the
@@ -3930,27 +3930,22 @@ rule the search's file list (`search::model_files`), the trending size and the d
 (two had their own words for it and the search had none) — and a family this build cannot load
 offers no file and fits nowhere here (`admin_hf::search::offered_here`: it said `fits_vram: true` and
 recommended a file, and a row the swarm runs read "Runs locally" in the browser). **Left**:
-1. **IQ/TQ types in the vendored candle** — **IQ4_NL and IQ4_XS run on the PROCESSOR since
-   2026-11-04** (`BlockIq4Nl`, `BlockIq4Xs`: dequantise, the reference quantizer, a scalar and an AVX2
-   dot — bit for bit against llama.cpp master `4b1a27f` on fixed inputs, `examples/iq4_reference.c` →
-   `inference::iq4_tests`; `split::READABLE_IQ_TYPES`). They are what a K-quant upload's narrow rows
-   fall back to (GLM-4.5-Air's down experts, #390 (3)) and a common pick for a large model. A model
-   holding either is kept OFF the card (`CpuReason::WeightFormatNeedsTheProcessor`, from the header):
-   candle's card path would dequantise in host memory for every product. The model browser offers such
-   files and recommends any other hostable file first. **Left**: (a) **their card kernels** — the
-   vendored MMQ headers already carry llama.cpp's IQ4 dot products (`ggml_mmq/src/ggml-cuda/vecdotq.cuh`)
-   but no `mmq_type_iq4_*.cu` instantiates them, and candle's `quantized.cu` has no IQ4 dequantise or
-   mat-vec; then `moe_card::kernel_type`, checked as MXFP4's were (#390 step 7), and the guard goes;
-   (b) **the other types**: ids 16-19, 21, 22, 29, 34, 35 and master's 40-42 (NVFP4, Q1_0, Q2_0 — the
-   reporter's repo carried Q2_0 files) (`split::UNREADABLE_GGML_TYPES`, the one list) — each a
-   dequantise, a processor dot and the card kernels; IQ2/IQ3 also need llama.cpp's grid tables.
+1. **IQ/TQ types in the vendored candle.** **IQ4_NL and IQ4_XS run on the processor since 2026-11-04 and on a card since
+   2026-12-27**, scores llama.cpp's on both, 116-183 tokens a second for a 3B on an 8 GB laptop card where the processor writes
+   19-24 → `docs/invariants/inference.md` § "IQ4_NL and IQ4_XS". **Left**:
+   (a) **an IQ4 prompt on the processor** takes 3 times a Q4_K_M's (23-34 s against 8-12 s for the same documents, Llama 3.2 3B,
+   2026-12-27): no repacked kernel. llama.cpp repacks IQ4_NL (`repack.cpp`, 8x8 for AVX2, 4x4 for ARM), not IQ4_XS, so look there first;
+   (b) **the other types**: ids 16-19, 21, 22, 29, 34, 35 and master's 40-42 (NVFP4, Q1_0, Q2_0; the reporter's repo carried Q2_0
+   files) (`split::UNREADABLE_GGML_TYPES`, the one list), each a dequantise, a processor dot and the card's kernels; IQ2/IQ3 also
+   need llama.cpp's grid tables. They are what an ordinary computer needs of Qwen4 (#788): its uploads of 3 bits and below (UD-Q2_K_XL
+   down) keep over a hundred tensors as IQ3_XXS, IQ3_S and IQ2.
 Uploads in several files, and files in a repository folder, are taken since 2026-12-27
 (`model::huggingface::several_files`; `docs/invariants/network.md` § "An upload in several files…"). Refused still, by name: a
 folder's file whose own name has no quantisation (`Q8_0/model.gguf`: two builds would be one model id), and files numbered in
 another way than llama.cpp's.
 
 #### #788 — Qwen4 35B-A3B, the most downloaded open model, does not run here
-`P1` · models · reach · **PARTIAL — a small file is llama.cpp's numbers on the processor; a real one was not run yet** — 2026-12-27 · found reading HuggingFace's download counts · related: #390, #228, #330
+`P1` · models · reach · **PARTIAL — a real 35B answers correctly on card and processor; held back for its 2,048 positions** — 2026-12-27 · found reading HuggingFace's download counts · related: #390, #228, #330
 
 **Now:** `unsloth/Qwen4-35B-A3B-GGUF` alone had 45 million downloads in the last month, its variants as many again. Its architecture
 `qwen4exp` (Qwen3.8-Flash-Next's too) is refused here. It is Qwen 3.5's hybrid with four additions, all in llama.cpp master's
@@ -3981,9 +3976,14 @@ split is cut behind that layer. llama.cpp's numbers again (1.000000 on 48 tokens
 
 Its first part is 12 GB, 11.5 of them ONE tensor; since the same day a download that breaks goes on at the byte it ended at.
 
-**Next:** (d) the card: the mix is ordinary kernels, its cost a token has to be measured, and
-so has the table's on a slow disk (16 reads a word); (e) a real file's reply, then `supported_list`. Later: trees of guesses, pictures and
-conversations past 2,048 positions, each refused by name today.
+**And the card and a real file, the same day:** (d) and (e) are done. The 26.3 GB Q2_K stands as near llama.cpp as llama.cpp stands to itself, and
+a node wrote 18-22 tok/s from it on an 8 GB laptop card with 16 GB of memory → `docs/invariants/inference.md` § "Qwen4".
+
+**Next:** (f) the sparse index (3 above), so that a conversation may pass 2,048 positions; then `supported_list`. Until then the family stays
+behind `SWARMLLM_UNCHECKED_FAMILIES`: `auto` names the largest quick model, and a newcomer's first conversation would end
+at 2,048 tokens. llama.cpp's `build_qsa_sel`: blocks of `compress_ratios` positions, each scored by the mean of its raw index keys (normed, then
+turned to the block's first position) against the row's own index query, rectified and summed over the heads; the best 2,048 positions' blocks and
+the unfinished last block are attended, by a mask per row. Later: its cost a token (steps not captured), trees of guesses, pictures.
 
 **Keep:** no design may load the table into memory or count it as room a computer needs.
 
@@ -4006,7 +4006,7 @@ same for glm4moe (~45 GB on peers).
 - Rule: a family joins `supported_list` only after a real file's header and one reply match llama.cpp (#715,
   `arch-inference.md`).
 - Residuals: flash and the tree kernel read no sinks, so a sink layer's prompt pass takes the matmul path; never add
-  MXFP4 to `swarmllm_types::Quantization` without a feature bit. Air's IQ4_NL down experts are unreadable (#394).
+  MXFP4 to `swarmllm_types::Quantization` without a feature bit.
 - Left: Qwen3-VL's and Qwen2.5-VL's image readers (`qwen3vl_merger`, `qwen2.5vl_merger`) and `qwen3vlmoe`; Granite
   3.x/4.0 multipliers (refused by `gguf_meta::unbuilt_granite_part`; plan: fold scalars into the f16 block scales at
   load, needs a card boot); `deepseek2` (MLA) loaded but not listed.

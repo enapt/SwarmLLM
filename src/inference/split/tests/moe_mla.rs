@@ -1276,6 +1276,8 @@ fn a_cards_fused_gate_up_silu_is_the_three_launches_bit_for_bit() {
         GgmlDType::Q4_1,
         GgmlDType::Q5_0,
         GgmlDType::Q5_1,
+        GgmlDType::Iq4Nl,
+        GgmlDType::Iq4Xs,
     ] {
         let (gate, up) = (stack(dtype, 0.0), stack(dtype, 1.3));
         let (gate_table, up_table) = (table(&gate, dtype), table(&up, dtype));
@@ -1378,6 +1380,8 @@ fn a_cards_fused_down_and_sum_is_the_two_launches_bit_for_bit() {
         GgmlDType::Q4_1,
         GgmlDType::Q5_0,
         GgmlDType::Q5_1,
+        GgmlDType::Iq4Nl,
+        GgmlDType::Iq4Xs,
     ] {
         let down = stack(dtype);
         // Expert e at its place in the stack, as a bank's `where` row names it.

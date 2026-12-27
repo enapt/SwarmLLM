@@ -146,6 +146,9 @@ fn dequantize_f32(
         GgmlDType::Q8_0 => ("dequantize_block_q8_0_f32", false, 32, nb),
         // SwarmLLM patch: gpt-oss's experts (FUTURE_WORK #390 step 7).
         GgmlDType::Mxfp4 => ("dequantize_block_mxfp4_f32", false, 32, nb),
+        // SwarmLLM patch: FUTURE_WORK #404.
+        GgmlDType::Iq4Nl => ("dequantize_block_iq4_nl_f32", false, 32, nb),
+        GgmlDType::Iq4Xs => ("dequantize_block_iq4_xs_f32", true, 32, nb),
         GgmlDType::Q2K => ("dequantize_block_q2_K_f32", true, 64, nb),
         GgmlDType::Q3K => ("dequantize_block_q3_K_f32", true, 64, nb),
         GgmlDType::Q4K => ("dequantize_block_q4_K_f32", true, 32, nb),
@@ -207,6 +210,8 @@ fn has_dequantize_kernel(dtype: GgmlDType) -> bool {
             | GgmlDType::Q6K
             | GgmlDType::Q8K
             | GgmlDType::Mxfp4
+            | GgmlDType::Iq4Nl
+            | GgmlDType::Iq4Xs
     )
 }
 
@@ -303,6 +308,9 @@ fn dequantize_f16_from(
         ),
         GgmlDType::Q8_0 => ("dequantize_block_q8_0_f16", false, 32, nb),
         GgmlDType::Mxfp4 => ("dequantize_block_mxfp4_f16", false, 32, nb),
+        // SwarmLLM patch: FUTURE_WORK #404.
+        GgmlDType::Iq4Nl => ("dequantize_block_iq4_nl_f16", false, 32, nb),
+        GgmlDType::Iq4Xs => ("dequantize_block_iq4_xs_f16", true, 32, nb),
         GgmlDType::Q2K => ("dequantize_block_q2_K_f16", true, 64, nb),
         GgmlDType::Q3K => ("dequantize_block_q3_K_f16", true, 64, nb),
         GgmlDType::Q4K => ("dequantize_block_q4_K_f16", true, 32, nb),
@@ -753,6 +761,8 @@ fn mul_mat_vec_via_q8_1(
         GgmlDType::Q5_1 => "mul_mat_vec_q5_1_q8_1_cuda",
         GgmlDType::Q8_0 => "mul_mat_vec_q8_0_q8_1_cuda",
         GgmlDType::Mxfp4 => "mul_mat_vec_mxfp4_q8_1_cuda",
+        GgmlDType::Iq4Nl => "mul_mat_vec_iq4_nl_q8_1_cuda",
+        GgmlDType::Iq4Xs => "mul_mat_vec_iq4_xs_q8_1_cuda",
         GgmlDType::Q2K => "mul_mat_vec_q2_K_q8_1_cuda",
         GgmlDType::Q3K => "mul_mat_vec_q3_K_q8_1_cuda",
         GgmlDType::Q4K => "mul_mat_vec_q4_K_q8_1_cuda",
@@ -1069,11 +1079,14 @@ fn mmq_mma_layout(dev: &CudaDevice, dtype: GgmlDType, rows: usize) -> Option<i32
 /// `docs/invariants/inference.md` § "A card multiplies several rows"): Q4_K_M
 /// files (Qwen2.5-Coder-7B, Llama-3.2-3B) gain from 4 rows and split at 3;
 /// Q8_0 files (Qwen2.5-0.5B, Qwen2.5-Coder-1.5B, Llama-3.2-1B, Qwen3-1.7B)
-/// lose at 5, split at 6 and gain from 7. The other 32-value formats decode as
-/// simply as Q8_0 and take its line, unmeasured.
+/// lose at 5, split at 6 and gain from 7. IQ4 files (Llama-3.2-3B, all IQ4_XS,
+/// and Qwen2.5-0.5B, mostly IQ4_NL) tie at 4 and gain from 5, two passes,
+/// 2026-12-27. The other 32-value formats decode as simply as Q8_0 and take
+/// its line, unmeasured.
 fn mmq_fewest_rows_default(dtype: GgmlDType) -> usize {
     match dtype {
         GgmlDType::Q2K | GgmlDType::Q3K | GgmlDType::Q4K | GgmlDType::Q5K | GgmlDType::Q6K => 4,
+        GgmlDType::Iq4Nl | GgmlDType::Iq4Xs => 5,
         _ => 7,
     }
 }
@@ -2447,9 +2460,6 @@ impl QCudaStorage {
             GgmlDType::Mxfp4 => {
                 deq::<crate::quantized::BlockMxfp4>(&buffer, block_len, &mut out)
             }
-            // SwarmLLM patch: no card kernel reads IQ4_NL or IQ4_XS yet, so a
-            // model holding them is kept off the card (#404); this keeps a
-            // stray product correct.
             GgmlDType::Iq4Nl => {
                 deq::<crate::quantized::BlockIq4Nl>(&buffer, block_len, &mut out)
             }
@@ -2893,11 +2903,14 @@ impl QCudaStorage {
                 },
                 None => None,
             };
-            // SwarmLLM patch: candle's old dp4a MMQ has no MXFP4 kernel, so
-            // where llama.cpp's MMQ did not run (a card without int8 tensor
+            // SwarmLLM patch: candle's old dp4a MMQ has no MXFP4 or IQ4 kernel,
+            // so where llama.cpp's MMQ did not run (a card without int8 tensor
             // cores, or `SWARMLLM_QMATMUL_MMQ=dp4a`) such a weight goes through
             // cuBLAS on its card-dequantized f16 copy at any row count.
-            let old_mmq_reads_it = self.dtype != GgmlDType::Mxfp4;
+            let old_mmq_reads_it = !matches!(
+                self.dtype,
+                GgmlDType::Mxfp4 | GgmlDType::Iq4Nl | GgmlDType::Iq4Xs
+            );
             if let Some(out) = mma {
                 out
             } else if !old_mmq_reads_it

@@ -5516,6 +5516,14 @@ its first byte. Bytes past what was asked for are dropped. Tests: `shards::going
 for the rest from that byte (`already_here=201358922`); all eight parts landed, one of them cut across the
 two files, and the model answered a question correctly.
 
+**Silence does not end a download from above.** `HF_DOWNLOAD_CLIENT`'s read timeout (120 s, the wait for an answer
+included) ends a silent LINE, and the part goes on from there. A second watchdog sat over it
+(`admin_hf::progress`, 120 s without a new byte) and set the user's cancel flag, which throws the kept bytes away. It
+read as a stall what was work: the 12.5 GB part a Qwen4 file opens with took two minutes to be read back and
+compared on a slow disk, and the 40 parts behind it were dropped as "Cancelled by user" (2026-12-27). A kept
+partial of that size read again, or a wait HuggingFace asks for (up to 600 s), would have ended the same way. It is gone: only a
+person or a stopping node cancels. Test `a_download_that_checks_a_large_part_is_not_cancelled_for_its_silence`.
+
 ## A key derived while ANSWERING an exchange waits until the peer proves it has it
 
 A rekey is two messages and the second can be lost, so a responder that installs

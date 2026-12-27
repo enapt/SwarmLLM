@@ -1,18 +1,16 @@
 //! HuggingFace download progress tracking.
 //!
 //! Background task that reads DownloadProgress events from the HF downloader
-//! and updates the shared AcquisitionStatus — also surfaces slow/stalled
-//! warnings to the dashboard.
+//! and updates the shared AcquisitionStatus — also warns the dashboard of a
+//! slow one. It never ends a download: a silent line is ended by the client's
+//! own read timeout (`HF_DOWNLOAD_STALL_SECS`), after which the part goes on
+//! where it stopped, and other silences are work — a large part read back and
+//! compared, a kept partial read again, a wait HuggingFace asked for.
 
 /// Slow-download detection threshold: 100 KB/s.
 const SLOW_DOWNLOAD_SPEED_THRESHOLD: u64 = 102400;
 /// Duration in seconds before emitting a slow-download warning.
 const SLOW_DOWNLOAD_WARN_SECS: f64 = 30.0;
-/// Hard abort: seconds of zero-byte progress before we trip the cancel flag.
-/// The HF download task checks the flag every chunk, so this fires fast.
-const STALL_ABORT_SECS: u64 = 120;
-/// How often the stall-check branch wakes up to test whether STALL_ABORT_SECS has elapsed.
-const STALL_CHECK_INTERVAL_SECS: u64 = 10;
 
 /// Spawn a background task that reads download progress events and updates acquisition_progress.
 pub(super) fn spawn_progress_updater(
@@ -24,10 +22,8 @@ pub(super) fn spawn_progress_updater(
     tokio::spawn(async move {
         let mut last_bytes = 0u64;
         let mut last_time = std::time::Instant::now();
-        let mut last_progress_at = std::time::Instant::now();
         let mut slow_since: Option<std::time::Instant> = None;
         let mut throttle_warned = false;
-        let stall_tick = std::time::Duration::from_secs(STALL_CHECK_INTERVAL_SECS);
         loop {
             tokio::select! {
                 prog = prx.recv() => {
@@ -36,9 +32,6 @@ pub(super) fn spawn_progress_updater(
                         entry.downloaded_bytes = prog.downloaded_bytes;
                         entry.total_bytes = prog.total_bytes;
                         let now = std::time::Instant::now();
-                        if prog.downloaded_bytes > last_bytes {
-                            last_progress_at = now;
-                        }
                         let dt = now.duration_since(last_time).as_secs_f64();
                         if dt > 0.5 {
                             let speed =
@@ -69,29 +62,63 @@ pub(super) fn spawn_progress_updater(
                         }
                     }
                 }
-                _ = tokio::time::sleep(stall_tick) => {
-                    if last_progress_at.elapsed().as_secs() >= STALL_ABORT_SECS {
-                        if let Some(flag) = shared.models.download_cancel_flags.get(&mid) {
-                            flag.store(true, std::sync::atomic::Ordering::Release);
-                        }
-                        let display = shared.model_registry.display_name(&mid);
-                        shared.emit_activity(
-                            crate::daemon::state::ActivityEvent::new(
-                                "download",
-                                "hf_download_stalled",
-                                format!(
-                                    "HuggingFace download of {} stalled for {}s — aborting",
-                                    display, STALL_ABORT_SECS
-                                ),
-                            )
-                            .with_model(mid.0.clone())
-                            .with_toast("error", 8000),
-                        );
-                        break;
-                    }
-                }
                 _ = shutdown_rx.changed() => break,
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::huggingface::DownloadProgress;
+
+    /// A download that says nothing for an hour is not cancelled for it. After
+    /// a part's last byte its file is read back and compared, and that took two
+    /// minutes for the 12.5 GB part a Qwen4 file opens with: a watchdog here
+    /// read it as a stalled line, dropped the 40 parts behind it and wrote
+    /// "Cancelled by user" (2026-12-27).
+    #[tokio::test(start_paused = true)]
+    async fn a_download_that_checks_a_large_part_is_not_cancelled_for_its_silence() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.node.data_dir = temp.path().join("data");
+        let db = crate::storage::db::Database::open(temp.path()).unwrap();
+        let executor = std::sync::Arc::new(tokio::sync::Mutex::new(
+            crate::inference::executor::ModelExecutor::new(),
+        ));
+        let (state, _, _) = crate::daemon::SharedState::new(
+            config,
+            crate::identity::Identity::generate(),
+            db,
+            executor,
+            None,
+        );
+        let mid = crate::types::ModelId("two-parts".into());
+        let status = crate::model::acquisition::AcquisitionStatus::new_downloading(
+            mid.clone(),
+            2,
+            200,
+            "huggingface",
+            "user",
+            "Downloading",
+        );
+        let (flag, _) = state.models.begin_download(mid.clone(), status);
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        spawn_progress_updater(state.clone(), mid.clone(), rx);
+
+        for downloaded_bytes in [100, 200] {
+            let total_bytes = 200;
+            tx.send(DownloadProgress {
+                downloaded_bytes,
+                total_bytes,
+            })
+            .await
+            .unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            assert!(!flag.load(std::sync::atomic::Ordering::Acquire));
+            let shown = state.models.acquisition_progress.get(&mid).unwrap();
+            assert_eq!(shown.downloaded_bytes, downloaded_bytes);
+        }
+    }
 }

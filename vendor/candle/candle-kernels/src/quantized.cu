@@ -404,6 +404,49 @@ static __device__ __forceinline__ int2 get_int_from_table_16(const int & q4, con
     return make_int2(__byte_perm(tmp[0], tmp[1], 0x6420), __byte_perm(tmp[0], tmp[1], 0x7531));
 }
 
+// SwarmLLM patch: IQ4_NL and IQ4_XS (GGML types 20 and 23, FUTURE_WORK #404),
+// read as llama.cpp's CUDA backend reads them (`ggml-common.h` block_iq4_nl /
+// block_iq4_xs, `vecdotq.cuh` vec_dot_iq4_nl_q8_1 / vec_dot_iq4_xs_q8_1,
+// `convert.cu` dequantize_block_iq4_nl / _xs): each nibble an index into a
+// table of 16 uneven steps. IQ4_NL is laid out as Q4_0 (32 values, one scale);
+// IQ4_XS holds eight such runs of 32 with a 6-bit scale each under one scale.
+#define QK4_NL 32
+#define QR4_NL 2
+#define QI4_NL (QK4_NL / (4 * QR4_NL))
+typedef struct {
+    half    d;
+    uint8_t qs[QK4_NL / 2];     // indices into kvalues_iq4nl
+} block_iq4_nl;
+static_assert(sizeof(block_iq4_nl) == sizeof(ggml_fp16_t) + QK4_NL / 2, "wrong iq4_nl block size/padding");
+
+#define QR4_XS 2
+#define QI4_XS (QK_K / (4 * QR4_XS))
+typedef struct {
+    half     d;
+    uint16_t scales_h;          // each run of 32's scale: its high 2 bits
+    uint8_t  scales_l[QK_K / 64]; // and its low 4
+    uint8_t  qs[QK_K / 2];      // indices into kvalues_iq4nl
+} block_iq4_xs;
+static_assert(sizeof(block_iq4_xs) == sizeof(ggml_fp16_t) + sizeof(uint16_t) + QK_K / 64 + QK_K / 2, "wrong iq4_xs block size/padding");
+
+// llama.cpp `kvalues_iq4nl`: read four bytes at a time, so aligned.
+static __device__ __align__(16) const int8_t kvalues_iq4nl[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+};
+
+// llama.cpp `get_int_b2`: four bytes, 2-byte aligned (the 18-byte block's `qs`).
+static __device__ __forceinline__ int get_int_b2(const void * x, const int & i32) {
+    const uint16_t * x16 = (const uint16_t *) x;
+    int x32  = x16[2*i32 + 0] <<  0;
+    x32     |= x16[2*i32 + 1] << 16;
+    return x32;
+}
+
+// The 6-bit scale of run `ib` (32 values) of an IQ4_XS block, centred.
+static __device__ __forceinline__ int iq4_xs_scale(const block_iq4_xs * b, const int ib) {
+    return (((b->scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) | (((b->scales_h >> (2 * ib)) & 0x03) << 4)) - 32;
+}
+
 // For `dequantize_mul_mat_vec` (the forced DMMV path, `set_force_dmmv`): element
 // `iqs` and `iqs + 16` of block `ib`.
 static __device__ __forceinline__ void dequantize_mxfp4(const void * vx, const int ib, const int iqs, dfloat2 & v){
@@ -1255,6 +1298,60 @@ static __device__ void dequantize_block_mxfp4(const void * __restrict__ vx, dst_
 }
 
 DEQUANTIZE(mxfp4)
+
+// SwarmLLM patch: IQ4_NL as `dequantize_block_mxfp4` above, and IQ4_XS as
+// llama.cpp's `dequantize_block_iq4_xs` (a CUDA block of 32 threads per
+// super-block: thread `tid` takes four values and their +16 partners of run
+// `tid % 8`).
+template<typename dst_t>
+static __device__ void dequantize_block_iq4_nl(const void * __restrict__ vx, dst_t * __restrict__ yy, int nb32) {
+
+    const int64_t i = blockIdx.x;
+
+    const int tid = threadIdx.x;
+    const int il  = tid/8;
+    const int ir  = tid%8;
+    const int64_t ib = 8*i + ir;
+    if (ib >= nb32) {
+        return;
+    }
+
+    dst_t * y = yy + 256*i + 32*ir + 4*il;
+
+    const block_iq4_nl * x = (const block_iq4_nl *)vx + ib;
+    const float d = __half2float(x->d);
+
+    const uint8_t * q = x->qs + 4*il;
+
+    for (int l = 0; l < 4; ++l) {
+        y[l+ 0] = d * kvalues_iq4nl[q[l] & 0xF];
+        y[l+16] = d * kvalues_iq4nl[q[l] >>  4];
+    }
+}
+
+template<typename dst_t>
+static __device__ void dequantize_block_iq4_xs(const void * __restrict__ vx, dst_t * __restrict__ yy) {
+
+    const int64_t i = blockIdx.x;
+    const block_iq4_xs * x = (const block_iq4_xs *)vx + i;
+
+    const int tid = threadIdx.x;
+    const int il  = tid/8;
+    const int ib  = tid%8;
+
+    dst_t * y = yy + i*QK_K + 32*ib + 4*il;
+
+    const uint8_t * q = x->qs + 16*ib + 4*il;
+    const float d = __half2float(x->d) * iq4_xs_scale(x, ib);
+
+    for (int l = 0; l < 4; ++l) {
+        y[l+ 0] = d * kvalues_iq4nl[q[l] & 0xF];
+        y[l+16] = d * kvalues_iq4nl[q[l] >>  4];
+    }
+}
+
+DEQUANTIZE(iq4_nl)
+DEQUANTIZE_K(iq4_xs)
 
 template <int qk, int qr, dequantize_kernel_t dequantize_kernel>
 static __device__ void dequantize_mul_mat_vec(const void * __restrict__ vx, const dfloat * __restrict__ y, float * __restrict__ dst, const int ncols, const int nrows) {
@@ -3490,6 +3587,81 @@ MUL_MAT_VEC_MXFP4(5)
 MUL_MAT_VEC_MXFP4(6)
 MUL_MAT_VEC_MXFP4(7)
 MUL_MAT_VEC_MXFP4(8)
+
+// SwarmLLM patch: IQ4_NL and IQ4_XS against a Q8_1 activation, llama.cpp's
+// `vec_dot_iq4_nl_q8_1` / `vec_dot_iq4_xs_q8_1` in candle's signature
+// (FUTURE_WORK #404).
+#define VDR_IQ4_NL_Q8_1_MMVQ 2
+
+static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+
+    const block_iq4_nl * bq4 = (const block_iq4_nl *) vbq;
+
+    const int * q8 = (const int *) bq8_1->qs + iqs;
+
+    int sumi = 0;
+#pragma unroll
+    for (int l = 0; l < VDR_IQ4_NL_Q8_1_MMVQ; ++l) {
+        const int aux_q4 = get_int_b2(bq4->qs, iqs + l);
+        const int2 v = get_int_from_table_16(aux_q4, kvalues_iq4nl);
+
+        sumi = ggml_cuda_dp4a(v.x, q8[l + 0], sumi);
+        sumi = ggml_cuda_dp4a(v.y, q8[l + 4], sumi);
+    }
+
+    const float d = __half2float(bq4->d) * __low2float(bq8_1->ds);
+    return d * sumi;
+}
+
+// `iqs` steps by 4 (QI 32, VDR 4): one run of 32 values a call, against the
+// activation block that meets it.
+#define VDR_IQ4_XS_Q8_1_MMVQ 4
+
+static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+
+    const block_iq4_xs * bq4 = (const block_iq4_xs *) vbq;
+    const int run = iqs / 4;
+
+    const int * q4 = (const int *) bq4->qs + iqs;
+    const int * q8 = (const int *) bq8_1[run].qs;
+
+    int sumi = 0;
+#pragma unroll
+    for (int j = 0; j < VDR_IQ4_XS_Q8_1_MMVQ; ++j) {
+        const int2 v = get_int_from_table_16(q4[j], kvalues_iq4nl);
+
+        sumi = ggml_cuda_dp4a(v.x, q8[j + 0], sumi);
+        sumi = ggml_cuda_dp4a(v.y, q8[j + 4], sumi);
+    }
+    sumi *= iq4_xs_scale(bq4, run);
+
+    const float d = __half2float(bq4->d) * __low2float(bq8_1[run].ds);
+    return d * sumi;
+}
+
+#define MUL_MAT_VEC_IQ4(NCOLS_Y) \
+extern "C" __global__ void mul_mat_vec_iq4_nl_q8_1_cuda##NCOLS_Y( \
+    const void * vx, const void * vy, float * dst, \
+    const int ncols_x, const int nrows_x, const int nrows_y, const int nrows_dst) { \
+    mul_mat_vec_q<NCOLS_Y, QK4_NL, QI4_NL, block_iq4_nl, VDR_IQ4_NL_Q8_1_MMVQ, vec_dot_iq4_nl_q8_1> \
+        (vx, vy, dst, ncols_x, nrows_x, nrows_y, nrows_dst); \
+} \
+extern "C" __global__ void mul_mat_vec_iq4_xs_q8_1_cuda##NCOLS_Y( \
+    const void * vx, const void * vy, float * dst, \
+    const int ncols_x, const int nrows_x, const int nrows_y, const int nrows_dst) { \
+    mul_mat_vec_q<NCOLS_Y, QK_K, QI4_XS, block_iq4_xs, VDR_IQ4_XS_Q8_1_MMVQ, vec_dot_iq4_xs_q8_1> \
+        (vx, vy, dst, ncols_x, nrows_x, nrows_y, nrows_dst); \
+}
+MUL_MAT_VEC_IQ4(1)
+MUL_MAT_VEC_IQ4(2)
+MUL_MAT_VEC_IQ4(3)
+MUL_MAT_VEC_IQ4(4)
+MUL_MAT_VEC_IQ4(5)
+MUL_MAT_VEC_IQ4(6)
+MUL_MAT_VEC_IQ4(7)
+MUL_MAT_VEC_IQ4(8)
 
 extern "C" __global__ void quantize_q8_1(const float * __restrict__ x, void * __restrict__ vy, const int kx, const int kx_padded) {
     const int ix = blockDim.x*blockIdx.x + threadIdx.x;

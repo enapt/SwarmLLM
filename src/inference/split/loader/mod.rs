@@ -3512,36 +3512,56 @@ impl SplitModel {
                         // A file may write either pair as one matrix, the
                         // first's rows then the second's (Qwen4's converter).
                         None => {
-                            let mut pair = |both: &str, first: &str, second: &str, rows: usize| {
-                                let joined = format!("{prefix}.{both}.weight");
-                                if !ct.tensor_infos.contains_key(&joined) {
-                                    let mut one = |name: &str| {
-                                        q35_mm(
-                                            &mut *file,
-                                            format!("{prefix}.{name}.weight"),
-                                            &device,
-                                        )
-                                    };
-                                    return Ok((one(first)?, one(second)?));
-                                }
-                                let t = q35_tensor(&mut *file, joined.clone(), &device)?;
-                                let all = t.shape().dims().first().copied().unwrap_or(0);
-                                if all <= rows {
-                                    return Err(SwarmError::Internal(format!(
-                                        "{joined}: {all} rows, more than {rows} expected"
-                                    )));
-                                }
-                                let t = QMatMul::make_fused(t).map_err(SwarmError::internal)?;
-                                Ok((
-                                    QMatMul::from_fused_slice(t.clone(), 0, rows),
-                                    QMatMul::from_fused_slice(t, rows, all - rows),
-                                ))
-                            };
+                            // `one_product`: kept joined, one product for the two.
+                            // Else taken apart, whole rows as they are: the
+                            // gates' kernel reads two matrices in place.
+                            let mut pair =
+                                |both: &str,
+                                 first: &str,
+                                 second: &str,
+                                 rows: usize,
+                                 one_product: bool| {
+                                    let joined = format!("{prefix}.{both}.weight");
+                                    if !ct.tensor_infos.contains_key(&joined) {
+                                        let mut one = |name: &str| {
+                                            q35_mm(
+                                                &mut *file,
+                                                format!("{prefix}.{name}.weight"),
+                                                &device,
+                                            )
+                                        };
+                                        return Ok((one(first)?, one(second)?));
+                                    }
+                                    let read_on = if one_product { &device } else { &Device::Cpu };
+                                    let t = q35_tensor(&mut *file, joined.clone(), read_on)?;
+                                    let all = t.shape().dims().first().copied().unwrap_or(0);
+                                    if all <= rows {
+                                        return Err(SwarmError::Internal(format!(
+                                            "{joined}: {all} rows, more than {rows} expected"
+                                        )));
+                                    }
+                                    if !one_product {
+                                        let take = |rows: std::ops::Range<usize>| {
+                                            let rows: Vec<usize> = rows.collect();
+                                            crate::inference::layers::rows_in_order(
+                                                &t, &rows, &device,
+                                            )
+                                            .and_then(QMatMul::from_qtensor)
+                                            .map_err(SwarmError::internal)
+                                        };
+                                        return Ok((take(0..rows)?, take(rows..all)?));
+                                    }
+                                    let t = QMatMul::make_fused(t).map_err(SwarmError::internal)?;
+                                    Ok((
+                                        QMatMul::from_fused_slice(t.clone(), 0, rows),
+                                        QMatMul::from_fused_slice(t, rows, all - rows),
+                                    ))
+                                };
                             let channels = (2 * n_k_heads + n_v_heads) * state_size;
                             let (wqkv, wz) =
-                                pair("attn_qkv_gate", "attn_qkv", "attn_gate", channels)?;
+                                pair("attn_qkv_gate", "attn_qkv", "attn_gate", channels, true)?;
                             let (w_beta, w_alpha) =
-                                pair("ssm_beta_alpha", "ssm_beta", "ssm_alpha", n_v_heads)?;
+                                pair("ssm_beta_alpha", "ssm_beta", "ssm_alpha", n_v_heads, false)?;
                             KernelOrder {
                                 wqkv,
                                 wz,
@@ -5173,6 +5193,10 @@ mod expert_stack_tests {
             [G::Q2K, G::Q2K, G::Q4_0],
             [G::Q4K, G::Q4K, G::Q5_0],
             [G::Q5K, G::Q5K, G::Q5_1],
+            // #404: a popular Qwen4 file's gate and up; a down row of 96 is
+            // what IQ4_XS and Q3_K files keep as IQ4_NL.
+            [G::Iq4Xs, G::Iq4Xs, G::Iq4Nl],
+            [G::Iq4Nl, G::Iq4Nl, G::Q5_0],
         ] {
             for (tokens, gap, ceiling) in gaps(dtypes) {
                 eprintln!("{dtypes:?} {tokens} tokens: {gap:.2e} off (ceiling {ceiling:.2e})");

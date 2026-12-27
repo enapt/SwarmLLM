@@ -10632,8 +10632,7 @@ supported for contiguous tensors"); the processor's takes the view, so every pro
 passed. The weights are made contiguous after the cut — `sinks_take_their_share_on_the_cards_matmul_path`
 (red with the probe's own error before it, both caches, grouped and not).
 
-**What it changed.** `CpuReason::WeightFormatNeedsTheProcessor` and its dashboard reason
-(`placement.weight_format`) are gone; `hybrid::arch_supports_hybrid` lists gpt-oss, so a card
+**What it changed.** MXFP4 no longer keeps a model on the processor; `hybrid::arch_supports_hybrid` lists gpt-oss, so a card
 too small for the 12 GB file keeps its experts in RAM (`--n-cpu-moe`'s rule, `process_pool::card_split`).
 
 **Results** (2026-11-02, `ggml-org/gpt-oss-20b-GGUF` `gpt-oss-20b-MXFP4.gguf`, the CUDA release
@@ -10675,7 +10674,7 @@ Fibonacci answer at 14.7 tok/s. Its decode width calibrated `offered=4` → 4 th
 `test-split` of that placement read 60.7 / 83.8 ms at 4 threads and 50.2 / 64.3 at 8 in an ABAB the
 same hour, so the node's step is the 4-thread step, not a slower path (FUTURE_WORK #399).
 
-## IQ4_NL and IQ4_XS: llama.cpp's bits on the processor, kept off the card (2026-11-04, FUTURE_WORK #404)
+## IQ4_NL and IQ4_XS: llama.cpp's bits, on the processor and on the card (2026-11-04, the card 2026-12-27, FUTURE_WORK #404)
 
 **Why these two first.** llama.cpp stores a row too narrow for a K-quant (fewer than 256 values) in
 IQ4_NL when it writes a Q2_K, Q3_K or IQ4_XS file, so files NAMED for a K-quant carry it (#394: a
@@ -10731,22 +10730,55 @@ parting a near-tie (0.161), as a different rounding of the activations parts at 
 quantizer of llama.cpp's x86 build reads -127 — the repacked kernels' too
 (`repack.cpp::ggml_quantize_mat_q8_K_4x8_generic`).
 
-**Kept off the card.** No card kernel of this build reads either type: candle's `QCudaStorage`
-falls back to dequantizing in HOST memory and uploading for every product — seconds a token. So a
-model whose header holds IQ4_NL or IQ4_XS is placed on the processor
-(`split::holds_weights_the_card_cannot_read` → `process_pool::CpuReason::WeightFormatNeedsTheProcessor`,
-after the owner's own setting, the truer answer where both hold), shown in the dashboard's placement
-reason and `swarmllm status`. The model browser offers such files (they are hostable,
-`model::huggingface::quant_is_unreadable` reads `READABLE_IQ_TYPES`) and recommends any other
-hostable file before them (`admin_hf::search::recommended_file`: Q4_K_M, the smallest Q4, then a file
-a card reads, then an IQ4). The card kernels are #404 (1a): the vendored MMQ headers already carry
-llama.cpp's IQ4 dot products; no instance file and no candle mat-vec or dequantise exists yet.
+**On the card since 2026-12-27.** Until then a model whose header held either type was placed on the processor whole
+(`CpuReason::WeightFormatNeedsTheProcessor`): candle's card path dequantized such a weight in HOST memory and uploaded it for every
+product. Why it mattered: every much-downloaded Qwen4 35B file holds IQ4 weights (#788), as files named for a K-quant do.
 
-**Moved from `arch-inference.md` (trimmed 2026-11-17):** Candle's card path would dequantise IQ4_NL / IQ4_XS in host memory per product, so such a model stays on the processor (`READABLE_IQ_TYPES`, #404).
+**A weight type is read by five kernels on a card, and needs them all**, or one path falls back to host memory or refuses:
+1. dequantise, f32 and f16 (`quantized.cu` `DEQUANTIZE(iq4_nl)`, `DEQUANTIZE_K(iq4_xs)`; `cuda.rs::has_dequantize_kernel`): the f16 copy
+   cuBLAS multiplies, a token table read by rows;
+2. the product of 1-8 rows (`mul_mat_vec_iq4_{nl,xs}_q8_1_cudaN`: every decode step);
+3. llama.cpp's MMQ (`ggml_mmq/mmq_type_iq4_{nl,xs}.cu`, one instance file a type): prompts and checks;
+4. the stacked experts' two kernels (`moe/gguf.cuh`, `moe_gguf.cu`, `moe_wmma_gguf.cu`; ids 20 and 21 of `moe_card::kernel_type`);
+5. nothing for the forced per-block path (`set_force_dmmv`), which this build never takes: it bails by name.
+The blocks, the table and the dot products are llama.cpp's own (`vecdotq.cuh`, `convert.cu` at `4b1a27f`).
 
-From the rules file (moved 2026-11-29):
+**Checked.** The card's dequantise is the processor's bit for bit (`the_card_dequantizes_iq4_and_mxfp4_as_the_processor_does`); products of 2-300
+rows against the f32 product of the same weight, and which kernel ran (`many_rows_on_the_card_match_the_f32_product_of_the_same_weight`); stacked
+experts (`a_card_layer_keeps_32_block_experts_stacked_and_reads_them_right`). A run's scale read one off turns all three red. Then two
+real files of bartowski's, 300 tokens of prose, every position's scores (`~/swarmllm-gate/n1227/iq4/base.sh`; median cosine / same first choice):
 
-- **`split::holds_weights_the_card_cannot_read`** — IQ4_NL / IQ4_XS have llama.cpp's bits on the processor only (#404; `READABLE_IQ_TYPES`), so `process_pool::cpu_reason` keeps such a model there (`CpuReason::WeightFormatNeedsTheProcessor`); a type leaves it only with card kernels checked as MXFP4's were. → § "IQ4_NL and IQ4_XS: llama.cpp's bits on the processor, kept off the card"
+| | Llama 3.2 3B IQ4_XS | Qwen2.5 0.5B IQ4_XS (120 of 168 tensors IQ4_NL) |
+|---|---|---|
+| our card against llama.cpp's card, one pass | 0.999871 / 299 of 300 | 0.999334 / 292 |
+| the same, 200 of the tokens one at a time | 0.999874 / 298 | 0.999323 / 293 |
+| llama.cpp's card against its own processor | 0.999546 / 292 | 0.998836 / 287 |
+
+**Measured** (RTX 3070 Laptop, 8 GB, the 3B whole, the live node stopped, `~/swarmllm-gate/n1227/iq4/sweep.sh`; six questions, tokens a second
+written, and the wait for the first word after a document of 1,145-1,690 tokens):
+
+| | written | after a document |
+|---|---|---|
+| IQ4_XS on the card | 116-183 | 0.33-0.36 s |
+| IQ4_XS on the processor, where it ran before | 19-24 | 23-34 s |
+| Q4_K_M on the card | 111-138 | 0.41-0.47 s |
+| Q4_K_M on the processor | 18-24 | 8-12 s |
+
+llama.cpp's own `llama-bench` on this card and file: 5,019 tokens a second read (512), 133 written; ours in the bench 5,467-5,534 (896) and
+147-149. The processor's wait is the one figure that stays bad: K-quants have repacked kernels there and IQ4 has none (#404).
+
+**From how many rows MMQ takes over** (`mmq_fewest_rows_default`), ms a forward, two passes, the vector kernel / MMQ:
+
+| rows | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|
+| 3B, all IQ4_XS | 8.2 / 10.2 | 8.7 / 9.4 | 9.6 / 9.6 | 12.1 / 10.0 | 12.4 / 9.0 | 14.3 / 9.7 | 17.0 / 9.8 |
+| 0.5B, mostly IQ4_NL | 2.7 / 2.8 | 2.8 / 3.0 | 3.1 / 3.0 | 3.4 / 3.2 | 3.6 / 3.3 | 4.1 / 3.4 | 4.7 / 3.5 |
+
+So both take it from 5, where a K-quant takes it from 4 and Q8_0 from 7.
+
+**The model browser** offers such files (`model::huggingface::quant_is_unreadable` reads `READABLE_IQ_TYPES`) and recommends Q4_K_M, the smallest
+Q4, then an IQ4, then the first file this engine reads (`admin_hf::search::recommended_file`). `OnProcessorBecause::WeightFormatNeedsTheProcessor`
+stays in the wire types: releases up to v0.3.363 still say it.
 
 ## The popular models of 2026-11-02, checked against llama.cpp master on the processor and the card
 
@@ -11461,8 +11493,8 @@ of room, and the split wrote as before.
 
 **What it is.** `qwen4exp` (Qwen4 35B-A3B, Qwen3.8-Flash-Next): Qwen 3.5's hybrid, three recurrent layers and one of attention, with
 four additions. Ported from llama.cpp master (`src/models/qwen4exp.cpp`) and the real file's header. Built: the layers and the table of
-word groups (next section), whole and split, on the processor. Not run yet: an upload in several files, as the published 35B is; and the
-family itself is refused until a real reply is checked (`SWARMLLM_UNCHECKED_FAMILIES=qwen4exp`).
+word groups (next section), whole and split, on the processor, on a card and across both. A real file's replies are checked (below); the
+family stays behind `SWARMLLM_UNCHECKED_FAMILIES=qwen4exp` for its limit of 2,048 positions, too few to hand a newcomer.
 
 - **The streams** (`inference::residual_streams`): there is no layer norm and no `output_norm`. The hidden state is four rows side by
   side; a low-rank gate mixes them into the row a half reads, and the half's output joins each stream by its own weight.
@@ -11474,11 +11506,32 @@ family itself is refused until a real reply is checked (`SWARMLLM_UNCHECKED_FAMI
 - **Attention chooses 2,048 positions by a sparse index**, which this engine does not read. Up to that many every position is chosen,
   so the context is held there (`gguf_meta::attends_everything_up_to`), for the header's figure and the loader's alike.
 - A decode step is not captured on a card (`decode_graph_ineligibility`), and an adapter is refused.
+- **A joined matrix's shares are views on a card** (`QMatMul::forward_shared`). Q|K|V beside the gate is one product, so
+  `DeltaNetWeights::projected` copies Q|K|V out of it: the convolution's kernel and the rows a step keeps for a rewind refuse a view, and
+  every step of 2 to 32 rows was refused for it until 2026-12-27. beta|alpha is taken apart at load instead, whole rows, still
+  quantized: the gates' kernel reads two matrices in place, and as one product it was multiplied twice.
 
 **Checked.** Random-weight files (`examples/make_tiny_qwen4exp_gguf.py`, `PLE=0`: 8 layers) against llama.cpp master, 24 positions, f32
 caches here: worst cosine 0.999999 over four seeds, largest difference 0.007 of 7; the same file whole, cut at layer 1, 3, 4 or 5, and with its
 matrices apart gives one answer. With the 8-bit cache rows a processor uses by default, 0.99946. A Q8_0 file reads 0.78, and is no
-test: llama.cpp is 0.60 from itself on the same weights written as f32, and we are 0.61 from ourselves.
+test: llama.cpp is 0.60 from itself on the same weights written as f32, and we are 0.61 from ourselves. **On a card** (2026-12-27): whole, a
+word at a time and in sevens 1.000000; the last layers on the processor 0.99969, experts in memory 0.999999. In CI's card tests:
+`qwen4_scores_as_llama_cpp_does_on_a_card`.
+
+**The real 35B-A3B** (bartowski's Q2_K, 26.3 GB of which 11.5 are the table; 193 tokens of a chat, 2026-12-27). A 2-bit file rounds hard, so
+the yardstick is llama.cpp against itself:
+
+| | median cosine | worst position | same first choice |
+|---|---|---|---|
+| llama.cpp's processor build, against its card build with no layer placed there | 0.9915 | 0.540 | 176 / 193 |
+| llama.cpp on the card (30 layers' experts in memory), against each of those two | 0.9917, 0.9934 | 0.075 | 178, 172 |
+| ours on a card, against each of those three | 0.9906 to 0.9921 | 0.087 | 177 to 180 |
+
+The one deep dip is position 170 for both engines, and there ours is llama.cpp's card (0.953). Layer by layer the difference grows
+smoothly (0.9% after layer 1, 1.2, 1.4, 2.3% after layer 7; llama.cpp's own 0.8, 1.0, 1.2, 1.9%), with no layer where it jumps: **that is
+the test to run before calling a low-bit file's dip a defect** (`~/swarmllm-gate/n1227/qwen4/real/`: `layers.sh`, `control.sh`).
+Through a node, from parts: 18 to 22 tokens a second on an 8 GB laptop card with 16 GB of memory (36 of 40 layers' experts in
+memory, 57 of 256 a layer in slots), three questions answered correctly; the first load took 82 s off a slow disk.
 
 **A dip that was not rounding, and not the family.** The first comparison read 0.9907 at six positions beside a median of 0.9997. A layer
 worked out in f64 numpy sat on llama.cpp (4e-7) and not on us (5e-4 at every position, 1.4e-2 at one), and landed on us (7e-7) once its
@@ -11760,8 +11813,7 @@ Tests: `a_fused_gate_up_stack_is_cut_into_the_gate_and_up_a_separate_file_holds`
 **What it replaced.** The 26B-A4B's down experts are 704 wide, not a multiple of 256, so
 llama.cpp's quantizer stores them in a 32-block type (`tensor_type_fallback`, `llama-quant.cpp`
 at master 2026-10-16): a Q2_K or Q3_K upload's become Q4_0, Q4_K's Q5_0, Q5_K's Q5_1, Q6_K's
-Q8_0 (an IQ upload's IQ4_NL — but no IQ type loads in this build at all: the header probe refuses
-one before a byte moves, naming a K-quant build instead). `moe_gemm_gguf` read Q8_0 and
+Q8_0 (an IQ upload's IQ4_NL, which these kernels read since 2026-12-27, #404). `moe_gemm_gguf` read Q8_0 and
 Q2_K-Q6_K only, so `StackedExperts::fit` refused every such layer: card-held experts ran one at a
 time, outside the decode graph, and RAM-held experts never got the prompt card — a 512-token chunk
 took 10.4 s, 7.9 s of it "moe ffn on the processor".

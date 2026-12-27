@@ -2796,27 +2796,6 @@ mod iq4_tests {
             }
         }
     }
-
-    /// A model holding IQ4 weights is one no card kernel of this build reads,
-    /// so it is kept on the processor (`CpuReason::WeightFormatNeedsTheProcessor`);
-    /// a model of K-quants is not.
-    #[test]
-    fn a_header_holding_iq4_is_one_the_card_cannot_read() {
-        let dev = Device::Cpu;
-        let w = Tensor::zeros((4, 256), candle_core::DType::F32, &dev).unwrap();
-        let header = |dtype| {
-            let q = QTensor::quantize(&w, dtype).unwrap();
-            let mut file = std::io::Cursor::new(Vec::new());
-            gguf_file::write(&mut file, &[], &[("blk.0.ffn_down.weight", &q)]).unwrap();
-            file.set_position(0);
-            gguf_file::Content::read(&mut file).unwrap()
-        };
-        use crate::inference::split::holds_weights_the_card_cannot_read as cannot;
-        assert!(cannot(&header(GgmlDType::Iq4Nl)));
-        assert!(cannot(&header(GgmlDType::Iq4Xs)));
-        assert!(!cannot(&header(GgmlDType::Q4K)));
-        assert!(!cannot(&header(GgmlDType::Mxfp4)));
-    }
 }
 
 #[cfg(test)]

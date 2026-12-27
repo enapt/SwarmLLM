@@ -157,9 +157,10 @@ MoE model needs about its file's size in memory, and it is planned at its
 full size (every expert is resident; nothing pages experts in and out).
 On a graphics card too small for all of it, the experts of as many layers as
 needed are kept in the computer's memory and everything else stays on the
-card; the card runs experts stored as Q2_K-Q6_K, Q8_0, Q4_0, Q4_1, Q5_0 or
-Q5_1 (the last four since 0.3.241, for Gemma 4's 26B-A4B).
-Of the `IQ*` quantizations, IQ4_NL and IQ4_XS run on the processor. The others
+card; the card runs experts stored as Q2_K-Q6_K, Q8_0, Q4_0, Q4_1, Q5_0,
+Q5_1, IQ4_NL or IQ4_XS.
+Of the `IQ*` quantizations, IQ4_NL and IQ4_XS run, on a card and on the
+processor (up to v0.3.363 on the processor only). The others
 (IQ1_S, IQ3_XXS, …) cannot be read by this engine and are refused with a
 message naming the type; choose a K-quant.
 

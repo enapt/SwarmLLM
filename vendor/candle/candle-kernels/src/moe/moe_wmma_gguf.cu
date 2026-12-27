@@ -161,6 +161,31 @@ __forceinline__ __device__ void dequantize_block_warp(
             }
             break;
         }
+        // SwarmLLM patch: IQ4_NL, laid out as Q4_0, and IQ4_XS, eight such runs
+        // with a scale each (FUTURE_WORK #404); 32 lanes, each value llama.cpp's
+        // `dequantize_row_iq4_nl` / `_xs`.
+        case 20: { // iq4_nl
+            const int i = threadIdx.x;
+            const block_iq4_nl* b = (const block_iq4_nl*)quant_in;
+            if (i < QK4_NL) {
+                const uint8_t q = b->qs[i % (QK4_NL / 2)];
+                const int v = kvalues_iq4nl[i < QK4_NL / 2 ? (q & 0x0F) : (q >> 4)];
+                dequant_out[i] = T((float)v * __half2float(b->d));
+            }
+            break;
+        }
+        case 21: { // iq4_xs
+            const int i = threadIdx.x;
+            const block_iq4_xs* b = (const block_iq4_xs*)quant_in;
+            if (i < 32) {
+                for (int ib = 0; ib < QK_K / 32; ++ib) {
+                    const uint8_t q = b->qs[16 * ib + i % 16];
+                    const int v = kvalues_iq4nl[i < 16 ? (q & 0x0F) : (q >> 4)];
+                    dequant_out[32 * ib + i] = T((float)v * __half2float(b->d) * iq4_xs_scale(b, ib));
+                }
+            }
+            break;
+        }
         default:
             break;
     }
@@ -444,6 +469,10 @@ __global__ void moe_gemm_gguf_prefill_kernel(
         LAUNCH_MOE_GGUF_PREFILL_32(DTYPE, QK5_1, block_q5_1);\
     } else if (gguf_type == 19) {\
         LAUNCH_MOE_GGUF_PREFILL_32(DTYPE, QK_MXFP4, block_mxfp4);\
+    } else if (gguf_type == 20) {\
+        LAUNCH_MOE_GGUF_PREFILL_32(DTYPE, QK4_NL, block_iq4_nl);\
+    } else if (gguf_type == 21) {\
+        LAUNCH_MOE_GGUF_PREFILL_32(DTYPE, QK_K, block_iq4_xs);\
     }
 
 
@@ -503,6 +532,12 @@ extern "C" void moe_gemm_gguf_prefill(
     } else if (gguf_type == 19) {//MXFP4: 19,
         block_size_bytes = sizeof(block_mxfp4);
         qk = QK_MXFP4;
+    // SwarmLLM patch: IQ4_NL and IQ4_XS (FUTURE_WORK #404).
+    } else if (gguf_type == 20) {//IQ4_NL: 20,
+        block_size_bytes = sizeof(block_iq4_nl);
+        qk = QK4_NL;
+    } else if (gguf_type == 21) {//IQ4_XS: 21,
+        block_size_bytes = sizeof(block_iq4_xs);
     }
 
     // 1. A tile: [M_BLK, qk] (dequantized)

@@ -9087,7 +9087,9 @@ impl LayerWeights {
 pub(crate) mod moe_bank;
 pub(crate) mod moe_card;
 mod qwen35;
-pub(crate) use qwen35::{GroupedValueHeads, InputProjections, KernelOrder, ValueHeadOrder};
+pub(crate) use qwen35::{
+    rows_in_order, GroupedValueHeads, InputProjections, KernelOrder, ValueHeadOrder,
+};
 
 /// Flow stores grown this process, a layer each (`qwen35::FlowRows::make_room`):
 /// the pace probe's evidence that a store's freed slots were written again.
@@ -12319,6 +12321,9 @@ mod card_quantized_products {
             // gpt-oss's experts (#390 step 7): MMVQ, llama.cpp's MMQ, and the
             // card-dequantized cuBLAS product below either.
             GgmlDType::Mxfp4,
+            // The same three for IQ4 (#404).
+            GgmlDType::Iq4Nl,
+            GgmlDType::Iq4Xs,
         ];
         for dtype in types {
             let every_width: &[usize] = &[5, 8, 9, 16, 33, 64, 300];
@@ -12377,6 +12382,60 @@ mod card_quantized_products {
                     );
                 }
             }
+        }
+    }
+
+    /// The card reads an IQ4_NL, IQ4_XS or MXFP4 weight as the processor does,
+    /// bit for bit, in f32 and rounded to f16 (#404): every product test here
+    /// takes the card's own dequantized weight as the truth, so a nibble, a
+    /// table entry or a run's scale read wrongly in BOTH would pass them. The
+    /// processor's are llama.cpp's bits (`inference::iq4_tests`). Each block has
+    /// its own size, so that a neighbour's scale shows.
+    #[test]
+    fn the_card_dequantizes_iq4_and_mxfp4_as_the_processor_does() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+        let Ok(card) = Device::new_cuda(0) else {
+            eprintln!("SKIPPED: no card");
+            return;
+        };
+        let (n, k) = (45usize, 256usize);
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let w: Vec<f32> = (0..n * k)
+            .map(|i| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let v = (seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5;
+                v * (1 + (i / 32) % 11) as f32
+            })
+            .collect();
+        for dtype in [GgmlDType::Iq4Nl, GgmlDType::Iq4Xs, GgmlDType::Mxfp4] {
+            let on = |device: &Device| {
+                let w = Tensor::from_vec(w.clone(), (n, k), device).unwrap();
+                QTensor::quantize(&w, dtype).unwrap()
+            };
+            let (here, there) = (on(&Device::Cpu), on(&card));
+            assert_eq!(here.data().unwrap(), there.data().unwrap(), "{dtype:?}");
+            let bits = |t: Tensor| -> Vec<u32> {
+                let t = t.to_device(&Device::Cpu).unwrap().flatten_all().unwrap();
+                let t = t
+                    .to_dtype(candle_core::DType::F32)
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap();
+                t.into_iter().map(f32::to_bits).collect()
+            };
+            assert_eq!(
+                bits(there.dequantize(&card).unwrap()),
+                bits(here.dequantize(&Device::Cpu).unwrap()),
+                "{dtype:?} in f32"
+            );
+            assert_eq!(
+                bits(there.dequantize_f16(&card).unwrap()),
+                bits(here.dequantize_f16(&Device::Cpu).unwrap()),
+                "{dtype:?} in f16"
+            );
         }
     }
 

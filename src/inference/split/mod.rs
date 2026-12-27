@@ -76,7 +76,6 @@ pub use self::entry::BatchItem;
 pub use self::entry::{trim_split_model_cache, SplitModelEntry, SplitModelKey};
 pub use self::executor::{Capture, SkipBridge};
 #[cfg(any(feature = "candle-cuda", test))]
-pub(crate) use self::gguf_meta::holds_weights_the_card_cannot_read;
 #[cfg(test)]
 pub(crate) use self::gguf_meta::table_home_is_the_machine;
 pub(crate) use self::gguf_meta::tensor_byte_size;

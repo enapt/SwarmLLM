@@ -136,26 +136,11 @@ pub const UNREADABLE_GGML_TYPES: &[(u32, &str)] = &[
 /// The `IQ*` types the vendored candle reads (#404): IQ4_NL — what llama.cpp
 /// stores a row too narrow for a Q2_K / Q3_K / IQ4_XS file's K-quant in, so
 /// those files carry it — and IQ4_XS, a common pick for a large model. Both
-/// are llama.cpp's bits on the processor (`BlockIq4Nl`, `BlockIq4Xs`); no card
-/// kernel reads them yet (`holds_weights_the_card_cannot_read`). A file
+/// are llama.cpp's bits on the processor (`BlockIq4Nl`, `BlockIq4Xs`) and on a
+/// card (the vendored `quantized.cu`, `ggml_mmq`, `moe/`). A file
 /// NAMED for one is hostable (`model::huggingface::quant_is_unreadable`); the
 /// other `IQ*` names stay refused, as a mix's name (`IQ3_M`) means its types.
 pub const READABLE_IQ_TYPES: &[(u32, &str)] = &[(20, "IQ4_NL"), (23, "IQ4_XS")];
-
-/// Whether a file holds a weight no card kernel of this build reads: IQ4_NL or
-/// IQ4_XS ([`READABLE_IQ_TYPES`]). The vendored candle multiplies them on the
-/// processor and, on a card, only by dequantizing in HOST memory for every
-/// product (`QCudaStorage::dequantize`'s fallback): seconds a token. So a model
-/// holding one is kept off the card
-/// (`process_pool::CpuReason::WeightFormatNeedsTheProcessor`) until a card
-/// kernel reads it (#404) — as MXFP4 was until its kernels landed (#390 step 7).
-#[cfg(any(feature = "candle-cuda", test))]
-pub(crate) fn holds_weights_the_card_cannot_read(ct: &gguf_file::Content) -> bool {
-    use candle_core::quantized::GgmlDType;
-    ct.tensor_infos
-        .values()
-        .any(|t| matches!(t.ggml_dtype, GgmlDType::Iq4Nl | GgmlDType::Iq4Xs))
-}
 
 /// The words [`explain_gguf_parse_error`] says a file's quantization with, and
 /// that `model::huggingface::probe_failure` recognises it by — one constant,

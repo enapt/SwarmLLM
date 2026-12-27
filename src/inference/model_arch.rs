@@ -284,6 +284,11 @@ impl ModelArch {
     /// **Muse Glimmer passed its own** (2026-12-27): on the real 30B at Q2_K
     /// its greedy replies are llama.cpp master's word for word (62 and 60
     /// tokens), and card, processor and llama.cpp stand equally far apart.
+    ///
+    /// **Qwen4 passed its own too** (#788, 2026-12-27: the real 35B-A3B at
+    /// Q2_K, as near llama.cpp as llama.cpp is to itself) and still waits:
+    /// its attention past 2,048 positions is not built, and `auto` would hand
+    /// a newcomer a conversation that ends there.
     pub fn is_supported(&self) -> bool {
         !matches!(
             self,
@@ -291,8 +296,8 @@ impl ModelArch {
         ) && (!self.awaits_a_real_check() || unchecked_family_named(&self.to_string()))
     }
 
-    /// A family whose loader matched llama.cpp on test files only — see
-    /// [`Self::is_supported`].
+    /// A family whose loader matched llama.cpp on test files only, or that is
+    /// checked but not whole (Qwen4) — see [`Self::is_supported`].
     fn awaits_a_real_check(&self) -> bool {
         matches!(
             self,

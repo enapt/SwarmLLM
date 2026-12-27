@@ -1882,7 +1882,8 @@ pub enum OnProcessorBecause {
     DriverNotAnswering,
     /// NVIDIA's libraries this build opens are not installed.
     CudaLibrariesMissing,
-    /// The model's weights are in a format only the processor reads here.
+    /// The model's weights are in a format only the processor reads there: said
+    /// by releases up to v0.3.363 of IQ4, which a card reads since.
     WeightFormatNeedsTheProcessor,
     /// Split: a prompt too long for the room beside the whole model came
     /// lately, and layers moved off the card to keep room for the next.

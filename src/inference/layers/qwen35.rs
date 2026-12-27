@@ -349,7 +349,7 @@ impl GroupedValueHeads {
 /// Rows `rows` of a quantized matrix, in that order, as a new matrix on
 /// `device` — whole rows, so whole quantization blocks: nothing is
 /// dequantized. Every row asked for must be one of the matrix's.
-fn rows_in_order(t: &QTensor, rows: &[usize], device: &Device) -> CandleResult<QTensor> {
+pub(crate) fn rows_in_order(t: &QTensor, rows: &[usize], device: &Device) -> CandleResult<QTensor> {
     let (n_rows, cols) = t.shape().dims2()?;
     let dtype = t.dtype();
     if !cols.is_multiple_of(dtype.block_size()) {
@@ -382,6 +382,21 @@ impl DeltaNetWeights {
 
     fn value_dim(&self) -> usize {
         self.n_v_heads * self.v_head_dim
+    }
+
+    /// A step's two wide projections of `x`, its activation quantized once for
+    /// both ([`QMatMul::forward_shared`]): Q | K | V, `[b, seq, 2·nk·kd +
+    /// nv·vd]` and contiguous, and the output gate's input, `[b, seq, nv·vd]`.
+    ///
+    /// Where a file keeps the two as one matrix (Qwen4's `attn_qkv_gate`), a
+    /// card hands both back as views of one product. The first is copied out:
+    /// the convolution's kernel reads it whole, and the rows a step keeps for
+    /// a rewind are written with `slice_set`; both refuse a view.
+    fn projected(&self, x: &Tensor) -> CandleResult<[Tensor; 2]> {
+        let [mixed, z]: [Tensor; 2] = QMatMul::forward_shared(x, &[&self.wqkv, &self.wz])?
+            .try_into()
+            .map_err(|_| candle_core::Error::Msg("two projections, two outputs".into()))?;
+        Ok([mixed.contiguous()?, z])
     }
 
     /// Whether this layer's delta rule, on a card, is the card kernel: the
@@ -477,13 +492,9 @@ impl DeltaNetWeights {
             self.v_head_dim,
         );
 
-        // One activation, quantized once for both (`QMatMul::forward_shared`).
         let ([mixed, z], gates): ([Tensor; 2], _) =
             crate::inference::prof::timed!(crate::inference::prof::Stage::DeltaIn, {
-                let both: [Tensor; 2] = QMatMul::forward_shared(x, &[&self.wqkv, &self.wz])?
-                    .try_into()
-                    .map_err(|_| candle_core::Error::Msg("two projections, two outputs".into()))?;
-                (both, self.gates(x)?)
+                (self.projected(x)?, self.gates(x)?)
             });
         // mixed [b, seq, 2·nk·kd + nv·vd], z [b, seq, nv·vd]
         // A tree of guesses (#437): each row's parent among the step's rows —
@@ -757,9 +768,7 @@ impl DeltaNetWeights {
             .expect("set by flow_from")
             .check_walk(walk, before, &parents)?;
 
-        let [mixed, z]: [Tensor; 2] = QMatMul::forward_shared(x, &[&self.wqkv, &self.wz])?
-            .try_into()
-            .map_err(|_| candle_core::Error::Msg("two projections, two outputs".into()))?;
+        let [mixed, z] = self.projected(x)?;
         let gates = self.gates(x)?;
         // The walk's row may be one an earlier forward read: the anchor goes
         // there first, so fewer rows are read again.
@@ -5650,8 +5659,12 @@ mod tests {
     /// A DeltaNet layer on a card — its convolution, gates and L2 norm one
     /// launch each, its delta rule reading the gates' two blocks — writes what
     /// the processor's writes, to float rounding: a prompt chunk, single
-    /// steps and a 3-row check, each from the state the last one left. The
-    /// gates swapped land far off, so the comparison sees a block misread.
+    /// steps and a 3-row check, each from the state the last one left. And with
+    /// Q | K | V and the output gate one matrix, as a Qwen4 file stores them:
+    /// the rows a step keeps are then a share of a wider product, which every
+    /// step of 2 to 32 rows was refused for until 2026-12-27 ("slice-set only
+    /// supports contiguous tensors"). The gates swapped land far off, so the
+    /// comparison sees a block misread.
     #[cfg(feature = "candle-cuda")]
     #[test]
     fn a_deltanet_layer_on_the_card_is_the_processors() {
@@ -5660,34 +5673,50 @@ mod tests {
             eprintln!("SKIPPED: no card");
             return;
         };
-        let (on_cpu, on_card) = head_width_weights(&device);
+        let (on_cpu, mut on_card) = head_width_weights(&device);
         assert!(on_card.delta_rule_runs_on_the_card_kernel());
         let x = Tensor::randn(0f32, 1.0, (1, 18, 256), &Device::Cpu).unwrap();
-        let (mut cpu_state, mut card_state) = (None, None);
-        let mut at = 0;
-        for len in [12usize, 1, 1, 3, 1] {
-            let chunk = x.narrow(1, at, len).unwrap();
-            let want = on_cpu
-                .forward_deltanet_into(&chunk, &mut cpu_state, at, false)
-                .unwrap();
-            let got = on_card
-                .forward_deltanet_into(
-                    &chunk.to_device(&device).unwrap(),
-                    &mut card_state,
-                    at,
-                    true,
-                )
-                .unwrap()
-                .to_device(&Device::Cpu)
-                .unwrap();
-            let scale = want.abs().unwrap().flatten_all().unwrap().max(0).unwrap();
-            let scale: f32 = scale.to_scalar().unwrap();
-            let diff = max_abs_diff(&got, &want);
-            assert!(
-                diff <= 1e-4 * scale.max(1.0),
-                "{len} rows at {at}: {diff} off (outputs up to {scale})"
-            );
-            at += len;
+        for one_matrix in [false, true] {
+            if one_matrix {
+                // The weights are what the projections make of the unit rows.
+                let units = Tensor::eye(256, DType::F32, &Device::Cpu).unwrap();
+                let of = |m: &super::super::QMatMul| m.forward(&units).unwrap().t().unwrap();
+                let (qkv, z) = (of(&on_cpu.wqkv), of(&on_cpu.wz));
+                let (first, rest) = (qkv.dim(0).unwrap(), z.dim(0).unwrap());
+                let both = Tensor::cat(&[qkv, z], 0).unwrap();
+                let both = both.to_device(&device).unwrap();
+                let both =
+                    QTensor::quantize(&both, candle_core::quantized::GgmlDType::F32).unwrap();
+                let both = super::super::QMatMul::make_fused(both).unwrap();
+                on_card.wqkv = super::super::QMatMul::from_fused_slice(both.clone(), 0, first);
+                on_card.wz = super::super::QMatMul::from_fused_slice(both, first, rest);
+            }
+            let (mut cpu_state, mut card_state) = (None, None);
+            let mut at = 0;
+            for len in [12usize, 1, 1, 3, 1] {
+                let chunk = x.narrow(1, at, len).unwrap();
+                let want = on_cpu
+                    .forward_deltanet_into(&chunk, &mut cpu_state, at, false)
+                    .unwrap();
+                let got = on_card
+                    .forward_deltanet_into(
+                        &chunk.to_device(&device).unwrap(),
+                        &mut card_state,
+                        at,
+                        true,
+                    )
+                    .unwrap()
+                    .to_device(&Device::Cpu)
+                    .unwrap();
+                let scale = want.abs().unwrap().flatten_all().unwrap().max(0).unwrap();
+                let scale: f32 = scale.to_scalar().unwrap();
+                let diff = max_abs_diff(&got, &want);
+                assert!(
+                    diff <= 1e-4 * scale.max(1.0),
+                    "{len} rows at {at}, one matrix {one_matrix}: {diff} off (outputs up to {scale})"
+                );
+                at += len;
+            }
         }
 
         // The null control: the gates swapped, through the card's delta rule.

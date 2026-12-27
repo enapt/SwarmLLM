@@ -125,6 +125,58 @@ fn qwen4_scores_as_llama_cpp_does_however_it_is_split_and_read() {
     }
 }
 
+/// The same scores on a card: every layer there, the last two on the
+/// processor, and all there but two layers' experts. In pieces a step keeps
+/// the rows of (2 to 32), which a card wrote from a view of a wider product
+/// and refused until 2026-12-27.
+#[cfg(feature = "candle-cuda")]
+#[test]
+fn qwen4_scores_as_llama_cpp_does_on_a_card() {
+    use super::super::{CPU_EXPERT_LAYERS, GPU_LAYER_LIMIT};
+    use std::sync::atomic::Ordering::Relaxed;
+    let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+    if Device::new_cuda(0).is_err() {
+        eprintln!("SKIPPED: no card");
+        return;
+    }
+    let _allowed = unchecked_families_load_here();
+    let limits = (
+        GPU_LAYER_LIMIT.load(Relaxed),
+        CPU_EXPERT_LAYERS.load(Relaxed),
+    );
+    // (…, layers on the card, layers whose experts stay here; 0: no limit, none).
+    for (what, on_card, experts_here) in [
+        ("whole", 0, 0),
+        ("two layers here", 2, 0),
+        ("two layers' experts here", 0, 2),
+    ] {
+        GPU_LAYER_LIMIT.store(on_card, Relaxed);
+        CPU_EXPERT_LAYERS.store(experts_here, Relaxed);
+        let model = SplitModel::load_from_gguf(Path::new(FILE), 0, 4, true, true, false);
+        GPU_LAYER_LIMIT.store(limits.0, Relaxed);
+        CPU_EXPERT_LAYERS.store(limits.1, Relaxed);
+        let mut segments = [model.unwrap()];
+        assert!(segments[0].device.is_cuda(), "{what}");
+        assert_eq!(
+            segments[0].layer_devices.is_empty(),
+            on_card == 0,
+            "{what}: layers where they were asked for"
+        );
+        for pieces in [vec![32], vec![1; 32], vec![7, 2, 1, 1, 13, 8]] {
+            let (store, mut at) = (store(), 0);
+            for len in pieces {
+                let scores = read(&mut segments, &store, "r", at, &TOKENS[at..at + len]);
+                let scores = scores.to_device(&Device::Cpu).unwrap();
+                for row in 0..len {
+                    let what = format!("{what}, {len} at {at}");
+                    assert_llama_cpp_scores(&what, at + row, &scores.i(row).unwrap());
+                }
+                at += len;
+            }
+        }
+    }
+}
+
 /// A check of five guesses keeps two: the words after them are read with the
 /// words kept, not with the three the reply never took.
 #[test]
