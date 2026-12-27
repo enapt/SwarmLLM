@@ -10637,7 +10637,8 @@ impl ModelProcessPool {
         // live headroom sees.
         while let Some(budget) = self.ram_budget_standing(requester) {
             let committed = self.ram_committed_mb();
-            if budget.allows(committed, needed_mb) {
+            // What no unload would let in ends no idle model.
+            if budget.allows(committed, needed_mb) || budget.takes_nothing_new() {
                 break;
             }
             // Longest-resident worker that is not serving anything and holds some

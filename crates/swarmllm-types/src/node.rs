@@ -875,6 +875,25 @@ impl<'de> Deserialize<'de> for PartsNotListed {
     }
 }
 
+/// What a virtual machine's host returned of the memory it holds, the last time
+/// it was asked (the daemon's `balloon`, #793).
+/// A field a later build leaves out reads as its default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HostAsked {
+    /// What the host held as the ask began, MB.
+    pub held_mb: u64,
+    pub wanted_mb: u64,
+    pub returned_mb: u64,
+    pub took_s: u64,
+    /// It gave nothing while memory was left, so the ask went past what was free.
+    pub pressed: bool,
+    /// Why the ask ended: `enough`, `stood_still`, `swapping`, `no_swap_left`,
+    /// `needed_elsewhere`, `out_of_time`, `interrupted` or `failed`. Text, so that
+    /// a later build's new reason does not cost an older one the whole capability.
+    pub ended: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeCapability {
     pub node_id: NodeId,
@@ -1270,6 +1289,13 @@ pub struct NodeCapability {
     /// load; a coordinator then uses its prior. Never zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_load_ms_per_gib: Option<u32>,
+
+    /// How this virtual machine's last ask of its host for memory went (#793).
+    /// Shown, never planned by: what came back is in the memory it offers.
+    /// `None` on every other machine, and from an older node. Boxed: next to no
+    /// node has one, and every message is as large as this struct.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_asked: Option<Box<HostAsked>>,
 
     /// The most memory this node could EVER give one model, in MB: its
     /// admission ceiling with nothing else loaded — the system-memory cap
@@ -1680,6 +1706,21 @@ impl NodeCapability {
             .retain(|end| end.model_id.len() <= MOST_WORKER_END_MODEL_ID_BYTES);
         let over = self.worker_ends.len().saturating_sub(MOST_WORKER_ENDS);
         self.worker_ends.drain(..over);
+    }
+
+    /// A peer's [`Self::host_asked`] as a reader keeps it: its reason is one of
+    /// ours or a later build's word, never a text of the peer's choosing.
+    pub fn keep_host_asked_bounded(&mut self) {
+        if let Some(asked) = self.host_asked.as_mut() {
+            let a_word = asked.ended.len() <= 24
+                && asked
+                    .ended
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b == b'_');
+            if !a_word {
+                asked.ended.clear();
+            }
+        }
     }
 
     /// A peer's [`Self::rtt_minima`] as a reader keeps them: finite, above
@@ -2394,6 +2435,36 @@ mod version_compat_tests {
         assert_eq!(back.ram_room_stood_mb, Some(3072));
     }
 
+    /// What a virtual machine's host returned crosses the wire, an older node's
+    /// silence and a later one's new reason included; a text does not.
+    #[test]
+    fn what_a_host_returned_crosses_the_wire() {
+        let cap: NodeCapability = serde_json::from_value(base_fields()).unwrap();
+        assert_eq!(cap.host_asked, None);
+        assert!(serde_json::to_value(&cap)
+            .unwrap()
+            .get("host_asked")
+            .is_none());
+
+        let mut v = base_fields();
+        v["host_asked"] = serde_json::json!({
+            "held_mb": 5538, "wanted_mb": 3000, "returned_mb": 384, "took_s": 20,
+            "pressed": true, "ended": "a_later_reason",
+        });
+        let mut cap: NodeCapability = serde_json::from_value(v).unwrap();
+        cap.keep_host_asked_bounded();
+        let asked = cap.host_asked.clone().unwrap();
+        assert_eq!((asked.returned_mb, asked.pressed), (384, true));
+        assert_eq!(asked.ended, "a_later_reason");
+        let back: NodeCapability =
+            serde_json::from_value(serde_json::to_value(&cap).unwrap()).unwrap();
+        assert_eq!(back.host_asked, cap.host_asked);
+
+        cap.host_asked.as_mut().unwrap().ended = "<b>hello</b>".into();
+        cap.keep_host_asked_bounded();
+        assert_eq!(cap.host_asked.unwrap().ended, "");
+    }
+
     /// A node that predates `ram_model_budget_mb` states no budget, and a
     /// reader must fall back to the raw free-memory figure — behaving exactly
     /// as it did before the field existed. Unknown never excludes.
@@ -2488,6 +2559,7 @@ mod version_compat_tests {
             inference_held_because: None,
             ram_model_budget_mb: None,
             ram_room_stood_mb: None,
+            host_asked: None,
             ..cap
         };
         for speed in [f32::INFINITY, f32::NAN, 0.0, -1.0] {

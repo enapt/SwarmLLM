@@ -1690,6 +1690,7 @@ impl HealthMonitor {
             // Filled in below from this node's own record of the room it stated
             // (`note_stated_room`), once this round's figure is noted.
             ram_room_stood_mb: None,
+            host_asked: crate::daemon::balloon::last_ask().map(Box::new),
             disk_available_mb,
             bandwidth_mbps: 0.0,
             // Sent empty (#91 (2j)): the parts go in the parts list below,
@@ -3663,6 +3664,7 @@ pub(crate) mod tests {
             ram_available_mb: 12_000,
             ram_model_budget_mb: Some(6_000),
             ram_room_stood_mb: Some(6_000),
+            host_asked: None,
             disk_available_mb: 900_000,
             bandwidth_mbps: 0.0,
             hosted_shards: Default::default(),

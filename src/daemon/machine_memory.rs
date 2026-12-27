@@ -8,6 +8,9 @@
 //! the node, decided what did not fit. The JVM has read its container's limit
 //! since JDK 10 for the same reason; .NET and Node.js do too.
 //!
+//! A Mac's is read from the kernel's page counts (`mac_memory`): `sysinfo`'s
+//! figure there counts every running program's memory as available.
+//!
 //! Five places read machine memory — the planner's RAM budget, the worker's
 //! admission, the health monitor's advertisement, the stats API and the pool's
 //! device stats — and they read it here, so none of them can disagree with the
@@ -38,10 +41,18 @@
 //! root IS the container's cgroup.
 
 /// Memory this process may use, in bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MachineMemory {
     pub total_bytes: u64,
+    /// What may be taken without touching what other programs hold.
     pub available_bytes: u64,
+    /// What this machine would give beside it by compressing other programs'
+    /// memory: 0 on everything but a Mac. A new model gets it only for its
+    /// owner's own requests (`RamBudget::judging`).
+    pub by_compressing_bytes: u64,
+    /// The system says it is short of memory (a Mac's does): nothing more is
+    /// taken for the swarm.
+    pub short: bool,
 }
 
 /// A cgroup memory limit and the room left under it, in bytes.
@@ -52,11 +63,37 @@ struct CgroupLimit {
 }
 
 impl MachineMemory {
-    /// The host's figures under a cgroup's limit: the tighter of each.
+    /// `(total, available)` in whole MB, `(0, 0)` when unreadable: the shape
+    /// the budget code has always taken.
+    pub(crate) fn in_mb(self) -> (u64, u64) {
+        (self.total_bytes >> 20, self.available_bytes >> 20)
+    }
+
+    /// What a model that is LOADED may grow into, whoever asked for it: a
+    /// conversation it cannot hold is refused for a few hundred megabytes that
+    /// compressing gives.
+    pub(crate) fn for_a_loaded_model(self) -> u64 {
+        self.available_bytes
+            .saturating_add(self.by_compressing_bytes)
+            .min(self.total_bytes)
+    }
+
+    /// May work for another computer that needs `mb` beside what is loaded
+    /// begin? 0 available: not known on this system.
+    pub(crate) fn takes_for_others(self, mb: u64) -> bool {
+        !self.short && (self.available_bytes == 0 || self.available_bytes >> 20 >= mb)
+    }
+
+    /// The host's figures under a cgroup's limit: the tighter of each. A full
+    /// cgroup leaves next to nothing, never 0: that reads as memory that could
+    /// not be read, which nothing is judged by.
     fn capped_by(self, limit: CgroupLimit) -> Self {
         Self {
             total_bytes: self.total_bytes.min(limit.limit_bytes),
-            available_bytes: self.available_bytes.min(limit.headroom_bytes),
+            available_bytes: self
+                .available_bytes
+                .min(limit.headroom_bytes.max(1024 * 1024)),
+            ..self
         }
     }
 }
@@ -84,10 +121,13 @@ pub(super) fn machine_memory_beside_an_ask() -> Option<MachineMemory> {
     let host = MachineMemory {
         total_bytes: sys.total_memory(),
         available_bytes: sys.available_memory(),
+        ..MachineMemory::default()
     };
     if host.total_bytes == 0 {
         return None;
     }
+    #[cfg(target_os = "macos")]
+    let host = of_a_mac(host);
     let read = |path: &str| std::fs::read_to_string(path).ok();
     Some(match cgroup_limit(&read, host.total_bytes) {
         Some(limit) => host.capped_by(limit),
@@ -95,15 +135,56 @@ pub(super) fn machine_memory_beside_an_ask() -> Option<MachineMemory> {
     })
 }
 
-/// [`machine_memory`] in whole MB: `(total, available)`, `(0, 0)` when
-/// unreadable — the shape the budget code has always taken.
-pub fn machine_memory_mb() -> (u64, u64) {
-    machine_memory().map_or((0, 0), |m| {
-        (
-            m.total_bytes / (1024 * 1024),
-            m.available_bytes / (1024 * 1024),
-        )
+/// The machine's swap an ask of its host (`balloon`) may fill, in bytes: as far
+/// as this process's cgroup lets it swap (Kubernetes lets it not at all). None
+/// under a memory limit, where running short is the cgroup's shortage, which
+/// ends a program of ours, and not the machine's, which a host answers to.
+pub(super) fn swap_an_ask_may_fill() -> u64 {
+    swap_this_cgroup_may_fill(&|path: &str| std::fs::read_to_string(path).ok())
+}
+
+fn swap_this_cgroup_may_fill(read: &dyn Fn(&str) -> Option<String>) -> u64 {
+    // Any limit counts, one above the machine's memory included.
+    if cgroup_limit(read, 1 << 62).is_some() {
+        return 0;
+    }
+    let membership = read("/proc/self/cgroup").unwrap_or_default();
+    let Some(path) = membership.lines().find_map(|l| l.strip_prefix("0::")) else {
+        return u64::MAX;
+    };
+    tightest("/sys/fs/cgroup", path.trim(), u64::MAX, |dir| {
+        let limit = parse_bytes(read(&format!("{dir}/memory.swap.max"))?.trim())?;
+        let current = parse_bytes(read(&format!("{dir}/memory.swap.current"))?.trim())?;
+        Some((limit, current))
     })
+    .map_or(u64::MAX, |swap| swap.headroom_bytes)
+}
+
+/// `host` with a Mac's own reading of what is available. `sysinfo`'s stands
+/// where the kernel's counts cannot be read, and with
+/// `SWARMLLM_MAC_MEMORY=whole`, as until 2026-12-27.
+#[cfg(target_os = "macos")]
+fn of_a_mac(host: MachineMemory) -> MachineMemory {
+    use super::mac_memory;
+    if std::env::var("SWARMLLM_MAC_MEMORY").is_ok_and(|v| v.trim() == "whole") {
+        return host;
+    }
+    let ours = mac_memory::our_processes()
+        .into_iter()
+        .map(|pid| crate::api::process_memory::resident_bytes(pid, 0))
+        .sum();
+    mac_memory::room_now(ours).map_or(host, |room| MachineMemory {
+        total_bytes: host.total_bytes,
+        // Never 0, which reads as memory that could not be read.
+        available_bytes: room.untouched.clamp(1024 * 1024, host.total_bytes),
+        by_compressing_bytes: room.by_compressing,
+        short: room.short,
+    })
+}
+
+/// [`MachineMemory::in_mb`] now, `(0, 0)` when unreadable.
+pub fn machine_memory_mb() -> (u64, u64) {
+    machine_memory().unwrap_or_default().in_mb()
 }
 
 /// The tightest memory limit on this process's cgroup or any ancestor, with
@@ -267,10 +348,68 @@ mod tests {
         let host = MachineMemory {
             total_bytes: HOST,
             available_bytes: 12 * GIB,
+            ..Default::default()
         };
         let capped = host.capped_by(limit);
         assert_eq!(capped.total_bytes, 4 * GIB);
         assert_eq!(capped.available_bytes, 4 * GIB - GIB / 2);
+
+        // A full one is not one that could not be read.
+        let full = CgroupLimit {
+            headroom_bytes: 0,
+            ..limit
+        };
+        assert_eq!(host.capped_by(full).available_bytes >> 20, 1);
+    }
+
+    /// A Mac's figures as its readers take them: a loaded model counts what
+    /// compressing gives, and work for others waits while the Mac is short.
+    #[test]
+    fn what_compressing_gives_is_for_a_loaded_model_and_never_for_others() {
+        let mac = MachineMemory {
+            total_bytes: 16 * GIB,
+            available_bytes: 4 * GIB,
+            by_compressing_bytes: 3 * GIB,
+            short: false,
+        };
+        assert_eq!(mac.for_a_loaded_model(), 7 * GIB);
+        assert!(mac.takes_for_others(4096) && !mac.takes_for_others(4097));
+        let short = MachineMemory { short: true, ..mac };
+        assert_eq!(short.for_a_loaded_model(), 7 * GIB);
+        assert!(!short.takes_for_others(1));
+        assert!(MachineMemory::default().takes_for_others(4096));
+    }
+
+    /// An ask that runs a machine short needs swap its pages may go to.
+    #[test]
+    fn a_cgroup_that_may_not_swap_is_never_run_short() {
+        let own = "/sys/fs/cgroup/kubepods/pod1";
+        let with = |files: &[(&str, &str)]| {
+            let mut all = vec![("/proc/self/cgroup", "0::/kubepods/pod1\n".to_string())];
+            all.extend(files.iter().map(|(path, text)| (*path, text.to_string())));
+            swap_this_cgroup_may_fill(&fs(&all))
+        };
+        assert_eq!(with(&[]), u64::MAX);
+        let (max, current) = (
+            format!("{own}/memory.swap.max"),
+            format!("{own}/memory.swap.current"),
+        );
+        assert_eq!(with(&[(&max, "max\n"), (&current, "0\n")]), u64::MAX);
+        assert_eq!(with(&[(&max, "0\n"), (&current, "0\n")]), 0);
+        assert_eq!(with(&[(&max, "5000\n"), (&current, "2000\n")]), 3000);
+        // The one above it binds too.
+        let above = [
+            ("/sys/fs/cgroup/kubepods/memory.swap.max", "0\n"),
+            ("/sys/fs/cgroup/kubepods/memory.swap.current", "0\n"),
+        ];
+        assert_eq!(with(&above), 0);
+        // Limited in memory, whatever its swap.
+        let limited = [
+            ("/sys/fs/cgroup/kubepods/pod1/memory.max", "4294967296\n"),
+            ("/sys/fs/cgroup/kubepods/pod1/memory.current", "0\n"),
+            ("/sys/fs/cgroup/kubepods/pod1/memory.stat", "file 0\n"),
+        ];
+        assert_eq!(with(&limited), 0);
     }
 
     /// The release gate's shape (step 12e, .233): nodes that had read and
@@ -316,6 +455,7 @@ mod tests {
         let host = MachineMemory {
             total_bytes: HOST,
             available_bytes: 2 * GIB,
+            ..Default::default()
         };
         assert_eq!(host.capped_by(limit).available_bytes, 2 * GIB);
         assert_eq!(host.capped_by(limit).total_bytes, 8 * GIB);

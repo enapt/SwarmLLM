@@ -1070,7 +1070,7 @@ fn system_free_and_total_bytes() -> Option<(u64, u64)> {
         }
     }
     let m = crate::daemon::machine_memory::machine_memory()?;
-    let (free, total) = (m.available_bytes, m.total_bytes);
+    let (free, total) = (m.for_a_loaded_model(), m.total_bytes);
     *guard = Some((std::time::Instant::now(), free, total));
     Some((free, total))
 }

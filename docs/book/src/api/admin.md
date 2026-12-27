@@ -30,6 +30,10 @@ never a version. Also, for each peer:
   `ram_room_stood_mb` — the most it kept free through a whole half hour over the
   last six hours, the figure every computer plans and places it by (`null` from
   an older build).
+- `host_asked` — on a virtual machine whose host took back idle memory: how its
+  last ask for that memory went (`held_mb` by the host then, `wanted_mb`,
+  `returned_mb`, `took_s`, `pressed` past what was free, `ended`); `null`
+  elsewhere.
 - `context_ceiling_tokens` — the longest conversation it serves.
 - `links` — its live connections: direct or `relayed_via` a relay, who dialled,
   for how many `seconds`.

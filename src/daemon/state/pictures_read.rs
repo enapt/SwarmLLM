@@ -453,9 +453,8 @@ impl SharedState {
         }
         let file = self.picture_reader_file(model_id);
         let reader_mb = std::fs::metadata(file).map_or(0, |m| m.len() * 2 / (1024 * 1024));
-        let (_, available_mb) = crate::daemon::machine_memory::machine_memory_mb();
-        // 0: not known on this system.
-        available_mb == 0 || available_mb >= reader_mb + BESIDE_THE_READER_MB
+        let memory = crate::daemon::machine_memory::machine_memory().unwrap_or_default();
+        memory.takes_for_others(reader_mb + BESIDE_THE_READER_MB)
     }
 }
 

@@ -4673,6 +4673,7 @@ mod tests {
                 ram_available_mb: 0,
                 ram_model_budget_mb: None,
                 ram_room_stood_mb: None,
+                host_asked: None,
                 disk_available_mb: 0,
                 bandwidth_mbps: 0.0,
                 hosted_shards: Default::default(),

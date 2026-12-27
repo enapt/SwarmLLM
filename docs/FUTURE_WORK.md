@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #794**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #795**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -47,7 +47,7 @@ and a model-independent speed lever every night that reaches processors and the 
 
 **0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** An open
 entry closes on a confirming read; a closed one is reopened only if the read contradicts it.
-- **Owed from v0.3.364, first**: #793 (read 12-27: no better on that machine, the ask stops before the shortage its host answers to; the fix is in the entry), #791 (a day after:
+- **Owed from v0.3.364, first**: #793 (its `host_asked` in the fleet report, once the next release is on it), #794 (what a Mac offers), #791 (a day after:
   do requests gather on the upload that runs?), #790 on a 12 GB card (a 9B with its drafter at 1 / 2 / 4 / 8 chats).
 - **Owed from v0.3.363**: #772 on real links (gpt-oss-20b, Ornith 1.5 9B, Qwen3 8B in halves; `end_guesser` in the fleet report),
   #786 (`whose_round`), #783 (`far_rested`), Llama 3.1 8B whole on an 8 GB card (`lends=true`), #390 (does a split of Muse 30B form?).
@@ -4995,29 +4995,29 @@ holder; (2) a computer that loads this slowly keeps the models it is asked for i
 load ("that computer is loading the model, about 90 s"): the price is known when the request is sent.
 
 #### #793 — A virtual machine whose host took back its idle memory offers room for nothing, though the memory returns when used
-`P2` · placement / memory · **built 2026-12-27**, residual: the reported machine itself · from a field report (v0.3.363); related: #219, #372, #791
+`P2` · placement / memory · **built 2026-12-27, in two steps**, residual: the reported machine itself · from a field report (v0.3.363); related: #219, #372, #791
 
 **Now:** An 8 GB virtual machine, the only visible holder of an 8B, read 396 MB available with 5.5 GB in the host's balloon, and offered 0 of 36 layers;
-384 MB came back within 4 s of 512 MB being touched. Built: `daemon::balloon` asks the host for what the largest held model is short of, in small steps
-that end where the balloon stands still or the machine swaps, and gives way to any request; the offer counts what came back and was taken again, never the
-balloon's size; a load fetches it just before it is charged, and is refused where it does not come. Machines without a balloon never run any of it. The refusal's hint no longer
-advises a higher contribution level where it is at Maximum. No wire change: an older requester sees the room too.
-`docs/invariants/memory.md` § "Memory a virtual machine's host holds".
-**Field, 2026-12-27:** that machine ran v0.3.364 idle for over 16 minutes and offered 0-76 MB (`ram_model_budget_mb`; `ram_room_stood_mb` 146), no better
-than before. **Read off the code the same day: the ask as built cannot repeat the report's own test.** An offer of 73 MB means ~483 MB available
-(`available − 410`), so the ask takes four steps of 64 MB, stops with ~230 free (`LEFT_FREE_MB` 192), waits 12 s, ends as `StoodStill`, and
-`Learned::after` takes that as the host's answer for six hours (`COUNTED_FOR`). Below 256 MB available (the report read 220-340) it takes NOTHING and
-draws the same conclusion. The report touched 512 MB with 388 available, 124 more than there was, and only that moved the balloon. `Vm::reported` and
-`balloon_vm/host.py` did not show it because both hosts give without a shortage. Not yet proven on the machine itself: nothing on the wire says how the ask ended.
+384 MB came back within 4 s of 512 MB being touched. v0.3.364 asks the host for what the largest held model is short of, offers what came and was taken
+again, and fetches it before a load. **It did not help that machine**: the ask stopped with 192 MB free, its host answers only to a shortage, and "gives
+nothing" was believed for six hours. On main since: where nothing comes gently the ask makes a bounded shortage (128 MB past what is free, only with
+512 MB of swap free), and how the last ask ended crosses the wire (`host_asked` in `/api/admin/peers`). A test host that answers only to a shortage
+returned nothing to the old ask and what was asked for to this one. `docs/invariants/memory.md` § "Memory a virtual machine's host holds".
 **Prior art (2026-12-27):** the guest's driver takes memory back by itself only when the kernel is about to kill something (`virtio_balloon.c`, an OOM
-notifier, 1 MiB a call); every other return is the host's own policy. `MemTotal` still reads 8 GB, so that feature is on. But the balloon went on shrinking with 304 MB available, and there was
-swap left, so it was most likely the host answering a shortage. No published controller names a threshold or 192 MB steps (Proxmox: host usage, 100 MB per 10 s).
-**Next:** (1) an ask that stood still without having pressed is no answer: never keep it for six hours; (2) where the gentle ask moved nothing, press once,
-bounded: go on past what is free by no more than a part of `SwapFree`, for a few seconds, watching `Balloon`, `SwapFree` and `/proc/pressure/memory`,
-only when learning, never without swap. ⚠ Never by a child process left to be killed: under systemd's `OOMPolicy=stop` that stops the whole node, and this one is a
-systemd service; (3) say it over the wire: the last ask's `returned_mb`, `took_ms`, `ended`, additive in `NodeCapability`, shown in `/api/admin/peers`;
-(4) a test host in `balloon_vm` that answers only to a shortage, on which today's ask must FAIL first. If its host returns less than 100 MB a second, a 5 GB
-model needs more than the 60 s a load waits: then fetch while loading, part by part.
+notifier); every other return is the host's own policy, and no published controller names a threshold (Proxmox: host usage, 100 MB per 10 s).
+**Next:** read `host_asked` and `ram_room_stood_mb` of that machine once it runs the release with this. If its host returns less than 100 MB a second, a
+5 GB model needs more than the 60 s a load waits: then fetch while loading, part by part.
+
+#### #794 — A Mac offered memory its owner's programs were using
+`P2` · placement / memory · **built 2026-12-27**, residual below · from a field report (v0.3.364); related: #1, #482 (gotcha), #793
+
+**Now:** macOS's "available" as our library reads it counts every running program's memory, so a 16 GB Mac could be handed a model that pushed its owner's
+programs into compression and the disk. A Mac is now read from the kernel's page counts: the swarm gets what is free without touching a program and nothing
+new while the Mac says it is short; its owner's own requests also get half of what other programs hold. `docs/invariants/memory.md` § "A Mac's programs are
+not free memory". Off: `SWARMLLM_MAC_MEMORY=whole`.
+**Next:** (1) a Mac in the swarm (read `ram_room_stood_mb` before and after its update: does it still carry the models it ran?); (2) an idle model of ours is
+let go when the kernel says critical; (3) the compressor's and swap's growth after a load, read back as "that one was too large"; (4) graphics on a Mac (#1)
+must share this one figure, never add to it.
 
 #### #624 — Concurrent requests to one remote holder wait end to end
 `P4` · scheduling · **built 2026-12-19**, residual: the across-computer measurement · from a field report's measurements (2026-12-12, v0.3.341)

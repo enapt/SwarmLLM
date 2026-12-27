@@ -68,6 +68,8 @@ pub(crate) fn capability_as_kept(
     cap.keep_part_moves_bounded();
     // And the runs it says it was planned.
     cap.keep_planned_runs_bounded();
+    // And how its host answered it.
+    cap.keep_host_asked_bounded();
     // Its round-trip minima too (#540): finite, in range, none about itself.
     cap.keep_rtt_minima_bounded();
     cap.issued_at_ms = crate::daemon::state::swarm_use::issued_at_as_kept(
@@ -380,6 +382,12 @@ pub fn serialize_peer_to_json(
                 "beside_card_mb": cap.and_then(|c| c.machine_room_beside_card_mb),
                 "memory_ceiling_mb": cap.and_then(|c| c.model_memory_ceiling_mb),
             }),
+        );
+        // On a virtual machine whose host holds much of its memory: what came
+        // back the last time it was asked, and why the ask ended (#793).
+        o.insert(
+            "host_asked".into(),
+            serde_json::json!(cap.and_then(|c| c.host_asked.as_ref())),
         );
         // Requests it runs now, its owner's and the swarm's together, by its
         // last health answer: a figure timed on it is read beside this.
@@ -4037,6 +4045,10 @@ mod tests {
         let mut cap = crate::health::monitor::tests::capability_for_test();
         cap.ram_model_budget_mb = Some(4_096);
         cap.ram_room_stood_mb = Some(3_000);
+        cap.host_asked = Some(Box::new(swarmllm_types::HostAsked {
+            ended: "stood_still".into(),
+            ..Default::default()
+        }));
         let mut peer = crate::types::PeerInfo {
             node_id: cap.node_id.clone(),
             addresses: vec![],
@@ -4053,9 +4065,16 @@ mod tests {
             goodput_bytes_per_sec: None,
             goodput_samples: 0,
         };
+        // What it sent is kept bounded: a reason is a word, not a letter.
+        let mut long = peer.capability.clone().unwrap();
+        long.host_asked.as_mut().unwrap().ended = "x".repeat(5_000);
+        let kept = capability_as_kept(long).host_asked.unwrap();
+        assert!(kept.ended.len() < 100, "{}", kept.ended.len());
+
         let row = serialize_peer_to_json(&peer, &state, false);
         assert_eq!(row["ram_model_budget_mb"], 4_096);
         assert_eq!(row["ram_room_stood_mb"], 3_000);
+        assert_eq!(row["host_asked"]["ended"], "stood_still");
 
         if let Some(c) = peer.capability.as_mut() {
             c.ram_model_budget_mb = None;

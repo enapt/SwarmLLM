@@ -705,6 +705,12 @@ pub struct RamBudget {
     /// to return first (`daemon::balloon`): 0 on every other machine. Offers
     /// and plans count it; an admission that charges asks [`Self::standing`].
     pub from_host_mb: u64,
+    /// Beside `available_mb`, what a Mac gives by compressing its other
+    /// programs' memory (`daemon::mac_memory`): its owner's alone
+    /// ([`Self::judging`]), and 0 on every other machine.
+    pub by_compressing_mb: u64,
+    /// The system says it is short of memory: no new model for the swarm.
+    pub short: bool,
 }
 
 /// How much a NEW model may take right now without pushing the machine into
@@ -745,6 +751,11 @@ pub struct RamBudget {
 /// subtracts a watermark — never by taking a maximum that inflates a live
 /// reading. Restore the old shape with `SWARMLLM_RAM_HEADROOM_FLOOR=1` if this
 /// turns out to refuse models that would have fitted.
+///
+/// ⚠ The macOS half of that was wrong, and stood until 2026-12-27: Linux's
+/// figure leaves out what programs hold, and macOS's `active + inactive + free`
+/// is made of it. A Mac is now read from its own page counts
+/// (`daemon::mac_memory`), which mean what `MemAvailable` means.
 ///
 /// **Never more than this node's own worker would let a conversation use**
 /// (FUTURE_WORK #219). This figure is what the node ADVERTISES
@@ -820,6 +831,45 @@ impl RamBudget {
             owners_cap_mb: cap_mb,
             judges_the_owner: false,
             from_host_mb: 0,
+            by_compressing_mb: 0,
+            short: false,
+        }
+    }
+
+    /// This budget on a machine whose system says what compressing would give,
+    /// and whether it is short.
+    fn with_the_systems_word(self, memory: crate::daemon::machine_memory::MachineMemory) -> Self {
+        let told = Self {
+            by_compressing_mb: if memory.short {
+                0
+            } else {
+                memory.by_compressing_bytes >> 20
+            },
+            short: memory.short,
+            ..self
+        };
+        told.with_available(self.available_mb)
+    }
+
+    /// Nothing new is loaded for whoever this judges: the system is short of
+    /// memory, and they are not its owner. Offers and plans, which judge nobody
+    /// yet, are the swarm's.
+    pub(crate) fn takes_nothing_new(&self) -> bool {
+        self.short && !self.judges_the_owner
+    }
+
+    /// This budget with `available_mb` available, and the live headroom of that:
+    /// the one place the two are set together. 0 is a machine that could not be
+    /// read and stays unjudged.
+    fn with_available(self, available_mb: u64) -> Self {
+        if self.available_mb == 0 {
+            return self;
+        }
+        let live = live_headroom_mb(available_mb, self.total_mb, headroom_floor_enabled());
+        Self {
+            available_mb,
+            live_headroom_mb: if self.takes_nothing_new() { 0 } else { live },
+            ..self
         }
     }
 
@@ -873,6 +923,8 @@ impl RamBudget {
             owners_cap_mb: cap_mb,
             judges_the_owner: false,
             from_host_mb: 0,
+            by_compressing_mb: 0,
+            short: false,
         }
     }
 
@@ -888,15 +940,27 @@ impl RamBudget {
     /// chosen (`ModelProcessPool::ram_budget_now` takes the requester as a
     /// REQUIRED argument and asks this). The swarm's work stays under the
     /// contribution level's cap; the owner's goes under theirs, never less. The
-    /// live headroom is the machine's, the same for both (#266).
+    /// live headroom is the machine's, the same for both (#266) but on a Mac:
+    /// its owner may have other programs' memory compressed for a model of
+    /// theirs while the Mac is not short, and the swarm gets none of that, nor
+    /// anything while it is ([`Self::takes_nothing_new`]).
     pub fn judging(self, requester: crate::inference::process_pool::Requester) -> Self {
         match requester {
             crate::inference::process_pool::Requester::Swarm(_) => self,
-            crate::inference::process_pool::Requester::Owner => Self {
-                cap_mb: self.owners_cap_mb.max(self.cap_mb),
-                judges_the_owner: true,
-                ..self
-            },
+            // Judged already.
+            crate::inference::process_pool::Requester::Owner if self.judges_the_owner => self,
+            crate::inference::process_pool::Requester::Owner => {
+                let owners = Self {
+                    cap_mb: self.owners_cap_mb.max(self.cap_mb),
+                    judges_the_owner: true,
+                    ..self
+                };
+                if self.short {
+                    owners.with_available(self.available_mb)
+                } else {
+                    owners.after_unloading(self.by_compressing_mb)
+                }
+            }
         }
     }
 
@@ -920,16 +984,7 @@ impl RamBudget {
         }
         // Never 0, which reads as a machine whose memory cannot be read: a
         // load that takes all there is would leave "no limit" behind it.
-        let available_mb = self.available_mb.saturating_sub(loading_mb).max(1);
-        Self {
-            available_mb,
-            live_headroom_mb: live_headroom_mb(
-                available_mb,
-                self.total_mb,
-                headroom_floor_enabled(),
-            ),
-            ..*self
-        }
+        self.with_available(self.available_mb.saturating_sub(loading_mb).max(1))
     }
 
     /// [`Self::allows`] once idle models charged `reclaimable_mb` have been
@@ -955,7 +1010,9 @@ impl RamBudget {
     /// the unload ([`Self::after_unloading`]): 70% of what is then free, never
     /// the headroom now plus the whole of what goes.
     pub fn headroom_after_reclaim(&self, committed_mb: u64, reclaimable_mb: u64) -> u64 {
-        let live = if reclaim_counted_whole() {
+        let live = if self.takes_nothing_new() {
+            0
+        } else if reclaim_counted_whole() {
             self.live_headroom_mb.saturating_add(reclaimable_mb)
         } else {
             self.after_unloading(reclaimable_mb).live_headroom_mb
@@ -983,15 +1040,7 @@ impl RamBudget {
         if self.total_mb > 0 {
             available_mb = available_mb.min(self.total_mb);
         }
-        Self {
-            available_mb,
-            live_headroom_mb: live_headroom_mb(
-                available_mb,
-                self.total_mb,
-                headroom_floor_enabled(),
-            ),
-            ..*self
-        }
+        self.with_available(available_mb)
     }
 
     /// Is the `total/4` floor the reason `live_headroom_mb` is what it is?
@@ -1054,7 +1103,17 @@ impl RamBudget {
         let margin_binds = self.available_mb > 0
             && self.live_headroom_mb < self.available_mb / 100 * FREE_RAM_HEADROOM_PCT
             && self.live_headroom_mb == self.available_mb.saturating_sub(margin_mb);
-        let live_note = if margin_binds {
+        let live_note = if self.takes_nothing_new() {
+            "right now this computer is short of memory, and until it is not SwarmLLM loads \
+             nothing more for other computers"
+                .to_string()
+        } else if self.judges_the_owner && self.by_compressing_mb > 0 {
+            format!(
+                "right now {} MB of memory is free or can be without slowing this computer's \
+                 other programs much, and SwarmLLM uses {} MB of that at most",
+                self.available_mb, self.live_headroom_mb
+            )
+        } else if margin_binds {
             format!(
                 "right now {} MB of memory is free and SwarmLLM always leaves {margin_mb} MB \
                  of this computer's memory for everything else, so {} MB is left for models",
@@ -2079,18 +2138,24 @@ pub fn ram_budget_now(shared: &crate::daemon::SharedState) -> Option<RamBudget> 
 /// whether or not it may be asked for it now.
 pub(crate) fn ram_budget_with_the_hosts(shared: &crate::daemon::SharedState) -> Option<RamBudget> {
     let hosts = crate::daemon::balloon::hosts_memory();
-    ram_budget_on(shared, system_memory_mb(), hosts)
+    let memory = crate::daemon::machine_memory::machine_memory().unwrap_or_default();
+    ram_budget_on(shared, memory, hosts)
 }
 
 /// [`ram_budget_with_the_hosts`] for a machine with `(total, available)` MB.
 /// What the host holds is part of the machine, whether its total says so or not.
 fn ram_budget_on(
     shared: &crate::daemon::SharedState,
-    (total_mb, available_mb): (u64, u64),
+    memory: crate::daemon::machine_memory::MachineMemory,
     hosts: crate::daemon::balloon::HostsMemory,
 ) -> Option<RamBudget> {
+    let (total_mb, available_mb) = memory.in_mb();
     let budget = ram_budget_of(shared, total_mb + hosts.outside_total_mb, available_mb)?;
-    Some(budget.with_the_hosts(hosts.returnable_mb))
+    Some(
+        budget
+            .with_the_hosts(hosts.returnable_mb)
+            .with_the_systems_word(memory),
+    )
 }
 
 /// The budget of a machine of `total_mb` with `available_mb` free.
@@ -2235,7 +2300,12 @@ mod tests {
             )),
             None,
         );
-        let offer = |machine, returnable_mb, outside_total_mb| {
+        let offer = |(total_mb, available_mb): (u64, u64), returnable_mb, outside_total_mb| {
+            let machine = crate::daemon::machine_memory::MachineMemory {
+                total_bytes: total_mb << 20,
+                available_bytes: available_mb << 20,
+                ..Default::default()
+            };
             let hosts = crate::daemon::balloon::HostsMemory {
                 returnable_mb,
                 outside_total_mb,
@@ -2250,6 +2320,19 @@ mod tests {
         assert!(with.allows(0, 3_000));
         let outside = offer((2_997, 396), 5_000, 5_000);
         assert_eq!(outside, with);
+
+        // What a Mac says of itself reaches the budget too (#794).
+        let mac = |by_compressing_mb: u64, short| {
+            let memory = crate::daemon::machine_memory::MachineMemory {
+                total_bytes: 16_384 << 20,
+                available_bytes: 4_096 << 20,
+                by_compressing_bytes: by_compressing_mb << 20,
+                short,
+            };
+            ram_budget_on(&state, memory, Default::default()).unwrap()
+        };
+        assert_eq!(mac(4_608, false).by_compressing_mb, 4_608);
+        assert!(mac(4_608, true).takes_nothing_new());
     }
 
     /// The free memory a load wants is the inverse of the headroom.
@@ -3742,6 +3825,40 @@ mod footprint_tests {
             .with_owners_cap(12792)
             .judging(Requester::Owner);
         assert!(!busy.allows(0, 3000), "70% of 4000 MB free is 2800");
+
+        // But for a Mac's, which compresses other programs' memory for its owner
+        // (#794): 4 GB untouched and 4.5 by compressing are 70% of 8.5 for them,
+        // 70% of 4 for the swarm, and nothing for it once the Mac is short.
+        let memory = |by_compressing_mb: u64, short| crate::daemon::machine_memory::MachineMemory {
+            by_compressing_bytes: by_compressing_mb << 20,
+            short,
+            ..Default::default()
+        };
+        let mac = RamBudget::from_machine(12800, 0, 16384, 4096);
+        let fine = mac.with_the_systems_word(memory(4608, false));
+        assert_eq!(fine.judging(Requester::Swarm(None)), fine);
+        assert_eq!(fine.live_headroom_mb, 2800);
+        let owners = fine.judging(Requester::Owner);
+        assert_eq!((owners.available_mb, owners.live_headroom_mb), (8704, 6090));
+        let note = owners.limiting_figure(0, 7000).1;
+        assert!(
+            note.contains("8704 MB of memory is free or can be"),
+            "{note}"
+        );
+        let short = mac.with_the_systems_word(memory(4608, true));
+        let swarm = short.judging(Requester::Swarm(None));
+        assert!(!swarm.allows(0, 1), "{swarm:?}");
+        assert!(swarm.limiting_figure(0, 1).1.contains("short of memory"));
+        // Nor is it planned for once idle models are gone, or offered.
+        assert!(!swarm.allows_after_reclaim(3000, 1, 3000), "{swarm:?}");
+        assert!(!short.after_unloading(3000).allows(0, 1), "{short:?}");
+        // The owner has what is untouched, and no more.
+        let owners = short.judging(Requester::Owner);
+        assert!(owners.allows(0, 2800) && !owners.allows(0, 2801));
+        assert!(owners.allows_after_reclaim(3000, 4900, 3000));
+        // Judged twice is judged once.
+        let once = fine.judging(Requester::Owner);
+        assert_eq!(once.judging(Requester::Owner), once);
 
         // An explicit `max_ram_mb`, or no machine reading, is one cap for all.
         let fixed = RamBudget::cap_only(6000).judging(Requester::Owner);

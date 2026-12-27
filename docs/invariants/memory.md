@@ -8924,8 +8924,24 @@ programs first, and the level only "if it isn't at Maximum yet", in 21 languages
 - *An ask that came short is the new figure*, so a host that stops giving ends the offer after one refused load; the
   requester then goes to another holder (`LocalMemoryUnavailable`). One cut short by this machine's own doings (it swapped,
   something needed its last memory, work came) says nothing against the host: the figure stands, asked again in ten minutes.
-- *Asking is taking, in small steps*: 64 MB at a time, never below 192 MB free, waiting while the balloon shrinks; over
-  after 12 s without movement, at 64 MB swapped out, below 96 MB free, or after 60 s (180 s when only learning).
+- *Asking is taking, in small steps*: 64 MB at a time, waiting while the balloon shrinks, and gently never below 192 MB
+  free; over after 12 s without movement, at 64 MB swapped out, below 96 MB free, or after 60 s (180 s when only learning).
+- *A host that gave nothing gently is asked with a shortage* (`Pressing`): 128 MB past what is free, held for 12 s: 16 MB
+  more wherever 32 are available again (`HOLD_STEP_MB`), as far as the swap of one shortage goes. What the machine swapped
+  for it is let go of as soon as the host gives, and the next shortage comes once it stands still. One may swap 384 MB
+  (counted from its own start), and none is made once 384 MB stay out: other programs' idle memory, which does not come
+  back in by itself. A balloon that drifts by less than 16 MB has not given (`AN_ANSWER_MB`). Never in a child
+  process: a kill there stops the whole service (systemd's `OOMPolicy=stop`). A host known to need one is pressed at once
+  (`Learned::needs_a_shortage`). Off: `SWARMLLM_PRESS_HOST=0`.
+- *Only where swap takes it* (`Reading::swap_takes_a_shortage`): 512 MB free, and a fifth of all swap left after
+  (`systemd-oomd` ends programs from 90 % used). Under a memory limit, or where the cgroup may not swap (Kubernetes), none:
+  that shortage would be the cgroup's, which ends a program of ours, and not the machine's, which a host answers to
+  (`machine_memory::swap_an_ask_may_fill`).
+- *An ask the SWAP ended is not the host's answer* (`NoSwapLeft`): what it returned before stays counted on. After a press it
+  is not repeated for six hours either, or each repeat would swap more programs out.
+- *What is swapped out is not counted as free* while an ask holds it: letting go returns swap, not memory.
+- *How the last ask ended is told* (`NodeCapability::host_asked`, `/api/admin/peers`): an ask that learned nothing on a
+  computer nobody can look into was indistinguishable from a host that gives nothing.
 - *An ask that learns is invisible.* What it took counts as free (`machine_memory` adds `balloon::taken_bytes`), and every
   request and load ends it before it gets its worker (`learning_gives_way` in `get_or_spawn`), because the worker reads
   the machine's memory itself. Without that a machine that served a small model before refused its requests for three
@@ -8951,6 +8967,34 @@ again, then a fetch of half of what was counted on:
 
 No page was swapped out in any of them. Null controls: each of six rules removed fails its test alone.
 
+**Why the shortage (2026-12-27, the day v0.3.364 shipped without it).** The reported machine ran the first version idle for 16
+minutes and offered as little as before. Its host had answered to 512 MB touched with 388 available, and the ask always
+stopped with 192 free; "gives nothing" then stood for six hours. The table's hosts all give without a shortage, so the test
+machine could not show it. `host.py`'s `shortage:<MB/s>` gives 384 MB once the guest is down to 60 MB available. The four hosts
+again, 1,000 MB asked for, 1 GB of swap, a 3 GB guest with ~450-490 MB available:
+
+| Host | Came back | In | Left swapped out | Then taken again and fetched |
+|---|---|---|---|---|
+| gives only under a shortage | 1,152 MB (0 with `SWARMLLM_PRESS_HOST=0`) | 31 s | 141 MB | 577 MB |
+| keeps it | 0 | 21 s | 118 MB | 0 |
+| gives 150 MB a second | 1,050 MB, not pressed | 7 s | 0 | 590 MB |
+
+No program was ended in any (`oom_kill 0`). Two faults only the real guest showed: one shortage's swap limit was applied to the
+whole ask, and the gentle wait counted into the host's pace (53.8 s a GiB instead of 16.3).
+
+**A shortage has to be held.** The system answers one by swapping out, and stops anywhere: most guests stay at 0 to 30 MB
+available, some climb back to 65-110. A host that gives below 60 then sees nothing. So while a shortage lasts the ask takes 16 MB
+more wherever 32 are available. Five guests each way, three of whose hosts look every ten seconds, as Proxmox does:
+
+| | Shortage under 60 MB, in looks | Came back of 1,000 MB asked for | A load's ask after it |
+|---|---|---|---|
+| held | 109 of 110 | 1,061 to 1,152 MB, all five, in 19-37 s | 576 MB, all five, in 4-10 s |
+| not held | 93 of 141; 26 of 72 in the guest that failed | 1,050 to 1,152 MB in four, 0 in one | 576 MB in four |
+
+⚠ **The simulated host hid it first**: it read 0 MB available as "no reading", so the deepest shortages looked like hosts that do
+not answer (0 MB returned in 2 of 9 guests whose shortage stood at 0 for ten seconds). `host.py` was at fault, not the ask: where a
+host does not answer, look at what it was SHOWN before changing what is asked.
+
 Where the balloon is read: `Balloon:` in `/proc/meminfo` (Linux 6.15 and later, every driver), before it
 `balloon_inflate − balloon_deflate` in `/proc/vmstat` (virtio and VMware). Prior art: none asks before a load. Ollama trusts
 `MemAvailable`, llama.cpp reports a processor's whole memory as free, the kubelet reads its working set. virtio's own
@@ -8960,13 +9004,49 @@ Tests: `daemon::balloon::tests`, `a_load_fetches_what_the_host_holds_before_it_i
 `a_host_that_returns_memory_is_offered_and_not_loaded_into`, `a_load_that_takes_everything_leaves_nothing`; inside a real
 guest `this_machines_host_is_asked` (`~/swarmllm-gate-common/balloon_vm/vm.sh`).
 
+## A Mac's programs are not free memory (2026-12-27, FUTURE_WORK #794)
+
+**Rule.** On macOS `machine_memory()` reads the kernel's page counts (`daemon::mac_memory`), never `sysinfo`'s "available".
+What is available there is what can be taken without touching another program: free pages less the ones read ahead, the file
+cache, and what programs marked purgeable. What the Mac would give beside that by compressing other programs' memory
+(`by_compressing_bytes`) is for its OWNER's own requests alone, and `short` stops new models for the swarm. Both are applied in
+one place, `RamBudget::judging`.
+
+**What it replaced.** `sysinfo` gives `active + inactive + free`: what is not compressed YET. Every running program is in it, and
+so is a model this node has loaded. A 16 GB Mac with 9 GB of programs read 13 GB available and offered 70 % of that, so a
+swarm request could push its owner's programs into compression and then the disk (a field report). The conclusion this repo
+had drawn on 2026-08 (gotcha #482, "comparable to Linux's `MemAvailable`") was wrong: Linux's figure leaves programs' memory out.
+
+**What a change must keep:**
+- *Read-ahead pages once.* XNU counts them as free and as file cache (`vm_page_speculate`).
+- *Active or inactive says nothing*: XNU keeps about half of the programs' pages inactive, whatever their use.
+- *The strict figure is too strict for the owner.* A browser holds gigabytes that compress well; Ollama's users read 5.3 GB
+  free on a 48 GB Mac where ~15 were usable (ollama#19907). So the owner gets HALF of what other programs hold, only while
+  `kern.memorystatus_vm_pressure_level` is 1. This node's own processes are left out, asked from the node or from a model's
+  process (`our_processes`): compressing a model of ours makes no room for the next.
+- *Short means closed, everywhere*: `RamBudget::with_available` is the one place a live headroom is set, and it gives 0 to
+  whoever `takes_nothing_new`. Set only in `judging`, the offer, the planner's "after unloading" and the reclaim all said
+  yes to work the admission then refused, and idle models were unloaded for it one by one.
+- *The kernel's page size*, not the process's: under Rosetta they differ.
+- *A loaded model's conversations* count the compressible part whoever asks (`MachineMemory::for_a_loaded_model`), until the
+  level is critical: a level that rises to "warning" in the middle of a reply is no reason to end it.
+- *When graphics on a Mac come (#1)*: memory is one pool there. Never add a card's budget to this one; the card's is bounded
+  by `recommendedMaxWorkingSetSize − currentAllocatedSize` AND by this figure.
+
+A/B: `SWARMLLM_MAC_MEMORY=whole` (the old reading).
+
+Prior art: Ollama's `getMemoryHeadroom` (free + purgeable − speculative + external, refused under pressure); XNU's own
+"available" on systems that end programs for memory (`vm_page.h`); psutil and `sysinfo` report the loose figure. Tests:
+`daemon::mac_memory::tests`, `a_budget_judges_the_owner_against_the_owners_cap_and_the_machine_for_both`.
+
 ## Machine memory is read in one place, and a container's limit counts (2026-10-09)
 
 `daemon::machine_memory::machine_memory()` is the one reading of how much memory this process
 may use — the planner's RAM budget (`vram::system_memory_mb`), the worker's admission
 (`kv_budget::system_free_and_total_bytes`), the health monitor's advertisement, the stats API and
 the pool's device stats all read it. Guard: `machine_memory_is_read_in_one_place` (+ its
-planted self-test).
+planted self-test). A cgroup that is full leaves 1 MB, never 0: 0 reads as memory that could not be read, which nothing
+is judged by.
 
 **What it replaced.** Each of the five called `sysinfo` itself, and `sysinfo`'s total and
 available memory are `/proc/meminfo` — the HOST's figures, inside a container too. A node run

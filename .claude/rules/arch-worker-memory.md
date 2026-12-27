@@ -12,6 +12,7 @@ paths:
   - "src/daemon/gpu_support.rs"
   - "src/daemon/machine_memory.rs"
   - "src/daemon/balloon.rs"
+  - "src/daemon/mac_memory.rs"
 ---
 
 # Worker memory: graphics, RAM and the KV cache
@@ -50,13 +51,13 @@ The worker's IPC writer is the main loop's; **`IpcWriter::second_handle`** exist
 
 ## A subprocess you are waiting for can die instead, and the graphics stack can go mid-run
 
-A wait on a subprocess handles its death. **`daemon::gpu_support::gpu_runtime_has_failed`** says if the graphics stack stopped; never say the processor takes over. Guard: `both_inference_outages_withdraw_through_one_predicate`.
+A wait on a subprocess handles its death. **`daemon::gpu_support::gpu_runtime_has_failed`** says if the graphics stack stopped. Guard: `both_inference_outages_withdraw_through_one_predicate`.
 
 → `docs/invariants/memory.md` § "A worker that dies is not a worker that is slow, and the graphics stack can go mid-run"
 
 ## A reply between two forwards is not idle
 
-Idle starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHandle::in_use`**: is it in use (a reply or conversation held)? Guard: `whether_a_worker_is_in_use_is_decided_in_one_place`. A new forward path states its `HoldStamp` (`note_conversation`) and answers a late step of a request `EndedHow::Over` itself (#694). Leaving the map stamps `handed_out_ms`.
+Idle starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHandle::in_use`** answers. Guard: `whether_a_worker_is_in_use_is_decided_in_one_place`. A new forward path states its `HoldStamp` (`note_conversation`) and answers a late step of a request `EndedHow::Over` itself (#694). Leaving the map stamps `handed_out_ms`.
 
 → `docs/invariants/memory.md` § "A reply between two forwards is in use, and a lost conversation is refused"
 
@@ -80,7 +81,7 @@ Idle starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHandle:
 
 ## A part of a recurrent model keeps its flows' room where its processor already waits
 
-**`process_pool::card_layers_beside_the_flows_room`** decides inside `split_for_card` from plans with and without `KvPrice::flow_room` (`kv_budget::Holding` REQUIRED by `KvLayout::price`): only where the part already runs processor layers and the room moves at most a quarter as many again, never its last card layer, nor at admission. A/B `SWARMLLM_FLOW_ROOM_AT_LOAD=0`.
+**`process_pool::card_layers_beside_the_flows_room`** decides inside `split_for_card` from plans with and without `KvPrice::flow_room` (`kv_budget::Holding` REQUIRED by `KvLayout::price`): only where the part already runs processor layers and at most a quarter as many again move, never its last card layer, nor at admission. A/B `SWARMLLM_FLOW_ROOM_AT_LOAD=0`.
 
 → `docs/invariants/memory.md` § "A part of a recurrent model keeps its flows' room where its processor already waits"
 
@@ -128,13 +129,13 @@ In `handle_forward` only the FIRST piece of a `prompt_span` is admitted, for the
 
 ## A model loaded for ANOTHER model's request is a guest
 
-**`process_pool::Tenancy` is a REQUIRED argument of `get_or_spawn`.** A `Guest` (the drafter) takes only memory that stands free: no reclaim, split, growth or notice; from the processor it moves into FREE card memory between replies (`guest_moves_to_the_card`, #713; A/B `SWARMLLM_DRAFTER_PROMOTION=0`). Whether it would load: `ModelProcessPool::guest_fit`; `guest_fits_the_card` is the ONE card check. A/B `SWARMLLM_DRAFTER_ROOM_FIRST=average`.
+**`process_pool::Tenancy` is a REQUIRED argument of `get_or_spawn`.** A `Guest` (the drafter) takes only free memory: no reclaim, split, growth or notice; from the processor it moves into FREE card memory between replies (`guest_moves_to_the_card`, #713; A/B `SWARMLLM_DRAFTER_PROMOTION=0`). Whether it would load: `ModelProcessPool::guest_fit`; `guest_fits_the_card` is the ONE card check. A/B `SWARMLLM_DRAFTER_ROOM_FIRST=average`.
 
 → `docs/invariants/memory.md` § "A model loaded for another model's request is a guest"
 
 ## A fan-out to every worker is bounded, and the two waits mean different things
 
-**`ModelProcessPool::notify_every_worker` is the one fire-and-forget fan-out** (`cancel_request`, `release_request_kv`) (#74). A writer LOCK timeout stands down; a SEND timeout marks the worker `dead`.
+**`ModelProcessPool::notify_every_worker` is the one fire-and-forget fan-out** (`cancel_request`, `release_request_kv`) (#74). A LOCK timeout stands down; a SEND timeout marks the worker `dead`.
 
 → `docs/invariants/memory.md` § "`ModelProcessPool::notify_every_worker` — a fan-out to every worker is bounded"
 
@@ -158,7 +159,7 @@ In `handle_forward` only the FIRST piece of a `prompt_span` is admitted, for the
 
 ## A card's KV budget is kept whatever the context setting
 
-The loader records the card's KV budget whatever `inference.max_seq_len_override` says (#440). A budget refuses one request that does not fit NOW; it never shortens a context.
+The loader records it whatever `inference.max_seq_len_override` says (#440). A budget refuses a request that does not fit NOW, never shortens a context.
 
 → `docs/invariants/memory.md` § "A card's KV budget is kept whatever the context setting"
 
@@ -206,9 +207,9 @@ Prune's soft-unload narrows only the largest idle model, only when our CHARGED m
 
 ## Machine memory is read in one place, under the cgroup's limit
 
-**`daemon::machine_memory::machine_memory()`** alone reads the memory this process may use. Guard: `machine_memory_is_read_in_one_place`. What a VM's host holds (`daemon::balloon`, #793) is offered as far as it came back; a charge judges `RamBudget::standing()`, after `fetch_from_the_host`.
+**`daemon::machine_memory::machine_memory()`** reads it. Guard: `machine_memory_is_read_in_one_place`. A VM's host's part (`daemon::balloon`, #793) is offered as far as it came back; a charge judges `RamBudget::standing()`, after `fetch_from_the_host`. A Mac: page counts (`mac_memory`, #794); what compressing gives is the OWNER's (`judging`).
 
-→ `docs/invariants/memory.md` § "Machine memory is read in one place…", § "Memory a virtual machine's host holds"
+→ `docs/invariants/memory.md` § "Machine memory is read in one place…", § "Memory a virtual machine's host holds", § "A Mac's programs are not free memory"
 
 ## A card's pool keeps what the worker frees until it is idle
 
