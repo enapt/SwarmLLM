@@ -17,6 +17,8 @@ Qwen, Gemma, gpt-oss, Mistral and more) on your Windows, Mac or Linux computer.
 - **1.5× the speed of llama.cpp.** On an 8 GB laptop graphics card it writes
   89–94 tokens a second to llama.cpp's 60; on the processor alone it reads a
   document 1.8× as fast. ([The numbers](#how-fast-is-it))
+- **Popular models come with a helper.** On that card Llama 3.1 8B writes code
+  at 251–254 tokens a second, 74–77 without the small helper SwarmLLM fetches for it.
 - **Faster together.** A 14B model shared between a laptop in Thailand and a
   volunteer's computer in Australia writes code about 2.7× as fast as the
   laptop can alone, and prose about 1.5× as fast.
@@ -238,24 +240,37 @@ For the technically curious — the details are in the
 
 ## How fast is it?
 
-<!-- speeds:begin, reviewed for 0.3.362-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
+<!-- speeds:begin, reviewed for 0.3.363-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
 Speed is in **tokens a second**: a token is a word or part of one, and most
 people read about 5 a second. The figures are from the project's test laptop,
 with an 8 GB NVIDIA RTX 3070 graphics card and an 8-core AMD Ryzen 7 5800H
 processor, on its own or teamed up with volunteers' computers.
 
 <!-- release-check:begin -->
-<!-- from the v0.3.361 release check, timed on the downloaded release -->
+<!-- from the v0.3.362 release check, timed on the downloaded release -->
 **On one computer.** Each model reads a 1,800-token document and writes 128
 tokens about it.
 
 | Model | Runs on | Writing (tokens a second) | Reading (tokens a second) |
 |---|---|---|---|
-| Qwen2.5 Coder 7B | the graphics card | 91–94 | 2,200–2,240 |
-| Qwen2.5 14B | card and processor (too big for the card) | 14.9–15.0 | 740–750 |
-| Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 40–42 | 1,030 |
-| Llama 3.2 3B | the processor only | 20.1–20.3 | 150 |
+| Qwen2.5 Coder 7B | the graphics card | 91–95 | 2,160–2,240 |
+| Qwen2.5 14B | card and processor (too big for the card) | 14.6–15.2 | 690–790 |
+| Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 39–40 | 1,070 |
+| Llama 3.2 3B | the processor only | 19.9–20.7 | 150 |
 <!-- release-check:end -->
+
+**With a helper.** For many popular models SwarmLLM also fetches a small helper
+by itself. It guesses the next few words, and the model checks them all at once
+and keeps only those it would have written. The same laptop, 128 tokens of a
+reply to a short question:
+
+| Model, and where it runs | Code | Code, no helper | A story | A story, no helper |
+|---|---|---|---|---|
+| Llama 3.1 8B, the graphics card | 251–254 | 74–77 | 92–99 | 60 |
+| Qwen3 8B, the graphics card | 118–161 | 70–71 | 95–99 | 61–66 |
+| Qwen3 4B, the graphics card | 189–209 | 98–116 | 132–155 | 86–95 |
+| Llama 3.1 8B, the processor only | 30.0 | 10.3 | 14.0 | 8.5 |
+<!-- measured on: main's CUDA builds of 12-27 (the code v0.3.363 ships), wholecpu.py under iso.sh (~/swarmllm-gate/n1227/end/whole8.sh), greedy, streamed, first to last token, two runs an arm in the order off/on/on/off, live node stopped, Q4_K_M, default context: Llama 3.1 8B on the card 12-26 21:41-21:43Z (batchlend.sh, DFlash 626 MB, lending its room), Qwen3 8B and 4B 12-26 22:22-22:28Z (batchq3b.sh, DFlash 2; Qwen3 thinks first, so these are mostly its thinking), Llama 3.1 8B on the processor 12-27 (one run an arm). -->
 
 **Across computers.** The same laptop, in Thailand, asking a volunteer's
 computer in Australia with a 12 GB RTX 3060 card, 130 to 150 ms there and back.
@@ -547,7 +562,7 @@ SwarmLLM is built by a human developer working with Claude Code, an AI
 programming assistant: the human sets the direction, tests and reviews, and
 Claude writes the code. We say so openly so you can judge the project on its
 merits. Every change is checked by thousands of automated tests
-(5915 lib tests + 80 integration tests) before it ships, and regular
+(5967 lib tests + 80 integration tests) before it ships, and regular
 automated audits are logged in the repository. Scrutiny and contributions are
 welcome.
 

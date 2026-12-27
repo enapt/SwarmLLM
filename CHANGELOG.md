@@ -1,5 +1,75 @@
 # Changelog
 
+## [0.3.363-alpha] — 2026-12-27
+
+**Llama 3.1 8B writes 1.3 to 3.4 times faster on an 8 GB graphics card.**
+- The small model that guesses ahead of it was about 200 MB short of room there and never loaded. It now borrows room that conversations are not using and gives it back the moment one needs it, for every model with such a helper that runs whole on one computer.
+- On an RTX 3070 with 8 GB: stories at 92 to 99 tokens a second (a token is a word or part of one), 60 before; code at about 250, 75 before.
+
+**Qwen3 4B, 8B and 14B get a helper of their own.**
+- On an RTX 3070 with 8 GB the 8B writes 81 to 161 tokens a second, 59 to 73 before, and the 4B 117 to 209, 86 to 132 before. Shared by two computers 140 ms apart, the 8B writes 80 words of code in 3.0 to 3.5 seconds and of prose in 4.2 to 4.9, 11 to 13 before; the 4B in 3.4 to 3.7 seconds, about 8 before. Where the reply ends on a processor, the 4B takes 6.1 to 6.7 seconds, 12 to 13 before.
+- The 14B, shared by two computers 140 ms apart: 80 words in 9 to 12 seconds where the reply ends on a graphics card, 19 before; in 14 to 19 where it ends on a processor, 20 to 22 before.
+
+**Llama 3.1 8B writes 1.2 to 2.9 times as fast on a computer without a graphics card.**
+- The model's own small helper (1 GB, fetched by itself) now runs beside it: code 30 tokens a second against 10, a story 14 against 8.5, an explanation 17 against 8.8, a summary of a long text 13 against 9.6.
+
+**gpt-oss 20B shared between two computers writes 1.7 times as fast when the reply ends on a graphics card.** (#772)
+- A shared model writes one word a round trip unless it can guess ahead and have the guesses checked together. The computer that finishes the reply now keeps
+  the model's own small helper beside its layers and sends its guesses back with every answer. It is fetched there by itself, where the disk has room.
+- gpt-oss 20B on two computers about 140 ms apart: 10.5 tokens a second of code and 9.5 of prose, 6.0 and 5.4 before. In one home: 28 and 21, against 16 and 20.
+- Qwen 3.5 the same way, 140 ms apart: the 4B 18.7 and 21.3 tokens a second against 7.6 and 7.0, the 9B 20.7 and 10.7 against 5.7 and 5.2. The Qwen 3.5 and 3.6 35B and the 3.6 27B get theirs too.
+- **On a computer without a graphics card as well**: 80 words of the 4B in 8.1 and 7.1 seconds, 15.6 and 15.1 before; gpt-oss 20B in 12.1 and 12.3, 14.3 and 15.2 before (140 ms apart). Where the guesses cost more time than they save, as two computers in one
+  home may find, the asking computer stops asking for them within three rounds and remembers it.
+- Both computers need this version. Measured on two programs on one computer with the distance added; between real computers it can only be read once this version is out.
+
+**Ornith 1.5 9B gets its makers' own helper.**
+- The most downloaded model that fits one graphics card, shared by two computers 140 ms apart: 80 words of code in 5 seconds and of prose in 7, 13 to 14 and 15 before.
+- **Uncensored versions find the helper too.** A model named "Uncensored", "Abliterated", "Heretic" or "Obliterated" now uses the one made for the model it came from: 5 to 6 seconds for the uncensored Ornith 9B, 12 to 14 before. The same goes for a file that does not state its model's name.
+
+**Muse Glimmer 30B runs.** (#390)
+- Meta's new open 30B is a model most home graphics cards cannot hold, so it is one to share between computers. Its replies on the real file are llama.cpp's word for word. It thinks before it answers; the thinking is shown apart from the reply.
+- Its small helper is fetched by itself too. Shared by two computers 140 ms apart, the first on its processor and the last on a graphics card: 80 words in 7.8 and 11.4 seconds, 18.5 and 19.7 without it.
+
+**A helper on your own computer is no longer left idle beside a far one.** (#786)
+- Where both computers can guess, each round now goes to the one whose rounds write faster. Since 0.3.360 the helper beside the first layers never got a turn there. Qwen 3.5 4B on two computers 140 ms apart: 80 words in 5.0 and 3.5 seconds, 7.0 and 6.4 before.
+
+**A split says at once when it has no room.** (#785)
+- A computer asked to lead a shared model said no only after it had loaded its first layers: 109 seconds for a 35B. It now weighs all its layers first.
+
+**A question no longer fails on a piece its computer just gave back.** (#784)
+- A computer may give a piece of a model back while your question is on its way. The question failed, and so did every later one there until the program was restarted. The
+  route is checked again after the wait, and a computer that finds a piece missing starts afresh with those it has.
+
+**The computer that finishes a reply spends less time on guesses that are not used.** (#783)
+- 6% faster between computers 140 ms apart on a new question, the same at home.
+
+**Private mode no longer takes a stranger behind Docker or a port forwarder for a computer in your home.** (#780)
+- Affects private mode with home computers allowed, on a computer other people can reach through a program that rewrites the sender (Docker Desktop, a Windows port proxy, a tunnel). Every stranger that connected through it looked like a home computer. An address now
+  counts by who opened the connection. Plain home computers see no change; for SwarmLLM in a container, link your computers with a device group.
+
+**A computer that only runs the first layers for somebody else keeps that memory free.** (#782)
+- It used to load the model's helper beside them, up to 2 GB, and never asked it anything. Loading four parts of a 4B for somebody else now takes 1.6 seconds and 1.1 GB less, 2.7 before. The first question of your own there loads the helper then, once.
+
+**A computer that runs a mixture-of-experts model alone keeps it whole.** (#787)
+- Computers give parts back that others hold as well. For a model of this kind (Gemma 4 26B, gpt-oss 20B, Qwen 35B) that could leave no computer able to run it alone, and a shared one is several times slower. A computer with a graphics card that holds all
+  of it now keeps all of it, for as long as it was used there within a day.
+
+**A model's helper goes on to the end of a long reply, and takes less memory.**
+- The small model that guesses ahead stopped for good after about 8,000 tokens of one conversation, which a model that thinks can write in a single answer. It now keeps the part it can still use and goes on.
+- It also takes 145 to 230 MB less beside its model, so it fits where it did not: Muse 30B on two computers with one more part on the graphics card, 80 words in 7.3 and 11.0 seconds, 14.2 and 18.6 before.
+
+**A model's page no longer offers its helper files as the model.**
+- Some pages hold small extra files beside the model: guessing helpers, calibration files, LoRA patches. The search listed them among the model's sizes, and `swarmllm get-model` chose the 1.9 GB helper on one of the most downloaded pages, Unsloth's Muse Glimmer 30B. They are left out now.
+
+**Mistral, Llama 3, gpt-oss and Muse read your text as they were trained to.**
+- These models cut text into words by a rule of their own, and SwarmLLM used an older one for them. Code and text outside English arrived in more and stranger pieces: for Mistral Small a file of Rust was 14% longer than it should be, and a page of Hindi 59%.
+  All 31 test texts are now cut exactly as llama.cpp cuts them, on all six word lists tried. Every Mistral since Nemo, Llama 3 and later, gpt-oss and Muse are affected.
+- **While computers of both versions share one model, nothing breaks**: the computer that asks is the one that cuts the text.
+
+**Some model files no longer take several times the graphics memory they need.**
+- Files written by certain converters describe a table with extra dimensions of one. SwarmLLM then unpacked the word table onto the graphics card: 2.5 GB where 420 MB is enough, for Muse 30B. Any model written that way now loads as small as the others.
+- A damaged or dishonest model file can no longer end the program while it is read; it is refused with a message.
+
 ## [0.3.362-alpha] — 2026-12-26
 
 **A shared model now finishes on the computer that finishes it fastest.** (#777)
