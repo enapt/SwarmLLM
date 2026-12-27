@@ -1972,6 +1972,14 @@ fn why_a_recurrent_flow_may_not_start(exec: &PipelineExecutor) -> Option<String>
             FAILED_FLOW_HOLDS.as_secs()
         ));
     }
+    let chains_only = state
+        .gguf_meta_for(&exec.request.model_id)
+        .is_some_and(|m| {
+            crate::inference::split::ModelArch::from_gguf_arch(&m.architecture).reads_chains_only()
+        });
+    if chains_only {
+        return Some("its layers check chains only".into());
+    }
     if !super::tree_check_possible(state, segments, swarmllm_types::node::features::DRAFT_TREES) {
         return Some("a peer segment does not check trees, or the tail does not walk".into());
     }

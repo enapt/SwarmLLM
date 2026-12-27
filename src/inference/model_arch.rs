@@ -78,10 +78,9 @@ pub enum ModelArch {
     /// Qwen4 (`qwen4exp`, llama.cpp `qwen4exp.cpp`): Qwen 3.5's hybrid with
     /// several residual streams mixed before each half of a layer in place of
     /// its norms (`residual_streams`), a sigmoid on the recurrent layers'
-    /// output gate, a sparse index on the attention layers — which attend
-    /// everything up to its budget, where a conversation is held
-    /// (`split::attends_everything_up_to`) — and a table of word groups, not
-    /// read yet, so a file with one is refused (#788).
+    /// output gate, a sparse index by which the attention layers choose what
+    /// they read of a long conversation (`layers::KeyIndex`) and a table of word
+    /// groups (`split::word_groups`, #788).
     Qwen4,
     /// Architecture not recognized — falls back to Llama-like behavior
     Unknown(String),
@@ -285,10 +284,9 @@ impl ModelArch {
     /// its greedy replies are llama.cpp master's word for word (62 and 60
     /// tokens), and card, processor and llama.cpp stand equally far apart.
     ///
-    /// **Qwen4 passed its own too** (#788, 2026-12-27: the real 35B-A3B at
-    /// Q2_K, as near llama.cpp as llama.cpp is to itself) and still waits:
-    /// its attention past 2,048 positions is not built, and `auto` would hand
-    /// a newcomer a conversation that ends there.
+    /// **Qwen4 passed its own too** (#788, 2026-12-28): the real 35B-A3B at
+    /// Q2_K stands as near llama.cpp as llama.cpp does to itself, on a short
+    /// text and on one past the 2,048 positions its attention chooses from.
     pub fn is_supported(&self) -> bool {
         !matches!(
             self,
@@ -296,13 +294,10 @@ impl ModelArch {
         ) && (!self.awaits_a_real_check() || unchecked_family_named(&self.to_string()))
     }
 
-    /// A family whose loader matched llama.cpp on test files only, or that is
-    /// checked but not whole (Qwen4) — see [`Self::is_supported`].
+    /// A family whose loader matched llama.cpp on test files only — see
+    /// [`Self::is_supported`].
     fn awaits_a_real_check(&self) -> bool {
-        matches!(
-            self,
-            ModelArch::Qwen3Next | ModelArch::Glm4Moe | ModelArch::Qwen4
-        )
+        matches!(self, ModelArch::Qwen3Next | ModelArch::Glm4Moe)
     }
 
     /// Every architecture this build knows by name, `Unknown` aside — what
@@ -383,6 +378,7 @@ impl ModelArch {
             "qwen35moe",
             "gpt-oss",
             "muse-glimmer",
+            "qwen4exp",
         ]
     }
 
@@ -448,6 +444,14 @@ impl ModelArch {
     /// `examples/activation_width_probe.rs`; never one `quant::rotated` narrows.
     pub fn rows_cross_as_floats(&self) -> bool {
         matches!(self, ModelArch::Gemma3 | ModelArch::Gemma4)
+    }
+
+    /// Whether this family reads chains of guesses only, though its recurrent
+    /// layers could take a tree: Qwen4's first layers read the words before a
+    /// row, and its attention chooses positions by a row's place in the text
+    /// (`layers::KeyIndex`). Asked before a recurrent model's tree flows.
+    pub fn reads_chains_only(&self) -> bool {
+        matches!(self, ModelArch::Qwen4)
     }
 
     /// What every PEER segment of a split must advertise to be sent a BLOCK
@@ -688,8 +692,11 @@ mod tests {
                 "{runs:?} stands for a family that runs"
             );
         }
-        // Planted: the MoE refused, everything else as this build answers.
-        let refuse_moe = |a: &ModelArch| *a != ModelArch::Qwen35Moe && a.is_supported();
+        // Planted: both families the MoE variant stands for refused (Qwen 3.5's
+        // and Qwen4's), everything else as this build answers.
+        let refuse_moe = |a: &ModelArch| {
+            !matches!(a, ModelArch::Qwen35Moe | ModelArch::Qwen4) && a.is_supported()
+        };
         assert!(ModelArch::refused_by(&moe, refuse_moe));
         assert!(!ModelArch::refused_by(
             &ModelArchitecture::Qwen35,

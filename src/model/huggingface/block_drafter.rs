@@ -165,6 +165,19 @@ const ORNITH_15_9B: PinnedDrafter = PinnedDrafter {
     sha256: "6e982d27fcc4f9f5fd9fa38f13cbfd067c5ef503d51dff9fd190223367ff7c0d",
 };
 
+/// RadixArk's, a DFlash 2 (5 layers, block 8, target layers 19 to 35 of 40; the
+/// header read and the file hashed, 2026-12-27), as the publisher of the model's
+/// most downloaded files converted it. Chains only: Qwen4 reads no tree.
+const QWEN4_35B: PinnedDrafter = PinnedDrafter {
+    target_name: "Qwen4 35B A3B",
+    target_architecture: "qwen4exp",
+    target_width: 2048,
+    repo: "unsloth/Qwen4-35B-A3B-GGUF",
+    file: "MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf",
+    size_bytes: 240_357_440,
+    sha256: "6105d5449d575c797247cd624b72fe8c36f5507d371285ce1036a902edb8b4ca",
+};
+
 /// DFlash drafters for the models people run (#427's ranking), Q8_0, one
 /// publisher's llama.cpp conversions of z-lab's weights (Anbeeld, read
 /// 2026-11-08: each header checked — width, target layers inside the model,
@@ -190,6 +203,7 @@ pub(crate) const PINNED: &[PinnedDrafter] = &[
     QWEN3_4B_OWN,
     MUSE_GLIMMER_15_30B,
     ORNITH_15_9B,
+    QWEN4_35B,
     // z-lab's weights again, block 10, target layers 2, 9, 16, 23 and 30 of 32
     // (header read 2026-12-27; every tensor written with four dimensions).
     PinnedDrafter {

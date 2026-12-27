@@ -338,6 +338,11 @@ impl KvLayout {
             let shape = shapes[layer];
             let (k_elems, v_elems) =
                 mla.unwrap_or_else(|| standard_kv_elems(shape.n_kv_head, shape.head_dim));
+            // A sparse index's key heads beside the layer's own (Qwen4).
+            let index = crate::inference::layers::IndexShape::read(ct, layer)
+                .map_err(crate::error::SwarmError::Inference)?;
+            let k_elems =
+                k_elems + index.map_or(0, |i| i.kept_heads(shape.head_dim) * shape.head_dim);
             layers[layer] = Some(LayerKvShape {
                 k_elems,
                 v_elems,

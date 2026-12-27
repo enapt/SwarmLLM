@@ -97,6 +97,7 @@ pub(super) fn placeholder_guess_head(hidden: usize) -> super::super::mtp::MtpHea
             cos: empty.clone(),
             sin: empty,
             rope_dim: hidden,
+            index: None,
         },
         ffn: FfnVariant::Dense(Mlp {
             ffn_gate: None,

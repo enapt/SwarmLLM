@@ -5492,6 +5492,11 @@ pub(crate) struct LayerBytes {
     /// machine could keep all of (`split_geometry`): the layers that may keep
     /// a bank. Every layer until that is asked.
     pub machine_keeps_experts_of: usize,
+    /// What the block drafter held beside a WHOLE model takes on its device
+    /// (`split::block_drafter_charged_beside_a_first_segment`, the figure its
+    /// worker weighs); 0 for a part of a model, and where there is none —
+    /// what [`expert_banks_for_card`] leaves beside the slots.
+    pub drafter: u64,
     /// Where a split puts its processor run (`hybrid::run_place`, the
     /// loader's own reading of the header): a far segment's first layers
     /// (#461 (4)), a first segment's tail, or — the whole model, every layer
@@ -5877,17 +5882,50 @@ fn expert_banks_for_card(
         .saturating_add(card_kv_bytes_of_split(inputs))
         .saturating_sub(routed);
     let room = crate::inference::split::hybrid::split_room_bytes(card).checked_sub(kept)?;
+    let slots_in = |room: u64| {
+        usize::try_from(room / slot_bytes.max(1))
+            .unwrap_or(usize::MAX)
+            .min(experts)
+    };
     let slots = match forced {
         Some(n) => n.min(experts),
-        None => usize::try_from(room / slot_bytes.max(1))
-            .unwrap_or(usize::MAX)
-            .min(experts),
+        None => slots_beside_a_drafter(
+            slots_in(room),
+            slots_in(room.saturating_sub(layers.drafter)),
+            fewest,
+        ),
     };
     (slots > 0 && (forced.is_some() || slots >= fewest)).then_some(CardSplit::ExpertsInRam {
         in_ram,
         total,
         bank: Some(ExpertBankPlan { slots, experts }),
     })
+}
+
+/// The slots a layer keeps where the model's block drafter is held too
+/// (#788): `beside` it, where that is still a bank and at least three quarters
+/// of the `alone` the card holds without it.
+///
+/// Slots fill the card to within one, so without this no drafter ever had
+/// room beside a model placed by use: Qwen4 35B-A3B's asks 244 MB and an 8 GB
+/// card had 206 left beside one conversation (2026-12-27). Eight of its 49
+/// slots a layer hold the drafter, and what they served is small, a bank's
+/// share of the picks being concave in its slots (81.8% to 79.5% there). A
+/// drafter that would take more than a quarter of them is left out.
+///
+/// Prior art: llama.cpp's server adds what an image reader takes to each
+/// device's `fit_params_target` before it places the model's layers and
+/// experts (`server-context.cpp`); a draft model there is on its own.
+/// A/B `SWARMLLM_SLOTS_BESIDE_DRAFTER=0`.
+fn slots_beside_a_drafter(alone: usize, beside: usize, fewest: usize) -> usize {
+    if beside >= fewest
+        && beside.saturating_mul(4) >= alone.saturating_mul(3)
+        && std::env::var("SWARMLLM_SLOTS_BESIDE_DRAFTER").as_deref() != Ok("0")
+    {
+        beside
+    } else {
+        alone
+    }
 }
 
 /// How a segment too large for `card` is placed: every layer on the card
@@ -8015,6 +8053,7 @@ impl ModelProcessPool {
                 LayerBytes {
                     weights,
                     machine_keeps_experts_of: experts.len(),
+                    drafter: 0,
                     banks,
                     experts,
                     // The header's `hybrid::run_place`, with the
@@ -8044,10 +8083,7 @@ impl ModelProcessPool {
                 .and_then(|v| v.to_u32().ok())
                 .map(u64::from)
         };
-        let declared_ctx = crate::inference::split::attends_everything_up_to(
-            ct,
-            md_u32("context_length").unwrap_or(4096) as usize,
-        ) as u64;
+        let declared_ctx = md_u32("context_length").unwrap_or(4096);
         // The KV cache is sized to the EFFECTIVE context, which is the override
         // when set and otherwise the shipped default cap — not the GGUF value.
         // The daemon holds the override in its own atomic (the worker's global
@@ -8243,15 +8279,25 @@ impl ModelProcessPool {
                 &crate::inference::model_arch::ModelArch::from_gguf_arch(&arch),
             ),
         };
+        let banks: Vec<_> = (first_layer..segment_end)
+            .map(|layer| crate::inference::split::bank_shape(ct, layer))
+            .collect();
+        // Read only where slots would else fill the card (#788): a whole
+        // model's drafter reads its own head, so it borrows none.
+        let drafter = if is_first && is_last && banks.iter().any(Option::is_some) {
+            crate::inference::split::block_drafter_charged_beside_a_first_segment(&model_dir, 0)
+                .unwrap_or(0)
+        } else {
+            0
+        };
         Some((
             inputs,
             LayerBytes {
                 weights: layer_weights,
                 machine_keeps_experts_of: expert_bytes.len(),
+                drafter,
                 experts: expert_bytes,
-                banks: (first_layer..segment_end)
-                    .map(|layer| crate::inference::split::bank_shape(ct, layer))
-                    .collect(),
+                banks,
                 run_place: crate::inference::split::hybrid::run_place(
                     ct,
                     first_layer,
@@ -29559,6 +29605,7 @@ mod admission_tests {
         let layers = |banks: Vec<Option<BankShape>>| LayerBytes {
             weights: alike(&moe),
             machine_keeps_experts_of: 48,
+            drafter: 0,
             experts: vec![208 * MIB; 48],
             banks,
             run_place: crate::inference::split::hybrid::RunPlace::MiddleForGuessing,
@@ -29630,6 +29677,26 @@ mod admission_tests {
         first_dense.experts[0] = 0;
         first_dense.banks[0] = None;
         assert!(expert_banks_for_card(&moe, &first_dense, SplitCard::room(room), None).is_some());
+        // The model's block drafter keeps its room where three quarters of the
+        // slots stay beside it (#788), and is left out where they would not,
+        // or where what stays is no bank.
+        let beside = |drafter: u64, room: u64| {
+            let mut held = layers(vec![Some(shape); 48]);
+            held.drafter = drafter;
+            match expert_banks_for_card(&moe, &held, SplitCard::room(room), None) {
+                Some(CardSplit::ExpertsInRam { bank: Some(b), .. }) => Some(b.slots),
+                _ => None,
+            }
+        };
+        assert_eq!(beside(0, room), Some(slots));
+        let quarter = slots as u64 / 4;
+        assert_eq!(
+            beside(quarter * one_more, room),
+            Some(slots - quarter as usize)
+        );
+        assert_eq!(beside((quarter + 2) * one_more, room), Some(slots));
+        let least = slots_in(short + one_more).unwrap();
+        assert_eq!(beside(one_more * 2, short + one_more), Some(least));
         // The worker is told the slots beside the experts kept in RAM.
         assert_eq!(
             banked(room, None).unwrap().placement(),
@@ -29649,6 +29716,7 @@ mod admission_tests {
         let layers = |experts: &[u64]| LayerBytes {
             weights: alike(&moe),
             machine_keeps_experts_of: experts.len(),
+            drafter: 0,
             experts: experts.to_vec(),
             banks: vec![None; experts.len()],
             run_place: crate::inference::split::hybrid::RunPlace::MiddleForGuessing,
@@ -29835,6 +29903,7 @@ mod admission_tests {
                 weights: alike(&moe),
                 experts: vec![208 * MIB; 48],
                 banks: thirty_b_a3b_banks(),
+                drafter: 0,
                 machine_keeps_experts_of,
                 run_place: crate::inference::split::hybrid::RunPlace::MiddleForGuessing,
             };

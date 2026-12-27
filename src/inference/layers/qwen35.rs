@@ -9,6 +9,7 @@ use candle_core::{DType, Device, Result as CandleResult, Tensor, D};
 use candle_nn::Module;
 use rayon::prelude::*;
 
+use super::key_index::{Attended, IndexRows, Turns};
 use super::{
     run_attention, DeltaNetWeights, OutputGate, QMatMul, Qwen35AttnWeights, SsmRows, SsmSlot,
     SsmState,
@@ -116,6 +117,7 @@ impl Qwen35AttnWeights {
                 .narrow(3, hd, hd)?
                 .contiguous()?
                 .reshape((b_sz, seq_len, self.n_head * hd))?;
+        let index = self.index.as_ref().map(|i| i.rows(x)).transpose()?;
         crate::inference::prof::timed!(crate::inference::prof::Stage::AttnShape, {
             let k = k.reshape((b_sz, seq_len, self.n_kv_head, hd))?;
             Ok(AttnHeads {
@@ -126,6 +128,7 @@ impl Qwen35AttnWeights {
                     .transpose(1, 2)?
                     .contiguous()?,
                 gate,
+                index,
             })
         })
     }
@@ -149,24 +152,61 @@ impl Qwen35AttnWeights {
             )
         });
 
-        let (k, v) = super::append_to_cache(
+        let storage = super::kv_storage(
+            q.device().is_cuda(),
+            super::KvAttention::Standard,
+            self.n_head,
+            self.n_kv_head,
+            hd,
+        );
+        let index = self.index.as_ref().zip(heads.index.as_ref());
+        let k = match index {
+            None => k,
+            Some((index, rows)) => {
+                let turns = Turns {
+                    cos: &self.cos,
+                    sin: &self.sin,
+                    rope_dim: self.rope_dim,
+                };
+                index.beside_the_keys(&k, rows, kv_cache.as_ref(), storage, index_pos, &turns)?
+            }
+        };
+        let (kept, v) = super::append_to_cache(
             kv_cache,
             &k,
             &heads.v,
             index_pos,
-            super::kv_storage(
-                q.device().is_cuda(),
-                super::KvAttention::Standard,
-                self.n_head,
-                self.n_kv_head,
-                hd,
-            ),
+            storage,
             max_seq_len,
             kv_reserve,
             None,
         )?;
+        // The index's own heads come after the layer's.
+        let k = kept.narrow(1, 0, self.n_kv_head)?;
+        if let Some((index, rows)) = index.filter(|(i, _)| i.chooses(index_pos + seq_len - 1)) {
+            if super::tree_visibility_in_scope() {
+                candle_core::bail!("a tree of guesses on a layer that chooses what it reads");
+            }
+            let queries = self.apply_rotary_emb(&rows.queries, index_pos)?;
+            let beyond = kept.narrow(1, self.n_kv_head, kept.dim(1)? - self.n_kv_head)?;
+            let over = Attended {
+                q: &q,
+                k: &k,
+                v: &v,
+                n_head: self.n_head,
+                n_kv_head: self.n_kv_head,
+                head_dim: hd,
+            };
+            return crate::inference::prof::timed!(
+                crate::inference::prof::Stage::AttnCore,
+                index.attend(&queries, &beyond, &over, index_pos)
+            );
+        }
 
         let mirror = kv_cache.as_ref().and_then(|c| c.flash_operands());
+        let mirror = mirror
+            .map(|(k, v)| Ok::<_, candle_core::Error>((k.narrow(2, 0, self.n_kv_head)?, v)))
+            .transpose()?;
         let y = crate::inference::prof::timed!(
             crate::inference::prof::Stage::AttnCore,
             run_attention(
@@ -202,6 +242,7 @@ struct AttnHeads {
     k: Tensor,
     v: Tensor,
     gate: Tensor,
+    index: Option<IndexRows>,
 }
 
 impl AttnHeads {
@@ -213,6 +254,7 @@ impl AttnHeads {
             k: of(&self.k)?,
             v: of(&self.v)?,
             gate: of(&self.gate)?,
+            index: self.index.as_ref().map(|r| r.of_request(i)).transpose()?,
         })
     }
 }

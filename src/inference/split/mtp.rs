@@ -336,6 +336,10 @@ impl MtpHead {
                 cos: self.attn.cos.to_device(device)?,
                 sin: self.attn.sin.to_device(device)?,
                 rope_dim: self.attn.rope_dim,
+                index: match &self.attn.index {
+                    None => None,
+                    Some(_) => candle_core::bail!("a guess head that chooses what it reads"),
+                },
             },
             ffn: FfnVariant::Dense(Mlp {
                 ffn_gate: ffn.ffn_gate.as_ref().map(&mut copy).transpose()?,

@@ -2089,7 +2089,6 @@ impl SplitModel {
         let mut context_length = md_get("context_length")
             .and_then(|v| v.to_u32().map_err(SwarmError::internal))
             .unwrap_or(UNDECLARED_CONTEXT_LENGTH as u32) as usize;
-        context_length = super::gguf_meta::attends_everything_up_to(&ct, context_length);
         // One rule, in `split::effective_context_length`; the branches below only
         // decide what to SAY about it. Computing it here as well is how the
         // loader, the VRAM estimator and `/v1/models` would come to disagree
@@ -3456,6 +3455,10 @@ impl SplitModel {
                 // next-token block takes the last layer's.
                 let prefix = format!("blk.{layer_idx}");
                 let is_deltanet = !is_mtp && super::layer_is_recurrent(&ct, layer_idx);
+                let index_shape = crate::inference::layers::IndexShape::read(&ct, layer_idx)
+                    .map_err(|what| {
+                        SwarmError::Inference(format!("GGUF metadata error: {what}"))
+                    })?;
                 let layer_idx = if is_mtp { layer_end - 1 } else { layer_idx };
                 let placement = if is_mtp { &mtp_placement } else { &placement };
                 // Per-layer placement, applied by shadowing — see
@@ -3668,6 +3671,18 @@ impl SplitModel {
                         RmsNorm::from_qtensor(q35_tensor(file, name, &device)?, rms_norm_eps)
                             .map_err(SwarmError::internal)
                     };
+                    let index = index_shape
+                        .map(|shape| {
+                            let at = |what: &str| format!("{prefix}.indexer.{what}.weight");
+                            Ok::<_, SwarmError>(crate::inference::layers::KeyIndex {
+                                shape,
+                                q_proj: q35_mm(&mut *file, at("q_proj"), &device)?,
+                                k_proj: q35_mm(&mut *file, at("k_proj"), &device)?,
+                                q_norm: norm(&mut *file, at("q_norm"))?,
+                                k_norm: norm(&mut *file, at("k_norm"))?,
+                            })
+                        })
+                        .transpose()?;
                     let attention = LayerVariant::Qwen35Attn {
                         weights: Qwen35AttnWeights {
                             wq_gate: q35_mm(
@@ -3690,6 +3705,7 @@ impl SplitModel {
                             cos: cos.clone(),
                             sin: sin.clone(),
                             rope_dim,
+                            index,
                         },
                         ffn,
                         attention_norm,

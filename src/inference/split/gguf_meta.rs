@@ -726,25 +726,24 @@ pub(crate) fn query_scale(ct: &gguf_file::Content, head_dim: usize) -> Option<f6
 }
 
 /// The part of a Qwen4 file this build does not run, or `None`: a table of word
-/// groups it does not read ([`super::word_groups::Described::read`]).
+/// groups it does not read ([`super::word_groups::Described::read`]), or a sparse
+/// index the header does not describe (`layers::IndexShape::read`).
 fn unbuilt_qwen4_part(ct: &gguf_file::Content) -> Option<&'static str> {
-    super::word_groups::Described::read(ct).err()
-}
-
-/// The context a model runs at here, of the `declared` one: all of it, but for
-/// Qwen4, whose attention layers choose `attention.indexer.top_k` positions by
-/// a sparse index this engine does not read. Up to that many every position is
-/// chosen (llama.cpp `qwen4exp.cpp`, `build_qsa_sel`), so a conversation is held
-/// there rather than answered with attention the model was not trained for. The
-/// ONE answer for the header's figure and the loader's.
-pub(crate) fn attends_everything_up_to(ct: &gguf_file::Content, declared: usize) -> usize {
-    if gguf_arch_str(ct) != "qwen4exp" {
-        return declared;
+    if let Err(part) = super::word_groups::Described::read(ct) {
+        return Some(part);
     }
-    ct.metadata
-        .get("qwen4exp.attention.indexer.top_k")
-        .and_then(|v| v.to_u32().ok())
-        .map_or(declared, |budget| declared.min(budget as usize))
+    let layers = super::kv_layers(
+        ct,
+        0,
+        ct.metadata
+            .get("qwen4exp.block_count")
+            .and_then(|v| v.to_u32().ok())
+            .unwrap_or(0) as usize,
+    );
+    layers
+        .into_iter()
+        .any(|layer| crate::inference::layers::IndexShape::read(ct, layer).is_err())
+        .then_some("a sparse index of another shape")
 }
 
 /// The part of a Granite file this build does not run yet, or `None` (llama.cpp
@@ -1570,7 +1569,6 @@ impl GgufTensorMeta {
             .get(&format!("{arch}.context_length"))
             .and_then(|v| v.to_u32().ok())
             .unwrap_or(0) as usize;
-        let context_length = attends_everything_up_to(ct, context_length);
         // Ollama's rule (`server/images.go`, `ggufCapabilities`): a GGUF that
         // names a pooling type is an embedding model, not a completion one.
         // llama.cpp's converter writes the key only for embedding models;
@@ -3439,19 +3437,11 @@ pub(super) mod sliding_window_tests {
         assert_eq!(query_scale(&header("granite", vec![]), 64), None);
     }
 
-    /// A Qwen4 conversation is held where its attention layers still read every
-    /// position, and a file with a table of word groups is refused by name: run
-    /// without either, the model would answer from a prompt it half reads.
+    /// A Qwen4 file whose table of word groups is not in it is refused by name:
+    /// run without, the model would answer from a prompt it half reads.
     #[test]
-    fn qwen4_is_held_to_what_is_built() {
-        use gguf_file::Value::U32;
-        let budget = ("qwen4exp.attention.indexer.top_k", U32(2048));
-        let mut ct = header("qwen4exp", vec![budget]);
-        assert_eq!(attends_everything_up_to(&ct, 262_144), 2048);
-        assert_eq!(attends_everything_up_to(&ct, 512), 512);
-        let other = header("qwen35moe", vec![]);
-        assert_eq!(attends_everything_up_to(&other, 262_144), 262_144);
-
+    fn a_qwen4_file_missing_its_table_is_refused() {
+        let mut ct = header("qwen4exp", vec![]);
         assert_eq!(unbuilt_qwen4_part(&ct), None);
         ct.tensor_infos.insert(
             "per_layer_token_embd.weight".to_string(),

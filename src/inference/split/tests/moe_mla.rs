@@ -42,6 +42,12 @@ fn a_family_no_real_file_loads_is_recognised_but_not_offered() {
     assert_eq!(muse, ModelArch::MuseGlimmer);
     assert!(muse.is_supported());
     assert!(ModelArch::supported_list().contains(&"muse-glimmer"));
+    // And Qwen4 (#788), its real 35B-A3B checked on both sides of the 2,048
+    // positions its attention chooses from (2026-12-28).
+    let qwen4 = ModelArch::from_gguf_arch("qwen4exp");
+    assert_eq!(qwen4, ModelArch::Qwen4);
+    assert!(qwen4.is_supported());
+    assert!(ModelArch::supported_list().contains(&"qwen4exp"));
     // Qwen 3.5's MoE was refused the same way until checked (#228 (1)); the
     // list must carry it now that the predicate admits it.
     assert!(ModelArch::supported_list().contains(&"qwen35moe"));

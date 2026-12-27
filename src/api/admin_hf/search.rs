@@ -276,9 +276,9 @@ pub async fn hf_search(
             } else if !runs_here {
                 // HuggingFace names a family this build has no loader for —
                 // every file of it is refused at the header, whatever its
-                // quantization (Qwen3.8-Flash-Next's `qwen4exp`, field report
-                // 2026-11-03). Where the swarm already runs it (a computer
-                // with a newer loader), the row offers Chat through it.
+                // quantization (a field report, 2026-11-03). Where the swarm
+                // already runs it (a computer with a newer loader), the row
+                // offers Chat through it.
                 if swarm_model_id.is_some() {
                     "swarm_serveable"
                 } else {
@@ -476,12 +476,12 @@ mod tests {
     }
 
     /// **A family this build cannot load is said up front** (field report
-    /// 2026-11-03: Qwen3.8-Flash-Next is `qwen4exp`, so even its K-quant
-    /// would be refused at the header after the click). A family the loader
+    /// 2026-11-03, on a family of the day: even its K-quant would have been
+    /// refused at the header after the click). A family the loader
     /// runs, or one HuggingFace did not name, is not.
     #[test]
     fn a_family_this_build_cannot_load_is_known_before_the_download() {
-        assert!(family_unsupported(&of_family(Some("qwen4exp"))));
+        assert!(family_unsupported(&of_family(Some("rwkv7"))));
         assert!(family_unsupported(&of_family(Some("no-such-family"))));
         assert!(!family_unsupported(&of_family(Some("qwen2"))));
         assert!(!family_unsupported(&of_family(Some("llama"))));
@@ -494,7 +494,7 @@ mod tests {
     /// HuggingFace did not name, keeps both.
     #[test]
     fn a_family_this_build_cannot_load_offers_no_file_and_fits_nowhere_here() {
-        let unknown = of_family(Some("qwen4exp"));
+        let unknown = of_family(Some("rwkv7"));
         let (file, runs_here) = offered_here(&unknown);
         assert!(file.is_none(), "no file is recommended");
         assert!(!runs_here, "and nothing of it fits here");

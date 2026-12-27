@@ -77,6 +77,7 @@ fn guess_head(head: &QMatMul, cos: Tensor, sin: Tensor) -> MtpHead {
             cos,
             sin,
             rope_dim: HIDDEN,
+            index: None,
         },
         ffn: FfnVariant::Dense(Mlp {
             ffn_gate: Some(weight(HIDDEN, 2 * HIDDEN)),

@@ -53,7 +53,7 @@ Default `cargo check` compiles no `cfg`-gated path: after changing a signature g
 
 ## Decode was bound by launches; a captured dense step is bound by the weight read
 
-Judge a fusion by launch count (`SWARMLLM_COUNT_KERNELS=1`, never in a benchmark): the clock cannot resolve one; a captured dense step is ~99% weight read (DIAGNOSTICS 3e).
+Judge a fusion by launch count (`SWARMLLM_COUNT_KERNELS=1`, never in a benchmark); a captured dense step is ~99% weight read (DIAGNOSTICS 3e).
 
 - A product's input is written as Q8_1 by the kernel that makes it (norms, SiLU·up; `residual_norm::q8_rows`, forgotten at every graph cut); a boundary's sum is added in place. A/B `SWARMLLM_NORM_Q8`, `…_SILU_Q8`, `…_ADD_INTO=apart`.
 - **`CudaDevice::alloc_fully_overwritten`** only for a buffer the next kernel fully assigns; **`QMatMul::forward_shared`** for projections sharing one activation, joined at load (`layers::merge_projections_sharing_an_input`; on a card read as one, `loader::read_as_one`; A/B `…_MERGE_PROJECTIONS=0`, `…_JOIN_AT_READ=0`, processor `…_MERGE_FFN_ON_PROCESSOR=0`) — on a card its shares are VIEWS (`fast_math::RowView`): `.contiguous()` one before an op that needs it; **`layers::value_for_matmul`**: never `.contiguous()` a KV view before a matmul.
@@ -131,7 +131,7 @@ A forward of up to `cuda_graph::MAX_POSITIONS` positions is captured when no cau
 
 ## Attention kernel choice and the query-length cliff
 
-Never re-derive a decision from `q_len == 1`; ask **`layers::flash_handles_offset_causal`**, **`layers::cuda_decode_prefers_standard`**, **`layers::grouping_applies`**, **`cpu_pools::DECODE_SHAPED_MAX_TOKENS`**. A GQA call too big for one pass is blocked over query positions, never `repeat_kv`. A plain 2-16 row card check reads the tree kernel through **`layers::chain_visibility_on`** (A/B `SWARMLLM_CHAIN_ATTN=flash`).
+Never re-derive a decision from `q_len == 1`; ask **`layers::flash_handles_offset_causal`**, **`layers::cuda_decode_prefers_standard`**, **`layers::grouping_applies`**, **`cpu_pools::DECODE_SHAPED_MAX_TOKENS`**. A plain 2-16 row card check reads the tree kernel through **`layers::chain_visibility_on`** (A/B `SWARMLLM_CHAIN_ATTN=flash`).
 
 → `docs/invariants/inference.md` § "Attention kernel choice and the query-length cliff", § "A plain check of 2-8 rows…"
 
@@ -195,9 +195,9 @@ Each takes committed positions only; a failure stops it, never the reply; a head
 
 ## A sliding window is cut where it binds, its cache keeps the window (#278, #281)
 
-**`split::SlidingWindow::read`** is the one reading of a window; **`LayerWeights::keys_in_window`** applies it once for both attention entry points (A/B `SWARMLLM_SLIDING_WINDOW=0`); **`kv_budget::KvGrowth`** is the one price of a window. Read per layer, never assumed: **`split::query_scale`**, **`split::rope::LayerRope::read`**, **`split::attention_shapes`** (a model-wide figure is the WIDEST layer); **`GgufTensorMeta::runs_only_whole`** keeps a per-layer-input model on one computer, and a new path that splits or pre-embeds asks it. **Qwen4's table of the same name** (`split::reading_layer`, #788) stays on the DISK, priced as no memory (`kept_off_the_card`), its layer in the first segment (`first_cut`).
+**`split::SlidingWindow::read`** is the one reading of a window; **`LayerWeights::keys_in_window`** applies it for both entry points (A/B `SWARMLLM_SLIDING_WINDOW=0`); **`kv_budget::KvGrowth`** is the one price of a window. Per layer, never assumed: **`split::query_scale`**, **`split::rope::LayerRope::read`**, **`split::attention_shapes`** (a model-wide figure: the WIDEST layer); **`GgufTensorMeta::runs_only_whole`** keeps a per-layer-input model on one computer; a path that splits or pre-embeds asks. **Qwen4's table of the same name** (`split::reading_layer`, #788) stays on DISK (`kept_off_the_card`), its layer in the first segment (`first_cut`). Past 2,048 positions its rows choose what they read (**`layers::KeyIndex`**: key heads past its own). A drafter beside its four streams reads ONE row a word (`one_row_a_word`).
 
-→ `docs/invariants/inference.md` § "A sliding window is cut where it binds" through § "Gemma 4's E2B and E4B: shared caches and per-layer inputs"; § "Qwen4's table of word groups"
+→ `docs/invariants/inference.md` § "A sliding window is cut where it binds" through § "Gemma 4's E2B and E4B…"; § "Qwen4's table…", § "Qwen4's attention…"
 
 ## A split's first segment keeps its token table in system memory (#507)
 
@@ -257,7 +257,7 @@ Every surface writes **`vision::MEDIA_MARKER`**; **`vision::splice_image_rows`**
 
 ## A mixture-of-experts layer keeps its experts QUANTIZED
 
-**`split::loader::load_moe_ffn`** is the one MoE loader, experts QUANTIZED; **`moe_card::kernel_type`** the types the card kernels read (guard `every_type_the_card_moe_kernels_are_handed_is_launched`). A feed-forward runs via **`FfnVariant::forward`**, never a `match`; a selection bias is a REQUIRED router argument: it chooses, never weighs. Too big for the card it is placed BY USE: **`split::bank_shape`** says if a layer keeps a bank, for pool (`split_geometry`, `ExpertsKeptBy` REQUIRED) and loader; A/B `SWARMLLM_EXPERT_BANK=0`. A card picks, weighs, gates and sums in vendored kernels, the same bits (`moe_card::top_k_ids` … `sum_over_picks`; A/B `SWARMLLM_MOE_ROUTE_KERNELS=0`).
+**`split::loader::load_moe_ffn`** is the one MoE loader, experts QUANTIZED; **`moe_card::kernel_type`** the types the card kernels read (guard `every_type_the_card_moe_kernels_are_handed_is_launched`). A feed-forward runs via **`FfnVariant::forward`**, never a `match`; a selection bias is a REQUIRED router argument: it chooses, never weighs. Too big for the card it is placed BY USE: **`split::bank_shape`** says if a layer keeps a bank, for pool (`split_geometry`, `ExpertsKeptBy` REQUIRED) and loader; A/B `SWARMLLM_EXPERT_BANK=0`; a block drafter's room is left beside the slots (`slots_beside_a_drafter`). A card picks, weighs, gates and sums in vendored kernels, the same bits (`moe_card::top_k_ids` … `sum_over_picks`; A/B `SWARMLLM_MOE_ROUTE_KERNELS=0`).
 
 → `docs/invariants/inference.md` § "A mixture-of-experts layer keeps its experts…" and its subsections, § "Placed by use: expert banks", the Gemma 4 26B-A4B, GLM-4.5, gpt-oss sections
 
@@ -298,8 +298,6 @@ A forward of ≥ `PROMPT_ON_CARD_MIN_TOKENS` copies each processor-held weight t
 → `docs/invariants/inference.md` § "Qwen 3.5's prompt is saved short of its end, and restored whole"
 
 ## Single-source-of-truth helpers
-
-Each names the ONE place a decision is made.
 
 - `k_quants::vec_dot_rows_chosen`, `decode_attn::gqa_decode_attention_cpu`, `prefill_attn::gqa_prefill_attention_cpu`; `layers::standard_attention` never `repeat_kv`s for `q_len == 1`; vendored `rayon-core` (guard `rayon_core_is_the_vendored_copy_that_spins_before_sleeping`).
 - `layers::new_kv_cache`, `LayerKv`, `SeqCache`: no rollback copy. `sampling::argmax` + `tree_rank::greedy_picks` (guard `no_reply_is_picked_by_candles_argmax`); `cancel::unless_cancelled`.

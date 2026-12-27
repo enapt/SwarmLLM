@@ -31,6 +31,9 @@
 //! - the output norm, then the TARGET's output head; row `i ≥ 1` guesses the
 //!   token AT position `start + i`.
 //!
+//! Beside a model that carries several residual streams (Qwen4) a context row
+//! is what the layer's attention reads of them ([`tap_refusal`]).
+//!
 //! What a layer sees is the one place the two references part:
 //! llama.cpp attends both ways everywhere unless the file writes
 //! `dflash.attention.causal`; z-lab's reference, since its DFlash 2 commit
@@ -801,6 +804,36 @@ fn target_layers_in(ct: &gguf_file::Content) -> Option<Vec<usize>> {
         .collect()
 }
 
+/// Why the rows a drafter was trained on are not the ones it would be given
+/// beside a target that carries several residual streams (`mixes_streams`,
+/// Qwen4) or one. Of several the forward keeps what a layer's attention reads
+/// (`SplitModel::keep_what_attention_reads`); a drafter of the streams' mean
+/// (Qwen3.8 Flash Next's) is not built. The file says which it is in
+/// `dflash.target_feature_tap`; Qwen4 35B-A3B's read the attention's input
+/// "without saying so" (llama.cpp `conversion/qwen.py`, PR 33695), and files
+/// converted before that name the model they were trained for.
+fn tap_refusal(ct: &gguf_file::Content, mixes_streams: bool) -> Option<String> {
+    let text = |key: &str| ct.metadata.get(key).and_then(|v| v.to_string().ok());
+    let tap = text("dflash.target_feature_tap").map(String::as_str);
+    let of_qwen4 = || {
+        text("general.base_model.0.name").is_some_and(|name| {
+            name.to_ascii_lowercase()
+                .replace(['-', '_'], " ")
+                .starts_with("qwen4 ")
+        })
+    };
+    match (tap, mixes_streams) {
+        (Some("attn_input"), true) | (None | Some("layer_input"), false) => None,
+        (None, true) if of_qwen4() => None,
+        (tap, _) => Some(format!(
+            "dflash.target_feature_tap = {tap:?} is not built beside a model with {} \
+             residual stream{}",
+            if mixes_streams { "several" } else { "one" },
+            if mixes_streams { "s" } else { "" },
+        )),
+    }
+}
+
 /// Why a drafter file cannot run as written when it carries tensors the
 /// loader never read (`read`): the first by name, and how many more — `None`
 /// where every one was read. "A GGUF tensor the loader ignores is a feature
@@ -1016,7 +1049,16 @@ impl BlockDrafter {
                 target.hidden_dim
             )));
         }
-        if target_layers.is_empty() || target_layers.iter().any(|&l| l >= target.total_layers) {
+        if let Some(why) = tap_refusal(&ct, target.mixes_streams()) {
+            return Err(fail(why));
+        }
+        // Of a model with several streams, a row is what the NEXT layer reads.
+        let past = usize::from(target.mixes_streams());
+        if target_layers.is_empty()
+            || target_layers
+                .iter()
+                .any(|&l| l + past >= target.total_layers)
+        {
             return Err(fail(format!(
                 "target layers {target_layers:?} of a {}-layer model",
                 target.total_layers
@@ -3187,6 +3229,40 @@ mod tests {
         let plain = header("dflash", vec![]);
         assert_eq!(rope_scaling_refusal(&plain), None);
         assert_eq!(LayerRope::read(&plain, 10_000.0).scaling, RopeScaling::NONE);
+    }
+
+    /// A drafter is given the rows it was trained on or refused by name: beside
+    /// a model with several streams what the attention reads, said outright or
+    /// by a file for Qwen4 written before there was a key for it.
+    #[test]
+    fn a_drafter_trained_on_other_rows_is_refused() {
+        use crate::inference::split::gguf_meta::sliding_window_tests::header;
+        use gguf_file::Value;
+        let refused = |key: Option<(&'static str, &str)>, mixes_streams| {
+            let keys = key.map(|(k, v)| (k, Value::String(v.into())));
+            tap_refusal(&header("dflash", keys.into_iter().collect()), mixes_streams)
+        };
+        let tap = |v| Some(("dflash.target_feature_tap", v));
+        let of = |v| Some(("general.base_model.0.name", v));
+        assert_eq!(refused(tap("attn_input"), true), None);
+        assert_eq!(refused(of("Qwen4 35B A3B"), true), None);
+        assert_eq!(refused(of("Qwen4-35B-A3B"), true), None);
+        assert_eq!(refused(None, false), None);
+        assert_eq!(refused(tap("layer_input"), false), None);
+
+        for (key, mixes_streams) in [
+            (tap("layer_input"), true),
+            (of("Qwen3.8 Flash Next"), true),
+            (None, true),
+            (tap("attn_input"), false),
+            (tap("something new"), false),
+        ] {
+            let why = refused(key, mixes_streams);
+            assert!(
+                why.is_some_and(|w| w.contains("target_feature_tap")),
+                "{key:?}"
+            );
+        }
     }
 
     /// A layer's attention biases are read where the file has them, as f32

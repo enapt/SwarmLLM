@@ -62,7 +62,7 @@ choice, never the guesser's.
 | **What this reply has shown so far** | Any model split across computers, or shared between a graphics card and the processor | Nothing: it is learned while the reply is written |
 | **A small model beside it** | A model split across computers, and one run whole | A small model of the same family, else a small general one, fetched automatically |
 | **The model's own guess head** | Qwen 3.5 and 3.6 models whose file carries one | 120-900 MB more memory on the device it sits on |
-| **The block drafter** | Llama 3.1 8B, Qwen3 14B, Qwen 3.5, 3.6 and 3.8 and Gemma 4, on the computer that runs the first layers or the whole model | A separate 0.4-2 GB file per model, fetched automatically |
+| **The block drafter** | Llama 3.1 8B, Qwen3 14B, Qwen 3.5, 3.6 and 3.8, Qwen4 35B-A3B and Gemma 4, on the computer that runs the first layers or the whole model | A separate 0.2-2 GB file per model, fetched automatically |
 | **A block drafter where the split ends** | gpt-oss-20b, Qwen3 14B, Qwen 3.5 4B, 9B and 35B, Qwen 3.6 27B and 35B, on the computer that finishes each word, with a graphics card or without | A separate file of 0.4 to 1.8 GB and a word list of 0.3 to 0.7 GB, fetched automatically |
 | **Gemma 4's own helper** | Gemma 4 12B, 26B and 31B, where one computer runs the whole model or the last part of it | A separate file of about 0.5 GB per model, fetched automatically |
 

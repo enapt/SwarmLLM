@@ -1101,8 +1101,7 @@ fn context_served_here(
     })
 }
 
-/// The context `model_id`'s header in `model_dir` declares, as far as this engine
-/// runs the model (`split::attends_everything_up_to`), cached once read.
+/// The context `model_id`'s header in `model_dir` declares, cached once read.
 /// Unknown is not remembered: a header may still arrive — fetched for a render
 /// (#580) or downloaded — and the manifest's figure only stands in for it until
 /// then. It was remembered, so a model first listed before its header landed
@@ -1124,7 +1123,7 @@ fn declared_context(model_dir: &std::path::Path, model_id: &str) -> Option<usize
         ct.metadata
             .get(&format!("{arch}.context_length"))
             .and_then(|v| v.to_u32().ok())
-            .map(|v| crate::inference::split::attends_everything_up_to(&ct, v as usize))
+            .map(|v| v as usize)
     })();
     if let Some(context) = read {
         cache.insert(model_id.to_string(), context);
@@ -1710,31 +1709,23 @@ mod tests {
 
     /// A header not here yet is not remembered as missing: once it arrives,
     /// its declared context is read (a model listed off its manifest, then
-    /// fetched) — for Qwen4 the part of it a worker serves, or a client sizes
-    /// its conversation by a figure that is then refused.
+    /// fetched).
     #[test]
     fn a_header_that_arrives_later_is_read_then() {
         use candle_core::quantized::gguf_file::{self, Value};
-        let cases = [
-            ("llama", "llama.context_length", 4096),
-            ("qwen4exp", "qwen4exp.context_length", 2048),
+        let dir = tempfile::tempdir().unwrap();
+        let id = "declared-context-arrives-later";
+        assert_eq!(super::declared_context(dir.path(), id), None);
+        let md = [
+            ("general.architecture", Value::String("llama".into())),
+            ("llama.context_length", Value::U32(4096)),
         ];
-        for (arch, key, served) in cases {
-            let dir = tempfile::tempdir().unwrap();
-            let id = format!("{arch}-declared-context-arrives-later");
-            assert_eq!(super::declared_context(dir.path(), &id), None);
-            let md = [
-                ("general.architecture", Value::String(arch.into())),
-                (key, Value::U32(4096)),
-                ("qwen4exp.attention.indexer.top_k", Value::U32(2048)),
-            ];
-            let refs: Vec<(&str, &Value)> = md.iter().map(|(k, v)| (*k, v)).collect();
-            let header = dir.path().join(crate::model::shard::HEADER_FILENAME);
-            let mut file = std::fs::File::create(header).unwrap();
-            gguf_file::write(&mut file, &refs, &[]).unwrap();
-            drop(file);
-            assert_eq!(super::declared_context(dir.path(), &id), Some(served));
-        }
+        let refs: Vec<(&str, &Value)> = md.iter().map(|(k, v)| (*k, v)).collect();
+        let header = dir.path().join(crate::model::shard::HEADER_FILENAME);
+        let mut file = std::fs::File::create(header).unwrap();
+        gguf_file::write(&mut file, &refs, &[]).unwrap();
+        drop(file);
+        assert_eq!(super::declared_context(dir.path(), id), Some(4096));
     }
 
     /// Field report #035: a 12 GB card held about 5,100 positions of

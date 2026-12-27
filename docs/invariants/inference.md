@@ -11621,8 +11621,8 @@ of room, and the split wrote as before.
 
 **What it is.** `qwen4exp` (Qwen4 35B-A3B, Qwen3.8-Flash-Next): Qwen 3.5's hybrid, three recurrent layers and one of attention, with
 four additions. Ported from llama.cpp master (`src/models/qwen4exp.cpp`) and the real file's header. Built: the layers and the table of
-word groups (next section), whole and split, on the processor, on a card and across both. A real file's replies are checked (below); the
-family stays behind `SWARMLLM_UNCHECKED_FAMILIES=qwen4exp` for its limit of 2,048 positions, too few to hand a newcomer.
+word groups (next section), whole and split, on the processor, on a card and across both. A real file's replies are checked (below), on
+a short text and past 2,048 positions, and the family is in `supported_list` since 2026-12-28.
 
 - **The streams** (`inference::residual_streams`): there is no layer norm and no `output_norm`. The hidden state is four rows side by
   side; a low-rank gate mixes them into the row a half reads, and the half's output joins each stream by its own weight.
@@ -11631,8 +11631,7 @@ family stays behind `SWARMLLM_UNCHECKED_FAMILIES=qwen4exp` for its limit of 2,04
 - **A row between two computers is four times as wide.** `GgufTensorMeta::row_width` is the one answer for what a crossing is priced
   at and what a peer's rows are believed at; read off `embedding_length`, a split looked four times cheaper to cross than it is.
 - **The recurrent layers' output gate is a sigmoid** (`OutputGate`), and Q|K|V|gate and beta|alpha come as one matrix each, or two.
-- **Attention chooses 2,048 positions by a sparse index**, which this engine does not read. Up to that many every position is chosen,
-  so the context is held there (`gguf_meta::attends_everything_up_to`), for the header's figure and the loader's alike.
+- **Attention chooses 2,048 positions by a sparse index** once a conversation is longer than that (next section but one).
 - A decode step is not captured on a card (`decode_graph_ineligibility`), and an adapter is refused.
 - **A joined matrix's shares are views on a card** (`QMatMul::forward_shared`). Q|K|V beside the gate is one product, so
   `DeltaNetWeights::projected` copies Q|K|V out of it: the convolution's kernel and the rows a step keeps for a rewind refuse a view, and
@@ -11698,6 +11697,78 @@ inside, whole, cut behind layers 2, 3 and 5, read at once, in sevens and a word 
 end-of-text token changed in our copy reads 0.21 at its worst position, the third multiplier 0.07, one head's rows zeroed 0.13, and the
 convolution's oldest tap zeroed 0.39 from position 9 on and nothing before it, which is where that history begins.
 In CI: `split::tests::qwen4` on `tests/fixtures/qwen4exp_tiny.gguf` (220 KB) with llama.cpp's scores beside it.
+
+## Qwen4's attention chooses what it reads of a long text (2026-12-27, FUTURE_WORK #788 (f))
+
+**What it is.** Every fourth layer attends at most `attention.indexer.top_k` positions (2,048). Each position leaves a short key of its
+own (`indexer.k_proj`, 128 values), and each four positions make a block, whose key is the mean of theirs, normed, turned at the block's
+FIRST position. A row scores each block that is whole by then with four query heads (the positive parts of the products, summed), reads
+the best 512 blocks, and the one to three positions after the last whole block. Up to 2,048 positions that is everything.
+`layers::KeyIndex` is the one implementation; llama.cpp's is `build_qsa_sel`.
+
+**What a change must keep.**
+- **The index lives in the layer's key cache**, as key heads past the real ones (`IndexShape::kept_heads`: one of 256 beside two on the
+  real file). Appends, cuts, saved prompts, moves between devices and the price of a conversation (`KvLayout::read`) carry it unasked.
+  Whoever attends takes the real heads alone (`Qwen35AttnWeights::attend`), of the flash mirror too.
+- **Every position keeps the key of the block that WOULD end there**, though one in four is read. llama.cpp writes a block's key when the
+  block is whole, into a row written before; here a position's row never changes, so a check taken back or a prompt cut inside a block
+  needs no rule. It is made of the last three positions' keys AS THE CACHE GIVES THEM (`as_kept`), or a block cut across two
+  forwards would score differently from the same one read at once.
+- **The rest is not masked but left out.** A row's keys and values are gathered and attended as an ordinary short row, in
+  `attn_rows`' own chunks (the processor's one arithmetic, #179). llama.cpp multiplies the whole cache and masks it. On a card 32
+  rows of a prompt share one gather of all they read, with a mask between them.
+- **No tree of guesses**, beside or in a flow (`ModelArch::reads_chains_only`, `draft_tree_refusal`): which positions a row may read goes by
+  its place in the text.
+
+**Checked** on the tiny file with a budget of 8 positions, against llama.cpp master (`qwen4exp_tiny.top8.scores.f32`): at once, split, a word at
+a time and in uneven pieces, after a check taken back and beside another request. Reading everything there instead is 0.982-0.999, so the
+test asks for 0.9999.
+
+**On the real file** (Qwen4 35B-A3B Q2_K, a text of 3,229 tokens, its last 96 positions, 2026-12-28; `~/swarmllm-gate/n1228/qsa/real/`):
+
+| the blocks a row reads, the same in both | layer 3 | layer 19 | layer 39 |
+|---|---|---|---|
+| llama.cpp's card and its processor | 100% | 97.9% | 97.1% |
+| ours on a card and llama.cpp's card | 99.6% | 97.5% | 96.9% |
+| by chance | 64% | 64% | 64% |
+
+Our scores are those the formula gives for our own input, worked out apart from both engines (likeness 1.0000), and the formula gives
+llama.cpp's for its input. The next word's scores: 0.9903 like llama.cpp's at the median, where its card and its processor are 0.9921.
+**A likeness of the next word's scores cannot tell a right choice from a wrong one here**: with the budget lifted, so that every row reads
+everything, ours are 0.9918 like llama.cpp's choosing run. So a change to the index is judged by the BLOCKS (`blocks.sh`), and a tool that labels
+rows by layer is first checked against a known answer: ours called one layer another, and read as a fault that was not there.
+One position stands on an edge (0.61 in pieces of 512, 0.95-0.96 in pieces of 300 and 384): not a fault either.
+
+## Qwen4's drafter reads what an attention layer reads of the streams (2026-12-28, FUTURE_WORK #788)
+
+**What it is.** RadixArk's DFlash 2 for Qwen4 35B-A3B (`huggingface::block_drafter`, 240 MB, 5 layers, target layers 19 to 35), pinned as the
+publisher of the model's most downloaded files converted it. Between two layers this model keeps four rows a word, so "the layer's output" a drafter
+is trained on has no single meaning. Its file says which (`dflash.target_feature_tap = attn_input`): the row the NEXT layer's attention
+reads, after that layer's own mix.
+
+**What a change must keep.**
+- **A file must say what it reads, or be Qwen4's own** (`block_drafter::tap_refusal`): Qwen3.8-Flash-Next's reads the streams' mean, which is not built and is
+  refused. llama.cpp takes the mean where the key is missing and says nothing; for this drafter that kept 3.33 words a check for 3.74 (its PR 33695).
+- **The rows are made by the layer after the one the file names**, wherever that layer runs (`SplitModel::keep_what_attention_reads`); after the last
+  layer the output head's own mix makes them.
+- **The drafter itself reads ONE row a word** (`SplitModel::one_row_a_word`), not the four the first layer starts from
+  (`as_the_first_layer_reads`). The tiny files had no drafter to show it: on the real one every reply's guesses ended at the first with
+  `shape mismatch in rms-norm [1, 4, 8192] [2048]`, and the reply went on without. Test `a_drafter_reads_one_row_a_word_whatever_the_streams`.
+- **It needs a place beside the expert slots.** Placed by use, slots fill the card to within one, so no drafter ever fitted beside such a
+  model. `process_pool::slots_beside_a_drafter` leaves its room where a bank and three quarters of the slots stay. A/B
+  `SWARMLLM_SLOTS_BESIDE_DRAFTER=0`. A drafter that asks for more is left out as before: a miss costs a copy over the bus, and
+  below about a quarter of the experts the share of picks found falls quickly (12.5% → 61.5%, 25% → 79.9%, 46% → 91.3%).
+
+**Measured** (Qwen4 35B-A3B Q2_K, a laptop with an 8 GB RTX 3070 and 16 GB of memory for the program, 35-36 layers' experts in memory, one binary,
+`SWARMLLM_BLOCK_DRAFTER=0` the arm without, 250-300 tokens a reply, tokens a second after the first word; `~/swarmllm-gate/n1228/qsa/real/draft.sh`):
+
+| | code | a fact | a story |
+|---|---|---|---|
+| with the drafter (first and last run) | 36.2, 28.8 | 20.0, 21.0 | 22.3, 26.9 |
+| without (the two between) | 22.2, 20.7 | 17.9, 17.2 | 19.8, 16.9 |
+
+It takes 6 of 55 slots a layer. Greedy replies here part from one another at the same few near ties whether or not a drafter guesses: how many layers'
+experts lie in memory changes with the memory free at the load, and with it which processor or card kernel reads a short prompt.
 
 ## Gemma 4: each layer's attention has a shape of its own (2026-10-16, FUTURE_WORK #115 (3))
 

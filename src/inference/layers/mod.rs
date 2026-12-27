@@ -4068,6 +4068,7 @@ impl LayerVariant {
                 post_attention_norm,
             } => {
                 let mut held = vec![&mut w.wq_gate, &mut w.wk, &mut w.wv, &mut w.wo];
+                held.extend(w.index.iter_mut().flat_map(|index| index.projections_mut()));
                 held.extend(attention_norm.projections_mut());
                 held.extend(post_attention_norm.projections_mut());
                 (held, ffn)
@@ -4159,6 +4160,8 @@ pub(crate) struct Qwen35AttnWeights {
     pub(crate) sin: Tensor,
     /// Partial RoPE: only the first `rope_dim` of `head_dim` rotate.
     pub(crate) rope_dim: usize,
+    /// Qwen4: which positions a long conversation's rows read; `None` reads all.
+    pub(crate) index: Option<KeyIndex>,
 }
 
 /// `SWARMLLM_BATCH_HYBRID=apart` → a batch's requests go through a Qwen 3.5
@@ -9098,9 +9101,11 @@ impl LayerWeights {
     }
 }
 
+mod key_index;
 pub(crate) mod moe_bank;
 pub(crate) mod moe_card;
 mod qwen35;
+pub(crate) use key_index::{IndexShape, KeyIndex};
 pub(crate) use qwen35::{
     rows_in_order, GroupedValueHeads, InputProjections, KernelOrder, ValueHeadOrder,
 };

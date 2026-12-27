@@ -195,7 +195,7 @@ impl SplitModel {
                 d.target_layers()
                     .iter()
                     .copied()
-                    .filter(|l| (self.layer_start..self.layer_end).contains(l))
+                    .filter(|&l| self.keeps_the_rows_of(l))
                     .collect()
             })
             .unwrap_or_default()
@@ -216,7 +216,7 @@ impl SplitModel {
             .or_else(|| self.end_words.as_ref().map(|t| t.rows()))
     }
 
-    /// `ids` as the model's first layer reads them ([`Self::embed_ids`]), or the table's `bare` rows, wherever the table is.
+    /// `ids` as the family embeds a word ([`Self::one_row_a_word`]), or the table's `bare` rows, wherever the table is.
     pub(super) fn embedded_for_a_drafter(
         &self,
         ids: &[i64],
@@ -228,7 +228,7 @@ impl SplitModel {
             .filter(|_| self.tok_embeddings.is_none())
         {
             Some(table) if bare => table.of(ids),
-            Some(table) => self.as_the_first_layer_reads(table.of(ids)?),
+            Some(table) => self.one_row_a_word(table.of(ids)?),
             None => self.rows_for_a_drafter(ids, bare),
         }
     }

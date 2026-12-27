@@ -505,6 +505,9 @@ impl SplitModel {
                 LayerVariant::Qwen35Ssm { words: Some(_), .. } => {
                     return Some("a layer reads a table of word groups")
                 }
+                LayerVariant::Qwen35Attn { weights, .. } if weights.index.is_some() => {
+                    return Some("a layer chooses the positions it reads")
+                }
                 LayerVariant::Qwen35Attn { .. } | LayerVariant::Qwen35Ssm { .. } => {}
             }
         }
@@ -1646,7 +1649,7 @@ impl SplitModel {
         // Gemma 4 E2B/E4B's per-layer rows are gathered on the processor; a
         // captured step builds its per-layer inputs BEFORE its capture
         // (`Prepared`, #295).
-        if self.layers.iter().any(LayerVariant::mixes_streams) {
+        if self.mixes_streams() {
             return Some("a layer that mixes several residual streams (#788)");
         }
         for layer in &self.layers {
@@ -1765,6 +1768,57 @@ impl SplitModel {
             && self.is_first()
     }
 
+    /// Of a layer that mixes several residual streams (Qwen4), a guesser reads
+    /// what its attention reads: one row a position, the mix the layer computes
+    /// anyway, kept as layer `l - 1`'s, whose output it is the reading of. The
+    /// streams themselves are kept of the model's last layer alone, for the
+    /// output head's own mix ([`Self::keeps_a_layers_output`]).
+    ///
+    /// Prior art: llama.cpp's `embeddings_layer_inp_attn` (PR 33695,
+    /// `qwen4exp.cpp`: `t_layer_inp[il] = attn_mix.cur`). Its default, the mean
+    /// of the streams, kept 3.33 guesses a block of Qwen4 35B-A3B's drafter
+    /// where this kept 3.74.
+    fn keep_what_attention_reads(
+        &self,
+        layer_idx: usize,
+        reads: &Tensor,
+        capture: Option<Capture<'_>>,
+        kept: &mut HashMap<usize, Tensor>,
+    ) -> Result<(), SwarmError> {
+        let Some(capture) = capture.filter(|_| self.layers[layer_idx].mixes_streams()) else {
+            return Ok(());
+        };
+        let before = (self.layer_start + layer_idx).checked_sub(1);
+        if let Some(before) = before.filter(|l| capture.layers.contains(l)) {
+            kept.insert(before, capture.kept_on(reads, &self.device)?);
+        }
+        Ok(())
+    }
+
+    /// Whether `capture` is answered with `layer`'s own output: every layer it
+    /// names, but of a model that mixes streams the last one only
+    /// ([`Self::keep_what_attention_reads`]).
+    fn keeps_a_layers_output(&self, capture: Capture<'_>, layer: usize) -> bool {
+        capture.layers.contains(&layer) && (layer + 1 == self.total_layers || !self.mixes_streams())
+    }
+
+    /// The layers (absolute) whose rows a forward of this range keeps for a
+    /// guesser: those it runs; of a model that mixes streams, those whose NEXT
+    /// layer it runs, and the model's last.
+    pub(crate) fn keeps_the_rows_of(&self, layer: usize) -> bool {
+        let runs = self.layer_start..self.layer_end;
+        if self.mixes_streams() && layer + 1 < self.total_layers {
+            runs.contains(&(layer + 1))
+        } else {
+            runs.contains(&layer)
+        }
+    }
+
+    /// Does this model carry several residual streams between its layers (Qwen4)?
+    pub(crate) fn mixes_streams(&self) -> bool {
+        self.layers.first().is_some_and(LayerVariant::mixes_streams)
+    }
+
     /// The layers (absolute) whose output EVERY captured step of this model
     /// copies out, asked or not, so a step that keeps them and one that does
     /// not record the same graph: the trunk's last layer where a guess head
@@ -1779,7 +1833,7 @@ impl SplitModel {
                 d.target_layers()
                     .iter()
                     .copied()
-                    .filter(|l| (self.layer_start..self.layer_end).contains(l))
+                    .filter(|&l| self.keeps_the_rows_of(l))
                     .collect()
             })
             .unwrap_or_default();
@@ -2908,6 +2962,12 @@ impl SplitModel {
                         let (joins, x) = attention_norm
                             .read(hidden)
                             .map_err(|e| SwarmError::Internal(format!("q35_attn_norm: {e}")))?;
+                        self.keep_what_attention_reads(
+                            layer_idx,
+                            &x,
+                            capture_layers,
+                            &mut captured,
+                        )?;
                         let attn = weights
                             .forward_attn(
                                 &x,
@@ -2951,6 +3011,12 @@ impl SplitModel {
                         let (joins, x) = attention_norm
                             .read(hidden)
                             .map_err(|e| SwarmError::Internal(format!("q35_ssm_norm: {e}")))?;
+                        self.keep_what_attention_reads(
+                            layer_idx,
+                            &x,
+                            capture_layers,
+                            &mut captured,
+                        )?;
                         let ssm_out = weights
                             .forward_deltanet(
                                 &x,
@@ -2979,7 +3045,7 @@ impl SplitModel {
 
                 // Capture hidden state if requested (zero overhead when not capturing)
                 if let Some(capture) = capture_layers {
-                    if capture.layers.contains(&abs_layer) {
+                    if self.keeps_a_layers_output(capture, abs_layer) {
                         // A captured layer needs the value itself, so its closing
                         // add is taken here rather than fused forward.
                         let taken = hidden.into_tensor().map_err(SwarmError::internal)?;
@@ -3280,9 +3346,22 @@ impl SplitModel {
         Ok(emb)
     }
 
-    /// Rows of the token table, f32, as the first layer reads them: scaled
-    /// ([`Self::embedding_scale`]) or normed ([`super::model::FamilyFigures`]).
+    /// Rows of the token table, f32, as the first layer reads them:
+    /// [`Self::one_row_a_word`], on every residual stream the model carries.
     pub(super) fn as_the_first_layer_reads(&self, rows: Tensor) -> Result<Tensor, SwarmError> {
+        let rows = self.one_row_a_word(rows)?;
+        match self.figures.streams {
+            Some(streams) => every_stream_starts_as(&rows, streams)
+                .map_err(|e| SwarmError::Internal(format!("Embedding streams failed: {e}"))),
+            None => Ok(rows),
+        }
+    }
+
+    /// Rows of the token table, f32, scaled ([`Self::embedding_scale`]) or
+    /// normed ([`super::model::FamilyFigures`]) as the family does. What a
+    /// drafter reads, beside a model of several streams too (llama.cpp's
+    /// `llama_model_dflash::get_tok_embd`: the target's table, no stream).
+    pub(super) fn one_row_a_word(&self, rows: Tensor) -> Result<Tensor, SwarmError> {
         let scale = self.embedding_scale();
         let rows = if scale == 1.0 {
             rows
@@ -3296,11 +3375,6 @@ impl SplitModel {
                 .map_err(|e| SwarmError::Internal(format!("Embedding norm failed: {e}"))),
             None => Ok(rows),
         }
-        .and_then(|rows| match self.figures.streams {
-            Some(streams) => every_stream_starts_as(&rows, streams)
-                .map_err(|e| SwarmError::Internal(format!("Embedding streams failed: {e}"))),
-            None => Ok(rows),
-        })
     }
 
     /// Is the token table kept in the machine's memory while the segment
@@ -3335,14 +3409,14 @@ impl SplitModel {
         self.embed_tokens(&self.ids_beside_the_table(ids)?)
     }
 
-    /// [`Self::embed_ids`] as a drafter beside this model reads them: the
-    /// first layer's input, or the bare table's rows (`bare`).
+    /// [`Self::embed_ids`] as a drafter beside this model reads them: one row
+    /// a word ([`Self::one_row_a_word`]), or the bare table's (`bare`).
     pub(super) fn rows_for_a_drafter(&self, ids: &[i64], bare: bool) -> Result<Tensor, SwarmError> {
-        let ids = self.ids_beside_the_table(ids)?;
+        let rows = self.table_rows(&self.ids_beside_the_table(ids)?)?;
         if bare {
-            self.table_rows(&ids)
+            Ok(rows)
         } else {
-            self.embed_tokens(&ids)
+            self.one_row_a_word(rows)
         }
     }
 
@@ -3995,6 +4069,7 @@ impl SplitModel {
                         let (joins, normed) = attention_norm
                             .read(hidden)
                             .map_err(|e| SwarmError::Internal(format!("q35b_attn_norm: {e}")))?;
+                        self.keep_what_attention_reads(layer_idx, &normed, capture, &mut kept)?;
                         let mut layer_caches: Vec<&mut Option<LayerKv>> = all_kv_caches
                             .iter_mut()
                             .map(|per_req| &mut per_req[layer_idx])
@@ -4056,6 +4131,7 @@ impl SplitModel {
                         let (joins, normed) = attention_norm
                             .read(hidden)
                             .map_err(|e| SwarmError::Internal(format!("q35b_ssm_norm: {e}")))?;
+                        self.keep_what_attention_reads(layer_idx, &normed, capture, &mut kept)?;
                         let mut layer_states: Vec<&mut Option<SsmState>> = all_ssm_states
                             .iter_mut()
                             .map(|per_req| &mut per_req[layer_idx])
@@ -4082,7 +4158,8 @@ impl SplitModel {
                 }
                 // As the single path keeps them (`forward_inner_body`).
                 let abs_layer = self.layer_start + layer_idx;
-                if let Some(capture) = capture.filter(|c| c.layers.contains(&abs_layer)) {
+                if let Some(capture) = capture.filter(|c| self.keeps_a_layers_output(*c, abs_layer))
+                {
                     let taken = hidden.into_tensor().map_err(SwarmError::internal)?;
                     kept.insert(abs_layer, capture.kept_on(&taken, &self.device)?);
                     hidden = Residual::Ready(taken);

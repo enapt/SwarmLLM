@@ -95,7 +95,7 @@ model picker), #422 (a picture reader reaches a second computer only by hand), #
 **5. Reliability:** #367 (card pool fragmentation: the field read on a native-Linux RTX 3060 first), #617's residual,
 #440 (C) (macOS thermal state), #434.
 
-**6. Reach:** **#788** (Qwen4 35B-A3B runs; left: conversations past 2,048 tokens, then it is on for everyone), #1 Apple Silicon (needs a Mac to test on), #326 (cards newer than the release), #390 (families people
+**6. Reach:** **#788** (Qwen4 35B-A3B is on for everyone; left: its speed), #1 Apple Silicon (needs a Mac to test on), #326 (cards newer than the release), #390 (families people
 run), #228 / #425 / #431 (Qwen 3.5 guessing).
 
 **Watch — nothing to build until it recurs:** #217, #220, #90, #49. Everything else is ranked by its own `P` line.
@@ -3950,8 +3950,8 @@ Uploads in several files, and files in a repository folder, are taken since 2026
 folder's file whose own name has no quantisation (`Q8_0/model.gguf`: two builds would be one model id), and files numbered in
 another way than llama.cpp's.
 
-#### #788 — Qwen4 35B-A3B, the most downloaded open model, does not run here
-`P1` · models · reach · **PARTIAL — a real 35B answers correctly on card and processor; held back for its 2,048 positions** — 2026-12-27 · found reading HuggingFace's download counts · related: #390, #228, #330
+#### #788 — Qwen4 35B-A3B, the most downloaded open model: what is left of its speed
+`P2` · models · speed · **PARTIAL — on for everyone since 2026-12-28, at any length; left: steps not captured on a card, pictures** — 2026-12-27 · found reading HuggingFace's download counts · related: #390, #228, #330
 
 **Now:** `unsloth/Qwen4-35B-A3B-GGUF` alone had 45 million downloads in the last month, its variants as many again. Its architecture
 `qwen4exp` (Qwen3.8-Flash-Next's too) is refused here. It is Qwen 3.5's hybrid with four additions, all in llama.cpp master's
@@ -3985,11 +3985,14 @@ Its first part is 12 GB, 11.5 of them ONE tensor; since the same day a download 
 **And the card and a real file, the same day:** (d) and (e) are done. The 26.3 GB Q2_K stands as near llama.cpp as llama.cpp stands to itself, and
 a node wrote 18-22 tok/s from it on an 8 GB laptop card with 16 GB of memory → `docs/invariants/inference.md` § "Qwen4".
 
-**Next:** (f) the sparse index (3 above), so that a conversation may pass 2,048 positions; then `supported_list`. Until then the family stays
-behind `SWARMLLM_UNCHECKED_FAMILIES`: `auto` names the largest quick model, and a newcomer's first conversation would end
-at 2,048 tokens. llama.cpp's `build_qsa_sel`: blocks of `compress_ratios` positions, each scored by the mean of its raw index keys (normed, then
-turned to the block's first position) against the row's own index query, rectified and summed over the heads; the best 2,048 positions' blocks and
-the unfinished last block are attended, by a mask per row. Later: its cost a token (steps not captured), trees of guesses, pictures.
+**And the sparse index (f), 2026-12-28:** a conversation may be any length (`layers::KeyIndex`), checked on the real file at 3,229 tokens →
+`docs/invariants/inference.md` § "Qwen4's attention chooses what it reads of a long text". `supported_list` has it.
+
+**And a drafter, 2026-12-28:** RadixArk's DFlash 2 (240 MB) is pinned and reads what the attention layers read of the streams: 21-22 → 29-36 tokens a
+second on code, 17-20 → 20-27 on prose, on the 8 GB laptop card → `docs/invariants/inference.md` § "Qwen4's drafter reads…".
+
+**Next:** its steps are not captured on a card (`decode_graph_ineligibility`), which matters only where the whole model is on cards; no
+trees of guesses (its rows choose what they read by their place in the text); pictures.
 
 **Keep:** no design may load the table into memory or count it as room a computer needs.
 

@@ -27,9 +27,10 @@ Usage:
 Environment: QUANT=f32 (default), f16 or q8; N_LAYER (default 8); TOP_K; PLE=0
 leaves the table out; MERGED=0 writes the separate weights; SMALL=1 is a quarter
 of the width in 4 layers (with QUANT=f16, `tests/fixtures/qwen4exp_tiny.gguf`,
-whose tokens and scores are `src/inference/split/tests/qwen4.rs`'s). Then:
+whose tokens and scores are `src/inference/split/tests/qwen4.rs`'s; its
+`.top8.scores.f32` are the TOP_K=8 file's, the same but for that number). Then:
 
-    SWARMLLM_UNCHECKED_FAMILIES=qwen4exp LOGITS_PROBE_GGUF=OUT.gguf LOGITS_PROBE_OUT=/tmp/q4 \\
+    LOGITS_PROBE_GGUF=OUT.gguf LOGITS_PROBE_OUT=/tmp/q4 \\
       cargo run --no-default-features --features dev,claude-subscription \\
       --example logits_reference_probe
     REF_BIN=<dump_logits on master> python3 examples/compare_logits_reference.py OUT.gguf /tmp/q4

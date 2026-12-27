@@ -3339,7 +3339,7 @@ fn rows_are_the_replys(
 
 fn block_rows_here(
     wanted: Option<&crate::types::BlockRowsWanted>,
-    layers: std::ops::Range<usize>,
+    kept_here: impl Fn(usize) -> bool,
     hidden: usize,
     positions_are_the_replys: bool,
 ) -> Option<BlockRowsHere> {
@@ -3349,7 +3349,7 @@ fn block_rows_here(
         .layers
         .iter()
         .copied()
-        .filter(|&l| layers.contains(&(l as usize)) && set.insert(l as usize))
+        .filter(|&l| kept_here(l as usize) && set.insert(l as usize))
         .collect();
     let row_bytes = here.len().max(1) * hidden.max(1) * 2;
     let most_rows =
@@ -4004,7 +4004,7 @@ async fn handle_forward(
     // forward itself, so they cost no second pass.
     let rows_here = block_rows_here(
         fwd.block_rows_wanted.as_ref(),
-        layer_start..layer_end,
+        |layer| model.keeps_the_rows_of(layer),
         model.hidden_dim,
         rows_are_the_replys(
             tp_meta.is_some(),
@@ -8406,7 +8406,7 @@ impl BlockGuesses {
                 Some(rows) => Ok(rows.clone()),
                 // Where a split ends, the layers before its run add nothing
                 // (`split::end_drafter`).
-                None if model.ends_a_split() && *l < model.layer_start => kept
+                None if model.ends_a_split() && !model.keeps_the_rows_of(*l) => kept
                     .values()
                     .next()
                     .ok_or_else(|| SwarmError::Internal("block drafter: no rows".into()))?
@@ -9925,26 +9925,26 @@ mod split_block_rows_tests {
             layers: vec![30, 1, 8, 8, 40],
             most_rows: 16,
         };
-        let here = block_rows_here(Some(&ask), 0..32, 4096, true).unwrap();
+        let here = block_rows_here(Some(&ask), |l| (0..32).contains(&l), 4096, true).unwrap();
         assert_eq!(here.layers, vec![30, 1, 8]);
         assert_eq!(here.set.len(), 3);
         assert_eq!(here.most_rows, 16);
-        assert!(block_rows_here(Some(&ask), 41..48, 4096, true).is_none());
-        assert!(block_rows_here(Some(&ask), 0..32, 4096, false).is_none());
-        assert!(block_rows_here(None, 0..32, 4096, true).is_none());
+        assert!(block_rows_here(Some(&ask), |l| (41..48).contains(&l), 4096, true).is_none());
+        assert!(block_rows_here(Some(&ask), |l| (0..32).contains(&l), 4096, false).is_none());
+        assert!(block_rows_here(None, |l| (0..32).contains(&l), 4096, true).is_none());
         let greedy = BlockRowsWanted {
             layers: vec![1, 8, 30],
             most_rows: u32::MAX,
         };
         let row_bytes = 3 * 4096 * 2;
-        let here = block_rows_here(Some(&greedy), 0..32, 4096, true).unwrap();
+        let here = block_rows_here(Some(&greedy), |l| (0..32).contains(&l), 4096, true).unwrap();
         assert_eq!(
             here.most_rows,
             crate::network::protocol::MOST_BLOCK_ROW_BYTES / row_bytes
         );
         // A row wider than a result: nothing kept at all.
         let wide = crate::network::protocol::MOST_BLOCK_ROW_BYTES;
-        assert!(block_rows_here(Some(&greedy), 0..32, wide, true).is_none());
+        assert!(block_rows_here(Some(&greedy), |l| (0..32).contains(&l), wide, true).is_none());
     }
 
     /// A forward sends its last rows from where they start; a check walked
