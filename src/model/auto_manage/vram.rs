@@ -2159,7 +2159,7 @@ fn ram_budget_on(
 }
 
 /// The budget of a machine of `total_mb` with `available_mb` free.
-fn ram_budget_of(
+pub(crate) fn ram_budget_of(
     shared: &crate::daemon::SharedState,
     total_mb: u64,
     available_mb: u64,

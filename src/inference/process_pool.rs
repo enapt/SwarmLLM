@@ -6657,6 +6657,10 @@ pub struct ModelProcessPool {
     /// build without the CUDA feature never has.
     #[cfg(test)]
     pub(crate) test_card_in_play: std::sync::atomic::AtomicBool,
+    /// The machine's memory for a test whose answer depends on it, in place of
+    /// what is free on the computer the test runs on.
+    #[cfg(test)]
+    pub(crate) test_ram_budget: std::sync::OnceLock<crate::model::auto_manage::vram::RamBudget>,
     /// A refusal the next [`Self::generate`] returns without running — a test
     /// of what a caller does with a worker's refusal, with no worker.
     #[cfg(test)]
@@ -6902,6 +6906,8 @@ impl ModelProcessPool {
             test_layers_share_caches: dashmap::DashSet::new(),
             #[cfg(test)]
             test_card_in_play: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            test_ram_budget: std::sync::OnceLock::new(),
             #[cfg(test)]
             test_refuse_next_generate: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -10009,6 +10015,10 @@ impl ModelProcessPool {
         &self,
         requester: Requester,
     ) -> Option<crate::model::auto_manage::vram::RamBudget> {
+        #[cfg(test)]
+        if let Some(budget) = self.test_ram_budget.get() {
+            return Some(budget.judging(requester));
+        }
         if let Some(p) = self.ram_budget_provider.get() {
             return p().map(|b| b.judging(requester));
         }
