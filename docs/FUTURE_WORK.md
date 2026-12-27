@@ -40,14 +40,16 @@ residual).
 
 ## ▶ PRIORITIES — read this first
 
-**Ranked 2026-12-25, read again at the v0.3.363 publish (2026-12-27).** ONE list, rewritten in place when the order changes; the text it replaces goes
+**Ranked 2026-12-25, read again at the v0.3.364 publish (2026-12-27).** ONE list, rewritten in place when the order changes; the text it replaces goes
 to the archive's § "PRIORITIES as they stood". The order follows the user's standing directions: fast splits of the
 models between (~14B, 27-35B, 70B) at 20-30 tok/s are THE aim, cards first, the load spread thin, new users first,
 and a model-independent speed lever every night that reaches processors and the Mac.
 
 **0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** An open
 entry closes on a confirming read; a closed one is reopened only if the read contradicts it.
-- **Owed from v0.3.363, first**: #772 on real links (gpt-oss-20b, Ornith 1.5 9B, Qwen3 8B in halves; `end_guesser` in the fleet report),
+- **Owed from v0.3.364, first**: #793 (the reported virtual machine still offered 55-76 MB eight minutes after its update: why?), #791 (a day after:
+  do requests gather on the upload that runs?), #790 on a 12 GB card (a 9B with its drafter at 1 / 2 / 4 / 8 chats).
+- **Owed from v0.3.363**: #772 on real links (gpt-oss-20b, Ornith 1.5 9B, Qwen3 8B in halves; `end_guesser` in the fleet report),
   #786 (`whose_round`), #783 (`far_rested`), Llama 3.1 8B whole on an 8 GB card (`lends=true`), #390 (does a split of Muse 30B form?).
   Asked 2026-12-27 on real links: none of these came up; what did is in #772.
 - **Owed from v0.3.360**: #751 (learned guesses from ITS end: any split with no helper here), #753 (Gemma, gpt-oss-20b in trees), #757
@@ -2693,7 +2695,8 @@ code items are small (below); take one only with an `nsys` before/after.
   int8 tensor-core MMQ port (large).
 - DEAD on this card: "share the f16 activation cast across q/k/v" (MMQ is used, one quantize already shared).
 - Not checked at long context: Qwen 3.5 and a MoE model whole on the card. GLM-4-9B disagrees with llama.cpp at a few
-  positions on every path (tokenizer lead, pre-existing).
+  positions on every path (tokenizer lead, pre-existing). 2026-12-27: the factorial reply scores 87-88 of 95 first
+  choices with ONE token 17.8 behind (rank 3 at worst) in v0.3.363 and v0.3.364 alike: find that token first.
 - A/B: `SWARMLLM_QMATMUL_CUBLAS_ACC=32`, `SWARMLLM_SILU_ROWS=divided`, `SWARMLLM_BSHD_HALF=compose`,
   `SWARMLLM_HEADS_FIRST=divided`, `SWARMLLM_FLASH_OUT=copied`.
 
@@ -4965,7 +4968,7 @@ a prompt's chunk and others' steps can share a pass too.
 (d) Read it on the reporting card (12 GB, the 9B's drafter fits there) once it runs the release: its own test at 1 / 2 / 4 / 8.
 
 #### #791 — A model people run stands as three uploads, each with one holder, and a request finds the one that cannot run
-`P2` · placement / the models between · **PARTIAL** (the refusal names the upload that runs, and the picker marks the ones that do not, 2026-12-27) — 2026-12-27 · found by the same field report ("nothing of 27B or more answers"); related: #427, #669, #577, #637
+`P2` · placement / the models between · **PARTIAL** (the refusal names the upload that runs, and the picker marks the ones that do not, in v0.3.364) — 2026-12-27 · found by the same field report ("nothing of 27B or more answers"); related: #427, #669, #577, #637
 
 **Now:** Read from the live node 2026-12-27 07:50Z. Qwen3.6 35B-A3B is three model ids: one with several near-complete holders and a route,
 two whole on ONE Mac each (room for 23 of 40 layers). The 27B, the 31B, gpt-oss-20b's second upload: whole on that same Mac alone, whose memory holds
@@ -4999,8 +5002,13 @@ that end where the balloon stands still or the machine swaps, and gives way to a
 balloon's size; a load fetches it just before it is charged, and is refused where it does not come. Machines without a balloon never run any of it. The refusal's hint no longer
 advises a higher contribution level where it is at Maximum. No wire change: an older requester sees the room too.
 `docs/invariants/memory.md` § "Memory a virtual machine's host holds".
-**Next:** once that machine runs the release, read its log for "asked for it back" (`returned_mb`, `took_ms`, `ended`) and its offered room beside
-`Balloon:`. If its host returns less than 100 MB a second, a 5 GB model needs more than the 60 s a load waits: then fetch while loading, part by part.
+**Field, 2026-12-27 14:01Z:** that machine ran v0.3.364 for 8.5 minutes, idle, and offered 55-76 MB (`ram_model_budget_mb`; `ram_room_stood_mb` 146): 1 of 36
+layers, no better than before. The first ask is due within 30 s of the start and lasts at most 3 minutes, so it ran and brought nothing, ended early, or never
+ran; nothing on the wire says which. Not yet known, to be told apart: the host gives only when free memory falls below the 192 MB an ask leaves
+(`LEFT_FREE_MB`), the machine swaps more than 64 MB (`MOST_SWAPPED_MB`), or the balloon stands still for 12 s first (`STILL_FOR`).
+**Next:** (1) say it over the wire: the last ask's `returned_mb`, `took_ms`, `ended` and what the host holds, additive in `NodeCapability`, shown in
+`/api/admin/peers`; (2) replay the report's own test in the test guests (512 MB touched at once with 388 MB free brought 192 MB in 1 s and 384 MB in 4 s) against a
+host that answers only to need; (3) then its log's "asked for it back" line and its offered room beside `Balloon:`. If its host returns less than 100 MB a second, a 5 GB model needs more than the 60 s a load waits: then fetch while loading, part by part.
 
 #### #624 — Concurrent requests to one remote holder wait end to end
 `P4` · scheduling · **built 2026-12-19**, residual: the across-computer measurement · from a field report's measurements (2026-12-12, v0.3.341)
