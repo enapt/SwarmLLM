@@ -4155,6 +4155,10 @@ impl SplitModel {
             );
         }
 
+        let scores = is_last
+            .then(|| self.last_scores_of_a_batch(&batched))
+            .transpose()?;
+
         // Split batch back into per-request outputs
         let mut results: Vec<ForwardOut> = Vec::with_capacity(batch_size);
         for req_idx in 0..batch_size {
@@ -4163,28 +4167,16 @@ impl SplitModel {
                 .map(|(&layer, rows)| Ok((layer, rows.narrow(0, req_idx, 1)?)))
                 .collect::<candle_core::Result<HashMap<_, _>>>()
                 .map_err(SwarmError::internal)?;
-            let per_req = batched
+            let rows = scores.as_ref().unwrap_or(&batched);
+            let mut own = rows
                 .narrow(0, req_idx, 1)
                 .map_err(|e| SwarmError::Internal(format!("split: {e}")))?;
-
-            if is_last {
-                let norm = self
-                    .norm
-                    .as_ref()
-                    .ok_or_else(|| SwarmError::Internal("Missing final norm".into()))?;
-                let x = norm
-                    .forward(&per_req)
-                    .map_err(|e| SwarmError::Internal(format!("final_norm: {e}")))?;
-                // Slice the LAST position of this request (decode: seq_len=1 ⇒ 0;
-                // prefill chunk: seq_len>1 ⇒ seq_len-1). Matches
-                // `forward_inner_impl`'s non-`all_positions` output path.
-                let x = x
-                    .i((.., seq_len - 1, ..))
-                    .map_err(|e| SwarmError::Internal(format!("last_token: {e}")))?;
-                results.push((self.logits_from(&x)?, own_rows));
-            } else {
-                results.push((per_req, own_rows));
+            // A row of its own: what brings scores to the host copies all of the
+            // buffer they lie in, the other requests' too.
+            if scores.is_some() && batch_size > 1 {
+                own = own.force_contiguous().map_err(SwarmError::internal)?;
             }
+            results.push((own, own_rows));
         }
 
         tracing::debug!(
@@ -4206,6 +4198,39 @@ impl SplitModel {
         }
 
         Ok(results)
+    }
+
+    /// The scores of each request's last position, `[b, vocab]`, from a batch's
+    /// closing states `[b, seq, hidden]`: the final norm and the output head
+    /// once for all of them, as every projection of the layers is. Row by row
+    /// (`SWARMLLM_BATCH_HEAD=apart`, the A/B in one binary) the head's weight,
+    /// often the largest a step reads, was read once a request (#790).
+    ///
+    /// Prior art: llama.cpp gathers the rows a batch wants scores of
+    /// (`inp_out_ids`) and runs its head on them in one product.
+    fn last_scores_of_a_batch(&self, batched: &Tensor) -> Result<Tensor, SwarmError> {
+        static APART: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let apart =
+            *APART.get_or_init(|| std::env::var("SWARMLLM_BATCH_HEAD").as_deref() == Ok("apart"));
+        let norm = self
+            .norm
+            .as_ref()
+            .ok_or_else(|| SwarmError::Internal("Missing final norm".into()))?;
+        let scores_of = |rows: &Tensor| -> Result<Tensor, SwarmError> {
+            let rows = rows
+                .narrow(1, rows.dim(1).map_err(SwarmError::internal)? - 1, 1)
+                .and_then(|last| last.contiguous())
+                .and_then(|last| norm.forward(&last)?.i((.., 0, ..)))
+                .map_err(|e| SwarmError::Internal(format!("final_norm: {e}")))?;
+            self.logits_from(&rows)
+        };
+        if !apart {
+            return scores_of(batched);
+        }
+        let each = (0..batched.dim(0).map_err(SwarmError::internal)?)
+            .map(|i| scores_of(&batched.narrow(0, i, 1).map_err(SwarmError::internal)?))
+            .collect::<Result<Vec<_>, SwarmError>>()?;
+        Tensor::cat(&each, 0).map_err(SwarmError::internal)
     }
 
     /// Return a reference to the loaded vocabulary, if available.

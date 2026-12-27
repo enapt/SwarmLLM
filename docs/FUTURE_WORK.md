@@ -4965,7 +4965,8 @@ that price while running, zero guesses among the choices. The trap: a price is o
 request over its own rows, whatever their number, with the layer outputs guessers read (`Capture`). It replaces the "same length or one after another" rule, so
 a prompt's chunk and others' steps can share a pass too.
 (b) Each tick every reply proposes; the checks run in one pass or in turns (each a captured graph), whichever the measured prices say.
-(c) A batch's step as a captured graph: ~20 ms for two rows of the 4B where one captured step takes ~11.
+(c) A batch's step as a captured graph: 15.5 ms for two rows of the 4B where one captured step takes ~11. The output head is read once a step
+since 2026-12-28 (two at once 112-116 → 125-129 tokens a second in all, four 152-184 → 215).
 (d) Read it on the reporting card (12 GB, the 9B's drafter fits there) once it runs the release: its own test at 1 / 2 / 4 / 8.
 
 #### #791 — A model people run stands as three uploads, each with one holder, and a request finds the one that cannot run

@@ -523,6 +523,20 @@ on a card);
 `a_batch_keeps_each_requests_rows_as_a_forward_of_its_own_does`. Prior art, and
 the ragged pass that comes next: FUTURE_WORK #790.
 
+**A shared step reads the output head once** (`SplitModel::last_scores_of_a_batch`, 2026-12-28). The layers' projections were read once for the
+batch, the final norm and the head once a REQUEST, and the head is often a step's largest weight. Tokens a second in all on the RTX 3070 Laptop, one
+binary, order new / old / old / new (`~/swarmllm-gate/n1228/batch/head.sh`, histories of ~600 tokens, no guessing):
+
+| | 2 at once | 4 at once |
+|---|---|---|
+| Qwen3.5 4B, the head once a request | 112, 116 | 152, 184 |
+| once for the step | 129, 125 | 215, 218 |
+| Llama 3.2 3B, once a request | 158, 161 | 225, 210 |
+| once for the step | 176, 172 | 250, 256 |
+
+Each request's scores are then a buffer of their own: bringing a row of a shared one to the host copies all of it. A/B `SWARMLLM_BATCH_HEAD=apart`.
+Prior art: llama.cpp gathers the rows a batch wants scores of (`inp_out_ids`) and runs its head on them in one product.
+
 ## A prompt's length in tokens is a POSITION, not a statistic
 
 **`inference::pipeline::prompt::prompt_positions`** is the single answer to "how
