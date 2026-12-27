@@ -10,6 +10,7 @@ pub(crate) use shards::take_last_shard_load;
 use std::path::Path;
 
 use crate::inference::residual_norm::RmsNorm;
+use crate::inference::residual_streams::LayerInput;
 use candle_core::quantized::gguf_file;
 use candle_core::quantized::QTensor;
 use candle_core::Device;
@@ -24,7 +25,7 @@ use super::token_embedding::TokenEmbedding;
 use super::{
     Activation, DeepSeekMeta, DeltaNetWeights, FfnVariant, GroupedValueHeads, InputProjections,
     KernelOrder, LayerVariant, LayerWeights, MlaWeights, Mlp, ModelArch, MoeFfn, MoeGatingFunc,
-    MoeRoutingConfig, QMatMul, Qwen35AttnWeights, ValueHeadOrder, DEFAULT_MAX_SEQ_LEN,
+    MoeRoutingConfig, OutputGate, QMatMul, Qwen35AttnWeights, ValueHeadOrder, DEFAULT_MAX_SEQ_LEN,
     UNDECLARED_CONTEXT_LENGTH,
 };
 
@@ -1682,6 +1683,46 @@ pub(crate) fn card_pool_reusable_for_a_load() -> Option<u64> {
         .then(|| crate::inference::cuda_pool::reusable_bytes(&device))
 }
 
+/// Qwen4's mix of its residual streams, read from the tensors named `at`_`…`: a
+/// layer half's (`blk.N.hc_attn`, `blk.N.hc_ffn`) or the output head's
+/// (`output_hc`), which joins nothing and so has no `inject`.
+fn read_stream_mixer<R: std::io::Read + std::io::Seek>(
+    ct: &gguf_file::Content,
+    file: &mut R,
+    at: &str,
+    streams: usize,
+    eps: f64,
+    device: &Device,
+) -> Result<LayerInput, SwarmError> {
+    use crate::inference::residual_streams::{Down, StreamMixer};
+    let has = |what: &str| ct.tensor_infos.contains_key(&format!("{at}_{what}.weight"));
+    let mut tensor = |what: &str| {
+        let name = format!("{at}_{what}.weight");
+        ct.tensor(file, &name, device)
+            .map_err(|e| SwarmError::Internal(format!("{name}: {e}")))
+    };
+    let matrix = |t| QMatMul::from_qtensor(t).map_err(SwarmError::internal);
+    let weight = tensor("norm")?
+        .dequantize(device)
+        .map_err(SwarmError::internal)?;
+    let down = if has("down_inject") {
+        Down::WithInject(matrix(tensor("down_inject")?)?)
+    } else {
+        Down::Apart {
+            down: matrix(tensor("down")?)?,
+            inject: if has("inject") {
+                Some(matrix(tensor("inject")?)?)
+            } else {
+                None
+            },
+        }
+    };
+    let up = matrix(tensor("up")?)?;
+    StreamMixer::new(&weight, streams, eps, down, up)
+        .map(|mixer| LayerInput::Streams(Box::new(mixer)))
+        .map_err(|e| SwarmError::Internal(format!("{at}: {e}")))
+}
+
 impl SplitModel {
     /// Load a partial model from a GGUF file, only loading the specified layer range.
     ///
@@ -1953,6 +1994,7 @@ impl SplitModel {
         let mut context_length = md_get("context_length")
             .and_then(|v| v.to_u32().map_err(SwarmError::internal))
             .unwrap_or(UNDECLARED_CONTEXT_LENGTH as u32) as usize;
+        context_length = super::gguf_meta::attends_everything_up_to(&ct, context_length);
         // One rule, in `split::effective_context_length`; the branches below only
         // decide what to SAY about it. Computing it here as well is how the
         // loader, the VRAM estimator and `/v1/models` would come to disagree
@@ -2622,6 +2664,14 @@ impl SplitModel {
             None
         };
 
+        // Qwen4's residual streams; every other family has the one.
+        let residual_streams = matches!(model_arch, ModelArch::Qwen4)
+            .then(|| {
+                md_get("hyper_connection.count")
+                    .and_then(|v| v.to_u32().map_err(SwarmError::internal))
+            })
+            .transpose()?
+            .map(|streams| streams as usize);
         let figures = super::model::FamilyFigures {
             embedding_norm: model_arch
                 .norms_its_embeddings()
@@ -2636,14 +2686,24 @@ impl SplitModel {
                 .flatten()
                 .and_then(|v| v.to_f32().ok())
                 .map(f64::from),
+            streams: residual_streams,
         };
 
         // Load output norm and LM head only for last segment
-        let norm = if is_last {
+        let norm = if let (true, Some(streams)) = (is_last, residual_streams) {
+            Some(read_stream_mixer(
+                &ct,
+                &mut file,
+                "output_hc",
+                streams,
+                rms_norm_eps,
+                &device,
+            )?)
+        } else if is_last {
             let norm_tensor = ct
                 .tensor(&mut file, "output_norm.weight", &device)
                 .map_err(|e| SwarmError::Internal(format!("Failed to load output_norm: {e}")))?;
-            Some(make_norm(norm_tensor, rms_norm_eps)?)
+            Some(make_norm(norm_tensor, rms_norm_eps)?.into())
         } else {
             None
         };
@@ -3114,7 +3174,10 @@ impl SplitModel {
             let state_size = md_usize("ssm.state_size")?;
             let n_k_heads = md_usize("ssm.group_count")?;
             let n_v_heads = md_usize("ssm.time_step_rank")?;
-            let is_moe = matches!(model_arch, ModelArch::Qwen35Moe | ModelArch::Qwen3Next);
+            let is_moe = matches!(
+                model_arch,
+                ModelArch::Qwen35Moe | ModelArch::Qwen3Next | ModelArch::Qwen4
+            );
             // Qwen3-Next's files group the value heads by key head; the kernels
             // read them tiled, so its rows are put in that order as they load
             // (`layers::ValueHeadOrder`, #390).
@@ -3307,13 +3370,20 @@ impl SplitModel {
                 let device = placement.device_for(layer_idx);
                 let (cos, sin) = placement.rope_for(layer_idx);
 
-                let attn_norm =
-                    q35_tensor(&mut *file, format!("{prefix}.attn_norm.weight"), &device)?;
-                let post_attn_norm = q35_tensor(
-                    &mut *file,
-                    format!("{prefix}.post_attention_norm.weight"),
-                    &device,
-                )?;
+                // What each half reads: a norm of the one residual stream, or
+                // Qwen4's mix of several.
+                let half_input = |file: &mut R, norm: &str, mixer: &str| match residual_streams {
+                    None => {
+                        let t = q35_tensor(file, format!("{prefix}.{norm}.weight"), &device)?;
+                        Ok::<_, SwarmError>(LayerInput::from(make_norm(t, rms_norm_eps)?))
+                    }
+                    Some(streams) => {
+                        let at = format!("{prefix}.{mixer}");
+                        read_stream_mixer(&ct, file, &at, streams, rms_norm_eps, &device)
+                    }
+                };
+                let attention_norm = half_input(&mut *file, "attn_norm", "hc_attn")?;
+                let post_attention_norm = half_input(&mut *file, "post_attention_norm", "hc_ffn")?;
                 let ffn = if is_moe
                     && ct
                         .tensor_infos
@@ -3347,23 +3417,49 @@ impl SplitModel {
                     let a = q35_dense(&mut *file, format!("{prefix}.ssm_a"), &device)?;
                     let order = match grouped_heads {
                         // Qwen 3.5: in kernel order already, beta and alpha apart.
-                        None => KernelOrder {
-                            wqkv: q35_mm(&mut *file, format!("{prefix}.attn_qkv.weight"), &device)?,
-                            wz: q35_mm(&mut *file, format!("{prefix}.attn_gate.weight"), &device)?,
-                            w_beta: q35_mm(
-                                &mut *file,
-                                format!("{prefix}.ssm_beta.weight"),
-                                &device,
-                            )?,
-                            w_alpha: q35_mm(
-                                &mut *file,
-                                format!("{prefix}.ssm_alpha.weight"),
-                                &device,
-                            )?,
-                            conv1d,
-                            dt_bias,
-                            a,
-                        },
+                        // A file may write either pair as one matrix, the
+                        // first's rows then the second's (Qwen4's converter).
+                        None => {
+                            let mut pair = |both: &str, first: &str, second: &str, rows: usize| {
+                                let joined = format!("{prefix}.{both}.weight");
+                                if !ct.tensor_infos.contains_key(&joined) {
+                                    let mut one = |name: &str| {
+                                        q35_mm(
+                                            &mut *file,
+                                            format!("{prefix}.{name}.weight"),
+                                            &device,
+                                        )
+                                    };
+                                    return Ok((one(first)?, one(second)?));
+                                }
+                                let t = q35_tensor(&mut *file, joined.clone(), &device)?;
+                                let all = t.shape().dims().first().copied().unwrap_or(0);
+                                if all <= rows {
+                                    return Err(SwarmError::Internal(format!(
+                                        "{joined}: {all} rows, more than {rows} expected"
+                                    )));
+                                }
+                                let t = QMatMul::make_fused(t).map_err(SwarmError::internal)?;
+                                Ok((
+                                    QMatMul::from_fused_slice(t.clone(), 0, rows),
+                                    QMatMul::from_fused_slice(t, rows, all - rows),
+                                ))
+                            };
+                            let channels = (2 * n_k_heads + n_v_heads) * state_size;
+                            let (wqkv, wz) =
+                                pair("attn_qkv_gate", "attn_qkv", "attn_gate", channels)?;
+                            let (w_beta, w_alpha) =
+                                pair("ssm_beta_alpha", "ssm_beta", "ssm_alpha", n_v_heads)?;
+                            KernelOrder {
+                                wqkv,
+                                wz,
+                                w_beta,
+                                w_alpha,
+                                conv1d,
+                                dt_bias,
+                                a,
+                            }
+                        }
                         // Qwen3-Next: read on the processor, rows put in kernel
                         // order, the result placed on this layer's `device`.
                         Some(heads) => {
@@ -3432,10 +3528,15 @@ impl SplitModel {
                             } else {
                                 ValueHeadOrder::Tiled
                             },
+                            out_gate: if matches!(model_arch, ModelArch::Qwen4) {
+                                OutputGate::Sigmoid
+                            } else {
+                                OutputGate::Silu
+                            },
                         },
                         ffn,
-                        attention_norm: make_norm(attn_norm, rms_norm_eps)?,
-                        post_attention_norm: make_norm(post_attn_norm, rms_norm_eps)?,
+                        attention_norm,
+                        post_attention_norm,
                     });
                 } else {
                     let norm = |file: &mut R, name: String| {
@@ -3466,8 +3567,8 @@ impl SplitModel {
                             rope_dim,
                         },
                         ffn,
-                        attention_norm: make_norm(attn_norm, rms_norm_eps)?,
-                        post_attention_norm: make_norm(post_attn_norm, rms_norm_eps)?,
+                        attention_norm,
+                        post_attention_norm,
                     };
                     if is_mtp {
                         mtp_layer = Some(attention);
@@ -3500,6 +3601,13 @@ impl SplitModel {
                 } else {
                     "output_norm.weight".to_string()
                 };
+                // The head runs Qwen 3.5's block alone (`mtp::block_to_load`).
+                let head_input = |input: LayerInput| match input {
+                    LayerInput::Norm(norm) => Ok(norm),
+                    LayerInput::Streams(_) => Err(SwarmError::Internal(
+                        "a guess head that mixes residual streams is not read".into(),
+                    )),
+                };
                 mtp = Some(super::mtp::MtpHead {
                     eh_proj: q35_mm(
                         &mut *file,
@@ -3514,8 +3622,8 @@ impl SplitModel {
                     )?,
                     attn: weights,
                     ffn,
-                    attention_norm,
-                    post_attention_norm,
+                    attention_norm: head_input(attention_norm)?,
+                    post_attention_norm: head_input(post_attention_norm)?,
                     hot: match (hot_rows, output.as_ref()) {
                         (Some((rows, _)), Some(output)) => Some(super::mtp::head_rows(
                             output,

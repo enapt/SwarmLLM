@@ -712,7 +712,7 @@ impl PromptRowWidth {
         // The header first: whether the rows rotate is answered from memory.
         let values = state
             .gguf_meta_for(model_id)
-            .map(|meta| meta.embedding_length)
+            .map(|meta| meta.row_width())
             .filter(|&width| (64..=65_536).contains(&width));
         Self {
             values,

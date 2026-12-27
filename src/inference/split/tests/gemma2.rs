@@ -701,7 +701,7 @@ pub(crate) fn whole_windowed_model_with_budget(
     let mut model = windowed_model_with_budget(context, windows, growth, budget);
     model.total_layers = windows.len();
     model.layer_end = windows.len();
-    model.norm = Some(make_rms_norm_dim(256, &Device::Cpu));
+    model.norm = Some(make_rms_norm_dim(256, &Device::Cpu).into());
     model.output = Some(make_qmatmul(256, 32, &Device::Cpu));
     assert!(model.may_hold_a_sibling_drafter(), "fixture: a whole model");
     model

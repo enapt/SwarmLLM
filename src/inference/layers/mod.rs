@@ -10,6 +10,7 @@ use candle_core::quantized::QTensor;
 // That is exactly what happened on 2026-08-07 (gotcha #264). Keep the import;
 // the `cfg` on the attribute is what tells the compiler the truth.
 use crate::inference::residual_norm::RmsNorm;
+use crate::inference::residual_streams::LayerInput;
 use crate::inference::split::kv_cache::{CacheLayout, KvStorage, LayerKv};
 #[cfg_attr(not(feature = "flash-attn"), allow(unused_imports))]
 use candle_core::DType;
@@ -3980,15 +3981,15 @@ pub(crate) enum LayerVariant {
     Qwen35Attn {
         weights: Qwen35AttnWeights,
         ffn: FfnVariant,
-        attention_norm: RmsNorm,
-        post_attention_norm: RmsNorm,
+        attention_norm: LayerInput,
+        post_attention_norm: LayerInput,
     },
     /// Qwen 3.5 linear-attention (Gated Delta Network / SSM) layer
     Qwen35Ssm {
         weights: DeltaNetWeights,
         ffn: FfnVariant,
-        attention_norm: RmsNorm,
-        post_attention_norm: RmsNorm,
+        attention_norm: LayerInput,
+        post_attention_norm: LayerInput,
     },
 }
 
@@ -4000,6 +4001,15 @@ impl LayerVariant {
             LayerVariant::DeepSeek { ffn, .. }
             | LayerVariant::Qwen35Attn { ffn, .. }
             | LayerVariant::Qwen35Ssm { ffn, .. } => ffn,
+        }
+    }
+
+    /// Does this layer read a mix of several residual streams (Qwen4)?
+    pub(crate) fn mixes_streams(&self) -> bool {
+        match self {
+            LayerVariant::Qwen35Attn { attention_norm, .. }
+            | LayerVariant::Qwen35Ssm { attention_norm, .. } => attention_norm.as_norm().is_none(),
+            LayerVariant::Dense(_) | LayerVariant::DeepSeek { .. } => false,
         }
     }
 
@@ -4043,20 +4053,33 @@ impl LayerVariant {
                 ffn,
             ),
             LayerVariant::Qwen35Attn {
-                weights: w, ffn, ..
-            } => (vec![&mut w.wq_gate, &mut w.wk, &mut w.wv, &mut w.wo], ffn),
+                weights: w,
+                ffn,
+                attention_norm,
+                post_attention_norm,
+            } => {
+                let mut held = vec![&mut w.wq_gate, &mut w.wk, &mut w.wv, &mut w.wo];
+                held.extend(attention_norm.projections_mut());
+                held.extend(post_attention_norm.projections_mut());
+                (held, ffn)
+            }
             LayerVariant::Qwen35Ssm {
-                weights: w, ffn, ..
-            } => (
-                vec![
+                weights: w,
+                ffn,
+                attention_norm,
+                post_attention_norm,
+            } => {
+                let mut held = vec![
                     &mut w.wqkv,
                     &mut w.wz,
                     &mut w.w_beta,
                     &mut w.w_alpha,
                     &mut w.ssm_out,
-                ],
-                ffn,
-            ),
+                ];
+                held.extend(attention_norm.projections_mut());
+                held.extend(post_attention_norm.projections_mut());
+                (held, ffn)
+            }
         };
         match ffn {
             FfnVariant::Dense(m) => {
@@ -4163,6 +4186,17 @@ pub(crate) struct DeltaNetWeights {
     /// The order `ssm_out` reads the value heads in; every other per-head
     /// weight is in the kernels' order ([`ValueHeadOrder`], #390).
     pub(crate) out_heads: ValueHeadOrder,
+    /// What the output gate `z` passes before it weighs the normed output.
+    pub(crate) out_gate: OutputGate,
+}
+
+/// The function on a recurrent layer's output gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutputGate {
+    /// Qwen 3.5 and Qwen3-Next.
+    Silu,
+    /// Qwen4 (llama.cpp `qwen4exp.cpp`, `build_norm_gated`).
+    Sigmoid,
 }
 
 /// Per-request SSM (delta net) state for Qwen 3.5 hybrid models — the

@@ -34,7 +34,7 @@ fn made_whole(mut m: SplitModel) -> SplitModel {
     m.tok_embeddings = Some(TokenEmbedding::Dense(candle_nn::Embedding::new(
         table, hidden,
     )));
-    m.norm = Some(make_rms_norm_dim(hidden, device));
+    m.norm = Some(make_rms_norm_dim(hidden, device).into());
     let w = (Tensor::randn(0f32, 1.0, (VOCAB, hidden), device).unwrap() * 0.5).unwrap();
     m.output = Some(
         QMatMul::from_qtensor(

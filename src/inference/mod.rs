@@ -40,6 +40,7 @@ pub mod quant;
 pub(crate) mod reply_grammar;
 pub(crate) mod reply_learner;
 pub mod residual_norm;
+pub(crate) mod residual_streams;
 pub mod route_override;
 pub mod router;
 pub mod sampling;

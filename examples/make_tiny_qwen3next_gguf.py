@@ -140,7 +140,9 @@ def put(name, arr, q):
 
 
 # numpy shape is ggml's ne reversed: {n_embd, n_vocab} -> (n_vocab, n_embd).
-put("token_embd.weight", t((n_vocab, n_embd), 0.5), Q8)
+# Values f16 holds exactly: our engine hands embedding rows on in f16, and this file's near-zero
+# delta-rule outputs grow that rounding (docs/invariants/inference.md, "Qwen4").
+put("token_embd.weight", t((n_vocab, n_embd), 0.5).astype(np.float16).astype(np.float32), Q8)
 put("output_norm.weight", 1.0 + t((n_embd,), 0.1), F32)
 put("output.weight", t((n_vocab, n_embd), 0.3), Q8)
 for i in range(n_layer):

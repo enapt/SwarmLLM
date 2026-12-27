@@ -49,10 +49,7 @@ and a model-independent speed lever every night that reaches processors and the 
 entry closes on a confirming read; a closed one is reopened only if the read contradicts it.
 - **Owed from v0.3.363, first**: #772 on real links (gpt-oss-20b, Ornith 1.5 9B, Qwen3 8B in halves; `end_guesser` in the fleet report),
   #786 (`whose_round`), #783 (`far_rested`), Llama 3.1 8B whole on an 8 GB card (`lends=true`), #390 (does a split of Muse 30B form?).
-  Asked 2026-12-27 02:48-03:09Z (`~/swarmllm-gate/n1227/g363a.out`): no route of it put a drafter at a split's end, so #772, #786 and #783 are still
-  unread. gpt-oss-20b ran whole on Australia's card, 62-66 tok/s; a cut "after layer 14" was planned as that one whole segment too, so #772
-  needs a pair where neither computer holds the model whole. Gemma 4 12B whole on a processor in Italy 15-22. Qwen 3.8 27B (this computer, Belgium,
-  Thailand) 3.0 code / 2.1 prose. Qwen 3.6 35B over four computers in three regions 1.3 / 1.3. Gemma 4 26B: #787.
+  Asked 2026-12-27 on real links: none of these came up; what did is in #772.
 - **Owed from v0.3.360**: #751 (learned guesses from ITS end: any split with no helper here), #753 (Gemma, gpt-oss-20b in trees), #757
   (whole replies of a Gemma 4 split), #755 (a split's first reply after typing), #756/#758 (an asker without a card), #461 (3) (a far card that was full
   when a model loaded takes it back). #752 is confirmed there already.
@@ -3283,7 +3280,10 @@ PROCESSOR's end too since 2026-12-27: 4B 15.6 / 15.1 s → 8.1 / 7.1 (80 words, 
 and what bounds it: `docs/invariants/inference.md` § "A block drafter where a split ends".
 
 **Left, in order:**
-1. **The real links**, now that v0.3.363 is out (2026-12-27), as soon as Australia and Belgium run it: laptop + Australia wrote 5.9-6.8 code, 5.8 prose on .362, laptop + Belgium 3.6 / 3.7 (12-26, `~/swarmllm-gate/n1227/f1.out`). The asking computer's line of the reply says who guessed (`far_by`,
+1. **The real links.** Asked 2026-12-27 02:48-03:09Z on v0.3.363 (`~/swarmllm-gate/n1227/g363a.out`): no route put a drafter at a split's end, so this, #786 and #783
+   are still unread. gpt-oss-20b ran whole on Australia's card (62-66 tok/s), and a cut asked for after layer 14 was planned as that one segment too: it needs a pair where NEITHER computer holds the
+   model whole. Beside it: Gemma 4 12B whole on a processor in Italy 15-22; Qwen 3.8 27B over this computer, Belgium and Thailand 3.0 code / 2.1 prose; Qwen 3.6 35B over four computers in three regions 1.3 / 1.3
+   (~1.9 s a round, the farthest round trip 364 ms); Gemma 4 26B: #787. Before, on .362: laptop + Australia wrote 5.9-6.8 code, 5.8 prose on .362, laptop + Belgium 3.6 / 3.7 (12-26, `~/swarmllm-gate/n1227/f1.out`). The asking computer's line of the reply says who guessed (`far_by`,
    `far_drafter`: `NoRoom` or `NotHeld` there is the answer to "why not"), and every computer says it of its own ends (`end_guesser` in `examples/fleet_report.py`).
 2. **The near layers' share, one 8-bit row a word** (probe: 3.34 against 3.11 words a check of code, 2.46 against 2.27 of chat, a chain of 7). The drafter's first weight has no bias, so each earlier segment adds its layers' share and ONE row crosses inside
    the check, at any chain length. It rides every forward; the tail stages the rows and commits the walked path's only. Every feature bit is taken (bit 63): a second word beside `NodeCapability::features` first, as #754 plans, asked by the sender.
@@ -3953,7 +3953,7 @@ gaps behind it**:
    repo-relative path, never a raw join.
 
 #### #788 — Qwen4 35B-A3B, the most downloaded open model, does not run here
-`P1` · models · reach · **OPEN** — 2026-12-27 · found reading HuggingFace's download counts · related: #390, #228, #330
+`P1` · models · reach · **PARTIAL — the layers run on the processor; the word table does not, so no real file does** — 2026-12-27 · found reading HuggingFace's download counts · related: #390, #228, #330
 
 **Now:** `unsloth/Qwen4-35B-A3B-GGUF` alone had 45 million downloads in the last month, its variants as many again. Its architecture
 `qwen4exp` (Qwen3.8-Flash-Next's too) is refused here. It is Qwen 3.5's hybrid with four additions, all in llama.cpp master's
@@ -3972,19 +3972,20 @@ gaps behind it**:
 Also: a guess head (`nextn`, sparse attention too) and a DFlash of 240 MB beside it; uploads come in two files (`-00001-of-00002`,
 the table in the second), which `popular.rs` and the search skip; pre-tokenizer `qwen4` is known since 2026-12-27.
 
-**Designed, not built (2026-12-27).** A tiny random file and llama.cpp master's scores for it exist outside the repo
-(`~/swarmllm-gate/n1227/qwen4/make_tiny_qwen4exp_gguf.py`, `t*.gguf` with `*.ref.f32`: whole, without the table, with 8 attended
-positions, with the matrices apart; each variant parts from the first, so each piece is exercised).
-- *The streams*: `LayerVariant::Qwen35Attn` / `Qwen35Ssm` carry an input type, a norm or a mixer, in place of `attention_norm` and
-  `post_attention_norm`; it hands back what the half's output joins (`Residual::Pending`, or the streams with their weights). The
-  executor's two paths (single, batched) read it at four sites. The embedding repeated four times is `as_the_first_layer_reads`'s.
+**Built 2026-12-27:** 1 and 2 above, and 3 as a limit of 2,048 positions: whole or cut anywhere, the numbers are llama.cpp master's
+(worst cosine 0.999999 on four random files) → `docs/invariants/inference.md` § "Qwen4". Scores of the files WITH the table are kept in
+`~/swarmllm-gate/n1227/qwen4/` (`t*.gguf`, `*.ref.f32`; the reference program is `../muse/dump_logits_master`).
+
+**Designed, not built: the table.** Read in full in the reference (`build_ple`, `llm_graph_input_qwen4exp_ple::set_input`): a token's rows are
+hashed from it and the two before it (an end-of-text token cuts the line, a missing one reads as it), and layer 1 adds to every
+stream the rows' `value` × a gate (the signed square root of key · query, through a sigmoid) + a causal convolution of it, 4 taps 3 apart.
 - *The table's state*: its convolution looks back 9 positions, its key 3 tokens. Kept as extra CHANNELS of layer 1's recurrent
   window (row p = q|k|v, then the normed rows of p-6, p-3 and p, then the token + 1, 0 for none), the 3-row window holds all of it,
   so rewinds, saved prompts, flows and moves between devices need no change. The convolution must then read its own channels only
   (`conv_silu_norm_on_the_processor` asserts the count; the card's `ConvSilu` too).
-- *A split*: its first segment must hold layers 0 and 1, which read the tokens; a boundary row is four times as wide.
+- *A split*: its first segment must hold layers 0 and 1, which read the tokens.
 
-**Next:** (a) that file into `examples/` and the forward on the processor against llama.cpp master, whole and split; (b) the table as a part of its own, read by row from the disk; (c) one upload of several files as one model; (d) the card:
+**Next:** (b) the table as a part of its own, read by row from the disk; (c) one upload of several files as one model; (d) the card:
 the mix is ordinary kernels, its cost a token has to be measured; (e) a real file's reply, then `supported_list`.
 
 **Keep:** no design may load the table into memory or count it as room a computer needs.

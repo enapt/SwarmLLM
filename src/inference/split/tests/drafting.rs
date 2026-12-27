@@ -21,7 +21,7 @@ pub(crate) fn whole_model() -> SplitModel {
     m.tok_embeddings = Some(TokenEmbedding::Dense(candle_nn::Embedding::new(
         table, hidden,
     )));
-    m.norm = Some(make_rms_norm_dim(hidden, &Device::Cpu));
+    m.norm = Some(make_rms_norm_dim(hidden, &Device::Cpu).into());
     let w = (Tensor::randn(0f32, 1.0, (VOCAB, hidden), &Device::Cpu).unwrap() * 0.5).unwrap();
     m.output = Some(
         QMatMul::from_qtensor(
@@ -1083,7 +1083,7 @@ fn chain_ends() -> (SplitModel, SplitModel) {
     first.layer_end = 1;
     first.kv_model_key = "0-1-3".into();
     let mut last = make_test_split_model(1, hidden);
-    last.norm = Some(make_rms_norm_dim(hidden, &Device::Cpu));
+    last.norm = Some(make_rms_norm_dim(hidden, &Device::Cpu).into());
     let w = (Tensor::randn(0f32, 1.0, (VOCAB, hidden), &Device::Cpu).unwrap() * 0.5).unwrap();
     last.output = Some(
         QMatMul::from_qtensor(

@@ -737,6 +737,29 @@ pub(crate) fn query_scale(ct: &gguf_file::Content, head_dim: usize) -> Option<f6
     (width != head_dim && width > 0).then(|| (head_dim as f64 / width as f64).sqrt())
 }
 
+/// The part of a Qwen4 file this build does not run yet, or `None`: the table of
+/// word groups its second layer reads (llama.cpp `build_ple`, #788).
+fn unbuilt_qwen4_part(ct: &gguf_file::Content) -> Option<&'static str> {
+    (gguf_arch_str(ct) == "qwen4exp" && ct.tensor_infos.contains_key("per_layer_token_embd.weight"))
+        .then_some("a table of word groups")
+}
+
+/// The context a model runs at here, of the `declared` one: all of it, but for
+/// Qwen4, whose attention layers choose `attention.indexer.top_k` positions by
+/// a sparse index this engine does not read. Up to that many every position is
+/// chosen (llama.cpp `qwen4exp.cpp`, `build_qsa_sel`), so a conversation is held
+/// there rather than answered with attention the model was not trained for. The
+/// ONE answer for the header's figure and the loader's.
+pub(crate) fn attends_everything_up_to(ct: &gguf_file::Content, declared: usize) -> usize {
+    if gguf_arch_str(ct) != "qwen4exp" {
+        return declared;
+    }
+    ct.metadata
+        .get("qwen4exp.attention.indexer.top_k")
+        .and_then(|v| v.to_u32().ok())
+        .map_or(declared, |budget| declared.min(budget as usize))
+}
+
 /// The part of a Granite file this build does not run yet, or `None` (llama.cpp
 /// `granite.cpp`, `build_inp_embd`). Granite is Llama read with four
 /// multipliers; its attention scale is read ([`query_scale`]), and Granite 4.1
@@ -849,7 +872,8 @@ pub(crate) enum SegmentTensor {
     /// `token_embd.weight`: the first segment, and — weight-tied, when the
     /// file has no `output.weight` — the last one too, as its output head.
     TokenTable,
-    /// `output.weight` and `output_norm.weight`: the last segment.
+    /// `output.weight` and `output_norm.weight` (Qwen4's `output_hc_*`, the
+    /// head's mix of the residual streams, in its place): the last segment.
     OutputHead,
     /// Kept in the machine's memory whatever the device ([`host_resident`]):
     /// the first segment.
@@ -875,7 +899,10 @@ pub(crate) fn segment_tensor(name: &str) -> SegmentTensor {
     }
     if name == "token_embd.weight" {
         SegmentTensor::TokenTable
-    } else if name == "output.weight" || name == "output_norm.weight" {
+    } else if name == "output.weight"
+        || name == "output_norm.weight"
+        || name.starts_with("output_hc_")
+    {
         SegmentTensor::OutputHead
     } else if host_resident(name) {
         // Before the `per_layer_` prefix: the per-layer TABLE shares it.
@@ -1271,6 +1298,20 @@ impl GgufTensorMeta {
         self.shared_kv_layers > 0 || self.tensors.contains_key(PER_LAYER_TOKEN_TABLE)
     }
 
+    /// Values one position's row carries between two layers, and so between two
+    /// computers: the embedding's width, or Qwen4's residual streams side by
+    /// side — the width of the norm that reads them, whose values are f32 as
+    /// every one-dimensional tensor's are. What a crossing is priced at and a
+    /// peer's rows are believed at.
+    pub fn row_width(&self) -> usize {
+        self.tensors
+            .iter()
+            .find(|(name, _)| name.ends_with("hc_attn_norm.weight"))
+            .map_or(self.embedding_length, |(_, norm)| {
+                (norm.size / std::mem::size_of::<f32>() as u64) as usize
+            })
+    }
+
     /// Whether this model reads trees of guesses (#134): its family does
     /// (`ModelArch::reads_draft_trees`) and no layer of it attends another
     /// layer's cache — Gemma 4's E2B/E4B, whose worker refuses one
@@ -1496,6 +1537,7 @@ impl GgufTensorMeta {
             .get(&format!("{arch}.context_length"))
             .and_then(|v| v.to_u32().ok())
             .unwrap_or(0) as usize;
+        let context_length = attends_everything_up_to(ct, context_length);
         // Ollama's rule (`server/images.go`, `ggufCapabilities`): a GGUF that
         // names a pooling type is an embedding model, not a completion one.
         // llama.cpp's converter writes the key only for embedding models;
@@ -1527,7 +1569,9 @@ impl GgufTensorMeta {
             pooling_type,
             shared_kv_layers,
             kv_layout: None,
-            unbuilt_part: unbuilt_granite_part(ct).map(str::to_string),
+            unbuilt_part: unbuilt_granite_part(ct)
+                .or_else(|| unbuilt_qwen4_part(ct))
+                .map(str::to_string),
         };
         meta.kv_layout =
             super::kv_budget::KvLayout::read(ct, &meta, meta.context_length.max(1)).ok();
@@ -2285,6 +2329,10 @@ mod segment_tensor_tests {
             SegmentTensor::OutputHead
         );
         assert_eq!(
+            segment_tensor("output_hc_up.weight"),
+            SegmentTensor::OutputHead
+        );
+        assert_eq!(
             segment_tensor(PER_LAYER_TOKEN_TABLE),
             SegmentTensor::HostResident
         );
@@ -2653,6 +2701,19 @@ mod active_bytes_tests {
             unbuilt_part: None,
             shared_kv_layers: 0,
         }
+    }
+
+    /// A row between two layers is the embedding's width, and Qwen4's is every
+    /// residual stream side by side: priced at one, a split of it looked four
+    /// times cheaper to cross than it is.
+    #[test]
+    fn a_row_is_as_wide_as_all_its_residual_streams() {
+        assert_eq!(
+            meta(2, (0, 0), &[("blk.1.attn_norm.weight", 4)]).row_width(),
+            1
+        );
+        let streams = meta(2, (0, 0), &[("blk.1.hc_attn_norm.weight", 4 * 4)]);
+        assert_eq!(streams.row_width(), 4);
     }
 
     /// FUTURE_WORK #250: a token reads 8 of a layer's 128 experts, so the
@@ -3300,6 +3361,31 @@ pub(super) mod sliding_window_tests {
         );
         assert_eq!(query_scale(&unscaled, 64), None);
         assert_eq!(query_scale(&header("granite", vec![]), 64), None);
+    }
+
+    /// A Qwen4 conversation is held where its attention layers still read every
+    /// position, and a file with a table of word groups is refused by name: run
+    /// without either, the model would answer from a prompt it half reads.
+    #[test]
+    fn qwen4_is_held_to_what_is_built() {
+        use gguf_file::Value::U32;
+        let budget = ("qwen4exp.attention.indexer.top_k", U32(2048));
+        let mut ct = header("qwen4exp", vec![budget]);
+        assert_eq!(attends_everything_up_to(&ct, 262_144), 2048);
+        assert_eq!(attends_everything_up_to(&ct, 512), 512);
+        let other = header("qwen35moe", vec![]);
+        assert_eq!(attends_everything_up_to(&other, 262_144), 262_144);
+
+        assert_eq!(unbuilt_qwen4_part(&ct), None);
+        ct.tensor_infos.insert(
+            "per_layer_token_embd.weight".to_string(),
+            gguf_file::TensorInfo {
+                ggml_dtype: candle_core::quantized::GgmlDType::F32,
+                shape: candle_core::Shape::from((16, 128)),
+                offset: 0,
+            },
+        );
+        assert_eq!(unbuilt_qwen4_part(&ct), Some("a table of word groups"));
     }
 
     /// A Granite file is refused with the part this build does not run named —

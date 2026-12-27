@@ -161,7 +161,12 @@ impl SplitModel {
         if head.trunk_norm.is_some() {
             return Some(head.clone());
         }
-        let norm = self.norm.as_ref()?.on_device(&head.device).ok()?;
+        let norm = self
+            .norm
+            .as_ref()?
+            .as_norm()?
+            .on_device(&head.device)
+            .ok()?;
         Some(super::mtp::MtpHead {
             trunk_norm: Some(norm),
             ..head.clone()

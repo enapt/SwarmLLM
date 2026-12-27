@@ -75,6 +75,14 @@ pub enum ModelArch {
     /// logits a scale before their soft cap (`split::FamilyFigures`). Its
     /// replies name a recipient per message, read by `inference::harmony`.
     MuseGlimmer,
+    /// Qwen4 (`qwen4exp`, llama.cpp `qwen4exp.cpp`): Qwen 3.5's hybrid with
+    /// several residual streams mixed before each half of a layer in place of
+    /// its norms (`residual_streams`), a sigmoid on the recurrent layers'
+    /// output gate, a sparse index on the attention layers — which attend
+    /// everything up to its budget, where a conversation is held
+    /// (`split::attends_everything_up_to`) — and a table of word groups, not
+    /// read yet, so a file with one is refused (#788).
+    Qwen4,
     /// Architecture not recognized — falls back to Llama-like behavior
     Unknown(String),
 }
@@ -118,6 +126,7 @@ impl ModelArch {
             "qwen35" => ModelArch::Qwen35,
             "qwen35moe" | "qwen3_5moe" => ModelArch::Qwen35Moe,
             "qwen3next" => ModelArch::Qwen3Next,
+            "qwen4exp" => ModelArch::Qwen4,
             "gpt-oss" => ModelArch::GptOss,
             "muse-glimmer" => ModelArch::MuseGlimmer,
             other => ModelArch::Unknown(other.to_string()),
@@ -285,13 +294,16 @@ impl ModelArch {
     /// A family whose loader matched llama.cpp on test files only — see
     /// [`Self::is_supported`].
     fn awaits_a_real_check(&self) -> bool {
-        matches!(self, ModelArch::Qwen3Next | ModelArch::Glm4Moe)
+        matches!(
+            self,
+            ModelArch::Qwen3Next | ModelArch::Glm4Moe | ModelArch::Qwen4
+        )
     }
 
     /// Every architecture this build knows by name, `Unknown` aside — what
     /// [`Self::manifest_architecture_is_refused`] reads a manifest's coarse
     /// variant against.
-    const NAMED: [ModelArch; 18] = [
+    const NAMED: [ModelArch; 19] = [
         ModelArch::Llama,
         ModelArch::Qwen2,
         ModelArch::Gemma,
@@ -310,6 +322,7 @@ impl ModelArch {
         ModelArch::Qwen3Next,
         ModelArch::GptOss,
         ModelArch::MuseGlimmer,
+        ModelArch::Qwen4,
     ];
 
     /// Does a manifest that says `arch` describe a model this build refuses?
@@ -372,7 +385,7 @@ impl ModelArch {
     pub fn is_hybrid_ssm(&self) -> bool {
         matches!(
             self,
-            ModelArch::Qwen35 | ModelArch::Qwen35Moe | ModelArch::Qwen3Next
+            ModelArch::Qwen35 | ModelArch::Qwen35Moe | ModelArch::Qwen3Next | ModelArch::Qwen4
         )
     }
 
@@ -477,7 +490,7 @@ impl ModelArch {
         match self {
             Self::Qwen2 => ModelArchitecture::Qwen2,
             Self::Qwen35 => ModelArchitecture::Qwen35,
-            Self::Qwen35Moe | Self::Qwen3Next => ModelArchitecture::Qwen35Moe {
+            Self::Qwen35Moe | Self::Qwen3Next | Self::Qwen4 => ModelArchitecture::Qwen35Moe {
                 num_experts: 0,
                 experts_per_token: 0,
             },
@@ -521,6 +534,7 @@ impl std::fmt::Display for ModelArch {
             ModelArch::Qwen3Next => write!(f, "qwen3next"),
             ModelArch::GptOss => write!(f, "gpt-oss"),
             ModelArch::MuseGlimmer => write!(f, "muse-glimmer"),
+            ModelArch::Qwen4 => write!(f, "qwen4exp"),
             ModelArch::Unknown(s) => write!(f, "{s}"),
         }
     }
@@ -615,6 +629,7 @@ mod tests {
                 ModelArch::Qwen3Next => Some(15),
                 ModelArch::GptOss => Some(16),
                 ModelArch::MuseGlimmer => Some(17),
+                ModelArch::Qwen4 => Some(18),
                 ModelArch::Unknown(_) => None,
             }
         }

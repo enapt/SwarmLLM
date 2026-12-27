@@ -11457,6 +11457,37 @@ At the end 61 of 81 and 50 of 96 guesses kept, 18 ms a draft, 1,808 MB; beside t
 included. The other half ran on a processor, 280 ms a round, which bounds both. One part more on that card (32-51) left it 29 MB short
 of room, and the split wrote as before.
 
+## Qwen4: four residual streams, mixed before each half of a layer (2026-12-27, FUTURE_WORK #788)
+
+**What it is.** `qwen4exp` (Qwen4 35B-A3B, Qwen3.8-Flash-Next): Qwen 3.5's hybrid, three recurrent layers and one of attention, with
+four additions. Ported from llama.cpp master (`src/models/qwen4exp.cpp`) and the real file's header. Built: the layers, whole and
+split, on the processor. Refused by name: a file with its table of word groups (`gguf_meta::unbuilt_qwen4_part`), which the
+published 35B has, so it does not run yet; and the family itself until a real reply is checked (`SWARMLLM_UNCHECKED_FAMILIES=qwen4exp`).
+
+- **The streams** (`inference::residual_streams`): there is no layer norm and no `output_norm`. The hidden state is four rows side by
+  side; a low-rank gate mixes them into the row a half reads, and the half's output joins each stream by its own weight.
+  `LayerInput` (a norm, or a mixer) and `Joins` are the one place the two shapes of a layer differ, read by the executor's four hybrid
+  arms and the output head. The embedding starts all four (`as_the_first_layer_reads`).
+- **A row between two computers is four times as wide.** `GgufTensorMeta::row_width` is the one answer for what a crossing is priced
+  at and what a peer's rows are believed at; read off `embedding_length`, a split looked four times cheaper to cross than it is.
+- **The recurrent layers' output gate is a sigmoid** (`OutputGate`), and Q|K|V|gate and beta|alpha come as one matrix each, or two.
+- **Attention chooses 2,048 positions by a sparse index**, which this engine does not read. Up to that many every position is chosen,
+  so the context is held there (`gguf_meta::attends_everything_up_to`), for the header's figure and the loader's alike.
+- A decode step is not captured on a card (`decode_graph_ineligibility`), and an adapter is refused.
+
+**Checked.** Random-weight files (`examples/make_tiny_qwen4exp_gguf.py`, `PLE=0`: 8 layers) against llama.cpp master, 24 positions, f32
+caches here: worst cosine 0.999999 over four seeds, largest difference 0.007 of 7; the same file whole, cut at layer 1, 3, 4 or 5, and with its
+matrices apart gives one answer. With the 8-bit cache rows a processor uses by default, 0.99946. A Q8_0 file reads 0.78, and is no
+test: llama.cpp is 0.60 from itself on the same weights written as f32, and we are 0.61 from ourselves.
+
+**A dip that was not rounding, and not the family.** The first comparison read 0.9907 at six positions beside a median of 0.9997. A layer
+worked out in f64 numpy sat on llama.cpp (4e-7) and not on us (5e-4 at every position, 1.4e-2 at one), and landed on us (7e-7) once its
+TOKEN TABLE was rounded to f16: `split::token_embedding` hands rows on in f16, as § "GLM-4.5" found before. This family shows it
+more, because its delta rule's outputs are so small in a random file (1e-4 to 4e-3) that the norm after it sits at its floor. So
+the generator writes a table f16 holds exactly. A real file's table is a K-quant, far coarser than f16.
+Qwen3-Next's tiny file is the same (8 layers, 2026-12-27): 0.942 at one position with an f32 table and 8-bit cache rows, 0.99975 with a median of
+0.999999 once the table is exact in f16 and the caches f32, so its generator does so too.
+
 ## Gemma 4: each layer's attention has a shape of its own (2026-10-16, FUTURE_WORK #115 (3))
 
 **What llama.cpp master does** (`src/models/gemma4.cpp`, `llama_model_gemma4::load_arch_hparams`,

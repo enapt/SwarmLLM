@@ -50,7 +50,7 @@ pub(crate) fn a_split_end(drafter_reads: Option<Vec<usize>>) -> super::SplitMode
     let mut end = common::make_test_split_model(4, hidden);
     (end.layer_start, end.layer_end, end.total_layers) = (4, 8, 8);
     end.tok_embeddings = None;
-    end.norm = Some(common::make_rms_norm_dim(hidden, &cpu));
+    end.norm = Some(common::make_rms_norm_dim(hidden, &cpu).into());
     end.output = Some(common::make_qmatmul(hidden, 32, &cpu));
     if let Some(layers) = drafter_reads {
         end.block_drafter = Some(std::sync::Arc::new(

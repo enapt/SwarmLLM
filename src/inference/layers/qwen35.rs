@@ -10,7 +10,8 @@ use candle_nn::Module;
 use rayon::prelude::*;
 
 use super::{
-    run_attention, DeltaNetWeights, QMatMul, Qwen35AttnWeights, SsmRows, SsmSlot, SsmState,
+    run_attention, DeltaNetWeights, OutputGate, QMatMul, Qwen35AttnWeights, SsmRows, SsmSlot,
+    SsmState,
 };
 
 // ── Qwen 3.5 full-attention layer forward ──
@@ -623,7 +624,11 @@ impl DeltaNetWeights {
         let nk = self.n_k_heads;
         let z = z.reshape((b_sz, seq_len, nv, vd))?;
         let normed = self.ssm_norm.forward(out)?;
-        let gated = (normed * candle_nn::ops::silu(&z)?)?;
+        let z = match self.out_gate {
+            OutputGate::Silu => candle_nn::ops::silu(&z)?,
+            OutputGate::Sigmoid => candle_nn::ops::sigmoid(&z)?,
+        };
+        let gated = (normed * z)?;
         // `ssm_out` reads the file's head order (`ValueHeadOrder`): a grouped
         // file's kernel head `j·nk + kh` is its `kh·r + j`.
         let gated = match self.out_heads {
@@ -4849,6 +4854,7 @@ mod tests {
             conv_kernel: k,
             eps: 1e-6,
             out_heads: ValueHeadOrder::Tiled,
+            out_gate: OutputGate::Silu,
         }
     }
 
@@ -4963,6 +4969,7 @@ mod tests {
                 conv_kernel: k,
                 eps: 1e-6,
                 out_heads,
+                out_gate: OutputGate::Silu,
             };
         let tiled = layer(
             KernelOrder {
@@ -5570,6 +5577,7 @@ mod tests {
                 conv_kernel: k,
                 eps: 1e-6,
                 out_heads: ValueHeadOrder::Tiled,
+                out_gate: OutputGate::Silu,
             }
         };
         (on(&Device::Cpu), on(device))

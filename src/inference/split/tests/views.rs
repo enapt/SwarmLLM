@@ -189,7 +189,7 @@ fn a_first_segment_cut_from_a_whole_model_guesses_through_its_head() {
     let mut whole = first_segment_with_guessers(hidden);
     whole.total_layers = 4;
     whole.output = whole.drafter_head.take();
-    whole.norm = Some(super::common::make_rms_norm_dim(hidden, &Device::Cpu));
+    whole.norm = Some(super::common::make_rms_norm_dim(hidden, &Device::Cpu).into());
     whole.mtp.as_mut().unwrap().trunk_norm = None;
     assert_eq!(
         whole.split_head_reads_layer(),

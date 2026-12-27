@@ -1,6 +1,6 @@
 // ── Split model: loads only a range of layers from a GGUF ──
 
-use crate::inference::residual_norm::RmsNorm;
+use crate::inference::residual_streams::LayerInput;
 use candle_core::{Device, Tensor};
 
 use crate::error::SwarmError;
@@ -39,6 +39,9 @@ pub(super) struct FamilyFigures {
     pub(super) embedding_norm: Option<crate::inference::residual_norm::RmsNorm>,
     /// `{arch}.logit_scale`: the logits times this, before the soft cap.
     pub(super) logit_scale: Option<f64>,
+    /// How many residual streams the embedding starts, where a layer mixes
+    /// several (Qwen4, `residual_streams`).
+    pub(super) streams: Option<usize>,
 }
 
 pub struct SplitModel {
@@ -59,7 +62,7 @@ pub struct SplitModel {
     /// Transformer layers for this segment's range.
     pub(super) layers: Vec<LayerVariant>,
     /// Final RMSNorm (only loaded by the last segment).
-    pub(super) norm: Option<RmsNorm>,
+    pub(super) norm: Option<LayerInput>,
     /// LM head / output projection (only loaded by the last segment).
     pub(super) output: Option<QMatMul>,
     /// The file's next-token-prediction block, a guess head (#425) — loaded

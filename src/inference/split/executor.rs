@@ -20,6 +20,7 @@ use super::token_embedding::TokenEmbedding;
 use super::{FfnVariant, LayerVariant, SsmState};
 use crate::inference::layers::{LayerOnTheCard, LayerWeights};
 use crate::inference::residual_norm::Residual;
+use crate::inference::residual_streams::every_stream_starts_as;
 use candle_core::Device;
 
 /// The logit a suppressed token is given (#282). llama.cpp merges a model's
@@ -1642,6 +1643,9 @@ impl SplitModel {
         // Gemma 4 E2B/E4B's per-layer rows are gathered on the processor; a
         // captured step builds its per-layer inputs BEFORE its capture
         // (`Prepared`, #295).
+        if self.layers.iter().any(LayerVariant::mixes_streams) {
+            return Some("a layer that mixes several residual streams (#788)");
+        }
         for layer in &self.layers {
             let ffn = match layer {
                 LayerVariant::Dense(lw) => &lw.ffn,
@@ -2893,8 +2897,8 @@ impl SplitModel {
                         ref attention_norm,
                         ref post_attention_norm,
                     } => {
-                        let (residual, x) = hidden
-                            .add_norm(attention_norm)
+                        let (joins, x) = attention_norm
+                            .read(hidden)
                             .map_err(|e| SwarmError::Internal(format!("q35_attn_norm: {e}")))?;
                         let attn = weights
                             .forward_attn(
@@ -2906,15 +2910,16 @@ impl SplitModel {
                                 kv_reserve,
                             )
                             .map_err(|e| SwarmError::Internal(format!("q35_attn: {e}")))?;
-                        let (residual, normed) = Residual::pending(attn, residual)
-                            .add_norm(post_attention_norm)
+                        let (joins, normed) = joins
+                            .with(attn)
+                            .and_then(|h| post_attention_norm.read(h))
                             .map_err(|e| {
                                 SwarmError::Internal(format!("q35_post_attn_norm: {e}"))
                             })?;
                         let ffn_out = ffn
-                            .forward(&normed, &residual, None)
+                            .forward(&normed, joins.before(), None)
                             .map_err(|e| SwarmError::Internal(format!("q35_ffn: {e}")))?;
-                        hidden = Residual::pending(ffn_out, residual);
+                        hidden = joins.with(ffn_out).map_err(SwarmError::internal)?;
                     }
                     LayerVariant::Qwen35Ssm {
                         ref weights,
@@ -2922,19 +2927,20 @@ impl SplitModel {
                         ref attention_norm,
                         ref post_attention_norm,
                     } => {
-                        let (residual, x) = hidden
-                            .add_norm(attention_norm)
+                        let (joins, x) = attention_norm
+                            .read(hidden)
                             .map_err(|e| SwarmError::Internal(format!("q35_ssm_norm: {e}")))?;
                         let ssm_out = weights
                             .forward_deltanet(&x, &mut layer_ssm_states[layer_idx], index_pos)
                             .map_err(|e| SwarmError::Internal(format!("q35_deltanet: {e}")))?;
-                        let (residual, normed) = Residual::pending(ssm_out, residual)
-                            .add_norm(post_attention_norm)
+                        let (joins, normed) = joins
+                            .with(ssm_out)
+                            .and_then(|h| post_attention_norm.read(h))
                             .map_err(|e| SwarmError::Internal(format!("q35_post_ssm_norm: {e}")))?;
                         let ffn_out = ffn
-                            .forward(&normed, &residual, None)
+                            .forward(&normed, joins.before(), None)
                             .map_err(|e| SwarmError::Internal(format!("q35_ssm_ffn: {e}")))?;
-                        hidden = Residual::pending(ffn_out, residual);
+                        hidden = joins.with(ffn_out).map_err(SwarmError::internal)?;
                     }
                 }
                 if let Some(start) = layer_start_time {
@@ -3027,8 +3033,8 @@ impl SplitModel {
 
             crate::inference::prof::timed!(crate::inference::prof::Stage::OutputHead, {
                 // The last layer's closing add, fused into the final norm.
-                let (_, x) = hidden
-                    .add_norm(norm)
+                let x = norm
+                    .read_for_the_head(hidden)
                     .map_err(|e| SwarmError::Internal(format!("final_norm: {e}")))?;
                 let x = if all_positions {
                     x
@@ -3264,6 +3270,11 @@ impl SplitModel {
                 .map_err(|e| SwarmError::Internal(format!("Embedding norm failed: {e}"))),
             None => Ok(rows),
         }
+        .and_then(|rows| match self.figures.streams {
+            Some(streams) => every_stream_starts_as(&rows, streams)
+                .map_err(|e| SwarmError::Internal(format!("Embedding streams failed: {e}"))),
+            None => Ok(rows),
+        })
     }
 
     /// Is the token table kept in the machine's memory while the segment
@@ -3901,8 +3912,8 @@ impl SplitModel {
                         ref post_attention_norm,
                     } => {
                         // Qwen 3.5 attention: per-request attention + batched FFN (same as Dense pattern)
-                        let (residual, normed) = hidden
-                            .add_norm(attention_norm)
+                        let (joins, normed) = attention_norm
+                            .read(hidden)
                             .map_err(|e| SwarmError::Internal(format!("q35b_attn_norm: {e}")))?;
 
                         let mut attn_outputs: Vec<Tensor> = Vec::with_capacity(batch_size);
@@ -3925,15 +3936,16 @@ impl SplitModel {
                         let attn_refs: Vec<&Tensor> = attn_outputs.iter().collect();
                         let attn_batched = Tensor::cat(&attn_refs, 0)
                             .map_err(|e| SwarmError::Internal(format!("q35b_attn_restack: {e}")))?;
-                        let (residual2, normed2) = Residual::pending(attn_batched, residual)
-                            .add_norm(post_attention_norm)
+                        let (joins, normed2) = joins
+                            .with(attn_batched)
+                            .and_then(|h| post_attention_norm.read(h))
                             .map_err(|e| {
                                 SwarmError::Internal(format!("q35b_post_attn_norm: {e}"))
                             })?;
                         let ffn_out = ffn
-                            .forward(&normed2, &residual2, None)
+                            .forward(&normed2, joins.before(), None)
                             .map_err(|e| SwarmError::Internal(format!("q35b_ffn: {e}")))?;
-                        hidden = Residual::pending(ffn_out, residual2);
+                        hidden = joins.with(ffn_out).map_err(SwarmError::internal)?;
                     }
                     LayerVariant::Qwen35Ssm {
                         ref weights,
@@ -3942,8 +3954,8 @@ impl SplitModel {
                         ref post_attention_norm,
                     } => {
                         // Qwen 3.5 SSM: per-request DeltaNet (SSM state is per-request) + batched FFN
-                        let (residual, normed) = hidden
-                            .add_norm(attention_norm)
+                        let (joins, normed) = attention_norm
+                            .read(hidden)
                             .map_err(|e| SwarmError::Internal(format!("q35b_ssm_norm: {e}")))?;
 
                         let mut ssm_outputs: Vec<Tensor> = Vec::with_capacity(batch_size);
@@ -3965,15 +3977,16 @@ impl SplitModel {
                         let ssm_refs: Vec<&Tensor> = ssm_outputs.iter().collect();
                         let ssm_batched = Tensor::cat(&ssm_refs, 0)
                             .map_err(|e| SwarmError::Internal(format!("q35b_ssm_restack: {e}")))?;
-                        let (residual2, normed2) = Residual::pending(ssm_batched, residual)
-                            .add_norm(post_attention_norm)
+                        let (joins, normed2) = joins
+                            .with(ssm_batched)
+                            .and_then(|h| post_attention_norm.read(h))
                             .map_err(|e| {
                                 SwarmError::Internal(format!("q35b_post_ssm_norm: {e}"))
                             })?;
                         let ffn_out = ffn
-                            .forward(&normed2, &residual2, None)
+                            .forward(&normed2, joins.before(), None)
                             .map_err(|e| SwarmError::Internal(format!("q35b_ssm_ffn: {e}")))?;
-                        hidden = Residual::pending(ffn_out, residual2);
+                        hidden = joins.with(ffn_out).map_err(SwarmError::internal)?;
                     }
                 }
             }

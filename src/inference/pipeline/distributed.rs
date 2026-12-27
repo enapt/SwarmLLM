@@ -1095,7 +1095,7 @@ impl PipelineExecutor {
             .then(|| {
                 self.shared_state
                     .gguf_meta_for(&self.request.model_id)
-                    .map(|meta| meta.embedding_length)
+                    .map(|meta| meta.row_width())
             })
             .flatten()
             .and_then(|width| u32::try_from(width).ok());

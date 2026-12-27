@@ -746,7 +746,7 @@ fn forward_batch_empty_returns_empty() {
 fn a_suppressed_token_is_out_of_reach_on_every_forward_path() {
     let (hidden_dim, vocab) = (128, 40);
     let mut model = make_test_split_model(1, hidden_dim);
-    model.norm = Some(make_rms_norm_dim(hidden_dim, &Device::Cpu));
+    model.norm = Some(make_rms_norm_dim(hidden_dim, &Device::Cpu).into());
     model.output = Some(make_qmatmul(hidden_dim, vocab, &Device::Cpu));
     let a = Tensor::randn(0f32, 1.0, (1, 3, hidden_dim), &Device::Cpu).unwrap();
     let b = Tensor::randn(0f32, 1.0, (1, 3, hidden_dim), &Device::Cpu).unwrap();

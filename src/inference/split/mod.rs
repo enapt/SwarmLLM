@@ -42,7 +42,8 @@ pub(crate) use super::layers::{
     AttentionSinks, DeepSeekMeta, DeltaNetWeights, DenseBeside, ExpertBiases, ExpertFfn,
     ExpertRows, ExpertScales, FfnVariant, GroupedValueHeads, InputProjections, KernelOrder,
     LayerVariant, LayerWeights, MlaWeights, Mlp, MoeFfn, MoeGatingFunc, MoeRoutingConfig,
-    PerLayerEmbedding, QMatMul, Qwen35AttnWeights, SsmState, StackedExperts, ValueHeadOrder,
+    OutputGate, PerLayerEmbedding, QMatMul, Qwen35AttnWeights, SsmState, StackedExperts,
+    ValueHeadOrder,
 };
 pub(crate) use super::model_arch::Activation;
 pub use super::model_arch::ModelArch;

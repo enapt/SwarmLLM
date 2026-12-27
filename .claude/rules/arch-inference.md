@@ -29,7 +29,7 @@ paths:
   - "src/inference/swift.rs"
   - "src/inference/mod.rs"
   - "src/inference/cuda_graph.rs"
-  - "src/inference/residual_norm.rs"
+  - "src/inference/residual_*.rs"
   - "src/inference/coupled_noise.rs"
 ---
 

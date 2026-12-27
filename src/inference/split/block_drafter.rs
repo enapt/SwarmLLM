@@ -2568,6 +2568,7 @@ mod tests {
         let muse = FamilyFigures {
             embedding_norm: Some(RmsNorm::new(ones, 1e-5)),
             logit_scale: Some(0.196),
+            ..Default::default()
         };
         let bare = ReadsItsTarget::beside(&muse);
         assert!(bare.bare_rows && bare.bare_scores, "{bare:?}");

@@ -500,6 +500,8 @@ pub(crate) fn arch_supports_hybrid(arch: &crate::inference::model_arch::ModelArc
         A::Qwen35 | A::Qwen35Moe | A::Qwen3Next => true,
         // MLA attention with its own projection set; unverified.
         A::DeepSeek2 => false,
+        // Checked on the processor alone so far (#788).
+        A::Qwen4 => false,
         // gpt-oss, read 2026-11-02 (#390 item 2, step 7): the standard loops
         // (the parallel whole-file one too), its own tensors loaded through
         // the shadowed `device` (attention sinks, the output bias, the router
