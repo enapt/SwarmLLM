@@ -64,6 +64,8 @@ entry closes on a confirming read; a closed one is reopened only if the read con
 - Older, still unread: #642's rounds while a computer serves parts, #517 (D)/(E) on a real newcomer's log, #541 (a sibling beside a
   hand-off), #490, #453 (a widening gate arm), #557 (the Intel Mac, offline since 12-07), #660, #637's tail, #656, #658.
 
+**0b. Now:** **#790** — two chats at once on one card write no faster than one, for every model with a guesser: all of it in one pass.
+
 **1. Split speed of the models between** (the aim). What v0.3.358 to v0.3.360 built for it waits on the checks above. To build next:
 1. **#762** — a line that LOSES packets was read as one that is full: built 2026-12-26, a losing line writes at a clean one's speed on the rig. Left: a real
    line that loses 5% or more (two sittings of 2026-12-27 had under 1%).
@@ -91,7 +93,7 @@ model picker), #422 (a picture reader reaches a second computer only by hand), #
 **5. Reliability:** #367 (card pool fragmentation: the field read on a native-Linux RTX 3060 first), #617's residual,
 #440 (C) (macOS thermal state), #434.
 
-**6. Reach:** **#788** (Qwen4 35B-A3B, the most downloaded open model, is refused here: the next large piece of work), #1 Apple Silicon (needs a Mac to test on), #326 (cards newer than the release), #390 (families people
+**6. Reach:** **#788** (Qwen4 35B-A3B runs; left: conversations past 2,048 tokens, then it is on for everyone), #1 Apple Silicon (needs a Mac to test on), #326 (cards newer than the release), #390 (families people
 run), #228 / #425 / #431 (Qwen 3.5 guessing).
 
 **Watch — nothing to build until it recurs:** #217, #220, #90, #49. Everything else is ranked by its own `P` line.
@@ -4935,6 +4937,42 @@ tensor-parallel forwards are answered on a channel the AllReduce collector never
 stall per layer; TP off by default). (An image-encode refusal is answered since 2026-12-23, #709.)
 
 ### API surface
+
+#### #790 — Two chats at once on one card write no faster than one: every reply stops guessing when a second arrives
+`P1` · perf / model-independent · **PARTIAL** (the hybrid's projections batched 2026-12-27; the guesses are the larger half) — 2026-12-27 · found by a field report's parallel test on v0.3.363; related: #624, #148, #428
+
+**Now:** A field report's RTX 3060 (tokens a second in all, 1 / 2 / 4 / 8 at once): Qwen3.5 9B 86 / 68 / 85 / 97, Qwen2.5 14B 55 / 56 / 93 / 142,
+where one alone with its drafter writes 144 and 102. Reproduced on an RTX 3070 Laptop, Qwen3.5 4B (`~/swarmllm-gate/n1227/batch/par.sh`, one
+binary, ABBA): 1 at once 146-164 (a second time 260-312, copying), 2 at once 62-75, 3 at once 69-81. Two causes:
+1. **The hybrid's layers were read once a request.** `forward_batch` shared only the feed-forward of a Qwen 3.5 layer. Fixed 2026-12-27:
+   `forward_deltanet_batched`, `Qwen35AttnWeights::forward_attn_batched`; 2 at once 88-95, 3 at once 92-110. A/B `SWARMLLM_BATCH_HYBRID=apart`.
+   The rows of a batch still take ~20 ms for two where one captured step takes ~11: a batch's step is no CUDA graph.
+2. **Nobody guesses in a batch** (`lone_guessing_steps`: a reply guesses only as the batch's only one), which costs more than sharing gains.
+
+**Prior art** (read 2026-12-27): nobody turns guessing off at 2-8 requests. llama.cpp's server puts every slot's token and its guesses in ONE
+`llama_batch` (PR 22838); vLLM lays all requests' rows end to end (`cu_num_draft_tokens`) and picks the count per batch-size band; SGLang one count a batch
+from measured acceptance; SmartSpec (arXiv 2406.14066) the count by tokens a unit of time, a linear price of a step; Nightjar (arXiv 2512.22420) learns
+that price while running, zero guesses among the choices. The trap: a price is only refreshed for the way that runs, so the other must be tried again.
+
+**Next**, each shippable alone:
+(a) `forward_batch` over rows laid END TO END (`[1, every request's rows, hidden]`): projections and feed-forward once, attention and recurrence per
+request over its own rows, whatever their number, with the layer outputs guessers read (`Capture`). It replaces the "same length or one after another" rule, so
+a prompt's chunk and others' steps can share a pass too.
+(b) `LocalSpec::next` in its two halves, propose and take: a round's forward can then be anybody's.
+(c) A slot builds its guesser from its own prompt pass (the drafter's rows kept there), not only a reply that ran alone, and keeps it while others run.
+(d) Each tick: every reply proposes; the checks run in one pass or one after another (each a captured graph), whichever the measured prices say.
+**Keep:** a guesser's rows must follow EVERY step of its reply, a batch's too, or it is lost for the reply.
+
+#### #791 — A model people run stands as three uploads, each with one holder, and a request finds the one that cannot run
+`P2` · placement / the models between · **OPEN** — 2026-12-27 · found by the same field report ("nothing of 27B or more answers"); related: #427, #669, #577, #637
+
+**Now:** Read from the live node 2026-12-27 07:50Z. Qwen3.6 35B-A3B is three model ids: one with three near-complete holders, two whole on ONE Mac each
+(room for 23 of 40 layers). The 27B, the 31B, gpt-oss-20b's second upload: whole on that same Mac alone, whose memory holds 8.8 GB. Every
+request for them ends `SwarmShortOfMemory` / `HoldersDeclined`. Both computers with a card were full: one keeps 57 GB its owner chose
+and 27 GB nobody asked for lately, the other (ours) held its disk with test files, moved off the same day.
+**Next:** (1) a refusal for want of ROOM names another upload of the same model that has it, as `ModelPartialInSwarm` does
+(`quant::same_model_other_build` has that one caller); (2) `auto` hosting counts what is asked of a MODEL over its uploads and copies the one with the
+most holders; (3) read the holdings again once this node hosts (its card and the other one are 20 GB together: any of these fits two cards).
 
 #### #624 — Concurrent requests to one remote holder wait end to end
 `P4` · scheduling · **built 2026-12-19**, residual: the across-computer measurement · from a field report's measurements (2026-12-12, v0.3.341)

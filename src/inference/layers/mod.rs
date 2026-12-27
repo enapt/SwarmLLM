@@ -4161,6 +4161,20 @@ pub(crate) struct Qwen35AttnWeights {
     pub(crate) rope_dim: usize,
 }
 
+/// `SWARMLLM_BATCH_HYBRID=apart` → a batch's requests go through a Qwen 3.5
+/// layer's projections one after another, as before 2026-12-27: the A/B switch
+/// of [`Qwen35AttnWeights::forward_attn_batched`] and
+/// [`DeltaNetWeights::forward_deltanet_batched`]. Read once.
+fn batch_rows_apart() -> bool {
+    static APART: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *APART.get_or_init(|| {
+        matches!(
+            std::env::var("SWARMLLM_BATCH_HYBRID").as_deref(),
+            Ok("apart")
+        )
+    })
+}
+
 /// Qwen 3.5 Gated DeltaNet ("linear attention") layer weights (llama.cpp
 /// `build_layer_attn_linear`; `docs/plans/qwen35_support.md`).
 #[derive(Debug, Clone)]

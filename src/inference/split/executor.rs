@@ -3836,6 +3836,7 @@ impl SplitModel {
             // Carried between norm points exactly as in `forward_inner_impl`, so
             // the batched path fuses the same add+norm pairs.
             let mut hidden = Residual::Ready(batched);
+            let index_positions: Vec<usize> = items.iter().map(|i| i.index_pos).collect();
 
             // Process through layers
             for (layer_idx, layer) in self.layers.iter().enumerate() {
@@ -3881,13 +3882,11 @@ impl SplitModel {
                             .iter_mut()
                             .map(|per_req| &mut per_req[slot])
                             .collect();
-                        let item_positions: Vec<usize> =
-                            items.iter().map(|i| i.index_pos).collect();
                         let mut attn_batched = lw
                             .forward_attn_batched(
                                 &normed,
                                 masks.for_layer(lw),
-                                &item_positions,
+                                &index_positions,
                                 &mut layer_caches,
                                 max_seq_len,
                                 &kv_reserves,
@@ -3964,31 +3963,25 @@ impl SplitModel {
                         ref attention_norm,
                         ref post_attention_norm,
                     } => {
-                        // Qwen 3.5 attention: per-request attention + batched FFN (same as Dense pattern)
+                        // As a dense layer: the projections once for the
+                        // batch, the cache and the attention per request.
                         let (joins, normed) = attention_norm
                             .read(hidden)
                             .map_err(|e| SwarmError::Internal(format!("q35b_attn_norm: {e}")))?;
-
-                        let mut attn_outputs: Vec<Tensor> = Vec::with_capacity(batch_size);
-                        for (req_idx, item) in items.iter().enumerate() {
-                            let x_i = normed
-                                .narrow(0, req_idx, 1)
-                                .map_err(|e| SwarmError::Internal(format!("narrow: {e}")))?;
-                            let attn_out = weights
-                                .forward_attn(
-                                    &x_i,
-                                    masks.causal.as_ref(),
-                                    item.index_pos,
-                                    &mut all_kv_caches[req_idx][layer_idx],
-                                    max_seq_len,
-                                    kv_reserves[req_idx],
-                                )
-                                .map_err(|e| SwarmError::Internal(format!("q35b_attn: {e}")))?;
-                            attn_outputs.push(attn_out);
-                        }
-                        let attn_refs: Vec<&Tensor> = attn_outputs.iter().collect();
-                        let attn_batched = Tensor::cat(&attn_refs, 0)
-                            .map_err(|e| SwarmError::Internal(format!("q35b_attn_restack: {e}")))?;
+                        let mut layer_caches: Vec<&mut Option<LayerKv>> = all_kv_caches
+                            .iter_mut()
+                            .map(|per_req| &mut per_req[layer_idx])
+                            .collect();
+                        let attn_batched = weights
+                            .forward_attn_batched(
+                                &normed,
+                                masks.causal.as_ref(),
+                                &index_positions,
+                                &mut layer_caches,
+                                max_seq_len,
+                                &kv_reserves,
+                            )
+                            .map_err(|e| SwarmError::Internal(format!("q35b_attn: {e}")))?;
                         let (joins, normed2) = joins
                             .with(attn_batched)
                             .and_then(|h| post_attention_norm.read(h))
@@ -4031,31 +4024,23 @@ impl SplitModel {
                                 Tensor::cat(&joined, 0).map_err(SwarmError::internal)?,
                             );
                         }
-                        // Qwen 3.5 SSM: per-request DeltaNet (SSM state is per-request) + batched FFN
+                        // The projections once for the batch, the recurrence
+                        // over each request's own state.
                         let (joins, normed) = attention_norm
                             .read(hidden)
                             .map_err(|e| SwarmError::Internal(format!("q35b_ssm_norm: {e}")))?;
-
-                        let mut ssm_outputs: Vec<Tensor> = Vec::with_capacity(batch_size);
-                        for (req_idx, req_ssm) in
-                            all_ssm_states.iter_mut().enumerate().take(batch_size)
-                        {
-                            let x_i = normed
-                                .narrow(0, req_idx, 1)
-                                .map_err(|e| SwarmError::Internal(format!("narrow: {e}")))?;
-                            let ssm_out = weights
-                                .forward_deltanet(
-                                    &x_i,
-                                    beside.get(req_idx),
-                                    &mut req_ssm[layer_idx],
-                                    items[req_idx].index_pos,
-                                )
-                                .map_err(|e| SwarmError::Internal(format!("q35b_deltanet: {e}")))?;
-                            ssm_outputs.push(ssm_out);
-                        }
-                        let ssm_refs: Vec<&Tensor> = ssm_outputs.iter().collect();
-                        let ssm_batched = Tensor::cat(&ssm_refs, 0)
-                            .map_err(|e| SwarmError::Internal(format!("q35b_ssm_restack: {e}")))?;
+                        let mut layer_states: Vec<&mut Option<SsmState>> = all_ssm_states
+                            .iter_mut()
+                            .map(|per_req| &mut per_req[layer_idx])
+                            .collect();
+                        let ssm_batched = weights
+                            .forward_deltanet_batched(
+                                &normed,
+                                &beside,
+                                &mut layer_states,
+                                &index_positions,
+                            )
+                            .map_err(|e| SwarmError::Internal(format!("q35b_deltanet: {e}")))?;
                         let (joins, normed2) = joins
                             .with(ssm_batched)
                             .and_then(|h| post_attention_norm.read(h))

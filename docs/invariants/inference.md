@@ -10827,6 +10827,31 @@ Ornith-1.0-9B and Ornith-1.5-35B-A3B lack parts nobody holds yet (one holder eac
 through). The listing's `healthy` counts a holder per part across machines, so a route held to
 one peer is refused where that peer lacks one.
 
+## A batch of requests goes through a hybrid layer's projections once (2026-12-27, FUTURE_WORK #790)
+
+**What it replaced.** `SplitModel::forward_batch` stacks N requests' decode rows into `[N, 1, hidden]`, and a dense layer
+projects the stack once (`LayerWeights::forward_attn_batched`). The two Qwen 3.5 arms (attention, DeltaNet) ran the whole
+layer once a REQUEST and shared only the feed-forward, so two chats cost two attentions' and two recurrences' projections:
+on a card each is a read of the weights, which is what a decode step is bound by.
+
+**What runs now.** `Qwen35AttnWeights::forward_attn_batched` and `DeltaNetWeights::forward_deltanet_batched`: the
+projections in and out once for the stack; the cache write, RoPE and attention, or the gates and the delta rule, per request
+over its own cache or state. The single-request calls are the same pieces (`heads` / `attend` / `gated_projection`;
+`through_the_state` / `projected_out`), so there is one arithmetic, not two. A tree of guesses is never batched, and
+`forward_deltanet_batched` refuses one. A/B inside one binary: `SWARMLLM_BATCH_HYBRID=apart`.
+
+**Measured** (RTX 3070 Laptop, Qwen 3.5 4B Q4_K_M, a private node, order old new new old, tokens a second in all after
+the last first word): two chats 63-76 → 90-98, three chats 70-83 → 93-113, 0 driver events. One chat alone is not
+batched and is unchanged. Replies differ slightly between the arms on a card: other kernels multiply one row and
+several.
+
+**What it does not fix.** One chat alone writes 154-172 because it guesses; a batch does not guess (#790). A batch's step is
+also no captured CUDA graph: ~20 ms for two rows where one captured step takes ~11.
+
+**What a change must keep.** Each request's position goes with its own row (`index_positions`): requests stand at
+different places in their conversations. Tests: `requests_read_together_read_their_own_word_groups` (processor) and
+`requests_read_together_on_a_card_are_each_llama_cpps`, both against llama.cpp's scores with prompts of different lengths.
+
 ## Qwen 3.5's decode steps are captured too: a DeltaNet state is written into a second pair of buffers (2026-10-11, FUTURE_WORK #228 (4))
 
 **What refused it.** `decode_graph_ineligibility` let only dense layers into a

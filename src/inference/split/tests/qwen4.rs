@@ -201,29 +201,57 @@ fn a_check_taken_back_forgets_the_word_groups_it_read() {
     }
 }
 
-/// Requests read in one step hash their own words, at the same place in their
-/// conversations or not.
-#[test]
-fn requests_read_together_read_their_own_word_groups() {
-    let mut model = loaded(&[]).remove(0);
+/// Requests read in one step hash their own words and go on from their own
+/// states, at the same place in their conversations or not: two prompts of one
+/// length read together, a longer one alone, then all three a word at a time.
+fn read_three_together(mut model: SplitModel) {
     let store = store();
-    for (request, len) in [("a", 12), ("b", 25)] {
-        model
-            .forward(&ids(&TOKENS[..len]), 0, &store, request)
-            .unwrap();
+    let prompt = ids(&TOKENS[..12]);
+    let two = ["a", "b"].map(|request_id| BatchItem {
+        input: &prompt,
+        index_pos: 0,
+        request_id,
+    });
+    for scores in model.forward_batch(&two, &store).unwrap() {
+        assert_llama_cpp_scores("two prompts together", 11, &scores);
     }
+    model.forward(&ids(&TOKENS[..25]), 0, &store, "c").unwrap();
     for step in 0..6 {
-        let next = [12 + step, 25 + step].map(|at| (at, ids(&TOKENS[at..=at])));
-        let items = [("a", &next[0]), ("b", &next[1])].map(|(request_id, (at, input))| BatchItem {
-            input,
-            index_pos: *at,
-            request_id,
-        });
+        let next = [12, 12, 25].map(|at| (at + step, ids(&TOKENS[at + step..=at + step])));
+        let items =
+            [("a", &next[0]), ("b", &next[1]), ("c", &next[2])].map(|(request_id, (at, input))| {
+                BatchItem {
+                    input,
+                    index_pos: *at,
+                    request_id,
+                }
+            });
         let scores = model.forward_batch(&items, &store).unwrap();
         for ((at, _), scores) in next.iter().zip(&scores) {
-            assert_llama_cpp_scores("beside another request", *at, scores);
+            assert_llama_cpp_scores("beside other requests", *at, scores);
         }
     }
+}
+
+#[test]
+fn requests_read_together_read_their_own_word_groups() {
+    read_three_together(loaded(&[]).remove(0));
+}
+
+/// The same on a card, where the layers' projections are other kernels for
+/// three rows than for one and each state is written in place.
+#[cfg(feature = "candle-cuda")]
+#[test]
+fn requests_read_together_on_a_card_are_each_llama_cpps() {
+    let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+    if Device::new_cuda(0).is_err() {
+        eprintln!("SKIPPED: no card");
+        return;
+    }
+    let _allowed = unchecked_families_load_here();
+    let model = SplitModel::load_from_gguf(Path::new(FILE), 0, 4, true, true, false).unwrap();
+    assert!(model.runs_entirely_on_card());
+    read_three_together(model);
 }
 
 /// The layer that reads the words runs with the layers before it, from the
