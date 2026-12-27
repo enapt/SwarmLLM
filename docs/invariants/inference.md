@@ -13982,7 +13982,7 @@ The DFlash 2 kept no more and takes 97 MB more, so the makers' is pinned.
 
 It takes 1,373 MB, 13 ms a draft on the card and 170 on the processor. One part more at the end (19-39) left no room for it on this 8 GB card beside one conversation: the layers come first.
 
-**Qwen3 8B and 4B, with a DFlash 2** (`oneiron-dev/Qwen3-{8B,4B}-DFlash2-GGUF`, Q4_K_M, 693 and 376 MB; 2026-12-27). The 8B in two halves as above, its end (17-35) on the card, code / prose, two runs each: 3.5, 3.0 / 4.9, 4.2 s with it, 12.7, 10.9 / 11.9, 12.3 with the reply learner; 838 MB, 11.5 ms a draft, 58-67 of 85-117 guesses kept. Whole on an RTX 3070 8 GB, default context, 128 tokens (Qwen3 thinks first, so mostly its thinking), tokens a second, two runs each:
+**Qwen3 8B and 4B, with a DFlash 2** (`oneiron-dev/Qwen3-{8B,4B}-DFlash2-GGUF`, Q4_K_M, 693 and 376 MB; 2026-12-27). The 8B in two halves as above, its end (17-35) on the card, code / prose, two runs each: 3.5, 3.0 / 4.9, 4.2 s with it, 12.7, 10.9 / 11.9, 12.3 with the reply learner; 838 MB, 11.5 ms a draft, 58-67 of 85-117 guesses kept. The 4B, its end (12-35) on the card: 3.4, 3.7 / 3.7, 3.7 s with it, 8.1, 8.0 / 7.5, 7.9 with the reply learner, 60-62 of 98-107 guesses kept. Whole on an RTX 3070 8 GB, default context, 128 tokens (Qwen3 thinks first, so mostly its thinking), tokens a second, two runs each:
 
 | | 4B: none | z-lab's DFlash (b16) | DFlash 2 | 8B: none | z-lab's DFlash (b16) | DFlash 2 |
 |---|---|---|---|---|---|---|
