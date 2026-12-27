@@ -22,6 +22,15 @@ pub async fn hf_download(
     let filename = body.filename;
 
     validate_hf_inputs(&repo_id, &filename)?;
+    // This fetches one file and loads it: a model in several is held in parts.
+    let several = crate::model::huggingface::several_files::piece_of(&filename);
+    if several.is_some_and(|piece| piece.of > 1) {
+        return Err(ApiError(crate::error::SwarmError::Validation(
+            "This model comes in several files. Fetch it in parts instead: \
+             POST /api/admin/hf/download-shards"
+                .into(),
+        )));
+    }
 
     let dest_dir = state.model_dir(&repo_id);
 

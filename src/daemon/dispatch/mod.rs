@@ -2725,16 +2725,10 @@ pub(crate) async fn dispatch_network_messages(
                                                         })
                                                 })
                                         };
-                                        let filename_valid = !gossip.filename.is_empty()
-                                            && !gossip.filename.contains('/')
-                                            && !gossip.filename.contains('\\')
-                                            && !gossip.filename.contains('\0')
-                                            && gossip.filename.chars().all(|c| {
-                                                c.is_alphanumeric()
-                                                    || c == '-'
-                                                    || c == '_'
-                                                    || c == '.'
-                                            });
+                                        let filename_valid =
+                                            crate::model::huggingface::is_a_repo_file(
+                                                &gossip.filename,
+                                            );
                                         if !repo_valid || !filename_valid {
                                             tracing::warn!(
                                                 repo = %gossip.repo_id,

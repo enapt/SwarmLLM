@@ -518,7 +518,8 @@ mod tests {
     /// report 2026-11-03: an IQ2_XS in a repository folder). Q4_K_M first,
     /// then the smallest Q4, then any hostable file a card reads, then IQ4_NL /
     /// IQ4_XS (hostable since #404, processor only); any other IQ
-    /// quantization, one file of a split upload or a file in a folder never —
+    /// quantization, a later file of a split upload or a file only its folder
+    /// names never —
     /// and a repo of nothing else has no recommendation.
     #[test]
     fn the_search_recommends_only_a_file_this_node_could_host() {
@@ -556,6 +557,17 @@ mod tests {
                 ("IQ2_XS/m-IQ2_XS.gguf", 1),
                 ("Q4_K_M/m-Q4_K_M.gguf", 2),
                 ("m-Q8_0-00001-of-00002.gguf", 3),
+                ("m-IQ3_XXS.gguf", 4),
+            ])
+            .as_deref(),
+            Some("Q4_K_M/m-Q4_K_M.gguf"),
+            "a folder, and several files, are hostable since #404"
+        );
+        assert_eq!(
+            pick(&[
+                ("IQ2_XS/m-IQ2_XS.gguf", 1),
+                ("Q4_K_M/m.gguf", 2),
+                ("m-Q8_0-00002-of-00002.gguf", 3),
                 ("m-IQ3_XXS.gguf", 4),
             ]),
             None

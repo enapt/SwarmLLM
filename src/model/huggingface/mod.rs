@@ -7,6 +7,7 @@ mod private_types;
 mod probe;
 pub(crate) mod purpose;
 mod search;
+pub(crate) mod several_files;
 mod shards;
 pub(crate) mod vision_encoder;
 pub mod watcher;
@@ -82,6 +83,40 @@ pub(crate) fn validate_hf_repo_id(repo_id: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// May `filename`, a path inside a HuggingFace repository, name a model file
+/// this node fetches? The one check on a name before it goes into an address,
+/// a model id or a log — a person's (`api::admin_hf`), a peer's
+/// (`HfSourceGossip`) and a listing's (`popular::pick_file`) alike. Folders
+/// are allowed since #404 (3), most models in several files being kept in one:
+/// plain names, none of them hidden or `..`. A file in one names its own
+/// quantisation: a model's id is made from the file's name alone, so
+/// `Q4_K_M/model.gguf` and `Q8_0/model.gguf` would be one model here. **Never a
+/// path on this disk**: a model's parts have names of their own.
+pub fn is_a_repo_file(filename: &str) -> bool {
+    const MOST_FOLDERS: usize = 4;
+    let plain = |name: &str| {
+        !name.is_empty()
+            && !name.starts_with('.')
+            && !name.contains("..")
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    filename.len() <= 256
+        && filename.ends_with(".gguf")
+        && filename.split('/').count() <= MOST_FOLDERS + 1
+        && filename.split('/').all(plain)
+        && (!filename.contains('/') || extract_quant_tag(filename).is_some())
+}
+
+/// Is `filename` one file at the top of its repository — the only kind releases
+/// up to v0.3.363 can take? It comes before one in a folder or in several files
+/// wherever a repository or the swarm (`model::canonical`) has both, so those
+/// releases and this one choose alike.
+pub(crate) fn is_one_file_at_the_top(filename: &str) -> bool {
+    !filename.contains('/') && several_files::piece_of(filename).is_none()
 }
 
 /// Apply auth + user-agent headers to a reqwest builder.

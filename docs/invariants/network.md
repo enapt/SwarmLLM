@@ -5435,6 +5435,50 @@ arms fetched different parts). Both answered "Paris.".
 only on a hash match. Tests `parts_probe_tests::{a_kept_probe_answers_only_the_upload_it_read,
 the_oldest_kept_probe_goes_first, a_header_already_here_is_not_fetched_again}`.
 
+## An upload in several files is read as one file (2026-12-27, FUTURE_WORK #404, #788)
+
+**What it replaced.** HuggingFace takes no file past 50 GB, so large models come as
+`…-00001-of-00003.gguf`, each piece a GGUF of its own, mostly in a folder of the repository
+(unsloth, bartowski). Everything here plans, cuts, hashes and compares ONE file by byte
+offsets, so such an upload was marked "not supported" and could not be taken — Qwen4
+35B-A3B, 45 million downloads in a month, among them.
+
+**Prior art.** llama.cpp opens every piece and keeps a (file, offset) for each tensor
+(`llama_model_loader`), and its downloader fetches every piece and joins none
+(`common/download.cpp`, `get_split_files`). Taken: the naming, its three checks
+(`split.count`, `split.no`, `split.tensors.count`), a place for each tensor. Computers here
+hold PARTS and compare them, so the pieces also need one common numbering of bytes.
+
+**The rule** (`model::huggingface::several_files`). An upload is the file its pieces WOULD
+make: one header (the first piece's own words about the model as they stand, then every
+piece's list of tensors with only the offsets rewritten), then what follows each piece's own
+header, in order, each start padded to the first piece's alignment. It is never written
+anywhere. Layouts, manifests, `total_size` and hashes are of that file; `HfSource.filename`
+is the FIRST piece's; `UploadFiles::place` turns a run of its offsets into one file and one
+range, and a request never spans two. So nothing on the wire changed, and a peer of an older
+release holds and serves such parts like any other.
+
+- **The joined header is an identity**: each computer makes it for itself and compares it by
+  hash. Its bytes may never change between releases. Golden test
+  `the_joined_header_is_the_same_bytes_in_every_release`; change the code back, never the figure.
+- **It is a header another computer's file chose.** No length in it sizes a buffer, and the
+  alignment is refused past 64 KiB and in 64-bit types: `Content::read` reads those as "none
+  named", so tensors would have been placed by one figure and read by the other. A review found
+  the first shape: an alignment of 2^62 in a file anybody can upload ended the process at
+  `Vec::with_capacity`, reachable by one gossip message.
+- **Files that make no model** are the file's fault, not HuggingFace's (`NO_ONE_MODEL`,
+  `ProbeFailure::UnreadableFile`): asked again they would be refused again, every day.
+- **`is_a_repo_file` is the one check of a name**, a person's, a peer's or a listing's. A folder
+  is allowed only where the file's OWN name has its quantisation: the model id is made from that
+  name, so `Q4_K_M/model.gguf` and `Q8_0/model.gguf` would share one id and one directory.
+- **An upload older releases can take comes first** (`OriginRank::newer_shape`,
+  `is_one_file_at_the_top`), before the publisher: releases up to v0.3.363 drop a name with `/`,
+  and ranked by publisher first the two would hold different uploads of one model.
+
+**Checked**: llama.cpp's own test model whole and in the three files it was cut into
+(`ggml-org/models`), all 57 tensors byte for byte through the real probe and part downloads
+(`a_real_upload_in_three_files_is_the_file_it_was_cut_from`, `#[ignore]`d: it needs the network).
+
 ## A key derived while ANSWERING an exchange waits until the peer proves it has it
 
 A rekey is two messages and the second can be lost, so a responder that installs

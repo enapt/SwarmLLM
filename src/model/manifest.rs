@@ -179,7 +179,7 @@ pub fn manifest_from_header(
     let name = meta
         .model_name
         .clone()
-        .unwrap_or_else(|| filename.trim_end_matches(".gguf").to_string());
+        .unwrap_or_else(|| crate::model::canonical::upload_stem(filename).to_string());
     let manifest = build_manifest_from_gguf(ManifestFromGguf {
         id: model_id.clone(),
         name,

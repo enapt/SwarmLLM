@@ -1,5 +1,6 @@
 use std::io::Cursor;
 
+use super::several_files::{self, UploadFiles};
 use super::{
     download_url, hf_headers, GgufFileInfo, GGUF_HEADER_PROBE_SIZE, HF_DOWNLOAD_CLIENT,
     HF_META_CLIENT,
@@ -51,7 +52,8 @@ pub enum ProbeFailure {
     /// file's NAME says — unsloth's `Qwen3-Coder-Next-Q4_K_M.gguf` kept two
     /// tensors a layer as MXFP4, which builds before 2026-11-02 could not read.
     /// Another build of the model is the fix; asking again never is. Found as HuggingFace's own GGUF viewer finds it,
-    /// by reading the header.
+    /// by reading the header. Or an upload whose several files make no model
+    /// ([`several_files::join`]).
     UnreadableFile,
     /// HuggingFace or the network: a rate limit, an outage, a broken link.
     Upstream,
@@ -63,7 +65,9 @@ pub fn probe_failure(message: &str) -> ProbeFailure {
         || message.contains("has no file named")
     {
         ProbeFailure::NoSuchFile
-    } else if message.contains(crate::inference::split::UNREADABLE_QUANTIZATION) {
+    } else if message.contains(crate::inference::split::UNREADABLE_QUANTIZATION)
+        || message.contains(several_files::NO_ONE_MODEL)
+    {
         ProbeFailure::UnreadableFile
     } else {
         ProbeFailure::Upstream
@@ -125,6 +129,7 @@ pub struct PartsProbe {
 /// A probe kept for the parts still to come, and the upload it read.
 struct KeptProbe {
     etag: String,
+    /// The bytes of the upload's files together, as its HEADs gave them.
     total_size: u64,
     probe: std::sync::Arc<PartsProbe>,
     kept_at: std::time::Instant,
@@ -158,14 +163,14 @@ pub async fn probe_for_parts(
     filename: &str,
     shard_size: u64,
 ) -> Result<std::sync::Arc<PartsProbe>, String> {
-    let url = download_url(repo_id, filename)?;
     let credentials = Credentials::IfConfigured;
-    let head = head_of_upload(&url, repo_id, filename, credentials).await?;
+    let head = head_of_upload(repo_id, filename, credentials).await?;
+    let (etag, bytes_there) = (head.etag(), head.bytes());
     let key = (repo_id.to_string(), filename.to_string(), shard_size);
     let keep = parts_probes_kept();
     if keep {
-        if let Some(etag) = head.etag.as_deref() {
-            if let Some(probe) = kept_probe_in(&PARTS_PROBES, &key, etag, head.total_size) {
+        if let Some(etag) = etag.as_deref() {
+            if let Some(probe) = kept_probe_in(&PARTS_PROBES, &key, etag, bytes_there) {
                 tracing::debug!(
                     repo = %repo_id,
                     file = %filename,
@@ -175,27 +180,19 @@ pub async fn probe_for_parts(
             }
         }
     }
-    let (info, bytes) = probe_after_head(
-        &url,
-        repo_id,
-        filename,
-        shard_size,
-        credentials,
-        head.total_size,
-    )
-    .await?;
+    let (info, bytes) = probe_after_head(repo_id, filename, shard_size, credentials, head).await?;
     let header_digest = header_within(&info, &bytes).map(|h| *blake3::hash(h).as_bytes());
     let probe = std::sync::Arc::new(PartsProbe {
         info,
         header_digest,
     });
-    if let (true, Some(etag)) = (keep, head.etag) {
+    if let (true, Some(etag)) = (keep, etag) {
         keep_probe_in(
             &PARTS_PROBES,
             key,
             KeptProbe {
                 etag,
-                total_size: head.total_size,
+                total_size: bytes_there,
                 probe: probe.clone(),
                 kept_at: std::time::Instant::now(),
             },
@@ -266,7 +263,7 @@ pub async fn ensure_gguf_header(
 
 /// Whether a request may carry this node's HuggingFace token.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Credentials {
+pub(super) enum Credentials {
     IfConfigured,
     /// Never: the question is what EVERY node can read.
     Anonymous,
@@ -317,10 +314,12 @@ pub async fn read_public_range(
         return Ok(Vec::new());
     }
     let client = &*HF_META_CLIENT;
-    let url = download_url(repo_id, filename)?;
+    let files = files_of(repo_id, filename, Credentials::Anonymous).await?;
+    let place = files.place(offset, len)?;
+    let (url, offset) = (place.url, place.at);
     let end = offset + len - 1;
     retry_hf("Range-read", || async {
-        let resp = with_credentials(client.get(&url), Credentials::Anonymous)
+        let resp = with_credentials(client.get(url), Credentials::Anonymous)
             .header("Range", format!("bytes={offset}-{end}"))
             .send()
             .await
@@ -385,38 +384,65 @@ async fn probe(
     shard_size: u64,
     credentials: Credentials,
 ) -> Result<(GgufFileInfo, bytes::Bytes), String> {
-    let url = download_url(repo_id, filename)?;
-    let head = head_of_upload(&url, repo_id, filename, credentials).await?;
-    probe_after_head(
-        &url,
-        repo_id,
-        filename,
-        shard_size,
-        credentials,
-        head.total_size,
-    )
-    .await
+    let head = head_of_upload(repo_id, filename, credentials).await?;
+    probe_after_head(repo_id, filename, shard_size, credentials, head).await
 }
 
-/// What a HEAD of an upload says: its size, and the ETag of the bytes served
+/// What a HEAD of a file says: its size, and the ETag of the bytes served
 /// at the end of the redirect — HuggingFace's CDN names the file's CONTENT
 /// there (the same value on every HEAD of one upload, another for any other),
 /// so a matching ETag is the upload a probe already read.
-struct UploadHead {
-    total_size: u64,
+struct FileHead {
+    url: String,
+    bytes: u64,
     etag: Option<String>,
 }
 
+/// The HEADs of every file of an upload, in order: one, but for an upload in
+/// several files ([`several_files`]).
+struct UploadHead(Vec<FileHead>);
+
+impl UploadHead {
+    fn bytes(&self) -> u64 {
+        self.0.iter().map(|file| file.bytes).sum()
+    }
+
+    /// What names the upload's content: every file's own. `None` where one
+    /// named none.
+    fn etag(&self) -> Option<String> {
+        let each: Option<Vec<&str>> = self.0.iter().map(|file| file.etag.as_deref()).collect();
+        Some(each?.join(" "))
+    }
+}
+
+/// Requests made at once for the files of one upload.
+const FILES_AT_ONCE: usize = 4;
+
 async fn head_of_upload(
-    url: &str,
     repo_id: &str,
     filename: &str,
     credentials: Credentials,
 ) -> Result<UploadHead, String> {
+    use futures::{StreamExt, TryStreamExt};
+    let names = several_files::file_names(filename)?;
+    futures::stream::iter(names)
+        .map(|name| async move { head_of_file(repo_id, &name, credentials).await })
+        .buffered(FILES_AT_ONCE)
+        .try_collect()
+        .await
+        .map(UploadHead)
+}
+
+async fn head_of_file(
+    repo_id: &str,
+    filename: &str,
+    credentials: Credentials,
+) -> Result<FileHead, String> {
     let client = &*HF_META_CLIENT;
+    let url = download_url(repo_id, filename)?;
     // HEAD request to get total file size — retry on transient errors.
     retry_hf("HEAD", || async {
-        let head_resp = with_credentials(client.head(url), credentials)
+        let head_resp = with_credentials(client.head(&url), credentials)
             .send()
             .await
             .map_err(|e| (format!("HEAD request failed: {e}"), true))?;
@@ -447,7 +473,7 @@ async fn head_of_upload(
             };
             return Err((msg, transient));
         }
-        let total_size = head_resp
+        let bytes = head_resp
             .headers()
             .get("content-length")
             .and_then(|v| v.to_str().ok())
@@ -458,30 +484,18 @@ async fn head_of_upload(
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
-        Ok(UploadHead { total_size, etag })
+        Ok((bytes, etag))
     })
     .await
+    .map(|(bytes, etag)| FileHead { url, bytes, etag })
 }
 
-/// The probe's read and parse of the header, once the HEAD gave the size.
-async fn probe_after_head(
-    url: &str,
-    repo_id: &str,
-    filename: &str,
-    shard_size: u64,
-    credentials: Credentials,
-    total_size: u64,
-) -> Result<(GgufFileInfo, bytes::Bytes), String> {
+/// The first `len` bytes of the file at `url`, or all of a shorter one.
+async fn read_start(url: &str, credentials: Credentials, len: u64) -> Result<bytes::Bytes, String> {
     let client = &*HF_META_CLIENT;
-    if total_size == 0 {
-        return Err("Server returned Content-Length: 0 (empty file)".to_string());
-    }
-    let probe_size: u64 = GGUF_HEADER_PROBE_SIZE;
-    let range_end = (probe_size - 1).min(total_size - 1);
-
-    let probe_bytes = retry_hf("Range-probe", || async {
+    retry_hf("Range-probe", || async {
         let probe_resp = with_credentials(client.get(url), credentials)
-            .header("Range", format!("bytes=0-{range_end}"))
+            .header("Range", format!("bytes=0-{}", len.saturating_sub(1)))
             .send()
             .await
             .map_err(|e| (format!("Range probe request failed: {e}"), true))?;
@@ -499,7 +513,88 @@ async fn probe_after_head(
             .await
             .map_err(|e| (format!("Failed to read probe bytes: {e}"), true))
     })
-    .await?;
+    .await
+}
+
+/// What is read of a later file of an upload in several. The first says
+/// everything about the model; the others list their tensors, some 70 bytes
+/// each, and no model has 15,000.
+const LATER_PIECE_READ: u64 = 1024 * 1024;
+
+/// The size of the upload `head` names and the bytes it begins with — for one
+/// in several files, those of the file they are read as
+/// ([`several_files::join`]), whose places are kept for the ranges to come.
+async fn read_header(
+    repo_id: &str,
+    filename: &str,
+    credentials: Credentials,
+    head: UploadHead,
+) -> Result<(u64, bytes::Bytes), String> {
+    use futures::{StreamExt, TryStreamExt};
+    use several_files::{ReadPiece, Unjoined};
+    if head.0.iter().any(|file| file.bytes == 0) {
+        return Err("Server returned Content-Length: 0 (empty file)".to_string());
+    }
+    if let [file] = &head.0[..] {
+        let len = GGUF_HEADER_PROBE_SIZE.min(file.bytes);
+        return Ok((file.bytes, read_start(&file.url, credentials, len).await?));
+    }
+    let pieces: Vec<ReadPiece> = futures::stream::iter(head.0.into_iter().enumerate())
+        .map(|(i, file)| async move {
+            let most = if i == 0 {
+                GGUF_HEADER_PROBE_SIZE
+            } else {
+                LATER_PIECE_READ
+            };
+            let start = read_start(&file.url, credentials, most.min(file.bytes)).await?;
+            Ok::<_, String>(ReadPiece {
+                url: file.url,
+                bytes: file.bytes,
+                start,
+            })
+        })
+        .buffered(FILES_AT_ONCE)
+        .try_collect()
+        .await?;
+    match several_files::join(&pieces) {
+        Ok(joined) => {
+            several_files::remember(repo_id, filename, joined.files);
+            Ok((joined.total, joined.header.into()))
+        }
+        Err(Unjoined::CutShort(i)) => Err(format!(
+            "{}: the header of file {} is longer than any model's",
+            several_files::NO_ONE_MODEL,
+            i + 1
+        )),
+        Err(Unjoined::Never(why)) => Err(why),
+    }
+}
+
+/// Where the bytes of an upload are fetched: known at once for one file, and
+/// for one in several from the last probe of it here, or from one made now.
+pub(super) async fn files_of(
+    repo_id: &str,
+    filename: &str,
+    credentials: Credentials,
+) -> Result<std::sync::Arc<UploadFiles>, String> {
+    if let Some(files) = several_files::known_files(repo_id, filename)? {
+        return Ok(files);
+    }
+    let head = head_of_upload(repo_id, filename, credentials).await?;
+    read_header(repo_id, filename, credentials, head).await?;
+    several_files::known_files(repo_id, filename)?
+        .ok_or_else(|| format!("The files of {filename} could not be placed"))
+}
+
+/// The probe's read and parse of the header, once the HEADs gave the sizes.
+async fn probe_after_head(
+    repo_id: &str,
+    filename: &str,
+    shard_size: u64,
+    credentials: Credentials,
+    head: UploadHead,
+) -> Result<(GgufFileInfo, bytes::Bytes), String> {
+    let (total_size, probe_bytes) = read_header(repo_id, filename, credentials, head).await?;
 
     // Parse the GGUF header to get tensor_data_offset and tensor metadata
     let mut cursor = Cursor::new(&probe_bytes[..]);
@@ -581,28 +676,20 @@ pub async fn download_gguf_header(
     dest_dir: &std::path::Path,
     header_size: u64,
 ) -> Result<std::path::PathBuf, String> {
-    let client = &*HF_DOWNLOAD_CLIENT;
-
-    let url = download_url(repo_id, filename)?;
     if header_size == 0 {
         return Err("header_size is 0 — invalid GGUF metadata".to_string());
     }
-    let range_end = header_size - 1;
-
-    let resp = hf_headers(client.get(&url))
-        .header("Range", format!("bytes=0-{range_end}"))
-        .send()
-        .await
-        .map_err(|e| format!("Header download failed: {e}"))?;
-
-    if resp.status().as_u16() != 206 && !resp.status().is_success() {
-        return Err(format!("Header download returned {}", resp.status()));
-    }
-
-    let header_bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed to read header bytes: {e}"))?;
+    let header_bytes = if several_files::file_names(filename)?.len() > 1 {
+        let credentials = Credentials::IfConfigured;
+        let head = head_of_upload(repo_id, filename, credentials).await?;
+        let (_, header) = read_header(repo_id, filename, credentials, head).await?;
+        if header.len() as u64 != header_size {
+            return Err("The files of this upload changed while it was fetched".to_string());
+        }
+        header
+    } else {
+        header_of_one_file(repo_id, filename, header_size).await?
+    };
 
     let dest_path = atomic_write_blocking(
         dest_dir.to_path_buf(),
@@ -618,6 +705,25 @@ pub async fn download_gguf_header(
     );
 
     Ok(dest_path)
+}
+
+async fn header_of_one_file(
+    repo_id: &str,
+    filename: &str,
+    header_size: u64,
+) -> Result<bytes::Bytes, String> {
+    let url = download_url(repo_id, filename)?;
+    let resp = hf_headers(HF_DOWNLOAD_CLIENT.get(&url))
+        .header("Range", format!("bytes=0-{}", header_size - 1))
+        .send()
+        .await
+        .map_err(|e| format!("Header download failed: {e}"))?;
+    if resp.status().as_u16() != 206 && !resp.status().is_success() {
+        return Err(format!("Header download returned {}", resp.status()));
+    }
+    resp.bytes()
+        .await
+        .map_err(|e| format!("Failed to read header bytes: {e}"))
 }
 
 /// Stream `body` into `dest_dir/filename` through a `.tmp` sibling, refusing a
@@ -737,18 +843,26 @@ pub(crate) async fn download_side_file(
     name: &str,
     (offset, size): (u64, u64),
 ) -> Result<(), String> {
+    let another = |bytes: u64| {
+        format!("it is another upload than the parts here ({bytes} bytes, not {upload_bytes})")
+    };
+    let files = files_of(repo_id, filename, Credentials::IfConfigured).await?;
+    if let Some(total) = files.total().filter(|&total| total != upload_bytes) {
+        return Err(another(total));
+    }
+    let place = files.place(offset, size)?;
+    let offset = place.at;
     let end = size
         .checked_sub(1)
         .and_then(|last| offset.checked_add(last))
         .ok_or("it lies past any file")?;
-    let url = download_url(repo_id, filename)?;
     tracing::info!(
         repo = %repo_id,
         file = name,
         size_kb = size / 1024,
         "Downloading a sidecar tensor by byte range"
     );
-    let resp = hf_headers(HF_DOWNLOAD_CLIENT.get(&url))
+    let resp = hf_headers(HF_DOWNLOAD_CLIENT.get(place.url))
         .header("Range", format!("bytes={offset}-{end}"))
         .send()
         .await
@@ -761,11 +875,9 @@ pub(crate) async fn download_side_file(
         .get(reqwest::header::CONTENT_RANGE)
         .and_then(|v| v.to_str().ok())
         .and_then(content_range_total);
-    if of.is_some_and(|total| total != upload_bytes) {
-        return Err(format!(
-            "it is another upload than the parts here ({} bytes, not {upload_bytes})",
-            of.unwrap_or_default()
-        ));
+    let file_bytes = place.file_bytes.unwrap_or(upload_bytes);
+    if let Some(bytes) = of.filter(|&bytes| bytes != file_bytes) {
+        return Err(another(bytes));
     }
     let path = stream_to_file_atomically(resp.bytes_stream(), dest_dir, name, size).await?;
     tracing::info!(path = %path.display(), "Downloaded a sidecar tensor from HuggingFace");

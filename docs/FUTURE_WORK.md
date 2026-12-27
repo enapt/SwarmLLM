@@ -3913,8 +3913,8 @@ lacks parts of (red today). Prior art: Kubernetes' scheduler fits a pod against 
 already requested — the one figure the kubelet admits by; Ceph's CRUSH weight is the one capacity both placement and
 backfill read.
 
-#### #404 — IQ/TQ quantizations, split uploads and files in a repo folder cannot be hosted
-`P3` · models · **OPEN** — 2026-11-04 · field report 2026-11-03 (the model browser recommended an IQ2_XS inside a repo folder)
+#### #404 — IQ/TQ quantizations: the IQ4 types run on the processor only, the others not at all
+`P3` · models · **PARTIAL** — 2026-11-04 · field report 2026-11-03 (the model browser recommended an IQ2_XS inside a repo folder)
 
 **The search half is done (2026-11-04)**: `model::huggingface::cannot_host` reads a file's NAME and the
 search recommends only a file it passes (`admin_hf::search::recommended_file`), marks the rest
@@ -3929,8 +3929,7 @@ same day's .271 report**: a vision projector (`mmproj`), a multi-token-predictio
 rule the search's file list (`search::model_files`), the trending size and the daily pick all ask
 (two had their own words for it and the search had none) — and a family this build cannot load
 offers no file and fits nowhere here (`admin_hf::search::offered_here`: it said `fits_vram: true` and
-recommended a file, and a row the swarm runs read "Runs locally" in the browser). **Left, three
-gaps behind it**:
+recommended a file, and a row the swarm runs read "Runs locally" in the browser). **Left**:
 1. **IQ/TQ types in the vendored candle** — **IQ4_NL and IQ4_XS run on the PROCESSOR since
    2026-11-04** (`BlockIq4Nl`, `BlockIq4Xs`: dequantise, the reference quantizer, a scalar and an AVX2
    dot — bit for bit against llama.cpp master `4b1a27f` on fixed inputs, `examples/iq4_reference.c` →
@@ -3945,15 +3944,13 @@ gaps behind it**:
    (b) **the other types**: ids 16-19, 21, 22, 29, 34, 35 and master's 40-42 (NVFP4, Q1_0, Q2_0 — the
    reporter's repo carried Q2_0 files) (`split::UNREADABLE_GGML_TYPES`, the one list) — each a
    dequantise, a processor dot and the card kernels; IQ2/IQ3 also need llama.cpp's grid tables.
-2. **A model split across files** (`*-00001-of-00003.gguf`): the shard system plans from ONE header
-   and one tensor table; a split upload's tables are per file. Needs a design that keeps "no full
-   download" and "one canonical upload" (`model::canonical`) — never a merge into one GGUF.
-3. **A file in a repo folder** (`Q4_K_M/model-Q4_K_M.gguf`): `is_valid_hf_filename` refuses `/` for
-   path safety. Most such uploads are split files too, so this waits for (2); the fix is a vetted
-   repo-relative path, never a raw join.
+Uploads in several files, and files in a repository folder, are taken since 2026-12-27
+(`model::huggingface::several_files`; `docs/invariants/network.md` § "An upload in several files…"). Refused still, by name: a
+folder's file whose own name has no quantisation (`Q8_0/model.gguf`: two builds would be one model id), and files numbered in
+another way than llama.cpp's.
 
 #### #788 — Qwen4 35B-A3B, the most downloaded open model, does not run here
-`P1` · models · reach · **PARTIAL — it runs from one file on the processor; the real upload is two files** — 2026-12-27 · found reading HuggingFace's download counts · related: #390, #228, #330
+`P1` · models · reach · **PARTIAL — a small file is llama.cpp's numbers on the processor; a real one was not run yet** — 2026-12-27 · found reading HuggingFace's download counts · related: #390, #228, #330
 
 **Now:** `unsloth/Qwen4-35B-A3B-GGUF` alone had 45 million downloads in the last month, its variants as many again. Its architecture
 `qwen4exp` (Qwen3.8-Flash-Next's too) is refused here. It is Qwen 3.5's hybrid with four additions, all in llama.cpp master's
@@ -3970,7 +3967,7 @@ gaps behind it**:
    three tokens) read by ONE layer, the second. Read from disk as asked, never loaded: it is one part, wanted only where layer 1
    runs. That layer needs the tokens (as Gemma 4's E2B does) and keeps three positions of a causal convolution.
 Also: a guess head (`nextn`, sparse attention too) and a DFlash of 240 MB beside it; uploads come in two files (`-00001-of-00002`,
-the table in the second), which `popular.rs` and the search skip; pre-tokenizer `qwen4` is known since 2026-12-27.
+the table in the second), taken as one since 2026-12-27; pre-tokenizer `qwen4` is known since 2026-12-27.
 
 **Built 2026-12-27:** 1 and 2 above, and 3 as a limit of 2,048 positions: whole or cut anywhere, the numbers are llama.cpp master's
 (worst cosine 0.999999 on four random files) → `docs/invariants/inference.md` § "Qwen4". Scores of the files WITH the table are kept in
@@ -3980,7 +3977,10 @@ the table in the second), which `popular.rs` and the search skip; pre-tokenizer 
 split is cut behind that layer. llama.cpp's numbers again (1.000000 on 48 tokens), and a tiny file with its scores guards it in CI →
 `docs/invariants/inference.md` § "Qwen4's table of word groups".
 
-**Next:** (c) one upload of several files as one model; (d) the card: the mix is ordinary kernels, its cost a token has to be measured, and
+**And its upload**, two files of 24 and 12 GB (UD-Q4_K_M), is one model of 35 GB here (#404).
+
+**Next:** (c) its first part is 12 GB, 11.5 of them ONE tensor: a broken download starts that again from zero, so a part resumes in the
+middle of a range; (d) the card: the mix is ordinary kernels, its cost a token has to be measured, and
 so has the table's on a slow disk (16 reads a word); (e) a real file's reply, then `supported_list`. Later: trees of guesses, pictures and
 conversations past 2,048 positions, each refused by name today.
 

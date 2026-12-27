@@ -1,8 +1,6 @@
 use std::time::SystemTime;
 
-use super::{
-    download_url, hf_headers, DownloadProgress, BYTE_RANGE_COALESCE_GAP, HF_DOWNLOAD_CLIENT,
-};
+use super::{hf_headers, DownloadProgress, BYTE_RANGE_COALESCE_GAP, HF_DOWNLOAD_CLIENT};
 
 pub fn parse_retry_after(value: &str) -> Option<u64> {
     // Try delta-seconds first (most common for APIs)
@@ -182,7 +180,10 @@ pub async fn download_shard(
 ) -> Result<DownloadedPart, String> {
     let client = &*HF_DOWNLOAD_CLIENT;
 
-    let url = download_url(repo_id, filename)?;
+    // An upload in several files is read as one (`several_files`): each request
+    // goes to the file that holds its bytes.
+    let files =
+        super::probe::files_of(repo_id, filename, super::probe::Credentials::IfConfigured).await?;
     let shard_index = layout.index;
 
     std::fs::create_dir_all(dest_dir).map_err(|e| format!("Failed to create dir: {e}"))?;
@@ -234,7 +235,8 @@ pub async fn download_shard(
     };
 
     // Coalesce nearby ranges (4MB gap tolerance) to reduce HTTP requests
-    let coalesced = coalesce_byte_ranges(&tensor_ranges, BYTE_RANGE_COALESCE_GAP);
+    let requests = files.requests(&tensor_ranges, BYTE_RANGE_COALESCE_GAP)?;
+    let coalesced: Vec<(u64, u64)> = requests.iter().map(|r| (r.start, r.end)).collect();
     let total_download_bytes: u64 = coalesced.iter().map(|(s, e)| e - s).sum();
     let expected_tensor_bytes: u64 = layout.tensors.iter().map(|(_, _, sz)| sz).sum();
 
@@ -396,12 +398,18 @@ pub async fn download_shard(
         if range_idx < ranges_to_skip {
             continue;
         }
+        let place = requests[range_idx].place;
+        let asked = format!(
+            "bytes={}-{}",
+            place.at,
+            place.at + (range_end - range_start) - 1
+        );
         let http_retry_delays = crate::config::NETWORK_RETRY_DELAYS;
         let mut resp = None;
 
         for attempt in 0..=3u32 {
-            let result = hf_headers(client.get(&url))
-                .header("Range", format!("bytes={}-{}", range_start, range_end - 1))
+            let result = hf_headers(client.get(place.url))
+                .header("Range", &asked)
                 .send()
                 .await;
 
@@ -569,8 +577,8 @@ pub async fn download_shard(
             range_pos = *range_start;
             as_sent = as_sent_before_range;
 
-            let retry_resp = hf_headers(client.get(&url))
-                .header("Range", format!("bytes={}-{}", range_start, range_end - 1))
+            let retry_resp = hf_headers(client.get(place.url))
+                .header("Range", &asked)
                 .send()
                 .await
                 .map_err(|e| format!("Range retry failed: {e}"))?;

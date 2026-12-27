@@ -4,9 +4,14 @@ use super::private_types::{HfFileInfo, HfModelDetail, HfRepoInfo};
 use super::urlencoding;
 use super::{hf_headers, validate_hf_repo_id, HfModelResult, HF_META_CLIENT};
 
+/// A file's own name, the folders of its repository aside.
+fn own_name(filename: &str) -> &str {
+    filename.rsplit(['/', '\\']).next().unwrap_or(filename)
+}
+
 pub fn extract_quant_tag(filename: &str) -> Option<String> {
     // Common GGUF quant patterns: Q4_K_M, Q8_0, Q5_K_S, Q6_K, IQ4_XS, F16, F32, BF16
-    let stem = filename.trim_end_matches(".gguf");
+    let stem = own_name(filename).trim_end_matches(".gguf");
     // Split by common delimiters and look for known quant patterns
     for part in stem.split(&['-', '.', '_'][..]) {
         let up = part.to_uppercase();
@@ -55,11 +60,12 @@ pub enum CannotHost {
     /// An `IQ*` / `TQ*` quantization ([`quant_is_unreadable`]) but IQ4_NL and
     /// IQ4_XS: candle reads none of the rest, and the header check refuses each.
     UnreadableQuantization,
-    /// One file of an upload split across several (`-00001-of-00003`): a model
-    /// is cut into parts from ONE file.
+    /// A later file of an upload in several, or files numbered in another way
+    /// than llama.cpp's: such an upload is named by its first
+    /// ([`super::several_files`]).
     SplitAcrossFiles,
-    /// A file in a folder of the repository: a download names a bare file
-    /// (`api::admin_hf::is_valid_hf_filename`).
+    /// A file in a folder that no download takes ([`super::is_a_repo_file`]):
+    /// mostly one whose own name says no quantisation, only the folder's.
     InAFolder,
 }
 
@@ -76,10 +82,11 @@ impl CannotHost {
 
 /// [`CannotHost`] for `filename`, or `None` where its name raises no reason.
 pub fn cannot_host(filename: &str) -> Option<CannotHost> {
-    if filename.contains('/') || filename.contains('\\') {
+    if own_name(filename) != filename && !super::is_a_repo_file(filename) {
         return Some(CannotHost::InAFolder);
     }
-    if is_one_file_of_several(filename) {
+    let names_an_upload = super::several_files::piece_of(filename).is_some_and(|p| p.number == 1);
+    if is_one_file_of_several(filename) && !names_an_upload {
         return Some(CannotHost::SplitAcrossFiles);
     }
     extract_quant_tag(filename)
@@ -105,7 +112,7 @@ const COMPANION_PREFIXES: &[&str] = &["mtp-", "dflash-", "eagle3-", "dspark-"];
 /// report 2026-11-04). Judged by the file's own name, a folder aside.
 pub fn is_the_model_file(filename: &str) -> bool {
     let lower = filename.to_ascii_lowercase();
-    let name = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+    let name = own_name(&lower);
     let stem = name.strip_suffix(".gguf").unwrap_or(name);
     !name.contains("mmproj")
         && !is_a_calibration(stem)
@@ -123,11 +130,34 @@ fn is_a_calibration(stem: &str) -> bool {
 }
 
 /// The files of a repo's listing the search offers: GGUF files that are the
-/// model itself ([`is_the_model_file`]).
+/// model itself ([`is_the_model_file`]), an upload in several files once, by its
+/// first and at the size of them all.
 pub(super) fn model_files(siblings: Vec<HfFileInfo>) -> Vec<HfFileInfo> {
+    let sizes: std::collections::HashMap<String, Option<u64>> = siblings
+        .iter()
+        .map(|f| (f.rfilename.clone(), f.size))
+        .collect();
     siblings
         .into_iter()
         .filter(|f| f.rfilename.ends_with(".gguf") && is_the_model_file(&f.rfilename))
+        .filter_map(|f| {
+            let Some(piece) = super::several_files::piece_of(&f.rfilename) else {
+                return Some(f);
+            };
+            if piece.number != 1 {
+                return None;
+            }
+            // Every piece must be there: `None` for a set with one missing.
+            let each: Option<Vec<Option<u64>>> = (1..=piece.of)
+                .map(|n| sizes.get(&piece.name_of(n)).copied())
+                .collect();
+            let size = each?.into_iter().sum();
+            Some(HfFileInfo {
+                size,
+                lfs: f.lfs.clone().filter(|_| piece.of == 1),
+                rfilename: f.rfilename.clone(),
+            })
+        })
         .collect()
 }
 
@@ -135,9 +165,9 @@ pub(super) fn model_files(siblings: Vec<HfFileInfo>) -> Vec<HfFileInfo> {
 /// `swarmllm get-model user/repo[:QUANT]` — the form HuggingFace's "Use this
 /// model" hands a local app. `quant` names the quantisation (any case); without
 /// it, the search's own pick ([`super::offered_quant`]: Q4_K_M, else a Q4, else
-/// the lightest). Only a file this node could host ([`cannot_host`]): one
-/// split across several files, in a folder or of an unreadable quantisation is
-/// never chosen, and the refusal says what the repository does offer.
+/// the lightest). Only a file this node could host ([`cannot_host`]): one of an
+/// unreadable quantisation, say, is never chosen, and the refusal says what the
+/// repository does offer.
 ///
 /// Prior art: llama.cpp's `-hf user/repo[:quant]` and Ollama's
 /// `hf.co/user/repo[:quant]` — the quant is optional and case-insensitive,
@@ -182,11 +212,13 @@ pub(crate) fn choose_file(
     names: &[&str],
     quant: Option<&str>,
 ) -> Result<String, String> {
-    let hostable: Vec<&str> = names
+    let mut hostable: Vec<&str> = names
         .iter()
         .copied()
         .filter(|f| is_the_model_file(f) && cannot_host(f).is_none())
         .collect();
+    // Of one quantisation in two shapes, the one every release can take.
+    hostable.sort_by_key(|f| !super::is_one_file_at_the_top(f));
     let mut offered: Vec<String> = hostable.iter().filter_map(|f| hub_quant_label(f)).collect();
     offered.sort();
     offered.dedup();
@@ -213,8 +245,8 @@ pub(crate) fn choose_file(
                 format!("{repo_id} has no GGUF model file")
             } else {
                 format!(
-                    "None of {repo_id}'s GGUF files can be fetched by this computer: each is split \
-                     across several files, in a folder, or in a quantisation it cannot read"
+                    "None of {repo_id}'s GGUF files can be fetched by this computer: each is in a \
+                     quantisation it cannot read, or named in a way it does not know"
                 )
             }
         })?;

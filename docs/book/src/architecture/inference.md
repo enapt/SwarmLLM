@@ -159,8 +159,14 @@ On a graphics card too small for all of it, the experts of as many layers as
 needed are kept in the computer's memory and everything else stays on the
 card; the card runs experts stored as Q2_K-Q6_K, Q8_0, Q4_0, Q4_1, Q5_0 or
 Q5_1 (the last four since 0.3.241, for Gemma 4's 26B-A4B).
-Models quantized with the `IQ*` family (IQ1_S, IQ3_XXS, …) cannot be read by
-this engine and are refused with a message naming the type; choose a K-quant.
+Of the `IQ*` quantizations, IQ4_NL and IQ4_XS run on the processor. The others
+(IQ1_S, IQ3_XXS, …) cannot be read by this engine and are refused with a
+message naming the type; choose a K-quant.
+
+A large model often comes as several files (`…-00001-of-00003.gguf`), in a
+folder of its repository. Pick it like any other: the model browser lists it
+once, at the size of all its files, and the parts are fetched from whichever
+file holds them. The files are never joined on your disk.
 
 ## KV-Cache Management
 

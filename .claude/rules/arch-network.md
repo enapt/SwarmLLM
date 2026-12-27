@@ -43,13 +43,13 @@ A responder parks the key in `unconfirmed`; `open` promotes it. Gated on `featur
 
 ## A downloaded shard is hashed OFF the event loop
 
-Never hash a whole shard on the event loop (`shard_verdict_tx`). Guard `the_network_loop_never_hashes_a_shard_inline`.
+Through `shard_verdict_tx`. Guard `the_network_loop_never_hashes_a_shard_inline`.
 
 → `docs/invariants/network.md` § "A downloaded shard is hashed off the event loop"
 
 ## The network loop never waits for the disk (#314)
 
-No disk wait, header parse, or `peer_registry` guard across a write on the loop; commit via `Database::with_write_table`.
+No disk wait, header parse, or `peer_registry` guard across a write; commit via `Database::with_write_table`.
 
 → `docs/invariants/network.md` § "The network loop never waits for the disk"
 
@@ -79,7 +79,7 @@ Record a holder only after its BLAKE3 check passed (`progress_claims_the_peer_ho
 
 ## The activity list reports a TRANSITION; the log may report every message
 
-Gate an `emit_activity` event on a state change, one entry per event not per item.
+Gate `emit_activity` on a state change, one entry per event.
 
 → `docs/invariants/network.md` § "The activity list reports a TRANSITION; the…"
 
@@ -91,10 +91,9 @@ Gate an `emit_activity` event on a state change, one entry per event not per ite
 
 ## One upload per model id, on every node
 
-**`model::canonical`** answers which file IS a model; never reorder `TRUSTED_HF_PUBLISHERS`; peer manifests pass `SharedState::judge_peer_manifest`. A peer's header must match `ModelRegistry::header_digest` (#589).
+**`model::canonical`** answers which file IS a model; never reorder `TRUSTED_HF_PUBLISHERS`; peer manifests pass `SharedState::judge_peer_manifest`. A peer's header must match `ModelRegistry::header_digest` (#589). One in several files is read as one (`huggingface::several_files`; its joined header's bytes never change); **`is_a_repo_file`** alone checks a name.
 
-→ `docs/invariants/network.md` § "A vision encoder is fetched by its own origin, and pinned"
-→ `docs/invariants/network.md` § "One upload per model id, on every node"
+→ `docs/invariants/network.md` § "One upload per model id, on every node", § "An upload in several files…", § "A vision encoder…"
 
 ## ACK-Timeout Fast-Fail for rr Sends
 
@@ -231,7 +230,7 @@ Every peer work takes a `PeerWorkSlot`; a refusal is ANSWERED (`layer_forward::r
 
 ## UPnP that the router refuses is said out loud, and a stopping node hands its ports back
 
-Use the patched `vendor/libp2p-upnp`; `UpnpWatch` explains a silent refusal; never ask for a port another computer holds.
+Use `vendor/libp2p-upnp`; `UpnpWatch` explains a refusal; never ask for a port another computer holds.
 
 → `docs/invariants/network.md` § "UPnP that the router refuses is said out loud"
 
@@ -333,7 +332,7 @@ Resend what someone waits on: a pool join via `pool::manager::JoinResend`, answe
 
 ## A metered connection holds back what this node uploads for others (#277)
 
-Read `SharedState::metered_hold_now`; relaying: **`relay_forwarding_enabled`** (all), **`relay_for_now`** (circuits, #586).
+`SharedState::metered_hold_now`; relaying: **`relay_forwarding_enabled`** (all), **`relay_for_now`** (circuits, #586).
 
 → `docs/invariants/network.md` § "A metered connection holds back what this…"
 
@@ -402,7 +401,7 @@ Read `SharedState::metered_hold_now`; relaying: **`relay_forwarding_enabled`** (
 
 ## Gossip says what CHANGED, to everyone — and what one peer lacks, to that peer
 
-Publish on change, gated on a digest without timestamps; **`health::monitor::capability_news`** compares whole capabilities. A/B `…_QUIET_REPEAT=fixed`.
+Publish on change (a digest without timestamps); **`health::monitor::capability_news`** compares capabilities. A/B `…_QUIET_REPEAT=fixed`.
 
 → `docs/invariants/network.md` § "Gossip says what CHANGED, to everyone — and…"
 
@@ -472,7 +471,7 @@ Two OTHER computers' distance: **`SharedState::pair_min_rtt_ms`** (both ends' wo
 - `update::PeerVersionWatch`: a peer's version only brings the check forward.
 - `update::SelfUpdateBlocker`: why this node cannot update itself.
 - `update::InstallTarget`: the file an update replaces, restarts and asks the asset for (#538).
-- `ModelRegistry::manifests_to_gossip`: to re-broadcast.
+- `ModelRegistry::manifests_to_gossip`: re-broadcast.
 - `model::manifest::{merge_known_shard_hashes, keep_known_hashes_over_contradicting_ones}`: hashes go unknown to known.
 - `types::slugify_model_name`: id from name.
 - `huggingface::is_trusted_publisher`: allowlist.
@@ -480,7 +479,7 @@ Two OTHER computers' distance: **`SharedState::pair_min_rtt_ms`** (both ends' wo
 - `ModelRegistry::describes_a_different_build`: another build under the name; shape, not hashes.
 - `model::manifest::is_backup_artifact_id`: backup ids.
 - `pool::types::member_is_online`: never `PoolMembership::online`.
-- `pool::device_settings`: set only by the pool's owner (#565).
+- `pool::device_settings`: set by the pool's owner only (#565).
 - `ModelManifest::context_length`: outside `manifest_hash`.
 - `NodeCapability::keep_worker_ends_bounded`, `keep_part_moves_bounded` (in `capability_as_kept`): a peer's worker ends, part moves: shown, never planned by.
 

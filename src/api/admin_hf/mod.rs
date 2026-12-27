@@ -52,18 +52,6 @@ pub(super) fn is_valid_hf_repo_id(repo_id: &str) -> bool {
     crate::model::huggingface::validate_hf_repo_id(repo_id).is_ok()
 }
 
-/// SEC: Validate HuggingFace filename format.
-/// Only allows alphanumeric, hyphens, dots, underscores. Must end with .gguf.
-pub(super) fn is_valid_hf_filename(filename: &str) -> bool {
-    !filename.is_empty()
-        && filename.len() <= 256
-        && filename.ends_with(".gguf")
-        && filename
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == '.')
-        && !filename.contains("..")
-}
-
 /// Convert a GGUF filename to a model ID slug — `model::canonical` owns the
 /// rule, because the canonical-upload check must derive exactly what this does.
 pub(super) fn gguf_filename_to_model_id(filename: &str) -> String {
@@ -72,10 +60,11 @@ pub(super) fn gguf_filename_to_model_id(filename: &str) -> String {
 
 /// Validate HF repo_id and filename inputs, returning ApiError on failure.
 ///
-/// Path-traversal safety: rejects `..`, `/` outside the single owner/repo
-/// separator, and any non-allowlisted character. Callers MUST invoke this
-/// before passing either string to filesystem APIs (`state.model_dir()`,
-/// fs::write, etc.) — every handler in `admin_hf/` is structured this way.
+/// Path-traversal safety: rejects `..`, a hidden name and any
+/// non-allowlisted character (`huggingface::is_a_repo_file`). A filename may
+/// name a folder of the repository, so it is an address and never a path here:
+/// what reaches the disk is the model's own directory and the parts' own names.
+/// Every handler in `admin_hf/` calls this first.
 pub(super) fn validate_hf_inputs(repo_id: &str, filename: &str) -> Result<(), ApiError> {
     if repo_id.is_empty() || filename.is_empty() {
         return Err(ApiError(crate::error::SwarmError::Validation(
@@ -88,11 +77,23 @@ pub(super) fn validate_hf_inputs(repo_id: &str, filename: &str) -> Result<(), Ap
                 .into(),
         )));
     }
-    if !is_valid_hf_filename(filename) {
+    if !crate::model::huggingface::is_a_repo_file(filename) {
         return Err(ApiError(crate::error::SwarmError::Validation(
-            "Invalid filename. Must be alphanumeric with hyphens, dots, underscores, ending in .gguf"
+            "Invalid filename. Must be letters, digits, hyphens, dots and underscores, ending in \
+             .gguf. A file in a folder of the repository is written with the folder in front, and \
+             must name its quantisation itself (Q4_K_M/model-Q4_K_M.gguf)"
                 .into(),
         )));
+    }
+    use crate::model::huggingface::several_files::piece_of;
+    if let Some(piece) = piece_of(filename).filter(|piece| piece.number != 1) {
+        return Err(ApiError(crate::error::SwarmError::Validation(format!(
+            "This is file {} of a model that comes in {}. Name the first, {}, and all of them \
+             are used.",
+            piece.number,
+            piece.of,
+            piece.name_of(1)
+        ))));
     }
     Ok(())
 }

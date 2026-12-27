@@ -664,7 +664,10 @@ pub(crate) fn attention_shapes(ct: &gguf_file::Content) -> Result<Vec<AttentionS
         Some(v) => {
             vec![count(v).ok_or_else(|| bad("attention.head_count_kv is not a count"))?; n_layer]
         }
-        None => return Err(bad("attention.head_count_kv is missing")),
+        // Optional, as in llama.cpp ("n_head_kv is optional, default to
+        // n_head", `llama_model_base::load_hparams`): its own small test
+        // models leave it out.
+        None => vec![n_head; n_layer],
     };
     let head_dim = u32_of("attention.key_length").unwrap_or(embd / n_head.max(1));
     let rope_dim = u32_of("rope.dimension_count").unwrap_or(head_dim);
@@ -2903,6 +2906,29 @@ mod refusal_tests {
         gguf_file::write(&mut buf, &refs, &[]).unwrap();
         buf.set_position(0);
         GgufTensorMeta::from_content(&gguf_file::Content::read(&mut buf).unwrap()).unwrap()
+    }
+
+    /// A file that names no K/V head count has as many as it has heads, as
+    /// llama.cpp reads it (`load_hparams`: "n_head_kv is optional, default to
+    /// n_head"): refused until 2026-12-27, llama.cpp's own test model with it.
+    #[test]
+    fn a_file_naming_no_kv_heads_has_one_for_each_head() {
+        use gguf_file::Value;
+        let md = [
+            ("general.architecture", Value::String("llama".into())),
+            ("llama.attention.head_count", Value::U32(6)),
+            ("llama.block_count", Value::U32(2)),
+            ("llama.embedding_length", Value::U32(288)),
+            ("llama.attention.layer_norm_rms_epsilon", Value::F32(1e-5)),
+        ];
+        let refs: Vec<(&str, &Value)> = md.iter().map(|(k, v)| (*k, v)).collect();
+        let mut buf = std::io::Cursor::new(Vec::new());
+        gguf_file::write(&mut buf, &refs, &[]).unwrap();
+        buf.set_position(0);
+        let ct = gguf_file::Content::read(&mut buf).unwrap();
+        let shapes = attention_shapes(&ct).unwrap();
+        assert!(shapes.iter().all(|s| (s.n_kv_head, s.head_dim) == (6, 48)));
+        assert_eq!(GgufTensorMeta::from_content(&ct).unwrap().head_count_kv, 6);
     }
 
     /// A file whose converter wrote four dimensions of every tensor is read

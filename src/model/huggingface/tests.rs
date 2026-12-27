@@ -343,9 +343,10 @@ fn a_repo_offers_the_quantisation_its_download_would_take() {
         Some("Q6_K")
     );
     assert_eq!(
-        offered_quant(["m-IQ3_XXS.gguf", "Q4_K_M/m-Q4_K_M.gguf"]),
-        None
+        offered_quant(["m-IQ3_XXS.gguf", "Q4_K_M/m-Q4_K_M.gguf"]).as_deref(),
+        Some("Q4_K_M")
     );
+    assert_eq!(offered_quant(["m-IQ3_XXS.gguf", "Q4_K_M/m.gguf"]), None);
 }
 
 /// **The search lists only files that are the model itself** (field report
@@ -380,6 +381,30 @@ fn the_search_lists_only_the_model_files_of_a_repo() {
         [
             "Qwen_Qwen3.5-4B-Q4_K_M.gguf",
             "Q8_0/Qwen_Qwen3.5-4B-Q8_0.gguf"
+        ]
+    );
+    // An upload in several files is one entry, at the size of them all; a set
+    // with a file missing is none (#404).
+    let file = |name: &str, size| super::private_types::HfFileInfo {
+        rfilename: name.into(),
+        size: Some(size),
+        lfs: None,
+    };
+    let kept: Vec<(String, Option<u64>)> = super::search::model_files(vec![
+        file("Q8_0/m-Q8_0-00002-of-00002.gguf", 5),
+        file("Q8_0/m-Q8_0-00001-of-00002.gguf", 40),
+        file("m-F16-00001-of-00003.gguf", 40),
+        file("m-F16-00003-of-00003.gguf", 40),
+        file("m-Q4_K_M.gguf", 20),
+    ])
+    .into_iter()
+    .map(|f| (f.rfilename, f.size))
+    .collect();
+    assert_eq!(
+        kept,
+        [
+            ("Q8_0/m-Q8_0-00001-of-00002.gguf".to_string(), Some(45)),
+            ("m-Q4_K_M.gguf".to_string(), Some(20)),
         ]
     );
     // Beside the models of the Hub's 100 most downloaded uploads, 2026-12-27.
@@ -417,9 +442,46 @@ fn the_search_lists_only_the_model_files_of_a_repo() {
     }
 }
 
+/// A name from a person, a listing or a peer goes into an address only as a
+/// plain path inside the repository (#404 (3)).
+#[test]
+fn a_repo_file_is_a_plain_path_to_a_gguf() {
+    for good in [
+        "m-Q4_K_M.gguf",
+        "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+        "tinyllamas/split/stories15M-q8_0-00001-of-00003.gguf",
+    ] {
+        assert!(super::is_a_repo_file(good), "{good}");
+        assert!(download_url("org/name", good).is_ok(), "{good}");
+    }
+    let long = format!("{}.gguf", "m".repeat(300));
+    for bad in [
+        "",
+        ".gguf",
+        "m.bin",
+        "/m.gguf",
+        "a//m-Q8_0.gguf",
+        "Q8_0/m.gguf",
+        "../m-Q8_0.gguf",
+        "a/../m-Q8_0.gguf",
+        "a/./m-Q8_0.gguf",
+        ".git/m-Q8_0.gguf",
+        "a/b/c/d/e/m-Q8_0.gguf",
+        "a\\m-Q8_0.gguf",
+        "a%2Fm.gguf",
+        "a?b.gguf",
+        "a#b.gguf",
+        "m\0.gguf",
+        "modèle.gguf",
+        &long,
+    ] {
+        assert!(!super::is_a_repo_file(bad), "{bad:?}");
+    }
+}
+
 /// **A file no node could host is known by its name** (field report
 /// 2026-11-03): an IQ / TQ quantization (but IQ4_NL and IQ4_XS, read since
-/// #404), one file of a split upload, a file in a repository folder. A
+/// #404), a later file of a split upload, a file only its folder names. A
 /// K-quant, Q8_0 and the float files raise nothing — unsloth's dynamic names
 /// included.
 #[test]
@@ -436,12 +498,23 @@ fn a_file_no_node_could_host_is_known_by_its_name() {
         ("m-IQ4_NL.gguf", None),
         ("m.IQ4_XS.gguf", None),
         ("m-TQ1_0.gguf", Some(CannotHost::UnreadableQuantization)),
-        ("IQ2_XS/m-IQ2_XS.gguf", Some(CannotHost::InAFolder)),
-        ("UD-Q4_K_XL/m-UD-Q4_K_XL.gguf", Some(CannotHost::InAFolder)),
         (
-            "m-Q4_K_M-00001-of-00002.gguf",
+            "IQ2_XS/m-IQ2_XS.gguf",
+            Some(CannotHost::UnreadableQuantization),
+        ),
+        // In a folder, and in several files named by the first (#404).
+        ("UD-Q4_K_XL/m-UD-Q4_K_XL.gguf", None),
+        ("m-Q4_K_M-00001-of-00002.gguf", None),
+        ("Q8_0/m-Q8_0-00001-of-00002.gguf", None),
+        (
+            "Q8_0/m-Q8_0-00002-of-00002.gguf",
             Some(CannotHost::SplitAcrossFiles),
         ),
+        ("m-Q8_0-1-of-2.gguf", Some(CannotHost::SplitAcrossFiles)),
+        // Only the folder says which build it is.
+        ("Q8_0/m.gguf", Some(CannotHost::InAFolder)),
+        ("../m-Q8_0.gguf", Some(CannotHost::InAFolder)),
+        ("Q8_0\\m-Q8_0.gguf", Some(CannotHost::InAFolder)),
         ("m-Q4_K_M.gguf", None),
         ("m-UD-Q2_K_XL.gguf", None),
         ("m-Q8_0.gguf", None),
@@ -488,6 +561,7 @@ fn a_fetch_by_repository_takes_the_file_its_quantisation_names() {
         "Qwen3-4B-IQ2_XS.gguf",
         "mmproj-Qwen3-4B-f16.gguf",
         "Q5_K_M/Qwen3-4B-Q5_K_M.gguf",
+        "BF16/Qwen3-4B.gguf",
     ];
     let repo = "Qwen/Qwen3-4B-GGUF";
     assert_eq!(
@@ -498,18 +572,33 @@ fn a_fetch_by_repository_takes_the_file_its_quantisation_names() {
         choose_file(repo, &files, Some("q8_0")).as_deref(),
         Ok("Qwen3-4B-Q8_0.gguf")
     );
-    // In a folder, and unreadable: never chosen, and the refusal lists the rest.
-    for quant in ["Q5_K_M", "IQ2_XS"] {
+    // In a folder: chosen by its own name (#404).
+    assert_eq!(
+        choose_file(repo, &files, Some("Q5_K_M")).as_deref(),
+        Ok("Q5_K_M/Qwen3-4B-Q5_K_M.gguf")
+    );
+    // Unreadable, or named by its folder alone: never chosen, and the refusal
+    // lists the rest.
+    for quant in ["BF16", "IQ2_XS"] {
         let refusal = choose_file(repo, &files, Some(quant)).unwrap_err();
         assert!(refusal.contains(quant), "{refusal}");
-        assert!(refusal.contains("it offers Q4_K_M, Q8_0"), "{refusal}");
+        assert!(
+            refusal.contains("it offers Q4_K_M, Q5_K_M, Q8_0"),
+            "{refusal}"
+        );
     }
-    // Only a split upload: nothing this node could fetch, said as such.
+    // In several files: the first names it, and one whole file of the same
+    // quantisation comes before it.
     let split = [
         "m-Q4_K_M-00001-of-00002.gguf",
         "m-Q4_K_M-00002-of-00002.gguf",
     ];
-    assert!(choose_file("o/m", &split, None)
+    assert_eq!(choose_file("o/m", &split, None).as_deref(), Ok(split[0]));
+    assert_eq!(
+        choose_file("o/m", &[split[0], "m-Q4_K_M.gguf"], None).as_deref(),
+        Ok("m-Q4_K_M.gguf")
+    );
+    assert!(choose_file("o/m", &split[1..], None)
         .unwrap_err()
         .contains("can be fetched by this computer"));
     assert!(choose_file("o/m", &[], None)

@@ -49,8 +49,23 @@ use crate::types::{ModelId, ModelManifest};
 /// can be checked against the id it would really produce. The slug itself is
 /// `types::slugify_model_name`'s — a display name and a file name must give
 /// the same id, and the slug rule is what names models on disk and in the DHT.
+///
+/// The folders of a repository are no part of it, and an upload in several files
+/// is named by its first, without the numbering
+/// (`huggingface::several_files`): `Q8_0/m-Q8_0-00001-of-00002.gguf` is
+/// `m-q8-0`. A later piece keeps its number, and so names no model.
 pub fn model_id_for_gguf_filename(filename: &str) -> String {
-    crate::types::slugify_model_name(filename.trim_end_matches(".gguf"))
+    crate::types::slugify_model_name(upload_stem(filename))
+}
+
+/// The part of an upload's file name that names the model: no folder, no
+/// numbering of its first file, no extension.
+pub(crate) fn upload_stem(filename: &str) -> &str {
+    let name = filename.rsplit('/').next().unwrap_or(filename);
+    match crate::model::huggingface::several_files::piece_of(name) {
+        Some(piece) if piece.number == 1 => piece.stem,
+        _ => name.trim_end_matches(".gguf"),
+    }
 }
 
 /// Would downloading `source` produce THIS model id?
@@ -72,6 +87,11 @@ pub fn same_origin(a: &HfSource, b: &HfSource) -> bool {
 /// the order is total, so any two nodes rank any two uploads identically.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct OriginRank {
+    /// An upload releases up to v0.3.363 cannot take — in several files or in a
+    /// folder (`huggingface::is_one_file_at_the_top`) — comes after every one
+    /// they can, whoever published it: ranked by publisher first, it would win
+    /// here and lose there, and the two would hold different uploads.
+    newer_shape: bool,
     /// 0: a pinned reference model. 1 + position in the publisher allowlist.
     /// 1 + its length: everyone else.
     tier: usize,
@@ -96,6 +116,7 @@ pub fn origin_rank(model_id: &ModelId, source: &HfSource) -> OriginRank {
             .unwrap_or_else(crate::model::huggingface::trusted_publisher_count)
     };
     OriginRank {
+        newer_shape: !crate::model::huggingface::is_one_file_at_the_top(&source.filename),
         tier,
         repo_folded: source.repo_id.to_lowercase(),
         file_folded: source.filename.to_lowercase(),
@@ -601,5 +622,33 @@ mod tests {
         for m in crate::model::reference::REFERENCE_MODELS {
             assert_eq!(model_id_for_gguf_filename(m.filename), m.model_id);
         }
+    }
+
+    /// An upload in several files, or kept in a folder, is the model its file
+    /// names (#404). A later piece names none, so a peer cannot point a model at
+    /// the middle of an upload; and of one repository's two copies the whole
+    /// file is chosen, as every release before chose it.
+    #[test]
+    fn an_upload_in_several_files_names_the_model_by_its_first() {
+        let first = "Q8_0/Llama-3.3-70B-Instruct-Q8_0-00001-of-00002.gguf";
+        let second = first.replace("-00001-", "-00002-");
+        let id = ModelId("llama-3.3-70b-instruct-q8-0".into());
+        let source = |filename: &str| HfSource {
+            repo_id: "someone/Llama-3.3-70B-Instruct-GGUF".into(),
+            filename: filename.into(),
+        };
+        assert_eq!(model_id_for_gguf_filename(first), id.0);
+        assert!(origin_names_model(&source(first), &id));
+        assert!(!origin_names_model(&source(&second), &id));
+        let whole = source("Llama-3.3-70B-Instruct-Q8_0.gguf");
+        assert!(origin_names_model(&whole, &id));
+        assert!(outranks(&id, &whole, &source(first)));
+        // Whoever published it: unsloth's folder is a name those releases drop.
+        let trusted = HfSource {
+            repo_id: "unsloth/Llama-3.3-70B-Instruct-GGUF".into(),
+            filename: "Q8_0/Llama-3.3-70B-Instruct-Q8_0.gguf".into(),
+        };
+        assert!(outranks(&id, &whole, &trusted));
+        assert!(outranks(&id, &trusted, &source(first)));
     }
 }

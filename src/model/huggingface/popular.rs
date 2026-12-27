@@ -383,9 +383,10 @@ pub(crate) fn choose(
 /// `Q8_AT_MOST_PARAMS` or fewer — one quantisation per model, so the 0.5B is
 /// not held four times (#389 (e)). Never a file uploaded beside the model
 /// (`search::is_the_model_file`), nor one no node could host by its name
-/// (`search::cannot_host`: one file of a split upload, a file in a folder);
-/// only a name the download path takes (`is_valid_hf_filename`: letters,
-/// digits, `-`, `_`, `.`); of several matches, the shortest name.
+/// (`search::cannot_host`), and only a name the download path takes
+/// (`is_a_repo_file`); of several matches, one whole file at the top of the
+/// repository (`is_one_file_at_the_top`), then the shortest name. An upload in
+/// several files is named by its first.
 pub(crate) fn pick_file<'a>(
     filenames: impl IntoIterator<Item = &'a str>,
     parameters: u64,
@@ -398,17 +399,12 @@ pub(crate) fn pick_file<'a>(
     filenames
         .into_iter()
         .filter(|f| {
-            let lower = f.to_ascii_lowercase();
-            f.len() <= 256
-                && f.chars()
-                    .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
-                && !f.contains("..")
-                && lower.ends_with(".gguf")
+            super::is_a_repo_file(f)
                 && super::search::is_the_model_file(f)
                 && super::search::cannot_host(f).is_none()
                 && super::search::extract_quant_tag(f).as_deref() == Some(wanted)
         })
-        .min_by_key(|f| (f.len(), f.to_string()))
+        .min_by_key(|f| (!super::is_one_file_at_the_top(f), f.len(), f.to_string()))
         .map(str::to_string)
 }
 
@@ -787,15 +783,28 @@ mod tests {
             "Big-Q4_K_M-00002-of-00002.gguf",
         ];
         assert_eq!(
-            pick_file(split, 70_000_000_000),
-            None,
-            "one part of a split upload is not a model"
+            pick_file(split, 70_000_000_000).as_deref(),
+            Some(split[0]),
+            "an upload in several files is named by its first"
         );
-        let folder = ["Q4_K_M/Big-Q4_K_M.gguf"];
         assert_eq!(
-            pick_file(folder, 70_000_000_000),
+            pick_file([split[1]], 70_000_000_000),
             None,
-            "the download path takes a bare name"
+            "a later file is not a model"
+        );
+        let folder = ["Q4_K_M/B-Q4_K_M.gguf"];
+        assert_eq!(
+            pick_file(folder, 70_000_000_000).as_deref(),
+            Some(folder[0])
+        );
+        assert_eq!(
+            pick_file(
+                [folder[0], split[0], split[1], "Big-model-whole-Q4_K_M.gguf"],
+                70_000_000_000
+            )
+            .as_deref(),
+            Some("Big-model-whole-Q4_K_M.gguf"),
+            "the file every release can take comes first"
         );
     }
 
