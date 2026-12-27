@@ -66,6 +66,7 @@
 //!   is scored, on the host, from the two codebooks (kept as the file stores
 //!   them, in system memory: 135 MB at Q8_0 for a 248K vocabulary).
 
+use std::ops::Range;
 use std::path::Path;
 
 use candle_core::quantized::gguf_file;
@@ -76,6 +77,7 @@ use super::kv_cache::{KvStorage, LayerKv};
 use super::model::SplitModel;
 use super::QMatMul;
 use crate::error::SwarmError;
+use crate::inference::layers::rows_of;
 use crate::inference::residual_norm::RmsNorm;
 
 /// The drafter's file, beside the model's parts in its directory.
@@ -668,6 +670,117 @@ impl Placed {
     fn kept(&self, layer: &DrafterLayer) -> Option<usize> {
         self.slides.then(|| window_the_cache_keeps(layer.window))
     }
+}
+
+/// One reply's place in a forward that guesses for one reply or several
+/// ([`BlockDrafter::draft_together`]).
+pub(crate) struct Drafting<'a> {
+    pub(crate) cache: &'a mut BlockCache,
+    /// The reply's rows not taken in yet (`[1, n, hidden]`, from
+    /// [`BlockDrafter::context_rows`]): this forward takes them in.
+    pub(crate) context: Option<Tensor>,
+    /// The reply's last word, not yet read by the target.
+    pub(crate) anchor: u32,
+    pub(crate) guesses: usize,
+    pub(crate) kv_reserve: usize,
+    pub(crate) for_the_owner: bool,
+    pub(crate) over: super::GuessOver<'a>,
+}
+
+/// One reply's block among the blocks of a forward, laid end to end.
+struct BlockInTheForward {
+    /// Its rows among the blocks' rows.
+    rows: Range<usize>,
+    /// Its context rows and then its block, among the rows the keys and values
+    /// are made of.
+    read: Range<usize>,
+    context: Option<Tensor>,
+    at: Placed,
+}
+
+/// The blocks of one forward, end to end (#790), as a target's layers read
+/// several requests' rows (`layers::RequestInStack`): a weight is read once for
+/// all of them, and what one row reads of others — attention, a cache, a
+/// convolution — is each reply's own.
+struct Blocks {
+    each: Vec<BlockInTheForward>,
+    /// The turns of every row the keys are made of, and of the blocks' rows.
+    key_turns: (Tensor, Tensor),
+    query_turns: (Tensor, Tensor),
+}
+
+impl Blocks {
+    fn of(each: Vec<BlockInTheForward>) -> candle_core::Result<Self> {
+        let turns = |of: &dyn Fn(&BlockInTheForward, &Tensor) -> candle_core::Result<Tensor>| {
+            let cos: Vec<Tensor> = each
+                .iter()
+                .map(|b| of(b, &b.at.turns.0))
+                .collect::<Result<_, _>>()?;
+            let sin: Vec<Tensor> = each
+                .iter()
+                .map(|b| of(b, &b.at.turns.1))
+                .collect::<Result<_, _>>()?;
+            candle_core::Result::Ok((Tensor::cat(&cos, 0)?, Tensor::cat(&sin, 0)?))
+        };
+        let key_turns = turns(&|_, t| Ok(t.clone()))?;
+        let query_turns = turns(&|b, t| t.narrow(0, b.read.len() - b.rows.len(), b.rows.len()))?;
+        Ok(Self {
+            each,
+            key_turns,
+            query_turns,
+        })
+    }
+
+    /// The rows keys and values are made of: each reply's context, then its
+    /// block's rows out of `normed`.
+    fn read(&self, normed: &Tensor) -> candle_core::Result<Tensor> {
+        if self.each.iter().all(|b| b.context.is_none()) {
+            return Ok(normed.clone());
+        }
+        let mut parts = Vec::with_capacity(2 * self.each.len());
+        for b in &self.each {
+            parts.extend(b.context.clone());
+            parts.push(rows_of(normed, &b.rows)?);
+        }
+        Tensor::cat(&parts, 1)
+    }
+
+    /// `conv` over each block's own rows of `x`: a row's convolution reads the
+    /// rows before it, never another reply's.
+    fn convolved(
+        &self,
+        conv: &DynamicConv,
+        x: &Tensor,
+        coefficients: &Tensor,
+        side: usize,
+    ) -> candle_core::Result<Tensor> {
+        let each: Vec<Tensor> = self
+            .each
+            .iter()
+            .map(|b| {
+                conv.apply(
+                    &rows_of(x, &b.rows)?,
+                    &rows_of(coefficients, &b.rows)?,
+                    side,
+                )
+            })
+            .collect::<Result<_, _>>()?;
+        Tensor::cat(&each, 1)
+    }
+}
+
+/// Positions `at` of heads (`[1, heads, positions, d]`), laid out as a cache or
+/// a kernel reads them.
+fn positions_of(heads: &Tensor, at: &Range<usize>) -> candle_core::Result<Tensor> {
+    heads.narrow(2, at.start, at.len())?.contiguous()
+}
+
+/// Whether the replies of a shared pass have their guesses made in one forward
+/// of the block drafter too. A/B `SWARMLLM_DRAFTS_IN_ONE_PASS=0`: each reply's
+/// apart, as before 2026-12-28.
+pub(crate) fn drafts_go_together() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_DRAFTS_IN_ONE_PASS").map_or(true, |v| v != "0"))
 }
 
 /// The additive mask of one layer's block rows, `rows` queries from position
@@ -1356,16 +1469,14 @@ impl BlockDrafter {
             .map_err(|e| SwarmError::Internal(format!("block drafter hidden norm: {e}")))
     }
 
-    /// One layer over the block `x` (`[1, rows, hidden]`), its context rows
-    /// `ctx` taken in at the cache's next positions `base..`.
-    #[allow(clippy::too_many_arguments)]
-    fn layer_forward(
+    /// One layer over the blocks' rows `x` (`[1, rows, hidden]`), each reply's
+    /// context rows taken in at its own cache's next positions.
+    fn layer_forward<'a>(
         &self,
         layer: &DrafterLayer,
         x: &Tensor,
-        ctx: Option<&Tensor>,
-        at: &Placed,
-        kv: &mut Option<LayerKv>,
+        blocks: &Blocks,
+        caches: impl Iterator<Item = &'a mut Option<LayerKv>>,
     ) -> candle_core::Result<Tensor> {
         let (_, rows, _) = x.dims3()?;
         let (h, kh, d) = (self.n_head, self.n_kv_head, self.head_dim);
@@ -1376,53 +1487,49 @@ impl BlockDrafter {
         let (normed, attn_coefficients) = match &layer.attn_conv {
             Some(conv) => {
                 let c = conv.coefficients(&normed)?;
-                (conv.apply(&normed, &c, 0)?, Some(c))
+                (blocks.convolved(conv, &normed, &c, 0)?, Some(c))
             }
             None => (normed, None),
         };
         // The context rows feed keys and values unnormed by this layer.
-        let kv_in = match ctx {
-            Some(c) => Tensor::cat(&[c, &normed], 1)?,
-            None => normed.clone(),
-        };
-        let (n_in, k, v) = self.keys_and_values(layer, &kv_in, &at.turns)?;
+        let (_, k, v) = self.keys_and_values(layer, &blocks.read(&normed)?, &blocks.key_turns)?;
         let q = plus_bias(layer.wq.forward(&normed)?, layer.biases.q.as_ref())?
             .reshape((1, rows, h, d))?;
         let q = layer.q_norm.forward(&q)?.transpose(1, 2)?.contiguous()?;
-        let (cos, sin) = &at.turns;
-        let q = self.rope(
-            &q,
-            &cos.narrow(0, n_in - rows, rows)?,
-            &sin.narrow(0, n_in - rows, rows)?,
-        )?;
-        let (k_all, v_all) = crate::inference::layers::append_to_cache(
-            kv,
-            &k,
-            &v,
-            at.base,
-            KvStorage::F32,
-            BLOCK_MOST_POSITIONS,
-            at.reserve,
-            at.kept(layer),
-        )?;
-        // The mask reads distances alone, so it counts from the oldest key held.
-        let start = k_all.dim(2)? - rows;
-        let mask = block_mask(rows, start, layer.one_way, layer.window, &self.device)?;
-        let y = crate::inference::layers::matmul_attention(
-            &q,
-            &k_all,
-            &v_all,
-            mask.as_ref(),
-            d,
-            h,
-            kh,
-            None,
-            None,
-        )?;
-        let y = y.transpose(1, 2)?.reshape((1, rows, h * d))?;
+        let q = self.rope(&q, &blocks.query_turns.0, &blocks.query_turns.1)?;
+        let mut attended = Vec::with_capacity(blocks.each.len());
+        for (b, kv) in blocks.each.iter().zip(caches) {
+            let rows = b.rows.len();
+            let (k_all, v_all) = crate::inference::layers::append_to_cache(
+                kv,
+                &positions_of(&k, &b.read)?,
+                &positions_of(&v, &b.read)?,
+                b.at.base,
+                KvStorage::F32,
+                BLOCK_MOST_POSITIONS,
+                b.at.reserve,
+                b.at.kept(layer),
+            )?;
+            // The mask reads distances alone, so it counts from the oldest key held.
+            let start = k_all.dim(2)? - rows;
+            let mask = block_mask(rows, start, layer.one_way, layer.window, &self.device)?;
+            let y = crate::inference::layers::matmul_attention(
+                &positions_of(&q, &b.rows)?,
+                &k_all,
+                &v_all,
+                mask.as_ref(),
+                d,
+                h,
+                kh,
+                None,
+                None,
+            )?;
+            attended.push(y.transpose(1, 2)?.reshape((1, rows, h * d))?);
+        }
+        let y = Tensor::cat(&attended, 1)?;
         let y = plus_bias(layer.wo.forward(&y)?, layer.biases.o.as_ref())?;
         let y = match (&layer.attn_conv, &attn_coefficients) {
-            (Some(conv), Some(c)) => conv.apply(&y, c, 1)?,
+            (Some(conv), Some(c)) => blocks.convolved(conv, &y, c, 1)?,
             _ => y,
         };
         let x = (x + y)?;
@@ -1430,7 +1537,7 @@ impl BlockDrafter {
         let (normed, ffn_coefficients) = match &layer.ffn_conv {
             Some(conv) => {
                 let c = conv.coefficients(&normed)?;
-                (conv.apply(&normed, &c, 0)?, Some(c))
+                (blocks.convolved(conv, &normed, &c, 0)?, Some(c))
             }
             None => (normed, None),
         };
@@ -1439,7 +1546,7 @@ impl BlockDrafter {
             &layer.up.forward(&normed)?,
         )?)?;
         let ff = match (&layer.ffn_conv, &ffn_coefficients) {
-            (Some(conv), Some(c)) => conv.apply(&ff, c, 1)?,
+            (Some(conv), Some(c)) => blocks.convolved(conv, &ff, c, 1)?,
             _ => ff,
         };
         x + ff
@@ -1569,18 +1676,81 @@ impl BlockDrafter {
         for_the_owner: bool,
         over: super::GuessOver<'_>,
     ) -> Result<Vec<u32>, SwarmError> {
-        self.paced(rows_read(context, guesses), || {
-            self.draft_unpaced(
-                target,
-                cache,
-                context,
-                anchor,
-                guesses,
-                kv_reserve,
-                for_the_owner,
-                over,
-            )
-        })
+        let one = Drafting {
+            cache,
+            context: context.cloned(),
+            anchor,
+            guesses,
+            kv_reserve,
+            for_the_owner,
+            over,
+        };
+        self.draft_together(target, vec![one])
+            .pop()
+            .unwrap_or_else(|| Ok(Vec::new()))
+    }
+
+    /// [`Self::draft`] for several replies in ONE forward, its weights and the
+    /// output head read once for all of them (#790); each reply's guesses, in
+    /// the order asked. One whose cache is full is refused alone; a forward
+    /// that fails is every reply's failure.
+    ///
+    /// Prior art: llama.cpp's DFlash drafter lays every drafting sequence's
+    /// noise block in one batch and decodes once
+    /// (`common_speculative_impl_draft_dflash::draft`). It has taken each
+    /// sequence's context in before; here a reply's unread context rows are in
+    /// the same forward.
+    pub(crate) fn draft_together(
+        &self,
+        target: &SplitModel,
+        replies: Vec<Drafting<'_>>,
+    ) -> Vec<Result<Vec<u32>, SwarmError>> {
+        let mut answers = Vec::with_capacity(replies.len());
+        let mut drafting = Vec::with_capacity(replies.len());
+        let mut places = Vec::with_capacity(replies.len());
+        for (place, mut reply) in replies.into_iter().enumerate() {
+            reply.guesses = reply.guesses.min(self.block_size - 1);
+            answers.push(self.room_for(&reply).map(|()| Vec::new()));
+            if reply.guesses > 0 && answers[place].is_ok() {
+                places.push(place);
+                drafting.push(reply);
+            }
+        }
+        if drafting.is_empty() {
+            return answers;
+        }
+        let rows = drafting
+            .iter()
+            .map(|r| rows_read(r.context.as_ref(), r.guesses))
+            .sum();
+        match self.paced(rows, || self.draft_unpaced(target, &mut drafting)) {
+            Ok(guesses) => {
+                for (place, guesses) in places.into_iter().zip(guesses) {
+                    answers[place] = Ok(guesses);
+                }
+            }
+            Err(e) => {
+                let why = e.to_string();
+                let mut first = Some(e);
+                for place in places {
+                    answers[place] = Err(first
+                        .take()
+                        .unwrap_or_else(|| SwarmError::Internal(why.clone())));
+                }
+            }
+        }
+        answers
+    }
+
+    /// Refuses a reply whose cache would pass its end.
+    fn room_for(&self, reply: &Drafting<'_>) -> Result<(), SwarmError> {
+        let upto = reply.cache.len + rows_read(reply.context.as_ref(), reply.guesses);
+        match drafter_cache_ends_at() {
+            Some(most) if upto > most => Err(SwarmError::Internal(format!(
+                "block drafter: its cache would pass {BLOCK_MOST_POSITIONS} positions"
+            ))),
+            _ => Ok(()),
+        }
     }
 
     /// [`Self::draft`]'s forward, answered with each guess's `k` likeliest
@@ -1682,49 +1852,80 @@ impl BlockDrafter {
         out
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// [`Self::draft_together`]'s forward and picks: every reply asks for one
+    /// guess at least.
     fn draft_unpaced(
         &self,
         target: &SplitModel,
-        cache: &mut BlockCache,
-        context: Option<&Tensor>,
-        anchor: u32,
-        guesses: usize,
-        kv_reserve: usize,
-        for_the_owner: bool,
-        over: super::GuessOver<'_>,
-    ) -> Result<Vec<u32>, SwarmError> {
+        replies: &mut [Drafting<'_>],
+    ) -> Result<Vec<Vec<u32>>, SwarmError> {
         let err = |what: &'static str| {
             move |e: candle_core::Error| SwarmError::Internal(format!("block drafter {what}: {e}"))
         };
-        let guesses = guesses.min(self.block_size - 1);
-        if guesses == 0 {
-            return Ok(Vec::new());
-        }
-        let out = self.block_rows(
-            target,
-            cache,
-            context,
-            anchor,
-            guesses,
-            kv_reserve,
-            for_the_owner,
-        )?;
-        // DFlash 2: each guess is chosen among its row's likeliest words by
-        // its selector, after the guess before it.
-        if let Some(selector) = self.selector.as_ref().filter(|_| dflash2_selector_on()) {
-            let ranked = self.ranked(target, &out, over, selector.top_k)?;
-            return selector.pick(anchor, &ranked, &out);
-        }
+        let out = self.rows_of_each(target, replies)?;
+        let mut upto = 0;
+        let rows: Vec<Range<usize>> = replies
+            .iter()
+            .map(|r| {
+                upto += r.guesses;
+                upto - r.guesses..upto
+            })
+            .collect();
         // On the processor the guesses read the hot rows and the
         // conversation's own words (#425 (b), FR-Spec), where the model's
         // head keeps them: there the head read for every row was most of a
         // draft (247 ms at 15 guesses on a 9B). The check reads every word,
-        // so the reply is the same; only a guess past them is lost.
-        if matches!(over, super::GuessOver::HotAnd(_)) && target.mtp_hot_rows().is_some() {
-            return target.mtp_guesses(&out, over);
+        // so the reply is the same; only a guess past them is lost. Each
+        // reply has words of its own, so each is read apart.
+        let own_words = target.mtp_hot_rows().is_some()
+            && replies
+                .iter()
+                .any(|r| matches!(r.over, super::GuessOver::HotAnd(_)));
+        // DFlash 2: each guess is chosen among its row's likeliest words by
+        // its selector, after the guess before it.
+        if let Some(selector) = self.selector.as_ref().filter(|_| dflash2_selector_on()) {
+            let together = (!own_words)
+                .then(|| self.ranked(target, &out, super::GuessOver::Everything, selector.top_k))
+                .transpose()?;
+            return replies
+                .iter()
+                .zip(&rows)
+                .map(|(r, at)| {
+                    let out = rows_of(&out, at).map_err(err("a reply's rows"))?;
+                    match &together {
+                        Some(ranked) => selector.pick(r.anchor, &ranked[at.clone()], &out),
+                        None => {
+                            let ranked = self.ranked(target, &out, r.over, selector.top_k)?;
+                            selector.pick(r.anchor, &ranked, &out)
+                        }
+                    }
+                })
+                .collect();
         }
-        let logits = self.block_logits(target, &out)?;
+        if own_words {
+            return replies
+                .iter()
+                .zip(&rows)
+                .map(|(r, at)| {
+                    let out = rows_of(&out, at).map_err(err("a reply's rows"))?;
+                    match r.over {
+                        super::GuessOver::HotAnd(_) => target.mtp_guesses(&out, r.over),
+                        super::GuessOver::Everything => self.likeliest_words(target, &out),
+                    }
+                })
+                .collect();
+        }
+        let words = self.likeliest_words(target, &out)?;
+        Ok(rows.into_iter().map(|at| words[at].to_vec()).collect())
+    }
+
+    /// The likeliest word at each of a block's rows (`[1, rows, hidden]`), over
+    /// the whole vocabulary.
+    fn likeliest_words(&self, target: &SplitModel, out: &Tensor) -> Result<Vec<u32>, SwarmError> {
+        let err = |what: &'static str| {
+            move |e: candle_core::Error| SwarmError::Internal(format!("block drafter {what}: {e}"))
+        };
+        let logits = self.block_logits(target, out)?;
         // On a card the guesses are picked there, so only their ids cross
         // to the host (llama.cpp samples a draft on the device too): the
         // ONE greedy pick, the first of equal maxima. A score that is not
@@ -1792,11 +1993,10 @@ impl BlockDrafter {
         }
     }
 
-    /// The block's forward: `context` into the cache's next positions, then
-    /// `[anchor, mask × guesses]` through every layer and the output norm —
-    /// the guesses' rows `[1, guesses, hidden]`, before any head reads
-    /// them. The block's own keys are cut from the cache whatever the
-    /// forward did; the context rows stay.
+    /// One reply's block forward ([`Self::rows_of_each`]): `context` into the
+    /// cache's next positions, then `[anchor, mask × guesses]` through every
+    /// layer and the output norm — the guesses' rows `[1, guesses, hidden]`,
+    /// before any head reads them.
     #[allow(clippy::too_many_arguments)]
     fn block_rows(
         &self,
@@ -1808,61 +2008,104 @@ impl BlockDrafter {
         kv_reserve: usize,
         for_the_owner: bool,
     ) -> Result<Tensor, SwarmError> {
-        let err = |what: &'static str| {
-            move |e: candle_core::Error| SwarmError::Internal(format!("block drafter {what}: {e}"))
+        let one = Drafting {
+            cache,
+            context: context.cloned(),
+            anchor,
+            guesses,
+            kv_reserve,
+            for_the_owner,
+            over: super::GuessOver::Everything,
         };
-        let n_ctx = context
-            .map_or(Ok(0), |c| c.dim(1))
-            .map_err(err("context"))?;
-        let rows = guesses + 1;
-        let start = cache.len + n_ctx;
-        if drafter_cache_ends_at().is_some_and(|most| start + rows > most) {
-            return Err(SwarmError::Internal(format!(
-                "block drafter: its cache would pass {BLOCK_MOST_POSITIONS} positions"
-            )));
-        }
-        if cache.kv.len() != self.layers.len() {
-            cache.kv.resize_with(self.layers.len(), || None);
-        }
-        let ids: Vec<i64> = std::iter::once(i64::from(anchor))
-            .chain(std::iter::repeat_n(i64::from(self.mask_token), guesses))
+        self.room_for(&one)?;
+        self.rows_of_each(target, &mut [one])
+    }
+
+    /// The forward of every reply's block, the blocks end to end: the guesses'
+    /// rows of each in turn, `[1, every reply's guesses, hidden]`.
+    fn rows_of_each(
+        &self,
+        target: &SplitModel,
+        replies: &mut [Drafting<'_>],
+    ) -> Result<Tensor, SwarmError> {
+        let ids: Vec<i64> = replies
+            .iter()
+            .flat_map(|r| {
+                std::iter::once(i64::from(r.anchor))
+                    .chain(std::iter::repeat_n(i64::from(self.mask_token), r.guesses))
+            })
             .collect();
         let embedded = target
             .embedded_for_a_drafter(&ids, self.reads.bare_rows)?
             .to_device(&self.device)
             .and_then(|t| t.to_dtype(DType::F32))
-            .map_err(err("block embedding"))?;
-        let ctx = context
-            .map(|c| c.to_device(&self.device))
-            .transpose()
-            .map_err(err("context"))?;
-        let at = self
-            .placed(cache.len, n_ctx + rows, kv_reserve)
-            .map_err(err("turns"))?;
-        let out = crate::inference::cpu_pools::in_phase_pool(
-            rows + n_ctx,
-            1,
-            for_the_owner,
-            false,
-            || {
-                let mut x = embedded;
-                for (layer, kv) in self.layers.iter().zip(cache.kv.iter_mut()) {
-                    x = self
-                        .layer_forward(layer, &x, ctx.as_ref(), &at, kv)
-                        .map_err(err("layer"))?;
-                }
-                self.norm
-                    .forward(&x)
-                    .and_then(|x| x.narrow(1, 1, guesses))
-                    .map_err(err("output norm"))
-            },
-        );
-        // The block's own keys go, the context rows stay — whatever the
-        // forward did.
-        for kv in cache.kv.iter_mut().flatten() {
-            kv.truncate(start);
+            .map_err(|e| SwarmError::Internal(format!("block drafter block embedding: {e}")))?;
+        self.blocks_forward(embedded, replies)
+    }
+
+    /// The blocks' embedded rows, end to end, through every layer and the
+    /// output norm. A block's own keys are cut from its cache whatever the
+    /// forward did; the context rows stay.
+    fn blocks_forward(
+        &self,
+        embedded: Tensor,
+        replies: &mut [Drafting<'_>],
+    ) -> Result<Tensor, SwarmError> {
+        let err = |what: &'static str| {
+            move |e: candle_core::Error| SwarmError::Internal(format!("block drafter {what}: {e}"))
+        };
+        let (mut rows, mut read) = (0, 0);
+        let mut each = Vec::with_capacity(replies.len());
+        for r in replies.iter_mut() {
+            r.cache.kv.resize_with(self.layers.len(), || None);
+            let context = r
+                .context
+                .as_ref()
+                .map(|c| c.to_device(&self.device))
+                .transpose()
+                .map_err(err("context"))?;
+            let block = r.guesses + 1;
+            let reads = rows_read(context.as_ref(), r.guesses);
+            each.push(BlockInTheForward {
+                rows: rows..rows + block,
+                read: read..read + reads,
+                context,
+                at: self
+                    .placed(r.cache.len, reads, r.kv_reserve)
+                    .map_err(err("turns"))?,
+            });
+            rows += block;
+            read += reads;
         }
-        cache.len = start;
+        let blocks = Blocks::of(each).map_err(err("turns"))?;
+        let for_the_owner = replies.iter().any(|r| r.for_the_owner);
+        let mut caches: Vec<&mut Vec<Option<LayerKv>>> =
+            replies.iter_mut().map(|r| &mut r.cache.kv).collect();
+        let out = crate::inference::cpu_pools::in_phase_pool(read, 1, for_the_owner, false, || {
+            let mut x = embedded;
+            for (l, layer) in self.layers.iter().enumerate() {
+                let caches = caches.iter_mut().map(|kv| &mut kv[l]);
+                x = self
+                    .layer_forward(layer, &x, &blocks, caches)
+                    .map_err(err("layer"))?;
+            }
+            let x = self.norm.forward(&x).map_err(err("output norm"))?;
+            let guessed: Vec<Tensor> = blocks
+                .each
+                .iter()
+                .map(|b| x.narrow(1, b.rows.start + 1, b.rows.len() - 1))
+                .collect::<Result<_, _>>()
+                .map_err(err("the guesses' rows"))?;
+            Tensor::cat(&guessed, 1).map_err(err("the guesses' rows"))
+        });
+        // A block's own keys go, the context rows stay — whatever the forward did.
+        for (r, b) in replies.iter_mut().zip(&blocks.each) {
+            let start = b.at.base + b.read.len() - b.rows.len();
+            for kv in r.cache.kv.iter_mut().flatten() {
+                kv.truncate(start);
+            }
+            r.cache.len = start;
+        }
         out
     }
 }
@@ -2852,9 +3095,14 @@ mod tests {
                     let rows = tensor(300usize.min(upto - from), from as u64).unsqueeze(0)?;
                     d.take_in(&mut cache, &rows, 0, false)?;
                 }
-                let at = d.placed(cache.len, 4, 0)?;
+                let blocks = Blocks::of(vec![BlockInTheForward {
+                    rows: 0..4,
+                    read: 0..4,
+                    context: None,
+                    at: d.placed(cache.len, 4, 0)?,
+                }])?;
                 let block = tensor(4, 99).unsqueeze(0)?;
-                let out = d.layer_forward(&d.layers[0], &block, None, &at, &mut cache.kv[0])?;
+                let out = d.layer_forward(&d.layers[0], &block, &blocks, cache.kv.iter_mut())?;
                 let kv = cache.kv[0].as_ref().expect("written");
                 assert_eq!(kv.positions(), upto + 4);
                 Ok((
@@ -2946,6 +3194,143 @@ mod tests {
                             "kernel {kernel} group {group} side {side} row {p} channel {c}: {have} vs {want}"
                         );
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A drafter of made-up weights: a windowed layer that sees one way, then
+    /// one that sees both, with DFlash 2's convolutions or without.
+    fn a_made_up_drafter(convolutions: bool) -> candle_core::Result<BlockDrafter> {
+        use candle_core::quantized::{GgmlDType, QTensor};
+        let device = Device::Cpu;
+        let (hidden, n_head, n_kv_head, head_dim, ffn) = (16, 4, 2, 4, 24);
+        let weight = |out: usize, of: usize, seed: u64| {
+            let w = Tensor::from_vec(values(out * of, seed), (out, of), &device)?;
+            QMatMul::from_qtensor(QTensor::quantize(&w, GgmlDType::F32)?)
+        };
+        let norm = |width: usize, seed: u64| {
+            let w = Tensor::from_vec(values(width, seed), width, &device)?;
+            candle_core::Result::Ok(RmsNorm::new((w.abs()? + 0.5)?, 1e-6))
+        };
+        let conv = |seed: u64| {
+            let (kernel, group) = (3, 4);
+            candle_core::Result::Ok(DynamicConv {
+                proj: weight(2 * kernel * (hidden / group), hidden, seed)?,
+                base: Tensor::from_vec(
+                    values(2 * kernel * hidden, seed + 1),
+                    (2, kernel, hidden),
+                    &device,
+                )?,
+                kernel,
+                group,
+            })
+        };
+        let layer = |seed: u64, one_way: bool, window: Option<usize>| {
+            candle_core::Result::Ok(DrafterLayer {
+                attn_norm: norm(hidden, seed)?,
+                wq: weight(n_head * head_dim, hidden, seed + 1)?,
+                wk: weight(n_kv_head * head_dim, hidden, seed + 2)?,
+                wv: weight(n_kv_head * head_dim, hidden, seed + 3)?,
+                wo: weight(hidden, n_head * head_dim, seed + 4)?,
+                q_norm: norm(head_dim, seed + 5)?,
+                k_norm: norm(head_dim, seed + 6)?,
+                ffn_norm: norm(hidden, seed + 7)?,
+                gate: weight(ffn, hidden, seed + 8)?,
+                up: weight(ffn, hidden, seed + 9)?,
+                down: weight(hidden, ffn, seed + 10)?,
+                biases: AttentionBiases::default(),
+                attn_conv: convolutions.then(|| conv(seed + 11)).transpose()?,
+                ffn_conv: convolutions.then(|| conv(seed + 13)).transpose()?,
+                window,
+                one_way,
+            })
+        };
+        let plain = super::super::rope::RopeScaling::NONE;
+        let (cos, sin) =
+            super::super::rope::tables_for(head_dim, 1e4, &plain, None, 0..64, &device)?;
+        Ok(BlockDrafter {
+            layers: vec![layer(100, true, Some(6))?, layer(200, false, None)?],
+            norm: norm(hidden, 3)?,
+            block_size: 8,
+            n_head,
+            n_kv_head,
+            head_dim,
+            cos,
+            sin,
+            ..BlockDrafter::placeholder(hidden, vec![0])
+        })
+    }
+
+    /// Several replies' blocks in one forward are each the block it is alone
+    /// (#790): whatever the others' lengths, their unread rows and how many
+    /// guesses they ask, and each cache is left as its own forward leaves it,
+    /// so the round after is the same too.
+    #[test]
+    fn blocks_drafted_together_are_each_the_block_drafted_alone() -> Result<(), SwarmError> {
+        // Of each reply and round: rows not read yet, guesses asked.
+        const ROUNDS: [[(usize, usize); 3]; 3] = [
+            [(3, 4), (9, 2), (1, 7)],
+            [(2, 7), (0, 3), (5, 1)],
+            [(1, 1), (4, 7), (1, 5)],
+        ];
+        let rows = |n: usize, seed: usize| {
+            Tensor::from_vec(values(n * 16, seed as u64), (1, n, 16), &Device::Cpu)
+                .map_err(SwarmError::internal)
+        };
+        for convolutions in [false, true] {
+            let drafter = a_made_up_drafter(convolutions).map_err(SwarmError::internal)?;
+            let run = |together: bool| -> Result<Vec<Vec<f32>>, SwarmError> {
+                let mut caches: [BlockCache; 3] = Default::default();
+                // One has read a stretch of its prompt before.
+                drafter.take_in(&mut caches[1], &rows(11, 77)?, 0, false)?;
+                let mut written = Vec::new();
+                for (turn, asked) in ROUNDS.iter().enumerate() {
+                    let mut replies = Vec::new();
+                    let mut embedded = Vec::new();
+                    for (i, (cache, &(unread, guesses))) in caches.iter_mut().zip(asked).enumerate()
+                    {
+                        let seed = 1000 + 10 * turn + i;
+                        embedded.push(rows(guesses + 1, seed)?);
+                        replies.push(Drafting {
+                            cache,
+                            context: (unread > 0).then(|| rows(unread, 5 * seed)).transpose()?,
+                            anchor: 0,
+                            guesses,
+                            kv_reserve: 0,
+                            for_the_owner: false,
+                            over: super::super::GuessOver::Everything,
+                        });
+                    }
+                    let out = if together {
+                        let all = Tensor::cat(&embedded, 1).map_err(SwarmError::internal)?;
+                        drafter.blocks_forward(all, &mut replies)?
+                    } else {
+                        let each: Vec<Tensor> = embedded
+                            .into_iter()
+                            .zip(replies.chunks_mut(1))
+                            .map(|(block, reply)| drafter.blocks_forward(block, reply))
+                            .collect::<Result<_, _>>()?;
+                        Tensor::cat(&each, 1).map_err(SwarmError::internal)?
+                    };
+                    let out: Vec<Vec<f32>> = out
+                        .squeeze(0)
+                        .and_then(|o| o.to_vec2())
+                        .map_err(SwarmError::internal)?;
+                    assert_eq!(out.len(), asked.iter().map(|(_, g)| g).sum::<usize>());
+                    written.extend(out);
+                }
+                assert_eq!([caches[0].len, caches[1].len, caches[2].len], [6, 24, 7]);
+                Ok(written)
+            };
+            let (alone, together) = (run(false)?, run(true)?);
+            for (row, (a, b)) in alone.iter().zip(&together).enumerate() {
+                for (a, b) in a.iter().zip(b) {
+                    assert!(
+                        (a - b).abs() <= 1e-4 * a.abs().max(1.0),
+                        "convolutions {convolutions}, guess {row}: {a} alone, {b} together"
+                    );
                 }
             }
         }

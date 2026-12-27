@@ -536,6 +536,26 @@ Tokens a second in all after the last first word, questions asked for the first 
 One alone is unchanged. The last row is the price of trying it where it loses, on a short reply; it was measured before a losing way was given up
 after four passes. The same question asked again copies nearly all of its reply, and how many rounds that takes differs from run to run by more than
 the two ways do.
+**Their guesses are made in one forward too** (2026-12-28, `model_worker::drafted_together` → `BlockDrafter::draft_together`). A block drafter's
+forward reads all its weights and the output head for one block, 6.5 ms on the 4B, so two replies waited 12.6 ms for their guesses before a
+check of 22. A round is therefore opened (`LocalSpec::open_round`: what the conversation offers, how many guesses the drafter is asked for), drafted
+for every reply of the pass at once, and closed (`close_round`: the other guessers, a held reply's grammar). In the drafter the blocks lie end to end
+(`Blocks`), each with its reply's unread context rows before it among the keys; attention, cache and DFlash 2's convolution are each reply's own.
+- *A joint draft teaches no price* (`the_block_guessed`), as a joint check does not.
+- *On a processor the head is read apart* where the guesses read the hot rows and a reply's own words: those differ from reply to reply.
+- Prior art: llama.cpp's DFlash drafter puts every drafting sequence's noise block in one batch (`common_speculative_impl_draft_dflash::draft`).
+
+Two chats on code, Qwen3.5 4B, RTX 3070 Laptop, ms a pass where both were drafted for, one binary (`SWARMLLM_DRAFTS_IN_ONE_PASS=0` the old,
+`~/swarmllm-gate/n1228/batch/passes.py` over the debug line `a pass checked several replies' guesses`): the guesses 12.4, 12.8 → 7.9, 8.6; the whole
+round 34.7 → 30.7, 30.4. Of three chats mostly one asked the drafter at a time, the others copying, and their rounds stayed at 32-33 ms. Tokens a second
+differ more by which words the replies choose than by this. Test: `blocks_drafted_together_are_each_the_block_drafted_alone`.
+
+**Not worth building: checks past 8 rows for a model with recurrent layers** (looked at 2026-12-28). A 4B's check of 16 rows costs 18 ms against 13 for
+8. Over four fixed replies (`a_block_drafters_acceptance_over_a_fixed_reply`: 7.6 of 15 guesses kept on a class in Python, 1.8 to 2.2 on the other
+three), worked out from those prices: 7 guesses a round write fastest or within 3% of it. On the first, 11 would write 1% more as a wide check runs
+now, and about 16% if one recorded as a graph took 15 ms (a guess, never measured); the other three would lose 2 to 9% even then. In a shared
+pass the same: 5 to 7 are best on three, 11 on that one.
+
 The turns on the processor alone (`gpu_layers = 0`, the laptop's Ryzen, four arms each, `cpu{3,4}.out`):
 
 | | 1 at once | 2 at once | 3 at once |

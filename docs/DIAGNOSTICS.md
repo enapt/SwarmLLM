@@ -983,7 +983,9 @@ grep -a "joined the batch\|guess by themselves changed\|in one pass changed\|gue
 ```
 
 `rounds=0` on every reply means the shared step was the cheaper way throughout; `shared_steps=0` that it never was.
-`checked_with_others` counts the rounds whose guesses were read in one pass with the other replies' (off: `SWARMLLM_CHECKS_IN_ONE_PASS=0`).
+`checked_with_others` counts the rounds whose guesses were read in one pass with the other replies' (off: `SWARMLLM_CHECKS_IN_ONE_PASS=0`). At
+debug, `DIAG: a pass checked several replies' guesses` says of each such pass its `replies`, `rows` and `words`, and in ms the whole (`ms`), the
+guesses (`drafts_ms`; made one reply after another: `SWARMLLM_DRAFTS_IN_ONE_PASS=0`), the launching (`sent_ms`) and the reading (`read_ms`).
 The old rule (a reply guesses only as the batch's only one, "guesses again" in the log): `SWARMLLM_GUESSING_TURNS=0`.
 
 No `joined the batch` while requests queue behind a guessing reply: `SWARMLLM_GUESSING_YIELDS=0`

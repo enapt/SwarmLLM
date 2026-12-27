@@ -11406,7 +11406,6 @@ impl LocalSpec {
             sampling,
             force_attn,
             held.as_deref_mut(),
-            ItsCheck::Alone,
         )?;
         // The rows the head, the block drafter and the card's stand-in read,
         // kept by the check.
@@ -11463,8 +11462,9 @@ impl LocalSpec {
 
     /// The first part of a round: what its check is to read after `next_token`,
     /// from whichever guesser the reply's record says, or nothing. Its check
-    /// follows, by itself ([`ngram_spec_round`]) or in one pass with other
-    /// replies' ([`checked_together`]), then [`Self::settle`].
+    /// follows, then [`Self::settle`]. Where the check is read with other
+    /// replies' ([`checked_together`]) the three parts of this are taken one by
+    /// one, the block drafter's for all of them at once ([`drafted_together`]).
     #[allow(clippy::too_many_arguments)]
     fn propose(
         &mut self,
@@ -11477,8 +11477,25 @@ impl LocalSpec {
         sampling: &crate::types::SamplingParams,
         force_attn: bool,
         held: Option<&mut crate::inference::reply_grammar::HeldReply>,
-        check: ItsCheck,
     ) -> Result<Proposed, SwarmError> {
+        let mut opened = self.open_round(model, kv_store, req_id_str, next_token, ItsCheck::Alone);
+        self.draft_alone(model, &mut opened, index_pos, next_token, force_attn);
+        self.close_round(
+            model, kv_store, req_id_str, index_pos, next_token, generated, sampling, force_attn,
+            held, opened,
+        )
+    }
+
+    /// A round's opening: what the conversation offers to copy, and whether the
+    /// block drafter is asked, for how many guesses and to what end.
+    fn open_round(
+        &mut self,
+        model: &mut crate::inference::split::SplitModel,
+        kv_store: &crate::inference::split::KvCacheStore,
+        req_id_str: &str,
+        next_token: u32,
+        check: ItsCheck,
+    ) -> Opened {
         self.ctx.push(next_token);
         if let Some(card) = self.card.as_mut() {
             card.take_the_prompt(model);
@@ -11509,7 +11526,7 @@ impl LocalSpec {
             room
         };
         let mut long_copy = false;
-        let mut found = if room > 0 && self.backoff.should_draft() {
+        let found = if room > 0 && self.backoff.should_draft() {
             let mut run = crate::inference::ngram_lookup::copied_run(
                 &self.ctx,
                 self.prompt_len,
@@ -11571,11 +11588,7 @@ impl LocalSpec {
                         || m.acceptance.alpha() > self.acceptance.alpha())
             });
         // A block drafter guesses on the same terms (#428).
-        let mut block_round = false;
-        let mut block_declined = false;
-        let mut block_probe = false;
-        let mut block_shadow = false;
-        let mut block_draft_ms = 0.0;
+        let mut block_turn = BlockTurn::default();
         let block_room = if plain_now { 0 } else { self.block_room(model) };
         let block_due = block_room > 0
             && self.block.as_ref().is_some_and(|b| {
@@ -11637,60 +11650,167 @@ impl LocalSpec {
                             .is_none_or(|price| price >= SHADOW_FROM_STEPS * step)
                     });
                     if !block_shadow_probes() || !dear {
-                        (gamma, block_probe) = (block_room, true);
+                        (gamma, block_turn.probe) = (block_room, true);
                     } else if block.shadow.is_none() {
-                        (gamma, block_shadow) = (block_room, true);
+                        (gamma, block_turn.shadow) = (block_room, true);
                     }
                 }
             }
-            if let Some(block) = self.block.as_mut().filter(|_| gamma > 0) {
-                let started = std::time::Instant::now();
-                // The words the guess head reads on the processor (#425 (b)),
-                // else the block's own beside its own hot rows.
-                let mut own = block.words.take();
-                let words = self
-                    .mtp
-                    .as_mut()
-                    .and_then(|m| m.words.as_mut())
-                    .or(own.as_mut());
-                let guessed = tokio::task::block_in_place(|| {
-                    let _g = crate::inference::attn_kernel::ForceStandardAttnGuard::new(force_attn);
-                    let over = match words {
-                        Some(w) if !w.whole => {
-                            crate::inference::split::GuessOver::HotAnd(w.rows(model)?)
-                        }
-                        _ => crate::inference::split::GuessOver::Everything,
-                    };
-                    block.guesses(model, next_token, index_pos, gamma, over)
-                });
-                block.words = own;
-                match guessed {
-                    Ok(guesses) if !guesses.is_empty() && block_shadow => {
-                        block_draft_ms = started.elapsed().as_secs_f64() * 1000.0;
-                        block.draft_ms.record(block_draft_ms);
-                        block.shadow = Some(BlockShadow {
-                            from: index_pos + 1,
-                            guesses,
-                            followed: 0,
-                            draft_ms: block_draft_ms,
-                        });
-                        block_declined = true;
-                    }
-                    Ok(guesses) if !guesses.is_empty() => {
-                        block_draft_ms = started.elapsed().as_secs_f64() * 1000.0;
-                        block.draft_ms.record(block_draft_ms);
-                        found = guesses;
-                        worth = found.len();
-                        probe = false;
-                        block_round = true;
-                    }
-                    Ok(_) => {}
-                    Err(e) => block.stop(e.to_string()),
-                }
-            } else {
-                block_declined = priced;
-            }
+            block_turn.asked = gamma;
+            block_turn.declined = gamma == 0 && priced;
         }
+        Opened {
+            began: round_started,
+            settling,
+            plain_now,
+            room,
+            found,
+            worth,
+            probe,
+            long_copy,
+            declined,
+            head_wants,
+            block: block_turn,
+        }
+    }
+
+    /// What the block drafter reads to make `asked` guesses after `next_token`:
+    /// the reply's rows it has not taken in, and the words it picks among.
+    fn drafting(
+        &mut self,
+        model: &crate::inference::split::SplitModel,
+        asked: usize,
+        index_pos: usize,
+        next_token: u32,
+    ) -> Result<crate::inference::split::Drafting<'_>, SwarmError> {
+        let block = self
+            .block
+            .as_mut()
+            .ok_or_else(|| SwarmError::Internal("no block drafter is with this reply".into()))?;
+        let context = block.catch_up(model, index_pos)?;
+        // The words the guess head reads on the processor (#425 (b)), else the
+        // block's own beside its own hot rows.
+        let words = self
+            .mtp
+            .as_mut()
+            .and_then(|m| m.words.as_mut())
+            .or(block.words.as_mut());
+        let over = match words {
+            Some(w) if !w.whole => crate::inference::split::GuessOver::HotAnd(w.rows(model)?),
+            _ => crate::inference::split::GuessOver::Everything,
+        };
+        Ok(crate::inference::split::Drafting {
+            cache: &mut block.cache,
+            context,
+            anchor: next_token,
+            guesses: asked,
+            kv_reserve: block.kv_reserve,
+            for_the_owner: block.for_the_owner,
+            over,
+        })
+    }
+
+    /// The block drafter's guesses for this reply alone, where its round asks.
+    fn draft_alone(
+        &mut self,
+        model: &crate::inference::split::SplitModel,
+        opened: &mut Opened,
+        index_pos: usize,
+        next_token: u32,
+        force_attn: bool,
+    ) {
+        if opened.block.asked == 0 {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let guessed = tokio::task::block_in_place(|| {
+            let _g = crate::inference::attn_kernel::ForceStandardAttnGuard::new(force_attn);
+            let one = self.drafting(model, opened.block.asked, index_pos, next_token)?;
+            attached_block_drafter(model)?
+                .draft_together(model, vec![one])
+                .pop()
+                .unwrap_or_else(|| Ok(Vec::new()))
+        });
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        self.the_block_guessed(opened, index_pos, guessed, ms, ItsCheck::Alone);
+    }
+
+    /// The block drafter answered what the round asked in `ms`. A draft made
+    /// with other replies' says nothing of what one alone takes: no price is
+    /// learned from it, as from a check ([`Self::settle`]).
+    fn the_block_guessed(
+        &mut self,
+        opened: &mut Opened,
+        index_pos: usize,
+        guessed: Result<Vec<u32>, SwarmError>,
+        ms: f64,
+        made: ItsCheck,
+    ) {
+        let Some(block) = self.block.as_mut() else {
+            return;
+        };
+        let guesses = match guessed {
+            Ok(guesses) if guesses.is_empty() => return,
+            Ok(guesses) => guesses,
+            Err(e) => return block.stop(e.to_string()),
+        };
+        if made == ItsCheck::Alone {
+            block.draft_ms.record(ms);
+        }
+        opened.block.draft_ms = ms;
+        if opened.block.shadow {
+            block.shadow = Some(BlockShadow {
+                from: index_pos + 1,
+                guesses,
+                followed: 0,
+                draft_ms: ms,
+            });
+            opened.block.declined = true;
+        } else {
+            opened.worth = guesses.len();
+            opened.found = guesses;
+            opened.probe = false;
+            opened.block.round = true;
+        }
+    }
+
+    /// A round's guesses settled on: the other guessers where neither the
+    /// conversation nor the block drafter had any, and what a reply held to a
+    /// grammar may write.
+    #[allow(clippy::too_many_arguments)]
+    fn close_round(
+        &mut self,
+        model: &mut crate::inference::split::SplitModel,
+        kv_store: &crate::inference::split::KvCacheStore,
+        req_id_str: &str,
+        index_pos: usize,
+        next_token: u32,
+        generated: &[u32],
+        sampling: &crate::types::SamplingParams,
+        force_attn: bool,
+        held: Option<&mut crate::inference::reply_grammar::HeldReply>,
+        opened: Opened,
+    ) -> Result<Proposed, SwarmError> {
+        let Opened {
+            began,
+            settling,
+            plain_now,
+            room,
+            mut found,
+            mut worth,
+            mut probe,
+            long_copy,
+            declined,
+            head_wants,
+            block:
+                BlockTurn {
+                    declined: block_declined,
+                    probe: block_probe,
+                    round: mut block_round,
+                    draft_ms: block_draft_ms,
+                    ..
+                },
+        } = opened;
         let mut mtp_round = false;
         let mut mtp_declined = false;
         let mut mtp_guessed = 0;
@@ -11918,7 +12038,7 @@ impl LocalSpec {
         found.truncate(worth);
         Ok(Proposed {
             draft: found,
-            began: round_started,
+            began,
             one_offs_before,
             settling,
             long_copy,
@@ -12209,6 +12329,39 @@ enum ItsCheck {
     Alone,
     /// Other replies' too, in one pass ([`checked_together`]).
     WithOthers,
+}
+
+/// A round opened and not settled on yet ([`LocalSpec::open_round`]): what the
+/// conversation offered (`found`, of it `worth` checking), and what the block
+/// drafter is asked.
+struct Opened {
+    began: std::time::Instant,
+    settling: bool,
+    /// No guesses: the step is timed.
+    plain_now: bool,
+    room: usize,
+    found: Vec<u32>,
+    worth: usize,
+    probe: bool,
+    long_copy: bool,
+    declined: bool,
+    head_wants: bool,
+    block: BlockTurn,
+}
+
+/// The block drafter's part in a round.
+#[derive(Default)]
+struct BlockTurn {
+    /// How many guesses it is asked for.
+    asked: usize,
+    /// Only to learn whether it pays again.
+    probe: bool,
+    /// To be judged by the reply's next words, never checked ([`BlockShadow`]).
+    shadow: bool,
+    declined: bool,
+    /// The round's guesses are its own.
+    round: bool,
+    draft_ms: f64,
 }
 
 /// A round between its guesses and its check ([`LocalSpec::propose`]): what
@@ -18805,7 +18958,7 @@ fn checked_together(
 ) -> Result<Vec<usize>, SwarmError> {
     use crate::inference::slot_table::SlotState;
     let began = std::time::Instant::now();
-    let mut pass: Vec<InThePass> = Vec::with_capacity(decoding.len());
+    let mut opened: Vec<OpenedForThePass> = Vec::with_capacity(decoding.len());
     for &i in decoding {
         let slot = &mut active[i];
         let SlotState::Decoding {
@@ -18817,18 +18970,48 @@ fn checked_together(
             continue;
         };
         let (last_token, index_pos) = (*last_token, *index_pos);
-        let guesses = slot.guesses.as_mut().map(|g| {
+        let spec = slot.guesses.as_mut().and_then(|g| {
             g.together = true;
-            g
+            g.spec.as_mut()
         });
-        let proposed = match guesses.and_then(|g| g.spec.as_mut()) {
-            None => Ok(None),
+        let round = match spec {
+            None => None,
             Some(spec) => {
                 if let Some(next) = spec.hand_out(model, last_token) {
                     goes_on_with(slot, next, None);
                     continue;
                 }
-                spec.propose(
+                Some(spec.open_round(
+                    model,
+                    kv_store,
+                    &slot.req_id_str,
+                    last_token,
+                    ItsCheck::WithOthers,
+                ))
+            }
+        };
+        opened.push(OpenedForThePass {
+            slot: i,
+            last_token,
+            index_pos,
+            round,
+        });
+    }
+    drafted_together(model, active, &mut opened, force_attn);
+    let drafts_ms = began.elapsed().as_secs_f64() * 1000.0;
+    let mut pass: Vec<InThePass> = Vec::with_capacity(opened.len());
+    for OpenedForThePass {
+        slot: i,
+        last_token,
+        index_pos,
+        round,
+    } in opened
+    {
+        let slot = &mut active[i];
+        let spec = slot.guesses.as_mut().and_then(|g| g.spec.as_mut());
+        let proposed = match (spec, round) {
+            (Some(spec), Some(round)) => spec
+                .close_round(
                     model,
                     kv_store,
                     &slot.req_id_str,
@@ -18838,10 +19021,10 @@ fn checked_together(
                     &slot.sampling,
                     force_attn,
                     slot.held.as_mut(),
-                    ItsCheck::WithOthers,
+                    round,
                 )
-                .map(Some)
-            }
+                .map(Some),
+            _ => Ok(None),
         };
         let entered = proposed.and_then(|proposed| {
             let mut ids = vec![last_token];
@@ -18886,7 +19069,9 @@ fn checked_together(
     let capture = (!wanted.is_empty()).then_some(&wanted);
     let read = std::time::Instant::now();
     let outputs = step_each(model, kv_store, &items, capture, true, force_attn)?;
+    let sent_ms = read.elapsed().as_secs_f64() * 1000.0;
     let rows: usize = pass.iter().map(|p| p.rows).sum();
+    let replies = pass.len();
     let mut everybody = pass.len() == decoding.len();
     let mut words = 0;
     for (p, stepped) in pass.into_iter().zip(outputs) {
@@ -18919,8 +19104,100 @@ fn checked_together(
     }
     // Every word drawn, so the card has answered.
     let ms = began.elapsed().as_secs_f64() * 1000.0;
+    tracing::debug!(
+        replies,
+        rows,
+        words,
+        ms,
+        drafts_ms,
+        sent_ms,
+        read_ms = read.elapsed().as_secs_f64() * 1000.0,
+        "DIAG: a pass checked several replies' guesses (#790)"
+    );
     steps.a_pass_ran(everybody.then_some((words, ms)));
     Ok(decoding.to_vec())
+}
+
+/// A reply of a pass whose round is opened ([`LocalSpec::open_round`]), `None`
+/// where nothing guesses for it.
+struct OpenedForThePass {
+    slot: usize,
+    last_token: u32,
+    index_pos: usize,
+    round: Option<Opened>,
+}
+
+/// The block drafter's guesses for every reply of a pass whose round asks for
+/// some, in ONE forward of it (`BlockDrafter::draft_together`): made one reply
+/// after another they took as long as the shared check (6.5 ms each beside
+/// 23 ms for three, Qwen 3.5 4B, RTX 3070, 2026-12-28).
+fn drafted_together(
+    model: &SplitModel,
+    active: &mut [Slot],
+    opened: &mut [OpenedForThePass],
+    force_attn: bool,
+) {
+    let began = std::time::Instant::now();
+    let mut answers: Vec<(usize, Result<Vec<u32>, SwarmError>)> = Vec::new();
+    tokio::task::block_in_place(|| {
+        let _g = crate::inference::attn_kernel::ForceStandardAttnGuard::new(force_attn);
+        let (mut asked, mut asks) = (Vec::new(), Vec::new());
+        for (i, slot) in active.iter_mut().enumerate() {
+            let Some(at) = opened.iter().position(|o| o.slot == i) else {
+                continue;
+            };
+            let wanted = opened[at].round.as_ref().map_or(0, |r| r.block.asked);
+            let spec = slot.guesses.as_mut().and_then(|g| g.spec.as_mut());
+            let Some(spec) = spec.filter(|_| wanted > 0) else {
+                continue;
+            };
+            let o = &opened[at];
+            match spec.drafting(model, wanted, o.index_pos, o.last_token) {
+                Ok(ask) => {
+                    asked.push(at);
+                    asks.push(ask);
+                }
+                Err(e) => answers.push((at, Err(e))),
+            }
+        }
+        if asks.is_empty() {
+            return;
+        }
+        match attached_block_drafter(model) {
+            Ok(drafter) if crate::inference::split::drafts_go_together() => {
+                answers.extend(asked.into_iter().zip(drafter.draft_together(model, asks)));
+            }
+            Ok(drafter) => {
+                for (at, ask) in asked.into_iter().zip(asks) {
+                    answers.extend(
+                        drafter
+                            .draft_together(model, vec![ask])
+                            .into_iter()
+                            .map(|g| (at, g)),
+                    );
+                }
+            }
+            Err(e) => {
+                let why = e.to_string();
+                answers.extend(
+                    asked
+                        .into_iter()
+                        .map(|at| (at, Err(SwarmError::Internal(why.clone())))),
+                );
+            }
+        }
+    });
+    let share_ms = began.elapsed().as_secs_f64() * 1000.0 / answers.len().max(1) as f64;
+    for (at, guessed) in answers {
+        let o = &mut opened[at];
+        let spec = active[o.slot]
+            .guesses
+            .as_mut()
+            .and_then(|g| g.spec.as_mut());
+        if let (Some(spec), Some(round)) = (spec, o.round.as_mut()) {
+            spec.the_block_guessed(round, o.index_pos, guessed, share_ms, ItsCheck::WithOthers);
+        }
+    }
 }
 
 /// One reply's share of a pass read for several ([`checked_together`]): the

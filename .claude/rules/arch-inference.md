@@ -149,13 +149,13 @@ On ARM `gemm` multiplies one row and several differently: make every matmul it r
 
 ## Local speculative decoding — `inference::model_worker::ngram_spec_eligible`
 
-The single answer to "may this request be speculated?" (admission AND the loop); a solo request guesses via `diverts_to_guess`; check rows read once: `CheckRows`. A request queued behind a guessing reply moves it into the batch at a round's end (`ReplyEnd::JoinedTheBatch`); there replies guess in turns or are all checked in one pass, as measured (`guessing_turns`). Several requests' rows are ONE stack, end to end (`layers::RequestInStack`).
+The one answer to "may this request be speculated?" (admission AND the loop); a solo request guesses via `diverts_to_guess`; check rows read once: `CheckRows`. A request queued behind a guessing reply moves it into the batch at a round's end (`ReplyEnd::JoinedTheBatch`); there replies guess in turns or all are drafted for and checked in one pass, as measured (`guessing_turns`). Several requests' rows are ONE stack, end to end (`layers::RequestInStack`).
 
 → `docs/invariants/inference.md` § "A guessing reply joins the batch", § "Replies that share a worker guess in turns", § "Several requests' rows go through a layer as ONE stack"
 
 ## A prompt's length in tokens is a POSITION, not a statistic
 
-**`inference::pipeline::prompt::prompt_positions`** is the single answer; never estimate it.
+**`inference::pipeline::prompt::prompt_positions`** is the one answer; never estimate it.
 
 ## A model's turn-ender is found in its vocabulary, not taken from its declared EOS
 
@@ -207,7 +207,7 @@ Each takes committed positions only; a failure stops it, never the reply; a head
 
 ## A model that cannot write replies is refused off its header
 
-**`GgufTensorMeta::refusal`** (→ `ModelRefusal`) says no loader for the family, or an embedding model; every path running or fetching a model asks it.
+**`GgufTensorMeta::refusal`** (→ `ModelRefusal`): no loader for the family, or an embedding model; every path running or fetching a model asks it.
 
 → `docs/invariants/inference.md` § "A model that cannot write replies is refused off its header"
 

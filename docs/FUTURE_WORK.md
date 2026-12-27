@@ -4957,6 +4957,7 @@ where one alone with its drafter writes 144 and 102. Three causes, all fixed (fi
    shares one step, by measured prices. The 4B: two chats 102 → 199, three 124 → 182, one alone as before (~165). A/B `SWARMLLM_GUESSING_TURNS=0`.
 3. **Each reply's guesses were read in a pass of their own.** All of them in one (`model_worker::checked_together`), where that is measured to write
    more: the 4B on code 237 → 293 for two and 261 → 313 for three, a 7B coder 104 → 125 and 147 → 174, on a processor the 4B 18 → 22 and 23 → 30. A/B `SWARMLLM_CHECKS_IN_ONE_PASS=0`.
+   The block drafter makes the guesses of all of them in one forward too (two chats' round 34.7 → 30.5 ms). A/B `SWARMLLM_DRAFTS_IN_ONE_PASS=0`.
    `docs/invariants/inference.md` § "Replies that share a worker guess in turns", § "Several requests' rows go through a layer as ONE stack".
 
 **Prior art** (read 2026-12-27): nobody turns guessing off at 2-8 requests. llama.cpp's server puts every slot's token and its guesses in ONE
@@ -4965,8 +4966,9 @@ from measured acceptance; SmartSpec (arXiv 2406.14066) the count by tokens a uni
 that price while running, zero guesses among the choices. The trap: a price is only refreshed for the way that runs, so the other must be tried again.
 
 **Next:**
-(a) A shared pass as a captured graph, as a lone step and a lone check are.
-(b) The count of guesses is still chosen by what a check of the reply's OWN costs; a row in a shared pass is cheaper.
+(a) A shared pass as a captured graph, as a lone step and a lone check are. Little is left in it: 3 x 8 rows take 24.4 ms where one reply's 24 take 19.9 (4B).
+(b) The count of guesses is still chosen by what a check of the reply's OWN costs. A row in a shared pass is dearer (0.35-0.4 ms against 0.2, 4B), but worked
+    out over four fixed replies the best count moves the speed by 5% at most.
 (c) A prompt's chunk and the others' steps in one pass: the stack takes them, the tick still runs two.
 (d) Read it on the reporting card (12 GB, the 9B's drafter fits there) once it runs the release: its own test at 1 / 2 / 4 / 8.
 
