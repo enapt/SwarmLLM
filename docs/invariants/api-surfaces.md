@@ -1410,6 +1410,15 @@ Llama 3.3 70B from a processor laptop) waited 140 s and 116 s on a peer's 68-lay
   had, unused until then) for the attempt (`remote_generate::LoadingShown`). The read report or the first token
   replaces it; the attempt's end takes it down only while it still shows (`RequestTrace::clear_progress_in`, one lock),
   so a failover to a warm peer never inherits it.
+- **how long a load takes** (2026-12-28, #792), "about 90s left": what has to be read at the speed the computer that reads it
+  timed ITSELF (`model_load_ms_per_gib`, on the wire since #129; the planner's bytes a layer, `scheduler::time_to_load_there`),
+  peers one after the other as `LoadAllowance::for_segments` sums them. A computer that never timed a load names no time: the
+  planner's 10 s a GiB for it ranks computers and is no promise. It counts down by the clock where the line is READ
+  (`RequestTrace::note_loading`, `TraceInner::eta_ms`), since a load sends no reports, and goes when its time is up.
+- **a load HERE** (the same day): `ProgressPhase::LoadingModel` had its name, its key and 21 translations from the start and no
+  sender, so the first question to a model on this computer read "Getting ready…" for the whole load.
+  `ModelProcessPool::say_it_loads` sends it, at the one place a reply and the one place a pass meets its worker, less what the
+  worker has already been at it (the load begun while the owner typed, #424).
 
 **What a change must keep.** Never the 15-min warm guess (`peer_model_is_warm`, which `LoadAllowance` sizes the wait by):
 the chat line (`chat.js::_waitingHtml`) shows only what the daemon was told. The residency reading is the chat line's,

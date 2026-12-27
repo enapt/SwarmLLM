@@ -289,7 +289,27 @@ struct TraceInner {
     /// because prompt-token cost climbs with context and varies per model.
     progress_started: Option<Instant>,
     progress_base_done: u32,
+    /// When the model's load should be over ([`RequestTrace::note_loading`]).
+    load_ends: Option<Instant>,
 }
+
+impl TraceInner {
+    /// What is left of the current phase, by its own rate or, of a load, by the
+    /// clock. `None` in a load's last second and past its time: one that takes
+    /// longer than its computer's others did takes nobody knows how long.
+    fn eta_ms(&self) -> Option<u64> {
+        let by_the_clock = || {
+            let left = self.load_ends?.checked_duration_since(Instant::now())?;
+            u64::try_from(left.as_millis())
+                .ok()
+                .filter(|ms| *ms >= 1000)
+        };
+        self.progress.as_ref()?.eta_ms.or_else(by_the_clock)
+    }
+}
+
+/// The phase while a model is read into memory, here or on another computer.
+pub const LOADING_PHASE: &str = "loading_model";
 
 /// A point-in-time view of what a not-yet-streaming request is doing.
 ///
@@ -363,7 +383,7 @@ impl LivePhase {
             LivePhase::FetchingPictureReader => "fetching_picture_reader",
             LivePhase::ContactingNodes => "contacting_nodes",
             LivePhase::Starting => "starting",
-            LivePhase::LoadingModel => "loading_model",
+            LivePhase::LoadingModel => LOADING_PHASE,
             LivePhase::ReadingPicture => "reading_picture",
             LivePhase::ReadingPrompt => "reading_prompt",
             LivePhase::Working => "working",
@@ -511,6 +531,23 @@ impl RequestTrace {
     /// comments for the rest of the reply. This is the one writer, so every
     /// source is covered.
     pub fn set_progress(&self, phase: &'static str, done: u32, total: u32) {
+        self.note_progress(phase, done, total, None);
+    }
+
+    /// The model is being read into memory, which takes about `takes` more:
+    /// what the computer that reads it was timed at, `None` where it never was
+    /// (a guess would be shown as a promise).
+    pub fn note_loading(&self, takes: Option<std::time::Duration>) {
+        self.note_progress(LOADING_PHASE, 0, 0, takes);
+    }
+
+    fn note_progress(
+        &self,
+        phase: &'static str,
+        done: u32,
+        total: u32,
+        takes: Option<std::time::Duration>,
+    ) {
         let now = Instant::now();
         let mut inner = self.lock();
         if self.ttft_us.load(Ordering::Relaxed) != 0 {
@@ -524,6 +561,8 @@ impl RequestTrace {
             inner.progress_started = Some(now);
             inner.progress_base_done = done;
         }
+
+        inner.load_ends = takes.and_then(|t| now.checked_add(t));
 
         let started = inner.progress_started.unwrap_or(now);
         let elapsed = now.saturating_duration_since(started);
@@ -561,6 +600,7 @@ impl RequestTrace {
         if let Some(started) = inner.progress_started {
             snap.elapsed_ms = started.elapsed().as_millis() as u64;
         }
+        snap.eta_ms = inner.eta_ms();
         Some(snap)
     }
 
@@ -591,7 +631,7 @@ impl RequestTrace {
             LivePhase::Writing
         } else if let Some(p) = progress.as_ref() {
             match p.phase {
-                "loading_model" => LivePhase::LoadingModel,
+                LOADING_PHASE => LivePhase::LoadingModel,
                 "prefill" => LivePhase::ReadingPrompt,
                 crate::daemon::state::pictures::PICTURE_PHASE => LivePhase::ReadingPicture,
                 _ => LivePhase::Working,
@@ -618,7 +658,7 @@ impl RequestTrace {
             percent: progress.as_ref().and_then(|p| p.percent),
             done: progress.as_ref().map(|p| p.done).unwrap_or(0),
             total: progress.as_ref().map(|p| p.total).unwrap_or(0),
-            eta_ms: progress.as_ref().and_then(|p| p.eta_ms),
+            eta_ms: inner.eta_ms(),
             elapsed_ms: self.t_admitted.elapsed().as_millis() as u64,
             route: inner.route,
             attempt: inner.assemblies,
@@ -645,6 +685,7 @@ impl RequestTrace {
         inner.progress = None;
         inner.progress_started = None;
         inner.progress_base_done = 0;
+        inner.load_ends = None;
     }
 
     /// Drop progress only while it still shows `phase` — for a phase one
@@ -658,6 +699,7 @@ impl RequestTrace {
             inner.progress = None;
             inner.progress_started = None;
             inner.progress_base_done = 0;
+            inner.load_ends = None;
         }
     }
 
@@ -1639,6 +1681,43 @@ mod tests {
         assert_eq!(live.phase, LivePhase::ReadingPrompt);
         assert_eq!(live.percent, Some(12));
         assert_eq!(live.total, 1024);
+    }
+
+    /// A load says how long is left where the computer that loads was timed
+    /// (#792), by the clock and not by reports, which a load has none of; once
+    /// the time is up it says nothing more than that it loads. The prompt's read
+    /// after it goes by its own rate.
+    #[test]
+    fn a_load_counts_down_and_says_nothing_once_its_time_is_up() {
+        use std::time::Duration;
+        let t = RequestTrace::new(uuid::Uuid::new_v4(), "m", "chat");
+        t.mark_dequeued();
+        t.note_loading(Some(Duration::from_secs(90)));
+        let live = t.live_status();
+        assert_eq!(live.phase, LivePhase::LoadingModel);
+        let left = live.eta_ms.expect("a timed load says how long");
+        assert!((60_000..=90_000).contains(&left), "{left}");
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(t.live_status().eta_ms.unwrap() < left, "it counts down");
+        assert!(t.progress().unwrap().eta_ms.unwrap() < left);
+
+        t.set_progress("prefill", 0, 1024);
+        assert_eq!(t.live_status().eta_ms, None, "the read has its own rate");
+
+        for takes in [None, Some(Duration::ZERO), Some(Duration::MAX)] {
+            t.note_loading(takes);
+            let live = t.live_status();
+            assert_eq!(
+                (live.phase, live.eta_ms),
+                (LivePhase::LoadingModel, None),
+                "{takes:?}"
+            );
+        }
+        t.note_loading(Some(Duration::from_secs(90)));
+        t.clear_progress_in(LOADING_PHASE);
+        assert_eq!(t.progress().map(|p| p.eta_ms), None);
+        t.set_progress(LOADING_PHASE, 0, 0);
+        assert_eq!(t.live_status().eta_ms, None, "the next one is not it");
     }
 
     /// A phase name this build does not know must not blank the line. A newer

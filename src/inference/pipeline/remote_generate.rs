@@ -1679,21 +1679,13 @@ impl PipelineExecutor {
         // (#549 (b)) — its own word (`peer_says_none_of_it_is_loaded`), never
         // the 15-min warm guess `LoadAllowance` sizes the wait by. Taken down
         // on every way this attempt ends.
-        let peers_load_first = {
-            let local = self.shared_state.identity.node_id();
-            waited_on.iter().filter(|s| s.node_id != *local).any(|s| {
-                let peer = self.shared_state.peer_registry.get(&s.node_id);
-                crate::inference::scheduler::peer_says_none_of_it_is_loaded(
-                    peer.as_ref().and_then(|p| p.capability.as_ref()),
-                    &self.request.model_id.0,
-                )
-            })
-        };
-        if peers_load_first {
+        let peers_load_first = PeersLoad::before_the_reply(&self.shared_state, waited_on);
+        if let Some(load) = peers_load_first {
             tracing::debug!(
                 request_id = %self.request.id,
                 model_id = %self.request.model_id,
                 hand_off = ?hand_off,
+                takes = ?load.takes,
                 "DIAG: a peer this hand-off waits on says it has none of the model loaded — the line reads Loading the model"
             );
         }
@@ -2700,8 +2692,44 @@ fn how_guessed_words(how: Option<&swarmllm_types::HowGuessed>) -> String {
     words
 }
 
-/// The progress phase a hand-off puts up while a peer it waits on loads.
-const LOADING_PHASE: &str = "loading_model";
+use crate::inference::trace::LOADING_PHASE;
+
+/// What the peers a hand-off's first token waits behind have to load first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PeersLoad {
+    /// How long, where each of them has timed a load of its own (#792).
+    takes: Option<std::time::Duration>,
+}
+
+impl PeersLoad {
+    /// `None` where none of them says it has nothing of the model loaded. One
+    /// load after the other, as `LoadAllowance::for_segments` sums them.
+    fn before_the_reply(
+        state: &crate::daemon::SharedState,
+        waited_on: &[crate::types::PipelineSegment],
+    ) -> Option<Self> {
+        let local = state.identity.node_id();
+        let mut loads = waited_on
+            .iter()
+            .filter(|s| s.node_id != *local)
+            .filter_map(|s| {
+                let model = &s.shard_id.model_id;
+                let there = state.peer_registry.get(&s.node_id)?.capability.clone()?;
+                crate::inference::scheduler::peer_says_none_of_it_is_loaded(Some(&there), &model.0)
+                    .then(|| {
+                        crate::inference::scheduler::time_to_load_there(
+                            state,
+                            &there,
+                            model,
+                            s.layer_range,
+                        )
+                    })
+            })
+            .peekable();
+        loads.peek()?;
+        Some(Self { takes: loads.sum() })
+    }
+}
 
 /// "Loading the model…" on the asking request's line while a peer its first
 /// token waits behind says it has none of the model loaded (#549 (b)). The
@@ -2713,13 +2741,13 @@ struct LoadingShown(Option<std::sync::Arc<crate::inference::trace::RequestTrace>
 impl LoadingShown {
     fn start(
         trace: Option<std::sync::Arc<crate::inference::trace::RequestTrace>>,
-        peers_load_first: bool,
+        peers_load_first: Option<PeersLoad>,
     ) -> Self {
-        let shown = trace.filter(|_| peers_load_first);
-        if let Some(trace) = shown.as_ref() {
-            trace.set_progress(LOADING_PHASE, 0, 0);
-        }
-        Self(shown)
+        let Some((trace, load)) = trace.zip(peers_load_first) else {
+            return Self(None);
+        };
+        trace.note_loading(load.takes);
+        Self(Some(trace))
     }
 }
 
@@ -2783,9 +2811,10 @@ mod loading_line_tests {
     /// with the model loaded leaves the line as it was.
     #[test]
     fn a_hand_off_to_a_peer_loading_the_model_reads_loading_until_its_read_reports() {
+        let nothing_timed = Some(PeersLoad { takes: None });
         let trace = waiting_on_a_peer();
         {
-            let _shown = LoadingShown::start(Some(Arc::clone(&trace)), true);
+            let _shown = LoadingShown::start(Some(Arc::clone(&trace)), nothing_timed);
             assert_eq!(trace.live_status().phase, LivePhase::LoadingModel);
         }
         assert_eq!(
@@ -2794,7 +2823,7 @@ mod loading_line_tests {
             "the attempt's end takes it down"
         );
         {
-            let _shown = LoadingShown::start(Some(Arc::clone(&trace)), true);
+            let _shown = LoadingShown::start(Some(Arc::clone(&trace)), nothing_timed);
             trace.set_progress("prefill", 2, 8);
             assert_eq!(trace.live_status().phase, LivePhase::ReadingPrompt);
         }
@@ -2804,7 +2833,7 @@ mod loading_line_tests {
             "the read that replaced it is kept"
         );
         let warm = waiting_on_a_peer();
-        let _shown = LoadingShown::start(Some(Arc::clone(&warm)), false);
+        let _shown = LoadingShown::start(Some(Arc::clone(&warm)), None);
         assert_eq!(warm.live_status().phase, LivePhase::ContactingNodes);
     }
 }
@@ -3092,6 +3121,77 @@ mod first_token_budget_tests {
             None,
         );
         state
+    }
+
+    /// The line's time is the peers' own (#792): the size of what each has to
+    /// read at the speed it timed itself, one after the other. One that never
+    /// timed a load, or whose model this node knows no size of, leaves the line
+    /// without a time; one that has it loaded is not waited for.
+    #[test]
+    fn a_peers_load_is_told_at_the_speed_it_timed_itself() {
+        const GIB: u64 = 1 << 30;
+        let state = test_state();
+        let peer = |id: u8, resident: u32, ms_per_gib: Option<u32>| {
+            let node = crate::types::NodeId([id; 32]);
+            let mut info = crate::inference::pipeline::tests::peer_advertising(&node, 0);
+            let there = info.capability.as_mut().expect("a peer that advertises");
+            there.resident_layers =
+                serde_json::from_value(serde_json::json!([{"model_id": "m", "layers": resident}]))
+                    .expect("as a peer sends it");
+            there.model_load_ms_per_gib = ms_per_gib;
+            state.peer_registry.insert(node, info);
+            segment([id; 32])
+        };
+        let (slow, quick, warm, untimed) = (
+            peer(1, 0, Some(14_000)),
+            peer(2, 0, Some(1_000)),
+            peer(3, 32, Some(14_000)),
+            peer(4, 0, None),
+        );
+        let told = |segments: &[&crate::types::PipelineSegment]| {
+            let segments: Vec<_> = segments.iter().map(|s| (*s).clone()).collect();
+            PeersLoad::before_the_reply(&state, &segments).map(|l| l.takes)
+        };
+        assert_eq!(told(&[&slow]), Some(None), "the model's size is not known");
+        state
+            .model_registry
+            .register_manifest(crate::types::ModelManifest {
+                id: crate::types::ModelId("m".into()),
+                name: "M".into(),
+                architecture: crate::types::ModelArchitecture::Llama,
+                num_layers: 32,
+                num_params_billions: 12.0,
+                quantization: crate::types::Quantization::Q4KM,
+                total_size_bytes: 7 * GIB,
+                shard_count: 1,
+                shards: vec![crate::types::ShardInfo {
+                    index: 0,
+                    layer_range: (0, 32),
+                    size_bytes: 7 * GIB,
+                    hash: [0u8; 32],
+                    tensors: vec![],
+                }],
+                tokenizer_hash: [0u8; 32],
+                manifest_hash: [0u8; 32],
+                publisher: crate::types::NodeId([0u8; 32]),
+                publish_date: chrono::Utc::now(),
+                license: "MIT".into(),
+                mmproj: None,
+                context_length: None,
+                header: None,
+            });
+        let secs = |s| Some(Some(std::time::Duration::from_secs(s)));
+        assert_eq!(told(&[&slow]), secs(98));
+        assert_eq!(told(&[&slow, &warm, &quick]), secs(105));
+        assert_eq!(told(&[&slow, &untimed]), Some(None));
+        assert_eq!(told(&[&warm]), None);
+        assert_eq!(
+            told(&[&segment([9; 32])]),
+            None,
+            "a peer nothing is known of"
+        );
+        // A number no disk has is no countdown.
+        assert_eq!(told(&[&peer(5, 0, Some(u32::MAX))]), secs(420));
     }
 
     #[test]

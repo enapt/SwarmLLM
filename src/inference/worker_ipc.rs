@@ -626,7 +626,7 @@ impl ProgressPhase {
     /// frontend and the admin API both key off these strings.
     pub fn as_str(self) -> &'static str {
         match self {
-            ProgressPhase::LoadingModel => "loading_model",
+            ProgressPhase::LoadingModel => crate::inference::trace::LOADING_PHASE,
             ProgressPhase::Prefill => "prefill",
         }
     }

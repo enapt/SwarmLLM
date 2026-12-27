@@ -1214,7 +1214,12 @@ pub(super) fn spawn_progress_forwarder(
                     let Some(trace) = shared_state.active_traces.get(&event.request_id) else {
                         continue;
                     };
-                    trace.set_progress(event.phase.as_str(), event.done, event.total);
+                    match event.phase {
+                        crate::inference::worker_ipc::ProgressPhase::LoadingModel => {
+                            trace.note_loading(event.takes);
+                        }
+                        phase => trace.set_progress(phase.as_str(), event.done, event.total),
+                    }
                     if let Some(p) = trace.progress() {
                         tracing::debug!(
                             request_id = %event.request_id,

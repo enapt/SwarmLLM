@@ -1832,6 +1832,28 @@ fn weight_bytes_per_layer(
     manifest.total_size_bytes.saturating_sub(elsewhere) / u64::from(manifest.num_layers.max(1))
 }
 
+/// How long the computer behind `capability` takes to read `layers` of a model
+/// into memory, at the speed it timed itself — the planner's bytes a layer.
+/// `None` where it never timed a load: what is charged for that
+/// ([`UNMEASURED_LOAD_MS_PER_GIB`]) ranks computers, it tells nobody a time.
+pub(crate) fn time_to_load_there(
+    state: &SharedState,
+    capability: &swarmllm_types::NodeCapability,
+    model_id: &ModelId,
+    layers: (u32, u32),
+) -> Option<std::time::Duration> {
+    let ms_per_gib = capability.model_load_ms_per_gib?;
+    let manifest = state.model_registry.get_manifest(model_id)?;
+    let off_card = state
+        .gguf_meta_for(model_id)
+        .map_or(KeptOffTheCard::default(), |m| m.kept_off_the_card());
+    let bytes = weight_bytes_per_layer(&manifest, off_card, false)
+        .saturating_mul(u64::from(layers.1.saturating_sub(layers.0)));
+    Some(crate::inference::process_pool::time_to_read(
+        bytes, ms_per_gib,
+    ))
+}
+
 /// `(fixed_mb, per_layer_mb)` for a model whose header is not here: the
 /// lightest layer its parts list names, and nothing else — no cache, no
 /// process, no output head. Never more than the real curve

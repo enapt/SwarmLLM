@@ -4994,9 +4994,11 @@ that reads 1 GiB of a model in 14.0 s by its own measurement (`model_load_ms_per
 the planner priced this load at 93 s and had no other holder to choose. The 26B-A4B's request that crossed this computer waited on a computer upstream: ours
 was loaded 1.8 s after it was asked and saw its first forward 62 s later. Llama 3.2 3B went to a processor at 8 tokens a second, its
 usual pace; the only other whole holder is that Mac, with about 30 s of loading.
+**Since 2026-12-28** the wait says what it is: "Loading the model… about 90s left", from the speed the loading computer timed itself, for a hand-off and
+for a model on this computer (which had read "Getting ready…" throughout).
 **Next:** (1) hosting weighs a holder by the wait it means: a model asked for, whose every whole holder loads slower than, say, 30 s, counts as short of a
-holder; (2) a computer that loads this slowly keeps the models it is asked for in memory longer than one that reloads in 2 s; (3) the wait line names the
-load ("that computer is loading the model, about 90 s"): the price is known when the request is sent.
+holder; (2) a computer that loads this slowly keeps the models it is asked for in memory longer: #424 (4), dropped 12-15 at 2.8% of unloads, waits for a
+count of real waits; (3) a split driven from here still reads "Contacting the other computers…" while one of its peers loads.
 
 #### #793 — A virtual machine whose host took back its idle memory offers room for nothing, though the memory returns when used
 `P2` · placement / memory · **built 2026-12-27, in two steps**, residual: the reported machine itself · from a field report (v0.3.363); related: #219, #372, #791

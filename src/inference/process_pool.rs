@@ -121,6 +121,11 @@ pub struct ProgressEvent {
     /// Where the pass began reading — the positions before it came from the
     /// cache (`WorkerMsg::Progress::from`, #430).
     pub from: u32,
+    /// Of [`ProgressPhase::LoadingModel`]: how much longer it should take, where
+    /// this computer's loads were timed.
+    ///
+    /// [`ProgressPhase::LoadingModel`]: crate::inference::worker_ipc::ProgressPhase::LoadingModel
+    pub takes: Option<std::time::Duration>,
 }
 
 /// Item 8 Phase 2b: worker-initiated cross-node prefix-KV probe. The
@@ -2256,6 +2261,15 @@ impl LoadRate {
     }
 }
 
+/// How long a computer that reads a GiB of a model in `ms_per_gib` takes to read
+/// `bytes` of one. A peer states its own rate: past what a load is timed at
+/// ([`LoadRate::MAX_MS_PER_GIB`]) it is read as that.
+pub(crate) fn time_to_read(bytes: u64, ms_per_gib: u32) -> std::time::Duration {
+    let whole = u128::from(bytes) * u128::from(ms_per_gib.min(LoadRate::MAX_MS_PER_GIB));
+    let ms = whole >> 30;
+    std::time::Duration::from_millis(u64::try_from(ms).unwrap_or(u64::MAX))
+}
+
 /// Where a worker's side-band messages go — the ones that answer no request.
 /// Each channel is unset in a bare pool (unit tests, before startup), and the
 /// message is then dropped.
@@ -2387,6 +2401,7 @@ async fn reader_actor(
                             done,
                             total,
                             from,
+                            takes: None,
                         });
                     }
                     continue;
@@ -6981,6 +6996,40 @@ impl ModelProcessPool {
     /// its own loads; `None` until a load big enough to say has been timed.
     pub(crate) fn load_ms_per_gib(&self) -> Option<u32> {
         self.load_rate.ms_per_gib()
+    }
+
+    /// `request_id` waits for its model to be read into memory here: tell whoever
+    /// asked, and for how much longer. The first question to a model read
+    /// "Getting ready…" for the whole load, a minute and more from a slow disk
+    /// (#792): the phase had a name and all its translations, and nothing sent it.
+    fn say_it_loads(
+        &self,
+        request_id: Uuid,
+        model_id: &ModelId,
+        layer_range: (u32, u32),
+        handle: &WorkerHandle,
+    ) {
+        if handle.has_loaded.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(tx) = self.progress_tx.get() else {
+            return;
+        };
+        let takes = self.load_ms_per_gib().and_then(|ms_per_gib| {
+            let read = self.footprint_inputs(model_id, Some(layer_range))?;
+            let whole = time_to_read(read.quantized_weight_bytes, ms_per_gib);
+            // One begun before the question came (its owner typing) is part done.
+            Some(whole.saturating_sub(handle.spawned_at.elapsed()))
+        });
+        // As every progress note: a full channel means a line that lags.
+        let _ = tx.try_send(ProgressEvent {
+            request_id,
+            phase: crate::inference::worker_ipc::ProgressPhase::LoadingModel,
+            done: 0,
+            total: 0,
+            from: 0,
+            takes,
+        });
     }
 
     /// This node's load rate as kept across restarts (`daemon::state::load_rate`).
@@ -16550,6 +16599,7 @@ impl ModelProcessPool {
         let handle = handle?;
         if starts_a_pass {
             handle.note_pass_range(forward.request_id, forward.layer_range);
+            self.say_it_loads(forward.request_id, &model_id, forward.layer_range, &handle);
         }
         crate::inference::cancel::bail_if_cancelled(cancel.as_ref())?;
 
@@ -17620,6 +17670,7 @@ impl ModelProcessPool {
             .await;
         self.note_load_refusal(request_id, model_id, layer_range, &handle, requester);
         let handle = handle?;
+        self.say_it_loads(request_id, model_id, layer_range, &handle);
 
         // Kept for the post-generation stop-marker trim below; `sampling` is
         // moved into the IPC message.
@@ -29443,6 +29494,46 @@ mod admission_tests {
 
     fn pool() -> ModelProcessPool {
         ModelProcessPool::new(std::path::PathBuf::from("/tmp/swarmllm-admission-test"))
+    }
+
+    /// A question whose model is still to be read into memory here says so, with
+    /// the time this computer's own loads take (#792); one that finds it loaded
+    /// says nothing, and an untimed computer names no time. Its caller sends
+    /// it for every reply and every pass that starts one.
+    #[tokio::test]
+    async fn a_question_that_waits_for_a_load_is_told_so_and_for_how_long() {
+        use crate::inference::worker_ipc::ProgressPhase;
+        let p = pool();
+        let m = ModelId("still-on-the-disk".into());
+        p.test_footprint_inputs.insert(m.clone(), thirty_b_a3b());
+        let (tx, mut told) = tokio::sync::mpsc::channel(4);
+        p.set_progress_tx(tx);
+        let worker = super::tests::fake_worker_handle(false).await;
+        worker.has_loaded.store(false, Ordering::Release);
+        let asked = Uuid::new_v4();
+
+        p.say_it_loads(asked, &m, (0, 48), &worker);
+        let first = told.try_recv().expect("the load is told");
+        assert_eq!(
+            (first.request_id, first.phase, first.takes),
+            (asked, ProgressPhase::LoadingModel, None)
+        );
+
+        p.observe_load_for_test(1 << 30, 10_000);
+        p.say_it_loads(asked, &m, (0, 48), &worker);
+        let whole = told.try_recv().unwrap().takes.expect("timed");
+        // 10.5 GiB at 10 s each, less what the worker has been at it.
+        assert!((90..=106).contains(&whole.as_secs()), "{whole:?}");
+        p.say_it_loads(asked, &m, (0, 24), &worker);
+        let half = told.try_recv().unwrap().takes.expect("timed");
+        assert!(
+            half < whole / 2 + std::time::Duration::from_secs(4),
+            "{half:?}"
+        );
+
+        worker.has_loaded.store(true, Ordering::Release);
+        p.say_it_loads(asked, &m, (0, 48), &worker);
+        assert!(told.try_recv().is_err(), "loaded: nothing to wait for");
     }
 
     /// A model the loader will not split is never offered a split.
