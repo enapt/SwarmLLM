@@ -1,0 +1,9 @@
+[package]
+name = "mac-memory"
+version = "0.0.0"
+edition = "2021"
+publish = false
+[workspace]
+[dependencies]
+libc = "0.2.191"
+sysinfo = "0.38"

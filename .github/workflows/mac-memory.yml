@@ -1,0 +1,20 @@
+name: Mac memory reading
+# Measures what a Mac calls available memory while another program holds some.
+on:
+  push:
+    branches: [bench/mac-memory]
+permissions:
+  contents: read
+jobs:
+  read:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: cd bench/mac-memory && cargo test --release 2>&1 | tail -15
+      - run: cd bench/mac-memory && cargo clippy --release --all-targets -- -D warnings -A dead_code
+      - run: cd bench/mac-memory && cargo run --release
