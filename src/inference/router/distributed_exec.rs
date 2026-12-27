@@ -372,6 +372,7 @@ pub(super) async fn execute_distributed_batch(
                 // Same point in the sequence as `dispatch_single`, so both
                 // paths salvage before anything interprets the outcome.
                 let output = super::salvaged_reply_if_lost(&shared_state, request.id, output);
+                let output = super::naming_a_build_with_room(&shared_state, output, &request).await;
                 trace.finish_from(&request, &output);
                 shared_state.publish_request_trace(&trace);
 
@@ -2128,6 +2129,7 @@ mod tests {
         let short = SwarmError::SwarmShortOfMemory {
             model_id: mid.0.clone(),
             room: "none".into(),
+            other_build: String::new(),
         };
         let keep = crate::types::KeepAsked::Unasked;
         let (tx, mut rx) = mpsc::channel(16);
@@ -2246,6 +2248,7 @@ mod tests {
         let short = SwarmError::SwarmShortOfMemory {
             model_id: "llama-3.2-3b-instruct-q4-k-m".into(),
             room: "room for 0 of its 28 layers".into(),
+            other_build: String::new(),
         };
         assert_eq!(
             wait_for_holders(&short, s(17), true),
@@ -2408,6 +2411,7 @@ mod tests {
                     Err(SwarmError::SwarmShortOfMemory {
                         model_id: "qwen3.8-27b-q4-k-m".into(),
                         room: "room for about 58 of its 64 layers".into(),
+                        other_build: String::new(),
                     })
                 }
             },

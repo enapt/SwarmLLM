@@ -110,6 +110,67 @@ fn assemble_single_node_pipeline() {
     assert_eq!(assignment.segments[0].node_id, local_id);
 }
 
+/// A model refused for want of room names another upload of the SAME model that
+/// would be given a route now (#791), and only one that would: not one nobody
+/// holds all of, not another model, not the refused upload itself.
+#[test]
+fn a_refused_model_names_the_upload_of_it_that_has_a_route() {
+    let state = make_shared_state();
+    let local_id = state.identity.node_id().clone();
+    let whole = |id: &str| {
+        let shard = ShardInfo {
+            index: 0,
+            layer_range: (0, 32),
+            size_bytes: 4_000_000_000,
+            hash: [0u8; 32],
+            tensors: vec![],
+        };
+        state
+            .model_registry
+            .register_manifest(make_manifest(id, 32, vec![shard]));
+    };
+    let held = |id: &str| {
+        let shard = ShardId {
+            model_id: ModelId(id.into()),
+            index: 0,
+        };
+        state
+            .model_registry
+            .record_shard_holder(shard, local_id.clone());
+    };
+    let refused = ModelId("qwen3.6-35b-a3b-q4-k-m".into());
+    for id in [
+        refused.0.as_str(),
+        "qwen-qwen3.6-35b-a3b-q4-k-m",
+        "qwen3.6-35b-a3b-ud-q4-k-m",
+        "qwen3.6-27b-q4-k-m",
+    ] {
+        whole(id);
+    }
+    held("qwen3.6-27b-q4-k-m");
+    held(&refused.0);
+    let asked = uuid::Uuid::new_v4();
+    let named = || {
+        PipelineScheduler::new(state.clone()).another_build_with_a_route(
+            &refused,
+            asked,
+            crate::types::KeepAsked::Unasked,
+        )
+    };
+    assert_eq!(named(), None, "its other uploads have no holder");
+    held("qwen3.6-35b-a3b-ud-q4-k-m");
+    assert_eq!(named(), Some(ModelId("qwen3.6-35b-a3b-ud-q4-k-m".into())));
+    // The computer that turned this request down is not the room for it, and the
+    // question leaves nothing behind.
+    let refusal = crate::daemon::state::LocalMemoryRefusal {
+        layers_refused: Some(32),
+        layers_fitting: None,
+    };
+    state.local_memory_refusals.insert(asked, refusal);
+    assert_eq!(named(), None, "its one holder refused this request");
+    assert_eq!(state.local_memory_refusals.len(), 1);
+}
+
 /// The log a reader opens to ask "was that peer passed over for my request?"
 /// must tie each priced candidate to the request, so it can be read beside the
 /// `Pipeline segment` lines that name where the request went.
@@ -8698,6 +8759,7 @@ fn holding_part_of_a_model_counts_toward_holding_all_of_it() {
 /// node's memory and the last rung is the one that plans past it.
 fn a_full_holder_with_no_room(
     request_refused: bool,
+    purpose: super::Purpose,
 ) -> (Result<PipelineAssignment, SwarmError>, NodeId) {
     // Room for nothing: a 40 MB budget against 50 MB of fixed terms. Set in
     // CONFIG, because a real `SharedState` installs a live budget provider that
@@ -8738,7 +8800,7 @@ fn a_full_holder_with_no_room(
             &model,
             &local,
             rid,
-            super::Purpose::Route,
+            purpose,
             Some(64),
             crate::types::KeepAsked::Unasked,
         ),
@@ -8756,7 +8818,7 @@ fn a_full_holder_with_no_room(
 fn a_replan_after_a_local_refusal_does_not_plan_past_the_local_bound_again() {
     // THE CONTROL: before any refusal the last rung plans past the bound, so
     // the loader can decide and name the shortfall — unchanged behaviour.
-    let (first, local) = a_full_holder_with_no_room(false);
+    let (first, local) = a_full_holder_with_no_room(false, Purpose::Route);
     let first = first.expect("before a refusal, the unbounded rung still lets the loader decide");
     let ours: u32 = first
         .segments
@@ -8770,11 +8832,27 @@ fn a_replan_after_a_local_refusal_does_not_plan_past_the_local_bound_again() {
         first.segments
     );
 
-    let (replan, _) = a_full_holder_with_no_room(true);
+    let (replan, _) = a_full_holder_with_no_room(true, Purpose::Route);
     assert!(
         replan.is_err(),
         "after the loader refused, no plan past its bound: {:?}",
         replan.map(|a| a.segments)
+    );
+}
+
+/// Nobody is TOLD there is room on a plan that goes past it (#791): the last
+/// rungs try because trying beats refusing, and a refusal that names a build
+/// which is refused too sends its reader round in a circle. The control is the
+/// same computer and the same model, asked for a request.
+#[test]
+fn a_build_is_not_named_on_a_plan_past_the_room_there_is() {
+    let (tried, _) = a_full_holder_with_no_room(false, Purpose::Route);
+    tried.expect("a request is tried past this node's own bound");
+    let (promised, _) = a_full_holder_with_no_room(false, Purpose::WithinOffers);
+    assert!(
+        promised.is_err(),
+        "room for nothing, promised: {:?}",
+        promised.map(|a| a.segments)
     );
 }
 

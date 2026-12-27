@@ -540,6 +540,7 @@ pub(crate) fn report_after_a_replan(
         Some(o) => SwarmError::SwarmShortOfMemory {
             model_id: model_id.to_string(),
             room: crate::error::describe_room_by_holder(o.layers, o.num_layers, &o.holders),
+            other_build: String::new(),
         },
         None => SwarmError::HoldersDeclined {
             model_id: model_id.to_string(),
@@ -558,6 +559,7 @@ pub(crate) fn report_after_a_replan(
                 }
                 ours
             }),
+            other_build: String::new(),
         },
     }
 }
@@ -756,6 +758,52 @@ fn another_replan_is_due(
     replans < MAX_REPLANS
         && (replans == 0
             || a_further_replan_is_earned(err, used_remote_segment, attempt_took, taught))
+}
+
+/// A refusal for want of room, with the name of another build of the same model
+/// there is room for (`PipelineScheduler::another_build_with_a_route`, #791): "retrying will not
+/// help" is no answer while the same model runs under another name. Any other
+/// outcome is handed back as it came. On every path that ends a request, after
+/// [`salvaged_reply_if_lost`].
+pub(super) async fn naming_a_build_with_room(
+    shared: &Arc<SharedState>,
+    output: Result<InferenceOutput, SwarmError>,
+    request: &InferenceRequest,
+) -> Result<InferenceOutput, SwarmError> {
+    let mut refused = match output {
+        Ok(reply) => return Ok(reply),
+        Err(refused) => refused,
+    };
+    let (SwarmError::SwarmShortOfMemory {
+        model_id,
+        room: said,
+        other_build,
+    }
+    | SwarmError::HoldersDeclined {
+        model_id,
+        reason: said,
+        other_build,
+    }) = &mut refused
+    else {
+        return Err(refused);
+    };
+    let planner = crate::inference::scheduler::PipelineScheduler::new(shared.clone());
+    let (model_id, request_id, keep) = (
+        crate::types::ModelId(model_id.clone()),
+        request.id,
+        request.keep,
+    );
+    let found = tokio::task::spawn_blocking(move || {
+        planner.another_build_with_a_route(&model_id, request_id, keep)
+    })
+    .await;
+    if let Ok(Some(build)) = found {
+        let stop = if said.ends_with('.') { "" } else { "." };
+        *other_build = format!(
+            "{stop} {build} is the same model, and the computers holding it offer room for it."
+        );
+    }
+    Err(refused)
 }
 
 /// Hand back the work a definitively-failed request had already done.
@@ -1960,6 +2008,7 @@ impl InferenceRouter {
             // has run and failed too. Anything this request managed to generate
             // is better in the caller's hands than discarded.
             output = salvaged_reply_if_lost(&shared_state, request.id, output);
+            output = naming_a_build_with_room(&shared_state, output, &request).await;
 
             let elapsed = request_start.elapsed();
 

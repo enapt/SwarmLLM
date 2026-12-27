@@ -42,12 +42,23 @@ pub enum Purpose {
     /// Something is asking what would happen — the dashboard's route preview.
     /// The plan is identical; only its loudness differs.
     Preview,
+    /// Somebody is about to be TOLD there is room
+    /// ([`PipelineScheduler::another_build_with_a_route`]). A preview too, but
+    /// never past what the computers offer: a request is worth trying there,
+    /// and a promise is not.
+    WithinOffers,
 }
 
 impl Purpose {
     /// Whether this plan's routing diagnostics describe a real request.
     fn explains_a_real_request(self) -> bool {
         matches!(self, Purpose::Route)
+    }
+
+    /// May the plan go past the memory the computers offer, for want of one
+    /// inside it?
+    fn may_pass_the_offers(self) -> bool {
+        !matches!(self, Purpose::WithinOffers)
     }
 }
 
@@ -2537,6 +2548,7 @@ fn short_of_memory(
     SwarmError::SwarmShortOfMemory {
         model_id,
         room: crate::error::describe_room_by_holder(layers, num_layers, &holders),
+        other_build: String::new(),
     }
 }
 
@@ -2582,12 +2594,14 @@ fn short_of_memory_beside_paused(
             return SwarmError::HoldersDeclined {
                 model_id: model_id.clone(),
                 reason,
+                other_build: String::new(),
             };
         }
     }
     SwarmError::SwarmShortOfMemory {
         model_id: model_id.clone(),
         room: crate::error::describe_room_by_holder(layers, num_layers, &holders),
+        other_build: String::new(),
     }
 }
 
@@ -4803,6 +4817,39 @@ impl PipelineScheduler {
         );
     }
 
+    /// Another build of `model_id` there is room for now, by what the computers
+    /// offer (`Purpose::WithinOffers`) and without those that turned
+    /// `request_id` down — named to the caller whose own build has none (#791): a model
+    /// people run stands as several uploads, and the one asked for may sit whole
+    /// on one computer too small for it while another upload's holders have the
+    /// room between them. Named, never switched to: the caller asked for this
+    /// file. Plans each build once and may read a header, so off the runtime.
+    pub(crate) fn another_build_with_a_route(
+        &self,
+        model_id: &ModelId,
+        request_id: uuid::Uuid,
+        keep: crate::types::KeepAsked,
+    ) -> Option<ModelId> {
+        // Asked as a request of its own: the refused one's trace is still open,
+        // and a plan writes its prediction there.
+        let asked = uuid::Uuid::new_v4();
+        self.shared_state.carry_refusals(request_id, asked);
+        let builds = self.shared_state.complete_builds_in_reach(model_id);
+        let found = builds.into_iter().find(|build| {
+            self.assemble_pipeline_for(
+                build,
+                self.shared_state.identity.node_id(),
+                asked,
+                Purpose::WithinOffers,
+                None,
+                keep,
+            )
+            .is_ok()
+        });
+        self.shared_state.release_request_state(&asked);
+        found
+    }
+
     /// [`Self::assemble_any_pipeline_for`], held to what the model can run as.
     /// A model whose layers read an earlier layer's cache or a per-layer input
     /// built from the prompt's tokens (Gemma 4 E2B/E4B,
@@ -5677,6 +5724,9 @@ impl PipelineScheduler {
             let past_figures = |partial: bool,
                                 visits: parallax::PeerVisits,
                                 face_value_err: SwarmError| {
+                if !purpose.may_pass_the_offers() {
+                    return Err(face_value_err);
+                }
                 match route_with(parallax::CapacityBound::PeersAtCeiling, partial, visits) {
                     Ok(segs) => {
                         // The rung report #025 needs, and the one that can
@@ -6104,6 +6154,9 @@ impl PipelineScheduler {
                                  already refused this request — not planning the whole model \
                                  here a second time"
                             );
+                            return Err(e);
+                        }
+                        if !local_runs_whole_model && !purpose.may_pass_the_offers() {
                             return Err(e);
                         }
                         route_info!(purpose,
@@ -8726,7 +8779,8 @@ impl PipelineScheduler {
                 // `SwarmShortOfMemory` when no holder could ever take a layer.
                 if !candidates.iter().any(|c| {
                     c.max_hostable_layers.is_some() || c.max_hostable_layers_at_ceiling.is_some()
-                }) {
+                }) || !purpose.may_pass_the_offers()
+                {
                     return Err(capped_err);
                 }
                 route_info!(

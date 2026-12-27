@@ -543,6 +543,28 @@ impl super::SharedState {
             .insert(holder.clone());
     }
 
+    /// Give the request `to` what `from` learnt about who can serve it: the
+    /// computers that turned it down, this node's own refusals and the caller's
+    /// `swarm_route`. For a question asked on `from`'s behalf under an id of its
+    /// own, which its asker then releases ([`Self::release_request_state`]).
+    pub fn carry_refusals(&self, from: uuid::Uuid, to: uuid::Uuid) {
+        fn carry<V: Clone>(
+            map: &dashmap::DashMap<uuid::Uuid, V>,
+            from: uuid::Uuid,
+            to: uuid::Uuid,
+        ) {
+            // Copied out first: both ids may lie in one shard of the map.
+            let known = map.get(&from).map(|v| v.clone());
+            if let Some(known) = known {
+                map.insert(to, known);
+            }
+        }
+        carry(&self.request_holder_blacklist, from, to);
+        carry(&self.local_memory_refusals, from, to);
+        carry(&self.peer_prompt_refusals, from, to);
+        carry(&self.route_plan_overrides, from, to);
+    }
+
     /// Is this holder barred from serving `request_id`?
     pub fn holder_blacklisted_for_request(&self, request_id: uuid::Uuid, holder: &NodeId) -> bool {
         self.request_holder_blacklist

@@ -277,15 +277,17 @@ pub fn inferred_base_name(name: &str) -> String {
 }
 
 /// Are model ids `a` and `b` the same model in another build — another quant,
-/// an Unsloth dynamic (`-ud`) or imatrix (`-i1`, `-imat`) one, or the same
-/// name under one publisher word (`google-gemma-…` beside `gemma-…`)? Named to
-/// a caller whose build is missing parts (`SharedState::gap_in_the_swarm`).
+/// an Unsloth dynamic (`-ud`) or imatrix (`-i1`, `-imat`) one, gpt-oss in the
+/// format it was published in (`-mxfp4`), or the same name under one publisher
+/// word (`google-gemma-…` beside `gemma-…`)? Named to a caller whose build is
+/// missing parts (`SharedState::gap_in_the_swarm`) or has no room
+/// (`PipelineScheduler::another_build_with_a_route`).
 /// Never across a longer prefix: `deepseek-r1-distill-qwen…` is another model.
 pub fn same_model_other_build(a: &str, b: &str) -> bool {
     fn core(name: &str) -> String {
         let base = inferred_base_name(name);
         let mut s = base.as_str();
-        for tag in ["-ud", "-i1", "-imatrix", "-imat"] {
+        for tag in ["-ud", "-i1", "-imatrix", "-imat", "-mxfp4"] {
             if let Some(rest) = s.strip_suffix(tag) {
                 s = rest;
             }
@@ -546,6 +548,7 @@ mod tests {
             "meta-llama-3.1-8b-instruct-q4-k-m",
             "llama-3.1-8b-instruct-q4-k-m"
         ));
+        assert!(same("gpt-oss-20b-mxfp4", "gpt-oss-20b-q4-k-m"));
         // Another size, another tune, another family: never.
         assert!(!same(
             "qwen2.5-7b-instruct-q4-k-m",

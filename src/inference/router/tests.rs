@@ -576,7 +576,9 @@ fn a_holder_that_said_no_is_not_reported_as_gone() {
         SwarmError::InsufficientCapacity(crate::types::ModelId("m".into())),
     ] {
         match super::report_after_a_replan(hand_off(), later, "m", None, false) {
-            SwarmError::HoldersDeclined { model_id, reason } => {
+            SwarmError::HoldersDeclined {
+                model_id, reason, ..
+            } => {
                 assert_eq!(model_id, "m");
                 assert_eq!(reason, "it has no room for this 43-token conversation");
             }
@@ -788,6 +790,7 @@ fn a_re_plans_shortfall_after_a_peer_said_no_is_the_holders_declining() {
     let re_plan = || SwarmError::SwarmShortOfMemory {
         model_id: "m".into(),
         room: crate::error::describe_offered_room(None, 28),
+        other_build: String::new(),
     };
     let reported = super::report_after_a_replan(refusal(), re_plan(), "m", None, false);
     let SwarmError::HoldersDeclined { reason, .. } = &reported else {
@@ -841,6 +844,7 @@ fn a_re_plan_held_to_what_loads_reports_the_swarms_room_in_our_words() {
         room: "the computers holding it have room for all 80 of its layers between them, but \
                not in pieces one chain of them can run in turn"
             .into(),
+        other_build: String::new(),
     };
     let covered = |busy| crate::daemon::state::OfferedMemory {
         layers: Some(80),
@@ -1970,6 +1974,7 @@ fn a_re_plan_short_while_a_holder_cools_is_the_holders_moment() {
     let re_plan = || SwarmError::SwarmShortOfMemory {
         model_id: "llama".into(),
         room: "the computers holding it have room for about 40 of its 80 layers".into(),
+        other_build: String::new(),
     };
     let offered = |paused_holds: u32| crate::daemon::state::OfferedMemory {
         layers: Some(40),

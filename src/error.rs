@@ -396,12 +396,15 @@ pub enum SwarmError {
     /// that refusal is `HoldersDeclined`, `HolderRoom::short_while_busy`, #479.) Seen on Qwen3-30B-A3B
     /// (18.7 GB): its four holders offered room for 17 of its 48 layers, and
     /// the caller was told "the peer that held that piece has gone".
-    #[error("Not enough memory in the swarm for {model_id}: {room}")]
+    #[error("Not enough memory in the swarm for {model_id}: {room}{other_build}")]
     SwarmShortOfMemory {
         model_id: String,
         /// Built by [`describe_room_by_holder`] from the figures the plan was
         /// checked against.
         room: String,
+        /// A sentence naming another build of the model there is room for, or
+        /// empty (`router::naming_a_build_with_room`).
+        other_build: String,
     },
 
     /// The computers holding the part of this model a request needs are
@@ -415,9 +418,14 @@ pub enum SwarmError {
     /// holder's own words.
     #[error(
         "The computers holding the part of {model_id} this request needs are online but \
-         turned it down — the last one said: {reason}"
+         turned it down — the last one said: {reason}{other_build}"
     )]
-    HoldersDeclined { model_id: String, reason: String },
+    HoldersDeclined {
+        model_id: String,
+        reason: String,
+        /// As in [`Self::SwarmShortOfMemory`]: ours, never the holder's words.
+        other_build: String,
+    },
 
     // Overload
     #[error("Service unavailable: {0}")]
@@ -1762,8 +1770,9 @@ pub fn error_hint_with_key(err: &SwarmError) -> Option<(&'static str, &'static s
             "swarm_short_of_memory",
             "This model needs more memory than the computers holding it can set aside, so \
              trying again won't help. Pick a smaller model, or wait until a computer with \
-             more memory holds this one. If one of them is yours, raising its Contribution \
-             Level in Settings gives the swarm more room.",
+             more memory holds this one. If one of them is yours, closing other programs on \
+             it helps, and so does raising its Contribution Level in Settings if it isn't at \
+             Maximum yet.",
         )),
         SwarmError::HoldersDeclined { .. } => Some((
             "holders_declined",
@@ -2067,10 +2076,12 @@ mod tests {
             SwarmError::SwarmShortOfMemory {
                 model_id: "m".into(),
                 room: crate::error::describe_offered_room(Some(17), 48),
+                other_build: String::new(),
             },
             SwarmError::HoldersDeclined {
                 model_id: "m".into(),
                 reason: "short by 330 MB".into(),
+                other_build: String::new(),
             },
             SwarmError::PromptPrivacyUnavailable {
                 model_id: "m".into(),
@@ -2267,10 +2278,12 @@ mod tests {
             SwarmError::SwarmShortOfMemory {
                 model_id: "m".into(),
                 room: describe_offered_room(None, 48),
+                other_build: String::new(),
             },
             SwarmError::HoldersDeclined {
                 model_id: "m".into(),
                 reason: "busy".into(),
+                other_build: String::new(),
             },
         ] {
             assert_eq!(failure_log_level(&err), FailureLevel::Warn, "{err}");

@@ -1569,14 +1569,10 @@ pub async fn models_outlook(
             if !shared.model_registry.model_is_servable(&model.id) {
                 continue;
             }
-            let meets = match preview_route(&shared, &model.id, crate::types::KeepAsked::Unasked) {
-                Ok((_, Some(pace))) => serde_json::json!({ "about_tok_per_sec": pace }),
-                Err(e) if no_route_is_the_answer(&e) => {
-                    serde_json::json!({ "refused": crate::error::error_body(&e)["error"] })
-                }
-                _ => continue,
-            };
-            outlook.insert(model.id.0, meets);
+            let route = preview_route(&shared, &model.id, crate::types::KeepAsked::Unasked);
+            if let Some(meets) = what_a_request_meets(route.map(|(_, pace)| pace)) {
+                outlook.insert(model.id.0, meets);
+            }
         }
         outlook
     })
@@ -1585,6 +1581,20 @@ pub async fn models_outlook(
     Ok(Json(
         serde_json::json!({ "models": models, "start_with": start_with }),
     ))
+}
+
+/// One model's entry in the outlook, from the pace its route is expected at or
+/// the error it would get; `None` where there is nothing to say.
+fn what_a_request_meets(
+    route: Result<Option<f32>, crate::error::SwarmError>,
+) -> Option<serde_json::Value> {
+    match route {
+        Ok(pace) => pace.map(|pace| serde_json::json!({ "about_tok_per_sec": pace })),
+        Err(e) if no_route_is_the_answer(&e) => {
+            Some(serde_json::json!({ "refused": crate::error::error_body(&e) }))
+        }
+        Err(_) => None,
+    }
 }
 
 /// GET /api/admin/models/:id/pipeline-plan — Return the pipeline the scheduler
@@ -1716,9 +1726,30 @@ pub async fn pipeline_plan(
 
 #[cfg(test)]
 mod pipeline_plan_tests {
-    use super::no_route_is_the_answer;
+    use super::{no_route_is_the_answer, what_a_request_meets};
     use crate::error::SwarmError;
     use crate::types::{ModelId, ShardId};
+
+    /// The picker reads `refused.hint_key` and `refused.message`, and takes a
+    /// null for a model that runs: until 2026-12-27 every refusal was sent as
+    /// null, so no model was ever shown as one the swarm has no room for.
+    #[test]
+    fn a_model_that_would_be_refused_says_why_in_the_outlook() {
+        let short = SwarmError::SwarmShortOfMemory {
+            model_id: "a-31b-q4-k-m".into(),
+            room: "room for about 36 of its 60 layers".into(),
+            other_build: String::new(),
+        };
+        let meets = what_a_request_meets(Err(short)).unwrap();
+        assert_eq!(meets["refused"]["hint_key"], "swarm_short_of_memory");
+        let message = meets["refused"]["message"].as_str().unwrap();
+        assert!(message.contains("36 of its 60 layers"), "{message}");
+        let runs = what_a_request_meets(Ok(Some(42.0))).unwrap();
+        assert_eq!(runs["about_tok_per_sec"], 42.0);
+        assert!(runs.get("refused").is_none());
+        // A split: its estimate is too rough to show.
+        assert!(what_a_request_meets(Ok(None)).is_none());
+    }
 
     /// Every failure `assemble_pipeline_for` can produce, and which side of the
     /// preview's line it falls on. The five below are what the scheduler

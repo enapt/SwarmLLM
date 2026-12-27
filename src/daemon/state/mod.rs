@@ -5063,7 +5063,8 @@ impl SharedState {
                 reachable,
                 total,
                 complete_copy: self
-                    .complete_build_in_reach(model_id)
+                    .complete_builds_in_reach(model_id)
+                    .first()
                     .map(|id| format!(" {id} is the same model, and every part of it is in reach."))
                     .unwrap_or_default(),
             },
@@ -5075,11 +5076,15 @@ impl SharedState {
         }
     }
 
-    /// Another build of `model_id` (`auto_manage::quant::same_model_other_build`)
+    /// The other builds of `model_id` (`auto_manage::quant::same_model_other_build`)
     /// whose every part a computer in reach holds and which this build serves —
-    /// the first by id, so the answer does not change between two requests.
-    fn complete_build_in_reach(&self, model_id: &crate::types::ModelId) -> Option<String> {
-        let mut builds: Vec<String> = self
+    /// by id, so the answer does not change between two requests. Whether one
+    /// has ROOM anywhere: `PipelineScheduler::another_build_with_a_route`.
+    pub(crate) fn complete_builds_in_reach(
+        &self,
+        model_id: &crate::types::ModelId,
+    ) -> Vec<crate::types::ModelId> {
+        let mut builds: Vec<crate::types::ModelId> = self
             .model_registry
             .models()
             .into_iter()
@@ -5104,10 +5109,10 @@ impl SharedState {
                         ))
                     })
             })
-            .map(|m| m.id.0)
+            .map(|m| m.id)
             .collect();
-        builds.sort_unstable();
-        builds.into_iter().next()
+        builds.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        builds
     }
 
     /// Does this node, or a computer connected to it, hold any part of
