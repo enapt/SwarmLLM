@@ -8936,7 +8936,8 @@ programs first, and the level only "if it isn't at Maximum yet", in 21 languages
 - *Only where swap takes it* (`Reading::swap_takes_a_shortage`): 512 MB free, and a fifth of all swap left after
   (`systemd-oomd` ends programs from 90 % used). Under a memory limit, or where the cgroup may not swap (Kubernetes), none:
   that shortage would be the cgroup's, which ends a program of ours, and not the machine's, which a host answers to
-  (`machine_memory::swap_an_ask_may_fill`).
+  (`machine_memory::swap_an_ask_may_fill`). What may be filled is kept apart from the machine's own swap (`Reading::may_fill_mb`):
+  the stop at 64 MB swapped out reads the machine's, or under a memory limit it could never fire (review, 2026-12-28).
 - *An ask the SWAP ended is not the host's answer* (`NoSwapLeft`): what it returned before stays counted on. After a press it
   is not repeated for six hours either, or each repeat would swap more programs out.
 - *What is swapped out is not counted as free* while an ask holds it: letting go returns swap, not memory.

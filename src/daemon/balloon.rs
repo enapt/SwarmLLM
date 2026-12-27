@@ -125,9 +125,12 @@ struct Reading {
     available_mb: u64,
     /// What the host holds of this machine's memory.
     held_mb: u64,
-    /// Swap this process may fill, and all there is of it.
+    /// The machine's swap, whoever may fill it: less of it free says that the
+    /// machine runs short.
     swap_free_mb: u64,
     swap_total_mb: u64,
+    /// How much of it this process may fill: none under a memory limit.
+    may_fill_mb: u64,
 }
 
 impl Reading {
@@ -135,7 +138,22 @@ impl Reading {
     /// `systemd-oomd` ends programs from 90 % of the swap used, `earlyoom` from
     /// 90 % of both.
     fn swap_takes_a_shortage(&self) -> bool {
-        self.swap_free_mb >= SWAP_TO_PRESS_MB.max(MOST_SWAPPED_PRESSING_MB + self.swap_total_mb / 5)
+        self.swap_free_mb.min(self.may_fill_mb)
+            >= SWAP_TO_PRESS_MB.max(MOST_SWAPPED_PRESSING_MB + self.swap_to_fill_mb() / 5)
+    }
+
+    /// All the swap there is for this process, filled or not.
+    fn swap_to_fill_mb(&self) -> u64 {
+        self.swap_total_mb.min(self.may_fill_mb)
+    }
+
+    /// The swap of `/proc/meminfo`, beside what was read elsewhere.
+    fn with_the_swap_of(self, meminfo: &str) -> Option<Self> {
+        Some(Self {
+            swap_free_mb: meminfo_mb(meminfo, "SwapFree")?,
+            swap_total_mb: meminfo_mb(meminfo, "SwapTotal")?,
+            ..self
+        })
     }
 }
 
@@ -312,7 +330,7 @@ fn ask(
                 let left_out = first.swap_free_mb.saturating_sub(now.swap_free_mb);
                 if !now.swap_takes_a_shortage() || left_out > MOST_LEFT_SWAPPED_MB {
                     // Where there never is swap for one, no later ask does better.
-                    break if now.swap_total_mb < SWAP_TO_PRESS_MB {
+                    break if now.swap_to_fill_mb() < SWAP_TO_PRESS_MB {
                         Ended::StoodStill
                     } else {
                         Ended::NoSwapLeft
@@ -706,19 +724,19 @@ impl Guest for ThisMachine {
         // What this process may use, a container's limit included, and
         // without what this ask holds.
         let memory = super::machine_memory::machine_memory_beside_an_ask()?;
-        let swap_total_mb = meminfo_mb(&meminfo, "SwapTotal")?;
-        let may_fill_mb = super::machine_memory::swap_an_ask_may_fill() >> 20;
-        let swap_free_mb = meminfo_mb(&meminfo, "SwapFree")?;
-        let first = *self.swap_first_mb.get_or_insert(swap_free_mb);
-        self.swapped_mb = first.saturating_sub(swap_free_mb);
-        self.count_what_is_taken();
-        Some(Reading {
+        let now = Reading {
             total_mb: memory.total_bytes >> 20,
             available_mb: memory.available_bytes >> 20,
             held_mb: held_mb(),
-            swap_free_mb: swap_free_mb.min(may_fill_mb),
-            swap_total_mb: swap_total_mb.min(may_fill_mb),
-        })
+            swap_free_mb: 0,
+            swap_total_mb: 0,
+            may_fill_mb: super::machine_memory::swap_an_ask_may_fill() >> 20,
+        }
+        .with_the_swap_of(&meminfo)?;
+        let first = *self.swap_first_mb.get_or_insert(now.swap_free_mb);
+        self.swapped_mb = first.saturating_sub(now.swap_free_mb);
+        self.count_what_is_taken();
+        Some(now)
     }
 
     /// Mapped on its own, so that letting go returns it at once and leaves
@@ -832,6 +850,8 @@ mod tests {
         per_second: u64,
         swap_free: u64,
         swap_total: u64,
+        /// What this process may fill of its swap.
+        may_fill: u64,
         /// Swapped out by each step taken.
         swaps: u64,
         taken: u64,
@@ -867,6 +887,7 @@ mod tests {
                 per_second: 100,
                 swap_free: 1024,
                 swap_total: 1024,
+                may_fill: u64::MAX,
                 swaps: 0,
                 taken: 0,
                 least_free: 388,
@@ -902,6 +923,7 @@ mod tests {
                 held_mb: self.held,
                 swap_free_mb: self.swap_free,
                 swap_total_mb: self.swap_total,
+                may_fill_mb: self.may_fill,
             })
         }
         fn take(&mut self, mb: u64) -> bool {
@@ -1126,6 +1148,22 @@ mod tests {
         let got = ask(&mut vm, 3000, FETCH_LIMIT, Pressing::WhereNothingComes).unwrap();
         assert_eq!(got.ended, Ended::Swapping);
         assert_eq!(vm.taken, 2 * STEP_MB);
+
+        // So it does where a memory limit lets this process fill none of it: the
+        // stop reads the machine's swap, only a shortage asks what may be filled.
+        let mut vm = Vm::reported(5000);
+        (vm.swaps, vm.may_fill) = (40, 0);
+        let got = ask(&mut vm, 3000, FETCH_LIMIT, Pressing::WhereNothingComes).unwrap();
+        assert_eq!((got.ended, vm.taken), (Ended::Swapping, 2 * STEP_MB));
+        let mut vm = Vm::that_needs_a_shortage(5000);
+        vm.may_fill = 0;
+        let read = vm.read().unwrap();
+        let read = read.with_the_swap_of("SwapTotal: 4194304 kB\nSwapFree: 3145728 kB\n");
+        let read = read.unwrap();
+        assert_eq!((read.swap_free_mb, read.swap_total_mb), (3072, 4096));
+        assert!(!read.swap_takes_a_shortage());
+        let got = ask(&mut vm, 3000, LEARN_LIMIT, Pressing::WhereNothingComes).unwrap();
+        assert_eq!((got.pressed, got.ended), (false, Ended::StoodStill));
 
         let mut vm = Vm::reported(5000);
         vm.per_second = 20;
