@@ -1612,7 +1612,9 @@ checks ahead to a third, and one lost packet held its check, and those after it,
 queue (`dsd_flow::LOSS_WAIT`; A/B `SWARMLLM_FLOW_LOSS=0`); (2) on such a line each packet of a small message goes twice, and a probe carries data
 (vendored quinn-proto, sender only, no wire change; A/B `SWARMLLM_QUIC_COPIES=0`). On two nodes at 150 ms and 6% lost, three replies: 53.2 and 48.0 s
 before, 45.3 and 45.3 after, 45.6 on a clean line. Evidence: `docs/invariants/network.md` § "A small message on a line that loses packets is sent twice".
-**Left:** (1) the real link at a busy hour (~07:45 ICT), old against new in one sitting (`~/swarmllm-gate/n1225/linkq.sh`); (2) where the UPLOAD binds, a
+**The real link, two sittings of 2026-12-27** (`~/swarmllm-gate/n1227/link762.sh`, on / off / off / on, 8 prompts x 160 tokens): NOT proven. 06:52 ICT, a clean line (nothing sent twice): 28.3 tok/s on,
+29.2 off. 07:35 ICT, 0-0.9% lost and unevenly (the worst arm was one with it on, 18 waits read as a loss, 7 cuts): 29.0 on, 30.0 off. "On" ran first and last both times, so 3% may be the order or a cost.
+**Left:** (1) the same at 5% lost or more, and once in the order off / on / on / off to settle the 3%; (2) where the UPLOAD binds, a
 copy of everything is dear: coded pieces (k of k + m) cost a sixth and need both ends to speak them. Prior art: RFC 8854, RFC 9265.
 
 #### #642 — A far split's decode rounds queue behind part uploads on the far computer's uplink: uploads now step aside for a reply; tail loss unmeasured
