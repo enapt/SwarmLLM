@@ -1443,6 +1443,7 @@ async fn router_inference_stream(
         model_name,
         stream_session_id,
         progress_handle,
+        req.status_every,
     )
     .await)
 }
@@ -1535,6 +1536,7 @@ pub(super) async fn split_stream_response(
     keep: crate::types::KeepAsked,
     requested_by: crate::types::RequestedBy,
     route_override: Option<crate::inference::route_override::RoutePlanOverride>,
+    status_every: crate::api::sse::StatusEvery,
 ) -> axum::response::Response {
     let reply_tools = tools.reader();
     // Captured before `state` is moved into the generation task. This is the
@@ -1815,7 +1817,16 @@ pub(super) async fn split_stream_response(
         );
     });
 
-    stream_events_to_sse(rx, request_id, created, model_name, None, progress_handle).await
+    stream_events_to_sse(
+        rx,
+        request_id,
+        created,
+        model_name,
+        None,
+        progress_handle,
+        status_every,
+    )
+    .await
 }
 
 pub(super) async fn stream_response(
@@ -1825,6 +1836,7 @@ pub(super) async fn stream_response(
     model_name: String,
     prompt: String,
     params: SamplingParams,
+    status_every: crate::api::sse::StatusEvery,
 ) -> axum::response::Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamEvent>(64);
     // Captured before `state` moves into the generation task below.
@@ -1909,7 +1921,16 @@ pub(super) async fn stream_response(
         );
     });
 
-    stream_events_to_sse(rx, request_id, created, model_name, None, progress_handle).await
+    stream_events_to_sse(
+        rx,
+        request_id,
+        created,
+        model_name,
+        None,
+        progress_handle,
+        status_every,
+    )
+    .await
 }
 
 /// Convert a StreamEvent receiver into an SSE stream of OpenAI-format chat completion chunks.
@@ -1940,21 +1961,18 @@ async fn stream_events_to_sse(
     model_name: String,
     session_id: Option<String>,
     progress: Option<(std::sync::Arc<crate::daemon::SharedState>, uuid::Uuid)>,
+    status_every: crate::api::sse::StatusEvery,
 ) -> axum::response::Response {
-    let (held, rest, waited_out) = match crate::api::sse::hold_the_head(
-        rx,
-        StreamEvent::first_word,
-        crate::api::sse::HEAD_WAITS_AT_MOST,
-    )
-    .await
-    {
-        crate::api::sse::Head::Refused(answer) => return answer,
-        crate::api::sse::Head::Open {
-            held,
-            rest,
-            waited_out,
-        } => (held, rest, waited_out),
-    };
+    let every = status_every.interval();
+    let (held, rest, waited_out) =
+        match crate::api::sse::hold_the_head(rx, StreamEvent::first_word, every).await {
+            crate::api::sse::Head::Refused(answer) => return answer,
+            crate::api::sse::Head::Open {
+                held,
+                rest,
+                waited_out,
+            } => (held, rest, waited_out),
+        };
     let mut json_buf = Vec::with_capacity(512);
     // Set when the terminal frame is emitted, so the progress ticker below
     // knows to stop. `merge` ends only when BOTH sides end, so without this the
@@ -2167,11 +2185,8 @@ async fn stream_events_to_sse(
     let ticker = crate::api::sse::progress_ticker(
         progress,
         finished_rx,
-        std::time::Duration::from_secs(SSE_KEEPALIVE_INTERVAL_SECS),
-        crate::api::sse::first_tick(
-            waited_out,
-            std::time::Duration::from_secs(SSE_KEEPALIVE_INTERVAL_SECS),
-        ),
+        every,
+        crate::api::sse::first_tick(waited_out, every),
         Some(idle),
     );
 
@@ -2333,6 +2348,59 @@ mod route_in_body_tests {
                 .is_some_and(|m| m.contains("too long")),
             "{body}"
         );
+    }
+
+    /// The chat page asks for its status lines every 2 s: a wait of a few
+    /// seconds then says what it is for, where a client that did not ask is
+    /// told nothing before 15 s.
+    #[tokio::test]
+    async fn a_client_that_shows_the_status_is_told_while_a_short_wait_lasts() {
+        use crate::api::sse::{StatusEvery, STATUS_EVERY_HEADER};
+        let app = test_app();
+        let rid = uuid::Uuid::new_v4();
+        let trace =
+            std::sync::Arc::new(crate::inference::trace::RequestTrace::new(rid, "m", "chat"));
+        trace.mark_dequeued();
+        trace.note_loading(Some(std::time::Duration::from_secs(90)));
+        app.state.shared_state.active_traces.insert(rid, trace);
+        let wait_of_three_seconds = |every: StatusEvery| {
+            let state = app.state.shared_state.clone();
+            async move {
+                let (tx, rx) = tokio::sync::mpsc::channel(4);
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    let _ = tx.send(StreamEvent::Done).await;
+                });
+                let response = stream_events_to_sse(
+                    rx,
+                    "r".into(),
+                    0,
+                    "m".into(),
+                    None,
+                    Some((state, rid)),
+                    every,
+                )
+                .await;
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                String::from_utf8(bytes.to_vec()).unwrap()
+            }
+        };
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(STATUS_EVERY_HEADER, "1".parse().unwrap());
+        let (asked, unasked) = tokio::join!(
+            wait_of_three_seconds(StatusEvery::asked(&headers).unwrap()),
+            wait_of_three_seconds(StatusEvery::default()),
+        );
+        assert!(
+            asked.contains("swarmllm-status")
+                && asked.contains("loading_model")
+                && asked.contains("eta_ms"),
+            "{asked}"
+        );
+        assert!(!unasked.contains("swarmllm-status"), "{unasked}");
+        assert!(asked.contains("[DONE]") && unasked.contains("[DONE]"));
     }
 
     /// A failure AFTER the first token can only be said in the stream: 200,
@@ -2623,6 +2691,7 @@ mod route_in_body_tests {
             crate::types::KeepAsked::Unasked,
             crate::types::RequestedBy::Owner,
             None,
+            crate::api::sse::StatusEvery::default(),
         )
         .await
         .into_response();
@@ -2807,6 +2876,7 @@ mod route_in_body_tests {
             crate::types::KeepAsked::Unasked,
             crate::types::RequestedBy::Owner,
             None,
+            crate::api::sse::StatusEvery::default(),
         )
         .await
         .into_response();
@@ -2873,6 +2943,7 @@ mod route_in_body_tests {
             crate::types::KeepAsked::Unasked,
             crate::types::RequestedBy::Owner,
             None,
+            crate::api::sse::StatusEvery::default(),
         )
         .await
         .into_response();
@@ -2923,6 +2994,7 @@ mod route_in_body_tests {
             crate::types::KeepAsked::Unasked,
             crate::types::RequestedBy::Owner,
             None,
+            crate::api::sse::StatusEvery::default(),
         )
         .await
         .into_response();

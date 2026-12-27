@@ -293,7 +293,7 @@ impl PipelineExecutor {
         Ok((None, asked))
     }
 
-    fn trace(&self) -> Option<Arc<RequestTrace>> {
+    pub(super) fn trace(&self) -> Option<Arc<RequestTrace>> {
         self.shared_state
             .active_traces
             .get(&self.request.id)

@@ -179,6 +179,7 @@ fn validate_chat_request(
     // (the auth middleware), and is the owner's unless a pool member forwarded
     // it. Only this line sets it; every path below reads the one answer.
     req.requested_by = crate::api::requested_by(headers);
+    req.status_every = crate::api::sse::StatusEvery::asked(headers).map_err(ApiError)?;
 
     // Bind session_id to the caller's API key so different users cannot
     // hijack each other's KV-cache sessions by guessing session IDs.
@@ -871,6 +872,7 @@ async fn routed(
                 req.keep_asked(),
                 req.requested_by,
                 req.route_plan_override(),
+                req.status_every,
             )
             .await
             .into_response());
@@ -967,6 +969,7 @@ async fn routed(
             req.model.clone(),
             prompt,
             params,
+            req.status_every,
         )
         .await
         .into_response())
@@ -2320,6 +2323,7 @@ mod tests {
             swarm_route: None,
             swarmllm: None,
             requested_by: crate::types::RequestedBy::Owner,
+            status_every: Default::default(),
             cache_control: None,
             extras: Default::default(),
         };

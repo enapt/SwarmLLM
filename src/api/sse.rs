@@ -164,6 +164,56 @@ pub async fn send_role_preamble(tx: &mpsc::Sender<StreamEvent>) -> bool {
     .is_ok()
 }
 
+/// The header by which a client that SHOWS the status lines asks for them more
+/// often than a keep-alive needs: whole seconds, 1 to the keep-alive interval.
+pub const STATUS_EVERY_HEADER: &str = "x-swarmllm-status-every";
+
+/// How often a stream says what its request is doing, and so how long its head
+/// waits for a first word ([`hold_the_head`]): the keep-alive interval, or what
+/// [`STATUS_EVERY_HEADER`] asked for.
+///
+/// The chat page asks for 2 s. On the keep-alive's own clock it showed
+/// "Thinking…" for the first 15 s of every wait, which is the whole of most
+/// loads, and then renewed a countdown every 15 s (2026-12-28). A caller who
+/// asks is one that reads a failure off an open stream too: a refusal later
+/// than this is an `error` frame, as one past 15 s is for everybody.
+///
+/// Prior art: llama.cpp's server sends its prompt progress to a request that
+/// asks (`return_progress`), on a clock of its own beside `--sse-ping-interval`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusEvery(std::time::Duration);
+
+impl Default for StatusEvery {
+    fn default() -> Self {
+        Self(HEAD_WAITS_AT_MOST)
+    }
+}
+
+impl StatusEvery {
+    /// What a request's header asks for; one this node cannot read is a 400.
+    pub(crate) fn asked(headers: &axum::http::HeaderMap) -> Result<Self, crate::error::SwarmError> {
+        let Some(value) = headers.get(STATUS_EVERY_HEADER) else {
+            return Ok(Self::default());
+        };
+        let most = crate::api::SSE_KEEPALIVE_INTERVAL_SECS;
+        value
+            .to_str()
+            .ok()
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .filter(|secs| (1..=most).contains(secs))
+            .map(|secs| Self(std::time::Duration::from_secs(secs)))
+            .ok_or_else(|| {
+                crate::error::SwarmError::Validation(format!(
+                    "the X-SwarmLLM-Status-Every header must be a whole number of seconds from 1 to {most}"
+                ))
+            })
+    }
+
+    pub(crate) fn interval(self) -> std::time::Duration {
+        self.0
+    }
+}
+
 /// How long a stream's response head waits for its first word (#597): the
 /// keep-alive interval, so a client is never kept from anything it would have
 /// been sent before its first keep-alive, and far inside the 300 s a Node
@@ -847,6 +897,30 @@ mod ticker_tests {
             assert!(
                 item.is_some(),
                 "a live response must keep receiving keep-alives"
+            );
+        }
+    }
+
+    /// What a client may ask for, and what is refused rather than ignored.
+    #[test]
+    fn a_client_may_ask_for_its_status_more_often_than_a_keep_alive() {
+        let asked = |value: Option<&str>| {
+            let mut headers = axum::http::HeaderMap::new();
+            if let Some(v) = value {
+                headers.insert(STATUS_EVERY_HEADER, v.parse().unwrap());
+            }
+            StatusEvery::asked(&headers).map(|every| every.interval().as_secs())
+        };
+        assert_eq!(asked(None).unwrap(), 15);
+        assert_eq!(asked(Some("2")).unwrap(), 2);
+        assert_eq!(asked(Some(" 15 ")).unwrap(), 15);
+        for unreadable in ["0", "16", "1.5", "-1", "", "often"] {
+            assert!(
+                matches!(
+                    asked(Some(unreadable)),
+                    Err(crate::error::SwarmError::Validation(_))
+                ),
+                "{unreadable:?}"
             );
         }
     }

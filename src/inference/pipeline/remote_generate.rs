@@ -2736,9 +2736,19 @@ impl PeersLoad {
 /// peer's first read report (`prompt_progress::note_report`) or first token
 /// replaces it; the attempt's end takes it down if nothing did, on every way
 /// it ends — a failover to a warm peer must not inherit it.
-struct LoadingShown(Option<std::sync::Arc<crate::inference::trace::RequestTrace>>);
+pub(super) struct LoadingShown(Option<std::sync::Arc<crate::inference::trace::RequestTrace>>);
 
 impl LoadingShown {
+    /// Puts nothing up: the line `ModelProcessPool::say_it_loads` puts up for
+    /// this computer's own part of a split, and nothing took down, goes with
+    /// the forward that waited for the load. What the reply waits for after it
+    /// is the other computers.
+    pub(super) fn until_this_part_answers(
+        trace: Option<std::sync::Arc<crate::inference::trace::RequestTrace>>,
+    ) -> Self {
+        Self(trace)
+    }
+
     fn start(
         trace: Option<std::sync::Arc<crate::inference::trace::RequestTrace>>,
         peers_load_first: Option<PeersLoad>,

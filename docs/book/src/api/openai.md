@@ -248,6 +248,15 @@ curl http://localhost:8800/v1/chat/completions \
   -d '{"model": "auto", "messages": [{"role": "user", "content": "Hello"}]}'
 ```
 
+While a streamed reply has nothing to say yet, the stream carries comment lines
+(they start with `:`, and every SSE reader skips them) that say what the request
+is waiting for: loading the model, reading the prompt, and how long is left where
+that is known. They come every 15 seconds. A program that shows them can ask for
+them more often with the header `X-SwarmLLM-Status-Every: 2` (whole seconds, 1 to
+15), as the dashboard's own chat does. The answer's HTTP status is then sent
+after that many seconds too, so a refusal that takes longer to reach arrives as
+an `error` event in the stream instead of as an HTTP error.
+
 `max_model_len` and `context_length` are
 the same number — the longest conversation a route this node can reach will
 serve: for each part of the model, the most any computer holding it serves (its

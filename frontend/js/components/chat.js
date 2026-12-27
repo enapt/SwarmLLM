@@ -9,6 +9,10 @@
   var S = App.state;
   var U = App.utils;
 
+  // The page shows what a reply is waiting for, so it asks to be told every 2 s;
+  // a client that does not ask is told every 15 s (`api::sse::StatusEvery`).
+  var CHAT_HEADERS = { 'Content-Type': 'application/json', 'X-SwarmLLM-Status-Every': '2' };
+
   // How many of a conversation's latest messages a request carries.
   var MESSAGES_SENT = 50;
 
@@ -813,7 +817,7 @@
       try {
         var resp = await App.authFetch('/v1/chat/completions', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: CHAT_HEADERS,
           body: JSON.stringify(body),
           signal: controller ? controller.signal : undefined,
         });
@@ -927,7 +931,7 @@
           try {
             var retryResp = await App.authFetch('/v1/chat/completions', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: CHAT_HEADERS,
               body: JSON.stringify(body),
               signal: controller ? controller.signal : undefined,
             });
@@ -1272,8 +1276,8 @@
     _waitingHtml: function(live) {
       var st = live && live.status;
       if (!st) {
-        // Nothing reported yet. The first keep-alive is a couple of seconds
-        // out, so this is what a short reply shows for its whole life.
+        // Nothing reported yet: the first report comes 2 s in (`CHAT_HEADERS`),
+        // so this is what a short reply shows for its whole life.
         return '<span class="typing-indicator">' + U.escapeHtml(I18n.t('chat.thinking')) + '</span>';
       }
 

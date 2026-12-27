@@ -122,6 +122,11 @@ pub struct ChatCompletionRequest {
     /// (`x-swarm-forwarded`) is not the owner. Unset, it is not the owner.
     #[serde(skip)]
     pub requested_by: crate::types::RequestedBy,
+    /// How often the stream says what the request is doing: never read from the
+    /// body, set ONLY by `validate_chat_request` from the header
+    /// (`api::sse::STATUS_EVERY_HEADER`).
+    #[serde(skip)]
+    pub status_every: crate::api::sse::StatusEvery,
     /// Optional cache control hints for prefix caching (Anthropic-compatible).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_control: Option<CacheControl>,

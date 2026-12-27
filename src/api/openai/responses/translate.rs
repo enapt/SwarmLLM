@@ -290,6 +290,8 @@ pub fn request_to_chat(
         swarmllm: req.swarmllm.clone(),
         // Set from the headers by `validate_chat_request`, as for a chat request.
         requested_by: crate::types::RequestedBy::NotTheOwner,
+        // From the headers, at the same door.
+        status_every: Default::default(),
         cache_control: None,
         extras,
     })

@@ -1606,6 +1606,12 @@ the head; an `error` frame before anything else is the answer, with the status `
 on the frame, `StreamEvent::Error::status`) and the body `error::error_object` builds, the same as `ApiError`'s;
 anything else opens the stream with everything held, in order. A stream silent at the bound opens as before
 with its first status line due at once (`sse::first_tick`), so a watching client sees it when it did before.
+A client that SHOWS the status asks for it more often (`X-SwarmLLM-Status-Every`, 1-15 s, **`api::sse::StatusEvery`**,
+2026-12-28): its interval is the bound here and the ticker's, and it is passed on to a pool device that serves the request.
+The chat page asks for 2 s. On the shared 15 s it read "Thinking…" through the whole of a 9 s load, whose time left was
+known from its first moment, and a countdown moved four times a minute; a comment in `chat.js` had said "a couple of
+seconds" all along. Every client that does not ask keeps the 15 s and #597's guarantee whole: the page reads a refusal off
+an open stream as well as off a status, an agent client does not. Prior art: llama.cpp's `return_progress`, per request.
 `/v1/responses` awaits the chat answer before opening its own stream, and `truncation: "auto"` reads a refusal's
 numbers off the failure (`refusal_at_the_start`) as it reads them off a stream.
 

@@ -218,6 +218,10 @@ pub(super) async fn forward_to_peer(
     let mut builder = client
         .post(&url)
         .header("x-swarm-forwarded", "true")
+        .header(
+            crate::api::sse::STATUS_EVERY_HEADER,
+            req.status_every.interval().as_secs(),
+        )
         .json(req);
     if let Some(deadline) = forward_deadline(stream, budget, req.max_tokens) {
         builder = builder.timeout(deadline);

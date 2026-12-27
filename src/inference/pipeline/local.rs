@@ -450,6 +450,8 @@ impl PipelineExecutor {
         // 3, `block_rows_wanted_for`), or `None`.
         block_rows_wanted: Option<crate::types::BlockRowsWanted>,
     ) -> Result<LayerResult, SwarmError> {
+        let _loading_line = (index_pos == 0)
+            .then(|| super::remote_generate::LoadingShown::until_this_part_answers(self.trace()));
         let model_id = &segment.shard_id.model_id;
         let (layer_start, layer_end) = (
             segment.layer_range.0 as usize,

@@ -3121,6 +3121,45 @@ mod tests {
         );
     }
 
+    /// "Loading the model…" is this computer's part of a split only until that
+    /// part answers, or fails: what the reply waits for after it is the other
+    /// computers (#792). A later step's forward takes nothing down.
+    #[tokio::test]
+    async fn the_loading_line_goes_when_this_computers_part_has_answered() {
+        use crate::inference::trace::{RequestTrace, LOADING_PHASE};
+        let state = make_test_state();
+        let request = make_test_request(&state);
+        let trace = Arc::new(RequestTrace::new(request.id, "m", "chat"));
+        state.active_traces.insert(request.id, trace.clone());
+        let segment = PipelineSegment {
+            node_id: state.identity.node_id().clone(),
+            shard_id: ShardId {
+                model_id: ModelId("not-on-this-disk".into()),
+                index: 0,
+            },
+            layer_range: (0, 4),
+            fresh_slice: false,
+        };
+        let (tx, _rx) = mpsc::channel::<NetworkCommand>(8);
+        let plan = PipelineAssignment {
+            request_id: request.id,
+            segments: vec![segment.clone()],
+            standbys: vec![],
+            tp_groups: vec![],
+            supports_speculative: false,
+        };
+        let asker = PipelineExecutor::new(state.clone(), tx, request, plan);
+        let shown = || trace.progress().map(|p| p.phase);
+        for (index_pos, after) in [(7, Some(LOADING_PHASE)), (0, None)] {
+            trace.note_loading(None);
+            let answer = asker
+                .process_local_segment(&segment, 0, index_pos, vec![], None, false, &[], None)
+                .await;
+            assert!(answer.is_err(), "nothing of it is here");
+            assert_eq!(shown(), after, "a forward at {index_pos}");
+        }
+    }
+
     /// A continuation is honoured in the ONE place every path's prompt comes
     /// from (FUTURE_WORK #236): the reply so far follows the rendered prompt,
     /// inside the assistant turn, character for character. And the singleton

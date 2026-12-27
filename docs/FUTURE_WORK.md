@@ -4995,7 +4995,7 @@ the planner priced this load at 93 s and had no other holder to choose. The 26B-
 was loaded 1.8 s after it was asked and saw its first forward 62 s later. Llama 3.2 3B went to a processor at 8 tokens a second, its
 usual pace; the only other whole holder is that Mac, with about 30 s of loading.
 **Since 2026-12-28** the wait says what it is: "Loading the model… about 90s left", from the speed the loading computer timed itself, for a hand-off and
-for a model on this computer (which had read "Getting ready…" throughout).
+for a model on this computer (which had read "Getting ready…" throughout), and the chat asks for that line every 2 s (it came after 15 s, then every 15).
 **Next:** (1) hosting weighs a holder by the wait it means: a model asked for, whose every whole holder loads slower than, say, 30 s, counts as short of a
 holder; (2) a computer that loads this slowly keeps the models it is asked for in memory longer: #424 (4), dropped 12-15 at 2.8% of unloads, waits for a
 count of real waits; (3) a split driven from here still reads "Contacting the other computers…" while one of its peers loads.
