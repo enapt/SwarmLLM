@@ -180,12 +180,24 @@ All intermediate nodes see hidden-state activation tensors (floating-point matri
 - **Embedding-layer activations** (layer 0 output) are essentially a lookup table and can be reversed trivially.
 - **Deeper layers are harder, but still leak a great deal.** Published inversion attacks (2025) recover roughly **81% of the input text even from final-layer hidden states**. Keeping more layers on your own machine therefore does not make a remote node blind — which is why there is no "keep N layers local" privacy setting.
 
-**Treat a remote node doing work on your request as able to read it.** Truly hiding a prompt from the computer that processes it needs encrypted computation (homomorphic encryption or multi-party computation), which is currently about three orders of magnitude too slow to use here.
+**Treat a remote node doing work on your request as able to read it.** Truly hiding a prompt from the computer that processes it needs cryptography that is still hundreds of times too slow between home computers — see [Could cryptography hide the prompt?](#could-cryptography-hide-the-prompt) below.
 
 **What SwarmLLM does, and what each measure protects:**
 1. Encryption in transit — every peer connection is encrypted (Noise / TLS), and activation forwards are additionally sealed with ChaCha20-Poly1305 (Tier 1). This stops **eavesdroppers on the network**, not the nodes doing the work.
 2. `local_embedding_privacy: true` — no token IDs leave your machine. The first remote node receives the embedding output instead, which it can reverse exactly, so this does not keep the prompt from that node.
 3. **Private Mode** — the only setting that keeps a request away from strangers' machines: your requests are served by your own devices (and, optionally, your local network) only.
+
+### Could cryptography hide the prompt?
+
+Yes, but not yet at a usable speed across the internet. We last went through the published methods in December 2026:
+
+- **Masking** (for example *Maverick*, [arXiv 2609.10264](https://arxiv.org/abs/2609.10264)) is the closest. Your computer scrambles every vector before sending it and unscrambles what comes back, so one untrusted computer can do the heavy arithmetic without learning the prompt, at almost no extra work. But your computer has to wait for an answer four times per layer for every word: 257 times for a 32B model. Between two homes 30 ms apart with 50 Mbit/s of upload that is about 12 seconds a word, and reading a 1,000-token prompt takes over an hour. The authors say this mode is only feasible over a low-latency link such as a data centre's. It also needs a precomputed table on your side that we work out to be around fifty times the size of the model.
+- **Secret sharing** splits every vector between two groups of computers, neither of which learns anything alone. It needs no large table, but the same number of waits and twice the work, and it is private only while the groups do not compare notes. On an open network one person could run both, and nobody could tell.
+- **Fully homomorphic encryption** avoids the waiting, but has only been shown at useful speeds on servers with eight data-centre GPUs.
+- **Shuffling or rotating the hidden states** is fast, but published attacks recover almost the whole prompt when the model's weights are public, as they are here.
+- **Confidential-computing hardware** works at nearly full speed, but no consumer graphics card supports it.
+
+The full comparison, with sources and what would change our minds, is in [`docs/plans/private_inference.md`](https://github.com/enapt/SwarmLLM/blob/main/docs/plans/private_inference.md). Until then, [Private Mode](#risk-activation-inversion-attacks) is the setting that keeps a prompt away from strangers' computers.
 
 ### Risk: Byzantine tensor manipulation
 

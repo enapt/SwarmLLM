@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #789**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #790**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -47,8 +47,12 @@ and a model-independent speed lever every night that reaches processors and the 
 
 **0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** An open
 entry closes on a confirming read; a closed one is reopened only if the read contradicts it.
-- **Owed from v0.3.363, first**: #772 on real links (gpt-oss-20b, Ornith 1.5 9B, Qwen3 8B in halves; `end_guesser` in the fleet report), #787 (a mixture model stays whole),
+- **Owed from v0.3.363, first**: #772 on real links (gpt-oss-20b, Ornith 1.5 9B, Qwen3 8B in halves; `end_guesser` in the fleet report),
   #786 (`whose_round`), #783 (`far_rested`), Llama 3.1 8B whole on an 8 GB card (`lends=true`), #390 (does a split of Muse 30B form?).
+  Asked 2026-12-27 02:48-03:09Z (`~/swarmllm-gate/n1227/g363a.out`): no route of it put a drafter at a split's end, so #772, #786 and #783 are still
+  unread. gpt-oss-20b ran whole on Australia's card, 62-66 tok/s; a cut "after layer 14" was planned as that one whole segment too, so #772
+  needs a pair where neither computer holds the model whole. Gemma 4 12B whole on a processor in Italy 15-22. Qwen 3.8 27B (this computer, Belgium,
+  Thailand) 3.0 code / 2.1 prose. Qwen 3.6 35B over four computers in three regions 1.3 / 1.3. Gemma 4 26B: #787.
 - **Owed from v0.3.360**: #751 (learned guesses from ITS end: any split with no helper here), #753 (Gemma, gpt-oss-20b in trees), #757
   (whole replies of a Gemma 4 split), #755 (a split's first reply after typing), #756/#758 (an asker without a card), #461 (3) (a far card that was full
   when a model loaded takes it back). #752 is confirmed there already.
@@ -544,7 +548,11 @@ is to keep fewer working sets, whole. The trap of all of them is the opposite fr
 its processor) and Australia since: 11.2 tok/s of code and 3.3 of prose, 68 and 57 before. Built 12-27: such a model held whole beside a card and used there is one run of all its parts
 (`whole_runs::the_whole_mixture_beside_a_card`). → `docs/invariants/memory.md` § "A card's run of layers is taken whole or not at all".
 
-**Next:** That keeps the next one; it does not bring this one back. (1) After the release: does the same split, now guessing at both ends (#772), reach 20 tok/s? (2) If not: a run of a mixture of experts is planned as if every
+**Asked again on v0.3.363 (2026-12-27):** no. Australia still holds 19 of the 30 layers, and the other eleven are now planned on two processors in Italy, the first of
+which leads: prose 2.2 tok/s (133 rounds of 481 ms for 141 words, so next to nothing guessed), code 0.3 (78 words in 240 s, the first after 58 s; priced at 17.6 s). Why the code
+reply's words took 2.4 s each and the prose reply's, a minute later, 0.45 is not known: only the leading computer's log says.
+
+**Next:** That keeps the next one; it does not bring this one back. (1) A split led by another computer guessed nothing: does the leader look for this model's helper at the end (#745), and say why not? (2) A run of a mixture of experts is planned as if every
 expert must be on the card. A computer with 24 GB beside its card can take the other eleven layers with their experts in system memory (`processor_tails`, #637, plans a tail only for layers no card holds). Weigh it against the
 load it puts on one computer.
 
@@ -6143,6 +6151,17 @@ Each has a reason it is not being built now. Pick one up only when its trigger a
   ~20 a layer), and disguised states fall to the public weights (2505.18332). Needs a verifier
   for the certificate chain and measurements (security review), a capability bit, and a scope
   beside `pool::scope::request_scope`. Trigger: a swarm peer with such a card; today none.
+  **2026-12-27:** masked delegation (Maverick, arXiv 2609.10264) hides the prompt from ONE untrusted machine with no
+  extra work for it, and still costs four waits a layer and word: ~12 s a word for a 32B between homes 30 ms apart, and a
+  table of ~1 TB on the asker's side. Its own trigger is in § 5 of that document.
+- **#789 — Check a sample of a peer's products** (2026-12-27, `docs/plans/private_inference.md` § 5). A peer that answers
+  fluently and wrongly earns trust today (`router/spot_check.rs` sees only malformed replies). Prior art: Freivalds'
+  check, as Slalom and Maverick use it: for public weights `W` keep `r W` for a secret random row `r`, and a claimed
+  `y = W x` must satisfy `r y = (r W) x`. For a 32B the rows are 84 MB in all. Streaming every product costs 13.8 MB a word, so
+  a home line can carry a sample only: the peer commits to a word's products (a hash), then is asked for one at random.
+  To settle first: our kernels are not exact, so the check needs a tolerance measured across card, processor and ARM; an asker
+  without the part needs somebody it trusts to make `r W`; and one product says nothing of the steps between two. Trigger: a
+  peer seen answering wrongly, or credits waking up (then there is a reason to cheat).
 - **#330 — Move a peer that connected over TCP to QUIC** (2026-10-23). A split runs 23% faster
   over QUIC (BBR) than TCP (Cubic) on the real TH↔AU link (16.68 against 13.52 tok/s, transport
   forced per arm; `docs/invariants/network.md` § "One dial per PEER"), but a connection keeps the
