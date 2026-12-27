@@ -972,14 +972,17 @@ loaded, and with `SWARMLLM_FLOW_COPY_STORE=0`.
 that is not alone on the worker joins the batch instead and logs nothing.
 
 A guessing reply that a request came to wait behind joins the batch at a round's end and
-says so at info, then guesses again whenever it is the batch's only reply (#624):
+says so at info. Replies that share a worker then guess in turns, by the prices this machine measured (#790):
 
 ```bash
-grep -a "joined the batch\|guesses again\|guessing in the batch ended" node.log
+grep -a "joined the batch\|guess by themselves changed\|guessing in the batch ended\|gave their room" node.log
 # DIAG: a guessing reply joined the batch — a request was waiting behind it (#624) generated=23 rounds=13
-# DIAG: a reply alone in the batch guesses again (#624) sent=35
-# DIAG: a reply's guessing in the batch ended rounds=23 drafted=197 accepted=174      (debug)
+# DIAG: which replies guess by themselves changed (#790)                              (debug)
+# DIAG: a reply's guessing in the batch ended rounds=57 wrote=181 accepted=124 shared_steps=19 ms_a_word=13.4
 ```
+
+`rounds=0` on every reply means the shared step was the cheaper way throughout; `shared_steps=0` that it never was.
+The old rule (a reply guesses only as the batch's only one, "guesses again" in the log): `SWARMLLM_GUESSING_TURNS=0`.
 
 No `joined the batch` while requests queue behind a guessing reply: `SWARMLLM_GUESSING_YIELDS=0`
 is set, or the batch could not take the reply (another layer range, SWIFT, a full table).

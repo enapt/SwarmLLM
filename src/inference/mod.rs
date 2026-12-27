@@ -16,6 +16,7 @@ pub mod dsd_controller;
 pub mod executor;
 pub(crate) mod far_guesses;
 pub mod fast_math;
+pub(crate) mod guessing_turns;
 pub(crate) mod harmony;
 #[cfg(feature = "candle-cuda")]
 pub(crate) mod heads_first;

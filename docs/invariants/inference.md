@@ -389,22 +389,20 @@ no driver. The dispatch admits it; the newcomer is dispatched next and decodes
 beside it. The slot keeps its caches, prompt save (`save_when_done`), the
 owner's earlier replies and held draws.
 
-**Alone again, it guesses again** (`LoneGuesses`, `lone_guessing_steps`): while
-it is the batch's only reply and nothing waits, Phase B gives its step to a
-guessing round in place of `forward_batch`. Without this a copied 232-token
-reply beside a one-sentence question ran plain to its end, 11.2 → 14.7 s. The
-guesser is built afresh each time the reply is alone (`LocalSpec::continuing`:
-the prompt as prompt, the sent tokens as the reply's tail — `copied_run`
-searches them apart), with the n-gram, the owner's earlier replies and the
-card's guesses but not the prompt pass's stand-in rows, head rows or sibling
-cache, which the batch's plain steps left behind. A guesser inside a round
-always goes on (its tokens are in the cache; the batch would read them twice);
-otherwise it is let go at the round's end and its payoff recorded, as the lone
-loop's every ending records it (`Drop for LoneGuesses`).
+**It goes on guessing there, alone or not** (since 2026-12-27; § "Replies that
+share a worker guess in turns" below). With `SWARMLLM_GUESSING_TURNS=0` it is as
+it was: its guesser goes at the join, and one is built afresh whenever the reply
+is the batch's only one (`LocalSpec::continuing`: the prompt as prompt, the sent
+tokens as the reply's tail — `copied_run` searches them apart). Without that a
+copied 232-token reply beside a one-sentence question ran plain to its end, 11.2
+→ 14.7 s. A guesser inside a round always goes on (its tokens are in the cache;
+the batch would read them twice); its payoff is recorded however the slot ends,
+as the lone loop's every ending records it (`Drop for SlotGuesses`).
 
-**The last frame says Plain** for any reply that joined: counts short of its
-length would tell the requester another request shared the worker (#389 (a),
-the reason the batch never says "batched").
+**The last frame says Plain** for any reply of another computer's that was a
+slot: counts short of its length would tell the requester another request shared
+the worker (#389 (a), the reason the batch never says "batched"). The owner's own
+reply is told what it did (`how_a_slot_guessed`).
 
 Measured (`~/swarmllm-gate/n1219/yield`, dev build, Qwen2.5-0.5B on the
 processor, a 400-token greedy copy reply A and a short question B sent 1 s after
@@ -427,12 +425,103 @@ request of a worker that had seen an overlap to the payoff's rule, so an agent
 that fanned out a few calls lost its guesses for two minutes after. It is read
 only where replies do not yield (`remembers_overlaps`; A/B
 `SWARMLLM_OVERLAP_MEMORY=1`). And a slot the batch took from its prompt now
-guesses once it is the batch's only reply (`guesses_when_left_alone`; A/B
+guesses there too (`guesses_in_the_batch`; A/B
 `SWARMLLM_BATCH_SLOTS_GUESS_ALONE=0`), so a burst's last reply no longer steps
 plainly to its end. Measured (`~/swarmllm-gate/n1219/overlap`, same model and
 machine, order base new new base): copy replies after an overlap 16.2-16.9 →
 12.3-13.2 s; a copy reply beside a short prose one 16.9-17.2 → 12.9-13.0 s,
 the short one 3.0-3.1 → 3.7 s (it guesses alone, then joins); replies identical.
+
+## Replies that share a worker guess in turns (2026-12-27, FUTURE_WORK #790)
+
+**Rule:** a reply keeps its guessers for as long as it is a slot
+(`model_worker::SlotGuesses`), and each tick `guessing_turns::who_guesses` says
+which replies run a round of their own and which share one step — by times
+measured on this machine, never by a count of requests. Every position a reply
+commits goes through `LocalSpec::take_the_rows`, whoever ran the forward.
+
+**What it replaces.** A reply's guesser went the moment a second request
+arrived. On a card a guessing round is one captured graph that writes several
+words; a batch's step writes one word a reply and is no graph. So two chats
+wrote less between them than one: a field report's RTX 3060, Qwen 3.5 9B 86
+words a second for one, 68 for two; with its drafter one alone wrote 144.
+
+**The rule's arithmetic.** Every reply writes a word a tick, so a tick's length is
+what each waits for a word: the step of those that share it, plus each guessing
+reply's own time a word. The shortest wins, 5% better or the set stays.
+
+**What a change must keep:**
+- *An untried step has a price.* Only the way that runs is timed. A step of `n`
+  never timed is priced at the dearest smaller one, and a step of ONE is always
+  known, because every guesser times it for its own choices
+  (`SharedSteps::one_alone`). Without that floor nobody ever shared: the 9B on an
+  8 GB card, whose drafter does not fit, kept two chats guessing at 18 + 23 ms a
+  word against a shared step of 30 (48 words a second for two against 57-74 before).
+- *A price ages* (half its weight in 256 ticks unmeasured), so the other way is
+  tried again: soon where the two are close, seldom where they are not.
+- *A step's price is the quickest quarter of its last 32 times, from the fourth
+  on* (`StepTimes`): whatever disturbs a step only makes it slower. With two
+  samples a 9B's step of two read 50 ms where it takes 26, and with a median of
+  eight, five steps in a row that the desktop held up (48 ms for 25, every few
+  seconds) sent the replies back to guessing, where nobody timed the step again:
+  0.3-2 s each time at a third of the speed. A quicker step is believed at once.
+- *A reply's own record is kept while it shares*, only its price ages. Forgotten,
+  a few lucky rounds were all that spoke at its next trial, and a 9B's reply went
+  on guessing at 20 ms a word beside a step worth 9. A first trial is four rounds,
+  a later one two (`TRIED_AGAIN`).
+- *A shared step hands each reply its rows* (`forward_batch_keeping`,
+  `LocalSpec::a_step_was_shared`). A drafter or a head that misses one position
+  is lost to the reply. The block drafter keeps them as pieces and takes them in
+  at 64 (`MOST_WAITING`), or a long stay in the batch would hold them on the card.
+- *A prompt read in chunks keeps its last rows* (`keeps_of_a_chunk`), shared
+  among the prompts being read at once: a 14B's drafter wants 210 MB of them.
+- *A conversation before a guess*: the first drafter cache is paid for when the
+  drafter is attached; a second reply's must find room beside the conversations
+  (`room_for_one_more_guesser`). A prompt the guessers' room would make fit gets
+  it, one too long without them leaves them be (`admit_before_the_guessers`,
+  both generate admissions). And a claim refused in the middle of a reply CLEARS
+  its conversation, so the room for every running reply to grow once more is
+  looked at before, every 64 ticks, and the guessers beside the first go where
+  it is short (`leave_room_to_grow`) — the rule a sibling's lent room follows
+  (#541 (c)), one step earlier, because these caches hang on the replies and
+  not on the model.
+- *What the reply teaches is dropped* after eight shared steps in a row
+  (`stop_learning`): it learns from every step at a cost a stay in the batch
+  never earns back. The small sibling and a card's stand-in are not built for a
+  slot; one that guessed alone first brings its own.
+
+Measured on an RTX 3070 Laptop (8 GB), one binary, eight arms each (old new new old new old old new,
+`SWARMLLM_GUESSING_TURNS=0` the old), a fresh node an arm, 200 tokens a reply, tokens a second in all
+(`~/swarmllm-gate/n1227/batch/turns{4h,9g}.out`, 2026-12-27):
+
+| | 1 at once | 2 at once | 3 at once |
+|---|---|---|---|
+| Qwen3.5 4B with its drafter, first asking | 169 → 164 | 102 → 199 | 124 → 182 |
+| the same questions again | 316 → 324 | 106 → 233 | 122 → 228 |
+| Qwen3.5 9B, its drafter does not fit, first asking | | 75 → 74 | 92 → 86 |
+| the same questions again | | 72 → 108 | 85 → 110 |
+
+The 9B's fresh chats share (182-194 of 200 words written in a shared step); its last arm of three ran on a hot card
+(73; the others 86-94 against 85-106). Before the price came from the quickest quarter of its times the same two
+chats read 69 (one arm 58).
+
+The same on the processor alone (`gpu_layers = 0`, the laptop's Ryzen, four arms each, `cpu{3,4}.out`):
+
+| | 1 at once | 2 at once | 3 at once |
+|---|---|---|---|
+| Qwen3.5 4B, first asking | 22 → 22 | 18.5 → 20.9 | 22.5 → 23.1 |
+| the same questions again | 28 → 34 | 18.3 → 28.6 | 22.5 → 25.7 |
+| Llama 3.2 3B, first asking | 22 → 22 | 31.2 → 31.6 | 39.8 → 40.9 |
+| the same questions again | 116 → 104 | 32 → 104 | 42 → 94 |
+
+Tests: `guessing_turns::tests`;
+`replies_that_guess_in_turns_are_each_the_reply_read_one_token_at_a_time` (a real
+file, the prices set so that three replies change ways every twelve ticks; a reply may
+part from the one-token-at-a-time one only at a near tie, as a lone guessed reply
+does too: checks of 16 rows round otherwise than steps of one, on a processor as
+on a card);
+`a_batch_keeps_each_requests_rows_as_a_forward_of_its_own_does`. Prior art, and
+the ragged pass that comes next: FUTURE_WORK #790.
 
 ## A prompt's length in tokens is a POSITION, not a statistic
 

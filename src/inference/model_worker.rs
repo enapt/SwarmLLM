@@ -980,8 +980,14 @@ pub async fn run_worker(
             }
             // Read before the drain: an emptied table forgets its range.
             let range = slot_table.current_layer_range();
-            for finished in slot_table.drain_finished() {
-                let model = range.and_then(|(ls, le)| models.get(&(ls, le, 0, 1)));
+            for mut finished in slot_table.drain_finished() {
+                let key = range.map(|(ls, le)| (ls, le, 0, 1));
+                let stand_in = finished.guesses.as_mut().and_then(SlotGuesses::stand_in);
+                if let Some((model, stand_in)) = key.and_then(|k| models.get_mut(&k)).zip(stand_in)
+                {
+                    absorb_the_reply(model, stand_in);
+                }
+                let model = key.and_then(|k| models.get(&k));
                 if let Err(e) =
                     finalize_slot(&mut writer, &kv_store, &prefix_cache, model, finished).await
                 {
@@ -5209,6 +5215,22 @@ fn room_for_a_guesser(model: &SplitModel, kv_store: &KvCacheStore) -> u64 {
     }
 }
 
+/// Is there room for each of `replies` running replies to grow once more
+/// ([`REPLY_RESERVE_POSITIONS`], what a cache is grown by), saved prompts not
+/// counted against it: a claim lets them go before it is refused.
+fn room_to_grow(model: &SplitModel, kv_store: &KvCacheStore, replies: usize) -> bool {
+    let home = model.kv_home();
+    let held = kv_store.occupancy();
+    let (live, cached) = (held.allocated_in(home), held.external_in(home));
+    match model.kv_budget_now(home, live, cached) {
+        (Some(budget), growth) => {
+            let one = growth.bytes_between(0, REPLY_RESERVE_POSITIONS);
+            budget.saturating_sub(live) >= one.saturating_mul(replies as u64)
+        }
+        (None, _) => true,
+    }
+}
+
 /// Stored prompts kept beside the live cache are memory the head-room guard
 /// must see — each memory charged the bytes it holds (#262): a card/processor
 /// split's snapshot is on both. The one place the store is told.
@@ -8509,6 +8531,26 @@ impl BlockGuesses {
         )
     }
 
+    /// Forwards whose rows wait before they are taken in without a draft: a
+    /// reply that shares a batch's steps drafts nothing for a while, and nine
+    /// layers' rows of every word would be held on the card (~90 KB a word for
+    /// a 4B).
+    const MOST_WAITING: usize = 64;
+
+    /// The waiting rows taken in where they are many, their last piece kept
+    /// for the next draft ([`Self::catch_up`]).
+    fn keep_few_waiting(
+        &mut self,
+        model: &crate::inference::split::SplitModel,
+    ) -> Result<(), SwarmError> {
+        if self.raw.len() < Self::MOST_WAITING {
+            return Ok(());
+        }
+        let last = self.catch_up(model, self.next_pos)?;
+        self.waiting.extend(last);
+        Ok(())
+    }
+
     /// The waiting rows taken in, all but the last piece on their own — that
     /// one is handed back for the draft's own forward — once they end where
     /// the reply is (`index_pos`).
@@ -10510,7 +10552,7 @@ impl LocalSpec {
         self.pending.is_empty()
     }
 
-    /// A guesser for a reply already under way ([`LoneGuesses`]): `sent` is
+    /// A guesser for a reply already under way ([`SlotGuesses`]): `sent` is
     /// what the reply has sent BEFORE the token [`Self::next`] is handed
     /// first, so the context is the prompt then those, and the prompt stays
     /// the prompt — `copied_run` searches it first, then the reply's tail.
@@ -11164,6 +11206,161 @@ impl LocalSpec {
         )
     }
 
+    /// The layers whose rows its guessers read of every position the reply
+    /// commits: the card's stand-in, the model's own head, the block drafter.
+    /// `None` where none of them guesses.
+    fn rows_wanted(&self) -> Option<std::collections::HashSet<usize>> {
+        let stand_in = self
+            .card
+            .as_ref()
+            .and_then(|c| c.stand_in.as_ref())
+            .map(crate::inference::split::RunStandIn::capture_layers);
+        let head = self.mtp.as_ref().filter(|m| m.active()).map(|m| &m.capture);
+        let block = self
+            .block
+            .as_ref()
+            .filter(|b| b.active())
+            .map(|b| &b.capture);
+        match (stand_in, head, block) {
+            (None, None, None) => None,
+            (a, b, c) => Some(a.into_iter().chain(b).chain(c).flatten().copied().collect()),
+        }
+    }
+
+    /// Hand its guessers what a forward left them: `committed` positions from
+    /// `index_pos` on, `next` the word written after them, `checked` the
+    /// guesses the forward read with them, `caught` the rows it kept
+    /// ([`Self::rows_wanted`]). Every position the reply commits comes through
+    /// here, whoever ran the forward: a guesser that misses one is lost to the
+    /// reply. Answers a shadow probe the reply has now decided
+    /// ([`Self::judge_the_shadow`]).
+    fn take_the_rows(
+        &mut self,
+        model: &crate::inference::split::SplitModel,
+        index_pos: usize,
+        committed: &[u32],
+        next: Option<u32>,
+        checked: &[u32],
+        caught: Option<&HashMap<usize, candle_core::Tensor>>,
+    ) -> Option<DecidedShadow> {
+        if let Some(mtp) = self.mtp.as_mut().filter(|m| m.active()) {
+            let taken = next
+                .ok_or_else(|| SwarmError::Internal("a round wrote no word".into()))
+                .and_then(|next| {
+                    mtp.take_the_round(model, index_pos, committed, next, checked, caught)
+                });
+            if let Err(e) = taken {
+                mtp.stop(e.to_string());
+            }
+        }
+        let mut shadow_kept = None;
+        if let Some(block) = self.block.as_mut().filter(|b| b.active()) {
+            if let Some(words) = block.words.as_mut() {
+                words.note(committed, DraftWords::one_in(model));
+            }
+            let decided = block.shadow.as_mut().and_then(|s| {
+                s.follow(index_pos, committed)
+                    .map(|kept| (kept, s.guesses.len(), s.draft_ms))
+            });
+            if decided.is_some() {
+                block.shadow = None;
+                shadow_kept = decided;
+            }
+            let started = std::time::Instant::now();
+            match block.take_the_round(model, index_pos, committed.len(), caught) {
+                Ok(()) => block
+                    .upkeep_ms
+                    .record(started.elapsed().as_secs_f64() * 1000.0),
+                Err(e) => block.stop(e.to_string()),
+            }
+        }
+        if let (Some(caught), Some(card)) = (caught, self.card.as_mut()) {
+            if let Some(stand_in) = card.stand_in.as_mut() {
+                if let Err(e) = stand_in.learn(caught, committed.len()) {
+                    tracing::warn!(error = %e, "card guesses: stand-in dropped for this reply");
+                    card.stand_in = None;
+                }
+            }
+        }
+        shadow_kept
+    }
+
+    /// A probe judged by the reply ([`BlockShadow`]): recorded as the round a
+    /// check would have been — its width's price, its draft.
+    fn judge_the_shadow(&mut self, (kept, guessed, draft_ms): DecidedShadow) {
+        let plain_round = if block_charge_whole_round() {
+            self.plain_round_per_ms()
+        } else {
+            self.plain_per_ms()
+        };
+        let width = u32::try_from(guessed + 1).unwrap_or(u32::MAX);
+        let price = self
+            .step_ms
+            .median()
+            .and_then(|step| self.check.predict_beside_a_step(width, step));
+        let Some(block) = self.block.as_mut() else {
+            return;
+        };
+        let draft = draft_ms
+            + if block_charge_whole_round() {
+                block.rest_ms.median().unwrap_or(0.0)
+            } else {
+                0.0
+            };
+        let paid = price.is_none_or(|price| {
+            let tokens = kept + 1;
+            block.delivered.record(tokens, price + draft);
+            block.acceptance.record(kept as u32, guessed as u32);
+            !crate::inference::dsd_controller::delivers_less(
+                Some(tokens as f64 / (price + draft).max(0.1)),
+                [plain_round],
+            )
+        });
+        block.probing.judged(paid);
+        block.shadows += 1;
+    }
+
+    /// A step the batch ran for this reply (#790): it read `read` at
+    /// `index_pos`, `next` was drawn from it, and `caught` holds the rows it
+    /// kept ([`Self::rows_wanted`]). The guessers go on from there, so the
+    /// reply may guess again at any tick. Only at a round's end.
+    fn a_step_was_shared(
+        &mut self,
+        model: &mut crate::inference::split::SplitModel,
+        index_pos: usize,
+        read: u32,
+        next: u32,
+        caught: &HashMap<usize, candle_core::Tensor>,
+    ) {
+        self.ctx.push(read);
+        if let Some(card) = self.card.as_mut() {
+            card.take_the_prompt(model);
+        }
+        let shadow = self.take_the_rows(model, index_pos, &[read], Some(next), &[], Some(caught));
+        if let Some(shadow) = shadow {
+            self.judge_the_shadow(shadow);
+        }
+        if let Some(block) = self.block.as_mut().filter(|b| b.active()) {
+            if let Err(e) = block.keep_few_waiting(model) {
+                block.stop(e.to_string());
+            }
+        }
+    }
+
+    /// Let what the reply teaches go (`reply_learner`), where there is one: it
+    /// learns from every step, a batch's too, at a cost a long stay in the
+    /// batch never earns back.
+    fn stop_learning(&mut self) {
+        if self.mtp.as_ref().is_some_and(|m| m.lesson.is_some()) {
+            self.mtp = None;
+        }
+    }
+
+    /// Does a guesser with rows of its own on the device go with this reply?
+    fn holds_a_trained_guesser(&self) -> bool {
+        self.mtp.is_some() || self.block.is_some()
+    }
+
     /// The token after `next_token`, which the caller has just emitted and
     /// pushed onto `generated`: one already verified, else the first of a new
     /// round. `index_pos` is the cache's length, moved by what the round adds.
@@ -11623,23 +11820,7 @@ impl LocalSpec {
         }
         // The rows the head, the block drafter and the card's stand-in read,
         // kept by the check.
-        let capture: Option<std::collections::HashSet<usize>> = {
-            let stand_in = self
-                .card
-                .as_ref()
-                .and_then(|c| c.stand_in.as_ref())
-                .map(crate::inference::split::RunStandIn::capture_layers);
-            let head = self.mtp.as_ref().filter(|m| m.active()).map(|m| &m.capture);
-            let block = self
-                .block
-                .as_ref()
-                .filter(|b| b.active())
-                .map(|b| &b.capture);
-            match (stand_in, head, block) {
-                (None, None, None) => None,
-                (a, b, c) => Some(a.into_iter().chain(b).chain(c).flatten().copied().collect()),
-            }
-        };
+        let capture = self.rows_wanted();
         let round = ngram_spec_round(
             model,
             kv_store,
@@ -11665,55 +11846,15 @@ impl LocalSpec {
         if let Some(sibling) = self.sibling.as_mut() {
             sibling.settle(round.accepted);
         }
-        if let Some(mtp) = self.mtp.as_mut().filter(|m| m.active()) {
-            let taken = round
-                .produced
-                .last()
-                .ok_or_else(|| SwarmError::Internal("a round wrote no word".into()))
-                .and_then(|&next| {
-                    mtp.take_the_round(
-                        model,
-                        *index_pos,
-                        &committed,
-                        next,
-                        &found[..worth],
-                        round.caught.as_ref(),
-                    )
-                });
-            if let Err(e) = taken {
-                mtp.stop(e.to_string());
-            }
-        }
-        let mut shadow_kept = None;
-        if let Some(block) = self.block.as_mut().filter(|b| b.active()) {
-            if let Some(words) = block.words.as_mut() {
-                words.note(&committed, DraftWords::one_in(model));
-            }
-            let decided = block.shadow.as_mut().and_then(|s| {
-                s.follow(*index_pos, &committed)
-                    .map(|kept| (kept, s.guesses.len(), s.draft_ms))
-            });
-            if decided.is_some() {
-                block.shadow = None;
-                shadow_kept = decided;
-            }
-            let started = std::time::Instant::now();
-            match block.take_the_round(model, *index_pos, round.committed, round.caught.as_ref()) {
-                Ok(()) => block
-                    .upkeep_ms
-                    .record(started.elapsed().as_secs_f64() * 1000.0),
-                Err(e) => block.stop(e.to_string()),
-            }
-        }
+        let shadow_kept = self.take_the_rows(
+            model,
+            *index_pos,
+            &committed,
+            round.produced.last().copied(),
+            &found[..worth],
+            round.caught.as_ref(),
+        );
         *index_pos += round.committed;
-        if let (Some(caught), Some(card)) = (round.caught.as_ref(), self.card.as_mut()) {
-            if let Some(stand_in) = card.stand_in.as_mut() {
-                if let Err(e) = stand_in.learn(caught, round.committed) {
-                    tracing::warn!(error = %e, "card guesses: stand-in dropped for this reply");
-                    card.stand_in = None;
-                }
-            }
-        }
         let one_off = model.one_off_forwards() > one_offs_before;
         self.one_offs += u64::from(one_off);
         #[cfg(test)]
@@ -11865,32 +12006,9 @@ impl LocalSpec {
                 block.acceptance.fade();
                 block.delivered.fade();
             }
-            // A probe judged by the reply ([`BlockShadow`]): recorded as the
-            // round a check would have been — its width's price, its draft.
-            if let Some((kept, guessed, draft_ms)) = shadow_kept {
-                let width = u32::try_from(guessed + 1).unwrap_or(u32::MAX);
-                let price = self
-                    .step_ms
-                    .median()
-                    .and_then(|step| self.check.predict_beside_a_step(width, step));
-                let draft = draft_ms
-                    + if block_charge_whole_round() {
-                        block.rest_ms.median().unwrap_or(0.0)
-                    } else {
-                        0.0
-                    };
-                let paid = price.is_none_or(|price| {
-                    let tokens = kept + 1;
-                    block.delivered.record(tokens, price + draft);
-                    block.acceptance.record(kept as u32, guessed as u32);
-                    !crate::inference::dsd_controller::delivers_less(
-                        Some(tokens as f64 / (price + draft).max(0.1)),
-                        [plain_round],
-                    )
-                });
-                block.probing.judged(paid);
-                block.shadows += 1;
-            }
+        }
+        if let Some(shadow) = shadow_kept {
+            self.judge_the_shadow(shadow);
         }
         if let Some(card) = self.card.as_mut().filter(|_| card_round || card_declined) {
             if card_round {
@@ -11937,6 +12055,10 @@ impl LocalSpec {
         Ok(first)
     }
 }
+
+/// A shadow probe the reply has decided: guesses it kept, guesses made, what
+/// the draft took ([`BlockShadow`]).
+type DecidedShadow = (usize, usize, f64);
 
 /// `SWARMLLM_BLOCK_CHARGE=draft`: a block round's record charges its check
 /// and its draft alone, and is weighed against plain steps alone — the rule
@@ -14716,6 +14838,9 @@ struct JoinTheBatch {
     generated: Vec<u32>,
     accumulated_text: String,
     utf8_carry: Vec<u8>,
+    /// What it guessed with, which goes on in the batch (#790); `None` where
+    /// it starts afresh (`SWARMLLM_GUESSING_TURNS=0`).
+    spec: Option<Box<LocalSpec>>,
 }
 
 impl JoinTheBatch {
@@ -14740,30 +14865,94 @@ impl JoinTheBatch {
     }
 }
 
-/// What lets a reply that guessed alone and then joined the batch (#624,
-/// [`JoinTheBatch`]) guess again while it is the batch's only reply — vLLM's
-/// `speculative_disable_by_batch_size`, on again as the batch shrinks — and a
-/// slot the batch took from its prompt guess then too
-/// ([`guesses_when_left_alone`], #624 (c)). Without
-/// it the reply stepped plainly to its end after any newcomer, however short:
-/// a copied 232-token reply beside a one-sentence question ended 3.4 s later
-/// (11.2 → 14.7 s, `~/swarmllm-gate/n1219/yield`).
-///
-/// A guesser lives only while the reply is alone ([`lone_guessing_steps`]):
-/// built afresh from the prompt and the tokens sent ([`LocalSpec::continuing`]
-/// — the n-gram, the owner's earlier replies and the card's guesses; not the
-/// prompt pass's stand-in rows, head rows or sibling cache, which the batch's
-/// plain steps have left behind), and let go at a round's end once another
-/// reply runs or waits. Its rounds steer the next admission as the lone
-/// loop's do ([`record_spec_payoff`]), whenever it is let go.
-pub(crate) struct LoneGuesses {
-    cfg: crate::inference::ngram_lookup::NgramLookupConfig,
-    spec: Option<Box<LocalSpec>>,
+/// `SWARMLLM_GUESSING_TURNS=0`: a reply guesses only as the batch's only one,
+/// as before 2026-12-27 ([`SlotGuesses`]) — for A/B inside one binary. Off with
+/// the rest of #624 (`SWARMLLM_GUESSING_YIELDS=0`). Read once.
+fn guessing_in_turns() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        guessing_reply_yields() && std::env::var("SWARMLLM_GUESSING_TURNS").as_deref() != Ok("0")
+    })
 }
 
-impl LoneGuesses {
+/// What a reply guesses with while it is a decode slot (#624, #790).
+///
+/// **It keeps its guesser while others run beside it.** Each tick the worker
+/// takes the replies that guess by themselves and steps the rest together,
+/// whichever costs the replies least ([`guessing_steps`],
+/// `guessing_turns::who_guesses`); a step it shares hands its guessers the rows
+/// they read ([`LocalSpec::a_step_was_shared`]), so it can go back to guessing
+/// at any tick. Before 2026-12-27 a reply's guesser went the moment another
+/// request arrived, and two chats on a card wrote fewer words between them
+/// than one alone.
+///
+/// A reply the batch reads from its prompt gets what one that ran alone gets:
+/// its chunks keep the rows the model's own head or its block drafter reads
+/// ([`Self::keeps_of_a_chunk`], [`begin_guessing`]) — not a card's stand-in,
+/// and not the small sibling, which holds one conversation at a time. One that
+/// guessed alone first brings its own ([`JoinTheBatch::spec`]).
+///
+/// Its rounds steer the next admission as the lone loop's do
+/// ([`record_spec_payoff`]), whenever it is let go.
+pub(crate) struct SlotGuesses {
+    cfg: crate::inference::ngram_lookup::NgramLookupConfig,
+    spec: Option<Box<LocalSpec>>,
+    /// The rows its prompt's chunks kept, until the reply begins.
+    prompt_rows: Vec<HashMap<usize, candle_core::Tensor>>,
+    /// How many of the prompt's last positions they keep rows of, settled at
+    /// the first chunk and `None` again once the reply begins.
+    rows_most: Option<usize>,
+    /// Words a millisecond its own rounds write.
+    own: crate::inference::dsd_controller::Delivered,
+    /// The tick its last round ran in (`SharedSteps::now`).
+    last_round: u64,
+    /// Rounds it still takes whatever the prices say.
+    trial: u8,
+    /// Does it guess by itself at present?
+    guessing: bool,
+    /// Steps shared since its last round, and in all.
+    shared_since: u32,
+    shared: u64,
+}
+
+impl SlotGuesses {
+    /// Rounds before a reply's own price is believed: a round keeps all of its
+    /// guesses or few, so one says little.
+    const TRIAL: u8 = 4;
+
+    /// Rounds when it tries again after a while in the batch: its record still
+    /// stands, so they add to it.
+    const TRIED_AGAIN: u8 = 2;
+
+    /// Steps shared in a row after which a reply is no longer taught from
+    /// ([`LocalSpec::stop_learning`]): more than trying a step's price takes.
+    const TAUGHT_FOR: u32 = 8;
+
+    /// The fewest of a prompt's last rows a reply's guessers are given while
+    /// other prompts hold rows ([`Self::keeps_of_a_chunk`]).
+    const FEWEST_ROWS: usize = 128;
+
     fn new(cfg: crate::inference::ngram_lookup::NgramLookupConfig) -> Self {
-        Self { cfg, spec: None }
+        Self::joining(cfg, None)
+    }
+
+    /// For a reply that guessed alone with `spec` and goes on in the batch.
+    fn joining(
+        cfg: crate::inference::ngram_lookup::NgramLookupConfig,
+        spec: Option<Box<LocalSpec>>,
+    ) -> Self {
+        Self {
+            cfg,
+            spec,
+            prompt_rows: Vec::new(),
+            rows_most: None,
+            own: Default::default(),
+            last_round: 0,
+            trial: Self::TRIAL,
+            guessing: true,
+            shared_since: 0,
+            shared: 0,
+        }
     }
 
     /// Is a round open — tokens it produced still to hand out, in the cache
@@ -14772,23 +14961,159 @@ impl LoneGuesses {
         self.spec.as_ref().is_some_and(|s| !s.at_a_rounds_end())
     }
 
+    /// How many of a prompt chunk's last positions keep their rows for the
+    /// reply's guessers, `remaining_after` positions still to be read after it
+    /// and `most` the count a reply alone keeps
+    /// ([`prompt_capture_for_guesses`]). The prompts being read at once share
+    /// that count, `held` of it taken: a 14B's drafter reads five layers of
+    /// 2,048 rows, 210 MB, which eight prompts at once would each hold on the
+    /// card.
+    fn keeps_of_a_chunk(
+        &mut self,
+        chunk_len: usize,
+        remaining_after: usize,
+        most: usize,
+        held: &mut usize,
+    ) -> usize {
+        let most = *self.rows_most.get_or_insert_with(|| {
+            let share = most
+                .saturating_sub(*held)
+                .max(Self::FEWEST_ROWS.min(most))
+                .min(chunk_len + remaining_after);
+            *held += share;
+            share
+        });
+        most.saturating_sub(remaining_after).min(chunk_len)
+    }
+
+    /// How it stands before a tick ([`guessing_steps`]).
+    fn weighed(&self, now: u64) -> crate::inference::guessing_turns::Reply {
+        use crate::inference::guessing_turns::Reply;
+        match self.own.per_ms() {
+            Some(rate) if self.trial == 0 && rate > 0.0 => Reply::MayGuess {
+                ms: 1.0 / rate,
+                ago: now.saturating_sub(self.last_round),
+                now: self.guessing,
+            },
+            _ => Reply::OnTrial,
+        }
+    }
+
+    /// It guesses by itself from this tick on, or shares the batch's step.
+    fn takes_its_turn(&mut self, guesses: bool) {
+        if guesses && !self.guessing {
+            self.trial = self.trial.max(Self::TRIED_AGAIN);
+        }
+        self.guessing = guesses;
+    }
+
+    /// A round of its own wrote `tokens` in `ms`; `one_off`: the card paid for
+    /// something only once in it (`SplitModel::one_off_forwards`), so its time
+    /// is no price while there is a trial left to find one.
+    fn wrote_a_round(&mut self, tokens: usize, ms: f64, one_off: bool, now: u64) {
+        self.trial = self.trial.saturating_sub(1);
+        if !one_off || self.trial == 0 {
+            self.own.record(tokens, ms);
+        }
+        self.last_round = now;
+        self.shared_since = 0;
+    }
+
+    /// The batch stepped the reply ([`LocalSpec::a_step_was_shared`]).
+    fn a_step_was_shared(
+        &mut self,
+        model: &mut SplitModel,
+        index_pos: usize,
+        read: u32,
+        next: u32,
+        kept: &HashMap<usize, candle_core::Tensor>,
+    ) {
+        if !guessing_in_turns() {
+            return;
+        }
+        // Its record stays as it is, only its price ages (`weighed`): forgotten
+        // here, a few lucky rounds were all that spoke when it tried again, and
+        // a 9B's reply went on guessing at 20 ms a word beside a step worth 9.
+        self.shared += 1;
+        self.shared_since += 1;
+        let Some(spec) = self.spec.as_mut() else {
+            return;
+        };
+        if self.shared_since > Self::TAUGHT_FOR {
+            spec.stop_learning();
+        }
+        spec.a_step_was_shared(model, index_pos, read, next, kept);
+    }
+
+    /// Does it hold a trained guesser that has not drafted yet, whose cache is
+    /// still to be allocated?
+    fn has_yet_to_draft(&self) -> bool {
+        self.spec
+            .as_ref()
+            .is_some_and(|s| s.rounds == 0 && s.holds_a_trained_guesser())
+    }
+
+    fn holds_a_trained_guesser(&self) -> bool {
+        self.spec
+            .as_ref()
+            .is_some_and(|s| s.holds_a_trained_guesser())
+    }
+
+    /// The device memory its guessers hold: its drafter's cache where it has
+    /// drafted (`drafter_cache`: one, at its longest) and its prompt's rows.
+    fn bytes_held(&self, drafter_cache: u64) -> u64 {
+        let drafted = self
+            .spec
+            .as_ref()
+            .is_some_and(|s| s.rounds > 0 && s.block.is_some());
+        let rows = |t: &candle_core::Tensor| t.elem_count() * t.dtype().size_in_bytes();
+        let kept: usize = self
+            .prompt_rows
+            .iter()
+            .flat_map(|r| r.values())
+            .map(rows)
+            .sum();
+        kept as u64 + if drafted { drafter_cache } else { 0 }
+    }
+
+    /// Its trained guessers and the rows kept for them go, their memory wanted
+    /// for a conversation; copied runs are still guessed. Did any go?
+    fn free_the_memory(&mut self) -> bool {
+        let rows = !std::mem::take(&mut self.prompt_rows).is_empty();
+        // Nothing more is kept of this prompt.
+        self.rows_most = self.rows_most.map(|_| 0);
+        let held = self.holds_a_trained_guesser();
+        if let Some(spec) = self.spec.as_mut() {
+            (spec.mtp, spec.block) = (None, None);
+        }
+        rows || held
+    }
+
+    /// What its card's stand-in learned, for the model's prior
+    /// ([`absorb_the_reply`]).
+    fn stand_in(&mut self) -> Option<crate::inference::split::RunStandIn> {
+        self.spec.as_mut()?.card.as_mut()?.stand_in.take()
+    }
+
     /// The guesser goes; what its rounds paid is recorded.
     fn let_go(&mut self) {
         if let Some(spec) = self.spec.take().filter(|s| s.rounds > 0) {
             if let Some(sample) = payoff_sample(spec.rounds, spec.produced, spec.settling_rounds) {
                 record_spec_payoff(sample);
             }
-            tracing::debug!(
+            tracing::info!(
                 rounds = spec.rounds,
-                drafted = spec.produced,
+                wrote = spec.produced,
                 accepted = spec.accepted,
+                shared_steps = self.shared,
+                ms_a_word = self.own.per_ms().map(|r| 1.0 / r),
                 "DIAG: a reply's guessing in the batch ended"
             );
         }
     }
 }
 
-impl Drop for LoneGuesses {
+impl Drop for SlotGuesses {
     /// A slot that finishes, fails or is cancelled while guessing still
     /// records what its rounds paid, as the lone loop's every ending does.
     fn drop(&mut self) {
@@ -14796,27 +15121,192 @@ impl Drop for LoneGuesses {
     }
 }
 
-/// What a slot the batch takes from its prompt guesses with once it is the
-/// batch's only reply (#624 (c)): the same as a reply that guessed alone and
-/// joined it ([`JoinTheBatch`]), for every reply the lone loop would have
-/// speculated (`ngram_spec_eligible`; a batched slot never runs SWIFT).
-/// Before, only a reply that had guessed first did, so the last reply of a
-/// burst stepped plainly to its end however much it copied. vLLM speculates by
-/// the batch running now (`speculative_disable_by_batch_size`), whichever way a
-/// request came in. Off with the rest of #624 (`SWARMLLM_GUESSING_YIELDS=0`);
-/// A/B `SWARMLLM_BATCH_SLOTS_GUESS_ALONE=0`.
-fn guesses_when_left_alone(
+/// What a slot the batch takes from its prompt guesses with: every reply the
+/// lone loop would have speculated (`ngram_spec_eligible`; a batched slot never
+/// runs SWIFT). Before #624 (c) only a reply that had guessed first did, so the
+/// last reply of a burst stepped plainly to its end however much it copied.
+/// Off with the rest of #624 (`SWARMLLM_GUESSING_YIELDS=0`); A/B
+/// `SWARMLLM_BATCH_SLOTS_GUESS_ALONE=0`.
+fn guesses_in_the_batch(
     gen: &IpcGenerate,
     ngram_cfg: &crate::inference::ngram_lookup::NgramLookupConfig,
     swift_cfg: &SwiftConfig,
-) -> Option<LoneGuesses> {
+) -> Option<SlotGuesses> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = *ON.get_or_init(|| {
         std::env::var("SWARMLLM_BATCH_SLOTS_GUESS_ALONE").map_or(true, |v| v != "0")
     });
     (on && guessing_reply_yields() && ngram_spec_eligible(&gen.sampling, ngram_cfg, swift_cfg))
-        .then(|| LoneGuesses::new(*ngram_cfg))
+        .then(|| SlotGuesses::new(*ngram_cfg))
 }
+
+/// The layers and the count of rows a slot's prompt keeps for its reply's
+/// guessers, as a lone reply's does ([`prompt_capture_for_guesses`]); `None`
+/// where no slot is reading a prompt it will guess after.
+fn rows_a_prompt_keeps(
+    model: &SplitModel,
+    active: &[Slot],
+) -> Option<(std::collections::HashSet<usize>, usize)> {
+    let wanted = guessing_in_turns()
+        && (!local_guess_gamma_fixed() || model.block_drafter().is_some())
+        && active
+            .iter()
+            .any(|s| s.is_prefilling() && !s.is_finished() && s.guesses.is_some());
+    wanted.then(|| prompt_capture_for_guesses(model)).flatten()
+}
+
+/// Is there room for one more reply's drafter cache? A drafter is charged with
+/// one when it is attached (`BlockDrafter::bytes`), so the first reply always
+/// has it; the next must find its own beside the conversations
+/// ([`room_for_a_guesser`]), and one more for each reply about to allocate its
+/// own.
+fn room_for_one_more_guesser(
+    model: &SplitModel,
+    kv_store: &KvCacheStore,
+    active: &[Slot],
+    slot_idx: usize,
+) -> bool {
+    let others = || {
+        active
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != slot_idx)
+            .filter_map(|(_, s)| s.guesses.as_ref())
+    };
+    let Some(cache) = model.block_drafter().map(|d| d.cache_bytes) else {
+        return true;
+    };
+    if !others().any(SlotGuesses::holds_a_trained_guesser) {
+        return true;
+    }
+    let yet_to_come = others().filter(|g| g.has_yet_to_draft()).count() as u64;
+    room_for_a_guesser(model, kv_store) >= cache.saturating_mul(1 + yet_to_come)
+}
+
+/// A slot's prompt is read and its first word drawn: its guessers, with the
+/// rows its chunks kept (`room`: only where one more fits,
+/// [`room_for_one_more_guesser`]).
+fn begin_guessing(model: &SplitModel, kv_store: &KvCacheStore, slot: &mut Slot, room: bool) {
+    if !guessing_in_turns() {
+        return;
+    }
+    let Some(guesses) = slot.guesses.as_mut() else {
+        return;
+    };
+    let rows = std::mem::take(&mut guesses.prompt_rows);
+    let kept = guesses
+        .rows_most
+        .take()
+        .filter(|&most| room && most > 0)
+        .and_then(|most| guess_prompt_rows(rows, slot.prompt_tokens, most));
+    guesses.spec = Some(Box::new(
+        LocalSpec::new(
+            guesses.cfg,
+            &slot.prompt_ids,
+            model,
+            local_guess_gamma_fixed(),
+        )
+        .with_remembered_step(model, kv_store.serves_the_owner(&slot.req_id_str))
+        .with_guessers(model, kv_store, &slot.req_id_str, &slot.prompt_ids, kept)
+        .with_earlier(slot.earlier.clone())
+        .with_coupling(&slot.sampling),
+    ));
+}
+
+/// [`admit_this_prompt`] for a whole reply, beside the running ones: where the
+/// room their trained guessers hold would close the gap, those go and the
+/// prompt is weighed again — a conversation goes before a guess (#790). A
+/// prompt too long without them leaves them where they are.
+fn admit_before_the_guessers(
+    model: &mut SplitModel,
+    kv_store: &KvCacheStore,
+    prefix_cache: &PrefixCache,
+    slot_table: &mut SlotTable,
+    request_id: &str,
+    prompt_tokens: usize,
+    reply_positions: usize,
+) -> Result<(), PromptRefusal> {
+    let admit = |model: &mut SplitModel| {
+        admit_this_prompt(
+            model,
+            kv_store,
+            prefix_cache,
+            request_id,
+            prompt_tokens,
+            reply_positions,
+            0,
+        )
+    };
+    let refused = match admit(model) {
+        Ok(()) => return Ok(()),
+        Err(refused) => refused,
+    };
+    let cache = model.block_drafter().map_or(0, |d| d.cache_bytes);
+    let guessers = || {
+        slot_table
+            .active_ref()
+            .iter()
+            .filter_map(|s| s.guesses.as_ref())
+    };
+    let held: u64 = guessers().map(|g| g.bytes_held(cache)).sum();
+    if held == 0 || refused.home != model.kv_home() || refused.short_by > held {
+        return Err(refused);
+    }
+    let replies = free_the_guessers(slot_table.active(), 0);
+    tracing::info!(
+        request_id,
+        prompt_tokens,
+        replies,
+        held_mb = held >> 20,
+        "DIAG: the running replies' guessers gave their room to a prompt that did not fit beside \
+         them; weighing it again (#790)"
+    );
+    admit(model)
+}
+
+/// The trained guessers of all but the first `keep` replies that have one go
+/// ([`SlotGuesses::free_the_memory`]); how many went.
+fn free_the_guessers(active: &mut [Slot], keep: usize) -> usize {
+    active
+        .iter_mut()
+        .filter_map(|s| s.guesses.as_mut())
+        .filter(|g| g.holds_a_trained_guesser() || !g.prompt_rows.is_empty())
+        .skip(keep)
+        .filter_map(|g| g.free_the_memory().then_some(()))
+        .count()
+}
+
+/// Every running reply can grow once more, or the guessers beside the first go
+/// (#790). The first reply's drafter cache was paid for when the drafter was
+/// attached (`BlockDrafter::bytes`); the others took room that was free when
+/// they began, and a reply that then grows into none is refused in the middle
+/// ("this node is short of memory"), its conversation cleared with it — so the
+/// room is looked at before, not after. A look reads the card's free memory, so
+/// one every [`LOOKS_AT_ROOM_EVERY`] ticks.
+fn leave_room_to_grow(model: &SplitModel, kv_store: &KvCacheStore, active: &mut [Slot], tick: u64) {
+    let holds = |s: &&Slot| {
+        s.guesses
+            .as_ref()
+            .is_some_and(SlotGuesses::holds_a_trained_guesser)
+    };
+    if !tick.is_multiple_of(LOOKS_AT_ROOM_EVERY)
+        || active.iter().filter(holds).count() < 2
+        || room_to_grow(model, kv_store, active.len())
+    {
+        return;
+    }
+    let replies = free_the_guessers(active, 1);
+    tracing::info!(
+        replies,
+        running = active.len(),
+        "DIAG: guessers gave their room back so that every running reply can grow (#790)"
+    );
+}
+
+/// Ticks between two looks of [`leave_room_to_grow`]. A reply commits a word a
+/// tick and at most one check's guesses beyond, so none grows its cache twice
+/// between two looks ([`REPLY_RESERVE_POSITIONS`] is 512).
+const LOOKS_AT_ROOM_EVERY: u64 = 64;
 
 /// Handle a Generate IPC message — run a full tokenize+decode loop.
 ///
@@ -14841,6 +15331,8 @@ async fn handle_generate(
     prompt_progress: &PromptProgressOut,
     prefill_chunk_tokens: usize,
     may_join_the_batch: bool,
+    // The replies already running, which wait while this one has the loop.
+    slot_table: &mut SlotTable,
 ) -> Result<ReplyEnd, SwarmError> {
     let _ = max_seq_len_override; // applied at worker startup (process-global)
     let request_id = gen.request_id;
@@ -14907,14 +15399,14 @@ async fn handle_generate(
         gen.sampling.max_tokens,
         draft_margin_positions(ngram_cfg, swift_cfg),
     );
-    if let Err(refused) = admit_this_prompt(
+    if let Err(refused) = admit_before_the_guessers(
         model,
         kv_store,
         prefix_cache,
+        slot_table,
         &req_id_str,
         prompt_ids.len(),
         reply_positions,
-        0,
     ) {
         let positions = prompt_ids.len().saturating_add(reply_positions);
         tell_the_room_a_prompt_wanted(writer, request_id, &refused, positions).await;
@@ -15330,6 +15822,9 @@ async fn handle_generate(
                         generated: std::mem::take(&mut generated),
                         accumulated_text: std::mem::take(&mut accumulated_text),
                         utf8_carry: std::mem::take(&mut utf8_carry),
+                        spec: spec
+                            .take_if(|_| guessing_in_turns())
+                            .map(Box::new),
                     });
                     break;
                 }
@@ -15568,7 +16063,7 @@ async fn handle_generate(
             save_when_done,
             held,
             earlier,
-            guesses_when_alone: Some(LoneGuesses::new(*ngram_cfg)),
+            guesses: Some(SlotGuesses::joining(*ngram_cfg, state.spec)),
         })));
     }
 
@@ -16948,10 +17443,10 @@ async fn try_register_generate_slot(
     card_pace: &mut crate::inference::card_pace::CardPace,
     pending_fetches: &PrefixFetchWaiterMap,
     // `draft_margin_positions` of this worker's settings: a batched slot
-    // guesses once it is the batch's only reply (`guesses_when_alone`).
+    // guesses there too (`Slot::guesses`).
     draft_margin: usize,
-    // What it guesses with then ([`guesses_when_left_alone`], #624 (c)).
-    guesses_when_alone: Option<LoneGuesses>,
+    // What it guesses with ([`guesses_in_the_batch`]).
+    guesses: Option<SlotGuesses>,
 ) -> Result<(), SlotAdmitError> {
     let request_id = gen.request_id;
     let model_id = gen.model_id.clone();
@@ -17025,14 +17520,14 @@ async fn try_register_generate_slot(
     let on_card = model.runs_entirely_on_card();
     let admission_started = std::time::Instant::now();
     let reply_positions = reply_reserve_positions(gen.sampling.max_tokens, draft_margin);
-    let room = admit_this_prompt(
+    let room = admit_before_the_guessers(
         model,
         kv_store,
         prefix_cache,
+        slot_table,
         &req_id_str,
         prompt_ids.len(),
         reply_positions,
-        0,
     );
     // A refusal is timed too: the stall can be in the synchronize before it.
     let admission_done = |card_pace: &mut crate::inference::card_pace::CardPace| {
@@ -17162,7 +17657,7 @@ async fn try_register_generate_slot(
             &model_id.0,
             gen.reads_owner_replies,
         ),
-        guesses_when_alone,
+        guesses,
     };
     let prompt_len = slot.prompt_tokens;
     let remaining_after_prefix = prompt_len.saturating_sub(prefix_len);
@@ -17180,7 +17675,8 @@ async fn try_register_generate_slot(
 
 /// What one request got from a step it shared with others ([`step_each`]).
 enum Stepped {
-    Scores(candle_core::Tensor),
+    /// The scores of its last position, and the rows asked for (`capture`).
+    Scores(candle_core::Tensor, HashMap<usize, candle_core::Tensor>),
     /// Its reader left while the step ran: the next cancel sweep
     /// (`apply_cancels`) takes its slot, before another step.
     Cancelled,
@@ -17207,13 +17703,18 @@ fn step_each(
     model: &mut SplitModel,
     kv_store: &KvCacheStore,
     items: &[BatchItem<'_>],
+    capture: Option<&std::collections::HashSet<usize>>,
     force_standard_attn: bool,
 ) -> Result<Vec<Stepped>, SwarmError> {
+    let capture = capture.map(|layers| crate::inference::split::Capture {
+        layers,
+        last: usize::MAX,
+    });
     let run = |model: &mut SplitModel, items: &[BatchItem<'_>]| {
         let outs = tokio::task::block_in_place(|| {
             let _g =
                 crate::inference::attn_kernel::ForceStandardAttnGuard::new(force_standard_attn);
-            model.forward_batch(items, kv_store)
+            model.forward_batch_keeping(items, kv_store, capture)
         })?;
         if outs.len() == items.len() {
             Ok(outs)
@@ -17231,7 +17732,10 @@ fn step_each(
         |item: &BatchItem<'_>| kv_store.positions_in_place(&model_key, item.request_id, layers);
     let held_before: Vec<Option<usize>> = items.iter().map(held).collect();
     let failure = match run(model, items) {
-        Ok(outs) => return Ok(outs.into_iter().map(Stepped::Scores).collect()),
+        Ok(outs) => {
+            let scores = |(logits, kept)| Stepped::Scores(logits, kept);
+            return Ok(outs.into_iter().map(scores).collect());
+        }
         Err(e) => e,
     };
     let lost = |e: &SwarmError| crate::inference::worker_ipc::worker_error_is_fatal(&e.to_string());
@@ -17246,9 +17750,10 @@ fn step_each(
             Stepped::Failed(failure.to_string())
         } else {
             match run(model, std::slice::from_ref(item)) {
-                Ok(mut alone) => alone
-                    .pop()
-                    .map_or_else(|| Stepped::Failed(failure.to_string()), Stepped::Scores),
+                Ok(mut alone) => alone.pop().map_or_else(
+                    || Stepped::Failed(failure.to_string()),
+                    |(logits, kept)| Stepped::Scores(logits, kept),
+                ),
                 Err(e) if lost(&e) => return Err(e),
                 Err(e) if crate::inference::split::kv_cache::forward_was_cancelled(&e) => {
                     Stepped::Cancelled
@@ -17322,9 +17827,12 @@ async fn step_decode_pool(
             pos: usize,
             chunk_len: usize,
             remaining_after: usize,
+            /// Its last positions whose rows are kept for the reply's guessers.
+            keeps: usize,
         }
 
         let active = slot_table.active();
+        let guess_rows = rows_a_prompt_keeps(model, active);
 
         // Size this tick's quantum from measured wall time. `is_sharing` gates
         // on there being someone to starve — a solo prompt keeps the full
@@ -17348,6 +17856,10 @@ async fn step_decode_pool(
 
         // Stage 1: collect chunks + build input tensors.
         let mut steps: Vec<PrefillStep> = Vec::new();
+        let mut rows_held: usize = active
+            .iter()
+            .filter_map(|s| s.guesses.as_ref()?.rows_most)
+            .sum();
         for (slot_idx, slot) in active.iter_mut().enumerate() {
             if !slot.is_prefilling() || slot.is_finished() {
                 continue;
@@ -17359,6 +17871,13 @@ async fn step_decode_pool(
             let request_id = slot.request_id;
             let req_id_str = slot.req_id_str.clone();
             let chunk_len = chunk.len();
+            let keeps =
+                guess_rows
+                    .as_ref()
+                    .zip(slot.guesses.as_mut())
+                    .map_or(0, |((_, most), g)| {
+                        g.keeps_of_a_chunk(chunk_len, remaining_after, *most, &mut rows_held)
+                    });
             match model.tensor_from_ids(&chunk) {
                 Ok(input) => steps.push(PrefillStep {
                     slot_idx,
@@ -17368,6 +17887,7 @@ async fn step_decode_pool(
                     pos,
                     chunk_len,
                     remaining_after,
+                    keeps,
                 }),
                 Err(e) => {
                     tracing::warn!(%request_id, error = %e, "DIAG: BatchGenerate prefill chunk tensor build failed — slot errored");
@@ -17382,12 +17902,14 @@ async fn step_decode_pool(
             // When the flag is on, group by `(chunk_len, index_pos)` so
             // same-shape chunks fuse into one `forward_batch` call. When off,
             // every step is its own singleton (forces Phase A to run
-            // sequentially — useful for Phase 4 A/B benchmarks).
+            // sequentially — useful for Phase 4 A/B benchmarks). A chunk that
+            // keeps rows for its reply's guessers runs by itself.
             let groups: Vec<Vec<usize>> = if batched_prefill_forward {
                 use std::collections::BTreeMap;
-                let mut map: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+                let mut map: BTreeMap<(usize, usize, usize), Vec<usize>> = BTreeMap::new();
                 for (i, s) in steps.iter().enumerate() {
-                    map.entry((s.chunk_len, s.pos)).or_default().push(i);
+                    let apart = if s.keeps > 0 { i + 1 } else { 0 };
+                    map.entry((s.chunk_len, s.pos, apart)).or_default().push(i);
                 }
                 map.into_values().collect()
             } else {
@@ -17408,10 +17930,29 @@ async fn step_decode_pool(
                         let _g = crate::inference::attn_kernel::ForceStandardAttnGuard::new(
                             force_standard_attn,
                         );
-                        model.forward(&step.input, step.pos, kv_store, &step.req_id_str)
+                        let (input, pos, request) = (&step.input, step.pos, &step.req_id_str);
+                        match guess_rows.as_ref().filter(|_| step.keeps > 0) {
+                            Some((layers, _)) => {
+                                let capture = crate::inference::split::Capture {
+                                    layers,
+                                    last: step.keeps,
+                                };
+                                model.forward_keeping(input, pos, kv_store, request, capture, false)
+                            }
+                            None => model
+                                .forward(input, pos, kv_store, request)
+                                .map(|l| (l, HashMap::new())),
+                        }
                     });
                     match forward_result {
-                        Ok(l) => logits_per_step[i] = Some(l),
+                        Ok((l, kept)) => {
+                            logits_per_step[i] = Some(l);
+                            if let Some(g) = active[step.slot_idx].guesses.as_mut() {
+                                if step.keeps > 0 {
+                                    g.prompt_rows.push(kept);
+                                }
+                            }
+                        }
                         Err(e) if crate::inference::split::kv_cache::forward_was_cancelled(&e) => {
                             // The cancel landed mid-chunk; the drain step
                             // collects the slot like any other cancelled one.
@@ -17435,7 +17976,7 @@ async fn step_decode_pool(
                             request_id: steps[i].req_id_str.as_str(),
                         })
                         .collect();
-                    match step_each(model, kv_store, &items, force_standard_attn) {
+                    match step_each(model, kv_store, &items, None, force_standard_attn) {
                         Ok(outs) => {
                             tracing::debug!(
                                 batch_size = indices.len(),
@@ -17445,7 +17986,9 @@ async fn step_decode_pool(
                             );
                             for (&i, stepped) in indices.iter().zip(outs) {
                                 match stepped {
-                                    Stepped::Scores(logits) => logits_per_step[i] = Some(logits),
+                                    Stepped::Scores(logits, _) => {
+                                        logits_per_step[i] = Some(logits);
+                                    }
                                     Stepped::Cancelled => {}
                                     Stepped::Failed(e) => {
                                         let request_id = steps[i].request_id;
@@ -17481,6 +18024,8 @@ async fn step_decode_pool(
                 let Some(logits) = logits_per_step[i].take() else {
                     continue;
                 };
+                let room = step.remaining_after > 0
+                    || room_for_one_more_guesser(model, kv_store, active, step.slot_idx);
                 let slot = &mut active[step.slot_idx];
                 let request_id = step.request_id;
                 tracing::debug!(
@@ -17545,6 +18090,8 @@ async fn step_decode_pool(
                     slot.promote_to_decoding(first_token, first_logprob);
                     if is_eos_first {
                         slot.finish_stop();
+                    } else {
+                        begin_guessing(model, kv_store, slot, room);
                     }
                 }
             }
@@ -17656,7 +18203,19 @@ async fn step_decode_pool(
         }
     }
 
-    let active = slot_table.active();
+    step_the_replies(model, kv_store, slot_table, force_standard_attn)
+}
+
+/// The words sent, every decoding slot's next one is drawn: by its own guessing
+/// round ([`guessing_steps`]) or in the step the rest share.
+fn step_the_replies(
+    model: &mut SplitModel,
+    kv_store: &KvCacheStore,
+    slot_table: &mut SlotTable,
+    force_standard_attn: bool,
+) -> Result<(), SwarmError> {
+    let (active, shared_steps) = slot_table.active_and_steps();
+    leave_room_to_grow(model, kv_store, active, shared_steps.now());
     let still_active_indices: Vec<usize> = active
         .iter()
         .enumerate()
@@ -17671,12 +18230,13 @@ async fn step_decode_pool(
     if still_active_indices.is_empty() {
         return Ok(());
     }
-    // A reply that guessed alone before it joined takes a guessing round in
-    // place of the batch's step while it is alone again (#624).
-    let guessed = lone_guessing_steps(
+    // The replies that guess by themselves this tick (#624, #790); the rest
+    // share one step.
+    let guessed = guessing_steps(
         model,
         kv_store,
         active,
+        shared_steps,
         &still_active_indices,
         force_standard_attn,
     );
@@ -17737,14 +18297,29 @@ async fn step_decode_pool(
         })
         .collect();
 
-    let outputs = step_each(model, kv_store, &items, force_standard_attn)?;
+    // What the replies' guessers read of the step, so that each may guess
+    // again at the next tick.
+    let wanted: std::collections::HashSet<usize> = still_active_indices
+        .iter()
+        .filter_map(|&i| active[i].guesses.as_ref()?.spec.as_ref()?.rows_wanted())
+        .flatten()
+        .collect();
+    let capture = (guessing_in_turns() && !wanted.is_empty()).then_some(&wanted);
+    let step_began = std::time::Instant::now();
+    let outputs = step_each(model, kv_store, &items, capture, force_standard_attn)?;
+    let replies = outputs.len();
+    let mut all_stepped = true;
 
     for (&i, stepped) in still_active_indices.iter().zip(outputs) {
         let slot = &mut active[i];
-        let logits = match stepped {
-            Stepped::Scores(logits) => logits,
-            Stepped::Cancelled => continue,
+        let (logits, kept) = match stepped {
+            Stepped::Scores(logits, kept) => (logits, kept),
+            Stepped::Cancelled => {
+                all_stepped = false;
+                continue;
+            }
             Stepped::Failed(e) => {
+                all_stepped = false;
                 tracing::warn!(request_id = %slot.request_id, error = %e, "DIAG: BatchGenerate decode forward failed — slot errored");
                 slot.finish_error(format!("BatchGenerate decode failed: {e}"));
                 continue;
@@ -17775,6 +18350,9 @@ async fn step_decode_pool(
                 index_pos,
                 generated_count,
             } => {
+                if let Some(g) = slot.guesses.as_mut() {
+                    g.a_step_was_shared(model, *index_pos, *last_token, next_tok, &kept);
+                }
                 *last_token = next_tok;
                 *last_token_logprob = next_logprob;
                 *index_pos += 1;
@@ -17797,33 +18375,71 @@ async fn step_decode_pool(
             slot.finish_length();
         }
     }
+    // Every word drawn, so the card has answered: what sharing it costs.
+    if all_stepped {
+        shared_steps.record(replies, step_began.elapsed().as_secs_f64() * 1000.0);
+    }
     Ok(())
 }
 
-/// The decoding slots that take a guessing round this tick in place of the
-/// batch's step ([`LoneGuesses`], #624), stepped here; the batch steps the
-/// rest. One inside a round always goes on — its tokens are in the cache
-/// already, and the batch would read them a second time. Otherwise a reply
-/// guesses only as the batch's only one, nothing waiting behind it
-/// ([`a_reply_waits`]); elsewhere its guesser is let go at the round's end.
+/// The decoding slots that guess by themselves this tick in place of the
+/// batch's step ([`SlotGuesses`], #624, #790), stepped here; the batch steps
+/// the rest. One inside a round always goes on — its tokens are in the cache
+/// already, and the batch would read them a second time. Otherwise
+/// `guessing_turns::who_guesses` says which, by what a step of so many replies
+/// and each reply's own rounds were timed at (`steps`); a reply that decodes
+/// alone always guesses, its rounds weighing a plain step themselves.
 /// The token it hands over was sent this tick (Phase B's emit, above), so the
 /// history it reads ends with it, as the lone loop's does.
-fn lone_guessing_steps(
+fn guessing_steps(
     model: &mut SplitModel,
     kv_store: &KvCacheStore,
     active: &mut [crate::inference::slot_table::Slot],
+    steps: &mut crate::inference::guessing_turns::SharedSteps,
     decoding: &[usize],
     force_attn: bool,
 ) -> Vec<usize> {
-    let alone = active.len() == 1 && decoding.len() == 1 && !a_reply_waits();
+    use crate::inference::guessing_turns::{who_guesses, Reply};
+    let now = steps.tick();
+    let turns = guessing_in_turns();
+    let guess = if !turns {
+        let alone = active.len() == 1 && decoding.len() == 1 && !a_reply_waits();
+        vec![alone; decoding.len()]
+    } else if decoding.len() == 1 {
+        vec![true]
+    } else {
+        let replies: Vec<Reply> = decoding
+            .iter()
+            .map(|&i| {
+                let guesses = active[i].guesses.as_ref();
+                guesses.map_or(Reply::Shares, |g| g.weighed(now))
+            })
+            .collect();
+        who_guesses(&replies, |n| steps.price(n))
+    };
+    let changed = decoding.iter().zip(&guess).any(|(&i, &guess)| {
+        let guesses = active[i].guesses.as_ref();
+        guesses.is_some_and(|g| g.guessing != guess)
+    });
+    if turns && changed {
+        tracing::debug!(
+            replies = decoding.len(),
+            guessing = guess.iter().filter(|g| **g).count(),
+            shared_step_ms = %steps.summary(),
+            "DIAG: which replies guess by themselves changed (#790)"
+        );
+    }
     let mut stepped = Vec::new();
-    for &i in decoding {
+    for (&i, guess) in decoding.iter().zip(guess) {
         let slot = &mut active[i];
-        let Some(lone) = slot.guesses_when_alone.as_mut() else {
+        let Some(guesses) = slot.guesses.as_mut() else {
             continue;
         };
-        if !lone.mid_round() && !alone {
-            lone.let_go();
+        guesses.takes_its_turn(guess);
+        if !guesses.mid_round() && !guess {
+            if !turns {
+                guesses.let_go();
+            }
             continue;
         }
         let crate::inference::slot_table::SlotState::Decoding {
@@ -17835,7 +18451,7 @@ fn lone_guessing_steps(
         else {
             continue;
         };
-        let spec = lone.spec.get_or_insert_with(|| {
+        let spec = guesses.spec.get_or_insert_with(|| {
             let sent = &slot.generated_ids[..slot.generated_ids.len().saturating_sub(1)];
             tracing::info!(
                 request_id = %slot.request_id,
@@ -17844,7 +18460,7 @@ fn lone_guessing_steps(
             );
             Box::new(
                 LocalSpec::continuing(
-                    lone.cfg,
+                    guesses.cfg,
                     &slot.prompt_ids,
                     sent,
                     model,
@@ -17856,6 +18472,9 @@ fn lone_guessing_steps(
             )
         });
         stepped.push(i);
+        let opens_a_round = spec.at_a_rounds_end();
+        let one_offs = model.one_off_forwards();
+        let began = std::time::Instant::now();
         let drawn = spec.next(
             model,
             kv_store,
@@ -17870,6 +18489,15 @@ fn lone_guessing_steps(
         );
         match drawn {
             Ok(next) => {
+                if opens_a_round {
+                    let wrote = 1 + spec.pending.len();
+                    let one_off = model.one_off_forwards() > one_offs;
+                    let ms = began.elapsed().as_secs_f64() * 1000.0;
+                    if let Some(step) = spec.step_ms.median() {
+                        steps.one_alone(step);
+                    }
+                    guesses.wrote_a_round(wrote, ms, one_off, now);
+                }
                 *last_token = next;
                 *last_token_logprob = None;
                 let reached = *generated_count >= slot.max_tokens as usize;
@@ -17879,6 +18507,9 @@ fn lone_guessing_steps(
                     slot.finish_length();
                 }
             }
+            // Its reader left while the round ran: the next cancel sweep takes
+            // the slot, as one whose shared step stopped ([`Stepped::Cancelled`]).
+            Err(e) if crate::inference::split::kv_cache::forward_was_cancelled(&e) => {}
             Err(e) => {
                 tracing::warn!(request_id = %slot.request_id, error = %e, "DIAG: a guessing round in the batch failed — slot errored");
                 slot.finish_error(format!("guessing round: {e}"));
@@ -17936,6 +18567,32 @@ async fn save_slot_prompt_when_done(
     }
 }
 
+/// How a slot's reply was guessed, for its last frame. Another computer's is
+/// told as plain, never as batched: that would say another request shared the
+/// worker (`GuessPath::Plain`, #389 (a)). So is one that guessed for a part of
+/// its length (#624, #790): its counts, short of the reply, would say the same.
+/// The owner's own is told what it did.
+fn how_a_slot_guessed(
+    kv_store: &KvCacheStore,
+    model: Option<&SplitModel>,
+    slot: &Slot,
+) -> crate::types::HowGuessed {
+    let block_drafter = model.map(|m| m.block_drafter_state()).unwrap_or_default();
+    let spec = slot.guesses.as_ref().and_then(|g| g.spec.as_ref());
+    let told = guessing_in_turns() && kv_store.serves_the_owner(&slot.req_id_str);
+    match spec.filter(|_| told) {
+        Some(spec) => spec.how_guessed(
+            block_drafter,
+            model.map(|m| m.sibling_drafter_state()).unwrap_or_default(),
+        ),
+        None => crate::types::HowGuessed {
+            path: crate::types::GuessPath::Plain,
+            block_drafter,
+            ..Default::default()
+        },
+    }
+}
+
 /// Wrap up a finished slot: send GenerateDone, copy a prompt snapshot left
 /// for the reply's end, free its per-request KV. The off-by-one Token (when
 /// finish="length") is already emitted inside `step_decode_pool`.
@@ -17990,15 +18647,7 @@ async fn finalize_slot(
             completion_tokens: generated_count,
             finish_reason: finish_label,
             matched_stop_sequence: slot.matched_stop_sequence.clone(),
-            // Told as plain, never as batched: that would say another request
-            // shared the worker (`GuessPath::Plain`, #389 (a)). So is a reply
-            // that guessed alone, joined the batch and maybe guessed again
-            // (#624): its counts, short of its length, would say the same.
-            how_guessed: Some(crate::types::HowGuessed {
-                path: crate::types::GuessPath::Plain,
-                block_drafter: model.map(|m| m.block_drafter_state()).unwrap_or_default(),
-                ..Default::default()
-            }),
+            how_guessed: Some(how_a_slot_guessed(kv_store, model, &slot)),
             expert_bank: model.and_then(expert_bank_report),
         },
         &[],
@@ -18192,7 +18841,7 @@ async fn handle_daemon_msg(
                     .unwrap_or(false)
             {
                 let g = pending.take().expect("checked above");
-                let guesses_when_alone = guesses_when_left_alone(&g, ngram_cfg, swift_cfg);
+                let guesses = guesses_in_the_batch(&g, ngram_cfg, swift_cfg);
                 match try_register_generate_slot(
                     writer,
                     models,
@@ -18205,7 +18854,7 @@ async fn handle_daemon_msg(
                     card_pace,
                     pending_fetches,
                     draft_margin_positions(ngram_cfg, swift_cfg),
-                    guesses_when_alone,
+                    guesses,
                 )
                 .await
                 {
@@ -18240,6 +18889,7 @@ async fn handle_daemon_msg(
                     prompt_progress,
                     options.prefill_chunk_tokens as usize,
                     may_join_the_batch,
+                    slot_table,
                 )
                 .await
                 {
@@ -21565,10 +22215,244 @@ mod local_speculation_tests {
         guessed_reply_reading(model, kv, prompt, request, guessing, held_to, None)
     }
 
+    /// A greedy reply of [`GUESSED_REPLY_STEPS`] words as the batch's slot.
+    fn a_reply_slot(
+        model: &SplitModel,
+        request: uuid::Uuid,
+        prompt: &[u32],
+        generated_ids: Vec<u32>,
+        state: crate::inference::slot_table::SlotState,
+    ) -> Slot {
+        Slot {
+            request_id: request,
+            req_id_str: request.to_string(),
+            model_key: model.kv_model_key().to_string(),
+            model_id: crate::types::ModelId("guess-test".into()),
+            layer_range: (0, model.total_layers),
+            state,
+            max_tokens: GUESSED_REPLY_STEPS as u32,
+            use_logprobs: false,
+            eos: Vec::new(),
+            stop_sequences: Vec::new(),
+            accumulated_text: String::new(),
+            utf8_carry: Vec::new(),
+            sampling: greedy(),
+            prompt_tokens: prompt.len(),
+            prompt_read_from: 0,
+            prompt_ids: prompt.to_vec(),
+            generated_ids,
+            finish_reason: None,
+            error_message: None,
+            matched_stop_sequence: None,
+            keep_here: false,
+            save_at: usize::MAX,
+            open_at: None,
+            save_when_done: false,
+            held: None,
+            earlier: None,
+            guesses: Some(SlotGuesses::new(NgramLookupConfig::default())),
+        }
+    }
+
+    /// Three replies that share the worker, each now guessing by itself, now
+    /// stepped with the others (#790), are each the reply read one token at a
+    /// time — whichever guessers go with them: the model's own head or a block
+    /// drafter is handed the rows of every shared step, and goes on guessing
+    /// after it. The prices are set, not measured: a few ticks in which a
+    /// shared step costs nothing, a few in which it costs everything. Red where
+    /// a shared step's rows, word or position reach a guesser wrong: a guesser
+    /// that lost its place stops, and the trained ones must still be there.
+    ///
+    /// Needs a real file, as `a_guessed_reply_is_the_reply_read_one_token_at_a_time`.
+    /// A reply may come apart from it only at a near tie
+    /// ([`CARD_NEAR_TIE_LOGITS`]), on any device.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs a GGUF in SWARMLLM_GUESS_TEST_GGUF"]
+    async fn replies_that_guess_in_turns_are_each_the_reply_read_one_token_at_a_time() {
+        let Some(mut model) = guess_test_model() else {
+            return;
+        };
+        let kv = crate::inference::split::KvCacheStore::new(std::time::Duration::from_secs(600));
+        let prompts: Vec<Vec<u32>> = [GUESS_TEST_CODE, GUESS_TEST_STORY, GUESS_TEST_JSON]
+            .iter()
+            .map(|p| model.encode_ids(p))
+            .collect();
+        let plain: Vec<Vec<u32>> = prompts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| guessed_reply(&mut model, &kv, p, &format!("plain-{i}"), None, None).0)
+            .collect();
+
+        let mut table = SlotTable::new(4);
+        for prompt in &prompts {
+            // The prompt as phase A reads it: the rows its last chunk keeps.
+            let request = uuid::Uuid::new_v4();
+            let mut guesses = SlotGuesses::new(NgramLookupConfig::default());
+            let input = model.tensor_from_ids(prompt).unwrap();
+            let logits = match prompt_capture_for_guesses(&model) {
+                Some((layers, most)) => {
+                    let last = guesses.keeps_of_a_chunk(prompt.len(), 0, most, &mut 0);
+                    let capture = crate::inference::split::Capture {
+                        layers: &layers,
+                        last,
+                    };
+                    let id = request.to_string();
+                    let (logits, kept) = model
+                        .forward_keeping(&input, 0, &kv, &id, capture, false)
+                        .unwrap();
+                    guesses.prompt_rows.push(kept);
+                    logits
+                }
+                None => model.forward(&input, 0, &kv, &request.to_string()).unwrap(),
+            };
+            let first = crate::inference::tensor_util::sample_token_with_logprob_history(
+                &logits,
+                &greedy(),
+                &[],
+                None,
+            )
+            .unwrap()
+            .0;
+            let decoding = crate::inference::slot_table::SlotState::Decoding {
+                last_token: first,
+                last_token_logprob: None,
+                generated_count: 0,
+                index_pos: prompt.len(),
+            };
+            let mut slot = a_reply_slot(&model, request, prompt, vec![first], decoding);
+            slot.guesses = Some(guesses);
+            begin_guessing(&model, &kv, &mut slot, true);
+            table.admit(slot);
+        }
+
+        let mut sent: Vec<Vec<u32>> = vec![Vec::new(); prompts.len()];
+        let mut ticks = 0;
+        while table.active().iter().any(|s| !s.is_finished()) {
+            for (slot, sent) in table.active().iter_mut().zip(&mut sent) {
+                if slot.is_finished() {
+                    continue;
+                }
+                if let crate::inference::slot_table::SlotState::Decoding {
+                    last_token,
+                    generated_count,
+                    ..
+                } = &mut slot.state
+                {
+                    sent.push(*last_token);
+                    *generated_count += 1;
+                }
+            }
+            if ticks % 12 == 0 {
+                let ms = if ticks % 24 == 0 { 1e-6 } else { 1e6 };
+                let mut set = crate::inference::guessing_turns::SharedSteps::default();
+                for n in (1..=prompts.len()).flat_map(|n| [n, n]) {
+                    set.record(n, ms * n as f64);
+                }
+                *table.active_and_steps().1 = set;
+            }
+            step_the_replies(&mut model, &kv, &mut table, false).unwrap();
+            ticks += 1;
+            assert!(ticks < 10 * GUESSED_REPLY_STEPS, "it ends");
+        }
+        let trained = prompt_capture_for_guesses(&model).is_some();
+        let mut apart: Vec<(Vec<u32>, Vec<u32>, usize, u32)> = Vec::new();
+        for ((slot, sent), plain) in table.active().iter().zip(&sent).zip(&plain) {
+            assert_eq!(slot.finish_reason, Some("length"));
+            if let Some(at) = plain.iter().zip(sent).position(|(a, b)| a != b) {
+                apart.push((slot.prompt_ids.clone(), plain.clone(), at, sent[at]));
+            }
+            let guesses = slot.guesses.as_ref().unwrap();
+            let spec = guesses.spec.as_ref().unwrap();
+            eprintln!(
+                "{} words: {} rounds, {} guesses accepted, {} steps shared, block drafter {:?}, \
+                 own head {:?}",
+                sent.len(),
+                spec.rounds,
+                spec.accepted,
+                guesses.shared,
+                spec.block.as_ref().map(|b| b.active()),
+                spec.mtp.as_ref().map(|m| m.active()),
+            );
+            assert!(guesses.shared > 0 && spec.rounds > 0, "it did both");
+            assert!(!trained || spec.holds_a_trained_guesser());
+            assert!(spec.block.as_ref().is_none_or(|b| b.active()), "kept up");
+            assert!(spec.mtp.as_ref().is_none_or(|m| m.active()), "kept up");
+        }
+        // Where one came apart from the reply read one token at a time, the two
+        // words must be a near tie there: a check of many rows rounds otherwise
+        // than a step of one (a lone reply comes apart at the same word:
+        // Qwen 3.5 4B Q4_K_M, checks of 16, a processor, 2026-12-27).
+        for (prompt, plain, at, wrote) in apart {
+            let stepped = logits_after(&mut model, &kv, &prompt, &plain[..at], "why", true);
+            let (a, b) = (stepped[plain[at] as usize], stepped[wrote as usize]);
+            eprintln!("apart at {at}: one at a time {a:.3}, in turns {b:.3}");
+            assert!(a - b < CARD_NEAR_TIE_LOGITS, "apart at {at}, no tie");
+        }
+    }
+
+    /// The prompts read at the same time share the rows one reply alone keeps
+    /// (2,048 of a 14B's five layers are 210 MB), each at least a few, and one
+    /// prompt's share is settled at its first chunk.
+    #[test]
+    fn prompts_read_together_share_the_rows_kept_for_their_guessers() {
+        let new = || SlotGuesses::new(NgramLookupConfig::default());
+        let (mut first, mut second, mut third) = (new(), new(), new());
+        let mut held = 0;
+        // 3,000 positions in chunks of 1,000: the last 2,048 are kept.
+        assert_eq!(first.keeps_of_a_chunk(1000, 2000, 2048, &mut held), 48);
+        assert_eq!(held, 2048);
+        // A second prompt beside it keeps the fewest, of its last chunk only.
+        assert_eq!(second.keeps_of_a_chunk(1000, 500, 2048, &mut held), 0);
+        assert_eq!(second.keeps_of_a_chunk(500, 0, 2048, &mut held), 128);
+        assert_eq!(held, 2048 + 128, "a share is taken once");
+        assert_eq!(first.keeps_of_a_chunk(1000, 1000, 2048, &mut held), 1000);
+        assert_eq!(first.keeps_of_a_chunk(1000, 0, 2048, &mut held), 1000);
+        // A short prompt holds only what it has.
+        let mut held = 0;
+        assert_eq!(third.keeps_of_a_chunk(40, 0, 2048, &mut held), 40);
+        assert_eq!(held, 40);
+        // Its memory wanted for a conversation: nothing more is kept.
+        third.free_the_memory();
+        assert_eq!(third.keeps_of_a_chunk(40, 0, 2048, &mut held), 0);
+    }
+
+    /// A reply's own price is believed after a few rounds, and tried afresh
+    /// whenever it goes back to guessing; a round that paid for something the
+    /// card does once is no price while more are to come.
+    #[test]
+    fn a_reply_is_priced_by_its_rounds_after_a_trial() {
+        use crate::inference::guessing_turns::Reply;
+        let mut g = SlotGuesses::new(NgramLookupConfig::default());
+        g.wrote_a_round(1, 5000.0, true, 1);
+        for at in 2..=4 {
+            assert_eq!(g.weighed(at), Reply::OnTrial);
+            g.wrote_a_round(4, 20.0, false, at);
+        }
+        let Reply::MayGuess { ms, ago, now } = g.weighed(10) else {
+            panic!("priced after its trial")
+        };
+        assert!((ms - 5.0).abs() < 0.01, "{ms} ms a word");
+        assert_eq!((ago, now), (6, true));
+        // The batch steps it for a while: still priced, no trial.
+        g.takes_its_turn(false);
+        assert!(matches!(g.weighed(20), Reply::MayGuess { now: false, .. }));
+        // It guesses again: two rounds before the prices may end it, and two
+        // lucky ones do not make it cheap.
+        g.takes_its_turn(true);
+        for at in 21..=22 {
+            assert_eq!(g.weighed(at), Reply::OnTrial);
+            g.wrote_a_round(4, 8.0, false, at);
+        }
+        let Reply::MayGuess { ms, .. } = g.weighed(23) else {
+            panic!("priced after two")
+        };
+        assert!((3.0..4.0).contains(&ms), "2 ms a word of 5: {ms}");
+    }
+
     /// [`guessed_reply`], its guesses also looking in `earlier` (#337).
     /// A reply that steps plainly (as in the batch) and then, alone again,
     /// guesses from where it stands through the batch's own step
-    /// ([`lone_guessing_steps`], #624) is the reply read one token at a time,
+    /// ([`guessing_steps`], #624) is the reply read one token at a time,
     /// and its guesser guesses. Phase B's emit is played by the loop: it sends
     /// `last_token` and counts it, then the step draws the next. Red if the
     /// step hands the guesser the wrong token (checked: the one before it
@@ -21610,40 +22494,14 @@ mod local_speculation_tests {
         }
         let mut generated_ids = sent.clone();
         generated_ids.push(next);
-        let mut slot = crate::inference::slot_table::Slot {
-            request_id: request,
-            req_id_str: req_id_str.clone(),
-            model_key: model.kv_model_key().to_string(),
-            model_id: crate::types::ModelId("guess-test".into()),
-            layer_range: (0, model.total_layers),
-            state: crate::inference::slot_table::SlotState::Decoding {
-                last_token: next,
-                last_token_logprob: None,
-                generated_count: sent.len(),
-                index_pos: pos,
-            },
-            max_tokens: plain.len() as u32,
-            use_logprobs: false,
-            eos: Vec::new(),
-            stop_sequences: Vec::new(),
-            accumulated_text: String::new(),
-            utf8_carry: Vec::new(),
-            sampling: sampling.clone(),
-            prompt_tokens: prompt.len(),
-            prompt_read_from: 0,
-            prompt_ids: prompt.clone(),
-            generated_ids,
-            finish_reason: None,
-            error_message: None,
-            matched_stop_sequence: None,
-            keep_here: false,
-            save_at: usize::MAX,
-            open_at: None,
-            save_when_done: false,
-            held: None,
-            earlier: None,
-            guesses_when_alone: Some(LoneGuesses::new(NgramLookupConfig::default())),
+        let decoding = crate::inference::slot_table::SlotState::Decoding {
+            last_token: next,
+            last_token_logprob: None,
+            generated_count: sent.len(),
+            index_pos: pos,
         };
+        let mut slot = a_reply_slot(&model, request, &prompt, generated_ids, decoding);
+        slot.max_tokens = plain.len() as u32;
         let mut rounds = 0;
         while !slot.is_finished() {
             let crate::inference::slot_table::SlotState::Decoding {
@@ -21656,10 +22514,11 @@ mod local_speculation_tests {
             };
             sent.push(*last_token);
             *generated_count += 1;
-            let stepped = lone_guessing_steps(
+            let stepped = guessing_steps(
                 &mut model,
                 &kv,
                 std::slice::from_mut(&mut slot),
+                &mut Default::default(),
                 &[0],
                 false,
             );
@@ -21669,7 +22528,7 @@ mod local_speculation_tests {
         assert_eq!(slot.finish_reason, Some("length"));
         assert_eq!(sent, plain, "the reply read one token at a time");
         let spec = slot
-            .guesses_when_alone
+            .guesses
             .as_ref()
             .and_then(|lone| lone.spec.as_ref())
             .expect("a guesser was built");
@@ -21707,11 +22566,11 @@ mod local_speculation_tests {
             index_pos: 0,
             request_id,
         };
-        let stepped = step_each(&mut model, &kv, &[item("left")], false).unwrap();
+        let stepped = step_each(&mut model, &kv, &[item("left")], None, false).unwrap();
         assert!(matches!(stepped[..], [Stepped::Cancelled]));
         // Control: the same step for a reader who stayed.
-        let stepped = step_each(&mut model, &kv, &[item("stayed")], false).unwrap();
-        assert!(matches!(stepped[..], [Stepped::Scores(_)]));
+        let stepped = step_each(&mut model, &kv, &[item("stayed")], None, false).unwrap();
+        assert!(matches!(stepped[..], [Stepped::Scores(..)]));
     }
 
     /// #722: a shared step that fails is one request's failure where the others
@@ -21735,8 +22594,8 @@ mod local_speculation_tests {
         let together = tokio::task::block_in_place(|| model.forward_batch(&both, &kv));
         assert!(together.is_err(), "precondition: the shared step fails");
 
-        let stepped = step_each(&mut model, &kv, &both, false).unwrap();
-        let [Stepped::Scores(got), Stepped::Failed(_)] = &stepped[..] else {
+        let stepped = step_each(&mut model, &kv, &both, None, false).unwrap();
+        let [Stepped::Scores(got, _), Stepped::Failed(_)] = &stepped[..] else {
             panic!("only the broken one fails");
         };
         let alone = model.forward(&good, 4, &kv, "alone").unwrap();
@@ -22484,6 +23343,7 @@ mod spec_payoff_tests {
             generated: vec![4, 5, 6],
             accumulated_text: "abc".into(),
             utf8_carry: Vec::new(),
+            spec: None,
         };
         let (state, history) = joined.decoding();
         match state {
@@ -23034,6 +23894,68 @@ mod up_front_admission_tests {
         );
         // The fetch filter reads the same rule: room past half the context.
         assert!(!model.guessers_leave_the_whole_context());
+    }
+
+    /// **A prompt takes the room the running replies' guessers hold only where it
+    /// closes the gap** (#790): one still too long without them is refused and
+    /// leaves them be. And where the running replies could not each grow once
+    /// more, the guessers beside the first go before a reply is refused
+    /// (`leave_room_to_grow`).
+    #[test]
+    fn guessers_go_for_a_prompt_they_would_make_room_for_and_for_replies_that_grow() {
+        let growth = KvGrowth::flat(1000);
+        let budget = growth.bytes_for(1024);
+        let running = |rows: usize| {
+            let mut table = SlotTable::new(4);
+            for _ in 0..2 {
+                let mut slot = crate::inference::slot_table::tests::dummy_decoding_slot(
+                    Uuid::new_v4(),
+                    (0, 2),
+                );
+                let mut g =
+                    SlotGuesses::new(crate::inference::ngram_lookup::NgramLookupConfig::default());
+                let kept = candle_core::Tensor::zeros(
+                    (1, rows, 256),
+                    candle_core::DType::F32,
+                    &candle_core::Device::Cpu,
+                )
+                .unwrap();
+                g.prompt_rows.push(HashMap::from([(0, kept)]));
+                slot.guesses = Some(g);
+                table.admit(slot);
+            }
+            table
+        };
+        let left = |table: &mut SlotTable| {
+            let holding = |s: &&mut Slot| !s.guesses.as_ref().unwrap().prompt_rows.is_empty();
+            table.active().iter_mut().filter(holding).count()
+        };
+        let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+        let pc = PrefixCache::new(true, 8, 0, 4, 8192, 0);
+        let mut model = whole_windowed_model_with_budget(8192, &[None, None], growth, budget);
+        let mut ask = |table: &mut SlotTable, prompt: usize| {
+            admit_before_the_guessers(&mut model, &kv, &pc, table, "r", prompt, 512)
+        };
+        // One that fits beside them.
+        let mut table = running(1024);
+        assert!(ask(&mut table, 100).is_ok());
+        assert_eq!(left(&mut table), 2);
+        // Two megabytes held, about one short: they go.
+        assert!(ask(&mut table, 1500).is_err(), "the test's budget is fixed");
+        assert_eq!(left(&mut table), 0, "weighed again without them");
+        // The same prompt beside guessers that hold a few rows keeps them.
+        let mut table = running(8);
+        assert!(ask(&mut table, 1500).is_err());
+        assert_eq!(left(&mut table), 2, "too long with or without them");
+
+        // Room for the replies to grow: one more quantum each.
+        let one = growth.bytes_between(0, REPLY_RESERVE_POSITIONS);
+        let roomy = |b| whole_windowed_model_with_budget(8192, &[None, None], growth, b);
+        assert!(room_to_grow(&roomy(2 * one), &kv, 2));
+        assert!(!room_to_grow(&roomy(2 * one), &kv, 3));
+        // The first reply's guesser was paid for: it stays.
+        assert_eq!(free_the_guessers(table.active(), 1), 1);
+        assert_eq!(left(&mut table), 1);
     }
 
     /// **A block drafter lends its room as a sibling does** (2026-12-27): beside

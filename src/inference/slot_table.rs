@@ -129,11 +129,10 @@ pub struct Slot {
     /// The owner's earlier replies, this reply kept in them when it finishes
     /// (#337, `OwnerReplies::in_this_process`); `None` for anyone else's.
     pub earlier: Option<crate::inference::owner_replies::EarlierReplies>,
-    /// A reply that guessed alone and joined the batch when a request waited
-    /// behind it (#624) guesses again while it is the batch's only reply
-    /// (`model_worker::lone_guessing_steps`). `None` for a reply the batch
-    /// read from its prompt.
-    pub(crate) guesses_when_alone: Option<crate::inference::model_worker::LoneGuesses>,
+    /// What the reply guesses with, by itself or in turns with the others
+    /// (#624, #790, `model_worker::guessing_steps`); `None` for a reply that
+    /// may not be speculated (`model_worker::guesses_in_the_batch`).
+    pub(crate) guesses: Option<crate::inference::model_worker::SlotGuesses>,
 }
 
 impl Slot {
@@ -277,6 +276,9 @@ pub struct SlotTable {
     slots: Vec<Slot>,
     layer_range: Option<(usize, usize)>,
     capacity: usize,
+    /// What a step the slots share takes on this machine, by how many are in
+    /// it — what a reply's own guessing rounds are weighed against.
+    steps: crate::inference::guessing_turns::SharedSteps,
 }
 
 impl SlotTable {
@@ -285,6 +287,7 @@ impl SlotTable {
             slots: Vec::with_capacity(capacity.max(1)),
             layer_range: None,
             capacity: capacity.max(1),
+            steps: Default::default(),
         }
     }
 
@@ -334,6 +337,21 @@ impl SlotTable {
     /// Mutable slice of currently-active slots — drives the decode tick.
     pub fn active(&mut self) -> &mut [Slot] {
         &mut self.slots
+    }
+
+    /// [`Self::active`], to read.
+    pub(crate) fn active_ref(&self) -> &[Slot] {
+        &self.slots
+    }
+
+    /// [`Self::active`], and beside it what a shared step was timed at.
+    pub(crate) fn active_and_steps(
+        &mut self,
+    ) -> (
+        &mut [Slot],
+        &mut crate::inference::guessing_turns::SharedSteps,
+    ) {
+        (&mut self.slots, &mut self.steps)
     }
 
     /// Take ownership of every active slot, leaving the table empty. Used by
@@ -386,11 +404,11 @@ impl SlotTable {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::types::SamplingParams;
 
-    fn dummy_decoding_slot(rid: Uuid, layer_range: (usize, usize)) -> Slot {
+    pub(crate) fn dummy_decoding_slot(rid: Uuid, layer_range: (usize, usize)) -> Slot {
         Slot {
             request_id: rid,
             req_id_str: rid.to_string(),
@@ -436,7 +454,7 @@ mod tests {
             save_when_done: false,
             held: None,
             earlier: None,
-            guesses_when_alone: None,
+            guesses: None,
         }
     }
 
@@ -490,7 +508,7 @@ mod tests {
             save_when_done: false,
             held: None,
             earlier: None,
-            guesses_when_alone: None,
+            guesses: None,
         }
     }
 

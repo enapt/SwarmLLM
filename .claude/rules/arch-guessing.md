@@ -3,6 +3,7 @@ paths:
   - "src/inference/reply_learner.rs"
   - "src/inference/word_followers.rs"
   - "src/inference/far_guesses.rs"
+  - "src/inference/guessing_turns.rs"
   - "src/inference/split/learned.rs"
   - "src/inference/split/row_tree.rs"
   - "src/inference/split/shared_kv_head.rs"

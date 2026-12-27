@@ -149,9 +149,9 @@ On ARM `gemm` multiplies one row and several differently: make every matmul it r
 
 ## Local speculative decoding — `inference::model_worker::ngram_spec_eligible`
 
-The single answer to "may this request be speculated?" (admission AND the loop); a solo request guesses via `diverts_to_guess`; check rows read once: `CheckRows`. A request queued behind a guessing reply moves it into the batch at a round's end (`ReplyEnd::JoinedTheBatch`, admitted at dispatch); alone, it guesses again (`lone_guessing_steps`). A/B `SWARMLLM_GUESSING_YIELDS=0`.
+The single answer to "may this request be speculated?" (admission AND the loop); a solo request guesses via `diverts_to_guess`; check rows read once: `CheckRows`. A request queued behind a guessing reply moves it into the batch at a round's end (`ReplyEnd::JoinedTheBatch`); there replies guess in turns by measured prices (`guessing_turns`).
 
-→ `docs/invariants/inference.md` § "A guessing reply joins the batch"
+→ `docs/invariants/inference.md` § "A guessing reply joins the batch", § "Replies that share a worker guess in turns"
 
 ## A prompt's length in tokens is a POSITION, not a statistic
 

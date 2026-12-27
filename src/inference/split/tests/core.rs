@@ -653,6 +653,64 @@ fn forward_batch_matches_sequential() {
     );
 }
 
+/// A batch's step keeps each request the rows a forward of its own keeps it
+/// (#790): the asked layers' and no others, the request's own row.
+#[test]
+fn a_batch_keeps_each_requests_rows_as_a_forward_of_its_own_does() {
+    let hidden_dim = 128;
+    let mut model = make_test_split_model(3, hidden_dim);
+    let kv_store = KvCacheStore::new(std::time::Duration::from_secs(600));
+    let layers = std::collections::HashSet::from([0, 2]);
+    let capture = Capture {
+        layers: &layers,
+        last: usize::MAX,
+    };
+    let inputs: Vec<Tensor> = (0..3)
+        .map(|_| Tensor::randn(0f32, 1.0, (1, 1, hidden_dim), &Device::Cpu).unwrap())
+        .collect();
+    let values = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+    let alone: Vec<_> = inputs
+        .iter()
+        .enumerate()
+        .map(|(i, x)| {
+            model
+                .forward_keeping(x, 0, &kv_store, &format!("alone-{i}"), capture, false)
+                .unwrap()
+        })
+        .collect();
+    let names: Vec<String> = (0..3).map(|i| format!("batch-{i}")).collect();
+    let items: Vec<BatchItem> = inputs
+        .iter()
+        .zip(&names)
+        .map(|(input, request_id)| BatchItem {
+            input,
+            index_pos: 0,
+            request_id,
+        })
+        .collect();
+    let batch = model
+        .forward_batch_keeping(&items, &kv_store, Some(capture))
+        .unwrap();
+    assert_eq!(batch.len(), 3);
+    for ((out, kept), (own_out, own_kept)) in batch.iter().zip(&alone) {
+        assert_eq!(kept.len(), 2);
+        let pairs = [
+            (out, own_out),
+            (&kept[&0], &own_kept[&0]),
+            (&kept[&2], &own_kept[&2]),
+        ];
+        for (got, want) in pairs {
+            assert_eq!(got.dims(), want.dims());
+            for (a, b) in values(got).iter().zip(values(want)) {
+                assert!((a - b).abs() < 1e-4, "{a} against {b}");
+            }
+        }
+    }
+    // Nothing asked, nothing kept.
+    let plain = model.forward_batch_keeping(&items, &kv_store, None);
+    assert!(plain.unwrap().iter().all(|(_, kept)| kept.is_empty()));
+}
+
 #[test]
 fn forward_batch_single_item_matches_forward() {
     let hidden_dim = 128;
