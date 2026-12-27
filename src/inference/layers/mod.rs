@@ -3987,6 +3987,9 @@ pub(crate) enum LayerVariant {
     /// Qwen 3.5 linear-attention (Gated Delta Network / SSM) layer
     Qwen35Ssm {
         weights: DeltaNetWeights,
+        /// What joins the streams before the layer reads them, in the one Qwen4
+        /// layer that reads its file's table of word groups.
+        words: Option<Box<crate::inference::split::WordGroups>>,
         ffn: FfnVariant,
         attention_norm: LayerInput,
         post_attention_norm: LayerInput,
@@ -4011,6 +4014,12 @@ impl LayerVariant {
             | LayerVariant::Qwen35Ssm { attention_norm, .. } => attention_norm.as_norm().is_none(),
             LayerVariant::Dense(_) | LayerVariant::DeepSeek { .. } => false,
         }
+    }
+
+    /// Does this layer read the table of word groups, and so the TOKENS of the
+    /// positions it is run over?
+    pub(crate) fn reads_word_groups(&self) -> bool {
+        matches!(self, LayerVariant::Qwen35Ssm { words: Some(_), .. })
     }
 
     pub(crate) fn ffn_mut(&mut self) -> &mut FfnVariant {
@@ -4065,6 +4074,7 @@ impl LayerVariant {
             }
             LayerVariant::Qwen35Ssm {
                 weights: w,
+                words,
                 ffn,
                 attention_norm,
                 post_attention_norm,
@@ -4076,6 +4086,7 @@ impl LayerVariant {
                     &mut w.w_alpha,
                     &mut w.ssm_out,
                 ];
+                held.extend(words.iter_mut().flat_map(|words| words.projections_mut()));
                 held.extend(attention_norm.projections_mut());
                 held.extend(post_attention_norm.projections_mut());
                 (held, ffn)

@@ -1966,6 +1966,7 @@ fn without_flow_cap(candidates: &[NodeCandidate]) -> std::borrow::Cow<'_, [NodeC
         candidates
             .iter()
             .map(|c| NodeCandidate {
+                first_cut: 1,
                 flow_cap: None,
                 ..c.clone()
             })
@@ -2721,7 +2722,9 @@ fn route_over(
         };
         let over_capacity = !fits((lo, hi));
         let mut push = |range: (u32, u32)| {
-            if !fits(range) {
+            // A cut the model cannot be run at is no vertex, whichever of the
+            // boundaries above or below asked for it.
+            if !fits(range) || super::cuts_before(range, c.first_cut) {
                 return;
             }
             let led_role = if range.0 == 0 {
@@ -3647,6 +3650,7 @@ mod tests {
             ring: Default::default(),
             stated_ms_per_layer: None,
             fresh_run_layers: None,
+            first_cut: 1,
             flow_cap: None,
             card_layers: None,
             processor_run_first: false,
@@ -9179,6 +9183,7 @@ mod transfer_cost_tests {
             ring: Default::default(),
             stated_ms_per_layer: None,
             fresh_run_layers: None,
+            first_cut: 1,
             flow_cap: None,
             card_layers: None,
             processor_run_first: false,

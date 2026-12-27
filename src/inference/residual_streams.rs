@@ -155,14 +155,57 @@ pub(crate) enum Down {
     },
 }
 
-/// One mix of the residual streams (module doc).
+/// An RMS norm over each residual stream by itself, times that stream's weight.
 #[derive(Debug, Clone)]
-pub(crate) struct StreamMixer {
+pub(crate) struct StreamNorm {
     /// `[streams, width]`: the converter folded `1 + w` into it.
     weight: Tensor,
     /// Ones, `[width]`: the norm of a stream before its own weight.
     unit: Tensor,
     eps: f64,
+}
+
+impl StreamNorm {
+    /// `weight` is the file's norm, `streams × width` values in any shape.
+    pub(crate) fn new(weight: &Tensor, streams: usize, eps: f64) -> Result<Self> {
+        let values = weight.elem_count();
+        if streams < 2 || !values.is_multiple_of(streams) {
+            candle_core::bail!("{values} norm weights for {streams} residual streams");
+        }
+        let width = values / streams;
+        Ok(Self {
+            weight: weight.reshape((streams, width))?,
+            unit: Tensor::ones(width, weight.dtype(), weight.device())?,
+            eps,
+        })
+    }
+
+    /// `(streams, width)`.
+    pub(crate) fn dims(&self) -> Result<(usize, usize)> {
+        self.weight.dims2()
+    }
+
+    /// `[batch, positions, streams × width]` → `[batch, positions, streams,
+    /// width]`.
+    pub(crate) fn forward(&self, hidden: &Tensor) -> Result<Tensor> {
+        let (streams, width) = self.dims()?;
+        let (batch, positions, all) = hidden.dims3()?;
+        if all != streams * width {
+            candle_core::bail!("{all} values a position for {streams} streams of {width}");
+        }
+        candle_nn::ops::rms_norm(
+            &hidden.reshape((batch, positions, streams, width))?,
+            &self.unit,
+            self.eps as f32,
+        )?
+        .broadcast_mul(&self.weight)
+    }
+}
+
+/// One mix of the residual streams (module doc).
+#[derive(Debug, Clone)]
+pub(crate) struct StreamMixer {
+    norm: StreamNorm,
     down: Down,
     up: QMatMul,
 }
@@ -176,15 +219,8 @@ impl StreamMixer {
         down: Down,
         up: QMatMul,
     ) -> Result<Self> {
-        let values = weight.elem_count();
-        if streams < 2 || !values.is_multiple_of(streams) {
-            candle_core::bail!("{values} norm weights for {streams} residual streams");
-        }
-        let width = values / streams;
         Ok(Self {
-            weight: weight.reshape((streams, width))?,
-            unit: Tensor::ones(width, weight.dtype(), weight.device())?,
-            eps,
+            norm: StreamNorm::new(weight, streams, eps)?,
             down,
             up,
         })
@@ -194,18 +230,12 @@ impl StreamMixer {
     /// `[batch, positions, width]`, and the weight each stream takes the
     /// half's output at, `[batch, positions, streams]`.
     fn mix(&self, hidden: &Tensor) -> Result<(Tensor, Option<Tensor>)> {
-        let (streams, width) = self.weight.dims2()?;
+        let (streams, width) = self.norm.dims()?;
         let (batch, positions, all) = hidden.dims3()?;
-        if all != streams * width {
-            candle_core::bail!("{all} values a position for {streams} streams of {width}");
-        }
-        let normed = candle_nn::ops::rms_norm(
-            &hidden.reshape((batch, positions, streams, width))?,
-            &self.unit,
-            self.eps as f32,
-        )?
-        .broadcast_mul(&self.weight)?;
-        let flat = normed.reshape((batch, positions, all))?;
+        let flat = self
+            .norm
+            .forward(hidden)?
+            .reshape((batch, positions, all))?;
 
         let share = 1.0 / streams as f64;
         let (low, inject) = match &self.down {

@@ -368,6 +368,11 @@ fn rows_in_order(t: &QTensor, rows: &[usize], device: &Device) -> CandleResult<Q
     )
 }
 
+/// Why a tree of guesses is refused by a layer that keeps other rows beside its
+/// convolution's: each of a tree's rows would read them up its own line, and
+/// nothing asks yet (`SplitModel::draft_tree_refusal` says no first).
+const BESIDE_A_TREE: &str = "a tree of guesses through a layer that reads a table of word groups";
+
 // ── Qwen 3.5 Gated DeltaNet ("linear attention") layer forward ──
 
 impl DeltaNetWeights {
@@ -412,21 +417,42 @@ impl DeltaNetWeights {
     /// `index_pos` to `index_pos + seq_len`. The state it read is kept
     /// ([`SsmState`]); a card writes the new one into the pair the last step
     /// read, the processor into fresh tensors.
+    ///
+    /// `beside` is what the layer reads from the positions before it besides
+    /// (`split::word_groups`), for its state to keep too: `[b, rows, channels]`
+    /// of the step's last rows — all of them where the step can be taken back
+    /// into ([`SsmState::MOST_ROWS_KEPT`]). They follow the convolution's own
+    /// channels in the window and in the rows kept, and the convolution never
+    /// reads them.
     pub(crate) fn forward_deltanet(
+        &self,
+        x: &Tensor,
+        beside: Option<&Tensor>,
+        ssm_state: &mut Option<SsmState>,
+        index_pos: usize,
+    ) -> CandleResult<Tensor> {
+        self.step(x, beside, ssm_state, index_pos, !x.device().is_cpu())
+    }
+
+    /// [`Self::forward_deltanet`] with the choice [`Self::step`] is handed.
+    #[cfg(test)]
+    fn forward_deltanet_into(
         &self,
         x: &Tensor,
         ssm_state: &mut Option<SsmState>,
         index_pos: usize,
+        into_spare: bool,
     ) -> CandleResult<Tensor> {
-        self.forward_deltanet_into(x, ssm_state, index_pos, !x.device().is_cpu())
+        self.step(x, None, ssm_state, index_pos, into_spare)
     }
 
-    /// [`Self::forward_deltanet`], the new state written into the pair the last
-    /// step read (`into_spare`, a card's two fixed addresses) or into fresh
-    /// tensors (the processor, whose delta rule makes one anyway).
-    fn forward_deltanet_into(
+    /// [`Self::forward_deltanet`], the new state written into the pair
+    /// the last step read (`into_spare`, a card's two fixed addresses) or into
+    /// fresh tensors (the processor, whose delta rule makes one anyway).
+    fn step(
         &self,
         x: &Tensor,
+        beside: Option<&Tensor>,
         ssm_state: &mut Option<SsmState>,
         index_pos: usize,
         into_spare: bool,
@@ -437,6 +463,9 @@ impl DeltaNetWeights {
             held.follow(x.device())?;
         }
         if let Some(walk) = super::flow_walk_now() {
+            if beside.is_some() {
+                candle_core::bail!("{BESIDE_A_TREE}");
+            }
             return self.forward_flowing(x, ssm_state, index_pos, walk as usize);
         }
         let (b_sz, seq_len, _hidden) = x.dims3()?;
@@ -463,6 +492,10 @@ impl DeltaNetWeights {
         let tree = tree_parents_now(seq_len)?
             .map(|parents| TreeLines::new(parents, x.device()))
             .transpose()?;
+        if tree.is_some() && beside.is_some() {
+            candle_core::bail!("{BESIDE_A_TREE}");
+        }
+        let own_channels = mixed.dim(2)?;
 
         // The state must describe the position this step starts from: a step
         // from 0 starts over, any other on a state out of step — or none — is
@@ -475,7 +508,10 @@ impl DeltaNetWeights {
                 "a DeltaNet layer's state is a tree check's, not yet taken back to the path it kept"
             ),
             _ if index_pos == 0 => {
-                let channels = mixed.dim(2)?;
+                let channels = match beside {
+                    None => own_channels,
+                    Some(rows) => own_channels + rows.dim(2)?,
+                };
                 // The conversation's state: from the long-lived buffers' own
                 // pool on a card (#367 (d)), as every layer's KV cache is.
                 let slot = candle_core::long_lived::allocating_long_lived(|| {
@@ -517,14 +553,23 @@ impl DeltaNetWeights {
             None
         };
 
+        // The convolution's own window: all the state keeps, but for a layer
+        // that keeps other channels after it.
+        let window = match beside {
+            None => read.conv_state.clone(),
+            Some(_) => read.conv_state.narrow(1, 0, own_channels)?.contiguous()?,
+        };
+
         // q and k side by side, `[b, seq, 2·nk, kd]` (heads 0..nk are q), so
         // one L2 norm serves both and the card kernel reads them as one input.
         // On a card the convolution and its SiLU are one launch, written as
         // q | k and v apart and its window straight into the step's buffers
         // (`conv_on_the_card`); `new_conv` is then `None`.
-        let fused = match target.as_ref() {
+        // A window that holds more than the convolution's is not that launch's
+        // to write.
+        let fused = match target.as_ref().filter(|_| beside.is_none()) {
             Some(t) => {
-                self.conv_on_the_card(&mixed, &read.conv_state, &t.conv_state, tree.as_ref(), None)?
+                self.conv_on_the_card(&mixed, &window, &t.conv_state, tree.as_ref(), None)?
             }
             None => None,
         };
@@ -533,7 +578,7 @@ impl DeltaNetWeights {
         let on_the_processor = match (&fused, &tree) {
             (None, None) => crate::inference::prof::timed!(
                 crate::inference::prof::Stage::DeltaConv,
-                self.conv_silu_norm_on_the_processor(&mixed, &read.conv_state)?
+                self.conv_silu_norm_on_the_processor(&mixed, &window)?
             ),
             _ => None,
         };
@@ -548,10 +593,8 @@ impl DeltaNetWeights {
             (None, None) => {
                 crate::inference::prof::timed!(crate::inference::prof::Stage::DeltaConv, {
                     let (conv, new_conv) = match &tree {
-                        None => self.causal_conv(&mixed, &read.conv_state)?,
-                        Some(lines) => {
-                            self.causal_conv_along(&mixed, &read.conv_state, &lines.parents)?
-                        }
+                        None => self.causal_conv(&mixed, &window)?,
+                        Some(lines) => self.causal_conv_along(&mixed, &window, &lines.parents)?,
                     };
                     let conv = candle_nn::ops::silu(&conv)?; // [b, seq, C]
                     (
@@ -591,6 +634,27 @@ impl DeltaNetWeights {
             crate::inference::prof::Stage::DeltaOut,
             self.gated_output(&out, &z)?
         );
+
+        // What the layer keeps beside the convolution's inputs, after them in
+        // the window and in the rows a rewind replays.
+        let (new_conv, mixed) = match (beside, new_conv) {
+            (Some(rows), Some(own)) => {
+                let kept = read
+                    .conv_state
+                    .narrow(1, own_channels, rows.dim(2)?)?
+                    .contiguous()?;
+                let pad = kept.dim(2)?;
+                let line = Tensor::cat(&[kept, rows.transpose(1, 2)?.contiguous()?], 2)?;
+                let after = line.narrow(2, rows.dim(1)?, pad)?;
+                let mixed = if rows.dim(1)? == seq_len {
+                    Tensor::cat(&[&mixed, rows], 2)?
+                } else {
+                    mixed
+                };
+                (Some(Tensor::cat(&[own, after], 1)?), mixed)
+            }
+            (_, new_conv) => (new_conv, mixed),
+        };
 
         let in_place = target.is_some();
         let next = written_into(target, new_conv, new_state, written)?;
@@ -6208,7 +6272,7 @@ mod tests {
         use crate::inference::draft_tree::DraftTree;
         let row_of = |i: usize| pool.narrow(1, i, 1).unwrap();
         let mut held = None;
-        w.forward_deltanet(&pool.narrow(1, 0, 3).unwrap(), &mut held, 0)
+        w.forward_deltanet(&pool.narrow(1, 0, 3).unwrap(), None, &mut held, 0)
             .unwrap();
         // What a state holds, each tensor once — what the store's occupancy
         // counts it (`SsmState::tensors`).
@@ -6247,7 +6311,7 @@ mod tests {
                     None,
                     Some(walk as u32),
                 );
-                w.forward_deltanet(&Tensor::cat(&x, 1).unwrap(), held, index_pos)?
+                w.forward_deltanet(&Tensor::cat(&x, 1).unwrap(), None, held, index_pos)?
             };
             for &row in live {
                 seen(FlowSeen::Row {
@@ -6529,7 +6593,8 @@ mod tests {
         let next = row_of(60);
         let at = held.as_ref().unwrap().positions();
         assert!(
-            w.forward_deltanet(&next, &mut held.clone(), at).is_err(),
+            w.forward_deltanet(&next, None, &mut held.clone(), at)
+                .is_err(),
             "nothing reads on from a flowing tree's state"
         );
         // A failed flow cuts to the last start every segment answered: the
@@ -6555,7 +6620,7 @@ mod tests {
         seen(FlowSeen::Row {
             what: "the reply read on from the rebased tree's start".into(),
             line,
-            out: w.forward_deltanet(&next, &mut held, 7).unwrap(),
+            out: w.forward_deltanet(&next, None, &mut held, 7).unwrap(),
         });
 
         // A second rebase (the walk on the rebased tree's row 1, a chain from
@@ -6604,7 +6669,7 @@ mod tests {
         // output (none for an empty line) and the state after it.
         let alone = |line: &[usize]| {
             let mut s = None;
-            w.forward_deltanet(&pool.narrow(1, 0, 3).unwrap(), &mut s, 0)
+            w.forward_deltanet(&pool.narrow(1, 0, 3).unwrap(), None, &mut s, 0)
                 .unwrap();
             if line.is_empty() {
                 return (None, s.unwrap());
@@ -6614,7 +6679,7 @@ mod tests {
                 .map(|&i| pool.narrow(1, i, 1).unwrap())
                 .collect();
             let out = w
-                .forward_deltanet(&Tensor::cat(&rows, 1).unwrap(), &mut s, 3)
+                .forward_deltanet(&Tensor::cat(&rows, 1).unwrap(), None, &mut s, 3)
                 .unwrap();
             (Some(out.narrow(1, line.len() - 1, 1).unwrap()), s.unwrap())
         };
@@ -6682,14 +6747,14 @@ mod tests {
         };
         let alone = |line: &[usize]| {
             let mut s = None;
-            w.forward_deltanet(&pool.narrow(1, 0, 3).unwrap(), &mut s, 0)
+            w.forward_deltanet(&pool.narrow(1, 0, 3).unwrap(), None, &mut s, 0)
                 .unwrap();
             let rows: Vec<Tensor> = line
                 .iter()
                 .map(|&i| pool.narrow(1, i, 1).unwrap())
                 .collect();
             let out = w
-                .forward_deltanet(&Tensor::cat(&rows, 1).unwrap(), &mut s, 3)
+                .forward_deltanet(&Tensor::cat(&rows, 1).unwrap(), None, &mut s, 3)
                 .unwrap();
             out.narrow(1, line.len() - 1, 1).unwrap()
         };
@@ -6713,11 +6778,11 @@ mod tests {
                 None,
                 Some(walk as u32),
             );
-            w.forward_deltanet(&Tensor::cat(&x, 1).unwrap(), held, index_pos)
+            w.forward_deltanet(&Tensor::cat(&x, 1).unwrap(), None, held, index_pos)
                 .unwrap()
         };
         let mut held = None;
-        w.forward_deltanet(&pool.narrow(1, 0, 3).unwrap(), &mut held, 0)
+        w.forward_deltanet(&pool.narrow(1, 0, 3).unwrap(), None, &mut held, 0)
             .unwrap();
         let mut reused = 0;
         for k in 0..FORWARDS {
@@ -6811,11 +6876,11 @@ mod tests {
                 None,
                 Some(walk as u32),
             );
-            w.forward_deltanet(&Tensor::cat(&x, 1).unwrap(), held, index_pos)
+            w.forward_deltanet(&Tensor::cat(&x, 1).unwrap(), None, held, index_pos)
                 .unwrap()
         };
         let mut held = None;
-        w.forward_deltanet(&pool.narrow(1, 0, 3).unwrap(), &mut held, 0)
+        w.forward_deltanet(&pool.narrow(1, 0, 3).unwrap(), None, &mut held, 0)
             .unwrap();
         for k in 0..FORWARDS {
             let flow = held.as_ref().unwrap().flow.as_ref();
@@ -6909,14 +6974,14 @@ mod tests {
         };
         let alone = |line: &[usize]| {
             let mut s = None;
-            w.forward_deltanet(&pool.narrow(1, 0, 3).unwrap(), &mut s, 0)
+            w.forward_deltanet(&pool.narrow(1, 0, 3).unwrap(), None, &mut s, 0)
                 .unwrap();
             let x: Vec<Tensor> = line
                 .iter()
                 .map(|&r| pool.narrow(1, 3 + r, 1).unwrap())
                 .collect();
             let out = w
-                .forward_deltanet(&Tensor::cat(&x, 1).unwrap(), &mut s, 3)
+                .forward_deltanet(&Tensor::cat(&x, 1).unwrap(), None, &mut s, 3)
                 .unwrap();
             out.narrow(1, line.len() - 1, 1).unwrap()
         };
@@ -6925,7 +6990,7 @@ mod tests {
         // layer's checkpoint row (among the rows run) after the last.
         let far = |forwards: &[(std::ops::Range<usize>, usize)]| {
             let mut state = None;
-            w.forward_deltanet(&pool.narrow(1, 0, 3).unwrap(), &mut state, 0)
+            w.forward_deltanet(&pool.narrow(1, 0, 3).unwrap(), None, &mut state, 0)
                 .unwrap();
             let (mut held, mut ran, mut compared) = (None, BTreeSet::new(), Vec::new());
             for (span, walk) in forwards {
@@ -6953,7 +7018,7 @@ mod tests {
                             None,
                             Some(local),
                         );
-                        w.forward_deltanet(&Tensor::cat(&x, 1).unwrap(), &mut state, at)
+                        w.forward_deltanet(&Tensor::cat(&x, 1).unwrap(), None, &mut state, at)
                             .unwrap()
                     };
                     ran.extend(run.iter().copied());
@@ -7069,10 +7134,13 @@ mod tests {
             let mut held = None;
             let mut out = Vec::new();
             let (w, dev) = first;
-            out.push(w.forward_deltanet(&rows(0, 5, dev), &mut held, 0).unwrap());
+            out.push(
+                w.forward_deltanet(&rows(0, 5, dev), None, &mut held, 0)
+                    .unwrap(),
+            );
             let (w, dev) = then;
             out.push(
-                w.forward_deltanet(&rows(5, 2, dev), &mut held, 5)
+                w.forward_deltanet(&rows(5, 2, dev), None, &mut held, 5)
                     .unwrap_or_else(|e| panic!("the moved layer's step failed: {e}")),
             );
             let state = held.as_mut().unwrap();
@@ -7081,7 +7149,10 @@ mod tests {
                 "the state stayed behind"
             );
             assert!(state.can_rewind_to(6) && state.rewind_to(6).unwrap());
-            out.push(w.forward_deltanet(&rows(6, 2, dev), &mut held, 6).unwrap());
+            out.push(
+                w.forward_deltanet(&rows(6, 2, dev), None, &mut held, 6)
+                    .unwrap(),
+            );
             out.into_iter()
                 .map(|t| t.to_device(&Device::Cpu).unwrap())
                 .collect()
@@ -7100,11 +7171,11 @@ mod tests {
             use crate::inference::split::kv_cache::HELD_STATE_STAYS_IN_TEST;
             let mut held = None;
             on_cpu
-                .forward_deltanet(&pool.narrow(1, 0, 5).unwrap(), &mut held, 0)
+                .forward_deltanet(&pool.narrow(1, 0, 5).unwrap(), None, &mut held, 0)
                 .unwrap();
             HELD_STATE_STAYS_IN_TEST.with(|c| c.set(true));
             let step = pool.narrow(1, 5, 2).unwrap().to_device(&device).unwrap();
-            let failed = on_card.forward_deltanet(&step, &mut held, 5);
+            let failed = on_card.forward_deltanet(&step, None, &mut held, 5);
             HELD_STATE_STAYS_IN_TEST.with(|c| c.set(false));
             assert!(
                 failed.is_err(),
@@ -7725,15 +7796,15 @@ mod tests {
         let x = Tensor::randn(0f32, 1.0, (1, 4, 8), &device).unwrap();
         let mut state = None;
         assert!(w
-            .forward_deltanet(&x.narrow(1, 0, 1).unwrap(), &mut state, 2)
+            .forward_deltanet(&x.narrow(1, 0, 1).unwrap(), None, &mut state, 2)
             .is_err());
-        w.forward_deltanet(&x.narrow(1, 0, 2).unwrap(), &mut state, 0)
+        w.forward_deltanet(&x.narrow(1, 0, 2).unwrap(), None, &mut state, 0)
             .unwrap();
         assert!(w
-            .forward_deltanet(&x.narrow(1, 2, 1).unwrap(), &mut state, 3)
+            .forward_deltanet(&x.narrow(1, 2, 1).unwrap(), None, &mut state, 3)
             .is_err());
         // A step from 0 starts the conversation over.
-        w.forward_deltanet(&x.narrow(1, 0, 1).unwrap(), &mut state, 0)
+        w.forward_deltanet(&x.narrow(1, 0, 1).unwrap(), None, &mut state, 0)
             .unwrap();
         assert_eq!(state.as_ref().unwrap().positions(), 1);
     }

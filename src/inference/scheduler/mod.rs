@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use crate::daemon::SharedState;
 use crate::error::SwarmError;
+use crate::inference::split::KeptOffTheCard;
 use crate::types::{
     ModelId, ModelManifest, NodeId, PipelineAssignment, PipelineSegment, ShardId,
     TensorParallelGroup,
@@ -456,6 +457,11 @@ struct NodeCandidate {
     /// may use the run's WIDTH up to this; a plan giving it two or more is held
     /// to `max_hostable_layers` in layers added, as before (2026-10-08).
     fresh_run_layers: Option<u32>,
+    /// The first layer the MODEL may be cut at
+    /// (`split::GgufTensorMeta::first_cut`): 1, but for a model one of whose
+    /// early layers reads the prompt's words. The same for every candidate, and
+    /// here because each range is judged against its candidate.
+    first_cut: u32,
     /// For THIS node only: the leading layers a split whose guesses flow to
     /// [`FlowCap::far`](crate::daemon::state::flow_balance::FlowCap::far) runs
     /// here at most, stepped from the flows' own stage times
@@ -1631,21 +1637,14 @@ fn layers_beside_card(
 /// that does not say which of its layers its card runs.
 fn gives_way_by_its_header(
     manifest: &ModelManifest,
-    host_resident_bytes: u64,
+    off_card: KeptOffTheCard,
     resident: &swarmllm_types::ResidentModelLayers,
 ) -> Option<swarmllm_types::GivesWay> {
     const MIB: u64 = 1024 * 1024;
     let on_card = resident.card_layers?.min(resident.layers);
-    let card = u64::from(on_card).saturating_mul(weight_bytes_per_layer(
-        manifest,
-        host_resident_bytes,
-        true,
-    ));
-    let beside = u64::from(resident.layers - on_card).saturating_mul(weight_bytes_per_layer(
-        manifest,
-        host_resident_bytes,
-        false,
-    ));
+    let card = u64::from(on_card).saturating_mul(weight_bytes_per_layer(manifest, off_card, true));
+    let beside = u64::from(resident.layers - on_card)
+        .saturating_mul(weight_bytes_per_layer(manifest, off_card, false));
     Some(swarmllm_types::GivesWay {
         card_mb: card / MIB,
         machine_mb: beside / 10 * 7 / MIB,
@@ -1803,27 +1802,23 @@ impl KvDevice {
 }
 
 /// What one layer of `manifest`'s model costs a node's memory in weights, on
-/// average — the file over its layers, less, where the node's layers run on
-/// its card (`KvDevice::on_card`, `NodeCapability::models_run_on_card`), the
-/// `host_resident_bytes` its loader keeps in the machine's memory whatever the
-/// device (`GgufTensorMeta::host_resident_bytes`). What [`max_hostable_layers`]
-/// divides a node's room by, and what a commitment to it books: charged Gemma
-/// 4 E2B's 1.9 GB per-layer table, a 4 GB card could not hold the 3.4 GB model
-/// whole (FUTURE_WORK #296). Loading still reads the whole file, so a load's
-/// price keeps the file's figure.
+/// average — the file over its layers, less what its loader leaves on the disk
+/// and, where the node's layers run on its card (`KvDevice::on_card`,
+/// `NodeCapability::models_run_on_card`), what it keeps in the machine's memory
+/// whatever the device (`GgufTensorMeta::kept_off_the_card`). What
+/// [`max_hostable_layers`] divides a node's room by, and what a commitment to it
+/// books: charged Gemma 4 E2B's 1.9 GB per-layer table, a 4 GB card could not
+/// hold the 3.4 GB model whole (FUTURE_WORK #296). A load reads both devices'
+/// share, so a load's price is the figure off the card.
 fn weight_bytes_per_layer(
     manifest: &ModelManifest,
-    host_resident_bytes: u64,
+    off_card: KeptOffTheCard,
     on_card: bool,
 ) -> u64 {
-    let held = if on_card {
-        manifest
-            .total_size_bytes
-            .saturating_sub(host_resident_bytes)
-    } else {
-        manifest.total_size_bytes
-    };
-    held / u64::from(manifest.num_layers.max(1))
+    let elsewhere = off_card
+        .on_disk
+        .saturating_add(if on_card { off_card.in_memory } else { 0 });
+    manifest.total_size_bytes.saturating_sub(elsewhere) / u64::from(manifest.num_layers.max(1))
 }
 
 /// `(fixed_mb, per_layer_mb)` for a model whose header is not here: the
@@ -3952,6 +3947,12 @@ fn an_explored_whole_plan_is_kept() -> bool {
     })
 }
 
+/// Does a computer's part of the model start or end before `first_cut`
+/// (`split::GgufTensorMeta::first_cut`), at neither end of the model?
+fn cuts_before((start, end): (u32, u32), first_cut: u32) -> bool {
+    [start, end].iter().any(|cut| (1..first_cut).contains(cut))
+}
+
 /// Does `plan` run all of the model's `num_layers` on ONE computer?
 fn runs_whole_on_one(plan: &PipelineAssignment, num_layers: u32) -> bool {
     plan.tp_groups.is_empty()
@@ -4906,7 +4907,27 @@ impl PipelineScheduler {
             );
             return Err(SwarmError::InsufficientCapacity(model_id.clone()));
         }
+        let first_cut = self.first_cut(model_id);
+        if (plan.segments.iter()).any(|s| cuts_before(s.layer_range, first_cut)) {
+            route_info!(purpose,
+                model = %model_id,
+                first_cut,
+                segments = ?plan.segments.iter().map(|s| s.layer_range).collect::<Vec<_>>(),
+                "One of this model's first layers reads the prompt's words, and no computer \
+                 holding them all has the room"
+            );
+            return Err(SwarmError::InsufficientCapacity(model_id.clone()));
+        }
         Ok(plan)
+    }
+
+    /// The first layer this model may be cut at (`GgufTensorMeta::first_cut`);
+    /// 1 while its header is unknown — the loader refuses a part that starts
+    /// before it regardless.
+    fn first_cut(&self, model_id: &ModelId) -> u32 {
+        self.shared_state
+            .gguf_meta_for(model_id)
+            .map_or(1, |m| m.first_cut())
     }
 
     /// Does this model run only whole on one computer
@@ -6309,7 +6330,9 @@ impl PipelineScheduler {
             return;
         };
         let meta = self.shared_state.gguf_meta_for(model_id);
-        let host_resident_bytes = meta.as_ref().map_or(0, |m| m.host_resident_bytes());
+        let off_card = meta
+            .as_ref()
+            .map_or(KeptOffTheCard::default(), |m| m.kept_off_the_card());
         // What each range really loads, its ends' tables included — what the
         // search weighed it as (`RangeWeights`, field report #039).
         let model_weights = meta
@@ -6347,7 +6370,7 @@ impl PipelineScheduler {
                     || {
                         layers.saturating_mul(weight_bytes_per_layer(
                             &manifest,
-                            host_resident_bytes,
+                            off_card,
                             kv_device.on_card,
                         ))
                     },
@@ -6553,13 +6576,11 @@ impl PipelineScheduler {
                     else {
                         continue;
                     };
-                    let host_resident_bytes = self
+                    let off_card = self
                         .shared_state
                         .gguf_meta_for(&model)
-                        .map_or(0, |m| m.host_resident_bytes());
-                    let Some(given) =
-                        gives_way_by_its_header(&manifest, host_resident_bytes, resident)
-                    else {
+                        .map_or(KeptOffTheCard::default(), |m| m.kept_off_the_card());
+                    let Some(given) = gives_way_by_its_header(&manifest, off_card, resident) else {
                         continue;
                     };
                     resident.gives_way = Some(given);
@@ -6796,12 +6817,13 @@ impl PipelineScheduler {
         // manifest is the only size the coordinator has; it is the on-disk
         // quantized figure. The per-peer capacity bound charges what the
         // peer's loader keeps where its layers run (`weight_bytes_per_layer`):
-        // the same, less the host-resident tensors on a card (#296).
-        let bytes_per_layer = manifest.total_size_bytes / manifest.num_layers.max(1) as u64;
-        let host_resident_bytes = self
+        // the same, less what a card leaves in the machine's memory (#296).
+        let off_card = self
             .shared_state
             .gguf_meta_for(&manifest.id)
-            .map_or(0, |m| m.host_resident_bytes());
+            .map_or(KeptOffTheCard::default(), |m| m.kept_off_the_card());
+        let first_cut = self.first_cut(&manifest.id);
+        let bytes_per_layer = weight_bytes_per_layer(manifest, off_card, false);
         // The model's tensors by where the loader loads them: what a range
         // weighs on a peer beyond the average its bounds count in — its ends'
         // tables (`RangeWeights`, field report #039). A/B
@@ -7477,11 +7499,7 @@ impl PipelineScheduler {
                         Some(crate::inference::process_pool::RangeWeights {
                             weights: Arc::clone(weights),
                             num_layers: manifest.num_layers,
-                            average_bytes: weight_bytes_per_layer(
-                                manifest,
-                                host_resident_bytes,
-                                on_card,
-                            ),
+                            average_bytes: weight_bytes_per_layer(manifest, off_card, on_card),
                             layer_price_bytes,
                             on_card,
                         })
@@ -7537,7 +7555,7 @@ impl PipelineScheduler {
                     });
                 let prompt_kv_per_layer = prompt_kv_per_layer_on(device);
                 let held_bytes_per_layer =
-                    weight_bytes_per_layer(manifest, host_resident_bytes, device.on_card);
+                    weight_bytes_per_layer(manifest, off_card, device.on_card);
                 // Where its bounds charge weights it has not paid for: holding
                 // nothing, or naming the ranges it holds. A warm peer that
                 // names none is charged the cache alone, as before.
@@ -7571,8 +7589,7 @@ impl PipelineScheduler {
                 // processor's speed (`NodeCandidate::card_layers`). A node
                 // stating it is new enough that a card reading of 0 means a
                 // full card, not "told us nothing".
-                let beside_bytes_per_layer =
-                    weight_bytes_per_layer(manifest, host_resident_bytes, false);
+                let beside_bytes_per_layer = weight_bytes_per_layer(manifest, off_card, false);
                 let beside_kv_per_layer = prompt_kv_per_layer_on(KvDevice::PROCESSOR);
                 let beside = |margin: f64| {
                     layers_beside_card(
@@ -8076,6 +8093,7 @@ impl PipelineScheduler {
                     split_tokens_per_round_far_head_far_tail,
                     split_tokens_per_round_led,
                     fresh_run_layers,
+                    first_cut,
                     flow_cap: if is_local { flow_cap.clone() } else { None },
                     fresh_slice_offered,
                     card_layers,
@@ -9408,10 +9426,10 @@ impl PipelineScheduler {
             return None;
         }
         let local_node_id = self.shared_state.identity.node_id();
-        let host_resident_bytes = self
+        let off_card = self
             .shared_state
             .gguf_meta_for(model_id)
-            .map_or(0, |m| m.host_resident_bytes());
+            .map_or(KeptOffTheCard::default(), |m| m.kept_off_the_card());
 
         let mut peers: Vec<parallax_allocator::PeerCapacity> = Vec::new();
         // Local node. If we have on-disk shards for this model, treat our
@@ -9463,14 +9481,14 @@ impl PipelineScheduler {
             let available_bytes = available_mb.saturating_mul(1_048_576);
             let bytes_per_layer = weight_bytes_per_layer(
                 &manifest,
-                host_resident_bytes,
+                off_card,
                 KvDevice::advertised(peer.capability.as_ref()).on_card,
             );
             // Plus what its processor takes beside its card, where it says.
             let beside = layers_beside_card(
                 peer.capability.as_ref(),
                 &manifest.id.0,
-                weight_bytes_per_layer(&manifest, host_resident_bytes, false),
+                weight_bytes_per_layer(&manifest, off_card, false),
                 0,
                 1.0,
             );

@@ -502,6 +502,9 @@ impl SplitModel {
                     }
                 }
                 LayerVariant::DeepSeek { .. } => return Some("its attention is MLA"),
+                LayerVariant::Qwen35Ssm { words: Some(_), .. } => {
+                    return Some("a layer reads a table of word groups")
+                }
                 LayerVariant::Qwen35Attn { .. } | LayerVariant::Qwen35Ssm { .. } => {}
             }
         }
@@ -2485,6 +2488,11 @@ impl SplitModel {
             .to_device(&self.device)
             .map_err(|e| SwarmError::Internal(format!("Device transfer failed: {e}")))?;
 
+        let word_ids = (is_first && !skip_embedding)
+            .then(|| self.tokens_for_word_groups(arrived))
+            .transpose()?
+            .flatten();
+
         // Determine the hidden state to start from, and — for Gemma 4 E2B/E4B —
         // every layer's per-layer input, built from the same tokens.
         let (layer_in, per_layer_inputs) = if is_first && !skip_embedding {
@@ -2923,15 +2931,33 @@ impl SplitModel {
                     }
                     LayerVariant::Qwen35Ssm {
                         ref weights,
+                        ref words,
                         ref ffn,
                         ref attention_norm,
                         ref post_attention_norm,
                     } => {
+                        let mut beside = None;
+                        if let Some(words) = words {
+                            let (joined, kept) = join_word_groups(
+                                words,
+                                &hidden.into_tensor().map_err(SwarmError::internal)?,
+                                word_ids.as_deref(),
+                                layer_ssm_states[layer_idx].as_ref(),
+                                index_pos,
+                            )?;
+                            hidden = Residual::Ready(joined);
+                            beside = Some(kept);
+                        }
                         let (joins, x) = attention_norm
                             .read(hidden)
                             .map_err(|e| SwarmError::Internal(format!("q35_ssm_norm: {e}")))?;
                         let ssm_out = weights
-                            .forward_deltanet(&x, &mut layer_ssm_states[layer_idx], index_pos)
+                            .forward_deltanet(
+                                &x,
+                                beside.as_ref(),
+                                &mut layer_ssm_states[layer_idx],
+                                index_pos,
+                            )
                             .map_err(|e| SwarmError::Internal(format!("q35_deltanet: {e}")))?;
                         let (joins, normed) = joins
                             .with(ssm_out)
@@ -3368,6 +3394,19 @@ impl SplitModel {
         matches!(self.layers.get(slot), Some(LayerVariant::Dense(lw)) if lw.kv_source.is_some())
     }
 
+    /// The tokens of `input`, one row of them, where a layer here reads the
+    /// table of word groups — `None` for every other model.
+    fn tokens_for_word_groups(&self, input: &Tensor) -> Result<Option<Vec<u32>>, SwarmError> {
+        if !self.layers.iter().any(LayerVariant::reads_word_groups) {
+            return Ok(None);
+        }
+        input
+            .flatten_all()
+            .and_then(|ids| ids.to_dtype(candle_core::DType::U32)?.to_vec1::<u32>())
+            .map(Some)
+            .map_err(|e| SwarmError::Internal(format!("tokens for the word groups: {e}")))
+    }
+
     /// A model whose layers read per-layer inputs is handed hidden states
     /// with no tokens to build them from — a pre-embedded forward or a later
     /// segment. The loader keeps such a model whole and the planner sends it
@@ -3375,6 +3414,13 @@ impl SplitModel {
     /// (`GgufTensorMeta::runs_only_whole`); it fails here rather than running
     /// every layer without its input.
     fn refuse_hidden_states_without_their_tokens(&self) -> Result<(), SwarmError> {
+        if self.layers.iter().any(LayerVariant::reads_word_groups) {
+            return Err(SwarmError::Internal(
+                "one of these layers reads a table of word groups by the prompt's tokens; it \
+                 runs only behind the layers before it, from the tokens"
+                    .into(),
+            ));
+        }
         if self.per_layer_inputs.is_some() {
             return Err(SwarmError::Internal(
                 "this model's layers read per-layer inputs built from the prompt's tokens; \
@@ -3549,11 +3595,18 @@ impl SplitModel {
         let mut per_request: Vec<Tensor> = Vec::with_capacity(items.len());
         // Each item's per-layer inputs, where the model has them.
         let mut per_layer_per_request: Vec<Tensor> = Vec::new();
+        // And its tokens, where a layer reads the table of word groups.
+        let mut word_ids: Vec<Option<Vec<u32>>> = Vec::with_capacity(items.len());
         for item in items {
             let input = item
                 .input
                 .to_device(&self.device)
                 .map_err(|e| SwarmError::Internal(format!("Device transfer: {e}")))?;
+            word_ids.push(if is_first {
+                self.tokens_for_word_groups(item.input)?
+            } else {
+                None
+            });
             let hidden = if is_first {
                 let embedded = self.embed_tokens(&input)?;
                 if let Some(inputs) = self.per_layer_inputs_for(&input, &embedded)? {
@@ -3949,10 +4002,35 @@ impl SplitModel {
                     }
                     LayerVariant::Qwen35Ssm {
                         ref weights,
+                        ref words,
                         ref ffn,
                         ref attention_norm,
                         ref post_attention_norm,
                     } => {
+                        // The table's rows are each request's own, and so is
+                        // what its state keeps of them.
+                        let mut beside: Vec<Tensor> = Vec::new();
+                        if let Some(words) = words {
+                            let streams = hidden.into_tensor().map_err(SwarmError::internal)?;
+                            let mut joined = Vec::with_capacity(batch_size);
+                            for (req_idx, req_ssm) in all_ssm_states.iter().enumerate() {
+                                let (one, kept) = join_word_groups(
+                                    words,
+                                    &streams
+                                        .narrow(0, req_idx, 1)
+                                        .and_then(|one| one.contiguous())
+                                        .map_err(SwarmError::internal)?,
+                                    word_ids[req_idx].as_deref(),
+                                    req_ssm[layer_idx].as_ref(),
+                                    items[req_idx].index_pos,
+                                )?;
+                                joined.push(one);
+                                beside.push(kept);
+                            }
+                            hidden = Residual::Ready(
+                                Tensor::cat(&joined, 0).map_err(SwarmError::internal)?,
+                            );
+                        }
                         // Qwen 3.5 SSM: per-request DeltaNet (SSM state is per-request) + batched FFN
                         let (joins, normed) = attention_norm
                             .read(hidden)
@@ -3968,6 +4046,7 @@ impl SplitModel {
                             let ssm_out = weights
                                 .forward_deltanet(
                                     &x_i,
+                                    beside.get(req_idx),
                                     &mut req_ssm[layer_idx],
                                     items[req_idx].index_pos,
                                 )
@@ -4298,6 +4377,26 @@ impl SplitModel {
 
         Ok(result)
     }
+}
+
+/// One request's streams once `words` has joined them, and what its state is to
+/// keep of the step (`WordGroups::join`). `tokens` is `None` only where a
+/// path forgot them: refused rather than run without the table.
+fn join_word_groups(
+    words: &super::WordGroups,
+    streams: &Tensor,
+    tokens: Option<&[u32]>,
+    state: Option<&crate::inference::layers::SsmState>,
+    index_pos: usize,
+) -> Result<(Tensor, Tensor), SwarmError> {
+    let Some(tokens) = tokens else {
+        return Err(SwarmError::Internal(
+            "a layer that reads a table of word groups was handed no tokens".into(),
+        ));
+    };
+    words
+        .join(streams, tokens, state, index_pos)
+        .map_err(|e| SwarmError::Internal(format!("word groups: {e}")))
 }
 
 /// Why a decode step through this feed-forward may NOT be captured, if it may

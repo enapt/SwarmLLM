@@ -544,6 +544,10 @@ impl std::fmt::Display for ModelArch {
 /// (comma-separated `general.architecture` names, read once) — the switch that
 /// loads a family awaiting its real-file check ([`ModelArch::is_supported`]).
 fn unchecked_family_named(family: &str) -> bool {
+    #[cfg(test)]
+    if UNCHECKED_LOAD_HERE.get() {
+        return true;
+    }
     static NAMED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     NAMED
         .get_or_init(|| {
@@ -556,6 +560,24 @@ fn unchecked_family_named(family: &str) -> bool {
         })
         .iter()
         .any(|name| name == family)
+}
+
+#[cfg(test)]
+thread_local! {
+    static UNCHECKED_LOAD_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Lets a family awaiting its real-file check load on this thread, as the
+/// switch does for a whole process, until the answer is dropped.
+#[cfg(test)]
+pub(crate) fn unchecked_families_load_here() -> impl Drop {
+    struct Until(bool);
+    impl Drop for Until {
+        fn drop(&mut self) {
+            UNCHECKED_LOAD_HERE.set(self.0);
+        }
+    }
+    Until(UNCHECKED_LOAD_HERE.replace(true))
 }
 
 /// Activation function used in the MLP/FFN.

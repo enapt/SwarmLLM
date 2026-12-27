@@ -3953,7 +3953,7 @@ gaps behind it**:
    repo-relative path, never a raw join.
 
 #### #788 — Qwen4 35B-A3B, the most downloaded open model, does not run here
-`P1` · models · reach · **PARTIAL — the layers run on the processor; the word table does not, so no real file does** — 2026-12-27 · found reading HuggingFace's download counts · related: #390, #228, #330
+`P1` · models · reach · **PARTIAL — it runs from one file on the processor; the real upload is two files** — 2026-12-27 · found reading HuggingFace's download counts · related: #390, #228, #330
 
 **Now:** `unsloth/Qwen4-35B-A3B-GGUF` alone had 45 million downloads in the last month, its variants as many again. Its architecture
 `qwen4exp` (Qwen3.8-Flash-Next's too) is refused here. It is Qwen 3.5's hybrid with four additions, all in llama.cpp master's
@@ -3976,17 +3976,13 @@ the table in the second), which `popular.rs` and the search skip; pre-tokenizer 
 (worst cosine 0.999999 on four random files) → `docs/invariants/inference.md` § "Qwen4". Scores of the files WITH the table are kept in
 `~/swarmllm-gate/n1227/qwen4/` (`t*.gguf`, `*.ref.f32`; the reference program is `../muse/dump_logits_master`).
 
-**Designed, not built: the table.** Read in full in the reference (`build_ple`, `llm_graph_input_qwen4exp_ple::set_input`): a token's rows are
-hashed from it and the two before it (an end-of-text token cuts the line, a missing one reads as it), and layer 1 adds to every
-stream the rows' `value` × a gate (the signed square root of key · query, through a sigmoid) + a causal convolution of it, 4 taps 3 apart.
-- *The table's state*: its convolution looks back 9 positions, its key 3 tokens. Kept as extra CHANNELS of layer 1's recurrent
-  window (row p = q|k|v, then the normed rows of p-6, p-3 and p, then the token + 1, 0 for none), the 3-row window holds all of it,
-  so rewinds, saved prompts, flows and moves between devices need no change. The convolution must then read its own channels only
-  (`conv_silu_norm_on_the_processor` asserts the count; the card's `ConvSilu` too).
-- *A split*: its first segment must hold layers 0 and 1, which read the tokens.
+**And 4, the same day:** the table is read from the disk row by row, its memory of the words before rides in layer 1's recurrent state, and a
+split is cut behind that layer. llama.cpp's numbers again (1.000000 on 48 tokens), and a tiny file with its scores guards it in CI →
+`docs/invariants/inference.md` § "Qwen4's table of word groups".
 
-**Next:** (b) the table as a part of its own, read by row from the disk; (c) one upload of several files as one model; (d) the card:
-the mix is ordinary kernels, its cost a token has to be measured; (e) a real file's reply, then `supported_list`.
+**Next:** (c) one upload of several files as one model; (d) the card: the mix is ordinary kernels, its cost a token has to be measured, and
+so has the table's on a slow disk (16 reads a word); (e) a real file's reply, then `supported_list`. Later: trees of guesses, pictures and
+conversations past 2,048 positions, each refused by name today.
 
 **Keep:** no design may load the table into memory or count it as room a computer needs.
 

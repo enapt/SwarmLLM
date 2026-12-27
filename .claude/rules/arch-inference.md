@@ -155,9 +155,7 @@ The single answer to "may this request be speculated?" (admission AND the loop);
 
 ## A prompt's length in tokens is a POSITION, not a statistic
 
-**`inference::pipeline::prompt::prompt_positions`** is the single answer to how many positions a prompt occupies; never estimate it.
-
-→ `docs/invariants/inference.md`
+**`inference::pipeline::prompt::prompt_positions`** is the single answer; never estimate it.
 
 ## A model's turn-ender is found in its vocabulary, not taken from its declared EOS
 
@@ -197,9 +195,9 @@ Each takes committed positions only; a failure stops it, never the reply; a head
 
 ## A sliding window is cut where it binds, its cache keeps the window (#278, #281)
 
-**`split::SlidingWindow::read`** is the one reading of a window; **`LayerWeights::keys_in_window`** applies it once for both attention entry points (A/B `SWARMLLM_SLIDING_WINDOW=0`); **`kv_budget::KvGrowth`** is the one price of a window. Read per layer, never assumed: **`split::query_scale`**, **`split::rope::LayerRope::read`**, **`split::attention_shapes`** (a model-wide figure is the WIDEST layer); **`GgufTensorMeta::runs_only_whole`** keeps a per-layer-input model on one computer, and a new path that splits or pre-embeds asks it.
+**`split::SlidingWindow::read`** is the one reading of a window; **`LayerWeights::keys_in_window`** applies it once for both attention entry points (A/B `SWARMLLM_SLIDING_WINDOW=0`); **`kv_budget::KvGrowth`** is the one price of a window. Read per layer, never assumed: **`split::query_scale`**, **`split::rope::LayerRope::read`**, **`split::attention_shapes`** (a model-wide figure is the WIDEST layer); **`GgufTensorMeta::runs_only_whole`** keeps a per-layer-input model on one computer, and a new path that splits or pre-embeds asks it. **Qwen4's table of the same name** (`split::reading_layer`, #788) stays on the DISK, priced as no memory (`kept_off_the_card`), its layer in the first segment (`first_cut`).
 
-→ `docs/invariants/inference.md` § "A sliding window is cut where it binds" through § "Gemma 4's E2B and E4B: shared caches and per-layer inputs"
+→ `docs/invariants/inference.md` § "A sliding window is cut where it binds" through § "Gemma 4's E2B and E4B: shared caches and per-layer inputs"; § "Qwen4's table of word groups"
 
 ## A split's first segment keeps its token table in system memory (#507)
 
@@ -221,9 +219,7 @@ Each takes committed positions only; a failure stops it, never the reply; a head
 
 ## A RoPE layout is read off llama.cpp, per architecture
 
-**`ModelArch::use_rope_contiguous` is llama.cpp's `llama_model_rope_type`.** A new arch gets its row in `model_arch_properties` from llama.cpp's list. Byte-identical replies prove no regression, not correctness.
-
-→ `docs/invariants/inference.md`
+**`ModelArch::use_rope_contiguous` is llama.cpp's `llama_model_rope_type`.** A new arch gets its row in `model_arch_properties` from llama.cpp's list.
 
 ## An adapter meets the model in the model's row order
 
@@ -258,8 +254,6 @@ Every surface writes **`vision::MEDIA_MARKER`**; **`vision::splice_image_rows`**
 ## A vocabulary piece becomes token ids in exactly one place
 
 **`BpeTokenizer::push_piece_ids`** alone turns a merged piece into ids (never `.unwrap_or(0)`, `<unk>`).
-
-→ `docs/invariants/inference.md`
 
 ## A mixture-of-experts layer keeps its experts QUANTIZED
 

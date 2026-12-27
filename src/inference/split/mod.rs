@@ -35,6 +35,7 @@ mod stand_in;
 pub(crate) mod tests;
 mod token_embedding;
 pub(crate) mod view;
+mod word_groups;
 
 // Re-export types from extracted modules so external `crate::inference::split::X` paths still work.
 pub(crate) use super::layers::moe_bank;
@@ -86,9 +87,9 @@ pub(crate) use self::gguf_meta::{
 };
 pub use self::gguf_meta::{
     ensure_gguf_header, explain_gguf_parse_error, gguf_arch_str, read_gguf_header,
-    save_gguf_header, CachedHeader, GgufTensorMeta, GgufTokenizerMeta, HeaderCache, ModelRefusal,
-    SidecarSpec, TensorLocation, READABLE_IQ_TYPES, ROPE_FREQS_FILENAME, TIED_OUTPUT_FILENAME,
-    UNREADABLE_GGML_TYPES, UNREADABLE_QUANTIZATION,
+    save_gguf_header, CachedHeader, GgufTensorMeta, GgufTokenizerMeta, HeaderCache, KeptOffTheCard,
+    ModelRefusal, SidecarSpec, TensorLocation, READABLE_IQ_TYPES, ROPE_FREQS_FILENAME,
+    TIED_OUTPUT_FILENAME, UNREADABLE_GGML_TYPES, UNREADABLE_QUANTIZATION,
 };
 pub use self::kv_cache::{KvCacheStore, KvHome, KvOccupancy};
 pub(crate) use self::learned::{LearnedGuesser, LearnedShape};
@@ -129,6 +130,7 @@ pub use self::stand_in::{
 };
 pub(crate) use self::token_embedding::table_supports_row_gather;
 pub(crate) use self::token_embedding::TokenEmbedding;
+pub(crate) use self::word_groups::{reading_layer, TableOnDisk, WordGroups};
 
 /// Context length served by default, for a model that declares at least this
 /// much. A model declaring less keeps its own figure.

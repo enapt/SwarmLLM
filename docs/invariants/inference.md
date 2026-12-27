@@ -11460,9 +11460,9 @@ of room, and the split wrote as before.
 ## Qwen4: four residual streams, mixed before each half of a layer (2026-12-27, FUTURE_WORK #788)
 
 **What it is.** `qwen4exp` (Qwen4 35B-A3B, Qwen3.8-Flash-Next): Qwen 3.5's hybrid, three recurrent layers and one of attention, with
-four additions. Ported from llama.cpp master (`src/models/qwen4exp.cpp`) and the real file's header. Built: the layers, whole and
-split, on the processor. Refused by name: a file with its table of word groups (`gguf_meta::unbuilt_qwen4_part`), which the
-published 35B has, so it does not run yet; and the family itself until a real reply is checked (`SWARMLLM_UNCHECKED_FAMILIES=qwen4exp`).
+four additions. Ported from llama.cpp master (`src/models/qwen4exp.cpp`) and the real file's header. Built: the layers and the table of
+word groups (next section), whole and split, on the processor. Not run yet: an upload in several files, as the published 35B is; and the
+family itself is refused until a real reply is checked (`SWARMLLM_UNCHECKED_FAMILIES=qwen4exp`).
 
 - **The streams** (`inference::residual_streams`): there is no layer norm and no `output_norm`. The hidden state is four rows side by
   side; a low-rank gate mixes them into the row a half reads, and the half's output joins each stream by its own weight.
@@ -11487,6 +11487,36 @@ more, because its delta rule's outputs are so small in a random file (1e-4 to 4e
 the generator writes a table f16 holds exactly. A real file's table is a K-quant, far coarser than f16.
 Qwen3-Next's tiny file is the same (8 layers, 2026-12-27): 0.942 at one position with an f32 table and 8-bit cache rows, 0.99975 with a median of
 0.999999 once the table is exact in f16 and the caches f32, so its generator does so too.
+
+## Qwen4's table of word groups is read from the disk, by the first segment (2026-12-27, FUTURE_WORK #788)
+
+**What it is.** `per_layer_token_embd` in a Qwen4 file: 160 million rows of 128 values, 11.5 GB at IQ4_NL, a third of the 35B's file. A
+position reads 16 rows, hashed from its token and the two before it, and ONE layer (`ple.layers`, layer 1) adds them to its streams
+before its own halves. Gemma 4's E2B/E4B have a table of the same NAME that every layer reads and that lives in memory:
+`split::reading_layer` (a tensor `blk.N.ple_key.weight`) is the one answer to which it is.
+
+**What a change must keep.**
+- **It is never loaded, and counted as room on no computer.** `split::word_groups::WordTable` reads rows by position from the file that holds
+  them, each on its own, on every thread at once. `GgufTensorMeta::kept_off_the_card` says how much of a file is on the disk and how much
+  in the machine's memory; `ModelWeights::of` leaves the table out, `scheduler::weight_bytes_per_layer` takes it off the processor's
+  figure too. llama.cpp maps it and asks for the pages ahead (`TENSOR_READ_LAZY`, `llama_prefetch_rows`). A mapping would count in the
+  worker's resident memory, which the pool weighs, and a shortened file would end the worker by a signal.
+- **What it remembers rides in the layer's recurrent state.** The convolution looks back 9 positions (4 taps, 3 apart) and the hash 2
+  words. A state's window holds 3 positions, so each keeps `x` at itself, 3 and 6 before it, and its token plus one (0: the text had not
+  begun), as channels after the convolution's own (`DeltaNetWeights::forward_deltanet`'s `beside`). Rewinds, saved prompts and moves
+  between devices carry them unasked. The convolution reads its own channels only. `Described::read` refuses a file whose
+  `ssm.conv_kernel` is not `ngram_size + 1`, where this would not hold.
+- **Only the segment that embeds the tokens can run that layer.** `GgufTensorMeta::first_cut` (2 here, 1 for every other model) is
+  asked where the planner makes its ranges (`parallax::route_over`'s one `push`) and again of the finished plan; the loader refuses a
+  part that starts at that layer, and hidden states without tokens are refused at the forward.
+- **No tree of guesses** (`draft_tree_refusal`, `reads_draft_trees`): each row would read words and values up its own line. A chain is
+  read and taken back as ever. Pictures are refused with it: their rows arrive without tokens (llama.cpp hashes `ple.image_token_id`).
+
+**Checked.** Against llama.cpp master, f32 caches here: worst cosine 0.999999 on 24 tokens and 1.000000 on 48 with four ends of text
+inside, whole, cut behind layers 2, 3 and 5, read at once, in sevens and a word at a time. **The check can fail**: the
+end-of-text token changed in our copy reads 0.21 at its worst position, the third multiplier 0.07, one head's rows zeroed 0.13, and the
+convolution's oldest tap zeroed 0.39 from position 9 on and nothing before it, which is where that history begins.
+In CI: `split::tests::qwen4` on `tests/fixtures/qwen4exp_tiny.gguf` (220 KB) with llama.cpp's scores beside it.
 
 ## Gemma 4: each layer's attention has a shape of its own (2026-10-16, FUTURE_WORK #115 (3))
 

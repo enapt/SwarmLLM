@@ -4847,6 +4847,10 @@ impl ModelWeights {
             tied: !tensors.iter().any(|(name, _)| *name == "output.weight"),
             ..Self::default()
         };
+        // Qwen4's table of word groups is loaded by nobody: its rows are read
+        // from the disk (`split::word_groups`).
+        let table_on_disk =
+            crate::inference::split::reading_layer(tensors.iter().map(|(name, _)| *name)).is_some();
         let mut by_layer = std::collections::BTreeMap::<usize, u64>::new();
         for &(name, bytes) in tensors {
             let slot = match crate::inference::split::segment_tensor(name) {
@@ -4854,6 +4858,7 @@ impl ModelWeights {
                 SegmentTensor::Unplaced => continue,
                 SegmentTensor::TokenTable => &mut weights.token_table,
                 SegmentTensor::OutputHead => &mut weights.output_head,
+                SegmentTensor::HostResident if table_on_disk => continue,
                 SegmentTensor::HostResident => &mut weights.host_resident,
                 SegmentTensor::BesideEmbedding => &mut weights.beside_embedding,
                 SegmentTensor::Shared => &mut weights.shared,

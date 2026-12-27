@@ -153,6 +153,7 @@ impl SplitModel {
             // This range's own placement where the daemon sent one
             // (`split::placement_of`, #265), else the spawn's.
             let placement = crate::inference::split::placement_of(layer_start, layer_end);
+            let word_table = crate::inference::split::TableOnDisk::in_a_whole_file(&ct, shard_path);
             return Self::load_model_from_content(
                 ct,
                 &mut cursor,
@@ -168,6 +169,7 @@ impl SplitModel {
                     expert_slots: placement.expert_slots,
                     guess_head_beside_first: false,
                     block_drafter_charged: None,
+                    word_table: word_table.as_ref(),
                 },
             );
         }
@@ -361,6 +363,9 @@ impl SplitModel {
         // This range's own placement where the daemon sent one
         // (`split::placement_of`, #265), else the spawn's.
         let placement = crate::inference::split::placement_of(layer_start, layer_end);
+        let word_table = crate::inference::split::TableOnDisk::found(&ct, |at, size| {
+            reader.whole_on_disk(at, size)
+        });
         let on_card = device.is_cuda();
         let started = std::time::Instant::now();
         let (read_before, _) = reader.read_so_far();
@@ -390,6 +395,7 @@ impl SplitModel {
                     block_drafter_charged: (!guessers_left_out)
                         .then(|| drafter_charged_beside(model_dir))
                         .flatten(),
+                    word_table: word_table.as_ref(),
                 },
             )
         });

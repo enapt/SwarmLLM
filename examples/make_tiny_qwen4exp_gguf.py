@@ -24,8 +24,10 @@ Usage:
 
     PYTHONPATH=~/llama.cpp-master/gguf-py python3 examples/make_tiny_qwen4exp_gguf.py OUT.gguf
 
-Environment: QUANT=f32 (default) or q8; N_LAYER (default 8); TOP_K; PLE=0 leaves
-the table out; MERGED=0 writes the separate weights. Then:
+Environment: QUANT=f32 (default), f16 or q8; N_LAYER (default 8); TOP_K; PLE=0
+leaves the table out; MERGED=0 writes the separate weights; SMALL=1 is a quarter
+of the width in 4 layers (with QUANT=f16, `tests/fixtures/qwen4exp_tiny.gguf`,
+whose tokens and scores are `src/inference/split/tests/qwen4.rs`'s). Then:
 
     SWARMLLM_UNCHECKED_FAMILIES=qwen4exp LOGITS_PROBE_GGUF=OUT.gguf LOGITS_PROBE_OUT=/tmp/q4 \\
       cargo run --no-default-features --features dev,claude-subscription \\
@@ -43,12 +45,13 @@ import gguf
 out = sys.argv[1]
 rng = np.random.default_rng(20261227)
 
-n_embd, n_head, n_head_kv, head_dim, rope_dim = 128, 4, 2, 32, 8
-hc, hc_lr = 4, 32
-n_layer = int(os.environ.get("N_LAYER", 8))
+small = os.environ.get("SMALL", "0") == "1"
+n_embd, n_head, n_head_kv, head_dim, rope_dim = (32, 2, 1, 16, 8) if small else (128, 4, 2, 32, 8)
+hc, hc_lr = 4, 8 if small else 32
+n_layer = int(os.environ.get("N_LAYER", 4 if small else 8))
 interval = 4
-n_expert, n_expert_used, n_ff_exp, n_ff_shexp = 4, 2, 32, 32
-n_k, n_v, d_state, d_conv = 2, 4, 32, 4
+n_expert, n_expert_used, n_ff_exp, n_ff_shexp = (4, 2, 8, 8) if small else (4, 2, 32, 32)
+n_k, n_v, d_state, d_conv = (1, 2, 16, 4) if small else (2, 4, 32, 4)
 key_dim, value_dim = n_k * d_state, n_v * d_state
 conv_dim = 2 * key_dim + value_dim
 n_ctx = 512
@@ -56,16 +59,16 @@ idx_head, idx_dim, ratio = 2, 32, 4
 top_k = int(os.environ.get("TOP_K", 256))
 ple = os.environ.get("PLE", "1") == "1"
 merged = os.environ.get("MERGED", "1") == "1"
-ngram, per_ngram, ple_dim, ple_kern = 3, 2, 32, 4  # 4 heads of 32 values: one embedding wide, as the real one
+ngram, per_ngram, ple_dim, ple_kern = 3, 2, n_embd // 4, 4  # 4 heads side by side: one embedding wide, as the real one
 heads = (ngram - 1) * per_ngram
 F32 = gguf.GGMLQuantizationType.F32
-Q8 = gguf.GGMLQuantizationType.Q8_0 if os.environ.get("QUANT", "f32") == "q8" else F32
+Q8 = {"q8": gguf.GGMLQuantizationType.Q8_0, "f16": gguf.GGMLQuantizationType.F16}.get(os.environ.get("QUANT", "f32"), F32)
 
 # SentencePiece-style vocabulary: specials, the 256 byte tokens, then pieces.
 pieces = ["<unk>", "<s>", "</s>"] + [f"<0x{b:02X}>" for b in range(256)]
 words = ["▁the", "▁a", "▁is", "▁of", "▁and", "▁to", "▁in", "▁it", "▁that", "▁was"]
 # logits_reference_probe picks ids up to ~5100, so the vocabulary must reach past it.
-words += [f"▁w{i}" for i in range(5800)]
+words += [f"▁w{i}" for i in range(51 if small else 5800)]
 pieces += words
 n_vocab = len(pieces)
 
@@ -101,7 +104,7 @@ w.add_indexer_key_length(idx_dim)
 w.add_indexer_top_k(top_k)
 w.add_attention_compress_ratios([0 if (i + 1) % interval != 0 else ratio for i in range(n_layer)])
 if ple:
-    sizes = [997, 1009, 1013, 1019][:heads]
+    sizes = ([97, 101, 103, 107] if small else [997, 1009, 1013, 1019])[:heads]
     offsets = [int(sum(sizes[:h])) for h in range(heads)]
     w.add_ple_layers([1])
     w.add_ple_ngram_size(ngram)
@@ -131,6 +134,8 @@ def t(shape, scale=0.08):
 def put(name, arr, q=F32):
     if q == gguf.GGMLQuantizationType.Q8_0:
         w.add_tensor(name, gguf.quants.quantize(arr, q), raw_shape=gguf.quants.quant_shape_to_byte_shape(arr.shape, q), raw_dtype=q)
+    elif q == gguf.GGMLQuantizationType.F16:
+        w.add_tensor(name, arr.astype(np.float16))
     else:
         w.add_tensor(name, arr)
 

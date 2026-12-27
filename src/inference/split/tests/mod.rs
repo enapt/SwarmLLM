@@ -11,6 +11,7 @@
 //! - `moe_mla` — MoE / shared-expert / MLA / DeepSeek mixed-layer + meta parsing
 //! - `llama4_glm4` — Llama 4 + GLM4 specifics: partial RoPE, NoPE skip, iRoPE, MoE
 //! - `per_layer_and_shared_kv` — Gemma 4 E2B/E4B: shared-KV layers, per-layer inputs
+//! - `qwen4` — a tiny Qwen4 file against llama.cpp's scores for it
 //!
 //! All test files share the `common` module which exposes `pub(super)` builders.
 
@@ -27,6 +28,7 @@ mod learned_probe;
 mod llama4_glm4;
 mod moe_mla;
 mod per_layer_and_shared_kv;
+mod qwen4;
 mod views;
 
 /// A small model of `num_layers` real layers on the processor, no token table

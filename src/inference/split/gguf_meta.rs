@@ -737,11 +737,10 @@ pub(crate) fn query_scale(ct: &gguf_file::Content, head_dim: usize) -> Option<f6
     (width != head_dim && width > 0).then(|| (head_dim as f64 / width as f64).sqrt())
 }
 
-/// The part of a Qwen4 file this build does not run yet, or `None`: the table of
-/// word groups its second layer reads (llama.cpp `build_ple`, #788).
+/// The part of a Qwen4 file this build does not run, or `None`: a table of word
+/// groups it does not read ([`super::word_groups::Described::read`]).
 fn unbuilt_qwen4_part(ct: &gguf_file::Content) -> Option<&'static str> {
-    (gguf_arch_str(ct) == "qwen4exp" && ct.tensor_infos.contains_key("per_layer_token_embd.weight"))
-        .then_some("a table of word groups")
+    super::word_groups::Described::read(ct).err()
 }
 
 /// The context a model runs at here, of the `declared` one: all of it, but for
@@ -819,11 +818,24 @@ fn recurrent_layer_marker(layer_idx: usize) -> String {
 /// processor), so no estimate charges it to a card ([`host_resident`]).
 pub(crate) const PER_LAYER_TOKEN_TABLE: &str = "per_layer_token_embd.weight";
 
-/// Is tensor `name` held in the machine's memory whatever card the segment
-/// runs on? The ONE answer for the loader, which places it, and every estimate
-/// of a card's weights (`segment_weight_bytes`, the pool's footprint).
+/// Is tensor `name` kept off the card whatever card the segment runs on? The ONE
+/// answer for the loader, which places it, and every estimate of a card's
+/// weights (`segment_weight_bytes`, the pool's footprint). Gemma 4's table is
+/// then in the machine's memory; Qwen4's, of the same name, is in neither — its
+/// rows are read from the disk ([`KeptOffTheCard::on_disk`]).
 pub(crate) fn host_resident(name: &str) -> bool {
     name == PER_LAYER_TOKEN_TABLE
+}
+
+/// The bytes of a model's file that no card holds, by where they are instead
+/// ([`GgufTensorMeta::kept_off_the_card`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeptOffTheCard {
+    /// In the machine's memory, on every device.
+    pub in_memory: u64,
+    /// Read from the disk a row at a time: room on no device, and no part of
+    /// what a load reads.
+    pub on_disk: u64,
 }
 
 /// Does a segment keep `token_embd.weight` in the machine's memory rather than
@@ -1294,8 +1306,28 @@ impl GgufTensorMeta {
     /// this build does not, so the planner keeps such a model whole — on this
     /// computer or handed whole to one peer — and the loader refuses a part of
     /// it. A card/processor split inside one worker is whole here.
+    ///
+    /// Not Qwen4, whose table of the same name one early layer reads: it splits
+    /// behind that layer ([`Self::first_cut`]).
     pub fn runs_only_whole(&self) -> bool {
-        self.shared_kv_layers > 0 || self.tensors.contains_key(PER_LAYER_TOKEN_TABLE)
+        self.shared_kv_layers > 0
+            || (self.tensors.contains_key(PER_LAYER_TOKEN_TABLE)
+                && self.word_groups_layer().is_none())
+    }
+
+    /// The layer that reads Qwen4's table of word groups, by the prompt's words
+    /// (`split::word_groups`); `None` for a model with none.
+    pub fn word_groups_layer(&self) -> Option<usize> {
+        super::word_groups::reading_layer(self.tensors.keys().map(String::as_str))
+    }
+
+    /// The first layer a split of this model may be cut at: 1, but behind the
+    /// layer that reads the prompt's words where one does
+    /// ([`Self::word_groups_layer`]) — only the first segment has them.
+    pub fn first_cut(&self) -> u32 {
+        self.word_groups_layer()
+            .and_then(|layer| u32::try_from(layer + 1).ok())
+            .map_or(1, |cut| cut.max(1))
     }
 
     /// Values one position's row carries between two layers, and so between two
@@ -1320,20 +1352,33 @@ impl GgufTensorMeta {
     /// guessing, where a chain would have kept it.
     pub fn reads_draft_trees(&self) -> bool {
         self.shared_kv_layers == 0
+            && self.word_groups_layer().is_none()
             && crate::inference::model_arch::ModelArch::from_gguf_arch(&self.architecture)
                 .reads_draft_trees()
     }
 
-    /// Bytes of the tensors the loader keeps in the machine's memory whatever
-    /// device the model runs on ([`host_resident`]) — 1.9 GB of Gemma 4 E2B's
-    /// 3.4 GB at Q4_K_M, 0 for every other model. What a card holding the
-    /// model does NOT hold, so a coordinator's bound on a card's room leaves it
-    /// out (FUTURE_WORK #296).
-    pub fn host_resident_bytes(&self) -> u64 {
-        self.tensors
+    /// Bytes of the tensors no card holds whatever device the model runs on
+    /// ([`host_resident`]) — 1.9 GB of Gemma 4 E2B's 3.4 GB at Q4_K_M, in the
+    /// machine's memory; Qwen4's 11.5 GB table, on the disk; 0 for every other
+    /// model. A coordinator's bound on a computer's room leaves out what is not
+    /// in it (FUTURE_WORK #296).
+    pub fn kept_off_the_card(&self) -> KeptOffTheCard {
+        let bytes = self
+            .tensors
             .iter()
             .filter(|(name, _)| host_resident(name))
-            .fold(0u64, |sum, (_, loc)| sum.saturating_add(loc.size))
+            .fold(0u64, |sum, (_, loc)| sum.saturating_add(loc.size));
+        if self.word_groups_layer().is_some() {
+            KeptOffTheCard {
+                in_memory: 0,
+                on_disk: bytes,
+            }
+        } else {
+            KeptOffTheCard {
+                in_memory: bytes,
+                on_disk: 0,
+            }
+        }
     }
 
     /// Location of the tensor doubling as the output head on a weight-tied
@@ -2794,9 +2839,29 @@ mod active_bytes_tests {
         );
         assert_eq!(m.active_bytes_per_layer(), Some(600.0));
         assert_eq!(m.stored_bytes_per_layer(), Some(600.0));
-        assert_eq!(m.host_resident_bytes(), 4_000);
+        let kept = |in_memory, on_disk| super::KeptOffTheCard { in_memory, on_disk };
+        assert_eq!(m.kept_off_the_card(), kept(4_000, 0));
+        assert!(m.runs_only_whole());
+        assert_eq!(m.first_cut(), 1);
         let without = meta(1, (0, 0), &[("blk.0.attn_q.weight", 100)]);
-        assert_eq!(without.host_resident_bytes(), 0);
+        assert_eq!(without.kept_off_the_card(), kept(0, 0));
+
+        // Qwen4's table of the same name: one layer's, read from the disk. The
+        // model splits, but not in front of that layer.
+        let words = meta(
+            3,
+            (0, 0),
+            &[
+                ("token_embd.weight", 500),
+                ("per_layer_token_embd.weight", 4_000),
+                ("blk.0.attn_qkv.weight", 100),
+                ("blk.1.ple_key.weight", 100),
+                ("blk.2.attn_qkv.weight", 100),
+            ],
+        );
+        assert_eq!(words.kept_off_the_card(), kept(0, 4_000));
+        assert!(!words.runs_only_whole());
+        assert_eq!((words.word_groups_layer(), words.first_cut()), (Some(1), 2));
     }
 
     /// Experts listed with no count of how many a token uses: unknown, never a
@@ -3385,7 +3450,11 @@ pub(super) mod sliding_window_tests {
                 offset: 0,
             },
         );
-        assert_eq!(unbuilt_qwen4_part(&ct), Some("a table of word groups"));
+        // A table no layer here reads: one piece of a file in several.
+        assert_eq!(
+            unbuilt_qwen4_part(&ct),
+            Some("a table of word groups that is not in this file")
+        );
     }
 
     /// A Granite file is refused with the part this build does not run named —

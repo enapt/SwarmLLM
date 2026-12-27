@@ -860,7 +860,8 @@ into a cache of another dtype),
 `rope.rs` (RoPE precomputation), `prefix_cache.rs` (cross-request prefix-KV reuse), `saved_prompts.rs` (its disk tier: the owner's saved prompts
 written at a conversation's pause, read back after the worker is retired, #605),
 `per_layer.rs` (Gemma 4 E2B/E4B's per-layer inputs, built beside the token
-embedding from a table kept in the machine's memory), `stand_in.rs` (what stands in
+embedding from a table kept in the machine's memory), `word_groups.rs` (Qwen4's table of
+word pairs and triples, its rows read from the disk by the one layer that uses them, #788), `stand_in.rs` (what stands in
 for the processor's run while a card/processor split's card guesses alone: a
 sliding-window kernel ridge fitted from the reply's own real forwards), `learned.rs`
 (the same idea for the whole model: a guesser fitted while a reply is written, #751),

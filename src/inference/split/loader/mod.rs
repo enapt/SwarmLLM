@@ -71,6 +71,10 @@ pub(super) struct SplitLoadOptions<'a> {
     /// #485) unless this drafter will be attached on the card
     /// (`mtp::drafter_takes_the_card`), reading the same output head there.
     pub block_drafter_charged: Option<u64>,
+    /// Where this computer's disk holds the file's table of word groups
+    /// (`word_groups::TableOnDisk`), `None` for a file with none: read from
+    /// there a row at a time, never through the loader's reader.
+    pub word_table: Option<&'a super::word_groups::TableOnDisk>,
 }
 
 /// Element type the token-embedding table is dequantized to.
@@ -168,7 +172,8 @@ fn segment_weight_bytes(
             SegmentTensor::TokenTable => false,
             SegmentTensor::OutputHead => is_last,
             // Gemma 4 E2B/E4B's per-layer table stays in the machine's
-            // memory, rows gathered there (`split::per_layer`).
+            // memory, rows gathered there (`split::per_layer`); Qwen4's
+            // stays on the disk (`split::word_groups`).
             SegmentTensor::HostResident => false,
             SegmentTensor::BesideEmbedding => is_first,
             SegmentTensor::Shared => true,
@@ -1413,7 +1418,12 @@ fn per_layer_inputs<R: std::io::Read + std::io::Seek>(
     device: &Device,
     eps: f64,
 ) -> Result<Option<super::PerLayerInputs>, SwarmError> {
-    if !ct.tensor_infos.contains_key(super::PER_LAYER_TOKEN_TABLE) {
+    // Qwen4's table of word groups has the same name and is no input of every
+    // layer: the one layer that reads it holds it (`split::word_groups`).
+    let names = || ct.tensor_infos.keys().map(String::as_str);
+    if !ct.tensor_infos.contains_key(super::PER_LAYER_TOKEN_TABLE)
+        || super::word_groups::reading_layer(names()).is_some()
+    {
         return Ok(None);
     }
     let width_key = format!("{arch}.embedding_length_per_layer_input");
@@ -1723,6 +1733,70 @@ fn read_stream_mixer<R: std::io::Read + std::io::Seek>(
         .map_err(|e| SwarmError::Internal(format!("{at}: {e}")))
 }
 
+/// Qwen4's table of word groups for layer `layer`, whose weights go to
+/// `device` — `None` for every layer that reads none.
+fn read_word_groups<R: std::io::Read + std::io::Seek>(
+    ct: &gguf_file::Content,
+    file: &mut R,
+    layer: usize,
+    streams: Option<usize>,
+    eps: f64,
+    device: &Device,
+    on_disk: Option<&super::word_groups::TableOnDisk>,
+) -> Result<Option<Box<super::WordGroups>>, SwarmError> {
+    use super::word_groups::{Described, Weights};
+    use crate::inference::residual_streams::StreamNorm;
+    let described = Described::read(ct)
+        .map_err(|part| SwarmError::Internal(format!("{part}: not read by this build")))?;
+    let Some(described) = described.filter(|d| d.layer == layer) else {
+        return Ok(None);
+    };
+    let (Some(streams), Some(on_disk), Some(info)) = (
+        streams,
+        on_disk,
+        ct.tensor_infos.get(super::PER_LAYER_TOKEN_TABLE),
+    ) else {
+        return Err(SwarmError::ServiceUnavailable(
+            "This computer does not hold the model's table of word groups, which its first \
+             layers read"
+                .into(),
+        ));
+    };
+    let mut tensor = |what: &str| {
+        let name = format!("blk.{layer}.ple_{what}.weight");
+        ct.tensor(file, &name, device)
+            .map_err(|e| SwarmError::Internal(format!("{name}: {e}")))
+    };
+    let mut norm = |what: &str| {
+        let weight = tensor(what)?
+            .dequantize(device)
+            .map_err(SwarmError::internal)?;
+        StreamNorm::new(&weight, streams, eps).map_err(SwarmError::internal)
+    };
+    let (norm_key, norm_query, norm_conv) =
+        (norm("norm_key")?, norm("norm_query")?, norm("norm_conv")?);
+    let matrix = |t| QMatMul::from_qtensor(t).map_err(SwarmError::internal);
+    let weights = Weights {
+        key: matrix(tensor("key")?)?,
+        value: matrix(tensor("value")?)?,
+        norm_key,
+        norm_query,
+        norm_conv,
+        conv: tensor("conv1d")?
+            .dequantize(device)
+            .map_err(SwarmError::internal)?,
+    };
+    let words = super::WordGroups::new(described, info, on_disk, weights)
+        .map_err(|e| SwarmError::Internal(format!("word groups: {e}")))?;
+    tracing::info!(
+        layer,
+        table_mb = super::tensor_byte_size(info) >> 20,
+        table = %on_disk.path.display(),
+        "Reading the model's table of word groups from the disk, a few rows a word"
+    );
+    Ok(Some(Box::new(words)))
+}
+
 impl SplitModel {
     /// Load a partial model from a GGUF file, only loading the specified layer range.
     ///
@@ -1779,6 +1853,7 @@ impl SplitModel {
         // This range's own placement where the daemon sent one
         // (`split::placement_of`, #265), else the spawn's.
         let placement = crate::inference::split::placement_of(layer_start, layer_end);
+        let word_table = super::word_groups::TableOnDisk::in_a_whole_file(&ct, gguf_path);
         Self::load_model_from_content(
             ct,
             &mut file,
@@ -1794,6 +1869,7 @@ impl SplitModel {
                 expert_slots: placement.expert_slots,
                 guess_head_beside_first: false,
                 block_drafter_charged: None,
+                word_table: word_table.as_ref(),
             },
         )
     }
@@ -1843,6 +1919,7 @@ impl SplitModel {
             expert_slots,
             guess_head_beside_first,
             block_drafter_charged,
+            word_table,
         } = opts;
         // Detect architecture prefix from GGUF metadata
         let arch_str = super::gguf_arch_str(&ct);
@@ -1884,6 +1961,21 @@ impl SplitModel {
                  was asked for layers {layer_start}..{layer_end} of {}",
                 meta.block_count
             )));
+        }
+        // Qwen4's table of word groups is read by the prompt's words, which
+        // only the segment that embeds them has: the layer that reads it runs
+        // there. The planner offers no cut before it
+        // (`GgufTensorMeta::first_cut`); a range planned without the header is
+        // refused here, as above.
+        if let Some(layer) = meta.word_groups_layer() {
+            let holds_it = (layer_start..layer_end).contains(&layer);
+            if holds_it && !(is_first && layer_start == 0) {
+                return Err(SwarmError::Validation(format!(
+                    "Layer {layer} of this model reads the prompt's words, so it runs only \
+                     together with the layers before it — and this computer was asked for \
+                     layers {layer_start}..{layer_end}"
+                )));
+            }
         }
         let head_count = meta.head_count;
         // The widest layer's — what every model-wide estimate charges each
@@ -3494,7 +3586,17 @@ impl SplitModel {
                                 .map_err(|e| SwarmError::Internal(format!("{prefix}: {e}")))?
                         }
                     };
+                    let words = read_word_groups(
+                        &ct,
+                        &mut *file,
+                        layer_idx,
+                        residual_streams,
+                        rms_norm_eps,
+                        &device,
+                        word_table,
+                    )?;
                     layers.push(LayerVariant::Qwen35Ssm {
+                        words,
                         weights: DeltaNetWeights {
                             wqkv: order.wqkv,
                             wz: order.wz,
