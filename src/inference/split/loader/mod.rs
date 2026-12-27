@@ -1728,7 +1728,10 @@ fn read_stream_mixer<R: std::io::Read + std::io::Seek>(
         }
     };
     let up = matrix(tensor("up")?)?;
-    StreamMixer::new(&weight, streams, eps, down, up)
+    let width = (ct.tensor_infos.get("token_embd.weight"))
+        .and_then(|rows| rows.shape.dims().last().copied())
+        .unwrap_or_default();
+    StreamMixer::new(&weight, streams, width, eps, down, up)
         .map(|mixer| LayerInput::Streams(Box::new(mixer)))
         .map_err(|e| SwarmError::Internal(format!("{at}: {e}")))
 }

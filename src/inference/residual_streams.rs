@@ -211,14 +211,23 @@ pub(crate) struct StreamMixer {
 }
 
 impl StreamMixer {
-    /// `weight` is the file's norm, `streams × width` values in any shape.
+    /// `weight` is the file's norm, `streams × width` values in any shape;
+    /// `width` is the embedding's own. The count of streams is a word in the
+    /// file's header, and the first layer copies each row that many times
+    /// ([`every_stream_starts_as`]): held to the values that are there, a file
+    /// that claims thousands is refused here and not by the memory it takes.
     pub(crate) fn new(
         weight: &Tensor,
         streams: usize,
+        width: usize,
         eps: f64,
         down: Down,
         up: QMatMul,
     ) -> Result<Self> {
+        let values = weight.elem_count();
+        if streams.checked_mul(width) != Some(values) {
+            candle_core::bail!("{values} norm weights for {streams} residual streams of {width}");
+        }
         Ok(Self {
             norm: StreamNorm::new(weight, streams, eps)?,
             down,
@@ -344,7 +353,15 @@ mod tests {
                 }
             };
             let norm = Tensor::from_slice(&self.norm, all, &Device::Cpu).unwrap();
-            StreamMixer::new(&norm, STREAMS, EPS, down, matrix(&self.up, all, RANK)).unwrap()
+            StreamMixer::new(
+                &norm,
+                STREAMS,
+                WIDTH,
+                EPS,
+                down,
+                matrix(&self.up, all, RANK),
+            )
+            .unwrap()
         }
 
         /// One position by plain loops, off the formulas in the module doc:
@@ -433,7 +450,7 @@ mod tests {
         };
         let up = matrix(&w.up, all, RANK);
         let head = LayerInput::Streams(Box::new(
-            StreamMixer::new(&norm, STREAMS, EPS, down, up).unwrap(),
+            StreamMixer::new(&norm, STREAMS, WIDTH, EPS, down, up).unwrap(),
         ));
         let hidden = Tensor::from_vec(hidden, (1, 1, all), &Device::Cpu).unwrap();
         let x = head
@@ -441,6 +458,30 @@ mod tests {
             .unwrap();
         assert_near("the head's row", &x, &want);
         assert!(head.read(Residual::Ready(hidden)).is_err());
+    }
+
+    /// A header's count of streams is held to the weights that are there: the
+    /// same norm read as 32 times as many streams of one value each would have
+    /// the first layer copy every row that often.
+    #[test]
+    fn a_count_of_streams_the_weights_do_not_carry_is_refused() {
+        let norm = Tensor::ones(STREAMS * WIDTH, candle_core::DType::F32, &Device::Cpu).unwrap();
+        let mixer = |streams: usize, width: usize| {
+            let (down, up) = (
+                Down::WithInject(matrix(&values(RANK, 0.2, 1.0), 1, RANK)),
+                matrix(&values(RANK, 0.3, 1.0), 1, RANK),
+            );
+            StreamMixer::new(&norm, streams, width, EPS, down, up)
+        };
+        mixer(STREAMS, WIDTH).unwrap();
+        for (streams, width) in [
+            (STREAMS * WIDTH, WIDTH),
+            (STREAMS, 1),
+            (STREAMS, 0),
+            (usize::MAX, WIDTH),
+        ] {
+            assert!(mixer(streams, width).is_err(), "{streams} of {width}");
+        }
     }
 
     #[test]

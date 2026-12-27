@@ -199,6 +199,9 @@ enum Stopped {
         why: String,
         wait: Option<u64>,
     },
+    /// The file now offered is not the one the bytes here came from
+    /// (`Landing::comes_from`).
+    Replaced,
     /// Asked again it would be the same, or the disk refused.
     ForGood(String),
     Cancelled,
@@ -251,6 +254,10 @@ async fn fetch_from(
         return Err(Stopped::ForGood(format!(
             "Shard download returned {status}"
         )));
+    }
+    let etag = (resp.headers().get(reqwest::header::ETAG)).and_then(|v| v.to_str().ok());
+    if !landing.comes_from(request.place.url, etag) {
+        return Err(Stopped::Replaced);
     }
     let mut pos = at;
     let mut stream = resp.bytes_stream();
@@ -342,6 +349,7 @@ async fn download_from(
     // A connection that brought something is followed by another a second later,
     // with a fresh count; only tries in a row that bring nothing end the download.
     let mut in_vain = 0;
+    let mut replaced = false;
     while let Some(at) = goes_on_at(&tensors, landing.written()) {
         let i = requests.partition_point(|r| r.end <= at);
         let request = (requests.get(i))
@@ -367,6 +375,22 @@ async fn download_from(
             Err(Stopped::Cancelled) => {
                 landing.discard().await;
                 return Err("Download cancelled".to_string());
+            }
+            Err(Stopped::Replaced) => {
+                tracing::info!(
+                    shard = shard_index,
+                    dropped = landing.written(),
+                    "The file on HuggingFace was replaced since this part's download began — \
+                     beginning the part again"
+                );
+                if std::mem::replace(&mut replaced, true) {
+                    landing.discard().await;
+                    return Err(format!(
+                        "Part {shard_index}: the file on HuggingFace was replaced twice while it \
+                         was fetched"
+                    ));
+                }
+                landing.begin_again().await?;
             }
             Err(Stopped::ForGood(why)) => {
                 let _ = landing.note().await;
@@ -493,6 +517,9 @@ mod going_on {
         /// The headers of a whole answer, this many bytes, and the line ends.
         Cut(usize),
         Status(u16),
+        /// The upload is replaced by another of the same layout, and that one's
+        /// bytes are all sent.
+        Another,
     }
 
     /// A server of `body` that does `answers` in turn, then answers whole.
@@ -504,6 +531,7 @@ mod going_on {
         let log = asked.clone();
         tokio::spawn(async move {
             let mut answers = answers.into_iter();
+            let mut body = body;
             while let Ok((mut line, _)) = listener.accept().await {
                 let mut head = Vec::new();
                 while !head.ends_with(b"\r\n\r\n") {
@@ -514,8 +542,13 @@ mod going_on {
                 let (first, last) = range.lines().next().unwrap().split_once('-').unwrap();
                 let (first, last): (u64, u64) = (first.parse().unwrap(), last.parse().unwrap());
                 log.lock().unwrap().push((first, last));
+                let answer = answers.next().unwrap_or(Answer::AllAnd(0));
+                if matches!(answer, Answer::Another) {
+                    body = another(body);
+                }
                 let whole = &body[first as usize..=last as usize];
-                let (status, len, sent) = match answers.next().unwrap_or(Answer::AllAnd(0)) {
+                let (status, len, sent) = match answer {
+                    Answer::Another => (206, whole.len(), whole),
                     Answer::AllAnd(more) => {
                         let sent = &body[first as usize..=last as usize + more];
                         (206, sent.len(), sent)
@@ -523,8 +556,10 @@ mod going_on {
                     Answer::Cut(at) => (206, whole.len(), &whole[..at]),
                     Answer::Status(status) => (status, 0, &whole[..0]),
                 };
+                let etag = blake3::hash(&body);
                 let head = format!(
-                    "HTTP/1.1 {status} X\r\ncontent-length: {len}\r\nconnection: close\r\n\r\n"
+                    "HTTP/1.1 {status} X\r\ncontent-length: {len}\r\netag: \"{etag}\"\r\n\
+                     connection: close\r\n\r\n"
                 );
                 line.write_all(head.as_bytes()).await.unwrap();
                 line.write_all(sent).await.unwrap();
@@ -532,6 +567,11 @@ mod going_on {
             }
         });
         (url, asked)
+    }
+
+    /// Another upload of the same layout: every byte is a different one.
+    fn another(upload: Vec<u8>) -> Vec<u8> {
+        upload.into_iter().map(|byte| !byte).collect()
     }
 
     fn upload() -> Vec<u8> {
@@ -668,6 +708,38 @@ mod going_on {
             assert_eq!(asked.lock().unwrap()[2].0, goes_on, "{what}");
             assert_eq!(std::fs::read(&landed.path).unwrap(), part_bytes(), "{what}");
         }
+    }
+
+    /// A part is of ONE upload: where the file was replaced since the download
+    /// began — between two lines, or between two tries days apart — the part
+    /// begins again and holds the new one's bytes alone. Its layout does not say
+    /// so: the same model quantised again is laid out to the byte as before.
+    #[tokio::test]
+    async fn a_part_is_never_made_of_two_uploads() {
+        let cut = Answer::Cut(10_000);
+        let gone = Answer::Status(404);
+        for (answers, tries) in [
+            (vec![cut, Answer::Another], 1),
+            (vec![cut, gone, Answer::Another], 2),
+        ] {
+            let (url, asked) = serve(upload(), answers).await;
+            let dir = tempfile::tempdir().unwrap();
+            for _ in 1..tries {
+                fetch(&url, dir.path()).await.unwrap_err();
+            }
+            let landed = fetch(&url, dir.path()).await.unwrap();
+            let bytes = another(part_bytes());
+            assert_eq!(std::fs::read(&landed.path).unwrap(), bytes);
+            assert_eq!(landed.hash, *blake3::hash(&bytes).as_bytes());
+            assert_eq!(asked.lock().unwrap().last().unwrap().0, 1_000);
+        }
+        // Replaced under every try, it ends instead of beginning for ever.
+        let answers = vec![cut, Answer::Another, cut, Answer::Another];
+        let (url, _) = serve(upload(), answers).await;
+        let dir = tempfile::tempdir().unwrap();
+        let why = fetch(&url, dir.path()).await.unwrap_err();
+        assert!(why.contains("replaced twice"), "{why}");
+        assert!(!partial(dir.path()).exists());
     }
 
     /// Bytes nobody asked for are not written, and a server that sends the file

@@ -5503,9 +5503,21 @@ says nothing. A power cut can keep the length and lose the bytes, and a transfer
 sweep keeps such a pair a week (`PARTIAL_KEPT_FOR`); over the storage budget the reclaim pass takes
 it sooner.
 
+**A part is made of ONE upload** (`Landing::comes_from`, found by the review before the release). The note
+also keeps the ETag each file's bytes were sent under. The layout alone does not tell two uploads apart: the same
+model quantised again is laid out to the byte as before, and a partial kept for a week would have been
+finished with the new file's bytes, matching its own hash. HuggingFace's ETag names the content and is the
+same on every range (read off two files, 2026-12-27), so another one under the same address begins the
+part again; replaced twice in one download ends it.
+
+**A failed write ends the notes.** `tokio::fs::File` reports a write that failed to the NEXT call, when the bytes
+that never landed are counted already. A note written after that vouched for them, and overwrote the good one:
+after a full disk the whole part was fetched again. Test `a_failed_write_leaves_the_last_good_note`.
+
 **Prior art.** `huggingface_hub`'s `http_get` goes on with a Range request and counts retries
-afresh after any data; llama.cpp keeps the server's ETag beside the partial file; aria2 its
-control file. None checks the bytes, since each has the file's hash to hold them to at the end.
+afresh after any data; llama.cpp keeps the server's ETag beside the partial file; HTTP has `If-Range`
+(RFC 9110 § 13.1.5) for the same question; aria2 its control file. None checks the bytes, since each has the
+file's hash to hold them to at the end.
 
 **Also.** Only `206` is taken: a server that ignores the range answers `200` with the file from
 its first byte. Bytes past what was asked for are dropped. Tests: `shards::going_on`
