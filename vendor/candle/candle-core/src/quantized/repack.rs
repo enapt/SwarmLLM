@@ -983,9 +983,13 @@ pub unsafe trait Kind: Send + Sync + Sized + 'static {
     fn dot_pairs(_x: &[Self::Block], _ys: &Paired, _base: usize, _acc: &mut [[f32; 4]]) {
         unreachable!("dot_pairs: {:?} pairs no rows", Self::DTYPE)
     }
-    /// Whether several activation rows meet two groups a pass here ([`Kind::dot_pair`], `pairs`).
-    fn two_groups_a_pass() -> bool {
+    /// Whether `m` activation rows meet two groups a pass here ([`Kind::dot_pair`], `pairs`).
+    fn two_groups_a_pass(_m: usize) -> bool {
         false
+    }
+    /// Activation rows a kernel pass, at most [`ROWS_A_PASS`].
+    fn rows_a_pass() -> usize {
+        ROWS_A_PASS
     }
     /// Two groups (eight weight rows) against `NY` activation rows — the bits of a [`Kind::dot`]
     /// on each; a kernel that overrides it shares each activation block's work between them.
@@ -1060,8 +1064,9 @@ unsafe impl Kind for KindQ4K {
         unsafe { neon::dot_pairs_low_four(x, ys, base, acc) }
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
-    fn two_groups_a_pass() -> bool {
-        avx512::here()
+    fn two_groups_a_pass(m: usize) -> bool {
+        // Two rows are bound by the weight's stream, and two of those cost Zen 4 5% (12-28).
+        avx512::here() && m > 2
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
     #[inline(always)]
@@ -1118,7 +1123,7 @@ unsafe impl Kind for KindQ6K {
         unsafe { neon::dot_pairs_q6k(x, ys, base, acc) }
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
-    fn two_groups_a_pass() -> bool {
+    fn two_groups_a_pass(_: usize) -> bool {
         avx512::here()
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
@@ -1244,7 +1249,7 @@ unsafe impl Kind for KindQ5K {
         unsafe { neon::dot_pairs_low_four(x, ys, base, acc) }
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
-    fn two_groups_a_pass() -> bool {
+    fn two_groups_a_pass(_: usize) -> bool {
         avx512::here()
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
@@ -1295,8 +1300,18 @@ unsafe impl Kind for KindQ80 {
     fn dot<const NY: usize>(x: &[BlockQ8_0R4], ys: [&[BlockQ8_0]; NY], _: [&[[f32; 8]]; NY], out: &mut [[f32; 4]; NY]) {
         dot_q80::<NY>(x, ys, out)
     }
-    fn two_groups_a_pass() -> bool {
+    fn two_groups_a_pass(_: usize) -> bool {
         cfg!(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
+    fn rows_a_pass() -> usize {
+        // At 512 bits four rows a pass beat eight on Zen 4 and Zen 5 (61 against 57, 111 against
+        // 97 G/s) and trail them by 4% on a third machine (12-28).
+        if avx512::here() {
+            4
+        } else {
+            ROWS_A_PASS
+        }
     }
     #[inline(always)]
     fn dot_pair<const NY: usize>(
@@ -2053,6 +2068,9 @@ mod avx2 {
 /// quants and eight rows' sums, where AVX2's sixteen do not (two groups a pass of Q4_K read a
 /// prompt 8% slower there, 2026-12-10), and one instruction multiplies what took two. The integer
 /// sums are [`avx2`]'s and its float operations are done in its order, so the bits are too.
+/// On GitHub's machines (2026-12-28; one and two threads, a 4096 x 3584 weight against 512 rows):
+/// Zen 5 (EPYC 9V45) Q4_K 1.62-1.66x, Q5_K 1.57-1.64x, Q6_K 1.71-1.87x; Zen 4 (EPYC 9V74) 1.11-1.15x,
+/// 1.15-1.17x, 1.20-1.24x; a Windows machine that did not name itself 1.40x, 1.40x, 1.50x.
 /// Prior art: ik_llama.cpp's `mul_mat_q6_k_r4_q8_k` under `HAVE_FANCY_SIMD` (one group, 512 bits)
 /// and its `mul_mat_q4_k_r4_q8_k`, which stays at 256 bits on every processor.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
@@ -3050,7 +3068,8 @@ impl<K: Kind> Repacked<K> {
         let _streamed_once = (m > ROWS_A_PASS).then(PrefetchPaused::pause);
         let kb = self.kb;
         let row_block = super::k_quants::row_block_for::<K::Plain>(kb).max(1);
-        let two = K::two_groups_a_pass() && pairs();
+        let two = K::two_groups_a_pass(m) && pairs();
+        let pass = K::rows_a_pass();
         let mut base = 0;
         while base < m {
             let end = (base + row_block).min(m);
@@ -3060,7 +3079,7 @@ impl<K: Kind> Repacked<K> {
                 if two && g + 1 < last {
                     let w = [self.group(g), self.group(g + 1)];
                     while r0 < end {
-                        let c = (end - r0).min(ROWS_A_PASS);
+                        let c = (end - r0).min(pass);
                         group_pair_rows::<K>(w, ys, sums, kb, r0, c, |r, k, v| put(r, 4 * g + k - first, v));
                         r0 += c;
                     }
@@ -3081,7 +3100,7 @@ impl<K: Kind> Repacked<K> {
                     r0 += rows;
                 }
                 while r0 < end {
-                    let c = (end - r0).min(ROWS_A_PASS);
+                    let c = (end - r0).min(pass);
                     group_rows::<K>(w, ys, sums, kb, r0, c, |r, k, v| put(r, 4 * g + k - first, v));
                     r0 += c;
                 }
@@ -3643,9 +3662,10 @@ mod tests {
         let on = is_x86_feature_detected!("avx512vbmi")
             && is_x86_feature_detected!("avx512vnni")
             && std::env::var("SWARMLLM_REPACK_AVX512").as_deref() != Ok("0");
-        assert_eq!(KindQ4K::two_groups_a_pass(), on);
-        assert_eq!(KindQ5K::two_groups_a_pass(), on);
-        assert_eq!(KindQ6K::two_groups_a_pass(), on);
+        assert_eq!(KindQ4K::two_groups_a_pass(8), on);
+        assert_eq!(KindQ5K::two_groups_a_pass(8), on);
+        assert_eq!(KindQ6K::two_groups_a_pass(8), on);
+        assert_eq!(KindQ80::rows_a_pass() == 4, on);
     }
 
     fn same_bits_at_every_width<K: Kind>(q: &[K::Plain], n: usize, k: usize) {
