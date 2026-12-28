@@ -15,6 +15,9 @@ So writing stays on the processor.
 **The processor's own figure is moving.** An M4 read 6,798 tokens of Llama 3.2 3B at ~80 a second (v0.3.365, half its
 cores). The kernel that multiplies two rows an instruction (`repack::neon::Paired`, 2026-12-28) makes a matrix product
 1.5-1.7x faster on M2 and later. Compare the graphics with THAT.
+The same M4 on v0.3.366, asked over the swarm on 2026-12-28 (its owner's use and its thread setting at the time not
+known, so not a before-and-after): 3B Q4_K_M writes 42-50 tokens a second and reads 1,725 tokens at ~170 a second,
+6,656 at ~147; Qwen3.5 4B writes 25-45 and reads ~118.
 
 **Two halves of a prompt.** On an x86 processor at 8K tokens the matrix products take 54% of the time and attention 34%;
 at 20K attention takes 56% (#179's measurement). Moving only the products leaves attention where it is:
