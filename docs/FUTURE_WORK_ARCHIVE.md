@@ -16,6 +16,16 @@
 
 Captures items deliberately deferred from the model-management redesign and from prior sweeps. Each entry has enough context that a future implementer (or a future me) can pick it up without re-deriving the rationale.
 
+## Taken out of § PRIORITIES at the v0.3.367 cut (2026-12-29)
+
+The 27B's part on Australia's card was read 2026-12-28 (layers 21-63 there, `docs/invariants/memory.md`, #809); its round time was not.
+
+  Asked 2026-12-27 on real links: none of these came up; what did is in #772.
+- **Owed from v0.3.358**: #681/#683 (the 27B: 43 layers on Australia's card, a round of ~300 ms down to ~230 estimated; it holds no part of
+  the 27B since 12-24, so this waits until it does), #669 (one
+  popular model a day taken there), #672 (a real Gemma 4 split, every computer updated), #671 (a 70B still loaded two minutes after
+  a reply); `examples/fleet_report.py` shows no part that went round (#682, #666, #687, #688, #691, #697).
+
 ## PRIORITIES as they stood on 2026-10-02 (superseded — the live ranking is `docs/FUTURE_WORK.md` § "▶ PRIORITIES")
 
 Ranked by user-visible impact × how many users × whether it fails SILENTLY. Each line points at

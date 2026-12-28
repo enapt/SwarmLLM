@@ -40,19 +40,20 @@ residual).
 
 ## ▶ PRIORITIES — read this first
 
-**Ranked 2026-12-25, read again at the v0.3.366 cut (2026-12-28).** ONE list, rewritten in place when the order changes; the text it replaces goes
+**Ranked 2026-12-25, read again at the v0.3.367 cut (2026-12-29).** ONE list, rewritten in place when the order changes; the text it replaces goes
 to the archive's § "PRIORITIES as they stood". The order follows the user's standing directions: fast splits of the
 models between (~14B, 27-35B, 70B) at 20-30 tok/s are THE aim, cards first, the load spread thin, new users first,
 and a model-independent speed lever every night that reaches processors and the Mac.
 
 **0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** An open
 entry closes on a confirming read; a closed one is reopened only if the read contradicts it.
-- **Owed from v0.3.366, first**: a Mac or another ARM computer timed (#459, #424), #790's "saved prompts given back" in a log.
+- **Owed from v0.3.367, first**: the 26B whole in Australia (#787), an idle node's traffic a day after everybody updated (#804-#806), #809 (a split's part back on the card),
+  #808 (`near_sat_out`), #803 (`met` in a log of a computer GitHub refuses), #801 ("only its owner can").
+- **Owed from v0.3.366**: a Mac or another ARM computer timed (#459, #424), #790's "saved prompts given back" in a log.
 - **Owed from v0.3.365**: #793 (`host_asked` in the fleet report), #794 (what a Mac offers), #792 (its line on a slow peer), #791 (do requests
   gather on the upload that runs?).
 - **Owed from v0.3.363**: #772 on real links (gpt-oss-20b, Ornith 1.5 9B, Qwen3 8B in halves; `end_guesser` in the fleet report),
   #786 (`whose_round`), #783 (`far_rested`), Llama 3.1 8B whole on an 8 GB card (`lends=true`), #390 (does a split of Muse 30B form?).
-  Asked 2026-12-27 on real links: none of these came up; what did is in #772.
 - **Owed from v0.3.360**: #751 (learned guesses from ITS end: any split with no helper here), #753 (Gemma, gpt-oss-20b in trees), #757
   (whole replies of a Gemma 4 split), #755 (a split's first reply after typing), #756/#758 (an asker without a card), #461 (3) (a far card that was full
   when a model loaded takes it back).
@@ -60,10 +61,8 @@ entry closes on a confirming read; a closed one is reopened only if the read con
   #704-#706 (the drafter's first word, its kept prompt, a copied reply), #713 (the drafter back on the card), #739 (no computer stuck
   under half trust), #725/#738/#740/#741 (a picture read, answered and led by OTHER computers: only our rigs
   have shown it), #115 (4) (a picture to a Gemma 4 26B or 31B split between computers), #720 (cached tokens in a hand-off's usage), #711 on a real newcomer's first screen, #748 with a volunteer's jobs in it.
-- **Owed from v0.3.358**: #681/#683 (the 27B: 43 layers on Australia's card, a round of ~300 ms down to ~230 estimated; it holds no part of
-  the 27B since 12-24, so this waits until it does), #669 (one
-  popular model a day taken there), #672 (a real Gemma 4 split, every computer updated), #671 (a 70B still loaded two minutes after
-  a reply); `examples/fleet_report.py` shows no part that went round (#682, #666, #687, #688, #691, #697).
+- **Owed from v0.3.358**: #669 (one popular model a day taken there), #672 (a real Gemma 4 split, every computer updated), #671 (a 70B still
+  loaded two minutes after a reply); `examples/fleet_report.py` shows no part that went round (#682, #666, #687, #688, #691, #697).
 - Older, still unread: #642's rounds while a computer serves parts, #517 (D)/(E) on a real newcomer's log, #541 (a sibling beside a
   hand-off), #490, #453 (a widening gate arm), #557 (the Intel Mac, offline since 12-07), #660, #637's tail, #656, #658.
 

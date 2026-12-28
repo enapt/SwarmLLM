@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.3.367-alpha] — 2026-12-29
+
+**Without a graphics card, replies are written 5-60% faster, and recent processors read a prompt up to a third faster.** (#800)
+- Llama 3.2 3B on two cores of server versions of these chips, as many people have in a laptop or desktop, tokens a second, v0.3.366 against this version. Writing: AMD Ryzen 9000 (Zen 5) 21.0 to 24.2, Ryzen 7000 (Zen 4) 16.9 to 18.9, Ryzen 5000 (Zen 3) 15.0 to 18.1, Intel chips with AVX-512 8.2-12.5 to 12.2-15.7. Reading a prompt of 2,115 tokens: 108 to 127, 57 to 70, 44 as before, 46-64 to 49-82.
+- On our 8-core laptop writing is about 5% faster with Llama 3.2 3B, and 10 to 13% with Gemma 2 2B.
+- Two things changed: the table a word is chosen from is read in two steps, the second only for the few words that can win, and the arithmetic uses the wide registers of recent processors. Replies are the same.
+
+**A reply shared between two computers starts sooner.** (#808)
+- Where the two computers are far apart, the word guessers on the first one had it wait for large answers, up to 900 KB before the first word, even when the other computer guesses better. A reply now remembers which end did better the last time, and the slower one stays out.
+- Gemma 4 26B between Thailand and Australia: the first word after 0.7 seconds instead of 1.7, and the reply 1.4 to 1.8 times as fast (code 17 to 22 tokens a second, prose 12 to 16). The slower end is tried again in every third to seventeenth reply, and those go as before.
+- Every shared reply also starts 30 ms sooner, and one of Gemma 4 about 100 ms: choosing the computers no longer reads the model's description again and again. (#811, #813)
+
+**Changing from one large shared model to another no longer leaves the second one slow.** (#809)
+- When a model's part started while another model still filled the graphics card, it stayed mostly on the processor for as long as it was loaded, even with the card free again. It now moves onto the card with the next question, which waits about 7 seconds for it.
+- Qwen3.8 27B between Thailand and Australia, asked right after Gemma 4 26B: code 17 tokens a second instead of 8 to 10, prose 8 to 10 instead of 5 to 7, and the first word after 0.5 to 0.7 seconds instead of 0.9 to 1.6.
+
+**SwarmLLM uses far less of your internet connection while nobody asks anything.** (#804, #805, #806)
+- A computer behind a home router was asking others many times a minute whether it can be reached from outside, and uploaded megabytes an hour for it. The question is now answered and then left alone.
+- What computers tell each other about themselves is sent packed, a tenth to a quarter of the size, once both run this version.
+- Our test computer, in a network of eight, moved 32 MB an hour in and 17 out while idle on v0.3.366. We expect about 7 each way once everyone has updated.
+
+**Large models made of experts go whole to one computer that can run them.** (#787)
+- Gemma 4 26B and models like it read only a few of their parts for each word, so one computer with a graphics card and enough memory is much faster than two an ocean apart. The network now places them so: the 26B is written at 9 to 13 tokens a second over two computers, while the larger Qwen3.6 35B-A3B, whole on one of them, is written at 61 to 66.
+- It takes effect as the computers holding these models update.
+
+**Updates.** (#803)
+- A computer that cannot reach GitHub's update list, or is refused by it, tries again within minutes and by a second road. One such computer was 2.5 hours late to the last version. The log now says what went wrong.
+- If a new version cannot be started, the running one goes on undisturbed.
+
+**Fixed.**
+- On a Mac, switching to another model no longer fails the first time. (#802)
+- A virtual machine whose host gives back a little of its memory and stops now gets the rest. (#793)
+- Files that can hold your keys are closed to other users of the computer when the program starts. (#801)
+- Two limits on what another computer can make yours do: it can have yours connect only to addresses on the public internet, and not have it unpack a message far larger than what was sent.
+
 ## [0.3.366-alpha] — 2026-12-28
 
 **A model answers its first message about three times sooner on a computer without a graphics card.** (#424)
