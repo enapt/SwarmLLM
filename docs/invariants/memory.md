@@ -1727,6 +1727,14 @@ A hole still takes a part. Not for a dense model wider than its card: its layers
 Prior art: Fiddler (arXiv 2402.07033) and llama.cpp's `--n-cpu-moe` leave the experts in system memory for the same reason; Petals moves a span only where measured throughput gains by it. Test
 `a_mixture_held_whole_beside_a_card_stays_whole_while_used`.
 
+**And one computer is planned all of it (2026-12-28, #787).** That rule keeps a whole copy; it brought none back. Two days later the same computer held layers 4-29 of the 30 and had been planned `4-30 (card 9-28)`:
+its processor carried the layers on both sides of its card's run (`processor_tails`, #637) and stopped where another card's run began, layers 0-3 on this 8 GB card. Every reply crossed from Asia to Australia and back: 12.7 tokens a
+second of code, 8.6 of prose (v0.3.366, 19:50Z), and the 35B-A3B it did hold whole, a larger model, wrote 61 and 66 from the same machine five minutes later. Giving way to a card is right for a dense model, whose
+layers on a processor set the pace. So a mixture of experts is planned whole on ONE computer (`card_ranges::takes_a_mixture_whole`): a card there, a processor that carries every other layer within the 40 ms a token
+a tail may cost (`TAIL_BUDGET_US`), disk for what it lacks. The one lacking least takes it, so its own fetches settle it there; where a computer holds it whole already nobody else is planned a whole copy. The other cards
+keep their runs. Its layers count toward the copies wanted as a tail's do. A computer that fetches nothing loses it as it would a tail (`tail_keeps_its_place`), and the plan is the old one.
+A/B `SWARMLLM_WHOLE_MIXTURES=0`. Tests `a_mixture_of_experts_goes_whole_to_the_one_computer_that_can_carry_it`, `a_mixture_nobody_holds_whole_is_fetched_whole_by_a_computer_that_can_carry_it`.
+
 **The cost, chosen**: a full computer whose runs are all used daily takes no new one. That is the trap of every gang
 scheduler, a big newcomer that never gets in; here a run nobody used for a day is anybody's, a hole still takes a part,
 and the plan moves to another computer.

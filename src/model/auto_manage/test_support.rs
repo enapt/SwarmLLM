@@ -362,3 +362,28 @@ pub(super) fn fetched_with_pool_vram(
         .map(|c| (c.model_id, c.shard_index))
         .collect()
 }
+
+/// A file's header as the planners read it: a dense model of 32 layers.
+pub(super) fn header() -> crate::inference::split::GgufTensorMeta {
+    crate::inference::split::GgufTensorMeta {
+        tensors: Default::default(),
+        tensor_data_offset: 0,
+        model_name: None,
+        head_count: 16,
+        head_count_kv: 8,
+        block_count: 32,
+        embedding_length: 2816,
+        head_dim: 176,
+        rope_dim: 176,
+        rope_freq_base: 1_000_000.0,
+        rms_norm_eps: 1e-6,
+        expert_count: 0,
+        expert_used_count: 0,
+        architecture: "gemma4".into(),
+        context_length: 131_072,
+        pooling_type: 0,
+        kv_layout: None,
+        unbuilt_part: None,
+        shared_kv_layers: 0,
+    }
+}

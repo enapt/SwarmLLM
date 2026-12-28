@@ -307,9 +307,23 @@ struct Card {
     /// before a machine that had none (a tail's incumbency, as Petals keeps a
     /// server's span).
     had_tail: bool,
+    /// The model is a mixture of experts: one computer may take all of it
+    /// ([`takes_a_mixture_whole`]).
+    mixture: bool,
 }
 
 impl Card {
+    /// What is on its way here: not yet off the room it advertises, so charged
+    /// beside what it lacks.
+    fn in_flight(&self, parts: &[Part]) -> u64 {
+        parts
+            .iter()
+            .zip(self.fetching.iter().zip(&self.held))
+            .filter(|(_, (&f, &h))| f && !h)
+            .map(|(p, _)| p.size)
+            .sum()
+    }
+
     /// Plan it the run it holds and nothing more: it fetched nothing of the
     /// one it was given ([`run_lease`]). Left out of the plan instead, as until
     /// #703, a computer that could not finish a run lost the half it held too:
@@ -599,6 +613,9 @@ fn plan_card_ranges(
 /// (`--n-gpu-layers`: the layers past the card's run on the same machine's
 /// processor, no hop between them); Petals serves one contiguous span per
 /// server. A/B `SWARMLLM_CARD_TAILS=0`.
+///
+/// One machine's tail stops at no card's run: that of a mixture of experts it
+/// can carry whole ([`takes_a_mixture_whole`]).
 fn processor_tails(
     layers: u32,
     parts: &[Part],
@@ -610,6 +627,13 @@ fn processor_tails(
 ) -> Vec<Option<(u32, u32)>> {
     let mut on_tails = vec![0u32; layers as usize];
     let mut runs = windows.to_vec();
+    if let Some((i, (x, e))) = takes_a_mixture_whole(layers, parts, cards, windows) {
+        for l in (0..x).chain(e..layers) {
+            on_any[l as usize] += 1;
+            on_tails[l as usize] += 1;
+        }
+        runs[i] = Some((0, layers));
+    }
     // A machine that carried a tail in the last plan claims first, then by
     // rank — never by the plan's own order, which counts the parts a tail has
     // fetched: a tail's fetch would lengthen its machine's held run, hand the
@@ -626,19 +650,12 @@ fn processor_tails(
         let Some((x, e)) = windows[i] else {
             continue;
         };
-        if card.processor || !card.follows || card.tail == 0 {
+        if card.processor || !card.follows || card.tail == 0 || runs[i] == Some((0, layers)) {
             continue;
         }
         let free =
             |a: u32, b: u32| (a..b).all(|l| on_cards[l as usize] == 0 && on_tails[l as usize] == 0);
-        // As `windows_of` charges it: a part still downloading is not yet off
-        // the room the machine advertises.
-        let in_flight: u64 = parts
-            .iter()
-            .zip(card.fetching.iter().zip(&card.held))
-            .filter(|(_, (&f, &h))| f && !h)
-            .map(|(p, _)| p.size)
-            .sum();
+        let in_flight = card.in_flight(parts);
         let fits = |a: u32, b: u32| {
             lacking_bytes(parts, &card.has, a, b, layers).saturating_add(in_flight)
                 <= card.disk_bytes
@@ -670,6 +687,54 @@ fn processor_tails(
         runs[i] = Some((tx, te));
     }
     runs
+}
+
+/// The one machine that takes ALL of a mixture of experts, and its card's
+/// window: a card, and a processor that carries every other layer within its
+/// budget ([`Card::tail`]), whatever cards hold those layers besides. The one
+/// lacking least of it, so what it fetches settles it there; then by rank. One
+/// that holds it whole already leaves nothing for a second to take.
+///
+/// A token reads few of such a model's experts, so a computer that runs them
+/// beside its card is quicker alone than two cards an ocean apart: Gemma 4 26B
+/// wrote 57-68 tokens a second whole on the network's largest card (2026-12-26)
+/// and 9-13 split between that card and one in Asia (2026-12-28, v0.3.366). It
+/// held 26 of the 30 layers then, room for the rest in memory, and its tail
+/// stopped at layer 4: the four below were on the other card (#787).
+///
+/// A dense model is no such thing: its layers on a processor set the pace, and
+/// a second card beats them. Prior art: as
+/// `whole_runs::the_whole_mixture_beside_a_card`, which keeps what this plans.
+/// A/B `SWARMLLM_WHOLE_MIXTURES=0`.
+fn takes_a_mixture_whole(
+    layers: u32,
+    parts: &[Part],
+    cards: &[Card],
+    windows: &[Option<(u32, u32)>],
+) -> Option<(usize, (u32, u32))> {
+    (0..cards.len())
+        .filter_map(|i| {
+            let card = &cards[i];
+            let (x, e) = windows[i]?;
+            let lacks = lacking_bytes(parts, &card.has, 0, layers, layers);
+            let carries_the_rest =
+                card.mixture && !card.processor && card.tail >= layers.saturating_sub(e - x);
+            let gets_it = lacks == 0
+                || (card.follows && lacks.saturating_add(card.in_flight(parts)) <= card.disk_bytes);
+            (carries_the_rest && gets_it).then_some((i, (x, e), lacks))
+        })
+        .min_by(|(a, _, lack), (b, _, lacks)| {
+            lack.cmp(lacks)
+                .then_with(|| cards[*b].rank.cmp(&cards[*a].rank))
+        })
+        .map(|(i, window, _)| (i, window))
+}
+
+/// Is a mixture of experts planned whole on one computer that can carry it
+/// ([`takes_a_mixture_whole`])? Read once.
+fn whole_mixtures_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_WHOLE_MIXTURES").as_deref() != Ok("0"))
 }
 
 /// Card tails ([`processor_tails`]) switched off for an A/B
@@ -723,12 +788,7 @@ fn plan_runs(layers: u32, parts: &[Part], cards: &[Card], copies: u32) -> Vec<Op
         // not yet off the room the card advertises: charged here, or a run
         // widened by the disk would widen while its parts download and
         // narrow again as they land (pre-release review, 2026-11-28).
-        let in_flight: u64 = parts
-            .iter()
-            .zip(c.fetching.iter().zip(&c.held))
-            .filter(|(_, (&f, &h))| f && !h)
-            .map(|(p, _)| p.size)
-            .sum();
+        let in_flight = c.in_flight(parts);
         windows(parts, layers, width, |x, e| {
             lacking_bytes(parts, &c.has, x, e, layers).saturating_add(in_flight) <= c.disk_bytes
         })
@@ -1270,6 +1330,7 @@ impl AutoShardManager {
             ),
         };
         let outside_run = why == OnCardsFor::AnOutsideRun;
+        let mixture = whole_mixtures_on() && self.has_experts(&manifest.id);
         let mut cards = Vec::new();
         for node in self.machines_in_scope() {
             // Its lease lapsed: planned what it holds, below.
@@ -1357,6 +1418,7 @@ impl AutoShardManager {
                 processor,
                 tail,
                 had_tail,
+                mixture,
                 has,
             });
             if passed_over {
@@ -1865,6 +1927,7 @@ mod tests {
             processor: false,
             tail: 0,
             had_tail: false,
+            mixture: false,
         }
     }
 
@@ -1972,6 +2035,61 @@ mod tests {
             32,
             "between them they carry the gap, once: {runs:?}"
         );
+    }
+
+    /// Gemma 4 26B on 2026-12-28: one card's machine held all of it but the
+    /// first four layers, which another card runs, and could carry those too.
+    #[test]
+    fn a_mixture_of_experts_goes_whole_to_the_one_computer_that_can_carry_it() {
+        let plan = |cards: &[Card]| plan_card_ranges(32, &parts(), cards, 2);
+        let able = |byte: u8, has: &[u32]| Card {
+            tail: 16,
+            mixture: true,
+            ..card(byte, 16, has)
+        };
+        let au = able(4, &[1, 2, 3, 4, 5, 6, 7]);
+        let here = Card {
+            mixture: true,
+            ..card(9, 4, &[0])
+        };
+        let runs = plan(&[au.clone(), here.clone()]);
+        assert_eq!(runs, vec![Some((0, 32)), Some((0, 4))]);
+
+        // Left as it was: a dense model, a processor too slow for the rest of
+        // it, a disk without room for the part it lacks.
+        let short_of_it = [
+            Card {
+                mixture: false,
+                ..au.clone()
+            },
+            Card {
+                tail: 15,
+                ..au.clone()
+            },
+            Card {
+                disk_bytes: GB - 1,
+                ..au.clone()
+            },
+        ];
+        for card in short_of_it {
+            let runs = plan(&[card, here.clone()]);
+            assert_ne!(runs[0], Some((0, 32)));
+            assert_eq!(runs[1], Some((0, 4)));
+        }
+
+        // One of two able ones: the one lacking least, whichever ranks first,
+        // and nobody where one holds it whole already.
+        let other = able(8, &[0, 1, 2, 3, 4]);
+        let runs = plan(&[au.clone(), other]);
+        assert_eq!(runs[0], Some((0, 32)));
+        assert_ne!(runs[1], Some((0, 32)));
+        let whole = Card {
+            follows: false,
+            disk_bytes: 0,
+            ..able(2, &[0, 1, 2, 3, 4, 5, 6, 7])
+        };
+        let runs = plan(&[au, whole]);
+        assert_ne!(runs[0], Some((0, 32)));
     }
 
     /// A tail stays with the machine that carried it (review 2026-12-21):
@@ -2359,6 +2477,7 @@ mod tests {
                 processor: false,
                 tail: 0,
                 had_tail: false,
+                mixture: false,
             }
         };
         let here = card(1, 22, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 30, 31]);
@@ -2429,6 +2548,7 @@ mod tests {
                 processor,
                 tail: 0,
                 had_tail: false,
+                mixture: false,
             }
         };
         let all: Vec<u32> = (0..32).collect();
@@ -2722,6 +2842,35 @@ mod manager_tests {
         assert!(run[0] >= 3, "not where the whole copy's run is: {run:?}");
         f.manager.forget_card_ranges();
         assert_eq!(offered(&f.manager, &f.state), run);
+    }
+
+    /// A mixture of experts is this computer's to take whole where its
+    /// processor carries what its card does not and nobody holds it whole.
+    #[test]
+    fn a_mixture_nobody_holds_whole_is_fetched_whole_by_a_computer_that_can_carry_it() {
+        let f = fleet();
+        let experts = |count: usize| {
+            f.state.gguf_meta.insert(
+                f.mid.clone(),
+                crate::inference::split::GgufTensorMeta {
+                    expert_count: count,
+                    ..crate::model::auto_manage::test_support::header()
+                },
+            );
+        };
+        let every_part: Vec<u32> = (0..8).collect();
+        experts(8);
+        assert_eq!(f.run().map(|r| r.len()), Some(3), "one card's worth");
+        // The whole copy loses two parts, and this computer lacks one.
+        for lost in [0, 1] {
+            f.state
+                .model_registry
+                .remove_shard_holder(&f.part(lost), &f.whole);
+        }
+        holds(&f.state, &f.mid, &f.local(), &every_part[..7]);
+        assert_eq!(f.run(), Some(every_part.clone()));
+        experts(0);
+        assert_ne!(f.run(), Some(every_part), "a dense model goes by the cards");
     }
 
     /// Prune keeps this card's run and gives back a part outside it that the

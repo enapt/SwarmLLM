@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #808**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #809**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -555,9 +555,12 @@ its processor) and Australia since: 11.2 tok/s of code and 3.3 of prose, 68 and 
 which leads: prose 2.2 tok/s (133 rounds of 481 ms for 141 words, so next to nothing guessed), code 0.3 (78 words in 240 s, the first after 58 s; priced at 17.6 s). Why the code
 reply's words took 2.4 s each and the prose reply's, a minute later, 0.45 is not known: only the leading computer's log says.
 
-**Next:** That keeps the next one; it does not bring this one back. (1) A split led by another computer guessed nothing: does the leader look for this model's helper at the end (#745), and say why not? (2) A run of a mixture of experts is planned as if every
-expert must be on the card. A computer with 24 GB beside its card can take the other eleven layers with their experts in system memory (`processor_tails`, #637, plans a tail only for layers no card holds). Weigh it against the
-load it puts on one computer.
+**Asked again on v0.3.366 (2026-12-28 19:50Z):** Australia holds layers 4-29, its plan `4-30 (card 9-28)`, and layers 0-3 are on this 8 GB card: 12.7 tok/s of code, 8.6 of prose, first word 1.9 s. Qwen3.6 35B-A3B, larger and whole on the
+same machine (16 of 40 layers on the card), wrote 61 and 66 five minutes later. Built 12-29: a mixture of experts is planned whole on the one computer whose processor can carry what its card cannot (`card_ranges::takes_a_mixture_whole`,
+A/B `SWARMLLM_WHOLE_MIXTURES=0`) → `docs/invariants/memory.md` § "A card's run of layers is taken whole or not at all".
+
+**Next:** The plan is each computer's own, so it waits for a release that Australia runs. Then read its plan (`0-30`) and ask the 26B again: near 60 tok/s expected. Left apart from it: a split led by another computer guessed nothing on .363;
+does the leader look for this model's helper at the end (#745), and say why not?
 
 #### #577 — A 70B request fails when its first plan leaves a slice loaded on the computer every later plan needs
 `P1` · split / the models between (70B) · **PARTIAL** — 2026-12-10 (measured); (a) built 2026-12-11 · history: `docs/FUTURE_WORK_ARCHIVE.md` § "Entry bodies to 2026-12-21" #577 · related: #574, #484, #461, #252
@@ -3060,6 +3063,10 @@ Australia); gpt-oss-20b 2.9 / 2.3 (here -> Italy -> Thailand, on processors past
 v0.3.350 on 12-17: 49.8 / 57.0, 62.7 / 39.1, 10.4 / 4.8, gpt-oss 1.3, 35B 1.13-1.19, 70B 503, Gemma 5.8 / 2.2 — it ran
 at 45.1 / 51.1 while Australia held it whole; Australia gave its parts, and gpt-oss's, back for disk (#669). On v0.3.332
 (12-06): the 70B 3.9 / 1.9 on three computers (#484). Usable where ONE computer with room holds a model whole.
+
+**Read again 2026-12-28 19:46-19:55Z from the live node, v0.3.366 on every peer (code / prose tok/s, first word of the code reply; `~/swarmllm-gate/n1229/tier.jsonl`):** whole on Australia: Gemma 4 12B 88.5 / 55.3 (0.34 s),
+Qwen3 14B 66.8 / 36.0 (0.26 s), gpt-oss-20b 70.0 / 68.4 (0.42 s), Qwen3.6 35B-A3B 60.9 / 65.8 (0.68 s; 27 s cold). Split: Gemma 4 26B 12.7 / 8.6 over two cards (1.87 s: #787, #808); Qwen3.8 27B 1.9 / 1.4 over six segments on
+five computers (5.7 s; Australia was fetching its half). The 70B was refused three times (`SwarmShortOfMemory`, #577).
 
 **Read again 2026-12-26 from the live node, v0.3.360 and then main `f74b6596d` (warm / code / prose tok/s, first word; peers on v0.3.360, 40 min apart;
 `~/swarmllm-gate/n1226/tiers/`):** Qwen3-30B-A3B 1.9 / 6.0 / 3.2 (19 / 2.4 / **71.5 s**) -> 2.9 / 6.0 / 4.2 (67 / 9.7 / **2.4 s**); Gemma 4 26B

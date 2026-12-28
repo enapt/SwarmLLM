@@ -18,7 +18,7 @@ paths:
 
 # Worker memory: graphics, RAM and the KV cache
 
-Heading = rule; read its section.
+Heading = rule: read its §.
 
 ## What a task took, a task gives back by being dropped — an abort is not a return
 
@@ -268,10 +268,10 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 - An unused model: `unused_verdict` (`unused::models_served`; `ServedHeard` outlives a peer's drop, #631); a cooled part keeps its cards' two (`OnCards`, #638), a small model's yielding to a run worth more (`a_run_outweighs_the_cards_copy`). Never leave a HOLE in a popular model (`popular_models_last_copy_kept_because`); a hole fills free room ≤ `HOLE_REPAIR_BYTES_A_DAY`, #491. The completer completes only what **`someone_runs`** (A/B `SWARMLLM_COMPLETE_ONLY_RUN=0`).
 - The owner's choice holds a copy only through **`owner_choice_holds`** ("Keep on this computer" always; a download until a week unused under pressure, `OWNER_FETCH_LAPSES_SECS`); the advertised room reads `owner_chose` whole (#389 (a), #531).
 - Holes first: `scoring::fills_a_hole`; room by `manager::RoomFor`; an away holder counts (`holders_away_within`, #625).
-- Short of `PARTS_TO_USE_THE_SWARM` parts, it fetches them; prune never goes under (`SharedState::parts_short_of_using_the_swarm`, #518).
+- Short of `PARTS_TO_USE_THE_SWARM` parts it fetches them, prune never goes under (`parts_short_of_using_the_swarm`, #518).
 - `SharedState::metered_hold` before each auto download. Carrying (#231), card ranges, near chains count a machine by max(loaded layers, PUBLISHED room) (**`carry_layers`**); a carrier takes only parts raising the flow; a roomless SOLE holder keeps (`seeds_a_part`). A/B in the section.
 - A near chain's processor layers stand only through **`near_processors_weighed`** (#560, #667); layers outside it go back after the conversation gap (`loaded_outside_near_segment`; never a far chain's, #671), later per undone give-back (`OffSegmentRelease::after`). A/B `SWARMLLM_NEAR_CHAIN=0`, `…_NEAR_VS_FAR=0`, `…_OFF_SEGMENT_HOLD=fixed`. → `docs/invariants/memory.md` § Nearby machines
-- Card ranges plan a model the cards should split (**`wanted_on_cards`**); an unasked one only into FREE room (`RoomTaken`, #537) — but ONE a day run outside, past the use rule (`outside_runs`, #669; A/B `…_OUTSIDE_RUNS=0`). A run is sized by **`NodeCapability::card_budget_mb`**, its processor carrying what no card holds beside it (`processor_tails`, #637); processor runs (#532) follow (`trimmed_to_what_it_lifts`); the end weighs its head (#657); it resizes around what it holds (#773). A/B `SWARMLLM_CARD_RANGES=0`, `…_FOR=asked`, `…_PROCESSOR_RUNS=0`, `…_CARD_END_WEIGHED=0`, `…_CARD_TAILS=0`.
+- Card ranges plan a model the cards should split (**`wanted_on_cards`**); an unasked one only into FREE room (`RoomTaken`, #537), but ONE a day run outside (`outside_runs`, #669; A/B `…_OUTSIDE_RUNS=0`). A run is sized by **`NodeCapability::card_budget_mb`**, its processor carrying what no card holds beside it (`processor_tails`, #637), ONE computer all of a mixture it can (`takes_a_mixture_whole`, #787; A/B `…_WHOLE_MIXTURES=0`); processor runs (#532) follow (`trimmed_to_what_it_lifts`); the end weighs its head (#657); it resizes around what it holds (#773). A/B `SWARMLLM_CARD_RANGES=0`, `…_FOR=asked`, `…_PROCESSOR_RUNS=0`, `…_CARD_END_WEIGHED=0`, `…_CARD_TAILS=0`.
 - **The owner's download comes first** (`scoring::owners_downloads`, ≤3 h; `owner_first`).
 
 → `docs/invariants/memory.md` § "`AutoShardManager::would_shed_copy` is the ONE answer"
@@ -288,8 +288,7 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 - `daemon::shard_loader::force_cpu_for`; `daemon::gpu_support::MIN_COMPUTE_CAP` + `local_gpu_is_supported`.
 - `model::auto_manage::vram::ADMISSION_KV_CONTEXT`; `ModelProcessPool::footprint_inputs` reads WEIGHTS from the model's header, never this node's shards (#803); `kv_budget::KvLayout` → `KvGrowth` / `KvPrice` is the ONE price of a conversation's caches; memory is planned for `planned_context_length_with`, not the ceiling (#608).
 - `ModelProcessPool::free_vram_for_admission` + `plan_vram_reclaim` (never from a drafter); `should_return_to_gpu` + `worker_should_return_to_gpu` asked in `get_or_spawn`, not on a timer. A/B `SWARMLLM_RECLAIM_HEADROOM=whole`.
-- Graphics memory has ONE owner, `ModelProcessPool`; a worker's growth: `WorkerHandle::holds_gpu_memory`.
-- `model::auto_manage::storage_budget` / `held_disk_bytes`.
+- Graphics memory has ONE owner, `ModelProcessPool`: a worker's growth: `WorkerHandle::holds_gpu_memory`.
 - An admitted prompt is RECORDED (`forget_request_bookkeeping`); `kv_budget::admit_prompt` + `PrefixCache::release` make ONE decision per prompt (`SWARMLLM_KV_RESERVE=0`).
 - `process_pool::worker_socket_path`; a new spawn path calls `process_pool::end_with_this_daemon` (#153; on Unix: `model_worker::end_without_a_node`) and `logging::forward_worker_output`.
 

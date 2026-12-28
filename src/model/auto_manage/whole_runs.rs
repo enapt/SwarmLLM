@@ -220,6 +220,13 @@ impl AutoShardManager {
         held.filter(stands).map(|(_, parts)| parts)
     }
 
+    /// Is `model` a mixture of experts, by its file's header?
+    pub(super) fn has_experts(&self, model: &ModelId) -> bool {
+        self.shared_state
+            .gguf_meta_for(model)
+            .is_some_and(|header| header.expert_count > 0)
+    }
+
     /// Every part of `model`, a mixture of experts this computer holds whole and
     /// answers from, where it runs models on a card: all of it is then a run
     /// held whole here, whatever its card is planned.
@@ -243,10 +250,7 @@ impl AutoShardManager {
     /// server's span only where the swarm's throughput gains by it.
     fn the_whole_mixture_beside_a_card(&self, model: &ModelId) -> Option<Vec<u32>> {
         let state = &self.shared_state;
-        let has_experts = state
-            .gguf_meta_for(model)
-            .is_some_and(|header| header.expert_count > 0);
-        if !has_experts || !self.in_use_here(model) {
+        if !self.has_experts(model) || !self.in_use_here(model) {
             return None;
         }
         let on_a_card = self
@@ -1016,7 +1020,7 @@ mod tests {
                 mine.clone(),
                 crate::inference::split::GgufTensorMeta {
                     expert_count: count,
-                    ..header()
+                    ..crate::model::auto_manage::test_support::header()
                 },
             );
         };
@@ -1054,30 +1058,6 @@ mod tests {
             Some(EVERY_PART.to_vec()),
             "a part is gone"
         );
-    }
-
-    fn header() -> crate::inference::split::GgufTensorMeta {
-        crate::inference::split::GgufTensorMeta {
-            tensors: Default::default(),
-            tensor_data_offset: 0,
-            model_name: None,
-            head_count: 16,
-            head_count_kv: 8,
-            block_count: 32,
-            embedding_length: 2816,
-            head_dim: 176,
-            rope_dim: 176,
-            rope_freq_base: 1_000_000.0,
-            rms_norm_eps: 1e-6,
-            expert_count: 0,
-            expert_used_count: 0,
-            architecture: "gemma4".into(),
-            context_length: 131_072,
-            pooling_type: 0,
-            kv_layout: None,
-            unbuilt_part: None,
-            shared_kv_layers: 0,
-        }
     }
 
     /// An unfinished run gives way only to one nearer whole, whatever the two
