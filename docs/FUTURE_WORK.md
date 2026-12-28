@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #795**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #796**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -40,15 +40,15 @@ residual).
 
 ## ▶ PRIORITIES — read this first
 
-**Ranked 2026-12-25, read again at the v0.3.364 publish (2026-12-27).** ONE list, rewritten in place when the order changes; the text it replaces goes
+**Ranked 2026-12-25, read again at the v0.3.365 cut (2026-12-28).** ONE list, rewritten in place when the order changes; the text it replaces goes
 to the archive's § "PRIORITIES as they stood". The order follows the user's standing directions: fast splits of the
 models between (~14B, 27-35B, 70B) at 20-30 tok/s are THE aim, cards first, the load spread thin, new users first,
 and a model-independent speed lever every night that reaches processors and the Mac.
 
 **0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** An open
 entry closes on a confirming read; a closed one is reopened only if the read contradicts it.
-- **Owed from v0.3.364, first**: #793 (its `host_asked` in the fleet report, once the next release is on it), #794 (what a Mac offers), #791 (a day after:
-  do requests gather on the upload that runs?), #790 on a 12 GB card (a 9B with its drafter at 1 / 2 / 4 / 8 chats).
+- **Owed from v0.3.365, first**: #793 (`host_asked` in the fleet report), #794 (what a Mac offers), #792 (its line on a slow peer), #791 (do requests
+  gather on the upload that runs?), #790 on a 12 GB card (a 9B at 1 / 2 / 4 / 8 chats).
 - **Owed from v0.3.363**: #772 on real links (gpt-oss-20b, Ornith 1.5 9B, Qwen3 8B in halves; `end_guesser` in the fleet report),
   #786 (`whose_round`), #783 (`far_rested`), Llama 3.1 8B whole on an 8 GB card (`lends=true`), #390 (does a split of Muse 30B form?).
   Asked 2026-12-27 on real links: none of these came up; what did is in #772.
@@ -66,7 +66,8 @@ entry closes on a confirming read; a closed one is reopened only if the read con
 - Older, still unread: #642's rounds while a computer serves parts, #517 (D)/(E) on a real newcomer's log, #541 (a sibling beside a
   hand-off), #490, #453 (a widening gate arm), #557 (the Intel Mac, offline since 12-07), #660, #637's tail, #656, #658.
 
-**0b. Now:** **#790** — several chats at once on one card: guessing in turns is built (two chats 1.9x). Left: everybody's guesses in ONE pass, for four and more.
+**0b. Now:** **#790** — several chats at once on one card: everybody's guesses are checked in ONE pass (mostly 5-30% more).
+Left: that pass as a captured graph, a reading at 4 and 8 chats on a 12 GB card.
 
 **1. Split speed of the models between** (the aim). What v0.3.358 to v0.3.360 built for it waits on the checks above. To build next:
 1. **#762** — a line that LOSES packets was read as one that is full: built 2026-12-26, a losing line writes at a clean one's speed on the rig. Left: a real
@@ -4956,7 +4957,8 @@ where one alone with its drafter writes 144 and 102. Three causes, all fixed (fi
 2. **Nobody guessed in a batch.** Every reply keeps its guesser, and each tick `guessing_turns::who_guesses` says who runs a round of its own and who
    shares one step, by measured prices. The 4B: two chats 102 → 199, three 124 → 182, one alone as before (~165). A/B `SWARMLLM_GUESSING_TURNS=0`.
 3. **Each reply's guesses were read in a pass of their own.** All of them in one (`model_worker::checked_together`), where that is measured to write
-   more: the 4B on code 237 → 293 for two and 261 → 313 for three, a 7B coder 104 → 125 and 147 → 174, on a processor the 4B 18 → 22 and 23 → 30. A/B `SWARMLLM_CHECKS_IN_ONE_PASS=0`.
+   more. The published v0.3.364 against it, a first question on code, two chats / three: the 4B 209 → 223 / 233 → 351, a 7B coder 127 → 142 / 165 → 185,
+   Llama 3B 222 → 213 / 285 → 301; on a processor the 4B 18 → 20 / 19 → 25, Llama 3B three 37 → 43. A/B `SWARMLLM_CHECKS_IN_ONE_PASS=0`.
    The block drafter makes the guesses of all of them in one forward too (two chats' round 34.7 → 30.5 ms). A/B `SWARMLLM_DRAFTS_IN_ONE_PASS=0`.
    `docs/invariants/inference.md` § "Replies that share a worker guess in turns", § "Several requests' rows go through a layer as ONE stack".
 
@@ -4971,6 +4973,8 @@ that price while running, zero guesses among the choices. The trap: a price is o
     out over four fixed replies the best count moves the speed by 5% at most.
 (c) A prompt's chunk and the others' steps in one pass: the stack takes them, the tick still runs two.
 (d) Read it on the reporting card (12 GB, the 9B's drafter fits there) once it runs the release: its own test at 1 / 2 / 4 / 8.
+(e) Three chats asking Llama 3B the SAME question again (long copied runs) write 1,057 → 901, two 1,136 → 1,292, a 7B's three 618 → 820. Suspect, not
+    shown: three long runs in one pass are wider than the 16 rows a captured check takes. Measure the pass by its row count before changing the choice.
 
 #### #791 — A model people run stands as three uploads, each with one holder, and a request finds the one that cannot run
 `P2` · placement / the models between · **PARTIAL** (the refusal names the upload that runs, and the picker marks the ones that do not, in v0.3.364) — 2026-12-27 · found by the same field report ("nothing of 27B or more answers"); related: #427, #669, #577, #637
@@ -5012,7 +5016,8 @@ returned nothing to the old ask and what was asked for to this one. `docs/invari
 **Prior art (2026-12-27):** the guest's driver takes memory back by itself only when the kernel is about to kill something (`virtio_balloon.c`, an OOM
 notifier); every other return is the host's own policy, and no published controller names a threshold (Proxmox: host usage, 100 MB per 10 s).
 **Next:** read `host_asked` and `ram_room_stood_mb` of that machine once it runs the release with this. If its host returns less than 100 MB a second, a
-5 GB model needs more than the 60 s a load waits: then fetch while loading, part by part.
+5 GB model needs more than the 60 s a load waits: then fetch while loading, part by part. Small: under a memory limit of this program's own, what OTHER
+programs swap during an ask is taken off what the ask holds (`ThisMachine::read`, `swapped_mb`), so the room beside it reads a little short until it ends.
 
 #### #794 — A Mac offered memory its owner's programs were using
 `P2` · placement / memory · **built 2026-12-27**, residual below · from a field report (v0.3.364); related: #1, #482 (gotcha), #793
@@ -5024,6 +5029,15 @@ not free memory". Off: `SWARMLLM_MAC_MEMORY=whole`.
 **Next:** (1) a Mac in the swarm (read `ram_room_stood_mb` before and after its update: does it still carry the models it ran?); (2) an idle model of ours is
 let go when the kernel says critical; (3) the compressor's and swap's growth after a load, read back as "that one was too large"; (4) graphics on a Mac (#1)
 must share this one figure, never add to it.
+
+#### #795 — A long prompt on a processor reads about 6% slower than on 2026-12-24
+`P2` · perf / processor nodes · **OPEN** — 2026-12-28 · found while refreshing the README's long-conversation table; related: #179, #546
+
+**Now:** `prefill_bench`, 8,000 tokens, 10 threads, no card, both sittings put on the raw clock: Llama 3.2 3B 100.5 → 92-96 tokens a second, Qwen2.5 Coder 7B
+51 → 47-49. The llama.cpp build of the first sitting (4b1a27f) read 65.0 → 64.4 in the second, so the machine explains about 1%. Not from v0.3.365:
+through a node, 6,646 tokens, the published v0.3.364 reads 114-115 and main 116-117 (order new old old new). So a change between `e580b8eaa` and
+v0.3.364 (79 commits), or the bench build itself; not yet shown which.
+**Next:** the same bench built at `e580b8eaa` and at `5df8e470a`, arms alternating on one evening. If the first is faster, halve the commits between them.
 
 #### #624 — Concurrent requests to one remote holder wait end to end
 `P4` · scheduling · **built 2026-12-19**, residual: the across-computer measurement · from a field report's measurements (2026-12-12, v0.3.341)

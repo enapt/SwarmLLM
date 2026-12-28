@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.3.365-alpha] — 2026-12-28
+
+**Several chats at once write more words together, mostly 5-30% more.** (#790)
+- Each reply guesses a few words ahead and the model checks them. With several chats at once, every reply's check read the whole model by itself, one after another. Now one reading checks them all, whenever that is faster, measured as they run. The small model that makes the guesses is read once for all of them too.
+- Tokens a second, all chats together, v0.3.364 against this version on code, on an RTX 3070 with 8 GB (a token is a word or part of one): Qwen 3.5 4B, two chats 209 to 223, three 233 to 351; Qwen 2.5 Coder 7B, two 127 to 142, three 165 to 185; Llama 3.2 3B, three 285 to 301, two 222 to 213.
+- On a processor alone: Qwen 3.5 4B on code, two chats 18 to 20, three 19 to 25; Llama 3.2 3B, three chats 37 to 43.
+- One chat alone is as fast as before. One case is slower: three chats that ask Llama 3.2 3B the same question a second time, where most of the reply is copied from the first, 1,057 to 901.
+
+**Qwen4 35B A3B runs.**
+- A mixture model of the new Qwen 4 family. On an 8 GB graphics card, with most of it in system memory (the smallest file, Q2_K, is 26 GB), it writes 20 to 36 tokens a second, code fastest.
+- The small model published to guess ahead of it (240 MB) is fetched by itself; without it, 17 to 22.
+- Its replies were checked word by word against llama.cpp, also on a text of more than 3,000 tokens.
+
+**A virtual machine whose host gives memory back only when it runs short gets it too.** (#793)
+- v0.3.364 asks the host (Proxmox, for example) for the memory it took back, but always stopped while some was still free, and some hosts give only once there is none. Where nothing comes gently, it now goes a little past that, for up to 12 seconds and only where there is swap space to catch it.
+
+**A Mac offers the memory it really has.** (#794)
+- What macOS calls available also counts memory your open programs are using, so a Mac with 16 GB could be given a model that slowed everything else down. SwarmLLM now offers only what is free without touching your programs, and nothing new while the Mac says it is short. Your own requests may use a little more than other people's.
+
+**The chat says what it is waiting for, and how long it takes.** (#792)
+- While a model is read from disk the chat now says "Loading the model… about 90s left", counting down, whether it runs on your computer or on another one. On your own computer it used to say only "Getting ready…". The time comes from the speed that computer measured on its earlier loads; before its first one, no time is shown.
+- The line appears after 2 seconds instead of 15, and is renewed as often. Programs can ask for the same with the header `X-SwarmLLM-Status-Every: 2`.
+
 ## [0.3.364-alpha] — 2026-12-27
 
 **Several chats at once are faster than one after another.** (#790)

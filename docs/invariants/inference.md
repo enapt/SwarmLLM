@@ -536,6 +536,11 @@ Tokens a second in all after the last first word, questions asked for the first 
 One alone is unchanged. The last row is the price of trying it where it loses, on a short reply; it was measured before a losing way was given up
 after four passes. The same question asked again copies nearly all of its reply, and how many rounds that takes differs from run to run by more than
 the two ways do.
+
+The published v0.3.364 against main `622c6b1f0` (2026-12-28, raw clock, code, a first question, 200 tokens a reply, two arms each, `notes365.out`), two chats and
+three: Qwen3.5 4B 209 → 223, 233 → 351; Coder 7B 127 → 142, 165 → 185; Llama 3B 222 → 213, 285 → 301; one chat the same (the 4B 213 and 216). Asked again, where a
+reply is mostly copied: Llama 3B's three 1,057 → 901, the 7B's three 618 → 820.
+
 **Their guesses are made in one forward too** (2026-12-28, `model_worker::drafted_together` → `BlockDrafter::draft_together`). A block drafter's
 forward reads all its weights and the output head for one block, 6.5 ms on the 4B, so two replies waited 12.6 ms for their guesses before a
 check of 22. A round is therefore opened (`LocalSpec::open_round`: what the conversation offers, how many guesses the drafter is asked for), drafted
