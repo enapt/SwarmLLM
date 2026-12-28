@@ -70,6 +70,10 @@ use std::time::Instant;
 /// modest node.
 const BUFFER_BYTES: usize = 256 * 1024 * 1024;
 
+/// The free memory a measurement is worth taking in: under it the buffer
+/// pushes other programs' memory out, and what is timed is that.
+pub const ROOM_TO_MEASURE_MB: u64 = 4 * (BUFFER_BYTES as u64 >> 20);
+
 /// Passes taken; the FASTEST is kept.
 ///
 /// Every source of error here is additive — a scheduler preemption, another

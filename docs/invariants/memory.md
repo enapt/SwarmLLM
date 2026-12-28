@@ -3757,6 +3757,14 @@ Killing a worker mid-GENERATION never reproduced the bug (it reads end-of-file a
 ~50 ms); the window is a phase that writes nothing to the pipe, such as a model load — test
 there.
 
+**On Linux and macOS the worker ends itself (2026-12-28).** Its reader task sees the socket close at once, but the main
+loop looks at the socket again only between two pieces of work: v0.3.365 on a processor, node killed with SIGKILL while
+its worker read an 8,000-token prompt, left the worker alive 40 s later (3,645 MB, several cores), beside whatever the
+restarted node loads; killed in the middle of a reply it was gone after 3.6 s. `model_worker::end_without_a_node` gives
+it `GRACE_WITHOUT_A_NODE` (5 s) to end by itself, then `_exit`s — `_exit`, because exit handlers would take the graphics
+driver apart under the thread still using it. Not `PR_SET_PDEATHSIG`: it fires when the parent's THREAD ends, and tokio
+ends idle threads.
+
 ## A reply between two forwards is in use, and a lost conversation is refused
 
 **The rule**: `.claude/rules/arch-worker-memory.md` § "A reply between two

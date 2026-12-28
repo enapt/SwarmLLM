@@ -1506,7 +1506,14 @@ impl UpdateChecker {
                     return Err(SwarmError::Io(e));
                 }
             }
-            if let Err(e) = file.flush().await {
+            // On the disk before it is renamed over the program: the checksum
+            // below reads what was RECEIVED, and a power cut after the rename
+            // could leave the new name on a file whose bytes were never written.
+            let written = match file.flush().await {
+                Ok(()) => file.sync_all().await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = written {
                 drop(file);
                 cleanup(&tmp_path);
                 return Err(SwarmError::Io(e));
@@ -2062,6 +2069,45 @@ pub(crate) fn is_newer_version(current: &str, latest: &str) -> bool {
     false
 }
 
+/// Is this the Intel Mac build, running translated on an Apple chip?
+///
+/// Someone who downloaded the wrong of the two Mac files kept updating to it,
+/// and translated code has none of the ARM kernels. Apple's own test
+/// (developer.apple.com, "About the Rosetta translation environment").
+fn translated_by_rosetta() -> bool {
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        let mut translated: libc::c_int = 0;
+        let mut size = std::mem::size_of::<libc::c_int>();
+        // SAFETY: the name is a C string, and `size` says how much the kernel
+        // may write into the one integer it is given.
+        let answered = unsafe {
+            libc::sysctlbyname(
+                c"sysctl.proc_translated".as_ptr(),
+                std::ptr::from_mut(&mut translated).cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        answered == 0 && translated == 1
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
+/// The processor an update is fetched for: the machine's own, where the
+/// running build is one it only translates.
+fn arch_to_update_to(built_for: &'static str, translated: bool) -> &'static str {
+    if translated {
+        "aarch64"
+    } else {
+        built_for
+    }
+}
+
 /// Return (os, arch) strings matching GitHub release asset naming.
 fn platform_strings() -> (&'static str, &'static str) {
     let os = if cfg!(target_os = "linux") {
@@ -2082,7 +2128,7 @@ fn platform_strings() -> (&'static str, &'static str) {
         "unknown"
     };
 
-    (os, arch)
+    (os, arch_to_update_to(arch, translated_by_rosetta()))
 }
 
 /// Put `staged` at `binary`, keeping the build it replaces beside it, and
@@ -2497,7 +2543,7 @@ fn host_has_avx2() -> bool {
 /// stops updating and says so, rather than being handed something broken.
 fn host_asset_name(default_name: &str) -> String {
     if wants_baseline_asset(
-        cfg!(any(target_arch = "x86", target_arch = "x86_64")),
+        cfg!(any(target_arch = "x86", target_arch = "x86_64")) && !translated_by_rosetta(),
         host_has_avx2(),
     ) {
         return baseline_asset_name(default_name);
@@ -2767,6 +2813,20 @@ mod tests {
     /// changes on either side without the other, auto-update silently stops
     /// finding a binary — the failure is a quiet "no update available", not an
     /// error, so nothing else would catch the drift.
+    /// The Intel build running translated on an Apple chip updates to the
+    /// Apple build, whose name is one the release publishes; every other build
+    /// keeps its own processor's.
+    #[test]
+    fn an_intel_build_on_an_apple_chip_updates_to_the_apple_build() {
+        let asks_for = |built_for, translated| {
+            let arch = arch_to_update_to(built_for, translated);
+            asset_name_for("macos", arch, "", false, Packaging::Bare)
+        };
+        assert_eq!(asks_for("x86_64", true), "swarmllm-macos-aarch64");
+        assert_eq!(asks_for("x86_64", false), "swarmllm-macos-x86_64");
+        assert_eq!(asks_for("aarch64", false), "swarmllm-macos-aarch64");
+    }
+
     #[test]
     fn asset_names_match_the_published_release_matrix() {
         use Packaging::{AppImage, Bare};

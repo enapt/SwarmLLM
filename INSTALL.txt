@@ -28,8 +28,9 @@ THEN
   SwarmLLM opens in your web browser by itself. If it doesn't, go to
   http://localhost:8800 — then pick a model and start chatting.
 
-  If SwarmLLM closes straight away, your processor may be older than 2013:
-  download the file ending in -baseline instead.
+  If SwarmLLM closes straight away on Windows or Linux, your processor may
+  be older than 2013: download the file ending in -baseline instead. On a
+  Mac, check that you have the download for your chip (see above).
 
   Updates install themselves (change this in Settings > Software updates).
   Your settings and models are kept in:

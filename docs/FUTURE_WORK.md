@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #796**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #800**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -2153,6 +2153,15 @@ lasts while both ends hold it"). **Field check once the anchor runs the release 
 connection outlives 62 min (`circuit_lives.py`). Prior art: go-libp2p's AutoRelay pushes a node's new circuit
 addresses to its connected peers by
 identify-push, which is how they reach the DHT; libp2p relay v2 reservations last 1 h by default.
+
+#### #799 — Other computers are listened for on IPv4 only
+`P3` · network / reach · **OPEN** — 2026-12-28 · from a macOS source audit
+
+**Now:** the node listens on `/ip4` for TCP and QUIC; IPv6 is dialled but never answered. Many home and mobile lines
+that share one IPv4 address have a public IPv6 one each: two such computers use the relay where IPv6 would be direct.
+**Next:** count, over the fleet, the computers without a direct IPv4 path; then listen on `/ip6/::` beside it (a
+failure to bind is no error), behind a look at everything that judges an address (`pool` LAN membership,
+`dashboard_trust`, `relay.rs`, private mode): each has to know a home IPv6 address from a public one first.
 
 ### Speed on one computer
 
@@ -5039,6 +5048,18 @@ through a node, 6,646 tokens, the published v0.3.364 reads 114-115 and main 116-
 v0.3.364 (79 commits), or the bench build itself; not yet shown which.
 **Next:** the same bench built at `e580b8eaa` and at `5df8e470a`, arms alternating on one evening. If the first is faster, halve the commits between them.
 
+#### #796 — A chip with fast and slow cores reads a prompt on all of them alike
+`P2` · perf / Apple and laptop processors · **OPEN** — 2026-12-28 · from a macOS source audit; related: #1, #606
+
+**Now:** the width of a DECODE step is calibrated by timing (`cpu_pools`: cap, 3/4, 1/2, 1/4), a PROMPT is read at the
+contribution's full width, on fast and slow cores alike, and no thread names a macOS quality of service. An M4 (4 fast,
+6 slow cores, v0.3.365, reached over the swarm) read 6,798 tokens of Llama 3.2 3B in ~84 s, ~80 tokens a second;
+writing, 31-37. llama.cpp's default on a Mac is the fast cores only (`hw.perflevel0.physicalcpu`).
+**Next:** `prefill_bench` at widths 4 / 6 / 8 / 10 on a real M-series chip; GitHub's Mac runners are virtual machines
+that may not show the two kinds (`sysctl hw.nperflevels`). Build only if a narrower prompt wins there.
+**Keep:** work stealing already gives a slow core less; the default quality of service of a program started in Terminal
+probably reaches the fast cores (not measured).
+
 #### #624 — Concurrent requests to one remote holder wait end to end
 `P4` · scheduling · **built 2026-12-19**, residual: the across-computer measurement · from a field report's measurements (2026-12-12, v0.3.341)
 
@@ -5501,6 +5522,26 @@ field, `#[serde(default)]`), count real waits, and revisit (4); also revisit (3c
   LM Studio 60 min, KServe ModelMesh LRU on pressure.
 
 ### Packaging, release and operations
+
+#### #797 — On a Mac the node is a Terminal window: it stops when that is closed and does not come back after a restart
+`P2` · macOS / first hour · **OPEN** — 2026-12-28 · from a macOS source audit
+
+**Now:** nothing starts SwarmLLM at login on a Mac; Linux has `packaging/swarmllm.service`.
+**Next:** a "Start with this computer" switch that writes `~/Library/LaunchAgents/<label>.plist` and runs `launchctl
+bootstrap gui/<uid>`, tried on a Mac runner first with the UNSIGNED binary.
+**Keep:** (1) a program launchd starts asks for Local Network access (macOS 15+), one started in Terminal does not
+(Apple TN3179): refused, it finds no computer at home and says nothing, so the dashboard has to; (2) without
+`ProcessType` launchd throttles it; (3) the update's hand-over starts the new program itself, and launchd's
+`KeepAlive` must not start a second; (4) launchd's default limit on open files is 256 (`raise_the_open_file_limit`).
+
+#### #798 — The Homebrew formula in `packaging/` is a v0.1.0 template, and an update would fight a real one
+`P3` · packaging · **OPEN** — 2026-12-28 · from a macOS source audit
+
+**Now:** `packaging/homebrew/swarmllm.rb` names v0.1.0 with a placeholder checksum; its README says unpublished. Only a
+systemd package is recognised as a packaged install, so under Homebrew the self-update would rename over the Cellar.
+**Next:** together with a tap: version and checksum written by `release.py`, and a program under a Homebrew prefix
+leaves updating to `brew upgrade`. Until then it promises nothing to users (no document links it).
+
 
 #### #557 — An Intel Mac cannot update itself, so the next release disconnects it: publish a macOS x86-64 build
 `P1` · packaging · **SHIPPED in v0.3.334 (2026-12-07 02:40Z) — field check left: `765dcbaf` was offline at 02:48Z** — 2026-12-06 · seen: peer `765dcbaf` ("dada", VN) · history: #538 (the last asset added), #768 (an asset name older builds ask for), the M4 Mac nine releases behind (`update.rs` § `wants_baseline_asset`)

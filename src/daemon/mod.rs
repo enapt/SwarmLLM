@@ -63,6 +63,9 @@ impl Daemon {
         // worker threads — `std::env::set_var` is unsound in a multi-threaded
         // process. By the time we reach here, env vars are already populated.
 
+        #[cfg(unix)]
+        helpers::raise_the_open_file_limit();
+
         // Log detected provider API keys from environment
         let env_keys = crate::config::ProvidersConfig::detect_env_keys();
         if !env_keys.is_empty() {

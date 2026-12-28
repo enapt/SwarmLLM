@@ -505,6 +505,8 @@ pub async fn run_worker(
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "model-worker: socket read error");
+                    #[cfg(unix)]
+                    end_without_a_node(GRACE_WITHOUT_A_NODE);
                     break;
                 }
             }
@@ -1000,6 +1002,39 @@ pub async fn run_worker(
     reader_task.abort();
     drop(models);
     tracing::info!("model-worker: exiting cleanly");
+}
+
+/// How long a worker whose node is gone may take to end by itself.
+#[cfg(unix)]
+const GRACE_WITHOUT_A_NODE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// End this process `grace` from now, whatever it is computing: the socket to
+/// its node has closed, so nobody is left to read an answer.
+///
+/// The main loop ends by itself once it looks at the socket again, which in the
+/// middle of a long prompt is minutes away. Killed while its worker read an
+/// 8,000-token prompt, a node left a process of 3.6 GB on several cores that was
+/// still there 40 s later (2026-12-28), beside whatever the restarted node
+/// loads. Windows ends it through its job object
+/// (`process_pool::end_with_this_daemon`). Not Linux's `PR_SET_PDEATHSIG`,
+/// which fires when the parent's THREAD ends, and tokio ends idle threads.
+///
+/// `_exit`, not `exit`: exit handlers would take the graphics driver apart
+/// under the thread still using it.
+#[cfg(unix)]
+fn end_without_a_node(grace: std::time::Duration) {
+    let ending = std::thread::Builder::new()
+        .name("no-node-left".into())
+        .spawn(move || {
+            std::thread::sleep(grace);
+            tracing::warn!("model-worker: the node is gone, ending in the middle of its work");
+            crate::logging::flush_before_exit();
+            // SAFETY: ends the process; nothing after it runs.
+            unsafe { libc::_exit(0) }
+        });
+    if let Err(e) = ending {
+        tracing::warn!(error = %e, "model-worker: could not start the thread that ends it");
+    }
 }
 
 /// A pure-argmax verify's walk, from each row's argmax (`picks`, γ+1 of them):
@@ -1650,6 +1685,39 @@ fn with_the_card_if_it_ran_out(
         message.push_str(&clause);
     }
     message
+}
+
+#[cfg(all(test, unix))]
+mod no_node_left_tests {
+    /// Run again as a process of its own, whose main thread never stops
+    /// computing: it must end by itself, soon, and as a success.
+    #[test]
+    fn a_worker_without_a_node_ends_in_the_middle_of_its_work() {
+        const AS_THE_WORKER: &str = "SWARMLLM_TEST_WORKER_WITHOUT_A_NODE";
+        if std::env::var_os(AS_THE_WORKER).is_some() {
+            super::end_without_a_node(std::time::Duration::from_millis(200));
+            loop {
+                std::hint::spin_loop();
+            }
+        }
+        let mut worker = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["a_worker_without_a_node_ends_in_the_middle_of_its_work"])
+            .env(AS_THE_WORKER, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        for _ in 0..200 {
+            if let Some(status) = worker.try_wait().unwrap() {
+                assert!(status.success(), "{status}");
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let _ = worker.kill();
+        let _ = worker.wait();
+        panic!("still computing 20 s after its node was gone");
+    }
 }
 
 #[cfg(test)]

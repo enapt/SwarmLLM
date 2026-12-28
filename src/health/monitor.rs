@@ -948,6 +948,15 @@ impl HealthMonitor {
             );
             return;
         }
+        let (_, free_mb) = crate::daemon::machine_memory::machine_memory_mb();
+        if free_mb < crate::inference::mem_bandwidth::ROOM_TO_MEASURE_MB {
+            tracing::debug!(
+                target: "swarmllm::health::monitor",
+                free_mb,
+                "memory bandwidth re-measure skipped: little memory is free"
+            );
+            return;
+        }
         let before = crate::inference::mem_bandwidth::measured_gbps();
         let after = tokio::task::spawn_blocking(
             crate::inference::mem_bandwidth::remeasure_keeping_the_best,

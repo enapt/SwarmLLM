@@ -2329,6 +2329,43 @@ fn unknown_setting_message(
     )
 }
 
+/// Write the settings to `staged`, on the disk before the caller renames it
+/// over `current`: a rename may reach the disk before the bytes it names.
+///
+/// The file can hold the API key, so other users of the machine cannot read
+/// it. What its owner allowed their group stays.
+fn write_settings(
+    staged: &std::path::Path,
+    current: &std::path::Path,
+    text: &str,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let group = std::fs::metadata(current).map_or(0, |m| m.mode() & 0o060);
+        options.mode(0o600 | group);
+    }
+    #[cfg(not(unix))]
+    let _ = current;
+    let mut file = options.open(staged)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()
+}
+
+/// What this node's processes hold together, at most what the machine has
+/// (`total_mb`, 0 where it could not be read).
+fn ours_of_the_machine(node_mb: u64, workers_mb: u64, total_mb: u64) -> u64 {
+    let ours = node_mb.saturating_add(workers_mb);
+    if total_mb == 0 {
+        ours
+    } else {
+        ours.min(total_mb)
+    }
+}
+
 pub async fn update_config(
     State(state): State<AppState>,
     JsonBody(raw): JsonBody<serde_json::Value>,
@@ -2516,8 +2553,9 @@ pub(crate) async fn save_and_apply_config_update(
         // The staging name carries this process's id so two writers cannot
         // share one, as `ModelManifestExt::save_to_dir` also does.
         let tmp = cp.with_extension(format!("toml.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, toml_str)?;
-        if let Err(e) = std::fs::rename(&tmp, &cp) {
+        if let Err(e) =
+            write_settings(&tmp, &cp, &toml_str).and_then(|()| std::fs::rename(&tmp, &cp))
+        {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
@@ -3010,8 +3048,9 @@ pub(crate) fn detect_hardware(shared_state: &crate::daemon::SharedState) -> serd
 
     // What the dashboard shows as "this node's memory": everything SwarmLLM has
     // resident, wherever it put it. The split is reported alongside so the
-    // tooltip can say which part is the models.
-    let process_rss_mb = daemon_rss_mb.saturating_add(worker_rss_mb);
+    // tooltip can say which part is the models. Pages two of our processes
+    // share are in both readings, so the sum is held to the machine's memory.
+    let process_rss_mb = ours_of_the_machine(daemon_rss_mb, worker_rss_mb, total_ram_mb);
 
     let cpu_name = sys
         .cpus()
@@ -3884,6 +3923,35 @@ bootstrap_peers = ["/ip4/10.0.0.7/tcp/8810"]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The settings can hold the API key: no other user of the machine reads
+    /// them, and a group their owner let in stays let in.
+    #[cfg(unix)]
+    #[test]
+    fn saved_settings_are_readable_by_their_owner_and_whom_the_owner_let_in() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (staged, current) = (dir.path().join("c.tmp"), dir.path().join("config.toml"));
+        let saved_mode = || {
+            write_settings(&staged, &current, "[api]\n").unwrap();
+            std::fs::rename(&staged, &current).unwrap();
+            assert_eq!(std::fs::read_to_string(&current).unwrap(), "[api]\n");
+            std::fs::metadata(&current).unwrap().permissions().mode() & 0o777
+        };
+        assert_eq!(saved_mode(), 0o600, "a first save");
+        std::fs::set_permissions(&current, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(saved_mode() & 0o007, 0, "a file everybody could read");
+        std::fs::set_permissions(&current, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(saved_mode() & 0o007, 0);
+        assert_eq!(saved_mode() & 0o600, 0o600);
+    }
+
+    #[test]
+    fn our_memory_is_never_shown_as_more_than_the_machine_has() {
+        assert_eq!(ours_of_the_machine(200, 3_000, 16_384), 3_200);
+        assert_eq!(ours_of_the_machine(9_000, 9_000, 16_384), 16_384);
+        assert_eq!(ours_of_the_machine(200, 3_000, 0), 3_200, "unread");
+    }
 
     /// Both readers of the other pools' catalog get one shape — each model as
     /// its id, capped only where asked — and are told whether those pools can

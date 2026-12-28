@@ -155,6 +155,54 @@ pub(super) fn map_gguf_architecture(path: &std::path::Path) -> crate::types::Mod
     crate::model::manifest::gguf_arch_to_model_architecture(&arch_str)
 }
 
+/// The files and connections this node may want open at once: 500 connections
+/// at most (`MAX_ESTABLISHED_CONNECTIONS_CEILING`), the API's, the models'
+/// parts and the database. It is also macOS' `OPEN_MAX`, past which its
+/// `setrlimit` refuses.
+#[cfg(unix)]
+const OPEN_FILES_WANTED: u64 = 10_240;
+
+/// The limit to ask for, or `None` where the present one is enough or cannot
+/// be raised.
+#[cfg(unix)]
+fn open_files_to_ask_for(now: u64, most: u64) -> Option<u64> {
+    let wanted = OPEN_FILES_WANTED.min(most);
+    (wanted > now).then_some(wanted)
+}
+
+/// Raise this process's limit on open files, which its workers inherit.
+///
+/// macOS starts a program with room for 256 and Linux with 1,024 — kept low
+/// for programs that call `select()` — while a node offering its whole machine
+/// holds up to 500 connections. Past the limit every new connection and every
+/// part of a model fails to open. Go's runtime raises it the same way at start.
+#[cfg(unix)]
+pub(super) fn raise_the_open_file_limit() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: fills the struct it is given.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return;
+    }
+    let before = limit.rlim_cur;
+    let Some(wanted) = open_files_to_ask_for(before, limit.rlim_max) else {
+        return;
+    };
+    limit.rlim_cur = wanted;
+    // SAFETY: reads the struct; the soft limit alone changes, within the hard one.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } == 0 {
+        tracing::info!(before, now = wanted, "Raised the limit on open files");
+    } else {
+        tracing::warn!(
+            limit = before,
+            error = %std::io::Error::last_os_error(),
+            "Could not raise the limit on open files; with many connections this node may fail to open more"
+        );
+    }
+}
+
 /// Try to open a URL in the default browser.
 pub(super) fn open_browser(url: &str) -> Result<(), String> {
     #[cfg(target_os = "linux")]
@@ -263,6 +311,20 @@ mod tests {
             SubsystemCriticality::Critical,
             SubsystemCriticality::NonCritical
         );
+    }
+
+    /// Raised to what the node wants, never past what the system allows it,
+    /// and never lowered.
+    #[cfg(unix)]
+    #[test]
+    fn the_open_file_limit_is_raised_within_what_the_system_allows() {
+        assert_eq!(
+            open_files_to_ask_for(256, u64::MAX),
+            Some(OPEN_FILES_WANTED)
+        );
+        assert_eq!(open_files_to_ask_for(1_024, 4_096), Some(4_096));
+        assert_eq!(open_files_to_ask_for(4_096, 4_096), None);
+        assert_eq!(open_files_to_ask_for(1_048_576, 1_048_576), None);
     }
 
     #[test]
