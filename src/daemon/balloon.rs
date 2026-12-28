@@ -77,10 +77,11 @@ const MOST_SWAPPED_MB: u64 = 64;
 /// memory was left. The field report's host answered to 124 MB.
 const PAST_FREE_MB: u64 = 128;
 
-/// Swap that must be free for that ([`Reading::swap_takes_a_shortage`]): what
-/// does not fit goes there, and nothing is killed. A machine without swap is
-/// never pressed.
+/// The swap a machine must have for that, and what must be free of it past a
+/// fifth ([`Reading::swap_for_a_shortage_mb`]): what does not fit goes there, and
+/// nothing is killed. A machine without swap is never pressed.
 const SWAP_TO_PRESS_MB: u64 = 512;
+const LEAST_SWAP_A_SHORTAGE_MB: u64 = PAST_FREE_MB + STEP_MB;
 
 /// How long such a shortage is held for the host to answer. The report's host
 /// took 4 s, and hosts that look at their guests every 10 are common.
@@ -96,11 +97,12 @@ const HOLD_STEP_MB: u64 = 16;
 /// this long, the next shortage is due.
 const PRESS_AGAIN_AFTER: Duration = Duration::from_secs(2);
 
-/// [`MOST_SWAPPED_MB`] of one such shortage.
+/// [`MOST_SWAPPED_MB`] of one such shortage, where the swap has that much room.
 const MOST_SWAPPED_PRESSING_MB: u64 = 384;
 
-/// What shortages may leave swapped out behind them, other programs' idle memory
-/// (141 MB after the first, in a real guest): past it, no further one is made.
+/// What an ask may leave swapped out behind it, other programs' idle memory (141 MB
+/// after the first shortage, in a real guest): past it, no further one is made, and
+/// a host that gives by itself is asked no longer.
 const MOST_LEFT_SWAPPED_MB: u64 = 384;
 
 /// The longest an ask for a request lasts, and one that only learns.
@@ -134,12 +136,15 @@ struct Reading {
 }
 
 impl Reading {
-    /// Is there swap for one more shortage, and a fifth of it left after?
+    /// What one more shortage may swap out and leave a fifth of the swap free:
     /// `systemd-oomd` ends programs from 90 % of the swap used, `earlyoom` from
-    /// 90 % of both.
-    fn swap_takes_a_shortage(&self) -> bool {
-        self.swap_free_mb.min(self.may_fill_mb)
-            >= SWAP_TO_PRESS_MB.max(MOST_SWAPPED_PRESSING_MB + self.swap_to_fill_mb() / 5)
+    /// 90 % of both. `None` where that is too little for one. A shortage of a fixed
+    /// 384 MB wanted 22 MB more than the reported machine had free.
+    fn swap_for_a_shortage_mb(&self) -> Option<u64> {
+        let all = self.swap_to_fill_mb();
+        let free = self.swap_free_mb.min(self.may_fill_mb);
+        let room = free.saturating_sub(all / 5).min(MOST_SWAPPED_PRESSING_MB);
+        (all >= SWAP_TO_PRESS_MB && room >= LEAST_SWAP_A_SHORTAGE_MB).then_some(room)
     }
 
     /// All the swap there is for this process, filled or not.
@@ -221,8 +226,10 @@ struct Returned {
     came_in: Duration,
     /// How much the machine's total grew by meanwhile.
     total_grew_mb: u64,
-    /// The ask went past what was free: the host had not moved before.
+    /// The ask went past what was free: the host had stopped giving, or never began.
     pressed: bool,
+    /// The host gave after that.
+    gave_pressed: bool,
     ended: Ended,
 }
 
@@ -231,7 +238,7 @@ struct Returned {
 enum Pressing {
     /// `SWARMLLM_PRESS_HOST=0`, as until 2026-12-27.
     Never,
-    /// Once the host has given nothing for [`STILL_FOR`].
+    /// Once the host has given nothing, or nothing more, for [`STILL_FOR`].
     WhereNothingComes,
     /// From the start: this host is known to give only then.
     AtOnce,
@@ -241,10 +248,13 @@ impl Pressing {
     fn of(learned: Option<Learned>) -> Self {
         if std::env::var("SWARMLLM_PRESS_HOST").is_ok_and(|v| v.trim() == "0") {
             Self::Never
-        } else if learned.is_some_and(|l| l.needs_a_shortage) {
-            Self::AtOnce
         } else {
-            Self::WhereNothingComes
+            match learned.and_then(|l| l.a_shortage_brings) {
+                Some(true) => Self::AtOnce,
+                // Known as long as the rest of what was learned, then tried again.
+                Some(false) if !learned.is_some_and(|l| l.is_old(Instant::now())) => Self::Never,
+                _ => Self::WhereNothingComes,
+            }
         }
     }
 }
@@ -265,7 +275,9 @@ fn ask(
     let mut total_mb = first.total_mb;
     let mut came_in = Duration::ZERO;
     let mut still = Duration::ZERO;
-    let mut pressed = false;
+    let (mut pressed, mut gave_pressed) = (false, false);
+    // What this shortage may swap out, or an ask without one.
+    let mut most_swapped_mb = MOST_SWAPPED_MB;
     // Taken where less than an ask leaves free was left, since the host last gave.
     let mut past_mb = 0;
     // Swap free as the shortage began, or the ask.
@@ -287,18 +299,19 @@ fn ask(
             still = Duration::ZERO;
             past_mb = 0;
             if pressed {
+                gave_pressed = true;
                 guest.let_go_of_the_first(swap_before_mb.saturating_sub(now.swap_free_mb));
+            } else if pressing != Pressing::Never && now.swap_for_a_shortage_mb().is_some() {
+                // A host that gives is worth other programs' idle memory: the
+                // reported one had returned 192 MB in 4 s when 64 were out.
+                most_swapped_mb = MOST_LEFT_SWAPPED_MB;
             }
         }
         if first.held_mb.saturating_sub(least_held) >= want_mb {
             break Ended::Enough;
         }
-        let most_swapped_mb = if pressed {
-            MOST_SWAPPED_PRESSING_MB
-        } else {
-            MOST_SWAPPED_MB
-        };
-        if swap_before_mb.saturating_sub(now.swap_free_mb) > most_swapped_mb {
+        let swapped_mb = swap_before_mb.saturating_sub(now.swap_free_mb);
+        if swapped_mb > most_swapped_mb {
             break Ended::Swapping;
         }
         // Under a shortage of its own making it cannot tell; the swap says it.
@@ -315,11 +328,11 @@ fn ask(
         let press = pressing != Pressing::Never
             && past_mb < LEFT_FREE_MB + STEP_MB + PAST_FREE_MB
             && match (past_mb, pressed) {
-                (1.., _) => true,
+                (1.., _) => swapped_mb + STEP_MB <= most_swapped_mb,
                 (0, true) => still >= PRESS_AGAIN_AFTER,
-                (0, false) => {
-                    pressing == Pressing::AtOnce || (still >= STILL_FOR && gave_at == first.held_mb)
-                }
+                // One that gave and stopped may have more for a shortage too: the
+                // reported host stood still at 320 and at 730 MB of 5,500.
+                (0, false) => pressing == Pressing::AtOnce || still >= STILL_FOR,
             };
         if now.available_mb >= LEFT_FREE_MB + STEP_MB {
             if !guest.take(STEP_MB) {
@@ -328,14 +341,12 @@ fn ask(
         } else if press {
             if past_mb == 0 {
                 let left_out = first.swap_free_mb.saturating_sub(now.swap_free_mb);
-                if !now.swap_takes_a_shortage() || left_out > MOST_LEFT_SWAPPED_MB {
+                most_swapped_mb = match now.swap_for_a_shortage_mb() {
+                    Some(mb) if left_out <= MOST_LEFT_SWAPPED_MB => mb,
                     // Where there never is swap for one, no later ask does better.
-                    break if now.swap_to_fill_mb() < SWAP_TO_PRESS_MB {
-                        Ended::StoodStill
-                    } else {
-                        Ended::NoSwapLeft
-                    };
-                }
+                    _ if now.swap_to_fill_mb() < SWAP_TO_PRESS_MB => break Ended::StoodStill,
+                    _ => break Ended::NoSwapLeft,
+                };
                 swap_before_mb = now.swap_free_mb;
             }
             if !pressed {
@@ -350,7 +361,7 @@ fn ask(
         } else if past_mb > 0
             && still < PRESSED_FOR
             && now.available_mb >= 2 * HOLD_STEP_MB
-            && swap_before_mb.saturating_sub(now.swap_free_mb) + 2 * HOLD_STEP_MB <= most_swapped_mb
+            && swapped_mb + 2 * HOLD_STEP_MB <= most_swapped_mb
         {
             if !guest.take(HOLD_STEP_MB) {
                 break Ended::Failed;
@@ -370,6 +381,7 @@ fn ask(
         came_in,
         total_grew_mb: total_mb.saturating_sub(first.total_mb),
         pressed,
+        gave_pressed,
         ended,
     })
 }
@@ -390,8 +402,9 @@ struct Learned {
     /// does unless it may take memory back when it runs out, and so do
     /// Hyper-V's and Xen's. Seen as the memory came.
     outside_total: bool,
-    /// It gave nothing while memory was left, and gave under a shortage.
-    needs_a_shortage: bool,
+    /// Whether it gave under a shortage what it had not given without one. `None`
+    /// where none was made.
+    a_shortage_brings: Option<bool>,
     asked_at: Instant,
 }
 
@@ -419,9 +432,11 @@ impl Learned {
                 0 => before.is_some_and(|b| b.outside_total),
                 mb => got.total_grew_mb * 2 >= mb,
             },
-            needs_a_shortage: match got.mb {
-                0 => before.is_some_and(|b| b.needs_a_shortage),
-                _ => got.pressed,
+            // "Nothing" is the host's word only where it had its time to answer.
+            a_shortage_brings: match (got.gave_pressed, got.pressed && its_answer) {
+                (true, _) => Some(true),
+                (false, true) => Some(false),
+                (false, false) => before.and_then(|b| b.a_shortage_brings),
             },
             asked_at: now,
         }
@@ -431,7 +446,7 @@ impl Learned {
     /// for a load: what came back before, as far as it comes in the time a load
     /// waits for it ([`FETCH_LIMIT`]).
     fn returnable_mb(&self, held_mb: u64, now: Instant) -> u64 {
-        if now.saturating_duration_since(self.asked_at) >= COUNTED_FOR {
+        if self.is_old(now) {
             return 0;
         }
         let in_time = (FETCH_LIMIT.as_millis() as u64 * 1024)
@@ -448,7 +463,12 @@ impl Learned {
     /// Is the host to be asked again, where memory is missing?
     fn asked_long_ago(&self, now: Instant) -> bool {
         let since = now.saturating_duration_since(self.asked_at);
-        since >= COUNTED_FOR || (self.may_give_more && since >= ASK_FOR_MORE_AFTER)
+        self.is_old(now) || (self.may_give_more && since >= ASK_FOR_MORE_AFTER)
+    }
+
+    /// Was it learned too long ago to be counted on?
+    fn is_old(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.asked_at) >= COUNTED_FOR
     }
 }
 
@@ -862,6 +882,8 @@ mod tests {
         stop_at: Option<Duration>,
         /// It gives only once more is taken than is free, and then this much.
         a_shortage_gives: Option<u64>,
+        /// But this much in all by itself, before.
+        gently: u64,
         giving: u64,
         swapped: u64,
         /// Other programs' memory that nobody uses: swapped out first.
@@ -895,6 +917,7 @@ mod tests {
                 clock: Duration::ZERO,
                 stop_at: None,
                 a_shortage_gives: None,
+                gently: 0,
                 giving: 0,
                 swapped: 0,
                 others_idle: 0,
@@ -964,8 +987,11 @@ mod tests {
             }
             let mut back = (self.per_second * how_long.as_millis() as u64 / 1000).min(self.willing);
             if self.a_shortage_gives.is_some() {
-                back = back.min(self.giving);
-                self.giving -= back;
+                let gently = back.min(self.gently);
+                self.gently -= gently;
+                let pressed = (back - gently).min(self.giving);
+                self.giving -= pressed;
+                back = gently + pressed;
             }
             self.willing -= back;
             back += u64::from(self.drifts > 0);
@@ -1000,20 +1026,29 @@ mod tests {
         assert_eq!((got.mb, got.ended), (0, Ended::StoodStill));
         assert_eq!(got.took, STILL_FOR + PRESSED_FOR);
 
-        // One that gives a part of it is worth that part.
-        let got = ask(
-            &mut Vm::reported(1000),
-            3000,
-            FETCH_LIMIT,
-            Pressing::WhereNothingComes,
-        )
-        .unwrap();
+        // One that gives a part of it is worth that part, and is pressed once for
+        // the rest.
+        let part = || Vm::reported(1000);
+        let got = ask(&mut part(), 3000, FETCH_LIMIT, Pressing::WhereNothingComes).unwrap();
         assert_eq!((got.mb, got.ended), (1000, Ended::StoodStill));
+        assert_eq!((got.pressed, got.gave_pressed), (true, false));
         // The wait for more is no part of what it took to come.
         assert_eq!(
-            (got.came_in + STILL_FOR, got.came_in.as_secs()),
+            (got.came_in + STILL_FOR + PRESSED_FOR, got.came_in.as_secs()),
             (got.took, 10)
         );
+        // Known to bring nothing, no load makes another for as long as that counts.
+        let mut learned = Learned::after(None, got, Instant::now());
+        assert_eq!(learned.a_shortage_brings, Some(false));
+        assert_eq!(Pressing::of(Some(learned)), Pressing::Never);
+        let again = ask(&mut part(), 3000, FETCH_LIMIT, Pressing::Never).unwrap();
+        assert_eq!((again.mb, again.took + PRESSED_FOR), (1000, got.took));
+        let after = Learned::after(Some(learned), again, Instant::now());
+        assert_eq!(after.a_shortage_brings, Some(false));
+        if let Some(long_ago) = Instant::now().checked_sub(COUNTED_FOR) {
+            learned.asked_at = long_ago;
+            assert_eq!(Pressing::of(Some(learned)), Pressing::WhereNothingComes);
+        }
     }
 
     /// The reported machine: a host that gives nothing while memory is left.
@@ -1033,7 +1068,8 @@ mod tests {
             "{got:?}"
         );
         let learned = Learned::after(None, got, Instant::now());
-        assert!(learned.needs_a_shortage);
+        assert_eq!(learned.a_shortage_brings, Some(true));
+        assert_eq!(Pressing::of(Some(learned)), Pressing::AtOnce);
         assert!(learned.returnable_mb(5538, Instant::now()) >= 2900);
 
         // Known to need it, a load does not first wait for what never comes.
@@ -1071,6 +1107,71 @@ mod tests {
         assert_eq!(got.ended, Ended::Enough, "{got:?}");
     }
 
+    /// The reported machine on 2026-12-28: its host gave 320 MB by itself and stopped,
+    /// and "stood still" was believed; 566 of its 1,024 MB of swap were free, 22 fewer
+    /// than a shortage of a fixed size wanted.
+    #[test]
+    fn a_host_that_gave_a_little_and_stopped_is_pressed_for_the_rest() {
+        let reported = || {
+            let mut vm = Vm::that_needs_a_shortage(5000);
+            (vm.gently, vm.swap_free) = (320, 566);
+            vm
+        };
+        let mut vm = reported();
+        let got = ask(&mut vm, 3000, LEARN_LIMIT, Pressing::WhereNothingComes).unwrap();
+        assert_eq!(
+            (got.ended, got.gave_pressed),
+            (Ended::Enough, true),
+            "{got:?}"
+        );
+        assert!(
+            vm.swap_free >= 1024 / 5,
+            "a fifth stays free: {}",
+            vm.swap_free
+        );
+        // With the swap an ask may leave in use filled by others, it ends there.
+        let mut vm = reported();
+        vm.others_idle = 5000;
+        let got = ask(&mut vm, 3000, LEARN_LIMIT, Pressing::WhereNothingComes).unwrap();
+        assert_eq!(
+            (got.ended, got.pressed),
+            (Ended::NoSwapLeft, true),
+            "{got:?}"
+        );
+        assert!(got.mb >= 320 + 384 && vm.swap_free + STEP_MB >= 1024 / 5);
+        // Switched off, it is let be where it stops.
+        let got = ask(&mut reported(), 3000, LEARN_LIMIT, Pressing::Never).unwrap();
+        assert_eq!((got.mb, got.ended), (320, Ended::StoodStill));
+    }
+
+    /// While the balloon shrinks, other programs' idle memory may go out for it: the
+    /// reported ask was let go at 64 MB, 4 s in, with 192 MB returned.
+    #[test]
+    fn an_ask_the_host_answers_goes_on_past_a_little_swap() {
+        let gives = |swaps| {
+            let mut vm = Vm::reported(5000);
+            // Nothing is out before the host has given.
+            (vm.free, vm.swaps, vm.swap_free, vm.swap_total) = (300, swaps, 4096, 4096);
+            vm
+        };
+        let mut vm = gives(8);
+        let got = ask(&mut vm, 2000, FETCH_LIMIT, Pressing::WhereNothingComes).unwrap();
+        assert_eq!((got.ended, got.pressed), (Ended::Enough, false), "{got:?}");
+        assert!(4096 - vm.swap_free > MOST_SWAPPED_MB);
+        // Not without end, and not where the swap has no room or it is switched off.
+        let mut vm = gives(20);
+        let got = ask(&mut vm, 2000, FETCH_LIMIT, Pressing::WhereNothingComes).unwrap();
+        assert_eq!(got.ended, Ended::Swapping, "{got:?}");
+        assert!(4096 - vm.swap_free <= MOST_LEFT_SWAPPED_MB + 20);
+        for (swap_free, pressing) in [(900, Pressing::WhereNothingComes), (4096, Pressing::Never)] {
+            let mut vm = gives(20);
+            vm.swap_free = swap_free;
+            let got = ask(&mut vm, 2000, FETCH_LIMIT, pressing).unwrap();
+            assert_eq!(got.ended, Ended::Swapping, "{got:?}");
+            assert!(swap_free - vm.swap_free <= MOST_SWAPPED_MB + 20);
+        }
+    }
+
     /// The guest's system swaps out until it is no longer short, and a host
     /// that looks now and then finds nothing: 0 MB came back in one real guest
     /// of five. The shortage is held until such a host has looked.
@@ -1101,8 +1202,8 @@ mod tests {
         for (swap_free, swap_total, ended) in [
             (0, 0, Ended::StoodStill),
             (511, 511, Ended::StoodStill),
-            (511, 1024, Ended::NoSwapLeft),
-            (1100, 4096, Ended::NoSwapLeft),
+            (395, 1024, Ended::NoSwapLeft),
+            (1010, 4096, Ended::NoSwapLeft),
         ] {
             let mut vm = Vm::that_needs_a_shortage(5000);
             (vm.swap_free, vm.swap_total) = (swap_free, swap_total);
@@ -1130,15 +1231,10 @@ mod tests {
             "{} taken",
             vm.taken
         );
-        // One that gives gently is never pressed.
-        let got = ask(
-            &mut Vm::reported(1000),
-            3000,
-            FETCH_LIMIT,
-            Pressing::WhereNothingComes,
-        )
-        .unwrap();
-        assert!(!got.pressed);
+        // One that gives all it is asked for by itself is never pressed.
+        let mut vm = Vm::reported(1000);
+        let got = ask(&mut vm, 1000, FETCH_LIMIT, Pressing::WhereNothingComes).unwrap();
+        assert_eq!((got.ended, got.pressed), (Ended::Enough, false));
     }
 
     #[test]
@@ -1161,7 +1257,7 @@ mod tests {
         let read = read.with_the_swap_of("SwapTotal: 4194304 kB\nSwapFree: 3145728 kB\n");
         let read = read.unwrap();
         assert_eq!((read.swap_free_mb, read.swap_total_mb), (3072, 4096));
-        assert!(!read.swap_takes_a_shortage());
+        assert_eq!(read.swap_for_a_shortage_mb(), None);
         let got = ask(&mut vm, 3000, LEARN_LIMIT, Pressing::WhereNothingComes).unwrap();
         assert_eq!((got.pressed, got.ended), (false, Ended::StoodStill));
 
@@ -1195,6 +1291,7 @@ mod tests {
             came_in: Duration::from_secs(secs),
             total_grew_mb: 0,
             pressed: false,
+            gave_pressed: false,
             ended,
         }
     }

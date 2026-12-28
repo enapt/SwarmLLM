@@ -5036,9 +5036,10 @@ notifier); every other return is the host's own policy, and no published control
 **Read on that machine, v0.3.365, 2026-12-28:** it still offers 0 of 36. Two asks: 4,548 MB wanted, 192 returned in 4 s, let go at 64 MB swapped ("swapping"); 5,043 wanted,
 320 returned in 24 s, then nothing for 12 s ("stood_still"). On v0.3.366, freshly started: 2,972 wanted, 730 returned in 43 s, "stood_still" again, never pressed; it offers 1,050 MB. Beside them: 5.5 GB in the balloon, 385 MB available, 458 of 1,024 MB of swap in use; its owner sees it fill again when idle. Later that day (v0.3.366): 5,622 wanted,
 384 returned in 26 s ("stood_still"), then 5,745 wanted, pressed for the first time, 192 returned in 17 s ("no_swap_left"): (2) below is what stops it.
-**Next:** (1) `balloon::ask` makes a shortage only where the balloon never moved (`gave_at == first.held_mb`): a host that gave a little and stopped is never pressed. Press it too; and
-an ask whose balloon is still shrinking goes on past 64 MB swapped. (2) A shortage wants 588 MB of free swap there (384 and a fifth of it), 22 more than there was: take a smaller one.
-Both on the test hosts first, with the swap half full. (3) Even whole, the machine has ~4.5 GB for a model of 5.4: it should offer the layers that fit.
+**Built 2026-12-29:** a host that gave a little and stopped is pressed as one that gave nothing; a shortage is as large as the swap takes (192 to 384 MB, a fifth of the swap
+left free); a host that gives may cost 384 MB of other programs' idle memory in swap, not 64; one a shortage brought nothing from is let be for six hours. In a real guest
+(QEMU, 3 GB) whose host gave 320 MB by itself and the rest only to a shortage, 458 of 1,024 MB of swap in use: 1,070 of 1,000 MB asked for in 21 s, 58 MB left in swap.
+**Next:** (1) the reported machine on the release that has it (`host_asked`). (2) Even whole, it has ~4.5 GB for a model of 5.4: it should offer the layers that fit.
 If its host returns less than 100 MB a second, a 5 GB model needs more than the 60 s a load waits: then fetch while loading, part by part. Small: under a memory limit of this program's own, what OTHER
 programs swap during an ask is taken off what the ask holds (`ThisMachine::read`, `swapped_mb`), so the room beside it reads a little short until it ends.
 
