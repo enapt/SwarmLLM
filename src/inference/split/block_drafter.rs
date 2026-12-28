@@ -988,11 +988,16 @@ pub(crate) fn plan_in(dir: &Path) -> Option<BlockPlan> {
     plan_of(&dir.join(BLOCK_DRAFTER_FILE))
 }
 
-/// [`BlockPlan`] of the drafter at `path`, off its header.
+/// [`BlockPlan`] of the drafter at `path`, off the header this process keeps
+/// (`HeaderCache`, checked against the file each time). Asked for every reply
+/// of a split, and a drafter's file carries its model's whole word list: 60-80 ms
+/// before the first word of each Gemma 4 26B reply (#811).
 pub(super) fn plan_of(path: &Path) -> Option<BlockPlan> {
-    let file = std::fs::File::open(path).ok()?;
-    let ct = gguf_file::Content::read(&mut std::io::BufReader::new(file)).ok()?;
-    let target_layers = target_layers_in(&ct).filter(|l| !l.is_empty())?;
+    let header = super::gguf_meta::HeaderCache::of_this_process()
+        .read(path)
+        .ok()?;
+    let ct = &header.content_without_vocabulary;
+    let target_layers = target_layers_in(ct).filter(|l| !l.is_empty())?;
     let block_size = ct
         .metadata
         .get("dflash.block_size")
@@ -2894,6 +2899,43 @@ mod tests {
             drafter_home(takes, card_full, Some((Some(4_000 * MB), 3_000 * MB))),
             DrafterHome::NoRoom
         );
+    }
+
+    /// Every reply of a split asks what its drafter reads, and each one parsed
+    /// the drafter's whole header for it (#811). Swapped for another of its
+    /// length and time, the file is still answered from the parse that is kept;
+    /// with a time of its own it is read again.
+    #[test]
+    fn a_drafters_plan_is_read_off_the_kept_header() {
+        use gguf_file::Value;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(BLOCK_DRAFTER_FILE);
+        let an_hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3_600);
+        let write = |block: u32, at: std::time::SystemTime| {
+            let layers = Value::Array(vec![Value::U32(3), Value::U32(9)]);
+            let block = Value::U32(block);
+            let md = [
+                ("dflash.target_layers", &layers),
+                ("dflash.block_size", &block),
+            ];
+            let mut file = std::fs::File::create(&path).unwrap();
+            gguf_file::write(&mut file, &md, &[]).unwrap();
+            file.set_modified(at).unwrap();
+        };
+        let plan = |block_size| {
+            Some(BlockPlan {
+                target_layers: vec![2, 8],
+                block_size,
+            })
+        };
+        write(8, an_hour_ago);
+        assert_eq!(plan_of(&path), plan(8));
+        write(16, an_hour_ago);
+        assert_eq!(plan_of(&path), plan(8), "parsed again for the next reply");
+        write(16, an_hour_ago + std::time::Duration::from_secs(60));
+        assert_eq!(plan_of(&path), plan(16), "another file is another plan");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(plan_of(&path), None);
     }
 
     /// What a drafter is charged before its load is what it is charged after:

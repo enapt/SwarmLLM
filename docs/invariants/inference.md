@@ -2635,6 +2635,10 @@ pool's too, so a request's plan and its prompt share a parse). A replaced header
 geometry. Test `a_prompts_template_is_read_off_the_kept_header` (red with `SWARMLLM_HEADER_CACHE=0`). Prior art: llama.cpp
 and vLLM read the template once, when the model loads.
 
+**And a drafter's plan (2026-12-29, #811).** `block_drafter::plan_of` (which layers the drafter reads, how long its block is) is asked for every reply of a split, and parsed `block_drafter.gguf`'s header each
+time. Gemma's carries the model's 262,144 words, so 60-80 ms passed between the plan and the prompt pass of every reply of Gemma 4 26B, and 0-1 ms for Qwen3.8 27B, whose drafter's file has none (12-28 20:22-20:48Z, 24 replies
+each). Test `a_drafters_plan_is_read_off_the_kept_header`.
+
 (2026-10-27, FUTURE_WORK #360) — `split::HeaderCache`, read by
 `ModelProcessPool::segment_geometry` and so by every footprint estimate.
 **What it replaced**: each estimate parsed `gguf_header.bin` afresh. One plan of

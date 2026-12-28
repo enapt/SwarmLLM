@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #811**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #813**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -5070,6 +5070,19 @@ that may not show the two kinds (`sysctl hw.nperflevels`). Build only if a narro
 **Keep:** work stealing already gives a slow core less; the default quality of service of a program started in Terminal
 probably reaches the fast cores (not measured).
 
+#### #812 — A shared reply's first word waits for the far computer's word that it has room
+`P3` · splits / latency · **OPEN** — 2026-12-29 · found reading #808's log; related: #649, #252 (b), #811
+
+**Now:** the prompt pass sends nothing to a peer before the peer's answer to `PromptAdmissionAsk`. This node's own layers
+run beside the question (#649), so the wait shows only where they are done before the round trip: Gemma 4 26B, 4 layers
+here, 33 tokens, Australia 153 ms away: 0-130 ms of a first word of 650-900 (85 or more in 9 of 18 replies). Never for
+the 27B's 21 layers. A nearer first part and a farther peer make it larger.
+**Next:** a SHORT prompt needs no answer first: its rows are small (33 tokens: 99 KB) and the peer admits the forward itself
+as it arrives. What must be kept: the peer's figure for the re-plan (`note_peer_prompt_refusal`) in place of the bar a
+refused forward sets in dispatch, and a peer that would first LOAD the layers is still asked first (`LayersCounted::Loading`).
+So: send at once where the peer's worker already holds the layers and the rows are under, say, 256 KB, and let a refusal
+that arrives while the pass waits end it as `before_a_send` does.
+
 #### #810 — A model held here as two runs with a gap between them never moves onto the card
 `P3` · worker memory / splits · **OPEN** — 2026-12-29 · found reading #809; related: #461, #571, #809
 
@@ -6538,6 +6551,7 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 
 **Closed 2026-12-28** (#795, #801)
 
+- #811 — Every reply of a split parsed the header of its model's word guesser, the model's whole word list with it: 60-80 ms before the first word of each Gemma 4 26B reply — FIXED 2026-12-29 (`block_drafter::plan_of` reads the header this process keeps) → `docs/invariants/inference.md` § the prompt's template.
 - #809 — A split's part on this computer that loaded beside another model kept the few layers it had got onto the card for as long as it was loaded, the card long free: the request's own question about room held the worker it would have moved — FIXED 2026-12-29 (`admit_prompt` steps aside for the move; a drafter leaves its room) → `docs/invariants/memory.md` § "The card too: the owner's request…".
 - #808 — Every reply of a far split asked for rows only the guessers beside the first segment read, 900 KB with its first word, also where the far end guessed better each time — FIXED 2026-12-29 (`whose_round`: what a reply showed is kept, and those guessers sit out 2, 4, 8, 16 replies) → `docs/invariants/inference.md`.
 - #807 — An update that could not start its new version could bring down the node, which is meant to run on: the restart changed the process before it knew whether it would succeed — FIXED 2026-12-29 (`update_restart::become_the`) → `docs/invariants/state-and-config.md` § "A restart that fails leaves the process whole".
