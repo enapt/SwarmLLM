@@ -1414,6 +1414,35 @@ run for aarch64 under QEMU (`~/swarmllm-ref/armtest-q2`): green on `-cpu max` (i
 the switch at 0; red on `max` alone with a scale lane or an activation half planted wrong. CI's macOS runners are M1:
 there `dot` runs.
 
+**A weight is packed as it is read (2026-12-28, #424).** A load on the processor filled fresh memory three times for one
+weight: the file's bytes read whole, then repacked into a second allocation, then gate|up and Q|K|V joined, on one
+thread, into a third. `repack::read_for_products` reads 4 MB at a time into two chunks it reuses while the pool packs the
+one before into the weight's final blocks, and what the join would make is read as one weight (`loader::read_as_one`, a
+card's way since 12-17). Which weights: `gguf_file::is_a_products_weight` (a layer's projections and an output head of its
+own); anything else is read in the file's layout. A/B in one binary: `SWARMLLM_LOAD_READ=apart`.
+**Measured** (`prefill_bench`, Ryzen 7 5800H, one load a process, files cached, arms in turn, 4 each, large pages off in both
+so that the kernel's search for them is not in it, `docs/invariants/memory.md` § "Large memory pages"): Llama 3.2 3B
+Q4_K_M 1,467-1,504 → 878-994 ms, peak memory 2.82-2.85 → 2.38-2.40 GB; Llama 3.1 8B 3,591-4,113 → 1,827-1,987 ms,
+6.2-6.5 → 5.2 GB. The same fixed forward's scores bit for bit (`SWARM_BENCH_FINGERPRINT`).
+**What a change must keep:** a chunk is TAKEN from its thread's cell, never borrowed across the pool's work: a thread
+waiting for the pool may be handed another load; the blocks' length is set only once every part is packed; four rows wider
+than a chunk (a damaged file's word) are read the old way, since a chunk is not refusable; a slice of a
+joined weight copied to a card (`QMatMul::copy_on`, a guess head's gate and up) is its own rows, no longer refused.
+Prior art: llama.cpp packs in `set_tensor` straight from the mapped file, on one thread (`ggml-cpu/repack.cpp`); vLLM's
+merged linears read each part into its slice of the one weight.
+
+**What a load does not need the weights for runs beside them (2026-12-28, #424).** The header was parsed twice, the
+vocabulary's tokenizer was built after the last layer, and a small model of another vocabulary (#752) had its words matched
+by spelling on ONE thread, first in the daemon that chooses it and again in the worker once the big model was in. Now the
+header is parsed once (`ShardReader::new` takes its bytes), the tokenizer is made on a thread beside the weights
+(`load_model_from_content`, `waited_ms` on its log line), and `model_worker::match_words_beside_the_load` starts the match
+when the load starts; `SpelledWords::between` sorts and looks up on the pool. **Measured** (Llama 3.2 3B with Qwen 2.5's 0.5B
+beside it, Ryzen 7 5800H): the match 291-307 ms before, 157-165 now, and beside the load; the tokenizer's 88 ms waited for by nobody (`waited_ms=0`); the first word of a cold start 1.9-2.4 s in v0.3.365 and 1.3-1.6 now (1.0-1.3 with the small model read after the first word, § "A whole model guesses with a small sibling") on the card, 5.3-5.9 s and 2.0-2.1 (1.7-1.8), most of it the packing above on the processor.
+**What a change must keep:** the matched words' lock is held across the pool's work, so nothing that runs ON the pool may
+ask for them; the sort's order is total (spelling, raw byte last, number), so any number of threads gives one answer; the
+card's allocations stay on the load's own thread (`allocating_long_lived` is the thread's).
+Prior art: llama.cpp reads its vocabulary before the tensors, one after the other (`llama_model_load`).
+
 ## Idle rayon workers spin 200 µs before they sleep — the vendored `rayon-core` (2026-10-14)
 
 **The rule**: every rayon pool in the binary runs on `vendor/rayon-core` (1.13.0 + one patch,

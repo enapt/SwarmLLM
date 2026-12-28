@@ -62,12 +62,52 @@ fn reads_through_a_fresh_buffer() -> bool {
     *FRESH.get_or_init(|| std::env::var("SWARMLLM_LOAD_READ").as_deref() == Ok("fresh"))
 }
 
+/// SwarmLLM patch: whether a weight products multiply by is read as they read it
+/// (`ggml_file::products_weight_read`), those read together as one. Off with
+/// `SWARMLLM_LOAD_READ=apart` — each weight whole in the file's layout, then
+/// repacked, then joined, as before 2026-12-28 — and with `fresh`. Read once.
+pub fn reads_for_products() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(std::env::var("SWARMLLM_LOAD_READ").as_deref(), Ok("apart") | Ok("fresh"))
+    })
+}
+
+/// SwarmLLM patch: is this tensor only ever a product's weight? A layer's
+/// projections and an output head of its own, by the names every family gives
+/// them; other 2-D tensors (a router, an expert stacked with its fellows, a
+/// token table) are read in the file's layout.
+fn is_a_products_weight(name: &str) -> bool {
+    if name == "output.weight" {
+        return true;
+    }
+    let mut parts = name.split('.');
+    parts.next() == Some("blk")
+        && parts.next().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
+        && matches!(
+            parts.next(),
+            Some("attn_q" | "attn_k" | "attn_v" | "attn_qkv" | "attn_output" | "ffn_gate" | "ffn_up" | "ffn_down")
+        )
+        && parts.next() == Some("weight")
+        && parts.next().is_none()
+}
+
 impl TensorInfo {
     pub fn read<R: std::io::Seek + std::io::Read>(
         &self,
         reader: &mut R,
         tensor_data_offset: u64,
         device: &Device,
+    ) -> Result<QTensor> {
+        self.read_as(reader, tensor_data_offset, device, false)
+    }
+
+    fn read_as<R: std::io::Seek + std::io::Read>(
+        &self,
+        reader: &mut R,
+        tensor_data_offset: u64,
+        device: &Device,
+        for_products: bool,
     ) -> Result<QTensor> {
         let tensor_elems = self.shape.elem_count();
         let block_size = self.ggml_dtype.block_size();
@@ -82,12 +122,12 @@ impl TensorInfo {
         // (`ggml_file::qtensor_read`), never a fresh buffer of its whole size
         // first. `SWARMLLM_LOAD_READ=fresh` is the old read, the A/B.
         if !reads_through_a_fresh_buffer() {
-            return super::ggml_file::qtensor_read(
-                self.ggml_dtype,
-                reader,
-                self.shape.dims().to_vec(),
-                device,
-            );
+            let dims = self.shape.dims().to_vec();
+            return if for_products && reads_for_products() {
+                super::ggml_file::products_weight_read(self.ggml_dtype, reader, dims, device)
+            } else {
+                super::ggml_file::qtensor_read(self.ggml_dtype, reader, dims, device)
+            };
         }
         let mut raw_data = vec![0u8; size_in_bytes];
         reader.read_exact(&mut raw_data)?;
@@ -549,7 +589,7 @@ impl Content {
             Some(tensor_info) => tensor_info,
             None => crate::bail!("cannot find tensor info for {name}"),
         };
-        tensor_info.read(reader, self.tensor_data_offset, device)
+        tensor_info.read_as(reader, self.tensor_data_offset, device, is_a_products_weight(name))
     }
 }
 
@@ -608,4 +648,31 @@ pub fn write<W: std::io::Seek + std::io::Write>(
         w.write_all(&vec![0u8; padding])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod products_weight_tests {
+    use super::is_a_products_weight;
+
+    /// Only what every reader of it multiplies by: a router, one expert of many, a token
+    /// table and a bias keep the file's layout.
+    #[test]
+    fn a_products_weight_is_known_by_its_name() {
+        for name in ["blk.0.attn_q.weight", "blk.31.ffn_down.weight", "blk.7.attn_qkv.weight", "output.weight"] {
+            assert!(is_a_products_weight(name), "{name}");
+        }
+        for name in [
+            "token_embd.weight",
+            "output_norm.weight",
+            "blk.0.attn_q.bias",
+            "blk.0.attn_q_norm.weight",
+            "blk.0.ffn_gate.3.weight",
+            "blk.0.ffn_gate_inp.weight",
+            "blk.0.ffn_up_exps.weight",
+            "v.blk.0.attn_q.weight",
+            "blk.x.attn_q.weight",
+        ] {
+            assert!(!is_a_products_weight(name), "{name}");
+        }
+    }
 }

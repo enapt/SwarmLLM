@@ -4,6 +4,7 @@ paths:
   - "src/inference/model_worker.rs"
   - "src/inference/worker_ipc.rs"
   - "src/inference/cuda_pool.rs"
+  - "src/inference/large_pages.rs"
   - "src/inference/*pace.rs"
   - "src/inference/slot_table.rs"
   - "src/inference/split/kv_*.rs"
@@ -45,7 +46,7 @@ A resource taken before an `.await` is returned by a guard releasing on DROP; `c
 
 ## A worker's stream has ONE writer at a time (#430)
 
-The worker's IPC writer is the main loop's; **`IpcWriter::second_handle`** exists for ONE use, `model_worker::PromptProgressOut::open`. A forward reports through `KvCacheStore::note_prompt_progress`.
+The worker's IPC writer is the main loop's; **`IpcWriter::second_handle`** exists for ONE use, `model_worker::PromptProgressOut::open`.
 
 → `docs/invariants/network.md` § "A hand-off's prompt read is reported while it runs"
 
@@ -69,13 +70,13 @@ Idle starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHandle:
 
 ## A model process holds ONE copy of the output head (#458)
 
-**`split::OutputHeadLent::of`** lends the head to the next load, taken only via `split::lent_output_head`; a borrower runs on the LENDER's device (`split::device_of_the_lent_head`). The daemon charges it once (`charge_what_its_guessers_hold`). A/B `SWARMLLM_SHARE_OUTPUT_HEAD=0`.
+**`split::OutputHeadLent::of`** lends the head to the next load, taken only via `split::lent_output_head`; a borrower runs on the LENDER's device (`split::device_of_the_lent_head`). A/B `SWARMLLM_SHARE_OUTPUT_HEAD=0`.
 
 → `docs/invariants/memory.md` § "A model process holds one copy of the output head", § "The tail's growth is priced at the mean layer"
 
 ## A long prompt asks for the room back (#454)
 
-**`ModelProcessPool::make_room_for_a_longer_prompt`** reloads a fitted whole placement that refused a prompt as too long (`Shortfall::TooLong`), only where that keeps MORE and no other request uses it, under the spawn lock. A/B `SWARMLLM_LONG_PROMPT_RELOAD=0`.
+**`ModelProcessPool::make_room_for_a_longer_prompt`** reloads a fitted whole placement that refused a prompt as too long (`Shortfall::TooLong`), only where that keeps MORE and no other request uses it. A/B `SWARMLLM_LONG_PROMPT_RELOAD=0`.
 
 → `docs/invariants/memory.md` § "A long prompt asks for the room back"
 
@@ -109,6 +110,12 @@ Idle starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHandle:
 
 → `docs/invariants/memory.md` § "A far end that skips rows holds only those it ran"
 
+## Large memory pages are taken while free, never waited for
+
+**`large_pages::before_filling`** before a weight or saved prompt fills fresh memory: the kernel stalls to make what it lacks. A/B `SWARMLLM_LARGE_PAGES=always`.
+
+→ `docs/invariants/memory.md` § "Large memory pages are taken while free"
+
 ## A split's stored prompt lives in the worker's prefix cache (#10)
 
 Chain-keyed entries in the worker's `PrefixCache`, no second store (#440). In `handle_forward`: look up BEFORE admission, hydrate AFTER; copy once the answer is SENT (`plan_chain_insert`, `finish_chain_insert`). A/B `SWARMLLM_SPLIT_PROMPT_SAVE=before-answer`. A split's DRAFTER keeps its own in RAM (#705). A gone worker: none (#715).
@@ -135,7 +142,7 @@ In `handle_forward` only the FIRST piece of a `prompt_span` is admitted, for the
 
 ## A fan-out to every worker is bounded, and the two waits mean different things
 
-**`ModelProcessPool::notify_every_worker` is the one fire-and-forget fan-out** (`cancel_request`, `release_request_kv`) (#74). A LOCK timeout stands down; a SEND timeout marks the worker `dead`.
+**`ModelProcessPool::notify_every_worker` is the one fire-and-forget fan-out** (#74). A LOCK timeout stands down; a SEND timeout marks the worker `dead`.
 
 → `docs/invariants/memory.md` § "`ModelProcessPool::notify_every_worker` — a fan-out to every worker is bounded"
 
@@ -147,7 +154,7 @@ In `handle_forward` only the FIRST piece of a `prompt_span` is admitted, for the
 
 ## A card's free memory is read after a synchronize
 
-**`kv_budget::device_free_and_total_bytes`** synchronizes the stream before `mem_get_info`; every budget decision reaches the card through `SplitModel::kv_budget_now`. Guard: `the_cards_free_memory_is_read_after_a_synchronize`; A/B `SWARMLLM_KV_DEVICE_SYNC=0`. `reply_reserve_positions(max_tokens)` is a REQUIRED argument of `ensure_room_for_prompt`.
+**`kv_budget::device_free_and_total_bytes`** synchronizes the stream before `mem_get_info`; every budget decision reaches the card through `SplitModel::kv_budget_now`. Guard: `the_cards_free_memory_is_read_after_a_synchronize`; A/B `SWARMLLM_KV_DEVICE_SYNC=0`.
 
 → `docs/invariants/memory.md` § "A card's free memory is read after a synchronize"
 
@@ -167,7 +174,7 @@ The loader records it whatever `inference.max_seq_len_override` says (#440). A b
 
 `unload_model` waits until the card reads free (`await_card_memory_back`), THEN releases the budget. A path sending a worker loading work sets `WorkerHandle::asked_to_load` first. A/B `SWARMLLM_CARD_MEMORY_BACK=0`.
 
-→ `docs/invariants/memory.md` § "Graphics memory has ONE owner" (**And a retired card worker's memory is waited for**)
+→ `docs/invariants/memory.md` § "Graphics memory has ONE owner"
 
 ## The daemon holds no CUDA context — only workers do
 

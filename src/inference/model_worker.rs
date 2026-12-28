@@ -15807,6 +15807,9 @@ async fn handle_generate(
     let model_id = gen.model_id.clone();
     let (layer_start, layer_end) = (gen.layer_range.0 as usize, gen.layer_range.1 as usize);
 
+    if !models.contains_key(&(layer_start, layer_end, 0, 1)) {
+        match_words_beside_the_load(data_dir, gen.sibling_drafter.as_ref());
+    }
     // Generate is always non-TP (full local inference)
     ensure_model_loaded(
         models,
@@ -16689,6 +16692,27 @@ fn keep_what_a_stopped_read_left(
     }
 }
 
+/// Have the words of the small model that is to guess here matched with the big
+/// one's while the big one's weights are read: the two headers are all it takes
+/// (#424). Whoever needs them first waits for the lock [`spelled_words`] holds,
+/// and finds them made. A small model then refused for lack of room leaves them
+/// made for nothing: what it needs is known only once the big one is in.
+fn match_words_beside_the_load(
+    data_dir: &std::path::Path,
+    ask: Option<&crate::inference::worker_ipc::SiblingDrafterAsk>,
+) {
+    let Some((target, own)) =
+        ask.and_then(|ask| Some((ask.spelled_for.clone()?, ask.model_id.clone())))
+    else {
+        return;
+    };
+    let data_dir = data_dir.to_path_buf();
+    // One that did not start leaves the match to the attach, as before.
+    let _ = std::thread::Builder::new()
+        .name("match-words".into())
+        .spawn(move || spelled_words(&data_dir, &target, &own).map(|_| ()));
+}
+
 /// `target`'s words matched by spelling with those of `own`, a small model
 /// guessing for it here (#752): read off the two headers once, then kept.
 fn spelled_words(
@@ -16715,9 +16739,9 @@ fn spelled_words(
         crate::inference::split::GgufTokenizerMeta::from_gguf_file(&header)
     };
     let started = std::time::Instant::now();
+    let (theirs, ours) = rayon::join(|| vocabulary(target), || vocabulary(own));
     let words = Arc::new(crate::inference::split::SpelledWords::between(
-        &vocabulary(target)?,
-        &vocabulary(own)?,
+        &theirs?, &ours?,
     ));
     tracing::info!(
         target_model = %target,
@@ -19934,6 +19958,7 @@ async fn handle_daemon_msg(
             // was not asked for ahead (`ensure_model_loaded` is a no-op on a
             // range already held).
             let began = std::time::Instant::now();
+            match_words_beside_the_load(data_dir, sibling_drafter.as_ref());
             match ensure_model_loaded(
                 models,
                 kv_store,

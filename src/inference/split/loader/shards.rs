@@ -177,7 +177,9 @@ impl SplitModel {
         // Read header to get tensor_data_offset, and — for a weight-tied model —
         // where its output head lives, so the sidecar can stand in for shard 0.
         let header_bytes = std::fs::read(&header_path).map_err(SwarmError::Io)?;
-        let (tensor_data_offset, sidecars) = {
+        // Parsed once (#424): the reader below is handed these bytes, and the
+        // load this content.
+        let (ct, sidecars) = {
             let mut cursor = std::io::Cursor::new(&header_bytes);
             let ct = gguf_file::Content::read(&mut cursor).map_err(|e| {
                 SwarmError::Internal(format!(
@@ -218,8 +220,9 @@ impl SplitModel {
                     Vec::new()
                 }
             };
-            (ct.tensor_data_offset, sidecars)
+            (ct, sidecars)
         };
+        let tensor_data_offset = ct.tensor_data_offset;
 
         tracing::info!(
             model_dir = %model_dir.display(),
@@ -231,27 +234,13 @@ impl SplitModel {
         );
 
         let mut reader = ShardReader::new(
-            &header_path,
+            header_bytes,
             shard_files,
             tensor_entries,
             total_gguf_size,
             tensor_data_offset,
             sidecars,
         )?;
-
-        // Use the same GGUF parsing path as load_from_gguf, but reading from ShardReader
-        let ct = gguf_file::Content::read(&mut reader).map_err(|e| {
-            SwarmError::Internal(format!("Failed to read GGUF via ShardReader: {e}"))
-        })?;
-
-        // Verify tensor_data_offset matches between the two Content::read calls
-        if ct.tensor_data_offset != tensor_data_offset {
-            tracing::error!(
-                expected = tensor_data_offset,
-                actual = ct.tensor_data_offset,
-                "DIAG: tensor_data_offset MISMATCH between header parse and ShardReader parse!"
-            );
-        }
 
         // Diagnostic: log first few tensor offsets from Content vs tensor_map
         for (name, info) in ct.tensor_infos.iter().take(5) {
@@ -403,13 +392,19 @@ impl SplitModel {
         // page faults on the buffer read into count here — against the rest
         // (placing the weights: a copy to the card, a second copy in host memory).
         let (read_after, read_bytes) = reader.read_so_far();
+        let reading = read_after.saturating_sub(read_before);
+        let (large, small) = crate::inference::large_pages::filled();
         tracing::info!(
             layer_start,
             layer_end,
             on_card,
             load_ms = started.elapsed().as_millis() as u64,
-            read_ms = read_after.saturating_sub(read_before).as_millis() as u64,
+            read_ms = reading.as_millis() as u64,
             read_mb = read_bytes / (1024 * 1024),
+            // This process's so far: what it filled where large pages lay free,
+            // and where they did not (`inference::large_pages`).
+            large_pages_mb = large >> 20,
+            small_pages_mb = small >> 20,
             "DIAG: split load timed"
         );
         let mut model = model?;

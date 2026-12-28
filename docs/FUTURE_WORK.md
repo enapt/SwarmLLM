@@ -5496,7 +5496,10 @@ fired at the first keystroke (probe: 3.83/2.99 s cold against 1.23/1.16 s loaded
 (first token 112-124 ms after `Model loaded`; the rest of a warm question is the card's clocks falling to P8); (3a) no
 weight-sized buffer, card load 2.25-2.86 s -> 1.55-1.78 s; (3b) chunks read while the last is copied through two
 pinned buffers, warm 1.95-2.00 -> 1.67-1.79 s, cache dropped 3.54-3.76 -> 3.00-3.05 s. (3c) read-ahead measured worth
-~0.25 s of a 3.0 s cold load on this WSL2 disk, not built. (4) Keeping a large model past the 5-minute idle unload was
+~0.25 s of a 3.0 s cold load on this WSL2 disk, not built. On the PROCESSOR (2026-12-28): a weight is packed as it is
+read and nothing waits for large memory pages, an 8B 6.6-6.8 -> 2.1-2.6 s, a 3B 2.7-3.5 -> 1.0 s; and the tokenizer, the
+match of two vocabularies and the small helper model no longer stand before the first word: cold first word of the 8B
+10.3-10.5 -> 3.3-3.7 s, of the 3B 5.3-5.9 -> 1.7-1.8, on the 8 GB card 1.9-2.4 -> 1.0-1.3 (v0.3.365 -> main). (4) Keeping a large model past the 5-minute idle unload was
 debated 2026-12-15 and NOT built: 22 of 775 unloads (2.8%) would have been avoided (under the 10% drop line); this
 node's own loads never took 20 s.
 

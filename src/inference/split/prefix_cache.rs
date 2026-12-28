@@ -3920,6 +3920,7 @@ fn snapshot_at(
     // A COPY kept in `home`: on a card the live pair is written into in place
     // two steps later (`SsmState`), and `force_contiguous` always copies.
     let keep = |t: &Tensor| -> candle_core::Result<(Tensor, Option<Device>)> {
+        fills_this_computers_memory(t, home);
         let copy = snapshot_copy(t, home)?;
         let card = copy.device().clone();
         if home == SnapshotHome::HostRam && !card.is_cpu() {
@@ -3984,11 +3985,17 @@ fn snapshot_at(
         let first = start.max(from);
         let k_snap = k_src
             .narrow(dim, first - from, pos - first)
-            .and_then(|t| snapshot_copy(&t, home))
+            .and_then(|t| {
+                fills_this_computers_memory(&t, home);
+                snapshot_copy(&t, home)
+            })
             .map_err(|e| SwarmError::Internal(format!("snapshot k narrow: {e}")))?;
         let v_snap = v_src
             .narrow(dim, first - from, pos - first)
-            .and_then(|t| snapshot_copy(&t, home))
+            .and_then(|t| {
+                fills_this_computers_memory(&t, home);
+                snapshot_copy(&t, home)
+            })
             .map_err(|e| SwarmError::Internal(format!("snapshot v narrow: {e}")))?;
         let card = k_snap.device().clone();
         let on_card = !card.is_cpu();
@@ -4030,6 +4037,15 @@ fn snapshot_at(
         },
         parts,
     ))
+}
+
+/// Says so before `t` is copied into a saved prompt kept in the machine's memory
+/// (`large_pages::before_filling`): a copy there is fresh pages, and one that had
+/// the kernel make large ones took 624-817 ms where small ones took 409-461 (#367).
+fn fills_this_computers_memory(t: &Tensor, home: SnapshotHome) {
+    if home == SnapshotHome::HostRam || t.device().is_cpu() {
+        crate::inference::large_pages::before_filling(t.elem_count() * t.dtype().size_in_bytes());
+    }
 }
 
 /// Where a snapshot's copy spent its time (#367): the card-held layers

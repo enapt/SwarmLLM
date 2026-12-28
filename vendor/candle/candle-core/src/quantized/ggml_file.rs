@@ -223,6 +223,32 @@ pub fn qtensor_read<R: std::io::Read>(
     dims: Vec<usize>,
     device: &Device,
 ) -> Result<super::QTensor> {
+    tell_of_a_weight(ggml_dtype, &dims, device);
+    qtensor_read_untold(ggml_dtype, reader, dims, device)
+}
+
+/// SwarmLLM patch: told the bytes of every weight about to be read into fresh
+/// memory of the processor's (`SwarmLLM::inference::large_pages`).
+static BEFORE_A_WEIGHT: std::sync::OnceLock<fn(usize)> = std::sync::OnceLock::new();
+
+/// SwarmLLM patch: have `told` called before each such read, from now on; the
+/// first one given stays.
+pub fn before_each_weight_read(told: fn(usize)) {
+    let _ = BEFORE_A_WEIGHT.set(told);
+}
+
+fn tell_of_a_weight(ggml_dtype: GgmlDType, dims: &[usize], device: &Device) {
+    if let (true, Some(told)) = (device.is_cpu(), BEFORE_A_WEIGHT.get()) {
+        told(dims.iter().product::<usize>() / ggml_dtype.block_size() * ggml_dtype.type_size());
+    }
+}
+
+fn qtensor_read_untold<R: std::io::Read>(
+    ggml_dtype: GgmlDType,
+    reader: &mut R,
+    dims: Vec<usize>,
+    device: &Device,
+) -> Result<super::QTensor> {
     let tensor_elems = dims.iter().product::<usize>();
     let block_size = ggml_dtype.block_size();
     if tensor_elems % block_size != 0 {
@@ -251,6 +277,24 @@ pub fn qtensor_read<R: std::io::Read>(
         GgmlDType::Iq4Xs => read_blocks::<BlockIq4Xs, R>(reader, size, dims, device),
         _ => crate::bail!("quantized type {ggml_dtype:?} is not supported yet"),
     }
+}
+
+/// SwarmLLM patch: [`qtensor_read`] for a weight that products multiply by: on the
+/// processor read straight into the layout they read (`repack::read_for_products`),
+/// where this process repacks it. Everywhere else [`qtensor_read`].
+pub fn products_weight_read<R: std::io::Read>(
+    ggml_dtype: GgmlDType,
+    reader: &mut R,
+    dims: Vec<usize>,
+    device: &Device,
+) -> Result<super::QTensor> {
+    tell_of_a_weight(ggml_dtype, &dims, device);
+    if device.is_cpu() {
+        if let Some(read) = super::repack::read_for_products(ggml_dtype, reader, &dims) {
+            return super::QTensor::new(read?, dims);
+        }
+    }
+    qtensor_read_untold(ggml_dtype, reader, dims, device)
 }
 
 /// [`qtensor_read`] for one block type: the bytes [`from_raw_data`] would be

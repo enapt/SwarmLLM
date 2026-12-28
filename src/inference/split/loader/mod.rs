@@ -29,6 +29,13 @@ use super::{
     UNDECLARED_CONTEXT_LENGTH,
 };
 
+/// A model's vocabulary, its tokenizer, and how long the two took to make.
+type Words = (
+    super::gguf_meta::GgufTokenizerMeta,
+    Option<super::SplitTokenizer>,
+    std::time::Duration,
+);
+
 /// Per-call options for [`SplitModel::load_model_from_content`]. Bundles the
 /// layer range + first/last role flags + the optional `parallel_data` mmap
 /// slice so the loader signature doesn't need `#[allow(too_many_arguments)]`.
@@ -777,8 +784,8 @@ fn load_dense_mlp<R: std::io::Read + std::io::Seek>(
 /// A dense feed-forward's gate and up (`{prefix}.ffn_gate.weight`,
 /// `{prefix}.ffn_up.weight`), the gate `None` where the file has none
 /// (Starcoder2's two-layer MLP). The ONE read of the pair for every loader
-/// path that builds a dense feed-forward, so each reads it as one weight on a
-/// card ([`read_as_one`]).
+/// path that builds a dense feed-forward, so each reads it as one weight
+/// ([`read_as_one`]).
 fn gate_and_up<R: std::io::Read + std::io::Seek>(
     ct: &gguf_file::Content,
     reader: &mut R,
@@ -796,7 +803,8 @@ fn gate_and_up<R: std::io::Read + std::io::Seek>(
     if !ct.tensor_infos.contains_key(&gate) {
         return Ok((None, apart(reader, &up)?));
     }
-    if let Some(one) = read_as_one(ct, reader, &[&gate, &up], device)? {
+    let on_the_processor = crate::inference::layers::ffn_joins_on_the_processor();
+    if let Some(one) = read_as_one(ct, reader, &[&gate, &up], device, on_the_processor)? {
         if let Ok([g, u]) = <[QMatMul; 2]>::try_from(one) {
             return Ok((Some(g), u));
         }
@@ -824,8 +832,8 @@ fn gate_and_up_required<R: std::io::Read + std::io::Seek>(
 /// (`reads_another_cache`: `LayerWeights::kv_source` — never read, and a file
 /// may leave them out, #588), V the very K where the file has none
 /// (`value_is_key`, Gemma 4). The ONE read of the three for the loops that
-/// build a standard layer, so each reads them as one weight on a card
-/// ([`read_as_one`]) where the loader would join them.
+/// build a standard layer, so each reads them as one weight ([`read_as_one`])
+/// where the loader would join them.
 fn q_k_v<R: std::io::Read + std::io::Seek>(
     ct: &gguf_file::Content,
     reader: &mut R,
@@ -851,7 +859,7 @@ fn q_k_v<R: std::io::Read + std::io::Seek>(
     }
     let names = [name("attn_q"), name("attn_k"), name("attn_v")];
     let parts = [names[0].as_str(), names[1].as_str(), names[2].as_str()];
-    if let Some(one) = read_as_one(ct, reader, &parts, device)? {
+    if let Some(one) = read_as_one(ct, reader, &parts, device, true)? {
         if let Ok([q, k, v]) = <[QMatMul; 3]>::try_from(one) {
             return Ok((q, Some(k), Some(v)));
         }
@@ -862,9 +870,9 @@ fn q_k_v<R: std::io::Read + std::io::Seek>(
     Ok((q, Some(k), Some(v)))
 }
 
-/// Whether projections the loader would join on a card are read from the file
+/// Whether projections the loader would join are read from the file
 /// straight into the one weight ([`read_as_one`]); `SWARMLLM_JOIN_AT_READ=0`
-/// reads them apart and joins them on the card, the A/B.
+/// reads them apart and joins them after, the A/B.
 fn joins_at_read() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -875,17 +883,20 @@ fn joins_at_read() -> bool {
     })
 }
 
-/// A file's tensors that become ONE weight on a card
+/// A file's tensors that become ONE weight
 /// (`layers::merge_projections_sharing_an_input`: rows of one type and width
 /// side by side), read from the file straight into that weight, each its row
 /// slice, in the order named — never read apart and joined on the card. A
 /// join on the card leaves about a part's size of the card's pool stuck where
 /// no trim gives it back: the 27B's range here with its five feed-forwards
 /// joined held 317 MB unused after the load's trim, 29 MB with joining off
-/// (2026-12-16, `~/swarmllm-gate/n1216/strand`, #367 (d)). `None` where the
-/// loader would not join them on a card: off a card, either switch off
-/// ([`crate::inference::layers::merges_projections`], [`joins_at_read`]),
-/// types or widths that differ, a type a product dequantizes.
+/// (2026-12-16, `~/swarmllm-gate/n1216/strand`, #367 (d)). On the processor the
+/// join copied every joined weight once more, on one thread, into fresh memory
+/// (2026-12-28). `None` where the loader would not join them: either switch off
+/// ([`crate::inference::layers::merges_projections`], [`joins_at_read`]), a
+/// group the processor keeps apart (`on_the_processor`: the caller's answer for
+/// its group, [`crate::inference::layers::ffn_joins_on_the_processor`]), types
+/// or widths that differ, a type a product dequantizes.
 ///
 /// Prior art: vLLM's merged linear layers (`MergedColumnParallelLinear`,
 /// `QKVParallelLinear`) allocate the one merged parameter and their
@@ -897,10 +908,16 @@ fn read_as_one<R: std::io::Read + std::io::Seek>(
     reader: &mut R,
     names: &[&str],
     device: &Device,
+    on_the_processor: bool,
 ) -> Result<Option<Vec<QMatMul>>, SwarmError> {
     use candle_core::quantized::GgmlDType;
+    let joins = match device {
+        Device::Cuda(_) => true,
+        Device::Cpu => on_the_processor && gguf_file::reads_for_products(),
+        _ => false,
+    };
     if names.len() < 2
-        || !device.is_cuda()
+        || !joins
         || !crate::inference::layers::merges_projections()
         || !joins_at_read()
     {
@@ -938,14 +955,17 @@ fn read_as_one<R: std::io::Read + std::io::Seek>(
         spans.push((ct.tensor_data_offset + info.offset, bytes as u64));
         rows.push(r);
     }
-    let total = rows.iter().sum::<usize>();
+    let total = rows.iter().try_fold(0usize, |sum, r| sum.checked_add(*r));
+    let Some(total) = total.filter(|t| t.checked_mul(cols).is_some()) else {
+        return Ok(None);
+    };
     let mut joined_bytes = TensorsInTurn {
         reader,
         spans,
         next: 0,
         left: 0,
     };
-    let weight = candle_core::quantized::ggml_file::qtensor_read(
+    let weight = candle_core::quantized::ggml_file::products_weight_read(
         dtype,
         &mut joined_bytes,
         vec![total, cols],
@@ -1594,7 +1614,13 @@ static MAY_REPACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// repacks Q4_K weights alone (the A/B of the Q6_K kernel); `=no-q2k`,
 /// `=no-q3k`, `=no-q80`, `=no-q5k` or several, comma-separated, leave that kind
 /// plain (its kernel's A/B).
+///
+/// And each is read into large memory pages only while the machine has free
+/// ones (`inference::large_pages`).
 pub fn repack_processor_weights_here() {
+    candle_core::quantized::ggml_file::before_each_weight_read(
+        crate::inference::large_pages::before_filling,
+    );
     let kinds = RepackKinds::read(&std::env::var("SWARMLLM_CPU_REPACK").unwrap_or_default());
     MAY_REPACK.store(kinds.any, std::sync::atomic::Ordering::Relaxed);
     for &(dtype, on) in &kinds.on {
@@ -1894,22 +1920,35 @@ impl SplitModel {
     /// `tag="kv_cache"`, both apart from the activations' allocator
     /// (`gpu_worker.py`: `load_model`, `initialize_from_config`); its cache is
     /// made once, ours grows, so here one pool holds both.
+    ///
+    /// The vocabulary and its tokenizer are made beside the weights, on a thread
+    /// of their own (#424): after them, they kept a first reply waiting ~90 ms
+    /// for a vocabulary of 128,000.
     fn load_model_from_content<R: std::io::Read + std::io::Seek>(
         ct: gguf_file::Content,
         file: &mut R,
         device: Device,
         opts: SplitLoadOptions<'_>,
     ) -> Result<Self, SwarmError> {
-        candle_core::long_lived::allocating_long_lived(|| {
-            Self::read_model_from_content(ct, file, device, opts)
+        std::thread::scope(|beside| {
+            let words = beside.spawn(|| {
+                let began = std::time::Instant::now();
+                let words = super::gguf_meta::GgufTokenizerMeta::from_content(&ct);
+                let tokenizer = words.build_tokenizer();
+                (words, tokenizer, began.elapsed())
+            });
+            candle_core::long_lived::allocating_long_lived(|| {
+                Self::read_model_from_content(&ct, file, device, opts, words)
+            })
         })
     }
 
     fn read_model_from_content<R: std::io::Read + std::io::Seek>(
-        ct: gguf_file::Content,
+        ct: &gguf_file::Content,
         mut file: &mut R,
         device: Device,
         opts: SplitLoadOptions<'_>,
+        words: std::thread::ScopedJoinHandle<'_, Words>,
     ) -> Result<Self, SwarmError> {
         let SplitLoadOptions {
             layer_start,
@@ -1925,7 +1964,7 @@ impl SplitModel {
             word_table,
         } = opts;
         // Detect architecture prefix from GGUF metadata
-        let arch_str = super::gguf_arch_str(&ct);
+        let arch_str = super::gguf_arch_str(ct);
         let model_arch = ModelArch::from_gguf_arch(&arch_str);
 
         tracing::info!(arch = %model_arch, "Detected model architecture");
@@ -1940,7 +1979,7 @@ impl SplitModel {
         // path so gguf_meta.rs remains the single source of truth for field
         // parsing. Architecture-specific extras (context_length, Gemma
         // softcaps) stay inline since they're not part of the base metadata.
-        let meta = super::GgufTensorMeta::from_content(&ct)?;
+        let meta = super::GgufTensorMeta::from_content(ct)?;
         // Every load of a model's layers passes here — a request served on
         // this node and a segment served for a peer alike — so a model the
         // router let through (no header there to ask) is refused before it
@@ -1984,7 +2023,7 @@ impl SplitModel {
         // The widest layer's — what every model-wide estimate charges each
         // layer. A layer is built with its own (`attention_shapes`).
         let head_count_kv = meta.head_count_kv;
-        let attention_shapes = super::gguf_meta::attention_shapes(&ct)?;
+        let attention_shapes = super::gguf_meta::attention_shapes(ct)?;
         let block_count = meta.block_count;
         let embedding_length = meta.embedding_length;
         let head_dim = meta.head_dim;
@@ -2209,7 +2248,7 @@ impl SplitModel {
             device_layers,
             if experts_in_ram_layers == 0 {
                 super::hybrid::run_place(
-                    &ct,
+                    ct,
                     layer_start,
                     layer_start + segment_layer_count,
                     is_first,
@@ -2220,7 +2259,7 @@ impl SplitModel {
             },
         );
         let experts_in_ram_bytes = crate::inference::split::routed_expert_bytes(
-            &ct,
+            ct,
             layer_start,
             layer_start + experts_in_ram_layers,
         );
@@ -2230,7 +2269,7 @@ impl SplitModel {
         let expert_slots = expert_slots.unwrap_or(0);
         let bank_bytes = if experts_in_ram_layers > 0 && expert_slots > 0 {
             crate::inference::split::banked_expert_bytes(
-                &ct,
+                ct,
                 layer_start,
                 layer_start + experts_in_ram_layers,
                 expert_slots,
@@ -2243,7 +2282,7 @@ impl SplitModel {
         // the header by the ONE layout every estimate before a load reads too
         // (`kv_budget::KvLayout`): each layer by its own shape, a
         // sliding-window layer charged its window (FUTURE_WORK #281).
-        let kv_layout = super::kv_budget::KvLayout::read(&ct, &meta, context_length)?;
+        let kv_layout = super::kv_budget::KvLayout::read(ct, &meta, context_length)?;
         let kv_growth_over =
             |from: usize, to: usize, on_card: bool| kv_layout.growth(from, to, on_card);
         // The positions a budget holds, as the logs below state it: the whole
@@ -2319,7 +2358,7 @@ impl SplitModel {
             // memory, plus the embedding and head this segment carries (both
             // load on `device` in a hybrid split too).
             let weight_bytes = segment_weight_bytes(
-                &ct,
+                ct,
                 layer_start,
                 layer_start + segment_layer_count,
                 is_first,
@@ -2327,7 +2366,7 @@ impl SplitModel {
                 rows_on_demand,
             )
             .saturating_sub(layers_own_bytes(
-                &ct,
+                ct,
                 layer_start + processor_run.start,
                 layer_start + processor_run.end,
             ))
@@ -2473,7 +2512,7 @@ impl SplitModel {
 
         // Sliding-window attention (Gemma 2), per layer — `SlidingWindow` is
         // the one reading.
-        let sliding_window = super::SlidingWindow::read(&ct);
+        let sliding_window = super::SlidingWindow::read(ct);
         if let Some(window) = sliding_window.as_ref() {
             tracing::debug!(
                 window = window.size,
@@ -2488,7 +2527,7 @@ impl SplitModel {
         // head width is its own.
         let shape_of = |layer_idx: usize| attention_shapes[layer_idx];
         let query_scale_of =
-            |layer_idx: usize| super::query_scale(&ct, shape_of(layer_idx).head_dim);
+            |layer_idx: usize| super::query_scale(ct, shape_of(layer_idx).head_dim);
         if let Some(scale) = query_scale_of(layer_start) {
             tracing::debug!(scale, "Queries scaled for the family's attention scale");
         }
@@ -2499,7 +2538,7 @@ impl SplitModel {
         let v_rms_norm = gemma4.then_some(rms_norm_eps);
         // Gemma 4 E2B/E4B: the layers that read an earlier layer's cache
         // instead of keeping their own (`gguf_meta::kv_sources`).
-        let kv_sources = super::kv_sources(&ct);
+        let kv_sources = super::kv_sources(ct);
 
         // Gemma 2 final logit soft-capping (from GGUF metadata)
         let final_logit_softcap = ct
@@ -2512,7 +2551,7 @@ impl SplitModel {
         // file's own pattern whatever the window's A/B arm says.
         let turned = model_arch
             .turns_windowed_layers_only()
-            .then(|| super::SlidingWindow::from_file(&ct))
+            .then(|| super::SlidingWindow::from_file(ct))
             .flatten();
         let turns_nothing = |layer_idx: usize| {
             turned
@@ -2525,7 +2564,7 @@ impl SplitModel {
         let activation = model_arch.default_activation();
 
         // Long RoPE (SuRoPE) for Phi-3.5 and similar extended-context models
-        let longrope = load_longrope_factors(&ct, &mut file, arch, context_length);
+        let longrope = load_longrope_factors(ct, &mut file, arch, context_length);
         // Per-pair divisors and the attention factor, when the file carries any.
         let rope_factors = if let Some((factors, attn_factor)) = longrope {
             tracing::info!(
@@ -2534,7 +2573,7 @@ impl SplitModel {
                 "Using Long RoPE (SuRoPE)"
             );
             Some((factors, attn_factor))
-        } else if let Some(factors) = super::rope::rope_freqs_here(&ct, &mut file, arch, rope_dim) {
+        } else if let Some(factors) = super::rope::rope_freqs_here(ct, &mut file, arch, rope_dim) {
             // Llama 3.1/3.2's scaling, as llama.cpp applies it: each pair's
             // angle divided by its factor, no attention scaling (#124).
             tracing::info!(
@@ -2548,7 +2587,7 @@ impl SplitModel {
         // How each layer turns — `split::rope::LayerRope`, the one reading:
         // a scaling on every position (linear or YaRN), and Gemma 3's windowed
         // layers at a base and scaling of their own.
-        let layer_rope = super::rope::LayerRope::read(&ct, rope_freq_base);
+        let layer_rope = super::rope::LayerRope::read(ct, rope_freq_base);
         let rope_table =
             |dim: usize, base: f32, scaling: &super::rope::RopeScaling, file_factors: bool| {
                 let factors = rope_factors
@@ -2753,7 +2792,7 @@ impl SplitModel {
         }
         // Gemma 4 E2B/E4B's per-layer inputs, built beside the embedding.
         let per_layer_inputs = if is_first {
-            per_layer_inputs(&ct, &mut file, arch, block_count, &device, rms_norm_eps)?
+            per_layer_inputs(ct, &mut file, arch, block_count, &device, rms_norm_eps)?
         } else {
             None
         };
@@ -2786,7 +2825,7 @@ impl SplitModel {
         // Load output norm and LM head only for last segment
         let norm = if let (true, Some(streams)) = (is_last, residual_streams) {
             Some(read_stream_mixer(
-                &ct,
+                ct,
                 &mut file,
                 "output_hc",
                 streams,
@@ -2987,7 +3026,7 @@ impl SplitModel {
                     // FFN: MoE or dense
                     let ffn = if has_moe {
                         FfnVariant::MoE(load_moe_ffn(
-                            &ct,
+                            ct,
                             &mut file,
                             &prefix,
                             &placement,
@@ -2999,7 +3038,7 @@ impl SplitModel {
                     } else {
                         // Dense FFN for early DeepSeek layers
                         let (ffn_gate, ffn_up) =
-                            gate_and_up_required(&ct, &mut file, &prefix, &device)?;
+                            gate_and_up_required(ct, &mut file, &prefix, &device)?;
                         let ffn_down = ct
                             .tensor(&mut file, &format!("{prefix}.ffn_down.weight"), &device)
                             .map_err(|e| SwarmError::Internal(format!("{prefix}.ffn_down: {e}")))?;
@@ -3052,8 +3091,7 @@ impl SplitModel {
                         .map_err(|e| SwarmError::Internal(format!("attn_v.bias: {e}")))?;
 
                     // Dense FFN for early DeepSeek layers
-                    let (ffn_gate, ffn_up) =
-                        gate_and_up_required(&ct, &mut file, &prefix, &device)?;
+                    let (ffn_gate, ffn_up) = gate_and_up_required(ct, &mut file, &prefix, &device)?;
                     let ffn_down = ct
                         .tensor(&mut file, &format!("{prefix}.ffn_down.weight"), &device)
                         .map_err(|e| SwarmError::Internal(format!("{prefix}.ffn_down: {e}")))?;
@@ -3073,9 +3111,9 @@ impl SplitModel {
                         attention_bq,
                         attention_bk,
                         attention_bv,
-                        attention_bo: attention_output_bias(&ct, &mut file, &prefix, &device)?,
+                        attention_bo: attention_output_bias(ct, &mut file, &prefix, &device)?,
                         attn_gate: None,
-                        attn_sinks: attention_sinks(&ct, &mut file, &prefix, &device)?,
+                        attn_sinks: attention_sinks(ct, &mut file, &prefix, &device)?,
                         attention_norm: make_norm(attn_norm, rms_norm_eps)?,
                         attn_q_norm: None,
                         attn_k_norm: None,
@@ -3180,7 +3218,7 @@ impl SplitModel {
 
                 let ffn = if has_moe && n_experts > 0 {
                     FfnVariant::MoE(load_moe_ffn(
-                        &ct,
+                        ct,
                         &mut file,
                         &prefix,
                         &placement,
@@ -3191,7 +3229,7 @@ impl SplitModel {
                     )?)
                 } else {
                     // Dense FFN — gate is optional (absent in Starcoder2's 2-layer MLP)
-                    let (ffn_gate, ffn_up) = gate_and_up(&ct, &mut file, &prefix, &device)?;
+                    let (ffn_gate, ffn_up) = gate_and_up(ct, &mut file, &prefix, &device)?;
                     let ffn_down_t = ct
                         .tensor(&mut file, &format!("{prefix}.ffn_down.weight"), &device)
                         .map_err(|e| SwarmError::Internal(format!("{prefix}.ffn_down: {e}")))?;
@@ -3220,9 +3258,9 @@ impl SplitModel {
                     attention_bq,
                     attention_bk,
                     attention_bv,
-                    attention_bo: attention_output_bias(&ct, &mut file, &prefix, &device)?,
+                    attention_bo: attention_output_bias(ct, &mut file, &prefix, &device)?,
                     attn_gate: None,
-                    attn_sinks: attention_sinks(&ct, &mut file, &prefix, &device)?,
+                    attn_sinks: attention_sinks(ct, &mut file, &prefix, &device)?,
                     attention_norm: make_norm(attn_norm, rms_norm_eps)?,
                     attn_q_norm: None,
                     attn_k_norm: None,
@@ -3331,7 +3369,7 @@ impl SplitModel {
                 super::mtp::HeadBeside::Nowhere
             };
             let mtp_index = super::mtp::block_to_load(
-                &ct,
+                ct,
                 &model_arch,
                 nextn_layers,
                 beside,
@@ -3372,7 +3410,7 @@ impl SplitModel {
                     let head = ct.tensor_infos.get("output.weight");
                     let head_bytes = head.map_or(0, super::tensor_byte_size);
                     let home = super::mtp::split_head_home(
-                        super::mtp::block_bytes(&ct, block, false).0,
+                        super::mtp::block_bytes(ct, block, false).0,
                         head_bytes,
                         head.map_or(0, super::mtp::hot_rows_bytes_of),
                         (kv_budget_bytes, kv_growth.bytes_for(context_length)),
@@ -3404,7 +3442,7 @@ impl SplitModel {
             let mtp_block = mtp_index.filter(|&block| {
                 let on_card = mtp_placement.device_for(last).is_cuda();
                 let experts_beside = on_card && !mtp_placement.experts_device_for(last).is_cuda();
-                let (mut here, beside) = super::mtp::block_bytes(&ct, block, experts_beside);
+                let (mut here, beside) = super::mtp::block_bytes(ct, block, experts_beside);
                 here += hot_rows.map_or(0, |(_, bytes)| bytes);
                 let fits = super::mtp::guess_block_fits(
                     split_head_home,
@@ -3454,8 +3492,8 @@ impl SplitModel {
                 // on `layer_idx` is the place it loads at, and the
                 // next-token block takes the last layer's.
                 let prefix = format!("blk.{layer_idx}");
-                let is_deltanet = !is_mtp && super::layer_is_recurrent(&ct, layer_idx);
-                let index_shape = crate::inference::layers::IndexShape::read(&ct, layer_idx)
+                let is_deltanet = !is_mtp && super::layer_is_recurrent(ct, layer_idx);
+                let index_shape = crate::inference::layers::IndexShape::read(ct, layer_idx)
                     .map_err(|what| {
                         SwarmError::Inference(format!("GGUF metadata error: {what}"))
                     })?;
@@ -3477,7 +3515,7 @@ impl SplitModel {
                     }
                     Some(streams) => {
                         let at = format!("{prefix}.{mixer}");
-                        read_stream_mixer(&ct, file, &at, streams, rms_norm_eps, &device)
+                        read_stream_mixer(ct, file, &at, streams, rms_norm_eps, &device)
                     }
                 };
                 let attention_norm = half_input(&mut *file, "attn_norm", "hc_attn")?;
@@ -3489,7 +3527,7 @@ impl SplitModel {
                 {
                     let n_experts_used = md_usize("expert_used_count").unwrap_or(2);
                     FfnVariant::MoE(load_moe_ffn(
-                        &ct,
+                        ct,
                         &mut file,
                         &prefix,
                         placement,
@@ -3499,7 +3537,7 @@ impl SplitModel {
                         Activation::SiLU,
                     )?)
                 } else {
-                    let (gate, ffn_up) = gate_and_up_required(&ct, &mut *file, &prefix, &device)?;
+                    let (gate, ffn_up) = gate_and_up_required(ct, &mut *file, &prefix, &device)?;
                     FfnVariant::Dense(Mlp {
                         ffn_gate: Some(gate),
                         ffn_down: q35_mm(&mut *file, format!("{prefix}.ffn_down.weight"), &device)?,
@@ -3613,7 +3651,7 @@ impl SplitModel {
                         }
                     };
                     let words = read_word_groups(
-                        &ct,
+                        ct,
                         &mut *file,
                         layer_idx,
                         residual_streams,
@@ -3811,7 +3849,7 @@ impl SplitModel {
             if let Some(mmap_ref) = parallel_data {
                 // Parallel layer loading: each thread gets its own Cursor into mmap'd data.
                 // ~N× speedup for N layers on NVMe/SSD.
-                let ct_ref = &ct;
+                let ct_ref = ct;
                 let layer_results: Vec<Result<LayerVariant, SwarmError>> =
                     std::thread::scope(|s| {
                         let handles: Vec<_> = (layer_start..layer_end)
@@ -4135,12 +4173,12 @@ impl SplitModel {
                         // (#588: llama.cpp's TENSOR_NOT_REQUIRED on Gemma 4's
                         // shared layers), and one that keeps them is not charged.
                         q_k_v(
-                            &ct,
+                            ct,
                             file,
                             &prefix,
                             &device,
                             kv_source.is_some(),
-                            value_is_key(&ct, gemma4, &prefix),
+                            value_is_key(ct, gemma4, &prefix),
                         )?
                     };
                     let wo = ct
@@ -4193,7 +4231,7 @@ impl SplitModel {
 
                     // FFN: routed experts (Qwen2/Qwen3-MoE, Gemma 4), else dense.
                     let ffn =
-                        load_standard_ffn(&ct, file, &prefix, &placement, layer_idx, standard_ffn)?;
+                        load_standard_ffn(ct, file, &prefix, &placement, layer_idx, standard_ffn)?;
 
                     let attn_q_norm = ct
                         .tensor(file, &format!("{prefix}.attn_q_norm.weight"), &device)
@@ -4201,9 +4239,9 @@ impl SplitModel {
                     let attn_k_norm = ct
                         .tensor(file, &format!("{prefix}.attn_k_norm.weight"), &device)
                         .ok();
-                    let output_scale = layer_output_scale(&ct, file, &prefix)?;
+                    let output_scale = layer_output_scale(ct, file, &prefix)?;
                     let per_layer_embedding =
-                        per_layer_embedding(&ct, file, &prefix, &device, rms_norm_eps)?;
+                        per_layer_embedding(ct, file, &prefix, &device, rms_norm_eps)?;
 
                     layers.push(LayerVariant::Dense(LayerWeights {
                         attention_wq: qkv_q,
@@ -4213,9 +4251,9 @@ impl SplitModel {
                         attention_bq: bq,
                         attention_bk: bk,
                         attention_bv: bv,
-                        attention_bo: attention_output_bias(&ct, file, &prefix, &device)?,
-                        attn_gate: attention_gate(&ct, file, &prefix, &device)?,
-                        attn_sinks: attention_sinks(&ct, file, &prefix, &device)?,
+                        attention_bo: attention_output_bias(ct, file, &prefix, &device)?,
+                        attn_gate: attention_gate(ct, file, &prefix, &device)?,
+                        attn_sinks: attention_sinks(ct, file, &prefix, &device)?,
                         attention_norm: make_norm(attn_norm, rms_norm_eps)?,
                         attn_q_norm: attn_q_norm
                             .map(|t| make_norm(t, rms_norm_eps))
@@ -4254,20 +4292,20 @@ impl SplitModel {
             }
         }
 
-        // Extract tokenizer metadata via centralized GgufTokenizerMeta
-        let tok_meta = super::gguf_meta::GgufTokenizerMeta::from_content(&ct);
-        let vocabulary = if tok_meta.vocab.is_empty() {
-            None
-        } else {
+        // The vocabulary and its tokenizer, made beside the weights.
+        let waiting = std::time::Instant::now();
+        let (tok_meta, tokenizer, took) = words
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        if !tok_meta.vocab.is_empty() {
             tracing::info!(vocab_size = tok_meta.vocab.len(), "Loaded GGUF vocabulary");
-            Some(tok_meta.vocab.clone())
-        };
-
-        let tokenizer = tok_meta.build_tokenizer();
+        }
         if tokenizer.is_some() {
             tracing::info!(
                 tokenizer_model = %tok_meta.tokenizer_model,
                 pre_type = %tok_meta.pre_tokenizer,
+                took_ms = took.as_millis() as u64,
+                waited_ms = waiting.elapsed().as_millis() as u64,
                 "Built tokenizer from GGUF metadata"
             );
         }
@@ -4278,6 +4316,7 @@ impl SplitModel {
 
         // Chat template from GGUF metadata
         let chat_template = tok_meta.chat_template.filter(|s| !s.is_empty());
+        let vocabulary = (!tok_meta.vocab.is_empty()).then_some(tok_meta.vocab);
 
         // Resolve BOS/EOS token strings from their IDs + vocabulary
         let bos_id = ct
@@ -5807,32 +5846,40 @@ mod read_as_one_tests {
         }
     }
 
-    /// Off a card nothing is read as one — the processor's join (and its
-    /// repacked rows, #559) stays where it was — and a file without a gate
-    /// gives its up alone.
+    /// On the processor too the gate and up are read as the ONE weight the join
+    /// made of them, and multiply as it does — apart where the processor keeps
+    /// them apart; a file without a gate gives its up alone.
     #[test]
-    fn off_a_card_the_pair_is_read_apart() {
+    fn on_the_processor_the_pair_is_read_as_the_one_weight_the_join_made() {
         let (gate, up) = (q4k(8, 0.013), q4k(12, 0.029));
         let (ct, mut reader) = written(&[
             ("blk.0.ffn_gate.weight", &gate),
             ("blk.0.ffn_up.weight", &up),
         ]);
         let dev = Device::Cpu;
-        assert!(read_as_one(
-            &ct,
-            &mut reader,
-            &["blk.0.ffn_gate.weight", "blk.0.ffn_up.weight"],
-            &dev
-        )
-        .unwrap()
-        .is_none());
+        let names = ["blk.0.ffn_gate.weight", "blk.0.ffn_up.weight"];
+        assert!(read_as_one(&ct, &mut reader, &names, &dev, false)
+            .unwrap()
+            .is_none());
         let (g, u) = gate_and_up(&ct, &mut reader, "blk.0", &dev).unwrap();
         let g = g.expect("the file names a gate");
-        assert!(!g.one_card_weight_with(&u));
+        assert!(g.one_weight_with(&u));
         assert_eq!(
             (g.out_features().unwrap(), u.out_features().unwrap()),
             (8, 12)
         );
+        use crate::inference::layers::QMatMul;
+        let mut apart = |name: &str| {
+            let t = ct.tensor(&mut reader, name, &dev).unwrap();
+            QMatMul::from_qtensor(t).unwrap()
+        };
+        let (ga, ua) = (apart(names[0]), apart(names[1]));
+        let joined = QMatMul::joined(&[&ga, &ua]).unwrap().expect("alike");
+        let x: Vec<f32> = (0..3 * 256).map(|i| ((i as f32) * 0.07).cos()).collect();
+        let x = Tensor::from_vec(x, (3, 256), &dev).unwrap();
+        let out = |w: &QMatMul| w.forward(&x).unwrap().to_vec2::<f32>().unwrap();
+        assert_eq!(out(&g), out(&joined[0]));
+        assert_eq!(out(&u), out(&joined[1]));
 
         let (ct, mut reader) = written(&[("blk.0.ffn_up.weight", &up)]);
         let (g, u) = gate_and_up(&ct, &mut reader, "blk.0", &dev).unwrap();
@@ -5841,7 +5888,7 @@ mod read_as_one_tests {
     }
 
     /// Q, K and V: all three, Q alone where the layer reads another's cache,
-    /// and K standing for V where the file has no V — off a card, each apart.
+    /// and K standing for V where the file has no V.
     #[test]
     fn q_k_v_gives_each_layer_shape_its_projections() {
         let (q, k, v) = (q4k(16, 0.011), q4k(8, 0.023), q4k(8, 0.031));
@@ -5859,7 +5906,7 @@ mod read_as_one_tests {
             (wq.out_features().unwrap(), rows(&wk), rows(&wv)),
             (16, Some(8), Some(8))
         );
-        assert!(!wq.one_card_weight_with(wk.as_ref().unwrap()));
+        assert!(wq.one_weight_with(wk.as_ref().unwrap()));
         let (wq, wk, wv) = q_k_v(&ct, &mut reader, "blk.0", &dev, true, false).unwrap();
         assert_eq!(
             (wq.out_features().unwrap(), rows(&wk), rows(&wv)),
@@ -5895,7 +5942,7 @@ mod read_as_one_tests {
         ]);
         let (g, u) = gate_and_up(&ct, &mut reader, "blk.0", &dev).unwrap();
         let g = g.expect("the file names a gate");
-        assert!(g.one_card_weight_with(&u), "read as one weight on the card");
+        assert!(g.one_weight_with(&u), "read as one weight on the card");
 
         use crate::inference::layers::QMatMul;
         let mut apart = |name: &str| {
@@ -5916,7 +5963,7 @@ mod read_as_one_tests {
         ]);
         let (wq, wk, wv) = q_k_v(&qct, &mut qreader, "blk.0", &dev, false, false).unwrap();
         let (wk, wv) = (wk.unwrap(), wv.unwrap());
-        assert!(wq.one_card_weight_with(&wk) && wk.one_card_weight_with(&wv));
+        assert!(wq.one_weight_with(&wk) && wk.one_weight_with(&wv));
         let mut qapart = |name: &str| {
             let t = qct.tensor(&mut qreader, name, &dev).unwrap();
             QMatMul::from_qtensor(t).unwrap()

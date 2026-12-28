@@ -57,7 +57,7 @@ Heading = rule; read its section first.
 Judge a fusion by launch count (`SWARMLLM_COUNT_KERNELS=1`, never in a benchmark; DIAGNOSTICS 3e).
 
 - A product's input is written as Q8_1 by the kernel that makes it (norms, SiLU·up; `residual_norm::q8_rows`, forgotten at every graph cut); a boundary's sum is added in place. A/B `SWARMLLM_NORM_Q8`, `…_SILU_Q8`, `…_ADD_INTO=apart`.
-- **`CudaDevice::alloc_fully_overwritten`** only for a buffer the next kernel fully assigns; **`QMatMul::forward_shared`** for projections sharing one activation, joined at load (`layers::merge_projections_sharing_an_input`; on a card read as one, `loader::read_as_one`; A/B `…_MERGE_PROJECTIONS=0`, `…_JOIN_AT_READ=0`, processor `…_MERGE_FFN_ON_PROCESSOR=0`) — on a card its shares are VIEWS (`fast_math::RowView`): `.contiguous()` one before an op that needs it; **`layers::value_for_matmul`**: never `.contiguous()` a KV view before a matmul.
+- **`CudaDevice::alloc_fully_overwritten`** only for a buffer the next kernel fully assigns; **`QMatMul::forward_shared`** for projections sharing one activation, joined at load (`layers::merge_projections_sharing_an_input`), read as one (`loader::read_as_one`; A/B `…_MERGE_PROJECTIONS=0`) — on a card its shares are VIEWS (`fast_math::RowView`): `.contiguous()` one before an op that needs it; **`layers::value_for_matmul`**: never `.contiguous()` a KV view before a matmul.
 - ONE CUDA stream per device (`SWARMLLM_CUDA_OWN_STREAM`; guard `the_vendored_attention_kernels_launch_on_the_devices_stream`). A card test takes `cuda_graph::card_to_itself()` first.
 
 → `docs/DIAGNOSTICS.md` § "Where a decode token actually goes"; `docs/invariants/inference.md` § "A decode token is bound by GPU submission COUNT", § "Q|K|V and gate|up are ONE weight"
@@ -72,7 +72,7 @@ A reply whose request offered tools (`AfterTheReply::for_tools`, REQUIRED by `Mo
 
 ## A processor weight may be repacked (#559)
 
-Bytes leave via `QStorage::data()` or `QTensor::rows_bytes`, never `as_ptr`. One kernel at every width. Opt-in: `split::repack_processor_weights_here` (A/B `…_CPU_REPACK=0`); weight prefetch: `cpu_pools::weight_prefetch_for` (A/B `…_REPACK_PREFETCH=0`); ARM i8mm row pairs: `Kind::pair_up` (A/B `…_REPACK_I8MM=0`).
+Bytes leave via `QStorage::data()` or `QTensor::rows_bytes`, never `as_ptr`. One kernel at every width. Opt-in: `split::repack_processor_weights_here` (A/B `…_CPU_REPACK=0`); packed as read: `repack::read_for_products` (`…_LOAD_READ=apart`); prefetch: `cpu_pools::weight_prefetch_for` (A/B `…_REPACK_PREFETCH=0`); ARM i8mm row pairs: `Kind::pair_up` (A/B `…_REPACK_I8MM=0`).
 
 → `docs/invariants/inference.md` § "A processor weight repacked"
 

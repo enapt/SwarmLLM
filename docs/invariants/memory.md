@@ -9164,6 +9164,34 @@ shutdown save of KV sessions reads `privacy_mode` live (`cfg()`; it read the boo
 this machine's real one), `a_withdrawn_tier_is_no_tier`, `a_worker_joining_after_privacy_mode_is_told_to_keep_prompts_off_disk`. Prior art: llama.cpp's server writes a slot's cache to disk only with
 `--slot-save-path`; a browser's private mode keeps no history on disk.
 
+## Large memory pages are taken while free, never waited for (2026-12-28)
+
+`inference::large_pages::before_filling`, told of every weight about to be read into the processor's memory
+(`ggml_file::before_each_weight_read`, set by `split::repack_processor_weights_here`) and of every layer of a prompt
+saved there (`prefix_cache::fills_this_computers_memory`). It reads `/proc/buddyinfo` and switches the process's large
+pages (`prctl(PR_SET_THP_DISABLE)`) on where twice the piece lies free in blocks of their size, off where it does not.
+Linux only: no other system gives them unasked. A/B `SWARMLLM_LARGE_PAGES=always`.
+
+**Why.** mimalloc asks for 2 MB pages for everything big (`MADV_HUGEPAGE`). Linux's default `defrag` (`madvise`) makes a
+thread that touches such memory wait while the kernel moves other pages about to build one, and a machine whose spare
+memory is full of cached files mostly cannot. Measured on the 16 GB WSL2 laptop, 1.5-6 GB free, the same binary and
+cached files (`~/swarmllm-gate/n1228`, `prefill_bench`, one load a process): the 8B's load 5,433-5,536 ms with 33.5 s of
+kernel time over 8 threads, 22,700 tries of which 22,600 failed, against 2,294-2,330 ms and 11 s with
+`MIMALLOC_ALLOW_THP=0`. It is why the same load read 3.6 to 8.3 s from one hour to the next. A saved prompt's copy was
+the same story: 624-817 ms against 409-461 (`docs/invariants/inference.md`, snapshot room).
+
+**What small pages cost a reply: nothing that shows.** Llama 3.2 3B Q4_K_M on 4 threads, arms in turn, seven runs each:
+a decoded token 52.6-56.2 ms with 1.3-1.9 GB of its 2.4 on large pages, 51.8-61.2 without (128-token replies alone:
+53.7-56.2 against 51.8-54.9), prompts level. Where large pages ARE free they fill faster (569 MB in 255 ms), which is
+why the free list is asked rather than the pages switched off for good.
+
+**What a change must keep:** a process whose owner switched them off already (`MIMALLOC_ALLOW_THP=0`) is left alone; the
+switch is the whole process's, so nothing is assumed of a thread that fills memory without asking (a conversation's
+cache: it takes what the last answer left); on several memory nodes the one with the least decides.
+
+**Prior art:** Redis turns them off for its process (`disable-thp`, the same `prctl`); mimalloc has the switch
+(`allow_thp`); the kernel's `defrag` = `defer` is this rule for a whole machine (`admin-guide/mm/transhuge`).
+
 ## Moved from arch-worker-memory.md (trim of 2026-11-17)
 
 Detail the rules file no longer carries, kept here so the evidence stays greppable. Each entry names the rules-file heading it belongs to.

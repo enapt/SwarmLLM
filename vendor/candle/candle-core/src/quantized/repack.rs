@@ -77,6 +77,7 @@ use crate::{CpuStorage, Result};
 use half::f16;
 use rayon::prelude::*;
 use std::borrow::Cow;
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static REPACK: AtomicBool = AtomicBool::new(false);
@@ -367,16 +368,128 @@ unsafe fn zeroed<T>(n: usize) -> Vec<T> {
 /// `out[g * kb..(g + 1) * kb]`. `rows` must be a multiple of 4.
 pub fn repack_rows<K: Kind>(rows: usize, kb: usize, x: &[K::Plain]) -> Vec<K::Block> {
     assert!(rows.is_multiple_of(4) && x.len() == rows * kb, "repack_rows: {rows} rows of {kb} blocks, {} blocks", x.len());
-    // SAFETY: a `Kind`'s blocks are valid as all-zero bytes.
-    let mut out = unsafe { zeroed::<K::Block>(rows / 4 * kb) };
+    let n = rows / 4 * kb;
+    let mut out = Vec::with_capacity(n);
+    pack_groups::<K>(kb, x, &mut out.spare_capacity_mut()[..n]);
+    // SAFETY: `pack_groups` wrote every one of them.
+    unsafe { out.set_len(n) };
+    out
+}
+
+/// The groups of four rows in `x`, each block of `out` written: in parallel, so that a fresh
+/// `out` has its pages made by the writers that fill them, never whole on one thread.
+fn pack_groups<K: Kind>(kb: usize, x: &[K::Plain], out: &mut [MaybeUninit<K::Block>]) {
+    assert_eq!(x.len(), 4 * out.len(), "pack_groups: four plain blocks for each of ours");
     out.par_chunks_mut(kb).enumerate().with_min_len(16).for_each(|(g, dst)| {
         let row = |k: usize| &x[(4 * g + k) * kb..(4 * g + k + 1) * kb];
         let (r0, r1, r2, r3) = (row(0), row(1), row(2), row(3));
         for (ibl, y) in dst.iter_mut().enumerate() {
-            *y = K::pack([&r0[ibl], &r1[ibl], &r2[ibl], &r3[ibl]]);
+            y.write(K::pack([&r0[ibl], &r1[ibl], &r2[ibl], &r3[ibl]]));
         }
     });
-    out
+}
+
+/// Bytes of a weight read at a time ([`read_for_products`]): few enough to stay in the last
+/// cache level until they are packed.
+const READ_BYTES: usize = 4 << 20;
+
+thread_local! {
+    /// The two chunks a load reads into in turn, kept by its thread: fresh memory costs a page
+    /// fault wherever it is first written (`ggml_file::qtensor_read`).
+    static CHUNKS: std::cell::RefCell<[Vec<u64>; 2]> = const { std::cell::RefCell::new([Vec::new(), Vec::new()]) };
+}
+
+/// A processor weight of `dims`, read off `reader` straight into the layout its products read —
+/// the storage [`for_products`] makes of the whole plain weight, which is never held. `None`
+/// where this process keeps the file's layout for it (nothing is read then).
+///
+/// A chunk is read while the last one is packed on the pool. Read whole, packed, and joined to
+/// the weight beside it, each into fresh memory, an 8B spent 5 s of a 6.3 s load after its
+/// files were read (2026-12-28).
+///
+/// Prior art: llama.cpp packs in its repack buffer's `set_tensor`, from the mapped file, and
+/// holds no plain copy (`ggml-cpu/repack.cpp`); its loader reads and copies in turn.
+pub(super) fn read_for_products<R: std::io::Read>(
+    dtype: GgmlDType,
+    reader: &mut R,
+    dims: &[usize],
+) -> Option<Result<super::QStorage>> {
+    let &[rows, k] = dims else { return None };
+    // Four rows wider than a chunk (a model's are far narrower) are a damaged file's word, and
+    // the chunks are not refusable: read whole, as before.
+    let four_rows = k.div_ceil(dtype.block_size()).checked_mul(4 * dtype.type_size());
+    if !repacks_shape(dtype, dims) || four_rows.is_none_or(|bytes| bytes > READ_BYTES) {
+        return None;
+    }
+    struct Read<'a, R> {
+        reader: &'a mut R,
+        rows: usize,
+        kb: usize,
+    }
+    impl<R: std::io::Read> ForKind for Read<'_, R> {
+        type Out = Result<Box<dyn QuantizedType>>;
+        fn run<K: Kind>(self) -> Self::Out {
+            let Read { reader, rows, kb } = self;
+            let blocks = read_packed::<K, R>(reader, rows / 4, kb, READ_BYTES)?;
+            K::counter().fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(Repacked::<K> { blocks, rows, kb }))
+        }
+    }
+    let kb = k / dtype.block_size();
+    for_kind(dtype, Read { reader, rows, kb }).map(|r| r.map(super::QStorage::Cpu))
+}
+
+/// [`read_for_products`]' blocks, `read_bytes` read at a time.
+fn read_packed<K: Kind, R: std::io::Read>(
+    reader: &mut R,
+    groups: usize,
+    kb: usize,
+    read_bytes: usize,
+) -> Result<Vec<K::Block>> {
+    let group_bytes = 4 * kb * std::mem::size_of::<K::Plain>();
+    let a_read = (read_bytes / group_bytes).clamp(1, groups);
+    let mut out = Vec::new();
+    // The count is a file's word (its tensor's shape): refused, never an abort.
+    let n = groups.checked_mul(kb).filter(|&n| out.try_reserve_exact(n).is_ok());
+    let Some(n) = n else {
+        crate::bail!("a weight of {groups} x {group_bytes} bytes is more than this computer can hold")
+    };
+    // Taken, not borrowed: a thread of the pool may take up another load while it waits.
+    let mut chunks = CHUNKS.take();
+    let read = (|| -> Result<()> {
+        let [now, next] = &mut chunks;
+        let words = (a_read * group_bytes).div_ceil(8);
+        for chunk in [&mut *now, &mut *next] {
+            if chunk.len() < words {
+                chunk.resize(words, 0);
+            }
+        }
+        let mut left = groups - a_read;
+        reader.read_exact(&mut bytes_of(now)[..a_read * group_bytes])?;
+        for part in out.spare_capacity_mut()[..n].chunks_mut(a_read * kb) {
+            let plain = &bytes_of(now)[..part.len() / kb * group_bytes];
+            let then = left.min(a_read);
+            left -= then;
+            let ahead = &mut bytes_of(next)[..then * group_bytes];
+            rayon::in_place_scope(|s| {
+                s.spawn(|_| pack_groups::<K>(kb, super::as_t_slice(plain), part));
+                reader.read_exact(ahead)
+            })?;
+            std::mem::swap(now, next);
+        }
+        Ok(())
+    })();
+    CHUNKS.set(chunks);
+    read?;
+    // SAFETY: every part of the first `n` was packed above, or an error returned.
+    unsafe { out.set_len(n) };
+    Ok(out)
+}
+
+/// A chunk's words as bytes: aligned for every plain block type (f32 at most).
+fn bytes_of(words: &mut [u64]) -> &mut [u8] {
+    // SAFETY: any bytes are a `u64`'s, and the length is the slice's own.
+    unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr() as *mut u8, std::mem::size_of_val(words)) }
 }
 
 /// Four Q6_K rows' blocks of 256, interleaved (ik_llama.cpp `block_q6_k_r4`): `d` the rows'
@@ -2664,23 +2777,24 @@ fn repacks(dtype: GgmlDType) -> bool {
     for_kind(dtype, On).unwrap_or(false)
 }
 
-/// `q` as a product's weight (`QMatMul::from_arc`): repacked where [`cpu_repack`] is on, it
-/// is a 2-D processor weight of a type in [`KINDS`] whose switch is on, of whole groups of four
-/// rows, and nothing else holds it. A tensor shared with a reader of its rows — a tied output
-/// head shares the token table — stays as it is.
+/// Does this process repack a processor weight of `dtype` and `dims`: [`cpu_repack`] is on, it
+/// is 2-D, of a type in [`KINDS`] whose switch is on, and of whole groups of four rows?
+fn repacks_shape(dtype: GgmlDType, dims: &[usize]) -> bool {
+    let &[rows, k] = dims else { return false };
+    cpu_repack()
+        && repacks(dtype)
+        && rows > 0
+        && rows.is_multiple_of(4)
+        && k > 0
+        && k.is_multiple_of(dtype.block_size())
+}
+
+/// `q` as a product's weight (`QMatMul::from_arc`): repacked where this process does that
+/// ([`repacks_shape`]) and nothing else holds it. A tensor shared with a reader of its rows — a
+/// tied output head shares the token table — stays as it is.
 pub(crate) fn for_products(q: std::sync::Arc<super::QTensor>) -> std::sync::Arc<super::QTensor> {
-    if !cpu_repack() {
-        return q;
-    }
-    let eligible = match (&q.storage, q.shape.dims()) {
-        (super::QStorage::Cpu(s), &[rows, k]) => {
-            repacks(s.dtype())
-                && s.as_repacked().is_none()
-                && rows > 0
-                && rows.is_multiple_of(4)
-                && k > 0
-                && k.is_multiple_of(s.dtype().block_size())
-        }
+    let eligible = match &q.storage {
+        super::QStorage::Cpu(s) => repacks_shape(s.dtype(), q.shape.dims()) && s.as_repacked().is_none(),
         _ => false,
     };
     if !eligible {
@@ -3030,6 +3144,22 @@ mod tests {
             .collect()
     }
 
+    /// Q5_K blocks of random bytes, the fifth bits too.
+    fn random_q5k(n: usize, seed: u64) -> Vec<BlockQ5K> {
+        let mut r = random_bytes(seed);
+        (0..n)
+            .map(|_| {
+                let mut b = BlockQ5K::zeros();
+                b.scales.iter_mut().for_each(|v| *v = r());
+                b.qh.iter_mut().for_each(|v| *v = r());
+                b.qs.iter_mut().for_each(|v| *v = r());
+                b.d = f16::from_f32(1e-3 * (1.0 + r() as f32 / 64.0));
+                b.dmin = f16::from_f32(1e-3 * (1.0 + r() as f32 / 64.0));
+                b
+            })
+            .collect()
+    }
+
     fn gives_back<K: Kind>(q: &[K::Plain], rows: usize, kb: usize) {
         let r = Repacked::<K>::new(rows, kb, q);
         assert_eq!(plain_bytes(&unrepack_rows::<K>(kb, &r.blocks)), plain_bytes(q));
@@ -3055,8 +3185,53 @@ mod tests {
         gives_back::<KindQ2K>(&random_q2k(12 * 2, 8), 12, 2);
         gives_back::<KindQ3K>(&weight::<BlockQ3K>(12, 512, 7), 12, 2);
         gives_back::<KindQ3K>(&random_q3k(12 * 2, 8), 12, 2);
+        gives_back::<KindQ5K>(&weight::<BlockQ5K>(12, 512, 7), 12, 2);
+        gives_back::<KindQ5K>(&random_q5k(12 * 2, 8), 12, 2);
         gives_back::<KindQ80>(&weight::<BlockQ8_0>(12, 512, 7), 12, 16);
         gives_back::<KindQ80>(&random_q80(12 * 16, 8), 12, 16);
+    }
+
+    /// A file that gives at most so many bytes a call.
+    struct Trickle<'a>(&'a [u8], usize);
+    impl std::io::Read for Trickle<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.1).min(self.0.len());
+            buf[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+
+    /// Read a chunk at a time, each packed while the next is read, a weight is the one its
+    /// whole plain rows repack to, however many groups a chunk holds; a file that ends early
+    /// is an error, wherever it ends.
+    fn read_as_repacked<K: Kind>() {
+        let (rows, k) = (28usize, 512usize);
+        let kb = k / K::Plain::BLCK_SIZE;
+        let plain = weight::<K::Plain>(rows, k, 5);
+        let want = Repacked::<K>::new(rows, kb, &plain);
+        let file = plain_bytes(&plain);
+        let group = file.len() / (rows / 4);
+        let read = |file: &[u8], at_a_time: usize| {
+            read_packed::<K, _>(&mut Trickle(file, 1000), rows / 4, kb, at_a_time)
+        };
+        for at_a_time in [1, group, 3 * group, 1 << 20] {
+            let got = read(file, at_a_time).unwrap();
+            assert_eq!(plain_bytes(&got), plain_bytes(&want.blocks), "{:?}, {at_a_time} bytes a read", K::DTYPE);
+            for ends in [0, group / 2, 4 * group, file.len() - 1] {
+                assert!(read(&file[..ends], at_a_time).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn a_weight_read_for_its_products_is_its_whole_rows_repacked() {
+        read_as_repacked::<KindQ4K>();
+        read_as_repacked::<KindQ6K>();
+        read_as_repacked::<KindQ2K>();
+        read_as_repacked::<KindQ3K>();
+        read_as_repacked::<KindQ5K>();
+        read_as_repacked::<KindQ80>();
     }
 
     /// Repacked parts joined group by group (`QTensor::rows_joined`) are the plain parts'
@@ -3090,6 +3265,7 @@ mod tests {
         joins::<KindQ6K>();
         joins::<KindQ2K>();
         joins::<KindQ3K>();
+        joins::<KindQ5K>();
         joins::<KindQ80>();
         // Parts of two kinds, or a plain part, are not joined here.
         let q4 = RepackedQ4K::new(4, 2, &weight::<BlockQ4K>(4, 512, 1));
@@ -3110,6 +3286,7 @@ mod tests {
             same_bits_at_every_width::<KindQ6K>(&weight::<BlockQ6K>(n, k, 11), n, k);
             same_bits_at_every_width::<KindQ2K>(&weight::<BlockQ2K>(n, k, 11), n, k);
             same_bits_at_every_width::<KindQ3K>(&weight::<BlockQ3K>(n, k, 11), n, k);
+            same_bits_at_every_width::<KindQ5K>(&weight::<BlockQ5K>(n, k, 11), n, k);
             same_bits_at_every_width::<KindQ80>(&weight::<BlockQ8_0>(n, k, 11), n, k);
         }
         // Every scale, min and quant, out to the edges of the kernels' integer ranges.
@@ -3117,14 +3294,26 @@ mod tests {
         same_bits_at_every_width::<KindQ6K>(&random_q6k(24 * 4, 12), 24, k);
         same_bits_at_every_width::<KindQ2K>(&random_q2k(24 * 4, 12), 24, k);
         same_bits_at_every_width::<KindQ3K>(&random_q3k(24 * 4, 12), 24, k);
+        same_bits_at_every_width::<KindQ5K>(&random_q5k(24 * 4, 12), 24, k);
         same_bits_at_every_width::<KindQ80>(&random_q80(24 * 32, 12), 24, k);
+    }
+
+    /// Two rows an instruction are what the test above compared, where the processor has it.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod"))]
+    #[test]
+    fn a_prompts_rows_are_paired_where_the_processor_has_i8mm() {
+        let on = std::arch::is_aarch64_feature_detected!("i8mm") && std::env::var("SWARMLLM_REPACK_I8MM").as_deref() != Ok("0");
+        let ys = vec![BlockQ8K::zeros(); 16 * 4];
+        assert_eq!(KindQ4K::pair_up(&ys, &[], 16, 4, 128).is_some(), on);
+        assert_eq!(KindQ5K::pair_up(&ys, &[], 16, 4, 128).is_some(), on);
+        assert_eq!(KindQ6K::pair_up(&ys, &[], 16, 4, 128).is_some(), on);
     }
 
     fn same_bits_at_every_width<K: Kind>(q: &[K::Plain], n: usize, k: usize) {
         let kb = k / K::Plain::BLCK_SIZE;
         let r = Repacked::<K>::new(n, kb, q);
         let mut rnd = xorshift(3);
-        for m in [1usize, 2, 3, 5, 8, 9, 17, 130] {
+        for m in [1usize, 2, 3, 5, 8, 9, 17, 129, 130] {
             let lhs: Vec<f32> = (0..m * k).map(|_| rnd()).collect();
             let mut plain = vec![0f32; m * n];
             super::super::k_quants::matmul((m, k, n), &lhs, q, &mut plain).unwrap();
@@ -3231,6 +3420,7 @@ mod tests {
         rows_column_major::<KindQ6K>();
         rows_column_major::<KindQ2K>();
         rows_column_major::<KindQ3K>();
+        rows_column_major::<KindQ5K>();
         rows_column_major::<KindQ80>();
     }
 }

@@ -2802,6 +2802,14 @@ pinned pair, 0 under `SWARMLLM_LOAD_PINNED=0` (the (3a) arm). Under WSL2 with
 `autoMemoryReclaim=dropcache` (this machine's `.wslconfig`) the page cache is emptied when the VM idles,
 so a load after an idle unload reads the disk.
 
+On the processor (2026-12-28) a products' weight is read a 4 MB chunk at a time and packed while the next is read
+(`repack::read_for_products`), the weights that would be joined read as one: A/B `SWARMLLM_LOAD_READ=apart`, the join
+alone `SWARMLLM_JOIN_AT_READ=0`. `large_pages_mb` / `small_pages_mb` on the same line say how much the process filled
+where large memory pages lay free and where they did not (`inference::large_pages`; A/B `SWARMLLM_LARGE_PAGES=always`,
+as before). To see a machine waiting for large pages: `compact_stall` and `compact_fail` in `/proc/vmstat` before and
+after a load (22,700 and 22,600 in one 8B load here), and `sys` in `/usr/bin/time -v`. ⚠ The same load reads 2-3x apart
+on one machine by how full its page cache is: put both arms under `MIMALLOC_ALLOW_THP=0`, or run them in turn.
+
 ## Attention-kernel A/B — `SWARMLLM_FORCE_STANDARD_ATTN=1`
 
 Forces every attention call in the process onto `standard_attention`, so the

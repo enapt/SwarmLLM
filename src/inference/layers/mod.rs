@@ -91,16 +91,23 @@ impl QMatMul {
         marked
     }
 
-    /// Bytes this projection's weight takes where it is held.
+    /// Bytes this projection's weight takes where it is held: of a weight it
+    /// shares with others, its own rows'.
     pub(crate) fn weight_bytes(&self) -> u64 {
         use candle_core::quantized::QMatMul as Q;
-        let m = match &self.inner {
-            QMatMulInner::Standard(m) => m,
-            QMatMulInner::FusedSlice { fused, .. } => fused.as_ref(),
+        let whole = |m: &Q| match m {
+            Q::QTensor(q) => (q.storage_size_in_bytes() as u64, q.shape().dims()[0]),
+            Q::Tensor(t) | Q::TensorF16(t) => (
+                (t.elem_count() * t.dtype().size_in_bytes()) as u64,
+                t.dims()[0],
+            ),
         };
-        match m {
-            Q::QTensor(q) => q.storage_size_in_bytes() as u64,
-            Q::Tensor(t) | Q::TensorF16(t) => (t.elem_count() * t.dtype().size_in_bytes()) as u64,
+        match &self.inner {
+            QMatMulInner::Standard(m) => whole(m).0,
+            QMatMulInner::FusedSlice { fused, len, .. } => {
+                let (bytes, rows) = whole(fused);
+                bytes / rows.max(1) as u64 * *len as u64
+            }
         }
     }
 
@@ -108,26 +115,35 @@ impl QMatMul {
     /// takes there. The file's own rows (`QTensor::rows_bytes`: a processor
     /// weight repacked four rows at a time, #559, is copied out in the file's
     /// layout), so the copy scores what this weight scores. For a weight a
-    /// GUESSER reads (`split::mtp`, #481 (3c)), so a slice of a joined weight is
-    /// refused. A weight whose products a card sums in f32
+    /// GUESSER reads (`split::mtp`, #481 (3c)). Of a weight joined to others
+    /// (a head's gate and up, which the loader reads as one) its own rows are
+    /// copied, a weight by themselves. A weight whose products a card sums in f32
     /// ([`Self::accumulate_in_f32`]) is summed so in the copy too.
     pub(crate) fn copy_on(&self, device: &Device) -> CandleResult<(Self, u64)> {
         use candle_core::quantized::{QMatMul as Q, QStorage};
-        let mut copy = match &self.inner {
-            QMatMulInner::Standard(Q::QTensor(q)) => {
-                let rows: Vec<usize> = (0..q.shape().dims2()?.0).collect();
+        let (weight, own) = match &self.inner {
+            QMatMulInner::Standard(m) => (m, None),
+            QMatMulInner::FusedSlice { fused, offset, len } => {
+                (fused.as_ref(), Some(*offset..*offset + *len))
+            }
+        };
+        // `to_device` on a view copies the whole of what it is a view of.
+        let plain = |t: &Tensor| match &own {
+            None => t.to_device(device),
+            Some(own) => t
+                .narrow(0, own.start, own.len())?
+                .force_contiguous()?
+                .to_device(device),
+        };
+        let mut copy = match weight {
+            Q::QTensor(q) => {
+                let (all, cols) = q.shape().dims2()?;
+                let rows: Vec<usize> = own.unwrap_or(0..all).collect();
                 let storage = QStorage::from_data(q.rows_bytes(&rows)?.into(), device, q.dtype())?;
-                Self::from_qtensor(QTensor::new(storage, q.shape().clone())?)?
+                Self::from_qtensor(QTensor::new(storage, (rows.len(), cols))?)?
             }
-            QMatMulInner::Standard(Q::Tensor(t)) => {
-                Self::wrap(QMatMulInner::Standard(Q::Tensor(t.to_device(device)?)))
-            }
-            QMatMulInner::Standard(Q::TensorF16(t)) => {
-                Self::wrap(QMatMulInner::Standard(Q::TensorF16(t.to_device(device)?)))
-            }
-            QMatMulInner::FusedSlice { .. } => {
-                candle_core::bail!("a slice of a joined weight is not copied on its own")
-            }
+            Q::Tensor(t) => Self::wrap(QMatMulInner::Standard(Q::Tensor(plain(t)?))),
+            Q::TensorF16(t) => Self::wrap(QMatMulInner::Standard(Q::TensorF16(plain(t)?))),
         };
         if self.card_accumulates_f32 {
             copy.accumulate_in_f32();
@@ -161,17 +177,14 @@ impl QMatMul {
         }
     }
 
-    /// Whether this and `other` are row slices of ONE weight on a card — a
-    /// pair the loader read as one (`split::loader::read_as_one`, #367 (d)).
-    pub(crate) fn one_card_weight_with(&self, other: &Self) -> bool {
+    /// Whether this and `other` are row slices of ONE weight — a pair the
+    /// loader read as one (`split::loader::read_as_one`, #367 (d)).
+    pub(crate) fn one_weight_with(&self, other: &Self) -> bool {
         match (&self.inner, &other.inner) {
             (
                 QMatMulInner::FusedSlice { fused: a, .. },
                 QMatMulInner::FusedSlice { fused: b, .. },
-            ) => {
-                std::sync::Arc::ptr_eq(a, b)
-                    && self.joined_weight_device().is_some_and(|d| d.is_cuda())
-            }
+            ) => std::sync::Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -5302,11 +5315,11 @@ pub(crate) struct ProjectionsJoined {
     pub(crate) feed_forward: usize,
     /// Groups the device refused to join (kept apart).
     pub(crate) refused: usize,
-    /// Q|K|V already one weight on a card, read so from the file
+    /// Q|K|V already one weight, read so from the file
     /// (`split::loader::read_as_one`; a file's own `attn_qkv` too): not joined
     /// here, and not counted in [`Self::attention`].
     pub(crate) attention_read_as_one: usize,
-    /// Gate|up pairs already one weight on a card, read so from the file
+    /// Gate|up pairs already one weight, read so from the file
     /// (`split::loader::read_as_one`; Phi-3's own `ffn_up` too): not joined
     /// here, and not counted in [`Self::feed_forward`].
     pub(crate) feed_forward_read_as_one: usize,
@@ -5364,7 +5377,7 @@ pub(crate) fn merge_projections_sharing_an_input(
         if let LayerVariant::Dense(w) = &mut *layer {
             if w.attention_wk
                 .as_ref()
-                .is_some_and(|k| w.attention_wq.one_card_weight_with(k))
+                .is_some_and(|k| w.attention_wq.one_weight_with(k))
             {
                 attention_read_as_one += 1;
             }
@@ -5379,7 +5392,7 @@ pub(crate) fn merge_projections_sharing_an_input(
         }
         // Gemma 4's MoE layer runs a dense gated feed-forward beside its experts
         // (`MoeFfn::beside`), read by the dense loader (`load_dense_mlp`), so it
-        // is read as one on a card and joined here like any other. Prior art:
+        // is read as one, or joined here, like any other. Prior art:
         // vLLM's `MergedColumnParallelLinear` holds every gated MLP's gate|up as
         // one, the dense MLP of its Gemma 4 MoE block included.
         let dense = match layer.ffn_mut() {
@@ -5389,7 +5402,7 @@ pub(crate) fn merge_projections_sharing_an_input(
         if let Some(m) = dense {
             if m.ffn_gate
                 .as_ref()
-                .is_some_and(|g| g.one_card_weight_with(&m.ffn_up))
+                .is_some_and(|g| g.one_weight_with(&m.ffn_up))
             {
                 feed_forward_read_as_one += 1;
             }

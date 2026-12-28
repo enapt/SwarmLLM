@@ -82,9 +82,9 @@ the switch off by default.
 | 6 | A release with the switch off; a Mac owner tries it | under 1.2x on a real chip |
 | 7 | A prompt's attention there too | |
 
-**Cheaper first, for every ARM chip:** attention's own 8-bit scores (`attn_rows`, `…_Q8_SCORES`) still multiply one row
-by one key; the two-row instruction fits them as it fitted the products. That is the larger half of a long prompt and
-needs no graphics.
+**Not a way round it:** attention's own 8-bit scores (`attn_rows`, `…_Q8_SCORES`) multiply one row by one key, and the
+two-row instruction that fitted the products does not fit them: ~17 instructions a 2x2 block against 20 (counted
+2026-12-28, not built), at best 1.2x of one part of a prompt.
 
 **Traps read about:** unified memory must not be counted twice (once as the model's, once as the graphics'); a wired
 limit exists (`recommendedMaxWorkingSetSize`) and residency sets keep pages from being compressed (macOS 15+); the

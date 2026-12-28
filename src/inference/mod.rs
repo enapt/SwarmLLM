@@ -21,6 +21,7 @@ pub(crate) mod harmony;
 #[cfg(feature = "candle-cuda")]
 pub(crate) mod heads_first;
 pub mod kv_cache;
+pub(crate) mod large_pages;
 pub(crate) mod layers;
 pub mod local_embedder;
 pub mod mem_bandwidth;

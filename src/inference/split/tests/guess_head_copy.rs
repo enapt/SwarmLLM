@@ -61,9 +61,13 @@ impl SplitModel {
     }
 }
 
-/// A guess head of random weights that runs, its hot rows `head`'s first.
+/// A guess head of random weights that runs, its hot rows `head`'s first, its
+/// gate and up slices of one weight, as the loader reads them.
 fn guess_head(head: &QMatMul, cos: Tensor, sin: Tensor) -> MtpHead {
     let norm = || make_rms_norm_dim(HIDDEN, &Device::Cpu);
+    let apart = [weight(HIDDEN, 2 * HIDDEN), weight(HIDDEN, 2 * HIDDEN)];
+    let one = QMatMul::joined(&[&apart[0], &apart[1]]).unwrap().unwrap();
+    let [gate, up] = <[QMatMul; 2]>::try_from(one).ok().unwrap();
     MtpHead {
         eh_proj: weight(2 * HIDDEN, HIDDEN),
         enorm: norm(),
@@ -85,9 +89,9 @@ fn guess_head(head: &QMatMul, cos: Tensor, sin: Tensor) -> MtpHead {
             index: None,
         },
         ffn: FfnVariant::Dense(Mlp {
-            ffn_gate: Some(weight(HIDDEN, 2 * HIDDEN)),
+            ffn_gate: Some(gate),
             ffn_down: weight(2 * HIDDEN, HIDDEN),
-            ffn_up: weight(HIDDEN, 2 * HIDDEN),
+            ffn_up: up,
             activation: Activation::SiLU,
         }),
         attention_norm: norm(),

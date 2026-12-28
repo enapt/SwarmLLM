@@ -36,6 +36,8 @@
 
 use std::sync::{Arc, OnceLock};
 
+use rayon::prelude::*;
+
 use super::{GgufTokenizerMeta, SplitTokenizer};
 use crate::inference::sampling::RankedToken;
 
@@ -117,7 +119,10 @@ impl Spellings {
         let mut order: Vec<u32> = (0..meta.vocab.len() as u32)
             .filter(|&w| !out.word(w).is_empty())
             .collect();
-        order.sort_by(|&a, &b| (out.word(a), raw(a), a).cmp(&(out.word(b), raw(b), b)));
+        order.par_sort_unstable_by(|&a, &b| {
+            let same = || (raw(a), a).cmp(&(raw(b), b));
+            out.word(a).cmp(out.word(b)).then_with(same)
+        });
         order.dedup_by(|b, a| out.word(*a) == out.word(*b));
         out.order = order;
         out
@@ -164,25 +169,34 @@ impl Begins {
 }
 
 impl SpelledWords {
-    /// `target`'s words matched with `own`, the small model's.
+    /// `target`'s words matched with `own`, the small model's. On every thread
+    /// of the pool: on one, a first reply waited 334 ms for 128,000 words, in
+    /// the daemon that chose the small model and again in the worker (#424).
     pub(crate) fn between(target: &GgufTokenizerMeta, own: &GgufTokenizerMeta) -> Self {
-        let (theirs, ours) = (Spellings::of(target), Spellings::of(own));
+        let ((theirs, ours), cuts) = rayon::join(
+            || rayon::join(|| Spellings::of(target), || Spellings::of(own)),
+            || {
+                target.build_tokenizer().map(|tokenizer| {
+                    let before = tokenizer.encode_continuation(BEFORE);
+                    (tokenizer, before)
+                })
+            },
+        );
         // A word no text holds — a role's mark in a prompt — is read as the
         // line's end it stands at.
         let mark = ours.find(b"\n").unwrap_or(0);
-        let mut alike = 0;
-        let mut reads: Vec<u32> = (0..target.vocab.len() as u32)
+        let (mut reads, same): (Vec<u32>, Vec<bool>) = (0..target.vocab.len() as u32)
+            .into_par_iter()
             .map(|w| {
                 let word = theirs.word(w);
                 if let Some(same) = ours.find(word) {
-                    alike += 1;
-                    return same;
+                    return (same, true);
                 }
-                (1..word.len())
-                    .find_map(|cut| ours.find(&word[cut..]))
-                    .unwrap_or(mark)
+                let end = (1..word.len()).find_map(|cut| ours.find(&word[cut..]));
+                (end.unwrap_or(mark), false)
             })
-            .collect();
+            .unzip();
+        let alike = same.into_iter().filter(|same| *same).count();
         // What starts and what ends a reply is no text, and the same to both.
         for (their, our) in [
             (target.bos_token_id, own.bos_token_id),
@@ -203,10 +217,6 @@ impl SpelledWords {
                 let _ = end.set(Box::new([their]));
             }
         }
-        let cuts = target.build_tokenizer().map(|tokenizer| {
-            let before = tokenizer.encode_continuation(BEFORE);
-            (tokenizer, before)
-        });
         Self {
             reads,
             writes,

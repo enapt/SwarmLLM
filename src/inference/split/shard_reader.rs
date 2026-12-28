@@ -100,7 +100,8 @@ pub fn resolve_sidecars(
 }
 
 impl ShardReader {
-    /// Create a ShardReader from a GGUF header and shard files with tensor maps.
+    /// Create a ShardReader from a GGUF header's bytes and shard files with
+    /// tensor maps.
     ///
     /// `shard_files` must be ordered by shard index.  Each shard's tensor entries
     /// describe which virtual-GGUF-offset ranges map to which shard-local offsets.
@@ -110,14 +111,13 @@ impl ShardReader {
     /// weight-tied model becomes unservable on any node lacking shard 0. Resolve
     /// them with [`resolve_sidecars`] rather than assembling them by hand.
     pub fn new(
-        header_path: &Path,
+        header: Vec<u8>,
         shard_files: Vec<(u32, PathBuf)>,
         tensor_entries: &[Vec<crate::types::ShardTensorEntry>],
         total_gguf_size: u64,
         tensor_data_offset: u64,
         sidecars: Vec<SidecarTensor>,
     ) -> Result<Self, SwarmError> {
-        let header = std::fs::read(header_path).map_err(SwarmError::Io)?;
         // SEC: Cap padding to prevent OOM from malicious tensor_data_offset
         const MAX_GGUF_HEADER_SIZE: usize = 64 * 1024 * 1024; // 64 MB
         let header = if (header.len() as u64) < tensor_data_offset {
@@ -470,7 +470,7 @@ mod tests {
         }]];
 
         let mut reader = ShardReader::new(
-            &dir.path().join("gguf_header.bin"),
+            std::fs::read(dir.path().join("gguf_header.bin")).unwrap(),
             vec![(2, late_shard)],
             &entries,
             8192,
@@ -499,7 +499,7 @@ mod tests {
         }]];
 
         let mut reader = ShardReader::new(
-            &dir.path().join("gguf_header.bin"),
+            std::fs::read(dir.path().join("gguf_header.bin")).unwrap(),
             vec![(2, late_shard)],
             &entries,
             8192,
@@ -527,7 +527,7 @@ mod tests {
         }]];
 
         let mut reader = ShardReader::new(
-            &dir.path().join("gguf_header.bin"),
+            std::fs::read(dir.path().join("gguf_header.bin")).unwrap(),
             vec![(0, shard0)],
             &entries,
             8192,
@@ -550,7 +550,7 @@ mod tests {
     fn truncated_sidecar_is_rejected() {
         let dir = model_dir_with_sidecar(EMBD_SIZE - 8);
         let result = ShardReader::new(
-            &dir.path().join("gguf_header.bin"),
+            std::fs::read(dir.path().join("gguf_header.bin")).unwrap(),
             vec![],
             &[],
             8192,
@@ -616,7 +616,7 @@ mod tests {
         );
         let reader = |sidecars| {
             ShardReader::new(
-                &dir.path().join("gguf_header.bin"),
+                std::fs::read(dir.path().join("gguf_header.bin")).unwrap(),
                 vec![(2, late_shard.clone())],
                 &entries,
                 8192,

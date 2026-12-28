@@ -163,7 +163,8 @@ fn drafter_vocabulary(
         crate::inference::split::GgufTokenizerMeta::from_gguf_file(&header).ok()
     };
     // Unknown is not remembered: a header may still arrive.
-    let (t, d) = (meta(target)?, meta(drafter)?);
+    let (t, d) = rayon::join(|| meta(target), || meta(drafter));
+    let (t, d) = (t?, d?);
     let answer = match words {
         Words::Shared => compatible_vocabularies(&t, &d),
         Words::Spelled => spelled_alike(&t, &d),
