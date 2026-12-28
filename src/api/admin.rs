@@ -2344,13 +2344,23 @@ fn write_settings(
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(staged)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // Set, not asked for at the open: the process's umask takes the
+        // group's right to write out of that. Some mounted folders refuse it,
+        // and the settings are saved there all the same.
         let group = std::fs::metadata(current).map_or(0, |m| m.mode() & 0o060);
-        options.mode(0o600 | group);
+        if group != 0 {
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600 | group));
+        }
     }
     #[cfg(not(unix))]
     let _ = current;
-    let mut file = options.open(staged)?;
     file.write_all(text.as_bytes())?;
     file.sync_all()
 }
@@ -3941,9 +3951,11 @@ mod tests {
         assert_eq!(saved_mode(), 0o600, "a first save");
         std::fs::set_permissions(&current, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(saved_mode() & 0o007, 0, "a file everybody could read");
-        std::fs::set_permissions(&current, std::fs::Permissions::from_mode(0o640)).unwrap();
-        assert_eq!(saved_mode() & 0o007, 0);
-        assert_eq!(saved_mode() & 0o600, 0o600);
+        for shared_with_the_group in [0o640, 0o660] {
+            let mode = std::fs::Permissions::from_mode(shared_with_the_group);
+            std::fs::set_permissions(&current, mode).unwrap();
+            assert_eq!(saved_mode(), shared_with_the_group);
+        }
     }
 
     #[test]
