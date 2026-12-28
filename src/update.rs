@@ -632,6 +632,9 @@ fn releases_in_the_feed(feed: &str) -> Vec<(String, Option<String>)> {
     found
 }
 
+/// A file every release has had since the first that was signed.
+const IN_EVERY_RELEASE: &str = "swarmllm-linux-x86_64";
+
 /// The most read of one answer: ten releases are 1 MB and their feed 93 KB, a
 /// checksum and a signature a few hundred bytes.
 const LIST_AT_MOST_BYTES: usize = 16 * 1024 * 1024;
@@ -672,13 +675,15 @@ impl From<reqwest::Error> for NoAnswer {
             return Self::InTime;
         }
         let why = crate::http::why_it_failed(&e);
-        // Only the words tell them apart: hyper's connect error is private.
+        // hyper's connect error is private, so its own words tell the stages of
+        // a connection apart ("dns error", "tcp connect error"; "tunnel error"
+        // and "socks" are a proxy's). What is left is the secure part, whose
+        // words are each system's own: a Mac says "record overflow", Windows a
+        // sentence in its owner's language.
+        let line = ["tcp ", "tunnel error", "socks", "SOCKS"];
         if why.contains("dns error") {
             Self::NoName(why)
-        } else if ["certificate", "tls", "SSL", "handshake"]
-            .iter()
-            .any(|w| why.contains(w))
-        {
+        } else if e.is_connect() && !line.iter().any(|w| why.contains(w)) {
             Self::NotSecure(why)
         } else {
             Self::NotReached(why)
@@ -1304,6 +1309,8 @@ impl UpdateChecker {
             .collect();
         // The feed lists bare tags too, and a release that was withdrawn leaves
         // its tag: the newest is the newest that has a signature for this file.
+        // One that has another computer's is a release with nothing for this
+        // one, kept without files so that its owner is told (`check_for_update`).
         while let Some(newest) = found.first() {
             let version = newest.tag_name.trim_start_matches('v');
             if !is_newer_version(env!("CARGO_PKG_VERSION"), version) {
@@ -1312,6 +1319,12 @@ impl UpdateChecker {
             let signature = &newest.assets[2].browser_download_url;
             match answer_of(signature, FILE_AT_MOST_BYTES).await {
                 Err(NoAnswer::Status(s, _)) if s == reqwest::StatusCode::NOT_FOUND => {
+                    let tag = &newest.tag_name;
+                    let others = format!("{page}/download/{tag}/{IN_EVERY_RELEASE}.sha256.minisig");
+                    if answer_of(&others, FILE_AT_MOST_BYTES).await.is_ok() {
+                        found[0].assets.clear();
+                        break;
+                    }
                     found.remove(0);
                 }
                 _ => break,
@@ -4666,6 +4679,33 @@ mod no_answer_tests {
         let asked = asked.lock().unwrap();
         let lists = asked.iter().filter(|p| p.contains("/releases?")).count();
         assert_eq!(lists, 1, "asked again within its Retry-After: {asked:?}");
+    }
+
+    /// Read off the page, a release without a file for this computer was dropped
+    /// as a bare tag is, and its owner told they are up to date (review, 2026-12-28).
+    #[tokio::test]
+    async fn a_release_without_a_file_for_this_computer_is_not_taken_for_a_bare_tag() {
+        fn only_the_others_file(path: &str) -> (&'static str, &'static str, String) {
+            if path.ends_with("/releases.atom") {
+                return (
+                    "200 OK",
+                    "",
+                    feed(&["v0.3.999-alpha", "v0.3.998-alpha", "v0.3.1-alpha"]),
+                );
+            }
+            match path.ends_with("/v0.3.998-alpha/swarmllm-linux-x86_64.sha256.minisig") {
+                true => ("200 OK", "", "a signature".into()),
+                false => ("404 Not Found", "", String::new()),
+            }
+        }
+        let (at, _) = stand_in(only_the_others_file).await;
+        let mut checker = checker_at(&at);
+        // On every system a file of another name than the one there is.
+        checker.target.packaging = Packaging::AppImage;
+        let found = checker.releases_from_the_page().await.unwrap();
+        assert_eq!(found[0].tag_name, "v0.3.998-alpha");
+        assert!(found[0].assets.is_empty());
+        assert!(checker.check_for_update().await.unwrap().is_none());
     }
 
     #[tokio::test]
