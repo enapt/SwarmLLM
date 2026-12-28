@@ -591,6 +591,27 @@ impl Content {
         };
         tensor_info.read_as(reader, self.tensor_data_offset, device, is_a_products_weight(name))
     }
+
+    /// SwarmLLM patch (#800 (d)): the model's output head — `output.weight`, or the token table it is
+    /// tied to — in the layout its products read (`repack::HeadInTwo` where `in_two`), whatever its
+    /// name. A row of it is still read alone (`QTensor::gather_rows`, `QTensor::rows_bytes`).
+    pub fn output_head<R: std::io::Seek + std::io::Read>(
+        &self,
+        reader: &mut R,
+        name: &str,
+        device: &Device,
+        in_two: bool,
+    ) -> Result<QTensor> {
+        let Some(info) = self.tensor_infos.get(name) else {
+            crate::bail!("cannot find tensor info for {name}")
+        };
+        let whole_blocks = info.shape.elem_count().is_multiple_of(info.ggml_dtype.block_size());
+        if !in_two || !whole_blocks || !reads_for_products() {
+            return info.read_as(reader, self.tensor_data_offset, device, true);
+        }
+        reader.seek(std::io::SeekFrom::Start(self.tensor_data_offset + info.offset))?;
+        super::ggml_file::output_head_read(info.ggml_dtype, reader, info.shape.dims().to_vec(), device)
+    }
 }
 
 fn write_string<W: std::io::Write>(w: &mut W, str: &str) -> Result<()> {

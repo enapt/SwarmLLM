@@ -952,34 +952,39 @@ fn env_weight_prefetch() -> usize {
 /// The prefetch distance a decode pool of `threads` sets on its threads:
 /// `ahead` on at most half the `physical` cores, none wider.
 fn weight_prefetch_for(threads: usize, physical: usize, ahead: usize) -> usize {
-    // Bench only: every pool fetches ahead, however wide.
-    if threads * 2 <= physical || std::env::var("SWARMLLM_REPACK_PREFETCH_ALL").is_ok() {
+    if threads * 2 <= physical {
         ahead
     } else {
         0
     }
 }
 
-/// How much faster the other distance must read before a pool changes to it.
+/// The distances a decode pool measures ([`FetchProof`]): none, [`WEIGHT_PREFETCH_BYTES`] and twice that.
+const FETCH_DISTANCES: [usize; 3] = [0, WEIGHT_PREFETCH_BYTES, 2 * WEIGHT_PREFETCH_BYTES];
+
+/// How much faster another distance must read than the rule's before a pool
+/// changes to it.
 const FETCH_MARGIN_PCT: u64 = 2;
 
-/// Whether a decode pool of one width decodes faster fetching its weights
-/// ahead or not, timed on this machine's own steps.
+/// How far ahead a decode pool of one width fetches its weights, measured on
+/// this machine's own steps.
 ///
 /// [`weight_prefetch_for`] is a guess from ONE processor, and others answer
-/// otherwise both ways. One row against 400 MB of weights, one thread, fetched
-/// 1,408 bytes ahead against not (GitHub's machines, 2026-12-28): Intel's
-/// server chips 1.1-1.6x and a Zen 3 server 1.07-1.3x, a Zen 5 level, a Zen 4
-/// 0.88-0.97x for Q4_K, Q6_K and Q8_0 and 1.09x for Q5_K. So once a width is
-/// settled its pool runs [`PROVE_BLOCKS`] blocks of [`PROVE_BLOCK_STEPS`]
-/// one-position steps — the other distance, the rule's, the rule's, the other
-/// — and keeps the other only where its median is [`FETCH_MARGIN_PCT`] faster.
-/// The bits are the same either way. Prior art: RPG2 (ASPLOS 2024) tunes a
-/// prefetch's distance while the program runs, since a fixed one is wrong for
-/// some inputs; llama.cpp fixes its two blocks.
+/// otherwise. A written token of Llama 3.2 3B Q4_K_M on both cores of two
+/// (GitHub's machines, 2026-12-28), fetching nothing / 1,408 / 2,816 bytes
+/// ahead, in ms: Zen 3 64-67 / 58-60 / 59-60, Granite Rapids 82-85 / 73-75 /
+/// 75-76, Zen 4 62-66 / 61-64 / 60-64, Zen 5 46-52 / 44-51 / 43-47 — where
+/// the rule, made on eight cores of a laptop, fetches nothing. So once a
+/// width is settled its pool runs six blocks of [`PROVE_BLOCK_STEPS`]
+/// one-position steps, the three distances and the same backwards (a step
+/// grows with the reply), and leaves the rule's only for one whose median is
+/// [`FETCH_MARGIN_PCT`] faster. The bits are the same at every distance.
+/// Prior art: RPG2 (ASPLOS 2024) tunes a prefetch's distance while the program
+/// runs, since a fixed one is wrong for some inputs; llama.cpp fixes its two
+/// blocks.
 struct FetchProof {
-    /// `[0]` the rule's distance, `[1]` the other.
-    distance: [usize; 2],
+    /// [`FETCH_DISTANCES`], the rule's first.
+    distance: [usize; 3],
     settled: AtomicBool,
     state: Mutex<FetchState>,
 }
@@ -987,7 +992,7 @@ struct FetchProof {
 #[derive(Default)]
 struct FetchState {
     /// Counted timings, by `FetchProof::distance`.
-    ns: [Vec<u64>; 2],
+    ns: [Vec<u64>; 3],
     /// Steps handed out and timings recorded so far.
     step: usize,
     recorded: usize,
@@ -997,17 +1002,25 @@ struct FetchState {
 
 impl FetchProof {
     fn new(rule: usize) -> Self {
-        let other = if rule == 0 { WEIGHT_PREFETCH_BYTES } else { 0 };
+        let mut distance = FETCH_DISTANCES;
+        if let Some(at) = distance.iter().position(|&d| d == rule) {
+            distance.swap(0, at);
+        }
         Self {
-            distance: [rule, other],
+            distance,
             settled: AtomicBool::new(false),
             state: Mutex::new(FetchState::default()),
         }
     }
 
-    /// Which distance the proof's `n`th step runs with.
+    /// Steps timed before the pool has its answer.
+    const STEPS: usize = 2 * FETCH_DISTANCES.len() * PROVE_BLOCK_STEPS;
+
+    /// Which distance the proof's `n`th step runs with: the rule's in the first
+    /// and the last block.
     fn slot_of_step(n: usize) -> usize {
-        usize::from(matches!((n / PROVE_BLOCK_STEPS) % PROVE_BLOCKS, 0 | 3))
+        let (block, last) = (n / PROVE_BLOCK_STEPS, 2 * FETCH_DISTANCES.len() - 1);
+        block.min(last.saturating_sub(block))
     }
 
     fn hold(&self, st: &mut FetchState, pool: &rayon::ThreadPool, slot: usize) {
@@ -1042,41 +1055,45 @@ impl FetchProof {
         if n % PROVE_BLOCK_STEPS >= PROVE_SETTLE_STEPS {
             st.ns[slot].push(ns);
         }
-        if st.recorded < PROVE_BLOCKS * PROVE_BLOCK_STEPS {
+        if st.recorded < Self::STEPS || self.settled.load(Ordering::Relaxed) {
             return;
         }
-        let (Some(rule), Some(other)) = (median_ns(&st.ns[0]), median_ns(&st.ns[1])) else {
-            return;
-        };
-        let keep = usize::from(other_distance_wins(rule, other));
+        let mut us = [0; 3];
+        for (us, ns) in us.iter_mut().zip(&st.ns) {
+            let Some(median) = median_ns(ns) else {
+                return;
+            };
+            *us = median / 1_000;
+        }
+        let keep = distance_to_keep(us);
         self.hold(&mut st, pool, keep);
-        if self.settled.swap(true, Ordering::Relaxed) {
-            return;
-        }
+        self.settled.store(true, Ordering::Relaxed);
         let threads = pool.current_num_threads();
-        let (bytes, by_rule) = (self.distance[keep], self.distance[0]);
+        let bytes = self.distance[keep];
         tracing::info!(
             decode_threads = threads,
             prefetch_bytes = bytes,
-            by_rule,
-            rule_us = rule / 1_000,
-            other_us = other / 1_000,
-            "How far ahead decode fetches its weights, measured on this machine from real tokens"
+            measured = ?self.distance.iter().zip(us).collect::<Vec<_>>(),
+            "How far ahead decode fetches its weights, measured on this machine from real tokens (bytes, microseconds a token; the rule's first)"
         );
         if std::env::var("SWARMLLM_DECODE_CALIBRATE_VERBOSE").is_ok() {
             eprintln!(
-                "FETCH {threads} threads keep {bytes} bytes — {by_rule}: {} us, {}: {} us",
-                rule / 1_000,
-                self.distance[1],
-                other / 1_000
+                "FETCH {threads} threads keep {bytes} bytes — (bytes, us a token), the rule's first: {:?}",
+                self.distance.iter().zip(us).collect::<Vec<_>>()
             );
         }
     }
 }
 
-/// Is the other distance's median fast enough to leave the rule's?
-fn other_distance_wins(rule_ns: u64, other_ns: u64) -> bool {
-    other_ns.saturating_mul(100) <= rule_ns.saturating_mul(100 - FETCH_MARGIN_PCT)
+/// Which of three medians a pool keeps: the fastest where it is
+/// [`FETCH_MARGIN_PCT`] faster than the rule's (`[0]`), else the rule's.
+fn distance_to_keep(us: [u64; 3]) -> usize {
+    let best = if us[2] < us[1] { 2 } else { 1 };
+    if us[best].saturating_mul(100) <= us[0].saturating_mul(100 - FETCH_MARGIN_PCT) {
+        best
+    } else {
+        0
+    }
 }
 
 /// The proof for the decode pool of `threads`, or `None` where there is
@@ -2678,5 +2695,65 @@ mod tests {
         assert_eq!(order, vec![0, 2, 2, 0]);
         assert_eq!(p.index_of_step(PROVE_BLOCK_STEPS - 1), 0);
         assert_eq!(p.index_of_step(PROVE_BLOCK_STEPS), 2);
+    }
+
+    /// Every distance takes two blocks of the proof, one in each half of it, so
+    /// steps that grow with the reply favour none.
+    #[test]
+    fn a_fetch_proof_times_each_distance_forwards_and_back() {
+        for rule in FETCH_DISTANCES {
+            let p = FetchProof::new(rule);
+            assert_eq!(p.distance[0], rule);
+            let mut all = p.distance;
+            all.sort_unstable();
+            assert_eq!(all, FETCH_DISTANCES);
+        }
+        let order: Vec<usize> = (0..FetchProof::STEPS)
+            .step_by(PROVE_BLOCK_STEPS)
+            .map(FetchProof::slot_of_step)
+            .collect();
+        assert_eq!(order, [0, 1, 2, 2, 1, 0]);
+        // Two forwards at once: a step handed out past the last block.
+        assert_eq!(FetchProof::slot_of_step(FetchProof::STEPS + 40), 0);
+    }
+
+    #[test]
+    fn a_pool_leaves_the_rules_distance_only_for_one_clearly_faster() {
+        assert_eq!(distance_to_keep([85_348, 74_177, 75_010]), 1);
+        assert_eq!(distance_to_keep([45_950, 44_350, 42_750]), 2);
+        assert_eq!(distance_to_keep([62_000, 61_200, 61_500]), 0, "a tie");
+        assert_eq!(distance_to_keep([58_000, 64_000, 59_000]), 0);
+    }
+
+    /// The pool's threads hold the distance under test at every step, and the
+    /// answer from the last one on.
+    #[test]
+    fn a_pools_threads_hold_the_distance_its_proof_kept() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let held = || pool.broadcast(|_| candle_core::quantized::repack::weight_prefetch());
+        let p = FetchProof::new(0);
+        while let Some(slot) = p.next(&pool) {
+            let ahead = p.distance[slot];
+            assert_eq!(held(), [ahead; 2]);
+            p.record(
+                &pool,
+                slot,
+                if ahead == 1408 {
+                    70_000_000
+                } else {
+                    80_000_000
+                },
+            );
+        }
+        assert_eq!(p.state.lock().unwrap().step, FetchProof::STEPS);
+        assert_eq!(held(), [1408; 2]);
+        let p = FetchProof::new(1408);
+        while let Some(slot) = p.next(&pool) {
+            p.record(&pool, slot, 80_000_000);
+        }
+        assert_eq!(held(), [1408; 2], "none clearly faster: the rule's");
     }
 }

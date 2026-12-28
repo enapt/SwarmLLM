@@ -228,6 +228,35 @@ fn redirects_under_the_gate(offline: Switch) -> reqwest::redirect::Policy {
     })
 }
 
+/// What a request that failed met, down to its cause, on one line.
+///
+/// `reqwest` prints "error sending request for url (…)" and leaves the reason —
+/// a name that was not found, a refused connection, a certificate — to
+/// `source()`. Every log and message that printed the error alone said only
+/// that: a tester's machine failed its update checks for ten minutes after each
+/// start, and its log could not say at what (FUTURE_WORK #803). The address is
+/// cut to its host: a download's redirect carries a signed query.
+///
+/// Prior art: anyhow's `{:#}` prints the same chain.
+pub fn why_it_failed(e: &reqwest::Error) -> String {
+    let mut said = e.to_string();
+    if let Some(url) = e.url() {
+        let host = url.host_str().unwrap_or("an address without a host");
+        said = said.replace(&format!(" for url ({url})"), &format!(" ({host})"));
+    }
+    let mut cause = std::error::Error::source(e);
+    while let Some(c) = cause {
+        let c_said = c.to_string();
+        // Some layers repeat the one below them word for word.
+        if !said.ends_with(&c_said) {
+            said.push_str(": ");
+            said.push_str(&c_said);
+        }
+        cause = c.source();
+    }
+    said
+}
+
 /// Convenience: client with only a total-request timeout.
 pub fn client_with_timeout(timeout: Duration) -> reqwest::Client {
     build_client(|b| b.timeout(timeout))
@@ -272,6 +301,42 @@ mod tests {
             .await
             .map(|a| a.collect())
             .map_err(|e| e.to_string())
+    }
+
+    /// `reqwest` prints none of this: "error sending request for url (…)" was
+    /// all a tester's log could say of ten minutes of failures (#803).
+    #[tokio::test]
+    async fn a_failed_request_names_its_cause_and_not_its_signed_address() {
+        struct NoSuchName;
+        impl Resolve for NoSuchName {
+            fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                Box::pin(async { Err("the lookup got no answer".into()) })
+            }
+        }
+        let client = build_gated(NoSuchName, Arc::new(|| false), |b| b);
+        let e = client
+            .get("https://files.example.com/part?signature=hush")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            !e.to_string().contains("no answer"),
+            "reqwest says it now: {e}"
+        );
+        let why = why_it_failed(&e);
+        assert!(why.contains("the lookup got no answer"), "{why}");
+        assert!(why.contains("(files.example.com)"), "{why}");
+        assert!(!why.contains("hush"), "{why}");
+
+        // A port nobody listens on: bound, then let go.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .unwrap()
+            .port();
+        let url = format!("http://127.0.0.1:{port}/");
+        let e = client.get(url).send().await.unwrap_err();
+        let why = why_it_failed(&e);
+        assert!(why.contains("os error"), "{why}");
     }
 
     /// Offline, an internet name is refused BEFORE it is looked up: the

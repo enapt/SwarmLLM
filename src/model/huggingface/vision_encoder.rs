@@ -31,7 +31,12 @@ pub(crate) async fn listed_encoders(repo_id: &str) -> Result<Vec<ListedEncoder>,
     let resp = super::hf_headers(super::HF_META_CLIENT.get(&url))
         .send()
         .await
-        .map_err(|e| format!("File list request failed: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "File list request failed: {}",
+                crate::http::why_it_failed(&e)
+            )
+        })?;
     if !resp.status().is_success() {
         return Err(format!("File list returned {}", resp.status()));
     }

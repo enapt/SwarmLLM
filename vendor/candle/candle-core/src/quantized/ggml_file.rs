@@ -297,6 +297,21 @@ pub fn products_weight_read<R: std::io::Read>(
     qtensor_read_untold(ggml_dtype, reader, dims, device)
 }
 
+/// SwarmLLM patch (#800 (d)): [`products_weight_read`] for an output head: a Q6_K one on the processor is
+/// kept so that a few words' scores need not read it whole (`repack::HeadInTwo`).
+pub fn output_head_read<R: std::io::Read>(
+    ggml_dtype: GgmlDType,
+    reader: &mut R,
+    dims: Vec<usize>,
+    device: &Device,
+) -> Result<super::QTensor> {
+    if device.is_cpu() && super::repack::reads_a_head_in_two(ggml_dtype, &dims) {
+        tell_of_a_weight(ggml_dtype, &dims, device);
+        return super::QTensor::new(super::repack::read_head(reader, &dims)?, dims);
+    }
+    products_weight_read(ggml_dtype, reader, dims, device)
+}
+
 /// [`qtensor_read`] for one block type: the bytes [`from_raw_data`] would be
 /// handed, read where they will stay.
 fn read_blocks<T: super::GgmlType + Send + Sync + 'static, R: std::io::Read>(

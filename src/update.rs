@@ -643,6 +643,10 @@ enum NoAnswer {
     /// It refused or failed, and for how long it asks to be left alone.
     Status(reqwest::StatusCode, Option<std::time::Duration>),
     InTime,
+    /// The name of its computer was not found.
+    NoName(String),
+    /// It was reached, and no secure connection came of it.
+    NotSecure(String),
     NotReached(String),
     Unreadable(String),
 }
@@ -654,6 +658,8 @@ impl NoAnswer {
             Self::Status(s, _) if matches!(s.as_u16(), 403 | 429) => "refused",
             Self::Status(..) => "server_error",
             Self::InTime => "no_answer",
+            Self::NoName(_) => "no_name",
+            Self::NotSecure(_) => "not_secure",
             Self::NotReached(_) => "not_reached",
             Self::Unreadable(_) => "unreadable",
         }
@@ -662,9 +668,20 @@ impl NoAnswer {
 
 impl From<reqwest::Error> for NoAnswer {
     fn from(e: reqwest::Error) -> Self {
-        match e.is_timeout() {
-            true => Self::InTime,
-            false => Self::NotReached(e.without_url().to_string()),
+        if e.is_timeout() {
+            return Self::InTime;
+        }
+        let why = crate::http::why_it_failed(&e);
+        // Only the words tell them apart: hyper's connect error is private.
+        if why.contains("dns error") {
+            Self::NoName(why)
+        } else if ["certificate", "tls", "SSL", "handshake"]
+            .iter()
+            .any(|w| why.contains(w))
+        {
+            Self::NotSecure(why)
+        } else {
+            Self::NotReached(why)
         }
     }
 }
@@ -698,7 +715,9 @@ impl std::fmt::Display for NoAnswer {
         match self {
             Self::Status(status, _) => write!(f, "returned {status}"),
             Self::InTime => f.write_str("did not answer in time"),
-            Self::NotReached(why) => write!(f, "was not reached: {why}"),
+            Self::NoName(why) | Self::NotSecure(why) | Self::NotReached(why) => {
+                write!(f, "was not reached: {why}")
+            }
             Self::Unreadable(why) => f.write_str(why),
         }
     }
@@ -1113,11 +1132,10 @@ impl UpdateChecker {
     /// at anything above debug.
     pub async fn fetch_star_count(&self) -> Result<u64, SwarmError> {
         let url = format!("{}/repos/{}", self.github("api.github.com"), self.repo);
-        let resp = UPDATE_CHECK_CLIENT
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| SwarmError::Network(format!("GitHub API request failed: {e}")))?;
+        let resp = UPDATE_CHECK_CLIENT.get(&url).send().await.map_err(|e| {
+            let why = crate::http::why_it_failed(&e);
+            SwarmError::Network(format!("GitHub API request failed: {why}"))
+        })?;
         if !resp.status().is_success() {
             return Err(SwarmError::Network(format!(
                 "GitHub API returned {}",
@@ -1722,12 +1740,15 @@ impl UpdateChecker {
                     )));
                 }
                 Err(e) => {
+                    let why = crate::http::why_it_failed(&e);
                     if attempt < DOWNLOAD_RETRIES {
-                        tracing::warn!(error = %e, attempt, "update download request failed — retrying");
+                        tracing::warn!(error = %why, attempt, "update download request failed — retrying");
                         tokio::time::sleep(DOWNLOAD_RETRY_DELAY).await;
                         continue;
                     }
-                    return Err(SwarmError::Network(format!("Download request failed: {e}")));
+                    return Err(SwarmError::Network(format!(
+                        "Download request failed: {why}"
+                    )));
                 }
             }
         };
@@ -4669,6 +4690,31 @@ mod no_answer_tests {
         assert_eq!(met.as_deref(), Some("server_error_then_server_error"));
         assert!(e.contains("API returned 503"), "{e}");
         assert!(e.contains("release page returned 503"), "{e}");
+    }
+
+    /// What the send met is told apart, so that a computer that stays behind
+    /// says from afar whether it is its name lookup or its line (#803).
+    #[tokio::test]
+    async fn a_send_that_fails_is_told_by_what_it_met() {
+        // `.invalid` is no name anywhere (RFC 2606).
+        let met = answer_of("https://github.invalid/", 10).await.unwrap_err();
+        assert!(matches!(met.word(), "no_name" | "no_answer"), "{met}");
+        // A server that speaks no TLS.
+        let (at, _) = stand_in(|_| ("200 OK", "", String::new())).await;
+        let met = answer_of(&at.replace("http:", "https:"), 10).await;
+        let met = met.unwrap_err();
+        assert_eq!(met.word(), "not_secure", "{met}");
+        // Nobody listens.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .unwrap()
+            .port();
+        let met = answer_of(&format!("http://127.0.0.1:{port}/"), 10).await;
+        let met = met.unwrap_err();
+        assert_eq!(met.word(), "not_reached", "{met}");
+        // The longest pair still crosses the wire as a word.
+        assert!("not_secure_then_not_reached".len() <= 32);
+        assert!("not_reached_then_not_reached".len() <= 32);
     }
 
     #[tokio::test]

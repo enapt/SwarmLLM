@@ -297,6 +297,7 @@ fn qwen2_forward_with_biases() {
         final_logit_softcap: None,
         figures: Default::default(),
         suppressed_logits: None,
+        reads_best: None,
         shared_passes: 0,
         shared_requests: 0,
         shared_rows: 0,

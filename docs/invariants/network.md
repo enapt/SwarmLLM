@@ -1139,9 +1139,12 @@ one-message way to make the whole swarm hit the update path at once.
 (rented, short of memory) reached v0.3.364 four minutes after it was published,
 v0.3.365 after more than two hours at the earliest, and v0.3.366 after two and a
 half (by itself or by its owner's hand is not known), with updates on and peers of the new version around it
-(so its nudged looks at about 6 and 26 minutes had found nothing). Which of the
-causes below it was is NOT known: its log is its owner's, and nothing of it
-crossed the wire. Each was a fault read from the code, whichever it was:
+(so its nudged looks at about 6 and 26 minutes had found nothing). **Its own log
+came the same evening**: of 26 looks that failed in 26 hours, 14 met `403 Forbidden`
+from GitHub's API (an address it shares), and 12 failed at the send, from a start
+of the machine until at least 11.6 minutes after it, while its peers' connections
+already worked. Both updates went in at the first look the API let through. The
+first and third fault below are the ones it met; the second was read from the code:
 
 - **A failed look waited the whole interval**, an hour (nudges came at 10, 20, 40
   minutes, as for a look that found nothing). Our own node lost an hour to one
@@ -1168,6 +1171,14 @@ comment, `is_newer_version` refuses an older one, and the download address must
 be GitHub's. The swarm is told of failing looks (`NodeCapability::update_trouble`,
 in `/api/admin/peers`: how many in a row, and what the last one met, a word of ours
 and never a text of the peer's), so the next computer that stays behind says why.
+**What the send met is said, by `http::why_it_failed`** (the same evening): `reqwest`
+prints "error sending request for url (…)" and keeps the cause in `source()`, so those
+12 lines could not say whether it was the name lookup, the connection or TLS. The
+helper prints the whole chain and only the address's host (a download's redirect
+is signed). Every request here that puts its failure into a log or a message goes through it: the update check, HuggingFace's
+searches and downloads, the cloud providers' log lines. The swarm hears `no_name`,
+`not_secure` or `not_reached` (tests `a_send_that_fails_is_told_by_what_it_met`,
+`a_failed_request_names_its_cause_and_not_its_signed_address`).
 A node with no network at all (2026-12-28): the first look failed at 30 s and was told to
 the swarm, the second came 2 min 11 s after it.
 Prior art: electron-updater's GitHub provider reads the same feed and takes the

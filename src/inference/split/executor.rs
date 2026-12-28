@@ -1101,9 +1101,14 @@ impl SplitModel {
             .output
             .as_ref()
             .ok_or_else(|| SwarmError::Internal("Missing output head".into()))?;
-        let mut logits = output
-            .forward(x)
-            .map_err(|e| SwarmError::Internal(format!("output_proj: {e}")))?;
+        // What follows keeps the order of the scores but for the suppressed
+        // words, any of which may stand among the highest.
+        let turned = self.figures.logit_scale.is_some_and(|scale| scale <= 0.0);
+        let mut logits = match self.reads_best.filter(|_| !turned) {
+            Some(best) => output.forward_likeliest(x, best + self.suppressed_words()?),
+            None => output.forward(x),
+        }
+        .map_err(|e| SwarmError::Internal(format!("output_proj: {e}")))?;
         // Muse Glimmer's, before its soft cap (llama.cpp `f_logit_scale`).
         if let Some(scale) = self.figures.logit_scale {
             logits =
@@ -1121,6 +1126,18 @@ impl SplitModel {
                 .map_err(|e| SwarmError::Internal(format!("suppressed_tokens: {e}")))?;
         }
         Ok(logits)
+    }
+
+    /// How many words the file suppresses ([`Self::suppressed_logits`]).
+    fn suppressed_words(&self) -> Result<usize, SwarmError> {
+        let Some(row) = &self.suppressed_logits else {
+            return Ok(0);
+        };
+        if !row.device().is_cpu() {
+            return Ok(0);
+        }
+        let row = row.to_vec1::<f32>().map_err(SwarmError::internal)?;
+        Ok(row.iter().filter(|v| **v != 0.0).count())
     }
 
     /// Core forward pass. When `skip_embedding` is true, the input is treated as

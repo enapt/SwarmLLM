@@ -4838,12 +4838,21 @@ async fn handle_forward(
             how_served: None,
         })
     } else {
-        tokio::task::block_in_place(|| match draft_tree.clone() {
-            Some(tree) if !tree.is_chain() || flow_walk.is_some() => model
-                .with_draft_tree(tree, flow_walk, compute)
-                .map_err(|e| e.to_string())
-                .and_then(|r| r),
-            _ => compute(model),
+        // What the words are drawn from here, where they are: a check walked by
+        // the requester travels whole, and a table of followers reads each
+        // row's odds.
+        let drawn_here = !want_spec_output || fwd.spec_walk_at_tail;
+        let best = (drawn_here && table_here.is_none())
+            .then(|| crate::inference::sampling::best_a_draw_reads(&fwd.sampling))
+            .flatten();
+        tokio::task::block_in_place(|| {
+            model.reading_the_best(best, |model| match draft_tree.clone() {
+                Some(tree) if !tree.is_chain() || flow_walk.is_some() => model
+                    .with_draft_tree(tree, flow_walk, compute)
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r),
+                _ => compute(model),
+            })
         })
     };
 
@@ -6346,6 +6355,8 @@ fn ngram_spec_round(
         layers,
         last: usize::MAX,
     });
+    // A held reply masks its row first, so it reads all of it.
+    let best = crate::inference::sampling::best_a_draw_reads(sampling).filter(|_| held.is_none());
     // No match: do exactly what the plain loop does. A miss must cost nothing
     // beyond the lookup itself, or speculation becomes a tax on the workloads
     // it cannot help.
@@ -6353,14 +6364,14 @@ fn ngram_spec_round(
         let input = model.token_tensor(next_token)?;
         let (logits, caught) = tokio::task::block_in_place(|| {
             let _g = crate::inference::attn_kernel::ForceStandardAttnGuard::new(force_attn);
-            match capture {
+            model.reading_the_best(best, |model| match capture {
                 Some(capture) => model
                     .forward_keeping(&input, index_pos, kv_store, req_id_str, capture, false)
                     .map(|(logits, caught)| (logits, Some(caught))),
                 None => model
                     .forward(&input, index_pos, kv_store, req_id_str)
                     .map(|logits| (logits, None)),
-            }
+            })
         })?;
         let (tok, _) = crate::inference::tensor_util::sample_token_with_logprob_history(
             &logits, sampling, generated, held,
@@ -6383,14 +6394,14 @@ fn ngram_spec_round(
     let input = model.tensor_from_ids(&ids)?;
     let (all, caught) = tokio::task::block_in_place(|| {
         let _g = crate::inference::attn_kernel::ForceStandardAttnGuard::new(force_attn);
-        match capture {
+        model.reading_the_best(best, |model| match capture {
             Some(capture) => model
                 .forward_keeping(&input, index_pos, kv_store, req_id_str, capture, true)
                 .map(|(all, caught)| (all, Some(caught))),
             None => model
                 .forward_verify_all_positions(&input, index_pos, kv_store, req_id_str)
                 .map(|all| (all, None)),
-        }
+        })
     })?;
 
     let (produced, read_whole) =
@@ -12654,6 +12665,30 @@ impl ReplyAhead {
     }
 }
 
+/// How the output head was read since the last reply this worker reported
+/// (#800 (d)), logged: the rows whose highest scores its first reading found,
+/// the groups of four words then read exactly for them, and the rows it could
+/// not answer, read whole. Nothing where no draw asked.
+fn log_how_the_head_was_read() {
+    static REPORTED: std::sync::Mutex<[u64; 3]> = std::sync::Mutex::new([0; 3]);
+    let totals = candle_core::quantized::repack::readings();
+    let [first, exact_groups, whole] = {
+        let mut reported = REPORTED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = std::mem::replace(&mut *reported, totals);
+        std::array::from_fn(|i| totals[i].saturating_sub(before[i]))
+    };
+    if first + whole > 0 {
+        tracing::info!(
+            first,
+            exact_groups,
+            whole,
+            "DIAG: a reply's output head read in two (#800)"
+        );
+    }
+}
+
 /// What `model`'s expert banks did since the last reply this worker reported
 /// (#366 (5)), logged — the proof a reply's steps read their experts on the
 /// card, and a prompt's stacks the slots — and their totals since the model
@@ -16490,10 +16525,13 @@ async fn handle_generate(
                     token_logprob = None;
                 } else {
                     let input = model.token_tensor(next_token)?;
+                    let best = crate::inference::sampling::best_a_draw_reads(&gen.sampling);
                     let logits = tokio::task::block_in_place(|| {
                         let _g =
                             crate::inference::attn_kernel::ForceStandardAttnGuard::new(force_attn);
-                        model.forward(&input, index_pos, kv_store, &req_id_str)
+                        model.reading_the_best(best, |model| {
+                            model.forward(&input, index_pos, kv_store, &req_id_str)
+                        })
                     })?;
                     // Pass `generated` so frequency_penalty / presence_penalty
                     // are honored against the completion-so-far per OpenAI spec.
@@ -16599,6 +16637,7 @@ async fn handle_generate(
         }
 
         let expert_bank = expert_bank_report(model);
+        log_how_the_head_was_read();
         reply_ids.clone_from(&generated);
 
         // Send GenerateDone
@@ -18302,6 +18341,16 @@ enum Stepped {
     Failed(String),
 }
 
+/// How many of each row's highest scores the draws of several replies read
+/// between them (`sampling::best_a_draw_reads`); `None` where one reads more.
+fn best_they_all_read<'a>(
+    draws: impl Iterator<Item = &'a crate::types::SamplingParams>,
+) -> Option<usize> {
+    draws
+        .map(crate::inference::sampling::best_a_draw_reads)
+        .try_fold(1, |most, best| best.map(|best| most.max(best)))
+}
+
 /// Run one step for `items` together, and where it fails find out for WHOM: each
 /// request whose caches are where the step began is stepped again by itself, and
 /// only one that fails alone has failed.
@@ -18324,6 +18373,7 @@ fn step_each(
     capture: Option<&std::collections::HashSet<usize>>,
     every_row: bool,
     force_standard_attn: bool,
+    best: Option<usize>,
 ) -> Result<Vec<Stepped>, SwarmError> {
     let capture = capture.map(|layers| crate::inference::split::Capture {
         layers,
@@ -18333,7 +18383,9 @@ fn step_each(
         let outs = tokio::task::block_in_place(|| {
             let _g =
                 crate::inference::attn_kernel::ForceStandardAttnGuard::new(force_standard_attn);
-            model.forward_batch_keeping(items, kv_store, capture, every_row)
+            model.reading_the_best(best, |model| {
+                model.forward_batch_keeping(items, kv_store, capture, every_row)
+            })
         })?;
         if outs.len() == items.len() {
             Ok(outs)
@@ -18595,7 +18647,15 @@ async fn step_decode_pool(
                             request_id: steps[i].req_id_str.as_str(),
                         })
                         .collect();
-                    match step_each(model, kv_store, &items, None, false, force_standard_attn) {
+                    match step_each(
+                        model,
+                        kv_store,
+                        &items,
+                        None,
+                        false,
+                        force_standard_attn,
+                        None,
+                    ) {
                         Ok(outs) => {
                             tracing::debug!(
                                 batch_size = indices.len(),
@@ -18981,7 +19041,16 @@ fn step_the_replies(
         .collect();
     let capture = (guessing_in_turns() && !wanted.is_empty()).then_some(&wanted);
     let step_began = std::time::Instant::now();
-    let outputs = step_each(model, kv_store, &items, capture, false, force_standard_attn)?;
+    let best = best_they_all_read(still_active_indices.iter().map(|&i| &active[i].sampling));
+    let outputs = step_each(
+        model,
+        kv_store,
+        &items,
+        capture,
+        false,
+        force_standard_attn,
+        best,
+    )?;
     let replies = outputs.len();
     let mut all_stepped = true;
 
@@ -19339,7 +19408,8 @@ fn checked_together(
         .collect();
     let capture = (!wanted.is_empty()).then_some(&wanted);
     let read = std::time::Instant::now();
-    let outputs = step_each(model, kv_store, &items, capture, true, force_attn)?;
+    let best = best_they_all_read(pass.iter().map(|p| &active[p.slot].sampling));
+    let outputs = step_each(model, kv_store, &items, capture, true, force_attn, best)?;
     let sent_ms = read.elapsed().as_secs_f64() * 1000.0;
     let rows: usize = pass.iter().map(|p| p.rows).sum();
     let replies = pass.len();
@@ -19674,6 +19744,7 @@ async fn finalize_slot(
         return Ok(());
     }
 
+    log_how_the_head_was_read();
     send_worker(
         writer,
         &WorkerMsg::GenerateDone {
@@ -23610,10 +23681,12 @@ mod local_speculation_tests {
             index_pos: 0,
             request_id,
         };
-        let stepped = step_each(&mut model, &kv, &[item("left")], None, false, false).unwrap();
+        let stepped =
+            step_each(&mut model, &kv, &[item("left")], None, false, false, None).unwrap();
         assert!(matches!(stepped[..], [Stepped::Cancelled]));
         // Control: the same step for a reader who stayed.
-        let stepped = step_each(&mut model, &kv, &[item("stayed")], None, false, false).unwrap();
+        let stepped =
+            step_each(&mut model, &kv, &[item("stayed")], None, false, false, None).unwrap();
         assert!(matches!(stepped[..], [Stepped::Scores(..)]));
     }
 
@@ -23638,7 +23711,7 @@ mod local_speculation_tests {
         let together = tokio::task::block_in_place(|| model.forward_batch(&both, &kv));
         assert!(together.is_err(), "precondition: the shared step fails");
 
-        let stepped = step_each(&mut model, &kv, &both, None, false, false).unwrap();
+        let stepped = step_each(&mut model, &kv, &both, None, false, false, None).unwrap();
         let [Stepped::Scores(got, _), Stepped::Failed(_)] = &stepped[..] else {
             panic!("only the broken one fails");
         };

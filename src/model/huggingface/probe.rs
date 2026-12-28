@@ -323,7 +323,12 @@ pub async fn read_public_range(
             .header("Range", format!("bytes={offset}-{end}"))
             .send()
             .await
-            .map_err(|e| (format!("Range read failed: {e}"), true))?;
+            .map_err(|e| {
+                (
+                    format!("Range read failed: {}", crate::http::why_it_failed(&e)),
+                    true,
+                )
+            })?;
         let status = resp.status();
         if status.as_u16() != 206 {
             let transient = status.is_server_error() || status.as_u16() == 429;
@@ -357,7 +362,15 @@ pub(super) async fn read_projector_type(repo_id: &str, filename: &str) -> Result
             .header("Range", format!("bytes=0-{end}"))
             .send()
             .await
-            .map_err(|e| (format!("Range probe request failed: {e}"), true))?;
+            .map_err(|e| {
+                (
+                    format!(
+                        "Range probe request failed: {}",
+                        crate::http::why_it_failed(&e)
+                    ),
+                    true,
+                )
+            })?;
         let status = resp.status();
         if status.as_u16() != 206 {
             let transient = status.is_server_error() || status.as_u16() == 429;
@@ -445,7 +458,7 @@ async fn head_of_file(
         let head_resp = with_credentials(client.head(&url), credentials)
             .send()
             .await
-            .map_err(|e| (format!("HEAD request failed: {e}"), true))?;
+            .map_err(|e| (format!("HEAD request failed: {}", crate::http::why_it_failed(&e)), true))?;
         let status = head_resp.status();
         if !status.is_success() {
             // 5xx / 429 are transient; 4xx (other than 429) are permanent.
@@ -498,7 +511,15 @@ async fn read_start(url: &str, credentials: Credentials, len: u64) -> Result<byt
             .header("Range", format!("bytes=0-{}", len.saturating_sub(1)))
             .send()
             .await
-            .map_err(|e| (format!("Range probe request failed: {e}"), true))?;
+            .map_err(|e| {
+                (
+                    format!(
+                        "Range probe request failed: {}",
+                        crate::http::why_it_failed(&e)
+                    ),
+                    true,
+                )
+            })?;
         // 206 Partial Content means Range requests are supported
         let status = probe_resp.status();
         if status.as_u16() != 206 && !status.is_success() {
@@ -717,7 +738,7 @@ async fn header_of_one_file(
         .header("Range", format!("bytes=0-{}", header_size - 1))
         .send()
         .await
-        .map_err(|e| format!("Header download failed: {e}"))?;
+        .map_err(|e| format!("Header download failed: {}", crate::http::why_it_failed(&e)))?;
     if resp.status().as_u16() != 206 && !resp.status().is_success() {
         return Err(format!("Header download returned {}", resp.status()));
     }
@@ -866,7 +887,7 @@ pub(crate) async fn download_side_file(
         .header("Range", format!("bytes={offset}-{end}"))
         .send()
         .await
-        .map_err(|e| format!("download failed: {e}"))?;
+        .map_err(|e| format!("download failed: {}", crate::http::why_it_failed(&e)))?;
     if resp.status().as_u16() != 206 {
         return Err(format!("download returned {}", resp.status()));
     }

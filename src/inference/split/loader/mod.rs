@@ -870,6 +870,43 @@ fn q_k_v<R: std::io::Read + std::io::Seek>(
     Ok((q, Some(k), Some(v)))
 }
 
+/// How a processor keeps an output head (#800 (d)), `SWARMLLM_HEAD_LAYOUT`: in
+/// two streams, so that a draw among a few words reads 0.4 of it
+/// (`candle_core::quantized::repack::HeadInTwo`); `one`, as every other weight
+/// that products read; `file`, the same but for a table that is the head too,
+/// which keeps the file's layout as it did before 2026-12-29 — the A/Bs. The
+/// head is every written token's widest weight, a third of a step on Gemma 2 2B.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeadLayout {
+    Two,
+    One,
+    File,
+}
+
+fn head_layout() -> HeadLayout {
+    static LAYOUT: std::sync::OnceLock<HeadLayout> = std::sync::OnceLock::new();
+    *LAYOUT.get_or_init(|| match std::env::var("SWARMLLM_HEAD_LAYOUT").as_deref() {
+        Ok("one") => HeadLayout::One,
+        Ok("file") => HeadLayout::File,
+        _ => HeadLayout::Two,
+    })
+}
+
+/// `name` read as the model's output head: `output.weight`, or the token table a
+/// weight-tied model scores with. A table that is both is read ONCE: a row looked
+/// up is read back out of the head's layout (`QTensor::rows_bytes`).
+///
+/// Prior art: llama.cpp reads such a table a second time as its head
+/// (`TENSOR_DUPLICATED`), so that its processor repack may pack that copy.
+fn read_the_head<R: std::io::Read + std::io::Seek>(
+    ct: &gguf_file::Content,
+    reader: &mut R,
+    name: &str,
+    device: &Device,
+) -> candle_core::Result<QTensor> {
+    ct.output_head(reader, name, device, head_layout() == HeadLayout::Two)
+}
+
 /// Whether projections the loader would join are read from the file
 /// straight into the one weight ([`read_as_one`]); `SWARMLLM_JOIN_AT_READ=0`
 /// reads them apart and joins them after, the A/B.
@@ -2732,10 +2769,17 @@ impl SplitModel {
             device.clone()
         };
         let tok_embd_q: Option<std::sync::Arc<QTensor>> = if is_first {
-            Some(std::sync::Arc::new(
+            // A table that is this range's output head too is laid out as
+            // the head is read, before the two share it.
+            let the_head_too = is_last && !ct.tensor_infos.contains_key("output.weight");
+            let table = if the_head_too && head_layout() != HeadLayout::File {
+                read_the_head(ct, &mut file, "token_embd.weight", &table_device)
+            } else {
                 ct.tensor(&mut file, "token_embd.weight", &table_device)
-                    .map_err(|e| SwarmError::Internal(format!("Failed to load embeddings: {e}")))?,
-            ))
+            };
+            Some(std::sync::Arc::new(table.map_err(|e| {
+                SwarmError::Internal(format!("Failed to load embeddings: {e}"))
+            })?))
         } else {
             None
         };
@@ -2850,7 +2894,7 @@ impl SplitModel {
             );
             Some(head)
         } else if is_last {
-            match ct.tensor(&mut file, "output.weight", &device) {
+            match read_the_head(ct, &mut file, "output.weight", &device) {
                 // An untied model ships its own head.
                 Ok(t) => Some(QMatMul::from_qtensor(t).map_err(SwarmError::internal)?),
                 // Weight-tied: the head IS `token_embd.weight`. When this
@@ -2862,10 +2906,11 @@ impl SplitModel {
                     let tied = match &tok_embd_q {
                         Some(q) => std::sync::Arc::clone(q),
                         None => std::sync::Arc::new(
-                            ct.tensor(&mut file, "token_embd.weight", &device)
-                                .map_err(|e| {
+                            read_the_head(ct, &mut file, "token_embd.weight", &device).map_err(
+                                |e| {
                                     SwarmError::Internal(format!("Failed to load output head: {e}"))
-                                })?,
+                                },
+                            )?,
                         ),
                     };
                     Some(QMatMul::from_arc(tied).map_err(SwarmError::internal)?)
@@ -4481,6 +4526,7 @@ impl SplitModel {
             final_logit_softcap,
             figures,
             suppressed_logits,
+            reads_best: None,
             shared_passes: 0,
             shared_requests: 0,
             shared_rows: 0,

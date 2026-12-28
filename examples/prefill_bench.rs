@@ -182,6 +182,9 @@ fn run_bench() -> anyhow::Result<()> {
     let model_dir = PathBuf::from(shellexpand(&dir));
     let prompt_tokens = env_usize("SWARM_BENCH_PROMPT", 896);
     let decode_tokens = env_usize("SWARM_BENCH_DECODE", 32);
+    // `SWARM_BENCH_BEST=40`: how many of a decoded row's highest scores are
+    // read, as a node's draw with that `top_k` says (1: greedy; 0: the row).
+    let best = Some(env_usize("SWARM_BENCH_BEST", 40)).filter(|&k| k > 0);
     let reps = env_usize("SWARM_BENCH_REPS", 3);
     // `SWARM_BENCH_CONTEXT=N` serves an N-token context, as
     // `inference.max_seq_len_override` does on a node — what an agent user sets
@@ -444,7 +447,9 @@ fn run_bench() -> anyhow::Result<()> {
             let step = Tensor::from_vec(vec![7i64], &[1, 1], &Device::Cpu)?;
             if batch == 1 {
                 let logits = model
-                    .forward(&step, prompt_tokens + step_i, &store, &req)
+                    .reading_the_best(best, |model| {
+                        model.forward(&step, prompt_tokens + step_i, &store, &req)
+                    })
                     .map_err(|e| anyhow::anyhow!("decode: {e}"))?;
                 drop(logits);
             } else {

@@ -247,6 +247,9 @@ pub struct SplitModel {
     ///
     /// [`SUPPRESSED_LOGIT`]: super::executor::SUPPRESSED_LOGIT
     pub(super) suppressed_logits: Option<Tensor>,
+    /// How many of each row's highest scores the caller of the forward under
+    /// way reads, where it reads no others ([`Self::reading_the_best`]).
+    pub(super) reads_best: Option<usize>,
     /// Passes several requests shared (`forward_batch`), the requests in them and
     /// the rows they read: whether a computer serving several people shares its
     /// passes shows nowhere else (`docs/FUTURE_WORK.md`: 0 of 156 on a live
@@ -1534,6 +1537,23 @@ impl SplitModel {
         } else {
             prompt.bytes().map(|b| b as u32).collect()
         }
+    }
+
+    /// `forward` run for a caller that reads each row's `best` highest scores
+    /// and no other (`sampling::best_a_draw_reads`; `None`: the whole row).
+    /// Those are the scores it would read anyway, bit for bit; every other word
+    /// may be told any score below them. On the processor the output head is
+    /// then read whole only where it has to be
+    /// (`candle_core::quantized::repack::HeadInTwo`, #800 (d)).
+    pub fn reading_the_best<T>(
+        &mut self,
+        best: Option<usize>,
+        forward: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        self.reads_best = best;
+        let out = forward(self);
+        self.reads_best = None;
+        out
     }
 
     /// Does this model carry RECURRENT state between forwards — state a later

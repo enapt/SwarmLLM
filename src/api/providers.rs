@@ -891,7 +891,7 @@ async fn post_openai_compat(
         .send()
         .await
         .map_err(|e| {
-            tracing::warn!(error = %e, url = %url, "Provider proxy request failed");
+            tracing::warn!(error = %crate::http::why_it_failed(&e), url = %url, "Provider proxy request failed");
             let msg = if e.is_timeout() {
                 "Provider request timed out. The model may be slow to respond — try again or use a different model.".to_string()
             } else if e.is_connect() {
@@ -972,7 +972,7 @@ pub async fn proxy_to_anthropic(
         req = req.header("anthropic-beta", beta);
     }
     let resp = req.json(body).send().await.map_err(|e| {
-        tracing::warn!(error = %e, "Anthropic proxy request failed");
+        tracing::warn!(error = %crate::http::why_it_failed(&e), "Anthropic proxy request failed");
         ApiError(crate::error::SwarmError::Network(format!(
             "Anthropic proxy failed: {e}"
         )))
