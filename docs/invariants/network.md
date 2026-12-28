@@ -6797,6 +6797,31 @@ From the rules file (moved 2026-11-29):
 
 Our relay server sets no byte limit (`max_circuit_bytes` 0) and only a 30-day backstop duration: the ends redial at once, so a limit only cuts the pair. **`relay::server_config_for` is the one builder**; the limits are private to `relay.rs` and no setting reaches them (`relay_max_circuit_duration_secs` retired — it undid .296's fix on every node). A node that stops relaying ends the circuits it carries (`relay::circuits_to_end`, the discovery tick). Never add a total deadline a redial undoes.
 
+## A reachability test is answered before the asker stops listening (2026-12-29, FUTURE_WORK #804)
+
+AutoNAT v2 has a computer ask a random peer to dial ONE of its addresses, and wait on the open stream. libp2p-autonat 0.15 ends the
+whole exchange at 10 s on both sides (`FuturesSet`, `FuturesMap`), and a TCP dial nothing answers — a home router drops a connection it
+was not told about — runs 10 s too (`libp2p` 0.56's `DEFAULT_CONNECTION_TIMEOUT`). The exchange always ended first. No answer was sent;
+the asker's client reads that as the ANSWERER's failure (`Error::Io` → `TestStatus::Untested`) and asks another peer at its next 5 s
+tick, for as long as it runs. An ask about any address but the one it was seen at uploads 30-100 KB first.
+
+**Measured** on this node 2026-12-28 (v0.3.366, 3 h 20 min up, seven peers, `by_protocol` in `/api/admin/stats`): 697 asks received,
+**39.6 MB, 11.8 MB an hour** — more than all gossip (27.3 MB), and as much again on the upload of the computers behind such routers; 1,652
+of its ~1,700 warnings were `inbound request handle timed out`. UPnP and QUIC hid it: a QUIC dial ends at 5 s, so only TCP addresses looped.
+
+**`network::dial_back::DialBackServer`** wraps the library's answering side and gives a dial-back `ANSWER_WITHIN` (5 s): past it the
+inner behaviour is told the dial failed, answers `E_DIAL_ERROR`, and the asker files the address as `Failed`, which it never tests
+again. An older asker does the same, so each updated computer ends the loop for whoever asks it. Test
+`an_asker_is_told_that_nothing_answers_at_its_address` (1.2 s; with a limit past 10 s the asker hears nothing in 25 s).
+A test that fails for a slow line now stays failed until a restart where it was asked again before; the node keeps its home relay
+either way, and a mapping the router made is confirmed by UPnP, not by this.
+
+**It dials nothing on its own network for a computer outside it.** The library dials what it is asked to (rust-libp2p #6610), so any
+peer could have a node feel out the addresses behind its router. A private address is dialled only for a peer with an inbound
+connection from one. **Prior art**: go-libp2p gives the dial 10 s inside a 15 s stream (`dialBackDialTimeout`, `streamTimeout`) and
+refuses private addresses; rust-libp2p has the endless asking open since 2023 (#3986, seen with v1). A wrapper and not an eighth
+vendored crate: everything it needs crosses `NetworkBehaviour`.
+
 ## Every node keeps a home relay, reachable or not (2026-11-16, FUTURE_WORK #464)
 
 **Seen.** On 11-15 01:31Z the home router restarted and its UPnP service stopped

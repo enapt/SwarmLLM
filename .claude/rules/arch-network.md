@@ -153,13 +153,13 @@ A `CancelInference` acts only from the owner (`dispatch::cancel_is_the_owners`);
 
 `SwarmMessage::HopTimings`: once, gated at the SENDER on `features::HOP_TIMINGS`, never relayed (`is_relay_eligible`).
 
-→ `docs/invariants/network.md` § "A chain hop tells its coordinator its own time"
+→ `docs/invariants/network.md` § "A chain hop tells its coordinator…"
 
 ## A hand-off's prompt read is reported while it runs, and only lengthens a wait (#430)
 
 `SwarmMessage::PromptProgress` needs `features::PROMPT_PROGRESS`; a report only lengthens a wait, never prices a peer.
 
-→ `docs/invariants/network.md` § "A hand-off's prompt read is reported while it runs"
+→ `docs/invariants/network.md` § "A hand-off's prompt read is reported…"
 
 ## A hand-off's last frame says how its writer guessed
 
@@ -177,7 +177,7 @@ A `CancelInference` acts only from the owner (`dispatch::cancel_is_the_owners`);
 
 `inference.persistent_pipeline_stream` stays OFF (#133); run the failover rigs before any default flip.
 
-→ `docs/invariants/network.md` § "A split token crosses on the pipeline stream, keyed by…"
+→ `docs/invariants/network.md` § "A split token crosses…"
 
 ## A substream sends with its protocol proposal; a ping sample is a COST, a distance is converted
 
@@ -195,14 +195,14 @@ QUIC runs BBR via **`network::transport::quic_congestion`** (A/B `…_QUIC_CC=cu
 
 `spec_walk_at_tail` gated at the SENDER on `features::SPEC_WALK_AT_TAIL`; one rule `sampling::sampled_accept_reject`. Flowing trees: `0x11` (`features::DRAFT_TREE_FLOW`), `0x15` (`features::RECURRENT_FLOW`).
 
-→ `docs/invariants/network.md` § "A speculative verify is walked where the logits are"
+→ `docs/invariants/network.md` § "A speculative verify is walked…"
 → `docs/invariants/scheduling.md` § "A tree that flows"
 
 ## A check travels a chain like a decode step does
 
 `PipelineExecutor::verify_may_chain` (`features::CHAINED_VERIFY`); a failed chained run re-runs unchained. Control arm `SWARMLLM_CHAIN_VERIFY=0`.
 
-→ `docs/invariants/network.md` § "A check travels a chain like a decode step does"
+→ `docs/invariants/network.md` § "A check travels a chain…"
 
 ## A result names the step it answers; one that did not arrive is sent again
 
@@ -240,6 +240,12 @@ Use `vendor/libp2p-upnp`; `UpnpWatch` explains a refusal; never ask for a port a
 
 → `docs/invariants/network.md` § "Every node keeps a home relay, reachable or not"
 
+## A reachability test is answered while its asker listens (#804)
+
+`dial_back::DialBackServer`, never the library's bare server.
+
+→ `docs/invariants/network.md` § "A reachability test is answered before…"
+
 ## A relayed circuit lasts while both ends hold it (#473 (c))
 
 **`relay::server_config_for`** is the one builder of relay limits; never add a total deadline a redial undoes.
@@ -262,13 +268,13 @@ Peer-exchange answers are built ONLY by **`helpers::pex_answer`**; lost peers ar
 
 `network::transport::OfflineGate` refuses internet dials; every reqwest client comes from `http::build_client*`, behind `http::OfflineGated`. Never gate per site.
 
-→ `docs/invariants/network.md` § "Offline mode dials nothing on the open internet", § ""Local network only" reaches no internet over HTTP either"
+→ `docs/invariants/network.md` § "Offline mode dials nothing…", § ""Local network only" reaches…"
 
 ## "Is this connection direct?" — `network::relay::addr_is_direct_transport`
 
 **`network::relay::addr_is_direct_transport`** is the single answer (real `/ip4`, `/ip6` or `/dns*` hop, no circuit).
 
-→ `docs/invariants/network.md` § ""Is this connection direct?" — `network::relay::addr_is_direct_transport`"
+→ `docs/invariants/network.md` § ""Is this connection direct?"…"
 
 ## A relayed body is its origin's only once its origin is PROVEN
 
@@ -298,7 +304,7 @@ Dial a peer only by **`NetworkManager::dial_peer`** (a circuit waits for its rel
 
 `WrongPeerId` removes exactly that pair (`forget_address_answered_by_another`); never back off the peer.
 
-→ `docs/invariants/network.md` § "An address another computer answered at is forgotten"
+→ `docs/invariants/network.md` § "An address another computer answered…"
 
 ## Peer Cache: storable vs dialable
 

@@ -128,8 +128,9 @@ mod derived {
             libp2p::swarm::behaviour::toggle::Toggle<autonat::v2::client::Behaviour>,
         /// AutoNAT v2 server — answers other nodes' dial-back probes so they can
         /// detect their own NAT status. An anchor running this helps the swarm.
+        /// Wrapped so that "nothing answers there" is said while the asker listens.
         pub autonat_server:
-            libp2p::swarm::behaviour::toggle::Toggle<autonat::v2::server::Behaviour>,
+            libp2p::swarm::behaviour::toggle::Toggle<crate::network::dial_back::DialBackServer>,
         pub dcutr: libp2p::swarm::behaviour::toggle::Toggle<dcutr::Behaviour>,
         /// UPnP/IGD automatic gateway port-mapping (toggleable — disable on WSL2).
         /// On a home router with UPnP enabled this maps the P2P TCP/QUIC ports on
@@ -336,7 +337,7 @@ pub fn build_behaviour(
     let (autonat_client, autonat_server) = if enable_autonat {
         (
             Some(autonat::v2::client::Behaviour::default()),
-            Some(autonat::v2::server::Behaviour::default()),
+            Some(crate::network::dial_back::DialBackServer::default()),
         )
     } else {
         tracing::debug!("DIAG: autonat disabled by config");

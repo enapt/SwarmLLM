@@ -1,5 +1,6 @@
 pub mod bandwidth;
 pub mod behaviour;
+pub(crate) mod dial_back;
 pub mod discovery;
 pub mod helpers;
 pub mod manager;

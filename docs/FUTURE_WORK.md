@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #804**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #805**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -6520,6 +6520,7 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 
 **Closed 2026-12-28** (#795, #801)
 
+- #804 — A computer behind a home router asked others to test its address for ever, 30-100 KB a time, and no answer reached it (11.8 MB an hour received here, most of a node's idle traffic) — FIXED 2026-12-29: the answer comes before the asker stops listening → `docs/invariants/network.md` § "A reachability test is answered before the asker stops listening".
 - #800 — On AMD Zen 4 and Zen 5 llama.cpp wrote and read faster than we do — MEASURED WRONG, 2026-12-29: the bench was built without the release's optimisation. As released, v0.3.366 read a prompt at 57 tokens a second on Zen 4 (llama.cpp 48) and 108 on Zen 5 (84); with what the entry led to (products by lanes, a head read in two goes, the fetch measured) 70 and 127 → `docs/invariants/inference.md` § "The output head on the processor is read in two goes", "BY LANES".
 - #801 — A settings file everybody can read stayed so until the next save — FIXED 2026-12-28: at the start, `config.toml` and `.env` in the data folder become their owner's only where every user could read them (`daemon::helpers::keep_key_files_from_other_users`); a file shared with a group, or another user's, keeps its rights. The rule for "everybody" is `open_to_everybody`, which a save asks too.
 - #795 — A long prompt on a processor read about 6% slower in the README's bench than on 2026-12-24 — NOT IN THE PRODUCT 2026-12-28: through a node, no card, Llama 3.2 3B, the published builds read level: 0.3.359 (12-24, the older compiler) 141.5 tokens a second and 0.3.364 143.5-144.1 on 2,545 tokens; 0.3.360 97.7 (first run of the sitting) and 111.0, 0.3.364 107.7-111.6 on 6,645. The bench's own two sittings differ, and that stays unexplained; compare builds inside one sitting.
