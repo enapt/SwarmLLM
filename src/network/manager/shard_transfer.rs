@@ -874,9 +874,8 @@ pub(super) struct PartTransfer {
     /// The offset the next chunk is asked for; the bytes before it are on disk.
     pub(super) next_offset: u64,
     senders: PartSenders,
-    /// The figure last told the swarm, and when (#620) — `None` until the
-    /// transfer has said it is under way.
-    announced: Option<(u32, std::time::Instant)>,
+    /// What the swarm was last told of it (#620).
+    told: crate::model::acquisition::ProgressTold,
     /// What has come since its sender's rate was last read
     /// ([`PartTransfer::rate_reading`]): who sends, the bytes, their seconds.
     unread: Option<(libp2p::PeerId, u64, f64)>,
@@ -891,15 +890,6 @@ fn reads_small_answers() -> bool {
         std::env::var("SWARMLLM_PART_RATE_SMALL_ANSWERS").map_or(true, |v| v.trim() != "0")
     })
 }
-
-/// How far a part moves before this node says so again (#620) — the HF
-/// path's step (`auto_manage::download`).
-const ANNOUNCE_STEP_PCT: u32 = 5;
-
-/// The longest a moving part goes unannounced: receivers forget a fetch whose
-/// figure has not moved in 90 s (`health::monitor::DOWNLOAD_STALL_THRESHOLD`),
-/// and a slow link can take longer than that to move 5 %.
-const ANNOUNCE_AT_LEAST_EVERY: std::time::Duration = std::time::Duration::from_secs(45);
 
 /// Whether a part fetched from another computer is announced while it comes
 /// (#620). A/B: `SWARMLLM_ANNOUNCE_PEER_FETCH=0` leaves only HuggingFace
@@ -932,7 +922,7 @@ impl PartTransfer {
             } else {
                 PartSenders::Several
             },
-            announced: None,
+            told: Default::default(),
             unread: None,
         }
     }
@@ -967,28 +957,16 @@ impl PartTransfer {
     }
 
     /// The figure to tell the swarm now that `received` of `total` bytes are
-    /// on disk, if one is due: the first call always (with `total` unknown
-    /// before the first reply, that is the 0 % "under way"), then every
-    /// [`ANNOUNCE_STEP_PCT`], or any movement after [`ANNOUNCE_AT_LEAST_EVERY`].
+    /// on disk, if one is due (`ProgressTold::due`): the first call always, with
+    /// `total` unknown before the first reply the 0 % "under way".
     pub(super) fn progress_to_announce(
         &mut self,
         received: u64,
         total: u64,
         now: std::time::Instant,
     ) -> Option<u32> {
-        let pct = crate::model::acquisition::shard_pct(received, total).min(100);
-        let due = match self.announced {
-            None => true,
-            Some((last, at)) => {
-                pct >= last + ANNOUNCE_STEP_PCT
-                    || (pct > last && now.saturating_duration_since(at) >= ANNOUNCE_AT_LEAST_EVERY)
-            }
-        };
-        if !due {
-            return None;
-        }
-        self.announced = Some((pct, now));
-        Some(pct)
+        let pct = crate::model::acquisition::shard_pct(received, total);
+        self.told.due(pct, now)
     }
 
     /// `len` bytes from `peer` were written at `offset`. A write at 0

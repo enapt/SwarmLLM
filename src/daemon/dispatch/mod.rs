@@ -830,10 +830,9 @@ fn gossip_timestamp_fresh(ts_ms: u64, now_ms: u64, kind: &'static str) -> bool {
 /// bytes arrived?
 ///
 /// The two are not the same and conflating them advertises shards nobody has.
-/// `acquisition::maybe_broadcast_shard_progress` deliberately broadcasts at
-/// `pct == 100` regardless of its own threshold, and it sends
-/// `DownloadState::Downloading` when it does — the bytes are transferred, the
-/// BLAKE3 check has not run yet. Only `auto_manage::download`'s post-verify
+/// A part whose last byte has landed is told as `DownloadState::Downloading`
+/// (`acquisition::in_flight_progress`; at 100 % up to v0.3.184) — the BLAKE3
+/// check has not run yet. Only `auto_manage::download`'s post-verify
 /// broadcast carries `Complete`. So a download whose hash check FAILS emits the
 /// 100% message and never the `Complete` one, and a receiver reading
 /// `pct >= 100` as completion records a holder for a shard the peer just threw

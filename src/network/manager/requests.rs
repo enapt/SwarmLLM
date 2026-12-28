@@ -53,7 +53,7 @@ impl NetworkManager {
     ) {
         self.refresh_peer_last_seen(&peer);
         match request {
-            SwarmRequest::Message(mut msg) => {
+            SwarmRequest::Message(mut msg) | SwarmRequest::Packed(mut msg) => {
                 // Handle PEX messages inline instead of forwarding to dispatcher
                 match *msg {
                     SwarmMessage::PeerExchangeRequest => {

@@ -1847,6 +1847,7 @@ impl HealthMonitor {
             // implements, so peers negotiate new message types additively.
             protocol_version: swarmllm_types::PROTOCOL_VERSION,
             features: advertised_features(&self.shared_state),
+            features_more: swarmllm_types::features::More::ALL,
             // NETWORKING_PLAN Phase 3 — advertise the relay-capable peers we are
             // connected to, so a peer that can't reach us directly can pick a
             // relay we share. Bounded to keep the capability gossip small.
@@ -3697,6 +3698,7 @@ pub(crate) mod tests {
             relay_capable: false,
             protocol_version: 1,
             features: 7,
+            features_more: Default::default(),
             relay_reservations: vec![
                 crate::types::NodeId([1u8; 32]),
                 crate::types::NodeId([2u8; 32]),

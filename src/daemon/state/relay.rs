@@ -1628,6 +1628,7 @@ mod tests {
             relay_capable,
             protocol_version: 0,
             features,
+            features_more: Default::default(),
             relay_reservations: reservations,
             anchor_mode: false,
             can_serve_inference: true,
@@ -1959,6 +1960,31 @@ mod tests {
             state.sweep_stale_relay_state();
             assert!(!state.relay_proven_features.contains_key(&peer));
         }
+    }
+
+    /// #806: gossip has no recipient to ask, so it goes packed only while every
+    /// computer connected here says it reads that — and one that has said nothing
+    /// yet, as each has for its first seconds, is written to plainly.
+    #[test]
+    fn gossip_is_packed_only_while_every_connected_computer_reads_it() {
+        use swarmllm_types::features::More;
+        let state = test_state(crate::config::Config::default());
+        let reads = |more: More| {
+            let mut c = capability_with(0, false, Vec::new());
+            c.features_more = more;
+            Some(c)
+        };
+        let (new, old) = (NodeId([1u8; 32]), NodeId([2u8; 32]));
+        assert!(!state.all_peers_read_packed(), "nobody to say so");
+        insert_peer(&state, &new, reads(More::ALL));
+        assert!(state.all_peers_read_packed());
+        insert_peer(&state, &old, None);
+        assert!(!state.all_peers_read_packed(), "it has not said yet");
+        insert_peer(&state, &old, reads(More::default()));
+        assert!(!state.all_peers_read_packed());
+        assert!(state.peer_reads_packed(&new) && !state.peer_reads_packed(&old));
+        state.peer_registry.remove(&old);
+        assert!(state.all_peers_read_packed());
     }
 
     #[test]

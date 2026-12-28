@@ -202,7 +202,7 @@ pub struct SwarmCodec {
 /// variant name, else the frame's.
 pub(crate) fn request_kind(req: &SwarmRequest) -> &'static str {
     match req {
-        SwarmRequest::Message(m) => m.kind_name(),
+        SwarmRequest::Message(m) | SwarmRequest::Packed(m) => m.kind_name(),
         SwarmRequest::ShardTransfer(_) => "ShardTransfer",
         SwarmRequest::TensorPayload(_) => "TensorPayload",
         SwarmRequest::RelayedTensor(_) => "RelayedTensor",
@@ -261,6 +261,7 @@ fn counts_as_inference(req: &SwarmRequest) -> bool {
                 | crate::types::SwarmMessage::PromptProgress(_)
         ),
         SwarmRequest::ShardTransfer(_)
+        | SwarmRequest::Packed(_)
         | SwarmRequest::RelayedTensor(_)
         | SwarmRequest::PrefixKvFetch(_)
         | SwarmRequest::ModelHeaderFetch(_) => false,
@@ -284,6 +285,9 @@ impl Default for SwarmCodec {
 #[derive(Debug, Clone)]
 pub enum SwarmRequest {
     Message(Box<SwarmMessage>),
+    /// The same, to be written packed (`packed`, #806): only for a computer that says
+    /// it reads it (`features::More::READS_PACKED`). It arrives as a [`Self::Message`].
+    Packed(Box<SwarmMessage>),
     ShardTransfer(ShardRequest),
     /// Binary tensor data (LayerForward or LayerResult, already encoded).
     /// Sent as raw bytes to avoid JSON overhead on large activation tensors.
@@ -463,6 +467,11 @@ const WIRE_TAG_RELAYED_TENSOR: u8 = 0x06;
 /// `features::SERVES_MODEL_HEADER` is sent, so no older node reads it.
 const WIRE_TAG_MODEL_HEADER: u8 = 0x07;
 
+/// A [`SwarmRequest::Packed`]: the JSON of a [`WIRE_TAG_JSON`] frame through
+/// `packed::pack`. Request-only; written only to a node advertising
+/// `features::More::READS_PACKED`.
+const WIRE_TAG_PACKED: u8 = 0x08;
+
 /// The fixed part of a [`WIRE_TAG_MODEL_HEADER`] piece's body before its bytes.
 const MODEL_HEADER_FIXED_LEN: usize = 16 + 1 + 8 + 8;
 
@@ -581,6 +590,11 @@ fn picture_rows_to_send(msg: &SwarmMessage) -> Option<&crate::types::VisionEncod
 
 /// Build a JSON wire frame: [WIRE_TAG_JSON][4B BE length][JSON bytes].
 fn build_json_frame<T: serde::Serialize>(msg: &T, label: &str) -> io::Result<Vec<u8>> {
+    json_frame(WIRE_TAG_JSON, msg, label)
+}
+
+/// [`build_json_frame`] under `tag`: [`WIRE_TAG_PACKED`] packs the JSON.
+fn json_frame<T: serde::Serialize>(tag: u8, msg: &T, label: &str) -> io::Result<Vec<u8>> {
     let data =
         serde_json::to_vec(msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     if data.len() > MAX_JSON_MSG_SIZE {
@@ -593,9 +607,13 @@ fn build_json_frame<T: serde::Serialize>(msg: &T, label: &str) -> io::Result<Vec
             ),
         ));
     }
+    let data = match tag {
+        WIRE_TAG_PACKED => packed::pack(data),
+        _ => data,
+    };
     let len = (data.len() as u32).to_be_bytes();
     let mut frame = Vec::with_capacity(1 + 4 + data.len());
-    frame.push(WIRE_TAG_JSON);
+    frame.push(tag);
     frame.extend_from_slice(&len);
     frame.extend_from_slice(&data);
     Ok(frame)
@@ -646,6 +664,12 @@ impl request_response::Codec for SwarmCodec {
         let req = match tag {
             WIRE_TAG_JSON => serde_json::from_slice(&buf)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+            WIRE_TAG_PACKED => packed::unpack(&buf)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+                .and_then(|json| {
+                    serde_json::from_slice(&json)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+                }),
             WIRE_TAG_TENSOR => Ok(SwarmRequest::TensorPayload(buf)),
             WIRE_TAG_TENSOR_COMPRESSED => Ok(SwarmRequest::TensorPayload(
                 decompress_tensor_payload(buf, "request")?,
@@ -791,6 +815,7 @@ impl request_response::Codec for SwarmCodec {
                 let rows = picture_rows_to_send(msg).map(encode_picture_rows);
                 compression::build_tensor_frame(&rows.unwrap_or_default(), false, 0, usize::MAX)
             }
+            SwarmRequest::Packed(_) => json_frame(WIRE_TAG_PACKED, &req, "message")?,
             other => build_json_frame(&other, "message")?,
         };
         let frame_len = frame.len();
@@ -947,6 +972,7 @@ pub const TENSOR_TAG_ENCRYPTED: u8 = 0x10;
 mod encrypted;
 mod layer_forward;
 mod layer_result;
+pub(crate) mod packed;
 mod picture_rows;
 
 pub use encrypted::{
@@ -970,7 +996,9 @@ impl serde::Serialize for SwarmRequest {
             ModelHeaderFetch { data: &'a ModelHeaderFetchReq },
         }
         match self {
-            SwarmRequest::Message(m) => Inner::Message { data: m }.serialize(serializer),
+            SwarmRequest::Message(m) | SwarmRequest::Packed(m) => {
+                Inner::Message { data: m }.serialize(serializer)
+            }
             SwarmRequest::ShardTransfer(s) => {
                 Inner::ShardTransfer { data: s }.serialize(serializer)
             }
@@ -1532,6 +1560,52 @@ mod tests {
                 assert_eq!(active_request_count, 3);
             }
             _ => panic!("wrong variant"),
+        }
+    }
+
+    /// A message about the swarm written packed (#806) arrives as the message it is,
+    /// under its own kind, in a fraction of the bytes.
+    #[tokio::test]
+    async fn a_packed_request_arrives_as_the_message_it_carries() {
+        use futures::io::Cursor;
+        use libp2p::request_response::Codec;
+        let proto = StreamProtocol::new(PROTOCOL_ID);
+        let mut codec = SwarmCodec::default();
+        let msg = || {
+            let models = (0..200)
+                .map(|n| ModelId(format!("a-model-with-a-long-name-{n}b-q4-k-m")))
+                .collect();
+            Box::new(SwarmMessage::ManifestPull(crate::types::ManifestPull {
+                models,
+            }))
+        };
+        assert!(packed::tells_of_the_swarm(&msg()));
+        let mut wire = Vec::new();
+        for req in [SwarmRequest::Message(msg()), SwarmRequest::Packed(msg())] {
+            assert_eq!(request_kind(&req), "ManifestPull");
+            let mut sink = Cursor::new(Vec::new());
+            codec.write_request(&proto, &mut sink, req).await.unwrap();
+            wire.push(sink.into_inner());
+        }
+        assert_eq!((wire[0][0], wire[1][0]), (WIRE_TAG_JSON, WIRE_TAG_PACKED));
+        assert!(
+            wire[1].len() * 4 < wire[0].len(),
+            "{} of {}",
+            wire[1].len(),
+            wire[0].len()
+        );
+        for bytes in wire {
+            let got = codec
+                .read_request(&proto, &mut Cursor::new(bytes))
+                .await
+                .unwrap();
+            let SwarmRequest::Message(got) = got else {
+                panic!("a request is read as the message it is");
+            };
+            let SwarmMessage::ManifestPull(got) = *got else {
+                panic!()
+            };
+            assert_eq!(got.models.len(), 200);
         }
     }
 

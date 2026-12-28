@@ -192,24 +192,48 @@ pub fn in_flight_progress(
     })
 }
 
-/// Build and send a shard download progress broadcast to the network.
-/// Returns the new `last_broadcast_pct` if a broadcast was sent.
-pub fn maybe_broadcast_shard_progress(
+/// How far a part moves before this node says so again.
+const TELL_EVERY_PCT: u32 = 5;
+
+/// The longest a moving part goes unmentioned: receivers forget a fetch whose
+/// figure has not moved in 90 s (`health::monitor::DOWNLOAD_STALL_THRESHOLD`),
+/// and a slow link can take longer than that to move [`TELL_EVERY_PCT`].
+const TELL_AT_LEAST_EVERY: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// What the swarm was last told of one part on its way here, and when. The one
+/// rule for how often that is said, wherever the part comes from (#620).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProgressTold(Option<(u32, std::time::Instant)>);
+
+impl ProgressTold {
+    /// The figure to tell now that the part is `pct` of the way, if one is due:
+    /// the first always, then every [`TELL_EVERY_PCT`], or any movement after
+    /// [`TELL_AT_LEAST_EVERY`].
+    pub fn due(&mut self, pct: u32, now: std::time::Instant) -> Option<u32> {
+        let due = self.0.is_none_or(|(last, at)| {
+            pct >= last + TELL_EVERY_PCT
+                || (pct > last && now.saturating_duration_since(at) >= TELL_AT_LEAST_EVERY)
+        });
+        due.then(|| {
+            self.0 = Some((pct, now));
+            pct
+        })
+    }
+}
+
+/// Tell the swarm a part this node fetches from its origin is `pct` of the way,
+/// where that is due ([`ProgressTold::due`]).
+pub fn tell_progress_if_due(
     net_tx: &tokio::sync::mpsc::Sender<crate::types::NetworkCommand>,
     node_id: &NodeId,
     shard_id: &ShardId,
     pct: u32,
-    last_broadcast_pct: u32,
-    threshold: u32,
-) -> u32 {
-    if pct < last_broadcast_pct + threshold && pct != 100 {
-        return last_broadcast_pct;
+    told: &mut ProgressTold,
+) {
+    if let Some(pct) = told.due(pct, std::time::Instant::now()) {
+        let msg = in_flight_progress(node_id, shard_id, pct);
+        let _ = net_tx.try_send(crate::types::NetworkCommand::Broadcast(msg));
     }
-    let msg = in_flight_progress(node_id, shard_id, pct);
-    let _ = net_tx.try_send(crate::types::NetworkCommand::Broadcast(msg));
-    // The CADENCE still tracks true progress — only the advertised figure is
-    // capped — so the threshold below behaves exactly as it did before.
-    pct
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -1396,8 +1420,9 @@ mod tests {
             model_id: crate::types::ModelId("tinyllama-1.1b-chat-v1.0.q4-k-m".to_string()),
             index: 1,
         };
-        // threshold 0 so every call broadcasts and the cap is what is measured
-        maybe_broadcast_shard_progress(&tx, &NodeId([3u8; 32]), &shard_id, pct, 0, 0);
+        // The first figure is always told, so the cap is what is measured.
+        let mut told = ProgressTold::default();
+        tell_progress_if_due(&tx, &NodeId([3u8; 32]), &shard_id, pct, &mut told);
         match rx.try_recv().expect("a broadcast should have been sent") {
             crate::types::NetworkCommand::Broadcast(
                 crate::types::SwarmMessage::ShardDownloadProgress(p),
@@ -1411,6 +1436,23 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    /// A part fetched from its origin at the pace of a good line: its figure moves
+    /// 1 % at a time, and the swarm hears every 5 % of it.
+    #[test]
+    fn a_part_on_its_way_is_told_every_five_percent() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(200);
+        let part = ShardId {
+            model_id: crate::types::ModelId("on-its-way".into()),
+            index: 1,
+        };
+        let mut told = ProgressTold::default();
+        for pct in 0..=100 {
+            tell_progress_if_due(&tx, &NodeId([3u8; 32]), &part, pct, &mut told);
+        }
+        assert_eq!(rx.len(), 21, "0, 5, 10 … 100");
+        assert!(rx.try_recv().is_ok());
     }
 
     /// **An in-flight download must never put 100 on the wire.** Every node up

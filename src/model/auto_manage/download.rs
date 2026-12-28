@@ -567,7 +567,7 @@ impl AutoShardManager {
                     let prog_shared = shared.clone();
                     let prog_net_tx = net_tx.clone();
                     tokio::spawn(async move {
-                        let mut last_broadcast_pct: u32 = 0;
+                        let mut told = crate::model::acquisition::ProgressTold::default();
                         while let Some(prog) = prx.recv().await {
                             let pct = crate::model::acquisition::shard_pct(
                                 prog.downloaded_bytes,
@@ -586,20 +586,17 @@ impl AutoShardManager {
                                 }
                             }
 
-                            // Broadcast progress every 5% to avoid gossip flood
                             let sid = crate::types::ShardId {
                                 model_id: prog_mid.clone(),
                                 index: shard_idx,
                             };
-                            last_broadcast_pct =
-                                crate::model::acquisition::maybe_broadcast_shard_progress(
-                                    &prog_net_tx,
-                                    prog_shared.identity.node_id(),
-                                    &sid,
-                                    pct,
-                                    last_broadcast_pct,
-                                    5,
-                                );
+                            crate::model::acquisition::tell_progress_if_due(
+                                &prog_net_tx,
+                                prog_shared.identity.node_id(),
+                                &sid,
+                                pct,
+                                &mut told,
+                            );
                         }
                     });
 

@@ -141,7 +141,9 @@ impl NetworkManager {
                         e
                     })
                     .and_then(|(sender_pub, plaintext)| {
-                        let msg = protocol::decode_message(&plaintext)?;
+                        let json = protocol::packed::unpack(&plaintext)
+                            .map_err(crate::error::SwarmError::Network)?;
+                        let msg = protocol::decode_message(&json)?;
                         Ok((crate::types::NodeId(sender_pub), msg))
                     });
 
@@ -219,7 +221,7 @@ impl NetworkManager {
                     request, channel, ..
                 } => {
                     let kind = match &request {
-                        SwarmRequest::Message(_) => "message",
+                        SwarmRequest::Message(_) | SwarmRequest::Packed(_) => "message",
                         SwarmRequest::ShardTransfer(_) => "shard",
                         SwarmRequest::TensorPayload(_) => "tensor",
                         SwarmRequest::PrefixKvFetch(_) => "prefix_kv_fetch",

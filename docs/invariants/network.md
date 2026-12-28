@@ -1573,8 +1573,9 @@ entirely quiet for hours at a time.
 
 The chain:
 
-1. `acquisition::maybe_broadcast_shard_progress` broadcasts the moment a
-   download reaches `pct == 100` — unconditionally, since its threshold check
+1. `acquisition::maybe_broadcast_shard_progress` (since 2026-12-29
+   `tell_progress_if_due`, which forces nothing at 100) broadcast the moment a
+   download reached `pct == 100` — unconditionally, since its threshold check
    carries an explicit `&& pct != 100` — and sends `DownloadState::Downloading`,
    because the BLAKE3 check has not run yet.
 2. `auto_manage::download` broadcasts `Complete` only AFTER that check passes.
@@ -1629,8 +1630,8 @@ Nothing may record a peer — or this node — as holding a shard until its BLAK
 check has passed. `daemon::dispatch::progress_claims_the_peer_holds_it` is the
 single reading of an inbound `ShardDownloadProgress` and requires
 `DownloadState::Complete`; a percentage never asserts holding, because
-`acquisition::maybe_broadcast_shard_progress` reaches 100 while the bytes are
-still unverified — it caps its advertised figure at `IN_FLIGHT_MAX_PCT` for
+a fetch reaches 100 while the bytes are still unverified —
+`acquisition::in_flight_progress` caps the advertised figure at `IN_FLIGHT_MAX_PCT` for
 exactly that reason. `Verifying` and `Failed` are never broadcast, so `Complete`
 is the only wire value that means held.
 
@@ -6813,6 +6814,35 @@ struct's default is checked on the value the RUNNING path builds** (gotcha #1134
 From the rules file (moved 2026-11-29):
 
 Our relay server sets no byte limit (`max_circuit_bytes` 0) and only a 30-day backstop duration: the ends redial at once, so a limit only cuts the pair. **`relay::server_config_for` is the one builder**; the limits are private to `relay.rs` and no setting reaches them (`relay_max_circuit_duration_secs` retired — it undid .296's fix on every node). A node that stops relaying ends the circuits it carries (`relay::circuits_to_end`, the discovery tick). Never add a total deadline a redial undoes.
+
+## What a computer says of itself goes packed (2026-12-29, FUTURE_WORK #806)
+
+**Seen.** With the reachability tests (#804) and the dead addresses (#805) gone, an idle node's traffic is what computers say of themselves
+and of their models: ~10 MB an hour of gossip and 1.7 MB of models' descriptions sent straight to it. All of it is JSON whose keys, model names and
+layer names repeat. Through zstd at level 3 a capability is 24% of its size (10,182 → 2,463 bytes), a model's description 9-10% (119,183 → 10,645).
+
+**The rule.** `network::protocol::packed` packs the JSON of a gossiped message before it is sealed, and of `tells_of_the_swarm`'s kinds sent
+to one computer (`SwarmRequest::Packed`, wire tag `0x08`). A packed one is told by zstd's first four bytes, which no JSON begins with.
+
+- **Written only where it is read** (`features::More::READS_PACKED`): to one computer when it says so (`peer_reads_packed`); as gossip while every
+  computer in the peer list does (`all_peers_read_packed`), since gossip has no recipient to ask. One that has said nothing yet counts as no, so a
+  newcomer's first seconds are plain. A computer known only to others and older than this misses our announcements until it updates; past two
+  releases it has lost contact anyway.
+- **The size a frame states is judged before anything is unpacked**: at most what a plain message may hold (4 MB) and 64 times what arrived, and
+  a frame stating none is refused. 4 MB of zeros pack to under 200 bytes; without the second limit each such message would buy a 4 MB parse. `pack` keeps to
+  the same rule, so nothing it writes is refused. The stated size is not trusted either: the output buffer is that size and no more.
+- **A conversation is never packed** — not for its size, but because a packed length tells something of the words. What goes packed is public.
+
+**The second word of features.** `NodeCapability::features` had no bit left (#754). `features_more` is a type of its own (`features::More`), so a
+feature of one word cannot be asked of the other; an older node sends none. Reports name what a peer lacks through `features::lacking`, both words.
+
+**Prior art.** Ethereum's consensus gossip is snappy-packed, the size judged first (Lighthouse: compressed length, then `decompress_len`, then
+unpack); go-f3 caps zstd at 1 MiB on both sides. Both key a message by its content; ours is keyed by the sealed bytes, which a forwarder passes on
+untouched — zstd's output differs between versions, so nothing is ever packed again on the way.
+
+**Shown.** Three nodes in a network of their own (`examples/manifest_digest_rig.sh`, 2026-12-29): the description of TinyLlama crosses in 3,693 bytes where it
+took 20,360, straight and as gossip. With the third node on v0.3.366 it is sent to that one plain, and the first node's gossip turns plain when it joins. No node
+logged a message it could not read in any arm (all new, one older, `SWARMLLM_PACKED_MESSAGES=0`).
 
 ## A reachability test is answered before the asker stops listening (2026-12-29, FUTURE_WORK #804)
 

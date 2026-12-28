@@ -1822,10 +1822,11 @@ carries no parts (2j, v0.3.299: ~9x less capability bytes), demand gossip sent o
 **Read 2026-12-28 on v0.3.366 (3.3 h up, 7 peers, part serving left out): 32 MB/h in, 17 out**, over the README's
 figure. 11.8 MB/h of the in is reachability tests (#804, fixed on main: it ends as peers take the release); 5.6 in and 6
 out is Kademlia (~2 at rest), ten times November's, 8.2 KB an answer, most of it dead addresses (#805, fixed on main); gossip ~9.7 in, of
-which bursts of 33 whole manifests of 51 KB and ~2,600 `ShardDownloadProgress` an hour while other computers fetch models.
+which bursts of 33 whole manifests of 51 KB and ~2,600 `ShardDownloadProgress` an hour while other computers fetch models
+(#806, fixed on main: packed, and mentioned less often).
 
-**Next:** Read the same rows a day after the release carrying #804 and #805, and refresh the README figure in that
-release's bump or the next. Then the two gossip rows above.
+**Next:** Read the same rows a day after the release carrying #804, #805 and #806 (~7 MB/h each way is what their arithmetic says),
+and refresh the README figure in that release's bump or the next.
 
 **Keep:**
 - Left: disk copies of manifests stay stale (a restart after the day's window gossips the disk copy once); a take
@@ -3291,7 +3292,7 @@ and what bounds it: `docs/invariants/inference.md` § "A block drafter where a s
    (~1.9 s a round, the farthest round trip 364 ms); Gemma 4 26B: #787. Before, on .362: laptop + Australia wrote 5.9-6.8 code, 5.8 prose on .362, laptop + Belgium 3.6 / 3.7 (12-26, `~/swarmllm-gate/n1227/f1.out`). The asking computer's line of the reply says who guessed (`far_by`,
    `far_drafter`: `NoRoom` or `NotHeld` there is the answer to "why not"), and every computer says it of its own ends (`end_guesser` in `examples/fleet_report.py`).
 2. **The near layers' share, one 8-bit row a word** (probe: 3.34 against 3.11 words a check of code, 2.46 against 2.27 of chat, a chain of 7). The drafter's first weight has no bias, so each earlier segment adds its layers' share and ONE row crosses inside
-   the check, at any chain length. It rides every forward; the tail stages the rows and commits the walked path's only. Every feature bit is taken (bit 63): a second word beside `NodeCapability::features` first, as #754 plans, asked by the sender.
+   the check, at any chain length. It rides every forward; the tail stages the rows and commits the walked path's only. Its feature bit goes in `features::More`, asked by the sender.
 3. **The reply learner's words as branches** of the drafter's tree: the learner took one question from 8.6 to 14.5 tok/s over four askings, and where the drafter sits it does not run.
 4. **Three computers**: the middle one's layers are missing too; its share would come with 2.
 5. **More models, each measured before it is pinned** (`block_drafter::{PINNED, AT_THE_END}`): Ornith 1.5 35B A3B (4.5 million downloads; `na0x2c6/Ornith-1.5-35B-A3B-DFlash-GGUF` Q8_0, 421 MB, SHA-256 fe60bd77ad7eb65a1357c8b959d053ef528e38a4b883a8f175afa8698ce83a6a,
@@ -4202,13 +4203,6 @@ Both load now, and a model run whole here loads its helper the same way. → `do
 **Measured:** one computer, the first word 0.63 → 0.36 s; a split's first reply 5.1 / 5.6 → 4.5 / 5.2 s.
 
 **Left:** (1) the API has no typing: a question from a program still meets both cold; (2) a real link.
-
-#### #754 — The word that says what a computer can do is full
-`P3` · network · **OPEN** — 2026-12-25 · history: #753
-
-`NodeCapability::features` is a `u64` and `WINDOWED_TREES` took its last bit. The next additive message needs a second word
-(`features_more: u64`, `#[serde(default)]`), and `SharedState::peer_advertises_feature` taking a feature that names its word. Or a bit every published
-release within the cut-off (`swarm_use::cut_off_for`: two releases) already sets is retired: no computer this node talks to lacks it.
 
 #### #753 — Gemma and gpt-oss splits check trees of guesses, and so flow
 `P1` · perf-split · **BUILT — field check left** — 2026-12-25 · history: #134, #278, #281, #752
@@ -6525,6 +6519,8 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 **Closed 2026-12-28** (#795, #801)
 
 - #807 — An update that could not start its new version could bring down the node, which is meant to run on: the restart changed the process before it knew whether it would succeed — FIXED 2026-12-29 (`update_restart::become_the`) → `docs/invariants/state-and-config.md` § "A restart that fails leaves the process whole".
+- #806 — What computers say of themselves and their models was most of an idle node's traffic, in words that repeat — FIXED 2026-12-29 (`network::protocol::packed`: a tenth to a quarter of the bytes; the owner's HuggingFace fetch is mentioned every 5 %, not 2) → `docs/invariants/network.md` § "What a computer says of itself goes packed".
+- #754 — The word that says what a computer can do was full — FIXED 2026-12-29 (`features::More`, sent as `NodeCapability::features_more`) → the same section.
 - #805 — Every node was told every internet address a home computer ever had: 73 for one of them, most somebody else's by now, and a node that had lost touch tried them eight at a time — FIXED 2026-12-29: the newest 8 stay, in the stored list and in the one handed to others → `docs/invariants/network.md` § "Peer Cache: storable vs dialable".
 - #804 — A computer behind a home router asked others to test its address for ever, 30-100 KB a time, and no answer reached it (11.8 MB an hour received here, most of a node's idle traffic) — FIXED 2026-12-29: the answer comes before the asker stops listening → `docs/invariants/network.md` § "A reachability test is answered before the asker stops listening".
 - #800 — On AMD Zen 4 and Zen 5 llama.cpp wrote and read faster than we do — MEASURED WRONG, 2026-12-29: the bench was built without the release's optimisation. As released, v0.3.366 read a prompt at 57 tokens a second on Zen 4 (llama.cpp 48) and 108 on Zen 5 (84); with what the entry led to (products by lanes, a head read in two goes, the fetch measured) 70 and 127 → `docs/invariants/inference.md` § "The output head on the processor is read in two goes", "BY LANES".

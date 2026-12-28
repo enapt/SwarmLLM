@@ -1475,7 +1475,8 @@ near chains). Only a HuggingFace fetch announced itself, though, and only from 5
 another computer, owner's or automatic, was invisible until it landed. Now
 `NetworkManager::announce_part_progress` sends `ShardDownloadProgress` at the transfer's first ask
 (0 %, before the first byte). It sends again every 5 % as chunks land
-(`PartTransfer::progress_to_announce`), and after 45 s quiet on any movement, because receivers sweep
+(`PartTransfer::progress_to_announce`; since 2026-12-29 one rule for every fetch, `acquisition::ProgressTold`: the owner's from
+HuggingFace said it every 2 %; of ~8,000 gossiped messages heard in 3.6 h, 3,938 were of fetches under way), and after 45 s quiet on any movement, because receivers sweep
 a figure that has not moved in 90 s (`DOWNLOAD_STALL_THRESHOLD`). That sweep is also what forgets a
 fetch that failed. The message is built in one place, `acquisition::in_flight_progress`, which keeps
 the 99 % in-flight cap. It is an existing message on an existing topic, so older peers count it too.

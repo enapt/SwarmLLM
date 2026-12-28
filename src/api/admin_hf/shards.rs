@@ -903,7 +903,7 @@ pub async fn hf_download_shards(
             let gossip_node_id = shared.identity.node_id().clone();
             let gossip_model_id = model_id_str.clone();
             let progress_task = tokio::spawn(async move {
-                let mut last_broadcast_pct: u32 = 0;
+                let mut told = crate::model::acquisition::ProgressTold::default();
                 while let Some(prog) = shard_rx.recv().await {
                     // Forward cumulative bytes to the overall progress updater
                     let _ = progress_tx.try_send(crate::model::huggingface::DownloadProgress {
@@ -923,7 +923,6 @@ pub async fn hf_download_shards(
                             }
                         }
                     }
-                    // Broadcast progress to peers every ~2% so they see near real-time updates
                     let pct = crate::model::acquisition::shard_pct(
                         prog.downloaded_bytes,
                         prog.total_bytes,
@@ -933,15 +932,13 @@ pub async fn hf_download_shards(
                             model_id: crate::types::ModelId(gossip_model_id.clone()),
                             index: shard_idx,
                         };
-                        last_broadcast_pct =
-                            crate::model::acquisition::maybe_broadcast_shard_progress(
-                                ntx,
-                                &gossip_node_id,
-                                &sid,
-                                pct,
-                                last_broadcast_pct,
-                                2,
-                            );
+                        crate::model::acquisition::tell_progress_if_due(
+                            ntx,
+                            &gossip_node_id,
+                            &sid,
+                            pct,
+                            &mut told,
+                        );
                     }
                 }
             });

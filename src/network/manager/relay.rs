@@ -1715,6 +1715,7 @@ pub(super) mod tests {
             relay_capable: false,
             protocol_version: 0,
             features: 0,
+            features_more: Default::default(),
             relay_reservations: vec![],
             anchor_mode: false,
             can_serve_inference: true,

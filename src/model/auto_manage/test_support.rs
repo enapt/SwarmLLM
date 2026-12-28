@@ -181,6 +181,7 @@ pub(super) fn capability(ceiling_mb: Option<u64>, disk_mb: u64) -> NodeCapabilit
         relay_capable: false,
         protocol_version: 0,
         features: 0,
+        features_more: Default::default(),
         relay_reservations: vec![],
         anchor_mode: false,
         can_serve_inference: true,

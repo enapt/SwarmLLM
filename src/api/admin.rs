@@ -488,13 +488,14 @@ pub fn serialize_peer_to_json(
                 .collect();
             o.insert("links".into(), serde_json::json!(links));
             // The protocol features this build has that it does not advertise,
-            // by name (`features::NAMED`): what a split that left it out, or a
+            // by name (`features::lacking`): what a split that left it out, or a
             // setting it was not sent, is read against. Display only.
             o.insert(
                 "features_lacking".into(),
-                serde_json::json!(peer.capability.as_ref().map(|c| {
-                    crate::types::features::names(crate::types::features::ALL & !c.features)
-                })),
+                serde_json::json!(peer
+                    .capability
+                    .as_ref()
+                    .map(|c| { crate::types::features::lacking(c.features, c.features_more) })),
             );
             o.insert(
                 "last_seen".into(),
@@ -743,13 +744,13 @@ fn peer_short_name(state: &crate::daemon::state::SharedState, peer: &libp2p::Pee
 fn peer_report_line(
     node: &crate::types::NodeId,
     version: Option<&str>,
-    features: Option<u64>,
+    features: Option<(u64, crate::types::features::More)>,
     links: &str,
 ) -> String {
     use crate::types::features;
     let lacks = match features {
         None => "no capability heard yet".to_string(),
-        Some(bits) => match features::names(features::ALL & !bits) {
+        Some((first, more)) => match features::lacking(first, more) {
             missing if missing.is_empty() => "lacks nothing this build has".to_string(),
             missing => format!("lacks {}", missing.join(", ")),
         },
@@ -1242,7 +1243,7 @@ pub async fn diagnostics(
                     .as_ref()
                     .map(|c| c.version.clone())
                     .filter(|v| !v.is_empty()),
-                p.capability.as_ref().map(|c| c.features),
+                p.capability.as_ref().map(|c| (c.features, c.features_more)),
                 p.peer_id_bytes
                     .as_deref()
                     .and_then(|b| libp2p::PeerId::from_bytes(b).ok()),
@@ -4710,12 +4711,14 @@ mod tests {
         assert_eq!(links_phrase(&state, &links.of(&bridge)), "direct, by them");
         let node = crate::types::NodeId([0xcd; 32]);
         let all = crate::types::features::ALL;
+        let more = crate::types::features::More::ALL;
         let line = |f| peer_report_line(&node, Some("0.3.340-alpha"), f, "direct, by us (pex)");
         assert_eq!(
-            line(Some(all & !crate::types::features::SAMPLING_EXTRAS & !crate::types::features::PEX_CIRCUITS)),
+            line(Some((all & !crate::types::features::SAMPLING_EXTRAS & !crate::types::features::PEX_CIRCUITS, more))),
             "cdcdcdcdcdcdcdcd  v0.3.340-alpha  direct, by us (pex)  lacks SAMPLING_EXTRAS, PEX_CIRCUITS"
         );
-        assert!(line(Some(all)).ends_with("lacks nothing this build has"));
+        assert!(line(Some((all, more))).ends_with("lacks nothing this build has"));
+        assert!(line(Some((all, Default::default()))).ends_with("lacks READS_PACKED"));
         assert!(line(None).ends_with("no capability heard yet"));
 
         links.down(&vm, libp2p::swarm::ConnectionId::new_unchecked(1));

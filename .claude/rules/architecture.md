@@ -174,7 +174,7 @@ deserialize on the other side. The rule that fixes this:
   instead and keep handling the old one.
 - **Gate every new/optional message type on a negotiated feature.** Each node
   advertises the features it implements in `NodeCapability::features` (a `u64`
-  bitfield, `swarmllm_types::features`). A sender MUST check the recipient
+  bitfield, `swarmllm_types::features`: full, the next goes in `features::More`). A sender MUST check the recipient
   advertises the matching bit before sending the new variant — an older node
   advertises `0` and is correctly skipped, so it is never handed something it
   can't decode. `features::supports(advertised, needed)` is the check;

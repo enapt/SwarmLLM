@@ -100,6 +100,16 @@ report() { # label
     echo "      $n pulls: $(count "$BASE/$n/node.log" 'pulling the manifest versions')," \
       "manifests received direct: $(received $n Direct), by gossip: $(received $n Gossip)"
   done
+  # What A wrote of each kind, bytes a message: packed (#806) once every computer it is
+  # connected to reads that, plain (~4x a capability, ~10x a manifest) with an older one.
+  curl -s -m 10 -H "Authorization: Bearer $(cat "$BASE/A/api_key")" localhost:8960/api/admin/stats | python3 -c '
+import json, sys
+t = json.load(sys.stdin)["network_traffic"]
+for k in t["gossip_published_by_kind"]:
+    print("      A gossiped", k["kind"], k["published_msgs"], "x", k["published_bytes"] // max(1, k["published_msgs"]), "bytes")
+for k in t["direct_by_kind"]:
+    if k["frame"] == "request" and k["sent_msgs"]:
+        print("      A sent direct", k["kind"], k["sent_msgs"], "x", k["sent_bytes"] // k["sent_msgs"], "bytes")'
 }
 stop() { # pid — the nodes are not this shell's children, so `wait` cannot see them
   kill "$1" 2>/dev/null

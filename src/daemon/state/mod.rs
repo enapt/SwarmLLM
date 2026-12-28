@@ -5156,6 +5156,23 @@ impl SharedState {
             .unwrap_or(false)
     }
 
+    /// Does `node_id` say it reads a message sent packed (#806)? Unknown is no.
+    pub fn peer_reads_packed(&self, node_id: &crate::types::NodeId) -> bool {
+        self.peer_registry
+            .get(node_id)
+            .is_some_and(|p| says_it_reads_packed(&p))
+    }
+
+    /// May this node pack what it gossips: does every computer in its peer list
+    /// (connected, or met through a relay) say it reads that, and is there one? Gossip
+    /// has no recipient to ask. One that has said nothing yet counts as no. One further
+    /// off that cannot read it, known only to others, misses this node's announcements
+    /// until it updates; past two releases it has lost contact anyway (`cut_off_for`).
+    pub fn all_peers_read_packed(&self) -> bool {
+        !self.peer_registry.is_empty()
+            && self.peer_registry.iter().all(|p| says_it_reads_packed(&p))
+    }
+
     /// Does this peer understand a chained pipeline forward?
     ///
     /// A node without the bit ignores the field and returns its result to the
@@ -6660,6 +6677,13 @@ fn nobody_holds_the_rest(parts: &[PartHeard]) -> Option<(usize, usize)> {
         .iter()
         .any(|p| !p.in_reach && !p.holder_may_come)
         .then(|| (parts.iter().filter(|p| p.in_reach).count(), parts.len()))
+}
+
+fn says_it_reads_packed(peer: &crate::types::PeerInfo) -> bool {
+    peer.capability.as_ref().is_some_and(|c| {
+        c.features_more
+            .supports(swarmllm_types::features::More::READS_PACKED)
+    })
 }
 
 #[cfg(test)]

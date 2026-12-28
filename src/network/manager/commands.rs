@@ -548,7 +548,12 @@ impl NetworkManager {
             _ => return,
         };
 
-        match protocol::encode_message(&msg) {
+        let packed = protocol::packed::packing_on() && self.shared_state.all_peers_read_packed();
+        let encoded = protocol::encode_message(&msg).map(|json| match packed {
+            true => protocol::packed::pack(json),
+            false => json,
+        });
+        match encoded {
             Ok(data) => {
                 // SEC: Sign and seal gossip with Ed25519 identity + epoch PSK.
                 // Unsigned gossip allows any peer to forge messages (shard announcements,
@@ -591,7 +596,7 @@ impl NetworkManager {
                             .metrics
                             .gossip_by_kind
                             .note_published(msg.kind_name(), publish_data.len());
-                        tracing::debug!(topic, "Published message to GossipSub")
+                        tracing::debug!(topic, packed, "Published message to GossipSub")
                     }
                     Err(e) => {
                         // NET-I4: Buffer messages that fail at startup (no peers), capped to prevent memory leak

@@ -517,8 +517,8 @@ one restored from an existing `db.redb`.
 **ANSWERED 2026-09-17, by the probe, on its first firing.** The site was
 `daemon/dispatch/mod.rs`'s `ShardDownloadProgress` handler, which treated
 `state == Complete || progress_pct >= 100` as completion.
-`acquisition::maybe_broadcast_shard_progress` broadcasts at `pct == 100`
-regardless of its threshold and sends `DownloadState::Downloading` when it does
+`acquisition::maybe_broadcast_shard_progress` (now `tell_progress_if_due`) broadcast at `pct == 100`
+regardless of its threshold and sent `DownloadState::Downloading` when it did
 — the bytes have landed, the BLAKE3 check has not run. A download that then
 FAILS verification emits that message and never the `Complete` one, so every
 receiver recorded a holder for a shard the peer had just discarded, the peer's
@@ -882,7 +882,7 @@ under `??` and draws it nowhere, unless it is on this computer's own network.
 ## "How is this computer connected to that one — and which dial made it?" (2026-12-12, #586)
 
 The report's peers section gives each connected peer a line — its release, its connections, and the protocol
-features this build has that it does not advertise (`features::NAMED`; `features_lacking` in `/api/admin/peers`).
+features this build has that it does not advertise (`features::lacking`, both words; `features_lacking` in `/api/admin/peers`).
 A split that left a peer out, or a sampling setting it was not sent, is read against that last part:
 
 ```

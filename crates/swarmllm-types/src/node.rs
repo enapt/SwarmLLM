@@ -660,8 +660,7 @@ pub mod features {
     /// before it refuses such a tree, so a coordinator sends one only to a peer
     /// advertising this, and checks chains with any other.
     ///
-    /// ⚠ The LAST bit of this word: the next feature needs a second one
-    /// (FUTURE_WORK #754).
+    /// ⚠ The LAST bit of this word: the next feature goes in [`More`].
     pub const WINDOWED_TREES: u64 = 1 << 63;
 
     /// Reads hidden-state rows sent as 8-bit FLOATS (`quant::float8`,
@@ -811,6 +810,45 @@ pub mod features {
             .filter(|(bit, _)| bits & bit != 0)
             .map(|(_, name)| *name)
             .collect()
+    }
+
+    /// The SECOND word of features (`NodeCapability::features_more`, FUTURE_WORK
+    /// #754): the first is full. A type of its own, so a feature of one word cannot
+    /// be looked for in the other. An older node sends none and reads as none.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    #[serde(transparent)]
+    pub struct More(u64);
+
+    impl More {
+        /// Reads a message about the swarm sent PACKED (zstd; `network::protocol::
+        /// packed`, FUTURE_WORK #806), as gossip and to it alone. A node packs what
+        /// it sends one computer when that one says so, and what it gossips when
+        /// every computer it is connected to does.
+        pub const READS_PACKED: Self = Self(1);
+
+        /// What THIS build implements of the second word.
+        pub const ALL: Self = Self(Self::READS_PACKED.0);
+
+        /// Every one by its name, lowest first, as [`NAMED`] is for the first word.
+        pub const NAMED: [(Self, &'static str); 1] = [(Self::READS_PACKED, "READS_PACKED")];
+
+        /// Does this include everything in `needed`?
+        pub fn supports(self, needed: Self) -> bool {
+            self.0 & needed.0 == needed.0
+        }
+    }
+
+    /// The names of what this build has that a node advertising `first` and `more`
+    /// does not, lowest first.
+    pub fn lacking(first: u64, more: More) -> Vec<&'static str> {
+        let mut lacks = names(ALL & !first);
+        lacks.extend(
+            More::NAMED
+                .iter()
+                .filter(|(feature, _)| More::ALL.supports(*feature) && !more.supports(*feature))
+                .map(|(_, name)| *name),
+        );
+        lacks
     }
 }
 
@@ -1089,6 +1127,10 @@ pub struct NodeCapability {
     /// means "advertises no optional features" — the safe pre-negotiation base.
     #[serde(default)]
     pub features: u64,
+    /// The features past [`Self::features`]' 64 (see [`features::More`]), asked the
+    /// same way.
+    #[serde(default)]
+    pub features_more: features::More,
     /// NETWORKING_PLAN Phase 3 — the relay-capable peers this node is currently
     /// connected to (bounded). Lets a sender that can't reach this node directly
     /// pick a relay the node is ALSO connected to, so the forward actually
@@ -3128,6 +3170,38 @@ mod version_compat_tests {
             features::names(features::PEX_CIRCUITS | features::RELAY),
             vec!["RELAY", "PEX_CIRCUITS"]
         );
+    }
+
+    /// The second word (#754): none from an older node, its own names in a report,
+    /// and a bit this build does not know is carried on without a sound.
+    #[test]
+    fn the_second_word_of_features_is_none_from_an_older_node() {
+        let mut v = base_fields();
+        let old: NodeCapability = serde_json::from_value(v.clone()).unwrap();
+        assert!(!old.features_more.supports(features::More::READS_PACKED));
+        assert_eq!(
+            features::lacking(features::ALL & !features::RELAY, old.features_more),
+            vec!["RELAY", "READS_PACKED"]
+        );
+
+        v.as_object_mut()
+            .unwrap()
+            .insert("features_more".into(), serde_json::json!(1u64 | (1 << 40)));
+        let newer: NodeCapability = serde_json::from_value(v).unwrap();
+        assert!(newer.features_more.supports(features::More::READS_PACKED));
+        assert!(features::lacking(features::ALL, newer.features_more).is_empty());
+
+        let src = include_str!("node.rs");
+        let defined = src
+            .split("impl More {")
+            .nth(1)
+            .unwrap()
+            .split("pub const ALL")
+            .next()
+            .unwrap()
+            .matches(": Self = Self(")
+            .count();
+        assert_eq!(features::More::NAMED.len(), defined, "every one is named");
     }
 
     #[test]

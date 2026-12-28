@@ -1413,7 +1413,16 @@ impl NetworkManager {
                 .sum(),
             _ => 0,
         };
-        let req = SwarmRequest::Message(Box::new(msg));
+        let packed = protocol::packed::tells_of_the_swarm(&msg)
+            && protocol::packed::packing_on()
+            && self
+                .peer_to_node
+                .get(&peer_id)
+                .is_some_and(|node| self.shared_state.peer_reads_packed(&node));
+        let req = match packed {
+            true => SwarmRequest::Packed(Box::new(msg)),
+            false => SwarmRequest::Message(Box::new(msg)),
+        };
         let req_id = self
             .swarm
             .behaviour_mut()
