@@ -1236,7 +1236,7 @@ kernel's lanes are already one row each (`sdot` by lane), so it keeps one group 
 Not Q4_K (measured the same night, reverted): the same sharing for Q4_K's groups (`block` generic over the group
 count) read the 7B Q4_K_M's 512-token prompt 8% SLOWER, 36.5-37.4 tok/s against 39.5-40.6 (`n1209b/pair4_pf.out`) —
 two groups' eight-row integer sums and eight quant registers outgrow AVX2's sixteen, where Q8_0's float accumulators
-hold both groups in one register.
+hold both groups in one register. On 512-bit registers it gains ("x86 reads a prompt's rows on 512-bit registers", below).
 
 **Load.** Repacking costs 0.3-0.8 s on a 7B: output buffers come zeroed from the OS so the parallel writers fault
 their own pages (`vec![x; n]` first wrote all 4.4 GB on one thread: +2.5 s), and a joined weight's parts are
@@ -1413,6 +1413,45 @@ above matched between the arms. Test `a_repacked_product_matches_the_plain_one_a
 run for aarch64 under QEMU (`~/swarmllm-ref/armtest-q2`): green on `-cpu max` (i8mm), on `cortex-a76` (none) and with
 the switch at 0; red on `max` alone with a scale lane or an activation half planted wrong. CI's macOS runners are M1:
 there `dot` runs.
+
+**x86 reads a prompt's rows on 512-bit registers where the chip has them (2026-12-28, #459).** `repack::avx512` runs two
+groups a pass (`Kind::dot_pair`) for every kind: two shuffles of an activation block serve eight weight rows, one
+instruction multiplies the sixteen quants of four rows that took two, and a scale goes on with one `vpdpwssd`. For Q4_K
+that is 10 instructions a 32-weight step for two groups where AVX2 takes 26; thirty-two registers hold both groups' quants
+and eight rows' sums, which AVX2's sixteen do not (its two-group pass was 8% slower, above). The binary stays x86-64-v3:
+`avx512::here` asks the processor once, and wants VNNI AND VBMI - VBMI is what Cascade Lake lacks, whose clock drops
+under 512-bit multiplies (Downs, travisdowns.github.io 2020-01-17 and 2020-08-19: Ice Lake loses 100 MHz with one core
+busy and nothing with more). A/B in one binary: `SWARMLLM_REPACK_AVX512=0`.
+**Measured on GitHub's machines** (`bench/x86-avx512`, not on main; one binary, arms 0 1 1 0, one thread, a 4,096 x 3,584
+weight against 512 rows, the product alone; bits compared at every width):
+| | machines | Q2_K | Q3_K | Q4_K | Q5_K | Q6_K | Q8_0 |
+|---|---|---|---|---|---|---|---|
+| Zen 5 (EPYC 9V45) | 8 | 1.50-1.74 | 1.38-1.51 | 1.50-1.66 | 1.56-1.78 | 1.66-1.87 | 1.46-1.53 |
+| Ice Lake (Xeon 8370C) | 2 | 1.39-1.46 | 1.08-1.11 | 1.25-1.34 | 1.25-1.33 | 1.44-1.51 | 1.49-1.50 |
+| Emerald, Granite Rapids (8573C, 6973P, 6975P) | 6 | 1.46-1.54 | 1.33-1.45 | 1.31-1.43 | 1.30-1.49 | 1.41-1.53 | 1.32-1.40 |
+| Zen 4 (EPYC 9V74) | 11 | 1.03-1.09 | 0.91-1.00 | 1.04-1.15 | 1.08-1.17 | 1.11-1.38 | 1.11-1.18 |
+
+Zen 4 does a 512-bit multiply in two halves; it is told by BF16 without AVX-VNNI (`avx512::halved`) and keeps AVX2 for Q3_K.
+**A guess check is another case** (`avx512::two_groups`): its few rows wait for the weight, not for the arithmetic. The first
+rule (two groups from two rows on) was tuned on ONE 8 MB weight read again and again, from the cache. Against 400 MB of
+weights, one thread, the same kernels read 2-4 rows at 0.64-0.91x on Zen 4 and, on a thread that does not fetch ahead,
+0.66-0.86x on Zen 5: two weight streams a core. So two groups are for more rows than a pass (a prompt), and for 4-8 rows
+only on an undivided chip whose thread fetches ahead (`weight_prefetch`: Zen 5 1.06-1.39x, Intel 0.99-1.34x). Q8_0 met two
+groups before and gains at 2-8 rows either way (1.11-1.55x), four rows a pass.
+**The loop is compiled apart for one group and for two** (`product_of::<TWO>`): one loop that chose as it ran cost the
+types that meet one group 1-3% on a Ryzen 7 5800H, which has no 512-bit registers (8 runs each in turn; found by halves:
+main plus the new helpers was level, main's kernels in the new loop were not). Time a change here on BOTH kinds of chip,
+from the cache and from memory.
+**A whole prompt** (Llama 3.2 3B Q4_K_M, 1,075 tokens, `test-split --prompt-chunk 512`, two cores of the same machines, one
+build, the switch off and on in turn, 4 runs each), tokens a second: Zen 5 59.1-63.0 → 86.0-90.2, Ice Lake 30.8-31.4 →
+38.5-39.2, Zen 4 37.5-38.1 → 40.6-40.7, and Zen 3, which has none of it, 34.2-35.2 / 34.7-35.4. Writing is unchanged.
+**What a change must keep:** the integer sums are AVX2's and the float steps the same in the same order, so the bits are
+`dot`'s at every width (`a_repacked_product_matches_the_plain_one_and_is_the_same_bits_at_every_width`: its few-row
+products run on `avx2`, nine rows and more here, at every pass width; `a_prompts_rows_take_512_bits_where_the_processor_has_them`
+holds the rule). No machine of ours has AVX-512: `vendored.yml`'s `kernels` job runs these tests on GitHub's x86 and ARM
+machines at every change under `vendor/`, with the wide kernels and without. **Prior art**: ik_llama.cpp's
+`mul_mat_q6_k_r4_q8_k` under `HAVE_FANCY_SIMD` (its Q4_K body stays at 256 bits on every chip, it takes any VNNI chip, and
+it chooses by the chip alone); llama.cpp's own 8x8 layout at 512 bits (#12829: a prompt +26-34% on a Ryzen 9600X).
 
 **A weight is packed as it is read (2026-12-28, #424).** A load on the processor filled fresh memory three times for one
 weight: the file's bytes read whole, then repacked into a second allocation, then gate|up and Q|K|V joined, on one

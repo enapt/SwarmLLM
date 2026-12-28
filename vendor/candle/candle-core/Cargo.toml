@@ -9,6 +9,10 @@
 # will likely look very different (and much more reasonable).
 # See Cargo.toml.orig for the original contents.
 
+# SwarmLLM: a workspace of its own, as the other patched crates are, so that its tests run by
+# `--manifest-path` (`vendored.yml`, job `kernels`); the root Cargo.toml `exclude`s this path.
+[workspace]
+
 [package]
 edition = "2021"
 name = "candle-core"

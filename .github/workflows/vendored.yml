@@ -7,8 +7,10 @@ name: Vendored patches
 # behind lost packets kept, not closed), `vendor/libp2p-upnp` (the external
 # port a mapping asks for) and `vendor/libp2p-gossipsub` (subscriptions told
 # again to a peer that reconnects) carry tests covering patches this
-# project depends on — a patch to someone else's crate is exactly the code most
-# likely to break silently when it is next re-synced with upstream.
+# project depends on, and `vendor/candle/candle-core` holds the processor
+# kernels every reply without a graphics card is computed with — a patch to
+# someone else's crate is exactly the code most likely to break silently when it
+# is next re-synced with upstream.
 #
 # Not folded into the main CI job: an excluded crate has its own dependency tree
 # (185 crates) which shares nothing with the workspace cache, so running it on
@@ -135,3 +137,44 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run patch tests
         run: cargo test --locked --manifest-path vendor/libp2p-gossipsub/Cargo.toml --lib
+
+  kernels:
+    name: processor kernels (${{ matrix.os }})
+    # The products of a repacked weight (candle-core's `quantized/repack.rs`): one answer, bit for
+    # bit, from every kernel a processor may take. The machine a developer has is not the machine a
+    # user has: 512-bit registers on some of GitHub's x86 machines, i8mm on its ARM ones. Each runs
+    # its own and then, by the switches, the kernels of the chips without them.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            flags: "-C target-cpu=x86-64-v3" # as the released program is built
+          - os: ubuntu-24.04-arm
+            flags: ""
+    timeout-minutes: 30
+    runs-on: ${{ matrix.os }}
+    env:
+      RUSTFLAGS: ${{ matrix.flags }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: "1.101.0" # = rust-toolchain.toml
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: vendored-kernels-v1
+          workspaces: vendor/candle/candle-core
+          cache-bin: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Which processor
+        run: |
+          lscpu | grep "Model name"
+          grep -o -m1 -w -E "avx512_vbmi|i8mm" /proc/cpuinfo || echo "no wide kernel on this one"
+      - name: Run the kernels' tests
+        run: cargo test --locked --manifest-path vendor/candle/candle-core/Cargo.toml --no-default-features --lib quantized
+      - name: And with the kernels of an older chip
+        env:
+          SWARMLLM_REPACK_AVX512: "0"
+          SWARMLLM_REPACK_I8MM: "0"
+        run: cargo test --locked --manifest-path vendor/candle/candle-core/Cargo.toml --no-default-features --lib quantized

@@ -40,7 +40,7 @@ Heading = rule; read its section first.
 
 ## A context that will not fit is shrunk, not refused
 
-**`inference::executor::context_retry_ladder`**: halve to a floor, serve the first size a card accepts.
+**`inference::executor::context_retry_ladder`**: halve to a floor, serve the first a card accepts.
 
 → `docs/invariants/inference.md` § "A context that will not fit"
 
@@ -57,22 +57,22 @@ Heading = rule; read its section first.
 Judge a fusion by launch count (`SWARMLLM_COUNT_KERNELS=1`, never in a benchmark; DIAGNOSTICS 3e).
 
 - A product's input is written as Q8_1 by the kernel that makes it (norms, SiLU·up; `residual_norm::q8_rows`, forgotten at every graph cut); a boundary's sum is added in place. A/B `SWARMLLM_NORM_Q8`, `…_SILU_Q8`, `…_ADD_INTO=apart`.
-- **`CudaDevice::alloc_fully_overwritten`** only for a buffer the next kernel fully assigns; **`QMatMul::forward_shared`** for projections sharing one activation, joined at load (`layers::merge_projections_sharing_an_input`), read as one (`loader::read_as_one`; A/B `…_MERGE_PROJECTIONS=0`) — on a card its shares are VIEWS (`fast_math::RowView`): `.contiguous()` one before an op that needs it; **`layers::value_for_matmul`**: never `.contiguous()` a KV view before a matmul.
+- **`CudaDevice::alloc_fully_overwritten`** only where the next kernel assigns it all; **`QMatMul::forward_shared`** for projections sharing one activation, joined at load (`layers::merge_projections_sharing_an_input`), read as one (`loader::read_as_one`; A/B `…_MERGE_PROJECTIONS=0`) — on a card its shares are VIEWS (`fast_math::RowView`): `.contiguous()` before an op that needs it; **`layers::value_for_matmul`**: never `.contiguous()` a KV view before a matmul.
 - ONE CUDA stream per device (`SWARMLLM_CUDA_OWN_STREAM`; guard `the_vendored_attention_kernels_launch_on_the_devices_stream`). A card test takes `cuda_graph::card_to_itself()` first.
 
 → `docs/DIAGNOSTICS.md` § "Where a decode token actually goes"; `docs/invariants/inference.md` § "A decode token is bound by GPU submission COUNT", § "Q|K|V and gate|up are ONE weight"
 
 ## A card between a split's forwards keeps its clocks (#487)
 
-**`inference::clock_hold::ClockHold`** runs one `PIECE` every `PERIOD` on the device's stream, only in the worker loop's idle branch, at most one queued. `clock_hold::starts_a_hold` is the one match for which steps start it. Off: `SWARMLLM_CARD_CLOCK_HOLD=0`.
+**`inference::clock_hold::ClockHold`** runs one `PIECE` every `PERIOD` on the device's stream, only in the worker's idle branch, at most one queued. `clock_hold::starts_a_hold` is the one match for what starts it. Off: `SWARMLLM_CARD_CLOCK_HOLD=0`.
 
-A reply whose request offered tools (`AfterTheReply::for_tools`, REQUIRED by `ModelProcessPool::generate`) and the owner typing (`ModelProcessPool::expect_a_prompt`, #699) hold `turn_hold_for` from the worker's next idle turn (`Hold::Turn`); never on battery (`on_mains_power`). A/B `SWARMLLM_CARD_TURN_HOLD_MS=0`.
+A reply with tools offered (`AfterTheReply::for_tools`, REQUIRED by `ModelProcessPool::generate`) and the owner typing (`ModelProcessPool::expect_a_prompt`, #699) hold `turn_hold_for` from the worker's next idle turn (`Hold::Turn`); never on battery (`on_mains_power`). A/B `SWARMLLM_CARD_TURN_HOLD_MS=0`.
 
 → `docs/invariants/inference.md` § "A card between a split's forwards keeps its clocks"
 
 ## A processor weight may be repacked (#559)
 
-Bytes leave via `QStorage::data()` or `QTensor::rows_bytes`, never `as_ptr`. One kernel at every width. Opt-in: `split::repack_processor_weights_here` (A/B `…_CPU_REPACK=0`); packed as read: `repack::read_for_products` (`…_LOAD_READ=apart`); prefetch: `cpu_pools::weight_prefetch_for` (A/B `…_REPACK_PREFETCH=0`); ARM i8mm row pairs: `Kind::pair_up` (A/B `…_REPACK_I8MM=0`).
+Bytes leave via `QStorage::data()` or `QTensor::rows_bytes`, never `as_ptr`. Same bits at every width. Opt-in: `split::repack_processor_weights_here` (A/B `…_CPU_REPACK=0`); as read: `repack::read_for_products` (`…_LOAD_READ=apart`); prefetch: `cpu_pools::weight_prefetch_for` (`…_REPACK_PREFETCH=0`); ARM: `Kind::pair_up` (`…_REPACK_I8MM=0`); x86 512-bit: `avx512::here` (`…_REPACK_AVX512=0`); time both ways.
 
 → `docs/invariants/inference.md` § "A processor weight repacked"
 

@@ -2426,40 +2426,46 @@ processor peer list the 0.5B beside a whole 7B/14B; the 70B on `aa3d1e66` once a
 - Thin web read: a MoE target with experts on the processor got slower with a draft (38.3 -> 15.9 tok/s); (h)'s pace
   rule must refuse it there; test that case.
 
-#### #459 — A processor with VNNI multiplies a check's rows with the two-instruction AVX2 sequence
-`P3` · perf-local · **OPEN** — 2026-11-15 · evidence: `docs/invariants/inference.md` § "A 2-3 row tail shares one pass too" (compute-bound from three rows)
+#### #459 — A recent Intel desktop or laptop reads a prompt with the instructions of 2013
+`P3` · perf-local · **PARTIAL** — 2026-11-15 · evidence: `docs/invariants/inference.md` § "x86 reads a prompt's rows on 512-bit registers"
 
-From three rows a processor's quantized product is compute-bound (the 7B's FFN up + gate ~26 ms a row
-from three on, Ryzen 7 5800H): every 32-value block is `maddubs` (u8 × i8 → paired i16) then `madd`
-(paired i16 → i32). AVX-VNNI (Intel from Alder Lake, AMD from Zen 5) and AVX-512 VNNI (Ice Lake server,
-Zen 4) do the pair in ONE instruction, `vpdpbusd` (four u8 × i8 products added straight into i32). So a
-check, a prompt chunk and a tree level on such a processor would read faster; one-row decode is
-memory-bound and would not move. **Prior art**: llama.cpp's `mul_sum_us8_pairs_float`
-(`ggml/src/ggml-cpu/arch/x86/quants.c`) is `_mm256_dpbusd_epi32` under `__AVX512VNNI__ && __AVX512VL__`,
-`_mm256_dpbusd_avx_epi32` under `__AVXVNNI__`, else `maddubs` + `madd`; its `GGML_CPU_ALL_VARIANTS`
-builds one CPU backend per level (`cascadelake … AVX512_VNNI`, an `alderlake` variant with AVX_VNNI) and
-picks one at load. Here one binary is `x86-64-v3`, so it would be runtime dispatch:
-`is_x86_feature_detected!("avxvnni")` / `("avx512vnni")` once, kernels under
-`#[target_feature(enable = "avxvnni")]` — both intrinsics compile on stable (checked on 1.100, 11-15;
-check against the MSRV). **Bits**: the same i32 sums — every type's unsigned side is ≤ 128 (a
-nibble, a 6-bit value, or |q| of a Q8 block) and its signed side ≤ 127, so a `maddubs` pair is
-≤ 32,512 and never saturates; the bit-identity tests
-(`multi_row_kernels_are_bit_identical_to_the_per_row_ordering`) must pass unchanged. **Why not now**: this laptop (Zen
-3) has neither, and of the
-swarm's computers on 11-15 only Australia's i7-12700 has AVX-VNNI (its card does that node's work).
-Next: build the Q4_K and Q8_0 row kernels behind the dispatch and an A/B switch, run the bit-identity
-tests under Intel SDE (`sde64 -adl`), and time it on a VNNI processor in the swarm through a
-`swarm_route` override with that node's model on its processor.
-**Narrowed 2026-11-16 — the k-quants do not take it** (read in `~/llama.cpp-ref`,
-`ggml/src/ggml-cpu/arch/x86/quants.c`): llama.cpp uses `dpbusd` ONLY inside `mul_sum_us8_pairs_float`, whose
-second step is a `madd` by ONES — the Q4_0, Q4_1, Q5_x and Q8_0 dots. `ggml_vec_dot_q4_K_q8_K` and
-`ggml_vec_dot_q6_K_q8_K` keep `maddubs` + `madd` under every x86 level, because their `madd` multiplies by each
-32-value sub-block's SCALE (`_mm256_madd_epi16(scale_l, p16l)`, `_mm256_cvtepi8_epi16(scale_0)`): fused, the
-scale would need an i32 multiply (`mullo_epi32`, two uops, 10-cycle latency) after `dpbusd`, no cheaper than the
-pair. Our Q4_K/Q6_K row kernels have the same shape (`dot_q6k_q8k_rows`). So the layers of a Q4_K_M file — the
-27B's and the 70B's that Australia's processor carries, the reason this looked worth more than P3 — would not
-move; what would is a Q8_0 drafter checked or drafting on a processor (the 0.5B/1.5B Q8_0 helpers) and a Q4_0
-guess head (Qwen 3.8 27B's `eh_proj`). Stays P3; the Q4_K line above is dropped from "Next".
+**Now:** since 2026-12-28 an AMD Zen 4 or later and an Intel Ice Lake to Rocket Lake or server chip multiplies a prompt's
+rows on 512-bit registers (a whole Llama 3.2 3B Q4_K_M prompt 1.45x on Zen 5, 1.24x on Ice Lake, 1.07x on Zen 4; A/B
+`SWARMLLM_REPACK_AVX512=0`). Intel's desktop and laptop chips from Alder Lake on have no AVX-512: they have AVX-VNNI, the
+same two instructions at 256 bits with sixteen registers, and still run the AVX2 body.
+
+**Next:** (a) time AVX2 against a 256-bit `vpdpbusd` / `vpdpwssd` body on an Alder Lake or later chip (Australia's
+i7-12700 has one; GitHub's machines have none). By instruction count Q4_K gains 8-18% at most and Q6_K, whose sums take a
+`madd` by ones, about 15%.
+(b) **Q5_K at 4-8 rows (a guess check) on a pool wider than half the cores**, which fetches nothing ahead
+(`cpu_pools::weight_prefetch_for`): the fetch gives 1.02-1.23x there (Ryzen 7 5800H, 8 threads, 33 MB weights from memory)
+and 1.9-2.6x at one thread on Zen 4 and Zen 5; one and two rows lose 2%, as the rule found. A distance for the rows and the
+kind, not for the pool alone; never where `PrefetchPaused` holds (a prompt).
+
+**Keep:** every type's unsigned side is at most 128 and its signed side at most 127, so a `maddubs` pair never saturates and
+all bodies give the same i32 sums. llama.cpp uses `dpbusd` only where a `madd` by ones follows (Q4_0, Q5_x, Q8_0), never in
+its Q4_K and Q6_K dots.
+
+#### #800 — On an AMD Zen 4 or Zen 5 processor llama.cpp writes 1.1-1.2x faster than we do, and on Zen 4 it reads a prompt 1.3x faster
+`P2` · perf-local · **OPEN** — 2026-12-28 · related: #459, #559, #424
+
+**Now:** Llama 3.2 3B Q4_K_M, a 1,075-token prompt, two cores of a virtual machine (GitHub's; `test-split`, the 512-bit
+kernels on) against llama.cpp b13742 with 2 threads, tokens a second, ours / theirs: Zen 4 reads 40.6 / 52.5 and writes
+14.3 / 17.4; Zen 5 86-90 / 88-92 and 15-18 / 17.5-20.4; Ice Lake 38.9 / 40.6 and 8.5 / 9.5; Zen 3, without 512-bit
+registers, 35 / 31 and 12.5 / 12.2. So the gap came with the wider registers: their build picks a library per chip.
+
+**Next:** (a) both Q4_K products ALONE on one Zen 4 machine, one thread, from the cache (theirs: `ggml_gemm_q4_K_8x8_q8_K`,
+sixteen weight rows by sixteen of the prompt). Counted by hand from both sources, a 512-bit operation as two, 32 weights by
+one row of the prompt take 3.4 operations here and 4.2 there, of them 1.5 and 1.2 integer multiplies: the total says we
+should win, the multiplies (1.26x) are close to the gap (1.29x). Unless ours is that much slower alone, the time is
+elsewhere: memory, threads, the work beside the products. (b) If it is the product: four groups a pass in today's
+layout, a 4 x 4 transpose of their lanes, so that an activation is a broadcast from memory (1.25 multiplies, about 1.2x
+on Zen 4 by the count; for Zen 5 too). Watch the first-level cache: four groups are 74 KB at a width of 8,192.
+(c) Writing: their one-row product does MORE arithmetic than ours, so the difference is how the weight is streamed;
+no thread fetches ahead there (`weight_prefetch_for`: two threads of two cores). (d) The tied output head keeps the
+file's layout: compare that kernel too.
+
+**Prior art:** llama.cpp `ggml/src/ggml-cpu/arch/x86/repack.cpp` (8 x 8 for Q4_K on every AVX2 machine, none for Q6_K).
 
 #### #453 — The decode-width re-check can pick a wider width that decodes slower over a whole reply
 `P2` · perf-local · **BUILT — awaiting a widening gate arm** — 2026-11-14 · evidence: release checks of v0.3.284 and v0.3.288 (`~/swarmllm-gate/v0.3.28{4,8}-alpha/out/speed.moe_*.node.log`); `docs/invariants/memory.md` § "A wider pick is proved in blocks before it is kept"
