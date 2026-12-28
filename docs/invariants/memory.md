@@ -4301,6 +4301,28 @@ reloaded as soon as its in-flight count reaches zero, no idle timer
 `processCompleted` → `expiredCh` at `refCount <= 0`). Test:
 `a_peers_back_to_back_asks_move_a_model_placed_short_of_the_card`.
 
+**And this node's own split (2026-12-29, #809).** None of its workers ever
+moved while the plan had a segment on another computer: the up-front admission
+of the prompt (`admit_prompt`, #263) stamps the request's hold on the worker,
+and the forward that follows asks `in_use`, which counts it — the worker was in
+use by the request it would move for. A peer's segment is only weighed up
+front (`only_weigh`), so there #552 worked. Met on the real link, 2026-12-28
+20:24-20:29Z: Qwen3.8 27B, this laptop's 21 layers of it and Australia's 43,
+asked 4 s after a Gemma 4 26B split. Gemma's worker held 3,834 MB of the card,
+8 of the 21 layers fitted beside it, and 8 it stayed for all seven replies,
+Gemma idle past every floor and then unloaded: 127-260 ms a round for this
+node's layers, 54 at the far card, 165 on the line; 5.4-9.2 tokens a second. The node's log
+since November has the 27B's 21 layers split so on 86 loads (13 to 17 on the card).
+`admit_prompt` now asks `worker_should_return_to_gpu` beside
+`forward_replaces_the_worker` and leaves such a worker alone, as #350 does for a
+wider run. And a drafter leaves the room (`room_a_move_to_the_card_takes_mb`):
+the plan spawns it before the prompt is admitted, and at 20:28:25Z, Gemma gone,
+a 2B drafter took 2,250 MB of the 3,443 the move needed 2,841 of. A prompt
+longer than a typical conversation (`ADMISSION_KV_CONTEXT`) is read where the worker stands: the move leaves room for no more. A/B
+`SWARMLLM_OWN_SPLIT_PROMOTION=0`. Tests:
+`an_up_front_admission_leaves_alone_a_worker_its_forward_moves_to_the_card`,
+`a_guest_leaves_its_target_the_room_to_move_to_the_card`.
+
 Test: `the_owners_request_takes_the_card_from_a_model_only_the_swarm_used`
 (fails with `idle_secs_for` reading `idle_secs` for the owner: 0 MB reclaimable
 instead of 3,138).

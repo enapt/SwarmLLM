@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #809**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #811**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -5070,6 +5070,19 @@ that may not show the two kinds (`sysctl hw.nperflevels`). Build only if a narro
 **Keep:** work stealing already gives a slow core less; the default quality of service of a program started in Terminal
 probably reaches the fast cores (not measured).
 
+#### #810 — A model held here as two runs with a gap between them never moves onto the card
+`P3` · worker memory / splits · **OPEN** — 2026-12-29 · found reading #809; related: #461, #571, #809
+
+**Now:** a worker holding, say, layers 0-21 and 63-64 of a split, some of them on the processor since the card was full
+when it loaded, stays so for as long as it is loaded: each request asks one of the two runs, a replacement must hold
+all the old worker held (`promotion_keeps_what_it_holds`), and `one_run_of` joins only runs that touch. A worker
+wholly on the processor does move (#571). Which split has two runs here: "Start and finish on this computer", and a
+plan that gives the last layer back to the first computer.
+**Next:** count it first (`charged_segments` of a worker short of the card, two runs, over a week of `node.log`).
+Then: where the request's own plan names every run held (`planned_here`), the replacement may load the asked run and
+the next forward grows the other beside it (`room_for_the_plans_other_ranges` already leaves its room).
+**Keep:** a run no plan of this request names is never dropped (#3 (j12)).
+
 #### #624 — Concurrent requests to one remote holder wait end to end
 `P4` · scheduling · **built 2026-12-19**, residual: the across-computer measurement · from a field report's measurements (2026-12-12, v0.3.341)
 
@@ -6525,6 +6538,7 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 
 **Closed 2026-12-28** (#795, #801)
 
+- #809 — A split's part on this computer that loaded beside another model kept the few layers it had got onto the card for as long as it was loaded, the card long free: the request's own question about room held the worker it would have moved — FIXED 2026-12-29 (`admit_prompt` steps aside for the move; a drafter leaves its room) → `docs/invariants/memory.md` § "The card too: the owner's request…".
 - #808 — Every reply of a far split asked for rows only the guessers beside the first segment read, 900 KB with its first word, also where the far end guessed better each time — FIXED 2026-12-29 (`whose_round`: what a reply showed is kept, and those guessers sit out 2, 4, 8, 16 replies) → `docs/invariants/inference.md`.
 - #807 — An update that could not start its new version could bring down the node, which is meant to run on: the restart changed the process before it knew whether it would succeed — FIXED 2026-12-29 (`update_restart::become_the`) → `docs/invariants/state-and-config.md` § "A restart that fails leaves the process whole".
 - #806 — What computers say of themselves and their models was most of an idle node's traffic, in words that repeat — FIXED 2026-12-29 (`network::protocol::packed`: a tenth to a quarter of the bytes; the owner's HuggingFace fetch is mentioned every 5 %, not 2) → `docs/invariants/network.md` § "What a computer says of itself goes packed".

@@ -22,19 +22,19 @@ Heading = rule: read its §.
 
 ## What a task took, a task gives back by being dropped — an abort is not a return
 
-A resource taken before an `.await` is returned by a guard releasing on DROP; `cancel::unless_cancelled` and `CancelInference`'s `abort_handle().abort()` skip all after the await. Guards: **`PendingSpawnCharge`**, `InboundForwardSlot`, `ShardDownloadClaim`. Never `unless_cancelled` around `pool.generate` in `local_generate.rs` (#459).
+What is taken before an `.await` returns by a guard on DROP; `cancel::unless_cancelled` and `CancelInference`'s `abort_handle().abort()` skip all after the await. Guards: **`PendingSpawnCharge`**, `InboundForwardSlot`, `ShardDownloadClaim`. Never `unless_cancelled` around `pool.generate` in `local_generate.rs` (#459).
 
 → `docs/invariants/memory.md` § "What a task took, a task gives back by being dropped"
 
 ## "Used recently" has four answers, and one of them is never written locally
 
-**`model::auto_manage::prune::effective_idle_secs`** answers "used recently"; `model_trust.last_request_at` alone is not.
+**`model::auto_manage::prune::effective_idle_secs`** answers it; `model_trust.last_request_at` alone does not.
 
 → `docs/invariants/memory.md` § ""Used recently" has four answers, and one of them is never written locally"
 
 ## A budget is charged by whatever owns the resource
 
-**`SharedState::committed_memory_mb`** is what is committed (asked of the pool); never sum `split_models` (guard `a_memory_budget_is_charged_by_the_pool_never_by_the_metadata_map`). A spawn's bytes charge their device; `ModelProcessPool::machine_charge` is the ONE machine figure. A spawn's split (and a whole placement) is refit to what its worker READS, its leave in the live budget (`refit_split_to_the_load`, #562; A/B `SWARMLLM_SPLIT_READS_CARD=0`, `…_WHOLE_READS_CARD=0`).
+**`SharedState::committed_memory_mb`** is what is committed (asked of the pool); never sum `split_models` (guard). A spawn's bytes charge their device; `ModelProcessPool::machine_charge` is the ONE machine figure. A spawn's split (and a whole placement) is refit to what its worker READS, its leave in the live budget (`refit_split_to_the_load`, #562; A/B `SWARMLLM_SPLIT_READS_CARD=0`, `…_WHOLE_READS_CARD=0`).
 
 → `docs/invariants/memory.md` § "A budget is charged by whatever owns the resource"
 
@@ -278,7 +278,7 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 
 ## A model is admitted against the card as it stands NOW
 
-**`ModelProcessPool::vram_budget_now`**, read live, is what `admit_to_gpu` and `promotion_weighed` weigh. Promotion: `segment` REQUIRED in `worker_should_return_to_gpu`, a processor-only slice moves for any range (#571); no idle gap. A plan reads the card through `card_budget_for_planning`; never cache a live condition. A replacement holds ALL the old copy held (`promotion_spawns_for`). A/B `SWARMLLM_SPLIT_PROMOTION=whole`, `…_PROMOTION_FLOOR=swarm`, `…_NARROW_ASK_PROMOTION=0`.
+**`ModelProcessPool::vram_budget_now`**, read live, is what `admit_to_gpu` and `promotion_weighed` weigh. Promotion: `segment` REQUIRED in `worker_should_return_to_gpu`, a processor-only slice moves for any range (#571); no idle gap; its own admission never holds it (#809). A plan reads the card through `card_budget_for_planning`; never cache a live condition. A replacement holds ALL the old copy held (`promotion_spawns_for`). A/B `SWARMLLM_SPLIT_PROMOTION=whole`, `…_PROMOTION_FLOOR=swarm`, `…_NARROW_ASK_PROMOTION=0`, `…_OWN_SPLIT_…=0`.
 
 → `docs/invariants/memory.md` § "A model is admitted against the card as it stands NOW"
 

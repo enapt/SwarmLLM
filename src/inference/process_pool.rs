@@ -872,6 +872,13 @@ struct SplitByTheLoad {
     budget_at_split_mb: u64,
 }
 
+impl SplitByTheLoad {
+    /// Would a load with `budget_mb` of the card read too little again?
+    fn would_split_again(self, budget_mb: u64) -> bool {
+        budget_mb.saturating_sub(self.budget_at_split_mb) < self.short_by_mb
+    }
+}
+
 /// Everything the "should this worker go back to the card?" decision looks at.
 ///
 /// Pure, for the same reason [`plan_vram_reclaim`] is: the policy can then be
@@ -1044,11 +1051,10 @@ fn should_return_to_gpu(i: &PromotionInputs) -> bool {
     if !promotion_is_worth_weighing(i) || i.budget_mb == 0 {
         return false;
     }
-    if let Some(split) = i.split_by_the_load {
-        let gained = i.budget_mb.saturating_sub(split.budget_at_split_mb);
-        if gained < split.short_by_mb {
-            return false;
-        }
+    if i.split_by_the_load
+        .is_some_and(|split| split.would_split_again(i.budget_mb))
+    {
+        return false;
     }
     let held_by_others = i
         .committed_mb
@@ -1201,6 +1207,14 @@ fn one_run_of(held: &[(u32, u32)], asked: (u32, u32)) -> Option<(u32, u32)> {
     rest.iter().try_fold(first, |run, r| {
         (r.0 <= run.1).then_some((run.0, run.1.max(r.1)))
     })
+}
+
+/// `SWARMLLM_OWN_SPLIT_PROMOTION=0` lets the up-front admission of this node's
+/// own split hold a worker its forward would move to the card — so it never
+/// moved, the behaviour before 2026-12-29 (#809), for A/B inside one binary.
+fn own_splits_move_to_the_card() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_OWN_SPLIT_PROMOTION").as_deref() != Ok("0"))
 }
 
 /// `SWARMLLM_NARROW_ASK_PROMOTION=0` leaves a copy short of the card where it
@@ -9347,12 +9361,21 @@ impl ModelProcessPool {
     /// reported free and total less the predictions). Each sets the target's
     /// cache room aside before the drafter takes memory; a node here loads on
     /// demand, so the guest leaves it.
+    ///
+    /// **And the room its target is about to move into** (#809): beside a
+    /// worker short of a card that now has room for all it holds, the guest is
+    /// spawned first (the plan names it), took that room, and the move was
+    /// refused for want of it — the drafter on the card and the model it
+    /// guesses for on the processor.
     fn room_a_guest_leaves_mb(&self, target: &ModelId) -> u64 {
         let Some(handle) = self.live_worker(target) else {
             return 0;
         };
+        let moves_into = self
+            .room_a_move_to_the_card_takes_mb(target, &handle)
+            .unwrap_or(0);
         if !handle.holds_gpu_memory() {
-            return 0;
+            return moves_into;
         }
         let ranges: Vec<RangeCharge> = handle
             .charged_segments
@@ -9373,7 +9396,43 @@ impl ModelProcessPool {
                         .div_ceil(width)
                 })
             })
-            .fold(0u64, u64::saturating_add)
+            .fold(moves_into, u64::saturating_add)
+    }
+
+    /// The card memory `handle`'s replacement takes past what it holds there,
+    /// where the worker is short of the card and the card as it stands holds
+    /// everything it has in one run ([`Self::replacement_fits_the_card_as_it_stands`]);
+    /// its estimate counts a typical conversation. `None` where no such move is
+    /// open.
+    fn room_a_move_to_the_card_takes_mb(
+        &self,
+        model_id: &ModelId,
+        handle: &WorkerHandle,
+    ) -> Option<u64> {
+        if !own_splits_move_to_the_card()
+            || !handle.short_of_the_card()
+            || handle.promotion_missed
+            // Nothing moves mid-reply, and each of its guesses asks this.
+            || handle.in_use(self.conversation_window())
+            || self.cpu_reason(model_id).is_some()
+            || !self.gpu_is_usable()
+            || handle
+                .split_by_the_load
+                .is_some_and(|split| split.would_split_again(self.vram_budget_now()))
+        {
+            return None;
+        }
+        let held: Vec<(u32, u32)> = handle
+            .charged_segments
+            .lock()
+            .map(|v| v.iter().map(|c| c.range).collect())
+            .unwrap_or_default();
+        let run = one_run_of(&held, *held.first()?)?;
+        self.replacement_fits_the_card_as_it_stands(model_id, run)
+            .then(|| {
+                self.estimate_gpu_footprint_mb(model_id, Some(run), Tenancy::Tenant.kv_charge())
+                    .saturating_sub(handle.card_mb_held())
+            })
     }
 
     /// [`Self::room_a_guest_leaves_mb`] for each layer of `target` a plan
@@ -13959,6 +14018,14 @@ impl ModelProcessPool {
     /// scheduler has the same order: a request takes its reference on a
     /// runner only once handed it loaded, so one waiting on a reload never
     /// holds the runner being reloaded (`server/sched.go`, `useLoadedRunner`).
+    ///
+    /// **A worker that would move to the card is replaced as well** (#809).
+    /// The hold this admission stamps read as use by someone else, so no split
+    /// of this node's own ever moved its worker: Qwen3.8 27B loaded beside a
+    /// Gemma 4 26B that had just answered got 8 of its 21 layers here on the
+    /// card, and kept those 8 for every reply after, Gemma idle and then gone —
+    /// 127-260 ms a round for layers the card reads in about 30 (real link,
+    /// 2026-12-28 20:25-20:29Z: 5.4-9.2 tokens a second).
     pub async fn admit_prompt(
         &self,
         admit: IpcAdmitPrompt,
@@ -13987,7 +14054,20 @@ impl ModelProcessPool {
                         &h,
                         requester,
                         Some(request_id),
-                    )
+                    ) || (own_splits_move_to_the_card()
+                        // A move leaves room for a typical conversation: a
+                        // longer prompt is read where it was admitted before.
+                        && u64::from(admit.prompt_tokens)
+                            <= crate::model::auto_manage::vram::ADMISSION_KV_CONTEXT
+                        && self
+                            .worker_should_return_to_gpu(
+                                &model_id,
+                                &h,
+                                run,
+                                requester,
+                                RunShape::Plain,
+                            )
+                            .is_some())
                 })
             })
         });
@@ -13997,7 +14077,8 @@ impl ModelProcessPool {
                 model = %model_id,
                 ranges = ?admit.layer_ranges,
                 "DIAG: KV admission up front — this node's worker will be replaced to load \
-                 the plan's layers; each local segment admits itself on the new one"
+                 the plan's layers or to run more of them on the card; each local segment \
+                 admits itself on the new one"
             );
             return Ok(());
         }
@@ -21031,6 +21112,149 @@ mod tests {
             .await
             .is_ok());
         assert_ne!(h.last_used.load(Ordering::Relaxed), LONG_AGO);
+    }
+
+    /// A worker holding [0..20) of a 70B, 3 of them on a card `card_mb` reads,
+    /// nothing else on it and nothing using it: the pool, the model, its worker.
+    async fn seventy_b_split_short_of_the_card(
+        dir: &str,
+        card_mb: u64,
+    ) -> (ModelProcessPool, ModelId, Arc<WorkerHandle>) {
+        let p = ModelProcessPool::new(std::path::PathBuf::from(dir));
+        p.test_card_in_play.store(true, Ordering::Relaxed);
+        p.set_gpu_layers(-1);
+        p.set_ram_budget_mb(64_000);
+        p.set_vram_budget_source(Box::new(move || Some(card_mb)));
+        p.set_vram_budget_mb(card_mb);
+        let m = ModelId("seventy-b".into());
+        p.test_footprint_inputs
+            .insert(m.clone(), seventy_b_inputs());
+        let run = (0, 20);
+        let a_minute_ago = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(60))
+            .expect("a clock old enough to express the idle time");
+        let mut h = fake_worker_handle_split(
+            false,
+            None,
+            false,
+            a_minute_ago,
+            Some(CardSplit::Layers {
+                on_card: 3,
+                total: 20,
+            }),
+        )
+        .await;
+        Arc::get_mut(&mut h).expect("one owner").gpu_estimate_mb =
+            p.estimate_gpu_footprint_mb(&m, Some(run), Tenancy::Tenant.kv_charge());
+        h.record_segment_placed_as_spawned(run);
+        h.charged_mb.store(1_500, Ordering::Release);
+        p.vram_reserved_mb.insert(m.clone(), 1_500);
+        p.workers.insert(m.clone(), h.clone());
+        (p, m, h)
+    }
+
+    /// **This node's own split moves its worker to the card** (#809). The
+    /// up-front admission stamped the request's hold on the worker, and the
+    /// forward then found it "in use" — by the very request it would move for:
+    /// Qwen3.8 27B, 8 of its 21 layers here on the card since another model had
+    /// been there, kept 8 for every reply after that model left. Such a worker
+    /// is left alone, as one a wider run replaces is (#350); on a card without
+    /// the room it is admitted as before.
+    #[tokio::test]
+    async fn an_up_front_admission_leaves_alone_a_worker_its_forward_moves_to_the_card() {
+        const LONG_AGO: u64 = 7;
+        // The last: a prompt longer than the conversation a move leaves room for.
+        for (card_mb, prompt_tokens, moves) in [
+            (16_000, 52, true),
+            (3_000, 52, false),
+            (16_000, 9_000, false),
+        ] {
+            let (p, m, h) =
+                seventy_b_split_short_of_the_card("/tmp/swarmllm-809-moves", card_mb).await;
+            h.last_used.store(LONG_AGO, Ordering::Relaxed);
+            let admit = IpcAdmitPrompt {
+                request_id: Uuid::new_v4(),
+                model_id: m.clone(),
+                layer_ranges: vec![(0, 20)],
+                prompt_tokens,
+                only_weigh: false,
+                weighs_for: None,
+            };
+            assert!(p.admit_prompt(admit, Requester::Owner, None).await.is_ok());
+            assert_eq!(
+                h.last_used.load(Ordering::Relaxed) == LONG_AGO,
+                moves,
+                "{card_mb} MB, {prompt_tokens} tokens: nothing is sent to a worker about to move"
+            );
+            // This stand-in answers nothing, so no hold was noted: where the
+            // question went out for the prompt's length alone, the room is there.
+            let the_card_has_room = card_mb == 16_000;
+            assert_eq!(
+                p.worker_moves_to_the_card(
+                    &m,
+                    &h,
+                    (0, 20),
+                    Tenancy::Tenant,
+                    Requester::Owner,
+                    RunShape::Plain
+                )
+                .is_some(),
+                the_card_has_room,
+                "{card_mb} MB: the forward that follows moves it"
+            );
+            // Answered, the question holds the worker, and nothing moves.
+            h.note_conversation(Uuid::new_v4(), HoldStamp::OpensAPass);
+            assert!(p
+                .worker_moves_to_the_card(
+                    &m,
+                    &h,
+                    (0, 20),
+                    Tenancy::Tenant,
+                    Requester::Owner,
+                    RunShape::Plain
+                )
+                .is_none());
+        }
+    }
+
+    /// **A drafter does not take the room its target moves into** (#809): it is
+    /// spawned first, and the move is weighed on what it left. On a card that
+    /// cannot hold the target whole there is nothing more to leave.
+    #[tokio::test]
+    async fn a_guest_leaves_its_target_the_room_to_move_to_the_card() {
+        for (card_mb, moves) in [(16_000, true), (3_000, false)] {
+            let (p, m, h) =
+                seventy_b_split_short_of_the_card("/tmp/swarmllm-809-guest", card_mb).await;
+            let whole = p.estimate_gpu_footprint_mb(&m, Some((0, 20)), KvCharge::Typical);
+            let leaves = p.room_a_guest_leaves_mb(&m);
+            assert_eq!(
+                leaves >= whole - h.card_mb_held(),
+                moves,
+                "{card_mb} MB: leaves {leaves} of {whole}"
+            );
+            if moves {
+                assert!(
+                    !p.guest_fits_the_card(card_mb - whole + 1, leaves),
+                    "a drafter that would keep its target off the card goes elsewhere"
+                );
+                // Mid-reply nothing moves: only its conversations' room is left.
+                h.note_conversation(Uuid::new_v4(), HoldStamp::OpensAPass);
+                assert!(p.room_a_guest_leaves_mb(&m) < whole - h.card_mb_held());
+            }
+        }
+
+        // A load that read too little of this very card would read too little
+        // again (#322): no move is open, so no room is kept for one.
+        let (p, m, mut h) =
+            seventy_b_split_short_of_the_card("/tmp/swarmllm-809-by-the-load", 16_000).await;
+        let whole = p.estimate_gpu_footprint_mb(&m, Some((0, 20)), KvCharge::Typical);
+        p.workers.remove(&m);
+        Arc::get_mut(&mut h).expect("one owner").split_by_the_load = Some(SplitByTheLoad {
+            short_by_mb: 500,
+            budget_at_split_mb: 16_000,
+        });
+        p.workers.insert(m.clone(), h.clone());
+        assert!(p.room_a_guest_leaves_mb(&m) < whole - h.card_mb_held());
     }
 
     /// The 70B with no worker here, on a 6,000 MB card an idle model has held
