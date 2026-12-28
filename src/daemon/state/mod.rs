@@ -1780,7 +1780,7 @@ impl SharedState {
                 bandwidth: Arc::new(crate::network::bandwidth::BandwidthMeter::new()),
                 gossip: Arc::new(crate::network::bandwidth::GossipMeter::new()),
                 gossip_by_kind: Arc::new(crate::network::bandwidth::GossipKindMeter::default()),
-                plain_reader_heard: Default::default(),
+                plain_readers_until: (std::time::Instant::now() + PLAIN_READER_IS_ABOUT_FOR).into(),
                 direct_by_kind: Arc::new(crate::network::bandwidth::DirectKindMeter::default()),
                 by_protocol: Arc::new(
                     crate::network::protocol_traffic::ProtocolTrafficMeter::default(),
@@ -5171,11 +5171,7 @@ impl SharedState {
     pub fn all_peers_read_packed(&self) -> bool {
         !self.peer_registry.is_empty()
             && self.peer_registry.iter().all(|p| says_it_reads_packed(&p))
-            && self
-                .metrics
-                .plain_reader_heard
-                .lock()
-                .is_none_or(|at| at.elapsed() > PLAIN_READER_IS_ABOUT_FOR)
+            && std::time::Instant::now() >= *self.metrics.plain_readers_until.lock()
     }
 
     /// `cap` was heard just now, from a computer connected here or, as gossip, from
@@ -5185,7 +5181,8 @@ impl SharedState {
         if !cap.features_more.supports(READS_PACKED)
             && self.cut_off_for(&cap.node_id, &cap.version).is_none()
         {
-            *self.metrics.plain_reader_heard.lock() = Some(std::time::Instant::now());
+            *self.metrics.plain_readers_until.lock() =
+                std::time::Instant::now() + PLAIN_READER_IS_ABOUT_FOR;
         }
     }
 

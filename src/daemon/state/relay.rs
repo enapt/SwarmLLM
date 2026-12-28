@@ -1975,8 +1975,13 @@ mod tests {
             Some(c)
         };
         let (new, old) = (NodeId([1u8; 32]), NodeId([2u8; 32]));
+        let none_heard_for_long =
+            || *state.metrics.plain_readers_until.lock() = std::time::Instant::now();
         assert!(!state.all_peers_read_packed(), "nobody to say so");
         insert_peer(&state, &new, reads(More::ALL));
+        // One connected to others only could not have been heard yet.
+        assert!(!state.all_peers_read_packed(), "just started");
+        none_heard_for_long();
         assert!(state.all_peers_read_packed());
         insert_peer(&state, &old, None);
         assert!(!state.all_peers_read_packed(), "it has not said yet");
@@ -1997,12 +2002,8 @@ mod tests {
         assert!(state.all_peers_read_packed());
         state.note_what_it_reads(&far(More::default()));
         assert!(!state.all_peers_read_packed());
-        let long_ago =
-            std::time::Instant::now().checked_sub(std::time::Duration::from_secs(81 * 60));
-        if let Some(long_ago) = long_ago {
-            *state.metrics.plain_reader_heard.lock() = Some(long_ago);
-            assert!(state.all_peers_read_packed(), "it is gone, or updated");
-        }
+        none_heard_for_long();
+        assert!(state.all_peers_read_packed(), "it is gone, or updated");
     }
 
     #[test]

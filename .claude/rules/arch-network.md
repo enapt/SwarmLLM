@@ -242,7 +242,7 @@ Use `vendor/libp2p-upnp`; `UpnpWatch` explains a refusal; never ask for a port a
 
 ## A reachability test is answered while its asker listens (#804)
 
-`dial_back::DialBackServer`, never the library's bare server; it dials a public IP or the asker's own, never a name.
+`dial_back::DialBackServer`, never the library's bare server; it dials only `listens_on_the_open_internet`, the whole shape read.
 
 → § "A reachability test is answered before…"
 

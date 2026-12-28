@@ -16,20 +16,19 @@
 //! asker files the address as unreachable and stops. An older asker does too, so
 //! each updated computer ends the loop for everybody who asks it.
 //!
-//! It also dials no address the open internet cannot route to, but for a computer
-//! asking about the very one it is connected from. The library dials whatever it is
-//! asked to (`rust-libp2p` #6610), so any peer could have used a node to feel out the
-//! addresses behind that node's router. A NAME is not dialled at all: whoever asks
-//! chooses what it resolves to.
+//! It also dials only what a node listens at on the open internet
+//! ([`listens_on_the_open_internet`]). The library dials whatever it is asked to
+//! (`rust-libp2p` #6610), so any peer could have used a node to feel out the addresses
+//! behind that node's router. Nothing is lost: what a test of a private address found
+//! is no verdict (`events::autonat_verdict`).
 //!
 //! Prior art: go-libp2p gives the dial 10 s inside a stream that lasts 15
 //! (`p2p/protocol/autonatv2/autonat.go`: `dialBackDialTimeout`, `streamTimeout`) and
-//! answers `E_DIAL_REFUSED` for a private address (`server.go`); AutoNAT v1 dials only
-//! the IP the asker is seen at, the rule kept here for private ones. rust-libp2p has the
+//! answers `E_DIAL_REFUSED` for a private address (`server.go`). rust-libp2p has the
 //! endless re-asking open since 2023 (#3986, there of v1). A wrapper rather than a
 //! vendored copy: everything it needs crosses the behaviour's public interface.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
@@ -39,7 +38,7 @@ use std::time::Duration;
 use libp2p::core::transport::PortUse;
 use libp2p::core::Endpoint;
 use libp2p::multiaddr::Protocol;
-use libp2p::swarm::behaviour::{ConnectionClosed, DialFailure, ListenFailure};
+use libp2p::swarm::behaviour::DialFailure;
 use libp2p::swarm::{
     ConnectionDenied, ConnectionId, DialError, FromSwarm, NetworkBehaviour, THandler,
     THandlerInEvent, THandlerOutEvent, ToSwarm,
@@ -64,51 +63,76 @@ pub struct DialBackServer {
     /// that time and ignores the word.
     under_way: VecDeque<(Instant, ConnectionId, PeerId)>,
     next_give_up: Option<Pin<Box<Sleep>>>,
-    /// Connections that came from an address the open internet cannot route to: whose
-    /// they are, and from where.
-    from_private: HashMap<ConnectionId, (PeerId, IpAddr)>,
+    may_dial: fn(&Multiaddr) -> bool,
 }
 
 impl Default for DialBackServer {
     fn default() -> Self {
-        Self::answering_within(ANSWER_WITHIN)
+        Self::answering_within(ANSWER_WITHIN, listens_on_the_open_internet)
     }
 }
 
 impl DialBackServer {
-    fn answering_within(answer_within: Duration) -> Self {
+    fn answering_within(answer_within: Duration, may_dial: fn(&Multiaddr) -> bool) -> Self {
         Self {
             inner: Inner::default(),
             answer_within,
             under_way: VecDeque::new(),
             next_give_up: None,
-            from_private: HashMap::new(),
+            may_dial,
         }
-    }
-
-    /// Whether `addr` may be dialled because `asker` asked for it: a public IP, or
-    /// the one `asker` is connected from.
-    fn may_dial_for(&self, asker: Option<PeerId>, addr: &Multiaddr) -> bool {
-        first_ip(addr).is_some_and(|ip| {
-            crate::pool::invite::ip_is_internet_reachable(ip)
-                || asker.is_some_and(|asker| self.from_private.values().any(|c| *c == (asker, ip)))
-        })
     }
 }
 
-/// The IP `addr` begins with. A name has none, nor has a relayed connection.
-fn first_ip(addr: &Multiaddr) -> Option<IpAddr> {
-    match addr.iter().next()? {
-        Protocol::Ip4(ip) => Some(ip.into()),
-        Protocol::Ip6(ip) => Some(IpAddr::V6(ip).to_canonical()),
-        _ => None,
-    }
+/// Is `addr` an address a node listens at on the open internet, and nothing more: an
+/// IP, then `tcp` or `udp` with `quic-v1`, then at most whose it is?
+///
+/// Its whole shape is read, never its first part: the transports find the IP they dial
+/// from the END of an address and pass over what stands before it (libp2p-tcp's
+/// `multiaddr_to_socketaddr`), and libp2p-dns resolves a name wherever it stands. So
+/// `/ip4/8.8.8.8/ip4/192.168.1.1/tcp/80` is a dial to a router (review, 2026-12-28).
+fn listens_on_the_open_internet(addr: &Multiaddr) -> bool {
+    let mut parts = addr.iter();
+    let ip = match parts.next() {
+        Some(Protocol::Ip4(ip)) => IpAddr::V4(ip),
+        Some(Protocol::Ip6(ip)) => IpAddr::V6(ip),
+        _ => return false,
+    };
+    let carried = match parts.next() {
+        Some(Protocol::Tcp(_)) => true,
+        Some(Protocol::Udp(_)) => parts.next() == Some(Protocol::QuicV1),
+        _ => false,
+    };
+    let nothing_more = match parts.next() {
+        None => true,
+        Some(Protocol::P2p(_)) => parts.next().is_none(),
+        _ => false,
+    };
+    carried && nothing_more && is_one_computers_on_the_open_internet(ip)
+}
+
+/// Narrower than `pool::invite::ip_is_internet_reachable`, which offline mode asks and
+/// which counts whatever it does not know as the internet: no group of computers
+/// (multicast), nothing reserved, and no IPv6 address that carries an IPv4 one, which a
+/// translator on the way may turn into a computer behind it (NAT64, 6to4, Teredo).
+fn is_one_computers_on_the_open_internet(ip: IpAddr) -> bool {
+    crate::pool::invite::ip_is_internet_reachable(ip)
+        && match ip {
+            IpAddr::V4(ip) => {
+                let [a, b, ..] = ip.octets();
+                (1..224).contains(&a) && !(a == 198 && (b == 18 || b == 19))
+            }
+            IpAddr::V6(ip) => {
+                let [a, b, ..] = ip.segments();
+                a & 0xe000 == 0x2000 && a != 0x2002 && (a, b) != (0x2001, 0)
+            }
+        }
 }
 
 /// A dial-back this node does not make.
 #[derive(Debug, thiserror::Error)]
-#[error("neither a public address nor the one the asker is connected from")]
-struct NotAnAddressForTheAsker;
+#[error("not an address a computer listens at on the open internet")]
+struct NotOnTheOpenInternet;
 
 impl NetworkBehaviour for DialBackServer {
     type ConnectionHandler = <Inner as NetworkBehaviour>::ConnectionHandler;
@@ -131,12 +155,6 @@ impl NetworkBehaviour for DialBackServer {
         local_addr: &Multiaddr,
         remote_addr: &Multiaddr,
     ) -> Result<THandler<Self>, ConnectionDenied> {
-        // Asks come over connections the asker opened, so these are all that matter.
-        if let Some(ip) = first_ip(remote_addr) {
-            if !crate::pool::invite::ip_is_internet_reachable(ip) {
-                self.from_private.insert(connection_id, (peer, ip));
-            }
-        }
         self.inner.handle_established_inbound_connection(
             connection_id,
             peer,
@@ -153,13 +171,13 @@ impl NetworkBehaviour for DialBackServer {
         effective_role: Endpoint,
     ) -> Result<Vec<Multiaddr>, ConnectionDenied> {
         let a_dial_back = self.under_way.iter().any(|(_, id, _)| *id == connection_id);
-        if a_dial_back && !addresses.iter().all(|a| self.may_dial_for(maybe_peer, a)) {
+        if a_dial_back && !addresses.iter().all(self.may_dial) {
             tracing::debug!(
                 asker = ?maybe_peer,
-                "AutoNAT server: not dialling an address that is neither public nor the asker's own"
+                "AutoNAT server: not dialling what no computer listens at on the open internet"
             );
             // The swarm hands this back as a failed dial, which the inner behaviour answers.
-            return Err(ConnectionDenied::new(NotAnAddressForTheAsker));
+            return Err(ConnectionDenied::new(NotOnTheOpenInternet));
         }
         self.inner.handle_pending_outbound_connection(
             connection_id,
@@ -187,12 +205,6 @@ impl NetworkBehaviour for DialBackServer {
     }
 
     fn on_swarm_event(&mut self, event: FromSwarm) {
-        // A connection another behaviour refused never opened, so it is never closed.
-        if let FromSwarm::ConnectionClosed(ConnectionClosed { connection_id, .. })
-        | FromSwarm::ListenFailure(ListenFailure { connection_id, .. }) = &event
-        {
-            self.from_private.remove(connection_id);
-        }
         self.inner.on_swarm_event(event);
     }
 
@@ -355,7 +367,7 @@ mod tests {
     async fn an_asker_is_told_that_nothing_answers_at_its_address() {
         let (_kept, addr) = an_address_that_never_answers().await;
         let told = asked(
-            DialBackServer::answering_within(Duration::from_secs(1)),
+            DialBackServer::answering_within(Duration::from_secs(1), |_| true),
             addr,
             Duration::from_secs(8),
         )
@@ -374,29 +386,20 @@ mod tests {
     }
 
     #[test]
-    fn a_private_address_is_dialled_only_for_the_computer_connected_from_it() {
-        let (near, far) = (PeerId::random(), PeerId::random());
-        let mut server = DialBackServer::default();
+    fn only_what_a_computer_listens_at_on_the_open_internet_is_dialled_back() {
+        const WHOSE: &str = "/p2p/12D3KooWNisnVha2jYj1gqqY5WP82vNQbRhFtBcKzj4XrYmGEn8G";
         let at = |s: &str| s.parse::<Multiaddr>().unwrap();
-        let here = at("/ip4/192.168.1.20/tcp/8810");
-        for (n, peer, from) in [
-            (1, near, "/ip4/192.168.1.9/tcp/50123"),
-            (2, far, "/ip4/203.0.113.7/tcp/50123"),
-            (
-                3,
-                far,
-                "/p2p/12D3KooWNisnVha2jYj1gqqY5WP82vNQbRhFtBcKzj4XrYmGEn8G",
-            ),
+        for public in [
+            "/ip4/203.0.113.9/tcp/8810",
+            "/ip4/203.0.113.9/udp/8800/quic-v1",
+            "/ip6/2a01:4f8::1/tcp/8810",
+            "/ip6/2a01:4f8::1/udp/8800/quic-v1",
         ] {
-            let id = ConnectionId::new_unchecked(n);
-            assert!(server
-                .handle_established_inbound_connection(id, peer, &here, &at(from))
-                .is_ok());
+            assert!(listens_on_the_open_internet(&at(public)), "{public}");
+            let named = format!("{public}{WHOSE}");
+            assert!(listens_on_the_open_internet(&at(&named)), "{named}");
         }
-        let nears_own = at("/ip4/192.168.1.9/tcp/8810");
-        assert!(server.may_dial_for(Some(near), &nears_own));
-        assert!(!server.may_dial_for(Some(far), &nears_own));
-        for nobodys in [
+        for not in [
             "/ip4/192.168.1.1/tcp/80",
             "/ip4/127.0.0.1/tcp/8800",
             "/ip4/10.0.0.4/udp/53/quic-v1",
@@ -407,41 +410,50 @@ mod tests {
             "/dns4/localhost/tcp/8800",
             "/dns4/example.org/tcp/8810",
             "/dnsaddr/example.org",
+            // The transports dial the LAST address, and a name wherever it stands.
+            "/ip4/203.0.113.9/ip4/192.168.1.1/tcp/80",
+            "/ip4/203.0.113.9/tcp/80/ip4/192.168.1.1/tcp/80",
+            "/ip4/203.0.113.9/dns4/localhost/tcp/80",
+            "/ip4/203.0.113.9/dnsaddr/example.org",
+            "/ip4/203.0.113.9/tcp/80/tcp/81",
+            "/ip4/203.0.113.9/udp/8800",
+            "/ip4/203.0.113.9",
+            // Many computers, none, or one behind a translator.
+            "/ip4/239.255.255.250/udp/1900/quic-v1",
+            "/ip4/240.0.0.1/tcp/80",
+            "/ip4/0.1.2.3/tcp/80",
+            "/ip4/198.18.0.1/tcp/80",
+            "/ip6/ff02::1/udp/5353/quic-v1",
+            "/ip6/64:ff9b::c0a8:101/tcp/80",
+            "/ip6/2002:c0a8:101::1/tcp/80",
+            "/ip6/2001:0:c0a8:101::1/tcp/80",
         ] {
-            for asker in [Some(near), Some(far), None] {
-                assert!(!server.may_dial_for(asker, &at(nobodys)), "{nobodys}");
-            }
+            assert!(!listens_on_the_open_internet(&at(not)), "{not}");
         }
-        for public in ["/ip4/203.0.113.9/tcp/8810", "/ip6/2001:db8::1/tcp/8810"] {
-            assert!(server.may_dial_for(Some(far), &at(public)), "{public}");
-        }
+        let through_another = format!("/ip4/203.0.113.9/tcp/8810{WHOSE}/p2p-circuit{WHOSE}");
+        assert!(!listens_on_the_open_internet(&at(&through_another)));
+    }
 
-        // Only a dial-back is refused: this node's own dials go where it likes.
-        let own = ConnectionId::new_unchecked(8);
-        let dial_back = ConnectionId::new_unchecked(9);
-        server.under_way.push_back((Instant::now(), dial_back, far));
-        let mut dial = |id, peer| {
+    /// Only a dial-back is refused: this node's own dials go where it likes.
+    #[test]
+    fn a_dial_of_this_nodes_own_is_not_judged_by_what_strangers_may_ask() {
+        let mut server = DialBackServer::default();
+        let (own, dial_back) = (
+            ConnectionId::new_unchecked(8),
+            ConnectionId::new_unchecked(9),
+        );
+        let peer = PeerId::random();
+        server
+            .under_way
+            .push_back((Instant::now(), dial_back, peer));
+        let mut dial = |id, addr: &str| {
+            let addr = [addr.parse().unwrap()];
             server
-                .handle_pending_outbound_connection(
-                    id,
-                    Some(peer),
-                    &[at("/ip4/192.168.1.9/tcp/8810")],
-                    Endpoint::Dialer,
-                )
+                .handle_pending_outbound_connection(id, Some(peer), &addr, Endpoint::Dialer)
                 .is_ok()
         };
-        assert!(dial(own, far));
-        assert!(!dial(dial_back, far));
-        assert!(dial(dial_back, near));
-
-        // One another behaviour refused is reported as failed, never as closed.
-        server.on_swarm_event(FromSwarm::ListenFailure(ListenFailure {
-            local_addr: &here,
-            send_back_addr: &at("/ip4/192.168.1.9/tcp/50123"),
-            error: &libp2p::swarm::ListenError::Aborted,
-            connection_id: ConnectionId::new_unchecked(1),
-            peer_id: Some(near),
-        }));
-        assert!(!server.may_dial_for(Some(near), &nears_own));
+        assert!(dial(own, "/ip4/192.168.1.9/tcp/8810"));
+        assert!(!dial(dial_back, "/ip4/192.168.1.9/tcp/8810"));
+        assert!(dial(dial_back, "/ip4/203.0.113.9/tcp/8810"));
     }
 }

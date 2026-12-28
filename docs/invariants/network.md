@@ -6827,7 +6827,8 @@ of its own (`SwarmRequest::Packed`, `0x08`) where it goes to one computer. A pac
 - **Written only where it is read** (`features::More::READS_PACKED`): to one computer when it says so (`peer_reads_packed`); as gossip while nobody is
   about who does not (`all_peers_read_packed`), since gossip has no recipient to ask. That is: every computer in the peer list says so (one that has said
   nothing yet counts as no, so a newcomer's first seconds are plain), and none further off was HEARD in the last 80 minutes whose own description lacks the
-  word (`note_what_it_reads`; each describes itself at least every 40). One two releases behind does not count: nobody updated talks to it. What waits for a
+  word (`note_what_it_reads`; each describes itself at least every 40). A node that has just started has heard nobody
+  yet, so its first 80 minutes are plain too (`plain_readers_until`). One two releases behind does not count: nobody updated talks to it. What waits for a
   first listener waits plain.
 - **The size a frame states is judged before anything is unpacked**: at most 1 MB (the largest of 73 descriptions held here is 124 KB; go-f3's limit is
   the same) and 24 times what arrived (they pack 7-11 times smaller), and a frame stating none is refused. Every node that hears a gossiped message parses
@@ -6865,12 +6866,14 @@ again. An older asker does the same, so each updated computer ends the loop for 
 A test that fails for a slow line now stays failed until a restart where it was asked again before; the node keeps its home relay
 either way, and a mapping the router made is confirmed by UPnP, not by this.
 
-**It dials public addresses, and a private one only for the computer connected from that very address.** The library dials what it is asked to
-(rust-libp2p #6610), so any peer could have a node feel out the addresses behind its router, and time the answers. A name is not dialled at all:
-whoever asks chooses what it resolves to, `localhost` or 169.254.169.254 as well (the first version let names through and any private address
-for any peer on a private one; the security review of 2026-12-29 found both). Told as unreachable, the asker stops asking about it; an owner's
-`network.external_addresses`, where names stand, are never asked about. A connection another behaviour refuses ends as `ListenFailure`,
-never as closed, and is forgotten there. Test `a_private_address_is_dialled_only_for_the_computer_connected_from_it`.
+**It dials only what a computer listens at on the open internet** (`listens_on_the_open_internet`): an IP, then `tcp` or `udp` with `quic-v1`, then at most
+whose it is. The library dials what it is asked to (rust-libp2p #6610), so any peer could have a node feel out the addresses behind its router, and time the
+answers. Three reviews on 2026-12-28/29 each found a way past a narrower rule: names and private addresses let through for a neighbour; then the first part of an
+address judged where the transports dial its LAST (`/ip4/8.8.8.8/ip4/192.168.1.1/tcp/80`: libp2p-tcp reads from the end, libp2p-dns resolves a name wherever it
+stands); then "the address the asker is connected from", which behind Docker's proxy is the host's for every stranger. Private addresses need no exception: what a
+test of one found is no verdict (`events::autonat_verdict`). Refused too: multicast, reserved ranges, and IPv6 addresses that carry an IPv4 one (NAT64, 6to4,
+Teredo). Told as unreachable, the asker stops asking about it; an owner's `network.external_addresses`, where names stand, are never asked about. Test
+`only_what_a_computer_listens_at_on_the_open_internet_is_dialled_back`.
 **Prior art**: AutoNAT v1 dials only the IP the asker is seen at; go-libp2p gives the dial 10 s inside a 15 s stream (`dialBackDialTimeout`,
 `streamTimeout`) and refuses private addresses; rust-libp2p has the endless asking open since 2023 (#3986, seen with v1). A wrapper and not an eighth
 vendored crate: everything it needs crosses `NetworkBehaviour`.
