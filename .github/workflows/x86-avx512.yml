@@ -24,10 +24,11 @@ jobs:
       - name: Which processor
         run: (lscpu | grep -i "model name\|^CPU(s)\|L1d\|L2\|L3"; powershell -c '(Get-CimInstance Win32_Processor).Name' 2>/dev/null; grep -o -w "avx512[a-z_0-9]*\|avx_vnni" /proc/cpuinfo | sort -u | tr '\n' ' ') || true
       - run: cd bench/x86-avx512 && cargo build --release
-      - name: One thread and two, off and on in turn
+      - name: One thread, off and on in turn, then the weights read from memory
         run: |
           cd bench/x86-avx512
-          for t in 1 2; do for a in 0 1 1 0; do SWARMLLM_REPACK_AVX512=$a target/release/x86-avx512 $t; done; done
+          for a in 0 1 1 0; do SWARMLLM_REPACK_AVX512=$a target/release/x86-avx512 1; done
+          for w in 0:0 1:0 0:1408 1:1408 1:1408 0:1408 1:0 0:0; do SWARMLLM_REPACK_AVX512=${w%%:*} AHEAD=${w##*:} target/release/x86-avx512 1 cold; done
       - name: The kernels' own tests
         run: |
           cp -r vendor/candle/candle-core kernels-alone && cd kernels-alone

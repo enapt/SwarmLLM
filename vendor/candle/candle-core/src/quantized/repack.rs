@@ -1596,7 +1596,7 @@ mod avx2 {
     /// ([`super::set_weight_prefetch`]). A prefetch never faults: past the weight's end it
     /// asks for nothing useful.
     #[inline(always)]
-    unsafe fn prefetch_block<B>(b: &B, ahead: usize) {
+    pub(super) unsafe fn prefetch_block<B>(b: &B, ahead: usize) {
         let p = (b as *const B as *const i8).wrapping_add(ahead);
         let mut at = 0;
         while at < std::mem::size_of::<B>() {
@@ -2124,7 +2124,7 @@ mod avx2 {
 /// and its `mul_mat_q4_k_r4_q8_k`, which stays at 256 bits on every processor.
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
 mod avx512 {
-    use super::avx2::{head, head_q2k, head_q3k, Head, HeadTwo};
+    use super::avx2::{head, head_q2k, head_q3k, prefetch_block, Head, HeadTwo};
     use super::{BlockQ2KR4, BlockQ3KR4, BlockQ6KR4, BlockQ8K, BlockQ8_0, BlockQ8_0R4, LowFour};
     use std::arch::x86_64::*;
 
@@ -2224,7 +2224,12 @@ mod avx512 {
         out: &mut [[[f32; 4]; NY]; 2],
     ) {
         let mut acc = [_mm512_setzero_ps(); NY];
+        let ahead = super::weight_prefetch();
         for (ibl, (a, b)) in x[0].iter().zip(x[1]).enumerate() {
+            if ahead != 0 {
+                prefetch_block(a, ahead);
+                prefetch_block(b, ahead);
+            }
             let (mut ha, mut hb) = ([0u32; 8], [0u32; 8]);
             let Head { d4: da, mins: ma } = head(a.low(), &mut ha);
             let Head { d4: db, mins: mb } = head(b.low(), &mut hb);
@@ -2283,7 +2288,12 @@ mod avx512 {
     #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
     pub(super) unsafe fn dot_pair_q6k<const NY: usize>(x: [&[BlockQ6KR4]; 2], ys: [&[BlockQ8K]; NY], out: &mut [[[f32; 4]; NY]; 2]) {
         let mut acc = [_mm512_setzero_ps(); NY];
+        let ahead = super::weight_prefetch();
         for (ibl, (a, b)) in x[0].iter().zip(x[1]).enumerate() {
+            if ahead != 0 {
+                prefetch_block(a, ahead);
+                prefetch_block(b, ahead);
+            }
             let twice = |b: &BlockQ6KR4| {
                 let dl = _mm_cvtph_ps(_mm_loadl_epi64(b.d.as_ptr() as *const __m128i));
                 _mm256_set_m128(dl, dl)
@@ -2398,7 +2408,12 @@ mod avx512 {
     #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
     pub(super) unsafe fn dot_pair_low_two<const NY: usize, B: LowTwo>(x: [&[B]; 2], ys: [&[BlockQ8K]; NY], out: &mut [[[f32; 4]; NY]; 2]) {
         let mut acc = [_mm512_setzero_ps(); NY];
+        let ahead = super::weight_prefetch();
         for (ibl, (a, b)) in x[0].iter().zip(x[1]).enumerate() {
+            if ahead != 0 {
+                prefetch_block(a, ahead);
+                prefetch_block(b, ahead);
+            }
             let (mut wa, mut wb) = ([0i8; 64], [0i8; 64]);
             let (ha, hb) = (a.head(&mut wa), b.head(&mut wb));
             let (sa, sb) = (&ha.by_sixteens, &hb.by_sixteens);
@@ -2454,7 +2469,12 @@ mod avx512 {
         let high = _mm512_set1_epi8(-128);
         let zero = _mm512_setzero_si512();
         let mut acc = [_mm256_setzero_ps(); NY];
+        let ahead = super::weight_prefetch();
         for (ib, (a, b)) in x[0].iter().zip(x[1]).enumerate() {
+            if ahead != 0 {
+                prefetch_block(a, ahead);
+                prefetch_block(b, ahead);
+            }
             let dx = _mm256_cvtph_ps(_mm_unpacklo_epi64(
                 _mm_loadl_epi64(a.d.as_ptr() as *const __m128i),
                 _mm_loadl_epi64(b.d.as_ptr() as *const __m128i),
@@ -3243,7 +3263,8 @@ impl<K: Kind> Repacked<K> {
         width: usize,
         put: impl FnMut(usize, usize, f32),
     ) {
-        if K::two_groups_a_pass(m) && pairs() {
+        // One row is bound by the weight's stream: two of those a core are slower (`matmul_t`).
+        if m > 1 && K::two_groups_a_pass(m) && pairs() {
             self.product_of::<true>(ys, sums, paired, m, first, width, put)
         } else {
             self.product_of::<false>(ys, sums, paired, m, first, width, put)
