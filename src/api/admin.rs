@@ -2333,15 +2333,24 @@ fn unknown_setting_message(
 /// over `current`: a rename may reach the disk before the bytes it names.
 ///
 /// The file can hold the API key, so other users of the machine cannot read
-/// it. What its owner allowed their group stays.
+/// it. What its owner allowed a group stays. A file everybody could read is
+/// one nobody chose the rights of (0644 is what a new file gets), and on a Mac
+/// every user is in its group.
+///
+/// `staged` is always a new file, as git's lock files are (`O_EXCL`): one put
+/// there before, or a link, would keep its own owner and rights.
 fn write_settings(
     staged: &std::path::Path,
     current: &std::path::Path,
     text: &str,
 ) -> std::io::Result<()> {
     use std::io::Write;
+    match std::fs::remove_file(staged) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -2356,7 +2365,8 @@ fn write_settings(
         // `sed -i` moves the group first too). Where it cannot be moved,
         // nobody but the owner reads the file.
         if let Ok(before) = std::fs::metadata(current) {
-            let rights = before.mode() & 0o060;
+            let everybodys = before.mode() & 0o007 != 0;
+            let rights = if everybodys { 0 } else { before.mode() & 0o060 };
             let theirs = |file: &std::fs::File| {
                 file.metadata().is_ok_and(|m| m.gid() == before.gid())
                     || std::os::unix::fs::fchown(file, None, Some(before.gid())).is_ok()
@@ -2570,9 +2580,11 @@ pub(crate) async fn save_and_apply_config_update(
         // settings save leave exactly that file, and a non-technical user with
         // a node that will not come back up and no idea why.
         //
-        // The staging name carries this process's id so two writers cannot
-        // share one, as `ModelManifestExt::save_to_dir` also does.
-        let tmp = cp.with_extension(format!("toml.{}.tmp", std::process::id()));
+        // The staging name carries this process's id and the save's number, so
+        // two writers cannot share one.
+        static SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let save = SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = cp.with_extension(format!("toml.{}-{save}.tmp", std::process::id()));
         if let Err(e) =
             write_settings(&tmp, &cp, &toml_str).and_then(|()| std::fs::rename(&tmp, &cp))
         {
@@ -3960,7 +3972,17 @@ mod tests {
         };
         assert_eq!(saved_mode(), 0o600, "a first save");
         std::fs::set_permissions(&current, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(saved_mode() & 0o007, 0, "a file everybody could read");
+        assert_eq!(saved_mode(), 0o600, "a file everybody could read");
+        // Another user's file, or a link, put at the staged name beforehand.
+        let theirs = dir.path().join("theirs");
+        std::fs::write(&theirs, "theirs").unwrap();
+        std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o666)).unwrap();
+        std::fs::hard_link(&theirs, &staged).unwrap();
+        assert_eq!(saved_mode(), 0o600);
+        std::os::unix::fs::symlink(&theirs, &staged).unwrap();
+        assert_eq!(saved_mode(), 0o600);
+        assert!(!std::fs::symlink_metadata(&current).unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "theirs");
         for shared_with_the_group in [0o640, 0o660] {
             let mode = std::fs::Permissions::from_mode(shared_with_the_group);
             std::fs::set_permissions(&current, mode).unwrap();

@@ -21,7 +21,8 @@ chown swarmllm:swarmllm /var/lib/swarmllm
 if [ ! -e /var/lib/swarmllm/config.toml ] && [ -f /etc/swarmllm/default.toml ]; then
     cp /etc/swarmllm/default.toml /var/lib/swarmllm/config.toml
     chown swarmllm:swarmllm /var/lib/swarmllm/config.toml
-    chmod 644 /var/lib/swarmllm/config.toml
+    # It can hold provider keys.
+    chmod 640 /var/lib/swarmllm/config.toml
 fi
 
 # Reload systemd. On an upgrade ($2 = the previous version), restart the
