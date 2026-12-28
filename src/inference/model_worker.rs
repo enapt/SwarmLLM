@@ -71,6 +71,9 @@ pub struct PrefixCacheConfig {
     pub max_prompt_tokens: usize,
     /// Maximum bytes of KV retained per model. 0 disables the byte bound.
     pub max_bytes: usize,
+    /// The part of it kept whatever else the machine runs, and the most on
+    /// disk (`InferenceConfig::saved_prompts_mb`).
+    pub always_bytes: usize,
     pub block_tokens: usize,
     pub min_tokens: usize,
     /// The owner's saved prompts also go to this computer's disk, for a turn
@@ -86,6 +89,7 @@ impl Default for PrefixCacheConfig {
             max_entries: 16,
             max_prompt_tokens: 0,
             max_bytes: 2048 * 1024 * 1024,
+            always_bytes: 2048 * 1024 * 1024,
             block_tokens: 64,
             min_tokens: 32,
             on_disk: true,
@@ -271,14 +275,17 @@ pub async fn run_worker(
     let kv_store = Arc::new(KvCacheStore::new(std::time::Duration::from_secs(
         kv_cache_ttl_secs,
     )));
-    let prefix_cache = Arc::new(PrefixCache::new(
-        prefix_cfg.enabled,
-        prefix_cfg.max_entries,
-        prefix_cfg.block_tokens,
-        prefix_cfg.min_tokens,
-        prefix_cfg.max_prompt_tokens,
-        prefix_cfg.max_bytes,
-    ));
+    let prefix_cache = Arc::new(
+        PrefixCache::new(
+            prefix_cfg.enabled,
+            prefix_cfg.max_entries,
+            prefix_cfg.block_tokens,
+            prefix_cfg.min_tokens,
+            prefix_cfg.max_prompt_tokens,
+            prefix_cfg.max_bytes,
+        )
+        .keeping_always(prefix_cfg.always_bytes),
+    );
     // The per-chunk head-room guard can shrink the prefix cache when a
     // request's own KV needs the room (gotcha #440). Weak on both sides:
     // the store must not keep itself alive through its own closure.
@@ -302,7 +309,7 @@ pub async fn run_worker(
             if prefix_cfg.enabled && prefix_cfg.on_disk {
                 prefix_cache.attach_disk_tier(DiskTier::new(
                     &data_dir,
-                    prefix_cfg.max_bytes as u64,
+                    prefix_cfg.always_bytes as u64,
                     DISK_MIN_TOKENS.max(prefix_cfg.min_tokens),
                 ));
             } else {
@@ -313,6 +320,8 @@ pub async fn run_worker(
     tracing::info!(
         enabled = prefix_cfg.enabled,
         max_entries = prefix_cfg.max_entries,
+        max_mb = prefix_cfg.max_bytes >> 20,
+        always_mb = prefix_cfg.always_bytes >> 20,
         block_tokens = prefix_cfg.block_tokens,
         min_tokens = prefix_cfg.min_tokens,
         on_disk = prefix_cache.disk_tier().is_some(),
@@ -13232,20 +13241,31 @@ fn snapshot_room(
 }
 
 /// [`snapshot_room`]'s choice for a card's snapshot: beside the live cache
-/// when `beside` holds the whole prompt or the copy may not leave the card,
-/// else host RAM where it holds more there (`host`, asked only then). The
-/// room chosen carries its own eviction: the card's is never made for a copy
-/// that goes to host memory.
+/// when `beside` holds the whole prompt without letting another go, or the
+/// copy may not leave the card; else host RAM where it holds more there, or as
+/// much for nothing let go (`host`, asked only then). The room chosen carries
+/// its own eviction: the card's is never made for a copy that goes to host
+/// memory.
 fn room_off_the_card_if_more(
     beside: SnapshotRoom,
     prompt_tokens: usize,
     may_leave_the_card: bool,
     host: impl FnOnce() -> SnapshotRoom,
 ) -> SnapshotRoom {
-    if beside.max_positions >= prompt_tokens || !may_leave_the_card {
+    let whole = |room: &SnapshotRoom| room.max_positions >= prompt_tokens;
+    if whole(&beside) && beside.evict_bytes == 0 || !may_leave_the_card {
         return beside;
     }
     let host = host();
+    // Whole on the card only by letting another conversation go, whole in host
+    // memory beside it: the third agent on a card keeps its prompt too.
+    if whole(&beside) {
+        return if whole(&host) && host.evict_bytes == 0 {
+            host
+        } else {
+            beside
+        };
+    }
     if host.max_positions > beside.max_positions {
         host
     } else {
@@ -13599,6 +13619,33 @@ fn room_beside_live(
     reply: ReplyAhead,
     letting_go: u64,
 ) -> SnapshotRoom {
+    use crate::inference::split::kv_budget::{host_free_and_total_bytes, host_snapshot_budget};
+    room_beside_live_sparing(
+        model,
+        kv_store,
+        prefix_cache,
+        prompt_tokens,
+        reply,
+        letting_go,
+        |cached| {
+            host_free_and_total_bytes().map_or(0, |(available, total)| {
+                host_snapshot_budget(available, total, cached)
+            })
+        },
+    )
+}
+
+/// [`room_beside_live`], told what the machine can spare for saved prompts
+/// where so many bytes of them are held.
+fn room_beside_live_sparing(
+    model: &SplitModel,
+    kv_store: &KvCacheStore,
+    prefix_cache: &PrefixCache,
+    prompt_tokens: usize,
+    reply: ReplyAhead,
+    letting_go: u64,
+    to_spare: impl FnOnce(u64) -> u64,
+) -> SnapshotRoom {
     let home = model.kv_home();
     let unbounded = SnapshotRoom {
         home: SnapshotHome::BesideLive,
@@ -13649,6 +13696,13 @@ fn room_beside_live(
             budget = budget.saturating_add(given_back);
             plan = plan_in(budget);
         }
+    }
+    // Bounded only after that: a saved prompt past what is always kept has
+    // other memory to go to, and is no reason to give a guesser's room back.
+    let others = prefix_cache.others_bytes_on(model.kv_model_key(), home) as u64;
+    let most = prefix_cache.most_beside_live(home, others, || to_spare(cached));
+    if let Some(most) = most {
+        plan = plan_in(budget.min(live.saturating_add(most)));
     }
     if plan.positions < prompt_tokens {
         tracing::info!(
@@ -25259,6 +25313,35 @@ mod up_front_admission_tests {
         );
     }
 
+    /// Past what is always kept, a save takes only what the machine can spare:
+    /// this model's older prompt goes for it where that is nothing, and stays
+    /// where it is plenty. Another model's never counts against it.
+    #[test]
+    fn past_what_is_always_kept_a_save_takes_only_what_the_machine_can_spare() {
+        use crate::inference::split::tests::guess_head_copy::first_segment_that_guesses;
+        let (per_position, prompt) = (1000, 100);
+        let needed = KvGrowth::flat(per_position).bytes_for(prompt);
+        let evicts = |own: bool, spare: u64| {
+            let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+            let pc = PrefixCache::new(true, 8, 0, 4, 8192, 1 << 40);
+            let saved = saved_prompt(&kv, &pc, 128) as u64;
+            // Room always for either of the two, never for both.
+            let pc = pc.keeping_always(needed.max(saved) as usize);
+            let mut model = first_segment_that_guesses(per_position, 0);
+            if own {
+                model.keeps_its_caches_as("m");
+            }
+            model.a_card_of(1 << 40);
+            let room =
+                room_beside_live_sparing(&model, &kv, &pc, prompt, ReplyAhead::Done, 0, |_| spare);
+            assert_eq!(room.max_positions, prompt, "the save itself is kept whole");
+            room.evict_bytes > 0
+        };
+        assert!(evicts(true, 0), "nothing to spare: the older prompt goes");
+        assert!(!evicts(true, 1 << 30), "plenty to spare: both are kept");
+        assert!(!evicts(false, 0), "the older prompt is another model's");
+    }
+
     /// The range that guesses unloaded, its head's copy goes with it; while it
     /// stays, another range's unload leaves the copy.
     #[test]
@@ -25520,13 +25603,33 @@ mod up_front_admission_tests {
                 }
             }
         };
-        let room = room_off_the_card_if_more(card(3718), 3718, true, host(9000));
+        let free = SnapshotRoom {
+            evict_bytes: 0,
+            ..card(3718)
+        };
+        let room = room_off_the_card_if_more(free, 3718, true, host(9000));
         assert_eq!(room.home, SnapshotHome::BesideLive);
         assert_eq!(room.max_positions, 3718);
         assert!(
             !asked.get(),
-            "a card holding the whole copy never asks host memory"
+            "a card holding the whole copy beside the others never asks host memory"
         );
+
+        // Whole on the card only by letting another conversation's go: to host
+        // memory where it lets nothing go there, else as it was.
+        let room = room_off_the_card_if_more(card(3718), 3718, true, host(9000));
+        assert_eq!(
+            (room.home, room.evict_bytes),
+            (SnapshotHome::BesideLive, 11)
+        );
+        let beside_them = || SnapshotRoom {
+            home: SnapshotHome::HostRam,
+            memory: KvHome::Host,
+            max_positions: 3718,
+            evict_bytes: 0,
+        };
+        let room = room_off_the_card_if_more(card(3718), 3718, true, beside_them);
+        assert_eq!((room.home, room.evict_bytes), (SnapshotHome::HostRam, 0));
 
         let room = room_off_the_card_if_more(card(640), 3718, true, host(9000));
         assert_eq!(room.home, SnapshotHome::HostRam);

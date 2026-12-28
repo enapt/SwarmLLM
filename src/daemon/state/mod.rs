@@ -2098,7 +2098,14 @@ impl SharedState {
             state.config.inference.prefix_cache_max_prompt_tokens,
             state.config.inference.prefix_cache_block_tokens,
             state.config.inference.prefix_cache_min_tokens,
-            state.config.inference.prefix_cache_max_mb,
+            state.config.inference.saved_prompts_mb({
+                // An owner's own limit on the node's memory is the machine here.
+                let (total, _) = crate::daemon::machine_memory::machine_memory_mb();
+                match state.config.resources.max_ram_mb {
+                    0 => total,
+                    limit => total.min(limit),
+                }
+            }),
         );
         state
             .model_process_pool

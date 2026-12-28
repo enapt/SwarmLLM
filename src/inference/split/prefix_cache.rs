@@ -113,11 +113,15 @@ struct SnapshotCost {
     /// no layer's `held_from` passes — so a windowed layer costs a snapshot
     /// the positions it holds, never the conversation's length.
     slid_away: usize,
+    /// Layers on a card AND on the processor: a card/processor split's
+    /// ([`PrefixCache::bytes_cap`]).
+    in_two_memories: bool,
 }
 
 impl SnapshotCost {
     fn of(layers: &[Option<LayerKv>]) -> Self {
         let (mut per_position, mut slid_away) = (0usize, 0usize);
+        let (mut on_a_card, mut on_the_processor) = (false, false);
         for kv in layers.iter().flatten() {
             let positions = kv.current_seq_len() - kv.held_from();
             if positions == 0 {
@@ -126,6 +130,10 @@ impl SnapshotCost {
             let bytes = [kv.k(), kv.v()]
                 .into_iter()
                 .filter_map(|t| t.ok().flatten())
+                .inspect(|t| match KvHome::of(t.device()) {
+                    KvHome::Card => on_a_card = true,
+                    KvHome::Host => on_the_processor = true,
+                })
                 .map(|t| t.elem_count() * t.dtype().size_in_bytes() / positions)
                 .sum::<usize>();
             per_position = per_position.saturating_add(bytes);
@@ -134,6 +142,7 @@ impl SnapshotCost {
         Self {
             per_position,
             slid_away,
+            in_two_memories: on_a_card && on_the_processor,
         }
     }
 
@@ -1226,6 +1235,10 @@ pub struct PrefixCache {
     /// reaching that needs many DISTINCT long prompts — rare, but nothing
     /// prevented it.
     max_bytes: usize,
+    /// The part of `max_bytes` kept beside the live caches whatever else the
+    /// machine runs ([`Self::most_beside_live`]): all of it, unless
+    /// [`Self::keeping_always`] said less.
+    always_bytes: usize,
     /// Minimum prefix length (tokens) below which lookups return miss and
     /// inserts are skipped. Avoids caching trivial prompts.
     min_tokens: usize,
@@ -1269,6 +1282,7 @@ impl PrefixCache {
             clock: AtomicU64::new(0),
             max_entries,
             max_bytes,
+            always_bytes: max_bytes,
             min_tokens,
             max_prompt_tokens,
             block_tokens,
@@ -1276,6 +1290,58 @@ impl PrefixCache {
             disk: std::sync::OnceLock::new(),
             disk_withdrawn: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// Of `max_bytes`, only `bytes` whatever else the machine runs.
+    pub(crate) fn keeping_always(mut self, bytes: usize) -> Self {
+        self.always_bytes = bytes;
+        self
+    }
+
+    /// The most one model's saved prompts may hold in all; 0 is no bound. A
+    /// card/processor split's (`in_two_memories`) only what is always kept:
+    /// their room is planned in the card's memory
+    /// (`model_worker::room_beside_live`), and past that the processor layers'
+    /// share would come from memory nobody asked the machine for.
+    fn bytes_cap(&self, in_two_memories: bool) -> usize {
+        if in_two_memories && self.always_bytes != 0 {
+            self.always_bytes.min(self.max_bytes)
+        } else {
+            self.max_bytes
+        }
+    }
+
+    /// [`Self::bytes_cap`] for the entries of one model.
+    fn bytes_cap_of<'a>(&self, snapshots: impl IntoIterator<Item = &'a KvSnapshot>) -> usize {
+        self.bytes_cap(snapshots.into_iter().any(|s| {
+            s.home() == SnapshotHome::BesideLive
+                && s.bytes_on(KvHome::Card) > 0
+                && s.bytes_on(KvHome::Host) > 0
+        }))
+    }
+
+    /// The most saved prompts may hold in `memory` beside the live caches
+    /// there, this model's and the `others`' already there, where that is less
+    /// than their own caps: past what is always kept of each model,
+    /// a card gives nothing (host memory holds the rest,
+    /// `model_worker::room_off_the_card_if_more`) and the machine only what it
+    /// is far from needing (`to_spare`, `kv_budget::host_snapshot_budget`).
+    /// Nothing outside this worker can take a saved prompt back, so another
+    /// model's load and the owner's programs would go short for one.
+    pub(crate) fn most_beside_live(
+        &self,
+        memory: KvHome,
+        others: u64,
+        to_spare: impl FnOnce() -> u64,
+    ) -> Option<u64> {
+        if self.max_bytes != 0 && self.always_bytes >= self.max_bytes || self.always_bytes == 0 {
+            return None;
+        }
+        let always = others.saturating_add(self.always_bytes as u64);
+        Some(match memory {
+            KvHome::Card => always,
+            KvHome::Host => always.max(to_spare()),
+        })
     }
 
     /// Keep the owner's saved prompts on disk too (FUTURE_WORK #605). Once:
@@ -1372,10 +1438,11 @@ impl PrefixCache {
         } else {
             self.max_prompt_tokens
         };
-        let by_bytes = if self.max_bytes == 0 || cost.per_position == 0 {
+        let cap = self.bytes_cap(cost.in_two_memories);
+        let by_bytes = if cap == 0 || cost.per_position == 0 {
             usize::MAX
         } else {
-            self.max_bytes.saturating_add(cost.slid_away) / cost.per_position
+            cap.saturating_add(cost.slid_away) / cost.per_position
         };
         by_tokens.min(by_bytes)
     }
@@ -2327,9 +2394,10 @@ impl PrefixCache {
                 // bucket and those runs hold, each run once.
                 let coming = incoming_bytes.saturating_sub(kept.bytes());
                 let mut total = kept.beside(bucket);
+                let cap = self.bytes_cap_of(gone.iter().chain(&*bucket).map(|e| &*e.snapshot));
                 while !bucket.is_empty()
                     && (bucket.len() >= self.max_entries
-                        || (self.max_bytes > 0 && total.saturating_add(coming) > self.max_bytes))
+                        || (cap > 0 && total.saturating_add(coming) > cap))
                 {
                     gone.push(bucket.remove(0));
                     total = kept.beside(bucket);
@@ -2354,15 +2422,24 @@ impl PrefixCache {
                 inner.per_model.remove(model_key);
             }
             let over_caps = gone.len();
-            if room.evict_bytes > freed_in_home {
+            let lacks = room.evict_bytes.saturating_sub(freed_in_home);
+            if lacks > 0 {
+                let (measure, held) = (room.measure(), kept.addresses());
+                // A model past what is always kept of each gives back its own
+                // first: the older prompt of one within it is not this save's
+                // to take (`most_beside_live` counts it as staying).
+                let coming = incoming_bytes.saturating_sub(kept.bytes());
+                let past_its_share = |key: &str, bucket: &[Entry]| {
+                    self.always_bytes != 0
+                        && key == model_key
+                        && kept.beside(bucket).saturating_add(coming) > self.always_bytes
+                };
+                let (own, freed) =
+                    take_least_recently_hit(&mut inner, lacks, measure, &held, past_its_share);
+                gone.extend(own);
+                let lacks = lacks.saturating_sub(freed);
                 gone.extend(
-                    take_least_recently_hit(
-                        &mut inner,
-                        room.evict_bytes - freed_in_home,
-                        room.measure(),
-                        &kept.addresses(),
-                    )
-                    .0,
+                    take_least_recently_hit(&mut inner, lacks, measure, &held, |_, _| true).0,
                 );
             }
             let room_made = RoomMade {
@@ -2567,10 +2644,11 @@ impl PrefixCache {
             let drop_count = bucket.len() - self.max_entries;
             gone.extend(bucket.drain(..drop_count));
         }
-        if self.max_bytes > 0 {
+        let cap = self.bytes_cap_of(bucket.iter().map(|e| &*e.snapshot));
+        if cap > 0 {
             // A run two entries share counted once (#639 (2)).
             let mut total = held_once(bucket.iter().map(|e| &*e.snapshot), Measure::All);
-            if total > self.max_bytes {
+            if total > cap {
                 bucket.sort_by_key(|e| e.last_hit.load(Ordering::Relaxed));
                 // Never evict everything: the entry just inserted is the most
                 // recently used, and dropping it would mean this prefill paid
@@ -2578,7 +2656,7 @@ impl PrefixCache {
                 // sizes one snapshot to fit the budget, so a single entry over
                 // it arises only where a position's weight could not be read —
                 // and then holding it beats holding nothing.
-                while total > self.max_bytes && bucket.len() > 1 {
+                while total > cap && bucket.len() > 1 {
                     gone.push(bucket.remove(0));
                     total = held_once(bucket.iter().map(|e| &*e.snapshot), Measure::All);
                 }
@@ -3394,6 +3472,20 @@ impl PrefixCache {
         self.held_once_by(Measure::BesideLiveOn(memory))
     }
 
+    /// [`Self::bytes_on`] of every model but `model_key`.
+    pub(crate) fn others_bytes_on(&self, model_key: &str, memory: KvHome) -> usize {
+        self.inner.read().map_or(0, |i| {
+            i.per_model
+                .iter()
+                .filter(|(key, _)| *key != model_key)
+                .map(|(_, bucket)| {
+                    let held = bucket.iter().map(|e| &*e.snapshot);
+                    held_once(held, Measure::BesideLiveOn(memory))
+                })
+                .sum()
+        })
+    }
+
     /// Evict least-recently-hit entries kept beside the live cache that hold
     /// bytes in `memory`, across every model, until at least `needed` bytes
     /// of THAT memory are freed or none is left. Returns the bytes of
@@ -3417,6 +3509,7 @@ impl PrefixCache {
             needed as u64,
             Measure::BesideLiveOn(memory),
             &HeldRuns::new(),
+            |_, _| true,
         );
         let freed = freed as usize;
         if freed > 0 {
@@ -3567,8 +3660,8 @@ fn note_long_prompts_let_go(for_model: Option<&str>, why: &'static str, gone: &[
     );
 }
 
-/// Takes the least recently hit entries kept in `home`, across every model,
-/// out of `inner` until at least `needed` bytes of that memory are gone or
+/// Takes the least recently hit entries kept in `home`, of every model whose
+/// entries `from` names (asked again after each), out of `inner` until at least `needed` bytes of that memory are gone or
 /// none is left — the ONE eviction order of [`PrefixCache::release`] and of a
 /// save's planned room ([`PrefixCache::make_room`]). The caller drops them
 /// once its lock is released.
@@ -3584,6 +3677,7 @@ fn take_least_recently_hit(
     needed: u64,
     m: Measure,
     also: &HeldRuns,
+    from: impl Fn(&str, &[Entry]) -> bool,
 ) -> (Vec<Entry>, u64) {
     let mut gone = Vec::new();
     let mut freed = 0u64;
@@ -3591,6 +3685,7 @@ fn take_least_recently_hit(
         let oldest = inner
             .per_model
             .iter()
+            .filter(|(key, bucket)| from(key, bucket))
             .flat_map(|(key, bucket)| {
                 (0..bucket.len()).filter_map(move |i| {
                     let frees = frees_now(bucket, i, also, m);
@@ -5418,6 +5513,39 @@ mod tests {
         );
     }
 
+    /// A model past what is always kept of each gives back its own prompts for
+    /// its next, not the older one of a model within it; within its own share
+    /// the oldest goes, whoever's it is.
+    #[test]
+    fn a_model_past_its_share_gives_back_its_own_prompts_first() {
+        let kept_after = |always: usize| {
+            let pc = PrefixCache::new(true, 16, 4, 4, 8192, 0).keeping_always(always);
+            let kv_store = KvCacheStore::new(std::time::Duration::from_secs(600));
+            let save = |model: &str, base: u32, evict_bytes: u64| {
+                make_fake_kv(&kv_store, model, "r", 2, 8);
+                let room = SnapshotRoom {
+                    evict_bytes,
+                    ..beside(usize::MAX)
+                };
+                pc.insert_from_kv(
+                    model,
+                    "r",
+                    &kv_store,
+                    &(base..base + 8).collect::<Vec<u32>>(),
+                    room,
+                    KeepAsked::Unasked,
+                    Segmenting::Whole,
+                );
+            };
+            save("other", 100, 0);
+            save("m", 200, 0);
+            save("m", 300, 1);
+            (pc.entry_count("other"), pc.entry_count("m"))
+        };
+        assert_eq!(kept_after(1), (1, 1), "past its share: its own older one");
+        assert_eq!(kept_after(1 << 30), (0, 2), "within it: the oldest of all");
+    }
+
     /// And the caps: a full bucket's least recently hit entry goes BEFORE the
     /// copy too (llama.cpp's "make room before allocating"), not after it — the
     /// entry the insert's own pass would have dropped once the copy was in.
@@ -6645,6 +6773,48 @@ mod tests {
             .lookup("m", &later)
             .expect("a later turn finds the opening");
         assert_eq!(hit.token_count, 6);
+    }
+
+    /// Past what is always kept a card gives saved prompts nothing (host memory
+    /// takes them) and the machine only what it can spare; an owner's own
+    /// figure is kept as it always was.
+    #[test]
+    fn past_what_is_always_kept_saved_prompts_take_only_spare_memory() {
+        const MB: usize = 1 << 20;
+        let cache = |max: usize| PrefixCache::new(true, 16, 64, 32, 0, max * MB);
+        let spare = |mb: u64| move || mb << 20;
+        let scaled = cache(4096).keeping_always(2048 * MB);
+        assert_eq!(
+            scaled.most_beside_live(KvHome::Card, 0, || unreachable!("a card asks nobody")),
+            Some(2048 << 20)
+        );
+        assert_eq!(
+            scaled.most_beside_live(KvHome::Host, 0, spare(3000)),
+            Some(3000 << 20)
+        );
+        assert_eq!(
+            scaled.most_beside_live(KvHome::Host, 0, spare(100)),
+            Some(2048 << 20),
+            "a machine with nothing to spare keeps what it always did"
+        );
+        assert_eq!(
+            scaled.most_beside_live(KvHome::Host, 1000 << 20, spare(100)),
+            Some(3048 << 20),
+            "of each model: another range's prompts take none of this one's"
+        );
+        assert_eq!(
+            (scaled.bytes_cap(false), scaled.bytes_cap(true)),
+            (4096 * MB, 2048 * MB),
+            "a card/processor split's processor share is asked of nobody"
+        );
+        for unbounded in [
+            cache(4096),
+            cache(4096).keeping_always(4096 * MB),
+            cache(0).keeping_always(0),
+        ] {
+            assert_eq!(unbounded.most_beside_live(KvHome::Host, 0, spare(0)), None);
+            assert_eq!(unbounded.bytes_cap(true), unbounded.bytes_cap(false));
+        }
     }
 
     /// With no token ceiling (0, the default) the byte budget alone decides
@@ -7880,6 +8050,7 @@ mod tests {
             SnapshotCost {
                 per_position: 64,
                 slid_away: 32 * held_from,
+                in_two_memories: false,
             }
         );
     }

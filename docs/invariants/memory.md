@@ -7669,7 +7669,7 @@ card reached through WSL2 (`cuda_pool::card_is_reached_through_wsl`, `/dev/dxg`)
 cache everywhere else. `model_worker::snapshot_room` plans the home AND the positions that fit
 there, and both inserts REQUIRE that plan (`SnapshotRoom`), so the memory a snapshot was sized
 against is the memory it lands in. Host RAM is bounded by `kv_budget::host_snapshot_budget`
-(available + already held − a quarter of the machine, under `prefix_cache_max_mb` first); the
+(available + already held − a quarter of the machine, under `InferenceConfig::saved_prompts_mb` first); the
 card's KV budget and `set_external_reserved` count only `BesideLive` bytes; `PrefixCache::release`
 evicts only the home that needs the room. A/B `SWARMLLM_PREFIX_CACHE_HOME=card|host`.
 
@@ -9133,7 +9133,8 @@ process: no disk copy, no hand-over (`KV_SNAPSHOT_VERSION` framed only the peer 
 - **Keyed strictly**: model id, layer range (`kv_model_key`), blake3 of the model's `gguf_header.bin` (another upload
   is a miss), each layer's element type and shape, the format version; a blake3 trailer over the whole file is checked
   before anything is used, every size against the file's length.
-- **Bounded**: 512 tokens at least (`DISK_MIN_TOKENS`), 8 files and `prefix_cache_max_mb` per model, a conversation's
+- **Bounded**: 512 tokens at least (`DISK_MIN_TOKENS`), 8 files and `prefix_cache_max_mb` (2 GB where not set; past it a
+  conversation's opening) per model, a conversation's
   next turn replacing its last, 4 GB of disk left free, a day unused at most (`KEPT_FOR`), killed writes' temporaries
   swept after 10 minutes.
 

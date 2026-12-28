@@ -5780,6 +5780,30 @@ From the rules file (moved 2026-11-29):
 
 **A prompt's end-of-pass snapshot is copied once the REPLY is done** (`model_worker::prompt_saved_when_done`): after `GenerateDone` in `handle_generate`, in `finalize_slot` on the batched path (`Slot::save_when_done`) — never between the prompt pass and the first token. Not where a cache slides (`SplitModel::any_cache_slides`) nor a recurrent model. **Taken however the reply ends while the worker survives** (`model_worker::prompt_outlives`, asked by all three paths) and sized with no reply reserve (`ReplyAhead::Done`, a REQUIRED argument of every sizing). A/B `SWARMLLM_PROMPT_SAVE=at-prompt-end`.
 
+**How much one model's saved prompts may hold follows the machine (2026-12-28)** - `InferenceConfig::saved_prompts_mb`
+answers `(at most, whatever else runs)`: the owner's `prefix_cache_max_mb` for both, or a quarter of the memory the node
+may use, 2,048 to 8,192 MB, of which 2,048 always. The 2 GB it replaces is a model's TOTAL: 18,700 positions of a 3B on a
+card (114,688 bytes each), two agents' conversations. With a third, the least recently used is always the one asked for
+next, so every turn of all three read its whole prompt again.
+**Measured** (published v0.3.365, Llama 3.2 3B Q4_K_M on the 8 GB RTX 3070 Laptop under WSL2, 15 GB of memory, three
+conversations of ~9,250 tokens taking turns, `prefix_cache_max_mb` 2048 against 4096, one run each): first word of turns
+2 and 3 2.67-2.80 s, no saved prompt found once, against 0.22-1.04 s with every one found (turn 3: 0.22-0.23). Two such
+conversations (18,500 positions) fitted in both. A processor reads those 9,250 tokens in about a minute.
+Prior art: llama.cpp's server keeps 8 GiB of saved prompts in host memory (`--cache-ram`) on any machine.
+**What a change must keep:** nothing outside a worker can take a saved prompt back, so past `always_bytes`
+`PrefixCache::most_beside_live` gives a card's own memory nothing and host memory only what leaves the machine a quarter
+free (`kv_budget::host_snapshot_budget`). "Always" is each model's own, as the 2 GB was: what another range's prompts
+hold is added, never taken off (`others_bytes_on`). So a model past it gives back its own oldest prompt for its next, not the older one of a
+model within it (`make_room`, test `a_model_past_its_share_gives_back_its_own_prompts_first`); within it the oldest of all goes. A card/processor split stays at `always_bytes` in all
+(`bytes_cap`): its room is planned in the card's memory, so its processor layers' share would grow with nobody asking the
+machine. A card's copy that would let another conversation go is sent to host memory where that takes it whole
+(`model_worker::room_off_the_card_if_more`), under an owner's own figure too, which stays the most in all; the disk keeps
+2 GB as before, a longer conversation's opening (`DiskTier::write_one`). The first version had none of the middle three
+sentences: a review found them before the push. Tests `past_what_is_always_kept_a_save_takes_only_what_the_machine_can_spare`,
+`past_what_is_always_kept_saved_prompts_take_only_spare_memory`,
+`a_snapshot_the_card_cannot_hold_whole_goes_to_host_memory`, `a_conversation_past_the_disks_share_keeps_its_opening_there`,
+`what_saved_prompts_may_hold_follows_the_machine`.
+
 ## A blocked GQA attention call is grouped per block, never expanded (2026-09-26)
 
 `standard_attention` groups a GQA call's query heads against the unexpanded

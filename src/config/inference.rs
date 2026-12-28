@@ -440,11 +440,11 @@ pub struct InferenceConfig {
     /// growing conversation to one entry, so reaching that needs many DISTINCT
     /// long prompts against one model — rare, but nothing prevented it.
     ///
-    /// 2048 MB is deliberately generous: this cache exists to avoid re-running
-    /// prefill, which is the expensive half of a long request, and the bound is
-    /// here to stop an unbounded case rather than to keep the cache small.
-    #[serde(default = "default_prefix_cache_max_mb")]
-    pub prefix_cache_max_mb: u32,
+    /// **Not set, it follows the machine** ([`Self::saved_prompts_mb`]): a quarter
+    /// of its memory, from 2,048 to 8,192 MB. Set, it is that figure, and 0 is
+    /// no byte bound.
+    #[serde(default)]
+    pub prefix_cache_max_mb: Option<u32>,
     /// The most tokens of one prompt the prefix cache keeps. A longer prompt
     /// keeps its OPENING — the system prompt and tools an agent repeats every
     /// turn — rather than nothing. **Default 0: no token ceiling, and
@@ -474,7 +474,8 @@ pub struct InferenceConfig {
     /// into an update — reads its opening back instead of the whole prompt
     /// again (minutes on a processor for an agent's 10-40K tokens). Written
     /// when a conversation pauses 30 s; one file per conversation, at most
-    /// `prefix_cache_max_mb` and 8 files per model, deleted after a day unused.
+    /// `prefix_cache_max_mb` (2,048 where not set) and 8 files per model,
+    /// deleted after a day unused.
     /// Prompts read for other computers never reach the disk. Default `true`;
     /// `false` deletes what is there at the next model load, and so does
     /// `privacy_mode = true` ([`Self::writes_saved_prompts_to_disk`]).
@@ -721,9 +722,9 @@ fn default_tp_max_latency_ms() -> u32 {
     5
 }
 
-fn default_prefix_cache_max_mb() -> u32 {
-    2048
-}
+/// What one model's saved prompts may hold on any machine, in MB, where the
+/// owner set no figure ([`InferenceConfig::saved_prompts_mb`]).
+pub const SAVED_PROMPTS_ALWAYS_MB: u32 = 2048;
 
 fn default_prefix_cache_max_entries() -> u32 {
     16
@@ -1111,6 +1112,31 @@ fn default_streaming_chunk_assembly_ttl_secs() -> u64 {
 }
 
 impl InferenceConfig {
+    /// What one model's saved prompts may hold: `(at most, whatever else is
+    /// running)`, in MB, on a machine whose node may use `machine_mb` of memory.
+    ///
+    /// The second is the owner's `prefix_cache_max_mb`, or
+    /// [`SAVED_PROMPTS_ALWAYS_MB`]: kept beside the live caches as they always
+    /// were, and the most that goes to disk. The first, where the owner set
+    /// nothing, is a quarter of the machine up to 8 GB; what lies between them
+    /// is taken only from host memory the machine is far from needing
+    /// (`kv_budget::host_snapshot_budget`).
+    ///
+    /// **Why more than 2 GB** (2026-12-28): the bound is a model's total, and
+    /// 2 GB is 18,700 positions of a 3B on a card, two agents' conversations. A
+    /// third made every turn of all three read its whole prompt again: 2.7 s to
+    /// the first word against 0.22 on an 8 GB card, a minute on a processor.
+    /// Prior art: llama.cpp's server keeps 8 GiB (`--cache-ram`) on any machine.
+    pub fn saved_prompts_mb(&self, machine_mb: u64) -> (u32, u32) {
+        match self.prefix_cache_max_mb {
+            Some(mb) => (mb, mb),
+            None => {
+                let share = (machine_mb / 4).clamp(SAVED_PROMPTS_ALWAYS_MB as u64, 8192);
+                (share as u32, SAVED_PROMPTS_ALWAYS_MB)
+            }
+        }
+    }
+
     /// Do this node's workers write the owner's saved prompts to disk? The one
     /// answer for the worker pool: `prefix_cache_on_disk`, unless
     /// `privacy_mode` says no prompt is written to disk. From 0.3.346 the
@@ -1220,7 +1246,7 @@ impl Default for InferenceConfig {
             tp_max_latency_ms: default_tp_max_latency_ms(),
             prefix_cache_enabled: true,
             prefix_cache_max_entries: default_prefix_cache_max_entries(),
-            prefix_cache_max_mb: default_prefix_cache_max_mb(),
+            prefix_cache_max_mb: None,
             prefix_cache_max_prompt_tokens: default_prefix_cache_max_prompt_tokens(),
             prefix_cache_block_tokens: default_prefix_cache_block_tokens(),
             prefix_cache_min_tokens: default_prefix_cache_min_tokens(),

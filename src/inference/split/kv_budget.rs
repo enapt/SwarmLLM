@@ -1259,7 +1259,7 @@ pub(crate) const HOST_SNAPSHOT_RESERVE_DIVISOR: u64 = 4;
 /// worker's snapshots only as memory gone. A cache of reconstructible prompts
 /// ranks below any request in hand (gotcha #440), so it takes only memory the
 /// machine is far from needing. The per-model byte cap
-/// (`inference.prefix_cache_max_mb`) still bounds it first; llama.cpp's
+/// (`InferenceConfig::saved_prompts_mb`) still bounds it first; llama.cpp's
 /// server bounds the same cache by a fixed 8 GiB (`--cache-ram`).
 pub(crate) fn host_snapshot_budget(available_bytes: u64, total_bytes: u64, held_bytes: u64) -> u64 {
     available_bytes

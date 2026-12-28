@@ -235,6 +235,10 @@ enum Commands {
         /// Max megabytes of prefix KV retained per model, 0 for no byte bound (default 2048)
         #[arg(long, default_value = "2048")]
         prefix_cache_max_mb: u32,
+        /// The part of it kept whatever else the machine runs, and the most on
+        /// disk; the rest only from memory the machine can spare (default 2048)
+        #[arg(long, default_value = "2048")]
+        prefix_cache_always_mb: u32,
         /// Block granularity for the cross-node prefix-sharing manifest (default 64)
         #[arg(long, default_value = "64")]
         prefix_cache_block_tokens: u32,
@@ -547,6 +551,7 @@ async fn async_main(mut cli: Cli) -> anyhow::Result<()> {
             prefix_cache_max_entries,
             prefix_cache_max_prompt_tokens,
             prefix_cache_max_mb,
+            prefix_cache_always_mb,
             prefix_cache_block_tokens,
             prefix_cache_min_tokens,
             prefix_cache_on_disk,
@@ -576,6 +581,7 @@ async fn async_main(mut cli: Cli) -> anyhow::Result<()> {
                 max_entries: prefix_cache_max_entries as usize,
                 max_prompt_tokens: prefix_cache_max_prompt_tokens as usize,
                 max_bytes: prefix_cache_max_mb as usize * 1024 * 1024,
+                always_bytes: prefix_cache_always_mb as usize * 1024 * 1024,
                 block_tokens: prefix_cache_block_tokens as usize,
                 min_tokens: prefix_cache_min_tokens as usize,
                 on_disk: prefix_cache_on_disk,

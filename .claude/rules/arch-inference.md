@@ -288,7 +288,7 @@ A forward of ≥ `PROMPT_ON_CARD_MIN_TOKENS` copies each processor-held weight t
 
 ## One prefix-cache snapshot is sized by bytes, and keeps the opening
 
-**`PrefixCache::positions_ceiling`** caps a snapshot BEFORE the copy. A kept request's snapshot never leaves the node (`KeepAsked` REQUIRED). Make room BEFORE the copy (`PrefixCache::make_room`, never evict in a planner); a restore TAKES the snapshot.
+**`PrefixCache::positions_ceiling`** caps a snapshot BEFORE the copy; a model's total: `InferenceConfig::saved_prompts_mb`, past 2 GB spare memory only (`most_beside_live`). A kept request's snapshot never leaves the node (`KeepAsked` REQUIRED). Make room BEFORE the copy (`PrefixCache::make_room`, never evict in a planner); a restore TAKES the snapshot.
 
 → `docs/invariants/inference.md` § "One prefix-cache snapshot is sized by bytes"
 

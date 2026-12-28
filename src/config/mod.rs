@@ -2007,6 +2007,20 @@ max_concurrent_requests = 42
         );
     }
 
+    /// Not set, a quarter of the machine from 2 to 8 GB, 2 GB of it always; the
+    /// owner's figure is the whole answer, 0 (no bound) included.
+    #[test]
+    fn what_saved_prompts_may_hold_follows_the_machine() {
+        let mut inference = InferenceConfig::default();
+        for (machine, most) in [(0, 2048), (8_000, 2048), (16_000, 4000), (64_000, 8192)] {
+            assert_eq!(inference.saved_prompts_mb(machine), (most, 2048));
+        }
+        for own in [0, 512, 6000] {
+            inference.prefix_cache_max_mb = Some(own);
+            assert_eq!(inference.saved_prompts_mb(64_000), (own, own));
+        }
+    }
+
     #[test]
     fn ram_budget_explicit_cap() {
         let rc = ResourceConfig {

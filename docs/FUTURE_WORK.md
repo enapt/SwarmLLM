@@ -67,7 +67,7 @@ entry closes on a confirming read; a closed one is reopened only if the read con
   hand-off), #490, #453 (a widening gate arm), #557 (the Intel Mac, offline since 12-07), #660, #637's tail, #656, #658.
 
 **0b. Now:** **#790** — several chats at once on one card: everybody's guesses are checked in ONE pass (mostly 5-30% more).
-Left: that pass as a captured graph, a reading at 4 and 8 chats on a 12 GB card.
+Left: a reading at 4 and 8 chats on a 12 GB card.
 
 **1. Split speed of the models between** (the aim). What v0.3.358 to v0.3.360 built for it waits on the checks above. To build next:
 1. **#762** — a line that LOSES packets was read as one that is full: built 2026-12-26, a losing line writes at a clean one's speed on the rig. Left: a real
@@ -4678,7 +4678,7 @@ report saw is NOT found in code (traced 2026-11-15: `cpu_reason` never reads a r
 card for a card/processor split) with that memory's growth per position. The snapshot copies every layer, so its
 processor layers' copies (f32, ~0.16 MB a position on a 14B 28/20) land in machine memory unplanned. Before
 gotcha #1105's fix the whole snapshot was charged to the card, which bounded them by accident. Now they are bounded
-by the cache's own 2 GB total (`inference.prefix_cache_max_mb`) and by the next machine-side claim, which charges
+by the cache's own 2 GB beside live caches (`PrefixCache::most_beside_live`) and by the next machine-side claim, which charges
 `external_in(Host)` and asks the evictor for that memory. Not seen to fail. **Build:** plan the room in each memory
 the model charges (`SplitModel::kv_homes`) and keep the fewest positions, the eviction in the memory that binds.
 **Prior art:** vLLM's CPU offload sizes its own block pool apart from the GPU's (`--swap-space`).
@@ -4954,7 +4954,7 @@ stall per layer; TP off by default). (An image-encode refusal is answered since 
 ### API surface
 
 #### #790 — Two chats at once on one card write no faster than one: every reply stops guessing when a second arrives
-`P2` · perf / model-independent · **BUILT 2026-12-28** (one stack for all requests' rows, replies guess in turns or are checked in one pass), residual: a shared pass as a captured graph — found by a field report's parallel test on v0.3.363; related: #624, #148, #428
+`P2` · perf / model-independent · **BUILT 2026-12-28** (one stack for all requests' rows, replies guess in turns or are checked in one pass; a shared pass as a captured graph measured and dropped), residual: read it on the reporting card — found by a field report's parallel test on v0.3.363; related: #624, #148, #428
 
 **Now:** A field report's RTX 3060 (tokens a second in all, 1 / 2 / 4 / 8 at once): Qwen3.5 9B 86 / 68 / 85 / 97, Qwen2.5 14B 55 / 56 / 93 / 142,
 where one alone with its drafter writes 144 and 102. Three causes, all fixed (figures: RTX 3070 Laptop, tokens a second in all):
@@ -4975,13 +4975,16 @@ from measured acceptance; SmartSpec (arXiv 2406.14066) the count by tokens a uni
 that price while running, zero guesses among the choices. The trap: a price is only refreshed for the way that runs, so the other must be tried again.
 
 **Next:**
-(a) A shared pass as a captured graph, as a lone step and a lone check are. Little is left in it: 3 x 8 rows take 24.4 ms where one reply's 24 take 19.9 (4B).
+(a) DROPPED 2026-12-28, before it was finished: a shared pass as a captured graph. What a graph saves was read on the passes that have one (Llama 3B,
+    600 positions, the arms in turn): a lone step 7.7-7.8 ms captured, 8.2-8.3 not; a lone check of 2 / 3 / 4 rows 8.7 / 8.8 / 9.1 against 9.7 / 9.1 / 10.0.
+    So ~1 ms of a shared step's 11 at best, for a graph a number of chats and a layout. What a chat more costs is launches: 342 in a lone step, 691 with
+    three chats (~6 a layer for each conversation more: its attention two, its heads one, copies, a norm). Fewer of those is the smaller lever left.
 (b) The count of guesses is still chosen by what a check of the reply's OWN costs. A row in a shared pass is dearer (0.35-0.4 ms against 0.2, 4B), but worked
     out over four fixed replies the best count moves the speed by 5% at most.
 (c) A prompt's chunk and the others' steps in one pass: the stack takes them, the tick still runs two.
 (d) Read it on the reporting card (12 GB, the 9B's drafter fits there) once it runs the release: its own test at 1 / 2 / 4 / 8.
-(e) A pass of 3 rows takes 12.5 ms on Llama 3B, 6.3 of them handing its kernels to the card: what (a) would save there. (The same question asked
-    again by three chats, 1,057 → 901, was no slower pass: by row count 64-99 rows take 26-32 ms whichever kernel reads them, and one pass wrote 620
+(e) A pass of 3 rows took 12.5 ms on Llama 3B, 6.3 of them handing its kernels to the card; most of that runs beside the card's own work, so (a) would
+    not have saved it. (The same question asked again by three chats, 1,057 → 901, was no slower pass: by row count 64-99 rows take 26-32 ms whichever kernel reads them, and one pass wrote 620
     and 654 against 383 and 486 in turns, 2026-12-28; replies leave the text they copy at different words.)
 
 #### #791 — A model people run stands as three uploads, each with one holder, and a request finds the one that cannot run

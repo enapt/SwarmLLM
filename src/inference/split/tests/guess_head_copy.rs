@@ -50,6 +50,11 @@ impl SplitModel {
         self.kv_budget_bytes = Some(bytes);
     }
 
+    /// The model key its caches and saved prompts are kept under.
+    pub(crate) fn keeps_its_caches_as(&mut self, key: &str) {
+        self.kv_model_key = key.into();
+    }
+
     /// A range beside the one that guesses.
     pub(crate) fn guesses_nothing(&mut self) {
         self.mtp = None;

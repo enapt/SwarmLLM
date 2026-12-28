@@ -60,7 +60,7 @@ pub(crate) const KEPT_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 pub(crate) const DISK_MIN_TOKENS: usize = 512;
 
 /// The most saved prompts kept per model: one for each conversation the owner
-/// runs side by side. The byte cap (`prefix_cache_max_mb`) binds first for
+/// runs side by side. The byte cap ([`DiskTier::new`]) binds first for
 /// long ones.
 const MOST_PER_MODEL: usize = 8;
 
@@ -160,7 +160,8 @@ pub(crate) struct DiskTier {
 
 impl DiskTier {
     /// The tier under `data_dir`, keeping at most `max_bytes` of saved
-    /// prompts per model (0: no byte cap) and none shorter than `min_tokens`.
+    /// prompts per model (0: no byte cap; a longer one keeps its opening) and
+    /// none shorter than `min_tokens`.
     /// Deletes what has expired, across every model, before it is used.
     pub(crate) fn new(data_dir: &Path, max_bytes: u64, min_tokens: usize) -> Self {
         let tier = Self {
@@ -282,18 +283,38 @@ impl DiskTier {
         if !snap.holds_every_position() || snap.carries_recurrent_state() {
             return Wrote::Skipped("a sliding-window or recurrent snapshot");
         }
-        let tokens = &p.tokens[..covered.min(p.tokens.len())];
+        let mut tokens = &p.tokens[..covered.min(p.tokens.len())];
         if tokens.len() < self.min_tokens || snap.token_count != tokens.len() {
             return Wrote::Skipped("too short, or not the length saved");
         }
-        let Some(layers) = layer_shapes(&snap) else {
+        let sized = |snap: &KvSnapshot| {
+            let layers = layer_shapes(snap)?;
+            let body = layers
+                .iter()
+                .flatten()
+                .map(|l| layer_bytes(l).unwrap_or(u64::MAX))
+                .fold(0u64, u64::saturating_add);
+            Some((layers, body))
+        };
+        let Some((mut layers, mut body)) = sized(&snap) else {
             return Wrote::Skipped("a layer of a type the file does not keep");
         };
-        let body: u64 = layers
-            .iter()
-            .flatten()
-            .map(|l| layer_bytes(l).unwrap_or(u64::MAX))
-            .fold(0u64, u64::saturating_add);
+        // Memory may hold more of one conversation than the disk does
+        // (`InferenceConfig::saved_prompts_mb`): its opening is written.
+        let mut snap = snap;
+        if self.max_bytes > 0 && body > self.max_bytes {
+            let fits = (tokens.len() as u128 * self.max_bytes as u128 / body as u128) as usize;
+            if fits < self.min_tokens {
+                return Wrote::Skipped("not even its opening fits");
+            }
+            let cut = narrow_snapshot(&snap, fits).ok();
+            let Some((cut, sizes)) = cut.and_then(|c| sized(&c).map(|s| (c, s))) else {
+                return Wrote::Skipped("it could not be cut to what the disk keeps");
+            };
+            (layers, body) = sizes;
+            tokens = &tokens[..fits];
+            snap = std::sync::Arc::new(cut);
+        }
         let dir = self.model_dir(&p.model_id, &p.model_key);
         if let Err(e) = make_private_dir(&self.root, &dir) {
             tracing::warn!(error = %e, path = %dir.display(), "saved prompts: no folder");
@@ -1100,6 +1121,30 @@ mod tests {
             .collect();
         assert_eq!(kept.len(), 2, "{kept:?}");
         assert!(kept.contains(&next) && kept.contains(&other), "{kept:?}");
+    }
+
+    /// Memory keeps more of one conversation than the disk does: the file holds
+    /// the opening that fits, and the next turn, whose opening is the same,
+    /// writes nothing more.
+    #[test]
+    fn a_conversation_past_the_disks_share_keeps_its_opening_there() {
+        let (dir, mut tier) = tier_with_header(b"h");
+        // 96 bytes a position: 2 x 4 values, keys and values, f16 then f32.
+        tier.max_bytes = 96 * 10;
+        let long: Vec<u32> = (0..16).collect();
+        tier.note_owner_save(MODEL, KEY, &long);
+        tier.write_pending(&of(snapshot(16, 0.0)), &|| true);
+        let written = files(dir.path());
+        assert_eq!(written.len(), 1);
+        assert_eq!(read_header(&written[0]).unwrap().0.tokens, long[..10]);
+        let (back, _) = tier.restore(MODEL, KEY, &long, &TWO).unwrap();
+        assert_eq!(back.token_count, 10);
+        let at = std::fs::metadata(&written[0]).unwrap().len();
+        let longer: Vec<u32> = (0..20).collect();
+        tier.note_owner_save(MODEL, KEY, &longer);
+        tier.write_pending(&of(snapshot(20, 0.0)), &|| true);
+        assert_eq!(files(dir.path()), written);
+        assert_eq!(std::fs::metadata(&written[0]).unwrap().len(), at);
     }
 
     #[test]
