@@ -2427,17 +2427,16 @@ processor peer list the 0.5B beside a whole 7B/14B; the 70B on `aa3d1e66` once a
 - Thin web read: a MoE target with experts on the processor got slower with a draft (38.3 -> 15.9 tok/s); (h)'s pace
   rule must refuse it there; test that case.
 
-#### #459 — A recent Intel desktop or laptop reads a prompt with the instructions of 2013
+#### #459 — A recent Intel desktop or laptop multiplies a prompt with its newer instructions, not yet timed on one
 `P3` · perf-local · **PARTIAL** — 2026-11-15 · evidence: `docs/invariants/inference.md` § "x86 reads a prompt's rows on 512-bit registers"
 
-**Now:** since 2026-12-28 an AMD Zen 4 or later and an Intel Ice Lake to Rocket Lake or server chip multiplies a prompt's
-rows on 512-bit registers (a whole Llama 3.2 3B Q4_K_M prompt 1.45x on Zen 5, 1.24x on Ice Lake, 1.07x on Zen 4; A/B
-`SWARMLLM_REPACK_AVX512=0`). Intel's desktop and laptop chips from Alder Lake on have no AVX-512: they have AVX-VNNI, the
-same two instructions at 256 bits with sixteen registers, and still run the AVX2 body.
+**Now:** an AMD Zen 4 or later and an Intel Ice Lake to Rocket Lake or server chip multiplies a prompt's rows on 512-bit
+registers and, since 2026-12-29, by lanes; Intel's desktop and laptop chips from Alder Lake on, which have AVX-VNNI alone, do the
+latter at 256 bits (`avx2::dot_pair_by_lanes`: the product alone 1.33-1.47x for Q4_K, 1.15-1.23x for Q5_K on servers with the wide
+registers switched off). A/B `SWARMLLM_REPACK_LANES=0`, `SWARMLLM_REPACK_AVX512=0`.
 
-**Next:** (a) time AVX2 against a 256-bit `vpdpbusd` / `vpdpwssd` body on an Alder Lake or later chip (Australia's
-i7-12700 has one; GitHub's machines have none). By instruction count Q4_K gains 8-18% at most and Q6_K, whose sums take a
-`madd` by ones, about 15%.
+**Next:** (a) a whole prompt timed on a real laptop or desktop of that kind (Australia's i7-12700; GitHub has none). Q6_K, whose
+sums take a `madd` by ones, has no body for them: about 15% by instruction count.
 (b) **Q5_K at 4-8 rows (a guess check) on a pool wider than half the cores**, which fetches nothing ahead
 (`cpu_pools::weight_prefetch_for`): the fetch gives 1.02-1.23x there (Ryzen 7 5800H, 8 threads, 33 MB weights from memory)
 and 1.9-2.6x at one thread on Zen 4 and Zen 5; one and two rows lose 2%, as the rule found. A distance for the rows and the
@@ -2446,27 +2445,6 @@ kind, not for the pool alone; never where `PrefetchPaused` holds (a prompt).
 **Keep:** every type's unsigned side is at most 128 and its signed side at most 127, so a `maddubs` pair never saturates and
 all bodies give the same i32 sums. llama.cpp uses `dpbusd` only where a `madd` by ones follows (Q4_0, Q5_x, Q8_0), never in
 its Q4_K and Q6_K dots.
-
-#### #800 — On an AMD Zen 4 or Zen 5 processor llama.cpp writes 1.1-1.2x faster than we do, and on Zen 4 it reads a prompt 1.3x faster
-`P2` · perf-local · **OPEN** — 2026-12-28 · related: #459, #559, #424
-
-**Now:** Llama 3.2 3B Q4_K_M, a 1,075-token prompt, two cores of a virtual machine (GitHub's; `test-split`, the 512-bit
-kernels on) against llama.cpp b13742 with 2 threads, tokens a second, ours / theirs: Zen 4 reads 40.6 / 52.5 and writes
-14.3 / 17.4; Zen 5 86-90 / 88-92 and 15-18 / 17.5-20.4; Ice Lake 38.9 / 40.6 and 8.5 / 9.5; Zen 3, without 512-bit
-registers, 35 / 31 and 12.5 / 12.2. So the gap came with the wider registers: their build picks a library per chip.
-
-**Next:** (a) both Q4_K products ALONE on one Zen 4 machine, one thread, from the cache (theirs: `ggml_gemm_q4_K_8x8_q8_K`,
-sixteen weight rows by sixteen of the prompt). Counted by hand from both sources, a 512-bit operation as two, 32 weights by
-one row of the prompt take 3.4 operations here and 4.2 there, of them 1.5 and 1.2 integer multiplies: the total says we
-should win, the multiplies (1.26x) are close to the gap (1.29x). Unless ours is that much slower alone, the time is
-elsewhere: memory, threads, the work beside the products. (b) If it is the product: four groups a pass in today's
-layout, a 4 x 4 transpose of their lanes, so that an activation is a broadcast from memory (1.25 multiplies, about 1.2x
-on Zen 4 by the count; for Zen 5 too). Watch the first-level cache: four groups are 74 KB at a width of 8,192.
-(c) Writing: their one-row product does MORE arithmetic than ours, so the difference is how the weight is streamed;
-no thread fetches ahead there (`weight_prefetch_for`: two threads of two cores). (d) The tied output head keeps the
-file's layout: compare that kernel too.
-
-**Prior art:** llama.cpp `ggml/src/ggml-cpu/arch/x86/repack.cpp` (8 x 8 for Q4_K on every AVX2 machine, none for Q6_K).
 
 #### #453 — The decode-width re-check can pick a wider width that decodes slower over a whole reply
 `P2` · perf-local · **BUILT — awaiting a widening gate arm** — 2026-11-14 · evidence: release checks of v0.3.284 and v0.3.288 (`~/swarmllm-gate/v0.3.28{4,8}-alpha/out/speed.moe_*.node.log`); `docs/invariants/memory.md` § "A wider pick is proved in blocks before it is kept"
@@ -6542,6 +6520,7 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 
 **Closed 2026-12-28** (#795, #801)
 
+- #800 — On AMD Zen 4 and Zen 5 llama.cpp wrote and read faster than we do — MEASURED WRONG, 2026-12-29: the bench was built without the release's optimisation. As released, v0.3.366 read a prompt at 57 tokens a second on Zen 4 (llama.cpp 48) and 108 on Zen 5 (84); with what the entry led to (products by lanes, a head read in two goes, the fetch measured) 70 and 127 → `docs/invariants/inference.md` § "The output head on the processor is read in two goes", "BY LANES".
 - #801 — A settings file everybody can read stayed so until the next save — FIXED 2026-12-28: at the start, `config.toml` and `.env` in the data folder become their owner's only where every user could read them (`daemon::helpers::keep_key_files_from_other_users`); a file shared with a group, or another user's, keeps its rights. The rule for "everybody" is `open_to_everybody`, which a save asks too.
 - #795 — A long prompt on a processor read about 6% slower in the README's bench than on 2026-12-24 — NOT IN THE PRODUCT 2026-12-28: through a node, no card, Llama 3.2 3B, the published builds read level: 0.3.359 (12-24, the older compiler) 141.5 tokens a second and 0.3.364 143.5-144.1 on 2,545 tokens; 0.3.360 97.7 (first run of the sitting) and 111.0, 0.3.364 107.7-111.6 on 6,645. The bench's own two sittings differ, and that stays unexplained; compare builds inside one sitting.
 

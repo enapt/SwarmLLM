@@ -421,6 +421,23 @@ impl QMatMul {
         }
     }
 
+    /// [`Self::forward`] for a caller that reads each row's `best` highest
+    /// scores alone (`SplitModel::reading_the_best`): those are the same bits,
+    /// every other word is told a score below them. The whole product anywhere
+    /// but on the processor.
+    pub(crate) fn forward_likeliest(&self, xs: &Tensor, best: usize) -> CandleResult<Tensor> {
+        match &self.inner {
+            QMatMulInner::Standard(weight)
+                if xs.device().is_cpu()
+                    && self.weight_is_on_the_processor()
+                    && prompt_card_for(self.prompt_card.as_ref(), xs).is_none() =>
+            {
+                weight.forward_likeliest(xs, best)
+            }
+            _ => self.forward(xs),
+        }
+    }
+
     /// `xs` brought down to the processor, where `ws` hold their weights and
     /// `xs` is on a card — a processor layer run on the card for a prompt
     /// ([`LayerOnTheCard`]) whose projection could not follow it there (out

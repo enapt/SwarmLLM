@@ -78,6 +78,26 @@ pub(crate) fn draw_is_the_argmax(params: &SamplingParams) -> bool {
     params.temperature <= 0.0 && !penalties_active(params)
 }
 
+/// How many of a row's highest scores the draw for these parameters reads,
+/// where it reads no other: 1 for the argmax ([`draw_is_the_argmax`]), the
+/// request's `top_k` for a sampled one ([`draws_among_top_k`]; `min_p` only
+/// drops words from among them). `None` where it reads the row: no `top_k`, a
+/// penalty (it moves words up and down first), logprobs (the whole row's
+/// sum), a reply held to a grammar or a scratchpad budget (which masks some).
+///
+/// The one answer for a forward told what its scores are for
+/// (`SplitModel::reading_the_best`, #800 (d)). Pinned by
+/// `a_draw_reads_no_more_than_its_best`.
+pub(crate) fn best_a_draw_reads(params: &SamplingParams) -> Option<usize> {
+    if penalties_active(params) || params.logprobs || params.holds_the_draw() {
+        return None;
+    }
+    if draw_is_the_argmax(params) {
+        return Some(1);
+    }
+    draws_among_top_k(params, usize::MAX)
+}
+
 /// Does sampling for these parameters read the reply's token history at all?
 ///
 /// Two consumers: the penalties ([`penalties_active`]), which count it, and a
@@ -1752,6 +1772,105 @@ mod tests {
             sample_token_with_history(&mut logits, &penalised, &[0], &mut ctx),
             1
         );
+    }
+
+    /// What [`best_a_draw_reads`] promises a forward: every word below the
+    /// highest scores it names may be told any score below them, and the draw
+    /// is the same — with `min_p`, a seed and shared noise as without. And it
+    /// names none where a draw reads the row.
+    #[test]
+    fn a_draw_reads_no_more_than_its_best() {
+        let vocab = 300;
+        let row: Vec<f32> = (0..vocab)
+            .map(|i| ((i * 7919 % 613) as f32 / 37.0).cos() * 5.0)
+            .collect();
+        let told = |best: usize, below: f32| {
+            let mut order: Vec<usize> = (0..vocab).collect();
+            order.sort_by(|&a, &b| row[b].total_cmp(&row[a]));
+            let mut told = row.clone();
+            for &i in &order[best..] {
+                told[i] = (row[order[best - 1]] - below).next_down();
+            }
+            told
+        };
+        let mut drawn = std::collections::HashSet::new();
+        for (temperature, top_k, top_p, min_p) in [
+            (0.0, 0, 1.0, 0.0),
+            (0.0, 40, 0.9, 0.05),
+            (0.7, 40, 0.9, 0.0),
+            (1.3, 40, 1.0, 0.0),
+            (1.0, 40, 1.0, 0.05),
+            (1.5, 3, 1.0, 0.0),
+        ] {
+            let params = SamplingParams {
+                temperature,
+                top_k,
+                top_p,
+                min_p,
+                seed: Some(11),
+                ..Default::default()
+            };
+            let best = best_a_draw_reads(&params).expect("reads only the best");
+            assert_eq!(
+                best,
+                if temperature == 0.0 {
+                    1
+                } else {
+                    top_k as usize
+                }
+            );
+            for below in [0.0, 100.0] {
+                for generated in 0..12usize {
+                    let history = vec![1u32; generated];
+                    let noise = generated.is_multiple_of(2).then(|| CoupledNoise::new(5));
+                    let draw = |mut logits: Vec<f32>| {
+                        let mut ctx = SamplingContext::new(vocab);
+                        let coupled = noise.as_ref().map(|n| (n, generated as u64));
+                        sample_token_with_ctx(&mut logits, &params, &history, &mut ctx, coupled)
+                    };
+                    let whole = draw(row.clone());
+                    assert_eq!(draw(told(best, below)), whole, "{params:?} at {generated}");
+                    drawn.insert(whole);
+                }
+            }
+        }
+        assert!(drawn.len() > 5, "the draws differ: {drawn:?}");
+
+        let sampled = SamplingParams {
+            temperature: 0.7,
+            top_k: 40,
+            ..Default::default()
+        };
+        assert_eq!(best_a_draw_reads(&sampled), Some(40));
+        for reads_the_row in [
+            SamplingParams {
+                top_k: 0,
+                ..sampled.clone()
+            },
+            SamplingParams {
+                repetition_penalty: 1.1,
+                ..sampled.clone()
+            },
+            SamplingParams {
+                presence_penalty: 0.5,
+                ..sampled.clone()
+            },
+            SamplingParams {
+                frequency_penalty: 0.5,
+                temperature: 0.0,
+                ..sampled.clone()
+            },
+            SamplingParams {
+                logprobs: true,
+                ..sampled.clone()
+            },
+            SamplingParams {
+                scratchpad_budget: Some(10),
+                ..sampled.clone()
+            },
+        ] {
+            assert_eq!(best_a_draw_reads(&reads_the_row), None, "{reads_the_row:?}");
+        }
     }
 
     /// Where a draw reads only the row's top `k`, the draw from those `k`

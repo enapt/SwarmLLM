@@ -865,6 +865,120 @@ fn a_suppressed_token_is_out_of_reach_on_every_forward_path() {
     }
 }
 
+/// #800 (d): a forward told that its caller reads each row's highest scores
+/// alone gives those scores bit for bit and every other word a lower one — for
+/// one position, a check's every position and a batch, under a soft cap and
+/// with the likeliest words suppressed — and the next forward, told nothing,
+/// gives the whole row.
+#[test]
+fn a_forward_read_for_its_best_words_scores_them_as_the_whole_one() {
+    use candle_core::quantized::{gguf_file, repack, GgmlDType};
+    let (hidden_dim, vocab, best) = (256, 8192, 40);
+    let mut model = make_test_split_model(1, hidden_dim);
+    let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+    let a = Tensor::randn(0f32, 1.0, (1, 3, hidden_dim), &Device::Cpu).unwrap();
+    let b = Tensor::randn(0f32, 1.0, (1, 3, hidden_dim), &Device::Cpu).unwrap();
+    let flat = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+
+    // A head that has favourites, as a trained one: every 100th word leans
+    // towards what the layers hand on for `a`'s last position or `b`'s.
+    let ends: Vec<Vec<f32>> = [(&a, "end of a"), (&b, "end of b")]
+        .map(|(x, id)| {
+            let out = flat(&model.forward(x, 0, &kv, id).unwrap());
+            out[out.len() - hidden_dim..].to_vec()
+        })
+        .to_vec();
+    let mut head = flat(&Tensor::randn(0f32, 1.0, (vocab, hidden_dim), &Device::Cpu).unwrap());
+    for (n, row) in head.chunks_mut(hidden_dim).step_by(100).enumerate() {
+        let end = &ends[n % 2];
+        let size = (end.iter().map(|v| v * v).sum::<f32>() / hidden_dim as f32).sqrt();
+        for (w, e) in row.iter_mut().zip(end) {
+            *w += e / size * (1.0 + 0.02 * n as f32);
+        }
+    }
+    let head = Tensor::from_vec(head, (vocab, hidden_dim), &Device::Cpu).unwrap();
+    let head = QTensor::quantize(&head, GgmlDType::Q6K).unwrap();
+    let mut file = std::io::Cursor::new(Vec::new());
+    gguf_file::write(&mut file, &[], &[("output.weight", &head)]).unwrap();
+    file.set_position(0);
+    let head = gguf_file::Content::read(&mut file)
+        .unwrap()
+        .output_head(&mut file, "output.weight", &Device::Cpu, true)
+        .unwrap();
+    model.norm = Some(make_rms_norm_dim(hidden_dim, &Device::Cpu).into());
+    model.output = Some(QMatMul::from_qtensor(head).unwrap());
+    model.total_layers = model.layer_end;
+    model.final_logit_softcap = Some(30.0);
+
+    let forwards = |model: &mut SplitModel, best: Option<usize>, id: &str| -> Vec<Vec<f32>> {
+        model.reading_the_best(best, |model| {
+            let item = |input, request_id| BatchItem {
+                input,
+                index_pos: 0,
+                request_id,
+            };
+            let (ia, ib) = (format!("{id} batch a"), format!("{id} batch b"));
+            let mut rows = flat(&model.forward(&a, 0, &kv, id).unwrap());
+            let every = model.forward_verify_all_positions(&a, 0, &kv, &format!("{id} checks"));
+            rows.extend(flat(&every.unwrap()));
+            for out in model
+                .forward_batch(&[item(&a, &ia), item(&b, &ib)], &kv)
+                .unwrap()
+            {
+                rows.extend(flat(&out));
+            }
+            rows.chunks(vocab).map(<[f32]>::to_vec).collect()
+        })
+    };
+    for suppress in [0, 3] {
+        let whole = forwards(&mut model, None, &format!("whole {suppress}"));
+        assert_eq!(whole.len(), 6, "one, three of a check, two of a batch");
+        if suppress > 0 {
+            // The likeliest words of all: out of reach, and still counted.
+            let mut order: Vec<usize> = (0..vocab).collect();
+            order.sort_by(|&i, &j| whole[0][j].total_cmp(&whole[0][i]));
+            let mut row = vec![0f32; vocab];
+            for &word in &order[..suppress] {
+                row[word] = executor::SUPPRESSED_LOGIT;
+            }
+            model.suppressed_logits = Some(Tensor::from_vec(row, vocab, &Device::Cpu).unwrap());
+        }
+        let whole = forwards(&mut model, None, &format!("whole again {suppress}"));
+        // A head learns its heavy columns from the first rows it is asked for.
+        for i in 0..2 {
+            forwards(&mut model, Some(best), &format!("learning {suppress} {i}"));
+        }
+        let before = repack::readings();
+        let told = forwards(&mut model, Some(best), &format!("best {suppress}"));
+        if repack::keeps_a_head_in_two() {
+            assert!(
+                repack::readings()[0] >= before[0] + 3,
+                "the first reading answered"
+            );
+            assert!(told != whole, "the other words are told lower scores");
+        }
+        for (told, whole) in told.iter().zip(&whole) {
+            let mut order: Vec<usize> = (0..vocab).collect();
+            order.sort_by(|&i, &j| whole[j].total_cmp(&whole[i]));
+            let least = whole[order[best - 1]];
+            for &word in &order[..best] {
+                assert_eq!(told[word].to_bits(), whole[word].to_bits(), "word {word}");
+            }
+            for &word in &order[best..] {
+                assert!(
+                    told[word] <= least,
+                    "word {word}: {} over {least}",
+                    told[word]
+                );
+            }
+        }
+        assert_eq!(
+            forwards(&mut model, None, &format!("after {suppress}")),
+            whole
+        );
+    }
+}
+
 #[test]
 fn forward_batch_prefill_chunks_match_sequential() {
     // Item 7 Phase 4: when all items share (seq_len > 1, index_pos), the

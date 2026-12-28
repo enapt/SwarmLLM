@@ -520,6 +520,18 @@ pub trait QuantizedType: Send + Sync {
     fn as_repacked(&self) -> Option<repack::RepackedRef<'_>> {
         None
     }
+    /// SwarmLLM patch (#800 (d)): [`Self::matmul_t`] for a caller that reads each output row's `best`
+    /// highest scores alone: those are exact, the same bits, and every other one is below them (or its
+    /// own). Only an output head kept for it does less for that ([`repack::HeadInTwo`]).
+    fn likeliest(&self, mkn: (usize, usize, usize), lhs: &[f32], best: usize, dst: &mut [f32]) -> Result<()> {
+        let _ = best;
+        self.matmul_t(mkn, lhs, dst)
+    }
+    /// SwarmLLM patch (#800 (d)): is this weight in a layout of its own that no product's repacks
+    /// ([`repack::HeadInTwo`])?
+    fn stays_as_it_is(&self) -> bool {
+        false
+    }
     /// SwarmLLM patch (#366 (5)): are these blocks a view of a buffer owned
     /// elsewhere ([`host_blocks::HostBlocks`])? Such a weight is never repacked.
     fn is_host_view(&self) -> bool {
@@ -1486,6 +1498,19 @@ impl QMatMul {
             .collect()
     }
 
+    /// SwarmLLM patch (#800 (d)): `forward` for a caller that reads each output row's `best` highest
+    /// scores alone ([`QuantizedType::likeliest`]). A weight that does nothing less for that — any on a
+    /// card, any but an output head read for it — gives the whole product.
+    pub fn forward_likeliest(&self, xs: &Tensor, best: usize) -> Result<Tensor> {
+        if let (Self::QTensor(t), DType::F32) = (self, xs.dtype()) {
+            if let QStorage::Cpu(weight) = &t.storage {
+                let weight = weight.as_ref();
+                return xs.apply_op1_no_bwd(&Likeliest { weight, dims: t.shape.dims2()?, best });
+            }
+        }
+        crate::Module::forward(self, xs)
+    }
+
     pub fn indexed_moe_forward(&self, x: &Tensor, ids: &Tensor) -> Result<Tensor> {
         match self {
             Self::QTensor(t) => t.indexed_moe_forward(x, ids),
@@ -1493,6 +1518,33 @@ impl QMatMul {
                 panic!("Not implemented!")
             }
         }
+    }
+}
+
+/// SwarmLLM patch (#800 (d)): [`QMatMul::forward_likeliest`] on the processor.
+struct Likeliest<'a> {
+    weight: &'a dyn QuantizedType,
+    dims: (usize, usize),
+    best: usize,
+}
+
+impl crate::CustomOp1 for Likeliest<'_> {
+    fn name(&self) -> &'static str {
+        "qmatmul-likeliest"
+    }
+
+    fn cpu_fwd(&self, storage: &crate::CpuStorage, layout: &crate::Layout) -> Result<(crate::CpuStorage, Shape)> {
+        let (n, k) = self.dims;
+        let mut dims = layout.shape().dims().to_vec();
+        if !layout.is_contiguous() || dims.len() < 2 || dims.pop() != Some(k) {
+            crate::bail!("input tensor {layout:?} against an output head of {:?}", self.dims)
+        }
+        let rows: usize = dims.iter().product();
+        dims.push(n);
+        let lhs = &storage.as_slice::<f32>()?[layout.start_offset()..layout.start_offset() + rows * k];
+        let mut dst = vec![0f32; rows * n];
+        self.weight.likeliest((rows, k, n), lhs, self.best, &mut dst)?;
+        Ok((crate::CpuStorage::F32(dst), Shape::from(dims)))
     }
 }
 

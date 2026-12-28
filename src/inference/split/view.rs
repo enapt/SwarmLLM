@@ -331,6 +331,7 @@ impl SplitModel {
             final_logit_softcap: self.final_logit_softcap,
             figures: self.figures.clone(),
             // Read by the head, and by the guessers scoring through it.
+            reads_best: None,
             suppressed_logits: if ends_model || guesses {
                 self.suppressed_logits.clone()
             } else {

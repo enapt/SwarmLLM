@@ -1085,7 +1085,8 @@ not the bytes: a dense model's one-row decode reads the same bytes either way (#
   `data()` copies the whole weight out. `rows_joined` joins repacked parts group by group (`RepackedQ4K::joined`).
 - **Processor-only processes.** `load_device` turns candle's switch off for a load on a card: a card/processor split
   re-uploads processor weights for every prompt (`layers::weight_on`), which would pay an un-interleave each time.
-- A tied output head shares the token table's `Arc` and stays plain (ik skips `token_embd` too).
+- A tied output head shares the token table's `Arc`; both are read out of the head's own layout since 2026-12-29
+  (§ "The output head on the processor is read in two goes"). A table that is no head stays plain.
 
 **Measured** (`~/swarmllm-gate/n1206/r4_ab*.sh`: `prefill_bench` at 4 threads on a Ryzen 7 5800H, A/B in one binary
 with `SWARMLLM_CPU_REPACK=0`, ABBA, live node stopped, 0 driver events; run 4 is this code). Qwen2.5-Coder-7B Q4_K_M:
@@ -1172,7 +1173,7 @@ every core of the 5800H, the width the calibration kept — the three 4-9% SLOWE
 streaming, the prefetches queue beside the loads they were meant to hide. Replies the same bits. The microbench read
 8 threads the other way (1.01-1.03 against 1.07-1.09), so it does not stand in for the node at every core. So the
 distance is a THREAD's (`repack::set_weight_prefetch`, a thread-local the AVX2 kernel reads), set by each decode
-pool's `start_handler` from one rule, `cpu_pools::weight_prefetch_for`: 1408 bytes on a pool of at most half the
+pool's `start_handler` from one rule, `cpu_pools::weight_prefetch_for` (a first guess since 2026-12-29: "How far ahead", below): 1408 bytes on a pool of at most half the
 physical cores, none wider — the owner's wider pools and a node at Maximum keep the hardware prefetcher alone.
 `SWARMLLM_REPACK_PREFETCH=0` is the off arm. **The shipped rule against it** (the same rig, `pfab.sh`, every run's
 calibration line naming the distance its pool used): at 4 threads — the live node's width — the 1.5B 27.19-27.47 →
@@ -1442,9 +1443,8 @@ groups before and gains at 2-8 rows either way (1.11-1.55x), four rows a pass.
 types that meet one group 1-3% on a Ryzen 7 5800H, which has no 512-bit registers (8 runs each in turn; found by halves:
 main plus the new helpers was level, main's kernels in the new loop were not). Time a change here on BOTH kinds of chip,
 from the cache and from memory.
-**A whole prompt** (Llama 3.2 3B Q4_K_M, 1,075 tokens, `test-split --prompt-chunk 512`, two cores of the same machines, one
-build, the switch off and on in turn, 4 runs each), tokens a second: Zen 5 59.1-63.0 → 86.0-90.2, Ice Lake 30.8-31.4 →
-38.5-39.2, Zen 4 37.5-38.1 → 40.6-40.7, and Zen 3, which has none of it, 34.2-35.2 / 34.7-35.4. Writing is unchanged.
+**A whole prompt**: 1.52x on Zen 5, 1.10x on Zen 4, 1.34x on Granite Rapids, 1.22x on Ice Lake (the table under "BY LANES"; the 1.45x, 1.07x
+and 1.24x published with the change were measured on a bench build that slowed the rest of a forward). Zen 3 has none of it.
 **What a change must keep:** the integer sums are AVX2's and the float steps the same in the same order, so the bits are
 `dot`'s at every width (`a_repacked_product_matches_the_plain_one_and_is_the_same_bits_at_every_width`: its few-row
 products run on `avx2`, nine rows and more here, at every pass width; `a_prompts_rows_take_512_bits_where_the_processor_has_them`
@@ -1452,6 +1452,60 @@ holds the rule). No machine of ours has AVX-512: `vendored.yml`'s `kernels` job 
 machines at every change under `vendor/`, with the wide kernels and without. **Prior art**: ik_llama.cpp's
 `mul_mat_q6_k_r4_q8_k` under `HAVE_FANCY_SIMD` (its Q4_K body stays at 256 bits on every chip, it takes any VNNI chip, and
 it chooses by the chip alone); llama.cpp's own 8x8 layout at 512 bits (#12829: a prompt +26-34% on a Ryzen 9600X).
+
+**How far ahead a decode pool fetches is measured on its own machine (2026-12-29, #800 (c)).** The rule above came from ONE
+laptop's eight cores, where fetching on every core cost 4-9%. On both cores of GitHub's two-core machines it is the other
+way: a written token of Llama 3.2 3B Q4_K_M, 2 threads, ms, fetching nothing / 1,408 / 704 / 2,816 bytes ahead: Zen 3
+63.6-67.4 / 58.1-59.9 / 59.3-59.7 / 59.0-60.5 (a second machine 70 / 62 / 65 / 65); Granite Rapids 82-85 / 73-75 / 75-77 /
+75-76; Zen 4 62-66 / 61-64 / 63-66 / 60-64; Zen 5 46-52 / 44-51 / 46-53 / 43-47. No one distance is best and the rule
+fetched nothing on all of them. So a pool whose width is settled runs `FetchProof`: six blocks of eight one-position steps
+(the rule's distance, the two others, and the same backwards, since a step grows with the reply), the first two steps of a
+block not counted, and it leaves the rule's distance only for one whose median is 2% faster. Steps of one depth only: a part of
+the model's layers is other work. The answer is one per width and process, logged as "How far ahead decode fetches its weights"; `SWARMLLM_REPACK_PREFETCH=<bytes>` (or `rule`) sets it and
+measures nothing. The bits are the same at every distance. **x86 only**: on ARM a fetch gained 14-30% for one Q8_0 row alone
+on a Neoverse N2, within 5% for Q4_K and Q6_K, and nothing told apart from noise on an Apple M1: none is made there.
+Guards: `a_fetch_proof_times_each_distance_forwards_and_back`,
+`a_pool_leaves_the_rules_distance_only_for_one_clearly_faster`, `a_pools_threads_hold_the_distance_its_proof_kept`.
+**Prior art**: RPG2 (ASPLOS 2024) tunes a prefetch's distance while the program runs, since a fixed one is wrong for some
+inputs; llama.cpp fixes two blocks in one kernel.
+
+**Several rows meet the weights BY LANES where one instruction multiplies them (2026-12-29, #800 (b), #459).** A Q4_K or
+Q5_K block holds four quants of a weight row side by side, four rows a register. Until now each activation row was shuffled
+four times a 32-weight group to stand opposite them. `avx512::dot_four_by_lanes` turns it round: a register holds the same
+four quants of SIXTEEN weight rows (four groups, transposed 4 x 4 as they are read), so what they meet is an activation's
+four bytes broadcast, which a load does, and one `vpdpbusd` multiplies and sums them. `avx2::dot_pair_by_lanes` is the same
+over eight rows where the processor has AVX-VNNI and no 512-bit registers (Intel's laptops and desktops from Alder Lake).
+The integer sums and every float step are `dot`'s in its order: the same bits
+(`a_repacked_product_matches_the_plain_one_and_is_the_same_bits_at_every_width`, run on GitHub's 512-bit machines).
+For a prompt alone (`four_groups_a_pass`: more rows than a pass): a guess check waits for the weight, and four streams a
+core lose there as two did. NOT without the instruction: the same layout with `maddubs` and `madd` LOST to `block` on a
+Zen 3, which keeps it. A/B in one binary: `SWARMLLM_REPACK_LANES=0`.
+**Measured on GitHub's machines** (`bench/x86-lanes`, not on main; one thread, the product alone, 512 rows, G multiply-adds a
+second, off → on): Q4_K Zen 4 94 → 118, Granite Rapids 114 → 162, Emerald Rapids 107 → 162; Q5_K 86 → 108, 102 → 125, 97 →
+123. With AVX-VNNI alone (`SWARMLLM_REPACK_AVX512=0` on the Intel ones) Q4_K 81 → 108 and 76 → 112, Q5_K 74 → 85 and 69 → 85.
+
+**A whole prompt and a whole reply** (GitHub's machines, two cores, 2 threads; Llama 3.2 3B Q4_K_M, `test-split`, one program built
+as a release is, 2026-12-28; run 52352534174, `bench/x86-lanes`). A prompt of 2,115 tokens, 512 a forward, seconds, each arm twice:
+
+| | no 512-bit registers | products on them (v0.3.366) | + attention | + by lanes | llama.cpp b13742 |
+|---|---|---|---|---|---|
+| Zen 5 (EPYC 9V45) | 30.7, 29.3 | 20.1, 19.2 | 18.5, 18.1 | **16.8, 16.6** | 25.2 |
+| Zen 4 (EPYC 9V74) | 40.9, 40.8 | 37.0, 37.1 | 36.8, 36.7 | **30.1, 30.1** | 44.0 |
+| Granite Rapids (Xeon 6975P-C, 3 machines) | 43.3-45.2 | 32.0-33.9 | 30.8-32.9 | **24.8-26.8** | 27.1-27.9 |
+| Emerald Rapids (Xeon 8573C) | 57.5, 55.6 | 42.1, 42.3 | 40.5, 40.4 | **31.3, 31.2** | 51.2 |
+| Ice Lake (Xeon 8370C) | 56.0, 55.3 | 46.0, 45.5 | 44.8, 45.2 | **42.8, 43.2** | 59.1 |
+| Zen 3 (EPYC 7763, 3 machines; no such registers) | 47.6-48.5 | the same | the same | the same | 72.3-72.9 |
+
+6,015 tokens, v0.3.366's arm → all: 73.7 → 59.2, 129.5 → 109.9, 116.4-119.7 → 91.5-93.5, 146.7 → 110.4, 160.6 → 148.8, Zen 3 163-165 both (llama.cpp 91.2, 178, 111-113, 176, 213, 254-258).
+Writing 200 tokens, tokens a second, v0.3.366's arm → the head in two goes → and the fetch measured: Zen 5 20.7-21.2 → 22.6-23.0 →
+24.1-24.3 (llama.cpp 19.5); Zen 4 16.7-17.1 → 18.0-18.6 → 18.3-19.5 (17.0); Granite Rapids 12.2-12.9 → 12.6-13.2 → 15.4-16.1
+(9.6-9.9); Emerald Rapids 8.2-8.3 → 9.0 → 13.1-13.2 (7.9), where fetching 2,816 bytes ahead took a step from 119 to 73 ms;
+Ice Lake 9.2-9.4 → 9.9-10.4 → 12.2-12.3 (8.8); Zen 3 14.2-15.5 → 15.1-16.8 → 17.7-18.4 (11.7-11.9). The ids are the same in every arm.
+⚠ **Build a whole-model bench as the release is built.** The figures of 12-28 before these came from a workflow with
+`CARGO_PROFILE_RELEASE_LTO=off`, which also stops the inlining between a crate's own units (the release has `lto = false`,
+which keeps it): the 256-bit attention kernel ran 5-12x slower there, and "llama.cpp reads a prompt 1.3x faster on Zen 4" was that build.
+**Prior art**: llama.cpp's 8x8 layout at 512 bits (#12829) and ik_llama.cpp's Q4_K body shuffle the activation as `block`
+does; a broadcast of four activation bytes against a transposed panel is how oneDNN and FBGEMM lay out an int8 product.
 
 **A weight is packed as it is read (2026-12-28, #424).** A load on the processor filled fresh memory three times for one
 weight: the file's bytes read whole, then repacked into a second allocation, then gate|up and Q|K|V joined, on one
@@ -6234,7 +6288,7 @@ Before the change, the same benchmark read 92.0-98.2 ms a token (3B) and 148.1-1
 ~8,000 positions (12-03); now 80.7-82.5 and 137.4-139.2.
 
 **Six rows a tile (2026-12-15, #609).** A chunk's scores are made six rows × two keys at a time and its `Σ p·v` six
-rows × sixteen lanes (`SCORE_TILE_MOST_ROWS`, `VALUE_TILE_MOST_ROWS`: twelve accumulators, llama.cpp's
+rows × sixteen lanes (`TILE_MOST_ROWS`; twelve accumulators, llama.cpp's
 `GEMM_RM × GEMM_RN` of `ggml-cpu/simd-gemm.h`), four before. A tile changes only how many rows share a loaded key or
 value vector; each output is the same lanes and tree, so the bits are the same (tested at 1-6 rows in
 `the_vector_kernels_are_the_portable_arithmetic_exactly`). Ryzen 7 5800H, the live node stopped, one binary, ABBA: a
@@ -6252,6 +6306,26 @@ pool; nothing that changes a bit may.
 From the rules file (moved 2026-11-29):
 
 **`inference::attn_rows`** (`chunk_partials`, `merge_into` + `finish_row` in chunk order) computes a row for BOTH processor kernels (`decode_attn::gqa_decode_attention_cpu`, `prefill_attn::gqa_prefill_attention_cpu`, `q_len >= 2`): fixed 256-key chunks of ABSOLUTE position over the mask's visible keys (`visible_range`); **`key_origin` is a REQUIRED argument** (`keys_in_window`). A new processor attention path calls `attn_rows`; its arithmetic is DEFINED (eight-lane fused multiply-add dot, one add tree, `lane_sum`), a faster kernel joins `the_vector_kernels_are_the_portable_arithmetic_exactly`. Guard: `a_row_s_attention_does_not_depend_on_the_forward_it_is_in`. The matmul paths (**`layers::matmul_attention`** — a test of blocking, grouping or in-place V calls it, not `standard_attention`) and every card are NOT invariant (#313). A check of a few rows splits its blocks' keys into jobs where blocks (KV group × 128 rows) are fewer than the pool's threads (`prefill_attn::splits_keys`, #174; `a_block_s_keys_split_into_jobs_give_the_same_bits`). A/B: `SWARMLLM_PREFILL_ATTN=standard`, `SWARMLLM_DECODE_ATTN=standard`, `SWARMLLM_PREFILL_SPLIT_KEYS=0`.
+
+**On 512-bit registers where the chip has them, the same bits (2026-12-28, #609).** `attn_rows::avx512` holds sixteen
+of a row's lanes where AVX2 holds eight: a tile takes eight rows at a time (`TILE_MOST_ROWS`), scores and values both, and
+the softmax's `exp` and the feed-forward's SiLU and GELU go through `fast_math::avx512`. Every lane does the operations
+the 256-bit one does, in its order, and a dot product still ends in the same eight-lane tree, so a row's bits do not
+depend on the machine it was read on. One rule, `fast_math::wide_registers` (AVX-512F with VNNI and VBMI: the rule of
+`repack::avx512::here`, for its reason, the clock), one switch, `SWARMLLM_FLOAT_AVX512=0`.
+**Measured on GitHub's machines** (`bench/attn512`, not on main; one binary, arms 0 1 1 0 0 1 1 0, the kernel alone, the
+8-bit cache, a head of 128, 8,192 keys), off → on:
+
+| | machines | 128 rows | 24 rows | 8 rows |
+|---|---|---|---|---|
+| Zen 5 (EPYC 9V45) | 2 | 1.50-1.54 | 1.38-1.39 | 1.70 |
+| Emerald Rapids (Xeon 8573C) | 1 | 1.45 | 1.31 | 1.42 |
+| Zen 4 (EPYC 9V74), two halves an operation | 4 | 1.02-1.03 | 0.99-1.03 | 1.15 |
+
+So no chip that has them needs the other arm. **What a change must keep:**
+`the_vector_kernels_are_the_portable_arithmetic_exactly`, `the_kernels_read_8bit_rows_as_their_values_exactly` and
+`the_512_bit_float_kernels_are_the_256_bit_ones_bit_for_bit` compare both widths on a machine that has both; on one that
+does not (this repo's laptop) they compare one, so a change here runs on GitHub's machines before it lands.
 
 ## A test across forward widths is exact only where every matmul is (2026-11-19)
 
@@ -12982,6 +13056,60 @@ Guards: `a_suppressed_token_is_out_of_reach_on_every_forward_path` (single, ever
 check, a batch of two; red with the row off), `a_files_suppressed_tokens_become_one_row_of_the_heads_width`.
 
 **Moved from `arch-inference.md` (trimmed 2026-11-17):** `SplitModel::embed_tokens` widens the f16 table's rows to the f32 the layers read (a processor's norm refuses f16, a card's does not), then Gemma's scale; three paths looked up for themselves and failed every request on a processor (gotchas #241, #901). The 27B's last part is head-only, so the parts a reply finishes on can be two (#408).
+
+## The output head on the processor is read in two goes (2026-12-29, FUTURE_WORK #800 (d))
+
+**What it replaced.** A written token read the whole output head: 308 of Llama 3.2 3B's 2,000 MB, 484 of Gemma 2 2B's
+1,700, for the scores of 128,000-262,000 words of which a draw reads one (greedy) or forty (`top_k` 40, the default). And a
+head that is the token table too kept the file's layout, which the slowest kernel reads.
+
+**What it is.** `repack::head::HeadInTwo` keeps a Q6_K head's blocks as two streams, no byte added: each weight's top two
+bits with the block's scales (39% of the bytes), and its low four bits. A row is scored from the first stream alone; the
+best of those are scored exactly, then every word whose first score could still reach them; the rest are told a score just
+below. An exact score goes through the kernel every Q6_K weight goes through, on the group's blocks put together again: the
+same bits. What "could still reach" means: what the top bits leave out is, for one word, a sum of thousands of small terms,
+so it is judged by the word's own norm of what is left out times the activation's; the 32 columns that carry most of an
+activation are learned from the first eight rows and scored exactly, since there the sum is not many small terms. Over 700
+positions of prose, code and nine languages on five models the worst of 150,000-262,000 words stood 7.4 such norms off; the
+line is at 8. **It is a judgement, not a proof**: a word past it would lose its place among the likeliest. The heavy columns'
+own rounding (they are kept as bytes) is added to the line (`rounded`), or two words closer than it would change places where
+an activation is nearly all heavy columns (`a_row_of_the_heavy_columns_alone_is_told_apart_as_exactly`: wrong at the 36th of
+300 without it). They are judged before the `OnceLock` is asked, never inside it: a pool's thread that waits there can take up
+another forward on the same head.
+Where a third of the head would have to be read exactly, the row is read whole, and after that 1, 2, 4 ... 64 rows are read
+whole before the next is tried (`MOST_PASSED_OVER`): on Gemma 2 one token fed over and over failed every time and paid for
+both readings, 31 ms against 17.
+
+**Who may ask.** The forward has to know that nothing else is read of its scores. `sampling::best_a_draw_reads` is the one
+answer: 1 for the argmax, `top_k` for a sampled draw, `None` (the whole row) with a penalty, logprobs, a grammar or a
+scratchpad budget, or no `top_k`. `SplitModel::reading_the_best(best, forward)` holds it for one forward, and
+`SplitModel::logits_from`, where every score is made, reads it, adds the words the file suppresses (any of them may stand
+among the best), and asks for the whole row where a scale would turn the order round. A caller that reads more than the
+draw does (a table of followers, a check another computer walks) names none. More than two rows at once are read whole:
+the whole product reads the head once for all of them.
+
+**Read** `SWARMLLM_HEAD_LAYOUT=one` for the head laid out for products and read whole, `=file` for a tied table as before.
+`repack::readings()` counts what fired; a reply logs it ("a reply's output head read in two").
+
+Measured on a real text (`test-split`, greedy, 160 tokens, a Ryzen 7 5800H, 4 threads, arms file / one / two / two / one / file in one
+release build, the ids the same in every arm; `~/swarmllm-gate/n1229/headreal.out`), ms a token:
+
+| Q4_K_M | file's layout | laid out for products | in two goes | the head alone | words read exactly |
+|---|---|---|---|---|---|
+| Llama 3.2 3B | 55.6, 55.4 | 55.2, 54.1 | **54.6, 50.9** | 8.4 → 4.0 | 12 of 128,256 |
+| Gemma 2 2B | 49.3, 49.1 | 51.5, 50.2 | **45.0, 42.6** | 14.2 → 7.2 | 520 of 256,000 |
+| Qwen2.5 Coder 7B | 116.2, 115.3 | 115.8, 115.4 | **110.2, 109.6** | 11.5 → 5.2 | 52 of 152,064 |
+
+**What a change must keep.** `the_likeliest_words_are_the_whole_heads` (the best, bit for bit, every other word below),
+`words_too_close_to_tell_apart_are_read_whole` (and the passing over), `a_head_gives_back_the_files_bytes` (a looked-up row,
+a served part), `a_draw_reads_no_more_than_its_best`, `a_forward_read_for_its_best_words_scores_them_as_the_whole_one`.
+Measure on REAL text: a benchmark that feeds one token for ever is the case the first reading cannot answer. A card reads
+its head whole: nothing here runs there.
+
+**Prior art**: SVD-softmax (Shim et al., NeurIPS 2017) previews with a low-rank head and scores the best again; vLLM #60566
+(a draft, 2026) previews in FP8 with a bound per row and reads the whole head for every sampler but the plain ones;
+llama.cpp #34304 (closed) and others keep a second, coarser copy and a fixed number of candidates. Here there is no second
+copy, and the number of candidates is what the bound asks for: on Gemma 2 the likeliest word stood 355th in the preview.
 
 ## A greedy pick is the first of equal maxima, on the card too (2026-10-24, v0.3.251)
 

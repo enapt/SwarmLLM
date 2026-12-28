@@ -476,6 +476,7 @@ fn test_llama4_moe_layer_forward() {
         final_logit_softcap: None,
         figures: Default::default(),
         suppressed_logits: None,
+        reads_best: None,
         shared_passes: 0,
         shared_requests: 0,
         shared_rows: 0,

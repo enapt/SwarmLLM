@@ -46,7 +46,7 @@ Heading = rule; read its section first.
 
 ## Cross-feature compile checks
 
-`cargo check` compiles no `cfg`-gated path: after changing a signature gated code calls, run `cargo check --features llama` and `--features flash-attn --all-targets` (`CANDLE_FLASH_ATTN_CHECK_ONLY=1`). Grep for `#[cfg(` before removing what an unused-warning names; never link (`[`…`]`) a `cfg(feature)` item from an ungated doc comment. A card build's `SplitModel` is `Send` not `Sync`.
+After changing a signature `cfg`-gated code calls, run `cargo check --features llama` and `--features flash-attn --all-targets` (`CANDLE_FLASH_ATTN_CHECK_ONLY=1`). Grep for `#[cfg(` before removing what an unused-warning names; never link (`[`…`]`) a `cfg(feature)` item from an ungated doc comment. A card's `SplitModel` is `Send` not `Sync`.
 
 `CANDLE_FLASH_ATTN_BUILD_DIR` (`.flash-attn-build`, outside `target/`) must exist; an empty env var is not unset.
 
@@ -54,10 +54,10 @@ Heading = rule; read its section first.
 
 ## Decode was bound by launches; a captured dense step is bound by the weight read
 
-Judge a fusion by launch count (`SWARMLLM_COUNT_KERNELS=1`, never in a benchmark; DIAGNOSTICS 3e).
+Judge a fusion by launch count (`SWARMLLM_COUNT_KERNELS=1`, never in a benchmark).
 
-- A product's input is written as Q8_1 by the kernel that makes it (norms, SiLU·up; `residual_norm::q8_rows`, forgotten at every graph cut); a boundary's sum is added in place. A/B `SWARMLLM_NORM_Q8`, `…_SILU_Q8`, `…_ADD_INTO=apart`.
-- **`CudaDevice::alloc_fully_overwritten`** only where the next kernel assigns it all; **`QMatMul::forward_shared`** for projections sharing one activation, joined at load (`layers::merge_projections_sharing_an_input`), read as one (`loader::read_as_one`; A/B `…_MERGE_PROJECTIONS=0`) — on a card its shares are VIEWS (`fast_math::RowView`): `.contiguous()` before an op that needs it; **`layers::value_for_matmul`**: never `.contiguous()` a KV view before a matmul.
+- A product's input is written as Q8_1 by the kernel that makes it (norms, SiLU·up; `residual_norm::q8_rows`, forgotten at every graph cut); a boundary's sum is added in place.
+- **`CudaDevice::alloc_fully_overwritten`** only where the next kernel assigns it all; **`QMatMul::forward_shared`** for projections sharing one activation, joined at load (`layers::merge_projections_sharing_an_input`), read as one (`loader::read_as_one`) — on a card its shares are VIEWS (`fast_math::RowView`): `.contiguous()` before an op that needs it; **`layers::value_for_matmul`**: never `.contiguous()` a KV view before a matmul.
 - ONE CUDA stream per device (`SWARMLLM_CUDA_OWN_STREAM`; guard `the_vendored_attention_kernels_launch_on_the_devices_stream`). A card test takes `cuda_graph::card_to_itself()` first.
 
 → `docs/DIAGNOSTICS.md` § "Where a decode token actually goes"; `docs/invariants/inference.md` § "A decode token is bound by GPU submission COUNT", § "Q|K|V and gate|up are ONE weight"
@@ -72,9 +72,11 @@ A reply with tools offered (`AfterTheReply::for_tools`, REQUIRED by `ModelProces
 
 ## A processor weight may be repacked (#559)
 
-Bytes leave via `QStorage::data()` or `QTensor::rows_bytes`, never `as_ptr`. Same bits at every width. Opt-in: `split::repack_processor_weights_here` (A/B `…_CPU_REPACK=0`); as read: `repack::read_for_products` (`…_LOAD_READ=apart`); prefetch: `cpu_pools::weight_prefetch_for` (`…_REPACK_PREFETCH=0`); ARM: `Kind::pair_up` (`…_REPACK_I8MM=0`); x86 512-bit: `avx512::here` (`…_REPACK_AVX512=0`); time both ways.
+Bytes leave via `QStorage::data()` or `QTensor::rows_bytes`, never `as_ptr`. Same bits at every width. On: `split::repack_processor_weights_here` (A/B `…_CPU_REPACK=0`); as read: `repack::read_for_products` (`…_LOAD_READ=apart`); prefetch: `cpu_pools::FetchProof` (`…_REPACK_PREFETCH=0`); ARM: `Kind::pair_up` (`…_REPACK_I8MM=0`); x86: `avx512::here` (`…_REPACK_AVX512=0`, `…_REPACK_LANES=0`); time both ways.
 
-→ `docs/invariants/inference.md` § "A processor weight repacked"
+A head is read in two goes for a caller that names its best: `SplitModel::reading_the_best` with `sampling::best_a_draw_reads`, never its own number (`…_HEAD_LAYOUT=one`).
+
+→ `docs/invariants/inference.md` § "A processor weight repacked", § "The output head on the…"
 
 ## Several rows on a card go to llama.cpp's int8 tensor-core MMQ (#325)
 
@@ -138,7 +140,7 @@ Never re-derive a decision from `q_len == 1`; ask **`layers::flash_handles_offse
 
 ## A row's attention on the processor is ONE arithmetic, whatever forward carries it (#179)
 
-**`inference::attn_rows`** computes a row for both processor kernels, `key_origin` REQUIRED. A faster kernel joins `the_vector_kernels_are_the_portable_arithmetic_exactly`. The matmul paths and every card are NOT invariant. Decode sums values blocked like a prompt, six-row tiles (A/B `SWARMLLM_DECODE_PV=keys`, `…_QK_ROWS=4`, `…_PV_ROWS=4`).
+**`inference::attn_rows`** computes a row for both processor kernels, `key_origin` REQUIRED. A faster kernel joins `the_vector_kernels_are_the_portable_arithmetic_exactly`. The matmul paths and every card are NOT invariant. Six-row tiles, eight on 512 bits (`fast_math::wide_registers`). A/B `SWARMLLM_FLOAT_AVX512=0`.
 
 → `docs/invariants/inference.md` § "A row's attention on the processor does not depend on the forward it is in"
 
@@ -196,7 +198,7 @@ Each takes committed positions only; a failure stops it, never the reply; a head
 
 ## A sliding window is cut where it binds, its cache keeps the window (#278, #281)
 
-**`split::SlidingWindow::read`** is the one reading of a window; **`LayerWeights::keys_in_window`** applies it for both entry points (A/B `SWARMLLM_SLIDING_WINDOW=0`); **`kv_budget::KvGrowth`** is the one price of a window. Per layer, never assumed: **`split::query_scale`**, **`split::rope::LayerRope::read`**, **`split::attention_shapes`** (a model-wide figure: the WIDEST layer); **`GgufTensorMeta::runs_only_whole`** keeps a per-layer-input model on one computer; a path that splits or pre-embeds asks. **Qwen4's table of the same name** (`split::reading_layer`, #788) stays on DISK (`kept_off_the_card`), its layer in the first segment (`first_cut`). Past 2,048 positions its rows choose what they read (**`layers::KeyIndex`**: key heads past its own). A drafter beside its four streams reads ONE row a word (`one_row_a_word`).
+**`split::SlidingWindow::read`** is the one reading of a window; **`LayerWeights::keys_in_window`** applies it for both entry points; **`kv_budget::KvGrowth`** is the one price of a window. Per layer, never assumed: **`split::query_scale`**, **`split::rope::LayerRope::read`**, **`split::attention_shapes`** (a model-wide figure: the WIDEST layer); **`GgufTensorMeta::runs_only_whole`** keeps a per-layer-input model on one computer; a path that splits or pre-embeds asks. **Qwen4's table of the same name** (`split::reading_layer`, #788) stays on DISK (`kept_off_the_card`), its layer in the first segment (`first_cut`). Past 2,048 positions its rows choose what they read (**`layers::KeyIndex`**: key heads past its own). A drafter beside its four streams reads ONE row a word (`one_row_a_word`).
 
 → `docs/invariants/inference.md` § "A sliding window is cut where it binds" through § "Gemma 4's E2B and E4B…"; § "Qwen4's table…", § "Qwen4's attention…"
 

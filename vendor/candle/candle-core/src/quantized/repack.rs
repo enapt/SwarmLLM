@@ -186,6 +186,10 @@ macro_rules! simd_or_scalar {
     }};
 }
 
+// After the macro above, which it uses.
+mod head;
+pub use head::{readings, HeadInTwo};
+
 /// Whether this build has a repacked kernel for this machine — the same compile-time gate the
 /// plain Q4_K kernels use (`k_quants`' `#[cfg(target_feature = "avx2")]`).
 pub const KERNEL: bool = cfg!(any(
@@ -439,6 +443,32 @@ pub(super) fn read_for_products<R: std::io::Read>(
     for_kind(dtype, Read { reader, rows, kb }).map(|r| r.map(super::QStorage::Cpu))
 }
 
+/// Is a processor output head of `dtype` and `dims` kept as [`HeadInTwo`] here ([`read_head`])? Not where
+/// this process keeps the file's layout, for another type, or for a head of fewer words than are worth it.
+pub(super) fn reads_a_head_in_two(dtype: GgmlDType, dims: &[usize]) -> bool {
+    let &[rows, k] = dims else { return false };
+    let four_rows = k.div_ceil(QK_K).checked_mul(4 * std::mem::size_of::<BlockQ6K>());
+    dtype == GgmlDType::Q6K && repacks_shape(dtype, dims) && rows >= 4096 && four_rows.is_some_and(|bytes| bytes <= READ_BYTES)
+}
+
+/// Does this process keep a Q6_K output head as [`HeadInTwo`]?
+pub fn keeps_a_head_in_two() -> bool {
+    reads_a_head_in_two(GgmlDType::Q6K, &[4096, QK_K])
+}
+
+/// The head of `dims` read off `reader`, where [`reads_a_head_in_two`].
+pub(super) fn read_head<R: std::io::Read>(reader: &mut R, dims: &[usize]) -> Result<super::QStorage> {
+    let &[rows, k] = dims else { crate::bail!("an output head of {dims:?}") };
+    let head = HeadInTwo::read(reader, rows, k / QK_K)?;
+    KindQ6K::counter().fetch_add(1, Ordering::Relaxed);
+    Ok(super::QStorage::Cpu(Box::new(head)))
+}
+
+/// Groups of four rows in a read of `read_bytes` ([`read_in_parts`]).
+fn groups_a_read<K: Kind>(groups: usize, kb: usize, read_bytes: usize) -> usize {
+    (read_bytes / (4 * kb * std::mem::size_of::<K::Plain>())).clamp(1, groups)
+}
+
 /// [`read_for_products`]' blocks, `read_bytes` read at a time.
 fn read_packed<K: Kind, R: std::io::Read>(
     reader: &mut R,
@@ -447,13 +477,31 @@ fn read_packed<K: Kind, R: std::io::Read>(
     read_bytes: usize,
 ) -> Result<Vec<K::Block>> {
     let group_bytes = 4 * kb * std::mem::size_of::<K::Plain>();
-    let a_read = (read_bytes / group_bytes).clamp(1, groups);
     let mut out = Vec::new();
     // The count is a file's word (its tensor's shape): refused, never an abort.
     let n = groups.checked_mul(kb).filter(|&n| out.try_reserve_exact(n).is_ok());
     let Some(n) = n else {
         crate::bail!("a weight of {groups} x {group_bytes} bytes is more than this computer can hold")
     };
+    let parts = out.spare_capacity_mut()[..n].chunks_mut(groups_a_read::<K>(groups, kb, read_bytes) * kb);
+    read_in_parts::<K, R, _>(reader, groups, kb, read_bytes, parts, |plain, part| pack_groups::<K>(kb, plain, part))?;
+    // SAFETY: every part of the first `n` was packed above, or an error returned.
+    unsafe { out.set_len(n) };
+    Ok(out)
+}
+
+/// `groups` groups of four plain rows read off `reader`, [`groups_a_read`] at a time, each handed to
+/// `pack` with its place among `parts` while the next is read.
+fn read_in_parts<K: Kind, R: std::io::Read, P: Send>(
+    reader: &mut R,
+    groups: usize,
+    kb: usize,
+    read_bytes: usize,
+    parts: impl Iterator<Item = P>,
+    pack: impl Fn(&[K::Plain], P) + Sync,
+) -> Result<()> {
+    let group_bytes = 4 * kb * std::mem::size_of::<K::Plain>();
+    let a_read = groups_a_read::<K>(groups, kb, read_bytes);
     // Taken, not borrowed: a thread of the pool may take up another load while it waits.
     let mut chunks = CHUNKS.take();
     let read = (|| -> Result<()> {
@@ -464,15 +512,16 @@ fn read_packed<K: Kind, R: std::io::Read>(
                 chunk.resize(words, 0);
             }
         }
-        let mut left = groups - a_read;
+        let (mut this, mut left) = (a_read, groups - a_read);
         reader.read_exact(&mut bytes_of(now)[..a_read * group_bytes])?;
-        for part in out.spare_capacity_mut()[..n].chunks_mut(a_read * kb) {
-            let plain = &bytes_of(now)[..part.len() / kb * group_bytes];
-            let then = left.min(a_read);
-            left -= then;
-            let ahead = &mut bytes_of(next)[..then * group_bytes];
+        for part in parts {
+            let plain = &bytes_of(now)[..this * group_bytes];
+            this = left.min(a_read);
+            left -= this;
+            let ahead = &mut bytes_of(next)[..this * group_bytes];
+            let pack = &pack;
             rayon::in_place_scope(|s| {
-                s.spawn(|_| pack_groups::<K>(kb, super::as_t_slice(plain), part));
+                s.spawn(move |_| pack(super::as_t_slice(plain), part));
                 reader.read_exact(ahead)
             })?;
             std::mem::swap(now, next);
@@ -480,10 +529,7 @@ fn read_packed<K: Kind, R: std::io::Read>(
         Ok(())
     })();
     CHUNKS.set(chunks);
-    read?;
-    // SAFETY: every part of the first `n` was packed above, or an error returned.
-    unsafe { out.set_len(n) };
-    Ok(out)
+    read
 }
 
 /// A chunk's words as bytes: aligned for every plain block type (f32 at most).
@@ -1003,6 +1049,22 @@ pub unsafe trait Kind: Send + Sync + Sized + 'static {
         Self::dot::<NY>(x[0], ys, sums, &mut out[0]);
         Self::dot::<NY>(x[1], ys, sums, &mut out[1]);
     }
+    /// Whether `m` activation rows meet FOUR groups a pass here ([`Kind::dot_four`]).
+    fn four_groups_a_pass(_m: usize) -> bool {
+        false
+    }
+    /// Four groups (sixteen weight rows) against `NY` activation rows — the bits of a [`Kind::dot`] on each.
+    #[inline(always)]
+    fn dot_four<const NY: usize>(
+        x: [&[Self::Block]; 4],
+        ys: [&[Self::Act]; NY],
+        sums: [&[[f32; 8]]; NY],
+        out: &mut [[[f32; 4]; NY]; 4],
+    ) {
+        for (x, out) in x.into_iter().zip(out) {
+            Self::dot::<NY>(x, ys, sums, out);
+        }
+    }
     /// A repacked storage of this kind, where `r` is one.
     fn of(r: RepackedRef<'_>) -> Option<&Repacked<Self>>;
     /// This kind's storage as a [`RepackedRef`].
@@ -1065,7 +1127,7 @@ unsafe impl Kind for KindQ4K {
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
     fn two_groups_a_pass(m: usize) -> bool {
-        avx512::two_groups(m)
+        avx512::two_groups(m) || (m > ROWS_A_PASS && !avx512::here() && avx2::lanes_vnni())
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
     #[inline(always)]
@@ -1074,8 +1136,22 @@ unsafe impl Kind for KindQ4K {
             // SAFETY: the processor has every feature the kernel is compiled for.
             return unsafe { avx512::dot_pair_low_four::<NY, BlockQ4KR4>(x, ys, sums, out) };
         }
+        if avx2::lanes_vnni() {
+            // SAFETY: the processor has AVX-VNNI; the rows are whole blocks.
+            return unsafe { avx2::dot_pair_by_lanes::<NY, BlockQ4KR4>(x, ys, sums, out) };
+        }
         Self::dot::<NY>(x[0], ys, sums, &mut out[0]);
         Self::dot::<NY>(x[1], ys, sums, &mut out[1]);
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
+    fn four_groups_a_pass(m: usize) -> bool {
+        m > ROWS_A_PASS && avx512::here() && avx2::lanes()
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
+    #[inline(always)]
+    fn dot_four<const NY: usize>(x: [&[BlockQ4KR4]; 4], ys: [&[BlockQ8K]; NY], sums: [&[[f32; 8]]; NY], out: &mut [[[f32; 4]; NY]; 4]) {
+        // SAFETY: asked for only where [`Kind::four_groups_a_pass`] found the processor's features.
+        unsafe { avx512::dot_four_by_lanes::<NY, BlockQ4KR4>(x, ys, sums, out) }
     }
     #[inline(always)]
     fn dot<const NY: usize>(x: &[BlockQ4KR4], ys: [&[BlockQ8K]; NY], sums: [&[[f32; 8]]; NY], out: &mut [[f32; 4]; NY]) {
@@ -1278,7 +1354,7 @@ unsafe impl Kind for KindQ5K {
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
     fn two_groups_a_pass(m: usize) -> bool {
-        avx512::two_groups(m)
+        avx512::two_groups(m) || (m > ROWS_A_PASS && !avx512::here() && avx2::lanes_vnni())
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
     #[inline(always)]
@@ -1287,8 +1363,22 @@ unsafe impl Kind for KindQ5K {
             // SAFETY: the processor has every feature the kernel is compiled for.
             return unsafe { avx512::dot_pair_low_four::<NY, BlockQ5KR4>(x, ys, sums, out) };
         }
+        if avx2::lanes_vnni() {
+            // SAFETY: the processor has AVX-VNNI; the rows are whole blocks.
+            return unsafe { avx2::dot_pair_by_lanes::<NY, BlockQ5KR4>(x, ys, sums, out) };
+        }
         Self::dot::<NY>(x[0], ys, sums, &mut out[0]);
         Self::dot::<NY>(x[1], ys, sums, &mut out[1]);
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
+    fn four_groups_a_pass(m: usize) -> bool {
+        m > ROWS_A_PASS && avx512::here() && avx2::lanes()
+    }
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
+    #[inline(always)]
+    fn dot_four<const NY: usize>(x: [&[BlockQ5KR4]; 4], ys: [&[BlockQ8K]; NY], sums: [&[[f32; 8]]; NY], out: &mut [[[f32; 4]; NY]; 4]) {
+        // SAFETY: asked for only where [`Kind::four_groups_a_pass`] found the processor's features.
+        unsafe { avx512::dot_four_by_lanes::<NY, BlockQ5KR4>(x, ys, sums, out) }
     }
     #[inline(always)]
     fn dot<const NY: usize>(x: &[BlockQ5KR4], ys: [&[BlockQ8K]; NY], sums: [&[[f32; 8]]; NY], out: &mut [[f32; 4]; NY]) {
@@ -1732,15 +1822,124 @@ mod avx2 {
         }
     }
 
+    /// Do several rows' products read weights BY LANES where the processor multiplies them in one instruction:
+    /// [`dot_pair_by_lanes`], [`super::avx512::dot_four_by_lanes`]? A/B `SWARMLLM_REPACK_LANES=0`.
+    pub(super) fn lanes() -> bool {
+        static LANES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *LANES.get_or_init(|| std::env::var("SWARMLLM_REPACK_LANES").map_or(true, |v| v != "0"))
+    }
+
+    /// Does this processor run [`dot_pair_by_lanes`]: Intel from Alder Lake, whose laptops and desktops have no
+    /// 512-bit registers, AMD from Zen 5?
+    pub(super) fn lanes_vnni() -> bool {
+        static VNNI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        lanes() && *VNNI.get_or_init(|| is_x86_feature_detected!("avxvnni"))
+    }
+
+    /// [`dot`] on two groups in one pass: a register holds the same four quants of EIGHT weight rows, so what
+    /// they meet is an activation's four bytes broadcast from memory, which a load does, where [`block`]
+    /// shuffles each activation row four times a group, and one `vpdpbusd` multiplies and sums them. The first
+    /// sixteen quants of each 32 and the last are summed apart, as [`block`]'s two halves are, and every float
+    /// operation is done in its order: the same bits. Without that instruction the same layout LOSES to
+    /// [`block`] on a Zen 3, which therefore keeps it.
+    #[target_feature(enable = "avxvnni")]
+    pub(super) unsafe fn dot_pair_by_lanes<const NY: usize, B: LowFour>(
+        x: [&[B]; 2],
+        ys: [&[BlockQ8K]; NY],
+        sums: [&[[f32; 8]]; NY],
+        out: &mut [[[f32; 4]; NY]; 2],
+    ) {
+        let mf = _mm256_set1_epi8(0xf);
+        let m10 = _mm256_set1_epi8(0x10);
+        let mut acc = [[_mm256_setzero_ps(); 2]; NY];
+        let ahead = super::weight_prefetch();
+        for (ibl, (a, b)) in x[0].iter().zip(x[1]).enumerate() {
+            if ahead != 0 {
+                prefetch_block(a, ahead);
+                prefetch_block(b, ahead);
+            }
+            let (mut ha, mut hb) = ([0u32; 8], [0u32; 8]);
+            let Head { d4: da, mins: ma } = head(a.low(), &mut ha);
+            let Head { d4: db, mins: mb } = head(b.low(), &mut hb);
+            let d4 = _mm256_permute2f128_ps::<0x20>(da, db);
+            for i in 0..4 {
+                let first = _mm256_permute2f128_ps::<0x20>(ma[i], mb[i]);
+                let last = _mm256_permute2f128_ps::<0x31>(ma[i], mb[i]);
+                for iy in 0..NY {
+                    let s = sums[iy].get_unchecked(ibl);
+                    acc[iy][0] = _mm256_fmadd_ps(first, _mm256_broadcast_ss(&s[i]), acc[iy][0]);
+                    acc[iy][1] = _mm256_fmadd_ps(last, _mm256_broadcast_ss(&s[i + 4]), acc[iy][1]);
+                }
+            }
+            let mut isum = [[_mm256_setzero_si256(); 2]; NY];
+            let (qa, qb) = (a.low().qs.as_ptr(), b.low().qs.as_ptr());
+            let y: [*const i32; NY] = std::array::from_fn(|iy| ys[iy].get_unchecked(ibl).qs.as_ptr() as *const i32);
+            for ib in 0..8 {
+                let h = _mm_unpacklo_epi32(_mm_cvtsi32_si128(ha[ib] as i32), _mm_cvtsi32_si128(hb[ib] as i32));
+                let scales = _mm256_cvtepu8_epi32(h);
+                for half in 0..2 {
+                    let mut t = [_mm256_setzero_si256(); NY];
+                    for w in 0..2 {
+                        let at = 64 * ib + 32 * w + 16 * half;
+                        let bits = _mm256_inserti128_si256::<1>(
+                            _mm256_castsi128_si256(_mm_loadu_si128(qa.add(at) as *const __m128i)),
+                            _mm_loadu_si128(qb.add(at) as *const __m128i),
+                        );
+                        let mut q0 = _mm256_and_si256(bits, mf);
+                        let mut q1 = _mm256_and_si256(_mm256_srli_epi16::<4>(bits), mf);
+                        if B::HIGH {
+                            // Each quant's fifth bit, as 16 ([`block`]).
+                            let h = _mm256_inserti128_si256::<1>(
+                                _mm256_castsi128_si256(_mm_loadu_si128(a.high().as_ptr().add(16 * ib) as *const __m128i)),
+                                _mm_loadu_si128(b.high().as_ptr().add(16 * ib) as *const __m128i),
+                            );
+                            let h = if half == 0 { _mm256_slli_epi16::<4>(h) } else { h };
+                            let h = if w == 0 { h } else { _mm256_srli_epi16::<2>(h) };
+                            q0 = _mm256_or_si256(q0, _mm256_and_si256(m10, h));
+                            q1 = _mm256_or_si256(q1, _mm256_and_si256(m10, _mm256_srli_epi16::<1>(h)));
+                        }
+                        let step = 8 * ib + 4 * half + w;
+                        for iy in 0..NY {
+                            let y0 = _mm256_set1_epi32(y[iy].add(step).read_unaligned());
+                            let y1 = _mm256_set1_epi32(y[iy].add(step + 2).read_unaligned());
+                            t[iy] = _mm256_dpbusd_avx_epi32(t[iy], q0, y0);
+                            t[iy] = _mm256_dpbusd_avx_epi32(t[iy], q1, y1);
+                        }
+                    }
+                    for iy in 0..NY {
+                        isum[iy][half] = if B::HIGH {
+                            // Sixteen products reach ±63,488.
+                            _mm256_add_epi32(isum[iy][half], _mm256_mullo_epi32(t[iy], scales))
+                        } else {
+                            // Sixteen products of quants 0..15 stay inside ±30,720, a signed 16 bits.
+                            _mm256_dpwssd_avx_epi32(isum[iy][half], t[iy], scales)
+                        };
+                    }
+                }
+            }
+            for iy in 0..NY {
+                let d = _mm256_mul_ps(d4, _mm256_set1_ps(ys[iy].get_unchecked(ibl).d));
+                for half in 0..2 {
+                    acc[iy][half] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(isum[iy][half]), acc[iy][half]);
+                }
+            }
+        }
+        for iy in 0..NY {
+            let s = _mm256_add_ps(acc[iy][0], acc[iy][1]);
+            _mm_storeu_ps(out[0][iy].as_mut_ptr(), _mm256_castps256_ps128(s));
+            _mm_storeu_ps(out[1][iy].as_mut_ptr(), _mm256_extractf128_ps::<1>(s));
+        }
+    }
+
     /// Each row's two 8-bit scales of a 32-weight group side by side: `[r0 s0, r0 s1, r1 s0, ...]`.
     static Q6K_SCALES: [u8; 32] = [0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15, 0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15];
 
     /// A Q6_K block's scales as [`dot_q6k`] meets them with the activation's sums per 16: groups
     /// 0 and 4, 1 and 5, 2 and 6, 3 and 7.
     #[inline(always)]
-    pub(super) unsafe fn scales_by_sixteens(b: &BlockQ6KR4) -> [__m256i; 4] {
+    pub(super) unsafe fn scales_by_sixteens(scales: &[i8; 64]) -> [__m256i; 4] {
         let shuff = _mm256_loadu_si256(Q6K_SCALES.as_ptr() as *const __m256i);
-        let sp = b.scales.as_ptr() as *const __m128i;
+        let sp = scales.as_ptr() as *const __m128i;
         // Groups 0-3 and 4-7, each row's two scales side by side.
         let t1 = _mm256_shuffle_epi8(_mm256_cvtepi8_epi16(_mm_loadu_si128(sp)), shuff);
         let t2 = _mm256_shuffle_epi8(_mm256_cvtepi8_epi16(_mm_loadu_si128(sp.add(1))), shuff);
@@ -1770,7 +1969,7 @@ mod avx2 {
             let dl = _mm_cvtph_ps(_mm_loadl_epi64(b.d.as_ptr() as *const __m128i));
             let d4 = _mm256_set_m128(dl, dl);
             let min = _mm256_mul_ps(d4, _mm256_set1_ps(-32.0));
-            let [s1, s2, s3, s4] = scales_by_sixteens(b);
+            let [s1, s2, s3, s4] = scales_by_sixteens(&b.scales);
             for iy in 0..NY {
                 let bsums = _mm256_loadu_si256(ys[iy][ibl].bsums.as_ptr() as *const __m256i);
                 let mut sumi = _mm256_madd_epi16(s1, _mm256_shuffle_epi32(bsums, 0x00));
@@ -2282,6 +2481,116 @@ mod avx512 {
         finish::<NY>(&acc, out);
     }
 
+    /// Four 128-bit pieces side by side.
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn four(p: [*const u8; 4]) -> __m512i {
+        let v = _mm512_castsi128_si512(_mm_loadu_si128(p[0] as *const __m128i));
+        let v = _mm512_inserti32x4::<1>(v, _mm_loadu_si128(p[1] as *const __m128i));
+        let v = _mm512_inserti32x4::<2>(v, _mm_loadu_si128(p[2] as *const __m128i));
+        _mm512_inserti32x4::<3>(v, _mm_loadu_si128(p[3] as *const __m128i))
+    }
+
+    /// The low halves of four side by side, or the high ones.
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    fn halves<const HIGH: bool>(v: [__m256; 4]) -> __m512 {
+        if HIGH {
+            both(_mm256_permute2f128_ps::<0x31>(v[0], v[1]), _mm256_permute2f128_ps::<0x31>(v[2], v[3]))
+        } else {
+            both(_mm256_permute2f128_ps::<0x20>(v[0], v[1]), _mm256_permute2f128_ps::<0x20>(v[2], v[3]))
+        }
+    }
+
+    /// [`super::avx2::dot_pair_by_lanes`] on FOUR groups: a register holds the same four quants of
+    /// sixteen weight rows, and one `vpdpbusd` with the activation's four bytes broadcast from
+    /// memory multiplies and sums them. 10 instructions a 32-weight step and activation row for
+    /// sixteen weight rows, where [`dot_pair_low_four`] takes 10 for eight.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+    pub(super) unsafe fn dot_four_by_lanes<const NY: usize, B: LowFour>(
+        x: [&[B]; 4],
+        ys: [&[BlockQ8K]; NY],
+        sums: [&[[f32; 8]]; NY],
+        out: &mut [[[f32; 4]; NY]; 4],
+    ) {
+        let mf = _mm512_set1_epi8(0xf);
+        let m10 = _mm512_set1_epi8(0x10);
+        let mut acc = [[_mm512_setzero_ps(); 2]; NY];
+        let ahead = super::weight_prefetch();
+        for ibl in 0..x[0].len() {
+            let b: [&B; 4] = std::array::from_fn(|g| x[g].get_unchecked(ibl));
+            if ahead != 0 {
+                b.iter().for_each(|b| prefetch_block(*b, ahead));
+            }
+            let mut hd = [[0u32; 8]; 4];
+            let [h0, h1, h2, h3] = &mut hd;
+            let heads = [head(b[0].low(), h0), head(b[1].low(), h1), head(b[2].low(), h2), head(b[3].low(), h3)];
+            let d4 = halves::<false>([heads[0].d4, heads[1].d4, heads[2].d4, heads[3].d4]);
+            for i in 0..4 {
+                let m = [heads[0].mins[i], heads[1].mins[i], heads[2].mins[i], heads[3].mins[i]];
+                let (first, last) = (halves::<false>(m), halves::<true>(m));
+                for iy in 0..NY {
+                    let s = sums[iy].get_unchecked(ibl);
+                    acc[iy][0] = _mm512_fmadd_ps(first, _mm512_set1_ps(s[i]), acc[iy][0]);
+                    acc[iy][1] = _mm512_fmadd_ps(last, _mm512_set1_ps(s[i + 4]), acc[iy][1]);
+                }
+            }
+            let mut isum = [[_mm512_setzero_si512(); 2]; NY];
+            let q: [*const u8; 4] = [b[0].low().qs.as_ptr(), b[1].low().qs.as_ptr(), b[2].low().qs.as_ptr(), b[3].low().qs.as_ptr()];
+            let hq: [*const u8; 4] = [b[0].high().as_ptr(), b[1].high().as_ptr(), b[2].high().as_ptr(), b[3].high().as_ptr()];
+            let y: [*const i32; NY] = std::array::from_fn(|iy| ys[iy].get_unchecked(ibl).qs.as_ptr() as *const i32);
+            for ib in 0..8 {
+                // A weight row's scale in the low half of its lane, 0 in the high one.
+                let h = _mm_set_epi32(hd[3][ib] as i32, hd[2][ib] as i32, hd[1][ib] as i32, hd[0][ib] as i32);
+                let scales = _mm512_cvtepu8_epi32(h);
+                for half in 0..2 {
+                    let mut t = [_mm512_setzero_si512(); NY];
+                    for w in 0..2 {
+                        let at = 64 * ib + 32 * w + 16 * half;
+                        let bits = four([q[0].add(at), q[1].add(at), q[2].add(at), q[3].add(at)]);
+                        let mut q0 = _mm512_and_si512(bits, mf);
+                        let mut q1 = _mm512_and_si512(_mm512_srli_epi16::<4>(bits), mf);
+                        if B::HIGH {
+                            let at = 16 * ib;
+                            let h = four([hq[0].add(at), hq[1].add(at), hq[2].add(at), hq[3].add(at)]);
+                            let h = if half == 0 { _mm512_slli_epi16::<4>(h) } else { h };
+                            let h = if w == 0 { h } else { _mm512_srli_epi16::<2>(h) };
+                            q0 = _mm512_or_si512(q0, _mm512_and_si512(m10, h));
+                            q1 = _mm512_or_si512(q1, _mm512_and_si512(m10, _mm512_srli_epi16::<1>(h)));
+                        }
+                        let step = 8 * ib + 4 * half + w;
+                        for iy in 0..NY {
+                            t[iy] = _mm512_dpbusd_epi32(t[iy], q0, _mm512_set1_epi32(y[iy].add(step).read_unaligned()));
+                            t[iy] = _mm512_dpbusd_epi32(t[iy], q1, _mm512_set1_epi32(y[iy].add(step + 2).read_unaligned()));
+                        }
+                    }
+                    for iy in 0..NY {
+                        isum[iy][half] = if B::HIGH {
+                            // Sixteen products reach ±63,488.
+                            _mm512_add_epi32(isum[iy][half], _mm512_mullo_epi32(t[iy], scales))
+                        } else {
+                            // Sixteen products of quants 0..15 stay inside ±30,720, a signed 16 bits.
+                            _mm512_dpwssd_epi32(isum[iy][half], t[iy], scales)
+                        };
+                    }
+                }
+            }
+            for iy in 0..NY {
+                let d = _mm512_mul_ps(d4, _mm512_set1_ps(ys[iy].get_unchecked(ibl).d));
+                for half in 0..2 {
+                    acc[iy][half] = _mm512_fmadd_ps(d, _mm512_cvtepi32_ps(isum[iy][half]), acc[iy][half]);
+                }
+            }
+        }
+        for iy in 0..NY {
+            let s = _mm512_add_ps(acc[iy][0], acc[iy][1]);
+            _mm_storeu_ps(out[0][iy].as_mut_ptr(), _mm512_extractf32x4_ps::<0>(s));
+            _mm_storeu_ps(out[1][iy].as_mut_ptr(), _mm512_extractf32x4_ps::<1>(s));
+            _mm_storeu_ps(out[2][iy].as_mut_ptr(), _mm512_extractf32x4_ps::<2>(s));
+            _mm_storeu_ps(out[3][iy].as_mut_ptr(), _mm512_extractf32x4_ps::<3>(s));
+        }
+    }
+
     /// Q6_K's group `ib`: its quants (0..63), sixteen to a weight row in each of the two.
     #[inline]
     #[target_feature(enable = "avx512f,avx512bw")]
@@ -2316,7 +2625,7 @@ mod avx512 {
             };
             let d4 = both(twice(a), twice(b));
             let min = _mm512_mul_ps(d4, _mm512_set1_ps(-32.0));
-            let (sa, sb) = (super::avx2::scales_by_sixteens(a), super::avx2::scales_by_sixteens(b));
+            let (sa, sb) = (super::avx2::scales_by_sixteens(&a.scales), super::avx2::scales_by_sixteens(&b.scales));
             let s = [both_i(sa[0], sb[0]), both_i(sa[1], sb[1]), both_i(sa[2], sb[2]), both_i(sa[3], sb[3])];
             for iy in 0..NY {
                 let y = _mm512_broadcast_i64x4(_mm256_loadu_si256(ys[iy][ibl].bsums.as_ptr() as *const __m256i));
@@ -2544,7 +2853,7 @@ mod neon {
     /// bytes `4 * LANE..4 * LANE + 4` of `b`, added to `acc`. ARM `vdotq_laneq_s32`, written as
     /// `asm!` for the reason `neon::vdotq_s32` is (the intrinsic is stable only from Rust 1.98).
     #[inline(always)]
-    unsafe fn sdot_lane<const LANE: i32>(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+    pub(super) unsafe fn sdot_lane<const LANE: i32>(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
         let mut acc = acc;
         core::arch::asm!(
             "sdot {acc:v}.4s, {a:v}.16b, {b:v}.4b[{lane}]",
@@ -3201,6 +3510,49 @@ fn group_pair_rows<K: Kind>(
     }
 }
 
+/// [`group_rows`] for four groups in one pass ([`Kind::dot_four`]): `put(row, k, value)`, `k` 0..16.
+fn group_four_rows<K: Kind>(
+    w: [&[K::Block]; 4],
+    ys: &[K::Act],
+    sums: &[[f32; 8]],
+    kb: usize,
+    r0: usize,
+    c: usize,
+    mut put: impl FnMut(usize, usize, f32),
+) {
+    fn run<K: Kind, const NY: usize>(
+        w: [&[K::Block]; 4],
+        ys: &[K::Act],
+        sums: &[[f32; 8]],
+        kb: usize,
+        r0: usize,
+        put: &mut impl FnMut(usize, usize, f32),
+    ) {
+        let y: [&[K::Act]; NY] = std::array::from_fn(|i| &ys[(r0 + i) * kb..(r0 + i + 1) * kb]);
+        let s: [&[[f32; 8]]; NY] = std::array::from_fn(|i| sums.get((r0 + i) * kb..(r0 + i + 1) * kb).unwrap_or(&[]));
+        let mut out = [[[0f32; 4]; NY]; 4];
+        K::dot_four::<NY>(w, y, s, &mut out);
+        for (g, rows) in out.iter().enumerate() {
+            for (i, o) in rows.iter().enumerate() {
+                for (k, &v) in o.iter().enumerate() {
+                    put(r0 + i, 4 * g + k, v);
+                }
+            }
+        }
+    }
+    match c {
+        8 => run::<K, 8>(w, ys, sums, kb, r0, &mut put),
+        7 => run::<K, 7>(w, ys, sums, kb, r0, &mut put),
+        6 => run::<K, 6>(w, ys, sums, kb, r0, &mut put),
+        5 => run::<K, 5>(w, ys, sums, kb, r0, &mut put),
+        4 => run::<K, 4>(w, ys, sums, kb, r0, &mut put),
+        3 => run::<K, 3>(w, ys, sums, kb, r0, &mut put),
+        2 => run::<K, 2>(w, ys, sums, kb, r0, &mut put),
+        1 => run::<K, 1>(w, ys, sums, kb, r0, &mut put),
+        _ => unreachable!("group_four_rows: {c} rows a pass"),
+    }
+}
+
 /// Does a many-row product take two groups a pass where its kind can ([`Kind::two_groups_a_pass`])? A/B
 /// `SWARMLLM_REPACK_PAIRS=0`: one group a pass, as before (the same bits either way).
 fn pairs() -> bool {
@@ -3304,12 +3656,23 @@ impl<K: Kind> Repacked<K> {
         let kb = self.kb;
         let row_block = super::k_quants::row_block_for::<K::Plain>(kb).max(1);
         let pass = if TWO { K::rows_a_pass() } else { ROWS_A_PASS };
+        let four = TWO && K::four_groups_a_pass(m);
         let mut base = 0;
         while base < m {
             let end = (base + row_block).min(m);
             let (mut g, last) = (first / 4, (first + width) / 4);
             while g < last {
                 let mut r0 = base;
+                if four && g + 3 < last {
+                    let w = [self.group(g), self.group(g + 1), self.group(g + 2), self.group(g + 3)];
+                    while r0 < end {
+                        let c = (end - r0).min(ROWS_A_PASS);
+                        group_four_rows::<K>(w, ys, sums, kb, r0, c, |r, k, v| put(r, 4 * g + k - first, v));
+                        r0 += c;
+                    }
+                    g += 4;
+                    continue;
+                }
                 if TWO && g + 1 < last {
                     let w = [self.group(g), self.group(g + 1)];
                     while r0 < end {
@@ -3370,11 +3733,14 @@ fn repacks_shape(dtype: GgmlDType, dims: &[usize]) -> bool {
 }
 
 /// `q` as a product's weight (`QMatMul::from_arc`): repacked where this process does that
-/// ([`repacks_shape`]) and nothing else holds it. A tensor shared with a reader of its rows — a
-/// tied output head shares the token table — stays as it is.
+/// ([`repacks_shape`]) and nothing else holds it. A tensor shared with a reader of its rows stays
+/// as it is; a tied output head, which shares the token table, is read repacked
+/// (`gguf_file::Content::output_head`), and the lookup takes its rows from there (`rows_bytes`).
 pub(crate) fn for_products(q: std::sync::Arc<super::QTensor>) -> std::sync::Arc<super::QTensor> {
     let eligible = match &q.storage {
-        super::QStorage::Cpu(s) => repacks_shape(s.dtype(), q.shape.dims()) && s.as_repacked().is_none(),
+        super::QStorage::Cpu(s) => {
+            repacks_shape(s.dtype(), q.shape.dims()) && s.as_repacked().is_none() && !s.stays_as_it_is()
+        }
         _ => false,
     };
     if !eligible {
@@ -3889,15 +4255,22 @@ mod tests {
         assert_eq!(KindQ6K::pair_up(&ys, &[], 16, 4, 128).is_some(), on);
     }
 
-    /// 512-bit registers are what the test above compared, where the processor has them.
+    /// 512-bit registers are what the test above compared, where the processor has them, and rows by lanes
+    /// where it multiplies them in one instruction, with those registers or without.
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "f16c"))]
     #[test]
     fn a_prompts_rows_take_512_bits_where_the_processor_has_them() {
         let on = is_x86_feature_detected!("avx512vbmi")
             && is_x86_feature_detected!("avx512vnni")
             && std::env::var("SWARMLLM_REPACK_AVX512").as_deref() != Ok("0");
-        assert_eq!(KindQ4K::two_groups_a_pass(9), on);
-        assert_eq!(KindQ5K::two_groups_a_pass(9), on);
+        let lanes = std::env::var("SWARMLLM_REPACK_LANES").as_deref() != Ok("0");
+        let two = on || (lanes && is_x86_feature_detected!("avxvnni"));
+        assert_eq!(KindQ4K::two_groups_a_pass(9), two);
+        assert_eq!(KindQ5K::two_groups_a_pass(9), two);
+        for four_groups in [KindQ4K::four_groups_a_pass, KindQ5K::four_groups_a_pass] {
+            assert_eq!((four_groups(8), four_groups(9)), (false, on && lanes));
+        }
+        assert!(!KindQ6K::four_groups_a_pass(9));
         assert_eq!(KindQ6K::two_groups_a_pass(9), on);
         assert_eq!(KindQ2K::two_groups_a_pass(9), on);
         assert_eq!(KindQ3K::two_groups_a_pass(9), on && !avx512::halved());

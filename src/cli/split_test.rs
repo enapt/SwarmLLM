@@ -174,7 +174,10 @@ pub async fn test_split_inference(
             candle_core::Tensor::from_vec(vec![last_token], &[1, 1], &candle_core::Device::Cpu)?;
 
         let logits = tokio::task::block_in_place(|| {
-            model.forward(&input, index_pos, &kv_store, test_request_id)
+            // Greedy below: the draw reads the highest score alone.
+            model.reading_the_best(Some(1), |model| {
+                model.forward(&input, index_pos, &kv_store, test_request_id)
+            })
         })
         .map_err(|e| anyhow::anyhow!("{e}"))?;
         let token_id = sample_token(&logits, 0.0, 1.0).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -219,6 +222,13 @@ pub async fn test_split_inference(
                 steps as f64 / secs
             );
         }
+    }
+    let [first, groups, whole] = candle_core::quantized::repack::readings();
+    if first + whole > 0 {
+        println!(
+            "Output head: {first} words found in its first reading ({:.0} groups of four read exactly for each), {whole} read whole",
+            groups as f64 / first.max(1) as f64
+        );
     }
     println!("Total generated: {} tokens", generated.len());
     println!("Token IDs: {:?}", generated);
