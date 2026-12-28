@@ -26,6 +26,8 @@ pub mod local_embedder;
 pub mod mem_bandwidth;
 pub(crate) mod model_arch;
 pub mod model_worker;
+#[cfg(target_arch = "aarch64")]
+pub(crate) mod neon_exp;
 pub mod ngram_lookup;
 pub mod owner_replies;
 pub(crate) mod pace;

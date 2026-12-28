@@ -265,6 +265,8 @@ async-stream = "0.3"
 sysinfo = "0.38"
 half = "2"
 fancy-regex = "0.17"
+# Finds every special token of a prompt in one pass (`inference::tokenizer::WholeEntries`).
+aho-corasick = "1"
 encoding_rs = { version = "0.8", optional = true }
 reqwest = { version = "0.12", features = ["json", "stream"] }
 
@@ -316,7 +318,7 @@ candle-cuda = [
 ]
 flash-attn = ["candle-cuda", "dep:candle-flash-attn"]
 
-# Linux/macOS: full CUDA (llama.cpp CUDA + candle CUDA + flash-attention-2).
+# Linux: full CUDA (llama.cpp CUDA + candle CUDA + flash-attention-2).
 #
 # flash-attn was dropped from this list in 2026-04 for two reasons, BOTH of
 # which have since expired:

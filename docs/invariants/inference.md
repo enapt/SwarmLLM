@@ -1617,6 +1617,13 @@ its tolerance test against the composed candle reference (softmax 1e-6 rel, silu
 route through here instead. Inputs below ~-87.3 underflow to 0 (libm: denormal),
 above 88.37 saturate — right for softmax (shifted ≤ 0) and SiLU (limits).
 
+**On ARM the same three functions run `inference::neon_exp`** (2026-12-28), four lanes: llama.cpp's NEON
+`ggml_v_expf` term for term (`ggml-cpu/vec.h`, ≤ 1.95 ulp). Until then every ARM processor, Apple's included, called
+libm once a score and once a gate — the module had only an AVX2 half, and nothing said so. **What a change must
+keep**: a short tail goes through the same vector, padded, so an element's bits do not depend on where a slice is cut
+(`an_elements_bits_do_not_depend_on_where_its_slice_is_cut`; AVX2's tail is libm). Its tests are compiled on ARM only:
+run them under qemu (a scratch crate whose `lib.rs` names the file by `#[path]`) or on a Mac. A/B `SWARMLLM_NEON_EXP=libm`.
+
 ## `inference::cpu_pools::in_phase_pool`
 
 (2026-08-07) — binds a forward pass
@@ -2030,6 +2037,22 @@ Every GPT-2-style family (Qwen2.5/3, Phi-4-mini, xLAM, Llama-3) agrees in full.
   and the encoder then added its own. llama.cpp strips the template's copy when
   its tokenizer will add one (`common/chat.cpp`); llama-cpp-python tokenizes a
   rendered chat with no BOS of its own. Both leave exactly one.
+
+**A prompt is cut at its special tokens in ONE pass (2026-12-28).** `split_at_special_tokens` searched the rest of the
+text once per vocabulary entry after EVERY cut: entries × cuts × length. Gemma 3 declares 6,414 entries matched whole,
+line breaks among them, so each line of a prompt was a cut. `WholeEntries` builds one Aho-Corasick automaton
+(`LeftmostLongest`: the earliest match, there the longest) — what Hugging Face's `added_vocabulary.rs` does (read at
+v0.21.0). Encoding alone, one thread, old → new:
+
+| vocabulary | 8 KB of text | 32 KB | 128 KB | 400 KB |
+|---|---|---|---|---|
+| Gemma 3 4B | 955 → 1.5 ms | over 25 s → 5.7 ms | – → 24.6 ms | – → 82.7 ms |
+| Llama 3.2 3B | 2.2 → 1.0 ms | 19.6 → 3.8 ms | 314 → 16.1 ms | 4,961 → 50.6 ms |
+
+A request encodes its prompt at least twice (node, worker). Token ids identical, old against new, on eight real
+vocabularies and 5.2 million tokens with special entries strewn in. **What a change must keep**: a vocabulary can come
+from another computer, so the automaton is built only up to `MOST_BYTES_IN_ONE_PASS`; past it the old search
+(`cut_by_scanning`) answers, and is what `one_pass_cuts_a_prompt_where_a_search_per_entry_does` judges the pass by.
 
 **Every Mistral since Nemo was cut by GPT-2's rule (2026-12-27).** Their files name `tekken`, which `pre_tokenizer_patterns`
 did not have, so the fallback applied (with a warning nobody reads). 31 texts, ten of them long and in ten languages,

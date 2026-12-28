@@ -188,28 +188,89 @@ pub(crate) fn matched_whole(token: &str, id: u32, token_types: &[i32]) -> bool {
         && (declared_special(token_types, id) || (token_types.is_empty() && marker_shaped(token)))
 }
 
+/// The entries a prompt matches whole ([`matched_whole`]), and what finds them.
+///
+/// **One pass over the prompt for all of them.** Until 2026-12-28 each cut
+/// searched the rest of the prompt once per entry. Gemma 3 declares 6,414 and a
+/// line break is one, so an 8 KB prompt took 0.95 s to tokenize and a 32 KB one
+/// over 25 s, in the node and again in the worker; Llama 3 (256 entries) took
+/// 5 s over a 400 KB conversation. Hugging Face's `added_vocabulary.rs` uses
+/// the same automaton under the same rule, leftmost then longest.
+struct WholeEntries {
+    /// Longest first, which is what [`Self::cut_by_scanning`] relies on.
+    entries: Vec<(String, u32)>,
+    /// `None` past [`Self::MOST_BYTES_IN_ONE_PASS`], or where it cannot be built.
+    one_pass: Option<aho_corasick::AhoCorasick>,
+}
+
+impl WholeEntries {
+    /// The automaton takes some 30 bytes for each byte of its entries, and a
+    /// vocabulary can come from another computer. Gemma 3's are 70 KB.
+    const MOST_BYTES_IN_ONE_PASS: usize = 4 << 20;
+
+    fn new(mut entries: Vec<(String, u32)>) -> Self {
+        entries.sort_by_key(|(t, _)| std::cmp::Reverse(t.len()));
+        let bytes: usize = entries.iter().map(|(t, _)| t.len()).sum();
+        let one_pass = (bytes <= Self::MOST_BYTES_IN_ONE_PASS)
+            .then(|| {
+                aho_corasick::AhoCorasick::builder()
+                    .match_kind(aho_corasick::MatchKind::LeftmostLongest)
+                    .build(entries.iter().map(|(t, _)| t))
+            })
+            .and_then(Result::ok);
+        if one_pass.is_none() {
+            tracing::warn!(
+                entries = entries.len(),
+                bytes,
+                "This vocabulary's special tokens are searched one by one; a long prompt is slow to read"
+            );
+        }
+        Self { entries, one_pass }
+    }
+
+    /// The same cut without the automaton: a search per entry after every match.
+    fn cut_by_scanning<'a>(&self, text: &'a str) -> Vec<(&'a str, bool)> {
+        let mut result = Vec::new();
+        let mut remaining = text;
+        while !remaining.is_empty() {
+            let earliest = self
+                .entries
+                .iter()
+                .filter_map(|(tok, _)| remaining.find(tok.as_str()).map(|pos| (pos, tok.len())))
+                .min_by_key(|&(pos, _)| pos);
+            let Some((pos, len)) = earliest else {
+                result.push((remaining, false));
+                break;
+            };
+            if pos > 0 {
+                result.push((&remaining[..pos], false));
+            }
+            result.push((&remaining[pos..pos + len], true));
+            remaining = &remaining[pos + len..];
+        }
+        result
+    }
+}
+
 /// A prompt cut at the entries matched whole ([`matched_whole`]): `(entry,
 /// true)` for each, `(text, false)` for the text between. **The one splitter,
 /// for both encoders** (#334 (3)). The earliest match wins, and of those
-/// starting there the longest — `special_tokens` is sorted longest first, and
-/// `min_by_key` keeps the first of equal positions.
-fn split_at_special_tokens(text: &str, special_tokens: &[(String, u32)]) -> Vec<(String, bool)> {
+/// starting there the longest.
+fn split_at_special_tokens<'a>(text: &'a str, special: &WholeEntries) -> Vec<(&'a str, bool)> {
+    let Some(one_pass) = &special.one_pass else {
+        return special.cut_by_scanning(text);
+    };
     let mut result = Vec::new();
-    let mut remaining = text;
-    while !remaining.is_empty() {
-        let earliest = special_tokens
-            .iter()
-            .filter_map(|(tok, _)| remaining.find(tok.as_str()).map(|pos| (pos, tok.as_str())))
-            .min_by_key(|&(pos, _)| pos);
-        let Some((pos, tok)) = earliest else {
-            result.push((remaining.to_string(), false));
-            break;
-        };
-        if pos > 0 {
-            result.push((remaining[..pos].to_string(), false));
+    let mut at = 0;
+    for found in one_pass.find_iter(text) {
+        if found.start() > at {
+            result.push((&text[at..found.start()], false));
         }
-        result.push((tok.to_string(), true));
-        remaining = &remaining[pos + tok.len()..];
+        result.push((&text[found.range()], true));
+        at = found.end();
+    }
+    if at < text.len() {
+        result.push((&text[at..], false));
     }
     result
 }
@@ -240,8 +301,7 @@ pub struct BpeTokenizer {
     whole_words: bool,
     /// [`digits_in_threes`].
     digits_in_threes: bool,
-    /// Special tokens sorted by length descending (for matching)
-    special_tokens: Vec<(String, u32)>,
+    special_tokens: WholeEntries,
     /// Whether this is a SentencePiece tokenizer (uses ▁ for spaces, no byte encoding)
     is_sentencepiece: bool,
     /// Gemma 4's vocabulary (`tokenizer.ggml.model = "gemma4"`) — see
@@ -325,13 +385,11 @@ impl BpeTokenizer {
         // (`matched_whole`, #334 (3)). A declared type is what saw `[gMASK]`,
         // the first token of every GLM-4 prompt, which no shape does
         // (FUTURE_WORK #97).
-        let mut special_tokens: Vec<(String, u32)> = token_to_id
+        let special_tokens: Vec<(String, u32)> = token_to_id
             .iter()
             .filter(|(t, &id)| matched_whole(t, id, token_types))
             .map(|(t, &id)| (t.clone(), id))
             .collect();
-        // Sort by length descending for longest-match-first
-        special_tokens.sort_by_key(|(t, _)| std::cmp::Reverse(t.len()));
 
         Self {
             decoder: PieceDecoder::of_vocabulary(tokens, tokenizer_model, token_types),
@@ -341,7 +399,7 @@ impl BpeTokenizer {
             pre_tok_res,
             whole_words: !is_sentencepiece && whole_words_before_merges(pre_type),
             digits_in_threes: digits_in_threes(pre_type),
-            special_tokens,
+            special_tokens: WholeEntries::new(special_tokens),
             is_sentencepiece,
             gemma4,
         }
@@ -359,7 +417,7 @@ impl BpeTokenizer {
 
         for (segment, is_special) in &segments {
             if *is_special {
-                if let Some(&id) = self.token_to_id.get(segment.as_str()) {
+                if let Some(&id) = self.token_to_id.get(*segment) {
                     all_ids.push(id as i64);
                 }
             } else if self.gemma4 {
@@ -931,7 +989,7 @@ pub struct SpmTokenizer {
     /// UNK token ID
     unk_id: Option<u32>,
     /// Special tokens sorted by length (longest first) for greedy matching
-    special_tokens: Vec<(String, u32)>,
+    special_tokens: WholeEntries,
     /// How the text beside a special token is treated — see
     /// [`SpecialTokenSpacing`]. Chosen by the model's architecture in
     /// `GgufTokenizerMeta::build_tokenizer`; the default is what this encoder
@@ -1005,14 +1063,12 @@ impl SpmTokenizer {
         // sees Mistral v0.3's `[INST]` / `[/INST]`, which open and close every
         // turn, and Gemma's user-defined whitespace runs, which SentencePiece
         // always matches whole (FUTURE_WORK #97); no name shape does.
-        let mut special_tokens: Vec<(String, u32)> = tokens
+        let special_tokens: Vec<(String, u32)> = tokens
             .iter()
             .enumerate()
             .filter(|(i, t)| matched_whole(t, *i as u32, token_types))
             .map(|(i, t)| (t.clone(), i as u32))
             .collect();
-        // Sort by length descending for greedy matching
-        special_tokens.sort_by_key(|(t, _)| std::cmp::Reverse(t.len()));
 
         tracing::info!(
             vocab_size = tokens.len(),
@@ -1026,7 +1082,7 @@ impl SpmTokenizer {
             piece_to_id,
             add_space_prefix,
             unk_id,
-            special_tokens,
+            special_tokens: WholeEntries::new(special_tokens),
             spacing: SpecialTokenSpacing::FirstSegmentOnly,
             rstrip_ids: std::collections::HashSet::new(),
             decoder: PieceDecoder {
@@ -1044,6 +1100,7 @@ impl SpmTokenizer {
             SpecialTokenSpacing::FirstSegmentOnly => Default::default(),
             SpecialTokenSpacing::StripAfterSpecialAndPrefixEach => self
                 .special_tokens
+                .entries
                 .iter()
                 .filter(|(t, _)| !matches!(t.as_str(), "<unk>" | "<s>" | "<|endoftext|>"))
                 .map(|&(_, id)| id)
@@ -1062,12 +1119,12 @@ impl SpmTokenizer {
         let segments = split_at_special_tokens(text, &self.special_tokens);
         for (segment, is_special) in segments {
             if is_special {
-                if let Some(&(id, _)) = self.piece_to_id.get(&segment) {
+                if let Some(&(id, _)) = self.piece_to_id.get(segment) {
                     result.push(id as i64);
                     after_special = Some(id);
                 }
             } else {
-                let mut segment = segment.as_str();
+                let mut segment = segment;
                 if after_special.is_some_and(|id| self.rstrip_ids.contains(&id)) {
                     // ASCII whitespace, as llama.cpp's `isspace` strips; the
                     // segment may vanish entirely (`<|end|>\n<|assistant|>`).
@@ -1871,9 +1928,12 @@ mod declared_special_tests {
             ("<|im".to_string(), 2),
             ("end".to_string(), 3),
         ];
-        let cut = |s: &str, special: bool| (s.to_string(), special);
+        let cut = |s: &'static str, special: bool| (s, special);
         assert_eq!(
-            split_at_special_tokens("a<|im_start|>b end<|im", &specials),
+            split_at_special_tokens(
+                "a<|im_start|>b end<|im",
+                &WholeEntries::new(specials.to_vec())
+            ),
             vec![
                 cut("a", false),
                 cut("<|im_start|>", true),
@@ -1884,6 +1944,60 @@ mod declared_special_tests {
         );
         assert!(!matched_whole("", 0, &[3]));
         assert!(!matched_whole("", 0, &[]));
+    }
+
+    /// One pass cuts a prompt where the search per entry did, over entries
+    /// that overlap, contain one another and are longer than one byte a letter.
+    #[test]
+    fn one_pass_cuts_a_prompt_where_a_search_per_entry_does() {
+        let entries = WholeEntries::new(
+            [
+                "a", "ab", "abab", "bb", "\n", "\n\n", "é", "éa", "▁▁", "ba▁",
+            ]
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.to_string(), i as u32))
+            .collect(),
+        );
+        assert!(entries.one_pass.is_some());
+        let letters = ['a', 'b', '\n', 'é', '▁', 'c'];
+        let mut state = 7u64;
+        let mut cuts = 0;
+        for len in 0..400 {
+            let text: String = (0..len % 40)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    letters[(state >> 33) as usize % letters.len()]
+                })
+                .collect();
+            let cut = split_at_special_tokens(&text, &entries);
+            assert_eq!(cut, entries.cut_by_scanning(&text), "{text:?}");
+            assert_eq!(cut.iter().map(|(t, _)| *t).collect::<String>(), text);
+            cuts += cut.iter().filter(|(_, special)| *special).count();
+        }
+        assert!(cuts > 1000, "the texts hardly meet an entry: {cuts}");
+    }
+
+    /// Gemma 3's shape: thousands of entries, a line break among them, and a
+    /// prompt of thousands of lines. A search per entry at every line took
+    /// minutes here; the bound is far above what one pass needs.
+    #[test]
+    fn a_prompt_of_many_lines_is_cut_in_one_pass() {
+        let mut entries: Vec<(String, u32)> =
+            (0..6400).map(|i| (format!("<unused{i}>"), i)).collect();
+        entries.push(("\n".into(), 6400));
+        let entries = WholeEntries::new(entries);
+        let text = "a line of code, <b>and</b> what it does\n".repeat(4000);
+        let began = std::time::Instant::now();
+        let cut = split_at_special_tokens(&text, &entries);
+        let took = began.elapsed();
+        assert_eq!(cut.iter().filter(|(_, special)| *special).count(), 4000);
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "{took:?} for 160 KB"
+        );
     }
 
     /// Phi-3's own tokenizer strips the whitespace after its turn markers and

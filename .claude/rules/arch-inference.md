@@ -6,6 +6,7 @@ paths:
   - "src/inference/attn_*.rs"
   - "src/inference/*_attn.rs"
   - "src/inference/fast_math.rs"
+  - "src/inference/neon_exp.rs"
   - "src/inference/cpu_pools.rs"
   - "src/inference/tokenizer.rs"
   - "src/inference/sampling.rs"
@@ -35,7 +36,7 @@ paths:
 
 # Inference kernels, caches and the tokenizer
 
-Heading = rule; read the named section before changing code a rule names.
+Heading = rule; read its section first.
 
 ## A context that will not fit is shrunk, not refused
 
@@ -79,7 +80,7 @@ Bytes leave via `QStorage::data()` or `QTensor::rows_bytes`, never `as_ptr`. One
 
 Vendored `dequantize_matmul` sends ≥ 9 rows to llama.cpp's MMQ where `swarm_mmq_available()` (`mmq_few_rows_line(dtype)`: fewer); so do experts (**`layers::expert_kernel`**, #771; `moe_card::MmqPairs`; A/B `…_MOE_CARD_PROMPT=wmma`). Keep it in `namespace swarm_ggml` (guard `the_vendored_mmq_keeps_its_own_namespace`); nothing may reach llama.cpp's `CUDA_CHECK` / `GGML_ASSERT`. A/B `…_QMATMUL_MMQ=dp4a`; `mmq_mma_products()` / `expert_mmq_products()` prove it fired. Few rows of large k-quant weights go to `mul_mat_via_rows_tc` first (`rows_tc_takes`). MMQ's library keeps its 8.6 machine code (`MMQ_ALSO_FOR_CONSUMER_AMPERE`); never add 12.x.
 
-→ `docs/invariants/inference.md` § "A card multiplies several rows with llama.cpp's int8 tensor-core MMQ" and its subsections
+→ `docs/invariants/inference.md` § "A card multiplies several rows with llama.cpp's int8 tensor-core MMQ"
 
 ## A prompt pass on the card multiplies quantized weights on the tensor cores
 
@@ -213,23 +214,23 @@ Each takes committed positions only; a failure stops it, never the reply; a head
 
 ## A header and its tensor table describe ONE upload — compared before a tensor is read
 
-**`split::loader::shards::first_header_disagreement`** runs in `load_from_shards_inner`; a mismatch is `SwarmError::MixedModelCopy`. Compare per entry, never by re-deriving the layout.
+**`split::loader::shards::first_header_disagreement`** runs in `load_from_shards_inner`; a mismatch is `SwarmError::MixedModelCopy`. Compare per entry, never re-derive the layout.
 
 → `docs/invariants/inference.md` § "A header and its tensor table describe one upload"
 
 ## A RoPE layout is read off llama.cpp, per architecture
 
-**`ModelArch::use_rope_contiguous` is llama.cpp's `llama_model_rope_type`.** A new arch gets its row in `model_arch_properties` from llama.cpp's list.
+**`ModelArch::use_rope_contiguous` is llama.cpp's `llama_model_rope_type`.** A new arch's row in `model_arch_properties` comes from there.
 
 ## An adapter meets the model in the model's row order
 
-**`lora::QkRowOrder`** is the one answer to the q/k row order an adapter meets (a REQUIRED argument); **`lora::check_fits`** refuses what the executor would silently skip. Verify: `score_against_reference.py --lora`, B not zero.
+**`lora::QkRowOrder`** is the one answer to the q/k row order an adapter meets (REQUIRED); **`lora::check_fits`** refuses what the executor would silently skip. Verify: `score_against_reference.py --lora`, B not zero.
 
 → `docs/invariants/inference.md` § "An adapter meets the model in the model's row order"
 
 ## A special token is what the vocabulary says it is, and a prompt gets ONE BOS
 
-**`tokenizer::matched_whole`** is the one rule for what a prompt matches whole, in both encoders; one splitter, `tokenizer::split_at_special_tokens`; BOS by `gguf_meta::add_bos_by_llama_cpp_rules`. Check with `tokenizer_agrees_with_llama_cpp`.
+**`tokenizer::matched_whole`** is the one rule for what both encoders match whole; one splitter, `tokenizer::split_at_special_tokens`, in one pass; BOS by `gguf_meta::add_bos_by_llama_cpp_rules`. Check: `tokenizer_agrees_with_llama_cpp`.
 
 → `docs/invariants/inference.md` § "A special token is what the vocabulary says it is — and a prompt gets ONE BOS"
 
@@ -259,7 +260,7 @@ Every surface writes **`vision::MEDIA_MARKER`**; **`vision::splice_image_rows`**
 
 **`split::loader::load_moe_ffn`** is the one MoE loader, experts QUANTIZED; **`moe_card::kernel_type`** the types the card kernels read (guard `every_type_the_card_moe_kernels_are_handed_is_launched`). A feed-forward runs via **`FfnVariant::forward`**, never a `match`; a selection bias is a REQUIRED router argument: it chooses, never weighs. Too big for the card it is placed BY USE: **`split::bank_shape`** says if a layer keeps a bank, for pool (`split_geometry`, `ExpertsKeptBy` REQUIRED) and loader; A/B `SWARMLLM_EXPERT_BANK=0`; a block drafter's room is left beside the slots (`slots_beside_a_drafter`). A card picks, weighs, gates and sums in vendored kernels, the same bits (`moe_card::top_k_ids` … `sum_over_picks`; A/B `SWARMLLM_MOE_ROUTE_KERNELS=0`).
 
-→ `docs/invariants/inference.md` § "A mixture-of-experts layer keeps its experts…" and its subsections, § "Placed by use: expert banks", the Gemma 4 26B-A4B, GLM-4.5, gpt-oss sections
+→ `docs/invariants/inference.md` § "A mixture-of-experts layer keeps its experts…", § "Placed by use: expert banks", the Gemma 4 26B-A4B, GLM-4.5, gpt-oss sections
 
 ## A card/processor split multiplies a prompt on the card (#138)
 
@@ -300,6 +301,7 @@ A forward of ≥ `PROMPT_ON_CARD_MIN_TOKENS` copies each processor-held weight t
 ## Single-source-of-truth helpers
 
 - `k_quants::vec_dot_rows_chosen`, `decode_attn::gqa_decode_attention_cpu`, `prefill_attn::gqa_prefill_attention_cpu`; `layers::standard_attention` never `repeat_kv`s for `q_len == 1`.
+- `fast_math::exp_inplace` (ARM: `neon_exp`), never a loop of `f32::exp`.
 - `layers::new_kv_cache`, `LayerKv`, `SeqCache`: no rollback copy. `sampling::argmax` + `tree_rank::greedy_picks` (guard `no_reply_is_picked_by_candles_argmax`); `cancel::unless_cancelled`.
 - `SplitModel::embed_tokens` (guard `every_token_lookup_goes_through_embed_tokens`), `SplitModel::logits_from`; `shard_layout::part_serves_layers` (guard `no_production_code_judges_a_models_end_by_part_number`).
 

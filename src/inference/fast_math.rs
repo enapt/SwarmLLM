@@ -16,7 +16,8 @@
 //! inputs below about −87.3 underflow to 0 where libm would return a
 //! denormal, and inputs above 88.37 saturate — both fine for softmax (shifted
 //! inputs are ≤ 0) and SiLU (where `exp(-x)` → 0 or ∞ gives the right limit).
-//! Without AVX2 the helpers fall back to `f32::exp`.
+//! ARM runs llama.cpp's NEON kernel four at a time (`inference::neon_exp`);
+//! an x86 build without AVX2 falls back to `f32::exp`.
 //!
 //! Not bit-identical to libm; the consumers are tolerance-tested against the
 //! composed reference (`fused_matches_composed_reference` at 1e-6,
@@ -35,6 +36,10 @@ pub fn exp_inplace(xs: &mut [f32]) {
         // x86-64-v3 / native targets this project builds for).
         unsafe { exp_inplace_avx2(xs) }
     }
+    #[cfg(target_arch = "aarch64")]
+    if super::neon_exp::wanted() {
+        return super::neon_exp::exp_inplace(xs);
+    }
     #[cfg(not(target_feature = "avx2"))]
     {
         for x in xs.iter_mut() {
@@ -52,6 +57,10 @@ pub fn silu_mul_into(gate: &[f32], up: &[f32], out: &mut [f32]) {
     {
         unsafe { silu_mul_avx2(gate, up, out) }
     }
+    #[cfg(target_arch = "aarch64")]
+    if super::neon_exp::wanted() {
+        return super::neon_exp::silu_mul(gate, up, out);
+    }
     #[cfg(not(target_feature = "avx2"))]
     {
         for ((g, u), o) in gate.iter().zip(up).zip(out.iter_mut()) {
@@ -63,8 +72,8 @@ pub fn silu_mul_into(gate: &[f32], up: &[f32], out: &mut [f32]) {
 /// `out[i] = gelu(gate[i]) * up[i]`, GELU in its tanh form (llama.cpp
 /// `ggml_gelu`, HF `gelu_pytorch_tanh`) written as what it equals exactly,
 /// `0.5·v·(1 + tanh u) = v / (1 + e^(−2u))`, `u = √(2/π)·v·(1 + 0.044715·v²)`:
-/// on x86 eight at a time on [`silu_mul_into`]'s vector `exp`, else libm's
-/// `expf` — never `tanhf`, which held a Gemma prompt's activation at a third of
+/// on x86 eight at a time on [`silu_mul_into`]'s vector `exp`, on ARM four,
+/// else libm's `expf` — never `tanhf`, which held a Gemma prompt's activation at a third of
 /// its time (2026-12-10). The form has no cancellation where candle's has one
 /// (`1 + tanh u` for negative `v`), and each element is computed alone, a
 /// short tail padded into the vector, so the bits do not depend on where a
@@ -78,6 +87,10 @@ pub fn gelu_mul_into(gate: &[f32], up: &[f32], out: &mut [f32]) {
     #[cfg(target_feature = "avx2")]
     {
         unsafe { avx2::gelu_mul_avx2(gate, up, out) }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if super::neon_exp::wanted() {
+        return super::neon_exp::gelu_mul(gate, up, out, GELU_SQRT_TWO_OVER_PI, GELU_COEF);
     }
     #[cfg(not(target_feature = "avx2"))]
     {
