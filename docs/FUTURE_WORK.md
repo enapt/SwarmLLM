@@ -5043,7 +5043,7 @@ returned nothing to the old ask and what was asked for to this one. `docs/invari
 **Prior art (2026-12-27):** the guest's driver takes memory back by itself only when the kernel is about to kill something (`virtio_balloon.c`, an OOM
 notifier); every other return is the host's own policy, and no published controller names a threshold (Proxmox: host usage, 100 MB per 10 s).
 **Read on that machine, v0.3.365, 2026-12-28:** it still offers 0 of 36. Two asks: 4,548 MB wanted, 192 returned in 4 s, let go at 64 MB swapped ("swapping"); 5,043 wanted,
-320 returned in 24 s, then nothing for 12 s ("stood_still"). Beside them: 5.5 GB in the balloon, 385 MB available, 458 of 1,024 MB of swap in use; its owner sees it fill again when idle.
+320 returned in 24 s, then nothing for 12 s ("stood_still"). On v0.3.366, freshly started: 2,972 wanted, 730 returned in 43 s, "stood_still" again, never pressed; it offers 1,050 MB. Beside them: 5.5 GB in the balloon, 385 MB available, 458 of 1,024 MB of swap in use; its owner sees it fill again when idle.
 **Next:** (1) `balloon::ask` makes a shortage only where the balloon never moved (`gave_at == first.held_mb`): a host that gave a little and stopped is never pressed. Press it too; and
 an ask whose balloon is still shrinking goes on past 64 MB swapped. (2) A shortage wants 588 MB of free swap there (384 and a fifth of it), 22 more than there was: take a smaller one.
 Both on the test hosts first, with the swap half full. (3) Even whole, the machine has ~4.5 GB for a model of 5.4: it should offer the layers that fit.
@@ -5075,7 +5075,7 @@ now waits for the machine's too on a Mac, on the same helper (`await_memory_back
 #### #803 — A computer whose look for an update fails stays behind for hours, and nobody can see why
 `P2` · updates · **built 2026-12-28**, residual: the reported machine's own cause · from a field report (v0.3.365); related: #793
 
-**Now:** a rented virtual machine with updates on was still a release behind 55 minutes after one, and more than two hours after the one before. Three faults that
+**Now:** a rented virtual machine with updates on ran v0.3.366 two and a half hours after it came out, and v0.3.365 more than two hours after (v0.3.364: 4 minutes). Three faults that
 could each do it are fixed: a failed look waited an hour, the list of releases (3 MB) had 15 s to arrive in, and GitHub's API refuses an address that others behind
 it use up (60 requests an hour) while its release page does not. `docs/invariants/network.md` § "A look for an update that fails is made again within minutes".
 **Next:** (1) that machine's own log says which it was: `grep "swarmllm::update"`. (2) Once it runs the release with this, `update_trouble` in `/api/admin/peers` says it from here;

@@ -1137,8 +1137,8 @@ one-message way to make the whole swarm hit the update path at once.
 
 (2026-12-28, FUTURE_WORK #803). **What the field showed**: an 8 GB virtual machine
 (rented, short of memory) reached v0.3.364 four minutes after it was published,
-v0.3.365 after more than two hours at the earliest, and was still on v0.3.365 55
-minutes after v0.3.366, with updates on and peers of the new version around it
+v0.3.365 after more than two hours at the earliest, and v0.3.366 after two and a
+half (by itself or by its owner's hand is not known), with updates on and peers of the new version around it
 (so its nudged looks at about 6 and 26 minutes had found nothing). Which of the
 causes below it was is NOT known: its log is its owner's, and nothing of it
 crossed the wire. Each was a fault read from the code, whichever it was:
