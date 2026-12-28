@@ -1045,6 +1045,22 @@ impl NetworkManager {
                 self.shared_state.metrics.kad_inbound.note(&request);
             }
 
+            // A peer gained an address in the routing table: the table keeps its
+            // newest, as the peer cache does.
+            SwarmEvent::Behaviour(SwarmBehaviourEvent::Kademlia(
+                libp2p::kad::Event::RoutingUpdated {
+                    peer, addresses, ..
+                },
+            )) => {
+                let held = addresses.into_vec();
+                for old in super::stale_peers::past_the_newest(held.iter()) {
+                    self.swarm
+                        .behaviour_mut()
+                        .kademlia
+                        .remove_address(&peer, &old);
+                }
+            }
+
             // ── mDNS ──
             SwarmEvent::Behaviour(SwarmBehaviourEvent::Mdns(libp2p::mdns::Event::Discovered(
                 peers,

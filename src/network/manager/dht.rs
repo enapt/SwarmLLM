@@ -504,6 +504,75 @@ mod proven_wrong_tests {
             .any(|bucket| bucket.iter().any(|e| e.node.key.preimage() == peer))
     }
 
+    /// A computer that keeps moving leaves no trail in the routing table, which is
+    /// handed to every node that asks: the newest addresses stay, and a name does,
+    /// however old. Seeded from the cache, newest first, the same ones stay.
+    #[tokio::test]
+    async fn the_routing_table_keeps_a_moving_computers_newest_addresses() {
+        use crate::network::peer_cache::ADDRESSES_PER_PEER;
+        let mut manager = manager();
+        let held = |manager: &mut NetworkManager, peer: &PeerId| -> Vec<String> {
+            manager
+                .swarm
+                .behaviour_mut()
+                .kademlia
+                .kbuckets()
+                .flat_map(|b| {
+                    b.iter()
+                        .filter(|e| e.node.key.preimage() == peer)
+                        .flat_map(|e| e.node.value.iter().map(|a| a.to_string()))
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        async fn settle(manager: &mut NetworkManager) {
+            use futures::StreamExt;
+            while let Ok(event) = tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                manager.swarm.select_next_some(),
+            )
+            .await
+            {
+                manager.handle_swarm_event(event).await;
+            }
+        }
+        let moving = PeerId::random();
+        let named = "/dns4/swarm.example.org/tcp/8810".parse().unwrap();
+        let kad = &mut manager.swarm.behaviour_mut().kademlia;
+        kad.add_address(&moving, named);
+        for day in 1..=30 {
+            kad.add_address(
+                &moving,
+                format!("/ip4/5.6.7.{day}/tcp/8810").parse().unwrap(),
+            );
+        }
+        settle(&mut manager).await;
+        let kept = held(&mut manager, &moving);
+        assert_eq!(kept.len(), ADDRESSES_PER_PEER, "{kept:?}");
+        assert!(kept[0].starts_with("/dns4/"), "{kept:?}");
+        assert!(kept[1].starts_with("/ip4/5.6.7.24/"), "{kept:?}");
+        assert!(kept.last().unwrap().starts_with("/ip4/5.6.7.30/"));
+
+        // From the cache (newest first), then one more move while running.
+        let cached = PeerId::random();
+        let entries: Vec<String> = (0..ADDRESSES_PER_PEER)
+            .map(|age| format!("/ip4/9.9.9.{}/tcp/8810/p2p/{cached}", 100 - age))
+            .collect();
+        manager.dial_bootstrap_peers(&entries);
+        manager
+            .swarm
+            .behaviour_mut()
+            .kademlia
+            .add_address(&cached, "/ip4/9.9.9.101/tcp/8810".parse().unwrap());
+        settle(&mut manager).await;
+        let kept = held(&mut manager, &cached);
+        assert!(
+            kept.iter().any(|a| a.starts_with("/ip4/9.9.9.100/"))
+                && !kept.iter().any(|a| a.starts_with("/ip4/9.9.9.93/")),
+            "the oldest goes: {kept:?}"
+        );
+    }
+
     /// #766: a model's parts are looked up only where the answer could be used:
     /// no connected computer holds the part on its own word, or this node's
     /// count of its holders stopped at the cap.

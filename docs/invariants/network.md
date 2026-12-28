@@ -881,6 +881,23 @@ the home two-machine and pool cases the cache exists for. So the
 own addresses, so it correctly drops a public-capable peer's Docker/LAN noise
 even at startup.
 
+**A computer keeps its newest 8 addresses, in the cache and in Kademlia's table (2026-12-29, FUTURE_WORK #805).**
+A home connection whose provider hands it a new address every day or two is known by a new pair each time. The cache
+merges what it held into every save and lets an entry go only with its computer (14 days unreached), so one seen daily
+kept them all, and every start seeded them into Kademlia's table, whose answers carry a computer's whole list. Asked
+over the wire on 2026-12-28, this node named 6 computers with 13, 1, 9, **73**, 26 and 4 addresses: the 73 are one
+computer's, from more than 30 networks, TCP and QUIC each. An answer took 8.2 KB (2,484 in 3.6 h, 20.5 MB); a node that lost
+it dials the list 8 at a time (`dial_concurrency_factor`), most of it somebody else's connection by now; and it took a third of the cache's 200 places.
+Now `peer_cache::ADDRESSES_PER_PEER` (= `PEER_ADDRESSES_KEPT`, the registry's own limit) holds in `newest_of_each_peer`
+(on save, and on read for a cache an older build wrote) and in `stale_peers::past_the_newest`, run at every
+`RoutingUpdated`. The two list in opposite orders: the cache newest first (connected before stored), the table in the order added, so
+the seeding goes in backwards. A `/dns*` address is not dropped from the table: a name follows its computer. An address
+in the table is not moved up when it is used again, so one that came back can go before a later one; the next connection
+adds it again. Tests `a_computer_whose_address_keeps_changing_keeps_only_its_newest`,
+`the_routing_table_keeps_a_moving_computers_newest_addresses`. **Prior art**: `libp2p-peer-store` 0.1 keeps 8 a peer
+(`record_capacity`), the least recently added going first; libp2p-kad's own list has no limit and drops an address only
+when a dial of it fails, which never happens to a computer that is connected.
+
 Nothing in `src/pool/` reads this cache — pools route through `pool_state` /
 `allowed_node_set` — and mDNS discovers LAN peers independently, so a LAN pool
 has a second route back regardless.

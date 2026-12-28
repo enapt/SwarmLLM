@@ -23,8 +23,37 @@ const TREE_PEER_REACHED: &str = "peer_reached";
 pub(crate) const CACHE_FORGETS_AFTER: std::time::Duration =
     std::time::Duration::from_secs(14 * 24 * 60 * 60);
 
-/// Maximum number of peers to persist in the cache.
+/// Maximum number of addresses to persist in the cache.
 const MAX_CACHED_PEERS: usize = 200;
+
+/// The most addresses kept of ONE peer: as many as its registry entry holds, the
+/// newest. Both the cache and Kademlia's table keep to it.
+///
+/// A computer whose provider hands it a new address every day or two is known by a
+/// new pair each time, and the cache kept every one for as long as the computer was
+/// seen at all. On 2026-12-28 this node held 73 for one and 26 for another; every
+/// start seeded them into Kademlia, which handed all of them to every node that
+/// asked, and a computer that had lost touch dialled them eight at a time — most of
+/// them somebody else's home by then.
+///
+/// Prior art: `libp2p-peer-store` 0.1 keeps 8 a peer (`record_capacity`), the
+/// least recently added going first.
+pub(crate) const ADDRESSES_PER_PEER: usize = crate::network::helpers::PEER_ADDRESSES_KEPT;
+
+/// `addrs` with only the first [`ADDRESSES_PER_PEER`] of each peer's. A save puts a
+/// connected peer's addresses of now before the stored ones, so the first are the
+/// newest. An entry naming no peer is kept.
+fn newest_of_each_peer(mut addrs: Vec<String>) -> Vec<String> {
+    let mut held: std::collections::HashMap<PeerId, usize> = std::collections::HashMap::new();
+    addrs.retain(|entry| {
+        peer_and_address(entry).is_none_or(|(peer, _)| {
+            let count = held.entry(peer).or_default();
+            *count += 1;
+            *count <= ADDRESSES_PER_PEER
+        })
+    });
+    addrs
+}
 
 /// Drop cached addresses that can never produce a useful dial.
 ///
@@ -303,7 +332,8 @@ impl CacheWriter {
 
 /// What a save keeps, and when each kept peer was last reached (#472).
 ///
-/// `addrs` is the merged cache, connected peers' entries first; an entry of a
+/// `addrs` is the merged cache, connected peers' entries first, of which each peer
+/// keeps its newest ([`newest_of_each_peer`]); an entry of a
 /// peer in `live` (connected now) stays first, in its order. A peer's time is the newest of
 /// what the disk held and what the loop says now; a cached peer with no time
 /// yet (a cache from before the times were kept) is given `now`, so it ages
@@ -332,7 +362,7 @@ pub(crate) fn entries_to_keep(
     let mut kept_live = Vec::new();
     let mut departed: Vec<(std::time::SystemTime, usize, String)> = Vec::new();
     let mut bare = Vec::new();
-    for (index, entry) in addrs.into_iter().enumerate() {
+    for (index, entry) in newest_of_each_peer(addrs).into_iter().enumerate() {
         match peer_and_address(&entry) {
             Some((peer, _)) => {
                 let at = *times.entry(peer).or_insert(now);
@@ -439,7 +469,8 @@ pub fn load_peer_cache(db: &Database) -> Vec<String> {
         }
     }
 
-    addrs
+    // A cache written before the limit holds more until its next save.
+    newest_of_each_peer(addrs)
 }
 
 #[cfg(test)]
@@ -886,6 +917,48 @@ mod tests {
             !times.contains_key(&pid(4)),
             "a forgotten peer's time goes with it"
         );
+    }
+
+    /// A computer whose provider moves it to a new address every day: the cache keeps
+    /// its newest, and one that has left is not crowded out by them. A cache written
+    /// before the limit is read by it too.
+    #[tokio::test]
+    async fn a_computer_whose_address_keeps_changing_keeps_only_its_newest() {
+        let db = Database::open_temp().unwrap();
+        let me = pid(1);
+        let now = std::time::SystemTime::now();
+        let gone = entry(9, "9.9.9.9");
+        save_peer_cache(&db, std::slice::from_ref(&gone));
+        let writer = CacheWriter::default();
+        for day in 1..=MAX_CACHED_PEERS as u8 {
+            let host = format!("5.6.7.{day}");
+            let (quic, tcp) = (
+                entry(2, &host),
+                format!("/ip4/{host}/tcp/8810/p2p/{}", pid(2)),
+            );
+            writer
+                .save(&db, vec![quic, tcp], me, Vec::new(), Vec::new(), now)
+                .await
+                .unwrap();
+        }
+        let of_the_mover = |addrs: &[String]| -> Vec<String> {
+            addrs
+                .iter()
+                .filter(|a| a.ends_with(&pid(2).to_string()))
+                .cloned()
+                .collect()
+        };
+        let kept = load_peer_cache(&db);
+        assert!(kept.contains(&gone), "the one that left is still known");
+        let mover = of_the_mover(&kept);
+        assert_eq!(mover.len(), ADDRESSES_PER_PEER);
+        assert_eq!(mover[0], entry(2, "5.6.7.200"));
+        assert!(!mover.iter().any(|a| a.contains("5.6.7.196/")), "{mover:?}");
+
+        let before_the_limit: Vec<String> =
+            (1..=73).map(|n| entry(2, &format!("5.6.8.{n}"))).collect();
+        save_peer_cache(&db, &before_the_limit);
+        assert_eq!(load_peer_cache(&db), before_the_limit[..ADDRESSES_PER_PEER]);
     }
 
     /// A cache from before the times were kept: every entry is dated by the

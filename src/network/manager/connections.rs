@@ -1099,7 +1099,9 @@ impl NetworkManager {
                         .last_reached
                         .out_of_reach_long(&peer_id, std::time::Instant::now())
                     {
-                        for addr in &entry.addrs {
+                        // Oldest first: the table drops from that end
+                        // (`stale_peers::past_the_newest`), the cache lists from the other.
+                        for addr in entry.addrs.iter().rev() {
                             self.swarm
                                 .behaviour_mut()
                                 .kademlia

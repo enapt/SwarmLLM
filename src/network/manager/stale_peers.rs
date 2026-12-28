@@ -49,6 +49,25 @@ pub(super) const UNREACHABLE_FOR: Duration = Duration::from_secs(60 * 60);
 /// which reads the same as never having been reached this run.
 const LAST_REACHED_PEERS: usize = 4096;
 
+/// Which of a peer's addresses in Kademlia's table are past the newest
+/// `peer_cache::ADDRESSES_PER_PEER`. `held` is the table's order, oldest first
+/// (`kad::Addresses` appends). The table drops an address only when a dial of it
+/// fails, and a peer that is connected is never dialled, so one that keeps moving
+/// left a trail there that every node asking was handed. A name is kept: it follows
+/// its computer.
+pub(super) fn past_the_newest<'a>(
+    held: impl ExactSizeIterator<Item = &'a Multiaddr>,
+) -> Vec<Multiaddr> {
+    use libp2p::multiaddr::Protocol;
+    let over = held
+        .len()
+        .saturating_sub(crate::network::peer_cache::ADDRESSES_PER_PEER);
+    held.filter(|a| matches!(a.iter().next(), Some(Protocol::Ip4(_) | Protocol::Ip6(_))))
+        .take(over)
+        .cloned()
+        .collect()
+}
+
 /// An address as compared here: without its `/p2p/<peer>` part.
 fn bare(address: &Multiaddr) -> Multiaddr {
     let mut bare = address.clone();

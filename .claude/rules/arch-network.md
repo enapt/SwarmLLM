@@ -296,7 +296,7 @@ Never from `identify::Info` or a 2+ hop address; one hop by who opened it (`at_h
 
 ## One dial per PEER, not per address
 
-Dial a peer only by **`NetworkManager::dial_peer`** (a circuit waits for its relay, #576); rank: `helpers::addresses_worth_passing_on`
+Dial only by **`NetworkManager::dial_peer`** (a circuit waits for its relay, #576); rank: `addresses_worth_passing_on`
 
 → `docs/invariants/network.md` § "One dial per PEER"
 
@@ -308,7 +308,7 @@ Dial a peer only by **`NetworkManager::dial_peer`** (a circuit waits for its rel
 
 ## Peer Cache: storable vs dialable
 
-**`filter_storable`** (keep) and **`filter_dialable`** (dial) answer different questions; never swap them.
+**`filter_storable`** (keep) and **`filter_dialable`** (dial) are never swapped; a peer keeps `ADDRESSES_PER_PEER` (#805).
 
 → `docs/invariants/network.md` § "Peer Cache: storable vs dialable"
 
