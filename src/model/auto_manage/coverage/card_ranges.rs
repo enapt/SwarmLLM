@@ -177,6 +177,23 @@ pub(in crate::model::auto_manage) struct CardRangeBook {
     tail_leases: DashMap<(ModelId, NodeId), (Instant, u32)>,
     /// Until when a machine whose tail lapsed is planned no tail of a model.
     tail_passed_over_until: DashMap<(ModelId, NodeId), Instant>,
+    /// Until when a machine that did not fetch the rest of a mixture of experts
+    /// planned it whole is planned its ordinary run of it.
+    whole_passed_over_until: DashMap<(ModelId, NodeId), Instant>,
+}
+
+/// Does the hold on `node` for `model` in `until` stand? One that ended is let go.
+fn still_passed_over(
+    until: &DashMap<(ModelId, NodeId), Instant>,
+    model: &ModelId,
+    node: &NodeId,
+) -> bool {
+    let key = (model.clone(), node.clone());
+    let ends = until.get(&key).map(|u| *u);
+    if ends.is_some_and(|ends| Instant::now() >= ends) {
+        until.remove(&key);
+    }
+    ends.is_some_and(|ends| Instant::now() < ends)
 }
 
 /// A model's card ranges.
@@ -307,9 +324,11 @@ struct Card {
     /// before a machine that had none (a tail's incumbency, as Petals keeps a
     /// server's span).
     had_tail: bool,
-    /// The model is a mixture of experts: one computer may take all of it
-    /// ([`takes_a_mixture_whole`]).
-    mixture: bool,
+    /// Of a mixture of experts its memory holds all of: the layers its
+    /// processor may carry beside its card, whatever other cards hold
+    /// ([`takes_a_mixture_whole`]). 0 for any other. Not [`Self::tail`], which
+    /// leaves out what the card COULD hold: whole parts seldom fill it.
+    whole_beside: u32,
 }
 
 impl Card {
@@ -691,9 +710,10 @@ fn processor_tails(
 
 /// The one machine that takes ALL of a mixture of experts, and its card's
 /// window: a card, and a processor that carries every other layer within its
-/// budget ([`Card::tail`]), whatever cards hold those layers besides. The one
-/// lacking least of it, so what it fetches settles it there; then by rank. One
-/// that holds it whole already leaves nothing for a second to take.
+/// budget ([`Card::whole_beside`]), whatever cards hold those layers besides.
+/// The one lacking least takes it, so its own fetches settle it there, and one
+/// that holds it whole already leaves nothing for a second to take; then by
+/// rank.
 ///
 /// A token reads few of such a model's experts, so a computer that runs them
 /// beside its card is quicker alone than two cards an ocean apart: Gemma 4 26B
@@ -718,16 +738,24 @@ fn takes_a_mixture_whole(
             let (x, e) = windows[i]?;
             let lacks = lacking_bytes(parts, &card.has, 0, layers, layers);
             let carries_the_rest =
-                card.mixture && !card.processor && card.tail >= layers.saturating_sub(e - x);
+                card.whole_beside > 0 && card.whole_beside >= layers.saturating_sub(e - x);
             let gets_it = lacks == 0
                 || (card.follows && lacks.saturating_add(card.in_flight(parts)) <= card.disk_bytes);
             (carries_the_rest && gets_it).then_some((i, (x, e), lacks))
         })
-        .min_by(|(a, _, lack), (b, _, lacks)| {
-            lack.cmp(lacks)
-                .then_with(|| cards[*b].rank.cmp(&cards[*a].rank))
+        .min_by(|&(a, _, lack), &(b, _, lacks)| {
+            // By what everybody hears alone: this node's own last plan, asked
+            // first, kept two computers each fetching the whole (2026-12-29).
+            lack.cmp(&lacks)
+                .then_with(|| cards[b].rank.cmp(&cards[a].rank))
         })
         .map(|(i, window, _)| (i, window))
+}
+
+/// Was `card` planned all of a mixture of experts ([`takes_a_mixture_whole`]) —
+/// what it gives up first where it fetches nothing — and not its ordinary tail?
+fn planned_whole(card: &Card, planned: Option<Planned>, layers: u32) -> bool {
+    card.whole_beside > 0 && planned.is_some_and(|p| p.run == (0, layers))
 }
 
 /// Is a mixture of experts planned whole on one computer that can carry it
@@ -1387,15 +1415,24 @@ impl AutoShardManager {
             // is priced at the routers' guess, and a machine with a card states
             // none where its models may not run beside the card (review
             // 2026-12-21).
-            let tail = if processor
+            let carries = !(processor
                 || outside_run
                 || !card_tails_on()
                 || !devices.processor_stated
-                || self.tail_passed_over(&manifest.id, &node)
-            {
-                0
-            } else {
+                || self.tail_passed_over(&manifest.id, &node));
+            let tail = if carries {
                 tail_layers(ceiling, card_layers, devices.processor_us)
+            } else {
+                0
+            };
+            let whole_beside = if carries
+                && mixture
+                && ceiling >= layers
+                && !self.whole_passed_over(&manifest.id, &node)
+            {
+                tail_layers(ceiling, 0, devices.processor_us)
+            } else {
+                0
             };
             let had_tail = before
                 .as_ref()
@@ -1418,7 +1455,7 @@ impl AutoShardManager {
                 processor,
                 tail,
                 had_tail,
-                mixture,
+                whole_beside,
                 has,
             });
             if passed_over {
@@ -1490,7 +1527,13 @@ impl AutoShardManager {
                     .then_some(i)
             });
             if let Some(i) = tail_stalled {
-                cards[i].tail = 0;
+                // All of a mixture was asked of it: its ordinary tail, which it
+                // may hold already, stands (`pass_over_the_rest`).
+                if planned_whole(&cards[i], planned[i], layers) {
+                    cards[i].whole_beside = 0;
+                } else {
+                    cards[i].tail = 0;
+                }
                 continue;
             }
             // Only once no tail lapsed has every tail lacking parts been asked
@@ -1620,26 +1663,36 @@ impl AutoShardManager {
                 "DIAG: a card machine planned to carry layers on its processor has fetched none \
                  of them — planning the card ranges without its tail for a while (#637)"
             );
-            book.tail_leases.remove(&key);
-            book.tail_passed_over_until
-                .insert(key, now + PASSED_OVER_FOR);
+            self.pass_over_the_rest(key, planned_whole(card, Some(planned), layers));
         }
         !lapsed
     }
 
+    /// A machine does not fetch what its processor was to carry past its card's
+    /// run: planned none of it for [`PASSED_OVER_FOR`] — or, where that was all
+    /// of a mixture of experts (`whole`), its ordinary tail, which stops at the
+    /// next card's run and which it may hold already. Given up with the whole,
+    /// that tail's parts belonged to no run and were another model's room
+    /// (review, 2026-12-28).
+    fn pass_over_the_rest(&self, key: (ModelId, NodeId), whole: bool) {
+        let book = &self.card_range_book;
+        book.tail_leases.remove(&key);
+        let passed_over = match whole {
+            true => &book.whole_passed_over_until,
+            false => &book.tail_passed_over_until,
+        };
+        passed_over.insert(key, Instant::now() + PASSED_OVER_FOR);
+    }
+
     /// Is `node` planned no tail of `model` because its tail's lease lapsed?
     fn tail_passed_over(&self, model: &ModelId, node: &NodeId) -> bool {
-        let key = (model.clone(), node.clone());
-        let book = &self.card_range_book;
-        let until = book.tail_passed_over_until.get(&key).map(|u| *u);
-        match until {
-            Some(until) if Instant::now() < until => true,
-            Some(_) => {
-                book.tail_passed_over_until.remove(&key);
-                false
-            }
-            None => false,
-        }
+        still_passed_over(&self.card_range_book.tail_passed_over_until, model, node)
+    }
+
+    /// Is `node` not planned the whole of `model`, a mixture of experts,
+    /// because it did not fetch the rest of it?
+    fn whole_passed_over(&self, model: &ModelId, node: &NodeId) -> bool {
+        still_passed_over(&self.card_range_book.whole_passed_over_until, model, node)
     }
 
     /// Is `node` planned only what it holds of `model`'s card ranges because
@@ -1649,17 +1702,7 @@ impl AutoShardManager {
         model: &ModelId,
         node: &NodeId,
     ) -> bool {
-        let key = (model.clone(), node.clone());
-        let book = &self.card_range_book;
-        let until = book.passed_over_until.get(&key).map(|u| *u);
-        match until {
-            Some(until) if Instant::now() < until => true,
-            Some(_) => {
-                book.passed_over_until.remove(&key);
-                false
-            }
-            None => false,
-        }
+        still_passed_over(&self.card_range_book.passed_over_until, model, node)
     }
 
     /// The hold on this node's tail of `model` ended now.
@@ -1764,15 +1807,25 @@ impl AutoShardManager {
     /// computes the plan again; the last one is kept as what it goes by
     /// (`Card::before`).
     pub(in crate::model::auto_manage) fn plan_no_tail_here(&self, model: &ModelId) {
-        let key = (model.clone(), self.shared_state.identity.node_id().clone());
-        let book = &self.card_range_book;
-        let now = Instant::now();
-        book.tail_leases.remove(&key);
-        book.tail_passed_over_until
-            .insert(key, now + PASSED_OVER_FOR);
-        if let Some(mut plan) = book.plans.get_mut(model) {
-            plan.0 = now;
+        let local = self.shared_state.identity.node_id().clone();
+        let layers = self
+            .shared_state
+            .model_registry
+            .get_manifest(model)
+            .map(|m| m.num_layers);
+        let mut whole = false;
+        if let Some(mut plan) = self.card_range_book.plans.get_mut(model) {
+            plan.0 = Instant::now();
+            whole = plan.1.as_ref().is_some_and(|p| {
+                let run = p.runs.iter().find(|(node, _)| *node == local);
+                run.is_some_and(|(_, run)| Some(*run) == layers.map(|l| (0, l)))
+            });
         }
+        let whole = whole
+            && whole_mixtures_on()
+            && self.has_experts(model)
+            && !self.whole_passed_over(model, &local);
+        self.pass_over_the_rest((model.clone(), local), whole);
     }
 
     /// What this node's copy of `shard_id` is to its model's card ranges —
@@ -1927,7 +1980,7 @@ mod tests {
             processor: false,
             tail: 0,
             had_tail: false,
-            mixture: false,
+            whole_beside: 0,
         }
     }
 
@@ -2043,15 +2096,13 @@ mod tests {
     fn a_mixture_of_experts_goes_whole_to_the_one_computer_that_can_carry_it() {
         let plan = |cards: &[Card]| plan_card_ranges(32, &parts(), cards, 2);
         let able = |byte: u8, has: &[u32]| Card {
-            tail: 16,
-            mixture: true,
-            ..card(byte, 16, has)
+            tail: 14,
+            whole_beside: 16,
+            // Whole parts of four layers leave two of its card's room empty.
+            ..card(byte, 18, has)
         };
         let au = able(4, &[1, 2, 3, 4, 5, 6, 7]);
-        let here = Card {
-            mixture: true,
-            ..card(9, 4, &[0])
-        };
+        let here = card(9, 4, &[0]);
         let runs = plan(&[au.clone(), here.clone()]);
         assert_eq!(runs, vec![Some((0, 32)), Some((0, 4))]);
 
@@ -2059,11 +2110,11 @@ mod tests {
         // it, a disk without room for the part it lacks.
         let short_of_it = [
             Card {
-                mixture: false,
+                whole_beside: 0,
                 ..au.clone()
             },
             Card {
-                tail: 15,
+                whole_beside: 15,
                 ..au.clone()
             },
             Card {
@@ -2083,13 +2134,21 @@ mod tests {
         let runs = plan(&[au.clone(), other]);
         assert_eq!(runs[0], Some((0, 32)));
         assert_ne!(runs[1], Some((0, 32)));
+        // Neither has begun: every computer names the same one.
+        let (a, b) = (able(4, &[]), able(8, &[]));
+        let runs = plan(&[a.clone(), b.clone()]);
+        assert_eq!(runs.iter().filter(|r| **r == Some((0, 32))).count(), 1);
+        let turned = plan(&[b, a]);
+        assert_eq!(turned[1] == Some((0, 32)), runs[0] == Some((0, 32)));
+        let other = able(3, &[0, 1, 2, 3, 4]);
         let whole = Card {
             follows: false,
             disk_bytes: 0,
             ..able(2, &[0, 1, 2, 3, 4, 5, 6, 7])
         };
-        let runs = plan(&[au, whole]);
+        let runs = plan(&[au, whole, other]);
         assert_ne!(runs[0], Some((0, 32)));
+        assert_ne!(runs[2], Some((0, 32)));
     }
 
     /// A tail stays with the machine that carried it (review 2026-12-21):
@@ -2477,7 +2536,7 @@ mod tests {
                 processor: false,
                 tail: 0,
                 had_tail: false,
-                mixture: false,
+                whole_beside: 0,
             }
         };
         let here = card(1, 22, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 30, 31]);
@@ -2548,7 +2607,7 @@ mod tests {
                 processor,
                 tail: 0,
                 had_tail: false,
-                mixture: false,
+                whole_beside: 0,
             }
         };
         let all: Vec<u32> = (0..32).collect();
@@ -2868,6 +2927,17 @@ mod manager_tests {
                 .remove_shard_holder(&f.part(lost), &f.whole);
         }
         holds(&f.state, &f.mid, &f.local(), &every_part[..7]);
+        assert_eq!(f.run(), Some(every_part.clone()));
+        // No room for the rest of it: the whole is given up first, the tail its
+        // processor carries beside the card only if that has no room either.
+        let tail_given_up = || f.manager.tail_passed_over(&f.mid, &f.local());
+        f.manager.plan_no_tail_here(&f.mid);
+        assert_ne!(f.run(), Some(every_part.clone()));
+        assert!(!tail_given_up());
+        f.manager.plan_no_tail_here(&f.mid);
+        assert!(tail_given_up());
+        f.manager.card_range_book.whole_passed_over_until.clear();
+        f.manager.card_range_book.tail_passed_over_until.clear();
         assert_eq!(f.run(), Some(every_part.clone()));
         experts(0);
         assert_ne!(f.run(), Some(every_part), "a dense model goes by the cards");
