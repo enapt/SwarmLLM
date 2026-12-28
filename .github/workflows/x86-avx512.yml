@@ -1,0 +1,136 @@
+# x86 processors GitHub hands out: the product by lanes, attention on 512-bit registers and fetching the weights ahead,
+# each off and on in turn in one program, alone and in a whole model, with llama.cpp beside. On the bench branch only.
+name: x86 kernels by lanes
+on:
+  push:
+    branches: [bench/x86-lanes]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: "-C target-cpu=x86-64-v3"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: cargo build --release --no-default-features --features dev --bin swarmllm
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: swarmllm-v3
+          path: target/release/swarmllm
+  product:
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6, 7, 8]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      RUSTFLAGS: "-C target-cpu=x86-64-v3"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The machine
+        run: lscpu | grep -E "Model name|^CPU\(s\)|Thread|L[123]"; grep -o -w "avx512[a-z_0-9]*\|avx_vnni" /proc/cpuinfo | sort -u | tr '\n' ' '
+      - run: cd bench/x86-avx512 && cargo build --release
+      - name: One thread, each pass in turn
+        run: |
+          cd bench/x86-avx512
+          export M=512
+          for turn in 1 2; do
+            for a in "SWARMLLM_REPACK_LANES=0" "SWARMLLM_REPACK_LANES=1" "SWARMLLM_REPACK_LANES=1 PASS=6" "SWARMLLM_REPACK_LANES=1 PASS=4" \
+                     "SWARMLLM_REPACK_AVX512=0 SWARMLLM_REPACK_LANES=0" "SWARMLLM_REPACK_AVX512=0 SWARMLLM_REPACK_LANES=1" \
+                     "SWARMLLM_REPACK_AVX512=0 SWARMLLM_REPACK_LANES=1 PASS=6" "SWARMLLM_REPACK_AVX512=0 SWARMLLM_REPACK_LANES=1 PASS=4"; do
+              env $a target/release/x86-avx512 1 Q4_K,Q5_K | grep rows | sed "s/^/ARM $a | /"
+            done
+          done
+      - name: The kernels' own tests
+        run: |
+          cp -r vendor/candle/candle-core kernels-alone && cd kernels-alone
+          printf '\n[workspace]\n' >> Cargo.toml
+          cargo test --lib --no-default-features quantized::repack
+      - name: Attention's own tests
+        run: cd bench/attn512 && cargo test --release
+  arm:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, ubuntu-22.04-arm, macos-15, macos-14]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      RUSTFLAGS: ${{ startsWith(matrix.os, 'macos') && '-C target-cpu=apple-m1' || '-C target-feature=+neon,+dotprod' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The machine
+        run: lscpu | grep -E "Model name|^CPU\(s\)|L[123]" || sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+      - run: cd bench/x86-avx512 && cargo build --release
+      - name: One row of weights from memory, fetched ahead or not
+        run: |
+          cd bench/x86-avx512
+          for t in 1 2 4; do for d in 0 1408 2816 704 704 2816 1408 0; do
+            AHEAD=$d target/release/x86-avx512 $t cold | grep -E "Q4_K|Q6_K|Q8_0" | sed "s/^/ARM t$t ahead=$d | /"
+          done; done
+      - name: The kernels' own tests
+        run: |
+          cp -r vendor/candle/candle-core kernels-alone && cd kernels-alone
+          printf '\n[workspace]\n' >> Cargo.toml
+          cargo test --lib --no-default-features quantized::repack
+  model:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: The machine
+        run: lscpu | grep -E "Model name|^CPU\(s\)|Thread|L3"; grep -q -w avx512vbmi /proc/cpuinfo && echo WIDE=1 >> "$GITHUB_ENV" || true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: swarmllm-v3
+      - name: The model and llama.cpp
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl -sfL --retry 3 -o m.gguf https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf
+          gh release download b13742 --repo ggml-org/llama.cpp --pattern 'llama-b13742-bin-ubuntu-x64.tar.gz' --output l.tgz && mkdir -p ll && tar xf l.tgz -C ll || true
+          chmod +x swarmllm
+      - if: env.WIDE
+        name: A prompt of 6,000 tokens
+        run: |
+          P=$(python3 -c "print('The harbour town woke slowly while the fishing boats came home and the baker opened the shutters of the small shop on the corner. '*230)")
+          for a in "SWARMLLM_REPACK_LANES=0 SWARMLLM_FLOAT_AVX512=0" "SWARMLLM_REPACK_LANES=0 SWARMLLM_FLOAT_AVX512=1" "SWARMLLM_REPACK_LANES=1 SWARMLLM_FLOAT_AVX512=1" \
+                   "SWARMLLM_REPACK_LANES=1 SWARMLLM_FLOAT_AVX512=1" "SWARMLLM_REPACK_LANES=0 SWARMLLM_FLOAT_AVX512=1" "SWARMLLM_REPACK_LANES=0 SWARMLLM_FLOAT_AVX512=0"; do
+            echo "ARM $a | $(env $a ./swarmllm -d "$PWD/data" --gpu-layers 0 -m m.gguf test-split --max-tokens 8 --prompt-chunk 512 --prompt "$P" 2>&1 | grep -aE "^Prompt: |^Decode after|^Output|^Generated" | tr '\n' ' ' | cut -c1-500)"
+          done
+      - name: A reply of 128 tokens, the weights fetched ahead or not on every core
+        run: |
+          one() { echo "ARM ahead=$1 | $(env $2 SWARMLLM_DECODE_CALIBRATE_VERBOSE=1 SWARMLLM_DECODE_THREADS=2 ./swarmllm -d "$PWD/data" --gpu-layers 0 -m m.gguf test-split --max-tokens 160 --prompt "Write a long story about a harbour town." 2>&1 | grep -aE "^Prompt: |^Decode after|^FETCH" | tr '\n' ' ' | cut -c1-400)"; }
+          for d in none own 1408 704 2816 2816 704 1408 own none; do
+            case $d in
+              none) one none "SWARMLLM_REPACK_PREFETCH=0";;
+              own) one own "A=1";;
+              *) one $d "SWARMLLM_REPACK_PREFETCH_ALL=1 SWARMLLM_REPACK_PREFETCH=$d";;
+            esac
+          done
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: src
+          sparse-checkout: bench/x86-avx512
+      - name: Where the time of a reply's step and of a prompt goes
+        run: |
+          prof() { SWARMLLM_PROFILE=1 SWARMLLM_DECODE_THREADS=2 ./swarmllm -d "$PWD/data" --gpu-layers 0 -m m.gguf test-split --max-tokens $1 --prompt-chunk 512 --prompt "$2" 2>prof.txt >/dev/null; }
+          prof 64 "Write a long story about a harbour town."
+          python3 src/bench/x86-avx512/profile_mean.py step < prof.txt
+          prof 2 "$(python3 -c "print('The harbour town woke slowly while the fishing boats came home and the baker opened the shutters of the small shop on the corner. '*230)")"
+          python3 src/bench/x86-avx512/profile_mean.py prompt < prof.txt
+      - name: llama.cpp
+        run: |
+          B=$(find ll -name llama-bench | head -1); [ -n "$B" ] || exit 0
+          LD_LIBRARY_PATH=$(dirname "$B") "$B" -m m.gguf -p 0 -n 128 -t 2 -r 3 -ngl 0 2>&1 | grep -E "^\||load_backend"
+          [ -z "$WIDE" ] || LD_LIBRARY_PATH=$(dirname "$B") "$B" -m m.gguf -p 6000 -n 0 -b 512 -t 2 -r 1 -ngl 0 2>&1 | grep -E "^\|"

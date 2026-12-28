@@ -178,6 +178,17 @@ pub(crate) trait CacheElem: Copy {
         target_feature = "fma"
     ))]
     unsafe fn load8(row: *const Self, x: usize, d: usize) -> std::arch::x86_64::__m256;
+    /// Values `x..x + 16` of the row of `d` values at `row`, as sixteen f32 lanes.
+    ///
+    /// # Safety
+    /// `row` must point at a whole row; `x` is a multiple of sixteen, `x + 16 <= d`; the
+    /// processor has AVX-512F.
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "fma"
+    ))]
+    unsafe fn load16(row: *const Self, x: usize, d: usize) -> std::arch::x86_64::__m512;
     /// Values `x..x + 4` of the row of `d` values at `row`, as four f32 lanes.
     ///
     /// # Safety
@@ -208,6 +219,15 @@ impl CacheElem for f32 {
     #[inline(always)]
     unsafe fn load8(row: *const f32, x: usize, _d: usize) -> std::arch::x86_64::__m256 {
         std::arch::x86_64::_mm256_loadu_ps(row.add(x))
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "fma"
+    ))]
+    #[inline(always)]
+    unsafe fn load16(row: *const f32, x: usize, _d: usize) -> std::arch::x86_64::__m512 {
+        std::arch::x86_64::_mm512_loadu_ps(row.add(x))
     }
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
@@ -247,6 +267,16 @@ impl CacheElem for half::f16 {
             let w: [f32; 8] = std::array::from_fn(|i| (*p.add(i)).to_f32());
             _mm256_loadu_ps(w.as_ptr())
         }
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "fma"
+    ))]
+    #[inline(always)]
+    unsafe fn load16(row: *const half::f16, x: usize, _d: usize) -> std::arch::x86_64::__m512 {
+        use std::arch::x86_64::*;
+        _mm512_cvtph_ps(_mm256_loadu_si256(row.add(x).cast()))
     }
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
@@ -386,6 +416,20 @@ impl CacheElem for u8 {
         #[cfg(not(target_feature = "f16c"))]
         let s = _mm256_set1_ps(s.to_f32());
         _mm256_mul_ps(w, s)
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "fma"
+    ))]
+    #[inline(always)]
+    unsafe fn load16(row: *const u8, x: usize, d: usize) -> std::arch::x86_64::__m512 {
+        use std::arch::x86_64::*;
+        // As `load8`: sixteen values share a block ([`Q8_BLOCK`]), so one scale.
+        const { assert!(Q8_BLOCK.is_multiple_of(16)) };
+        let w = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(row.add(x).cast())));
+        let s = _mm512_cvtph_ps(_mm256_set1_epi16(q8_scale(row, x, d).to_bits() as i16));
+        _mm512_mul_ps(w, s)
     }
     #[cfg(target_arch = "aarch64")]
     #[inline(always)]
@@ -1169,17 +1213,38 @@ const KEY_TILE: usize = 16;
 /// Keys per sub-block of a prompt's `Σ p·v` loop: 32 value rows, 16 KB at
 /// `d = 128`.
 const KEY_SUB: usize = 32;
-/// The most rows one [`pv_rows`] call holds in registers: six (twelve
-/// accumulators on AVX2, beside two value vectors and a broadcast — the shape
-/// of llama.cpp's f32 GEMM tile, `GEMM_RM × GEMM_RN = 6 × 2` in
-/// `ggml-cpu/simd-gemm.h`).
-const VALUE_TILE_MOST_ROWS: usize = 6;
+/// The most rows one [`qk_rows`] or [`pv_rows`] call holds in registers: six on
+/// AVX2 (twelve accumulators beside two value vectors and a broadcast — the
+/// shape of llama.cpp's f32 GEMM tile, `GEMM_RM × GEMM_RN = 6 × 2` in
+/// `ggml-cpu/simd-gemm.h`), eight on 512-bit registers (`avx512`: sixteen
+/// accumulators of thirty-two).
+const TILE_MOST_ROWS: usize = if cfg!(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+)) {
+    8
+} else {
+    6
+};
 
-/// The most rows one [`qk_rows`] call scores at once: six, two keys at a time
-/// (twelve accumulators, the same tile as [`VALUE_TILE_MOST_ROWS`]).
-const SCORE_TILE_MOST_ROWS: usize = 6;
+/// Does this processor run the 512-bit tiles (`avx512`)?
+fn wide_tiles() -> bool {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "fma"
+    ))]
+    return avx512::here();
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "fma"
+    )))]
+    false
+}
 
-/// How many rows a score tile covers: six ([`SCORE_TILE_MOST_ROWS`]), or four
+/// How many rows a score tile covers: six, eight on 512-bit registers, or four
 /// under `SWARMLLM_QK_ROWS=4` — the A/B. Every score is `portable::dot`'s
 /// lanes and tree either way, so a row's attention is the same bits (#179);
 /// only how many rows share each loaded key vector changes. Six took 6.7% off
@@ -1189,12 +1254,13 @@ fn score_tile_rows() -> usize {
     static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *ROWS.get_or_init(|| match std::env::var("SWARMLLM_QK_ROWS").as_deref() {
         Ok("4") => 4,
-        _ => SCORE_TILE_MOST_ROWS,
+        _ if wide_tiles() => 8,
+        _ => 6,
     })
 }
 
 /// How many rows a chunk's `Σ p·v` holds in registers at once: six
-/// ([`VALUE_TILE_MOST_ROWS`]), or four under `SWARMLLM_PV_ROWS=4` — the A/B.
+/// (eight on 512-bit registers), or four under `SWARMLLM_PV_ROWS=4` — the A/B.
 /// Either way each output is the same fused multiply-adds over the keys in
 /// order, so the rows' attention is the same bits (#179); only how many rows
 /// share each loaded value vector changes. With [`score_tile_rows`]' six, an
@@ -1203,7 +1269,8 @@ fn value_tile_rows() -> usize {
     static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *ROWS.get_or_init(|| match std::env::var("SWARMLLM_PV_ROWS").as_deref() {
         Ok("4") => 4,
-        _ => VALUE_TILE_MOST_ROWS,
+        _ if wide_tiles() => 8,
+        _ => 6,
     })
 }
 
@@ -1415,11 +1482,44 @@ pub(crate) fn axpy<T: CacheElem>(a: f32, x: &[T], y: &mut [f32]) {
     portable::axpy(a, x, y)
 }
 
-/// `out[r * CHUNK + j] = dot(q_r, k_j)` for `rb` rows (≤ 6, the six-row tile) and keys `0..keys`.
+/// `out[r * CHUNK + j] = dot(q_r, k_j)` for `rb` rows (a tile's, [`score_tile_rows`]) and keys `0..keys`.
 fn qk_rows<T: CacheElem>(q: &[f32], rb: usize, k: &[T], keys: usize, d: usize, out: &mut [f32]) {
+    qk_rows_with(wide_tiles(), q, rb, k, keys, d, out);
+}
+
+/// [`qk_rows`] on the 512-bit tiles or not: the tests read both on one machine.
+#[cfg_attr(
+    not(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "fma"
+    )),
+    allow(unused_variables)
+)]
+fn qk_rows_with<T: CacheElem>(
+    wide: bool,
+    q: &[f32],
+    rb: usize,
+    k: &[T],
+    keys: usize,
+    d: usize,
+    out: &mut [f32],
+) {
     let rs = T::row_len(d);
     assert!(q.len() >= rb * d && k.len() >= keys * rs);
     assert!(rb >= 1 && out.len() >= (rb - 1) * CHUNK + keys);
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "fma"
+    ))]
+    if wide && (avx512::FEWEST_ROWS..=8).contains(&rb) && avx512::here() {
+        // SAFETY: the processor has AVX-512F; the asserts above bound every
+        // read and write the kernel makes.
+        return unsafe {
+            avx512::qk_rows::<T>(q.as_ptr(), rb, k.as_ptr(), keys, d, out.as_mut_ptr())
+        };
+    }
     // As many keys a call as keep the products in eight vector registers.
     macro_rules! rows {
         ($r:literal; $full:literal; $($c:literal),*) => {{
@@ -1441,7 +1541,7 @@ fn qk_rows<T: CacheElem>(q: &[f32], rb: usize, k: &[T], keys: usize, d: usize, o
         3 => rows!(3; 2; 1),
         2 => rows!(2; 4; 3, 2, 1),
         1 => rows!(1; 8; 7, 6, 5, 4, 3, 2, 1),
-        _ => unreachable!("qk_rows takes 1-{SCORE_TILE_MOST_ROWS} rows"),
+        _ => unreachable!("qk_rows takes a tile's rows ([`score_tile_rows`]), not {rb}"),
     }
 }
 
@@ -1567,7 +1667,7 @@ fn qk_q8i<const R: usize, const C: usize>(
     portable::qk_q8i::<R, C>(qi, qs, k, d, out)
 }
 
-/// `o_r += Σ_{j < keys} p_rj · v_j` for `rb` rows (≤ [`VALUE_TILE_MOST_ROWS`]),
+/// `o_r += Σ_{j < keys} p_rj · v_j` for `rb` rows (≤ [`TILE_MOST_ROWS`]),
 /// in key order — [`axpy`] per key, rows sharing each loaded value vector. Row `r`'s probabilities are
 /// `p[r * CHUNK..]`; its output is `o[r * o_stride..][..d]`.
 fn pv_rows<T: CacheElem>(
@@ -1579,11 +1679,54 @@ fn pv_rows<T: CacheElem>(
     o: &mut [f32],
     o_stride: usize,
 ) {
+    pv_rows_with(wide_tiles(), p, rb, v, keys, d, o, o_stride);
+}
+
+/// [`pv_rows`] on the 512-bit tiles or not: the tests read both on one machine.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(
+    not(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "fma"
+    )),
+    allow(unused_variables)
+)]
+fn pv_rows_with<T: CacheElem>(
+    wide: bool,
+    p: &[f32],
+    rb: usize,
+    v: &[T],
+    keys: usize,
+    d: usize,
+    o: &mut [f32],
+    o_stride: usize,
+) {
     if keys == 0 {
         return;
     }
-    assert!((1..=VALUE_TILE_MOST_ROWS).contains(&rb) && v.len() >= keys * T::row_len(d));
+    assert!((1..=TILE_MOST_ROWS).contains(&rb) && v.len() >= keys * T::row_len(d));
     assert!(p.len() >= (rb - 1) * CHUNK + keys && o.len() >= (rb - 1) * o_stride + d);
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        target_feature = "fma"
+    ))]
+    if wide && rb >= avx512::FEWEST_ROWS && avx512::here() {
+        // SAFETY: the processor has AVX-512F; the asserts above bound every
+        // read and write the kernel makes.
+        return unsafe {
+            avx512::pv_rows::<T>(
+                p.as_ptr(),
+                rb,
+                v.as_ptr(),
+                keys,
+                d,
+                o.as_mut_ptr(),
+                o_stride,
+            )
+        };
+    }
     macro_rules! go {
         ($r:literal) => {{
             #[cfg(all(
@@ -1619,7 +1762,8 @@ fn pv_rows<T: CacheElem>(
         4 => go!(4),
         3 => go!(3),
         2 => go!(2),
-        _ => go!(1),
+        1 => go!(1),
+        _ => unreachable!("pv_rows takes a tile's rows ([`value_tile_rows`]), not {rb}"),
     }
 }
 
@@ -1937,8 +2081,21 @@ mod avx {
         o: *mut f32,
         o_stride: usize,
     ) {
+        pv_from::<T, R>(0, p, v, keys, d, o, o_stride)
+    }
+
+    /// [`pv`] over the output lanes from `x` (a multiple of eight) on.
+    #[inline(always)]
+    pub(super) unsafe fn pv_from<T: CacheElem, const R: usize>(
+        mut x: usize,
+        p: *const f32,
+        v: *const T,
+        keys: usize,
+        d: usize,
+        o: *mut f32,
+        o_stride: usize,
+    ) {
         let rs = T::row_len(d);
-        let mut x = 0;
         while x + 16 <= d {
             let mut acc = [[_mm256_setzero_ps(); 2]; R];
             for (r, a) in acc.iter_mut().enumerate() {
@@ -2017,6 +2174,227 @@ mod avx {
 /// Prior art: llama.cpp's NEON value add (`ggml_vec_mad_f32`, `vec.h`) is
 /// `vfmaq_f32` sixteen floats a step, loading and storing the accumulator for
 /// every key — the per-key shape this replaces.
+/// The tiles on 512-bit registers, the same arithmetic as [`portable`]'s: a
+/// score keeps its eight lanes and their tree, so a register holds TWO rows'
+/// lanes against one key; a value sum is element by element, so its registers
+/// are simply twice as wide. Thirty-two registers hold a tile of eight rows.
+///
+/// The build stays x86-64-v3: the processor is asked once ([`avx512::here`]).
+/// Prior art: llama.cpp's float tile (`ggml-cpu/simd-gemm.h`) is 4 x 4
+/// registers on AVX-512, "untested" by its own comment, and sums a score along
+/// the head width in another order; ours has to be the bits the other kernels
+/// give, whichever processor reads the row (#179).
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    target_feature = "fma"
+))]
+mod avx512 {
+    use super::{CacheElem, CHUNK};
+    use std::arch::x86_64::*;
+
+    /// Fewer rows than this keep the AVX2 tiles: one or two rows fill no
+    /// second pair of rows, and a decode step waits for memory anyway.
+    pub(super) const FEWEST_ROWS: usize = 3;
+
+    /// Does this processor run them? A/B `SWARMLLM_FLOAT_AVX512=0`.
+    pub(super) fn here() -> bool {
+        crate::inference::fast_math::wide_registers()
+    }
+
+    /// `super::qk_rows` for `rb` rows (3-8), four keys at a time.
+    ///
+    /// # Safety
+    /// The processor has AVX-512F; `q` holds `rb` rows of `d`, `k` `keys` rows,
+    /// `out` `keys` scores at every [`CHUNK`]th place for each row.
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn qk_rows<T: CacheElem>(
+        q: *const f32,
+        rb: usize,
+        k: *const T,
+        keys: usize,
+        d: usize,
+        out: *mut f32,
+    ) {
+        let rs = T::row_len(d);
+        macro_rules! pairs {
+            ($p:literal) => {{
+                let mut j = 0;
+                while j + 4 <= keys {
+                    qk::<T, $p, 4>(q, rb, k.add(j * rs), d, out.add(j));
+                    j += 4;
+                }
+                match keys - j {
+                    3 => qk::<T, $p, 3>(q, rb, k.add(j * rs), d, out.add(j)),
+                    2 => qk::<T, $p, 2>(q, rb, k.add(j * rs), d, out.add(j)),
+                    1 => qk::<T, $p, 1>(q, rb, k.add(j * rs), d, out.add(j)),
+                    _ => {}
+                }
+            }};
+        }
+        match rb.div_ceil(2) {
+            4 => pairs!(4),
+            3 => pairs!(3),
+            2 => pairs!(2),
+            _ => pairs!(1),
+        }
+    }
+
+    /// Two dot products' lanes beside two others' → their pairs' sums:
+    /// `[a0 + a1, a2 + a3, b0 + b1, b2 + b3]` in every quarter.
+    #[target_feature(enable = "avx512f")]
+    #[inline]
+    unsafe fn pair_sums(a: __m512, b: __m512) -> __m512 {
+        _mm512_add_ps(
+            _mm512_shuffle_ps(a, b, 0b10_00_10_00),
+            _mm512_shuffle_ps(a, b, 0b11_01_11_01),
+        )
+    }
+
+    /// `rb` rows, `P` pairs of them (the last row of an odd count is read
+    /// twice and written once), against `C` keys (≤ 4).
+    #[target_feature(enable = "avx512f")]
+    #[inline]
+    unsafe fn qk<T: CacheElem, const P: usize, const C: usize>(
+        q: *const f32,
+        rb: usize,
+        k: *const T,
+        d: usize,
+        out: *mut f32,
+    ) {
+        let lanes = d / 8;
+        let rs = T::row_len(d);
+        let row = |r: usize| q.add(r.min(rb - 1) * d);
+        let mut acc = [[_mm512_setzero_ps(); 4]; P];
+        for b in 0..lanes {
+            let mut kv = [_mm512_setzero_ps(); C];
+            for (c, kc) in kv.iter_mut().enumerate() {
+                let eight = T::load8(k.add(c * rs), b * 8, d);
+                *kc = _mm512_castpd_ps(_mm512_broadcast_f64x4(_mm256_castps_pd(eight)));
+            }
+            for (p, acc_p) in acc.iter_mut().enumerate() {
+                let first = _mm256_castps_pd(_mm256_loadu_ps(row(2 * p).add(b * 8)));
+                let second = _mm256_castps_pd(_mm256_loadu_ps(row(2 * p + 1).add(b * 8)));
+                let qv =
+                    _mm512_castpd_ps(_mm512_insertf64x4(_mm512_castpd256_pd512(first), second, 1));
+                for (a, kc) in acc_p.iter_mut().zip(&kv) {
+                    *a = _mm512_fmadd_ps(qv, *kc, *a);
+                }
+            }
+        }
+        for (p, a) in acc.iter().enumerate() {
+            // Quarters: the first row's lanes 0-3 of all four keys, its lanes
+            // 4-7, then the second row's. Each row's two are added last.
+            let u = pair_sums(pair_sums(a[0], a[1]), pair_sums(a[2], a[3]));
+            let both = _mm512_castps512_ps256(_mm512_add_ps(
+                _mm512_shuffle_f32x4(u, u, 0b10_00_10_00),
+                _mm512_shuffle_f32x4(u, u, 0b11_01_11_01),
+            ));
+            let sums = [_mm256_castps256_ps128(both), _mm256_extractf128_ps(both, 1)];
+            for (r, four) in (2 * p..rb).zip(sums) {
+                let to = out.add(r * CHUNK);
+                if C == 4 && lanes * 8 == d {
+                    // The empty tail is added as the other kernels add it: it
+                    // makes a sum of -0.0 0.0.
+                    _mm_storeu_ps(to, _mm_add_ps(four, _mm_setzero_ps()));
+                    continue;
+                }
+                let mut each = [0f32; 4];
+                _mm_storeu_ps(each.as_mut_ptr(), four);
+                for (c, sum) in each.iter().enumerate().take(C) {
+                    let mut tail = 0f32;
+                    for x in lanes * 8..d {
+                        tail = (*row(r).add(x)).mul_add(T::value(k.add(c * rs), x, d), tail);
+                    }
+                    *to.add(c) = sum + tail;
+                }
+            }
+        }
+    }
+
+    /// `super::pv_rows` for `rb` rows (3-8).
+    ///
+    /// # Safety
+    /// The processor has AVX-512F; `p` holds `keys` weights at every
+    /// [`CHUNK`]th place for each row, `v` `keys` rows, `o` `d` sums at every
+    /// `o_stride`th place for each row.
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn pv_rows<T: CacheElem>(
+        p: *const f32,
+        rb: usize,
+        v: *const T,
+        keys: usize,
+        d: usize,
+        o: *mut f32,
+        o_stride: usize,
+    ) {
+        match rb {
+            8 => pv::<T, 8>(p, v, keys, d, o, o_stride),
+            7 => pv::<T, 7>(p, v, keys, d, o, o_stride),
+            6 => pv::<T, 6>(p, v, keys, d, o, o_stride),
+            5 => pv::<T, 5>(p, v, keys, d, o, o_stride),
+            4 => pv::<T, 4>(p, v, keys, d, o, o_stride),
+            _ => pv::<T, 3>(p, v, keys, d, o, o_stride),
+        }
+    }
+
+    /// `R` rows, thirty-two output lanes at a time held in registers across
+    /// the keys, then sixteen; what is left is [`super::avx::pv`]'s.
+    #[target_feature(enable = "avx512f")]
+    #[inline]
+    unsafe fn pv<T: CacheElem, const R: usize>(
+        p: *const f32,
+        v: *const T,
+        keys: usize,
+        d: usize,
+        o: *mut f32,
+        o_stride: usize,
+    ) {
+        let rs = T::row_len(d);
+        let mut x = 0;
+        while x + 32 <= d {
+            let mut acc = [[_mm512_setzero_ps(); 2]; R];
+            for (r, a) in acc.iter_mut().enumerate() {
+                a[0] = _mm512_loadu_ps(o.add(r * o_stride + x));
+                a[1] = _mm512_loadu_ps(o.add(r * o_stride + x + 16));
+            }
+            for j in 0..keys {
+                let v0 = T::load16(v.add(j * rs), x, d);
+                let v1 = T::load16(v.add(j * rs), x + 16, d);
+                for (r, a) in acc.iter_mut().enumerate() {
+                    let pr = _mm512_set1_ps(*p.add(r * CHUNK + j));
+                    a[0] = _mm512_fmadd_ps(pr, v0, a[0]);
+                    a[1] = _mm512_fmadd_ps(pr, v1, a[1]);
+                }
+            }
+            for (r, a) in acc.iter().enumerate() {
+                _mm512_storeu_ps(o.add(r * o_stride + x), a[0]);
+                _mm512_storeu_ps(o.add(r * o_stride + x + 16), a[1]);
+            }
+            x += 32;
+        }
+        if x + 16 <= d {
+            let mut acc = [_mm512_setzero_ps(); R];
+            for (r, a) in acc.iter_mut().enumerate() {
+                *a = _mm512_loadu_ps(o.add(r * o_stride + x));
+            }
+            for j in 0..keys {
+                let v0 = T::load16(v.add(j * rs), x, d);
+                for (r, a) in acc.iter_mut().enumerate() {
+                    *a = _mm512_fmadd_ps(_mm512_set1_ps(*p.add(r * CHUNK + j)), v0, *a);
+                }
+            }
+            for (r, a) in acc.iter().enumerate() {
+                _mm512_storeu_ps(o.add(r * o_stride + x), *a);
+            }
+            x += 16;
+        }
+        if x < d {
+            super::avx::pv_from::<T, R>(x, p, v, keys, d, o, o_stride);
+        }
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 mod neon {
     use super::{CacheElem, CHUNK};
@@ -2291,6 +2669,16 @@ mod neon {
 mod tests {
     use super::*;
 
+    /// The tiles this machine runs: AVX2's (NEON's, the portable ones') and,
+    /// where the processor has them, the 512-bit ones, with each one's most rows.
+    fn tiles() -> Vec<(bool, usize)> {
+        let mut t = vec![(false, 6)];
+        if wide_tiles() {
+            t.push((true, 8));
+        }
+        t
+    }
+
     fn noise(n: usize, seed: u32) -> Vec<f32> {
         let mut s = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
         (0..n)
@@ -2301,6 +2689,13 @@ mod tests {
                 (s as f32 / u32::MAX as f32) * 2.0 - 1.0
             })
             .collect()
+    }
+
+    /// One row's scores against `keys` keys by the portable arithmetic.
+    fn portable_scores(q: &[f32], k: &[f32], keys: usize, d: usize, out: &mut [f32]) {
+        for c in 0..keys {
+            portable::qk::<f32, 1, 1>(q, &k[c * d..], d, &mut out[c..]);
+        }
     }
 
     fn bits(x: &[f32]) -> Vec<u32> {
@@ -2315,17 +2710,20 @@ mod tests {
     fn the_vector_kernels_are_the_portable_arithmetic_exactly() {
         // 70: a head width with a tail past the last whole vector of four.
         for d in [64usize, 70, 80, 100, 128, 256] {
-            let q = noise(SCORE_TILE_MOST_ROWS * d, d as u32);
+            let q = noise(TILE_MOST_ROWS * d, d as u32);
             let k = noise(8 * d, 7 + d as u32);
             let want = |r: usize, c: usize| {
                 let mut one = [0f32; 1];
                 portable::qk::<f32, 1, 1>(&q[r * d..], &k[c * d..], d, &mut one);
                 one[0]
             };
-            for rb in 1..=SCORE_TILE_MOST_ROWS {
+            for (wide, rb) in tiles()
+                .into_iter()
+                .flat_map(|(w, m)| (1..=m).map(move |r| (w, r)))
+            {
                 for keys in 1..=8usize {
-                    let mut out = vec![f32::NAN; SCORE_TILE_MOST_ROWS * CHUNK];
-                    qk_rows(&q[..rb * d], rb, &k[..keys * d], keys, d, &mut out);
+                    let mut out = vec![f32::NAN; TILE_MOST_ROWS * CHUNK];
+                    qk_rows_with(wide, &q[..rb * d], rb, &k[..keys * d], keys, d, &mut out);
                     for r in 0..rb {
                         for c in 0..keys {
                             assert_eq!(
@@ -2339,21 +2737,19 @@ mod tests {
             }
 
             let keys = 37;
-            let p = noise(VALUE_TILE_MOST_ROWS * CHUNK, 3 + d as u32);
+            let p = noise(TILE_MOST_ROWS * CHUNK, 3 + d as u32);
             let v = noise(keys * d, 11 + d as u32);
             let w = partial_len(d);
-            let start = noise(VALUE_TILE_MOST_ROWS * w, 5);
-            for rb in 1..=VALUE_TILE_MOST_ROWS {
+            let start = noise(TILE_MOST_ROWS * w, 5);
+            for (wide, rb) in tiles()
+                .into_iter()
+                .flat_map(|(w, m)| (1..=m).map(move |r| (w, r)))
+            {
                 let mut got = start.clone();
-                pv_rows(&p, rb, &v, keys, d, &mut got, w);
+                pv_rows_with(wide, &p, rb, &v, keys, d, &mut got, w);
                 let mut want = start.clone();
-                match rb {
-                    1 => portable::pv::<f32, 1>(&p, &v, keys, d, &mut want, w),
-                    2 => portable::pv::<f32, 2>(&p, &v, keys, d, &mut want, w),
-                    3 => portable::pv::<f32, 3>(&p, &v, keys, d, &mut want, w),
-                    4 => portable::pv::<f32, 4>(&p, &v, keys, d, &mut want, w),
-                    5 => portable::pv::<f32, 5>(&p, &v, keys, d, &mut want, w),
-                    _ => portable::pv::<f32, 6>(&p, &v, keys, d, &mut want, w),
+                for r in 0..rb {
+                    portable::pv::<f32, 1>(&p[r * CHUNK..], &v, keys, d, &mut want[r * w..], w);
                 }
                 assert_eq!(bits(&got), bits(&want), "pv d={d} rows={rb}");
             }
@@ -2380,29 +2776,45 @@ mod tests {
     #[test]
     fn the_kernels_read_halves_as_their_widened_copies_exactly() {
         for d in [64usize, 70, 80, 100, 128, 256] {
-            let q = noise(SCORE_TILE_MOST_ROWS * d, d as u32);
+            let q = noise(TILE_MOST_ROWS * d, d as u32);
             let k16 = halves(&noise(8 * d, 7 + d as u32));
             let k32 = widened(&k16);
-            for rb in 1..=SCORE_TILE_MOST_ROWS {
+            for (wide, rb) in tiles()
+                .into_iter()
+                .flat_map(|(w, m)| (1..=m).map(move |r| (w, r)))
+            {
                 for keys in 1..=8usize {
-                    let mut got = vec![f32::NAN; SCORE_TILE_MOST_ROWS * CHUNK];
-                    qk_rows(&q[..rb * d], rb, &k16[..keys * d], keys, d, &mut got);
-                    let mut want = vec![f32::NAN; SCORE_TILE_MOST_ROWS * CHUNK];
-                    qk_rows(&q[..rb * d], rb, &k32[..keys * d], keys, d, &mut want);
+                    let mut got = vec![f32::NAN; TILE_MOST_ROWS * CHUNK];
+                    qk_rows_with(wide, &q[..rb * d], rb, &k16[..keys * d], keys, d, &mut got);
+                    let mut want = vec![f32::NAN; TILE_MOST_ROWS * CHUNK];
+                    for r in 0..rb {
+                        portable_scores(
+                            &q[r * d..(r + 1) * d],
+                            &k32,
+                            keys,
+                            d,
+                            &mut want[r * CHUNK..],
+                        );
+                    }
                     assert_eq!(bits(&got), bits(&want), "qk d={d} rows={rb} keys={keys}");
                 }
             }
             let keys = 37;
-            let p = noise(VALUE_TILE_MOST_ROWS * CHUNK, 3 + d as u32);
+            let p = noise(TILE_MOST_ROWS * CHUNK, 3 + d as u32);
             let v16 = halves(&noise(keys * d, 11 + d as u32));
             let v32 = widened(&v16);
             let w = partial_len(d);
-            let start = noise(VALUE_TILE_MOST_ROWS * w, 5);
-            for rb in 1..=VALUE_TILE_MOST_ROWS {
+            let start = noise(TILE_MOST_ROWS * w, 5);
+            for (wide, rb) in tiles()
+                .into_iter()
+                .flat_map(|(w, m)| (1..=m).map(move |r| (w, r)))
+            {
                 let mut got = start.clone();
-                pv_rows(&p, rb, &v16, keys, d, &mut got, w);
+                pv_rows_with(wide, &p, rb, &v16, keys, d, &mut got, w);
                 let mut want = start.clone();
-                pv_rows(&p, rb, &v32, keys, d, &mut want, w);
+                for r in 0..rb {
+                    portable::pv::<f32, 1>(&p[r * CHUNK..], &v32, keys, d, &mut want[r * w..], w);
+                }
                 assert_eq!(bits(&got), bits(&want), "pv d={d} rows={rb}");
             }
             let mut got = start[..d].to_vec();
@@ -2512,29 +2924,45 @@ mod tests {
     fn the_kernels_read_8bit_rows_as_their_values_exactly() {
         for d in [64usize, 96, 128, 256] {
             let rs = q8_row_len(d);
-            let q = noise(SCORE_TILE_MOST_ROWS * d, d as u32);
+            let q = noise(TILE_MOST_ROWS * d, d as u32);
             let k8 = q8_rows(&noise(8 * d, 7 + d as u32), d);
             let k32 = q8_values(&k8, d);
-            for rb in 1..=SCORE_TILE_MOST_ROWS {
+            for (wide, rb) in tiles()
+                .into_iter()
+                .flat_map(|(w, m)| (1..=m).map(move |r| (w, r)))
+            {
                 for keys in 1..=8usize {
-                    let mut got = vec![f32::NAN; SCORE_TILE_MOST_ROWS * CHUNK];
-                    qk_rows(&q[..rb * d], rb, &k8[..keys * rs], keys, d, &mut got);
-                    let mut want = vec![f32::NAN; SCORE_TILE_MOST_ROWS * CHUNK];
-                    qk_rows(&q[..rb * d], rb, &k32[..keys * d], keys, d, &mut want);
+                    let mut got = vec![f32::NAN; TILE_MOST_ROWS * CHUNK];
+                    qk_rows_with(wide, &q[..rb * d], rb, &k8[..keys * rs], keys, d, &mut got);
+                    let mut want = vec![f32::NAN; TILE_MOST_ROWS * CHUNK];
+                    for r in 0..rb {
+                        portable_scores(
+                            &q[r * d..(r + 1) * d],
+                            &k32,
+                            keys,
+                            d,
+                            &mut want[r * CHUNK..],
+                        );
+                    }
                     assert_eq!(bits(&got), bits(&want), "qk d={d} rows={rb} keys={keys}");
                 }
             }
             let keys = 37;
-            let p = noise(VALUE_TILE_MOST_ROWS * CHUNK, 3 + d as u32);
+            let p = noise(TILE_MOST_ROWS * CHUNK, 3 + d as u32);
             let v8 = q8_rows(&noise(keys * d, 11 + d as u32), d);
             let v32 = q8_values(&v8, d);
             let w = partial_len(d);
-            let start = noise(VALUE_TILE_MOST_ROWS * w, 5);
-            for rb in 1..=VALUE_TILE_MOST_ROWS {
+            let start = noise(TILE_MOST_ROWS * w, 5);
+            for (wide, rb) in tiles()
+                .into_iter()
+                .flat_map(|(w, m)| (1..=m).map(move |r| (w, r)))
+            {
                 let mut got = start.clone();
-                pv_rows(&p, rb, &v8, keys, d, &mut got, w);
+                pv_rows_with(wide, &p, rb, &v8, keys, d, &mut got, w);
                 let mut want = start.clone();
-                pv_rows(&p, rb, &v32, keys, d, &mut want, w);
+                for r in 0..rb {
+                    portable::pv::<f32, 1>(&p[r * CHUNK..], &v32, keys, d, &mut want[r * w..], w);
+                }
                 assert_eq!(bits(&got), bits(&want), "pv d={d} rows={rb}");
                 // And the portable arithmetic the vector kernels must equal.
                 let mut plain = start.clone();
@@ -2544,7 +2972,10 @@ mod tests {
                     3 => portable::pv::<u8, 3>(&p, &v8, keys, d, &mut plain, w),
                     4 => portable::pv::<u8, 4>(&p, &v8, keys, d, &mut plain, w),
                     5 => portable::pv::<u8, 5>(&p, &v8, keys, d, &mut plain, w),
-                    _ => portable::pv::<u8, 6>(&p, &v8, keys, d, &mut plain, w),
+                    6 => portable::pv::<u8, 6>(&p, &v8, keys, d, &mut plain, w),
+                    7 => portable::pv::<u8, 7>(&p, &v8, keys, d, &mut plain, w),
+                    8 => portable::pv::<u8, 8>(&p, &v8, keys, d, &mut plain, w),
+                    _ => unreachable!("a tile of {rb} rows"),
                 }
                 assert_eq!(bits(&got), bits(&plain), "portable pv d={d} rows={rb}");
             }

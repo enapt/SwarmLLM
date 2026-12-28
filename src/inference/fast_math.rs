@@ -16,6 +16,8 @@
 //! inputs below about −87.3 underflow to 0 where libm would return a
 //! denormal, and inputs above 88.37 saturate — both fine for softmax (shifted
 //! inputs are ≤ 0) and SiLU (where `exp(-x)` → 0 or ∞ gives the right limit).
+//! A processor with 512-bit registers runs the same operations on sixteen, the
+//! same bits (`wide_registers`).
 //! ARM runs llama.cpp's NEON kernel four at a time (`inference::neon_exp`);
 //! an x86 build without AVX2 falls back to `f32::exp`.
 //!
@@ -32,6 +34,10 @@ use rayon::prelude::*;
 pub fn exp_inplace(xs: &mut [f32]) {
     #[cfg(target_feature = "avx2")]
     {
+        if wide_registers() {
+            // SAFETY: the processor has AVX-512F.
+            return unsafe { avx512::exp_inplace(xs) };
+        }
         // SAFETY: compiled only when the target has AVX2 (+FMA comes with the
         // x86-64-v3 / native targets this project builds for).
         unsafe { exp_inplace_avx2(xs) }
@@ -55,6 +61,10 @@ pub fn silu_mul_into(gate: &[f32], up: &[f32], out: &mut [f32]) {
     debug_assert_eq!(gate.len(), out.len());
     #[cfg(target_feature = "avx2")]
     {
+        if wide_registers() {
+            // SAFETY: the processor has AVX-512F.
+            return unsafe { avx512::silu_mul(gate, up, out) };
+        }
         unsafe { silu_mul_avx2(gate, up, out) }
     }
     #[cfg(target_arch = "aarch64")]
@@ -86,6 +96,10 @@ pub fn gelu_mul_into(gate: &[f32], up: &[f32], out: &mut [f32]) {
     debug_assert_eq!(gate.len(), out.len());
     #[cfg(target_feature = "avx2")]
     {
+        if wide_registers() {
+            // SAFETY: the processor has AVX-512F.
+            return unsafe { avx512::gelu_mul(gate, up, out) };
+        }
         unsafe { avx2::gelu_mul_avx2(gate, up, out) }
     }
     #[cfg(target_arch = "aarch64")]
@@ -363,6 +377,102 @@ mod avx2 {
 }
 #[cfg(target_feature = "avx2")]
 use avx2::{exp_inplace_avx2, silu_mul_avx2};
+
+/// Does this processor run the 512-bit float kernels: this file's and
+/// attention's (`attn_rows::avx512`)? The rule of the matrix products
+/// (`repack::avx512::here`): VNNI and VBMI beside AVX-512F, which leaves out
+/// Skylake-X and Cascade Lake, whose clock drops under 512-bit multiplies. The
+/// build stays x86-64-v3: asked once. A/B `SWARMLLM_FLOAT_AVX512=0`.
+#[cfg(target_feature = "avx2")]
+pub(crate) fn wide_registers() -> bool {
+    static HERE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HERE.get_or_init(|| {
+        std::env::var("SWARMLLM_FLOAT_AVX512").map_or(true, |v| v != "0")
+            && is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512vnni")
+            && is_x86_feature_detected!("avx512vbmi")
+    })
+}
+
+/// [`avx2`]'s kernels sixteen at a time: each element goes through the same
+/// operations, so its bits are the same, and what is left past the last
+/// sixteen is [`avx2`]'s own.
+#[cfg(target_feature = "avx2")]
+mod avx512 {
+    use std::arch::x86_64::*;
+
+    /// [`super::avx2::exp256_ps`]'s operations, one for one.
+    #[target_feature(enable = "avx512f")]
+    #[inline]
+    unsafe fn exp512_ps(x: __m512) -> __m512 {
+        let x = _mm512_min_ps(x, _mm512_set1_ps(88.376_26));
+        let x = _mm512_max_ps(x, _mm512_set1_ps(-88.376_26));
+        let fx = _mm512_fmadd_ps(
+            x,
+            _mm512_set1_ps(std::f32::consts::LOG2_E),
+            _mm512_set1_ps(0.5),
+        );
+        let fx = _mm512_roundscale_ps::<{ _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC }>(fx);
+        let r = _mm512_fnmadd_ps(fx, _mm512_set1_ps(0.693_359_4), x);
+        let r = _mm512_fnmadd_ps(fx, _mm512_set1_ps(-2.121_944_4e-4), r);
+        let mut y = _mm512_set1_ps(1.987_569_2e-4);
+        y = _mm512_fmadd_ps(y, r, _mm512_set1_ps(1.398_2e-3));
+        y = _mm512_fmadd_ps(y, r, _mm512_set1_ps(8.333_452e-3));
+        y = _mm512_fmadd_ps(y, r, _mm512_set1_ps(4.166_579_6e-2));
+        y = _mm512_fmadd_ps(y, r, _mm512_set1_ps(1.666_666_5e-1));
+        y = _mm512_fmadd_ps(y, r, _mm512_set1_ps(0.5));
+        let r2 = _mm512_mul_ps(r, r);
+        y = _mm512_fmadd_ps(y, r2, r);
+        y = _mm512_add_ps(y, _mm512_set1_ps(1.0));
+        let n = _mm512_cvttps_epi32(fx);
+        let n = _mm512_add_epi32(n, _mm512_set1_epi32(0x7f));
+        let n = _mm512_slli_epi32(n, 23);
+        _mm512_mul_ps(y, _mm512_castsi512_ps(n))
+    }
+
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn exp_inplace(xs: &mut [f32]) {
+        let (chunks, rest) = xs.as_chunks_mut::<16>();
+        for c in chunks.iter_mut() {
+            _mm512_storeu_ps(c.as_mut_ptr(), exp512_ps(_mm512_loadu_ps(c.as_ptr())));
+        }
+        super::exp_inplace_avx2(rest);
+    }
+
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn silu_mul(gate: &[f32], up: &[f32], out: &mut [f32]) {
+        // A safe caller handing unequal slices gets the shortest, never a read past one.
+        let n = gate.len().min(up.len()).min(out.len());
+        let wide = n - n % 16;
+        for i in (0..wide).step_by(16) {
+            let g = _mm512_loadu_ps(gate.as_ptr().add(i));
+            let u = _mm512_loadu_ps(up.as_ptr().add(i));
+            let e = exp512_ps(_mm512_sub_ps(_mm512_setzero_ps(), g));
+            let s = _mm512_div_ps(g, _mm512_add_ps(_mm512_set1_ps(1.0), e));
+            _mm512_storeu_ps(out.as_mut_ptr().add(i), _mm512_mul_ps(s, u));
+        }
+        super::silu_mul_avx2(&gate[wide..n], &up[wide..n], &mut out[wide..n]);
+    }
+
+    #[target_feature(enable = "avx512f")]
+    pub(super) unsafe fn gelu_mul(gate: &[f32], up: &[f32], out: &mut [f32]) {
+        // A safe caller handing unequal slices gets the shortest, never a read past one.
+        let n = gate.len().min(up.len()).min(out.len());
+        let wide = n - n % 16;
+        let k = _mm512_set1_ps(super::GELU_SQRT_TWO_OVER_PI);
+        let one = _mm512_set1_ps(1.0);
+        for i in (0..wide).step_by(16) {
+            let g = _mm512_loadu_ps(gate.as_ptr().add(i));
+            let u = _mm512_loadu_ps(up.as_ptr().add(i));
+            let cubic = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_set1_ps(super::GELU_COEF), g), g, one);
+            let x = _mm512_mul_ps(_mm512_mul_ps(k, g), cubic);
+            let e = exp512_ps(_mm512_mul_ps(_mm512_set1_ps(-2.0), x));
+            let o = _mm512_mul_ps(_mm512_div_ps(g, _mm512_add_ps(one, e)), u);
+            _mm512_storeu_ps(out.as_mut_ptr().add(i), o);
+        }
+        super::avx2::gelu_mul_avx2(&gate[wide..n], &up[wide..n], &mut out[wide..n]);
+    }
+}
 
 /// PTX for the fused decode kernels, compiled from `kernels/fused_decode.cu`
 /// by `build.rs` and loaded through candle's `get_or_load_custom_func`.
@@ -1055,6 +1165,37 @@ mod tests {
         assert_eq!(tail[1], 0.0);
         assert_eq!(tail[2], 1.0);
         assert_eq!(tail[3], 1.0);
+    }
+
+    #[test]
+    fn the_512_bit_float_kernels_are_the_256_bit_ones_bit_for_bit() {
+        #[cfg(target_feature = "avx2")]
+        if super::wide_registers() {
+            let bits = |x: &[f32]| x.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+            // Every length past a whole sixteen, over what softmax and SiLU hand it, the ends included.
+            for n in 0..=67usize {
+                let mut g: Vec<f32> = (0..n)
+                    .map(|i| (i as f32 - 33.0) * 3.1 + 0.017 * n as f32)
+                    .collect();
+                if n > 20 {
+                    (g[3], g[17], g[n - 1]) = (f32::NEG_INFINITY, 95.0, -0.0);
+                }
+                let u: Vec<f32> = (0..n).map(|i| 0.7 - i as f32 * 0.31).collect();
+                let (mut a, mut b) = (g.clone(), g.clone());
+                // SAFETY: the processor has AVX-512F, and the build AVX2 + FMA.
+                unsafe {
+                    super::avx512::exp_inplace(&mut a);
+                    super::exp_inplace_avx2(&mut b);
+                    assert_eq!(bits(&a), bits(&b), "exp of {n}");
+                    super::avx512::silu_mul(&g, &u, &mut a);
+                    super::silu_mul_avx2(&g, &u, &mut b);
+                    assert_eq!(bits(&a), bits(&b), "silu of {n}");
+                    super::avx512::gelu_mul(&g, &u, &mut a);
+                    super::avx2::gelu_mul_avx2(&g, &u, &mut b);
+                    assert_eq!(bits(&a), bits(&b), "gelu of {n}");
+                }
+            }
+        }
     }
 
     #[test]

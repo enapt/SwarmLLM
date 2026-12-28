@@ -159,7 +159,7 @@
 //! [`pool_for`], #137).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -952,11 +952,170 @@ fn env_weight_prefetch() -> usize {
 /// The prefetch distance a decode pool of `threads` sets on its threads:
 /// `ahead` on at most half the `physical` cores, none wider.
 fn weight_prefetch_for(threads: usize, physical: usize, ahead: usize) -> usize {
-    if threads * 2 <= physical {
+    // Bench only: every pool fetches ahead, however wide.
+    if threads * 2 <= physical || std::env::var("SWARMLLM_REPACK_PREFETCH_ALL").is_ok() {
         ahead
     } else {
         0
     }
+}
+
+/// How much faster the other distance must read before a pool changes to it.
+const FETCH_MARGIN_PCT: u64 = 2;
+
+/// Whether a decode pool of one width decodes faster fetching its weights
+/// ahead or not, timed on this machine's own steps.
+///
+/// [`weight_prefetch_for`] is a guess from ONE processor, and others answer
+/// otherwise both ways. One row against 400 MB of weights, one thread, fetched
+/// 1,408 bytes ahead against not (GitHub's machines, 2026-12-28): Intel's
+/// server chips 1.1-1.6x and a Zen 3 server 1.07-1.3x, a Zen 5 level, a Zen 4
+/// 0.88-0.97x for Q4_K, Q6_K and Q8_0 and 1.09x for Q5_K. So once a width is
+/// settled its pool runs [`PROVE_BLOCKS`] blocks of [`PROVE_BLOCK_STEPS`]
+/// one-position steps — the other distance, the rule's, the rule's, the other
+/// — and keeps the other only where its median is [`FETCH_MARGIN_PCT`] faster.
+/// The bits are the same either way. Prior art: RPG2 (ASPLOS 2024) tunes a
+/// prefetch's distance while the program runs, since a fixed one is wrong for
+/// some inputs; llama.cpp fixes its two blocks.
+struct FetchProof {
+    /// `[0]` the rule's distance, `[1]` the other.
+    distance: [usize; 2],
+    settled: AtomicBool,
+    state: Mutex<FetchState>,
+}
+
+#[derive(Default)]
+struct FetchState {
+    /// Counted timings, by `FetchProof::distance`.
+    ns: [Vec<u64>; 2],
+    /// Steps handed out and timings recorded so far.
+    step: usize,
+    recorded: usize,
+    /// Which distance the pool's threads hold.
+    held: usize,
+}
+
+impl FetchProof {
+    fn new(rule: usize) -> Self {
+        let other = if rule == 0 { WEIGHT_PREFETCH_BYTES } else { 0 };
+        Self {
+            distance: [rule, other],
+            settled: AtomicBool::new(false),
+            state: Mutex::new(FetchState::default()),
+        }
+    }
+
+    /// Which distance the proof's `n`th step runs with.
+    fn slot_of_step(n: usize) -> usize {
+        usize::from(matches!((n / PROVE_BLOCK_STEPS) % PROVE_BLOCKS, 0 | 3))
+    }
+
+    fn hold(&self, st: &mut FetchState, pool: &rayon::ThreadPool, slot: usize) {
+        if st.held != slot {
+            let ahead = self.distance[slot];
+            pool.broadcast(|_| candle_core::quantized::repack::set_weight_prefetch(ahead));
+            st.held = slot;
+        }
+    }
+
+    /// The distance the next step is timed with, set on the pool's threads;
+    /// `None` once the pool has its answer.
+    fn next(&self, pool: &rayon::ThreadPool) -> Option<usize> {
+        if self.settled.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut st = self.state.lock().ok()?;
+        let slot = Self::slot_of_step(st.step);
+        st.step += 1;
+        self.hold(&mut st, pool, slot);
+        Some(slot)
+    }
+
+    /// One step's timing. After the last one the pool's threads hold the
+    /// answer from then on.
+    fn record(&self, pool: &rayon::ThreadPool, slot: usize, ns: u64) {
+        let Ok(mut st) = self.state.lock() else {
+            return;
+        };
+        let n = st.recorded;
+        st.recorded += 1;
+        if n % PROVE_BLOCK_STEPS >= PROVE_SETTLE_STEPS {
+            st.ns[slot].push(ns);
+        }
+        if st.recorded < PROVE_BLOCKS * PROVE_BLOCK_STEPS {
+            return;
+        }
+        let (Some(rule), Some(other)) = (median_ns(&st.ns[0]), median_ns(&st.ns[1])) else {
+            return;
+        };
+        let keep = usize::from(other_distance_wins(rule, other));
+        self.hold(&mut st, pool, keep);
+        if self.settled.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let threads = pool.current_num_threads();
+        let (bytes, by_rule) = (self.distance[keep], self.distance[0]);
+        tracing::info!(
+            decode_threads = threads,
+            prefetch_bytes = bytes,
+            by_rule,
+            rule_us = rule / 1_000,
+            other_us = other / 1_000,
+            "How far ahead decode fetches its weights, measured on this machine from real tokens"
+        );
+        if std::env::var("SWARMLLM_DECODE_CALIBRATE_VERBOSE").is_ok() {
+            eprintln!(
+                "FETCH {threads} threads keep {bytes} bytes — {by_rule}: {} us, {}: {} us",
+                rule / 1_000,
+                self.distance[1],
+                other / 1_000
+            );
+        }
+    }
+}
+
+/// Is the other distance's median fast enough to leave the rule's?
+fn other_distance_wins(rule_ns: u64, other_ns: u64) -> bool {
+    other_ns.saturating_mul(100) <= rule_ns.saturating_mul(100 - FETCH_MARGIN_PCT)
+}
+
+/// The proof for the decode pool of `threads`, or `None` where there is
+/// nothing to prove: a distance the owner set (`SWARMLLM_REPACK_PREFETCH`,
+/// `rule` for the rule alone — the behaviour before), no repacked weights, or
+/// a processor whose kernels read no distance (ARM).
+fn fetch_proof_for(threads: usize) -> Option<Arc<FetchProof>> {
+    static PROOFS: OnceLock<Mutex<HashMap<usize, Arc<FetchProof>>>> = OnceLock::new();
+    static SET: OnceLock<bool> = OnceLock::new();
+    if !cfg!(target_arch = "x86_64")
+        || !candle_core::quantized::repack::cpu_repack()
+        || *SET.get_or_init(|| std::env::var_os("SWARMLLM_REPACK_PREFETCH").is_some())
+    {
+        return None;
+    }
+    let mut proofs = PROOFS.get_or_init(Default::default).lock().ok()?;
+    let rule = || weight_prefetch_for(threads, num_cpus::get_physical(), WEIGHT_PREFETCH_BYTES);
+    Some(
+        proofs
+            .entry(threads)
+            .or_insert_with(|| Arc::new(FetchProof::new(rule())))
+            .clone(),
+    )
+}
+
+/// A decode-shaped forward on the pool of its settled width. One position is a
+/// step the pool's [`FetchProof`] may time.
+fn on_settled_width<R: Send>(threads: usize, seq_len: usize, f: impl FnOnce() -> R + Send) -> R {
+    let Some(pool) = pool_for(threads) else {
+        return f();
+    };
+    let proof = (seq_len == 1).then(|| fetch_proof_for(threads)).flatten();
+    let Some((proof, slot)) = proof.and_then(|p| p.next(&pool).map(|slot| (p, slot))) else {
+        return pool.install(f);
+    };
+    let started = Instant::now();
+    let out = pool.install(f);
+    proof.record(&pool, slot, started.elapsed().as_nanos() as u64);
+    out
 }
 
 /// One calibration per processor DEPTH — the number of layers a forward runs
@@ -1215,15 +1374,15 @@ fn owner_default_index(candidates: &[usize], within: usize) -> usize {
     candidates.iter().position(|&t| t <= within).unwrap_or(0)
 }
 
-/// The decode pool when calibration is not choosing one (a pinned width, or
+/// The decode width when calibration is not choosing one (a pinned width, or
 /// nothing to choose between), or `None` for `SWARMLLM_DECODE_THREADS=0`.
 ///
-/// Built through [`pool_for`] like every other decode width, so it is a pool
+/// Its pool is built through [`pool_for`] like every other decode width, so it is a pool
 /// even when its width equals the global pool's — see there for why that is
 /// the case that matters.
-fn decode_pool() -> Option<Arc<rayon::ThreadPool>> {
+fn decode_width() -> Option<usize> {
     static WANT: OnceLock<Option<usize>> = OnceLock::new();
-    let want = (*WANT.get_or_init(|| {
+    *WANT.get_or_init(|| {
         let offered = rayon::current_num_threads();
         let want = match env_decode_threads() {
             Some(0) => return None,
@@ -1238,8 +1397,7 @@ fn decode_pool() -> Option<Arc<rayon::ThreadPool>> {
              bandwidth-bound and slows down with more threads"
         );
         Some(want)
-    }))?;
-    pool_for(want)
+    })
 }
 
 /// How many threads the machine OWNER's own prompts are read on, in this
@@ -1399,17 +1557,14 @@ pub(crate) fn in_phase_pool<R: Send>(
     }
     let Some(calib) = calibration_for(cpu_layers, for_the_owner && experts_in_ram) else {
         // Pinned width, or nothing to choose between: the original path.
-        return match decode_pool() {
-            Some(pool) => pool.install(f),
+        return match decode_width() {
+            Some(threads) => on_settled_width(threads, seq_len, f),
             None => f(),
         };
     };
     let settled = calib.chosen.load(Ordering::Relaxed);
     if settled != 0 {
-        return match pool_for(settled) {
-            Some(pool) => pool.install(f),
-            None => f(),
-        };
+        return on_settled_width(settled, seq_len, f);
     }
     if seq_len != 1 {
         // Decode-SHAPED but not a decode token. It gets the narrow pool, and it
@@ -1418,7 +1573,7 @@ pub(crate) fn in_phase_pool<R: Send>(
         // that measurement. Mixing shapes into the rotation is the same class of
         // error as taking the fastest sample instead of a typical one — it makes
         // the comparison decide something other than what it is asked (#367).
-        return match decode_pool() {
+        return match decode_width().and_then(pool_for) {
             Some(pool) => pool.install(f),
             None => f(),
         };
