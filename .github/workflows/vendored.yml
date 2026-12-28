@@ -151,7 +151,9 @@ jobs:
           - os: ubuntu-latest
             flags: "-C target-cpu=x86-64-v3" # as the released program is built
           - os: ubuntu-24.04-arm
-            flags: ""
+            # What an Apple build has without asking: no dot product, no ARM kernel at all (they
+            # are compiled out), and without half floats `gemm-f16` does not assemble unoptimized.
+            flags: "-C target-feature=+dotprod,+fp16"
     timeout-minutes: 30
     runs-on: ${{ matrix.os }}
     env:
@@ -170,7 +172,7 @@ jobs:
       - name: Which processor
         run: |
           lscpu | grep "Model name"
-          grep -o -m1 -w -E "avx512_vbmi|i8mm" /proc/cpuinfo || echo "no wide kernel on this one"
+          grep -o -m1 -w -E "avx512vbmi|i8mm" /proc/cpuinfo | head -1 | grep . || echo "no wide kernel on this one"
       - name: Run the kernels' tests
         run: cargo test --locked --manifest-path vendor/candle/candle-core/Cargo.toml --no-default-features --lib quantized
       - name: And with the kernels of an older chip
