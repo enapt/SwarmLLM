@@ -33,6 +33,8 @@ mod supervisor;
 // Re-export public types so callers use crate::daemon::SharedState etc.
 pub use background::open_the_running_nodes_dashboard;
 pub use dispatch::estimate_vram_from_shard_dir;
+#[cfg(unix)]
+pub(crate) use helpers::open_to_everybody;
 pub use helpers::publish_api_key_file;
 pub use helpers::SubsystemCriticality;
 pub use manifest::generate_and_register_local_manifest;
@@ -65,6 +67,8 @@ impl Daemon {
 
         #[cfg(unix)]
         helpers::raise_the_open_file_limit();
+        #[cfg(unix)]
+        helpers::keep_key_files_from_other_users(&self.config.node.data_dir);
 
         // Log detected provider API keys from environment
         let env_keys = crate::config::ProvidersConfig::detect_env_keys();

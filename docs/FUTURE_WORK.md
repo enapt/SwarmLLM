@@ -2164,15 +2164,6 @@ that share one IPv4 address have a public IPv6 one each: two such computers use 
 failure to bind is no error), behind a look at everything that judges an address (`pool` LAN membership,
 `dashboard_trust`, `relay.rs`, private mode): each has to know a home IPv6 address from a public one first.
 
-#### #801 — A settings file everybody can read stays so until the next save
-`P2` · api · **OPEN** — 2026-12-28 · from the review before v0.3.366
-
-**Now:** every version up to v0.3.365 wrote `config.toml` 0644, and it can hold the API key and provider keys. A save makes it the
-owner's only (`api::admin::write_settings`), but a node nobody changes a setting on keeps the old rights: a server
-installed from a package above all (`/var/lib/swarmllm` is 0755).
-**Next:** at the start, a file with a world bit that is the process's own becomes 0600, with one log line. **Keep:** a file
-without a world bit is one its owner chose the rights of; an ACL's mask reads as group rights.
-
 ### Speed on one computer
 
 #### #663 — The 30B mixture-of-experts on card and processor decodes 22-35 tok/s from run to run on one idle machine
@@ -6546,8 +6537,9 @@ Every number that is no longer open, one line each: what closed it and when. Num
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
 
-**Closed 2026-12-28** (#795)
+**Closed 2026-12-28** (#795, #801)
 
+- #801 — A settings file everybody can read stayed so until the next save — FIXED 2026-12-28: at the start, `config.toml` and `.env` in the data folder become their owner's only where every user could read them (`daemon::helpers::keep_key_files_from_other_users`); a file shared with a group, or another user's, keeps its rights. The rule for "everybody" is `open_to_everybody`, which a save asks too.
 - #795 — A long prompt on a processor read about 6% slower in the README's bench than on 2026-12-24 — NOT IN THE PRODUCT 2026-12-28: through a node, no card, Llama 3.2 3B, the published builds read level: 0.3.359 (12-24, the older compiler) 141.5 tokens a second and 0.3.364 143.5-144.1 on 2,545 tokens; 0.3.360 97.7 (first run of the sitting) and 111.0, 0.3.364 107.7-111.6 on 6,645. The bench's own two sittings differ, and that stays unexplained; compare builds inside one sitting.
 
 **Closed 2026-12-27** (#786, #780, #782)

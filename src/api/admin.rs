@@ -2376,7 +2376,7 @@ fn write_settings(
         // `sed -i` moves the group first too). Where it cannot be moved,
         // nobody but the owner reads the file.
         if let Ok(before) = std::fs::metadata(current) {
-            let everybodys = before.mode() & 0o007 != 0;
+            let everybodys = crate::daemon::open_to_everybody(before.mode());
             let rights = if everybodys { 0 } else { before.mode() & 0o060 };
             let theirs = |file: &std::fs::File| {
                 file.metadata().is_ok_and(|m| m.gid() == before.gid())

@@ -147,6 +147,59 @@ fn write_api_key_file(data_dir: &std::path::Path, key: &str) {
     }
 }
 
+/// Whether every user of the computer may use a file with these rights: rights
+/// nobody chose, as 0644 is what a new file gets. A group's alone are its
+/// owner's choice, and an ACL's mask reads as a group's.
+#[cfg(unix)]
+pub(crate) fn open_to_everybody(mode: u32) -> bool {
+    mode & 0o007 != 0
+}
+
+/// Take the files of the data folder that can hold keys away from the other
+/// users of the computer (#801): the settings, which every version up to
+/// v0.3.365 wrote 0644, and the `.env` its owner writes by hand. A save makes
+/// the settings the owner's (`api::admin::write_settings`), but a node nobody
+/// changes a setting on never saves.
+///
+/// From the daemon's own start only, as [`publish_api_key_file`] is.
+#[cfg(unix)]
+pub(super) fn keep_key_files_from_other_users(data_dir: &std::path::Path) {
+    for name in ["config.toml", ".env"] {
+        let path = data_dir.join(name);
+        match make_the_owners_only(&path) {
+            Ok(true) => tracing::info!(
+                path = %path.display(),
+                "Every user of this computer could read this file, which can hold keys; now only its owner can"
+            ),
+            Ok(false) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "Other users of this computer may be able to read this file, which can hold keys"
+            ),
+        }
+    }
+}
+
+/// Whether the file was open to everybody and is now its owner's only. One
+/// that belongs to another user is left as it is: its rights are that user's
+/// to choose (OpenSSH's `sshkey_perm_ok` judges a key file the same way).
+#[cfg(unix)]
+fn make_the_owners_only(path: &std::path::Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let before = std::fs::metadata(path)?;
+    // SAFETY: takes nothing and cannot fail.
+    let ours = before.uid() == unsafe { libc::geteuid() };
+    if !ours || !before.is_file() || !open_to_everybody(before.mode()) {
+        return Ok(false);
+    }
+    let owners = std::fs::Permissions::from_mode(before.mode() & 0o600);
+    std::fs::set_permissions(path, owners)?;
+    // A Windows drive under WSL accepts the change and keeps its own rights.
+    Ok(!open_to_everybody(std::fs::metadata(path)?.mode()))
+}
+
 pub(super) fn map_gguf_architecture(path: &std::path::Path) -> crate::types::ModelArchitecture {
     let arch_str = match crate::inference::split::read_gguf_header(path) {
         Ok(ct) => crate::inference::split::gguf_arch_str(&ct),
@@ -325,6 +378,40 @@ mod tests {
         assert_eq!(open_files_to_ask_for(1_024, 4_096), Some(4_096));
         assert_eq!(open_files_to_ask_for(4_096, 4_096), None);
         assert_eq!(open_files_to_ask_for(1_048_576, 1_048_576), None);
+    }
+
+    /// A file every user could read becomes its owner's; one its owner shared
+    /// with a group, or already closed, keeps its rights. The words in it stay.
+    #[cfg(unix)]
+    #[test]
+    fn a_start_takes_the_key_files_away_from_the_computers_other_users() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        keep_key_files_from_other_users(dir.path());
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "nothing is made where there is no file"
+        );
+        for name in ["config.toml", ".env"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "KEY=1").unwrap();
+            for (before, after) in [
+                (0o644, 0o600),
+                (0o666, 0o600),
+                (0o604, 0o600),
+                (0o444, 0o400),
+                (0o640, 0o640),
+                (0o660, 0o660),
+                (0o600, 0o600),
+            ] {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(before)).unwrap();
+                keep_key_files_from_other_users(dir.path());
+                let now = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(now, after, "{name} was {before:o}, is {now:o}");
+            }
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "KEY=1");
+        }
     }
 
     #[test]
