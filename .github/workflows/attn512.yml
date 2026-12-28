@@ -1,0 +1,47 @@
+# The processor's attention tiles on 512-bit registers, on and off in one program. On the bench branch only.
+name: attention 512
+on:
+  push:
+    branches: [bench/attn512]
+permissions:
+  contents: read
+env:
+  RUSTFLAGS: "-C target-cpu=x86-64-v3"
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          cd bench/attn512
+          cargo build --release
+          cp target/release/attn512 attn512
+          cp "$(cargo test --release --no-run --message-format=json | grep -o '"executable":"[^"]*"' | tail -1 | cut -d'"' -f4)" tests512
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: attn512
+          path: |
+            bench/attn512/attn512
+            bench/attn512/tests512
+  run:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3, 4, 5, 6, 7, 8]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: attn512
+      - name: The machine
+        run: lscpu | grep -E "Model name|^CPU\(s\)|Thread|L2|L3"; grep -o -m1 -w avx512_vbmi /proc/cpuinfo || echo "no 512-bit registers here"
+      - name: Tests
+        run: chmod +x attn512 tests512; ./tests512 2>&1 | tail -30
+      - name: Time
+        run: |
+          for shape in "128 8192 1" "128 8192 2" "128 1024 1" "24 8192 1" "8 8192 1"; do
+            for a in 0 1 1 0 0 1 1 0; do echo "512:$a $(SWARMLLM_ATTN_AVX512=$a ./attn512 $shape)"; done
+          done
