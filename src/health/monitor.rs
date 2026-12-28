@@ -247,7 +247,7 @@ const CAPABILITY_HEARTBEAT: Duration = Duration::from_secs(5 * 60);
 /// three of the slowest periods any node ran before this — 10 rounds of up to
 /// 5 minutes each, 50 minutes. Never sooner than 10 rounds, at most 40
 /// minutes, so the slowest period is still 50 and the bound still holds.
-const QUIET_REPEAT_MOST: Duration = Duration::from_secs(40 * 60);
+pub(crate) const QUIET_REPEAT_MOST: Duration = Duration::from_secs(40 * 60);
 
 /// When an announcement that has NOT changed goes out again: this node's
 /// capability and its parts list (FUTURE_WORK #91, 2026-10-29).

@@ -608,7 +608,7 @@ fn json_frame<T: serde::Serialize>(tag: u8, msg: &T, label: &str) -> io::Result<
         ));
     }
     let data = match tag {
-        WIRE_TAG_PACKED => packed::pack(data),
+        WIRE_TAG_PACKED => packed::pack(&data).unwrap_or(data),
         _ => data,
     };
     let len = (data.len() as u32).to_be_bytes();

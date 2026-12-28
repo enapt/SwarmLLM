@@ -452,6 +452,10 @@ pub struct MetricsProviders {
     /// relays is what it received. Bytes are the sealed frame as it arrived, so
     /// they are comparable with the per-topic counters beside them.
     pub gossip_by_kind: Arc<crate::network::bandwidth::GossipKindMeter>,
+    /// When a computer that cannot read a packed message was last heard, connected
+    /// here or not (#806). Written only by `SharedState::note_what_it_reads`, read
+    /// only by `all_peers_read_packed`.
+    pub plain_reader_heard: parking_lot::Mutex<Option<std::time::Instant>>,
     /// What this node's DIRECT (request-response) traffic is made of: every
     /// frame by kind, sent and received, counted in the codec. A breakdown of
     /// every frame, inference and parts included — never subtracted from the

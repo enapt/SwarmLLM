@@ -242,7 +242,7 @@ Use `vendor/libp2p-upnp`; `UpnpWatch` explains a refusal; never ask for a port a
 
 ## A reachability test is answered while its asker listens (#804)
 
-`dial_back::DialBackServer`, never the library's bare server.
+`dial_back::DialBackServer`, never the library's bare server; it dials a public IP or the asker's own, never a name.
 
 → § "A reachability test is answered before…"
 
@@ -382,7 +382,7 @@ Resend what someone waits on: a pool join via `pool::manager::JoinResend`, answe
 
 - `network::protocol::build_layer_forward_aad`: the AAD; gate new trailers at the SENDER.
 - `network::pipeline_stream::chunk_layer_forward`: chunked sends.
-- `network::protocol::packed`: what a node says of itself and its models goes through zstd, only to who reads it (`features::More::READS_PACKED`; gossip: `all_peers_read_packed`), its size judged before it is unpacked; never a conversation (#806). A/B `…_PACKED_MESSAGES=0`. → § "What a computer says of itself goes packed".
+- `network::protocol::packed`: what a node says of itself and its models goes through zstd, only to who reads it (`features::More::READS_PACKED`; gossip: `all_peers_read_packed`, near and far), its size judged before it is unpacked; never a conversation (#806). A/B `…_PACKED_MESSAGES=0`. → § "What a computer says of itself goes packed".
 - `features::More`: the second word of feature bits, where the next one goes (#754).
 - `SharedState::resolve_pending_layer_result`: only way into `pending_layer_results`.
 - `dispatch::timestamp_fresh_one_sided`, `credit::ledger::check_signed_freshness`: staleness.

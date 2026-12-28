@@ -548,26 +548,27 @@ impl NetworkManager {
             _ => return,
         };
 
-        let packed = protocol::packed::packing_on() && self.shared_state.all_peers_read_packed();
-        let encoded = protocol::encode_message(&msg).map(|json| match packed {
-            true => protocol::packed::pack(json),
-            false => json,
-        });
-        match encoded {
-            Ok(data) => {
+        match protocol::encode_message(&msg) {
+            Ok(json) => {
+                let packed = (protocol::packed::packing_on()
+                    && protocol::packed::tells_of_the_swarm(&msg)
+                    && self.shared_state.all_peers_read_packed())
+                .then(|| protocol::packed::pack(&json))
+                .flatten();
                 // SEC: Sign and seal gossip with Ed25519 identity + epoch PSK.
                 // Unsigned gossip allows any peer to forge messages (shard announcements,
                 // model manifests, health pings, credit gossip) under arbitrary NodeIds.
-                let publish_data = match self
-                    .shared_state
-                    .gossip_sealer
-                    .seal_signed(&data, &self.shared_state.identity)
-                {
-                    Ok(sealed) => sealed,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "Failed to seal gossip message, dropping");
-                        return;
-                    }
+                let state = &self.shared_state;
+                let seal = |data: &[u8]| {
+                    state
+                        .gossip_sealer
+                        .seal_signed(data, &state.identity)
+                        .inspect_err(|e| {
+                            tracing::warn!(error = %e, "Failed to seal gossip message, dropping")
+                        })
+                };
+                let Ok(publish_data) = seal(packed.as_deref().unwrap_or(&json)) else {
+                    return;
                 };
 
                 // Same scoping as the subscription, or a private network would
@@ -596,13 +597,24 @@ impl NetworkManager {
                             .metrics
                             .gossip_by_kind
                             .note_published(msg.kind_name(), publish_data.len());
-                        tracing::debug!(topic, packed, "Published message to GossipSub")
+                        tracing::debug!(
+                            topic,
+                            packed = packed.is_some(),
+                            "Published message to GossipSub"
+                        )
                     }
                     Err(e) => {
                         // NET-I4: Buffer messages that fail at startup (no peers), capped to prevent memory leak
                         if self.buffered_gossip.len() < MAX_BUFFERED_GOSSIP {
                             tracing::debug!(topic, error = %e, "Failed to publish to GossipSub, buffering");
-                            self.buffered_gossip.push((topic_str.clone(), publish_data));
+                            // Plain: who will hear it is not known yet.
+                            let kept = match packed {
+                                Some(_) => seal(&json),
+                                None => Ok(publish_data),
+                            };
+                            if let Ok(kept) = kept {
+                                self.buffered_gossip.push((topic_str.clone(), kept));
+                            }
                         } else if matches!(
                             e,
                             libp2p::gossipsub::PublishError::NoPeersSubscribedToTopic

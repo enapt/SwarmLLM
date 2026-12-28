@@ -6821,17 +6821,19 @@ Our relay server sets no byte limit (`max_circuit_bytes` 0) and only a 30-day ba
 and of their models: ~10 MB an hour of gossip and 1.7 MB of models' descriptions sent straight to it. All of it is JSON whose keys, model names and
 layer names repeat. Through zstd at level 3 a capability is 24% of its size (10,182 → 2,463 bytes), a model's description 9-10% (119,183 → 10,645).
 
-**The rule.** `network::protocol::packed` packs the JSON of a gossiped message before it is sealed, and of `tells_of_the_swarm`'s kinds sent
-to one computer (`SwarmRequest::Packed`, wire tag `0x08`). A packed one is told by zstd's first four bytes, which no JSON begins with.
+**The rule.** `network::protocol::packed` packs the JSON of `tells_of_the_swarm`'s kinds: before it is sealed where it is gossiped, and under a wire tag
+of its own (`SwarmRequest::Packed`, `0x08`) where it goes to one computer. A packed one is told by zstd's first four bytes, which no JSON begins with.
 
-- **Written only where it is read** (`features::More::READS_PACKED`): to one computer when it says so (`peer_reads_packed`); as gossip while every
-  computer in the peer list does (`all_peers_read_packed`), since gossip has no recipient to ask. One that has said nothing yet counts as no, so a
-  newcomer's first seconds are plain. A computer known only to others and older than this misses our announcements until it updates; past two
-  releases it has lost contact anyway.
-- **The size a frame states is judged before anything is unpacked**: at most what a plain message may hold (4 MB) and 64 times what arrived, and
-  a frame stating none is refused. 4 MB of zeros pack to under 200 bytes; without the second limit each such message would buy a 4 MB parse. `pack` keeps to
-  the same rule, so nothing it writes is refused. The stated size is not trusted either: the output buffer is that size and no more.
-- **A conversation is never packed** — not for its size, but because a packed length tells something of the words. What goes packed is public.
+- **Written only where it is read** (`features::More::READS_PACKED`): to one computer when it says so (`peer_reads_packed`); as gossip while nobody is
+  about who does not (`all_peers_read_packed`), since gossip has no recipient to ask. That is: every computer in the peer list says so (one that has said
+  nothing yet counts as no, so a newcomer's first seconds are plain), and none further off was HEARD in the last 80 minutes whose own description lacks the
+  word (`note_what_it_reads`; each describes itself at least every 40). One two releases behind does not count: nobody updated talks to it. What waits for a
+  first listener waits plain.
+- **The size a frame states is judged before anything is unpacked**: at most 1 MB (the largest of 73 descriptions held here is 124 KB; go-f3's limit is
+  the same) and 24 times what arrived (they pack 7-11 times smaller), and a frame stating none is refused. Every node that hears a gossiped message parses
+  it on its network loop, so the limits are what a stranger's small message can cost everybody: with the first version's 4 MB and 64 times it was a 4 MB parse for 64 KB.
+  `pack` keeps to the same rule, so nothing it writes is refused. The stated size is not trusted either: the output buffer is that size and no more.
+- **A conversation is never packed, nor a pool's own message** — not for their size, but because a packed length tells something of the words. What goes packed is public.
 
 **The second word of features.** `NodeCapability::features` had no bit left (#754). `features_more` is a type of its own (`features::More`), so a
 feature of one word cannot be asked of the other; an older node sends none. Reports name what a peer lacks through `features::lacking`, both words.
@@ -6863,10 +6865,14 @@ again. An older asker does the same, so each updated computer ends the loop for 
 A test that fails for a slow line now stays failed until a restart where it was asked again before; the node keeps its home relay
 either way, and a mapping the router made is confirmed by UPnP, not by this.
 
-**It dials nothing on its own network for a computer outside it.** The library dials what it is asked to (rust-libp2p #6610), so any
-peer could have a node feel out the addresses behind its router. A private address is dialled only for a peer with an inbound
-connection from one. **Prior art**: go-libp2p gives the dial 10 s inside a 15 s stream (`dialBackDialTimeout`, `streamTimeout`) and
-refuses private addresses; rust-libp2p has the endless asking open since 2023 (#3986, seen with v1). A wrapper and not an eighth
+**It dials public addresses, and a private one only for the computer connected from that very address.** The library dials what it is asked to
+(rust-libp2p #6610), so any peer could have a node feel out the addresses behind its router, and time the answers. A name is not dialled at all:
+whoever asks chooses what it resolves to, `localhost` or 169.254.169.254 as well (the first version let names through and any private address
+for any peer on a private one; the security review of 2026-12-29 found both). Told as unreachable, the asker stops asking about it; an owner's
+`network.external_addresses`, where names stand, are never asked about. A connection another behaviour refuses ends as `ListenFailure`,
+never as closed, and is forgotten there. Test `a_private_address_is_dialled_only_for_the_computer_connected_from_it`.
+**Prior art**: AutoNAT v1 dials only the IP the asker is seen at; go-libp2p gives the dial 10 s inside a 15 s stream (`dialBackDialTimeout`,
+`streamTimeout`) and refuses private addresses; rust-libp2p has the endless asking open since 2023 (#3986, seen with v1). A wrapper and not an eighth
 vendored crate: everything it needs crosses `NetworkBehaviour`.
 
 ## Every node keeps a home relay, reachable or not (2026-11-16, FUTURE_WORK #464)

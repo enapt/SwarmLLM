@@ -7,13 +7,13 @@
 //!
 //! A packed message is told from a plain one by zstd's own first four bytes, which no
 //! JSON begins with. It is WRITTEN only for computers that say they read it
-//! (`features::More::READS_PACKED`): to one computer when it does, to everyone when
-//! every computer this node is connected to does
-//! (`SharedState::all_peers_read_packed`) — gossip has no recipient to ask.
+//! (`features::More::READS_PACKED`): to one computer when it does, to everyone while
+//! nobody is about who does not (`SharedState::all_peers_read_packed`) — gossip has no
+//! recipient to ask.
 //!
 //! **A stranger chose the packed bytes.** zstd turns a few hundred of them into
 //! gigabytes, so the size a frame states is judged before anything is unpacked: no
-//! more than a plain message may hold, and no more than [`MOST_TIMES_SMALLER`] times
+//! more than [`MAX_UNPACKED_BYTES`], and no more than [`MOST_TIMES_SMALLER`] times
 //! what arrived, so a small message cannot buy the parsing of a large one. One that
 //! states no size is refused. [`pack`] keeps to the same rule, so nothing it writes
 //! is refused.
@@ -25,13 +25,14 @@ use std::borrow::Cow;
 /// A message under this many bytes goes plain: there is little in it to repeat.
 const PACK_FROM_BYTES: usize = 512;
 
-/// The most a message unpacks to: what a plain one may hold (`max_transmit_size`, and
-/// the JSON frame's own limit).
-const MAX_UNPACKED_BYTES: usize = super::MAX_JSON_MSG_SIZE;
+/// The most a message unpacks to: a quarter of what a plain one may hold. The largest
+/// of 73 model descriptions held here is 124 KB (2026-12-29), and go-f3's limit for a
+/// packed gossip message is the same. Every node that hears one parses it.
+const MAX_UNPACKED_BYTES: usize = 1 << 20;
 
-/// The most times larger a message may be than what arrived of it. The largest model
-/// descriptions pack 11 times smaller.
-const MOST_TIMES_SMALLER: usize = 64;
+/// The most times larger a message may be than what arrived of it. Model descriptions,
+/// which repeat themselves most, pack 7-11 times smaller.
+const MOST_TIMES_SMALLER: usize = 24;
 
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 
@@ -43,9 +44,9 @@ pub(crate) fn packing_on() -> bool {
     *ON.get_or_init(|| !std::env::var("SWARMLLM_PACKED_MESSAGES").is_ok_and(|v| v == "0"))
 }
 
-/// The messages sent packed to one computer: what a node says of itself and of the
-/// models it knows, public and gossiped as it is. Not a conversation, whose length
-/// would then tell something of its words.
+/// The messages that go packed: what a node says of itself and of the models it knows,
+/// public all of it. Not a conversation, nor a pool's own messages: a packed one's
+/// length tells something of its words.
 pub(crate) fn tells_of_the_swarm(msg: &crate::types::SwarmMessage) -> bool {
     use crate::types::SwarmMessage as M;
     matches!(
@@ -62,17 +63,14 @@ fn a_size_it_may_have(packed: usize, unpacked: usize) -> bool {
     unpacked <= MAX_UNPACKED_BYTES && unpacked <= packed.saturating_mul(MOST_TIMES_SMALLER)
 }
 
-/// `json` packed, or as it is where packing gains nothing.
-pub(crate) fn pack(json: Vec<u8>) -> Vec<u8> {
+/// `json` packed; `None` where it goes plain: packing gains nothing, or the reader
+/// would refuse what it makes.
+pub(crate) fn pack(json: &[u8]) -> Option<Vec<u8>> {
     if json.len() < PACK_FROM_BYTES {
-        return json;
+        return None;
     }
-    match zstd::bulk::compress(&json, LEVEL) {
-        Ok(packed) if packed.len() < json.len() && a_size_it_may_have(packed.len(), json.len()) => {
-            packed
-        }
-        _ => json,
-    }
+    let packed = zstd::bulk::compress(json, LEVEL).ok()?;
+    (packed.len() < json.len() && a_size_it_may_have(packed.len(), json.len())).then_some(packed)
 }
 
 /// The JSON of a message that arrived packed or plain.
@@ -114,7 +112,7 @@ mod tests {
     #[test]
     fn a_message_comes_back_as_it_was_and_a_short_one_goes_plain() {
         let long = a_description(200);
-        let packed = pack(long.clone());
+        let packed = pack(&long).unwrap();
         assert!(
             packed.len() * 2 < long.len(),
             "{} of {}",
@@ -129,7 +127,7 @@ mod tests {
         );
 
         let short = br#"{"HealthPong":{"nonce":1}}"#.to_vec();
-        assert_eq!(pack(short.clone()), short);
+        assert_eq!(pack(&short), None);
     }
 
     /// What a stranger can send: a few hundred bytes that unpack to megabytes, a size
@@ -153,7 +151,7 @@ mod tests {
         assert!(unpack(&unsized_frame).unwrap_err().contains("no size"));
 
         // Two frames in a row: the second is past the size the first states.
-        let one = pack(a_description(50));
+        let one = pack(&a_description(50)).unwrap();
         let two = [one.clone(), one.clone()].concat();
         assert!(unpack(&two).is_err());
         assert!(unpack(&one[..one.len() / 2]).is_err());
@@ -164,9 +162,9 @@ mod tests {
     /// plain instead.
     #[test]
     fn a_message_too_repetitive_for_the_reader_goes_plain() {
-        let repetitive = vec![b' '; 100_000];
-        let sent = pack(repetitive.clone());
-        assert_eq!(sent, repetitive);
-        assert_eq!(unpack(&sent).unwrap(), repetitive);
+        assert_eq!(pack(&vec![b' '; 100_000]), None);
+        let too_long = a_description(MAX_UNPACKED_BYTES / 100);
+        assert!(too_long.len() > MAX_UNPACKED_BYTES);
+        assert_eq!(pack(&too_long), None);
     }
 }

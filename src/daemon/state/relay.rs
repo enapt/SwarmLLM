@@ -1985,6 +1985,24 @@ mod tests {
         assert!(state.peer_reads_packed(&new) && !state.peer_reads_packed(&old));
         state.peer_registry.remove(&old);
         assert!(state.all_peers_read_packed());
+
+        // One connected to others only is heard as gossip, and would be left with
+        // announcements it cannot read (v0.3.366 and before).
+        let far = |more| {
+            let mut c = capability_with(0, false, Vec::new());
+            c.features_more = more;
+            c
+        };
+        state.note_what_it_reads(&far(More::ALL));
+        assert!(state.all_peers_read_packed());
+        state.note_what_it_reads(&far(More::default()));
+        assert!(!state.all_peers_read_packed());
+        let long_ago =
+            std::time::Instant::now().checked_sub(std::time::Duration::from_secs(81 * 60));
+        if let Some(long_ago) = long_ago {
+            *state.metrics.plain_reader_heard.lock() = Some(long_ago);
+            assert!(state.all_peers_read_packed(), "it is gone, or updated");
+        }
     }
 
     #[test]

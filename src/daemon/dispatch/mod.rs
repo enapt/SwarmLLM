@@ -2514,6 +2514,7 @@ pub(crate) async fn dispatch_network_messages(
                                                 "A capability older than the one held was not installed"
                                             );
                                         } else {
+                                            shared_state.note_what_it_reads(&cap);
                                             if let Some(mut peer) =
                                                 shared_state.peer_registry.get_mut(&cap.node_id)
                                             {

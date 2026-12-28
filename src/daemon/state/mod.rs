@@ -1780,6 +1780,7 @@ impl SharedState {
                 bandwidth: Arc::new(crate::network::bandwidth::BandwidthMeter::new()),
                 gossip: Arc::new(crate::network::bandwidth::GossipMeter::new()),
                 gossip_by_kind: Arc::new(crate::network::bandwidth::GossipKindMeter::default()),
+                plain_reader_heard: Default::default(),
                 direct_by_kind: Arc::new(crate::network::bandwidth::DirectKindMeter::default()),
                 by_protocol: Arc::new(
                     crate::network::protocol_traffic::ProtocolTrafficMeter::default(),
@@ -5163,14 +5164,29 @@ impl SharedState {
             .is_some_and(|p| says_it_reads_packed(&p))
     }
 
-    /// May this node pack what it gossips: does every computer in its peer list
-    /// (connected, or met through a relay) say it reads that, and is there one? Gossip
-    /// has no recipient to ask. One that has said nothing yet counts as no. One further
-    /// off that cannot read it, known only to others, misses this node's announcements
-    /// until it updates; past two releases it has lost contact anyway (`cut_off_for`).
+    /// May this node pack what it gossips? Gossip has no recipient to ask, so: is there
+    /// a computer in its peer list, does every one there say it reads that (one that
+    /// has said nothing yet counts as no), and has none been heard lately, connected to
+    /// others only, that does not ([`Self::note_what_it_reads`])?
     pub fn all_peers_read_packed(&self) -> bool {
         !self.peer_registry.is_empty()
             && self.peer_registry.iter().all(|p| says_it_reads_packed(&p))
+            && self
+                .metrics
+                .plain_reader_heard
+                .lock()
+                .is_none_or(|at| at.elapsed() > PLAIN_READER_IS_ABOUT_FOR)
+    }
+
+    /// `cap` was heard just now, from a computer connected here or, as gossip, from
+    /// one that is not: does it read a packed message? One so far behind that updated
+    /// computers no longer talk to it is not written to any more.
+    pub fn note_what_it_reads(&self, cap: &crate::types::NodeCapability) {
+        if !cap.features_more.supports(READS_PACKED)
+            && self.cut_off_for(&cap.node_id, &cap.version).is_none()
+        {
+            *self.metrics.plain_reader_heard.lock() = Some(std::time::Instant::now());
+        }
     }
 
     /// Does this peer understand a chained pipeline forward?
@@ -6679,11 +6695,20 @@ fn nobody_holds_the_rest(parts: &[PartHeard]) -> Option<(usize, usize)> {
         .then(|| (parts.iter().filter(|p| p.in_reach).count(), parts.len()))
 }
 
+const READS_PACKED: swarmllm_types::features::More = swarmllm_types::features::More::READS_PACKED;
+
+/// How long a computer that reads only plain messages counts as about after it was
+/// heard: it says what it is at least every [`QUIET_REPEAT_MOST`], twice that and it is
+/// gone or updated.
+///
+/// [`QUIET_REPEAT_MOST`]: crate::health::monitor::QUIET_REPEAT_MOST
+const PLAIN_READER_IS_ABOUT_FOR: std::time::Duration =
+    std::time::Duration::from_secs(2 * crate::health::monitor::QUIET_REPEAT_MOST.as_secs());
+
 fn says_it_reads_packed(peer: &crate::types::PeerInfo) -> bool {
-    peer.capability.as_ref().is_some_and(|c| {
-        c.features_more
-            .supports(swarmllm_types::features::More::READS_PACKED)
-    })
+    peer.capability
+        .as_ref()
+        .is_some_and(|c| c.features_more.supports(READS_PACKED))
 }
 
 #[cfg(test)]
