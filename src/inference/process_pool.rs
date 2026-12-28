@@ -9428,10 +9428,29 @@ impl ModelProcessPool {
     }
 
     /// The card memory a guest must leave standing beside `target`, the model
-    /// it guesses for: `target`'s conversation caches for a typical
-    /// conversation ([`KvCharge::Typical`], what its own spawn was charged) over
-    /// the layers its live worker keeps on the card. 0 where no worker of
-    /// `target` is on the card.
+    /// it guesses for: `target`'s conversations
+    /// ([`Self::conversations_a_guest_leaves_mb`]) and the room its target is
+    /// about to move into (#809). Beside a worker short of a card that now has
+    /// room for all it holds, the guest is spawned first (the plan names it),
+    /// took that room, and the move was refused for want of it — the drafter on
+    /// the card and the model it guesses for on the processor.
+    ///
+    /// For the guest's own placement only: a plan's bound for the target
+    /// ([`Self::local_layers_leaving`]) prices the layers it would place, which
+    /// are those that would move.
+    fn room_a_guest_leaves_mb(&self, target: &ModelId) -> u64 {
+        let moves_into = self
+            .live_worker(target)
+            .and_then(|handle| self.room_a_move_to_the_card_takes_mb(target, &handle))
+            .unwrap_or(0);
+        self.conversations_a_guest_leaves_mb(target)
+            .saturating_add(moves_into)
+    }
+
+    /// The card memory `target`'s conversations take: its caches for a typical
+    /// one ([`KvCharge::Typical`], what its own spawn was charged) over the
+    /// layers its live worker keeps on the card. 0 where no worker of `target`
+    /// is on the card.
     ///
     /// **A target's conversation room is not memory that stands free.** The
     /// card's room for a load is what is free now less the reserve
@@ -9455,22 +9474,13 @@ impl ModelProcessPool {
     /// reported free and total less the predictions). Each sets the target's
     /// cache room aside before the drafter takes memory; a node here loads on
     /// demand, so the guest leaves it.
-    ///
-    /// **And the room its target is about to move into** (#809): beside a
-    /// worker short of a card that now has room for all it holds, the guest is
-    /// spawned first (the plan names it), took that room, and the move was
-    /// refused for want of it — the drafter on the card and the model it
-    /// guesses for on the processor.
-    fn room_a_guest_leaves_mb(&self, target: &ModelId) -> u64 {
-        let Some(handle) = self.live_worker(target) else {
+    fn conversations_a_guest_leaves_mb(&self, target: &ModelId) -> u64 {
+        let Some(handle) = self
+            .live_worker(target)
+            .filter(|handle| handle.holds_gpu_memory())
+        else {
             return 0;
         };
-        let moves_into = self
-            .room_a_move_to_the_card_takes_mb(target, &handle)
-            .unwrap_or(0);
-        if !handle.holds_gpu_memory() {
-            return moves_into;
-        }
         let ranges: Vec<RangeCharge> = handle
             .charged_segments
             .lock()
@@ -9490,7 +9500,7 @@ impl ModelProcessPool {
                         .div_ceil(width)
                 })
             })
-            .fold(moves_into, u64::saturating_add)
+            .fold(0u64, u64::saturating_add)
     }
 
     /// The card memory `handle`'s replacement takes past what it holds there,
@@ -13236,7 +13246,7 @@ impl ModelProcessPool {
                     budget
                         .saturating_sub(committed)
                         .saturating_sub(mb)
-                        .saturating_sub(self.room_a_guest_leaves_mb(model_id)),
+                        .saturating_sub(self.conversations_a_guest_leaves_mb(model_id)),
                 ),
                 None => own,
             }
@@ -13303,7 +13313,8 @@ impl ModelProcessPool {
             let range = Some((0, layers));
             if on_gpu {
                 // With the room the guest leaves those layers' conversations,
-                // as `room_a_guest_leaves_mb` will read the range once charged.
+                // as `conversations_a_guest_leaves_mb` will read the range once
+                // charged.
                 self.estimate_gpu_footprint_mb(model_id, range, KvCharge::Typical)
                     .saturating_add(self.footprint_inputs(model_id, range).map_or(0, |i| {
                         crate::model::auto_manage::vram::card_kv_mb_for(&i, KvCharge::Typical)
@@ -21349,6 +21360,40 @@ mod tests {
         });
         p.workers.insert(m.clone(), h.clone());
         assert!(p.room_a_guest_leaves_mb(&m) < whole - h.card_mb_held());
+    }
+
+    /// **A plan beside a drafter counts the layers that would move once**
+    /// (#809's review): the room of a target's own move came off the card AND
+    /// each of its layers was priced, so a computer holding a model on its
+    /// processor beside a card free for it was offered a few of its layers, or
+    /// none, and the rest went to other computers.
+    #[tokio::test]
+    async fn a_plan_beside_a_guest_counts_its_targets_move_once() {
+        let target = ModelId("qwen2.5-14b".into());
+        let layers = qwen2_5_14b().segment_layers;
+        let whole = (0, u32::try_from(layers).unwrap());
+        let pool_with = |name: &str| {
+            let p = ModelProcessPool::new(std::path::PathBuf::from(name));
+            p.test_card_in_play.store(true, Ordering::Relaxed);
+            p.set_gpu_layers(-1);
+            p.set_vram_budget_mb(14_000);
+            p.set_ram_budget_mb(32_000);
+            p.test_footprint_inputs
+                .insert(target.clone(), qwen2_5_14b());
+            p
+        };
+        let beside = |p: &ModelProcessPool| {
+            p.max_hostable_layers_beside_bytes(&target, Requester::Swarm(None), 1_000)
+        };
+        let nothing_loaded = pool_with("/tmp/swarmllm-809-plan-fresh");
+        let fresh = beside(&nothing_loaded).expect("a card plan");
+        assert!(fresh > 0, "fixture: the card takes some of it");
+
+        let on_the_processor = pool_with("/tmp/swarmllm-809-plan-idle");
+        cpu_worker_holding(&on_the_processor, &target, whole, 10_000).await;
+        let leaves = on_the_processor.room_a_guest_leaves_mb(&target);
+        assert!(leaves > 5_000, "fixture: a move is open: {leaves} MB");
+        assert_eq!(beside(&on_the_processor), Some(fresh));
     }
 
     /// The 70B with no worker here, on a 6,000 MB card an idle model has held

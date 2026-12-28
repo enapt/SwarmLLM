@@ -4322,6 +4322,10 @@ longer than a typical conversation (`ADMISSION_KV_CONTEXT`) is read where the wo
 `SWARMLLM_OWN_SPLIT_PROMOTION=0`. Tests:
 `an_up_front_admission_leaves_alone_a_worker_its_forward_moves_to_the_card`,
 `a_guest_leaves_its_target_the_room_to_move_to_the_card`.
+The room of the move is the GUEST's figure alone (`room_a_guest_leaves_mb`). A plan's bound for the target beside a guest
+prices each layer it would place, so there only the conversations are left out (`conversations_a_guest_leaves_mb`): with both, a
+computer holding a model on its processor beside a card free for it was offered a few of its layers (found in the
+release's review, never shipped). Test `a_plan_beside_a_guest_counts_its_targets_move_once`.
 
 Test: `the_owners_request_takes_the_card_from_a_model_only_the_swarm_used`
 (fails with `idle_secs_for` reading `idle_secs` for the owner: 0 MB reclaimable
