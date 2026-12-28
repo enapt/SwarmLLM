@@ -2351,12 +2351,22 @@ fn write_settings(
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        // Set, not asked for at the open: the process's umask takes the
-        // group's right to write out of that. Some mounted folders refuse it,
-        // and the settings are saved there all the same.
-        let group = std::fs::metadata(current).map_or(0, |m| m.mode() & 0o060);
-        if group != 0 {
-            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600 | group));
+        // The group's rights go to the group they were given to: a new file is
+        // the process's own group's, another one's members perhaps (GNU
+        // `sed -i` moves the group first too). Where it cannot be moved,
+        // nobody but the owner reads the file.
+        if let Ok(before) = std::fs::metadata(current) {
+            let rights = before.mode() & 0o060;
+            let theirs = |file: &std::fs::File| {
+                file.metadata().is_ok_and(|m| m.gid() == before.gid())
+                    || std::os::unix::fs::fchown(file, None, Some(before.gid())).is_ok()
+            };
+            if rights != 0 && theirs(&file) {
+                // Set, not asked for at the open: the process's umask takes
+                // the right to write out of that. Some mounted folders refuse
+                // it, and the settings are saved there all the same.
+                let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600 | rights));
+            }
         }
     }
     #[cfg(not(unix))]
@@ -3939,7 +3949,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn saved_settings_are_readable_by_their_owner_and_whom_the_owner_let_in() {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let dir = tempfile::tempdir().unwrap();
         let (staged, current) = (dir.path().join("c.tmp"), dir.path().join("config.toml"));
         let saved_mode = || {
@@ -3956,6 +3966,19 @@ mod tests {
             std::fs::set_permissions(&current, mode).unwrap();
             assert_eq!(saved_mode(), shared_with_the_group);
         }
+        // Shared with another group than the program's own: with that one still.
+        let own = std::fs::metadata(&current).unwrap().gid();
+        let mut groups = [0; 64];
+        // SAFETY: writes at most the 64 group numbers `groups` has room for.
+        let known = unsafe { libc::getgroups(64, groups.as_mut_ptr()) };
+        let of_mine = &groups[..usize::try_from(known).unwrap_or(0)];
+        let Some(&other) = of_mine.iter().find(|&&g| g != own) else {
+            eprintln!("in one group only: another group's file is not tested here");
+            return;
+        };
+        std::os::unix::fs::chown(&current, None, Some(other)).unwrap();
+        assert_eq!(saved_mode(), 0o660);
+        assert_eq!(std::fs::metadata(&current).unwrap().gid(), other);
     }
 
     #[test]
