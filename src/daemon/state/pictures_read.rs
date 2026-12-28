@@ -364,7 +364,7 @@ impl SharedState {
         let free_before_mb = has_room()?;
         let started = Instant::now();
         let read = crate::inference::vision_card::read(&file, picture, moved);
-        // An ended program's memory comes back a moment later, as a worker's does (`await_card_memory_back`), and the
+        // An ended program's memory comes back a moment later, as a worker's does (`await_memory_back`), and the
         // next load reads what is free: three quarters of it, by Ollama's rule.
         let back_by = Instant::now() + CARD_MEMORY_BACK_WITHIN;
         let still_out = |free_mb: u64| free_mb + needs_mb / 4 < free_before_mb;

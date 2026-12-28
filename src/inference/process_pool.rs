@@ -2750,7 +2750,7 @@ const WORKER_DRAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(10
 const WORKER_EXIT_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// How long a stopped card worker's memory is waited for after its process
-/// is gone ([`ModelProcessPool::await_card_memory_back`], #3 (j13)). Ollama's
+/// is gone ([`ModelProcessPool::await_memory_back`], #3 (j13)). Ollama's
 /// `waitForRecovery`, 5 s ("typical convergence is 0.5-1.5s").
 pub(crate) const CARD_MEMORY_BACK_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -2762,10 +2762,10 @@ pub(crate) const CARD_MEMORY_POLL: std::time::Duration = std::time::Duration::fr
 /// moves by a few MB with other programs (the desktop, a browser).
 const CARD_MEMORY_STEADY_MB: u64 = 32;
 
-/// What became of the card memory a stopped worker held
-/// ([`ModelProcessPool::await_card_memory_back`]).
+/// What became of the memory a stopped worker held, the card's or a Mac's
+/// ([`ModelProcessPool::await_memory_back`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CardMemoryBack {
+enum MemoryBack {
     /// The card's free memory rose by three quarters of what the worker was
     /// charged, `waited_ms` after its process was gone.
     Back { waited_ms: u64 },
@@ -4816,6 +4816,32 @@ impl DepartedWorker {
             0
         }
     }
+
+    /// The machine's memory this worker was charged and gives back on exit
+    /// (#802): a processor worker's whole charge, a card worker's share beside
+    /// the card. 0 for one never asked to load, as on the card.
+    fn machine_mb_it_frees(&self) -> u64 {
+        match (self.asked_to_load, self.charged_against_ram) {
+            (false, _) => 0,
+            (true, true) => self.charged_mb,
+            (true, false) => self.host_share_mb,
+        }
+    }
+}
+
+/// Is a retired worker's share of the MACHINE's memory waited for before the
+/// next load is judged (#802)? On a Mac: a process that has been reaped there
+/// has not given its memory back yet by the kernel's own page counts. A 16 GB
+/// M4 let two idle models go for a third, read 3,816 MB free where 3,768 had
+/// been with both loaded, refused it, and took the same request 2 s later
+/// (2026-12-28). Linux frees a process's memory before it can be reaped.
+/// `SWARMLLM_MACHINE_MEMORY_BACK=0` turns the wait off, `=1` on anywhere.
+fn machine_memory_back_on() -> bool {
+    match std::env::var("SWARMLLM_MACHINE_MEMORY_BACK").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => cfg!(target_os = "macos"),
+    }
 }
 
 /// Is a retired card worker's memory waited for before the next load reads
@@ -6762,6 +6788,10 @@ pub struct ModelProcessPool {
     /// what is free on the computer the test runs on.
     #[cfg(test)]
     pub(crate) test_ram_budget: std::sync::OnceLock<crate::model::auto_manage::vram::RamBudget>,
+    /// The machine's free memory for a test of the wait after an unload
+    /// ([`Self::machine_memory_lags`]).
+    #[cfg(test)]
+    test_free_in_machine: std::sync::OnceLock<Box<dyn Fn() -> u64 + Send + Sync>>,
     /// A refusal the next [`Self::generate`] returns without running — a test
     /// of what a caller does with a worker's refusal, with no worker.
     #[cfg(test)]
@@ -7010,6 +7040,8 @@ impl ModelProcessPool {
             test_card_in_play: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             test_ram_budget: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            test_free_in_machine: std::sync::OnceLock::new(),
             #[cfg(test)]
             test_refuse_next_generate: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -18511,6 +18543,29 @@ impl ModelProcessPool {
             .await;
     }
 
+    /// Is a retired worker's machine memory waited for
+    /// ([`machine_memory_back_on`])? Only one with a process of its own holds any.
+    fn machine_memory_lags(&self, has_a_process: bool) -> bool {
+        #[cfg(test)]
+        if self.test_free_in_machine.get().is_some() {
+            return true;
+        }
+        has_a_process && machine_memory_back_on()
+    }
+
+    /// The machine's free memory now, as the budget reads it. `None` where it
+    /// cannot be read.
+    fn free_in_machine_mb(&self) -> Option<u64> {
+        #[cfg(test)]
+        if let Some(read) = self.test_free_in_machine.get() {
+            return Some(read());
+        }
+        match crate::daemon::machine_memory::machine_memory_mb().1 {
+            0 => None,
+            mb => Some(mb),
+        }
+    }
+
     /// Unload all segments for a model (kills the worker subprocess).
     pub async fn unload_model(&self, model_id: &ModelId) {
         if let Some((_, handle)) = self.workers.remove(model_id) {
@@ -18580,6 +18635,16 @@ impl ModelProcessPool {
                 })
                 .flatten();
 
+            // The machine's free memory likewise, where it lags (#802).
+            let machine_owed_mb = if self.machine_memory_lags(handle.child.is_some()) {
+                departed.machine_mb_it_frees()
+            } else {
+                0
+            };
+            let machine_before_mb = (machine_owed_mb > 0)
+                .then(|| self.free_in_machine_mb())
+                .flatten();
+
             // Try graceful shutdown first
             if let Ok(mut writer) = handle.writer.try_lock() {
                 let _ = send_daemon(&mut *writer, &DaemonMsg::Shutdown, &[]).await;
@@ -18617,7 +18682,7 @@ impl ModelProcessPool {
             // wait: its process went before anyone asked. Prior art: Ollama `server/sched.go`
             // `waitForVRAMRecovery`.
             if let Some(before_mb) = card_before_mb {
-                let back = Self::await_card_memory_back(
+                let back = Self::await_memory_back(
                     before_mb,
                     card_owed_mb,
                     || {
@@ -18630,7 +18695,7 @@ impl ModelProcessPool {
                 )
                 .await;
                 match back {
-                    CardMemoryBack::Back { waited_ms }
+                    MemoryBack::Back { waited_ms }
                         if u128::from(waited_ms) < CARD_MEMORY_POLL.as_millis() =>
                     {
                         tracing::debug!(
@@ -18640,7 +18705,7 @@ impl ModelProcessPool {
                             "DIAG: a stopped worker's card memory is back"
                         );
                     }
-                    CardMemoryBack::Back { waited_ms } => {
+                    MemoryBack::Back { waited_ms } => {
                         tracing::info!(
                             model_id = %model_id,
                             card_owed_mb,
@@ -18649,7 +18714,7 @@ impl ModelProcessPool {
                              had gone — the next load waited for it"
                         );
                     }
-                    CardMemoryBack::Settled {
+                    MemoryBack::Settled {
                         waited_ms,
                         risen_mb,
                     } => {
@@ -18662,7 +18727,7 @@ impl ModelProcessPool {
                              the next load waited for the release to finish"
                         );
                     }
-                    CardMemoryBack::NotBack { free_mb } => {
+                    MemoryBack::NotBack { free_mb } => {
                         tracing::info!(
                             model_id = %model_id,
                             card_owed_mb,
@@ -18673,15 +18738,33 @@ impl ModelProcessPool {
                              a load starting now may place fewer layers on the card"
                         );
                     }
-                    CardMemoryBack::Unread => {}
+                    MemoryBack::Unread => {}
                 }
+            }
+            if let Some(before_mb) = machine_before_mb {
+                let back = Self::await_memory_back(
+                    before_mb,
+                    machine_owed_mb,
+                    || self.free_in_machine_mb(),
+                    CARD_MEMORY_BACK_WITHIN,
+                    CARD_MEMORY_POLL,
+                )
+                .await;
+                tracing::info!(
+                    model_id = %model_id,
+                    machine_owed_mb,
+                    before_mb,
+                    free_mb = self.free_in_machine_mb(),
+                    ?back,
+                    "DIAG: a stopped model's memory was waited for before the next load is judged"
+                );
             }
             self.after_worker_gone_charge(model_id, departed, WorkerGone::Stopped);
         }
     }
 
-    /// Wait for the card's free memory to rise by three quarters of `owed_mb`
-    /// above `before_mb` (read while the stopped worker still held it), up to
+    /// Wait for the free memory `read_free_mb` reads — the card's, or a Mac's
+    /// (#802) — to rise by three quarters of `owed_mb` above `before_mb` (read while the stopped worker still held it), up to
     /// `within`, reading it every `poll` — Ollama's `waitForVRAMRecovery`:
     /// "Free memory reporting on GPUs can lag for a while even after the
     /// runner exits ... otherwise subsequent model loads will get far less
@@ -18698,13 +18781,13 @@ impl ModelProcessPool {
     /// 1,962 MB freed of 2,367 charged, 83%). Without it a worker charged
     /// well over what it held would hold every unload — under the spawn lock
     /// — for the whole bound (pre-release review 2026-11-14).
-    async fn await_card_memory_back(
+    async fn await_memory_back(
         before_mb: u64,
         owed_mb: u64,
         mut read_free_mb: impl FnMut() -> Option<u64>,
         within: std::time::Duration,
         poll: std::time::Duration,
-    ) -> CardMemoryBack {
+    ) -> MemoryBack {
         let start = std::time::Instant::now();
         let waited_ms = || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         let wanted_mb = owed_mb.saturating_mul(3) / 4;
@@ -18716,11 +18799,11 @@ impl ModelProcessPool {
         let mut steady_readings = 0u32;
         loop {
             let Some(free_mb) = read_free_mb() else {
-                return CardMemoryBack::Unread;
+                return MemoryBack::Unread;
             };
             let risen_mb = free_mb.saturating_sub(before_mb);
             if risen_mb >= wanted_mb {
-                return CardMemoryBack::Back {
+                return MemoryBack::Back {
                     waited_ms: waited_ms(),
                 };
             }
@@ -18734,13 +18817,13 @@ impl ModelProcessPool {
                 }
             }
             if steady_readings >= 2 {
-                return CardMemoryBack::Settled {
+                return MemoryBack::Settled {
                     waited_ms: waited_ms(),
                     risen_mb,
                 };
             }
             if start.elapsed() >= within {
-                return CardMemoryBack::NotBack { free_mb };
+                return MemoryBack::NotBack { free_mb };
             }
             tokio::time::sleep(poll).await;
         }
@@ -27531,6 +27614,32 @@ mod tests {
         assert!(!pool.is_loaded(&model), "unused: the next request loads it");
     }
 
+    /// #802: a Mac gives a stopped process's memory back a moment after it is
+    /// gone. An unload that returned before that had the next model judged, and
+    /// refused, against memory about to be free.
+    #[tokio::test]
+    async fn an_unload_returns_once_the_machine_has_the_models_memory_back() {
+        let pool = test_pool();
+        let model = ModelId("idle-on-a-mac".into());
+        let handle = fake_worker_handle_spawned(false, None, true, std::time::Instant::now()).await;
+        handle.charged_mb.store(4_000, Ordering::Release);
+        handle.asked_to_load.store(true, Ordering::Release);
+        pool.workers.insert(model.clone(), handle);
+        let reads = std::sync::atomic::AtomicU32::new(0);
+        let lagging = move || match reads.fetch_add(1, Ordering::AcqRel) {
+            0..=2 => 3_768,
+            _ => 7_800,
+        };
+        assert!(pool.test_free_in_machine.set(Box::new(lagging)).is_ok());
+
+        pool.unload_model(&model).await;
+        assert_eq!(
+            pool.free_in_machine_mb(),
+            Some(7_800),
+            "what is read right after an unload has the model's memory in it"
+        );
+    }
+
     /// Unloading a model that was ITSELF pinned to the CPU frees no GPU memory,
     /// so it must not trigger a retry storm for everything else.
     #[tokio::test]
@@ -33529,16 +33638,15 @@ mod admission_tests {
 
         // Back at the first reading: no wait at all.
         let back =
-            ModelProcessPool::await_card_memory_back(5_700, 4_300, || Some(10_000), within, poll)
-                .await;
+            ModelProcessPool::await_memory_back(5_700, 4_300, || Some(10_000), within, poll).await;
         assert!(
-            matches!(back, CardMemoryBack::Back { waited_ms } if waited_ms < 10),
+            matches!(back, MemoryBack::Back { waited_ms } if waited_ms < 10),
             "{back:?}"
         );
 
         // Lagging: unchanged twice, then three quarters back.
         let mut readings = [5_700, 5_710, 8_950].into_iter();
-        let back = ModelProcessPool::await_card_memory_back(
+        let back = ModelProcessPool::await_memory_back(
             5_700,
             4_300,
             move || readings.next(),
@@ -33547,29 +33655,27 @@ mod admission_tests {
         )
         .await;
         assert!(
-            matches!(back, CardMemoryBack::Back { waited_ms } if waited_ms >= 20),
+            matches!(back, MemoryBack::Back { waited_ms } if waited_ms >= 20),
             "the load waits for the lagging memory: {back:?}"
         );
 
         // Never back: the wait ends at its bound and says how far it got.
         let started = std::time::Instant::now();
         let back =
-            ModelProcessPool::await_card_memory_back(5_700, 4_300, || Some(6_000), within, poll)
-                .await;
-        assert_eq!(back, CardMemoryBack::NotBack { free_mb: 6_000 });
+            ModelProcessPool::await_memory_back(5_700, 4_300, || Some(6_000), within, poll).await;
+        assert_eq!(back, MemoryBack::NotBack { free_mb: 6_000 });
         assert!(started.elapsed() < within + Duration::from_millis(300));
 
         // Unreadable: nothing to wait on.
-        let back =
-            ModelProcessPool::await_card_memory_back(5_700, 4_300, || None, within, poll).await;
-        assert_eq!(back, CardMemoryBack::Unread);
+        let back = ModelProcessPool::await_memory_back(5_700, 4_300, || None, within, poll).await;
+        assert_eq!(back, MemoryBack::Unread);
 
         // A release smaller than the charge (an idle worker's cache was never
         // filled): risen past a quarter, then steady — over after two steady
         // readings, never the whole bound (pre-release review 2026-11-14).
         let mut readings = [5_700, 7_000, 7_010, 7_005, 7_008].into_iter();
         let started = std::time::Instant::now();
-        let back = ModelProcessPool::await_card_memory_back(
+        let back = ModelProcessPool::await_memory_back(
             5_700,
             4_300,
             move || readings.next(),
@@ -33580,7 +33686,7 @@ mod admission_tests {
         assert!(
             matches!(
                 back,
-                CardMemoryBack::Settled {
+                MemoryBack::Settled {
                     risen_mb: 1_305,
                     ..
                 }
@@ -33591,7 +33697,7 @@ mod admission_tests {
 
         // Still rising is not settled: it waits on.
         let mut readings = [5_700, 6_900, 7_400, 7_900, 8_400, 9_000].into_iter();
-        let back = ModelProcessPool::await_card_memory_back(
+        let back = ModelProcessPool::await_memory_back(
             5_700,
             4_300,
             move || readings.next(),
@@ -33599,13 +33705,13 @@ mod admission_tests {
             poll,
         )
         .await;
-        assert!(matches!(back, CardMemoryBack::Back { .. }), "{back:?}");
+        assert!(matches!(back, MemoryBack::Back { .. }), "{back:?}");
 
         // A trickle — 30 MB a reading, each within the steady band of the one
         // before — is still a release under way: steady is held to the run's
         // FIRST reading, so it never settles (review 2026-11-14).
         let mut readings = [5_700, 6_800, 6_830, 6_860, 6_890, 6_920, 6_950].into_iter();
-        let back = ModelProcessPool::await_card_memory_back(
+        let back = ModelProcessPool::await_memory_back(
             5_700,
             4_300,
             move || readings.next(),
@@ -33613,7 +33719,7 @@ mod admission_tests {
             poll,
         )
         .await;
-        assert_eq!(back, CardMemoryBack::Unread, "a trickle is not settled");
+        assert_eq!(back, MemoryBack::Unread, "a trickle is not settled");
     }
 
     /// What a retired worker gives back to the CARD: its charge when it held
@@ -33629,6 +33735,11 @@ mod admission_tests {
             ran_secs: 0,
         };
         assert_eq!(card.card_mb_it_frees(), 4_300);
+        assert_eq!(
+            card.machine_mb_it_frees(),
+            1_200,
+            "its share beside the card"
+        );
         let machine = DepartedWorker {
             freed_gpu_memory: false,
             charged_mb: 9_000,
@@ -33638,6 +33749,13 @@ mod admission_tests {
             ran_secs: 0,
         };
         assert_eq!(machine.card_mb_it_frees(), 0);
+        assert_eq!(machine.machine_mb_it_frees(), 9_000);
+        // Charged at its spawn, loaded nothing yet: nothing to wait for.
+        let unused = DepartedWorker {
+            asked_to_load: false,
+            ..machine
+        };
+        assert_eq!(unused.machine_mb_it_frees(), 0);
     }
 
     /// The budget must not come back before the memory does.

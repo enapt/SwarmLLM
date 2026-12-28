@@ -1019,7 +1019,7 @@ was reloaded right after its `[24..48)` worker was retired, and placed 17-18 of
 placed 45. Two runs showed it (`TAG=j11`, `TAG=j13`). The layer count fits a
 reading of about 5.7 GB free, the figure with the old worker's ~4.3 GB still
 held. `unload_model` now reads the card's free memory before `Shutdown`. After
-the reap, `await_card_memory_back` waits until free memory has risen by three
+the reap, `await_memory_back` waits until free memory has risen by three
 quarters of the worker's card charge (`DepartedWorker::card_mb_it_frees`). It
 reads every 250 ms (`CARD_MEMORY_POLL`) for up to 5 s (`CARD_MEMORY_BACK_WITHIN`),
 and only then releases the budget. A spawn under the same `spawn_lock` (growth's
@@ -1030,7 +1030,7 @@ does not wait (pre-release review 2026-11-14: a gap, not built).
 free memory risen by a quarter of the charge, then steady (within
 `CARD_MEMORY_STEADY_MB`, 32, of the steady run's FIRST reading — held to the one
 before, a release trickling back 30 MB a reading passed as settled; review
-2026-11-14) for two readings after (`CardMemoryBack::Settled`).
+2026-11-14) for two readings after (`MemoryBack::Settled`).
 Ollama's runner has its cache allocated up front by llama.cpp, so its release is
 the whole charge; ours is charged a cache it fills only as conversations come,
 and an idle worker gives back less. On the laptop's card a gemma-2-2b worker
@@ -1048,6 +1048,15 @@ reload happened in 12 requests — j8's and j12's narrowing is gone — and its 
 10,814 MB and placed 47 of 48 layers; the wait there awaits a real retirement. Only a worker with a process waits; a
 test's stand-in has none and would wait out the bound. A/B
 `SWARMLLM_CARD_MEMORY_BACK=0`.
+**On a Mac the machine's memory is waited for the same way** (2026-12-28,
+FUTURE_WORK #802). A 16 GB M4 (v0.3.366) held a 3B and a 2B, both idle, and was
+asked for Qwen3 8B, 5,371 MB. `free_ram_for_admission` let both go, their charge
+read 0, and 3,816 MB read free where 3,768 had stood with both loaded: refused.
+The same request 2.6 s later loaded. So a reaped process's pages were not yet
+back in the counts the planner reads (`machine_memory`). Not met on Linux, where
+the wait is off. `machine_mb_it_frees` is a processor worker's charge, or a card
+worker's share beside the card. A/B `SWARMLLM_MACHINE_MEMORY_BACK=0`, `=1` on any
+system. Not yet seen on a Mac with the wait in.
 **Only a worker ASKED TO LOAD is waited for** (2026-11-14, the pre-release
 review's open case, confidence ~45). A worker is charged its card share at the
 spawn and loads on its first message. Retired before one, it holds only the

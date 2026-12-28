@@ -18,11 +18,11 @@ paths:
 
 # Worker memory: graphics, RAM and the KV cache
 
-Heading = rule; read its section first.
+Heading = rule; read its section.
 
 ## What a task took, a task gives back by being dropped — an abort is not a return
 
-A resource taken before an `.await` is returned by a guard releasing on DROP; `cancel::unless_cancelled` and `CancelInference`'s `abort_handle().abort()` skip all after the await. Guards: **`PendingSpawnCharge`**, `InboundForwardSlot`, `ShardDownloadClaim`. Never `unless_cancelled` around `pool.generate(..)` in `local_generate.rs` (#459).
+A resource taken before an `.await` is returned by a guard releasing on DROP; `cancel::unless_cancelled` and `CancelInference`'s `abort_handle().abort()` skip all after the await. Guards: **`PendingSpawnCharge`**, `InboundForwardSlot`, `ShardDownloadClaim`. Never `unless_cancelled` around `pool.generate` in `local_generate.rs` (#459).
 
 → `docs/invariants/memory.md` § "What a task took, a task gives back by being dropped"
 
@@ -172,7 +172,7 @@ The loader records it whatever `inference.max_seq_len_override` says (#440). A b
 
 ## A retired card worker's memory is waited for before the next load reads the card
 
-`unload_model` waits until the card reads free (`await_card_memory_back`), THEN releases the budget. A path sending a worker loading work sets `WorkerHandle::asked_to_load` first. A/B `SWARMLLM_CARD_MEMORY_BACK=0`.
+`unload_model` waits until the card (a Mac's memory: #802) reads free (`await_memory_back`), then releases the budget. A path sending it loading work sets `WorkerHandle::asked_to_load` first. A/B `SWARMLLM_CARD_MEMORY_BACK=0`.
 
 → `docs/invariants/memory.md` § "Graphics memory has ONE owner"
 

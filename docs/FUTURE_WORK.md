@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #802**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #804**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -1264,7 +1264,7 @@ inside it needs a retry class the router takes on every attempt.
 led-chain load and per-worker decode figures (.244), figures kept across restarts (10-29), unmeasured-peer round trip
 (10-29), back-to-back segments, split cold start and the unsplittable whole-model range (j1, j3; v0.3.286), (j8) the
 far end reading from disk (verified on the real link 11-14, ~29 tok/s hand-offs), (j13) wait for card memory back
-(`await_card_memory_back`), (j15) slice of a loaded copy priced at the copy's placement. Open: (a2) a chain this node
+(`await_memory_back`), (j15) slice of a loaded copy priced at the copy's placement. Open: (a2) a chain this node
 drives through chaining peers still priced a round trip per segment; (h) the 70B's round compute prior (a check of K
 rows records no sample); (j2) this node's own first load charged 10 s/GiB until timed; (j6) a fresh node prices a
 hand-off from the peer's stated 45 tok/s against 24 delivered; (j13) a reload after a real retirement on a far
@@ -4339,7 +4339,7 @@ whole 12B 1.35 / 1.6 / 1.45x. An asker with a small model of its own measures th
 **Next:** (2b) the same on the real link once Australia runs the release that fetches it (12B, 26B).
 (3) the same file for a computer that runs only the last layers. The 26B's experts on a
 processor make its checks dear: measure the 12B and a 26B wholly on cards first.
-(4) from #749: a DFlash drafter kept in system memory beside a card/processor split, against the card's own guesses.
+(4) from #749: a DFlash drafter kept in system memory beside a card/processor split, against the card's own guesses (read 2026-12-28 on v0.3.366, one run an arm, Qwen3 14B on the 8 GB card and the processor, `n1228/bench366/q14.out`: no gain, 7.1-9.2 tok/s with it, 7.9-9.1 without, and the first word on a long text 6.5-8.9 s against 3.1-3.9: repeat, then leave it out there).
 
 #### #294 — Gemma 4's E2B and E4B run only whole on one computer
 `P3` · model-support · **OPEN** — 2026-10-17 · history: #115 (3c)
@@ -5042,8 +5042,12 @@ nothing" was believed for six hours. On main since: where nothing comes gently t
 returned nothing to the old ask and what was asked for to this one. `docs/invariants/memory.md` § "Memory a virtual machine's host holds".
 **Prior art (2026-12-27):** the guest's driver takes memory back by itself only when the kernel is about to kill something (`virtio_balloon.c`, an OOM
 notifier); every other return is the host's own policy, and no published controller names a threshold (Proxmox: host usage, 100 MB per 10 s).
-**Next:** read `host_asked` and `ram_room_stood_mb` of that machine once it runs the release with this. If its host returns less than 100 MB a second, a
-5 GB model needs more than the 60 s a load waits: then fetch while loading, part by part. Small: under a memory limit of this program's own, what OTHER
+**Read on that machine, v0.3.365, 2026-12-28:** it still offers 0 of 36. Two asks: 4,548 MB wanted, 192 returned in 4 s, let go at 64 MB swapped ("swapping"); 5,043 wanted,
+320 returned in 24 s, then nothing for 12 s ("stood_still"). Beside them: 5.5 GB in the balloon, 385 MB available, 458 of 1,024 MB of swap in use; its owner sees it fill again when idle.
+**Next:** (1) `balloon::ask` makes a shortage only where the balloon never moved (`gave_at == first.held_mb`): a host that gave a little and stopped is never pressed. Press it too; and
+an ask whose balloon is still shrinking goes on past 64 MB swapped. (2) A shortage wants 588 MB of free swap there (384 and a fifth of it), 22 more than there was: take a smaller one.
+Both on the test hosts first, with the swap half full. (3) Even whole, the machine has ~4.5 GB for a model of 5.4: it should offer the layers that fit.
+If its host returns less than 100 MB a second, a 5 GB model needs more than the 60 s a load waits: then fetch while loading, part by part. Small: under a memory limit of this program's own, what OTHER
 programs swap during an ask is taken off what the ask holds (`ThisMachine::read`, `swapped_mb`), so the room beside it reads a little short until it ends.
 
 #### #794 — A Mac offered memory its owner's programs were using
@@ -5053,9 +5057,20 @@ programs swap during an ask is taken off what the ask holds (`ThisMachine::read`
 programs into compression and the disk. A Mac is now read from the kernel's page counts: the swarm gets what is free without touching a program and nothing
 new while the Mac says it is short; its owner's own requests also get half of what other programs hold. `docs/invariants/memory.md` § "A Mac's programs are
 not free memory". Off: `SWARMLLM_MAC_MEMORY=whole`.
-**Next:** (1) a Mac in the swarm (read `ram_room_stood_mb` before and after its update: does it still carry the models it ran?); (2) an idle model of ours is
+**Next:** (1) a Mac in the swarm, read 2026-12-28 on v0.3.366: idle, no model loaded, a 16 GB M4 had 8,282 MB free and offered 5,740 (70%), room for 38 of the 48
+layers of Gemma 4 12B, which it ran whole at 15-22 tok/s on v0.3.363; over four computers it wrote 1.3. Should a Mac's figure, which no longer counts its owner's programs, still
+lose 30%?; (2) an idle model of ours is
 let go when the kernel says critical; (3) the compressor's and swap's growth after a load, read back as "that one was too large"; (4) graphics on a Mac (#1)
 must share this one figure, never add to it.
+
+#### #802 — A Mac that lets an idle model go for another one still refuses the other
+`P2` · placement / memory · **built 2026-12-28**, residual: a real Mac on the release that has it · from a field report (v0.3.366); related: #794, #3 (j13)
+
+**Now:** a 16 GB M4 with two idle models loaded was asked for Qwen3 8B (5,371 MB needed): both were let go, 3,816 MB read free (3,768 before), refused; the same
+request 2.6 s later was answered. macOS gives a process's memory back a moment after it can be reaped, and `unload_model` waited for a card's memory only. It
+now waits for the machine's too on a Mac, on the same helper (`await_memory_back`). `docs/invariants/memory.md` § "Graphics memory has ONE owner".
+**Next:** the same pair on that Mac: the log line "a stopped model's memory was waited for" with how long it took, and no refusal.
+**Keep:** a busy model is never let go; the wait only follows an unload. Off: `SWARMLLM_MACHINE_MEMORY_BACK=0`; `=1` turns it on elsewhere.
 
 #### #796 — A chip with fast and slow cores reads a prompt on all of them alike
 `P2` · perf / Apple and laptop processors · **OPEN** — 2026-12-28 · from a macOS source audit; related: #1, #606
@@ -6775,7 +6790,7 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
   twice at once, in a new computer's first minute — FIXED 2026-12-22 (`GgufTensorMeta::side_files_for`;
   `docs/invariants/inference.md` § "A side file is kept only for the parts read with it").
 - #674 — Owners of computers with a correct clock were told it ran up to 176 seconds fast: read off a release list GitHub
-  had kept for minutes under its old date — CLOSED 2026-12-22, the day it was found (`update::CLOCK_URL`;
+  had kept for minutes under its old date — CLOSED 2026-12-22, the day it was found (`update::CLOCK_PATH`;
   `docs/invariants/network.md` § "A peer's clock may run minutes fast").
 - #672 — Every reply of a Gemma 4 split between computers was garbage on v0.3.356 and .357: 5-bit rotated rows and plain
   RoPE — FIXED 2026-12-22 (`quant::rotated::MEASURED_ON`, `rope::rope_freqs_here`; `docs/invariants/network.md` §
