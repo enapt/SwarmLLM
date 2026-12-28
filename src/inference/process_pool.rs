@@ -5606,6 +5606,268 @@ pub(crate) struct LayerBytes {
     pub run_place: crate::inference::split::hybrid::RunPlace,
 }
 
+/// What [`geometry_off_the_header`] is asked: the layers (`None` = all of
+/// them), and the two settings its answer reads — the context ceiling set (0 =
+/// none) and the prompt chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct GeometryAsked {
+    segment: Option<(u32, u32)>,
+    override_ctx: usize,
+    prompt_chunk: usize,
+}
+
+/// Its answer: what the range weighs, each of its layers' bytes with the
+/// drafter's left 0, and whether the range is the whole model.
+#[derive(Debug, Clone)]
+struct RangeGeometry {
+    inputs: crate::model::auto_manage::vram::VramFootprintInputs,
+    layers: LayerBytes,
+    whole: bool,
+}
+
+/// The answers read off ONE parse of a model's header, for as long as the
+/// header cache hands out that parse (`Arc::ptr_eq`): a file that changed is
+/// parsed again, and its ranges are worked out anew.
+struct KeptGeometry {
+    header: Arc<crate::inference::split::CachedHeader>,
+    answers: std::collections::HashMap<GeometryAsked, RangeGeometry>,
+}
+
+/// The most ranges of one model whose geometry is kept; past it they start
+/// over. A plan asks tens of ranges, each kept in 1-6 KB.
+const MOST_KEPT_GEOMETRIES: usize = 256;
+
+/// Are a range's answers kept ([`KeptGeometry`])? `SWARMLLM_GEOMETRY_KEPT=0`
+/// (read once) works each out again, as before.
+fn geometry_kept_here() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*OFF.get_or_init(|| std::env::var("SWARMLLM_GEOMETRY_KEPT").is_ok_and(|v| v == "0"))
+}
+
+/// What a range of a model weighs and what its caches cost, off its parsed
+/// header and nothing else ([`ModelProcessPool::segment_geometry`]).
+fn geometry_off_the_header(
+    cached: &crate::inference::split::CachedHeader,
+    asked: GeometryAsked,
+) -> Option<RangeGeometry> {
+    use crate::model::auto_manage::vram::VramFootprintInputs;
+    let segment = asked.segment;
+    let ct = &cached.content_without_vocabulary;
+    let tensor_meta = crate::inference::split::GgufTensorMeta::from_content(ct).ok()?;
+    let arch = crate::inference::split::gguf_arch_str(ct);
+    let md_u32 = |suffix: &str| -> Option<u64> {
+        ct.metadata
+            .get(&format!("{arch}.{suffix}"))
+            .and_then(|v| v.to_u32().ok())
+            .map(u64::from)
+    };
+    let declared_ctx = md_u32("context_length").unwrap_or(4096);
+    // The KV cache is sized to the EFFECTIVE context, which is the override
+    // when set and otherwise the shipped default cap — not the GGUF value.
+    let override_cap = (asked.override_ctx > 0).then_some(asked.override_ctx);
+    let effective_ctx =
+        crate::inference::split::effective_context_length_with(declared_ctx as usize, override_cap)
+            as u64;
+    // What a placement reserves a conversation room for (#608): the old
+    // default unless the user set a ceiling, never the ceiling itself.
+    let planned_ctx =
+        crate::inference::split::planned_context_length_with(declared_ctx as usize, override_cap)
+            as u64;
+    // The token array's strings, counted when the header was parsed —
+    // what `GgufTokenizerMeta` reported here, without allocating one.
+    let vocab = md_u32("vocab_size").unwrap_or(cached.vocabulary_strings);
+
+    // The model's weights, from the header's tensor table: a property of
+    // the MODEL, the same on every node. They used to be the shard files
+    // on THIS node's disk, which is the whole model only on a node holding
+    // all of it. `segment_shape` charges a segment those bytes over ALL the
+    // layers, so a node holding half a model was charged about half of
+    // what its half needs (2026-10-07: xlam-2-3b held 2 of 4 parts, 951 of
+    // 1840 MiB), and a node holding none — which still has the header,
+    // fetched to route (`ensure_model_geometry`) — was charged no weights
+    // at all: the model list showed a 9B needing 1346 MB and "fits on your
+    // card" (gotcha #803's sibling). The shards a load maps carry exactly
+    // these tensors.
+    let shard_bytes: u64 = ct
+        .tensor_infos
+        .values()
+        .map(crate::inference::split::tensor_byte_size)
+        .sum();
+
+    // Is this an UNQUANTIZED checkpoint? Read it off the largest tensor,
+    // which on any architecture is one of the big linear weights: in a
+    // quantized GGUF that is a Q* block type, and in an unquantized one it
+    // is F16/BF16/F32. Norm and bias tensors are f32 even in a quantized
+    // file, so "does any f32 tensor exist" would answer the wrong question.
+    let unquantized_bytes_per_element =
+        ct.tensor_infos
+            .values()
+            .max_by_key(|t| t.shape.elem_count())
+            .and_then(|t| match t.ggml_dtype {
+                candle_core::quantized::GgmlDType::F16
+                | candle_core::quantized::GgmlDType::BF16 => Some(2),
+                candle_core::quantized::GgmlDType::F32 => Some(4),
+                _ => None,
+            });
+
+    // Shape-and-dtype half of "can the loader read embedding rows on
+    // demand"; each estimator applies the device half itself.
+    let embedding_gatherable = ct
+        .tensor_infos
+        .get("token_embd.weight")
+        .is_some_and(|info| {
+            crate::inference::split::table_supports_row_gather(info.ggml_dtype, info.shape.dims())
+        });
+
+    // What this worker will ACTUALLY map. `VramFootprintInputs` has always
+    // documented `segment_layers` as "Layers in THIS segment, not the whole
+    // model" and `quantized_weight_bytes` as "the shard bytes this worker
+    // will map" — and its only caller passed the whole model for both,
+    // whatever it was about to load. On a node holding every shard, which
+    // is the node most likely to be given a fraction of a big model, that
+    // priced a 36-of-48-layer segment as all 48, and a privacy boomerang's
+    // two end layers as the entire model. Reported from the field: a 16 GB
+    // Mac mini refused every part of a 14B it was holding, retried, and
+    // produced the identical plan (gotcha #452).
+    //
+    // Each tensor is counted where the loader loads it (`segment_weights`):
+    // the token table and output head at the segment's ends, on its main
+    // device (`head_bytes`, #342), and what the loader keeps in the
+    // machine's memory whatever the device (`split::host_resident`, Gemma
+    // 4 E2B/E4B's per-layer table) on the first, named apart so a card is
+    // not priced it (#296). A table naming no layer is spread over the
+    // layers instead.
+    let tensors: Vec<(&str, u64)> = ct
+        .tensor_infos
+        .iter()
+        .map(|(name, info)| {
+            (
+                name.as_str(),
+                crate::inference::split::tensor_byte_size(info),
+            )
+        })
+        .collect();
+    let block_count = tensor_meta.block_count as u64;
+    let (segment_layers, is_first, _) = segment_shape(block_count, shard_bytes, segment);
+    let (start, end) = segment.map_or((0, block_count), |(start, end)| {
+        (u64::from(start), u64::from(end))
+    });
+    let is_last = end >= block_count;
+    let weights = segment_weights(
+        &tensors,
+        (
+            usize::try_from(start).unwrap_or(usize::MAX),
+            usize::try_from(end).unwrap_or(usize::MAX),
+        ),
+        is_first,
+        is_last,
+    )
+    .unwrap_or_else(|| {
+        let host_bytes: u64 = tensors
+            .iter()
+            .filter(|(name, _)| crate::inference::split::host_resident(name))
+            .map(|(_, bytes)| bytes)
+            .sum();
+        let (_, _, layer_weight_bytes) =
+            segment_shape(block_count, shard_bytes.saturating_sub(host_bytes), segment);
+        let host_resident = if is_first { host_bytes } else { 0 };
+        SegmentWeights {
+            total: layer_weight_bytes.saturating_add(host_resident),
+            host_resident,
+            head: 0,
+        }
+    });
+    let (segment_weight_bytes, host_resident_bytes, head_bytes) =
+        (weights.total, weights.host_resident, weights.head);
+    // What the same segment's caches cost, read off the header by the
+    // loader's own layout (`kv_budget::KvLayout`): the layers that keep
+    // one, each by its own shape, a sliding-window layer charged its
+    // window — so admission and the worker's KV budget price one model
+    // alike (FUTURE_WORK #281).
+    let first_layer = segment.map_or(0, |(start, _)| start as usize);
+    let kv = crate::inference::split::kv_budget::KvLayout::read(
+        ct,
+        &tensor_meta,
+        effective_ctx as usize,
+    )
+    .ok()?
+    .price(
+        first_layer,
+        first_layer + segment_layers as usize,
+        asked.prompt_chunk,
+        crate::inference::split::kv_budget::Holding::of(is_first, is_last),
+    );
+    let segment_end = first_layer + segment_layers as usize;
+    let expert_bytes: Vec<_> = (first_layer..segment_end)
+        .map(|layer| crate::inference::split::routed_expert_bytes(ct, layer, layer + 1))
+        .collect();
+    // Each layer's own tensors, by the loader's classification: a
+    // quantization mix gives some layers more bits than others, and a card
+    // takes the FIRST layers (#343). Spread evenly where no tensor names a
+    // layer, as the segment's weights then are.
+    let mut layer_weights = vec![0u64; segment_layers as usize];
+    let mut any_layer = false;
+    for &(name, bytes) in &tensors {
+        if let crate::inference::split::SegmentTensor::Layer(idx) =
+            crate::inference::split::segment_tensor(name)
+        {
+            any_layer = true;
+            if (first_layer..segment_end).contains(&idx) {
+                layer_weights[idx - first_layer] =
+                    layer_weights[idx - first_layer].saturating_add(bytes);
+            }
+        }
+    }
+    if !any_layer {
+        layer_weights = spread_over_layers(
+            segment_weight_bytes
+                .saturating_sub(host_resident_bytes)
+                .saturating_sub(head_bytes),
+            segment_layers as usize,
+        );
+    }
+
+    let inputs = VramFootprintInputs {
+        quantized_weight_bytes: segment_weight_bytes,
+        host_resident_bytes,
+        head_bytes,
+        unquantized_bytes_per_element,
+        embedding_gatherable,
+        vocab_size: vocab,
+        embedding_length: tensor_meta.embedding_length as u64,
+        segment_layers,
+        kv,
+        rope_dim: tensor_meta.rope_dim as u64,
+        effective_context: effective_ctx,
+        planned_context: planned_ctx,
+        is_first,
+        splits_across_devices: crate::inference::split::hybrid::arch_supports_hybrid(
+            &crate::inference::model_arch::ModelArch::from_gguf_arch(&arch),
+        ),
+    };
+    let banks: Vec<_> = (first_layer..segment_end)
+        .map(|layer| crate::inference::split::bank_shape(ct, layer))
+        .collect();
+    Some(RangeGeometry {
+        inputs,
+        layers: LayerBytes {
+            weights: layer_weights,
+            machine_keeps_experts_of: expert_bytes.len(),
+            drafter: 0,
+            experts: expert_bytes,
+            banks,
+            run_place: crate::inference::split::hybrid::run_place(
+                ct,
+                first_layer,
+                segment_end,
+                is_first,
+                is_last,
+            ),
+        },
+        whole: is_first && is_last,
+    })
+}
+
 /// `bytes` spread evenly over `layers` layers — a segment's weights where no
 /// tensor says which layer it belongs to.
 fn spread_over_layers(bytes: u64, layers: usize) -> Vec<u64> {
@@ -6551,6 +6813,8 @@ pub struct ModelProcessPool {
     /// plan parsed its 7.8 MB header 73 times, #360) — the process's one cache,
     /// which a request's prompt reads too.
     header_cache: Arc<crate::inference::split::HeaderCache>,
+    /// What each model's ranges weigh, off that parse ([`KeptGeometry`]).
+    geometry_kept: DashMap<ModelId, KeptGeometry>,
     /// Active shard windows: which shards each model worker should load.
     /// If absent, the worker loads all on-disk shards (default behavior).
     active_shard_windows: DashMap<ModelId, Vec<u32>>,
@@ -6986,6 +7250,7 @@ impl ModelProcessPool {
             planned_here: PlannedHere::default(),
             data_dir,
             header_cache: crate::inference::split::HeaderCache::of_this_process(),
+            geometry_kept: DashMap::new(),
             active_shard_windows: DashMap::new(),
             gpu_layers: std::sync::atomic::AtomicI32::new(-1),
             cpu_pins: CpuPins::default(),
@@ -8148,7 +8413,6 @@ impl ModelProcessPool {
         crate::model::auto_manage::vram::VramFootprintInputs,
         LayerBytes,
     )> {
-        use crate::model::auto_manage::vram::VramFootprintInputs;
         #[cfg(test)]
         if let Some(whole) = self.test_footprint_inputs.get(model_id) {
             let mut i = *whole;
@@ -8218,239 +8482,69 @@ impl ModelProcessPool {
         // read its 128k-token vocabulary to reach the tensor table. The kept
         // copy has no vocabulary; its string count is the fallback below.
         let cached = self.header_cache.read(&header).ok()?;
-        let ct = &cached.content_without_vocabulary;
-        let tensor_meta = crate::inference::split::GgufTensorMeta::from_content(ct).ok()?;
-        let arch = crate::inference::split::gguf_arch_str(ct);
-        let md_u32 = |suffix: &str| -> Option<u64> {
-            ct.metadata
-                .get(&format!("{arch}.{suffix}"))
-                .and_then(|v| v.to_u32().ok())
-                .map(u64::from)
-        };
-        let declared_ctx = md_u32("context_length").unwrap_or(4096);
-        // The KV cache is sized to the EFFECTIVE context, which is the override
-        // when set and otherwise the shipped default cap — not the GGUF value.
-        // The daemon holds the override in its own atomic (the worker's global
-        // is set at spawn), so apply the shared rule against that value rather
-        // than re-deriving the arithmetic here.
-        let override_ctx = self
-            .max_seq_len_override
-            .load(std::sync::atomic::Ordering::Relaxed) as usize;
-        let override_cap = (override_ctx > 0).then_some(override_ctx);
-        let effective_ctx = crate::inference::split::effective_context_length_with(
-            declared_ctx as usize,
-            override_cap,
-        ) as u64;
-        // What a placement reserves a conversation room for (#608): the old
-        // default unless the user set a ceiling, never the ceiling itself.
-        let planned_ctx = crate::inference::split::planned_context_length_with(
-            declared_ctx as usize,
-            override_cap,
-        ) as u64;
-        // The token array's strings, counted when the header was parsed —
-        // what `GgufTokenizerMeta` reported here, without allocating one.
-        let vocab = md_u32("vocab_size").unwrap_or(cached.vocabulary_strings);
-
-        // The model's weights, from the header's tensor table: a property of
-        // the MODEL, the same on every node. They used to be the shard files
-        // on THIS node's disk, which is the whole model only on a node holding
-        // all of it. `segment_shape` charges a segment those bytes over ALL the
-        // layers, so a node holding half a model was charged about half of
-        // what its half needs (2026-10-07: xlam-2-3b held 2 of 4 parts, 951 of
-        // 1840 MiB), and a node holding none — which still has the header,
-        // fetched to route (`ensure_model_geometry`) — was charged no weights
-        // at all: the model list showed a 9B needing 1346 MB and "fits on your
-        // card" (gotcha #803's sibling). The shards a load maps carry exactly
-        // these tensors.
-        let shard_bytes: u64 = ct
-            .tensor_infos
-            .values()
-            .map(crate::inference::split::tensor_byte_size)
-            .sum();
-
-        // Is this an UNQUANTIZED checkpoint? Read it off the largest tensor,
-        // which on any architecture is one of the big linear weights: in a
-        // quantized GGUF that is a Q* block type, and in an unquantized one it
-        // is F16/BF16/F32. Norm and bias tensors are f32 even in a quantized
-        // file, so "does any f32 tensor exist" would answer the wrong question.
-        let unquantized_bytes_per_element = ct
-            .tensor_infos
-            .values()
-            .max_by_key(|t| t.shape.elem_count())
-            .and_then(|t| match t.ggml_dtype {
-                candle_core::quantized::GgmlDType::F16
-                | candle_core::quantized::GgmlDType::BF16 => Some(2),
-                candle_core::quantized::GgmlDType::F32 => Some(4),
-                _ => None,
-            });
-
-        // Shape-and-dtype half of "can the loader read embedding rows on
-        // demand"; each estimator applies the device half itself.
-        let embedding_gatherable = ct
-            .tensor_infos
-            .get("token_embd.weight")
-            .is_some_and(|info| {
-                crate::inference::split::table_supports_row_gather(
-                    info.ggml_dtype,
-                    info.shape.dims(),
-                )
-            });
-
-        // What this worker will ACTUALLY map. `VramFootprintInputs` has always
-        // documented `segment_layers` as "Layers in THIS segment, not the whole
-        // model" and `quantized_weight_bytes` as "the shard bytes this worker
-        // will map" — and its only caller passed the whole model for both,
-        // whatever it was about to load. On a node holding every shard, which
-        // is the node most likely to be given a fraction of a big model, that
-        // priced a 36-of-48-layer segment as all 48, and a privacy boomerang's
-        // two end layers as the entire model. Reported from the field: a 16 GB
-        // Mac mini refused every part of a 14B it was holding, retried, and
-        // produced the identical plan (gotcha #452).
-        //
-        // Each tensor is counted where the loader loads it (`segment_weights`):
-        // the token table and output head at the segment's ends, on its main
-        // device (`head_bytes`, #342), and what the loader keeps in the
-        // machine's memory whatever the device (`split::host_resident`, Gemma
-        // 4 E2B/E4B's per-layer table) on the first, named apart so a card is
-        // not priced it (#296). A table naming no layer is spread over the
-        // layers instead.
-        let tensors: Vec<(&str, u64)> = ct
-            .tensor_infos
-            .iter()
-            .map(|(name, info)| {
-                (
-                    name.as_str(),
-                    crate::inference::split::tensor_byte_size(info),
-                )
-            })
-            .collect();
-        let block_count = tensor_meta.block_count as u64;
-        let (segment_layers, is_first, _) = segment_shape(block_count, shard_bytes, segment);
-        let (start, end) = segment.map_or((0, block_count), |(start, end)| {
-            (u64::from(start), u64::from(end))
-        });
-        let is_last = end >= block_count;
-        let weights = segment_weights(
-            &tensors,
-            (
-                usize::try_from(start).unwrap_or(usize::MAX),
-                usize::try_from(end).unwrap_or(usize::MAX),
-            ),
-            is_first,
-            is_last,
-        )
-        .unwrap_or_else(|| {
-            let host_bytes: u64 = tensors
-                .iter()
-                .filter(|(name, _)| crate::inference::split::host_resident(name))
-                .map(|(_, bytes)| bytes)
-                .sum();
-            let (_, _, layer_weight_bytes) =
-                segment_shape(block_count, shard_bytes.saturating_sub(host_bytes), segment);
-            let host_resident = if is_first { host_bytes } else { 0 };
-            SegmentWeights {
-                total: layer_weight_bytes.saturating_add(host_resident),
-                host_resident,
-                head: 0,
-            }
-        });
-        let (segment_weight_bytes, host_resident_bytes, head_bytes) =
-            (weights.total, weights.host_resident, weights.head);
-        // What the same segment's caches cost, read off the header by the
-        // loader's own layout (`kv_budget::KvLayout`): the layers that keep
-        // one, each by its own shape, a sliding-window layer charged its
-        // window — so admission and the worker's KV budget price one model
-        // alike (FUTURE_WORK #281).
-        let first_layer = segment.map_or(0, |(start, _)| start as usize);
-        let kv = crate::inference::split::kv_budget::KvLayout::read(
-            ct,
-            &tensor_meta,
-            effective_ctx as usize,
-        )
-        .ok()?
-        .price(
-            first_layer,
-            first_layer + segment_layers as usize,
-            self.prefill_chunk_tokens
+        let asked = GeometryAsked {
+            segment,
+            // The daemon holds the override in its own atomic (the worker's
+            // global is set at spawn).
+            override_ctx: self
+                .max_seq_len_override
                 .load(std::sync::atomic::Ordering::Relaxed) as usize,
-            crate::inference::split::kv_budget::Holding::of(is_first, is_last),
-        );
-        let segment_end = first_layer + segment_layers as usize;
-        let expert_bytes: Vec<_> = (first_layer..segment_end)
-            .map(|layer| crate::inference::split::routed_expert_bytes(ct, layer, layer + 1))
-            .collect();
-        // Each layer's own tensors, by the loader's classification: a
-        // quantization mix gives some layers more bits than others, and a card
-        // takes the FIRST layers (#343). Spread evenly where no tensor names a
-        // layer, as the segment's weights then are.
-        let mut layer_weights = vec![0u64; segment_layers as usize];
-        let mut any_layer = false;
-        for &(name, bytes) in &tensors {
-            if let crate::inference::split::SegmentTensor::Layer(idx) =
-                crate::inference::split::segment_tensor(name)
-            {
-                any_layer = true;
-                if (first_layer..segment_end).contains(&idx) {
-                    layer_weights[idx - first_layer] =
-                        layer_weights[idx - first_layer].saturating_add(bytes);
-                }
-            }
-        }
-        if !any_layer {
-            layer_weights = spread_over_layers(
-                segment_weight_bytes
-                    .saturating_sub(host_resident_bytes)
-                    .saturating_sub(head_bytes),
-                segment_layers as usize,
-            );
-        }
-
-        let inputs = VramFootprintInputs {
-            quantized_weight_bytes: segment_weight_bytes,
-            host_resident_bytes,
-            head_bytes,
-            unquantized_bytes_per_element,
-            embedding_gatherable,
-            vocab_size: vocab,
-            embedding_length: tensor_meta.embedding_length as u64,
-            segment_layers,
-            kv,
-            rope_dim: tensor_meta.rope_dim as u64,
-            effective_context: effective_ctx,
-            planned_context: planned_ctx,
-            is_first,
-            splits_across_devices: crate::inference::split::hybrid::arch_supports_hybrid(
-                &crate::inference::model_arch::ModelArch::from_gguf_arch(&arch),
-            ),
+            prompt_chunk: self
+                .prefill_chunk_tokens
+                .load(std::sync::atomic::Ordering::Relaxed) as usize,
         };
-        let banks: Vec<_> = (first_layer..segment_end)
-            .map(|layer| crate::inference::split::bank_shape(ct, layer))
-            .collect();
-        // Read only where slots would else fill the card (#788): a whole
-        // model's drafter reads its own head, so it borrows none.
-        let drafter = if is_first && is_last && banks.iter().any(Option::is_some) {
-            crate::inference::split::block_drafter_charged_beside_a_first_segment(&model_dir, 0)
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        Some((
+        let RangeGeometry {
             inputs,
-            LayerBytes {
-                weights: layer_weights,
-                machine_keeps_experts_of: expert_bytes.len(),
-                drafter,
-                experts: expert_bytes,
-                banks,
-                run_place: crate::inference::split::hybrid::run_place(
-                    ct,
-                    first_layer,
-                    segment_end,
-                    is_first,
-                    is_last,
-                ),
-            },
-        ))
+            mut layers,
+            whole,
+        } = self.geometry_of(model_id, &cached, asked)?;
+        // Read only where slots would else fill the card (#788): a whole
+        // model's drafter reads its own head, so it borrows none. Asked each
+        // time: a drafter arrives and leaves beside an unchanged header.
+        if whole && layers.banks.iter().any(Option::is_some) {
+            layers.drafter = crate::inference::split::block_drafter_charged_beside_a_first_segment(
+                &model_dir, 0,
+            )
+            .unwrap_or(0);
+        }
+        Some((inputs, layers))
+    }
+
+    /// [`geometry_off_the_header`], kept beside the parse it was read from: a
+    /// plan asks dozens of ranges, and each answer walked the header's whole
+    /// tensor table several times (#813).
+    fn geometry_of(
+        &self,
+        model_id: &ModelId,
+        cached: &Arc<crate::inference::split::CachedHeader>,
+        asked: GeometryAsked,
+    ) -> Option<RangeGeometry> {
+        if !geometry_kept_here() {
+            return geometry_off_the_header(cached, asked);
+        }
+        if let Some(answer) = self
+            .geometry_kept
+            .get(model_id)
+            .filter(|kept| Arc::ptr_eq(&kept.header, cached))
+            .and_then(|kept| kept.answers.get(&asked).cloned())
+        {
+            return Some(answer);
+        }
+        // Worked out with no guard held, then put beside its parse.
+        let answer = geometry_off_the_header(cached, asked)?;
+        let mut kept = self
+            .geometry_kept
+            .entry(model_id.clone())
+            .or_insert_with(|| KeptGeometry {
+                header: Arc::clone(cached),
+                answers: std::collections::HashMap::new(),
+            });
+        if !Arc::ptr_eq(&kept.header, cached) || kept.answers.len() >= MOST_KEPT_GEOMETRIES {
+            kept.header = Arc::clone(cached);
+            kept.answers.clear();
+        }
+        kept.answers.insert(asked, answer.clone());
+        Some(answer)
     }
 
     /// Set the GPU memory budget used for admission. 0 disables the check.
@@ -28763,6 +28857,59 @@ mod tests {
         }
         assert_eq!(kept.header_cache.parses(), 1, "15 estimates, one parse");
         assert_eq!(fresh.header_cache.parses(), 15);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// What a range weighs is worked out once a header and setting (#813): a
+    /// plan asks tens of ranges over and over, and each answer walked the whole
+    /// tensor table. Nothing it reads may be answered from before a change: the
+    /// context ceiling, the prompt chunk, the file.
+    #[test]
+    fn a_ranges_weight_is_worked_out_once_until_what_it_reads_changes() {
+        let model = ModelId("geometry-kept".into());
+        let data_dir = header_only_seventy_b_even_layers("geometry-kept", &model);
+        let header = crate::model::shard::model_dir(&data_dir, &model.0)
+            .join(crate::model::shard::HEADER_FILENAME);
+        let written = |ago: u64| {
+            std::fs::File::options()
+                .write(true)
+                .open(&header)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(ago))
+                .unwrap();
+        };
+        written(3_600);
+        let pool = ModelProcessPool::new(data_dir.clone());
+        let ranges = [None, Some((0, 8)), Some((0, 3)), Some((3, 8))];
+        let ask = || ranges.map(|r| format!("{:?}", pool.segment_geometry(&model, r).unwrap()));
+        let kept = || pool.geometry_kept.get(&model).map(|k| k.answers.len());
+        let first = ask();
+        assert_eq!(kept(), Some(4));
+        assert_eq!(ask(), first);
+        assert_eq!(kept(), Some(4), "asked again, the same four answers");
+
+        pool.set_max_seq_len_override(Some(512));
+        let shorter = ask();
+        assert_ne!(shorter, first, "a ceiling of 512 tokens is another weight");
+        pool.set_max_seq_len_override(None);
+        assert_eq!(ask(), first);
+        assert_eq!(kept(), Some(8));
+
+        // The file written again: another parse, and nothing kept from before.
+        written(1_800);
+        assert_eq!(ask(), first, "the same header weighs the same");
+        assert_eq!(kept(), Some(4));
+
+        // And it does not grow with every range there is.
+        for start in 0..8u32 {
+            for end in start + 1..=8 {
+                for ceiling in 1..=10 {
+                    pool.set_max_seq_len_override(Some(ceiling * 100));
+                    pool.segment_geometry(&model, Some((start, end))).unwrap();
+                }
+            }
+        }
+        assert!(kept().is_some_and(|n| n <= MOST_KEPT_GEOMETRIES));
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 

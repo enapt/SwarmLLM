@@ -2701,6 +2701,13 @@ the hit itself),
 `a_models_header_is_parsed_once_for_every_estimate_a_plan_asks` (15 estimates,
 one parse, each answer equal to a fresh parse's).
 
+**And what a range weighs is worked out once a parse (2026-12-29, #813).** With the parse kept, each answer of `segment_geometry` still walked the whole tensor table some six times (658 tensors, each name
+formatted or split): 0.90 ms for a range of Gemma 4 26B and 1.13 for Qwen3.8 27B's 64 layers in a test build, 0.04-0.05 kept. On the live node 27-31 ms passed between the last line before the candidates and
+the first candidate on each of 18 Gemma plans, over 100 on 3 while a load ran, and `schedule_ms` had a median of 32 over the 1,301 split plans in its log. `geometry_off_the_header` is that work, a function of the parse and
+of `GeometryAsked` alone (the range, the context ceiling, the prompt chunk); `KeptGeometry` holds its answers while the header cache hands out the same parse (`Arc::ptr_eq`), 256 a model. **What a change must keep**:
+a setting the answer reads goes into `GeometryAsked`, and what lies BESIDE the header (a drafter's file) is asked each time, outside it. A/B `SWARMLLM_GEOMETRY_KEPT=0`. Test
+`a_ranges_weight_is_worked_out_once_until_what_it_reads_changes`.
+
 **Moved from `arch-inference.md` (trimmed 2026-11-17):** A 70B plan parsed its 7.8 MB header 73 times (#360).
 
 From the rules file (moved 2026-11-29):

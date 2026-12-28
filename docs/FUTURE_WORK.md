@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #813**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #814**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -6551,6 +6551,7 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 
 **Closed 2026-12-28** (#795, #801)
 
+- #813 — Every plan worked out what each range of a model weighs from the header's whole tensor table, dozens of times, ~30 ms before each shared reply — FIXED 2026-12-29 (`KeptGeometry`: the answer is kept beside the header's parse) → `docs/invariants/inference.md` § "A header read for its geometry is parsed once while its file stands".
 - #811 — Every reply of a split parsed the header of its model's word guesser, the model's whole word list with it: 60-80 ms before the first word of each Gemma 4 26B reply — FIXED 2026-12-29 (`block_drafter::plan_of` reads the header this process keeps) → `docs/invariants/inference.md` § the prompt's template.
 - #809 — A split's part on this computer that loaded beside another model kept the few layers it had got onto the card for as long as it was loaded, the card long free: the request's own question about room held the worker it would have moved — FIXED 2026-12-29 (`admit_prompt` steps aside for the move; a drafter leaves its room) → `docs/invariants/memory.md` § "The card too: the owner's request…".
 - #808 — Every reply of a far split asked for rows only the guessers beside the first segment read, 900 KB with its first word, also where the far end guessed better each time — FIXED 2026-12-29 (`whose_round`: what a reply showed is kept, and those guessers sit out 2, 4, 8, 16 replies) → `docs/invariants/inference.md`.
