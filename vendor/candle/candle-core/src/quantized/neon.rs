@@ -1484,7 +1484,7 @@ fn rows2_in_pairs<X: PairTile>(
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "i8mm")]
 #[inline]
-unsafe fn smmla(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
+pub(super) unsafe fn smmla(acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
     let mut acc = acc;
     core::arch::asm!(
         "smmla {acc:v}.4s, {a:v}.16b, {b:v}.16b",

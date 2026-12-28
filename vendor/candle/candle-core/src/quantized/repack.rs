@@ -860,6 +860,16 @@ pub unsafe trait Kind: Send + Sync + Sized + 'static {
     fn dot<const NY: usize>(x: &[Self::Block], ys: [&[Self::Act]; NY], sums: [&[[f32; 8]]; NY], out: &mut [[f32; 4]; NY]);
     /// The same products without SIMD (tests).
     fn dot_scalar<const NY: usize>(x: &[Self::Block], ys: [&[Self::Act]; NY], sums: [&[[f32; 8]]; NY], out: &mut [[f32; 4]; NY]);
+    /// The activation in pairs of rows, where this processor multiplies two of them an
+    /// instruction and `m` rows repay it ([`Paired`]).
+    fn pair_up(_ys: &[Self::Act], _sums: &[[f32; 8]], _m: usize, _kb: usize, _row_block: usize) -> Option<Paired> {
+        None
+    }
+    /// Four weight rows against rows `base..base + acc.len()` of `ys`, added to `acc` — the
+    /// bits of a [`Kind::dot`] on each. Called only with what [`Kind::pair_up`] gave.
+    fn dot_pairs(_x: &[Self::Block], _ys: &Paired, _base: usize, _acc: &mut [[f32; 4]]) {
+        unreachable!("dot_pairs: {:?} pairs no rows", Self::DTYPE)
+    }
     /// Whether several activation rows meet two groups a pass ([`Kind::dot_pair`], `pairs`).
     const PAIRS: bool = false;
     /// Two groups (eight weight rows) against `NY` activation rows — the bits of a [`Kind::dot`]
@@ -924,6 +934,15 @@ unsafe impl Kind for KindQ4K {
     fn unpack(y: &BlockQ4KR4, k: usize) -> BlockQ4K {
         unpack(y, k)
     }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod"))]
+    fn pair_up(ys: &[BlockQ8K], sums: &[[f32; 8]], m: usize, kb: usize, row_block: usize) -> Option<Paired> {
+        Paired::of(ys, sums, m, kb, row_block)
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod"))]
+    fn dot_pairs(x: &[Self::Block], ys: &Paired, base: usize, acc: &mut [[f32; 4]]) {
+        // SAFETY: a `Paired` is made only where the processor has i8mm ([`Paired::of`]).
+        unsafe { neon::dot_pairs_low_four(x, ys, base, acc) }
+    }
     #[inline(always)]
     fn dot<const NY: usize>(x: &[BlockQ4KR4], ys: [&[BlockQ8K]; NY], sums: [&[[f32; 8]]; NY], out: &mut [[f32; 4]; NY]) {
         dot::<NY, BlockQ4KR4>(x, ys, sums, out)
@@ -957,6 +976,15 @@ unsafe impl Kind for KindQ6K {
     }
     fn unpack(y: &BlockQ6KR4, k: usize) -> BlockQ6K {
         unpack_q6k(y, k)
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod"))]
+    fn pair_up(ys: &[BlockQ8K], sums: &[[f32; 8]], m: usize, kb: usize, row_block: usize) -> Option<Paired> {
+        Paired::of(ys, sums, m, kb, row_block)
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod"))]
+    fn dot_pairs(x: &[Self::Block], ys: &Paired, base: usize, acc: &mut [[f32; 4]]) {
+        // SAFETY: a `Paired` is made only where the processor has i8mm ([`Paired::of`]).
+        unsafe { neon::dot_pairs_q6k(x, ys, base, acc) }
     }
     #[inline(always)]
     fn dot<const NY: usize>(x: &[BlockQ6KR4], ys: [&[BlockQ8K]; NY], _: [&[[f32; 8]]; NY], out: &mut [[f32; 4]; NY]) {
@@ -1059,6 +1087,15 @@ unsafe impl Kind for KindQ5K {
     }
     fn unpack(y: &BlockQ5KR4, k: usize) -> BlockQ5K {
         unpack_q5k(y, k)
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod"))]
+    fn pair_up(ys: &[BlockQ8K], sums: &[[f32; 8]], m: usize, kb: usize, row_block: usize) -> Option<Paired> {
+        Paired::of(ys, sums, m, kb, row_block)
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod"))]
+    fn dot_pairs(x: &[Self::Block], ys: &Paired, base: usize, acc: &mut [[f32; 4]]) {
+        // SAFETY: a `Paired` is made only where the processor has i8mm ([`Paired::of`]).
+        unsafe { neon::dot_pairs_low_four(x, ys, base, acc) }
     }
     #[inline(always)]
     fn dot<const NY: usize>(x: &[BlockQ5KR4], ys: [&[BlockQ8K]; NY], sums: [&[[f32; 8]]; NY], out: &mut [[f32; 4]; NY]) {
@@ -1824,7 +1861,9 @@ mod avx2 {
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod"))]
 mod neon {
-    use super::{BlockQ2KR4, BlockQ3KR4, BlockQ6KR4, BlockQ8K, BlockQ8_0, BlockQ8_0R4, LowFour};
+    use super::super::neon::smmla;
+    use super::{BlockQ2KR4, BlockQ3KR4, BlockQ4KR4, BlockQ6KR4, BlockQ8K, BlockQ8_0, BlockQ8_0R4, LowFour, QK_K};
+    use rayon::prelude::*;
     use std::arch::aarch64::*;
 
     /// `SDOT` by lane: each 4-byte lane of `a` (one weight row's four quants) dotted with
@@ -1877,6 +1916,205 @@ mod neon {
         }
     }
 
+    /// `-dmin · min` of the four rows (`m4` = `-dmin`) for groups `4 * is..4 * is + 4`.
+    #[inline(always)]
+    unsafe fn mins_low_four(b: &BlockQ4KR4, m4: float32x4_t, is: usize) -> [float32x4_t; 4] {
+        let sl = vld1q_u8(b.scales_l.as_ptr().add(16 * is));
+        let sh = vld1q_u8(b.scales_h.as_ptr());
+        let top = if is == 0 { vshlq_n_u8(sh, 2) } else { vshrq_n_u8(sh, 2) };
+        let m = vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(sl, 4), vandq_u8(top, vdupq_n_u8(0x30))));
+        widened(m).map(|v| vmulq_f32(m4, vcvtq_f32_s32(v)))
+    }
+
+    /// The four rows' 6-bit scales for groups `4 * is..4 * is + 4`.
+    #[inline(always)]
+    unsafe fn scales_low_four(b: &BlockQ4KR4, is: usize) -> [int32x4_t; 4] {
+        let sl = vld1q_u8(b.scales_l.as_ptr().add(16 * is));
+        let sh = vld1q_u8(b.scales_h.as_ptr());
+        let top = if is == 0 { vshlq_n_u8(sh, 4) } else { sh };
+        widened(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(sl, vdupq_n_u8(0xf)), vandq_u8(top, vdupq_n_u8(0x30)))))
+    }
+
+    /// Sixteen signed bytes as four vectors of 32-bit values.
+    #[inline(always)]
+    unsafe fn widened(v: int8x16_t) -> [int32x4_t; 4] {
+        let (lo, hi) = (vmovl_s8(vget_low_s8(v)), vmovl_s8(vget_high_s8(v)));
+        [
+            vmovl_s16(vget_low_s16(lo)),
+            vmovl_s16(vget_high_s16(lo)),
+            vmovl_s16(vget_low_s16(hi)),
+            vmovl_s16(vget_high_s16(hi)),
+        ]
+    }
+
+    /// Group `g`'s quants (ik_llama.cpp `prepare_q4_k_quants`): weights 0-3, 16-19, 4-7, 20-23,
+    /// 8-11, 24-27, 12-15, 28-31, four rows each.
+    #[inline(always)]
+    unsafe fn quants_low_four<B: LowFour>(bb: &B, g: usize) -> [int8x16_t; 8] {
+        let mf = vdupq_n_u8(0xf);
+        let m10 = vdupq_n_u8(0x10);
+        let q = bb.low().qs.as_ptr().add(64 * g);
+        let bits = [vld1q_u8(q), vld1q_u8(q.add(16)), vld1q_u8(q.add(32)), vld1q_u8(q.add(48))];
+        let mut ux = [
+            vandq_u8(bits[0], mf),
+            vandq_u8(bits[1], mf),
+            vandq_u8(bits[2], mf),
+            vandq_u8(bits[3], mf),
+            vshrq_n_u8(bits[0], 4),
+            vshrq_n_u8(bits[1], 4),
+            vshrq_n_u8(bits[2], 4),
+            vshrq_n_u8(bits[3], 4),
+        ];
+        if B::HIGH {
+            // Each quant's fifth bit as 16: weights 0, 16, 4, 20, 8, 24, 12, 28 take
+            // bits 0, 4, 2, 6, 1, 5, 3, 7 ([`super::HIGH_BIT`]).
+            let h = vld1q_u8(bb.high().as_ptr().add(16 * g));
+            ux[0] = vorrq_u8(ux[0], vandq_u8(vshlq_n_u8(h, 4), m10));
+            ux[1] = vorrq_u8(ux[1], vandq_u8(h, m10));
+            ux[2] = vorrq_u8(ux[2], vandq_u8(vshlq_n_u8(h, 2), m10));
+            ux[3] = vorrq_u8(ux[3], vandq_u8(vshrq_n_u8(h, 2), m10));
+            ux[4] = vorrq_u8(ux[4], vandq_u8(vshlq_n_u8(h, 3), m10));
+            ux[5] = vorrq_u8(ux[5], vandq_u8(vshrq_n_u8(h, 1), m10));
+            ux[6] = vorrq_u8(ux[6], vandq_u8(vshlq_n_u8(h, 1), m10));
+            ux[7] = vorrq_u8(ux[7], vandq_u8(vshrq_n_u8(h, 3), m10));
+        }
+        ux.map(|v| vreinterpretq_s8_u8(v))
+    }
+
+    /// Two activation rows' block for `SMMLA`: their quants eight and eight in turn, both
+    /// scales, and both rows' [`super::block_sums`] (zeros for a kind that reads none).
+    #[derive(Clone, Copy)]
+    #[repr(C, align(16))]
+    struct ActPair {
+        qs: [i8; 2 * QK_K],
+        d: [f32; 2],
+        sums: [[f32; 8]; 2],
+    }
+
+    /// An activation in pairs of rows, for the kernels that multiply two rows an instruction
+    /// (ARM's i8mm: Apple M2 and later, Neoverse V1 / N2, Snapdragon X). In [`super::Repacked`]'s
+    /// blocks of rows, each block's pairs side by side: a weight block is unpacked once and
+    /// meets every row of the block of rows, where [`dot`] unpacks it again every eight.
+    pub struct Paired {
+        blocks: Vec<ActPair>,
+        kb: usize,
+    }
+
+    impl Paired {
+        /// Fewer rows than this do not repay the pairing.
+        const FEWEST_ROWS: usize = 8;
+
+        /// `ys` (`m` rows of `kb` blocks) in pairs, an odd last row left out; `None` where the
+        /// processor has no i8mm, or for too few rows. A/B `SWARMLLM_REPACK_I8MM=0`: SDOT, as
+        /// before 2026-12-28 (the same bits either way).
+        pub(super) fn of(ys: &[BlockQ8K], sums: &[[f32; 8]], m: usize, kb: usize, row_block: usize) -> Option<Self> {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let on = *ON.get_or_init(|| {
+                std::arch::is_aarch64_feature_detected!("i8mm")
+                    && std::env::var("SWARMLLM_REPACK_I8MM").map_or(true, |v| v != "0")
+            });
+            if !on || m < Self::FEWEST_ROWS || !row_block.is_multiple_of(2) {
+                return None;
+            }
+            let nothing = ActPair { qs: [0; 2 * QK_K], d: [0.0; 2], sums: [[0.0; 8]; 2] };
+            let mut blocks = vec![nothing; m / 2 * kb];
+            blocks.par_chunks_mut(row_block / 2 * kb).enumerate().for_each(|(i, chunk)| {
+                let pairs = chunk.len() / kb;
+                for (at, pair) in chunk.iter_mut().enumerate() {
+                    let (ibl, p) = (at / pairs, at % pairs);
+                    for half in 0..2 {
+                        let from = (i * row_block + 2 * p + half) * kb + ibl;
+                        for (to, eight) in pair.qs[8 * half..].chunks_mut(16).zip(ys[from].qs.chunks_exact(8)) {
+                            to[..8].copy_from_slice(eight);
+                        }
+                        pair.d[half] = ys[from].d;
+                        if let Some(sums) = sums.get(from) {
+                            pair.sums[half] = *sums;
+                        }
+                    }
+                }
+            });
+            Some(Self { blocks, kb })
+        }
+
+        /// The pairs of rows `base..base + rows`, one block of rows: `[ibl * pairs + p]`.
+        fn rows(&self, base: usize, rows: usize) -> &[ActPair] {
+            &self.blocks[base / 2 * self.kb..][..rows / 2 * self.kb]
+        }
+    }
+
+    /// `[row 0's, row 1's]` eight weights, and rows 2 and 3's, of two four-weight vectors.
+    #[inline(always)]
+    unsafe fn eights(a: int8x16_t, b: int8x16_t) -> [int8x16_t; 2] {
+        let (a, b) = (vreinterpretq_s32_s8(a), vreinterpretq_s32_s8(b));
+        [vreinterpretq_s8_s32(vzip1q_s32(a, b)), vreinterpretq_s8_s32(vzip2q_s32(a, b))]
+    }
+
+    /// A pair's integer sums, `[row 0 · a, row 0 · b, row 1 · a, row 1 · b]` and rows 2 and 3's,
+    /// scaled into its two rows' accumulators as [`dot`] does.
+    #[inline(always)]
+    unsafe fn add_pair(acc: &mut [float32x4_t; 2], sum: [int32x4_t; 2], d4: float32x4_t, y: &ActPair) {
+        let of_a = vcvtq_f32_s32(vuzp1q_s32(sum[0], sum[1]));
+        let of_b = vcvtq_f32_s32(vuzp2q_s32(sum[0], sum[1]));
+        acc[0] = vfmaq_f32(acc[0], vmulq_f32(d4, vdupq_n_f32(y.d[0])), of_a);
+        acc[1] = vfmaq_f32(acc[1], vmulq_f32(d4, vdupq_n_f32(y.d[1])), of_b);
+    }
+
+    /// [`dot`] on every row of `base..base + acc.len()`, two rows an instruction: the integer
+    /// sums are the same numbers and the float operations the same in the same order, so the
+    /// bits are [`dot`]'s. Prior art: llama.cpp's `ggml_gemm_q4_K_8x8_q8_K`
+    /// (`arch/arm/repack.cpp`), over a layout of its own; here the four-row blocks are zipped
+    /// as they are unpacked, once for a whole block of rows.
+    #[target_feature(enable = "i8mm")]
+    pub(super) unsafe fn dot_pairs_low_four<B: LowFour>(x: &[B], ys: &Paired, base: usize, acc: &mut [[f32; 4]]) {
+        let ys = ys.rows(base, acc.len());
+        let pairs = acc.len() / 2;
+        for (bb, ys) in x.iter().zip(ys.chunks_exact(pairs.max(1))) {
+            let b = bb.low();
+            let d = b.d.map(|v| v.to_f32());
+            let d4 = vld1q_f32(d.as_ptr());
+            let m4 = vmulq_f32(vld1q_f32(d.as_ptr().add(4)), vdupq_n_f32(-1.0));
+            let mins = [mins_low_four(b, m4, 0), mins_low_four(b, m4, 1)];
+            let scales = [scales_low_four(b, 0), scales_low_four(b, 1)];
+            // A group's scale for (rows 0, 1) and (rows 2, 3), its quants eight weights at a
+            // time for each of them.
+            let groups: [([int32x4_t; 2], [[int8x16_t; 2]; 4]); 8] = std::array::from_fn(|g| {
+                let sc = scales[g / 4][g % 4];
+                let q = quants_low_four(bb, g);
+                (
+                    [vzip1q_s32(sc, sc), vzip2q_s32(sc, sc)],
+                    [eights(q[0], q[2]), eights(q[4], q[6]), eights(q[1], q[3]), eights(q[5], q[7])],
+                )
+            });
+            for (y, two) in ys.iter().zip(acc.chunks_exact_mut(2)) {
+                let mut a = [vld1q_f32(two[0].as_ptr()), vld1q_f32(two[1].as_ptr())];
+                for (a, sums) in a.iter_mut().zip(&y.sums) {
+                    for (is, f) in mins.iter().enumerate() {
+                        let m8 = vld1q_f32(sums.as_ptr().add(4 * is));
+                        *a = vfmaq_laneq_f32::<0>(*a, f[0], m8);
+                        *a = vfmaq_laneq_f32::<1>(*a, f[1], m8);
+                        *a = vfmaq_laneq_f32::<2>(*a, f[2], m8);
+                        *a = vfmaq_laneq_f32::<3>(*a, f[3], m8);
+                    }
+                }
+                let mut sum = [vdupq_n_s32(0); 2];
+                for (g, (scale, q)) in groups.iter().enumerate() {
+                    let mut t = [vdupq_n_s32(0); 2];
+                    for (e, q) in q.iter().enumerate() {
+                        let y = vld1q_s8(y.qs.as_ptr().add(64 * g + 16 * e));
+                        t[0] = smmla(t[0], q[0], y);
+                        t[1] = smmla(t[1], q[1], y);
+                    }
+                    sum[0] = vmlaq_s32(sum[0], scale[0], t[0]);
+                    sum[1] = vmlaq_s32(sum[1], scale[1], t[1]);
+                }
+                add_pair(&mut a, sum, d4, y);
+                vst1q_f32(two[0].as_mut_ptr(), a[0]);
+                vst1q_f32(two[1].as_mut_ptr(), a[1]);
+            }
+        }
+    }
+
     /// ik_llama.cpp `mul_mat_q4_k_r4_q8_k<nrc_y>` for ARM (`iqk_gemm_kquants.cpp:3861`, with
     /// `prepare_q4_k_quants` and `interleaved_dotq`), over the same interleaved bytes as the
     /// AVX2 kernel. It has no one-row special case, so every width gives the same bits.
@@ -1887,33 +2125,15 @@ mod neon {
         sums: [&[[f32; 8]]; NY],
         out: &mut [[f32; 4]; NY],
     ) {
-        let mf = vdupq_n_u8(0xf);
-        let m3 = vdupq_n_u8(0x30);
-        let m10 = vdupq_n_u8(0x10);
         let mut acc = [vdupq_n_f32(0.0); NY];
         for (ibl, bb) in x.iter().enumerate() {
             let b = bb.low();
             let d = b.d.map(|v| v.to_f32());
             let d4 = vld1q_f32(d.as_ptr());
             let m4 = vmulq_f32(vld1q_f32(d.as_ptr().add(4)), vdupq_n_f32(-1.0));
-            let sl0 = vld1q_u8(b.scales_l.as_ptr());
-            let sl1 = vld1q_u8(b.scales_l.as_ptr().add(16));
-            let sh = vld1q_u8(b.scales_h.as_ptr());
             // The mins: -dmin · min for (group, row), against the sums per 32.
-            let mins = [
-                vorrq_u8(vshrq_n_u8(sl0, 4), vandq_u8(vshlq_n_u8(sh, 2), m3)),
-                vorrq_u8(vshrq_n_u8(sl1, 4), vandq_u8(vshrq_n_u8(sh, 2), m3)),
-            ];
-            for (is, &mn) in mins.iter().enumerate() {
-                let m = vreinterpretq_s8_u8(mn);
-                let lo = vmovl_s8(vget_low_s8(m));
-                let hi = vmovl_s8(vget_high_s8(m));
-                let f = [
-                    vmulq_f32(m4, vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo)))),
-                    vmulq_f32(m4, vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo)))),
-                    vmulq_f32(m4, vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi)))),
-                    vmulq_f32(m4, vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi)))),
-                ];
+            for is in 0..2 {
+                let f = mins_low_four(b, m4, is);
                 for iy in 0..NY {
                     let m8 = vld1q_f32(sums[iy][ibl].as_ptr().add(4 * is));
                     acc[iy] = vfmaq_laneq_f32::<0>(acc[iy], f[0], m8);
@@ -1922,50 +2142,10 @@ mod neon {
                     acc[iy] = vfmaq_laneq_f32::<3>(acc[iy], f[3], m8);
                 }
             }
-            let scales = [
-                vorrq_u8(vandq_u8(sl0, mf), vandq_u8(vshlq_n_u8(sh, 4), m3)),
-                vorrq_u8(vandq_u8(sl1, mf), vandq_u8(sh, m3)),
-            ];
             let mut isum = [vdupq_n_s32(0); NY];
-            for (is, &sc) in scales.iter().enumerate() {
-                let s = vreinterpretq_s8_u8(sc);
-                let lo = vmovl_s8(vget_low_s8(s));
-                let hi = vmovl_s8(vget_high_s8(s));
-                let sc4 = [
-                    vmovl_s16(vget_low_s16(lo)),
-                    vmovl_s16(vget_high_s16(lo)),
-                    vmovl_s16(vget_low_s16(hi)),
-                    vmovl_s16(vget_high_s16(hi)),
-                ];
-                for (ib, &scale) in sc4.iter().enumerate() {
-                    let q = b.qs.as_ptr().add(256 * is + 64 * ib);
-                    let bits = [vld1q_u8(q), vld1q_u8(q.add(16)), vld1q_u8(q.add(32)), vld1q_u8(q.add(48))];
-                    // prepare_q4_k_quants: weights 0-3, 16-19, 4-7, 20-23, 8-11, 24-27, 12-15,
-                    // 28-31 of the group, four rows each.
-                    let mut ux = [
-                        vandq_u8(bits[0], mf),
-                        vandq_u8(bits[1], mf),
-                        vandq_u8(bits[2], mf),
-                        vandq_u8(bits[3], mf),
-                        vshrq_n_u8(bits[0], 4),
-                        vshrq_n_u8(bits[1], 4),
-                        vshrq_n_u8(bits[2], 4),
-                        vshrq_n_u8(bits[3], 4),
-                    ];
-                    if B::HIGH {
-                        // Each quant's fifth bit as 16: weights 0, 16, 4, 20, 8, 24, 12, 28 take
-                        // bits 0, 4, 2, 6, 1, 5, 3, 7 ([`super::HIGH_BIT`]).
-                        let h = vld1q_u8(bb.high().as_ptr().add(16 * (4 * is + ib)));
-                        ux[0] = vorrq_u8(ux[0], vandq_u8(vshlq_n_u8(h, 4), m10));
-                        ux[1] = vorrq_u8(ux[1], vandq_u8(h, m10));
-                        ux[2] = vorrq_u8(ux[2], vandq_u8(vshlq_n_u8(h, 2), m10));
-                        ux[3] = vorrq_u8(ux[3], vandq_u8(vshrq_n_u8(h, 2), m10));
-                        ux[4] = vorrq_u8(ux[4], vandq_u8(vshlq_n_u8(h, 3), m10));
-                        ux[5] = vorrq_u8(ux[5], vandq_u8(vshrq_n_u8(h, 1), m10));
-                        ux[6] = vorrq_u8(ux[6], vandq_u8(vshlq_n_u8(h, 1), m10));
-                        ux[7] = vorrq_u8(ux[7], vandq_u8(vshrq_n_u8(h, 3), m10));
-                    }
-                    let qx = ux.map(|v| vreinterpretq_s8_u8(v));
+            for is in 0..2 {
+                for (ib, &scale) in scales_low_four(b, is).iter().enumerate() {
+                    let qx = quants_low_four(bb, 4 * is + ib);
                     for iy in 0..NY {
                         let yq = ys[iy][ibl].qs.as_ptr().add(128 * is + 32 * ib);
                         let (y0, y1) = (vld1q_s8(yq), vld1q_s8(yq.add(16)));
@@ -1999,21 +2179,65 @@ mod neon {
         vaddq_s8(vdupq_n_s8(-32), vreinterpretq_s8_u8(v))
     }
 
+    /// Weights `16 * half..` of group `ib`: four rows' quants 0-3, 4-7, 8-11, 12-15.
+    #[inline(always)]
+    unsafe fn quants_q6k(b: &BlockQ6KR4, ib: usize, half: usize) -> [int8x16_t; 4] {
+        let mf = vdupq_n_u8(0xf);
+        let m3 = vdupq_n_u8(0x30);
+        let l0 = vld1q_u8(b.ql.as_ptr().add(64 * ib + 16 * half));
+        let l2 = vld1q_u8(b.ql.as_ptr().add(64 * ib + 32 + 16 * half));
+        let hbits = vld1q_u8(b.qh.as_ptr().add(32 * ib + 16 * half));
+        [
+            less_32(vorrq_u8(vandq_u8(l0, mf), vandq_u8(m3, vshlq_n_u8(hbits, 4)))),
+            less_32(vorrq_u8(vandq_u8(l2, mf), vandq_u8(m3, hbits))),
+            less_32(vorrq_u8(vshrq_n_u8(l0, 4), vandq_u8(m3, vshlq_n_u8(hbits, 2)))),
+            less_32(vorrq_u8(vshrq_n_u8(l2, 4), vandq_u8(m3, vshrq_n_u8(hbits, 2)))),
+        ]
+    }
+
+    /// [`dot_q6k`] on every row of `base..base + acc.len()`, two rows an instruction and the
+    /// same bits, as [`dot_pairs_low_four`] is [`dot`].
+    #[target_feature(enable = "i8mm")]
+    pub(super) unsafe fn dot_pairs_q6k(x: &[BlockQ6KR4], ys: &Paired, base: usize, acc: &mut [[f32; 4]]) {
+        let ys = ys.rows(base, acc.len());
+        let pairs = acc.len() / 2;
+        for (b, ys) in x.iter().zip(ys.chunks_exact(pairs.max(1))) {
+            let d = b.d.map(|v| v.to_f32());
+            let d4 = vld1q_f32(d.as_ptr());
+            // Sixteen weights each: the scale and the quants, for (rows 0, 1) and (rows 2, 3).
+            let halves: [([int32x4_t; 2], [[int8x16_t; 2]; 2]); 16] = std::array::from_fn(|h| {
+                let sc = vmovl_s16(vget_low_s16(vmovl_s8(vld1_s8([b.scales[4 * h], b.scales[4 * h + 1], b.scales[4 * h + 2], b.scales[4 * h + 3], 0, 0, 0, 0].as_ptr()))));
+                let q = quants_q6k(b, h / 2, h % 2);
+                ([vzip1q_s32(sc, sc), vzip2q_s32(sc, sc)], [eights(q[0], q[1]), eights(q[2], q[3])])
+            });
+            for (y, two) in ys.iter().zip(acc.chunks_exact_mut(2)) {
+                let mut sum = [vdupq_n_s32(0); 2];
+                for (h, (scale, q)) in halves.iter().enumerate() {
+                    let y0 = vld1q_s8(y.qs.as_ptr().add(32 * h));
+                    let y1 = vld1q_s8(y.qs.as_ptr().add(32 * h + 16));
+                    let zero = vdupq_n_s32(0);
+                    sum[0] = vmlaq_s32(sum[0], scale[0], smmla(smmla(zero, q[0][0], y0), q[1][0], y1));
+                    sum[1] = vmlaq_s32(sum[1], scale[1], smmla(smmla(zero, q[0][1], y0), q[1][1], y1));
+                }
+                let mut a = [vld1q_f32(two[0].as_ptr()), vld1q_f32(two[1].as_ptr())];
+                add_pair(&mut a, sum, d4, y);
+                vst1q_f32(two[0].as_mut_ptr(), a[0]);
+                vst1q_f32(two[1].as_mut_ptr(), a[1]);
+            }
+        }
+    }
+
     /// ik_llama.cpp `mul_mat_q6_k_r4_q8_k<nrc_y>` for ARM (`iqk_gemm_kquants.cpp:4008`, with
     /// `interleaved_dotq`), over the same interleaved bytes as the AVX2 kernel. It has no
     /// one-row special case, so every width gives the same bits.
     #[inline(always)]
     pub(super) unsafe fn dot_q6k<const NY: usize>(x: &[BlockQ6KR4], ys: [&[BlockQ8K]; NY], out: &mut [[f32; 4]; NY]) {
-        let mf = vdupq_n_u8(0xf);
-        let m3 = vdupq_n_u8(0x30);
         let mut acc = [vdupq_n_f32(0.0); NY];
         for (ibl, b) in x.iter().enumerate() {
             let d = b.d.map(|v| v.to_f32());
             let d4 = vld1q_f32(d.as_ptr());
             let mut isum = [vdupq_n_s32(0); NY];
             for ib in 0..8 {
-                let ql = b.ql.as_ptr().add(64 * ib);
-                let lbits = [vld1q_u8(ql), vld1q_u8(ql.add(16)), vld1q_u8(ql.add(32)), vld1q_u8(ql.add(48))];
                 let iscales = vmovl_s8(vld1_s8(b.scales.as_ptr().add(8 * ib)));
                 for half in 0..2 {
                     // Weights 16 * half.. of the group: four rows' quants 0-3, 4-7, 8-11, 12-15.
@@ -2022,14 +2246,7 @@ mod neon {
                     } else {
                         vmovl_s16(vget_high_s16(iscales))
                     };
-                    let hbits = vld1q_u8(b.qh.as_ptr().add(32 * ib + 16 * half));
-                    let (l0, l2) = (lbits[half], lbits[2 + half]);
-                    let qx = [
-                        less_32(vorrq_u8(vandq_u8(l0, mf), vandq_u8(m3, vshlq_n_u8(hbits, 4)))),
-                        less_32(vorrq_u8(vandq_u8(l2, mf), vandq_u8(m3, hbits))),
-                        less_32(vorrq_u8(vshrq_n_u8(l0, 4), vandq_u8(m3, vshlq_n_u8(hbits, 2)))),
-                        less_32(vorrq_u8(vshrq_n_u8(l2, 4), vandq_u8(m3, vshrq_n_u8(hbits, 2)))),
-                    ];
+                    let qx = quants_q6k(b, ib, half);
                     for iy in 0..NY {
                         let y = vld1q_s8(ys[iy][ibl].qs.as_ptr().add(32 * ib + 16 * half));
                         // interleaved_dotq
@@ -2219,6 +2436,12 @@ mod neon {
     }
 }
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod"))]
+pub use neon::Paired;
+/// Two activation rows an instruction: ARM's i8mm alone ([`Kind::pair_up`]).
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod")))]
+pub enum Paired {}
+
 /// Group `g` against activation rows `r0..r0 + c` (c ≤ 8) of `ys`/`sums` (rows of `kb`
 /// blocks), each output handed to `put(row, weight row in the group, value)`.
 #[inline(always)]
@@ -2373,7 +2596,18 @@ impl<K: Kind> Repacked<K> {
     /// Weight rows `first..first + width` (whole groups) against activation rows `ys` (`m`
     /// rows of `kb` blocks), outputs handed to `put(activation row, weight row - first, v)`,
     /// in blocks of `k_quants::row_block_for` activation rows (kept in L2).
-    fn product(&self, ys: &[K::Act], sums: &[[f32; 8]], m: usize, first: usize, width: usize, mut put: impl FnMut(usize, usize, f32)) {
+    /// `paired` is all of `ys` in pairs of rows, where the kind has a kernel for them.
+    #[allow(clippy::too_many_arguments)]
+    fn product(
+        &self,
+        ys: &[K::Act],
+        sums: &[[f32; 8]],
+        paired: Option<&Paired>,
+        m: usize,
+        first: usize,
+        width: usize,
+        mut put: impl FnMut(usize, usize, f32),
+    ) {
         let _streamed_once = (m > ROWS_A_PASS).then(PrefetchPaused::pause);
         let kb = self.kb;
         let row_block = super::k_quants::row_block_for::<K::Plain>(kb).max(1);
@@ -2394,6 +2628,18 @@ impl<K: Kind> Repacked<K> {
                     continue;
                 }
                 let w = self.group(g);
+                if let Some(paired) = paired {
+                    // An odd last row goes on alone below.
+                    let rows = (end - base) / 2 * 2;
+                    let mut acc = [[0f32; 4]; super::k_quants::MOST_ROWS_A_BLOCK];
+                    K::dot_pairs(w, paired, base, &mut acc[..rows]);
+                    for (r, four) in acc[..rows].iter().enumerate() {
+                        for (k, &v) in four.iter().enumerate() {
+                            put(base + r, 4 * g + k - first, v);
+                        }
+                    }
+                    r0 += rows;
+                }
                 while r0 < end {
                     let c = (end - r0).min(ROWS_A_PASS);
                     group_rows::<K>(w, ys, sums, kb, r0, c, |r, k, v| put(r, 4 * g + k - first, v));
@@ -2528,6 +2774,8 @@ impl<K: Kind> QuantizedType for Repacked<K> {
             });
             return Ok(());
         }
+        let row_block = super::k_quants::row_block_for::<K::Plain>(kb).max(1);
+        let paired = K::pair_up(&ys, &sums, m, kb, row_block);
         let out = Out(dst.as_mut_ptr());
         // Tasks own disjoint weight rows (outputs `dst[r * n + col]` of their columns), 64
         // weight rows a task.
@@ -2536,7 +2784,7 @@ impl<K: Kind> QuantizedType for Repacked<K> {
             let out = out;
             let first = t * cols;
             let width = cols.min(n - first);
-            self.product(&ys, &sums, m, first, width, |r, j, v| {
+            self.product(&ys, &sums, paired.as_ref(), m, first, width, |r, j, v| {
                 // SAFETY: r < m and first + j < n, so inside dst; column first + j is this
                 // task's alone.
                 unsafe { *out.0.add(r * n + first + j) = v }
@@ -2669,7 +2917,7 @@ impl<K: Kind> QuantizedType for Repacked<K> {
         let sums = K::sums(ys);
         let width = dst.len() / rows;
         // Column-major: weight row first + j, activation row r at dst[j * rows + r].
-        self.product(ys, &sums, rows, first, width, |r, j, v| dst[j * rows + r] = v);
+        self.product(ys, &sums, None, rows, first, width, |r, j, v| dst[j * rows + r] = v);
         Ok(())
     }
 }

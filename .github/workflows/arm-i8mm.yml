@@ -1,0 +1,21 @@
+name: ARM prompt kernels
+# Two prompt rows an instruction (i8mm) against one, on GitHub's ARM servers.
+on:
+  push:
+    branches: [bench/arm-i8mm]
+permissions:
+  contents: read
+jobs:
+  time:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    env:
+      RUSTFLAGS: "-C target-feature=+dotprod"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: lscpu | grep -i "model name\|^CPU(s)\|flags\|L1d\|L2\|L3"
+      - run: cd bench/arm-i8mm && cargo build --release
+      - name: One thread and four, off and on in turn
+        run: |
+          cd bench/arm-i8mm
+          for t in 1 4; do for a in 0 1 1 0; do SWARMLLM_REPACK_I8MM=$a target/release/arm-i8mm $t; done; done
