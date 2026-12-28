@@ -579,11 +579,10 @@ fn exec_into(exe: &std::path::Path) -> std::io::Error {
 
     #[cfg(unix)]
     {
-        use std::os::unix::process::CommandExt;
         // The log's own thread ends at the exec: write what it holds first.
         crate::logging::flush_before_exit();
         close_inherited_at_exec();
-        replacement_command(exe, &args).exec()
+        become_the(&replacement_command(exe, &args))
     }
 
     #[cfg(windows)]
@@ -671,6 +670,64 @@ fn replacement_command(
     let mut command = std::process::Command::new(exe);
     command.args(args).env(RESTARTED_BY_UPDATE_VAR, "1");
     command
+}
+
+/// Put `command` in this process's place (`execve`). Returns only on failure, and then
+/// this process is as it was: a node whose restart into an update fails runs on.
+///
+/// Not `CommandExt::exec`, which changes the process BEFORE it knows. It points the
+/// C library's variable list (`environ`) at the new one and frees that when the exec
+/// fails, so another thread reading a variable just then — anything in C may, a lookup
+/// of a name does — reads freed memory: two runs of two crashed within 10 s of failing
+/// execs, and one whole test run did (2026-12-29, #807). And it leaves `SIGPIPE` at its
+/// default, so the node dies without a word at its next write to a pipe nobody reads,
+/// a model worker's that has just ended. `clippy.toml` refuses it.
+///
+/// Prior art: Go's `syscall.Exec` hands the new variables straight to `execve`.
+#[cfg(unix)]
+fn become_the(command: &std::process::Command) -> std::io::Error {
+    use std::ffi::{CString, OsStr, OsString};
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let as_c = |text: &OsStr| CString::new(text.as_bytes());
+    let mut variables: std::collections::BTreeMap<OsString, OsString> =
+        std::env::vars_os().collect();
+    for (name, value) in command.get_envs() {
+        match value {
+            Some(value) => variables.insert(name.to_owned(), value.to_owned()),
+            None => variables.remove(name),
+        };
+    }
+    let program = command.get_program();
+    let owned = (|| {
+        let arguments = std::iter::once(program)
+            .chain(command.get_args())
+            .map(as_c)
+            .collect::<Result<Vec<_>, _>>()?;
+        let variables = variables
+            .into_iter()
+            .map(|(mut name, value)| {
+                name.push("=");
+                name.push(value);
+                CString::new(name.into_vec())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok::<_, std::ffi::NulError>((as_c(program)?, arguments, variables))
+    })();
+    let (program, arguments, variables) = match owned {
+        Ok(owned) => owned,
+        Err(e) => return e.into(),
+    };
+    let ended_by_null = |list: &[CString]| -> Vec<*const libc::c_char> {
+        list.iter()
+            .map(|text| text.as_ptr())
+            .chain([std::ptr::null()])
+            .collect()
+    };
+    let (argv, envp) = (ended_by_null(&arguments), ended_by_null(&variables));
+    // SAFETY: both lists end in a null pointer and point into `CString`s that outlive
+    // the call, which only reads them.
+    unsafe { libc::execve(program.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
+    std::io::Error::last_os_error()
 }
 
 /// Start `exe` with `args` and the given environment additions, passing it NO
@@ -1110,6 +1167,62 @@ mod tests {
             !restarted_by_update(),
             "the test process was not started by an update, and must not read as one"
         );
+    }
+
+    /// A restart that fails leaves the node running, so it must leave it whole (#807):
+    /// std's exec left the next write to a closed pipe fatal, and the variables pointing
+    /// at a list it had freed.
+    #[cfg(unix)]
+    #[test]
+    fn a_restart_that_fails_leaves_this_process_as_it_was() {
+        extern "C" {
+            static environ: *const *const libc::c_char;
+        }
+        let a_closed_pipe_is = || unsafe {
+            let mut now: libc::sigaction = std::mem::zeroed();
+            assert_eq!(
+                libc::sigaction(libc::SIGPIPE, std::ptr::null(), &mut now),
+                0
+            );
+            now.sa_sigaction
+        };
+        assert_eq!(
+            a_closed_pipe_is(),
+            libc::SIG_IGN,
+            "as Rust starts a program"
+        );
+        let before = unsafe { environ };
+        let missing = std::path::Path::new("/no/such/swarmllm");
+        let error = become_the(&replacement_command(missing, &["run".into()]));
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(a_closed_pipe_is(), libc::SIG_IGN);
+        assert_eq!(unsafe { environ }, before);
+    }
+
+    /// And one that works starts the program it names, with its arguments, this
+    /// process's variables and the marker — under the same process id. Run in a child:
+    /// it is this test again, told to do it.
+    #[cfg(unix)]
+    #[test]
+    fn a_restart_becomes_the_program_with_its_arguments_and_variables() {
+        const TOLD: &str = "SWARMLLM_TEST_BECOMES_ANOTHER_PROGRAM";
+        if std::env::var_os(TOLD).is_some() {
+            let script = format!(r#"echo "became $$ $0 $1 ${RESTARTED_BY_UPDATE_VAR} ${TOLD}""#);
+            let args = ["-c".into(), script.into(), "run".into(), "a b".into()];
+            let error = become_the(&replacement_command(std::path::Path::new("/bin/sh"), &args));
+            panic!("still this program: {error}");
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("update_restart::tests::a_restart_becomes_the_program_with_its_arguments_and_variables")
+            .env(TOLD, "kept")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let expected = format!("became {} run a b 1 kept", child.id());
+        let out = child.wait_with_output().unwrap();
+        let out = String::from_utf8_lossy(&out.stdout);
+        assert!(out.contains(&expected), "{expected:?} not in {out}");
     }
 
     /// An ordinary start — no update, no variable — must not wait at all, or

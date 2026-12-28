@@ -994,6 +994,23 @@ next start runs. Guards: `a_node_asked_to_stop_is_not_restarted_into_its_update`
 an exec) and `a_node_asked_to_stop_does_not_install_and_restart_into_its_update`
 (fails with the checks removed: `["installing", "install_failed"]`).
 
+### A restart that fails leaves the process whole (2026-12-29, FUTURE_WORK #807)
+
+**Seen.** A whole run of the unit tests died of a memory fault in the C library's `getenv`, on a thread that only looked something up. Of the nine
+tests still running, two restarted on purpose into a binary that is not there.
+
+**Cause.** std's `CommandExt::exec` changes the process before it knows whether it will succeed (`sys/process/unix/unix.rs`, Rust 1.101). It points
+`environ` at the new variable list and frees that list when the exec fails, so a thread walking it reads freed memory. It also sets `SIGPIPE` to
+its default and leaves it there. Shown apart from the node: three threads calling `getenv` beside failing execs crashed within 10 s in two runs of
+two, at the same instruction as the test run; with `execve` called directly, 640,000-680,000 failing execs in each of two runs and no crash.
+
+**For a user** it is the update that could not start its new version: the node says so and is meant to run on. It could crash at that moment, or
+end without a word at its next write to a pipe nobody reads any more — a model worker's that had just stopped.
+
+**The rule.** `update_restart::become_the` builds the lists first and calls `execve`; on failure nothing of the process has changed. `clippy.toml`
+refuses `CommandExt::exec`. Tests `a_restart_that_fails_leaves_this_process_as_it_was` (red with std's exec) and
+`a_restart_becomes_the_program_with_its_arguments_and_variables`. Prior art: Go's `syscall.Exec` hands its variables straight to `execve`.
+
 ### The drain counts work in flight, never a model's serving record (2026-11-08)
 
 `update_restart::drain` waited for `state.serving_models` to empty. That map is

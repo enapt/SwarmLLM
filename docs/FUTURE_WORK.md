@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #806**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #808**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -6524,6 +6524,7 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 
 **Closed 2026-12-28** (#795, #801)
 
+- #807 — An update that could not start its new version could bring down the node, which is meant to run on: the restart changed the process before it knew whether it would succeed — FIXED 2026-12-29 (`update_restart::become_the`) → `docs/invariants/state-and-config.md` § "A restart that fails leaves the process whole".
 - #805 — Every node was told every internet address a home computer ever had: 73 for one of them, most somebody else's by now, and a node that had lost touch tried them eight at a time — FIXED 2026-12-29: the newest 8 stay, in the stored list and in the one handed to others → `docs/invariants/network.md` § "Peer Cache: storable vs dialable".
 - #804 — A computer behind a home router asked others to test its address for ever, 30-100 KB a time, and no answer reached it (11.8 MB an hour received here, most of a node's idle traffic) — FIXED 2026-12-29: the answer comes before the asker stops listening → `docs/invariants/network.md` § "A reachability test is answered before the asker stops listening".
 - #800 — On AMD Zen 4 and Zen 5 llama.cpp wrote and read faster than we do — MEASURED WRONG, 2026-12-29: the bench was built without the release's optimisation. As released, v0.3.366 read a prompt at 57 tokens a second on Zen 4 (llama.cpp 48) and 108 on Zen 5 (84); with what the entry led to (products by lanes, a head read in two goes, the fetch measured) 70 and 127 → `docs/invariants/inference.md` § "The output head on the processor is read in two goes", "BY LANES".

@@ -34,3 +34,10 @@ await-holding-invalid-types = [
     { path = "dashmap::setref::one::Ref", reason = "a DashSet shard read lock" },
     { path = "dashmap::setref::multiple::RefMulti", reason = "a DashSet iterator item holds its shard's read lock" },
 ]
+
+# `exec` changes this process before it knows whether it will succeed (#807): a node
+# whose restart failed ran on with its environment list freed under other threads and
+# the next write to a closed pipe fatal.
+disallowed-methods = [
+    { path = "std::os::unix::process::CommandExt::exec", reason = "a failed exec leaves this process broken; use `update_restart::become_the`", allow-invalid = true },
+]
