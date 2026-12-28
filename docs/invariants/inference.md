@@ -13763,6 +13763,15 @@ line made the arms write different replies; `stream_bench.py` now says so when i
   budget, only where it leaves the room `SplitModel::sibling_beside` says — and its weights are weighed BEFORE it is
   read in (`room_for_a_sibling_drafter`). It LENDS that room (#541 (c), § "A sibling lends its room" below): every
   admission that writes takes it back when a prompt needs it, and a view is made only after.
+- **It is read in after the first word** (2026-12-28, `sibling_left_for_later`): it guesses from the second word on, and a
+  worker starting cold read it before the first. Cold first word, the same binary with the small model read before and
+  after it: Llama 3.1 8B on a processor 3.8-4.4 s and 3.3-3.7, Llama 3.2 3B 2.0-2.1 and 1.7-1.8, on a card 1.3-1.6 and
+  1.0-1.3. The reply ends within 0.2 s of when it did. Not where the reply would teach a guesser of its own meanwhile (a
+  model cut between a card and the processor, #751): whose rows the prompt keeps is settled by whether a sibling sits
+  there, so it is read first, as before. One already attached is used from the start; a load ahead
+  (`DaemonMsg::LoadRange`) still brings both. A reply whose sibling is still to come does not join the batch (#624),
+  which loads none itself. A block drafter and a guess head stay before the prompt: they read its rows. A/B
+  `SWARMLLM_SIBLING_LOAD=first`. Test `a_sibling_not_here_yet_waits_for_the_first_word`.
 - Its cache is a store of its own, renewed each reply (`SiblingDrafter::start_a_reply`).
 - A node without one fetches it: `beside_a_whole_model` records each target the processor serves whole
   (`siblings_wanted`), and the download pass fetches what `sibling_beside` would pick were every likely model held

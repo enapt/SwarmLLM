@@ -6783,6 +6783,40 @@ fn attach_sibling_drafter(
     state
 }
 
+/// The sibling this reply is to guess with, where it is not here yet: the
+/// reply's first word goes out before it is read in. A sibling guesses from the
+/// second word on, and read before the first it was 0.3-0.8 s of a cold first
+/// word on a processor (Llama 3.1 8B beside its 1B: 780 of 4,640 ms,
+/// 2026-12-28); after it, the reply's end comes when it did. Its room is asked
+/// for then, by the same rule: what conversations hold already counts the
+/// prompt just read (`SplitModel::sibling_beside`). Another sibling still
+/// attached is let go now, so none guesses in its place.
+/// `None`: attached before the prompt as before — it is here, there is none to
+/// load, or the reply's own guesser would take its place meanwhile. A/B
+/// `SWARMLLM_SIBLING_LOAD=first`.
+fn sibling_left_for_later(
+    model: &mut SplitModel,
+    ask: Option<&crate::inference::worker_ipc::SiblingDrafterAsk>,
+) -> Option<crate::inference::worker_ipc::SiblingDrafterAsk> {
+    static FIRST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *FIRST.get_or_init(|| std::env::var("SWARMLLM_SIBLING_LOAD").as_deref() == Ok("first")) {
+        return None;
+    }
+    let ask = ask.filter(|ask| {
+        model.may_hold_a_sibling_drafter() && model.sibling_drafter_id() != Some(&ask.model_id)
+    })?;
+    model.detach_sibling_drafter();
+    // Where the reply would teach a guesser of its own were no sibling here
+    // (#751), who guesses is settled before the prompt is read: its rows are
+    // kept for that one, or for the card's stand-in.
+    if model.mtp_capture_layer().is_none() && guess_head_layer(model).is_some() {
+        return None;
+    }
+    // What a reply that ends before it loads says of it.
+    model.note_sibling_state(crate::types::SiblingState::Unknown);
+    Some(ask.clone())
+}
+
 /// What `model`'s conversations hold in the memory a sibling would sit in
 /// (`SplitModel::sibling_home`: the machine's beside a card/processor split,
 /// #541 (i)), for the sibling's room question (#541 (c),
@@ -15971,17 +16005,21 @@ async fn handle_generate(
     // the two cannot disagree about which requests get here.
     let speculating = ngram_spec_eligible(&gen.sampling, ngram_cfg, swift_cfg) && !swift_active;
     // A small sibling the daemon chose guesses beside a whole model (#541):
-    // loaded once, before the prompt pass, into room this reply's admission
-    // left nobody promised (#541 (c)).
+    // loaded once, into room this reply's admission left nobody promised (#541
+    // (c)), and not before the first word is out ([`sibling_left_for_later`]).
+    let mut sibling_waits = None;
     if speculating {
         let dir = crate::model::shard::model_dir(data_dir, &model_id.0);
         tokio::task::block_in_place(|| {
             attach_the_waiting_drafter(model, &dir, kv_store, prefix_cache, serving_runs)
         });
-        let holds = conversations_hold(model, kv_store, prefix_cache, serving_runs);
-        tokio::task::block_in_place(|| {
-            attach_sibling_drafter(model, data_dir, gen.sibling_drafter.as_ref(), holds)
-        });
+        sibling_waits = sibling_left_for_later(model, gen.sibling_drafter.as_ref());
+        if sibling_waits.is_none() {
+            let holds = conversations_hold(model, kv_store, prefix_cache, serving_runs);
+            tokio::task::block_in_place(|| {
+                attach_sibling_drafter(model, data_dir, gen.sibling_drafter.as_ref(), holds)
+            });
+        }
     }
     // The card's stand-in for the run its guesses skip is fitted from the
     // prompt's last positions first (`CardGuesses`).
@@ -16274,8 +16312,11 @@ async fn handle_generate(
                 // A request waits behind this reply, which the batch would
                 // take: it goes on as a decode slot from here, the newcomer
                 // beside it (#624, [`REPLIES_QUEUED`]). Only at a round's end,
-                // where `next_token` is drawn and not yet in the cache.
+                // where `next_token` is drawn and not yet in the cache. And not
+                // before its sibling is here: the batch guesses with one, and
+                // loads none itself.
                 if may_join_the_batch
+                    && sibling_waits.is_none()
                     && spec.as_ref().is_some_and(LocalSpec::at_a_rounds_end)
                     && a_reply_waits()
                     && guessing_reply_yields()
@@ -16348,6 +16389,33 @@ async fn handle_generate(
                 )
                 .await
                 .map_err(|e| SwarmError::Internal(format!("send Token: {e}")))?;
+
+                // The first word is out: the sibling it did not wait for is
+                // loaded now, and guesses from the next round.
+                if (generated.len() as u32) < gen.sampling.max_tokens {
+                    if let Some(ask) = sibling_waits.take() {
+                        let began = std::time::Instant::now();
+                        let holds = conversations_hold(model, kv_store, prefix_cache, serving_runs);
+                        let state = tokio::task::block_in_place(|| {
+                            attach_sibling_drafter(model, data_dir, Some(&ask), holds)
+                        });
+                        tracing::info!(
+                            drafter = %ask.model_id,
+                            ?state,
+                            load_ms = began.elapsed().as_millis() as u64,
+                            "DIAG: model-worker: the small model that guesses for this one, loaded after the first word"
+                        );
+                        spec = spec.map(|spec| {
+                            spec.with_sibling(
+                                model,
+                                kv_store,
+                                &req_id_str,
+                                prefill_chunk_tokens,
+                                prompt_ms_per_position,
+                            )
+                        });
+                    }
+                }
 
                 if let Some(spec) = spec.as_mut() {
                     next_token = spec.next(
@@ -24771,6 +24839,35 @@ mod up_front_admission_tests {
             "fixture: the sibling lends room beside half the context"
         );
         (model, budget)
+    }
+
+    /// A sibling not here yet is loaded after the first word, one attached is
+    /// used from the start, and another model's sibling is let go rather than
+    /// guess in its place (2026-12-28).
+    #[test]
+    fn a_sibling_not_here_yet_waits_for_the_first_word() {
+        let (mut model, _) = whole_model_beside_a_lending_sibling(1, 1 << 20, 1 << 20);
+        let ask = |id: &str| crate::inference::worker_ipc::SiblingDrafterAsk {
+            model_id: crate::types::ModelId(id.into()),
+            reads: u32::MAX,
+            spelled_for: None,
+        };
+        assert!(sibling_left_for_later(&mut model, Some(&ask("sibling"))).is_none());
+        assert!(
+            model.sibling_drafter_id().is_some(),
+            "it guesses from the start"
+        );
+        assert!(sibling_left_for_later(&mut model, None).is_none());
+        let waits = sibling_left_for_later(&mut model, Some(&ask("another")));
+        assert_eq!(waits.map(|a| a.model_id.0), Some("another".to_string()));
+        assert!(
+            model.sibling_drafter_id().is_none(),
+            "the old one is let go"
+        );
+        assert!(
+            sibling_left_for_later(&mut model, Some(&ask("another"))).is_some(),
+            "still not here: the first word still does not wait"
+        );
     }
 
     /// **A sibling drafter lends room: it attaches beside half the context, and
