@@ -136,7 +136,12 @@ pub(super) async fn download_listed_file(
     let resp = hf_headers(HF_DOWNLOAD_CLIENT.get(&url))
         .send()
         .await
-        .map_err(|e| format!("Download request failed: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "Download request failed: {}",
+                crate::http::why_it_failed(&e)
+            )
+        })?;
     if !resp.status().is_success() {
         return Err(format!("Download returned {}", resp.status()));
     }
@@ -200,10 +205,12 @@ pub async fn download_model(
 
     let url = download_url(repo_id, filename)?;
 
-    let resp = hf_headers(client.get(&url))
-        .send()
-        .await
-        .map_err(|e| format!("Download request failed: {e}"))?;
+    let resp = hf_headers(client.get(&url)).send().await.map_err(|e| {
+        format!(
+            "Download request failed: {}",
+            crate::http::why_it_failed(&e)
+        )
+    })?;
 
     if !resp.status().is_success() {
         return Err(format!("Download returned {}", resp.status()));

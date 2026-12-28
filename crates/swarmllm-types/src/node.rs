@@ -881,7 +881,8 @@ impl<'de> Deserialize<'de> for PartsNotListed {
 #[serde(default)]
 pub struct UpdateTrouble {
     pub looks_failed: u32,
-    /// What the last one met: `refused`, `server_error`, `no_answer`,
+    /// What the last one met: `refused`, `server_error`, `no_answer`, `no_name`
+    /// (the name lookup failed), `not_secure` (no TLS connection),
     /// `not_reached` or `unreadable` for GitHub's API, `_then_` the same for its
     /// release page; or `download`, `disk`, `rejected`, `other`. Text, so that a
     /// later build's new word does not cost an older one the whole capability.

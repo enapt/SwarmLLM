@@ -238,7 +238,12 @@ async fn fetch_from(
         .header("Range", asked)
         .send()
         .await
-        .map_err(|e| broke(format!("the request failed: {e}")))?;
+        .map_err(|e| {
+            broke(format!(
+                "the request failed: {}",
+                crate::http::why_it_failed(&e)
+            ))
+        })?;
     let status = resp.status();
     if status.is_server_error() || status.as_u16() == 429 {
         let wait = (resp.headers().get("retry-after"))

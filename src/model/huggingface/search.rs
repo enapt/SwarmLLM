@@ -322,7 +322,7 @@ pub async fn search_gguf_models(query: &str) -> Result<Vec<HfModelResult>, Strin
     let resp = hf_headers(client.get(&url))
         .send()
         .await
-        .map_err(|e| format!("HF API request failed: {e}"))?;
+        .map_err(|e| format!("HF API request failed: {}", crate::http::why_it_failed(&e)))?;
 
     if !resp.status().is_success() {
         return Err(format!("HF API returned {}", resp.status()));
@@ -370,10 +370,12 @@ async fn fetch_detail(client: &reqwest::Client, repo_id: &str) -> Result<HfModel
     validate_hf_repo_id(repo_id)?;
     let url = format!("https://huggingface.co/api/models/{repo_id}?blobs=true");
 
-    let resp = hf_headers(client.get(&url))
-        .send()
-        .await
-        .map_err(|e| format!("File list request failed: {e}"))?;
+    let resp = hf_headers(client.get(&url)).send().await.map_err(|e| {
+        format!(
+            "File list request failed: {}",
+            crate::http::why_it_failed(&e)
+        )
+    })?;
 
     if !resp.status().is_success() {
         return Err(format!("{LISTING_REFUSED}{}", resp.status().as_u16()));

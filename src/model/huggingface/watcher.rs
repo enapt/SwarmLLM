@@ -759,11 +759,10 @@ pub(super) async fn get_capped(
     url: &str,
     most: usize,
 ) -> Result<Vec<u8>, PollError> {
-    let mut resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| PollError::Other(SwarmError::Internal(format!("HfWatcher fetch: {e}"))))?;
+    let mut resp = client.get(url).send().await.map_err(|e| {
+        let why = crate::http::why_it_failed(&e);
+        PollError::Other(SwarmError::Internal(format!("HfWatcher fetch: {why}")))
+    })?;
     if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
         let retry_after_secs = resp
             .headers()
