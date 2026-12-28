@@ -1213,16 +1213,12 @@ const KEY_TILE: usize = 16;
 /// Keys per sub-block of a prompt's `Σ p·v` loop: 32 value rows, 16 KB at
 /// `d = 128`.
 const KEY_SUB: usize = 32;
-/// The most rows one [`pv_rows`] call holds in registers: six (twelve
-/// accumulators on AVX2, beside two value vectors and a broadcast — the shape
-/// of llama.cpp's f32 GEMM tile, `GEMM_RM × GEMM_RN = 6 × 2` in
-/// `ggml-cpu/simd-gemm.h`).
-const VALUE_TILE_MOST_ROWS: usize = MOST_ROWS;
-
-/// The rows of the widest tile a build may run: eight on x86, whose 512-bit
-/// kernels ([`avx512`]) hold sixteen accumulators of thirty-two registers; six
-/// elsewhere.
-const MOST_ROWS: usize = if cfg!(all(
+/// The most rows one [`qk_rows`] or [`pv_rows`] call holds in registers: six on
+/// AVX2 (twelve accumulators beside two value vectors and a broadcast — the
+/// shape of llama.cpp's f32 GEMM tile, `GEMM_RM × GEMM_RN = 6 × 2` in
+/// `ggml-cpu/simd-gemm.h`), eight on 512-bit registers ([`avx512`]: sixteen
+/// accumulators of thirty-two).
+const TILE_MOST_ROWS: usize = if cfg!(all(
     target_arch = "x86_64",
     target_feature = "avx2",
     target_feature = "fma"
@@ -1248,11 +1244,7 @@ fn wide_tiles() -> bool {
     false
 }
 
-/// The most rows one [`qk_rows`] call scores at once: six, two keys at a time
-/// (twelve accumulators, the same tile as [`VALUE_TILE_MOST_ROWS`]).
-const SCORE_TILE_MOST_ROWS: usize = MOST_ROWS;
-
-/// How many rows a score tile covers: six ([`SCORE_TILE_MOST_ROWS`]), or four
+/// How many rows a score tile covers: six, eight on 512-bit registers, or four
 /// under `SWARMLLM_QK_ROWS=4` — the A/B. Every score is `portable::dot`'s
 /// lanes and tree either way, so a row's attention is the same bits (#179);
 /// only how many rows share each loaded key vector changes. Six took 6.7% off
@@ -1268,7 +1260,7 @@ fn score_tile_rows() -> usize {
 }
 
 /// How many rows a chunk's `Σ p·v` holds in registers at once: six
-/// ([`VALUE_TILE_MOST_ROWS`]), or four under `SWARMLLM_PV_ROWS=4` — the A/B.
+/// (eight on 512-bit registers), or four under `SWARMLLM_PV_ROWS=4` — the A/B.
 /// Either way each output is the same fused multiply-adds over the keys in
 /// order, so the rows' attention is the same bits (#179); only how many rows
 /// share each loaded value vector changes. With [`score_tile_rows`]' six, an
@@ -1675,7 +1667,7 @@ fn qk_q8i<const R: usize, const C: usize>(
     portable::qk_q8i::<R, C>(qi, qs, k, d, out)
 }
 
-/// `o_r += Σ_{j < keys} p_rj · v_j` for `rb` rows (≤ [`VALUE_TILE_MOST_ROWS`]),
+/// `o_r += Σ_{j < keys} p_rj · v_j` for `rb` rows (≤ [`TILE_MOST_ROWS`]),
 /// in key order — [`axpy`] per key, rows sharing each loaded value vector. Row `r`'s probabilities are
 /// `p[r * CHUNK..]`; its output is `o[r * o_stride..][..d]`.
 fn pv_rows<T: CacheElem>(
@@ -1713,7 +1705,7 @@ fn pv_rows_with<T: CacheElem>(
     if keys == 0 {
         return;
     }
-    assert!((1..=VALUE_TILE_MOST_ROWS).contains(&rb) && v.len() >= keys * T::row_len(d));
+    assert!((1..=TILE_MOST_ROWS).contains(&rb) && v.len() >= keys * T::row_len(d));
     assert!(p.len() >= (rb - 1) * CHUNK + keys && o.len() >= (rb - 1) * o_stride + d);
     #[cfg(all(
         target_arch = "x86_64",
@@ -2205,18 +2197,9 @@ mod avx512 {
     /// second pair of rows, and a decode step waits for memory anyway.
     pub(super) const FEWEST_ROWS: usize = 3;
 
-    /// Does this processor run them? The rule of the matrix products
-    /// (`repack::avx512::here`): VNNI and VBMI beside AVX-512F, which leaves
-    /// out Skylake-X and Cascade Lake, whose clock drops under 512-bit
-    /// multiplies. A/B `SWARMLLM_ATTN_AVX512=0`.
+    /// Does this processor run them? A/B `SWARMLLM_FLOAT_AVX512=0`.
     pub(super) fn here() -> bool {
-        static HERE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *HERE.get_or_init(|| {
-            std::env::var("SWARMLLM_ATTN_AVX512").map_or(true, |v| v != "0")
-                && is_x86_feature_detected!("avx512f")
-                && is_x86_feature_detected!("avx512vnni")
-                && is_x86_feature_detected!("avx512vbmi")
-        })
+        crate::inference::fast_math::wide_registers()
     }
 
     /// `super::qk_rows` for `rb` rows (3-8), four keys at a time.
@@ -2727,7 +2710,7 @@ mod tests {
     fn the_vector_kernels_are_the_portable_arithmetic_exactly() {
         // 70: a head width with a tail past the last whole vector of four.
         for d in [64usize, 70, 80, 100, 128, 256] {
-            let q = noise(SCORE_TILE_MOST_ROWS * d, d as u32);
+            let q = noise(TILE_MOST_ROWS * d, d as u32);
             let k = noise(8 * d, 7 + d as u32);
             let want = |r: usize, c: usize| {
                 let mut one = [0f32; 1];
@@ -2739,7 +2722,7 @@ mod tests {
                 .flat_map(|(w, m)| (1..=m).map(move |r| (w, r)))
             {
                 for keys in 1..=8usize {
-                    let mut out = vec![f32::NAN; SCORE_TILE_MOST_ROWS * CHUNK];
+                    let mut out = vec![f32::NAN; TILE_MOST_ROWS * CHUNK];
                     qk_rows_with(wide, &q[..rb * d], rb, &k[..keys * d], keys, d, &mut out);
                     for r in 0..rb {
                         for c in 0..keys {
@@ -2754,10 +2737,10 @@ mod tests {
             }
 
             let keys = 37;
-            let p = noise(VALUE_TILE_MOST_ROWS * CHUNK, 3 + d as u32);
+            let p = noise(TILE_MOST_ROWS * CHUNK, 3 + d as u32);
             let v = noise(keys * d, 11 + d as u32);
             let w = partial_len(d);
-            let start = noise(VALUE_TILE_MOST_ROWS * w, 5);
+            let start = noise(TILE_MOST_ROWS * w, 5);
             for (wide, rb) in tiles()
                 .into_iter()
                 .flat_map(|(w, m)| (1..=m).map(move |r| (w, r)))
@@ -2793,7 +2776,7 @@ mod tests {
     #[test]
     fn the_kernels_read_halves_as_their_widened_copies_exactly() {
         for d in [64usize, 70, 80, 100, 128, 256] {
-            let q = noise(SCORE_TILE_MOST_ROWS * d, d as u32);
+            let q = noise(TILE_MOST_ROWS * d, d as u32);
             let k16 = halves(&noise(8 * d, 7 + d as u32));
             let k32 = widened(&k16);
             for (wide, rb) in tiles()
@@ -2801,9 +2784,9 @@ mod tests {
                 .flat_map(|(w, m)| (1..=m).map(move |r| (w, r)))
             {
                 for keys in 1..=8usize {
-                    let mut got = vec![f32::NAN; SCORE_TILE_MOST_ROWS * CHUNK];
+                    let mut got = vec![f32::NAN; TILE_MOST_ROWS * CHUNK];
                     qk_rows_with(wide, &q[..rb * d], rb, &k16[..keys * d], keys, d, &mut got);
-                    let mut want = vec![f32::NAN; SCORE_TILE_MOST_ROWS * CHUNK];
+                    let mut want = vec![f32::NAN; TILE_MOST_ROWS * CHUNK];
                     for r in 0..rb {
                         portable_scores(
                             &q[r * d..(r + 1) * d],
@@ -2817,11 +2800,11 @@ mod tests {
                 }
             }
             let keys = 37;
-            let p = noise(VALUE_TILE_MOST_ROWS * CHUNK, 3 + d as u32);
+            let p = noise(TILE_MOST_ROWS * CHUNK, 3 + d as u32);
             let v16 = halves(&noise(keys * d, 11 + d as u32));
             let v32 = widened(&v16);
             let w = partial_len(d);
-            let start = noise(VALUE_TILE_MOST_ROWS * w, 5);
+            let start = noise(TILE_MOST_ROWS * w, 5);
             for (wide, rb) in tiles()
                 .into_iter()
                 .flat_map(|(w, m)| (1..=m).map(move |r| (w, r)))
@@ -2941,7 +2924,7 @@ mod tests {
     fn the_kernels_read_8bit_rows_as_their_values_exactly() {
         for d in [64usize, 96, 128, 256] {
             let rs = q8_row_len(d);
-            let q = noise(SCORE_TILE_MOST_ROWS * d, d as u32);
+            let q = noise(TILE_MOST_ROWS * d, d as u32);
             let k8 = q8_rows(&noise(8 * d, 7 + d as u32), d);
             let k32 = q8_values(&k8, d);
             for (wide, rb) in tiles()
@@ -2949,9 +2932,9 @@ mod tests {
                 .flat_map(|(w, m)| (1..=m).map(move |r| (w, r)))
             {
                 for keys in 1..=8usize {
-                    let mut got = vec![f32::NAN; SCORE_TILE_MOST_ROWS * CHUNK];
+                    let mut got = vec![f32::NAN; TILE_MOST_ROWS * CHUNK];
                     qk_rows_with(wide, &q[..rb * d], rb, &k8[..keys * rs], keys, d, &mut got);
-                    let mut want = vec![f32::NAN; SCORE_TILE_MOST_ROWS * CHUNK];
+                    let mut want = vec![f32::NAN; TILE_MOST_ROWS * CHUNK];
                     for r in 0..rb {
                         portable_scores(
                             &q[r * d..(r + 1) * d],
@@ -2965,11 +2948,11 @@ mod tests {
                 }
             }
             let keys = 37;
-            let p = noise(VALUE_TILE_MOST_ROWS * CHUNK, 3 + d as u32);
+            let p = noise(TILE_MOST_ROWS * CHUNK, 3 + d as u32);
             let v8 = q8_rows(&noise(keys * d, 11 + d as u32), d);
             let v32 = q8_values(&v8, d);
             let w = partial_len(d);
-            let start = noise(VALUE_TILE_MOST_ROWS * w, 5);
+            let start = noise(TILE_MOST_ROWS * w, 5);
             for (wide, rb) in tiles()
                 .into_iter()
                 .flat_map(|(w, m)| (1..=m).map(move |r| (w, r)))

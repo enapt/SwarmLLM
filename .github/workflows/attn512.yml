@@ -43,5 +43,5 @@ jobs:
       - name: Time
         run: |
           for shape in "128 8192 1" "128 8192 2" "128 1024 1" "24 8192 1" "8 8192 1"; do
-            for a in 0 1 1 0 0 1 1 0; do echo "512:$a $(SWARMLLM_ATTN_AVX512=$a ./attn512 $shape)"; done
+            for a in 0 1 1 0 0 1 1 0; do echo "512:$a $(SWARMLLM_FLOAT_AVX512=$a ./attn512 $shape)"; done
           done

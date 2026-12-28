@@ -1,14 +1,10 @@
 //! A prompt task's attention over the 8-bit cache, as `prefill_attn` runs it: `attn512 <rows> <keys> <threads>`.
 //! Prints billions of multiply-adds a second, the best and the median of several passes, and a sum of the output's bits.
-//! One arm a process: `SWARMLLM_ATTN_AVX512=0` keeps the 256-bit tiles.
+//! One arm a process: `SWARMLLM_FLOAT_AVX512=0` keeps the 256-bit tiles.
 #![allow(dead_code)]
 mod exp;
 mod inference {
-    pub mod fast_math {
-        pub fn exp_inplace(x: &mut [f32]) {
-            unsafe { crate::exp::avx2::exp_inplace_avx2(x) }
-        }
-    }
+    pub(crate) use crate::exp as fast_math;
 }
 #[path = "../../../src/inference/attn_rows.rs"]
 mod attn_rows;
