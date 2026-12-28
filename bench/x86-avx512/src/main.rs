@@ -1,11 +1,16 @@
 //! A repacked weight against a prompt's rows on this x86 processor, `SWARMLLM_REPACK_AVX512` 0 or 1:
 //! best of several passes, in billions of multiply-adds a second. `x86-avx512 <threads>`.
 use candle_core::quantized::k_quants::GgmlType;
-use candle_core::quantized::repack::{Kind, KindQ4K, KindQ5K, KindQ6K, KindQ80, Repacked};
+use candle_core::quantized::repack::{Kind, KindQ2K, KindQ3K, KindQ4K, KindQ5K, KindQ6K, KindQ80, Repacked};
 use candle_core::quantized::QuantizedType;
 use std::time::{Duration, Instant};
 
 fn price<K: Kind>(name: &str) {
+    // `x86-avx512 <threads> Q4_K,Q5_K`: those kinds only, at 8 and 512 rows.
+    let only = std::env::args().nth(2);
+    if only.as_deref().is_some_and(|o| !o.split(',').any(|k| k == name)) {
+        return;
+    }
     // As wide as a 7B's feed-forward.
     let (k, n) = (3584usize, 4096usize);
     let mut s = 0x9e3779b97f4a7c15u64;
@@ -24,6 +29,9 @@ fn price<K: Kind>(name: &str) {
     }
     let w = Repacked::<K>::new(n, kb, &plain);
     for m in [1usize, 2, 4, 8, 64, 512] {
+        if only.is_some() && m != 8 && m != 512 {
+            continue;
+        }
         let lhs: Vec<f32> = (0..m * k).map(|_| rnd()).collect();
         let mut dst = vec![0f32; m * n];
         let (mut best, start) = (Duration::MAX, Instant::now());
@@ -45,6 +53,8 @@ fn main() {
     let threads: usize = std::env::args().nth(1).and_then(|v| v.parse().ok()).unwrap_or(4);
     rayon::ThreadPoolBuilder::new().num_threads(threads).build_global().unwrap();
     println!("-- threads {threads}, SWARMLLM_REPACK_AVX512={:?}", std::env::var("SWARMLLM_REPACK_AVX512").ok());
+    price::<KindQ2K>("Q2_K");
+    price::<KindQ3K>("Q3_K");
     price::<KindQ4K>("Q4_K");
     price::<KindQ5K>("Q5_K");
     price::<KindQ6K>("Q6_K");
