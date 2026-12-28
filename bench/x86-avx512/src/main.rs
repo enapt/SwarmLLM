@@ -1,0 +1,52 @@
+//! A repacked weight against a prompt's rows on this x86 processor, `SWARMLLM_REPACK_AVX512` 0 or 1:
+//! best of several passes, in billions of multiply-adds a second. `x86-avx512 <threads>`.
+use candle_core::quantized::k_quants::GgmlType;
+use candle_core::quantized::repack::{Kind, KindQ4K, KindQ5K, KindQ6K, KindQ80, Repacked};
+use candle_core::quantized::QuantizedType;
+use std::time::{Duration, Instant};
+
+fn price<K: Kind>(name: &str) {
+    // As wide as a 7B's feed-forward.
+    let (k, n) = (3584usize, 4096usize);
+    let mut s = 0x9e3779b97f4a7c15u64;
+    let mut rnd = || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        (s >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+    };
+    let kb = k / K::Plain::BLCK_SIZE;
+    let mut plain = vec![K::Plain::zeros(); n * kb];
+    // Sixteen different rows, repeated: the time does not depend on the values.
+    let some: Vec<f32> = (0..16 * k).map(|_| rnd() * 0.1).collect();
+    for (r, row) in plain.chunks_mut(kb).enumerate() {
+        K::Plain::from_float(&some[(r % 16) * k..(r % 16 + 1) * k], row);
+    }
+    let w = Repacked::<K>::new(n, kb, &plain);
+    for m in [1usize, 2, 4, 8, 64, 512] {
+        let lhs: Vec<f32> = (0..m * k).map(|_| rnd()).collect();
+        let mut dst = vec![0f32; m * n];
+        let (mut best, start) = (Duration::MAX, Instant::now());
+        while start.elapsed() < Duration::from_millis(500) {
+            let t = Instant::now();
+            w.matmul_t((m, k, n), &lhs, &mut dst).unwrap();
+            best = best.min(t.elapsed());
+        }
+        let bits = dst.iter().fold(0u64, |a, v| a.wrapping_mul(31).wrapping_add(v.to_bits() as u64));
+        println!(
+            "{name} rows {m:>3}: {:7.1} G/s   {:8.3} ms   bits {bits:016x}",
+            (m * k * n) as f64 / best.as_nanos() as f64,
+            best.as_secs_f64() * 1e3
+        );
+    }
+}
+
+fn main() {
+    let threads: usize = std::env::args().nth(1).and_then(|v| v.parse().ok()).unwrap_or(4);
+    rayon::ThreadPoolBuilder::new().num_threads(threads).build_global().unwrap();
+    println!("-- threads {threads}, SWARMLLM_REPACK_AVX512={:?}", std::env::var("SWARMLLM_REPACK_AVX512").ok());
+    price::<KindQ4K>("Q4_K");
+    price::<KindQ5K>("Q5_K");
+    price::<KindQ6K>("Q6_K");
+    price::<KindQ80>("Q8_0");
+}

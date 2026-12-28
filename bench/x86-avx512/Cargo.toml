@@ -1,0 +1,12 @@
+[package]
+name = "x86-avx512"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+candle-core = { path = "../../vendor/candle/candle-core", default-features = false }
+half = "2"
+rayon = "1"
+
+[workspace]
