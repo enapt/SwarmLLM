@@ -2248,25 +2248,32 @@ fn fault_load_delay_secs() -> Option<u64> {
 /// ([`crate::types::LayersFrom::DiskAgain`]), not that the process is new.
 static LOADED_A_RANGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Loads this worker has timed and not yet reported, as `(bytes, ms)`.
+/// Loads this worker has timed and not yet reported, as `(bytes, ms, read_ms,
+/// whole_ms)` — `WorkerMsg::ModelLoadTimed`'s fields.
 /// Filled by [`ensure_model_loaded`] — the one place a model is loaded — and
 /// drained by the main loop beside the card probe (`WorkerMsg::ModelLoadTimed`).
-static LOAD_TIMINGS: std::sync::Mutex<Vec<(u64, u32)>> = std::sync::Mutex::new(Vec::new());
+static LOAD_TIMINGS: std::sync::Mutex<Vec<(u64, u32, u32, u32)>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// Cap on unreported timings, so a daemon that never drains (one that does
 /// not read them) cannot grow this without bound.
 const LOAD_TIMINGS_MAX: usize = 16;
 
-fn record_load_timing(bytes: u64, took: std::time::Duration) {
-    let ms = u32::try_from(took.as_millis()).unwrap_or(u32::MAX);
+fn record_load_timing(
+    bytes: u64,
+    took: std::time::Duration,
+    reading: std::time::Duration,
+    whole: std::time::Duration,
+) {
+    let ms = |d: std::time::Duration| u32::try_from(d.as_millis()).unwrap_or(u32::MAX);
     if let Ok(mut q) = LOAD_TIMINGS.lock() {
         if q.len() < LOAD_TIMINGS_MAX {
-            q.push((bytes, ms));
+            q.push((bytes, ms(took), ms(reading), ms(whole)));
         }
     }
 }
 
-fn take_load_timings() -> Vec<(u64, u32)> {
+fn take_load_timings() -> Vec<(u64, u32, u32, u32)> {
     LOAD_TIMINGS
         .lock()
         .map(|mut q| std::mem::take(&mut *q))
@@ -2289,8 +2296,14 @@ async fn tell_of_loads(writer: &mut IpcWriter) {
     if !wanted {
         return;
     }
-    for (bytes, ms) in take_load_timings() {
-        if let Err(e) = send_worker(writer, &WorkerMsg::ModelLoadTimed { bytes, ms }, &[]).await {
+    for (bytes, ms, read_ms, whole_ms) in take_load_timings() {
+        let told = WorkerMsg::ModelLoadTimed {
+            bytes,
+            ms,
+            read_ms,
+            whole_ms,
+        };
+        if let Err(e) = send_worker(writer, &told, &[]).await {
             tracing::debug!(error = %e, "model-worker: could not report a load timing");
         }
     }
@@ -2734,13 +2747,15 @@ fn ensure_model_loaded(
         .total_size_bytes
         .saturating_mul(layer_end.saturating_sub(layer_start) as u64)
         / (total_layers.max(1) as u64);
+    let measured = crate::inference::split::take_last_shard_load();
     let (bytes, took) = load_rate_sample(
-        crate::inference::split::take_last_shard_load(),
+        measured.map(|load| (load.bytes, load.took)),
         planner_bytes,
         loaded_in,
         load_started.elapsed(),
     );
-    record_load_timing(bytes, took);
+    let reading = measured.map(|load| load.reading).unwrap_or_default();
+    record_load_timing(bytes, took, reading, load_started.elapsed());
     Ok(())
 }
 
@@ -11179,6 +11194,8 @@ impl LocalSpec {
                 .as_ref()
                 .map(|s| guesser(s.rounds, s.proposed, s.accepted)),
             sibling_drafter,
+            // The daemon's word: it knows when the request came.
+            loaded: None,
         }
     }
 

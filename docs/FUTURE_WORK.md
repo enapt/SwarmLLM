@@ -5503,8 +5503,9 @@ match of two vocabularies and the small helper model no longer stand before the 
 debated 2026-12-15 and NOT built: 22 of 775 unloads (2.8%) would have been avoided (under the 10% drop line); this
 node's own loads never took 20 s.
 
-**Next:** Only for a FAR peer whose reload takes minutes: put a peer's load time on the wire (an optional `HopTimings`
-field, `#[serde(default)]`), count real waits, and revisit (4); also revisit (3c) on a native NVMe machine.
+**Next:** a peer that wrote a whole reply says what its load took and how much of it was reading (`HowGuessed::loaded`,
+2026-12-28): ask the Mac in Italy a cold question once it runs that release (14.7 s for a 3B, 33.8 s for a 4B on v0.3.365).
+Its disk: revisit (4); the rest: its loader. Also (3c) on a native NVMe machine.
 
 **Keep:**
 - A/B `SWARMLLM_LOAD_READ=fresh`, `SWARMLLM_LOAD_PINNED=0`; `DIAG: split load timed`; `SWARM_BENCH_LOADS` in

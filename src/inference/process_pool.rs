@@ -2191,6 +2191,10 @@ pub(crate) struct LoadRate {
     ms_per_gib: std::sync::Mutex<Option<f64>>,
     /// The figure storage holds, so an unchanged rate is never written again.
     written: std::sync::Mutex<Option<u32>>,
+    /// Each model's last load here, and when it ended ([`Self::waited_for`]).
+    last: std::sync::Mutex<
+        std::collections::HashMap<ModelId, (std::time::Instant, crate::types::LoadTook)>,
+    >,
 }
 
 impl LoadRate {
@@ -2221,6 +2225,35 @@ impl LoadRate {
                 None => sample,
             });
         }
+    }
+
+    /// A load of `model` ended now.
+    fn note_load(&self, model: &ModelId, took: crate::types::LoadTook) {
+        if let Ok(mut last) = self.last.lock() {
+            last.insert(model.clone(), (std::time::Instant::now(), took));
+        }
+    }
+
+    /// The load of `model` a request here since `arrived` waited for, no longer
+    /// than it waited (`HowGuessed::loaded`): one that had begun before it came
+    /// is told as its own would be. Asked at the request's FIRST word: a load
+    /// of other layers that ends while it writes is not one it waited for.
+    fn waited_for(
+        &self,
+        model: &ModelId,
+        arrived: std::time::Instant,
+    ) -> Option<crate::types::LoadTook> {
+        let (ended, took) = *self.last.lock().ok()?.get(model)?;
+        let waited = ended.checked_duration_since(arrived)?;
+        let ms = took
+            .ms
+            .min(u32::try_from(waited.as_millis()).unwrap_or(u32::MAX));
+        Some(crate::types::LoadTook {
+            ms,
+            // In proportion, so a shortened figure names no other request's.
+            read_ms: (u64::from(took.read_ms) * u64::from(ms) / u64::from(took.ms.max(1)))
+                .min(u64::from(ms)) as u32,
+        })
     }
 
     pub(crate) fn ms_per_gib(&self) -> Option<u32> {
@@ -2425,14 +2458,27 @@ async fn reader_actor(
                 }
                 // One model load, timed inside the worker (#129) — and the
                 // fact that it holds weights, whatever path asked for them.
-                if let WorkerMsg::ModelLoadTimed { bytes, ms } = msg {
+                if let WorkerMsg::ModelLoadTimed {
+                    bytes,
+                    ms,
+                    read_ms,
+                    whole_ms,
+                } = msg
+                {
                     asked_to_load.store(true, Ordering::Release);
                     has_loaded.store(true, Ordering::Release);
                     load_rate.observe(bytes, ms);
+                    let took = crate::types::LoadTook {
+                        ms: whole_ms.max(ms),
+                        read_ms,
+                    };
+                    load_rate.note_load(&model_id, took);
                     tracing::debug!(
                         model = %model_id,
                         bytes,
                         ms,
+                        read_ms,
+                        whole_ms,
                         ms_per_gib = ?load_rate.ms_per_gib(),
                         "DIAG: model load timed"
                     );
@@ -17710,6 +17756,7 @@ impl ModelProcessPool {
             return Err(SwarmError::ServiceUnavailable("worker is dead".into()));
         }
 
+        let arrived = std::time::Instant::now();
         let (resp_tx, mut resp_rx) = mpsc::channel(RESPONSE_CHANNEL_CAPACITY);
         let (mut guard, _) = handle.register_response(request_id, resp_tx, true, requester);
         let attempt_token = guard.token;
@@ -17746,6 +17793,8 @@ impl ModelProcessPool {
         let mut matched_stop_sequence: Option<String> = None;
         // The room the worker said the prompt wanted, just before refusing it.
         let mut room_wanted: Option<u64> = None;
+        // The load its first word waited for, asked as that word comes.
+        let mut waited_for = None;
 
         loop {
             let (msg, _) = match resp_rx.recv().await {
@@ -17772,6 +17821,7 @@ impl ModelProcessPool {
                     logprob,
                     token_id: _,
                 } if rid == request_id => {
+                    waited_for.get_or_insert_with(|| self.load_rate.waited_for(model_id, arrived));
                     if !is_eos {
                         content.push_str(&text);
                         if let Some(lp) = logprob {
@@ -17819,7 +17869,9 @@ impl ModelProcessPool {
                     // For a hand-off's last frame: the reader of this
                     // stream answers the requester with it.
                     if let (Some(how), Some(tx)) = (how_guessed, token_tx.as_ref()) {
-                        tx.note_how_guessed(how);
+                        let loaded = waited_for
+                            .unwrap_or_else(|| self.load_rate.waited_for(model_id, arrived));
+                        tx.note_how_guessed(crate::types::HowGuessed { loaded, ..how });
                     }
                     // GenerateDone is terminal — the worker is finished.
                     guard.disarm();
@@ -26203,6 +26255,8 @@ mod tests {
             &WorkerMsg::ModelLoadTimed {
                 bytes: 1 << 30,
                 ms: 900,
+                read_ms: 700,
+                whole_ms: 1_000,
             },
             &[],
         )
@@ -26214,6 +26268,28 @@ mod tests {
         }
         assert!(asked_to_load.load(Ordering::Acquire));
         assert!(has_loaded.load(Ordering::Acquire), "and its load as over");
+        let told = |arrived| p.load_rate.waited_for(&ModelId("loaded".into()), arrived);
+        assert!(told(std::time::Instant::now()).is_none(), "waited for none");
+        let long_here = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(5))
+            .expect("this computer has been up for five seconds");
+        let took = |ms, read_ms| crate::types::LoadTook { ms, read_ms };
+        assert_eq!(
+            told(long_here),
+            Some(took(1_000, 700)),
+            "waited for all of it, what loaded beside the model included"
+        );
+        // One that came while it ran is told no more than it waited itself, and
+        // nothing that says the load is older than that: its reading is cut in
+        // the same proportion.
+        p.load_rate
+            .note_load(&ModelId("late".into()), took(1_000_000, 500_000));
+        let part = p
+            .load_rate
+            .waited_for(&ModelId("late".into()), long_here)
+            .expect("it ended after the request came");
+        assert!((5_000..60_000).contains(&part.ms), "{part:?}");
+        assert!(part.read_ms.abs_diff(part.ms / 2) <= 1, "{part:?}");
         reader.abort();
         let _ = std::fs::remove_file(&name);
     }

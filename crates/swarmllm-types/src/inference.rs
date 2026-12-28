@@ -1734,6 +1734,27 @@ pub struct HowGuessed {
     /// plain frame alike, or it would say which loop ran (#389 (a)).
     #[serde(default)]
     pub sibling_drafter: SiblingState,
+    /// The load this reply's first word waited for, no longer than it waited.
+    /// Whoever began the load: a reply told only of its own would say, by the
+    /// word's absence, that another request had begun it (#389 (a)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loaded: Option<LoadTook>,
+}
+
+/// A model's load, as the computer that did it timed it (#424). A cold
+/// hand-off's first word waited 34 s on a computer whose disk nobody here
+/// knew (2026-12-28): reading against the rest says which of the two it was.
+/// Prior art: Ollama answers with a `load_duration` beside its timings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadTook {
+    /// The whole load, any guesser's beside the model included. Never with how
+    /// much was read: a size beside a time cut to the reply's own wait would
+    /// say the load was under way before it came.
+    #[serde(default)]
+    pub ms: u32,
+    /// Of it, waiting for the files.
+    #[serde(default)]
+    pub read_ms: u32,
 }
 
 /// One guesser's rounds, the guesses it proposed and those a check kept.
@@ -2507,6 +2528,10 @@ mod delegated_split_wire_tests {
                     accepted: 9,
                 }),
                 sibling_drafter: SiblingState::Attached,
+                loaded: Some(LoadTook {
+                    ms: 13_900,
+                    read_ms: 12_800,
+                }),
             }),
             ..plain
         };

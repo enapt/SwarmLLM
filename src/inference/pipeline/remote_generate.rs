@@ -2663,7 +2663,14 @@ fn how_guessed_words(how: Option<&swarmllm_types::HowGuessed>) -> String {
         // Said only where it could have guessed.
         S::NotThisPlacement | S::Unknown => None,
     };
-    let mut words = format!("{path}; block drafter {drafter}");
+    let mut words = String::new();
+    if let Some(load) = how.loaded {
+        words.push_str(&format!(
+            "its model loaded first in {} ms, {} of them reading; ",
+            load.ms, load.read_ms
+        ));
+    }
+    words.push_str(&format!("{path}; block drafter {drafter}"));
     if let Some(sibling) = sibling {
         words.push_str(&format!("; small sibling {sibling}"));
     }
@@ -2919,6 +2926,19 @@ mod how_guessed_words_tests {
         assert_eq!(
             how_guessed_words(Some(&refused)),
             "no guesses checked on this reply; block drafter none (no room beside one conversation)"
+        );
+        // One whose model that computer read from its disk first (#424).
+        let cold = HowGuessed {
+            loaded: Some(swarmllm_types::LoadTook {
+                ms: 13_900,
+                read_ms: 12_800,
+            }),
+            ..refused
+        };
+        assert_eq!(
+            how_guessed_words(Some(&cold)),
+            "its model loaded first in 13900 ms, 12800 of them reading; no guesses checked on this \
+             reply; block drafter none (no room beside one conversation)"
         );
     }
 }

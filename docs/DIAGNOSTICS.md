@@ -1018,6 +1018,11 @@ guesser's share — `block`, `head` (the file's own guess head), `card` (a card/
 guessing on its card). `not told (an older computer)`: the peer runs a release before this field.
 The numbers are the peer's word: logged, never priced.
 
+A reply that waited for its model's load begins with it (2026-12-28, `HowGuessed::loaded`): `its model loaded first in
+13900 ms, 12800 of them reading`. Mostly reading: that computer's disk; mostly the rest: packing the weights or a machine short
+of memory; far under `first_token_ms`: the wait was elsewhere (a process start, a queue, the prompt). Read it before calling a
+far computer's first word slow. No word of a load means the reply waited for none.
+
 ### A split's card guessing on its own (2026-10-28)
 
 A whole model split between the card and the processor keeps its processor layers early in the

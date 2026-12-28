@@ -10732,6 +10732,19 @@ logprobs request, and its next reply's `unknown` then says another request was
 decoding. On a `Speculated` frame the word is that reply's own attach, and the
 path already says the lone loop ran (the residual accepted above). Guard
 `no_plain_frame_tells_the_siblings_state`.
+
+**The load it waited for (2026-12-28, #424).** `HowGuessed::loaded` (`LoadTook`: the load's time, the part of it spent
+reading). Why: the Mac in Italy took 14.7 s and 33.8 s to the first word of a 3B and a 4B against 0.8 s once
+loaded, ~100 MB a second, and nothing said whether that was its disk, its memory or the packing. **The daemon says it, not
+the worker** (`LoadRate::waited_for`, off `WorkerMsg::ModelLoadTimed`): every reply that was here before the load ended is told
+of it, whoever began it, and no longer than it waited. The first draft told only the reply whose request began the load; one
+that waited beside it would have read from the word's ABSENCE that another request was there first (#389 (a)). The second
+draft named the megabytes read as well: 4,000 MB beside a time cut to a 30 ms wait says the same thing, so no size crosses
+and the reading is cut in the time's proportion. It is asked at the reply's FIRST word: a load of other layers that ends
+while the reply writes is nobody's wait. The time is the whole load, a block drafter's included (`whole_ms`); the rate this
+node advertises keeps the weights' own span (`ms`, gotcha #1322). Logged only:
+the price of a cold load stays `NodeCapability::model_load_ms_per_gib`. Prior art: Ollama's `load_duration` on each reply.
+Tests: `a_reply_guessed_far_away_is_described_in_the_requesters_log`, and the pool's side beside `has_loaded`'s.
 ## Moved from arch-network.md (trimmed rule detail and field evidence)
 
 Sentences cut from the rules file when it was shortened (2026-11-17); the rule itself stays there.

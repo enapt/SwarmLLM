@@ -421,7 +421,17 @@ pub enum WorkerMsg {
     ///
     /// ⚠ Sent only when the daemon said it reads it
     /// ([`DAEMON_READS_LOAD_TIMING`]) — see `CardAllocationProbe`.
-    ModelLoadTimed { bytes: u64, ms: u32 },
+    ModelLoadTimed {
+        bytes: u64,
+        ms: u32,
+        /// Of `ms`, waiting for the files; 0 where the loader timed no reads.
+        #[serde(default)]
+        read_ms: u32,
+        /// The whole span, anything loaded beside the model included — what a
+        /// request waited (`crate::types::LoadTook`), never a rate's basis.
+        #[serde(default)]
+        whole_ms: u32,
+    },
     /// The longest conversation, prompt and reply together, the model this
     /// worker holds WHOLE admits with nothing else held
     /// (`model_worker::whole_model_context_fits`); `None` while it holds no
@@ -1914,6 +1924,8 @@ mod tests {
             WorkerMsg::ModelLoadTimed {
                 bytes: 1 << 30,
                 ms: 2_500,
+                read_ms: 1_900,
+                whole_ms: 2_700,
             },
             WorkerMsg::ContextFits {
                 tokens: Some(4_608),

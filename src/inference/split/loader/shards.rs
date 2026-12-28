@@ -31,17 +31,26 @@ use super::super::shard_reader::ShardReader;
 /// restarts took the kept rate from 829 to 4,718 ms a GiB, priced this node's
 /// cold loads 5.7× their cost (13 s → 67 s for the same plan), and advertised
 /// the figure to every peer.
-static LAST_SHARD_LOAD: std::sync::Mutex<Option<(u64, std::time::Duration)>> =
-    std::sync::Mutex::new(None);
+static LAST_SHARD_LOAD: std::sync::Mutex<Option<ShardLoad>> = std::sync::Mutex::new(None);
 
-fn note_shard_load(bytes: u64, took: std::time::Duration) {
+/// One load as its reader timed it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ShardLoad {
+    pub(crate) bytes: u64,
+    /// To read and place them.
+    pub(crate) took: std::time::Duration,
+    /// Of it, waiting for the files.
+    pub(crate) reading: std::time::Duration,
+}
+
+fn note_shard_load(load: ShardLoad) {
     if let Ok(mut last) = LAST_SHARD_LOAD.lock() {
-        *last = Some((bytes, took));
+        *last = Some(load);
     }
 }
 
-/// [`LAST_SHARD_LOAD`], taken: `(bytes read, time to read and place them)`.
-pub(crate) fn take_last_shard_load() -> Option<(u64, std::time::Duration)> {
+/// [`LAST_SHARD_LOAD`], taken.
+pub(crate) fn take_last_shard_load() -> Option<ShardLoad> {
     LAST_SHARD_LOAD.lock().ok().and_then(|mut last| last.take())
 }
 
@@ -408,7 +417,11 @@ impl SplitModel {
             "DIAG: split load timed"
         );
         let mut model = model?;
-        note_shard_load(read_bytes, started.elapsed());
+        note_shard_load(ShardLoad {
+            bytes: read_bytes,
+            took: started.elapsed(),
+            reading,
+        });
         if model.ends_a_split() {
             model.table_on_disk = table_in_a_part_here;
         }
