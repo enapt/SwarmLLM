@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.3.366-alpha] — 2026-12-28
+
+**A model answers its first message about three times sooner on a computer without a graphics card.** (#424)
+- The first message after a start, or after a model was put away unused, waits for the model to load. It is now packed for the processor while it is read, in one pass and one copy, instead of in three.
+- Until the first word on an 8-core laptop, the files read before, v0.3.365 against this version: Llama 3.1 8B 10.3-10.5 seconds to 3.3-3.7, Llama 3.2 3B 4.8-5.8 to 1.8-2.0. On an 8 GB graphics card, the 3B 2.0-2.7 to 1.2-1.6.
+- A load needs about a fifth less memory: 5.2 GB at most for the 8B, 6.2 to 6.5 before.
+- The small model that guesses ahead is read after the first word instead of before it.
+
+**SwarmLLM is ready about 4 seconds sooner after a start or an update.**
+- With 32 models on the disk, from launch until all of them answer: 1.6-1.8 seconds, 5.8-5.9 before. It also holds less memory, about 410 MB against 660.
+- A model is no longer left out until the next start because a game held the graphics card at that moment.
+
+**Three or more long conversations with one model keep their place.** (#790)
+- What a model has already read of a conversation was kept up to 2 GB, about two long ones. With a third, every message read its whole conversation again. A model may now keep up to a quarter of the computer's memory, at most 8 GB, and past the old 2 GB only what the computer is far from needing. What lies past it is given back within seconds when another program needs the memory.
+- Three chats of 9,250 tokens each taking turns with Llama 3.2 3B on an 8 GB card: the next first word after 0.2 to 1.0 seconds, 2.7-2.8 before.
+
+**Long texts are prepared at once for Gemma 3 and Llama 3.**
+- Before a model reads a text, it is cut into tokens. That took 25 seconds for 32 KB with Gemma 3 and 5 seconds for a 400 KB conversation with Llama 3.2. It now takes 0.006 and 0.05 seconds.
+
+**Recent AMD and Intel processors read a prompt faster.** (#459)
+- AMD Ryzen 9000 (Zen 5) 1.4 times as fast, Intel chips with AVX-512 1.2 times, AMD Ryzen 7000 (Zen 4) 1.07 times: Llama 3.2 3B, a prompt of 1,075 tokens, no graphics card, measured on server versions of these chips. Other processors run as before, and every reply is the same to the last bit.
+
+**Macs and other computers with ARM processors.**
+- Apple M2 and newer, and other recent ARM chips, multiply a prompt two rows at a time: 1.5 to 1.7 times faster for that part, measured on a server chip. An M1 runs as before. The exponential used in every reply is computed four at a time. Neither has been timed on a Mac yet.
+- The Intel version running on an Apple chip now updates itself to the Apple version.
+- The program asks for enough open files. macOS allows a program 256 unless it asks, fewer than a node with many connections needs.
+- The memory shown for SwarmLLM is never more than the computer has.
+
+**Fixed.**
+- A model's process no longer lives on for minutes, with its memory, after the program was killed.
+- Saved settings can hold your API key and are no longer readable by other users of the computer, unless you share the file with a group. An update and the settings are on the disk before they replace the old file, so a power cut cannot leave an empty one.
+- When another computer writes your reply and had to load the model first, your log now says how long that took.
+
 ## [0.3.365-alpha] — 2026-12-28
 
 **Several chats at once write more words together, mostly 5-30% more.** (#790)

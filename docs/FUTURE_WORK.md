@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #801**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #802**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -40,21 +40,22 @@ residual).
 
 ## ▶ PRIORITIES — read this first
 
-**Ranked 2026-12-25, read again at the v0.3.365 cut (2026-12-28).** ONE list, rewritten in place when the order changes; the text it replaces goes
+**Ranked 2026-12-25, read again at the v0.3.366 cut (2026-12-28).** ONE list, rewritten in place when the order changes; the text it replaces goes
 to the archive's § "PRIORITIES as they stood". The order follows the user's standing directions: fast splits of the
 models between (~14B, 27-35B, 70B) at 20-30 tok/s are THE aim, cards first, the load spread thin, new users first,
 and a model-independent speed lever every night that reaches processors and the Mac.
 
 **0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** An open
 entry closes on a confirming read; a closed one is reopened only if the read contradicts it.
-- **Owed from v0.3.365, first**: #793 (`host_asked` in the fleet report), #794 (what a Mac offers), #792 (its line on a slow peer), #791 (do requests
-  gather on the upload that runs?), #790 on a 12 GB card (a 9B at 1 / 2 / 4 / 8 chats).
+- **Owed from v0.3.366, first**: a Mac or another ARM computer timed (#459, #424), #790's "saved prompts given back" in a log.
+- **Owed from v0.3.365**: #793 (`host_asked` in the fleet report), #794 (what a Mac offers), #792 (its line on a slow peer), #791 (do requests
+  gather on the upload that runs?).
 - **Owed from v0.3.363**: #772 on real links (gpt-oss-20b, Ornith 1.5 9B, Qwen3 8B in halves; `end_guesser` in the fleet report),
   #786 (`whose_round`), #783 (`far_rested`), Llama 3.1 8B whole on an 8 GB card (`lends=true`), #390 (does a split of Muse 30B form?).
   Asked 2026-12-27 on real links: none of these came up; what did is in #772.
 - **Owed from v0.3.360**: #751 (learned guesses from ITS end: any split with no helper here), #753 (Gemma, gpt-oss-20b in trees), #757
   (whole replies of a Gemma 4 split), #755 (a split's first reply after typing), #756/#758 (an asker without a card), #461 (3) (a far card that was full
-  when a model loaded takes it back). #752 is confirmed there already.
+  when a model loaded takes it back).
 - **Owed from v0.3.359**: #703 (its `part_moves`: runs stay whole), #696/#702 (split shapes),
   #704-#706 (the drafter's first word, its kept prompt, a copied reply), #713 (the drafter back on the card), #739 (no computer stuck
   under half trust), #725/#738/#740/#741 (a picture read, answered and led by OTHER computers: only our rigs
@@ -67,7 +68,7 @@ entry closes on a confirming read; a closed one is reopened only if the read con
   hand-off), #490, #453 (a widening gate arm), #557 (the Intel Mac, offline since 12-07), #660, #637's tail, #656, #658.
 
 **0b. Now:** **#790** — several chats at once on one card: everybody's guesses are checked in ONE pass (mostly 5-30% more).
-Left: a reading at 4 and 8 chats on a 12 GB card.
+Left: a 9B at 1, 2, 4 and 8 chats on a 12 GB card.
 
 **1. Split speed of the models between** (the aim). What v0.3.358 to v0.3.360 built for it waits on the checks above. To build next:
 1. **#762** — a line that LOSES packets was read as one that is full: built 2026-12-26, a losing line writes at a clean one's speed on the rig. Left: a real
@@ -2162,6 +2163,15 @@ that share one IPv4 address have a public IPv6 one each: two such computers use 
 **Next:** count, over the fleet, the computers without a direct IPv4 path; then listen on `/ip6/::` beside it (a
 failure to bind is no error), behind a look at everything that judges an address (`pool` LAN membership,
 `dashboard_trust`, `relay.rs`, private mode): each has to know a home IPv6 address from a public one first.
+
+#### #801 — A settings file everybody can read stays so until the next save
+`P2` · api · **OPEN** — 2026-12-28 · from the review before v0.3.366
+
+**Now:** every version up to v0.3.365 wrote `config.toml` 0644, and it can hold the API key and provider keys. A save makes it the
+owner's only (`api::admin::write_settings`), but a node nobody changes a setting on keeps the old rights: a server
+installed from a package above all (`/var/lib/swarmllm` is 0755).
+**Next:** at the start, a file with a world bit that is the process's own becomes 0600, with one log line. **Keep:** a file
+without a world bit is one its owner chose the rights of; an ACL's mask reads as group rights.
 
 ### Speed on one computer
 

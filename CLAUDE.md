@@ -67,7 +67,7 @@ cargo dev-test                        # lib + integration; counts below come fro
 cargo dev-run -- run -p 8800 -v       # start a daemon serving the frontend from disk
 ```
 
-**Counts, measured at v0.3.365 (dev,claude-subscription)**: **6052 lib** (+45 ignored),
+**Counts, measured at v0.3.366 (dev,claude-subscription)**: **6071 lib** (+45 ignored),
 80 integration (32 + 34 + 14 `yamux_substream`), **307 repo-consistency**, 1 `api_key_side_effects`,
 100 `swarmllm-types`, 12 in the vendored request-response patch, 153 in the libp2p-gossipsub one, 338 in the
 quinn-proto one, 6 in the libp2p-quic one and 20 in the libp2p-upnp one — plus 30 in the `swarmllm` BIN target
