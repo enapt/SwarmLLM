@@ -1757,6 +1757,14 @@ impl HealthMonitor {
                 self.shared_state.cfg().updates.effective_mode()
                     == crate::config::UpdateMode::Install,
             ),
+            // And why it does not get them, while its looks for one fail.
+            update_trouble: self
+                .shared_state
+                .events
+                .update_state
+                .try_read()
+                .ok()
+                .and_then(|update| update.trouble.clone().map(Box::new)),
             // Its storage limit, what it holds and what it would give back
             // (#400): what a peer hands it a part to fetch by. Not said when
             // the reading failed — a peer then reads the free disk, as before.
@@ -3697,6 +3705,7 @@ pub(crate) mod tests {
             can_serve_inference: true,
             auto_manage: None,
             updates_itself: None,
+            update_trouble: None,
             storage: None,
             models_served: None,
             resident_layers: Vec::new(),

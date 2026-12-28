@@ -421,7 +421,7 @@ pub enum RouterCommand {
         trace: std::sync::Arc<crate::inference::trace::RequestTrace>,
     },
     /// A network message relevant to inference (LayerForward, LayerResult, etc.)
-    NetworkMessage(SwarmMessage),
+    NetworkMessage(Box<SwarmMessage>),
     /// Update multi-turn KV-cache token count after inference completes.
     UpdateCacheTokens {
         session_id: String,

@@ -1133,6 +1133,47 @@ withdraws its vote; the map is capped. **Never let the gossiped value name,
 select or fetch an artifact** — announcing `9.9.9` would otherwise be a
 one-message way to make the whole swarm hit the update path at once.
 
+## A look for an update that fails is made again within minutes, and by another road
+
+(2026-12-28, FUTURE_WORK #803). **What the field showed**: an 8 GB virtual machine
+(rented, short of memory) reached v0.3.364 four minutes after it was published,
+v0.3.365 after more than two hours at the earliest, and was still on v0.3.365 55
+minutes after v0.3.366, with updates on and peers of the new version around it
+(so its nudged looks at about 6 and 26 minutes had found nothing). Which of the
+causes below it was is NOT known: its log is its owner's, and nothing of it
+crossed the wire. Each was a fault read from the code, whichever it was:
+
+- **A failed look waited the whole interval**, an hour (nudges came at 10, 20, 40
+  minutes, as for a look that found nothing). Our own node lost an hour to one
+  504 on 2026-12-26. Now `after_a_failed_look`: 2, 5, 15, then 30 minutes, up to
+  30 s more at random; a failed DOWNLOAD counts too; a nudge only brings it forward.
+- **15 s for the whole answer**, which had grown to 2,955,019 bytes for 30
+  releases of 45 files (measured; `reqwest` asks for no compression here, with it
+  287,501). Now ten releases (~1 MB), 15 s of SILENCE, five minutes at most.
+- **GitHub's API answers 60 requests an hour to one internet address**, and a rented
+  computer shares its address with strangers. `published_releases` then reads
+  the release page's feed (`releases.atom`, 93 KB, not the API's limit) and builds this
+  computer's file names from the tag. The feed names bare tags too, and a withdrawn
+  release leaves one: the newest is the newest whose signature file is there.
+  A refusal's `Retry-After` or `x-ratelimit-reset` is kept to (`asked_to_stay_away_for`).
+- **The feed's tags never enter `releases_listed`** (security review, the same day): a
+  peer is cut off by how many PUBLISHED releases it lacks, and a bare tag between
+  would have cut one that is a single release behind.
+- Only what GitHub or the line did is tried again soon (`SwarmError::Network`): a full
+  disk or a refused file would be fetched whole again to fail the same way.
+
+**What must hold**: neither list is trusted with what is installed.
+`verify_release_authenticity` binds the version and the file name in the signed
+comment, `is_newer_version` refuses an older one, and the download address must
+be GitHub's. The swarm is told of failing looks (`NodeCapability::update_trouble`,
+in `/api/admin/peers`: how many in a row, and what the last one met, a word of ours
+and never a text of the peer's), so the next computer that stays behind says why.
+A node with no network at all (2026-12-28): the first look failed at 30 s and was told to
+the swarm, the second came 2 min 11 s after it.
+Prior art: electron-updater's GitHub provider reads the same feed and takes the
+highest version, not the first; cargo-binstall remembers the limit's end; Ollama
+and Syncthing wait their ordinary interval after a failure, which is what we did.
+
 ## `update::SelfUpdateBlocker` — "this node cannot update itself" carries WHY
 
 (2026-09-04, gotcha #450). `UpdateChecker::self_update_blocker` probes and
@@ -8500,7 +8541,7 @@ libp2p Identify (`swarm_use::agent_version`, `swarmllm/<version>`; older release
   each computer that cut it. Bitcoin Core's plain disconnect would be re-dialled within seconds
   (libp2p re-dialled foreign peers every 20 s-4 min, § "Completing libp2p Identify").
 - **Behind is counted in PUBLISHED releases** (`ReleasesKnown::behind`): the update check already
-  lists `/releases?per_page=30`; it now keeps the versions listed (`UpdateState::releases_listed`).
+  lists the newest releases (`update::RELEASES_ASKED_FOR`, 10; 30 until 2026-12-28); it now keeps the versions listed (`UpdateState::releases_listed`).
   .266 when .268 came out was ONE release behind (.267 was folded into .268, never published) —
   counted by numbers, a disconnect a release early. The list is unsigned, so it may only LOWER the
   count of version numbers, never raise it. **No list, nobody is judged behind** — before the
@@ -10217,7 +10258,7 @@ signed replay window), nicknames (30 s, timestamp-wins per node), demand gossip 
 (`docs/FUTURE_WORK.md` #416), never by raising one shared constant.
 
 **The owner is told, from one reading no peer can move.** Beside each release check, `update::clock_ahead_now` reads the
-`Date` of GitHub's answer about the caller's own request quota (`update::CLOCK_URL`) against the request's MIDPOINT, and
+`Date` of GitHub's answer about the caller's own request quota (`update::CLOCK_PATH`) against the request's MIDPOINT, and
 skips an answer that took over 5 s (`update::clock_ahead_over_trip`, NTP's midpoint and long-delay discard — read at
 arrival, a slow answer read a correct clock fast). **Only an answer no cache may keep is read** (`update::clock_ahead_of`:
 `no-cache` or `no-store`, no `Age`; 2026-12-22, #674): it was read off the release list, which GitHub answers from a

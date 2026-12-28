@@ -27,7 +27,7 @@ paths:
 
 # Network protocol, peers, shards and the model registry
 
-Headings are the rules; read the pointed `docs/invariants/network.md` section before changing what a rule names.
+Headings are the rules; read the pointed section of `docs/invariants/network.md` first.
 
 ## A disconnect retires a session key; it must not destroy it — and must not keep it
 
@@ -469,11 +469,12 @@ Two OTHER computers' distance: **`SharedState::pair_min_rtt_ms`** (both ends' wo
 - `round_trip_ms`: raw COST (deadlines); price `priced_round_trip_ms`; distance `LatencyFilter::min`.
 - `mem_bandwidth::remeasure_keeping_the_best`: may rise, never fall.
 - `update::PeerVersionWatch`: a peer's version only brings the check forward.
-- `update::SelfUpdateBlocker`: why this node cannot update itself.
-- `update::InstallTarget`: the file an update replaces, restarts and asks the asset for (#538).
+- `UpdateChecker::published_releases`: the API, else the release page, both untrusted (#803).
+- `update::SelfUpdateBlocker`: why it cannot.
+- `update::InstallTarget`: the file an update replaces and restarts (#538).
 - `ModelRegistry::manifests_to_gossip`.
 - `model::manifest::{merge_known_shard_hashes, keep_known_hashes_over_contradicting_ones}`: hashes go unknown to known.
-- `SharedState::resolve_connected_peer_id_bytes`: sender when `network::manager::relay::is_relay_eligible` refuses.
+- `SharedState::resolve_connected_peer_id_bytes`: sender when `relay::is_relay_eligible` refuses.
 - `ModelRegistry::describes_a_different_build`: another build under the name; shape, not hashes.
 - `model::manifest::is_backup_artifact_id`: backup ids.
 - `pool::types::member_is_online`: never `PoolMembership::online`.

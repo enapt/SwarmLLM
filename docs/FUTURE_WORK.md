@@ -5072,6 +5072,15 @@ now waits for the machine's too on a Mac, on the same helper (`await_memory_back
 **Next:** the same pair on that Mac: the log line "a stopped model's memory was waited for" with how long it took, and no refusal.
 **Keep:** a busy model is never let go; the wait only follows an unload. Off: `SWARMLLM_MACHINE_MEMORY_BACK=0`; `=1` turns it on elsewhere.
 
+#### #803 — A computer whose look for an update fails stays behind for hours, and nobody can see why
+`P2` · updates · **built 2026-12-28**, residual: the reported machine's own cause · from a field report (v0.3.365); related: #793
+
+**Now:** a rented virtual machine with updates on was still a release behind 55 minutes after one, and more than two hours after the one before. Three faults that
+could each do it are fixed: a failed look waited an hour, the list of releases (3 MB) had 15 s to arrive in, and GitHub's API refuses an address that others behind
+it use up (60 requests an hour) while its release page does not. `docs/invariants/network.md` § "A look for an update that fails is made again within minutes".
+**Next:** (1) that machine's own log says which it was: `grep "swarmllm::update"`. (2) Once it runs the release with this, `update_trouble` in `/api/admin/peers` says it from here;
+then how long after a release each computer has it.
+
 #### #796 — A chip with fast and slow cores reads a prompt on all of them alike
 `P2` · perf / Apple and laptop processors · **OPEN** — 2026-12-28 · from a macOS source audit; related: #1, #606
 

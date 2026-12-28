@@ -1004,7 +1004,7 @@ impl InferenceRouter {
                             self.drain_queue().await;
                         }
                         Some(RouterCommand::NetworkMessage(msg)) => {
-                            self.handle_network_message(msg).await;
+                            self.handle_network_message(*msg).await;
                         }
                         Some(RouterCommand::UpdateCacheTokens { session_id, total_tokens, prompt }) => {
                             if let Some(internal_id) = self.kv_cache.get_internal_id(&session_id) {
@@ -1540,7 +1540,7 @@ impl InferenceRouter {
                     self.handle_submit(request, result_tx, token_tx, Some(trace));
                 }
                 Ok(RouterCommand::NetworkMessage(msg)) => {
-                    self.handle_network_message(msg).await;
+                    self.handle_network_message(*msg).await;
                 }
                 Ok(RouterCommand::UpdateCacheTokens {
                     session_id,

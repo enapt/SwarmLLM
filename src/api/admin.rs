@@ -70,6 +70,8 @@ pub(crate) fn capability_as_kept(
     cap.keep_planned_runs_bounded();
     // And how its host answered it.
     cap.keep_host_asked_bounded();
+    // And what its looks for an update meet.
+    cap.keep_update_trouble_bounded();
     // Its round-trip minima too (#540): finite, in range, none about itself.
     cap.keep_rtt_minima_bounded();
     cap.issued_at_ms = crate::daemon::state::swarm_use::issued_at_as_kept(
@@ -430,6 +432,15 @@ pub fn serialize_peer_to_json(
                 .capability
                 .as_ref()
                 .and_then(|c| c.inference_held_because.clone())),
+        );
+        // Why its updates do not come, while its looks for one fail
+        // (`NodeCapability::update_trouble`); `null` while they work.
+        o.insert(
+            "update_trouble".into(),
+            serde_json::json!(peer
+                .capability
+                .as_ref()
+                .and_then(|c| c.update_trouble.clone())),
         );
     }
     if include_addresses {

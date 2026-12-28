@@ -875,6 +875,19 @@ impl<'de> Deserialize<'de> for PartsNotListed {
     }
 }
 
+/// A computer's looks for an update that failed, one after the other. A field a
+/// later build leaves out reads as its default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateTrouble {
+    pub looks_failed: u32,
+    /// What the last one met: `refused`, `server_error`, `no_answer`,
+    /// `not_reached` or `unreadable` for GitHub's API, `_then_` the same for its
+    /// release page; or `download`, `disk`, `rejected`, `other`. Text, so that a
+    /// later build's new word does not cost an older one the whole capability.
+    pub met: String,
+}
+
 /// What a virtual machine's host returned of the memory it holds, the last time
 /// it was asked (the daemon's `balloon`, #793).
 /// A field a later build leaves out reads as its default.
@@ -1160,6 +1173,14 @@ pub struct NodeCapability {
     /// one an update has not reached yet. `None` = an older build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updates_itself: Option<bool>,
+
+    /// Why it does not get its updates, while its looks for one fail. For
+    /// DISPLAY only: a computer that stayed a release behind for hours, with
+    /// updates on, could not be told from one the update had not reached yet.
+    /// Absent while its looks work, and from an older build. Boxed: rare, and
+    /// this struct travels inside every message's enum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_trouble: Option<Box<UpdateTrouble>>,
 
     /// This computer's storage for parts: its limit, what it holds, and what of
     /// that it would give back for a part of a model people ask for more
@@ -1719,6 +1740,16 @@ impl NodeCapability {
                     .all(|b| b.is_ascii_lowercase() || b == b'_');
             if !a_word {
                 asked.ended.clear();
+            }
+        }
+    }
+
+    /// A peer's [`Self::update_trouble`] as a reader keeps it, by the same rule.
+    pub fn keep_update_trouble_bounded(&mut self) {
+        if let Some(trouble) = self.update_trouble.as_mut() {
+            let of_a_word = |b: u8| b.is_ascii_lowercase() || b == b'_';
+            if trouble.met.len() > 32 || !trouble.met.bytes().all(of_a_word) {
+                trouble.met.clear();
             }
         }
     }
@@ -2463,6 +2494,27 @@ mod version_compat_tests {
         cap.host_asked.as_mut().unwrap().ended = "<b>hello</b>".into();
         cap.keep_host_asked_bounded();
         assert_eq!(cap.host_asked.unwrap().ended, "");
+    }
+
+    /// Why a computer's looks for an update fail crosses in a word (#803); a
+    /// text of a peer's own choosing does not, and an older build says nothing.
+    #[test]
+    fn what_a_look_for_an_update_met_is_kept_as_a_word_only() {
+        let mut cap: NodeCapability = serde_json::from_value(base_fields()).unwrap();
+        assert_eq!(cap.update_trouble, None);
+        let mut kept_as = |met: &str| {
+            cap.update_trouble = Some(Box::new(UpdateTrouble {
+                looks_failed: 3,
+                met: met.into(),
+            }));
+            cap.keep_update_trouble_bounded();
+            let kept = cap.update_trouble.clone().unwrap();
+            (kept.looks_failed, kept.met)
+        };
+        let both = "server_error_then_server_error";
+        assert_eq!(kept_as(both), (3, both.to_string()));
+        assert_eq!(kept_as("<b>hello</b>"), (3, String::new()));
+        assert_eq!(kept_as(&"x".repeat(5_000)), (3, String::new()));
     }
 
     /// A node that predates `ram_model_budget_mb` states no budget, and a

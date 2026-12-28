@@ -1691,7 +1691,7 @@ pub(crate) async fn dispatch_network_messages(
                                         // signal — drop the inbound inference message and log; the peer
                                         // will retry. Same policy as the StreamingToken path above.
                                         if let Err(e) = router_tx
-                                            .try_send(RouterCommand::NetworkMessage(msg))
+                                            .try_send(RouterCommand::NetworkMessage(Box::new(msg)))
                                         {
                                             tracing::warn!(
                                                 error = %e,

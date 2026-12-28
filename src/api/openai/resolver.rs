@@ -1094,6 +1094,7 @@ mod tests {
                     can_serve_inference: true,
                     auto_manage: None,
                     updates_itself: None,
+                    update_trouble: None,
                     storage: None,
                     models_served: None,
                     resident_layers: Vec::new(),

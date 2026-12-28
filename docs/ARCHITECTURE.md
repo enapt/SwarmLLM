@@ -3082,7 +3082,7 @@ User guide: `docs/book/src/api/claude-subscription.md` (configuration, setup, re
   load READ when it placed the layers (diagnostic, #3 (j13)). `swarm_use` (`allowed` / `too_few_parts` /
   `too_far_behind` / `not_heard_from` — not connected and nothing on record, a
   relayed origin, #403) is whether this node would start that peer's requests,
-  with `releases_behind`, and `auto_manage` / `updates_itself` the peer's own
+  with `releases_behind`, `update_trouble` is what its failing looks for an update meet (#803), and `auto_manage` / `updates_itself` the peer's own
   settings as it announces them (`null` from a release before 0.3.271) —
   display only, the dashboard's badges (v0.3.271). `resident` is what it says it
   has LOADED, per model (`ranges`, `card_layers`, its own `decode_us_per_layer`

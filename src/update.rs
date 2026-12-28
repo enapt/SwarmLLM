@@ -13,8 +13,17 @@ use crate::error::SwarmError;
 /// repository moves.
 pub const SWARMLLM_GITHUB_REPO: &str = "enapt/SwarmLLM";
 
-/// HTTP timeout for update-check requests (small GitHub API call).
-const UPDATE_CHECK_TIMEOUT_SECS: u64 = 15;
+/// How long an update-check request may go SILENT before it is given up on. It
+/// was the time for the whole answer until 2026-12-28, by when the list of 30
+/// releases had grown to 3 MB: a bound on the connection a computer must have,
+/// and tighter with every release.
+const UPDATE_CHECK_SILENT_SECS: u64 = 15;
+/// And the most one takes, however it trickles.
+const UPDATE_CHECK_AT_MOST_SECS: u64 = 300;
+/// Releases one check asks for, newest first: about 100 KB each, nearly all of
+/// it their lists of files. One is installed; the others count how far behind a
+/// peer is (`UpdateState::releases_listed`), and the page's own feed names ten.
+const RELEASES_ASKED_FOR: usize = 10;
 /// How long the update download may go SILENT before we give up.
 ///
 /// This was a *total* timeout of 300s, which quietly decided the minimum
@@ -48,7 +57,9 @@ fn sleep_while_off(interval: std::time::Duration) -> std::time::Duration {
 static UPDATE_CHECK_CLIENT: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
     crate::http::build_client(|b| {
         b.user_agent(concat!("SwarmLLM/", env!("CARGO_PKG_VERSION")))
-            .timeout(std::time::Duration::from_secs(UPDATE_CHECK_TIMEOUT_SECS))
+            .connect_timeout(std::time::Duration::from_secs(UPDATE_CHECK_SILENT_SECS))
+            .read_timeout(std::time::Duration::from_secs(UPDATE_CHECK_SILENT_SECS))
+            .timeout(std::time::Duration::from_secs(UPDATE_CHECK_AT_MOST_SECS))
     })
 });
 
@@ -86,7 +97,7 @@ const CLOCK_OFF_TELL_SECS: i64 = 20;
 /// cache ignores (measured), as RFC 9111 § 5.2.1 lets it; Chromium's network
 /// time tracker has a time service of its own. So the ADDRESS is the one that
 /// is never kept, and [`clock_ahead_of`] reads no other.
-const CLOCK_URL: &str = "https://api.github.com/rate_limit";
+const CLOCK_PATH: &str = "/rate_limit";
 
 /// How many seconds this computer's clock is AHEAD of the server that answered,
 /// from its `Date` header (`now` read as the answer arrived) — negative when it
@@ -144,13 +155,13 @@ fn clock_ahead_over_trip(
     )
 }
 
-/// This computer's clock against GitHub's now, seconds ahead ([`CLOCK_URL`]).
+/// This computer's clock against that of `api` (GitHub's API) now, seconds ahead ([`CLOCK_PATH`]).
 /// `None`: no answer within [`CLOCK_READ_MAX_TRIP`], or none to read it from.
-async fn clock_ahead_now() -> Option<i64> {
+async fn clock_ahead_now(api: &str) -> Option<i64> {
     let asked_at = chrono::Utc::now();
     let asked = std::time::Instant::now();
     let answer = UPDATE_CHECK_CLIENT
-        .get(CLOCK_URL)
+        .get(format!("{api}{CLOCK_PATH}"))
         .timeout(CLOCK_READ_MAX_TRIP)
         .send()
         .await
@@ -308,7 +319,7 @@ pub struct UpdateState {
     #[serde(default)]
     pub github_stars: Option<u64>,
     /// The versions of the published releases the last check's list named
-    /// (`/releases?per_page=30`, drafts left out), newest first. Read only by
+    /// ([`RELEASES_ASKED_FOR`], drafts left out), newest first. Read only by
     /// `SharedState::releases_known`, so "how many releases behind" counts
     /// releases that were PUBLISHED — a number never published (.263, .267)
     /// does not count. Unsigned, so it may only LOWER that count
@@ -322,6 +333,12 @@ pub struct UpdateState {
     /// `None` until a check has read one.
     #[serde(default)]
     pub clock_ahead_secs: Option<i64>,
+    /// The looks for an update that failed in a row, and what the last one met;
+    /// `None` once one worked. The swarm is told (`NodeCapability::update_trouble`):
+    /// a computer that stayed a release behind for hours said nothing of why.
+    /// Written only by [`UpdateChecker::run`].
+    #[serde(default)]
+    pub trouble: Option<swarmllm_types::UpdateTrouble>,
 }
 
 /// A newer version is installed on disk than the one running.
@@ -467,6 +484,15 @@ pub struct UpdateChecker {
     /// sign with.
     #[cfg(test)]
     release_key_override: Option<minisign_verify::PublicKey>,
+    /// Where a test's stand-in for GitHub's hosts answers ([`Self::github`]).
+    #[cfg(test)]
+    github_at: Option<String>,
+    /// GitHub's API asked not to be asked again before this
+    /// ([`asked_to_stay_away_for`]); the release page is read instead.
+    api_shut_until: std::sync::Mutex<Option<std::time::Instant>>,
+    /// What a check that got no list met, in the swarm's words
+    /// (`UpdateTrouble::met`), until the loop has told it.
+    met: std::sync::Mutex<Option<String>>,
 }
 
 /// GitHub release API response (subset of fields we need).
@@ -484,6 +510,10 @@ struct GitHubRelease {
     /// defensively so an unpublished release is never selected.
     #[serde(default)]
     draft: bool,
+    /// Read from the release page's feed, which names no files: those asked for
+    /// here are this computer's, by the names every release gives them.
+    #[serde(skip)]
+    from_the_page: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -556,16 +586,8 @@ fn verify_release_authenticity_with(
 /// and "we could not read the signature" at that decision.
 async fn fetch_release_text(assets: &[GitHubAsset], want: &str) -> Option<String> {
     let asset = assets.iter().find(|a| a.name == want)?;
-    match UPDATE_CHECK_CLIENT
-        .get(&asset.browser_download_url)
-        .send()
-        .await
-    {
-        Ok(resp) if resp.status().is_success() => resp.text().await.ok(),
-        Ok(resp) => {
-            tracing::debug!(asset = %want, status = %resp.status(), "release asset fetch failed");
-            None
-        }
+    match answer_of(&asset.browser_download_url, FILE_AT_MOST_BYTES).await {
+        Ok(bytes) => String::from_utf8(bytes).ok(),
         Err(e) => {
             tracing::debug!(asset = %want, error = %e, "release asset fetch failed");
             None
@@ -586,6 +608,139 @@ fn forget_a_withdrawn_update(state: &mut UpdateState, newest_published: &str) {
     {
         state.update_available = None;
     }
+}
+
+/// The releases the page's feed (`releases.atom`) names, newest version first:
+/// each one's tag, and when it was last changed. Only a tag that is a version is
+/// kept, and nothing is read from the notes, which are HTML and name others.
+fn releases_in_the_feed(feed: &str) -> Vec<(String, Option<String>)> {
+    fn between<'a>(text: &'a str, from: &str, to: &str) -> Option<&'a str> {
+        text.split_once(from)?.1.split_once(to).map(|(it, _)| it)
+    }
+    let mut found: Vec<(String, Option<String>)> = feed
+        .split("<entry>")
+        .skip(1)
+        .filter_map(|entry| {
+            let head = entry.split("<content").next()?;
+            let tag = between(head, "/releases/tag/", "\"")?;
+            crate::daemon::state::swarm_use::peer_version_name(tag.trim_start_matches('v'))?;
+            let changed = between(head, "<updated>", "</updated>").map(str::to_owned);
+            Some((tag.to_owned(), changed))
+        })
+        .collect();
+    found.sort_by_key(|(tag, _)| std::cmp::Reverse(version_triple(tag)));
+    found
+}
+
+/// The most read of one answer: ten releases are 1 MB and their feed 93 KB, a
+/// checksum and a signature a few hundred bytes.
+const LIST_AT_MOST_BYTES: usize = 16 * 1024 * 1024;
+const FILE_AT_MOST_BYTES: usize = 64 * 1024;
+
+/// Why an address gave no answer to read.
+#[derive(Debug)]
+enum NoAnswer {
+    /// It refused or failed, and for how long it asks to be left alone.
+    Status(reqwest::StatusCode, Option<std::time::Duration>),
+    InTime,
+    NotReached(String),
+    Unreadable(String),
+}
+
+impl NoAnswer {
+    /// As the swarm is told (`UpdateTrouble::met`).
+    fn word(&self) -> &'static str {
+        match self {
+            Self::Status(s, _) if matches!(s.as_u16(), 403 | 429) => "refused",
+            Self::Status(..) => "server_error",
+            Self::InTime => "no_answer",
+            Self::NotReached(_) => "not_reached",
+            Self::Unreadable(_) => "unreadable",
+        }
+    }
+}
+
+impl From<reqwest::Error> for NoAnswer {
+    fn from(e: reqwest::Error) -> Self {
+        match e.is_timeout() {
+            true => Self::InTime,
+            false => Self::NotReached(e.without_url().to_string()),
+        }
+    }
+}
+
+/// The bytes `url` answers with, up to `at_most`, or why there are none.
+async fn answer_of(url: &str, at_most: usize) -> Result<Vec<u8>, NoAnswer> {
+    use futures::StreamExt;
+    let answer = UPDATE_CHECK_CLIENT.get(url).send().await?;
+    let status = answer.status();
+    if !status.is_success() {
+        let now = chrono::Utc::now().timestamp();
+        let away = asked_to_stay_away_for(status, answer.headers(), now);
+        return Err(NoAnswer::Status(status, away));
+    }
+    let mut bytes = Vec::new();
+    let mut coming = answer.bytes_stream();
+    while let Some(piece) = coming.next().await {
+        let piece = piece?;
+        if bytes.len() + piece.len() > at_most {
+            return Err(NoAnswer::Unreadable(format!(
+                "sent more than {at_most} bytes"
+            )));
+        }
+        bytes.extend_from_slice(&piece);
+    }
+    Ok(bytes)
+}
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Status(status, _) => write!(f, "returned {status}"),
+            Self::InTime => f.write_str("did not answer in time"),
+            Self::NotReached(why) => write!(f, "was not reached: {why}"),
+            Self::Unreadable(why) => f.write_str(why),
+        }
+    }
+}
+
+/// How long GitHub's API asks to be left alone in an answer that refuses:
+/// `Retry-After`, else until its count starts again (`x-ratelimit-reset`, by
+/// this computer's clock), else a minute, and never more than the hour the count
+/// is kept for. `None` where it refuses nothing.
+///
+/// Prior art: GitHub's own rules for using its API ask for exactly this, and
+/// that programs which go on asking may be shut out; cargo-binstall remembers
+/// the time and sends nothing before it.
+fn asked_to_stay_away_for(
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    now_secs: i64,
+) -> Option<std::time::Duration> {
+    if !matches!(status.as_u16(), 403 | 429) {
+        return None;
+    }
+    let number = |name: &str| headers.get(name)?.to_str().ok()?.trim().parse::<i64>().ok();
+    let secs = number("retry-after")
+        .or_else(|| number("x-ratelimit-reset").map(|at| at.saturating_sub(now_secs)))
+        .unwrap_or(60);
+    let secs = u64::try_from(secs).unwrap_or(0).clamp(60, 3600);
+    Some(std::time::Duration::from_secs(secs))
+}
+
+/// How soon a look for an update that failed is made again, after `failed` in a
+/// row: 2, 5, 15, then 30 minutes, and never later than the ordinary check. It
+/// waited the whole interval, so one refused or broken answer cost an hour
+/// (field report, 2026-12-28).
+fn after_a_failed_look(failed: u32, interval: std::time::Duration) -> std::time::Duration {
+    let minutes = match failed {
+        0 => return interval,
+        1 => 2,
+        2 => 5,
+        3 => 15,
+        _ => 30,
+    };
+    std::time::Duration::from_secs(minutes * 60).min(interval)
 }
 
 /// The versions of the published releases in a list (drafts left out), as
@@ -913,6 +1068,10 @@ impl UpdateChecker {
             // The real checker always uses the key compiled into this build.
             #[cfg(test)]
             release_key_override: None,
+            #[cfg(test)]
+            github_at: None,
+            api_shut_until: std::sync::Mutex::new(None),
+            met: std::sync::Mutex::new(None),
         }
     }
 
@@ -953,7 +1112,7 @@ impl UpdateChecker {
     /// address will sometimes get nothing back. That is not worth a log line
     /// at anything above debug.
     pub async fn fetch_star_count(&self) -> Result<u64, SwarmError> {
-        let url = format!("https://api.github.com/repos/{}", self.repo);
+        let url = format!("{}/repos/{}", self.github("api.github.com"), self.repo);
         let resp = UPDATE_CHECK_CLIENT
             .get(&url)
             .send()
@@ -1021,36 +1180,153 @@ impl UpdateChecker {
         }
     }
 
-    /// Check GitHub for a newer release. Returns `Some(UpdateInfo)` if an update is available.
-    pub async fn check_for_update(&self) -> Result<Option<UpdateInfo>, SwarmError> {
-        tracing::debug!("DIAG: check_for_update starting");
-        let current = env!("CARGO_PKG_VERSION");
+    /// `https://<host>`, or a test's stand-in for it.
+    fn github(&self, host: &str) -> String {
+        #[cfg(test)]
+        if let Some(at) = &self.github_at {
+            return format!("{at}/{host}");
+        }
+        format!("https://{host}")
+    }
+
+    /// The published releases, newest first: from GitHub's API or, where that
+    /// does not answer, from the release page itself.
+    ///
+    /// The API allows 60 requests an hour to one internet ADDRESS, whoever is
+    /// behind it, and a rented computer shares its address with strangers; the
+    /// page is not under that limit. Neither is trusted with what is installed:
+    /// the signature is checked against the version and the file either way
+    /// ([`Self::verify_release_authenticity`]).
+    ///
+    /// Prior art: electron-updater's GitHub provider reads `releases.atom`.
+    async fn published_releases(&self) -> Result<Vec<GitHubRelease>, SwarmError> {
+        let api = match self.releases_from_the_api().await {
+            Ok(found) => return Ok(found),
+            Err(why) => why,
+        };
+        match self.releases_from_the_page().await {
+            Ok(found) => {
+                tracing::info!(
+                    api = %api,
+                    newest = found.first().map(|r| r.tag_name.as_str()),
+                    "GitHub's API did not answer the update check — read the release page instead"
+                );
+                Ok(found)
+            }
+            Err(page) => {
+                *self.met.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(format!("{}_then_{}", api.word(), page.word()));
+                Err(SwarmError::Network(format!(
+                    "GitHub API {api}; its release page {page}"
+                )))
+            }
+        }
+    }
+
+    async fn releases_from_the_api(&self) -> Result<Vec<GitHubRelease>, NoAnswer> {
         // `/releases/latest` only ever returns the newest STABLE, non-draft
         // release — it silently skips pre-releases. SwarmLLM ships alpha/beta
         // tags AS pre-releases, so we list `/releases` (returned newest-first)
         // and select ourselves; otherwise auto-update would never see an alpha.
         let url = format!(
-            "https://api.github.com/repos/{}/releases?per_page=30",
+            "{}/repos/{}/releases?per_page={RELEASES_ASKED_FOR}",
+            self.github("api.github.com"),
             self.repo
         );
-
-        // Beside the list, so the check waits for the slower of the two.
-        let (resp, clock) = tokio::join!(UPDATE_CHECK_CLIENT.get(&url).send(), clock_ahead_now());
-        self.note_clock(clock).await;
-        let resp =
-            resp.map_err(|e| SwarmError::Network(format!("GitHub API request failed: {e}")))?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            return Err(SwarmError::Network(format!("GitHub API returned {status}")));
+        if self.api_is_shut() {
+            // It said so with a refusal, and is not asked to say it again.
+            return Err(NoAnswer::Status(
+                reqwest::StatusCode::TOO_MANY_REQUESTS,
+                None,
+            ));
         }
+        let list = answer_of(&url, LIST_AT_MOST_BYTES).await;
+        if let Err(NoAnswer::Status(_, Some(away))) = &list {
+            *self
+                .api_shut_until
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now() + *away);
+        }
+        serde_json::from_slice(&list?)
+            .map_err(|e| NoAnswer::Unreadable(format!("sent a list that does not parse: {e}")))
+    }
 
-        let releases: Vec<GitHubRelease> = resp
-            .json()
-            .await
-            .map_err(|e| SwarmError::Network(format!("Failed to parse releases JSON: {e}")))?;
+    /// Does GitHub's API want no request of this computer now?
+    fn api_is_shut(&self) -> bool {
+        let until = self
+            .api_shut_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        until.is_some_and(|until| std::time::Instant::now() < until)
+    }
+
+    async fn releases_from_the_page(&self) -> Result<Vec<GitHubRelease>, NoAnswer> {
+        let page = format!("{}/{}/releases", self.github("github.com"), self.repo);
+        let feed = answer_of(&format!("{page}.atom"), LIST_AT_MOST_BYTES).await?;
+        let file = host_asset_name(&update_asset_name(self.target.packaging));
+        let mut found: Vec<GitHubRelease> = releases_in_the_feed(&String::from_utf8_lossy(&feed))
+            .into_iter()
+            .take(RELEASES_ASKED_FOR)
+            .map(|(tag_name, published_at)| GitHubRelease {
+                assets: ["", ".sha256", ".sha256.minisig"]
+                    .iter()
+                    .map(|end| GitHubAsset {
+                        name: format!("{file}{end}"),
+                        browser_download_url: format!("{page}/download/{tag_name}/{file}{end}"),
+                    })
+                    .collect(),
+                // The feed does not say; a version's own name does (`-alpha`).
+                prerelease: tag_name.contains('-'),
+                tag_name,
+                body: None,
+                published_at,
+                draft: false,
+                from_the_page: true,
+            })
+            .collect();
+        // The feed lists bare tags too, and a release that was withdrawn leaves
+        // its tag: the newest is the newest that has a signature for this file.
+        while let Some(newest) = found.first() {
+            let version = newest.tag_name.trim_start_matches('v');
+            if !is_newer_version(env!("CARGO_PKG_VERSION"), version) {
+                break;
+            }
+            let signature = &newest.assets[2].browser_download_url;
+            match answer_of(signature, FILE_AT_MOST_BYTES).await {
+                Err(NoAnswer::Status(s, _)) if s == reqwest::StatusCode::NOT_FOUND => {
+                    found.remove(0);
+                }
+                _ => break,
+            }
+        }
+        match found.is_empty() {
+            true => Err(NoAnswer::Unreadable(
+                "names no release for this computer".into(),
+            )),
+            false => Ok(found),
+        }
+    }
+
+    /// Check GitHub for a newer release. Returns `Some(UpdateInfo)` if an update is available.
+    pub async fn check_for_update(&self) -> Result<Option<UpdateInfo>, SwarmError> {
+        tracing::debug!("DIAG: check_for_update starting");
+        let current = env!("CARGO_PKG_VERSION");
+        // Beside the list, so the check waits for the slower of the two.
+        let api = self.github("api.github.com");
+        let clock = async {
+            match self.api_is_shut() {
+                true => None,
+                false => clock_ahead_now(&api).await,
+            }
+        };
+        let (releases, clock) = tokio::join!(self.published_releases(), clock);
+        self.note_clock(clock).await;
+        let releases = releases?;
         let listed = releases_listed(&releases);
-        if !listed.is_empty() {
+        // The page's feed names bare tags too, of releases never published or
+        // withdrawn, and a peer is judged by how many PUBLISHED ones it lacks.
+        let published_only = !releases.iter().any(|r| r.from_the_page);
+        if !listed.is_empty() && published_only {
             self.state.write().await.releases_listed = listed;
         }
 
@@ -1178,6 +1454,15 @@ impl UpdateChecker {
 
         let signature_minisig =
             fetch_release_text(&release.assets, &format!("{asset_name}.sha256.minisig")).await;
+
+        // The page's feed names a release, not its files: one without them for
+        // this computer is no update to offer, and is looked for again soon.
+        if release.from_the_page && (sidecar_body.is_none() || signature_minisig.is_none()) {
+            return Err(SwarmError::Network(format!(
+                "GitHub's API did not answer, and its release page has no signed {asset_name} \
+                 for v{latest_tag} yet"
+            )));
+        }
 
         // Say so at CHECK time rather than only at install time. A release
         // without a signature is not installable by this build, and an
@@ -1320,6 +1605,9 @@ impl UpdateChecker {
             dashboard_tx: tx,
             shared: None,
             release_key_override: Some(crate::update_signature::test_fixtures::public_key()),
+            github_at: None,
+            api_shut_until: std::sync::Mutex::new(None),
+            met: std::sync::Mutex::new(None),
         }
     }
 
@@ -1855,6 +2143,10 @@ impl UpdateChecker {
         // many such checks in a row found nothing (`nudged_check_spacing`).
         let mut nudged = false;
         let mut empty_nudged_checks = 0u32;
+        // Looks in a row that failed: at the check, or at the download after it.
+        let mut failed_looks = 0u32;
+        // Those of them that GitHub or the line did not answer.
+        let mut unanswered_looks = 0u32;
         loop {
             // Both of these are re-read every pass: a settings change has to
             // reach a task that sleeps for hours at a time.
@@ -1867,6 +2159,8 @@ impl UpdateChecker {
             // for as long: GitHub is on the internet. Re-read every pass, so
             // turning the switch off resumes checking within the off recheck.
             if mode == UpdateMode::Off || crate::http::offline_now() {
+                // Nothing is looked for, so nothing is wrong with looking.
+                self.state.write().await.trouble = None;
                 tokio::select! {
                     _ = tokio::time::sleep(sleep_while_off(interval)) => continue,
                     _ = shutdown_rx.changed() => {
@@ -1877,13 +2171,17 @@ impl UpdateChecker {
             }
 
             // Same pass, same gate: anything past `Off` already talks to this
-            // host. A failure leaves whatever we had.
-            match self.fetch_star_count().await {
-                Ok(stars) => self.state.write().await.github_stars = Some(stars),
-                Err(e) => tracing::debug!("star count refresh failed: {e}"),
+            // host. A failure leaves whatever we had. Not on a repeated look:
+            // where GitHub counts requests, that one is for the release.
+            if unanswered_looks == 0 && !self.api_is_shut() {
+                match self.fetch_star_count().await {
+                    Ok(stars) => self.state.write().await.github_stars = Some(stars),
+                    Err(e) => tracing::debug!("star count refresh failed: {e}"),
+                }
             }
 
             let mut found_an_update = false;
+            let mut failed: Option<SwarmError> = None;
             match self.check_for_update().await {
                 Ok(Some(info)) => {
                     found_an_update = true;
@@ -1938,6 +2236,7 @@ impl UpdateChecker {
                             }
                             Err(e) => {
                                 tracing::warn!(error = %e, "Failed to auto-download update");
+                                failed = Some(e);
                             }
                         }
                     }
@@ -1970,8 +2269,32 @@ impl UpdateChecker {
                     let mut state = self.state.write().await;
                     state.last_checked = Some(chrono::Utc::now().to_rfc3339());
                     state.last_error = Some(e.to_string());
+                    failed = Some(e);
                 }
             }
+            // Only what GitHub or the line did is tried again soon: a full disk or
+            // a file that is refused would be fetched whole again to fail the same.
+            unanswered_looks = match failed {
+                Some(SwarmError::Network(_)) => unanswered_looks.saturating_add(1),
+                _ => 0,
+            };
+            failed_looks = match failed {
+                Some(_) => failed_looks.saturating_add(1),
+                None => 0,
+            };
+            let met = self.met.lock().unwrap_or_else(|e| e.into_inner()).take();
+            self.state.write().await.trouble = failed.map(|e| swarmllm_types::UpdateTrouble {
+                looks_failed: failed_looks,
+                met: match (e, met) {
+                    (_, Some(met)) => met,
+                    (SwarmError::Network(_), None) => "download".into(),
+                    (SwarmError::Io(_), None) => "disk".into(),
+                    (SwarmError::Validation(_) | SwarmError::ShardIntegrity { .. }, None) => {
+                        "rejected".into()
+                    }
+                    _ => "other".into(),
+                },
+            });
 
             // A check peers brought forward that found nothing leaves the nudge
             // armed for the next time they say it (`nudged_check_spacing`).
@@ -1993,7 +2316,17 @@ impl UpdateChecker {
             // `PeerVersionWatch`) — jittered so a whole swarm noticing one
             // release does not poll GitHub in the same second, and no closer
             // than `nudged_check_spacing` to the previous check.
+            // A look that failed is made again within minutes
+            // ([`after_a_failed_look`]), which no nudge puts off.
             let checked_at = std::time::Instant::now();
+            let interval = match unanswered_looks {
+                0 => interval,
+                // Not all of a swarm at once, after an hour in which none got through.
+                _ => {
+                    after_a_failed_look(unanswered_looks, interval)
+                        + std::time::Duration::from_secs(rand::random::<u64>() % 31)
+                }
+            };
             let nudge = self.shared.as_ref().map(|s| &s.events.update_nudge);
             tokio::select! {
                 _ = tokio::time::sleep(interval) => {}
@@ -2009,7 +2342,8 @@ impl UpdateChecker {
                         .saturating_sub(since)
                         .saturating_add(std::time::Duration::from_secs(
                             rand::random::<u64>() % (NUDGED_CHECK_MAX_JITTER_SECS + 1),
-                        ));
+                        ))
+                        .min(interval.saturating_sub(since));
                     tracing::info!(
                         in_secs = wait.as_secs(),
                         "Peers report a newer version — checking GitHub for it ahead of the \
@@ -2615,6 +2949,7 @@ mod tests {
             assets: vec![],
             prerelease,
             draft,
+            from_the_page: false,
         }
     }
 
@@ -3398,7 +3733,9 @@ mod tests {
     #[tokio::test]
     #[ignore = "asks api.github.com"]
     async fn githubs_quota_answer_gives_a_clock_reading() {
-        let ahead = clock_ahead_now().await.expect("a reading");
+        let ahead = clock_ahead_now("https://api.github.com")
+            .await
+            .expect("a reading");
         assert!(ahead.abs() < CLOCK_OFF_TELL_SECS, "{ahead} s");
     }
 
@@ -4202,5 +4539,201 @@ mod pending_restart_tests {
         let a = b.advice();
         assert!(a.contains("Read-only file system"), "{a}");
         assert!(a.contains("/mnt/ro"), "{a}");
+    }
+}
+
+/// GitHub's API refuses or does not answer (field report, 2026-12-28).
+#[cfg(test)]
+mod no_answer_tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    /// A stand-in for GitHub's hosts: its address, and what it was asked for.
+    /// `answer` gives a path's status line, further headers and body.
+    async fn stand_in(
+        answer: fn(&str) -> (&'static str, &'static str, String),
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", listener.local_addr().unwrap());
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let kept = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let kept = kept.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = request.split(' ').nth(1).unwrap_or("").to_string();
+                    let (status, headers, body) = answer(&path);
+                    kept.lock().unwrap().push(path);
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        (at, asked)
+    }
+
+    fn entry(tag: &str) -> String {
+        format!(
+            "<entry><id>tag:github.com,2008:Repository/1/{tag}</id>\
+             <updated>2026-12-28T09:28:22Z</updated>\
+             <link rel=\"alternate\" type=\"text/html\" \
+             href=\"https://github.com/example/repo/releases/tag/{tag}\"/>\
+             <title>{tag}</title><content type=\"html\">see /releases/tag/v9.9.9\"</content></entry>"
+        )
+    }
+
+    fn feed(tags: &[&str]) -> String {
+        let entries: String = tags.iter().map(|t| entry(t)).collect();
+        format!("<?xml version=\"1.0\"?><feed><title>Release notes</title>{entries}</feed>")
+    }
+
+    /// The API refuses, as it does an address that asked 60 times in the hour;
+    /// the page names a withdrawn release's bare tag, then the newest release.
+    fn refused_with_a_page(path: &str) -> (&'static str, &'static str, String) {
+        if path.starts_with("/api.github.com/") {
+            return ("403 Forbidden", "Retry-After: 900\r\n", String::new());
+        }
+        if path.ends_with("/releases.atom") {
+            let tags = ["v0.3.998-alpha", "v0.3.1-alpha", "v0.3.999-alpha"];
+            return ("200 OK", "", feed(&tags));
+        }
+        match path.contains("/download/v0.3.998-alpha/") {
+            true => ("200 OK", "", format!("the bytes of {path}")),
+            false => ("404 Not Found", "", String::new()),
+        }
+    }
+
+    fn checker_at(at: &str) -> UpdateChecker {
+        let mut checker = UpdateChecker::for_test(PathBuf::from("/nonexistent/swarmllm"));
+        checker.github_at = Some(at.to_string());
+        checker
+    }
+
+    #[tokio::test]
+    async fn a_refused_api_is_left_alone_and_the_release_page_names_the_update() {
+        let (at, asked) = stand_in(refused_with_a_page).await;
+        let checker = checker_at(&at);
+        for _ in 0..2 {
+            let found = checker.check_for_update().await.expect("the page answered");
+            let found = found.expect("a newer release");
+            assert_eq!(found.latest_version, "0.3.998-alpha", "999 has no files");
+            let file = found.asset_name.expect("this computer's file");
+            assert_eq!(
+                found.download_url,
+                format!("{at}/github.com/example/repo/releases/download/v0.3.998-alpha/{file}")
+            );
+            let signature = found.signature_minisig.expect("its signature");
+            assert!(signature.ends_with(&format!("/{file}.sha256.minisig")));
+            assert!(
+                !found.signature_verified,
+                "nothing is trusted for its address"
+            );
+        }
+        let judged_by = checker.state.read().await.releases_listed.clone();
+        assert!(
+            judged_by.is_empty(),
+            "bare tags count nobody as behind: {judged_by:?}"
+        );
+        let asked = asked.lock().unwrap();
+        let lists = asked.iter().filter(|p| p.contains("/releases?")).count();
+        assert_eq!(lists, 1, "asked again within its Retry-After: {asked:?}");
+    }
+
+    #[tokio::test]
+    async fn an_answering_api_is_the_one_read() {
+        fn api_answers(path: &str) -> (&'static str, &'static str, String) {
+            match path.contains("/releases?") {
+                true => ("200 OK", "", "[]".into()),
+                false => ("404 Not Found", "", String::new()),
+            }
+        }
+        let (at, asked) = stand_in(api_answers).await;
+        assert!(checker_at(&at).check_for_update().await.unwrap().is_none());
+        assert!(!asked.lock().unwrap().iter().any(|p| p.ends_with(".atom")));
+    }
+
+    #[tokio::test]
+    async fn a_look_that_meets_no_answer_at_all_says_what_both_said() {
+        let (at, _) = stand_in(|_| ("503 Service Unavailable", "", String::new())).await;
+        let checker = checker_at(&at);
+        let e = checker.check_for_update().await.unwrap_err().to_string();
+        let met = checker.met.lock().unwrap().take();
+        assert_eq!(met.as_deref(), Some("server_error_then_server_error"));
+        assert!(e.contains("API returned 503"), "{e}");
+        assert!(e.contains("release page returned 503"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn an_answer_is_read_up_to_its_bound_and_no_further() {
+        let (at, _) = stand_in(|_| ("200 OK", "", "x".repeat(1_000))).await;
+        assert_eq!(answer_of(&at, 1_000).await.unwrap().len(), 1_000);
+        let past_it = answer_of(&at, 999).await;
+        assert!(matches!(past_it, Err(NoAnswer::Unreadable(_))));
+    }
+
+    #[test]
+    fn a_feed_gives_its_versions_newest_first_and_nothing_from_the_notes() {
+        let tags = [
+            "v0.3.364-alpha",
+            "nightly",
+            "v0.3.366-alpha",
+            "v0.3.365-alpha",
+        ];
+        let found = releases_in_the_feed(&feed(&tags));
+        let names: Vec<&str> = found.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(
+            names,
+            ["v0.3.366-alpha", "v0.3.365-alpha", "v0.3.364-alpha"]
+        );
+        assert_eq!(found[0].1.as_deref(), Some("2026-12-28T09:28:22Z"));
+        assert!(releases_in_the_feed("<html>an outage page</html>").is_empty());
+    }
+
+    #[test]
+    fn a_failed_look_is_made_again_within_minutes_never_past_the_ordinary_check() {
+        let min = |m: u64| Duration::from_secs(m * 60);
+        let hour = min(60);
+        let waits: Vec<_> = (0..6).map(|n| after_a_failed_look(n, hour)).collect();
+        assert_eq!(waits, [hour, min(2), min(5), min(15), min(30), min(30)]);
+        assert_eq!(after_a_failed_look(9, min(10)), min(10));
+    }
+
+    #[test]
+    fn the_api_is_left_alone_for_as_long_as_it_asks() {
+        use reqwest::{header::HeaderMap, StatusCode};
+        let with = |name: &'static str, value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(name, value.parse().unwrap());
+            headers
+        };
+        let now = 1_798_456_000;
+        let wait = |status, headers: HeaderMap| {
+            asked_to_stay_away_for(status, &headers, now).map(|d| d.as_secs())
+        };
+        let (refused, busy) = (StatusCode::FORBIDDEN, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(wait(busy, with("retry-after", "120")), Some(120));
+        assert_eq!(
+            wait(refused, with("x-ratelimit-reset", "1798456734")),
+            Some(734)
+        );
+        // This computer's clock is ahead, or far behind.
+        assert_eq!(
+            wait(refused, with("x-ratelimit-reset", "1798450000")),
+            Some(60)
+        );
+        assert_eq!(
+            wait(refused, with("x-ratelimit-reset", "1798999999")),
+            Some(3600)
+        );
+        assert_eq!(wait(refused, HeaderMap::new()), Some(60));
+        assert_eq!(wait(StatusCode::BAD_GATEWAY, HeaderMap::new()), None);
     }
 }
