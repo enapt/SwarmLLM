@@ -1,0 +1,14 @@
+[package]
+name = "mac-gpu"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+candle-core = { path = "../../vendor/candle/candle-core", default-features = false, features = ["metal"] }
+sysinfo = "0.38"
+
+[profile.release]
+debug = false

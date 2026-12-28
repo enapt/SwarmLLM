@@ -1,0 +1,42 @@
+name: Mac graphics
+# What GitHub's Macs can judge: does Metal run here, and how fast beside the processor.
+on:
+  push:
+    branches: [bench/mac-gpu]
+permissions:
+  contents: read
+jobs:
+  read:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The machine
+        run: |
+          sw_vers; sysctl -n machdep.cpu.brand_string hw.memsize hw.physicalcpu hw.nperflevels
+          sysctl hw.perflevel0.physicalcpu hw.perflevel1.physicalcpu || true
+          swift bench/mac-gpu/device.swift
+      - name: Start at login, file limits, backups
+        if: always()
+        run: cd bench/mac-gpu && bash login.sh
+      - name: Our matmul, processor against graphics
+        if: always()
+        env:
+          RUSTFLAGS: ""
+        run: cd bench/mac-gpu && cargo run --release
+      - name: The exponential on this chip
+        if: always()
+        run: cd bench/neon-exp && cargo test --release && cargo run --release
+      - name: llama.cpp, processor against graphics
+        if: always()
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          brew install llama.cpp > brew.log 2>&1 || tail -20 brew.log
+          curl -sfL -o m.gguf https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf
+          llama-bench -m m.gguf -p 512 -n 64 -r 3 -ngl 0
+          llama-bench -m m.gguf -p 512 -n 64 -r 3 -ngl 99
