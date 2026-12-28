@@ -37,6 +37,19 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// Hands the memory this process has freed back to the system now. mimalloc
+/// does it from the first page it frees a second or more later: a process that
+/// frees and then waits for work keeps it all.
+pub(crate) fn hand_freed_memory_back() {
+    extern "C" {
+        /// mimalloc's own, linked with the allocator above.
+        fn mi_collect(force: bool);
+    }
+    // SAFETY: takes no pointer, and may be called from any thread at any time;
+    // it touches only memory that is free.
+    unsafe { mi_collect(true) }
+}
+
 pub mod api;
 pub mod config;
 #[doc(hidden)]

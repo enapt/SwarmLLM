@@ -269,6 +269,8 @@ enum Measure {
     BesideLiveOn(KvHome),
     /// Kept in that home ([`KvSnapshot::bytes_in`]).
     In(SnapshotHome),
+    /// In the machine's memory, whichever home it is kept in.
+    OnTheMachine,
 }
 
 impl Measure {
@@ -280,6 +282,7 @@ impl Measure {
                 s.home() == SnapshotHome::BesideLive && KvHome::of(k.device()) == memory
             }
             Self::In(home) => s.home() == home,
+            Self::OnTheMachine => KvHome::of(k.device()) == KvHome::Host,
         }
     }
 }
@@ -1124,6 +1127,31 @@ struct Entry {
 }
 
 impl Entry {
+    /// This entry cut to the opening that `bytes` of the machine's memory
+    /// hold, or `None` where that is under `min_tokens` or it cannot be cut
+    /// ([`cut_to_opening`]); a split segment's, keyed by whole blocks, is not.
+    fn opening_within(self, bytes: usize, min_tokens: usize) -> Option<Entry> {
+        let holds = held_once([&*self.snapshot], Measure::OnTheMachine);
+        let positions = self.snapshot.token_count;
+        let fits = (positions as u128 * bytes as u128 / holds.max(1) as u128) as usize;
+        if fits == 0 || fits < min_tokens || fits >= positions || self.tokens.len() != positions {
+            return None;
+        }
+        let snapshot = Arc::new(cut_to_opening(self.snapshot, fits)?);
+        let mut tokens = self.tokens;
+        tokens.truncate(fits);
+        Some(Entry {
+            tokens,
+            snapshot,
+            chain: self.chain,
+            chain_block: self.chain_block,
+            last_hit: self.last_hit,
+            kept_here: self.kept_here,
+            parked: self.parked,
+            opening: self.opening,
+        })
+    }
+
     /// Does a later save of the same conversation of a model with recurrent
     /// layers replace this entry, keeping its runs (#639's residual)? Such an
     /// entry is restored only whole, at its own length, so without this every
@@ -1213,6 +1241,10 @@ struct Inner {
 /// Flat, longest-prefix prefix KV-cache shared across requests on a worker.
 pub struct PrefixCache {
     inner: RwLock<Inner>,
+    /// Held by a save of a prompt from the plan of its room to its entry: what
+    /// it counts on keeping is not given back in between
+    /// ([`Self::give_back_what_was_spare`]).
+    saving: std::sync::Mutex<()>,
     /// Monotonic logical clock for LRU ordering. Bumped on every hit and
     /// insert; the value is stored on the touched entry's `last_hit`
     /// atomic. Lookups can therefore record a hit without upgrading from
@@ -1279,6 +1311,7 @@ impl PrefixCache {
             inner: RwLock::new(Inner {
                 per_model: HashMap::new(),
             }),
+            saving: std::sync::Mutex::new(()),
             clock: AtomicU64::new(0),
             max_entries,
             max_bytes,
@@ -1326,8 +1359,9 @@ impl PrefixCache {
     /// a card gives nothing (host memory holds the rest,
     /// `model_worker::room_off_the_card_if_more`) and the machine only what it
     /// is far from needing (`to_spare`, `kv_budget::host_snapshot_budget`).
-    /// Nothing outside this worker can take a saved prompt back, so another
-    /// model's load and the owner's programs would go short for one.
+    /// Nothing outside this worker can take a saved prompt back: what the
+    /// owner's programs come to need later, the worker gives back itself
+    /// ([`Self::give_back_what_was_spare`]).
     pub(crate) fn most_beside_live(
         &self,
         memory: KvHome,
@@ -1693,6 +1727,7 @@ impl PrefixCache {
         // A first turn's opening, or a pass's end (#639).
         saved: Saved,
     ) -> Vec<PrefixBlockEntry> {
+        let _saving = self.saving.lock().unwrap_or_else(|e| e.into_inner());
         // Each bail-out below says why. They were silent, and that made a
         // cross-node prefix-KV measurement undiagnosable: the producing node
         // simply never announced any blocks, with nothing in the log to say
@@ -3542,6 +3577,91 @@ impl PrefixCache {
         freed
     }
 
+    /// Whether a model's saved prompts hold more of the machine's memory than
+    /// is always kept of each: what [`Self::most_beside_live`] let them have
+    /// while the machine had it to spare. Never where the owner set the figure.
+    pub(crate) fn holds_what_was_spare(&self) -> bool {
+        self.always_bytes != 0
+            && (self.max_bytes == 0 || self.always_bytes < self.max_bytes)
+            && self
+                .inner
+                .read()
+                .is_ok_and(|i| i.per_model.values().any(|b| self.past_its_share(b)))
+    }
+
+    fn past_its_share(&self, bucket: &[Entry]) -> bool {
+        held_once(bucket.iter().map(|e| &*e.snapshot), Measure::OnTheMachine) > self.always_bytes
+    }
+
+    /// Lets go of the least recently hit saved prompts of the models past what
+    /// is always kept of each, until `needed` bytes of the machine's memory are
+    /// back or no model is past it. The one whose going takes its model below
+    /// that keeps the opening that fits: a conversation longer than the share
+    /// is otherwise read again whole, minutes on a processor. Returns the bytes
+    /// given back.
+    ///
+    /// Until 2026-12-28 only a save asked what the machine can spare: a game
+    /// started after it went short for prompts kept while nothing else ran.
+    pub(crate) fn give_back_what_was_spare(&self, needed: u64) -> u64 {
+        let on = Measure::OnTheMachine;
+        // Asked again in seconds.
+        let Ok(_no_save_runs) = self.saving.try_lock() else {
+            return 0;
+        };
+        let past: Vec<String> = self.inner.read().map_or_else(
+            |_| Vec::new(),
+            |i| {
+                let past = i.per_model.iter().filter(|(_, b)| self.past_its_share(b));
+                past.map(|(key, _)| key.clone()).collect()
+            },
+        );
+        let (mut freed, mut prompts, mut shortened) = (0u64, 0usize, 0usize);
+        for key in past {
+            while freed < needed {
+                // Taken, cut and put back under one lock: a lookup, or the
+                // disk's copy, never finds the conversation missing meanwhile.
+                let Ok(mut inner) = self.inner.write() else {
+                    break;
+                };
+                let past = |k: &str, b: &[Entry]| k == key && self.past_its_share(b);
+                let (mut gone, frees) =
+                    take_least_recently_hit(&mut inner, 1, on, &HeldRuns::new(), past);
+                let Some(entry) = gone.pop() else {
+                    break;
+                };
+                let bucket = inner.per_model.entry(key.clone()).or_default();
+                let left = held_once(bucket.iter().map(|e| &*e.snapshot), on);
+                let room = self.always_bytes.saturating_sub(left);
+                if room > 0 && Arc::strong_count(&entry.snapshot) > 1 {
+                    // Being read, for the disk perhaps: cut once that is done.
+                    bucket.push(entry);
+                    break;
+                }
+                (freed, prompts) = (freed + frees, prompts + 1);
+                let gone = std::slice::from_ref(&entry);
+                note_long_prompts_let_go(None, "the machine ran short", gone);
+                if let Some(opening) = entry.opening_within(room, self.min_tokens) {
+                    freed = freed.saturating_sub(held_once([&*opening.snapshot], on) as u64);
+                    shortened += 1;
+                    bucket.push(opening);
+                }
+                if bucket.is_empty() {
+                    inner.per_model.remove(&key);
+                }
+            }
+        }
+        if prompts > 0 {
+            tracing::info!(
+                freed_mb = freed / (1024 * 1024),
+                needed_mb = needed / (1024 * 1024),
+                prompts,
+                shortened,
+                "DIAG: saved prompts given back, the machine has run short of memory"
+            );
+        }
+        freed
+    }
+
     /// Bytes of KV currently held for a model, wherever it is kept. The
     /// figure the byte budget bounds, and the one a count of entries cannot
     /// express.
@@ -3847,6 +3967,39 @@ pub(super) fn narrow_snapshot(
         serves_from: snap.serves_from,
         ssm: Vec::new(),
     })
+}
+
+/// `snapshot`'s first `to` positions, each layer let go before the next is
+/// copied: for a cut made because memory is short, which [`narrow_snapshot`]'s
+/// second copy, or its view of the first, would not help. `None`, all of it let
+/// go, where a slid or recurrent layer cannot be cut back or something else
+/// still holds it.
+fn cut_to_opening(snapshot: Arc<KvSnapshot>, to: usize) -> Option<KvSnapshot> {
+    let mut snap = Arc::try_unwrap(snapshot).ok()?;
+    if snap.carries_recurrent_state() || !snap.holds_every_position() || to < snap.serves_from {
+        return None;
+    }
+    let mut starts = 0;
+    let mut kept = Vec::new();
+    for run in std::mem::take(&mut snap.segments) {
+        if starts == to {
+            break;
+        }
+        if run.end <= to {
+            starts = run.end;
+            kept.push(run);
+            continue;
+        }
+        let cut = |t: Tensor| t.narrow(snap.dim, 0, to - starts)?.force_contiguous();
+        let layers = Arc::try_unwrap(run).ok()?.layers.into_iter();
+        let layers = layers.map(|kv| kv.map(|(k, v)| Ok((cut(k)?, cut(v)?))).transpose());
+        let layers = layers.collect::<candle_core::Result<Vec<_>>>().ok()?;
+        kept.push(Arc::new(SnapshotSegment { layers, end: to }));
+        break;
+    }
+    snap.segments = kept;
+    snap.token_count = to;
+    Some(snap)
 }
 
 /// The shortest prefix a snapshot of `layers` could be restored at —
@@ -5562,6 +5715,69 @@ mod tests {
         assert_eq!(kept_after(1 << 30), (0, 2), "within it: the oldest of all");
     }
 
+    /// What a model keeps past its share goes back when the machine asks,
+    /// oldest first and no further than the share; an owner's own figure and a
+    /// model within its share are left alone.
+    #[test]
+    fn saved_prompts_past_their_share_go_back_when_the_machine_runs_short() {
+        const PROMPT: usize = 8 * FAKE_BYTES_PER_POSITION;
+        let filled = |max: usize, always: usize| {
+            let pc = PrefixCache::new(true, 16, 0, 4, 0, max).keeping_always(always);
+            let kv_store = KvCacheStore::new(std::time::Duration::from_secs(600));
+            for (model, base) in [("within", 100u32), ("m", 200), ("m", 300), ("m", 400)] {
+                make_fake_kv(&kv_store, model, "r", 2, 8);
+                pc.insert_from_kv(
+                    model,
+                    "r",
+                    &kv_store,
+                    &(base..base + 8).collect::<Vec<u32>>(),
+                    beside(usize::MAX),
+                    KeepAsked::Unasked,
+                    Segmenting::Whole,
+                );
+            }
+            assert_eq!((pc.entry_count("within"), pc.entry_count("m")), (1, 3));
+            pc
+        };
+        let pc = filled(16 * PROMPT, PROMPT);
+        assert!(pc.holds_what_was_spare());
+        assert_eq!(pc.give_back_what_was_spare(1), PROMPT as u64);
+        assert!(pc.lookup("m", &(200..209).collect::<Vec<u32>>()).is_none());
+        assert!(pc.lookup("m", &(300..309).collect::<Vec<u32>>()).is_some());
+        assert_eq!(pc.give_back_what_was_spare(u64::MAX), PROMPT as u64);
+        assert_eq!((pc.entry_count("within"), pc.entry_count("m")), (1, 1));
+        assert!(!pc.holds_what_was_spare());
+        for (max, always) in [
+            (16 * PROMPT, 16 * PROMPT),
+            (0, 0),
+            (16 * PROMPT, 3 * PROMPT),
+        ] {
+            assert!(!filled(max, always).holds_what_was_spare());
+        }
+        // The prompt that takes the model below its share keeps its opening.
+        let pc = filled(16 * PROMPT, PROMPT + PROMPT / 2);
+        let freed = pc.give_back_what_was_spare(u64::MAX);
+        assert_eq!(freed, (PROMPT + PROMPT / 2) as u64);
+        let found = |base: u32| {
+            let found = pc.lookup("m", &(base..base + 9).collect::<Vec<u32>>());
+            found.map(|s| s.token_count)
+        };
+        assert_eq!(
+            (found(200), found(300), found(400)),
+            (None, Some(4), Some(8))
+        );
+        // Not while a save counts on it, nor cut while it is being read.
+        let pc = filled(16 * PROMPT, PROMPT + PROMPT / 2);
+        let save = pc.saving.lock().unwrap();
+        assert_eq!(pc.give_back_what_was_spare(u64::MAX), 0);
+        drop(save);
+        let read = pc.snapshot_of_tokens("m", &(300..308).collect::<Vec<u32>>());
+        assert_eq!(pc.give_back_what_was_spare(u64::MAX), PROMPT as u64);
+        assert_eq!(pc.entry_count("m"), 2);
+        drop(read);
+        assert_eq!(pc.give_back_what_was_spare(u64::MAX), PROMPT as u64 / 2);
+    }
+
     /// And the caps: a full bucket's least recently hit entry goes BEFORE the
     /// copy too (llama.cpp's "make room before allocating"), not after it — the
     /// entry the insert's own pass would have dropped once the copy was in.
@@ -7239,6 +7455,30 @@ mod tests {
             assert_eq!((flat(&k), flat(&v)), (flat(&k1), flat(&v1)));
         }
         assert!(cut.joined_layer(1).unwrap().is_none());
+        // Cut for want of memory: the same opening, no longer in the buffer
+        // the whole was in; nothing where the run it ends in is another's too.
+        for to in [60, 100, 120, 199] {
+            let whole = in_runs(&one, &[100, 150]);
+            let opening = cut_to_opening(Arc::new(whole), to).unwrap();
+            let same = narrow_snapshot(&one, to).unwrap();
+            assert_eq!((opening.token_count, opening.bytes()), (to, same.bytes()));
+            for i in [0, 2] {
+                let (k, v) = opening.joined_layer(i).unwrap().unwrap();
+                let (k1, v1) = same.joined_layer(i).unwrap().unwrap();
+                assert_eq!((flat(&k), flat(&v)), (flat(&k1), flat(&v1)));
+            }
+            let held = opening.segments.iter().flat_map(|s| s.layers.iter());
+            for (k, _) in held.flatten() {
+                let (storage, _) = k.storage_and_layout();
+                let candle_core::Storage::Cpu(buffer) = &*storage else {
+                    unreachable!()
+                };
+                let whole = buffer.as_slice::<f32>().unwrap().len();
+                assert_eq!(whole, k.elem_count(), "a view keeps all of it");
+            }
+        }
+        let shares_its_runs = narrow_snapshot(&runs, 200).unwrap();
+        assert!(cut_to_opening(Arc::new(shares_its_runs), 120).is_none());
         // Narrowed at a run's end: nothing is cut, nothing copied.
         let at_end = narrow_snapshot(&runs, 150).unwrap();
         assert_eq!(at_end.segments.len(), 2);

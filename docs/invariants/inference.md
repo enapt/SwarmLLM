@@ -5864,7 +5864,26 @@ Prior art: llama.cpp's server keeps 8 GiB of saved prompts in host memory (`--ca
 **What a change must keep:** nothing outside a worker can take a saved prompt back, so past `always_bytes`
 `PrefixCache::most_beside_live` gives a card's own memory nothing and host memory only what leaves the machine a quarter
 free (`kv_budget::host_snapshot_budget`). "Always" is each model's own, as the 2 GB was: what another range's prompts
-hold is added, never taken off (`others_bytes_on`). So a model past it gives back its own oldest prompt for its next, not the older one of a
+hold is added, never taken off (`others_bytes_on`).
+**It goes back when the machine runs short** (`model_worker::give_back_while_the_machine_runs_short`): a thread of the
+worker's asks every 3 s while it holds more than "always" in the machine's memory, and once less than an eighth is
+available lets its oldest prompts go until a quarter is (`kv_budget::saved_prompts_owed`), never below "always": the
+prompt whose going would take its model there keeps the opening that fits, cut a layer at a time so the cut needs no
+memory of its own (`cut_to_opening`; dropped whole where a slid, recurrent or split segment's copy cannot be cut). Each
+step is one hold of the cache's lock and none runs beside a save (`PrefixCache::saving`), which counts on the entry it
+extends from its plan to its insert. Before, only the next save asked, so a game started after a long chat went short of
+up to 6 GB until the model was unloaded: found by the review before the release, never shipped. `hand_freed_memory_back`
+(`mi_collect`) then returns the memory: mimalloc gives it back only from a later page free, which a process that waits
+never makes. A/B `SWARMLLM_SAVED_PROMPTS_GIVE_BACK=0`.
+**Measured** (16 GB laptop, Llama 3.2 3B on the card, three 9,300-token conversations, 3.0 GB saved, then another program
+taking memory until 1.5 GB was left; `~/swarmllm-gate/n1228/giveback/give.sh`): the model's process held 3.8 GB, a part of
+it swapped out by then, and 2.8 within 3 s of the shortage; with the switch at 0 3.9 GB to the end. The first words after
+it took as long in both, the whole machine having swapped. A first version asked from the message loop when idle: behind
+the disk's 30 s and the card trim's 60 s it did not ask in the 27 s watched.
+**Prior art:** Linux's reclaim, woken under a low watermark and working up to a high one on a thread of its own (`kswapd`):
+the two marks, or a save and a give-back would undo each other. llama.cpp's server lets prompts go only by its fixed
+`--cache-ram` when it saves the next (`server_prompt_cache::update`), and lowers that only once an allocation has failed.
+So a model past it gives back its own oldest prompt for its next, not the older one of a
 model within it (`make_room`, test `a_model_past_its_share_gives_back_its_own_prompts_first`); within it the oldest of all goes. A card/processor split stays at `always_bytes` in all
 (`bytes_cap`): its room is planned in the card's memory, so its processor layers' share would grow with nobody asking the
 machine. A card's copy that would let another conversation go is sent to host memory where that takes it whole

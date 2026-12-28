@@ -301,6 +301,7 @@ pub async fn run_worker(
             freed
         }));
     }
+    give_back_while_the_machine_runs_short(&prefix_cache);
     // The owner's saved prompts also go to disk, for a turn after this worker
     // is retired or the node restarts (FUTURE_WORK #605).
     {
@@ -13599,6 +13600,45 @@ fn reply_kept_after(prompt: &[u32], reply: &[u32], keep: bool) -> Vec<u32> {
 /// [`worker_error_is_fatal`]: crate::inference::worker_ipc::worker_error_is_fatal
 fn prompt_outlives(error: Option<&str>) -> bool {
     error.is_none_or(|e| !crate::inference::worker_ipc::worker_error_is_fatal(e))
+}
+
+/// How often a worker asks whether the machine wants back what its saved
+/// prompts took while there was memory to spare.
+const MACHINE_ASKED_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Gives saved prompts back where the machine has run short since they were
+/// saved (`kv_budget::saved_prompts_owed`), and their memory to the system.
+///
+/// On a thread of its own: the message loop reads a prompt for minutes, and
+/// idle it waits for the disk's copy and the card's trim first, by when the
+/// system has swapped the prompts out (measured 2026-12-28).
+/// `SWARMLLM_SAVED_PROMPTS_GIVE_BACK=0` leaves them until the next save asks,
+/// the A/B.
+fn give_back_while_the_machine_runs_short(prefix_cache: &Arc<PrefixCache>) {
+    use crate::inference::split::kv_budget::{host_free_and_total_bytes, saved_prompts_owed};
+    if std::env::var("SWARMLLM_SAVED_PROMPTS_GIVE_BACK").as_deref() == Ok("0") {
+        return;
+    }
+    let cache = Arc::downgrade(prefix_cache);
+    let asking = std::thread::Builder::new()
+        .name("swarm-give-back".into())
+        .spawn(move || loop {
+            std::thread::sleep(MACHINE_ASKED_EVERY);
+            let Some(cache) = cache.upgrade() else {
+                return;
+            };
+            if !cache.holds_what_was_spare() {
+                continue;
+            }
+            let owed = host_free_and_total_bytes()
+                .map_or(0, |(available, total)| saved_prompts_owed(available, total));
+            if owed > 0 && cache.give_back_what_was_spare(owed) > 0 {
+                crate::hand_freed_memory_back();
+            }
+        });
+    if let Err(e) = asking {
+        tracing::warn!(error = %e, "saved prompts are given back only as new ones are saved");
+    }
 }
 
 /// The room in host RAM for a card's snapshot, beside the snapshots already

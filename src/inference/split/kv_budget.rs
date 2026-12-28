@@ -1267,6 +1267,23 @@ pub(crate) fn host_snapshot_budget(available_bytes: u64, total_bytes: u64, held_
         .saturating_sub(total_bytes / HOST_SNAPSHOT_RESERVE_DIVISOR)
 }
 
+/// Under one part in this many available, the machine takes back what its
+/// spare memory was lent to: half of what a save leaves it
+/// ([`HOST_SNAPSHOT_RESERVE_DIVISOR`]), so a save and a give-back a moment
+/// apart do not undo each other. Prior art: Linux's reclaim, woken under a low
+/// watermark and working up to a high one.
+const MACHINE_RUNS_SHORT_DIVISOR: u64 = 2 * HOST_SNAPSHOT_RESERVE_DIVISOR;
+
+/// What the machine asks back of the saved prompts it had memory to spare for
+/// when they were saved, a program of its owner's having come to need it since:
+/// nothing while an eighth of it is available, else what makes that a quarter.
+pub(crate) fn saved_prompts_owed(available_bytes: u64, total_bytes: u64) -> u64 {
+    if available_bytes >= total_bytes / MACHINE_RUNS_SHORT_DIVISOR {
+        return 0;
+    }
+    total_bytes / HOST_SNAPSHOT_RESERVE_DIVISOR - available_bytes
+}
+
 /// `(available, total)` bytes of the machine's memory, as every processor
 /// budget here reads it, or `None` when unreadable.
 pub(crate) fn host_free_and_total_bytes() -> Option<(u64, u64)> {
@@ -1337,6 +1354,10 @@ mod tests {
         );
         // A machine already inside its last quarter offers nothing.
         assert_eq!(host_snapshot_budget(3 * GB, 16 * GB, 0), 0);
+        // Asked back only once half of that quarter is gone, and then all of it.
+        for (available, owed) in [(4, 0), (2, 0), (1, 3), (0, 4)] {
+            assert_eq!(saved_prompts_owed(available * GB, 16 * GB), owed * GB);
+        }
         // 216 MB a snapshot (3,774 tokens of a 7B at 57,344 B each): an
         // 8 GB machine with 2.5 GB available keeps it whole.
         let per_token = 57_344;
