@@ -83,6 +83,23 @@ fn parse_gguf_header<R: std::io::Read + std::io::Seek>(
     })
 }
 
+/// Only the words of the header at `path`, by token id, as
+/// [`GgufTokenizerMeta::from_content`] reads them.
+pub(super) fn vocabulary_of(path: &Path) -> Result<Vec<String>, SwarmError> {
+    let mut content = read_gguf_header(path)?;
+    let Some(gguf_file::Value::Array(tokens)) = content.metadata.remove("tokenizer.ggml.tokens")
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(tokens
+        .into_iter()
+        .filter_map(|token| match token {
+            gguf_file::Value::String(word) => Some(word),
+            _ => None,
+        })
+        .collect())
+}
+
 /// What a failure to parse a GGUF header means, in words a person can act on.
 ///
 /// The case that needs it: a file whose tensors use a quantization type this
@@ -217,6 +234,9 @@ pub struct CachedHeader {
     /// the text of its BOS and EOS tokens, as [`GgufTokenizerMeta`] reads them
     /// off the vocabulary before it is dropped (#700).
     pub template_bos_eos: (Option<String>, String, String),
+    /// The ids that end a reply: the file's own EOS ids and the turn-enders its
+    /// vocabulary names. Empty where it has neither.
+    pub end_of_reply_ids: Vec<u32>,
 }
 
 /// A header file whose modification time is this close to the read, before
@@ -227,6 +247,10 @@ pub const HEADER_STAMP_RACY_WITHIN: std::time::Duration = std::time::Duration::f
 /// The most headers one cache keeps. A node holds headers only for models it
 /// has met; a 70B's table is ~100 KB without its vocabulary.
 const MOST_CACHED_HEADERS: usize = 64;
+
+/// How many headers [`HeaderCache::read_ahead`] parses at a time. Each holds
+/// its whole vocabulary while it is parsed, tens of megabytes for a large one.
+const HEADERS_PARSED_AT_ONCE: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct HeaderStamp {
@@ -371,6 +395,32 @@ impl HeaderCache {
         Ok(header)
     }
 
+    /// The model's geometry, off the kept header.
+    pub fn geometry(&self, path: &Path) -> Result<GgufTensorMeta, SwarmError> {
+        GgufTensorMeta::from_content(&self.read(path)?.content_without_vocabulary)
+    }
+
+    /// Parse several headers side by side into what is kept, for a caller about
+    /// to read each of them: a starting node's own models, one after another,
+    /// were 25-40 ms each. One that does not parse is met by its reader.
+    pub fn read_ahead(&self, paths: &[std::path::PathBuf]) {
+        if !self.enabled {
+            return;
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|threads| {
+            for _ in 0..HEADERS_PARSED_AT_ONCE.min(paths.len()) {
+                threads.spawn(|| {
+                    while let Some(path) =
+                        paths.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    {
+                        let _ = self.read(path);
+                    }
+                });
+            }
+        });
+    }
+
     /// How many times this cache has parsed a file — what a test of it counts.
     pub fn parses(&self) -> u64 {
         self.parses.load(std::sync::atomic::Ordering::Relaxed)
@@ -387,6 +437,16 @@ impl CachedHeader {
             .unwrap_or(0);
         let tokenizer = GgufTokenizerMeta::from_content(&content);
         let (bos, eos) = (tokenizer.bos_string(), tokenizer.eos_string());
+        // A declared EOS is trusted but not assumed complete (the rule of
+        // `eos_tokens_with_arch_fallback`): without the turn-enders the
+        // vocabulary names, a Phi GGUF claims `<|endoftext|>` is the only
+        // end-of-turn token while the model ends every turn with `<|end|>`.
+        let mut end_of_reply_ids = tokenizer.eos_token_ids.clone();
+        for id in tokenizer.end_of_generation_ids_from_vocab() {
+            if !end_of_reply_ids.contains(&id) {
+                end_of_reply_ids.push(id);
+            }
+        }
         content.metadata.retain(|key, value| {
             !(key.starts_with("tokenizer.ggml.") && matches!(value, gguf_file::Value::Array(_)))
         });
@@ -394,6 +454,7 @@ impl CachedHeader {
             content_without_vocabulary: content,
             vocabulary_strings,
             template_bos_eos: (tokenizer.chat_template, bos, eos),
+            end_of_reply_ids,
         }
     }
 }
@@ -3625,6 +3686,9 @@ mod header_cache_tests {
         let md: Vec<(&str, Value)> = vec![
             ("general.architecture", word("llama")),
             ("llama.block_count", Value::U32(block_count)),
+            ("llama.attention.head_count", Value::U32(2)),
+            ("llama.embedding_length", Value::U32(8)),
+            ("llama.attention.layer_norm_rms_epsilon", Value::F32(1e-5)),
             (
                 "tokenizer.ggml.tokens",
                 Value::Array(vec![word("a"), word("b"), word("c")]),
@@ -3711,6 +3775,65 @@ mod header_cache_tests {
         assert_eq!(template_from_header(&path), of(3));
         cleanup(&path);
         assert_eq!(template_from_header(&path), None, "no file, no template");
+    }
+
+    /// What a start reads of a held model — its geometry, its template, the ids
+    /// that end its replies — is what a fresh parse gives, and comes off ONE
+    /// parse: a start read each header twice (2026-12-28).
+    #[test]
+    fn a_start_reads_a_held_models_header_once() {
+        let paths: Vec<_> = (0..6u32)
+            .map(|i| header_at(&format!("start{i}"), 2 + i, AN_HOUR))
+            .collect();
+        let cache = HeaderCache::with_caching(true);
+        cache.read_ahead(&paths);
+        assert_eq!(cache.parses(), 6, "each of them, once");
+        for path in &paths {
+            let kept = cache.read(path).unwrap();
+            let fresh = read_gguf_header(path).unwrap();
+            assert_eq!(
+                format!("{:?}", cache.geometry(path).map_err(|e| e.to_string())),
+                format!(
+                    "{:?}",
+                    GgufTensorMeta::from_content(&fresh).map_err(|e| e.to_string())
+                ),
+            );
+            assert!(cache.geometry(path).is_ok(), "a geometry was compared");
+            assert_eq!(kept.end_of_reply_ids, vec![2]);
+        }
+        assert_eq!(
+            cache.parses(),
+            6,
+            "nothing after the first parse read a file"
+        );
+
+        // And the entry a model is registered by is made from the kept parse:
+        // the file is swapped for another of its length and time, and the
+        // entry still tells of the one that was read.
+        let kept = &paths[0];
+        let stamp = std::fs::metadata(kept).unwrap().modified().unwrap();
+        HeaderCache::of_this_process().read(kept).unwrap();
+        rewrite(kept, 9, AN_HOUR);
+        std::fs::File::options()
+            .write(true)
+            .open(kept)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        let entry =
+            crate::inference::split::SplitModelEntry::from_header(kept, 0, 2, true, true, 1);
+        assert_eq!(
+            entry.cached_chat_template.as_deref(),
+            Some("template of 2 layers"),
+            "registering a model parsed its header again"
+        );
+        assert_eq!(entry.eos_tokens, vec![2]);
+        assert_eq!(
+            *entry.vocab.words(),
+            ["a", "b", "c"],
+            "its words, on demand"
+        );
+        paths.iter().for_each(|p| cleanup(p));
     }
 
     /// The same length, a later write: the stamp's time is what tells them apart.

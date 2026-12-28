@@ -1230,7 +1230,7 @@ mod load_ahead_tests {
             eos_token_str: String::new(),
             bos_token: String::new(),
             cached_chat_template: None,
-            vocab: None,
+            vocab: Default::default(),
             layer_start,
             layer_end,
         }

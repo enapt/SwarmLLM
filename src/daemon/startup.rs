@@ -212,6 +212,23 @@ pub(super) async fn restore_persistent_state(
             let mut backup_copies: std::collections::BTreeMap<String, u64> =
                 std::collections::BTreeMap::new();
 
+            // The held models' headers, parsed side by side: the loop below
+            // reads each, and so does the pass that registers the models.
+            let headers: Vec<_> = shards
+                .iter()
+                .map(|(model_id, _)| model_id)
+                .filter(|id| !crate::model::manifest::is_backup_artifact_id(&id.0))
+                .collect::<std::collections::HashSet<_>>()
+                .into_iter()
+                .map(|id| {
+                    shard_store
+                        .model_dir(id)
+                        .join(crate::model::shard::HEADER_FILENAME)
+                })
+                .collect();
+            crate::inference::split::HeaderCache::of_this_process().read_ahead(&headers);
+            let mut to_store = Vec::new();
+
             for (model_id, shard_info) in &shards {
                 // Left alone whole: not registered, its parts not claimed, no
                 // file in it written. The manifest alone was skipped until
@@ -302,17 +319,12 @@ pub(super) async fn restore_persistent_state(
                             shared_state
                                 .model_registry
                                 .register_manifest(manifest.clone());
-                            if let Err(e) = shared_state
-                                .model_registry
-                                .persist_manifest(&shared_state.db, &manifest)
-                            {
-                                tracing::warn!(error = %e, "Failed to persist manifest to DB");
-                            }
                             tracing::info!(
                                 model = %model_id,
                                 shards = manifest.shard_count,
                                 "Registered manifest from local shard directory"
                             );
+                            to_store.push(manifest);
                             true
                         } else {
                             false
@@ -334,9 +346,7 @@ pub(super) async fn restore_persistent_state(
                                 shared_state
                                     .model_registry
                                     .register_manifest(manifest.clone());
-                                let _ = shared_state
-                                    .model_registry
-                                    .persist_manifest(&shared_state.db, &manifest);
+                                to_store.push(manifest);
                             }
                         }
                     }
@@ -355,6 +365,13 @@ pub(super) async fn restore_persistent_state(
                     .model_registry
                     .record_shard_holder(shard_id, node_id);
                 *model_shard_counts.entry(model_id.clone()).or_insert(0) += 1;
+            }
+
+            if let Err(e) = shared_state
+                .model_registry
+                .persist_manifests(&shared_state.db, &to_store)
+            {
+                tracing::warn!(error = %e, "Failed to persist the held models' manifests to DB");
             }
 
             // Said to the owner, who can rename or delete it: its bytes count

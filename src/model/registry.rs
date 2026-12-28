@@ -2640,8 +2640,17 @@ impl ModelRegistry {
         db: &Database,
         manifest: &ModelManifest,
     ) -> Result<(), SwarmError> {
-        db.put_json("model_meta", &manifest.id.0, manifest)?;
-        Ok(())
+        self.persist_manifests(db, std::slice::from_ref(manifest))
+    }
+
+    /// Several of them in one commit: a start stored each held model's on its
+    /// own, and each waited for the disk.
+    pub fn persist_manifests(
+        &self,
+        db: &Database,
+        manifests: &[ModelManifest],
+    ) -> Result<(), SwarmError> {
+        db.put_json_many("model_meta", manifests.iter().map(|m| (m.id.0.as_str(), m)))
     }
 }
 

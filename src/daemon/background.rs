@@ -1587,11 +1587,9 @@ pub(super) fn spawn_model_autoload(
 ) {
     tasks.spawn(async move {
         let _registered = registered;
-        // Brief delay to let shard announcements propagate, abort on shutdown
-        tokio::select! {
-            _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
-            _ = shutdown_rx.changed() => { return "model_autoload_aborted"; }
-        }
+        // At once: every request waits for this pass, and until 2026-12-28 it
+        // began 2 s after the start "to let shard announcements propagate",
+        // which nothing it does has read since it registers only what is here.
         let mut manifests = shared_state.model_registry.models();
         manifests.sort_by(|a, b| {
             let count_a = shared_state
@@ -1608,25 +1606,53 @@ pub(super) fn spawn_model_autoload(
                 .unwrap_or(0);
             count_b.cmp(&count_a)
         });
+        // Last, the parts whose header or side files are asked for: no computer
+        // is connected in a start's first moments, a program started with the
+        // system may be up before the network is, and a fetch that failed is
+        // held off for minutes.
+        let asks_the_network = |m: &crate::types::ModelManifest| {
+            !shared_state.parts_servable_here(m).is_empty()
+                && (!shared_state
+                    .model_dir(&m.id.0)
+                    .join(crate::model::shard::HEADER_FILENAME)
+                    .exists()
+                    || shared_state.lacks_side_files(&m.id))
+        };
+        let mut manifests: Vec<_> = manifests
+            .into_iter()
+            .map(|m| (asks_the_network(&m), m))
+            .collect();
+        manifests.sort_by_key(|(asks, _)| *asks);
+        let mut waited_for_the_network = false;
+        // What the card could ever give, not what is free on it this moment:
+        // registering loads nothing, nobody asks again for a model passed over
+        // here, and right after an update the last program's model processes
+        // may still be letting go of the card (0.5-1.5 s, says Ollama's
+        // `waitForVRAMRecovery`). A load asks the card itself.
+        let vram_budget = crate::model::auto_manage::vram_budget_ceiling(&shared_state);
         let pass_began = std::time::Instant::now();
         let mut checked_here = 0usize;
-        for m in &manifests {
+        for (asks_the_network, m) in &manifests {
+            if *shutdown_rx.borrow() {
+                return "model_autoload_aborted";
+            }
             if shared_state.has_split_model(&m.id) {
                 continue;
             }
+            if *asks_the_network && !waited_for_the_network {
+                waited_for_the_network = true;
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                    _ = shutdown_rx.changed() => { return "model_autoload_aborted"; }
+                }
+            }
             // A model with no part here only has its geometry learned — all
-            // `check_and_load_model` does for it before returning — without
-            // asking the card: the budget is a reading of the driver (an
-            // `nvidia-smi` run took 30-60 ms on WSL before #490), and the registry holds every model the network has named
-            // (40 on the rig's node: 1.75 s of the pass), while the first
-            // requests after a start wait for this pass (#460). A part landing
-            // later is loaded by its own landing path with a fresh budget.
+            // `check_and_load_model` does for it before returning. A part
+            // landing later is loaded by its own landing path.
             if shared_state.parts_servable_here(m).is_empty() {
                 let _ = shared_state.gguf_meta_for(&m.id);
                 continue;
             }
-            // Recompute VRAM budget each iteration since loading a model consumes VRAM
-            let vram_budget = crate::model::auto_manage::compute_vram_budget(&shared_state);
             crate::model::auto_manage::check_and_load_model(&shared_state, &m.id, vram_budget)
                 .await;
             checked_here += 1;
@@ -2451,5 +2477,95 @@ mod region_detection_tests {
             "the removed country is gone at once"
         );
         tasks.abort_all();
+    }
+}
+
+#[cfg(test)]
+mod autoload_tests {
+    use super::*;
+    use crate::types::{ModelId, ModelManifest, ShardId, ShardInfo};
+    use candle_core::quantized::gguf_file::Value;
+
+    /// A model held here answers its first request as soon as the program is
+    /// up: the pass that registers it began 2 s after the start, and every
+    /// request asked before then waited for it (2026-12-28).
+    #[tokio::test]
+    async fn a_start_registers_the_models_held_here_at_once() {
+        const PART: &[u8] = b"part";
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.node.data_dir = temp.path().join("data");
+        let (state, _, _) = SharedState::new(
+            config,
+            crate::identity::Identity::generate(),
+            crate::storage::db::Database::open(temp.path()).unwrap(),
+            Arc::new(tokio::sync::Mutex::new(
+                crate::inference::executor::ModelExecutor::new(),
+            )),
+            None,
+        );
+        let id = ModelId("held".into());
+        let dir = state.model_dir(&id.0);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("shard_000.bin"), PART).unwrap();
+        let named = Value::String("llama".into());
+        let mut header = std::io::Cursor::new(Vec::new());
+        candle_core::quantized::gguf_file::write(
+            &mut header,
+            &[("general.architecture", &named)],
+            &[],
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(crate::model::shard::HEADER_FILENAME),
+            header.into_inner(),
+        )
+        .unwrap();
+        state.model_registry.register_manifest(ModelManifest {
+            id: id.clone(),
+            name: "held".into(),
+            architecture: crate::types::ModelArchitecture::Llama,
+            num_layers: 2,
+            num_params_billions: 0.1,
+            quantization: crate::types::Quantization::Q8_0,
+            total_size_bytes: PART.len() as u64,
+            shard_count: 1,
+            shards: vec![ShardInfo {
+                index: 0,
+                layer_range: (0, 2),
+                size_bytes: PART.len() as u64,
+                hash: [9u8; 32],
+                tensors: vec![],
+            }],
+            tokenizer_hash: [0u8; 32],
+            manifest_hash: [0u8; 32],
+            publisher: crate::types::NodeId([0u8; 32]),
+            publish_date: chrono::Utc::now(),
+            license: "MIT".into(),
+            mmproj: None,
+            context_length: None,
+            header: None,
+        });
+        state.model_registry.record_shard_holder(
+            ShardId {
+                model_id: id.clone(),
+                index: 0,
+            },
+            state.identity.node_id().clone(),
+        );
+        assert!(!state.has_split_model(&id));
+
+        let mut tasks = BackgroundTasks::new();
+        let (_stop, stopped) = watch::channel(false);
+        let registered = state.models.note_local_models_pending();
+        spawn_model_autoload(&mut tasks, state.clone(), stopped, registered);
+        assert!(
+            state
+                .models
+                .local_models_registered_within(std::time::Duration::from_millis(1_500))
+                .await,
+            "a request asked now would still be waiting"
+        );
+        assert!(state.has_split_model(&id), "and it answers");
     }
 }

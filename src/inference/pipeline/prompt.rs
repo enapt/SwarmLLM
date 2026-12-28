@@ -56,7 +56,7 @@ pub(crate) fn render_prompt_from_header(
 /// Extracted once from the model under the mutex, then used for all subsequent decoding
 /// without re-acquiring the lock.
 pub(super) struct CachedDecoder {
-    pub(super) vocab: Vec<String>,
+    pub(super) vocab: std::sync::Arc<Vec<String>>,
     /// The tokenizer's decode rule, whole — `None` where this node has no
     /// tokenizer for the model and falls back to the raw vocabulary.
     pub(super) pieces: Option<PieceDecoder>,
@@ -66,9 +66,12 @@ impl CachedDecoder {
     /// A decoder over `vocab` by `tokenizer`'s rule, or the raw fallback
     /// without one. The ONE way a decoder is built outside tests, so none can
     /// take part of the rule and drop the rest.
-    pub(super) fn new(vocab: Vec<String>, tokenizer: Option<&SplitTokenizer>) -> Self {
+    pub(super) fn new(
+        vocab: impl Into<std::sync::Arc<Vec<String>>>,
+        tokenizer: Option<&SplitTokenizer>,
+    ) -> Self {
         Self {
-            vocab,
+            vocab: vocab.into(),
             pieces: tokenizer.map(|t| t.piece_decoder().clone()),
         }
     }
@@ -475,7 +478,7 @@ impl PipelineExecutor {
             .as_ref()
             .and_then(|k| self.shared_state.split_models.get(k));
         if let Some(entry) = entry {
-            let vocab = entry.value().vocab.clone().unwrap_or_default();
+            let vocab = entry.value().vocab.words();
             if !vocab.is_empty() {
                 // Decode through the same tokenizer-aware path
                 // `extract_model_cache` builds, NOT the raw `decode_bpe_text`
@@ -536,8 +539,6 @@ impl PipelineExecutor {
 
         if let Some(entry) = entry {
             let eos = entry.value().eos_tokens.clone();
-            let vocab = entry.value().vocab.clone().unwrap_or_default();
-
             // Use this node's standalone tokenizer when one can be loaded.
             //
             // These flags used to be hardcoded false, on the reasoning that
@@ -554,7 +555,14 @@ impl PipelineExecutor {
             // network path decodes on the serving side with a real tokenizer
             // (observed 2026-07-29). Byte-fallback tokens leaked the same way,
             // which is where the stray `<0x0A>` came from.
-            let tokenizer = self.shared_state.standalone_tokenizer(model_id);
+            //
+            // Both are read off the header the first time this node leads a
+            // split of the model, side by side, and kept.
+            let vocab = std::sync::Arc::clone(&entry.value().vocab);
+            let (vocab, tokenizer) = rayon::join(
+                || vocab.words(),
+                || self.shared_state.standalone_tokenizer(model_id),
+            );
             // Still no tokenizer: the raw fallback is the best we can do, but
             // it must not pretend the vocabulary is GPT-2-encoded when it is
             // not — see `decode_tokens`.
@@ -835,7 +843,7 @@ pub(super) mod decoder_tests {
     #[test]
     fn sentencepiece_marker_becomes_a_space() {
         let d = CachedDecoder {
-            vocab: spm_vocab(),
+            vocab: spm_vocab().into(),
             pieces: Some(PieceDecoder {
                 is_sentencepiece: true,
                 ..Default::default()
@@ -891,7 +899,8 @@ pub(super) mod decoder_tests {
             ]
             .iter()
             .map(|s| s.to_string())
-            .collect(),
+            .collect::<Vec<_>>()
+            .into(),
             pieces: Some(PieceDecoder {
                 is_sentencepiece: true,
                 ..Default::default()

@@ -2595,6 +2595,9 @@ still on .257.
   values); `vocabulary_strings` is their count, the one figure geometry read
   from them. Anything that needs the vocabulary parses with `read_gguf_header`.
 - Bounded: 64 headers, and an entry is dropped when its file is gone.
+- What a start reads of a held model comes off it too (2026-12-28): `HeaderCache::geometry` for `gguf_meta_for`,
+  `CachedHeader::end_of_reply_ids` and the template for `SplitModelEntry::from_header` → `docs/invariants/scheduling.md`
+  § "A request after a start waits for the models held here".
 Tests: `header_cache_tests::*` (each guard switched off turns its own test red:
 the stamp, the racy rule and its content check, the ahead-of-the-clock case,
 the hit itself),

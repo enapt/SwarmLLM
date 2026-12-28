@@ -515,6 +515,12 @@ impl SharedState {
         .await
     }
 
+    /// Whether the parts of `model_id` here wait for a side file from
+    /// HuggingFace: a start asks for those last, once the network is up.
+    pub(crate) fn lacks_side_files(&self, model_id: &ModelId) -> bool {
+        !self.side_files_lacked(model_id, None).is_empty()
+    }
+
     /// The side files the parts of `model_id` here, and `landing` with them,
     /// are read with (`GgufTensorMeta::side_files_for`) and this node has not.
     ///

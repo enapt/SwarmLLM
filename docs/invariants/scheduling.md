@@ -9647,6 +9647,29 @@ end and re-run (`f460end`, 21:09Z): the pass took 166 ms over the 38 models name
 request, waiting 662 ms, was let go 0.24 ms after the pass ended. (In `f460skip` the request came 9 s after the
 pass and never waited; the held models were registered 0.12 s into the pass against 0.70 s before.)
 
+**And the pass begins at once (2026-12-28).** It slept 2 s first "to let shard announcements propagate": written in
+February, when it loaded what the network named. It registers only what lies here, so nothing it does read what those
+two seconds brought, and every request after a start or an automatic update waited for them. Their only readers are
+parts held here without their header or a side file, which are asked of other computers and of HuggingFace (a failed
+side-file fetch is held off for ten minutes): those models go last, and the pass waits the 2 s before the first of
+them. **A model is registered by what the card could ever give** (`auto_manage::vram_budget_ceiling`), not by what is
+free on it that moment: nobody asks again for a model passed over here, and right after an update the last program's
+model processes may still hold the card (Ollama's `waitForVRAMRecovery` waits up to 5 s for the same, 0.5-1.5 s
+typical); a game open at the start had the same effect before. Registering loads nothing; a load asks the card itself.
+Two more parts of a start went with it. Each held model's header was
+parsed twice, once by `startup::restore_persistent_state` for its geometry and once by the pass for its template and
+end tokens, one after another: now `split::HeaderCache` keeps the one parse, made four at a time (`read_ahead`). And
+each held manifest was written to the database in a commit of its own, a wait for the disk apiece: now one
+(`ModelRegistry::persist_manifests`). **Measured** (32 models held, no card, Ryzen 7 5800H, v0.3.365 against main,
+alternating): launch to every model registered 5.9-6.0 s before, 1.7-1.9 now; the port answers after 1.4 s, 2.1-2.3
+before; the pass alone 1,720-1,800 ms before, 350 now.
+The daemon also kept every held model's whole vocabulary as strings from the start, and each split it led copied them
+all. Only the coordinator of a split reads them (`pipeline::prompt::decode_tokens`): `SplitModelEntry::vocab` is now
+`VocabularyOnDemand`, read off the header the first time and shared after (a read that failed is tried again, never
+kept: an empty list would leave every later reply without a word). The program holds 424-430 MB with 32 models where it
+held 668-670.
+Test `a_start_registers_the_models_held_here_at_once` (red with the sleep), `a_start_reads_a_held_models_header_once`.
+
 That run's first plan went `[0..24)` here, `[24..25)` on a third computer 263 ms away, `[25..26)` here again,
 Australia — the drafter's room left 25 layers here (`room_for=Some(25)`) — and the wider `[0..26)` the next
 request planned was placed beside the held `[0..24)` with 3 layers on the card (7.4 tok/s). Neither is #460's:

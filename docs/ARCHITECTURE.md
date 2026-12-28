@@ -1668,7 +1668,7 @@ ModelProcessPool.forward()   ──socket──▶   runs forward passes / decod
 - **Socket cleanup**: a RAII guard (`SocketCleanup`) ensures the Unix socket file in `/tmp/` is removed if `spawn_worker` fails at any step after binding. On success, the guard is defused via `mem::forget` and `WorkerHandle::drop` handles cleanup.
 
 **`SplitModelEntry`** is now **metadata-only** (no `Arc<Mutex<SplitModel>>` in the main process):
-- Caches `eos_tokens`, `vocab`, `chat_template`, `bos_token`, `eos_token_str` from the GGUF header
+- Caches `eos_tokens`, `chat_template`, and `vocab` once a split led from here writes a word (`VocabularyOnDemand`), `bos_token`, `eos_token_str` from the GGUF header
 - `estimated_vram_mb` from shard file sizes on disk
 - The actual model weights live exclusively in the worker subprocess
 
@@ -1695,7 +1695,7 @@ may take it from a loaded model.**
   (`should_return_to_gpu` + `reclaimable_vram_mb`).
 
 **`SharedState.split_models` is a metadata cache, not a memory manager.**
-`SplitModelEntry` caches `eos_tokens`, `vocab`, `chat_template`, `bos_token`,
+`SplitModelEntry` caches `eos_tokens`, `chat_template`, `bos_token`,
 `eos_token_str` and `estimated_vram_mb` read from the GGUF header; the weights
 live in the worker. It is bounded by ENTRY COUNT
 (`trim_split_model_cache`, `MAX_SPLIT_MODEL_ENTRIES`), LRU, protecting models

@@ -3818,7 +3818,7 @@ impl SharedState {
         if !header_path.exists() {
             return None;
         }
-        match crate::inference::split::GgufTensorMeta::from_gguf_file(&header_path) {
+        match crate::inference::split::HeaderCache::of_this_process().geometry(&header_path) {
             Ok(meta) => {
                 tracing::info!(
                     model = %model_id.0,
@@ -7024,7 +7024,7 @@ mod split_model_cache_tests {
             eos_token_str: String::new(),
             bos_token: String::new(),
             cached_chat_template: None,
-            vocab: None,
+            vocab: Default::default(),
             layer_start: 0,
             layer_end: 0,
         }

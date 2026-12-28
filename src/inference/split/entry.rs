@@ -2,8 +2,6 @@
 
 use candle_core::Tensor;
 
-use super::model::SplitModel;
-
 /// Fallback EOS token IDs covering major architectures when GGUF metadata is unavailable.
 /// 2=LLaMA `</s>`, 107=Gemma `<end_of_turn>`, 32000=Mistral/Mixtral `</s>`.
 const FALLBACK_EOS_TOKEN_IDS: &[u32] = &[2, 107, 32000];
@@ -29,42 +27,56 @@ pub struct SplitModelEntry {
     pub bos_token: String,
     /// Chat template from GGUF metadata (Jinja2 format).
     pub cached_chat_template: Option<String>,
-    /// Full vocabulary for lock-free token decoding.
-    pub vocab: Option<Vec<String>>,
+    /// Its words, for writing the reply of a split led from here.
+    pub vocab: std::sync::Arc<VocabularyOnDemand>,
     /// Layer range this entry covers.
     pub layer_start: usize,
     pub layer_end: usize,
 }
 
+/// A model's vocabulary, read off its header the first time a reply is written
+/// from it here and kept from then on. Only a split's coordinator writes words
+/// in the daemon, and only of the models it leads; until 2026-12-28 a start read
+/// every held model's, and each request copied its 128,000 strings.
+#[derive(Default)]
+pub struct VocabularyOnDemand {
+    header: std::path::PathBuf,
+    words: std::sync::OnceLock<std::sync::Arc<Vec<String>>>,
+}
+
+impl VocabularyOnDemand {
+    /// The vocabulary of the model whose header is at `path`.
+    pub fn of(path: &std::path::Path) -> Self {
+        Self {
+            header: path.to_path_buf(),
+            words: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The words by token id; empty where the header names none. A header that
+    /// cannot be read this time is read again the next: kept, one refused open
+    /// would leave every later reply without a word.
+    pub fn words(&self) -> std::sync::Arc<Vec<String>> {
+        if let Some(words) = self.words.get() {
+            return words.clone();
+        }
+        match super::gguf_meta::vocabulary_of(&self.header) {
+            Ok(words) => self.words.get_or_init(|| words.into()).clone(),
+            Err(e) => {
+                tracing::warn!(
+                    header = %self.header.display(),
+                    error = %e,
+                    "Could not read a model's words off its header; the next reply tries again"
+                );
+                Default::default()
+            }
+        }
+    }
+}
+
 impl SplitModelEntry {
     fn now_secs() -> u64 {
         crate::types::unix_now_secs()
-    }
-
-    /// Extract metadata from a `SplitModel` reference, then drop the model.
-    /// GPU memory will live in the worker subprocess instead.
-    pub fn new(model: SplitModel, layer_start: usize, layer_end: usize) -> Self {
-        let estimated_vram_mb = model.estimate_vram_mb();
-        let is_complete = model.is_first() && model.is_last();
-        let eos_tokens = model.eos_tokens().to_vec();
-        let eos_token_str = model.eos_token_str().to_string();
-        let bos_token = model.bos_token().to_string();
-        let cached_chat_template = model.chat_template().map(|s| s.to_string());
-        let vocab = model.vocab().cloned();
-        // model is dropped here — its memory will be in the subprocess
-        drop(model);
-        Self {
-            last_used: std::sync::atomic::AtomicU64::new(Self::now_secs()),
-            estimated_vram_mb,
-            is_complete,
-            eos_tokens,
-            eos_token_str,
-            bos_token,
-            cached_chat_template,
-            vocab,
-            layer_start,
-            layer_end,
-        }
     }
 
     /// Build a metadata entry from a GGUF header file on disk, without loading model weights.
@@ -77,38 +89,17 @@ impl SplitModelEntry {
         is_last: bool,
         vram_estimate_mb: u64,
     ) -> Self {
-        let tok = super::gguf_meta::GgufTokenizerMeta::from_gguf_file(header_path).ok();
-
-        let (vocab, bos_token, eos_token_str, eos_tokens, chat_template) = if let Some(t) = tok {
-            let bos = t.bos_string();
-            let eos_str = t.eos_string();
-            // Same rule as `eos_tokens_with_arch_fallback`, which this path
-            // cannot call because it has no architecture string: a declared EOS
-            // is trusted but not assumed complete, so the turn-enders this
-            // model's own vocabulary names are merged in. Without it a Phi
-            // GGUF's cached metadata claims `<|endoftext|>` is the only
-            // end-of-turn token while the model ends every turn with `<|end|>`.
-            let from_vocab = t.end_of_generation_ids_from_vocab();
-            let mut eos_ids = if t.eos_token_ids.is_empty() && from_vocab.is_empty() {
-                FALLBACK_EOS_TOKEN_IDS.to_vec()
-            } else {
-                t.eos_token_ids
-            };
-            for id in from_vocab {
-                if !eos_ids.contains(&id) {
-                    eos_ids.push(id);
+        let (cached_chat_template, bos_token, eos_token_str, mut eos_tokens) =
+            match super::gguf_meta::HeaderCache::of_this_process().read(header_path) {
+                Ok(header) => {
+                    let (template, bos, eos) = header.template_bos_eos.clone();
+                    (template, bos, eos, header.end_of_reply_ids.clone())
                 }
-            }
-            (t.vocab, bos, eos_str, eos_ids, t.chat_template)
-        } else {
-            (
-                vec![],
-                String::new(),
-                String::new(),
-                FALLBACK_EOS_TOKEN_IDS.to_vec(),
-                None,
-            )
-        };
+                Err(_) => (None, String::new(), String::new(), Vec::new()),
+            };
+        if eos_tokens.is_empty() {
+            eos_tokens = FALLBACK_EOS_TOKEN_IDS.to_vec();
+        }
 
         Self {
             last_used: std::sync::atomic::AtomicU64::new(Self::now_secs()),
@@ -117,8 +108,8 @@ impl SplitModelEntry {
             eos_tokens,
             eos_token_str,
             bos_token,
-            cached_chat_template: chat_template,
-            vocab: if vocab.is_empty() { None } else { Some(vocab) },
+            cached_chat_template,
+            vocab: std::sync::Arc::new(VocabularyOnDemand::of(header_path)),
             layer_start,
             layer_end,
         }

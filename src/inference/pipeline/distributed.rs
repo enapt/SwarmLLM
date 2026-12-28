@@ -3735,7 +3735,11 @@ mod salvage_tests {
             byte_decoder.insert(b as char, b);
         }
         super::super::prompt::CachedDecoder {
-            vocab: vocab.iter().map(|s| (*s).to_string()).collect(),
+            vocab: vocab
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<_>>()
+                .into(),
             pieces: Some(crate::inference::tokenizer::PieceDecoder {
                 byte_decoder,
                 ..Default::default()
