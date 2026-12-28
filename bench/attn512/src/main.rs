@@ -56,7 +56,7 @@ fn main() {
                             acc.chunks_exact_mut(w).for_each(empty_partial);
                             for c in chunks_spanned(0, keys) {
                                 chunk_partials_of(
-                                    &q, &seen, Plane::Q8(k), Plane::Q8(v), d, 0, c, &|_| None, 0.088, None, &mut scores, &mut part,
+                                    &q, &seen, Plane::Q8(k), Plane::Q8(v), d, 0, c, &|_| None, std::env::var("SCALE").map_or(0.088, |s| s.parse().unwrap()), None, &mut scores, &mut part,
                                 );
                                 for r in 0..rows {
                                     merge_into(&mut acc[r * w..(r + 1) * w], &part[r * w..(r + 1) * w]);
