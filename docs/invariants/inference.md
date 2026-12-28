@@ -1393,6 +1393,27 @@ Qwen2.5-1.5B token; a whole token level within noise (0.3%).
   `cvttps` (which writes `i32::MIN` for a NaN; red without it); NEON's `vcvtaq` writes 0 and saturates, narrowed by
   `vqmovn`.
 
+**ARM reads a prompt's rows two an instruction where the chip has i8mm (2026-12-28).** The repacked ARM kernels were
+`SDOT` alone, so a chip with `SMMLA` (Apple M2 and later, Neoverse V1 / N2, Snapdragon X) used it only for the file's
+layout. `repack::neon::Paired` puts an activation's rows side by side in pairs, eight quants of each in turn, in blocks
+of rows (`k_quants::row_block_for`); `dot_pairs_low_four` (Q4_K, Q5_K) and `dot_pairs_q6k` unpack a weight block ONCE for
+the whole block of rows, where `dot` unpacks it every eight, zip its four rows' quants eight at a time
+(`vzip1q_s32` / `vzip2q_s32`) and multiply 2 weight rows x 2 activation rows an instruction. No new weight layout:
+`Kind::pair_up` decides per product, `Repacked::product` runs an odd last row through `dot`, and `matmul_rows` (the
+experts' path) stays on `dot`. Prior art: llama.cpp's `ggml_gemm_q4_K_8x8_q8_K` (`arch/arm/repack.cpp`, its own 8x8
+layout, chosen when compiled); ours asks the chip at run time, as the macOS build's baseline is the M1.
+**Measured** on a Neoverse N2 (GitHub's `ubuntu-24.04-arm`, 3,584 x 4,096, one binary, `SWARMLLM_REPACK_I8MM` 0 1 1 0,
+arms within 1%), billions of multiply-adds a second at one thread, 512 rows: Q4_K 44.6 -> 69.6-69.9 (1.57x), Q5_K
+38.2 -> 66.0-66.2 (1.73x), Q6_K 43.1 -> 65.8-66.0 (1.53x); at four threads 1.47x, 1.70x, 1.51x. At 16 rows 1.45x, 1.49x,
+1.25x; at 8 rows 1.22x, 1.13x and Q6_K 0.95x, so Q6_K pairs from 16 rows and the others from 8. The product alone: a
+whole prompt gains less, and no Apple chip has been timed yet.
+**What a change must keep:** the integer sums are the same numbers and the float steps the same in the same order (the
+mins of both halves, then one fused multiply-add of `d4 * d8`), so the bits are `dot`'s at every width - every output
+above matched between the arms. Test `a_repacked_product_matches_the_plain_one_and_is_the_same_bits_at_every_width`,
+run for aarch64 under QEMU (`~/swarmllm-ref/armtest-q2`): green on `-cpu max` (i8mm), on `cortex-a76` (none) and with
+the switch at 0; red on `max` alone with a scale lane or an activation half planted wrong. CI's macOS runners are M1:
+there `dot` runs.
+
 ## Idle rayon workers spin 200 µs before they sleep — the vendored `rayon-core` (2026-10-14)
 
 **The rule**: every rayon pool in the binary runs on `vendor/rayon-core` (1.13.0 + one patch,
@@ -1623,6 +1644,7 @@ libm once a score and once a gate — the module had only an AVX2 half, and noth
 keep**: a short tail goes through the same vector, padded, so an element's bits do not depend on where a slice is cut
 (`an_elements_bits_do_not_depend_on_where_its_slice_is_cut`; AVX2's tail is libm). Its tests are compiled on ARM only:
 run them under qemu (a scratch crate whose `lib.rs` names the file by `#[path]`) or on a Mac. A/B `SWARMLLM_NEON_EXP=libm`.
+On GitHub's M1 (`macos-15`, 2026-12-28) they pass, and 8,192 values take 3.7 µs against libm's 14.1.
 
 ## `inference::cpu_pools::in_phase_pool`
 

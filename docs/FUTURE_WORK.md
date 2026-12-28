@@ -4111,14 +4111,12 @@ in a flow or, since 2026-12-26, in rounds from one state kept a call (`docs/plan
 #### #1 — Every Mac runs inference on the processor: no GPU backend is compiled for Apple Silicon
 `P1` · platform · **OPEN** — 2026-09-07 · history: archive row #1 and § "GPU on Apple Silicon: no backend is compiled, on either path"
 
-A large population, always, visible only as slowness. The macOS release jobs build with no
-GPU feature, and the split loader falls back with `Device::cuda_if_available(0)
-.unwrap_or(Device::Cpu)`. Real support means wiring `candle-core/metal` (vendored candle
-already carries the feature) through an analogue of the `candle-cuda` feature and taking the
-split executor's kernels with it — `split/token_embedding.rs` notes Metal lacks the row-gather
-path. Adding only `llama-cpp-2/metal` would fix the DISPLAY while inference stays on the
-processor, which is worse. GitHub's macOS runners compile but cannot run Metal; it needs a Mac
-to test on (the swarm's Italian M4 peer belongs to a tester).
+**Now:** a Mac's prompts are read on the processor; writing is as fast there as on its graphics (both wait for the same memory). Measured on
+GitHub's virtual M1 2026-12-28: a Metal product is right and 10x the processor's at 512 rows, 3x slower at one.
+**Next:** `docs/plans/apple_gpu.md`, step 1: where a prompt's time goes on ARM with the two-row kernels of 2026-12-28. Moving the matrix
+products alone is worth an estimated 1.45x at 512 tokens and 1.2x at 8,000 on an M4, attention with them several times.
+**Keep:** a Metal failure is silent, so every product is checked and one miss turns it off for good (the plan, § 3); llama.cpp's own Metal
+beside our executor would only change what the dashboard says.
 
 #### #115 — Gemma 4's drafters are unsupported
 `P2` · model-support · **PARTIAL** — 2026-09-25 · history: archive row #115
@@ -4982,8 +4980,9 @@ that price while running, zero guesses among the choices. The trap: a price is o
     out over four fixed replies the best count moves the speed by 5% at most.
 (c) A prompt's chunk and the others' steps in one pass: the stack takes them, the tick still runs two.
 (d) Read it on the reporting card (12 GB, the 9B's drafter fits there) once it runs the release: its own test at 1 / 2 / 4 / 8.
-(e) Three chats asking Llama 3B the SAME question again (long copied runs) write 1,057 → 901, two 1,136 → 1,292, a 7B's three 618 → 820. Suspect, not
-    shown: three long runs in one pass are wider than the 16 rows a captured check takes. Measure the pass by its row count before changing the choice.
+(e) A pass of 3 rows takes 12.5 ms on Llama 3B, 6.3 of them handing its kernels to the card: what (a) would save there. (The same question asked
+    again by three chats, 1,057 → 901, was no slower pass: by row count 64-99 rows take 26-32 ms whichever kernel reads them, and one pass wrote 620
+    and 654 against 383 and 486 in turns, 2026-12-28; replies leave the text they copy at different words.)
 
 #### #791 — A model people run stands as three uploads, each with one holder, and a request finds the one that cannot run
 `P2` · placement / the models between · **PARTIAL** (the refusal names the upload that runs, and the picker marks the ones that do not, in v0.3.364) — 2026-12-27 · found by the same field report ("nothing of 27B or more answers"); related: #427, #669, #577, #637
@@ -5038,15 +5037,6 @@ not free memory". Off: `SWARMLLM_MAC_MEMORY=whole`.
 **Next:** (1) a Mac in the swarm (read `ram_room_stood_mb` before and after its update: does it still carry the models it ran?); (2) an idle model of ours is
 let go when the kernel says critical; (3) the compressor's and swap's growth after a load, read back as "that one was too large"; (4) graphics on a Mac (#1)
 must share this one figure, never add to it.
-
-#### #795 — A long prompt on a processor reads about 6% slower than on 2026-12-24
-`P2` · perf / processor nodes · **OPEN** — 2026-12-28 · found while refreshing the README's long-conversation table; related: #179, #546
-
-**Now:** `prefill_bench`, 8,000 tokens, 10 threads, no card, both sittings put on the raw clock: Llama 3.2 3B 100.5 → 92-96 tokens a second, Qwen2.5 Coder 7B
-51 → 47-49. The llama.cpp build of the first sitting (4b1a27f) read 65.0 → 64.4 in the second, so the machine explains about 1%. Not from v0.3.365:
-through a node, 6,646 tokens, the published v0.3.364 reads 114-115 and main 116-117 (order new old old new). So a change between `e580b8eaa` and
-v0.3.364 (79 commits), or the bench build itself; not yet shown which.
-**Next:** the same bench built at `e580b8eaa` and at `5df8e470a`, arms alternating on one evening. If the first is faster, halve the commits between them.
 
 #### #796 — A chip with fast and slow cores reads a prompt on all of them alike
 `P2` · perf / Apple and laptop processors · **OPEN** — 2026-12-28 · from a macOS source audit; related: #1, #606
@@ -5527,8 +5517,11 @@ field, `#[serde(default)]`), count real waits, and revisit (4); also revisit (3c
 `P2` · macOS / first hour · **OPEN** — 2026-12-28 · from a macOS source audit
 
 **Now:** nothing starts SwarmLLM at login on a Mac; Linux has `packaging/swarmllm.service`.
+**Tried 2026-12-28 on GitHub's macOS 15.8.3 runner** (`bench/mac-gpu/login.sh`, branch `bench/mac-gpu`): `launchctl bootstrap
+gui/<uid>` starts a linker-signed, otherwise unsigned program; it gets 256 open files whatever `ProcessType` says (10,240 from a shell,
+no hard limit), the default quality of service, and user-initiated (0x15 against 0x11) with `ProcessType` `Interactive`.
 **Next:** a "Start with this computer" switch that writes `~/Library/LaunchAgents/<label>.plist` and runs `launchctl
-bootstrap gui/<uid>`, tried on a Mac runner first with the UNSIGNED binary.
+bootstrap gui/<uid>`.
 **Keep:** (1) a program launchd starts asks for Local Network access (macOS 15+), one started in Terminal does not
 (Apple TN3179): refused, it finds no computer at home and says nothing, so the dashboard has to; (2) without
 `ProcessType` launchd throttles it; (3) the update's hand-over starts the new program itself, and launchd's
@@ -6505,6 +6498,10 @@ archive under the named heading. Reopen one only with the evidence its line name
 Every number that is no longer open, one line each: what closed it and when. Numbers 6-9, 13-16 and 19-28 were
 retired before the 2026-09-09 index existed. The whole entry as it was written here, to 2026-12-21, is in the
 archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is in its rows (grep `^| N |`).
+
+**Closed 2026-12-28** (#795)
+
+- #795 — A long prompt on a processor read about 6% slower in the README's bench than on 2026-12-24 — NOT IN THE PRODUCT 2026-12-28: through a node, no card, Llama 3.2 3B, the published builds read level: 0.3.359 (12-24, the older compiler) 141.5 tokens a second and 0.3.364 143.5-144.1 on 2,545 tokens; 0.3.360 97.7 (first run of the sitting) and 111.0, 0.3.364 107.7-111.6 on 6,645. The bench's own two sittings differ, and that stays unexplained; compare builds inside one sitting.
 
 **Closed 2026-12-27** (#786, #780, #782)
 
