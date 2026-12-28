@@ -1216,7 +1216,7 @@ const KEY_SUB: usize = 32;
 /// The most rows one [`qk_rows`] or [`pv_rows`] call holds in registers: six on
 /// AVX2 (twelve accumulators beside two value vectors and a broadcast — the
 /// shape of llama.cpp's f32 GEMM tile, `GEMM_RM × GEMM_RN = 6 × 2` in
-/// `ggml-cpu/simd-gemm.h`), eight on 512-bit registers ([`avx512`]: sixteen
+/// `ggml-cpu/simd-gemm.h`), eight on 512-bit registers (`avx512`: sixteen
 /// accumulators of thirty-two).
 const TILE_MOST_ROWS: usize = if cfg!(all(
     target_arch = "x86_64",
@@ -1228,7 +1228,7 @@ const TILE_MOST_ROWS: usize = if cfg!(all(
     6
 };
 
-/// Does this processor run the 512-bit tiles ([`avx512`])?
+/// Does this processor run the 512-bit tiles (`avx512`)?
 fn wide_tiles() -> bool {
     #[cfg(all(
         target_arch = "x86_64",

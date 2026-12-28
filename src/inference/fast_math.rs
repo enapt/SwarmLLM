@@ -17,7 +17,7 @@
 //! denormal, and inputs above 88.37 saturate — both fine for softmax (shifted
 //! inputs are ≤ 0) and SiLU (where `exp(-x)` → 0 or ∞ gives the right limit).
 //! A processor with 512-bit registers runs the same operations on sixteen, the
-//! same bits ([`wide_registers`]).
+//! same bits (`wide_registers`).
 //! ARM runs llama.cpp's NEON kernel four at a time (`inference::neon_exp`);
 //! an x86 build without AVX2 falls back to `f32::exp`.
 //!
