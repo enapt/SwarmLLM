@@ -6525,6 +6525,7 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 
 **Closed 2026-12-28** (#795, #801)
 
+- #808 — Every reply of a far split asked for rows only the guessers beside the first segment read, 900 KB with its first word, also where the far end guessed better each time — FIXED 2026-12-29 (`whose_round`: what a reply showed is kept, and those guessers sit out 2, 4, 8, 16 replies) → `docs/invariants/inference.md`.
 - #807 — An update that could not start its new version could bring down the node, which is meant to run on: the restart changed the process before it knew whether it would succeed — FIXED 2026-12-29 (`update_restart::become_the`) → `docs/invariants/state-and-config.md` § "A restart that fails leaves the process whole".
 - #806 — What computers say of themselves and their models was most of an idle node's traffic, in words that repeat — FIXED 2026-12-29 (`network::protocol::packed`: a tenth to a quarter of the bytes; the owner's HuggingFace fetch is mentioned every 5 %, not 2) → `docs/invariants/network.md` § "What a computer says of itself goes packed".
 - #754 — The word that says what a computer can do was full — FIXED 2026-12-29 (`features::More`, sent as `NodeCapability::features_more`) → the same section.

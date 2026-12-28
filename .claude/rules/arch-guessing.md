@@ -69,6 +69,10 @@ of whole rounds, a figure each, the loser tried again after 16, 32, 64 rounds; t
 verdicts. A guesser priced against a one-token round must be LEFT one (`SplitBlockDrafter::waits_for_a_step`): a source that always has something fills
 them all. A/B `SWARMLLM_WHOSE_ROUND=0`.
 
+**What a reply showed is kept for the next** (`whose_round::the_guessers_here_sit_out`, #808): where the far end won, or a guesser is made for the model's end, the
+near ones sit out whole replies, because their rows cross with the first word (900 KB) and every round. An end that guesses nothing gives the next reply back
+(`the_far_end_guessed_alone`). A/B `SWARMLLM_NEAR_SITS_OUT=0`.
+
 → `docs/invariants/inference.md` § "Where both ends of a split guess"
 
 ## Every reply teaches its own guesser (#751)

@@ -778,7 +778,24 @@ impl PipelineExecutor {
         });
         // From the prompt pass on, every segment running a layer the block
         // drafter reads sends its rows back; withdrawn by the caller.
-        let mut block = block_plan.map(|(drafter, ask)| {
+        //
+        // Not where the far end guesses better over these machines: what the
+        // drafter here reads would come back with the first word and with
+        // every round, for guesses the reply does not take (#808).
+        let run = (super::plan_key(self), super::reply_kind(&self.request));
+        let near_sits_out = far_plan.is_some()
+            && block_plan.as_ref().is_some_and(|(near, _)| {
+                super::whose_round::the_guessers_here_sit_out(
+                    &run,
+                    near.block.is_some()
+                        && crate::model::huggingface::block_drafter::a_guesser_is_made_for_the_end(
+                            &self.shared_state,
+                            &self.request.model_id,
+                        ),
+                    std::time::Instant::now(),
+                )
+            });
+        let mut block = block_plan.filter(|_| !near_sits_out).map(|(drafter, ask)| {
             self.block_rows = Some(ask);
             drafter
         });
@@ -983,9 +1000,10 @@ impl PipelineExecutor {
         // segment (`block_draft::copies_alone`, #646).
         let mut plain_step_ms = crate::inference::dsd_controller::RecentMedian::default();
         // Whose guesses a round checks first, where both ends make them (#786).
-        let mut whose =
-            (super::whose_round::WhoseRound::weighed() && block.is_some() && far.is_some())
-                .then(super::whose_round::WhoseRound::default);
+        let mut whose = (super::whose_round::WhoseRound::weighed()
+            && block.is_some()
+            && far.is_some())
+        .then(|| super::whose_round::WhoseRound::over(run.clone(), std::time::Instant::now()));
         let mut near_dropped_at = None;
 
         while finish_reason.is_empty() && (generated.len() as u32) < max_tokens {
@@ -994,6 +1012,10 @@ impl PipelineExecutor {
                 break;
             }
             let round_started = std::time::Instant::now();
+            // A stand-in's rounds say nothing of the machines the reply was planned over, and it may have taken over in the prompt pass.
+            if let Some(w) = whose.as_mut().filter(|_| super::plan_key(self) != run.0) {
+                w.of_no_one_run();
+            }
             // The far end shown to guess better: the guessers here stop, and the rows they read stop crossing.
             if let Some(w) = whose
                 .as_ref()
@@ -1745,6 +1767,20 @@ impl PipelineExecutor {
             }
         }
 
+        // A stand-in's rounds say nothing of the machines the reply was planned over.
+        let as_planned = super::plan_key(self) == run.0;
+        if let Some(whose) = whose.as_mut().filter(|_| !as_planned) {
+            whose.of_no_one_run();
+        }
+        if let Some(f) = far.as_ref().filter(|_| near_sits_out && as_planned) {
+            super::whose_round::the_far_end_guessed_alone(
+                &run,
+                f.who.by,
+                f.answered,
+                generated.len(),
+                std::time::Instant::now(),
+            );
+        }
         // The loop's pace, beside the small model's: a run that measures both
         // keeps the faster (`dsd_flow::the_loop_takes_this_reply`).
         if super::dsd_flow::tried_first(&self.shared_state, &self.request.model_id).is_some() {
@@ -1796,6 +1832,8 @@ impl PipelineExecutor {
             // guessers here were dropped, after the word it happened at.
             whose_round = ?whose.as_ref().map(|w| w.said()),
             near_dropped_at = ?near_dropped_at,
+            // The guessers here took no part, the far end having written faster over these machines or being taken to (#808).
+            near_sat_out = near_sits_out,
             block_drafter = block_planned,
             block_trees = trees_planned,
             block_trees_refused = trees_planned && trees.is_none(),

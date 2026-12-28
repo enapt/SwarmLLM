@@ -493,15 +493,32 @@ fn pinned_for_model(
 /// `model_id`: the computer that ends a split of it may hold one
 /// ([`Guesser::GemmaHelper`]). Whether it does, only its answers say.
 pub(crate) fn a_helper_is_made_for(state: &SharedState, model_id: &ModelId) -> bool {
+    one_is_pinned(&[HELPERS], state, model_id)
+}
+
+/// Whether any guesser that reads the model is pinned for a split's END of
+/// `model_id`: the family's helper or a block drafter. Whether the computer
+/// there holds it, only its answers say.
+pub(crate) fn a_guesser_is_made_for_the_end(state: &SharedState, model_id: &ModelId) -> bool {
+    one_is_pinned(&[HELPERS, AT_THE_END], state, model_id)
+}
+
+fn one_is_pinned(
+    seats: &[&'static [PinnedDrafter]],
+    state: &SharedState,
+    model_id: &ModelId,
+) -> bool {
     state.gguf_meta_for(model_id).is_some_and(|m| {
-        pinned_for_model(
-            HELPERS,
-            model_id,
-            m.model_name.as_deref(),
-            &m.architecture,
-            m.embedding_length,
-        )
-        .is_some()
+        seats.iter().any(|pins| {
+            pinned_for_model(
+                pins,
+                model_id,
+                m.model_name.as_deref(),
+                &m.architecture,
+                m.embedding_length,
+            )
+            .is_some()
+        })
     })
 }
 

@@ -14731,6 +14731,38 @@ counted only the winner's own rounds towards the next trial, so a winner that fe
 The choice costs the far end's four trial rounds, which is what separates the last two lines on so short a reply. Prior art: MetaSD and BanditSpec (one figure a drafter, chosen within a request), HedgeSpec
 (arXiv 2510.20064). A/B `SWARMLLM_WHOSE_ROUND=0`.
 
+#### What a reply showed is kept for the next one (2026-12-28, FUTURE_WORK #808)
+
+Within a reply the guessers here are dropped after two verdicts, some 32 rounds in. A reply of 100 words has 22 to 27 rounds, so it paid for them to its end, and it paid before its first word: the prompt
+pass's answer carries the last 64 rows of every layer they read. Read on the live node, v0.3.366, Gemma 4 26B from Thailand (layers 0-3) to Australia (4-29), about 170 ms there and back:
+
+| | rows in the answer | time on the link |
+|---|---|---|
+| the prompt pass, a question of 32 words | 902 KB | 1,223 ms |
+| a round that kept one word | 28 KB | 172-182 ms |
+| a round of four words | 113 KB | 217 ms |
+| a round of six words | 170 KB | 231-280 ms |
+
+while the far end guessed 17 of the 22 rounds of the code reply (13.7 words a second to 4.9 here) and 20 of the 25 of the prose one (9.8 to 6.3). The window of 64 rows is no lever: with 16 the drafter
+keeps 2.69 of 5.95 guesses a block (`FUTURE_WORK_ARCHIVE.md`, #428 stage 1).
+
+So what a reply showed is kept, by the model, its machines in order and the kind of reply (`whose_round::Shown`). Where the far end won, the guessers here sit out the next 2 replies, then 4, 8 and 16 between the
+trials they lose (`the_guessers_here_sit_out`): no row is asked, and a split of three computers or more hands its checks straight on (`verify_may_chain` holds them back while rows are asked). Where they won they
+start with the rounds, and the far end's trial comes after 16. The far end's lapses an hour after the last reply over the run; theirs an
+hour after it was JUDGED, or replies too short to judge again would keep the far end out for good (review 2026-12-29).
+
+Before the first verdict, a model with a guesser made for its END (`block_drafter::a_guesser_is_made_for_the_end`: Gemma's helper, a drafter of `AT_THE_END`) is taken to be guessed better there. Whether that computer
+holds it, its answers say only while they carry no rows (`far_guesses::Who`): a reply that turns out to be followed word by word instead (`the_far_end_guessed_alone`) gives the next one back. Not where the model
+has only its own guess head here: one layer's rows, a fifth of the bytes.
+
+Measured on the same link and build, off / on / on / off, 24 replies of 96 words (12-28 20:22-20:48Z): in the 7 of 12 the guessers here sat out, the first word came after 0.65-0.91 s where it had taken 1.47-2.06, and the
+rest was written 1.44 to 1.80 times as fast (code 10.9-14.7 → 17.3-22.4 words a second, prose 6.7-9.4 → 11.9-15.6; `far_by=GemmaHelper`, 17-26 rounds of 200-310 ms where they were 380). The 5 in which they were tried again
+went as before (0.91 to 1.13). Qwen3.8 27B, whose guessers here win, is the control: 0.94 to 1.04 in the arms with the same layers on the card.
+
+What a change must keep: a reply too short for a verdict shows nothing (`judged`) and a trial that short is over with it (`a_trial_told_nothing`), and the far end's silence ends its run at once, or a computer that lost its guesser would leave the replies after it with none.
+
+Prior art: BanditSpec (arXiv 2505.15141) starts each request from nothing; the half-open retry of a circuit breaker (Nygard; `dsd_flow::flow_retried_after`) is the doubling. A/B `SWARMLLM_NEAR_SITS_OUT=0`.
+
 ## Every reply teaches its own guesser (2026-12-24, FUTURE_WORK #751)
 
 Before it, a model with no small sibling, guess head or helper guessed only what it could copy from the conversation. The guesser is a kernel ridge
