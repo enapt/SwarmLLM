@@ -945,7 +945,7 @@ impl Mlp {
             // Not a fallback to the processor: each projection then copies its
             // own weight for its product, one weight on the card at a time, and
             // only a refusal THERE counts (`note_projection_stayed_on_the_processor`,
-            // which stops chunks being sized past 512 for the worker's life).
+            // which keeps chunks at 512 for a while, `prompt_card_hold`).
             Err(e) => {
                 note_ffn_copy_refused(&e);
                 return None;
@@ -2001,23 +2001,6 @@ pub(crate) fn prompt_stack_bytes(layers: &[LayerVariant]) -> u64 {
         .unwrap_or(0) as u64
 }
 
-/// How many times a processor-held layer's prompt work has fallen back from
-/// the card to the processor in this process — out of the card's memory, most
-/// likely. `SplitModel::prompt_reader` stops sizing chunks past
-/// `CARD_CHUNK_TOKENS` once it is not zero (#138 (1e)).
-static PROMPT_CARD_FALLBACKS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-/// Count one fallback of [`PROMPT_CARD_FALLBACKS`].
-pub(crate) fn note_prompt_card_fallback() {
-    PROMPT_CARD_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Has any processor-held layer's prompt work fallen back to the processor?
-pub(crate) fn prompt_card_fell_back() -> bool {
-    PROMPT_CARD_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed) > 0
-}
-
 /// `SWARMLLM_PROMPT_CARD_LAYERS=0` keeps a processor layer's prompt work to its
 /// projections (#138 (1b)) instead of running the whole layer on the card —
 /// the A/B arm of [`LayerOnTheCard`]. Read once.
@@ -2432,30 +2415,30 @@ impl LayerOnTheCard {
     }
 }
 
-/// Logged once per process: a prompt's processor-held projection could not
-/// run on the card (out of its memory, most likely) and ran on the processor.
+/// Logged where it begins a hold (`prompt_card_hold`): a prompt's
+/// processor-held projection could not run on the card (out of its memory,
+/// most likely) and ran on the processor.
 fn note_projection_stayed_on_the_processor(e: &candle_core::Error) {
-    note_prompt_card_fallback();
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
+    if let Some(narrow_for_min) = prompt_card_hold::note_prompt_card_fallback() {
         tracing::warn!(
             error = %e,
+            narrow_for_min,
             "DIAG: a prompt's processor-held projection could not run on the card; the processor ran it"
-        )
-    });
+        );
+    }
 }
 
-/// Logged once per process: a prompt's processor experts could not run on the
-/// card (out of its memory, most likely) and ran on the processor instead.
+/// Logged where it begins a hold (`prompt_card_hold`): a prompt's processor
+/// experts could not run on the card (out of its memory, most likely) and ran
+/// on the processor instead.
 fn note_experts_stayed_on_the_processor(e: &candle_core::Error) {
-    note_prompt_card_fallback();
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
+    if let Some(narrow_for_min) = prompt_card_hold::note_prompt_card_fallback() {
         tracing::warn!(
             error = %e,
+            narrow_for_min,
             "DIAG: a prompt's processor-held experts could not run on the card; the processor ran them"
-        )
-    });
+        );
+    }
 }
 
 /// `t` as a tensor whose data starts at the first element of its own storage
@@ -9010,6 +8993,7 @@ fn fills_the_stack<'a>(
 mod key_index;
 pub(crate) mod moe_bank;
 pub(crate) mod moe_card;
+pub(crate) mod prompt_card_hold;
 mod qwen35;
 pub(crate) use key_index::{IndexShape, KeyIndex};
 pub(crate) use qwen35::{

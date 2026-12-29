@@ -1,5 +1,6 @@
 // ── Split model: loads only a range of layers from a GGUF ──
 
+use crate::inference::layers::prompt_card_hold;
 use crate::inference::residual_streams::LayerInput;
 use candle_core::{Device, Tensor};
 
@@ -364,6 +365,8 @@ pub(super) struct PromptMeasure {
     in_use: u64,
     cache_bytes: u64,
     ring: u64,
+    /// `prompt_card_hold::prompt_card_fallbacks` as it began.
+    fallbacks: usize,
 }
 
 /// What each further prompt token costs a forward on the card.
@@ -814,9 +817,9 @@ impl SplitModel {
 
     /// How many prompt tokens one forward starting at `index_pos` can read
     /// before the card runs short, or 0 when that is not known — no forward
-    /// measured yet, a card that will not say, a prompt layer that has already
+    /// measured yet, a card that will not say, a prompt layer that has lately
     /// fallen back to the processor (out of the card's memory, most likely:
-    /// `layers::prompt_card_fell_back`), or standard attention forced (its
+    /// `layers::prompt_card_hold`), or standard attention forced (its
     /// scores grow with the square of the chunk). 0 reads at
     /// `CARD_CHUNK_TOKENS`, as before this was measured.
     ///
@@ -842,7 +845,7 @@ impl SplitModel {
             return 0;
         };
         if !prompt_chunks_sized_by_room()
-            || crate::inference::layers::prompt_card_fell_back()
+            || prompt_card_hold::prompt_card_fell_back_lately()
             || crate::inference::attn_kernel::is_force_standard_attn()
         {
             return 0;
@@ -943,6 +946,7 @@ impl SplitModel {
             in_use: crate::inference::cuda_pool::usage(card)?.used,
             cache_bytes: store.allocated_bytes_of(cache_key, KvHome::Card),
             ring: crate::inference::cuda_pool::copy_ring_bytes(card),
+            fallbacks: prompt_card_hold::prompt_card_fallbacks(),
         })
     }
 
@@ -1049,7 +1053,10 @@ impl SplitModel {
     }
 
     /// Record what the forward begun by [`Self::begin_prompt_measure`] took,
-    /// less the cache it added to the card ([`MeasuredPrompt::took_bytes`]).
+    /// less the cache it added to the card ([`MeasuredPrompt::took_bytes`]) —
+    /// nothing where a layer of it went back to the processor: such a forward
+    /// stopped at what the card had, not at what it needs, and the chunk after
+    /// the hold would be sized off it (#822).
     pub(super) fn end_prompt_measure(
         &mut self,
         began: Option<PromptMeasure>,
@@ -1061,6 +1068,9 @@ impl SplitModel {
         let Some(began) = began else {
             return;
         };
+        if prompt_card_hold::prompt_card_fallbacks() != began.fallbacks {
+            return;
+        }
         let Some(card) = self.card() else {
             return;
         };

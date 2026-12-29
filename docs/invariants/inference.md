@@ -4523,7 +4523,7 @@ the marking; red when `on_the_card` hands every weight the first copy).
 
 From the rules file (moved 2026-11-29):
 
-llama.cpp's op offload (`ggml_backend_sched` "1.off"): a forward of ≥ `PROMPT_ON_CARD_MIN_TOKENS` (32) copies each processor-held weight to the card for the call. **`layers::QMatMul::forward` / `forward_shared` are the ONE choke point for projections** (`QMatMul::prompt_card`; a fused weight copied once, its f32 mark with it); chosen experts via `QTensor::stack_some` (`MoeFfn::processor_experts_on_the_card`). A refusal runs the processor path (WARN once). The loader gives the card ONCE, to host-memory weights only (`layers::let_processor_layers_read_prompts_on`, `prompt_card_for` the one token rule). **`SplitModel::prompt_reader(index_pos)` is the chunk-ceiling question** (`prefill_pacer::prompt_chunk_ceiling`; each chunk sized as it starts): at least 512 a forward and, from the card's room NOW, up to 4096 (#138 (1e)). Measured, never assumed: each prompt forward records what the pool took (`begin_prompt_measure` / `end_prompt_measure`, `USED_MEM_HIGH`, read BEFORE the profile's report resets it) and predicts the next (`MeasuredPrompt::predicted_bytes`; without the cache the forward added, #292); ⚠ **the pool is grown ONCE before the forward** (`SplitModel::prime_pool_for_prompt` → `cuda_pool::prime`, via `kv_bytes_a_forward_adds`), left alone when free memory covers it (#292, gotcha #883; A/B `SWARMLLM_PROMPT_POOL_PRIME=0`); a card fallback or forced standard attention pins 512. Never `runs_entirely_on_card` (the drafter's and admission timing's). A/B `SWARMLLM_PROMPT_CHUNK_ROOM=0`, `SWARMLLM_PROMPT_CARD_PROJECTIONS=0`, `SWARMLLM_MOE_PROMPT_CARD=0`.
+llama.cpp's op offload (`ggml_backend_sched` "1.off"): a forward of ≥ `PROMPT_ON_CARD_MIN_TOKENS` (32) copies each processor-held weight to the card for the call. **`layers::QMatMul::forward` / `forward_shared` are the ONE choke point for projections** (`QMatMul::prompt_card`; a fused weight copied once, its f32 mark with it); chosen experts via `QTensor::stack_some` (`MoeFfn::processor_experts_on_the_card`). A refusal runs the processor path (WARN once). The loader gives the card ONCE, to host-memory weights only (`layers::let_processor_layers_read_prompts_on`, `prompt_card_for` the one token rule). **`SplitModel::prompt_reader(index_pos)` is the chunk-ceiling question** (`prefill_pacer::prompt_chunk_ceiling`; each chunk sized as it starts): at least 512 a forward and, from the card's room NOW, up to 4096 (#138 (1e)). Measured, never assumed: each prompt forward records what the pool took (`begin_prompt_measure` / `end_prompt_measure`, `USED_MEM_HIGH`, read BEFORE the profile's report resets it) and predicts the next (`MeasuredPrompt::predicted_bytes`; without the cache the forward added, #292); ⚠ **the pool is grown ONCE before the forward** (`SplitModel::prime_pool_for_prompt` → `cuda_pool::prime`, via `kv_bytes_a_forward_adds`), left alone when free memory covers it (#292, gotcha #883; A/B `SWARMLLM_PROMPT_POOL_PRIME=0`); a card fallback (for a while, #822) or forced standard attention reads 512. Never `runs_entirely_on_card` (the drafter's and admission timing's). A/B `SWARMLLM_PROMPT_CHUNK_ROOM=0`, `SWARMLLM_PROMPT_CARD_PROJECTIONS=0`, `SWARMLLM_MOE_PROMPT_CARD=0`.
 
 ### A split's processor-held layers read a prompt whole on the card (2026-10-13, #138 (1c))
 
@@ -4842,9 +4842,20 @@ history a card-run processor layer pulls up per position and the causal mask's
 growth (`[t, index_pos + t]` f32, the one term faster than the chunk). A
 fixed part (copies in flight, the ring, dequantized weights) never needs a
 model: it is inside the measurement. The first chunk of a worker's first prompt
-has nothing measured and reads 512; a fallback of any prompt layer to the
-processor, or forced standard attention (scores grow with the square), pins 512
-for the worker's life. A/B `SWARMLLM_PROMPT_CHUNK_ROOM=0`.
+has nothing measured and reads 512, and so does forced standard attention
+(scores grow with the square). A/B `SWARMLLM_PROMPT_CHUNK_ROOM=0`.
+
+**A chunk the card refused keeps the next ones narrow for a while, never for good (2026-12-30, #822).** A fallback of any
+prompt layer to the processor pinned 512 tokens a forward for the worker's life, so a card another program had filled for a
+moment read every later question at half speed until the model was loaded again (gotcha #647: a latch one passing shortage must not
+set for the process's life; the matrix kernels' own latches tell the two apart since then). `layers::prompt_card_hold` holds
+the chunks narrow for 10 minutes, 20 the next time, 4 hours at most, at least 10 minutes past the last fallback, and starts over
+after 4 quiet hours: a card that is full for good costs one slow chunk every four hours. A forward that fell back is not recorded
+as measured (`end_prompt_measure`): it stopped at what the card had, not at what it needs. The warning is written as each hold
+begins, with its length, not once a process: #821 was that line, said once, in fifteen releases. How often it happens is not
+known: one case beside #821 in the rig logs that are kept, since a card over its memory spills into the machine's under Windows
+and only a native Linux one refuses. **Prior art:** Envoy's outlier ejection, as `daemon::state::peer_outliers`; HuggingFace
+Accelerate's `find_executable_batch_size` only ever narrows.
 
 **A chunk is sized beside the cache it ALLOCATES (2026-12-19).** The slope priced what each token's
 cache keeps, the chunk's own tokens' — but a reserved request's first chunk allocates its whole
@@ -11354,8 +11365,8 @@ four, so its calls take 4,096 tokens and never met it.
 answer of 12 in 4.6 s, 3,855 tokens in **52.0 s**. It was found because #820 first cut a prompt in pieces of 2,112: the pass took 49.8 s where the same arm
 took 6.8 s in pieces of 1,408. With the check put right the same 3,855 tokens read whole take 8.0-8.8 s, and 6.5-6.9 s cut in two (#820); no fallback in six runs.
 
-It happened once a load: after a fallback `prompt_room_tokens` answers 0 (`layers::prompt_card_fell_back`), and every later prompt of that worker is read 512
-tokens a forward. So one question took ten times as long, and all after it copied the experts more often than they had to (4,116 tokens there: 15.1 s).
+It happened once a load: after a fallback `prompt_room_tokens` answered 0 for the worker's life (since #822 for a while), and every later prompt of that worker was read
+512 tokens a forward. So one question took ten times as long, and all after it copied the experts more often than they had to (4,116 tokens there: 15.1 s).
 
 Why nothing showed it: the fallback is right by design (a card out of memory) and warns once per process. The gate's mixture prompt is ~1,800 tokens.
 Test: `the_experts_mmq_groups_its_pairs_by_expert_and_no_pick_reads_past_them` (a longer list groups its own picks as before; card only).

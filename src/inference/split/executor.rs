@@ -4844,17 +4844,19 @@ fn note_a_layer_ran_on_the_card() {
     });
 }
 
-/// Logged once per process: a processor-held layer could not read its prompt
-/// chunk on the card and the processor ran it.
+/// Logged where it begins a hold (`layers::prompt_card_hold`): a
+/// processor-held layer could not read its prompt chunk on the card and the
+/// processor ran it.
 fn note_a_layer_stayed_on_the_processor(e: &SwarmError) {
-    crate::inference::layers::note_prompt_card_fallback();
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
+    if let Some(narrow_for_min) =
+        crate::inference::layers::prompt_card_hold::note_prompt_card_fallback()
+    {
         tracing::warn!(
             error = %e,
+            narrow_for_min,
             "DIAG: a processor-held layer could not read a prompt chunk on the card; the processor ran it"
-        )
-    });
+        );
+    }
 }
 
 /// Whether a forward that failed with `e` is a flow's step the card ran out of

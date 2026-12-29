@@ -2519,7 +2519,9 @@ fn a_trained_guesser_beside_a_card_and_processor_split_replaces_the_cards_own() 
 /// without one.
 #[test]
 fn a_reserved_requests_first_chunk_on_a_card_is_sized_beside_its_reservation() {
-    use crate::inference::layers::let_processor_layers_read_prompts_on;
+    use crate::inference::layers::{
+        let_processor_layers_read_prompts_on, prompt_card_hold, PromptActivationBytes,
+    };
     use crate::inference::prefill_pacer::PromptReader;
     use crate::inference::split::kv_budget::KvGrowth;
     use crate::inference::split::model::MeasuredPrompt;
@@ -2557,11 +2559,35 @@ fn a_reserved_requests_first_chunk_on_a_card_is_sized_beside_its_reservation() {
         room(model.prompt_reader_for(0, &store, "unreserved")) > 0,
         "a request with no reservation keeps room for its first chunk"
     );
+    // A chunk the card refused keeps the next ones narrow, and not for good (#822).
+    prompt_card_hold::note_prompt_card_fallback();
+    assert_eq!(room(model.prompt_reader(0)), 0, "it fell back just now");
+    prompt_card_hold::end_the_hold();
+    assert!(room(model.prompt_reader(0)) > 0, "the hold is over");
     assert_eq!(
         room(model.prompt_reader_for(0, &store, "reserved")),
         0,
         "the reserved request's first chunk is priced with its whole reservation"
     );
+    // A forward that fell back stopped at what the card had: what it took says
+    // nothing of what one needs, and the figure before it stays (#822).
+    let took = |model: &SplitModel| model.prompt_room.last.map(|l| l.took_bytes);
+    // What the loader reads off the layers it leaves beside the card: without
+    // it no forward of the model is measured.
+    model.prompt_room.activations = PromptActivationBytes {
+        per_token: 1 << 10,
+        per_block_token: 0,
+        block_tokens: 0,
+    };
+    let began = model.begin_prompt_measure(&store, "unreserved", 0, 64, 0);
+    assert!(began.is_some(), "a forward of 64 positions is measured");
+    prompt_card_hold::note_prompt_card_fallback();
+    model.end_prompt_measure(began, &store, "unreserved", 64, 0);
+    prompt_card_hold::end_the_hold();
+    assert_eq!(took(&model), Some(64 << 10), "a cut-short forward is kept");
+    let began = model.begin_prompt_measure(&store, "unreserved", 0, 64, 0);
+    model.end_prompt_measure(began, &store, "unreserved", 64, 0);
+    assert_ne!(took(&model), Some(64 << 10), "a whole one replaces it");
 }
 
 /// #209 step 2: a copied feed-forward's blocks share one copy of its weights,
