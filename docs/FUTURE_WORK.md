@@ -49,7 +49,7 @@ and a model-independent speed lever every night that reaches processors and the 
 entry closes on a confirming read; a closed one is reopened only if the read contradicts it.
 - **Owed from v0.3.367**: an idle node's traffic a day after everybody updated (#804-#806), #809 (a split's part back on the card),
   #808 (`near_sat_out`).
-- **Owed from v0.3.368, first**: #642 (3), a real part upload's loss (28-31% before; `network::quic_loss`); #814 (`behind_ms` on a real link).
+- **Owed from v0.3.368, first**: #642 (3), a real part upload's loss (28-31% before); #814 (`behind_ms` on a real link).
 - **Owed from v0.3.366**: a Mac or another ARM computer timed (#459, #424), #790's "saved prompts given back" in a log.
 - **Owed from v0.3.365**: #794 (what a Mac offers), #792 (its line on a slow peer), #791 (do requests
   gather on the upload that runs?).
@@ -1616,6 +1616,8 @@ copy of everything is dear: coded pieces (k of k + m) cost a sixth and need both
 
 #### #642 — A far split's decode rounds queue behind part uploads on the far computer's uplink: uploads now step aside for a reply; tail loss unmeasured
 `P1` · split speed / transport · **PARTIAL** — 2026-12-20 · 12-21 uploads yield to inference (in v0.3.357) · history: archive § "Entry bodies to 2026-12-21" #642
+**Read on the published v0.3.368 (12-29, 11:49Z):** four questions of ~3,200 tokens between Thailand and Australia lost 2,738 of 33,612 packets, 8%
+(38% on v0.3.367 with ~4,400 tokens). A part upload to a real computer is still to be read (`network::quic_loss`).
 
 **Now:** A decode round's network time (`DIAG: segment result received`, `link_ms` = elapsed less the peer's
 `served_ms`) is bimodal on bad hours: to the Australian card (ping ~135 ms) most rounds take ~150 ms, and 9-14% of
@@ -5066,6 +5068,20 @@ writing, 31-37. llama.cpp's default on a Mac is the fast cores only (`hw.perflev
 that may not show the two kinds (`sysctl hw.nperflevels`). Build only if a narrower prompt wins there.
 **Keep:** work stealing already gives a slow core less; the default quality of service of a program started in Terminal
 probably reaches the fast cores (not measured).
+
+#### #816 — A 12 GB card that takes most of a split's layers keeps no room for a long question, accepts it and then fails it
+`P2` · worker memory / splits · **OPEN** — 2026-12-29 · seen on the real line; related: #787, #809, #461
+
+**Seen:** Gemma 4 26B, layers 0-3 here and 4-29 on a 12 GB card in Australia. Its worker loads with 12,038 MB free, puts 14 of the 26 layers on the
+card, has 2,546 MB free afterwards and says 980 MB are left for conversations: room for about 3,584 tokens. A question of 4,257 is short by 159 MB. The
+same on v0.3.367 (09:42Z) and v0.3.368 (11:48Z), so no release began it; between 07:06 and 07:16Z the same part answered questions of 4,246-4,573
+tokens. How it was placed then is not known. Loaded at 09:50Z with 10,355 MB free it took 11 layers and kept 943 MB.
+**Two faults:** (a) the placement leaves less than one ordinary conversation, though a layer fewer on the card would free more than the 159 MB
+it lacks; (b) before the model is loaded the room question is answered "yes" (`refused=0`), the pass is sent, and the refusal comes 5 s later:
+the person waits 10 s for an error. Every later question is refused at once, and the plan has nobody else to ask.
+**Next:** read what the placement reserves for a segment (`kv_budget`, the loader's card plan) against what `model_worker`'s refusal counts:
+they should be one figure. Then the answer before the load must be the answer after it.
+**Read it with:** `card_layers`, `card_free_at_load_mb` and `gpu_vram_available_mb` in `/api/admin/peers`, `peer_said` in `node.log`.
 
 #### #810 — A model held here as two runs with a gap between them never moves onto the card
 `P3` · worker memory / splits · **OPEN** — 2026-12-29 · found reading #809; related: #461, #571, #809
