@@ -5069,18 +5069,18 @@ that may not show the two kinds (`sysctl hw.nperflevels`). Build only if a narro
 **Keep:** work stealing already gives a slow core less; the default quality of service of a program started in Terminal
 probably reaches the fast cores (not measured).
 
-#### #812 — A shared reply's first word waits for the far computer's word that it has room
-`P3` · splits / latency · **OPEN** — 2026-12-29 · found reading #808's log; related: #649, #252 (b), #811
+#### #814 — A split's first word waits for 1 MB of numbers whenever the guessers beside its first part have their turn
+`P3` · splits / latency · **OPEN** — 2026-12-29 · found measuring #812; related: #808, #786, #745
 
-**Now:** the prompt pass sends nothing to a peer before the peer's answer to `PromptAdmissionAsk`. This node's own layers
-run beside the question (#649), so the wait shows only where they are done before the round trip: Gemma 4 26B, 4 layers
-here, 33 tokens, Australia 153 ms away: 0-130 ms of a first word of 650-900 (85 or more in 9 of 18 replies). Never for
-the 27B's 21 layers. A nearer first part and a farther peer make it larger.
-**Next:** a SHORT prompt needs no answer first: its rows are small (33 tokens: 99 KB) and the peer admits the forward itself
-as it arrives. What must be kept: the peer's figure for the re-plan (`note_peer_prompt_refusal`) in place of the bar a
-refused forward sets in dispatch, and a peer that would first LOAD the layers is still asked first (`LayersCounted::Loading`).
-So: send at once where the peer's worker already holds the layers and the rows are under, say, 256 KB, and let a refusal
-that arrives while the pass waits end it as `before_a_send` does.
+**Now:** the guessers here read the far end's rows, and those of the prompt's end cross in ONE message with the first token:
+Gemma 4 26B, Thailand to Australia, 986 KB, 0.95-1.5 s of link where 0.2 is the line's own. #808 has them sit out 2, 4, 8,
+16 replies where the far end guessed better; the replies between are their trials, and each still starts 0.7-0.8 s late. With
+replies of 24 words after a fresh start that was 16 of 40: such a reply may end before it says who was better (`TELLS_FROM`),
+so the wait before the next trial need not double (not checked which).
+**Next:** (1) the first token alone and the rows behind it (a message of their own, gated on a feature bit), so a trial costs its
+bandwidth and not the first word; (2) no trial for a reply whose `max_tokens` cannot give a verdict. Rows as f16 or a
+narrower layer set would shrink it as well.
+**Keep:** which end guesses better is only learnt from a trial; a mixture placed whole (#787) has no such split.
 
 #### #810 — A model held here as two runs with a gap between them never moves onto the card
 `P3` · worker memory / splits · **OPEN** — 2026-12-29 · found reading #809; related: #461, #571, #809
@@ -6550,6 +6550,7 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 
 **Closed 2026-12-28** (#795, #801)
 
+- #812 — A shared reply's first word waited for the far computer's word that it has room, also for a short question to a computer that had just run the model — FIXED 2026-12-29 (`PeersRoomAnswer::goes_ahead`)
 - #813 — Every plan worked out what each range of a model weighs from the header's whole tensor table, dozens of times, ~30 ms before each shared reply — FIXED 2026-12-29 (`KeptGeometry`: the answer is kept beside the header's parse) → `docs/invariants/inference.md` § "A header read for its geometry is parsed once while its file stands".
 - #811 — Every reply of a split parsed the header of its model's word guesser, the model's whole word list with it: 60-80 ms before the first word of each Gemma 4 26B reply — FIXED 2026-12-29 (`block_drafter::plan_of` reads the header this process keeps) → `docs/invariants/inference.md` § the prompt's template.
 - #809 — A split's part on this computer that loaded beside another model kept the few layers it had got onto the card for as long as it was loaded, the card long free: the request's own question about room held the worker it would have moved — FIXED 2026-12-29 (`admit_prompt` steps aside for the move; a drafter leaves its room) → `docs/invariants/memory.md` § "The card too: the owner's request…".

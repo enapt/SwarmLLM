@@ -554,10 +554,48 @@ pub(super) async fn ask_peers(
 /// trip for the server's word before the body, and clients make the body during
 /// that wait; TLS 1.3 0-RTT and TCP Fast Open start work beside the handshake.
 /// A/B `SWARMLLM_ROOM_ASK_BESIDE=0`: the pass waits for the answers first.
+///
+/// **A short prompt goes ahead of the answer to peers that hold the layers**
+/// (#812, [`Self::goes_ahead`]): where this node's own segment is a few layers
+/// the round trip was still out when it was done, 0-130 ms of a first word of
+/// 650-900 (Gemma 4 26B, Thailand to Australia, 2026-12-28).
 #[derive(Clone, Default)]
-pub(crate) struct PeersRoomAnswer(
-    Option<futures::future::Shared<futures::future::BoxFuture<'static, Option<String>>>>,
-);
+pub(crate) struct PeersRoomAnswer {
+    answer: Option<futures::future::Shared<futures::future::BoxFuture<'static, Option<String>>>>,
+    /// The pass's sends do not wait for it ([`a_short_prompt_goes_ahead`]).
+    goes_ahead: bool,
+}
+
+/// The longest prompt whose rows are sent before the peers' room answer
+/// (#812): its rows are a few hundred KB at most, so a refusal wastes little,
+/// and a longer one keeps this node's own layers busy past the round trip.
+/// HTTP clients draw the same line: curl leaves `Expect: 100-continue` out for
+/// a body under 1 MB.
+const GOES_AHEAD_UP_TO_TOKENS: u32 = 256;
+
+/// May a prompt pass send to the asked peers before they answered? Only a short
+/// prompt, and only where every one of them ran these very layers for this node
+/// minutes ago (`SharedState::layers_were_loaded`): such a peer has nothing to
+/// load, and its room for a short conversation is what its next forward weighs
+/// by itself. A forward refused all the same ends the pass as the question's
+/// verdict says ([`PeersRoomAnswer::answered`], awaited by `failover_segment`),
+/// so the re-plan holds that peer to the layers it counted. A/B `SWARMLLM_SHORT_PROMPT_AHEAD=0`.
+fn a_short_prompt_goes_ahead(
+    shared_state: &SharedState,
+    model_id: &ModelId,
+    asks: &[(NodeId, Vec<(u32, u32)>)],
+    prompt_tokens: u32,
+) -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let off =
+        *OFF.get_or_init(|| std::env::var("SWARMLLM_SHORT_PROMPT_AHEAD").is_ok_and(|v| v == "0"));
+    !off && prompt_tokens <= GOES_AHEAD_UP_TO_TOKENS
+        && asks.iter().all(|(node, ranges)| {
+            ranges
+                .iter()
+                .all(|&range| shared_state.layers_were_loaded(node, model_id, range))
+        })
+}
 
 impl PeersRoomAnswer {
     /// Ask `asks` in a task of its own, noting each refusal for the re-plan
@@ -574,6 +612,7 @@ impl PeersRoomAnswer {
         cancel: Option<Arc<AtomicBool>>,
     ) -> Self {
         use futures::FutureExt;
+        let goes_ahead = a_short_prompt_goes_ahead(&shared_state, &model_id, &asks, prompt_tokens);
         let task = tokio::spawn(async move {
             let refusals = ask_peers(
                 &shared_state,
@@ -609,16 +648,27 @@ impl PeersRoomAnswer {
         });
         // A task that panicked answered nothing: the forward's own admission
         // at the peer still decides, as for a peer that did not answer.
-        Self(Some(
-            async move { task.await.ok().flatten() }.boxed().shared(),
-        ))
+        Self {
+            answer: Some(async move { task.await.ok().flatten() }.boxed().shared()),
+            goes_ahead,
+        }
     }
 
-    /// Wait for the answer before a prompt pass sends to a peer: a refusal is
+    /// What a prompt pass asks before it sends to a peer: a refusal is
     /// `ServiceUnavailable`, the class the router re-plans. At once where
-    /// nothing was asked or the answer is in.
+    /// nothing was asked, the answer is in, or this prompt goes ahead of it.
     pub(super) async fn before_a_send(&self) -> Result<(), crate::error::SwarmError> {
-        let Some(answer) = &self.0 else {
+        let out = |answer: &futures::future::Shared<_>| answer.peek().is_none();
+        if self.goes_ahead && self.answer.as_ref().is_some_and(out) {
+            tracing::debug!("a short prompt is sent ahead of its peers' room answer");
+            return Ok(());
+        }
+        self.answered().await
+    }
+
+    /// Wait for the answer, whatever the prompt's length.
+    pub(super) async fn answered(&self) -> Result<(), crate::error::SwarmError> {
+        let Some(answer) = &self.answer else {
             return Ok(());
         };
         let outcome = match answer.peek() {
@@ -646,7 +696,7 @@ impl PeersRoomAnswer {
     /// whole pass would meet the same refusal after this node's own segment
     /// had run again for nothing.
     pub(super) fn refused(&self) -> bool {
-        self.0
+        self.answer
             .as_ref()
             .and_then(|answer| answer.peek())
             .is_some_and(Option::is_some)
@@ -882,6 +932,59 @@ mod tests {
             "a whole hand-off"
         );
         assert!(each_peer_with_its_ranges(&[segment(9, (0, 32))], &local).is_empty());
+    }
+
+    /// A short prompt's rows go to a peer that ran these layers minutes ago
+    /// without waiting for its word (#812); a longer one, and any peer that may
+    /// have to load, is waited for. Nobody answers here, so a wait is the whole
+    /// bound, and whoever needs the verdict still waits for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_short_prompt_goes_ahead_only_to_peers_that_hold_the_layers() {
+        use crate::inference::pipeline::tests::{make_test_state, peer_advertising};
+        use swarmllm_types::node::features::PROMPT_ADMISSION;
+        let state = make_test_state();
+        let (b, held, other) = (
+            NodeId([0x0b; 32]),
+            ModelId("held-there".into()),
+            ModelId("not-loaded-there".into()),
+        );
+        state
+            .peer_registry
+            .insert(b.clone(), peer_advertising(&b, PROMPT_ADMISSION));
+        state.peer_id_map.insert(b.clone(), vec![0x0b]);
+        state.connected_node_ids.insert(b.clone());
+        state.note_peer_model_resident(&b, &held);
+        state.note_peer_ran(&b, &held, vec![(10, 20)]);
+        let (tx, _rx) = mpsc::channel::<NetworkCommand>(16);
+        for (model, range, tokens, ahead) in [
+            (&held, (10, 20), 33, true),
+            (&held, (10, 20), GOES_AHEAD_UP_TO_TOKENS + 1, false),
+            (&held, (10, 24), 33, false),
+            (&other, (10, 20), 33, false),
+        ] {
+            let room = PeersRoomAnswer::ask(
+                state.clone(),
+                tx.clone(),
+                uuid::Uuid::new_v4(),
+                model.clone(),
+                vec![(b.clone(), vec![range])],
+                tokens,
+                None,
+            );
+            let asked = tokio::time::Instant::now();
+            assert!(room.before_a_send().await.is_ok());
+            assert_eq!(
+                asked.elapsed().is_zero(),
+                ahead,
+                "{model:?} {range:?}, {tokens} tokens: sent after {:?}",
+                asked.elapsed()
+            );
+            assert!(room.answered().await.is_ok());
+            assert!(
+                !asked.elapsed().is_zero(),
+                "the verdict itself is waited for"
+            );
+        }
     }
 
     /// The warm-up's question goes, without waiting, to each peer that

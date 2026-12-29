@@ -130,7 +130,7 @@ In `handle_forward` only the FIRST piece of a `prompt_span` is admitted, for the
 
 ## A split's local segments are admitted together, before the first forward (#263)
 
-**`ModelProcessPool::admit_prompt`** admits the prompt over every range the plan gives this node, evicting nothing up front; with no worker, asks if they LOAD together (`later_ranges_refused`, #785). Peers only WEIGH (`Admitting::OnlyWeigh`, REQUIRED), writing no worker state; awaited only before the pass first SENDS to a peer (`prompt_admission::PeersRoomAnswer`, #649; A/B `SWARMLLM_ROOM_ASK_BESIDE=0`).
+**`ModelProcessPool::admit_prompt`** admits the prompt over every range the plan gives this node, evicting nothing up front; with no worker, asks if they LOAD together (`later_ranges_refused`, #785). Peers only WEIGH (`Admitting::OnlyWeigh`, REQUIRED), writing no worker state; awaited only before the pass first SENDS (`prompt_admission::PeersRoomAnswer`, #649), a short prompt not even then (`goes_ahead`, #812).
 
 → `docs/invariants/memory.md` § "A split's local segments are admitted together", § "A split's peers are asked about room before the pass too"
 

@@ -14554,8 +14554,11 @@ fn the_execution_failure_guard_catches_a_wrapped_pipeline_error() {
 fn the_pipelines_segment_count_is_never_cached_across_the_forward_loop() {
     let src = std::fs::read_to_string("src/inference/pipeline/distributed.rs")
         .expect("read distributed.rs");
-    let body = method_body(&src, "    async fn forward_through_segments_inner(")
-        .expect("forward_through_segments_inner was renamed — re-point this guard");
+    let body = method_body(
+        &src,
+        "    pub(super) async fn forward_through_segments_inner(",
+    )
+    .expect("forward_through_segments_inner was renamed — re-point this guard");
 
     for (line, stmt) in statements(body) {
         // A binding that snapshots the length, e.g. `let num_segments =

@@ -457,6 +457,9 @@ impl PipelineExecutor {
             }
         }
         if let Some(error) = first_error {
+            // Sent ahead of the room answer (#812): a refusal there is the
+            // cause, as where the pass waited for it.
+            let error = self.peers_room.answered().await.err().unwrap_or(error);
             return Err(PiecesFailed {
                 error,
                 may_read_whole: !unanswered.load(Ordering::Acquire) && !self.peers_room.refused(),

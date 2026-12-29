@@ -8335,6 +8335,20 @@ clock. Prior art: HTTP's `Expect: 100-continue` (RFC 9110 § 10.1.1) — the bod
 0-RTT. Test `a_pass_sends_to_no_peer_before_the_room_answer_and_ends_on_a_refusal` (red with the gate removed: a
 piece reached the peer at 0 ns, the answer at 250 ms).
 
+**A short prompt goes ahead of the answer (2026-12-29, FUTURE_WORK #812).** Where this node's own segment is a few layers it
+is done before the round trip, and the first word waited for the rest of it. `PeersRoomAnswer::goes_ahead`: a prompt of at most
+256 tokens is sent at once where every asked peer ran these very layers for this node minutes ago
+(`SharedState::layers_were_loaded`); a longer prompt, or a peer that may have to load, is waited for as before. The question
+is still asked. **A forward sent ahead and refused ends as the ANSWER says**: `failover_segment` and the pieces path await it
+first. Without that the peer refused twice, and the second refusal barred it from the re-plan
+(`a_refused_part_is_held_to_what_fits` counts one a request) where it should be held to the layers it has room for: test
+`a_prompt_sent_ahead_and_refused_ends_as_the_room_answer_says`. Measured over the real link (Thailand to Australia, ~150 ms,
+v0.3.367 there; Gemma 4 26B with 4 of its 30 layers here, 29-37 tokens, 24 words, one binary, on/off/off/on, A/B
+`SWARMLLM_SHORT_PROMPT_AHEAD=0`, `~/swarmllm-gate/n1229/s812/ab.sh`): off, every first send waited, 8-160 ms, mean 67; on,
+none did. First word by question 1.10 s mean off, 0.99 on, sooner in 13 of 16. Half the replies of BOTH arms took 1.2-1.9 s:
+the trial replies of the guessers here (#814). Prior art: TLS 1.3 early data (RFC 8446 § 4.2.10: rejected early data is no error
+of the connection, the handshake's verdict decides); curl sends no `Expect: 100-continue` for a small body.
+
 `SwarmMessage::PromptAdmissionAsk` / `PromptAdmissionAnswer`, gated at the SENDER on `features::PROMPT_ADMISSION` (bit 25). The coordinator's wait is keyed `(ask_id, NodeId)` — a fresh id per QUESTION (`pending_prompt_admissions`) — and dispatch resolves only the AUTHENTICATED sender's key (`resolve_connected_peer_id_bytes`). The asked node drops a malformed ask (`ask_is_well_formed`), answers a metered hold with `Refused`, rations weighing (`AskBudget`: 12/min per peer, 60/min in all) and weighs under a FRESH correlation id (`weigh_peer_prompt`): anything keyed or held by a request id is a peer's lever on a live request; the question may NAME it only to leave its own caches out (`IpcAdmitPrompt::weighs_for`, #448). A refusal is ONE class (`ServiceUnavailable`), told the caller in OUR words (`PeerRefusal::in_our_words`, #483 (b) E) — the peer's own (`peer_words`) only to the log; a missing answer is "go ahead". `Refused::counted` (`#[serde(default)]`) says what `layers_that_fit` counts; a NEW `LayersCounted` variant needs a feature bit. Worker side: `arch-worker-memory.md`.
 
 ## A cache is charged to the memory it lives in (2026-10-13, FUTURE_WORK #262)

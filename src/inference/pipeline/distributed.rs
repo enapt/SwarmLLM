@@ -997,13 +997,13 @@ impl PipelineExecutor {
         if let Err(ours) = ours {
             // The peers' verdicts are noted for the re-plan this refusal
             // starts, as when both were awaited together.
-            let _ = self.peers_room.before_a_send().await;
+            let _ = self.peers_room.answered().await;
             return Err(ours);
         }
         if super::prompt_admission::asked_beside_the_pass() {
             return Ok(());
         }
-        self.peers_room.before_a_send().await
+        self.peers_room.answered().await
     }
 
     /// The forward as it always ran, with the peer-error check — what
@@ -1042,7 +1042,7 @@ impl PipelineExecutor {
     // own the error check. Clippy skips the `pub(super)` wrapper under
     // `avoid-breaking-exported-api` and flags only this private half.
     #[allow(clippy::too_many_arguments)]
-    async fn forward_through_segments_inner(
+    pub(super) async fn forward_through_segments_inner(
         &mut self,
         request_id: uuid::Uuid,
         sequence_num: u32,
@@ -2537,6 +2537,14 @@ impl PipelineExecutor {
             original_failure,
             precomputed_vision,
         } = input;
+        // A short prompt went out ahead of the room answer (#812): a peer
+        // without room refuses the forward AND the question, and the question's
+        // verdict decides, as where the pass waited for it. It holds the peer
+        // to the layers it counted; read as a second refusal, the forward's
+        // own words barred it from the re-plan. In already on any other pass.
+        if sequence_num == 0 {
+            self.peers_room.answered().await?;
+        }
         // A prompt pass resuming from what the segments stored (FUTURE_WORK
         // #10) cannot be taken over: a stand-in holds nothing before
         // `resume_at`, and would compute the rest of the prompt with no opening

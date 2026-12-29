@@ -4563,6 +4563,111 @@ mod tests {
         ));
     }
 
+    /// A short prompt sent ahead of the room answer (#812) to a peer that turns
+    /// out to have no room is refused twice, the forward first: the pass still
+    /// ends as the answer says, the peer held to the layers it counted and not
+    /// barred, and no stand-in is tried before the re-plan.
+    #[tokio::test(start_paused = true)]
+    async fn a_prompt_sent_ahead_and_refused_ends_as_the_room_answer_says() {
+        use swarmllm_types::node::features::PROMPT_ADMISSION;
+        let state = make_test_state();
+        let (tx, mut rx) = mpsc::channel::<NetworkCommand>(64);
+        let request = make_test_request(&state);
+        let request_id = request.id;
+        let (a, b) = (NodeId([0xA1; 32]), NodeId([0xB2; 32]));
+        for (node, byte) in [(&a, 0xA1u8), (&b, 0xB2)] {
+            state.peer_id_map.insert(node.clone(), vec![byte]);
+            state
+                .peer_registry
+                .insert(node.clone(), peer_advertising(node, PROMPT_ADMISSION));
+            state.connected_node_ids.insert(node.clone());
+        }
+        let model = ModelId("test-model".into());
+        state.note_peer_model_resident(&a, &model);
+        state.note_peer_ran(&a, &model, vec![(0, 32)]);
+        let assignment = PipelineAssignment {
+            request_id,
+            segments: vec![remote_segment(&a, (0, 32))],
+            standbys: vec![remote_segment(&b, (0, 32))],
+            tp_groups: vec![],
+            supports_speculative: false,
+        };
+        state
+            .active_pipelines
+            .insert(request_id, assignment.clone());
+        let mut executor = PipelineExecutor::new(state.clone(), tx.clone(), request, assignment);
+        let (peer_state, holder) = (state.clone(), a.clone());
+        let peers = tokio::spawn(async move {
+            let mut sent_to = Vec::new();
+            while let Some(cmd) = rx.recv().await {
+                match cmd {
+                    NetworkCommand::SendDirectMessage {
+                        message: SwarmMessage::PromptAdmissionAsk(ask),
+                        ..
+                    } => {
+                        let (peer_state, holder) = (peer_state.clone(), holder.clone());
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                            let (_, waiter) = peer_state
+                                .pending_prompt_admissions
+                                .remove(&(ask.ask_id, holder))
+                                .expect("the question is awaited");
+                            let _ = waiter.send(PromptAdmissionVerdict::Refused {
+                                message: "not enough memory".into(),
+                                layers_that_fit: 9,
+                                counted: LayersCounted::Caches,
+                            });
+                        });
+                    }
+                    NetworkCommand::SendTensor {
+                        target_peer_bytes,
+                        forward,
+                    } => {
+                        sent_to.push(target_peer_bytes);
+                        let refusal = LayerResult {
+                            locally_constructed: false,
+                            ..LayerResult::error(
+                                forward.request_id,
+                                "Worker: Service unavailable: no room for this conversation",
+                            )
+                        };
+                        assert!(peer_state.resolve_pending_layer_result(Some(&holder), refusal));
+                    }
+                    _ => {}
+                }
+            }
+            sent_to
+        });
+        executor.peers_room = prompt_admission::PeersRoomAnswer::ask(
+            state.clone(),
+            tx,
+            request_id,
+            model,
+            vec![(a.clone(), vec![(0, 32)])],
+            33,
+            None,
+        );
+        let result = executor
+            .forward_through_segments_inner(request_id, 0, 0, b"hello".to_vec(), None, false, &[])
+            .await;
+        drop(executor);
+        let sent_to = peers.await.unwrap();
+        let error = result.expect_err("the peer has no room");
+        assert!(
+            matches!(error, SwarmError::ServiceUnavailable(_)),
+            "the class the router re-plans: {error:?}"
+        );
+        assert_eq!(sent_to, vec![vec![0xA1]], "sent ahead, and to nobody else");
+        assert!(
+            !state.holder_blacklisted_for_request(request_id, &a),
+            "it said how many layers it has room for"
+        );
+        assert_eq!(
+            state.peer_prompt_fits_for_request(request_id, &a)[0].layers,
+            9
+        );
+    }
+
     /// With more than one standby, a refusal moves the segment on to the next
     /// one, and the loop resumes with what THAT standby computed; the segment
     /// is re-pointed at it for the rest of the request.
