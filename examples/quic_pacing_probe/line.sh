@@ -21,6 +21,9 @@ ip netns exec r sysctl -qw net.ipv4.ip_forward=1
 tc -n r qdisc add dev r1 root tbf rate "${R}mbit" burst 16k limit "${QUEUE}k" || exit 1
 tc -n r qdisc add dev r0 root netem delay "${RTT}ms" limit 100000 || exit 1
 [ "$LOSS" = 0 ] || tc -n c qdisc add dev c0 root netem loss "$LOSS%" limit 100000 || exit 1
+# STEP="<after s> <round trip ms> [<Mbit/s>]": what the line changes to while it is in use.
+[ -z "${STEP:-}" ] || { read -r after to rate <<< "$STEP"; (sleep "$after"; tc -n r qdisc change dev r0 root netem delay "${to}ms" limit 100000
+  [ -z "$rate" ] || tc -n r qdisc change dev r1 root tbf rate "${rate}mbit" burst 16k limit "${QUEUE}k") & }
 export CERT=$D/cert AT=10.2.0.2:4433
 ip netns exec s "$B" server > "$D/server" 2>&1 & server=$!
 for _ in $(seq 1 100); do [ -s "$CERT" ] && break; sleep .05; done

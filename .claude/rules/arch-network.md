@@ -187,7 +187,7 @@ A distance goes through **`network::manager::physical_rtt_ms`**. A/B `…_SUBSTR
 
 ## A burst is paced by the link, not by a window it never fills (#318)
 
-QUIC runs BBR via **`network::transport::quic_congestion`** (A/B `…_QUIC_CC=cubic`). On a losing line small messages go twice (`EarlyCopies`, A/B `…_QUIC_COPIES=0`). Only a transfer that FILLS the line is spaced by its measured rate; a burst keeps 4 times that until the line loses packets (`bbr/line_loss.rs`).
+QUIC runs BBR via **`network::transport::quic_congestion`** (A/B `…_QUIC_CC=cubic`). On a losing line small messages go twice (`EarlyCopies`, A/B `…_QUIC_COPIES=0`). Only a transfer that FILLS the line is spaced by its measured rate; a burst keeps 4 times that until the line loses packets (`bbr/line_loss.rs`). The path's length is measured again when a round trip contradicts it (`bbr/path_length.rs`), or a longer path crawls for good.
 
 → § "A transfer is paced at the rate measured…", § "A QUIC stream behind lost packets is kept…", § "A burst is paced by the link…", § "A small message on a line…"
 

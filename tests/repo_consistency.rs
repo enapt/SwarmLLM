@@ -14915,9 +14915,12 @@ fn quic_runs_on_the_vendored_quinn_proto_that_keeps_a_lossy_stream() {
         bbr.contains("self.line_loss.is_lossy(now)")
             && bbr.contains("fn pacing_rate(&self) -> Option<u64>")
             && !bbr.contains("self.cwnd_gain < target_window")
+            && bbr.contains(".contradicts(now, self.min_rtt")
+            && !bbr.contains("= rtt.min()")
             && connection.contains("self.path.pacing_window()"),
         "the vendored quinn-proto's BBR grows its window without limit again, or paces a transfer \
-         by it: a part upload then loses a quarter of its packets (docs/invariants/network.md \
+         by it: a part upload then loses a quarter of its packets; or its window is made for the \
+         shortest the path ever was, and a path that becomes longer crawls (docs/invariants/network.md \
          § \"A transfer is paced at the rate measured on the line\")"
     );
 }

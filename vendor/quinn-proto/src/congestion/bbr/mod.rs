@@ -9,6 +9,7 @@ use crate::congestion::ControllerMetrics;
 use crate::congestion::bbr::bw_estimation::BandwidthEstimation;
 use crate::congestion::bbr::line_loss::LineLoss;
 use crate::congestion::bbr::min_max::MinMax;
+use crate::congestion::bbr::path_length::PathLength;
 use crate::connection::RttEstimator;
 use crate::{Duration, Instant};
 
@@ -17,6 +18,7 @@ use super::{BASE_DATAGRAM_SIZE, Controller, ControllerFactory};
 mod bw_estimation;
 mod line_loss;
 mod min_max;
+mod path_length;
 
 /// Experimental! Use at your own risk.
 ///
@@ -65,6 +67,8 @@ pub struct Bbr {
     app_limited: bool,
     /// Whether the line has lost what went over its measured rate (SwarmLLM patch).
     line_loss: LineLoss,
+    /// The path's length, measured again while in use (SwarmLLM patch).
+    path_length: PathLength,
     /// How many round trips in a row the connection had more to send than the window let out
     /// (SwarmLLM patch).
     filled_rounds: u32,
@@ -112,6 +116,7 @@ impl Bbr {
             round_wo_bw_gain: 0,
             app_limited: false,
             line_loss: LineLoss::default(),
+            path_length: PathLength::default(),
             filled_rounds: 0,
             ack_aggregation: AckAggregationState::default(),
             random_number_generator: Pcg32::from_rng(&mut rand::rng()),
@@ -248,6 +253,7 @@ impl Bbr {
             // Do not decide on the time to exit ProbeRtt until the
             // |bytes_in_flight| is at the target small value.
             self.exit_probe_rtt_at = None;
+            self.path_length.probe_begins();
         }
 
         if self.mode == Mode::ProbeRtt {
@@ -264,6 +270,10 @@ impl Bbr {
                     }
                 }
                 Some(exit_time) if is_round_start && now >= exit_time => {
+                    if let Some(measured) = self.path_length.probe_ends(now) {
+                        self.min_rtt = measured;
+                    }
+                    self.min_rtt_timestamp = Some(now);
                     if !self.is_at_full_bandwidth {
                         self.enter_startup_mode();
                     } else {
@@ -293,7 +303,8 @@ impl Bbr {
     fn get_probe_rtt_cwnd(&self) -> u64 {
         const K_MODERATE_PROBE_RTT_MULTIPLIER: f32 = 0.75;
         if PROBE_RTT_BASED_ON_BDP {
-            return self.get_target_cwnd(K_MODERATE_PROBE_RTT_MULTIPLIER);
+            return self
+                .get_target_cwnd(K_MODERATE_PROBE_RTT_MULTIPLIER * self.path_length.probe_share());
         }
         self.min_cwnd
     }
@@ -432,16 +443,19 @@ impl Controller for Bbr {
         sent: Instant,
         bytes: u64,
         app_limited: bool,
-        rtt: &RttEstimator,
+        _rtt: &RttEstimator,
     ) {
         self.max_bandwidth.on_ack(now, sent, bytes);
         self.acked_bytes += bytes;
-        let expired = self.is_min_rtt_expired(now, app_limited);
-        if expired || self.min_rtt_timestamp.is_none() || self.min_rtt > rtt.min() {
-            self.min_rtt = rtt.min();
+        // Not `rtt.min()`: that is the smallest since the connection began, so a path that
+        // became longer kept a window made for the short one.
+        let sample = now.saturating_duration_since(sent);
+        self.path_length.on_ack(sample, app_limited);
+        if self.min_rtt_timestamp.is_none() || sample < self.min_rtt {
+            self.min_rtt = sample;
             self.min_rtt_timestamp = Some(now);
         }
-        self.min_rtt_expired |= expired;
+        self.min_rtt_expired |= self.is_min_rtt_expired(now, app_limited);
     }
 
     fn on_end_acks(
@@ -472,6 +486,9 @@ impl Controller for Bbr {
             if is_round_start {
                 self.current_round_trip_end_packet_number = self.max_sent_packet_number;
                 self.round_count += 1;
+                self.min_rtt_expired |=
+                    self.path_length
+                        .contradicts(now, self.min_rtt, self.is_at_full_bandwidth);
             }
         }
 
@@ -719,6 +736,8 @@ const MIN_BDP_RTT: Duration = Duration::from_millis(1);
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
     use super::*;
 
     #[test]
@@ -800,8 +819,144 @@ mod tests {
         bbr.on_sent(start, BASE_DATAGRAM_SIZE, 0);
         let ack = start + Duration::from_nanos(1);
         bbr.on_ack(ack, start, BASE_DATAGRAM_SIZE, false, &rtt);
+        bbr.min_rtt = Duration::from_secs(20);
         bbr.on_end_acks(ack, 0, false, Some(0));
         bbr.window();
+    }
+
+    /// A transfer that never stops over a line of `rate` bytes a second and a round trip of
+    /// `delay`, both of which may change; what the line has not sent yet waits in a queue.
+    struct Line {
+        bbr: Bbr,
+        rtt: RttEstimator,
+        start: Instant,
+        /// Milliseconds since the start.
+        t: u64,
+        rate: f64,
+        delay: u64,
+        /// When the line will have sent all it was given, in milliseconds.
+        free_at: f64,
+        /// Packets on their way: when each was sent and when its ACK arrives.
+        flying: VecDeque<(u64, f64)>,
+        pn: u64,
+        credit: f64,
+    }
+
+    impl Line {
+        const PACKET: u64 = 1200;
+
+        fn new(rate: f64, delay: u64) -> Self {
+            Self {
+                bbr: Bbr::new(Arc::new(BbrConfig::default()), Self::PACKET as u16),
+                rtt: RttEstimator::new(Duration::from_millis(delay)),
+                start: Instant::now(),
+                t: 0,
+                rate,
+                delay,
+                free_at: 0.0,
+                flying: VecDeque::new(),
+                pn: 0,
+                credit: 0.0,
+            }
+        }
+
+        /// How long what is sent now waits before the line takes it, in milliseconds.
+        fn waits(&self) -> f64 {
+            (self.free_at - self.t as f64).max(0.0)
+        }
+
+        /// Sends for `ms`; how many bytes a second were delivered meanwhile.
+        fn run(&mut self, ms: u64) -> f64 {
+            let mut delivered = 0;
+            for _ in 0..ms {
+                self.t += 1;
+                let now = self.start + Duration::from_millis(self.t);
+                let mut newest = None;
+                while let Some(&(sent, _)) = self.flying.front().filter(|p| p.1 <= self.t as f64) {
+                    self.flying.pop_front();
+                    let sent = self.start + Duration::from_millis(sent);
+                    self.rtt.update(Duration::ZERO, now - sent);
+                    self.bbr.on_ack(now, sent, Self::PACKET, false, &self.rtt);
+                    newest = Some(self.pn - 1 - self.flying.len() as u64);
+                    delivered += Self::PACKET;
+                }
+                if newest.is_some() {
+                    let in_flight = self.flying.len() as u64 * Self::PACKET;
+                    self.bbr.on_end_acks(now, in_flight, false, newest);
+                }
+                // As a connection spaces its packets: by the controller's rate where it has one,
+                // else by 1.25 windows a round trip (`PathData::pacing_window`).
+                let window = self.bbr.window();
+                let by_window = 1.25 * window as f64 / self.rtt.get().as_secs_f64().max(1e-3);
+                let pace = self.bbr.pacing_rate().map_or(by_window, |rate| rate as f64);
+                self.credit = (self.credit + pace / 1000.0).min(window as f64);
+                while self.credit >= Self::PACKET as f64
+                    && (self.flying.len() as u64 + 1) * Self::PACKET <= window
+                {
+                    self.credit -= Self::PACKET as f64;
+                    self.bbr.on_sent(now, Self::PACKET, self.pn);
+                    self.pn += 1;
+                    let gone =
+                        self.free_at.max(self.t as f64) + Self::PACKET as f64 * 1000.0 / self.rate;
+                    self.free_at = gone;
+                    self.flying.push_back((self.t, gone + self.delay as f64));
+                }
+            }
+            delivered as f64 * 1000.0 / ms as f64
+        }
+    }
+
+    /// The way to a computer 20 ms off becomes 120 ms long (a busy 4G cell, somebody else's
+    /// upload in the router's queue): what the line carries stays, and so must the transfer.
+    #[test]
+    fn a_line_that_becomes_longer_keeps_its_speed() {
+        let mut line = Line::new(2e6, 20);
+        line.run(10_000);
+        let before = line.run(2_000);
+        assert!(before > 1.8e6, "{before:.0} bytes a second at first");
+        line.delay = 120;
+        line.run(3_000);
+        let after = line.run(5_000);
+        assert!(
+            after > 1.5e6,
+            "{after:.0} bytes a second, {before:.0} before"
+        );
+        // Short again: a window for the long way would now be a queue.
+        line.delay = 20;
+        line.run(3_000);
+        let after = line.run(2_000);
+        assert!(after > 1.8e6, "{after:.0} bytes a second on the short way");
+        assert!(line.waits() < 60.0, "{:.0} ms of queue", line.waits());
+    }
+
+    /// The line itself slows down to a fifth: our own packets make the round trip longer. Asked,
+    /// the path is found as short as before, and the rate follows the line.
+    #[test]
+    fn a_line_that_becomes_slower_is_not_taken_for_a_longer_one() {
+        let mut line = Line::new(2e6, 20);
+        line.run(12_000);
+        line.rate = 4e5;
+        line.run(10_000);
+        let after = line.run(5_000);
+        assert!(after > 3.8e5, "{after:.0} bytes a second of 400,000");
+        assert!(line.waits() < 150.0, "{:.0} ms of queue", line.waits());
+    }
+
+    /// A LAN over Wi-Fi: 2 ms at best, mostly 5 to 30.
+    #[test]
+    fn a_line_whose_round_trip_jumps_about_keeps_its_speed() {
+        let mut line = Line::new(5e6, 2);
+        line.run(3_000);
+        let mut slowest = f64::MAX;
+        for ms in [8, 25, 5, 30, 12, 2, 28, 6, 18, 30, 9, 26, 4, 30, 15] {
+            line.delay = ms;
+            slowest = slowest.min(line.run(1_000));
+        }
+        // 1.3 to 2.7 MB/s in 300 runs (the gain cycle starts anywhere); 0.2 to 0.4 without it.
+        assert!(
+            slowest > 1e6,
+            "{slowest:.0} bytes a second in the slowest second"
+        );
     }
 
     /// A connection that sends 600 kB each second over a 200 ms round trip and is otherwise

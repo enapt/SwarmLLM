@@ -11,6 +11,7 @@
 //!
 //! `AT` is the server's address. `CC=cubic` runs Cubic, anything else BBR as the product does.
 //! `PROMPT=<bytes>` sends one message of that size before `pieces`, as a split's prompt pass is.
+//! `EVERY=<secs>` prints what went through in each such stretch (`STEP` of `line.sh` changes the line meanwhile).
 //! It runs the vendored quinn-proto; to measure another, change the `[patch]` in Cargo.toml.
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -19,6 +20,9 @@ use std::time::{Duration, Instant};
 use quinn::{Connection, Endpoint, ServerConfig, TransportConfig};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
+/// What the messages answered since the last line of the timeline took.
+static ANSWERED: Mutex<Vec<f64>> = Mutex::new(Vec::new());
+
 /// Sends one message and returns the milliseconds until its answer.
 async fn message(conn: Connection, bytes: usize) -> f64 {
     let start = Instant::now();
@@ -26,7 +30,31 @@ async fn message(conn: Connection, bytes: usize) -> f64 {
     send.write_all(&vec![1u8; bytes]).await.unwrap();
     send.finish().unwrap();
     recv.read_to_end(1024).await.unwrap();
-    start.elapsed().as_secs_f64() * 1000.0
+    let ms = start.elapsed().as_secs_f64() * 1000.0;
+    ANSWERED.lock().unwrap().push(ms);
+    ms
+}
+
+/// Prints, every `secs`, what the connection sent, its window and what its messages took.
+fn timeline(conn: Connection, secs: u64) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(secs));
+        tick.tick().await;
+        let (mut at, mut sent) = (0, 0);
+        loop {
+            tick.tick().await;
+            let stats = conn.stats();
+            at += secs;
+            println!(
+                "  {at:>3} s: {:>5.1} Mbit/s sent | window {} kB | round trip {:.0} ms | {}",
+                (stats.udp_tx.bytes - sent) as f64 * 8e-6 / secs as f64,
+                stats.path.cwnd / 1000,
+                stats.path.rtt.as_secs_f64() * 1000.0,
+                spread(std::mem::take(&mut *ANSWERED.lock().unwrap())),
+            );
+            sent = stats.udp_tx.bytes;
+        }
+    });
 }
 
 /// The median and the 95th percentile.
@@ -123,6 +151,9 @@ async fn main() {
     client.set_default_client_config(config);
     let connect = || async { client.connect(at, "localhost").unwrap().await.unwrap() };
     let conn = connect().await;
+    if let Ok(secs) = std::env::var("EVERY") {
+        timeline(conn.clone(), secs.parse().unwrap());
+    }
 
     let mut times = Vec::new();
     let mut small = Arc::default();
