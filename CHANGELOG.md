@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.3.368-alpha] — 2026-12-29
+
+**Your computer can rejoin by itself after a restart.** (#797)
+- "Start with this computer" is a new switch in the welcome and in Settings, for Windows, Mac and Linux desktops. It is off until you turn it on. Whoever set SwarmLLM up earlier is asked once, on the Dashboard.
+- Your system then starts SwarmLLM when you sign in, the way you had started it, and opens no browser page. Only the computer itself can switch it, not another device of your pool.
+- The .deb and .rpm packages have a service for this and show no switch; nor do containers.
+
+**Replies shared between computers start sooner.**
+- Where your own computer guesses the next words of a shared model, the first word had to wait for up to 2 MB of numbers from the other one. The word now comes first and the numbers behind it. On a test line (20 Mbit/s, 140 ms there and back) Qwen3.5 4B in two halves begins after 1.5 seconds instead of 2.0, and after a start 3.6 to 4.1 instead of 4.4 to 5.0. Both computers need this version for it. (#814)
+- A short question to a computer that has just run the model no longer waits to hear that it has room: 0.1 seconds on average between Thailand and Australia. (#812)
+
+**A computer that sends a model part no longer holds up everything else on the line.** (#642)
+- Up to a third of the packets of such a transfer were lost on the way, and the words of a shared reply waited behind them. A transfer now goes at the speed the line was measured to carry, and follows the line when it becomes slower or longer.
+- On a test line of 50 Mbit/s and 210 ms, a small message beside a transfer arrives after 230 ms instead of 730, and the transfer itself moves 49 Mbit/s instead of 32. Between Thailand and Australia a long prompt lost 38% of its packets before and 11% now.
+- It works with computers on older versions too.
+
+**Stopping.**
+- On Windows, closing the window or shutting the computer down now stops SwarmLLM properly: the other computers are told, and what it counted is saved. Before, the program was simply gone.
+- A computer whose router had opened a port for it stops in a quarter of a second instead of three.
+
+**Restarts and updates.** (#815)
+- A computer that restarts is dialled again for eight minutes, not one.
+- If a version ever ended as soon as it started, the next start would look for a newer one before anything else runs. No release is known to do this.
+- A computer that keeps restarting now says how its last run ended, in the diagnostics report and to the computers it is connected to. A node whose network or API part failed is started again by its service; it used to stay down.
+
+**Fixed.**
+- On a virtual machine whose host takes unused memory back, SwarmLLM could use up the swap while asking for it, and on a slow disk the system ended the program (v0.3.365 to v0.3.367). It now stops at 192 MB free. No other computer ever asked.
+- A run started with test switches in its environment says so in its log and in the diagnostics report.
+
 ## [0.3.367-alpha] — 2026-12-29
 
 **Without a graphics card, replies are written 5-60% faster, and recent processors read a prompt up to a third faster.** (#800)
