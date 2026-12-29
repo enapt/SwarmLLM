@@ -4951,18 +4951,20 @@ prompt piece's time on the line 602 → 453 ms (median), a check's unchanged (~1
 **A path that becomes longer** (found by the review before the release, the same day). The window is twice what the measured rate delivers in the SMALLEST round trip, and upstream takes the smallest of the
 connection's life. While the rate never fell that was only slow. With a rate that follows the line it is a spiral: over twice the smallest round trip a full window delivers less than the rate, the rate reads lower, the
 window follows. Ways to get there: a busy 4G cell, somebody else's upload in the router's queue, Wi-Fi, another route. `congestion/bbr/path_length.rs`: `min_rtt` is what the last ProbeRtt measured (BBRv3's
-`bbr_probe_rtt_min_delay`), and a whole round trip of a full window over twice `min_rtt` starts a ProbeRtt at once, at most one a second, its window cut to what is really delivered: at three quarters of the old one a line that became
-SLOWER kept a queue of our own packets, read as distance (200 ms of it).
+`bbr_probe_rtt_min_delay`), and a whole round trip of a full window over twice `min_rtt` that delivered under 95% of the measured rate starts a ProbeRtt at once, at most one a second, its window cut to what is really delivered: at three quarters of the old one a line that became
+SLOWER kept a queue of our own packets, read as distance (200 ms of it). The "under 95%" is what tells a longer path from a queue of our own, which delivers the full rate: without it a message of several windows on a near line set off a
+probe each time (600 KB on 16 Mbit/s, 20 ms: 389-392 ms against 328; 3 MB on 30 Mbit/s, 25 ms: 941 against 864).
 
 | line, a transfer | v0.3.367 | rate follows, lifetime minimum | now |
 |---|---|---|---|
 | 16 Mbit/s, 20 ms → 120 ms (real sockets, `STEP="9 120"`) | 6.5 Mbit/s in one run, 7 rising to 15.5 within 12 s in another | 0.8, for good (both runs) | 13.0 in the first 3 s, then 15.0-15.7 |
+| 16 Mbit/s, 20 ms → 55 ms | | 8.3, falling to 5.3 | 14.4 in the first 3 s, then 15.2-15.6 |
 | 16 → 4 Mbit/s, 20 ms; 43 KB beside it | 369 ms | 206 ms | 206 ms |
 | simulated, 2 MB/s, 20 → 120 ms | | 0.06 MB/s after 14 s | 2.0 from the second second |
 | simulated, 30 MB/s, 1 ms, spikes to 20 ms | | 1.3 MB/s in the worst second | 19.7 |
 
 quiche's and Linux's own rule (a new sample every 10 s) was simulated beside them: ten seconds of the spiral each time (2.0 → 0.16 MB/s, back after 11 s). Every line of the table above was measured again with it: the same within
-the runs' spread. Tests: `a_line_that_becomes_longer_keeps_its_speed`, `a_line_that_becomes_slower_is_not_taken_for_a_longer_one`, `a_line_whose_round_trip_jumps_about_keeps_its_speed` (a simulated line, red without it).
+the runs' spread. Tests: `a_line_that_becomes_longer_keeps_its_speed`, `a_line_that_becomes_slower_is_not_taken_for_a_longer_one`, `a_line_whose_round_trip_jumps_about_keeps_its_speed`, `a_message_of_several_windows_is_not_taken_for_a_longer_path` (a simulated line; each red without its part).
 
 **Tried and dropped:**
 - *The upstream fix as it is*: a 280 KB tree took 151 ms against 123 (100 Mbit/s, 100 ms) and 280 against 233 (210 ms). The rate measured on a line that is

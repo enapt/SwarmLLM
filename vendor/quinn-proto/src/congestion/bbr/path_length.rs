@@ -44,21 +44,18 @@ impl PathLength {
         }
     }
 
-    /// A round trip has ended. Was all of it over twice `min_rtt`, more than a queue of our own
-    /// making explains while the line keeps its rate? Not asked in Startup (`past_startup`),
-    /// where the window never shrinks and nothing is lost by waiting.
-    pub(super) fn contradicts(
-        &mut self,
-        now: Instant,
-        min_rtt: Duration,
-        past_startup: bool,
-    ) -> bool {
+    /// A round trip has ended. Was all of it over twice `min_rtt`, so that a full window delivers
+    /// less than the measured rate? `may_ask`: it did deliver less, and Startup is over (there the
+    /// window never shrinks, so nothing is lost by waiting). A window with an ACK or two more than
+    /// twice the path's worth queues as long, but delivers the rate: asked then, 600 KB on
+    /// 16 Mbit/s took 389 ms instead of 328.
+    pub(super) fn contradicts(&mut self, now: Instant, min_rtt: Duration, may_ask: bool) -> bool {
         let window_bound = std::mem::take(&mut self.window_bound);
         let Some(least) = self.round.take() else {
             return false;
         };
         let explained = min_rtt.max(super::MIN_BDP_RTT) * 2;
-        let asks = past_startup
+        let asks = may_ask
             && window_bound
             && least > explained
             && self

@@ -123,7 +123,7 @@ swarmllm/
 │   │                          small message is sent twice and a probe carries data (#762). quinn PR #2976: the stream assembler merges each run of
 │   │                          contiguous data into one buffer and its gap limit grows with the data buffered
 │   │                          (1,024 → 8,192) — a stream behind lost packets is kept, not closed "too many gaps"
-│   │                          (#429); 360 tests, `--lib`, CI `vendored.yml`; guard
+│   │                          (#429); 361 tests, `--lib`, CI `vendored.yml`; guard
 │   │                          `quic_runs_on_the_vendored_quinn_proto_that_keeps_a_lossy_stream`)
 │   └── rayon-core/            (1.13.0 + ONE patch: an idle worker spins 200 µs before it sleeps — `sleep/mod.rs`
 │                              `spin_budget`, `SWARMLLM_RAYON_SPIN_US=0` = upstream; small decode regions stop

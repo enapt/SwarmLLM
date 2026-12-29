@@ -486,9 +486,14 @@ impl Controller for Bbr {
             if is_round_start {
                 self.current_round_trip_end_packet_number = self.max_sent_packet_number;
                 self.round_count += 1;
-                self.min_rtt_expired |=
-                    self.path_length
-                        .contradicts(now, self.min_rtt, self.is_at_full_bandwidth);
+                // A queue of our own delivers the measured rate; a longer path does not.
+                let estimate = self.max_bandwidth.get_estimate();
+                let delivers_less = self
+                    .max_bandwidth
+                    .take_round_best()
+                    .is_some_and(|best| best < estimate / 100 * 95);
+                let may_ask = self.is_at_full_bandwidth && delivers_less;
+                self.min_rtt_expired |= self.path_length.contradicts(now, self.min_rtt, may_ask);
             }
         }
 
@@ -824,7 +829,7 @@ mod tests {
         bbr.window();
     }
 
-    /// A transfer that never stops over a line of `rate` bytes a second and a round trip of
+    /// A transfer that never stops, or one message after another ([`Self::message`]), over a line of `rate` bytes a second and a round trip of
     /// `delay`, both of which may change; what the line has not sent yet waits in a queue.
     struct Line {
         bbr: Bbr,
@@ -840,6 +845,8 @@ mod tests {
         flying: VecDeque<(u64, f64)>,
         pn: u64,
         credit: f64,
+        /// Packets there still are to send.
+        left: u64,
     }
 
     impl Line {
@@ -857,7 +864,18 @@ mod tests {
                 flying: VecDeque::new(),
                 pn: 0,
                 credit: 0.0,
+                left: u64::MAX,
             }
+        }
+
+        /// Sends `bytes` and nothing else; the milliseconds until all of it is acknowledged.
+        fn message(&mut self, bytes: u64) -> u64 {
+            self.left = bytes / Self::PACKET;
+            let start = self.t;
+            while self.left > 0 || !self.flying.is_empty() {
+                self.run(1);
+            }
+            self.t - start
         }
 
         /// How long what is sent now waits before the line takes it, in milliseconds.
@@ -876,13 +894,15 @@ mod tests {
                     self.flying.pop_front();
                     let sent = self.start + Duration::from_millis(sent);
                     self.rtt.update(Duration::ZERO, now - sent);
-                    self.bbr.on_ack(now, sent, Self::PACKET, false, &self.rtt);
+                    self.bbr
+                        .on_ack(now, sent, Self::PACKET, self.left == 0, &self.rtt);
                     newest = Some(self.pn - 1 - self.flying.len() as u64);
                     delivered += Self::PACKET;
                 }
                 if newest.is_some() {
                     let in_flight = self.flying.len() as u64 * Self::PACKET;
-                    self.bbr.on_end_acks(now, in_flight, false, newest);
+                    self.bbr
+                        .on_end_acks(now, in_flight, self.left == 0, newest);
                 }
                 // As a connection spaces its packets: by the controller's rate where it has one,
                 // else by 1.25 windows a round trip (`PathData::pacing_window`).
@@ -890,10 +910,12 @@ mod tests {
                 let by_window = 1.25 * window as f64 / self.rtt.get().as_secs_f64().max(1e-3);
                 let pace = self.bbr.pacing_rate().map_or(by_window, |rate| rate as f64);
                 self.credit = (self.credit + pace / 1000.0).min(window as f64);
-                while self.credit >= Self::PACKET as f64
+                while self.left > 0
+                    && self.credit >= Self::PACKET as f64
                     && (self.flying.len() as u64 + 1) * Self::PACKET <= window
                 {
                     self.credit -= Self::PACKET as f64;
+                    self.left -= 1;
                     self.bbr.on_sent(now, Self::PACKET, self.pn);
                     self.pn += 1;
                     let gone =
@@ -940,6 +962,25 @@ mod tests {
         let after = line.run(5_000);
         assert!(after > 3.8e5, "{after:.0} bytes a second of 400,000");
         assert!(line.waits() < 150.0, "{:.0} ms of queue", line.waits());
+    }
+
+    /// A message of several windows on a connection that has filled its line before queues for
+    /// longer than twice the path, and it is our own queue: the line delivers all it can.
+    #[test]
+    fn a_message_of_several_windows_is_not_taken_for_a_longer_path() {
+        let mut line = Line::new(2e6, 20);
+        line.run(12_000);
+        line.message(1200);
+        let mut took: Vec<u64> = (0..15)
+            .map(|_| {
+                line.left = 0;
+                line.run(900);
+                line.message(600_000)
+            })
+            .collect();
+        took.sort_unstable();
+        // 300 ms for the line, 20 for the path.
+        assert!(took[7] < 345, "{took:?}");
     }
 
     /// A LAN over Wi-Fi: 2 ms at best, mostly 5 to 30.

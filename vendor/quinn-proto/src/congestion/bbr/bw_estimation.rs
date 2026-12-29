@@ -31,6 +31,8 @@ pub(crate) struct BandwidthEstimation {
     batch: Option<(Instant, SendState)>,
     max_filter: MinMax,
     acked_at_last_window: u64,
+    /// The highest sample since [`Self::take_round_best`] last asked (SwarmLLM patch).
+    round_best: u64,
 }
 
 /// What a packet's delivery rate is measured from.
@@ -118,9 +120,15 @@ impl BandwidthEstimation {
         else {
             return;
         };
+        self.round_best = self.round_best.max(bandwidth);
         if !(app_limited || state.app_limited) || bandwidth >= self.max_filter.get() {
             self.max_filter.update_max(current_round, bandwidth);
         }
+    }
+
+    /// The best delivery rate of the round trip that ends now, if it gave a sample.
+    pub(crate) fn take_round_best(&mut self) -> Option<u64> {
+        Some(std::mem::take(&mut self.round_best)).filter(|best| *best > 0)
     }
 
     pub(crate) fn get_estimate(&self) -> u64 {
