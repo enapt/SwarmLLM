@@ -1302,6 +1302,40 @@ mod tests {
         assert!(held_back(outside));
     }
 
+    /// A part the storage limit took back is not fetched straight back into its
+    /// run (#817): the run waits three hours, and is then begun again. A card in
+    /// Australia took one back two minutes after the limit had given it up, and
+    /// gave it up again within the hour (2026-12-29).
+    #[tokio::test]
+    async fn a_run_the_storage_limit_took_a_part_of_waits_before_it_is_begun_again() {
+        let f = full(9, &["mine"]);
+        let mine = &f.models[0];
+        let run = f.run(mine);
+        let offered = || {
+            let local = f.state.identity.node_id().clone();
+            let report = f.manager.remaining_budget(&local);
+            f.manager
+                .runs_worth_fetching(f.manager.gather_candidates(&local, 0), &report)
+                .iter()
+                .filter(|c| c.asks_room == Some(RoomFor::Placed))
+                .count()
+        };
+        let gave_back = |how, secs_ago: i64| {
+            f.state.models.part_moves.note(
+                &f.part(mine, run[0]),
+                how,
+                chrono::Utc::now().timestamp() - secs_ago,
+            );
+        };
+        gave_back(crate::types::PartMoveKind::GaveBackForRoom, 120);
+        assert_eq!(offered(), run.len(), "control: given back for another part");
+        gave_back(crate::types::PartMoveKind::GaveBackOverTheLimit, 60);
+        assert!(f.manager.gave_back_lately(&candidate(mine, run[0])));
+        assert_eq!(offered(), 0, "the disk had no room for it a minute ago");
+        f.state.models.part_moves.age(6 * 3600);
+        assert_eq!(offered(), run.len(), "and the run is begun again later");
+    }
+
     /// The Australian card's evening (2026-12-22): three models planned here,
     /// each asked for in turn, an hour apart, and halving every half hour, on a
     /// full disk with room for two runs: one whole and in use, two begun. The

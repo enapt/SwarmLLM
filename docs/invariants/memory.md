@@ -1624,6 +1624,15 @@ it), 3 h after its first give-back of the week, doubled for each further one, ne
 swarm (#518; asked first) or a model its owner chose — a hold that keeps the swarm from a part it lacks costs more than
 the churn. What the OWNER downloads or removes is never recorded, so never told. A retried fetch is one move.
 
+**A part the storage limit took back waits in a run too** (2026-12-30, #817). A part of this computer's card run is
+exempt from the hold, since a run is given up only whole (#703) and one part held back would hold back the run. The
+storage limit is above that rule: it takes parts of a run as well. A card in Australia, its disk at the limit, gave back
+all five parts of a small model within a second, planned a run of the last of them into the room that was left over,
+fetched it 116 s later, gave it back after 43 minutes and fetched it again (`fleet_report.py`, 2026-12-29). So the
+exemption covers every give-back but `GaveBackOverTheLimit`: that part waits as any part wanted here does, 3 h and then
+doubled, and its run with it (`whole_runs::a_part_waits`). Test:
+`a_run_the_storage_limit_took_a_part_of_waits_before_it_is_begun_again`.
+
 **And peers say why** (`NodeCapability::part_moves`, additive, the newest 16 of the last day, bounded at the door by
 `keep_part_moves_bounded`; `/api/admin/peers`, `examples/fleet_report.py`): a parts list says what a computer holds,
 never why that changed. A move alone republishes nothing (`capability_news`); the next round carries it.

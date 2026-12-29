@@ -114,10 +114,11 @@ impl PartMoves {
         took.from_several = from_several;
     }
 
-    /// How long ago, in seconds, this computer gave `part` back, and how many
-    /// times this week — `None` where it did not, or has taken the part again
-    /// since. A clock set back counts from the give-back either way.
-    fn given_back(&self, part: &ShardId, now: i64) -> Option<(i64, u32)> {
+    /// How long ago, in seconds, this computer gave `part` back, how many
+    /// times this week, and by which rule last — `None` where it did not, or
+    /// has taken the part again since. A clock set back counts from the
+    /// give-back either way.
+    fn given_back(&self, part: &ShardId, now: i64) -> Option<(i64, u32, PartMoveKind)> {
         let moves = self.lock();
         let of_it = || moves.iter().filter(|m| is_of(m, part));
         let last = of_it().next_back().filter(|m| m.how.gave_back())?;
@@ -125,7 +126,7 @@ impl PartMoves {
         let times = of_it()
             .filter(|m| m.how.gave_back() && now.abs_diff(m.at) <= KEPT_SECS.unsigned_abs())
             .count();
-        Some((ago, u32::try_from(times).unwrap_or(u32::MAX)))
+        Some((ago, u32::try_from(times).unwrap_or(u32::MAX), last.how))
     }
 
     /// Did this computer's own rules take a part of `model` within `window`
@@ -249,6 +250,14 @@ impl AutoShardManager {
     /// part of this computer's card run: a run is begun only where all of it
     /// fits and is given up only whole (#703), and one part held back for a day
     /// would hold back the run.
+    ///
+    /// But a part the storage limit took back waits, in a run too (#817): the
+    /// limit outranks the rule that a run goes only whole. A full card in
+    /// Australia gave back all five parts of a small model, planned a run of
+    /// the last one into the room that left over, fetched it two minutes later
+    /// from others' uplinks, gave it back 43 minutes on, and fetched it again
+    /// (2026-12-29). It waits as any part wanted here does, and its run with it
+    /// (`whole_runs::a_part_waits`).
     pub(super) fn gave_back_lately(&self, candidate: &ShardCandidate) -> bool {
         if candidate.holder_count == 0
             || candidate.asks_room == Some(RoomFor::Hole)
@@ -261,13 +270,17 @@ impl AutoShardManager {
             model_id: candidate.model_id.clone(),
             index: candidate.shard_index,
         };
-        if candidate.asks_room == Some(RoomFor::Placed) && self.in_a_run_taken_whole(&part) {
-            return false;
-        }
         let now = chrono::Utc::now().timestamp();
-        let Some((ago, times)) = self.shared_state.models.part_moves.given_back(&part, now) else {
+        let Some((ago, times, how)) = self.shared_state.models.part_moves.given_back(&part, now)
+        else {
             return false;
         };
+        if how != PartMoveKind::GaveBackOverTheLimit
+            && candidate.asks_room == Some(RoomFor::Placed)
+            && self.in_a_run_taken_whole(&part)
+        {
+            return false;
+        }
         let hold = hold_secs(candidate.asks_room.is_some(), times);
         if ago >= hold {
             return false;
@@ -278,6 +291,7 @@ impl AutoShardManager {
                 shard = part.index,
                 gave_back_secs_ago = ago,
                 times_this_week = times,
+                by = ?how,
                 hold_secs = hold,
                 asks_room = ?candidate.asks_room,
                 "DIAG: not fetching back a part this computer gave back (#682), one of them \
@@ -347,15 +361,17 @@ mod tests {
         assert!(!moves.note(&part(3), PartMoveKind::TookAScarcePart, 160));
         assert_eq!(moves.given_back(&part(3), 200), None, "it is here");
         assert!(moves.note(&part(3), PartMoveKind::GaveBackForRoom, 200));
-        assert_eq!(moves.given_back(&part(3), 260), Some((60, 1)));
+        let for_room = PartMoveKind::GaveBackForRoom;
+        assert_eq!(moves.given_back(&part(3), 260), Some((60, 1, for_room)));
         assert_eq!(moves.given_back(&part(4), 260), None);
         assert!(moves.note(&part(3), PartMoveKind::TookAHole, 300));
         assert_eq!(moves.given_back(&part(3), 360), None);
         assert!(moves.note(&part(3), PartMoveKind::GaveBackOverTheLimit, 400));
-        assert_eq!(moves.given_back(&part(3), 400), Some((0, 2)));
+        let over = PartMoveKind::GaveBackOverTheLimit;
+        assert_eq!(moves.given_back(&part(3), 400), Some((0, 2, over)));
         assert_eq!(
             moves.given_back(&part(3), 200),
-            Some((200, 1 + 1)),
+            Some((200, 1 + 1, over)),
             "a clock set back still counts from the give-back"
         );
     }
@@ -402,6 +418,7 @@ mod tests {
         before.persist(&db);
         let after = PartMoves::default();
         after.restore(&db);
-        assert_eq!(after.given_back(&part(7), 1_060), Some((60, 1)));
+        let spare = PartMoveKind::GaveBackASpareCopy;
+        assert_eq!(after.given_back(&part(7), 1_060), Some((60, 1, spare)));
     }
 }
