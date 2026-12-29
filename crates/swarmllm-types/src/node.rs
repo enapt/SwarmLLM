@@ -938,10 +938,8 @@ pub struct HostAsked {
     pub wanted_mb: u64,
     pub returned_mb: u64,
     pub took_s: u64,
-    /// It gave nothing while memory was left, so the ask went past what was free.
-    pub pressed: bool,
-    /// Why the ask ended: `enough`, `stood_still`, `swapping`, `no_swap_left`,
-    /// `needed_elsewhere`, `out_of_time`, `interrupted` or `failed`. Text, so that
+    /// Why the ask ended: `enough`, `stood_still`, `swapping`, `needed_elsewhere`,
+    /// `out_of_time`, `interrupted` or `failed`. Text, so that
     /// a later build's new reason does not cost an older one the whole capability.
     pub ended: String,
 }
@@ -2523,12 +2521,13 @@ mod version_compat_tests {
         let mut v = base_fields();
         v["host_asked"] = serde_json::json!({
             "held_mb": 5538, "wanted_mb": 3000, "returned_mb": 384, "took_s": 20,
+            // Said by v0.3.365 to .367, read by nobody since.
             "pressed": true, "ended": "a_later_reason",
         });
         let mut cap: NodeCapability = serde_json::from_value(v).unwrap();
         cap.keep_host_asked_bounded();
         let asked = cap.host_asked.clone().unwrap();
-        assert_eq!((asked.returned_mb, asked.pressed), (384, true));
+        assert_eq!(asked.returned_mb, 384);
         assert_eq!(asked.ended, "a_later_reason");
         let back: NodeCapability =
             serde_json::from_value(serde_json::to_value(&cap).unwrap()).unwrap();

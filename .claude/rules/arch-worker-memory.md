@@ -214,7 +214,7 @@ Prune's soft-unload narrows only the largest idle model, only when our CHARGED m
 
 ## Machine memory is read in one place, under the cgroup's limit
 
-**`daemon::machine_memory::machine_memory()`** reads it. Guard: `machine_memory_is_read_in_one_place`. A VM's host's part (`daemon::balloon`, #793) is offered as far as it came back; a charge judges `RamBudget::standing()`, after `fetch_from_the_host`. A Mac: page counts (`mac_memory`, #794); what compressing gives is the OWNER's (`judging`).
+**`daemon::machine_memory::machine_memory()`**. Guard: `machine_memory_is_read_in_one_place`. A VM's host's part (`daemon::balloon`, #793) is offered as far as it came back, asked for only out of free memory; a charge judges `RamBudget::standing()`, after `fetch_from_the_host`. A Mac: page counts (`mac_memory`, #794); what compressing gives is the OWNER's (`judging`).
 
 → `docs/invariants/memory.md` § "Machine memory is read in one place…", § "Memory a virtual machine's host holds", § "A Mac's programs are not free memory"
 

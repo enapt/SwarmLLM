@@ -8991,28 +8991,13 @@ programs first, and the level only "if it isn't at Maximum yet", in 21 languages
 - *An ask that came short is the new figure*, so a host that stops giving ends the offer after one refused load; the
   requester then goes to another holder (`LocalMemoryUnavailable`). One cut short by this machine's own doings (it swapped,
   something needed its last memory, work came) says nothing against the host: the figure stands, asked again in ten minutes.
-- *Asking is taking, in small steps*: 64 MB at a time, waiting while the balloon shrinks, and gently never below 192 MB
-  free; over after 12 s without movement, at 64 MB swapped out, below 96 MB free, or after 60 s (180 s when only learning).
-  A host that HAS given is worth more of other programs' idle memory: from its first answer the ask goes on to 384 MB
-  swapped out, where the swap has the room of a shortage (the reported ask was let go 4 s in, 192 MB returned).
-- *A host that stopped giving is asked with a shortage*, whether it gave nothing or a little (`Pressing`; until 2026-12-29
-  only the first: the reported host stood still at 320, 384 and 730 MB of 5,500). 128 MB past what is free, held for 12 s: 16 MB
-  more wherever 32 are available again (`HOLD_STEP_MB`), as far as the swap of one shortage goes. What the machine swapped
-  for it is let go of as soon as the host gives, and the next shortage comes once it stands still. One may swap 384 MB
-  (counted from its own start), and none is made once 384 MB stay out: other programs' idle memory, which does not come
-  back in by itself. A balloon that drifts by less than 16 MB has not given (`AN_ANSWER_MB`). Never in a child
-  process: a kill there stops the whole service (systemd's `OOMPolicy=stop`). A host known to answer to one is pressed at once,
-  one that a shortage brought nothing from is not pressed again while that is counted on (`Learned::a_shortage_brings`): each
-  load would swap programs out for nothing. Off: `SWARMLLM_PRESS_HOST=0`.
-- *Only as large as the swap takes* (`Reading::swap_for_a_shortage_mb`): what leaves a fifth of all swap free
-  (`systemd-oomd` ends programs from 90 % used), 192 to 384 MB, on a machine with 512 or more. A fixed 384 wanted 588 MB free of the
-  reported machine's 1,024, 22 more than it had. The steps stop where the next would go past it, and the shortage is held there. Under a memory limit, or where the cgroup may not swap (Kubernetes), none:
-  that shortage would be the cgroup's, which ends a program of ours, and not the machine's, which a host answers to
-  (`machine_memory::swap_an_ask_may_fill`). What may be filled is kept apart from the machine's own swap (`Reading::may_fill_mb`):
-  the stop at 64 MB swapped out reads the machine's, or under a memory limit it could never fire (review, 2026-12-28).
-- *An ask the SWAP ended is not the host's answer* (`NoSwapLeft`): what it returned before stays counted on. After a press it
-  is not repeated for six hours either, or each repeat would swap more programs out.
-- *What is swapped out is not counted as free* while an ask holds it: letting go returns swap, not memory.
+- *Asking is taking, in small steps*: 64 MB at a time, waiting while the balloon shrinks, and never below 192 MB free;
+  over after 12 s without movement (a balloon that drifts by less than 16 MB has not moved, `AN_ANSWER_MB`), at 64 MB swapped
+  out, below 96 MB free, or after 60 s (180 s when only learning).
+- *Never past what is free, whatever the swap reads* (2026-12-29; the section's last part has the measurements). Some hosts give
+  only to a guest that has run out, and v0.3.365 to v0.3.367 ran it out for them, "as far as the swap takes". The kernel ended
+  the node for it in a real guest. A host that gives only then is worth less than the node: its memory is simply not offered.
+  Test `no_ask_runs_the_machine_short`.
 - *How the last ask ended is told* (`NodeCapability::host_asked`, `/api/admin/peers`): an ask that learned nothing on a
   computer nobody can look into was indistinguishable from a host that gives nothing.
 - *An ask that learns is invisible.* What it took counts as free (`machine_memory` adds `balloon::taken_bytes`), and every
@@ -9040,33 +9025,33 @@ again, then a fetch of half of what was counted on:
 
 No page was swapped out in any of them. Null controls: each of six rules removed fails its test alone.
 
-**Why the shortage (2026-12-27, the day v0.3.364 shipped without it).** The reported machine ran the first version idle for 16
-minutes and offered as little as before. Its host had answered to 512 MB touched with 388 available, and the ask always
-stopped with 192 free; "gives nothing" then stood for six hours. The table's hosts all give without a shortage, so the test
-machine could not show it. `host.py`'s `shortage:<MB/s>` gives 384 MB once the guest is down to 60 MB available. The four hosts
-again, 1,000 MB asked for, 1 GB of swap, a 3 GB guest with ~450-490 MB available:
+**The shortage that was made for a host, and why it is gone (2026-12-27 to 12-29).** A field report's host answered to 512 MB
+touched with 388 available and to nothing gentler, so v0.3.365 went 128 MB past what was free and held it for 12 s, and v0.3.367
+did so again after a host that had stopped giving, bounded by the free swap (192 to 384 MB, a fifth of the swap left free). Every
+guest it was tested in had 3 GB, ~490 MB available and its swap in zram, and there it worked: 1,152 MB back in 31 s, nobody ended.
 
-| Host | Came back | In | Left swapped out | Then taken again and fetched |
-|---|---|---|---|---|
-| gives only under a shortage | 1,152 MB (0 with `SWARMLLM_PRESS_HOST=0`) | 31 s | 141 MB | 577 MB |
-| keeps it | 0 | 21 s | 118 MB | 0 |
-| gives 150 MB a second | 1,050 MB, not pressed | 7 s | 0 | 590 MB |
+On a swap that is a DISK it does not hold. The kernel swaps out as fast as the disk takes it while the ask's own page fault
+waits, so the bound was read once per 64 MB step and passed inside one. Guests of 4.6 GB, ~3 GB available, ~1 GB held, a host that
+keeps it, 458 of 1,024 MB of swap in use, 2,500 MB asked for (the released code; `vmd.sh`, `DISK=<bytes a second>`):
 
-No program was ended in any (`oom_kill 0`). Two faults only the real guest showed: one shortage's swap limit was applied to the
-whole ask, and the gentle wait counted into the host's pace (53.8 s a GiB instead of 16.3).
+| Swap | `deflate-on-oom` | Result |
+|---|---|---|
+| zram, the host gives | on | as before |
+| disk, 50 MB/s | on | 441 MB of swap free to 0 within one step; the kernel took 41 MB back from the balloon rather than kill |
+| disk, 50 MB/s | off | 416 MB of swap left |
+| disk, 50 MB/s, no shortage (control) | off | swap untouched |
+| disk, 20 MB/s | on | swap to 0 |
+| disk, 20 MB/s | off | **the kernel ended the node** (`oom_kill 1`, 2,749 MB resident) |
 
-**A shortage has to be held.** The system answers one by swapping out, and stops anywhere: most guests stay at 0 to 30 MB
-available, some climb back to 65-110. A host that gives below 60 then sees nothing. So while a shortage lasts the ask takes 16 MB
-more wherever 32 are available. Five guests each way, three of whose hosts look every ten seconds, as Proxmox does:
+The ask as it is now, in the same guests (`after_fix.sh`): 579 MB of swap free before and after in all four (20 and 50 MB/s,
+`deflate-on-oom` on and off), `oom_kill 0`, 2,955 to 3,029 MB still available. In the 3 GB guests a host that gives 150 MB a second
+returned 1,021 of 1,000 asked for, one that gives 320 and stops 320, one that gives only to a shortage 0: that is the price.
 
-| | Shortage under 60 MB, in looks | Came back of 1,000 MB asked for | A load's ask after it |
-|---|---|---|---|
-| held | 109 of 110 | 1,061 to 1,152 MB, all five, in 19-37 s | 576 MB, all five, in 4-10 s |
-| not held | 93 of 141; 26 of 72 in the guest that failed | 1,050 to 1,152 MB in four, 0 in one | 576 MB in four |
-
-⚠ **The simulated host hid it first**: it read 0 MB available as "no reading", so the deepest shortages looked like hosts that do
-not answer (0 MB returned in 2 of 9 guests whose shortage stood at 0 for ten seconds). `host.py` was at fault, not the ask: where a
-host does not answer, look at what it was SHOWN before changing what is asked.
+Smaller steps or a second thread that gives pages back would only move the line: no reading in the guest says how long the next
+page will wait. Prior art: `senpai` squeezes one cgroup and backs off on its pressure, never the machine; `earlyoom` and
+`systemd-oomd` END programs at 90 % of swap used, which is where such a shortage goes; Firecracker's notes call `deflate-on-oom` a
+net against crashes, not a way to get memory. None makes a shortage on purpose. ⚠ Test an ask on a disk swap, with GBs available:
+zram and 490 MB hid all of it.
 
 Where the balloon is read: `Balloon:` in `/proc/meminfo` (Linux 6.15 and later, every driver), before it
 `balloon_inflate − balloon_deflate` in `/proc/vmstat` (virtio and VMware). Prior art: none asks before a load. Ollama trusts

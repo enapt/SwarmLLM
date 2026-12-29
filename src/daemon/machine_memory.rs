@@ -135,31 +135,6 @@ pub(super) fn machine_memory_beside_an_ask() -> Option<MachineMemory> {
     })
 }
 
-/// The machine's swap an ask of its host (`balloon`) may fill, in bytes: as far
-/// as this process's cgroup lets it swap (Kubernetes lets it not at all). None
-/// under a memory limit, where running short is the cgroup's shortage, which
-/// ends a program of ours, and not the machine's, which a host answers to.
-pub(super) fn swap_an_ask_may_fill() -> u64 {
-    swap_this_cgroup_may_fill(&|path: &str| std::fs::read_to_string(path).ok())
-}
-
-fn swap_this_cgroup_may_fill(read: &dyn Fn(&str) -> Option<String>) -> u64 {
-    // Any limit counts, one above the machine's memory included.
-    if cgroup_limit(read, 1 << 62).is_some() {
-        return 0;
-    }
-    let membership = read("/proc/self/cgroup").unwrap_or_default();
-    let Some(path) = membership.lines().find_map(|l| l.strip_prefix("0::")) else {
-        return u64::MAX;
-    };
-    tightest("/sys/fs/cgroup", path.trim(), u64::MAX, |dir| {
-        let limit = parse_bytes(read(&format!("{dir}/memory.swap.max"))?.trim())?;
-        let current = parse_bytes(read(&format!("{dir}/memory.swap.current"))?.trim())?;
-        Some((limit, current))
-    })
-    .map_or(u64::MAX, |swap| swap.headroom_bytes)
-}
-
 /// `host` with a Mac's own reading of what is available. `sysinfo`'s stands
 /// where the kernel's counts cannot be read, and with
 /// `SWARMLLM_MAC_MEMORY=whole`, as until 2026-12-27.
@@ -378,38 +353,6 @@ mod tests {
         assert_eq!(short.for_a_loaded_model(), 7 * GIB);
         assert!(!short.takes_for_others(1));
         assert!(MachineMemory::default().takes_for_others(4096));
-    }
-
-    /// An ask that runs a machine short needs swap its pages may go to.
-    #[test]
-    fn a_cgroup_that_may_not_swap_is_never_run_short() {
-        let own = "/sys/fs/cgroup/kubepods/pod1";
-        let with = |files: &[(&str, &str)]| {
-            let mut all = vec![("/proc/self/cgroup", "0::/kubepods/pod1\n".to_string())];
-            all.extend(files.iter().map(|(path, text)| (*path, text.to_string())));
-            swap_this_cgroup_may_fill(&fs(&all))
-        };
-        assert_eq!(with(&[]), u64::MAX);
-        let (max, current) = (
-            format!("{own}/memory.swap.max"),
-            format!("{own}/memory.swap.current"),
-        );
-        assert_eq!(with(&[(&max, "max\n"), (&current, "0\n")]), u64::MAX);
-        assert_eq!(with(&[(&max, "0\n"), (&current, "0\n")]), 0);
-        assert_eq!(with(&[(&max, "5000\n"), (&current, "2000\n")]), 3000);
-        // The one above it binds too.
-        let above = [
-            ("/sys/fs/cgroup/kubepods/memory.swap.max", "0\n"),
-            ("/sys/fs/cgroup/kubepods/memory.swap.current", "0\n"),
-        ];
-        assert_eq!(with(&above), 0);
-        // Limited in memory, whatever its swap.
-        let limited = [
-            ("/sys/fs/cgroup/kubepods/pod1/memory.max", "4294967296\n"),
-            ("/sys/fs/cgroup/kubepods/pod1/memory.current", "0\n"),
-            ("/sys/fs/cgroup/kubepods/pod1/memory.stat", "file 0\n"),
-        ];
-        assert_eq!(with(&limited), 0);
     }
 
     /// The release gate's shape (step 12e, .233): nodes that had read and

@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #814**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #815**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -47,10 +47,10 @@ and a model-independent speed lever every night that reaches processors and the 
 
 **0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** An open
 entry closes on a confirming read; a closed one is reopened only if the read contradicts it.
-- **Owed from v0.3.367, first**: the 26B whole in Australia (#787), an idle node's traffic a day after everybody updated (#804-#806), #809 (a split's part back on the card),
-  #808 (`near_sat_out`), #803 (`met` in a log of a computer GitHub refuses), #801 ("only its owner can").
+- **Owed from v0.3.367, first**: an idle node's traffic a day after everybody updated (#804-#806), #809 (a split's part back on the card),
+  #808 (`near_sat_out`), #803 (`met` in a log of a computer GitHub refuses).
 - **Owed from v0.3.366**: a Mac or another ARM computer timed (#459, #424), #790's "saved prompts given back" in a log.
-- **Owed from v0.3.365**: #793 (`host_asked` in the fleet report), #794 (what a Mac offers), #792 (its line on a slow peer), #791 (do requests
+- **Owed from v0.3.365**: #794 (what a Mac offers), #792 (its line on a slow peer), #791 (do requests
   gather on the upload that runs?).
 - **Owed from v0.3.363**: #772 on real links (gpt-oss-20b, Ornith 1.5 9B, Qwen3 8B in halves; `end_guesser` in the fleet report),
   #786 (`whose_round`), #783 (`far_rested`), Llama 3.1 8B whole on an 8 GB card (`lends=true`), #390 (does a split of Muse 30B form?).
@@ -542,24 +542,6 @@ pressure.
 **Keep:** Prior art: gang preemption evicts for a whole unit only once the whole unit then fits (kube-scheduler's dry run,
 Kueue, Volcano's commit-if-pipelined); Petals moves a server only for a third more throughput; Denning's cure for thrashing
 is to keep fewer working sets, whole. The trap of all of them is the opposite freeze, where nothing new ever gets in.
-
-#### #787 — A mixture of experts one computer held whole and wrote at 57-68 tokens a second was broken up, and now crosses an ocean at 3-11
-`P1` · placement · **PARTIAL** — 2026-12-27 · measured from this node, v0.3.362 · related: #703, #506, #481, #637
-
-**Now:** Australia's 12 GB card held Gemma 4 26B whole. Its card's run is planned 19 of the 30 layers wide, so the parts outside went for gpt-oss-20b's run on 12-26, and the model is planned over Belgium (8 of 11 layers on
-its processor) and Australia since: 11.2 tok/s of code and 3.3 of prose, 68 and 57 before. Built 12-27: such a model held whole beside a card and used there is one run of all its parts
-(`whole_runs::the_whole_mixture_beside_a_card`). → `docs/invariants/memory.md` § "A card's run of layers is taken whole or not at all".
-
-**Asked again on v0.3.363 (2026-12-27):** no. Australia still holds 19 of the 30 layers, and the other eleven are now planned on two processors in Italy, the first of
-which leads: prose 2.2 tok/s (133 rounds of 481 ms for 141 words, so next to nothing guessed), code 0.3 (78 words in 240 s, the first after 58 s; priced at 17.6 s). Why the code
-reply's words took 2.4 s each and the prose reply's, a minute later, 0.45 is not known: only the leading computer's log says.
-
-**Asked again on v0.3.366 (2026-12-28 19:50Z):** Australia holds layers 4-29, its plan `4-30 (card 9-28)`, and layers 0-3 are on this 8 GB card: 12.7 tok/s of code, 8.6 of prose, first word 1.9 s. Qwen3.6 35B-A3B, larger and whole on the
-same machine (16 of 40 layers on the card), wrote 61 and 66 five minutes later. Built 12-29: a mixture of experts is planned whole on the one computer whose processor can carry what its card cannot (`card_ranges::takes_a_mixture_whole`,
-A/B `SWARMLLM_WHOLE_MIXTURES=0`) → `docs/invariants/memory.md` § "A card's run of layers is taken whole or not at all".
-
-**Next:** The plan is each computer's own, so it waits for a release that Australia runs. Then read its plan (`0-30`) and ask the 26B again: near 60 tok/s expected. Left apart from it: a split led by another computer guessed nothing on .363;
-does the leader look for this model's helper at the end (#745), and say why not?
 
 #### #577 — A 70B request fails when its first plan leaves a slice loaded on the computer every later plan needs
 `P1` · split / the models between (70B) · **PARTIAL** — 2026-12-10 (measured); (a) built 2026-12-11 · history: `docs/FUTURE_WORK_ARCHIVE.md` § "Entry bodies to 2026-12-21" #577 · related: #574, #484, #461, #252
@@ -5010,20 +4992,20 @@ count of real waits; (3) a split driven from here still reads "Contacting the ot
 **Now:** An 8 GB virtual machine, the only visible holder of an 8B, read 396 MB available with 5.5 GB in the host's balloon, and offered 0 of 36 layers;
 384 MB came back within 4 s of 512 MB being touched. v0.3.364 asks the host for what the largest held model is short of, offers what came and was taken
 again, and fetches it before a load. **It did not help that machine**: the ask stopped with 192 MB free, its host answers only to a shortage, and "gives
-nothing" was believed for six hours. On main since: where nothing comes gently the ask makes a bounded shortage (128 MB past what is free, only with
-512 MB of swap free), and how the last ask ended crosses the wire (`host_asked` in `/api/admin/peers`). A test host that answers only to a shortage
-returned nothing to the old ask and what was asked for to this one. `docs/invariants/memory.md` § "Memory a virtual machine's host holds".
+nothing" was believed for six hours. v0.3.365 to v0.3.367 made a bounded shortage for such a host; **taken out again 2026-12-29**: in a real
+guest with its swap on a disk it ran the swap from 441 MB to 0 within one step, and at 20 MB a second the kernel ended the node. An ask never goes past
+what is free now. How the last ask ended crosses the wire (`host_asked` in `/api/admin/peers`). `docs/invariants/memory.md` § "Memory a virtual machine's
+host holds".
 **Prior art (2026-12-27):** the guest's driver takes memory back by itself only when the kernel is about to kill something (`virtio_balloon.c`, an OOM
 notifier); every other return is the host's own policy, and no published controller names a threshold (Proxmox: host usage, 100 MB per 10 s).
 **Read on that machine, v0.3.365, 2026-12-28:** it still offers 0 of 36. Two asks: 4,548 MB wanted, 192 returned in 4 s, let go at 64 MB swapped ("swapping"); 5,043 wanted,
 320 returned in 24 s, then nothing for 12 s ("stood_still"). On v0.3.366, freshly started: 2,972 wanted, 730 returned in 43 s, "stood_still" again, never pressed; it offers 1,050 MB. Beside them: 5.5 GB in the balloon, 385 MB available, 458 of 1,024 MB of swap in use; its owner sees it fill again when idle. Later that day (v0.3.366): 5,622 wanted,
 384 returned in 26 s ("stood_still"), then 5,745 wanted, pressed for the first time, 192 returned in 17 s ("no_swap_left"): (2) below is what stops it.
-**Built 2026-12-29:** a host that gave a little and stopped is pressed as one that gave nothing; a shortage is as large as the swap takes (192 to 384 MB, a fifth of the swap
-left free); a host that gives may cost 384 MB of other programs' idle memory in swap, not 64; one a shortage brought nothing from is let be for six hours. In a real guest
-(QEMU, 3 GB) whose host gave 320 MB by itself and the rest only to a shortage, 458 of 1,024 MB of swap in use: 1,070 of 1,000 MB asked for in 21 s, 58 MB left in swap.
-**Next:** (1) the reported machine on the release that has it (`host_asked`). (2) Even whole, it has ~4.5 GB for a model of 5.4: it should offer the layers that fit.
-If its host returns less than 100 MB a second, a 5 GB model needs more than the 60 s a load waits: then fetch while loading, part by part. Small: under a memory limit of this program's own, what OTHER
-programs swap during an ask is taken off what the ask holds (`ThisMachine::read`, `swapped_mb`), so the room beside it reads a little short until it ends.
+**Prior art (2026-12-29):** `senpai` squeezes one cgroup and backs off on its pressure; `earlyoom` and `systemd-oomd` end programs at 90 % of swap used; none
+runs a machine short on purpose. Taken: leave memory free, always.
+**Next:** (1) that machine keeps what its host gives gently (320 to 730 MB a time): ask again after a while where it GAVE and stood still, instead of after six
+hours, and add up what came. (2) Even whole, it has ~4.5 GB for a model of 5.4: it should offer the layers that fit.
+If its host returns less than 100 MB a second, a 5 GB model needs more than the 60 s a load waits: then fetch while loading, part by part.
 
 #### #794 — A Mac offered memory its owner's programs were using
 `P2` · placement / memory · **built 2026-12-27**, residual below · from a field report (v0.3.364); related: #1, #482 (gotcha), #793
@@ -6550,6 +6532,7 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 
 **Closed 2026-12-28** (#795, #801)
 
+- #787 — A mixture of experts one computer held whole and wrote at 57-68 tokens a second was broken up, and crossed an ocean at 3-11 — FIXED 2026-12-29 (`card_ranges::takes_a_mixture_whole`, in v0.3.367; read on it the same day: Gemma 4 26B whole in Australia, 56-69 tok/s from here) → `docs/invariants/memory.md` § "A card's run of layers is taken whole or not at all"
 - #812 — A shared reply's first word waited for the far computer's word that it has room, also for a short question to a computer that had just run the model — FIXED 2026-12-29 (`PeersRoomAnswer::goes_ahead`)
 - #813 — Every plan worked out what each range of a model weighs from the header's whole tensor table, dozens of times, ~30 ms before each shared reply — FIXED 2026-12-29 (`KeptGeometry`: the answer is kept beside the header's parse) → `docs/invariants/inference.md` § "A header read for its geometry is parsed once while its file stands".
 - #811 — Every reply of a split parsed the header of its model's word guesser, the model's whole word list with it: 60-80 ms before the first word of each Gemma 4 26B reply — FIXED 2026-12-29 (`block_drafter::plan_of` reads the header this process keeps) → `docs/invariants/inference.md` § the prompt's template.
