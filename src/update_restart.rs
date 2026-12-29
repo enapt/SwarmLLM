@@ -295,8 +295,12 @@ impl PortClaim {
 
 /// Set on a replacement that has already relaunched itself without inherited
 /// handles, so it never does so twice.
-#[cfg(windows)]
 const CLEAN_RELAUNCH_VAR: &str = "SWARMLLM_UPDATE_CLEAN_RELAUNCH";
+
+/// The variables a restart sets on the program that takes over, which hands
+/// them on to the next: nobody's switches (`config::switches`).
+pub(crate) const SET_BY_A_RESTART: [&str; 3] =
+    [HANDOFF_PID_VAR, RESTARTED_BY_UPDATE_VAR, CLEAN_RELAUNCH_VAR];
 
 /// After an update handoff, make sure the ports the previous version held can be
 /// bound — called once the configuration has said which ports those are.

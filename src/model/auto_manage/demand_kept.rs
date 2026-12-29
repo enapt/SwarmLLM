@@ -127,6 +127,14 @@ impl<'a> DemandFigures<'a> {
                 .collect(),
             published: published.into_iter().collect(),
         };
+        // Nothing measured says nothing against what an earlier run did, and
+        // that record fades by its own age when it is read back. Written over
+        // it, a run replaced by an update before it had read the record
+        // (`UpdateChecker::look_before_the_start`) forgot every model asked
+        // for here (review 2026-12-29).
+        if record.viewed.is_empty() && record.published.is_empty() {
+            return;
+        }
         if let Err(e) = db.put_json(TREE, KEY, &record) {
             tracing::debug!(error = %e, "Could not store the demand figures — the next tick retries");
         }
@@ -243,6 +251,19 @@ mod tests {
 
     fn eu() -> (ModelId, String) {
         (model(), "EU".to_string())
+    }
+
+    /// A run that ends before it has read the record leaves it as it was.
+    #[test]
+    fn a_run_that_measured_nothing_leaves_the_demand_an_earlier_one_kept() {
+        let db = Database::open_temp().unwrap();
+        let before = Maps::new();
+        before.viewed.insert(eu(), 1.0);
+        before.figures().keep(&db, "EU", 1_000);
+        Maps::new().figures().keep(&db, "EU", 1_060);
+        let after = Maps::new();
+        assert_eq!(after.figures().restore(&db, "EU", 1_600), 1);
+        assert_eq!(after.viewed.get(&eu()).map(|r| *r), decayed(1.0, 600));
     }
 
     /// **What it is for**: the demand a node had is read back after a

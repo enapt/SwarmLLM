@@ -40,7 +40,7 @@ fn named(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<String> {
         .filter_map(|(name, value)| {
             let name = name.into_string().ok()?;
             let known = SETTINGS.contains(&name.as_str())
-                || name == crate::update_restart::RESTARTED_BY_UPDATE_VAR;
+                || crate::update_restart::SET_BY_A_RESTART.contains(&name.as_str());
             if !name.starts_with(PREFIX) || known {
                 return None;
             }
@@ -71,13 +71,15 @@ mod tests {
                 ("SWARMLLM_FLOW_PATH", "/home/someone/flow"),
                 ("SWARMLLM_API_KEY", "12345"),
                 ("SWARMLLM_NODE_DATA_DIR", "/home/someone"),
-                (crate::update_restart::RESTARTED_BY_UPDATE_VAR, "1"),
                 ("OPENAI_API_KEY", "1"),
                 ("PATH", "/usr/bin"),
             ]),
             ["SWARMLLM_FLOW_PATH", "SWARMLLM_ROOM_LOST_HOLD=0"]
         );
         assert!(of(&[("SWARMLLM_LOGGING_LEVEL", "debug")]).is_empty());
+        // What an update's restart sets, on Windows above all, is no switch.
+        let of_a_restart = crate::update_restart::SET_BY_A_RESTART.map(|name| (name, "1234"));
+        assert!(of(&of_a_restart).is_empty());
     }
 
     /// A setting the configuration learns to read from a variable is one here
