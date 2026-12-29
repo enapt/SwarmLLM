@@ -1593,8 +1593,11 @@ Both transports can add most of a round trip to it, for different reasons:
 - **QUIC** paces each send at window / round trip, and a congestion window that only bursts use
   never grows past about one burst (Cubic, quinn's default). Our connections run BBR instead
   (`network::transport::quic_congestion`; A/B `SWARMLLM_QUIC_CC=cubic`). Probe it without the
-  product: `examples/quic_pacing_probe` (`cargo build --release --offline`, then
-  `unshare -rn ./run.sh "rate 20mbit loss 1%"`).
+  product: `examples/quic_pacing_probe` (`cargo build --release --offline`, then `./line.sh 50 256 210 0 bulk 12 43000 300`:
+  Mbit/s, the router's queue in KB, round trip, loss, what to send; `sweep.sh` compares builds). Its router is a network of its own:
+  ⚠ on plain loopback a send WAITS for the queue instead of losing packets, and the loss below never shows.
+- **A part upload that loses a quarter of its packets** (`DIAG: a QUIC connection lost packets`, `cwnd_kb` in the tens of thousands): a build before
+  2026-12-29's BBR fix. `docs/invariants/network.md` § "A transfer is paced at the rate measured on the line".
 - **A line that loses packets** (`DIAG:` lines of `network::quic_loss`: `lost`, `sent`, `sent_twice`): a small message goes twice while the line
   loses 1-20% with no queue (A/B `SWARMLLM_QUIC_COPIES=0`), and a flow allows a loss's wait before it reads a queue (`read_as_loss` in its
   summary; A/B `SWARMLLM_FLOW_LOSS=0`). Set each switch on BOTH computers: each sender decides for itself.

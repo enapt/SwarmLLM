@@ -1168,6 +1168,10 @@ what the computer gives, and Apple's guidelines allow no start at login without 
 refuses the entry does not keep a first-time user from finishing; a language change halfway (`redraw`) does not ask the node again, which would
 undo the tick.
 
+**Seen working** (2026-12-29), nowhere by a real sign-out and back in: on Windows 11 the entry's own command line, started in System32 as the shell
+starts it; on Linux the autostart file, launched by GLib; on a Mac launchd loading the entry (GitHub's runner: started, no page, the open-files
+limit raised, not restarted after a stop, removed).
+
 **Not offered** (`is_offered`) to an anchor, in a container, under WSL, for a Linux package (its service does it) or without a desktop;
 an entry that is there can always be switched off.
 

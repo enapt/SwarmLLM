@@ -14906,6 +14906,20 @@ fn quic_runs_on_the_vendored_quinn_proto_that_keeps_a_lossy_stream() {
             && read("packet_builder.rs").contains("early_copies.on_sent("),
         "the vendored quinn-proto no longer keeps a copy from outliving its original (#762)"
     );
+    // The third (#642): BBR's window and pace follow the rate measured on the line. All of it
+    // compiles away unnoticed with a fresh upstream copy.
+    let bbr =
+        std::fs::read_to_string(repo_root().join("vendor/quinn-proto/src/congestion/bbr/mod.rs"))
+            .expect("vendor/quinn-proto/src/congestion/bbr/mod.rs");
+    assert!(
+        bbr.contains("self.line_loss.is_lossy(now)")
+            && bbr.contains("fn pacing_rate(&self) -> Option<u64>")
+            && !bbr.contains("self.cwnd_gain < target_window")
+            && connection.contains("self.path.pacing_window()"),
+        "the vendored quinn-proto's BBR grows its window without limit again, or paces a transfer \
+         by it: a part upload then loses a quarter of its packets (docs/invariants/network.md \
+         § \"A transfer is paced at the rate measured on the line\")"
+    );
 }
 
 /// The planted violation: a registry copy beside (or instead of) the vendored

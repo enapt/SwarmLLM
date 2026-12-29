@@ -1,88 +1,189 @@
-//! QUIC pacing probe (FUTURE_WORK #318; `docs/DIAGNOSTICS.md` § "Is the transport
-//! pacing a split's bursts?"). Two quinn endpoints on loopback; every <gap_ms> the
-//! client opens a NEW bidirectional stream — as libp2p request-response opens
-//! one per request — sends <size> bytes and waits for a 64-byte answer. Prints
-//! the median send-to-answer time and the connection's final window.
+//! How a QUIC connection of ours sends, measured without the product (`docs/DIAGNOSTICS.md`
+//! § "Is the transport pacing a split's bursts?"). Every message opens a NEW bidirectional
+//! stream, as libp2p request-response opens one per request, and waits for a 64-byte answer.
+//! `line.sh` puts a router with a short queue between the two ends; `sweep.sh` compares builds.
 //!
-//! Args: <size> <gap_ms> <n> <prompt_bytes> <initial_window|0>; `CC=bbr` runs
-//! quinn's BBR (what our QUIC connections run), anything else Cubic. Run it
-//! inside `unshare -rn` with netem on `lo` (`run.sh`).
-use std::{sync::Arc, time::{Duration, Instant}};
+//!   server                                               the far end; writes its certificate to $CERT
+//!   pieces <bytes> <every ms> <secs> <small> <every ms>  messages at a pace, small ones beside them
+//!   bulk <secs> <small> <every ms>                       one stream that never stops, small ones beside
+//!   once <bytes> <n>                                     one message on each of n new connections
+//!   warm <bytes> <every ms> <n> <long>                   n messages, then a long one, on one connection
+//!
+//! `AT` is the server's address. `CC=cubic` runs Cubic, anything else BBR as the product does.
+//! `PROMPT=<bytes>` sends one message of that size before `pieces`, as a split's prompt pass is.
+//! It runs the vendored quinn-proto; to measure another, change the `[patch]` in Cargo.toml.
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use quinn::{Connection, Endpoint, ServerConfig, TransportConfig};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+/// Sends one message and returns the milliseconds until its answer.
+async fn message(conn: Connection, bytes: usize) -> f64 {
+    let start = Instant::now();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send.write_all(&vec![1u8; bytes]).await.unwrap();
+    send.finish().unwrap();
+    recv.read_to_end(1024).await.unwrap();
+    start.elapsed().as_secs_f64() * 1000.0
+}
+
+/// The median and the 95th percentile.
+fn spread(mut times: Vec<f64>) -> String {
+    if times.is_empty() {
+        return "none".into();
+    }
+    times.sort_by(f64::total_cmp);
+    let at = |p: f64| times[((times.len() - 1) as f64 * p) as usize];
+    format!(
+        "p50 {:.0} p95 {:.0} ms (n {})",
+        at(0.5),
+        at(0.95),
+        times.len()
+    )
+}
+
+fn lost(conn: &Connection) -> f64 {
+    let path = conn.stats().path;
+    100.0 * path.lost_packets as f64 / path.sent_packets.max(1) as f64
+}
+
+async fn serve(at: SocketAddr, cert_file: &str, transport: Arc<TransportConfig>) {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let der = CertificateDer::from(cert.cert.der().to_vec());
+    let key = PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
+    let mut config = ServerConfig::with_single_cert(vec![der.clone()], key).unwrap();
+    config.transport = transport;
+    let server = Endpoint::server(config, at).unwrap();
+    std::fs::write(cert_file, &der).unwrap();
+    while let Some(incoming) = server.accept().await {
+        tokio::spawn(async move {
+            let Ok(conn) = incoming.await else { return };
+            while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65_536];
+                    while let Ok(Some(_)) = recv.read(&mut buf).await {}
+                    let _ = send.write_all(&[0u8; 64]).await;
+                    let _ = send.finish();
+                });
+            }
+        });
+    }
+}
+
+/// Sends a small message every so often, whatever else the connection carries.
+fn small_beside(conn: &Connection, bytes: usize, every: u64) -> Arc<Mutex<Vec<f64>>> {
+    let times = Arc::new(Mutex::new(Vec::new()));
+    if bytes > 0 {
+        let (conn, times) = (conn.clone(), times.clone());
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(every));
+            loop {
+                tick.tick().await;
+                let (conn, times) = (conn.clone(), times.clone());
+                tokio::spawn(async move {
+                    let ms = message(conn, bytes).await;
+                    times.lock().unwrap().push(ms);
+                });
+            }
+        });
+    }
+    times
+}
 
 #[tokio::main]
 async fn main() {
-    let a: Vec<String> = std::env::args().collect();
-    let size: usize = a[1].parse().unwrap();
-    let gap = Duration::from_millis(a[2].parse().unwrap());
-    let n: usize = a[3].parse().unwrap();
-    let prompt: usize = a[4].parse().unwrap();
-    let iw: u64 = a[5].parse().unwrap();
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
-    let key = rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der()).unwrap();
-    let mut transport = quinn::TransportConfig::default();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let n = |i: usize| args[i].parse::<u64>().unwrap();
+    let at: SocketAddr = std::env::var("AT").expect("AT").parse().unwrap();
+    let cert_file = std::env::var("CERT").expect("CERT");
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .unwrap();
+    let mut transport = TransportConfig::default();
     // libp2p-quic's own windows
     transport.stream_receive_window(10_000_000u32.into());
     transport.receive_window(15_000_000u32.into());
-    let bbr = std::env::var("CC").as_deref() == Ok("bbr");
-    if bbr {
-        let mut cc = quinn::congestion::BbrConfig::default();
-        if iw > 0 { cc.initial_window(iw); }
-        transport.congestion_controller_factory(Arc::new(cc));
-    } else if iw > 0 {
-        let mut cc = quinn::congestion::CubicConfig::default();
-        cc.initial_window(iw);
-        transport.congestion_controller_factory(Arc::new(cc));
+    if std::env::var("CC").as_deref() != Ok("cubic") {
+        transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     }
     let transport = Arc::new(transport);
-    let mut sc = quinn::ServerConfig::with_single_cert(vec![der.clone()], key).unwrap();
-    sc.transport = transport.clone();
-    let server = quinn::Endpoint::server(sc, "127.0.0.1:0".parse().unwrap()).unwrap();
-    let addr = server.local_addr().unwrap();
-    tokio::spawn(async move {
-        let conn = server.accept().await.unwrap().await.unwrap();
-        while let Ok((mut send, mut recv)) = conn.accept_bi().await {
-            tokio::spawn(async move {
-                let _ = recv.read_to_end(usize::MAX).await;
-                let _ = send.write_all(&[0u8; 64]).await;
-                let _ = send.finish();
-            });
-        }
-    });
+    if args[0] == "server" {
+        return serve(at, &cert_file, transport).await;
+    }
+
     let mut roots = rustls::RootCertStore::empty();
-    roots.add(der).unwrap();
-    let mut cc = quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
-    cc.transport_config(transport);
-    let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-    client.set_default_client_config(cc);
-    let conn = client.connect(addr, "localhost").unwrap().await.unwrap();
-    let one = |bytes: usize| {
-        let conn = conn.clone();
-        async move {
-            let t = Instant::now();
-            let (mut s, mut r) = conn.open_bi().await.unwrap();
-            s.write_all(&vec![1u8; bytes]).await.unwrap();
-            s.finish().unwrap();
-            let _ = r.read_to_end(1024).await.unwrap();
-            t.elapsed().as_secs_f64() * 1000.0
+    roots
+        .add(CertificateDer::from(std::fs::read(&cert_file).unwrap()))
+        .unwrap();
+    let mut config = quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
+    config.transport_config(transport);
+    let mut client = Endpoint::client("0.0.0.0:0".parse().unwrap()).unwrap();
+    client.set_default_client_config(config);
+    let connect = || async { client.connect(at, "localhost").unwrap().await.unwrap() };
+    let conn = connect().await;
+
+    let mut times = Vec::new();
+    let mut small = Arc::default();
+    let mut moved = 0;
+    let mut start = Instant::now();
+    match args[0].as_str() {
+        "pieces" => {
+            if let Ok(prompt) = std::env::var("PROMPT") {
+                let ms = message(conn.clone(), prompt.parse().unwrap()).await;
+                print!("prompt {ms:.0} ms | ");
+            }
+            start = Instant::now();
+            small = small_beside(&conn, n(4) as usize, n(5));
+            let mut tick = tokio::time::interval(Duration::from_millis(n(2)));
+            while start.elapsed().as_secs() < n(3) {
+                tick.tick().await;
+                times.push(message(conn.clone(), n(1) as usize).await);
+                moved += n(1);
+            }
         }
-    };
-    if prompt > 0 {
-        let p = one(prompt).await;
-        println!("prompt {prompt} B took {p:.0} ms");
+        "bulk" => {
+            small = small_beside(&conn, n(2) as usize, n(3));
+            let (mut send, _recv) = conn.open_bi().await.unwrap();
+            let chunk = vec![1u8; 65_536];
+            while start.elapsed().as_secs() < n(1) {
+                send.write_all(&chunk).await.unwrap();
+                moved += chunk.len() as u64;
+            }
+        }
+        "once" => {
+            for _ in 0..n(2) {
+                let conn = connect().await;
+                times.push(message(conn.clone(), n(1) as usize).await);
+                print!("lost {:.1}% | ", lost(&conn));
+                conn.close(0u32.into(), b"");
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+            println!("messages {}", spread(times));
+            return;
+        }
+        "warm" => {
+            let mut tick = tokio::time::interval(Duration::from_millis(n(2)));
+            for _ in 0..n(3) {
+                tick.tick().await;
+                message(conn.clone(), n(1) as usize).await;
+            }
+            print!("window before {} kB | ", conn.stats().path.cwnd / 1000);
+            times.push(message(conn.clone(), n(4) as usize).await);
+        }
+        other => panic!("what is {other}?"),
     }
-    let mut ts = Vec::new();
-    for _ in 0..n {
-        tokio::time::sleep(gap).await;
-        ts.push(one(size).await);
-    }
-    let w = &mut ts[2..].to_vec();
-    w.sort_by(|x, y| x.partial_cmp(y).unwrap());
+    let mbit = moved as f64 * 8e-6 / start.elapsed().as_secs_f64();
+    let small = small.lock().unwrap().clone();
     println!(
-        "size={size} gap={}ms prompt={prompt} iw={iw} n={} median={:.0} ms min={:.0} max={:.0} rtt={:?} cwnd={}",
-        gap.as_millis(), w.len(), w[w.len() / 2], w[0], w[w.len() - 1],
-        conn.rtt(), conn.stats().path.cwnd
+        "messages {} | small {} | {mbit:.1} Mbit/s | lost {:.1}% of {} | window {} kB",
+        spread(times),
+        spread(small),
+        lost(&conn),
+        conn.stats().path.sent_packets,
+        conn.stats().path.cwnd / 1000,
     );
+    // The small messages still on their way must not be cut off with the connection.
+    std::process::exit(0);
 }

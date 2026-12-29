@@ -1659,7 +1659,10 @@ none can come. Whether AU held an upload in it is not known (its log is not read
 **Next:** (1) The same read in a bad hour, AU's log beside it (`DIAG: part uploads held …`). (2) If a
 bad hour shows decode-time loss in the 10 s QUIC lines (`DIAG: a QUIC connection lost packets`), send a decode
 message's tail again at ~1.1-1.5 RTT or mark its last packet `IMMEDIATE_ACK` — a vendored `quinn-proto` patch, both
-ends ours. (3) Residual: bound BBR's in-flight by the loss it sees (BBRv2's `inflight_hi`, cut at ~2% loss).
+ends ours. (3) **Built 2026-12-29**: this node's own part upload to a computer 210 ms away lost 28-31% of its packets at 4.3 Mbit/s. quinn's BBR
+grew its window without limit and spaced a transfer at 2.5 times the line's rate; now 43 KB beside a transfer arrive in 230-264 ms where they took
+699-1,264 (bench, 210 ms lines), and a prompt pass is 7-21% faster (`docs/invariants/network.md` § "A transfer is paced at the rate measured on the line"). Left: four
+parts fetched at once still lose 14% at 50 Mbit/s; the loss of a real upload to that computer once this is released (`cwnd_kb` in the 10 s lines).
 
 **Keep:** a decode message is 5-27 KB, 4-19 packets, one in flight: a lost LAST packet waits for QUIC's probe
 timeout (`srtt + max(4·rttvar, 1 ms) + max_ack_delay`, doubling — RFC 9002 § 6.2), +200-670 ms. A sent part piece
@@ -5046,8 +5049,10 @@ down; it exits with 1 now. → `docs/invariants/state-and-config.md` § "A run s
 shares (14 looks), and for at least 11.6 minutes after every start of the machine nothing could be sent to GitHub at all (12 looks), though its peers were connected. Both are answered
 since: the release page is read after a refusal, and a failed look is made again after 2, 5, 15, then 30 minutes. `docs/invariants/network.md` § "A look for an update that fails is
 made again within minutes".
-**Next:** once it runs the release with this, `update_trouble` in `/api/admin/peers` says from here what the send met (`no_name`, `not_secure`, `not_reached`); if it is the name
-lookup, ask whether the peers' own connections can carry the news (they name the version already). Then how long after a release each computer has it.
+**Seen 2026-12-29, on v0.3.367:** four looks in its first 48 minutes, all `not_reached_then_not_reached`: neither GitHub's API nor its release page took a connection,
+and at once, while its peers were connected. So not the name lookup, not a certificate, not a timeout: that machine's network lets nothing out to GitHub.
+**Next:** only its peers can bring such a computer a release: they name the version already, and a signed file needs no trust in who hands it over. Weigh it once a second
+computer shows the same word. Then how long after a release each computer has it.
 
 #### #796 — A chip with fast and slow cores reads a prompt on all of them alike
 `P2` · perf / Apple and laptop processors · **OPEN** — 2026-12-28 · from a macOS source audit; related: #1, #606
@@ -5561,7 +5566,8 @@ asks for Local Network access (macOS 15+), one started in Terminal does not (App
 (3) A Mac's Login Items switch cannot be read: Settings shows "on" for one its owner switched off there. (4) A program kept in Downloads or Documents may meet the Mac's folder
 question at sign-in, with nobody to answer it. (5) Of a shell's variables only `SWARMLLM_NODE_DATA_DIR` is carried.
 **Keep:** launchd's default limit on open files is 256 (`raise_the_open_file_limit`), and without `ProcessType` it throttles the program (measured 2026-12-28 on GitHub's
-macOS 15.8.3 runner, `bench/mac-gpu/login.sh`).
+macOS 15.8.3 runner, `bench/mac-gpu/login.sh`). The entry this node writes was loaded by launchd there on 2026-12-29 (`launchctl bootstrap`, not a real sign-out and back
+in): it starts from a folder with spaces and `&` in its name, opens no page, stays stopped when stopped, follows a moved program and is removed cleanly.
 
 #### #798 — The Homebrew formula in `packaging/` is a v0.1.0 template, and an update would fight a real one
 `P3` · packaging · **OPEN** — 2026-12-28 · from a macOS source audit

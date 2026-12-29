@@ -7,6 +7,7 @@ use rand_pcg::Pcg32;
 
 use crate::congestion::ControllerMetrics;
 use crate::congestion::bbr::bw_estimation::BandwidthEstimation;
+use crate::congestion::bbr::line_loss::LineLoss;
 use crate::congestion::bbr::min_max::MinMax;
 use crate::connection::RttEstimator;
 use crate::{Duration, Instant};
@@ -14,6 +15,7 @@ use crate::{Duration, Instant};
 use super::{BASE_DATAGRAM_SIZE, Controller, ControllerFactory};
 
 mod bw_estimation;
+mod line_loss;
 mod min_max;
 
 /// Experimental! Use at your own risk.
@@ -44,8 +46,11 @@ pub struct Bbr {
     min_cwnd: u64,
     prev_in_flight_count: u64,
     exit_probe_rtt_at: Option<Instant>,
-    probe_rtt_last_started_at: Option<Instant>,
     min_rtt: Duration,
+    /// When `min_rtt` was last taken; it expires 10 s later (quiche's `min_rtt_timestamp_`).
+    min_rtt_timestamp: Option<Instant>,
+    /// Set by an ACK that found `min_rtt` expired; ProbeRtt is entered on it.
+    min_rtt_expired: bool,
     exiting_quiescence: bool,
     pacing_rate: u64,
     max_acked_packet_number: u64,
@@ -56,6 +61,13 @@ pub struct Bbr {
     round_count: u64,
     bw_at_last_round: u64,
     round_wo_bw_gain: u64,
+    /// The connection was app-limited at the last ACK batch.
+    app_limited: bool,
+    /// Whether the line has lost what went over its measured rate (SwarmLLM patch).
+    line_loss: LineLoss,
+    /// How many round trips in a row the connection had more to send than the window let out
+    /// (SwarmLLM patch).
+    filled_rounds: u32,
     ack_aggregation: AckAggregationState,
     random_number_generator: Pcg32,
 }
@@ -85,8 +97,9 @@ impl Bbr {
             min_cwnd: calculate_min_window(current_mtu as u64),
             prev_in_flight_count: 0,
             exit_probe_rtt_at: None,
-            probe_rtt_last_started_at: None,
             min_rtt: Default::default(),
+            min_rtt_timestamp: None,
+            min_rtt_expired: false,
             exiting_quiescence: false,
             pacing_rate: 0,
             max_acked_packet_number: 0,
@@ -97,6 +110,9 @@ impl Bbr {
             round_count: 0,
             bw_at_last_round: 0,
             round_wo_bw_gain: 0,
+            app_limited: false,
+            line_loss: LineLoss::default(),
+            filled_rounds: 0,
             ack_aggregation: AckAggregationState::default(),
             random_number_generator: Pcg32::from_rng(&mut rand::rng()),
         }
@@ -210,12 +226,13 @@ impl Bbr {
         }
     }
 
+    /// Whether the min RTT sample is more than 10 s old. A connection without one yet has
+    /// nothing to expire: the first sample starts the clock, as in quiche.
     fn is_min_rtt_expired(&self, now: Instant, app_limited: bool) -> bool {
         !app_limited
             && self
-                .probe_rtt_last_started_at
-                .map(|last| now.saturating_duration_since(last) > Duration::from_secs(10))
-                .unwrap_or(true)
+                .min_rtt_timestamp
+                .is_some_and(|taken| now.saturating_duration_since(taken) > K_MIN_RTT_EXPIRY)
     }
 
     fn maybe_enter_or_exit_probe_rtt(
@@ -223,16 +240,14 @@ impl Bbr {
         now: Instant,
         is_round_start: bool,
         bytes_in_flight: u64,
-        app_limited: bool,
     ) {
-        let min_rtt_expired = self.is_min_rtt_expired(now, app_limited);
+        let min_rtt_expired = std::mem::take(&mut self.min_rtt_expired);
         if min_rtt_expired && !self.exiting_quiescence && self.mode != Mode::ProbeRtt {
             self.mode = Mode::ProbeRtt;
             self.pacing_gain = 1.0;
             // Do not decide on the time to exit ProbeRtt until the
             // |bytes_in_flight| is at the target small value.
             self.exit_probe_rtt_at = None;
-            self.probe_rtt_last_started_at = Some(now);
         }
 
         if self.mode == Mode::ProbeRtt {
@@ -242,7 +257,8 @@ impl Bbr {
                     // ProbeRtt.  The CWND during ProbeRtt is
                     // kMinimumCongestionWindow, but we allow an extra packet since QUIC
                     // checks CWND before sending a packet.
-                    if bytes_in_flight < self.get_probe_rtt_cwnd() + self.current_mtu {
+                    if bytes_in_flight < self.get_probe_rtt_cwnd().saturating_add(self.current_mtu)
+                    {
                         const K_PROBE_RTT_TIME: Duration = Duration::from_millis(200);
                         self.exit_probe_rtt_at = Some(now + K_PROBE_RTT_TIME);
                     }
@@ -263,7 +279,8 @@ impl Bbr {
 
     fn get_target_cwnd(&self, gain: f32) -> u64 {
         let bw = self.max_bandwidth.get_estimate();
-        let bdp = self.min_rtt.as_micros() as u64 * bw;
+        let rtt = Ord::max(self.min_rtt, MIN_BDP_RTT);
+        let bdp = rtt.as_micros().saturating_mul(u128::from(bw));
         let bdpf = bdp as f64;
         let cwnd = ((gain as f64 * bdpf) / 1_000_000f64) as u64;
         // BDP estimate will be zero if no bandwidth samples are available yet.
@@ -306,28 +323,34 @@ impl Bbr {
         }
     }
 
-    fn calculate_cwnd(&mut self, bytes_acked: u64, excess_acked: u64) {
+    fn calculate_cwnd(&mut self, now: Instant, bytes_acked: u64, excess_acked: u64) {
         if self.mode == Mode::ProbeRtt {
             return;
         }
         let mut target_window = self.get_target_cwnd(self.cwnd_gain);
         if self.is_at_full_bandwidth {
             // Add the max recently measured ack aggregation to CWND.
-            target_window += self.ack_aggregation.max_ack_height.get();
+            target_window = target_window.saturating_add(self.ack_aggregation.max_ack_height.get());
         } else {
             // Add the most recent excess acked.  Because CWND never decreases in
             // STARTUP, this will automatically create a very localized max filter.
-            target_window += excess_acked;
+            target_window = target_window.saturating_add(excess_acked);
         }
         // Instead of immediately setting the target CWND as the new one, BBR grows
         // the CWND towards |target_window| by only increasing it |bytes_acked| at a
         // time.
         if self.is_at_full_bandwidth {
-            self.cwnd = target_window.min(self.cwnd + bytes_acked);
-        } else if (self.cwnd_gain < target_window as f32) || (self.acked_bytes < self.init_cwnd) {
-            // If the connection is not yet out of startup phase, do not decrease
-            // the window.
-            self.cwnd += bytes_acked;
+            self.cwnd = target_window.min(self.cwnd.saturating_add(bytes_acked));
+        } else {
+            // Startup, which a connection with little to send never leaves. quiche stops growing
+            // here at |target_window|; `line_loss.rs` says why this goes over it, and until when.
+            // Twice the initial window is what quiche's rule reaches before it has a rate.
+            let enough = target_window.max(self.init_cwnd.saturating_mul(2));
+            if self.line_loss.is_lossy(now) {
+                self.cwnd = self.cwnd.saturating_add(bytes_acked).min(enough);
+            } else if self.cwnd < enough.saturating_mul(line_loss::HEADROOM) {
+                self.cwnd = self.cwnd.saturating_add(bytes_acked);
+            }
         }
 
         // Enforce the limits on the congestion window.
@@ -392,9 +415,15 @@ impl Bbr {
 }
 
 impl Controller for Bbr {
-    fn on_sent(&mut self, now: Instant, bytes: u64, last_packet_number: u64) {
+    fn on_sent(&mut self, now: Instant, _bytes: u64, last_packet_number: u64) {
         self.max_sent_packet_number = last_packet_number;
-        self.max_bandwidth.on_sent(now, bytes);
+        // What ProbeRtt's small window delivers says nothing about the path's bandwidth, nor
+        // does what a packet sent while the connection had nothing more to send delivers: their
+        // samples count as app-limited, as in quiche and Linux, which mark each packet at send.
+        // quinn tells the controller whether it is app-limited only with an ACK, so a packet
+        // takes the last ACK batch's answer.
+        self.max_bandwidth
+            .on_sent(now, self.mode == Mode::ProbeRtt || self.app_limited);
     }
 
     fn on_ack(
@@ -405,12 +434,14 @@ impl Controller for Bbr {
         app_limited: bool,
         rtt: &RttEstimator,
     ) {
-        self.max_bandwidth
-            .on_ack(now, sent, bytes, self.round_count, app_limited);
+        self.max_bandwidth.on_ack(now, sent, bytes);
         self.acked_bytes += bytes;
-        if self.is_min_rtt_expired(now, app_limited) || self.min_rtt > rtt.min() {
+        let expired = self.is_min_rtt_expired(now, app_limited);
+        if expired || self.min_rtt_timestamp.is_none() || self.min_rtt > rtt.min() {
             self.min_rtt = rtt.min();
+            self.min_rtt_timestamp = Some(now);
         }
+        self.min_rtt_expired |= expired;
     }
 
     fn on_end_acks(
@@ -427,7 +458,9 @@ impl Controller for Bbr {
             self.round_count,
             self.max_bandwidth.get_estimate(),
         );
-        self.max_bandwidth.end_acks(self.round_count, app_limited);
+        self.max_bandwidth
+            .end_acks(now, self.round_count, app_limited, in_flight);
+        self.app_limited = app_limited;
         if let Some(largest_acked_packet) = largest_packet_num_acked {
             self.max_acked_packet_number = largest_acked_packet;
         }
@@ -442,6 +475,18 @@ impl Controller for Bbr {
             }
         }
 
+        self.line_loss.on_batch(
+            now,
+            self.loss_state.lost_bytes,
+            bytes_acked,
+            is_round_start,
+            self.current_mtu,
+        );
+        if app_limited {
+            self.filled_rounds = 0;
+        } else if is_round_start {
+            self.filled_rounds = self.filled_rounds.saturating_add(1);
+        }
         self.update_recovery_state(is_round_start);
 
         if self.mode == Mode::ProbeBw {
@@ -454,11 +499,11 @@ impl Controller for Bbr {
 
         self.maybe_exit_startup_or_drain(now, in_flight);
 
-        self.maybe_enter_or_exit_probe_rtt(now, is_round_start, in_flight, app_limited);
+        self.maybe_enter_or_exit_probe_rtt(now, is_round_start, in_flight);
 
         // After the model is updated, recalculate the pacing rate and congestion window.
         self.calculate_pacing_rate();
-        self.calculate_cwnd(bytes_acked, excess_acked);
+        self.calculate_cwnd(now, bytes_acked, excess_acked);
         self.calculate_recovery_window(bytes_acked, self.loss_state.lost_bytes, in_flight);
 
         self.prev_in_flight_count = in_flight;
@@ -491,11 +536,23 @@ impl Controller for Bbr {
         self.cwnd
     }
 
+    /// BBR's own rate, once a transfer has filled the line long enough to have measured it.
+    ///
+    /// The window is two round trips' worth, so pacing by it sends 2.5 times what the line
+    /// carries: a short queue drops half of that, and whatever else is sent meanwhile waits
+    /// behind the rest. A connection that does not fill the line keeps the window's pace: the
+    /// rate measured on it is a floor, and would spread each burst out.
+    fn pacing_rate(&self) -> Option<u64> {
+        (self.is_at_full_bandwidth && self.filled_rounds >= K_ROUND_TRIPS_THAT_MEASURE_A_LINE)
+            .then_some(self.pacing_rate)
+            .filter(|rate| *rate > 0)
+    }
+
     fn metrics(&self) -> ControllerMetrics {
         ControllerMetrics {
             congestion_window: self.window(),
             ssthresh: None,
-            pacing_rate: Some(self.pacing_rate * 8),
+            pacing_rate: Some(self.pacing_rate.saturating_mul(8)),
         }
     }
 
@@ -558,12 +615,14 @@ impl AckAggregationState {
         max_bandwidth: u64,
     ) -> u64 {
         // Compute how many bytes are expected to be delivered, assuming max
-        // bandwidth is correct.
-        let expected_bytes_acked = max_bandwidth
-            * now
-                .saturating_duration_since(self.aggregation_epoch_start_time.unwrap_or(now))
-                .as_micros() as u64
-            / 1_000_000;
+        // bandwidth is correct. The epoch stays open while idle, so saturate
+        // if the product exceeds `u64::MAX`.
+        let elapsed =
+            now.saturating_duration_since(self.aggregation_epoch_start_time.unwrap_or(now));
+        let expected_bytes_acked = u64::try_from(
+            u128::from(max_bandwidth).saturating_mul(elapsed.as_micros()) / 1_000_000,
+        )
+        .unwrap_or(u64::MAX);
 
         // Reset the current aggregation epoch as soon as the ack arrival rate is
         // less than or equal to the max bandwidth.
@@ -647,5 +706,329 @@ const K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP: u8 = 3;
 // Do not allow initial congestion window to be greater than 200 packets.
 const K_MAX_INITIAL_CONGESTION_WINDOW: u64 = 200;
 
+// Round trips a transfer fills the line before its rate is what packets are spaced by.
+const K_ROUND_TRIPS_THAT_MEASURE_A_LINE: u32 = 4;
+
 const PROBE_RTT_BASED_ON_BDP: bool = true;
+// How long a min RTT sample stands before ProbeRtt measures it again.
+const K_MIN_RTT_EXPIRY: Duration = Duration::from_secs(10);
 const DRAIN_TO_TARGET: bool = true;
+
+/// Floor on the RTT used for the target window, so sub-millisecond paths aren't starved.
+const MIN_BDP_RTT: Duration = Duration::from_millis(1);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_window_uses_min_bdp_rtt_floor() {
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        bbr.min_rtt = Duration::from_micros(30);
+
+        // 120 KB sent and acknowledged within a millisecond: 120 MB/s.
+        let start = Instant::now();
+        let acked = start + Duration::from_millis(1);
+        bbr.max_bandwidth.on_sent(start, false);
+        bbr.max_bandwidth.on_ack(acked, start, 120_000);
+        bbr.max_bandwidth.end_acks(acked, 0, false, 0);
+        let bw = bbr.max_bandwidth.get_estimate();
+        assert_eq!(bw, 120_000_000);
+
+        let expected = 2 * bw * MIN_BDP_RTT.as_micros() as u64 / 1_000_000;
+        assert!(expected > bbr.min_cwnd);
+        assert_eq!(bbr.get_target_cwnd(2.0), expected);
+    }
+
+    #[test]
+    fn ack_aggregation_does_not_overflow_after_long_idle_period() {
+        let start = Instant::now();
+        let rtt = RttEstimator::new(Duration::from_millis(100));
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), BASE_DATAGRAM_SIZE as u16);
+
+        // A packet acknowledged 50ns after it was sent is rated at 24 GB/s.
+        bbr.on_sent(start, BASE_DATAGRAM_SIZE, 0);
+        let first_ack = start + Duration::from_nanos(50);
+        bbr.on_ack(first_ack, start, BASE_DATAGRAM_SIZE, false, &rtt);
+        bbr.on_end_acks(first_ack, 0, false, Some(0));
+        assert_eq!(bbr.max_bandwidth.get_estimate(), 24_000_000_000);
+
+        // An hour at 24 GB/s is more bytes than u64::MAX.
+        let later = first_ack + Duration::from_secs(60 * 60);
+        bbr.on_sent(later, BASE_DATAGRAM_SIZE, 1);
+        let ack_after_idle = later + Duration::from_millis(100);
+        bbr.on_ack(ack_after_idle, later, BASE_DATAGRAM_SIZE, false, &rtt);
+        bbr.on_end_acks(ack_after_idle, 0, false, Some(1));
+
+        assert_eq!(
+            bbr.ack_aggregation.aggregation_epoch_start_time,
+            Some(ack_after_idle)
+        );
+    }
+
+    #[test]
+    fn startup_pacing_rate_does_not_overflow_with_large_initial_window() {
+        let pacing_rate = |initial_window| {
+            let start = Instant::now();
+            let rtt = RttEstimator::new(Duration::from_millis(100));
+            let mut config = BbrConfig::default();
+            config.initial_window(initial_window);
+            let mut bbr = Bbr::new(Arc::new(config), BASE_DATAGRAM_SIZE as u16);
+
+            bbr.on_sent(start, BASE_DATAGRAM_SIZE, 0);
+            bbr.on_sent(start + Duration::from_millis(1), BASE_DATAGRAM_SIZE, 1);
+            let first_ack = start + Duration::from_millis(100);
+            bbr.on_ack(first_ack, start, BASE_DATAGRAM_SIZE, false, &rtt);
+            bbr.on_end_acks(first_ack, BASE_DATAGRAM_SIZE, false, Some(0));
+            let second_ack = first_ack + Duration::from_millis(1);
+            bbr.on_ack(second_ack, start, BASE_DATAGRAM_SIZE, false, &rtt);
+            bbr.on_end_acks(second_ack, 0, false, Some(1));
+            bbr.metrics().pacing_rate
+        };
+
+        assert_eq!(pacing_rate(20_000_000_000), Some(200_000_000_000 * 8));
+        assert_eq!(pacing_rate(u64::MAX), Some(u64::MAX));
+    }
+
+    #[test]
+    fn target_cwnd_does_not_overflow_on_high_rtt_burst() {
+        let start = Instant::now();
+        let rtt = RttEstimator::new(Duration::from_secs(20));
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), BASE_DATAGRAM_SIZE as u16);
+
+        // 1.2 TB/s over a 20 s round trip is more than u64::MAX.
+        bbr.on_sent(start, BASE_DATAGRAM_SIZE, 0);
+        let ack = start + Duration::from_nanos(1);
+        bbr.on_ack(ack, start, BASE_DATAGRAM_SIZE, false, &rtt);
+        bbr.on_end_acks(ack, 0, false, Some(0));
+        bbr.window();
+    }
+
+    /// A connection that sends 600 kB each second over a 200 ms round trip and is otherwise
+    /// idle: 3 MB/s is measured, whatever the line could carry.
+    struct Bursts {
+        bbr: Bbr,
+        rtt: RttEstimator,
+        now: Instant,
+        pn: u64,
+    }
+
+    impl Bursts {
+        const PACKETS: u64 = 500;
+        const RTT: Duration = Duration::from_millis(200);
+
+        fn new() -> Self {
+            Self {
+                bbr: Bbr::new(Arc::new(BbrConfig::default()), 1200),
+                rtt: RttEstimator::new(Self::RTT),
+                now: Instant::now(),
+                pn: 0,
+            }
+        }
+
+        /// Sends `count` bursts, the first `lost` packets of each lost. As a connection does,
+        /// it tells the controller of the loss after the ACK that showed it.
+        fn send(&mut self, count: u64, lost: u64) {
+            for _ in 0..count {
+                let first = self.pn;
+                self.pn += Self::PACKETS;
+                for pn in first..self.pn {
+                    self.bbr.on_sent(self.now, 1200, pn);
+                }
+                let acked = self.now + Self::RTT;
+                self.rtt.update(Duration::ZERO, Self::RTT);
+                for _ in lost..Self::PACKETS {
+                    self.bbr.on_ack(acked, self.now, 1200, true, &self.rtt);
+                }
+                self.bbr.on_end_acks(acked, 0, true, Some(self.pn - 1));
+                if lost > 0 {
+                    self.bbr
+                        .on_congestion_event(acked, self.now, false, lost * 1200);
+                }
+                self.now += Duration::from_secs(1);
+            }
+        }
+
+        /// The window in kB.
+        fn window(&self) -> u64 {
+            self.bbr.window() / 1000
+        }
+    }
+
+    // What the measured rate asks for in Startup: 2.885 round trips of 3 MB/s, 1,731 kB.
+
+    #[test]
+    fn on_a_line_that_loses_nothing_the_window_stands_four_times_over_the_rate() {
+        // Upstream's stood at every byte ever acked: 120 MB after these.
+        let mut line = Bursts::new();
+        line.send(200, 0);
+        let window = line.window();
+        assert!((6_900..7_600).contains(&window), "{window} kB");
+    }
+
+    #[test]
+    fn a_line_that_loses_part_of_a_burst_gets_the_measured_rate_for_a_minute() {
+        let mut line = Bursts::new();
+        line.send(30, 0);
+        line.send(1, 100);
+        // The loss counts with the next round trip's ACKs.
+        line.send(2, 0);
+        let bound = line.window();
+        assert!((1_100..1_800).contains(&bound), "{bound} kB");
+        line.send(50, 0);
+        let bound = line.window();
+        assert!(
+            (1_100..1_800).contains(&bound),
+            "{bound} kB within the minute"
+        );
+        line.send(30, 0);
+        let window = line.window();
+        assert!(
+            (6_900..7_600).contains(&window),
+            "{window} kB a minute later"
+        );
+    }
+
+    #[test]
+    fn a_trickle_acked_once_the_window_is_full_does_not_lower_the_estimate() {
+        // 1 MB/s for 2 s, then a packet every 20 ms while the connection is app-limited, and
+        // from 4 s a window full of data (not sent here): the trickle's last packets are acked
+        // while the connection is not app-limited. Their 50 kB/s must not replace the 1 MB/s,
+        // which is 20 round trips old by then.
+        const RTT: Duration = Duration::from_millis(100);
+        let start = Instant::now();
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let mut rtt = RttEstimator::new(RTT);
+        let mut in_flight = std::collections::VecDeque::<(Duration, u64)>::new();
+        let (mut pn, mut next) = (0, Duration::ZERO);
+        for step in 0..=42_000 {
+            let t = Duration::from_micros(step * 100);
+            let app_limited = (Duration::from_secs(2)..Duration::from_secs(4)).contains(&t);
+            // The receiver acks every second packet.
+            while in_flight.len() >= 2 && in_flight[1].0 + RTT <= t {
+                let now = start + in_flight[1].0 + RTT;
+                let mut largest = 0;
+                for (sent, n) in in_flight.drain(..2) {
+                    rtt.update(Duration::ZERO, now - (start + sent));
+                    bbr.on_ack(now, start + sent, 1000, app_limited, &rtt);
+                    largest = n;
+                }
+                let bytes = in_flight.len() as u64 * 1000;
+                bbr.on_end_acks(now, bytes, app_limited, Some(largest));
+            }
+            if t < Duration::from_secs(4) && t >= next {
+                bbr.on_sent(start + t, 1000, pn);
+                in_flight.push_back((t, pn));
+                pn += 1;
+                next = t + Duration::from_millis(if app_limited { 20 } else { 1 });
+            }
+        }
+        let bw = bbr.max_bandwidth.get_estimate();
+        assert!((950_000..1_050_000).contains(&bw), "{bw} B/s");
+    }
+
+    #[test]
+    fn a_transfer_that_fills_the_line_is_paced_at_the_lines_rate() {
+        // 1 MB/s over a 100 ms round trip, always more to send.
+        const RTT: Duration = Duration::from_millis(100);
+        let start = Instant::now();
+        let mut bbr = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let mut rtt = RttEstimator::new(RTT);
+        rtt.update(Duration::ZERO, RTT);
+        let ack = |bbr: &mut Bbr, pn: u64, app_limited| {
+            let sent = start + Duration::from_millis(pn);
+            bbr.on_ack(sent + RTT, sent, 1000, app_limited, &rtt);
+            bbr.on_end_acks(sent + RTT, 100_000, app_limited, Some(pn));
+        };
+        let mut first_paced = None;
+        for ms in 0..3_000 {
+            if ms >= 100 {
+                ack(&mut bbr, ms - 100, false);
+            }
+            bbr.on_sent(start + Duration::from_millis(ms), 1000, ms);
+            if bbr.pacing_rate().is_some() && first_paced.is_none() {
+                first_paced = Some(ms);
+            }
+        }
+        // Not before its round trips have measured the line.
+        assert!(first_paced.is_some_and(|ms| ms >= 400), "{first_paced:?}");
+        // Probing sends 1.25 and 0.75 of the measured rate in turn.
+        let rate = bbr.pacing_rate().unwrap();
+        assert!((700_000..1_300_000).contains(&rate), "{rate} B/s");
+        // With nothing more to send, bursts go at the window's pace again.
+        ack(&mut bbr, 2_900, true);
+        assert_eq!(bbr.pacing_rate(), None);
+    }
+
+    /// A path with no bottleneck: each round sends a burst of packets, and one ACK batch
+    /// acks all of them a round trip later. As a connection does, it updates its
+    /// `RttEstimator` after BBR has seen the ACK.
+    struct Path {
+        bbr: Bbr,
+        rtt: RttEstimator,
+        start: Instant,
+        now: Instant,
+        pn: u64,
+    }
+
+    impl Path {
+        fn new() -> Self {
+            let start = Instant::now();
+            Self {
+                bbr: Bbr::new(Arc::new(BbrConfig::default()), 1200),
+                rtt: RttEstimator::new(Duration::from_millis(333)),
+                start,
+                now: start,
+                pn: 0,
+            }
+        }
+
+        /// Sends `packets` packets of 1200 bytes and acks them `rtt` later.
+        fn round(&mut self, packets: u64, rtt: Duration, app_limited: bool) {
+            let sent = self.now;
+            for _ in 0..packets {
+                self.bbr.on_sent(sent, 1200, self.pn);
+                self.pn += 1;
+            }
+            self.now += rtt;
+            for _ in 0..packets {
+                self.bbr
+                    .on_ack(self.now, sent, 1200, app_limited, &self.rtt);
+            }
+            self.bbr
+                .on_end_acks(self.now, 0, app_limited, Some(self.pn - 1));
+            self.rtt.update(Duration::ZERO, rtt);
+        }
+
+        fn elapsed(&self) -> Duration {
+            self.now - self.start
+        }
+    }
+
+    #[test]
+    fn the_first_ack_does_not_enter_probe_rtt() {
+        // With no min RTT sample yet, there is nothing to expire: the connection starts in
+        // Startup and stays there, its window growing.
+        let mut path = Path::new();
+        path.round(10, Duration::from_millis(50), false);
+        assert!(path.bbr.mode == Mode::Startup, "{:?}", path.bbr.mode);
+        assert!(path.bbr.window() >= path.bbr.init_cwnd);
+    }
+
+    #[test]
+    fn probe_rtt_comes_when_the_min_rtt_is_10_s_old() {
+        let mut path = Path::new();
+        let mut first_probe_rtt = None;
+        while path.elapsed() < Duration::from_secs(12) {
+            path.round(10, Duration::from_millis(50), false);
+            if path.bbr.mode == Mode::ProbeRtt {
+                first_probe_rtt.get_or_insert(path.elapsed());
+            }
+        }
+        let at = first_probe_rtt.expect("ProbeRtt within 12 s");
+        assert!(
+            at > K_MIN_RTT_EXPIRY && at <= K_MIN_RTT_EXPIRY + Duration::from_millis(200),
+            "first ProbeRtt at {at:?}"
+        );
+    }
+}

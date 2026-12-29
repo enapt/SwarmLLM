@@ -136,6 +136,22 @@ impl PathData {
         }
     }
 
+    /// The window to pace by (SwarmLLM patch): the congestion window, or where the controller
+    /// gives a rate, the one that has the pacer, which sends 1.25 of it a round trip, send at
+    /// that rate.
+    pub(super) fn pacing_window(&self) -> u64 {
+        let window = self.congestion.window();
+        let Some(rate) = self.congestion.pacing_rate() else {
+            return window;
+        };
+        let a_round_trip = u128::from(rate) * self.rtt.get().as_micros() / 1_000_000;
+        let least = 4 * u64::from(self.current_mtu());
+        u64::try_from(a_round_trip * 4 / 5)
+            .unwrap_or(u64::MAX)
+            .min(window)
+            .max(least)
+    }
+
     /// Resets RTT, congestion control, pacing and MTU states.
     ///
     /// This is useful when it is known the underlying path has changed.
@@ -460,6 +476,71 @@ impl InFlight {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A controller with a 1 MB window that names `0` as its rate, if any.
+    #[derive(Clone)]
+    struct Rated(Option<u64>);
+
+    impl congestion::Controller for Rated {
+        fn on_congestion_event(&mut self, _: Instant, _: Instant, _: bool, _: u64) {}
+        fn on_mtu_update(&mut self, _: u16) {}
+        fn window(&self) -> u64 {
+            1_000_000
+        }
+        fn pacing_rate(&self) -> Option<u64> {
+            self.0
+        }
+        fn clone_box(&self) -> Box<dyn congestion::Controller> {
+            Box::new(self.clone())
+        }
+        fn initial_window(&self) -> u64 {
+            1_000_000
+        }
+        fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+            self
+        }
+    }
+
+    #[test]
+    fn packets_are_spaced_by_the_controllers_rate_where_it_has_one() {
+        let start = Instant::now();
+        let config = TransportConfig::default();
+        let remote = "203.0.113.1:4433".parse().unwrap();
+        // How many bytes a second leave a path that always has more to send, over a 100 ms
+        // round trip.
+        let sent = |rate| {
+            let mut path = PathData::new(remote, true, None, 0, start, &config);
+            path.rtt = RttEstimator::new(Duration::from_millis(100));
+            path.congestion = Box::new(Rated(rate));
+            let (mtu, mut now, mut bytes) = (path.current_mtu(), start, 0);
+            while now < start + Duration::from_secs(1) {
+                let window = path.pacing_window();
+                match path
+                    .pacing
+                    .delay(path.rtt.get(), mtu.into(), mtu, window, now)
+                {
+                    Some(next) => now = next.max(now + Duration::from_micros(1)),
+                    None => {
+                        path.pacing.on_transmit(mtu);
+                        bytes += u64::from(mtu);
+                    }
+                }
+            }
+            bytes
+        };
+        // 1.25 windows a round trip, the rate itself, and never over the window's own pace.
+        for (rate, expected) in [
+            (None, 12_500_000),
+            (Some(3_000_000), 3_000_000),
+            (Some(90_000_000), 12_500_000),
+        ] {
+            let sent = sent(rate);
+            assert!(
+                (expected * 95 / 100..expected * 105 / 100).contains(&sent),
+                "{rate:?}: {sent} bytes, expected {expected}"
+            );
+        }
+    }
 
     #[test]
     fn reset_refreshes_pacer_budget() {

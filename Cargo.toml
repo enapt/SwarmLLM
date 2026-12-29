@@ -487,7 +487,11 @@ libp2p-gossipsub = { path = "vendor/libp2p-gossipsub" }
 # `network::manager` calls `Config::congestion`, which upstream does not have.
 libp2p-quic = { path = "vendor/libp2p-quic" }
 # quinn-proto 0.11.19 (re-vendored 2026-11-13 for RUSTSEC-2026-0523/-0524) with
-# two changes. (2) On a line that loses packets and has no queue, each packet of
+# three changes. (3) BBR's window and pace follow the rate it measured on the line
+# (src/congestion/bbr, `pacing_window` in src/connection/paths.rs, FUTURE_WORK #642;
+# quinn PRs #3101 and #3102, closed there in favour of an unreleased rewrite):
+# without it a part upload lost a quarter of its packets, and a split's rounds on
+# the same connection waited behind it. (2) On a line that loses packets and has no queue, each packet of
 # a small finished stream is sent once more, and a probe carries data instead of
 # a ping (src/connection/early_copies.rs, FUTURE_WORK #762). (1) The stream assembler
 # (src/connection/assembler.rs) merges each run of contiguous data into one

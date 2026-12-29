@@ -4827,7 +4827,7 @@ life. A prompt pass, cwnd-limited, does grow it — so the penalty lives where t
 window is small: a fresh connection, a short or cached prompt, after losses, and
 connections that only ever carry checks.
 
-**Measured** (`examples/quic_pacing_probe`, quinn 0.11.11 as our tree resolves
+**Measured** (`examples/quic_pacing_probe` as it was then, over loopback; quinn 0.11.11 as our tree resolves
 it, a new stream per message as request-response opens one, a private namespace
 with netem; median of 20, 2026-10-20):
 
@@ -4900,6 +4900,66 @@ no per-forward times at INFO to tell them apart. Either way a controller will no
 real connection and asks quinn which controller it runs — red with the BBR
 mapping removed), `quic_connections_run_bbr_unless_switched_back_to_cubic` (red
 with the default flipped). A/B `SWARMLLM_QUIC_CC=cubic`.
+
+## A transfer is paced at the rate measured on the line, a burst at the window's (2026-12-29, #642)
+
+**What happened.** This node served a part to a computer 210 ms away in pieces of 611 KB, one every 1.13 s: 4.3 Mbit/s, and 28-31% of its packets
+were lost, minute after minute, while the congestion window grew from 25 MB to 370. Whatever else that connection carries, a split's rounds
+included, loses packets with it.
+
+**Cause.** quinn's BBR (0.11.x) had two bugs its maintainers know, closed there in favour of a rewrite that is not released (quinn #3017, #2798):
+- In the start phase the window grows on every acknowledged byte: the check compares a gain (2.885) with a number of bytes, so it always holds. A
+  connection that sends less than its line carries never leaves that phase. quinn spaces packets by the window, so with one that large each piece
+  left at the speed of this computer's own link, and the first router with a short queue dropped what did not fit.
+- The bandwidth estimate only ever took samples ABOVE its maximum, each from a single packet, so one spike held for the connection's life.
+
+And quinn spaces packets by 1.25 windows a round trip also where BBR has measured a rate: its window is two round trips' worth, so a transfer that
+fills the line was sent at 2.5 times the line's rate, half of it to be dropped, with everything else waiting behind the rest.
+
+**What is done** (vendored quinn-proto, sender only, no wire change):
+- quinn PR #3102 (one delivery-rate sample per batch of acknowledgements, as Linux's `tcp_rate.c`; old maxima leave the filter) and PR #3101 (no
+  200 ms at the smallest window on a connection's first acknowledgement), with the 0.11.x branch's overflow fixes.
+- `congestion/bbr/line_loss.rs`: in the start phase the window may stand 4 times over what the measured rate asks for, until a round trip loses over
+  2% and at least 6 packets (BBRv3's `BBRLossThresh`, `BBRStartupFullLossCnt`); for a minute after that it may not.
+- `Controller::pacing_rate` / `PathData::pacing_window`: a transfer that has filled the line for 4 round trips is spaced at BBR's own rate, as
+  quinn's rewrite (PR #2481) and n0's `noq` do; anything else at the window's pace.
+
+**Measured** (`examples/quic_pacing_probe`: a router whose queue holds 256 KB; the same probe on the old copy and this one, one run each, the
+variants before them agreeing):
+
+| line | what is sent | before | now |
+|---|---|---|---|
+| 20 Mbit/s, 210 ms | a transfer; 43 KB beside it every 300 ms | 18.9 Mbit/s, 57% lost; the 43 KB in 1,264 ms | 22.7, 9%; 251 ms |
+| 50 Mbit/s, 210 ms | the same | 32.4, 77%; 729 ms | 48.6, 9%; 230 ms |
+| 100 Mbit/s, 100 ms | the same | 78.7, 63%; 365 ms | 95.8, 5%; 110 ms |
+| 50 Mbit/s, 210 ms, 2% lost at random | the same | 37.3, 57%; 699 ms | 48.1, 6%; 264 ms |
+| 50 Mbit/s, 210 ms | 611 KB every 1.13 s | 18% lost, median 514 ms | 0.4%, 317 ms |
+| 50 Mbit/s, 210 ms | 12.9 MB on a new connection | 3,873 ms | 3,203 ms |
+| 100 Mbit/s, 100 ms | 280 KB every 400 ms (a guess tree) | median 123, p95 162 ms | 123, 145 ms |
+| 100 Mbit/s, 100 ms | 43 KB every 300 ms (a check) | 104 ms | 104 ms |
+
+A local network (1 and 5 Gbit/s, 1 ms) keeps its speed. The product, two nodes and the same router, four parts of a 7B fetched at once for a minute
+(`~/swarmllm-gate/n1229d/partloss.sh`): the router dropped 27% before and 14% now at 50 Mbit/s, 21% and 7% at 20, the same megabytes moved (the
+upload limit binds). Why 14% are left there is not established; most likely the four transfers' answers leave together, at 2.5 times the line's rate and
+not steadily enough to count as filling it.
+
+**A real split reply over the real line** (Thailand to Australia, ~140 ms; Gemma 4 26B, layers 0-3 here, prompts of ~4,300 tokens in nine pieces;
+v0.3.367, this, v0.3.367 again; `~/swarmllm-gate/n1229d/split_real_line.sh`): 37.9% of the packets lost before (eight asks) and 11.2% now (four), a
+prompt piece's time on the line 602 → 453 ms (median), a check's unchanged (~140-150 ms), the window 12-76 MB → 3-4 MB. The first word came after
+8.2-10.6 s and 7.8-11.2: here the far computer's own work sets it (~0.75 s a piece).
+
+**Tried and dropped:**
+- *The upstream fix as it is*: a 280 KB tree took 151 ms against 123 (100 Mbit/s, 100 ms) and 280 against 233 (210 ms). The rate measured on a line that is
+  never filled is a floor, and pacing by it spreads each burst out. Hence the factor of 4 while nothing is lost.
+- *The measured rate wherever the line loses packets*: with 5% lost at random and pieces that do not fill the line the rate read ever lower, and
+  4.4 Mbit/s became 2.9 in one of three runs. Hence only a transfer that fills the line.
+- *Leaving the start phase at the first lossy round trip* (BBRv3 does): a 12.9 MB prompt at 2% random loss 5,889 ms against 3,501.
+
+**What a change must keep:** a tree's and a check's times above with nothing lost, and both halves on a line that drops. A re-vendor carries
+`line_loss.rs`, `pacing_window` and the two PRs over unless the release has quinn's new BBR; then measure that first. Tests (each red without its half):
+`on_a_line_that_loses_nothing_the_window_stands_four_times_over_the_rate`, `a_line_that_loses_part_of_a_burst_gets_the_measured_rate_for_a_minute`,
+`a_transfer_that_fills_the_line_is_paced_at_the_lines_rate`, `packets_are_spaced_by_the_controllers_rate_where_it_has_one`; guard
+`quic_runs_on_the_vendored_quinn_proto_that_keeps_a_lossy_stream`.
 
 ## A small message on a line that loses packets is sent twice (2026-12-26, #762)
 

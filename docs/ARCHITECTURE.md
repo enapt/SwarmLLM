@@ -118,7 +118,8 @@ swarmllm/
 │   │                          slots, an unanswered read never taken as empty); the router-facing address only, and
 │   │                          another of the listener's when it goes; no "mapping should exist" panic (libp2p #6377);
 │   │                          re-search on a backoff (#329); 20 tests, `--features tokio --lib`, CI `vendored.yml`)
-│   ├── quinn-proto/           (0.11.19 + TWO patches. `connection/early_copies.rs`: on a line that loses packets a
+│   ├── quinn-proto/           (0.11.19 + THREE patches. `congestion/bbr`: the window and the pace follow the rate measured
+│   │                          on the line (`line_loss.rs`, quinn PRs #3101 and #3102, #642). `connection/early_copies.rs`: on a line that loses packets a
 │   │                          small message is sent twice and a probe carries data (#762). quinn PR #2976: the stream assembler merges each run of
 │   │                          contiguous data into one buffer and its gap limit grows with the data buffered
 │   │                          (1,024 → 8,192) — a stream behind lost packets is kept, not closed "too many gaps"
