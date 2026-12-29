@@ -3921,7 +3921,7 @@ mod tests {
 
         assert_eq!(
             result.token_ids,
-            vec![1024],
+            vec![896],
             "the tail's answer to the FINAL piece"
         );
         let span = crate::types::PromptSpan {
@@ -3939,15 +3939,15 @@ mod tests {
                 .collect();
             assert_eq!(
                 mine.iter().map(|f| f.index_pos).collect::<Vec<_>>(),
-                vec![0, 512, 1024],
-                "each segment runs every piece, in order"
+                vec![0, 128, 384, 896],
+                "each segment runs every piece, in order, the first ones short"
             );
             let seqs: Vec<u32> = mine.iter().map(|f| f.stream_seq.unwrap()).collect();
             assert_eq!(
                 seqs.iter()
                     .map(|&s| stream_seq::turn(s))
                     .collect::<Vec<_>>(),
-                vec![0, 1, 2]
+                vec![0, 1, 2, 3]
             );
             assert!(seqs
                 .iter()
@@ -3979,10 +3979,20 @@ mod tests {
     /// that a fallback sends goes straight to that peer's worker — which routes
     /// replies by request id (gotcha #180). So a silent peer ends the pass
     /// with `may_read_whole: false`, and the caller hands the error to
-    /// the router instead. Also: a peer is sent ONE piece until it answers one
-    /// (the first may load the model), so the silent tail never had two.
+    /// the router instead. Also: a peer that may first load the model is sent ONE
+    /// piece until it answers one, so the silent tail never had two; one that had
+    /// its layers is sent as much at once as it is ever sent (#818): 128 + 256 +
+    /// 512 + 512 positions, the next 512 past three full pieces.
     #[tokio::test(start_paused = true)]
     async fn a_piece_nobody_answered_forbids_reading_the_pass_whole_beside_it() {
+        for (had_its_layers, sent_at_once) in [(false, 1), (true, 4)] {
+            let sent = pieces_sent_to_a_silent_tail(had_its_layers).await;
+            assert_eq!(sent, sent_at_once, "had its layers: {had_its_layers}");
+        }
+    }
+
+    /// The pieces a tail that never answers was sent of a 2,000-token pass.
+    async fn pieces_sent_to_a_silent_tail(had_its_layers: bool) -> usize {
         let state = make_test_state();
         let (tx, rx) = mpsc::channel::<NetworkCommand>(64);
         let request = make_test_request(&state);
@@ -4000,6 +4010,9 @@ mod tests {
             tp_groups: vec![],
             supports_speculative: false,
         };
+        if had_its_layers {
+            state.note_peer_model_resident(&d, &assignment.segments[1].shard_id.model_id);
+        }
         let executor = PipelineExecutor::new(state.clone(), tx, request, assignment);
         let (head, tail) = (a.clone(), d.clone());
         // The tail never answers anything: a peer that took the work and went quiet.
@@ -4029,7 +4042,7 @@ mod tests {
             }
             sent
         });
-        let ids: Vec<u32> = (0..1100).collect();
+        let ids: Vec<u32> = (0..2000).collect();
         let failed = executor
             .prompt_pass_in_pieces(request_id, &ids, 0, &[])
             .await
@@ -4040,21 +4053,18 @@ mod tests {
             !failed.may_read_whole,
             "a piece may still be live at the tail: the pass must not be read whole beside it"
         );
-        assert_eq!(
-            sent.iter().filter(|(n, _)| *n == tail).count(),
-            1,
-            "one piece to a peer until it answers one"
-        );
+        sent.iter().filter(|(n, _)| *n == tail).count()
     }
 
     /// The peers' room question is asked BESIDE a prompt pass (#649): nothing
-    /// of the pass reaches a peer before the answer, and a refusal ends the
-    /// pass with nothing sent, noted for the re-plan, never read whole after.
+    /// of the pass reaches a peer before the answer but, where every peer ran
+    /// these layers minutes ago, its first short piece (#819); a refusal ends
+    /// the pass there, noted for the re-plan, never read whole after.
     #[tokio::test(start_paused = true)]
     async fn a_pass_sends_to_no_peer_before_the_room_answer_and_ends_on_a_refusal() {
         use swarmllm_types::node::features::PROMPT_ADMISSION;
         const ANSWER_AFTER: std::time::Duration = std::time::Duration::from_millis(250);
-        for refuse in [false, true] {
+        for (refuse, held) in [(false, false), (true, false), (false, true), (true, true)] {
             let state = make_test_state();
             let (tx, mut rx) = mpsc::channel::<NetworkCommand>(64);
             let request = make_test_request(&state);
@@ -4086,8 +4096,17 @@ mod tests {
             let started = tokio::time::Instant::now();
             let peer_state = state.clone();
             let (head, tail) = (a.clone(), d.clone());
+            let model = ModelId("test-model".into());
+            if held {
+                for (node, layers) in [(&head, (0, 16)), (&tail, (16, 32))] {
+                    state.note_peer_model_resident(node, &model);
+                    state.note_peer_ran(node, &model, vec![layers]);
+                }
+            }
+            let head_of_the_pass = head.clone();
             let peers_task = tokio::spawn(async move {
-                let (mut answered_at, mut first_send_at, mut sends) = (None, None, 0usize);
+                // Every piece sent: when, and from which position on.
+                let mut sends = Vec::new();
                 while let Some(cmd) = rx.recv().await {
                     match cmd {
                         NetworkCommand::SendDirectMessage {
@@ -4095,7 +4114,6 @@ mod tests {
                             message: SwarmMessage::PromptAdmissionAsk(ask),
                             ..
                         } => {
-                            tokio::time::sleep(ANSWER_AFTER).await;
                             let node = peers[&target_peer_bytes].clone();
                             let verdict = if refuse {
                                 PromptAdmissionVerdict::Refused {
@@ -4106,19 +4124,22 @@ mod tests {
                             } else {
                                 PromptAdmissionVerdict::Proceed
                             };
-                            let (_, waiter) = peer_state
-                                .pending_prompt_admissions
-                                .remove(&(ask.ask_id, node))
-                                .expect("the question is awaited");
-                            let _ = waiter.send(verdict);
-                            answered_at = Some(started.elapsed());
+                            // Beside the pieces, as a computer answers.
+                            let peer_state = peer_state.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(ANSWER_AFTER).await;
+                                let (_, waiter) = peer_state
+                                    .pending_prompt_admissions
+                                    .remove(&(ask.ask_id, node))
+                                    .expect("the question is awaited");
+                                let _ = waiter.send(verdict);
+                            });
                         }
                         NetworkCommand::SendTensor {
                             target_peer_bytes,
                             forward,
                         } => {
-                            first_send_at.get_or_insert(started.elapsed());
-                            sends += 1;
+                            sends.push((started.elapsed(), forward.index_pos));
                             let node = peers[&target_peer_bytes].clone();
                             let base = LayerResult {
                                 locally_constructed: false,
@@ -4142,13 +4163,13 @@ mod tests {
                         _ => {}
                     }
                 }
-                (answered_at, first_send_at, sends)
+                sends
             });
             executor.peers_room = prompt_admission::PeersRoomAnswer::ask(
                 state.clone(),
                 tx,
                 request_id,
-                ModelId("test-model".into()),
+                model.clone(),
                 vec![(tail.clone(), vec![(16, 32)])],
                 1100,
                 None,
@@ -4158,8 +4179,14 @@ mod tests {
                 .prompt_pass_in_pieces(request_id, &ids, 0, &[])
                 .await;
             drop(executor);
-            let (answered_at, first_send_at, sends) = peers_task.await.unwrap();
-            let answered_at = answered_at.expect("the peer was asked");
+            let sends = peers_task.await.unwrap();
+            let ahead: Vec<_> = sends.iter().filter(|(at, _)| *at < ANSWER_AFTER).collect();
+            assert_eq!(
+                ahead.len(),
+                if held { 2 } else { 0 },
+                "the first piece, to the head and on to the tail: {sends:?}"
+            );
+            assert!(ahead.iter().all(|(_, from)| *from == 0), "{sends:?}");
             if refuse {
                 let failed = outcome.expect_err("the tail refused the prompt");
                 assert!(
@@ -4171,7 +4198,11 @@ mod tests {
                     !failed.may_read_whole,
                     "a refused pass is never read whole after: it would meet the refusal again"
                 );
-                assert_eq!(sends, 0, "nothing of a refused pass reaches a peer");
+                assert_eq!(
+                    sends.len(),
+                    ahead.len(),
+                    "nothing more of a refused pass reaches a peer"
+                );
                 assert_eq!(
                     state.peer_prompt_fits_for_request(request_id, &tail)[0].layers,
                     9,
@@ -4179,10 +4210,16 @@ mod tests {
                 );
             } else {
                 outcome.expect("the pass ran once the peers said yes");
-                let first_send_at = first_send_at.expect("the pass reached its peers");
+                // Four pieces to each of the two: 0, 128, 384, 896.
+                assert_eq!(sends.len(), 8, "{sends:?}");
+                // The head answered at once; its next piece waited for the
+                // tail's room answer, which is no time of the head's.
+                let priced_ms = state
+                    .observed_prompt_rate(&head_of_the_pass, &model)
+                    .map_or(0.0, |rate| rate.most * 16.0 * 1100.0);
                 assert!(
-                    first_send_at >= answered_at,
-                    "a piece reached a peer at {first_send_at:?}, before the answer at {answered_at:?}"
+                    priced_ms < ANSWER_AFTER.as_millis() as f32 / 2.0,
+                    "the head is priced by {priced_ms} ms, the wait for the tail's answer"
                 );
             }
         }
@@ -4216,13 +4253,13 @@ mod tests {
         let peers_task = spawn_piece_peers(state.clone(), rx, peers, move |node, f| {
             if *node == head {
                 PeerReply::Activations(vec![1, 2, 3, 4])
-            } else if f.index_pos == 512 {
+            } else if f.index_pos == 384 {
                 PeerReply::Error("Worker: Service unavailable: out of memory")
             } else {
                 PeerReply::Token(1)
             }
         });
-        // Six pieces: 0, 512, ..., 2560.
+        // Seven pieces: 0, 128, 384, 896, ..., 2432.
         let ids: Vec<u32> = (0..2600).collect();
         let err = executor
             .prompt_pass_in_pieces(request_id, &ids, 0, &[])
@@ -4238,10 +4275,10 @@ mod tests {
             err.may_read_whole,
             "a refusal is an answer: nothing is left live, so the pass may be read whole"
         );
-        // The piece after the failed one may already be out (two to a peer
-        // that has answered one); nothing past that window is sent.
+        // The two pieces after the failed one may already be out (three full
+        // ones to a peer that has answered one); nothing past that window is sent.
         assert!(
-            !sent.iter().any(|(n, f)| *n == d && f.index_pos >= 1536),
+            !sent.iter().any(|(n, f)| *n == d && f.index_pos >= 1920),
             "nothing past the window is sent to the failed segment"
         );
         assert_eq!(

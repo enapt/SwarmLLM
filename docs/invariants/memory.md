@@ -8355,7 +8355,9 @@ first. Without that the peer refused twice, and the second refusal barred it fro
 v0.3.367 there; Gemma 4 26B with 4 of its 30 layers here, 29-37 tokens, 24 words, one binary, on/off/off/on, A/B
 `SWARMLLM_SHORT_PROMPT_AHEAD=0`, `~/swarmllm-gate/n1229/s812/ab.sh`): off, every first send waited, 8-160 ms, mean 67; on,
 none did. First word by question 1.10 s mean off, 0.99 on, sooner in 13 of 16. Half the replies of BOTH arms took 1.2-1.9 s:
-the trial replies of the guessers here (#814). Prior art: TLS 1.3 early data (RFC 8446 § 4.2.10: rejected early data is no error
+the trial replies of the guessers here (#814). Since 2026-12-30 the first ≤ 256 positions of a LONGER prompt go ahead too, to
+the same peers (#819): a pass in pieces sends one while the question is out, the rest after the answer
+(`goes_ahead_of_the_answer`). Prior art: TLS 1.3 early data (RFC 8446 § 4.2.10: rejected early data is no error
 of the connection, the handshake's verdict decides); curl sends no `Expect: 100-continue` for a small body.
 
 `SwarmMessage::PromptAdmissionAsk` / `PromptAdmissionAnswer`, gated at the SENDER on `features::PROMPT_ADMISSION` (bit 25). The coordinator's wait is keyed `(ask_id, NodeId)` — a fresh id per QUESTION (`pending_prompt_admissions`) — and dispatch resolves only the AUTHENTICATED sender's key (`resolve_connected_peer_id_bytes`). The asked node drops a malformed ask (`ask_is_well_formed`), answers a metered hold with `Refused`, rations weighing (`AskBudget`: 12/min per peer, 60/min in all) and weighs under a FRESH correlation id (`weigh_peer_prompt`): anything keyed or held by a request id is a peer's lever on a live request; the question may NAME it only to leave its own caches out (`IpcAdmitPrompt::weighs_for`, #448). A refusal is ONE class (`ServiceUnavailable`), told the caller in OUR words (`PeerRefusal::in_our_words`, #483 (b) E) — the peer's own (`peer_words`) only to the log; a missing answer is "go ahead". `Refused::counted` (`#[serde(default)]`) says what `layers_that_fit` counts; a NEW `LayersCounted` variant needs a feature bit. Worker side: `arch-worker-memory.md`.

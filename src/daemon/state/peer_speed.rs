@@ -395,6 +395,9 @@ pub struct ModelSpeed {
     /// What its rounds through layers that do NOT end the model took. See
     /// [`Self::note_check_round`].
     check_rounds: Option<TailRounds>,
+    /// What a prompt piece of each length took it, on its own clock (#820):
+    /// how a prompt pass is cut, never a price.
+    pub(super) pieces: super::piece_times::PieceTimes,
     updated_at: Instant,
 }
 
@@ -439,6 +442,7 @@ impl Default for ModelSpeed {
             held: None,
             tail_rounds: None,
             check_rounds: None,
+            pieces: super::piece_times::PieceTimes::default(),
             updated_at: Instant::now(),
         }
     }

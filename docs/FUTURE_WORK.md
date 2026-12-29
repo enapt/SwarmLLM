@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #818**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #821**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -6549,6 +6549,9 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 
 **Closed 2026-12-28** (#795, #801)
 
+- #820 — A computer that keeps part of its layers beside its card copied them again for every short piece of a prompt — FIXED 2026-12-30: a pass is cut by what its pieces take each computer (`prompt_chunks::cut_by`, `daemon::state::piece_times`) → `docs/invariants/network.md` § "A split reads its prompt in pieces". Read it on the real line after the release (Gemma 4 26B in Australia).
+- #819 — A split's prompt waited a whole round trip for its peers' word on their room before its first piece left — FIXED 2026-12-30: the first 256 positions go ahead of it, and three full pieces are out at once → the same section
+- #818 — A long question to a split left the far computer idle for half a second: its first piece was answered before the second was sent, and that first piece was a full one — FIXED 2026-12-30: short pieces first, and several at once to a computer that has its layers loaded; 11-24% off a short answer to 500-4,100 tokens over 140 ms → `docs/invariants/network.md` § "A split reads its prompt in pieces". Read it on the real line after the release.
 - #817 — A computer whose disk was at its limit fetched a part back two minutes after giving it up, gave it up again within the hour and fetched it again — FIXED 2026-12-30: a part the storage limit took back waits three hours, then longer, also where it is part of the run planned for the card (`gave_back_lately`) → `docs/invariants/memory.md` § "A part given back is not fetched straight back".
 - #814 — A split's first word waited for up to 2 MB of numbers whenever the guessers beside its first part had their turn — FIXED 2026-12-29 (`pipeline::rows_behind`: the word goes alone, the rows in a message behind it) → `docs/invariants/inference.md` § "The rows a guesser reads of the prompt go behind the first word"
 - #787 — A mixture of experts one computer held whole and wrote at 57-68 tokens a second was broken up, and crossed an ocean at 3-11 — FIXED 2026-12-29 (`card_ranges::takes_a_mixture_whole`, in v0.3.367; read on it the same day: Gemma 4 26B whole in Australia, 56-69 tok/s from here) → `docs/invariants/memory.md` § "A card's run of layers is taken whole or not at all"

@@ -7762,8 +7762,8 @@ receiver starts a pass or continues one, so a relay must not change it. A peer's
 as a numbered stream (`stream_seq`) with an attempt tag of their own per segment
 (`dsd_stream::NEXT_ATTEMPT`), so the coordinator's waits (keyed by request and number) never
 meet and each receiver runs its pieces in order from turn 0 (`forward_streams`, keyed by
-request, range and attempt); at most two are out at once, so the peer never idles a round trip
-between pieces.
+request, range and attempt); several are out at once (three full ones since 2026-12-30, two
+before), so the peer never idles a round trip between pieces.
 
 **Where it applies.** Two or more segments; no PEER twice (a worker holding two segments of
 one request would cross their replies, gotcha #180) — this node may be twice, its segments
@@ -7788,7 +7788,8 @@ live at its peer, and a whole pass to the same worker would share the request's 
 code review of #171 the same day, with a second: the serving node's turn wait (60 s, sized for
 a check's few positions) refused the next piece of a slow peer's pass. A piece now waits
 `forward_streams::PIECE_TURN_WAIT` (= `pipeline::SEGMENT_TIMEOUT_MAX_SECS`, 600 s), and a peer
-is sent one piece until it has answered one, so nothing queues behind a model load. Tests:
+that may have to load the model is sent one piece until it has answered one (any peer, before
+#818), so nothing queues behind a model load. Tests:
 `a_piece_nobody_answered_forbids_reading_the_pass_whole_beside_it` (fails with either fix
 off), `a_piece_waits_its_turn_as_long_as_its_coordinator_would`. A piece's
 input is not retained for a stand-in's replay (the segments are marked unrestorable, as after
@@ -7807,6 +7808,89 @@ machine), a kept pass relayed between B and C: 76.8 / 70.1 s whole, 46.5 / 47.0 
 `a_piece_that_fails_ends_the_pass_with_its_own_error_and_nothing_left_out`,
 `a_prompt_span_survives_the_wire_after_the_prompt_cache_trailer`,
 `a_prompt_span_is_sealed_and_survives_the_encrypted_frame`.
+
+**The first pieces are short, and go together (2026-12-30, #818).** Seen on the real line: a question of 3,282 tokens to
+Gemma 4 26B, layers 0-3 here and 4-29 in Australia, 157 ms away. The first piece of 470 positions took 340 ms through the
+layers here and ~300 ms over the link; it was answered 1,044 ms after it left; only then did the next one leave, and the
+card there, which needs ~620 ms a piece, stood idle for the ~0.5 s of a round trip and a crossing. Two changes:
+
+- **Pieces grow**: 128, 256, 512 (`PieceSizes`), so the next computer begins sooner; everything after that overlaps its
+  work. A pass is cut from 384 positions on, where it took 1,024. An end under 64 positions joins the piece before it.
+- **A peer that had its layers loaded is sent more than one from the start** (`had_its_layers`, asked before the pass). One
+  that may load the model first still gets one piece until it has answered it. The window counts POSITIONS (`goes_beside`),
+  as TCP's counts bytes and not segments: two full pieces' worth at first, three since the same night (below).
+
+Measured (2026-12-30, `~/swarmllm-gate/n1230/head.sh`): Qwen3 8B, both parts on one card, 140 ms and 40 Mbit/s between
+them, the same questions in the order off, on, on, off of one binary (`SWARMLLM_PROMPT_HEAD_START=0`). The prompt pass
+of 1,161 tokens 1,845-2,167 → 1,317-1,320 ms, 2,020 tokens 2,615-2,621 → 1,946-1,980 ms, 3,853 tokens 4,026-4,136 →
+3,381-3,386 ms. A whole answer of 12 tokens to 529 tokens, read whole before, 1.90 → 1.73 s. The words are the same in
+all four runs. Tests:
+`a_pass_begins_with_short_pieces_and_grows_to_full_ones`, `short_pieces_fill_the_window_full_ones_do`,
+`a_piece_nobody_answered_forbids_reading_the_pass_whole_beside_it` (its second half).
+
+**Prior art:** Medha (above) for small pieces costing little; TCP slow start for the doubling and the window in bytes
+(RFC 5681); llama.cpp keeps up to four micro-batches of a prompt in flight across its cards (#6017).
+
+**Three full pieces out, and the first ahead of the room answer (2026-12-30, #819).** A piece is out for its crossing, the
+peer's compute and a round trip; with two out, a link and a computer of about the same speed left one of them idle for part of
+every turn (`WINDOW_PIECES`, Little's law). And a peer is asked whether it has room for the whole prompt before the pass
+(#649): a whole round trip in which nothing left. The first 256 positions of ANY prompt now go ahead of the answer to a peer
+that had its layers loaded (`GOES_AHEAD_UP_TO_TOKENS`; a prompt that short did since #812); a refusal ends the pass as before.
+A driver with pieces out waits for the answer BESIDE their answers (`PeersRoomAnswer::holds_back`): awaited in front of them,
+the first piece's answer was stamped when the wait ended and priced its peer by it.
+
+Measured (2026-12-30, the same rig, eight runs of one binary, each arm twice; "before" = v0.3.368's behaviour by its three
+switches): a whole answer of 12 tokens to 894 tokens 2.12-2.21 → 1.84-1.85 s, 2,023 tokens 3.35 → 2.66, 3,855 tokens
+6.10-6.25 → 5.15-5.41, 4,116 tokens 5.79 → 4.81-4.94. Of that the third piece is 4-9% of the prompt pass of the two long
+questions and nothing of the shorter ones; going ahead of the answer about 0.1 s of every question. A/B
+`SWARMLLM_PROMPT_WINDOW=2`, `SWARMLLM_SHORT_PROMPT_AHEAD=0`. **Prior art:** RFC 7323 § 1.1; TLS 1.3 early data (sent before the
+other end has agreed, and only what may be thrown away).
+
+**A pass is cut by what its pieces take each computer (2026-12-30, #820).** A computer that keeps some of its layers in the
+machine's memory copies their weights to its card once a FORWARD, however short. Read from the live node's log of
+2026-12-29: Gemma 4 26B's last 26 layers on Australia's 12 GB card took 700-800 ms for 512 positions and 541-575 for 150,
+so ~500 ms of every piece was that copy, and a question of 3,282 tokens paid it seven times. (Its worker's own time: the
+gap between two answers is the same, 748 against 763 ms, so it is not a wait behind the piece before.) Such a worker reads
+up to 4,096 positions a forward for this very reason (`PromptReader::CardCopyingWeights`); pieces of 512 had taken that
+away from it, and #818's short first ones would have cost it one copy more.
+
+- **What is known**: each answer carries the worker's own time (`HowServed::worker_us`; this node times its own pieces).
+  `daemon::state::piece_times::PieceTimes` keeps the mean for each length, an octave apart, for the layers it was asked for,
+  for 30 minutes. Not a pass's first piece (it wakes a card that stood idle) and none that loaded layers. It says something
+  once two lengths differ by half: after one question cut the usual way.
+- **What is done with it**: `prompt_chunks::cut_by` plays the usual cut and 1, 2, 3, 4, 6 and 8 equal pieces through the
+  plan's computers and links (`finishes_after_ms`: one piece at a time each, in order) and takes another cut only where it
+  finishes a tenth sooner. A computer with its layers on its card, or with no card, keeps the usual cut.
+- **Never a price**: a peer's word on its own time still ranks nobody (#708); here it decides only how long the pieces are.
+- A/B `SWARMLLM_PIECES_BY_TIME=0`. The line: `DIAG: a prompt pass cut by what its pieces take each computer`
+  (twice for a pass read in pieces: once when it is asked whether to, once when it is cut).
+
+Measured (2026-12-30, `~/swarmllm-gate/n1230/head.sh`: Qwen3 30B-A3B Q2_K, 20 layers and 28, each node held to 2,900 MB of one 8 GB
+card so that most experts wait in the machine's memory, 140 ms and 40 Mbit/s between them; four runs of one binary, seconds to a
+whole answer of 12 tokens, the usual pieces → the chosen cut): 2,023 tokens 8.3-8.5 → 5.8-6.6, 3,855 tokens 10.2-11.4 → 6.5-6.9,
+2,131 tokens 7.7-9.1 → 4.0-5.8, 4,116 tokens 10.8 → 6.2-7.9. Read whole, the same questions take 8.0-8.8 s at 3,855 tokens. A
+pass took 1-20% longer than the cut had expected of it.
+
+On the real line (2026-12-29 18:26-18:32Z, `n1230/real_ab.sh`: Gemma 4 26B, layers 0-3 in Thailand and 4-29 on the 12 GB card in Australia, which still ran
+v0.3.368; questions of 12,000 characters; #818, #819 and #820 together against all of them off, one binary, on/off/on/off): the first word of a warm copy
+after 4.5-5.5 s, 5.7-6.3 s off (six questions each, means 5.05 and 5.97; every one on was sooner than every one off). The first question after a start is
+not counted: it loads.
+
+- **No piece over 2,048** (`LONGEST_PIECE_TOKENS`): a worker up to v0.3.368 sends a mixture model's experts to the processor from
+  2,049 on (#821). A first build cut one pass in pieces of 2,112, and it took 49.8 s.
+- A pass of 384 positions or more may also come out WHOLE: two short pieces cost such a computer a second copy.
+
+**Before anything was timed** the same choice is made from what the peer says of its loaded copy
+(`scheduler::bytes_a_prompt_copies`): layers with expert banks, or layers its card does not run, times a layer's bytes, at
+24 MB a millisecond (a PCIe 4.0 card in a full slot: a slower one is cut too short, not too long). Peers have said both
+since v0.3.340. Without it only the SECOND long question to a computer would have been cut right, and the first is the one a
+person waits for longest.
+
+**Prior art:** llama.cpp users raise the micro-batch (`-ub 2048`) with `--n-cpu-moe`, because the experts cross the bus once
+a micro-batch (huggingface.co/blog/Doctor-Shotgun/llamacpp-moe-offload-guide); its trap, a card where 4,096 halved the speed
+(sanmai.github.io, Arc B60), is why a length that was tried answers for itself. The segment size of a pipelined broadcast,
+the root of the message times the cost a segment over the cost a byte (Träff; Open MPI's tuned collectives). Medha sizes each
+chunk by a measured time model.
 
 From the rules file (moved 2026-11-29):
 

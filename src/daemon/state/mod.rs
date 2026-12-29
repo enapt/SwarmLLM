@@ -45,6 +45,7 @@ pub(crate) mod peer_worker_use;
 mod perf_history;
 pub mod pictures;
 pub mod pictures_read;
+mod piece_times;
 pub(crate) mod prompt_admission;
 pub(crate) mod prompt_progress;
 pub(crate) mod recent_by_model;
@@ -3199,6 +3200,37 @@ impl SharedState {
             .peer_speed
             .get(node_id)
             .and_then(|s| s.model(model_id).and_then(read))
+    }
+
+    /// A prompt piece of `positions` through `layers` took `node_id` (this node
+    /// too) `ms`, on its own clock (#820, `piece_times::PieceTimes`).
+    pub(crate) fn note_piece_time(
+        &self,
+        node_id: &crate::types::NodeId,
+        model_id: &crate::types::ModelId,
+        layers: (u32, u32),
+        positions: u32,
+        ms: f32,
+    ) {
+        if let Some(mut speed) = self.metrics.peer_speed.get_mut(node_id) {
+            speed
+                .model_mut(model_id)
+                .pieces
+                .note(layers, positions, ms, std::time::Instant::now());
+        }
+    }
+
+    /// What prompt pieces through `layers` took `node_id` lately, once they say
+    /// what a piece costs beside its positions (`piece_times::PieceTimes`).
+    pub(crate) fn piece_times(
+        &self,
+        node_id: &crate::types::NodeId,
+        model_id: &crate::types::ModelId,
+        layers: (u32, u32),
+    ) -> Option<piece_times::PieceTimes> {
+        self.peer_model_speed(node_id, model_id, |s| {
+            s.pieces.telling(layers, std::time::Instant::now())
+        })
     }
 
     /// Has this peer served this model recently enough that it is probably

@@ -52,7 +52,7 @@ segment kept); this is for the turns it does not cover — the first, and a one-
    positions to compute into pieces, and runs one driver per segment, concurrently: a driver
    takes its inputs in order from the segment before, runs its own segment on each (this
    node's directly; a peer's as a numbered stream — its own attempt tag per segment, so the
-   coordinator's waits never meet — with at most two pieces out, so the peer never idles a
+   coordinator's waits never meet — with a few pieces out at once (three full ones since 2026-12-30), so the peer never idles a
    round trip between pieces), and hands each output to the next driver as soon as it exists.
    Unchained: every piece comes back here (a chain answers only from its tail).
 4. **Where it applies.** A prompt pass of a plan with two or more segments, none of them a
@@ -81,6 +81,14 @@ segment kept); this is for the turns it does not cover — the first, and a one-
    mid-reply (#236) rather than replayed onto a standby — the same limit #10's resume accepted.
    No per-piece speed sample is recorded (a piece's wait includes its predecessor's queue);
    unpieced passes keep teaching the router.
+
+## The first pieces are short, and go together (2026-12-30, #818)
+
+Point 5's "one piece until it has answered one" now holds only for a peer that may first load the model
+(`PipelineExecutor::had_its_layers`). Elsewhere it left the peer idle for a round trip and a piece's crossing. And the
+pieces grow, 128, 256, 512, since the next computer starts when the FIRST has been through the layers before it and over
+the link. A computer that copies weights to its card once a piece gets fewer, longer ones once it has been timed (#820).
+Evidence: `docs/invariants/network.md` § "A split reads its prompt in pieces".
 
 ## How to measure it
 

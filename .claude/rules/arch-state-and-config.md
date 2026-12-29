@@ -28,8 +28,7 @@ paths:
 # SharedState, live config and credits
 
 Invariants this codebase has paid to learn. Each heading is the rule; the text
-under it is what to do. The evidence lives in `docs/invariants/`. This file loads
-only when you touch the code it governs; read the linked section before
+under it is what to do. The evidence lives in `docs/invariants/`. Read the linked section before
 changing code a rule names.
 
 ## SharedState Sub-Structs
@@ -105,12 +104,12 @@ Metrics (`state.metrics.*`) and events (`state.events.*`):
 - `declined_guesses` (#539) — `note_head_took_no_guesses` / `note_head_took_guesses`, read by `head_takes_requester_guesses`. → `docs/invariants/scheduling.md` § "A requester guesses for the split its head leads"
 - `host_heat` (#440) — written by `refresh_host_heat`, read via `host_heat_hold_now` / `peer_work_hold_now`.
 - `prompt_progress_to` (#430) — started by the remote-generate handlers, read via `frame_due`. `update_drain` (#444) — a count of draining updates; started only by `update_restart::drain`.
-- `segment_latency` — `record_segment_latency` / `peer_performance_rows`; no hedging of a stateful step (#94). `peer_speed` — price only through `peer_model_speed`. → `docs/invariants/scheduling.md` § "A layer is priced as the model it belongs to"
+- `segment_latency` — `record_segment_latency` / `peer_performance_rows`; no hedging of a stateful step (#94). `peer_speed` — price only through `peer_model_speed`; its `pieces` (#820) cut a prompt pass, never a price. → `docs/invariants/scheduling.md` § "A layer is priced as the model it belongs to"
 - `prompt_copy_promised_at` — `note_prompt_copy_promised`, taken by `record_peer_segment_latency`. → `docs/invariants/scheduling.md` § "A node is ranked on warm work only"
 - `split_rounds` (#3 (d)) — written only by `PipelineExecutor::execute`, read by `gather_candidates`; persisted with `reply_lengths` (`persist_measured_here`). → `docs/invariants/scheduling.md` § "A split is priced for the rounds it takes"
 - `flow_balances` (#504) — written only by `pipeline::dsd_flow`, read by `gather_candidates`. → `docs/invariants/scheduling.md` § "A flowing split is cut where its flows balanced"
 - `exchange_samples` (#616) — written only by `note_exchange_round_trip` (PEX answer, health pong), read only by `priced_round_trip_ms`; it and `network_coord_samples` lose a gone peer's record only in `forget_round_trips_of_departed_peers` (each health tick), and a computer of this network its distance at its last close (`forget_the_home_distance`, #775). → `docs/invariants/scheduling.md` § "A peer no forward has timed is priced by the least of its last four exchanges"
-- `swarm_capacity` — refresh via `refresh_swarm_capacity(state)`. `prefetch_orchestrator` — `PrefetchHandle`. `lifetime_served` — read `served_lifetime`, written `persist_served_lifetime`; not a balance.
+- `swarm_capacity` — refresh via `refresh_swarm_capacity(state)`. `prefetch_orchestrator` — `PrefetchHandle`. `lifetime_served` — `served_lifetime` / `persist_served_lifetime`; not a balance.
 - `peer_exchange` — written by `note_request_served_for_a_peer` and `note_peer_completed_request`; display only. → `docs/invariants/state-and-config.md` § "A computer's give and take is counted first-hand"
 - `work_for_others` (#748) — what the owner sees of work done for peers. Written by `peer_work_begins` and by `record_peer_serve`, whose `PeerServe` REQUIRES the job: a new serving path cannot be counted and stay invisible. Read through `SharedState::work_for_others`; display only; never a prompt, a reply or an address. → `docs/invariants/state-and-config.md` § "Work done for others is shown to the owner"
 - `run_record` (#815) — how this run ends and how the last one did; written only by `begin_run`, `note_run_lives`, `note_run_ends` (before the drain or an exec), `note_run_goes_on`; read via `last_run`. Only `looks_for_an_update_first` acts on it. System stops: `daemon::stop_signals`. → `docs/invariants/state-and-config.md` § "A run says how it ended"

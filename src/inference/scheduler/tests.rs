@@ -12599,3 +12599,63 @@ fn a_newcomer_in_private_mode_hears_the_refusal_no_wait_lifts() {
         "private mode, no allowed computer holds it: refused as {err:?}"
     );
 }
+
+/// A prompt copies what a loaded copy keeps beside its card (#820): the
+/// experts of its banked layers, or the layers its card does not run — in the
+/// share of the layers asked for. A copy wholly on its card, and one the
+/// processor reads, copy nothing.
+#[test]
+fn a_prompt_copies_what_the_loaded_copy_keeps_beside_its_card() {
+    let state = make_shared_state();
+    let model = ModelId("copies-a30".into());
+    let mut manifest = make_manifest(
+        &model.0,
+        30,
+        vec![ShardInfo {
+            index: 0,
+            layer_range: (0, 30),
+            size_bytes: 30 << 30,
+            hash: [0u8; 32],
+            tensors: vec![],
+        }],
+    );
+    manifest.total_size_bytes = 30 << 30;
+    state.model_registry.register_manifest(manifest);
+    let copied_gib = |card: Option<u32>, banked: Option<u32>, layers: (u32, u32)| {
+        let resident = swarmllm_types::ResidentModelLayers {
+            model_id: model.0.clone(),
+            layers: 26,
+            ranges: Vec::new(),
+            decode_us_per_layer: None,
+            card_layers: card,
+            gives_way: None,
+            card_free_at_load_mb: None,
+            on_processor_because: None,
+            expert_banks: banked.map(|banked_layers| swarmllm_types::ExpertBanks {
+                banked_layers,
+                slots: 40,
+                ..Default::default()
+            }),
+            end_guesser: None,
+        };
+        bytes_a_prompt_copies(&state, &resident, &model, layers) >> 30
+    };
+    assert_eq!(copied_gib(Some(11), Some(22), (4, 30)), 22, "banked layers");
+    assert_eq!(
+        copied_gib(Some(20), None, (4, 30)),
+        6,
+        "layers beside the card"
+    );
+    assert_eq!(
+        copied_gib(Some(11), Some(22), (4, 17)),
+        11,
+        "half the layers"
+    );
+    assert_eq!(copied_gib(Some(26), None, (4, 30)), 0, "all on its card");
+    assert_eq!(
+        copied_gib(Some(0), None, (4, 30)),
+        0,
+        "its processor reads it"
+    );
+    assert_eq!(copied_gib(None, None, (4, 30)), 0, "it does not say");
+}

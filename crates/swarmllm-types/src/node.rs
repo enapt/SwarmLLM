@@ -1959,8 +1959,9 @@ pub struct ResidentModelLayers {
     pub on_processor_because: Option<OnProcessorBecause>,
     /// This model's expert banks, for a worker that keeps every routed expert
     /// in the machine's memory and the ones each layer used lately in slots on
-    /// the card (#366 (5)) — diagnostic only: nothing plans on it. Without it
-    /// a coordinator could not tell a peer banking a 35B-A3B for a swarm
+    /// the card (#366 (5)) — read for how long the pieces of a prompt sent there
+    /// are (#820: a prompt copies those experts once a piece), and otherwise
+    /// diagnostic only: nothing plans on it. Without it a coordinator could not tell a peer banking a 35B-A3B for a swarm
     /// request from one running those experts on its processor. `None` from an
     /// older node and from a worker with no banks.
     #[serde(default, skip_serializing_if = "Option::is_none")]

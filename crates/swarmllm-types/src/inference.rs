@@ -1318,7 +1318,8 @@ pub struct LayerResult {
     /// a run served from a copy already loaded (#449) from one read off disk
     /// again. Travels as the `0x0C` trailer, set only for the peer that sent
     /// the forward and only where it advertises `features::HOW_SERVED`. A
-    /// number another computer chose: logged, never priced.
+    /// number another computer chose: logged, and read for how long the pieces
+    /// of its next prompt pass are (#820), never priced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub how_served: Option<HowServed>,
 }

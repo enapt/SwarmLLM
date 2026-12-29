@@ -1854,6 +1854,46 @@ pub(crate) fn time_to_load_there(
     ))
 }
 
+/// The bytes of `layers` that a prompt forward copies to the card of the
+/// computer whose loaded copy is `resident`: what that copy keeps in the
+/// machine's memory beside a card (`PromptReader::CardCopyingWeights`) — the
+/// experts of its banked layers, or the layers its card does not run. 0 for a
+/// copy wholly on its card, for one its processor reads, and where its computer
+/// does not say. What a prompt pass is cut by before anything there was timed
+/// (`pipeline::prompt_chunks`, #820).
+pub(crate) fn bytes_a_prompt_copies(
+    state: &SharedState,
+    resident: &swarmllm_types::ResidentModelLayers,
+    model_id: &ModelId,
+    layers: (u32, u32),
+) -> u64 {
+    let beside = layers_a_prompt_copies(resident);
+    if beside == 0 {
+        return 0;
+    }
+    let Some(manifest) = state.model_registry.get_manifest(model_id) else {
+        return 0;
+    };
+    let off_card = state
+        .gguf_meta_for(model_id)
+        .map_or(KeptOffTheCard::default(), |m| m.kept_off_the_card());
+    let width = layers.1.saturating_sub(layers.0).min(resident.layers);
+    weight_bytes_per_layer(&manifest, off_card, true)
+        .saturating_mul(u64::from(width))
+        .saturating_mul(u64::from(beside))
+        / u64::from(resident.layers.max(1))
+}
+
+/// How many of a loaded copy's layers keep weights in the machine's memory that
+/// a prompt reads on the card.
+fn layers_a_prompt_copies(resident: &swarmllm_types::ResidentModelLayers) -> u32 {
+    match (resident.expert_banks, resident.card_layers) {
+        (Some(banks), _) => banks.banked_layers.min(resident.layers),
+        (None, Some(on_card)) if on_card > 0 => resident.layers.saturating_sub(on_card),
+        _ => 0,
+    }
+}
+
 /// `(fixed_mb, per_layer_mb)` for a model whose header is not here: the
 /// lightest layer its parts list names, and nothing else — no cache, no
 /// process, no output head. Never more than the real curve

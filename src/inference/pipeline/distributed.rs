@@ -1377,7 +1377,7 @@ impl PipelineExecutor {
                 // answer to its room question (#649): this node's own segment
                 // ran while it was out.
                 if sequence_num == 0 {
-                    self.peers_room.before_a_send().await?;
+                    self.peers_room.before_a_send(None).await?;
                 }
                 // A prompt this peer has already told us it would refuse is
                 // not sent to it: uploading the hidden states and waiting for

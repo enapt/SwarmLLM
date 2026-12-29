@@ -19,8 +19,9 @@
 //! is admitted for the whole span — and continues it at every later one. A
 //! peer's pieces travel as a numbered stream with an attempt tag of their own
 //! (`forward_streams` runs them there in order; this node's waits never meet),
-//! at most [`PEER_WINDOW`] out at once so the peer never idles a round trip
-//! between pieces. Unchained: every piece comes back here.
+//! at most [`WINDOW_PIECES`] full ones out at once so the peer never idles a
+//! round trip between pieces. The first are short, so that it begins sooner
+//! (#818). Unchained: every piece comes back here.
 //!
 //! **A failure is the old pass, once — if every piece was answered** — the
 //! caller's decision: any piece failing stops new pieces and the ones already
@@ -50,29 +51,55 @@ use super::dsd_stream::{StreamWaiter, NEXT_ATTEMPT};
 use super::local::{ActivationUnits, ResendOnRefusal, SegmentBudget};
 use super::PipelineExecutor;
 
-/// Positions in a piece unless `SWARMLLM_PROMPT_CHUNK_TOKENS` says otherwise.
+/// Positions in a FULL piece unless `SWARMLLM_PROMPT_CHUNK_TOKENS` says otherwise.
 /// Large enough that a piece is several of the worker's own prompt chunks
 /// (`prefill_chunk_tokens`, 128) and its round trip is small beside its
 /// compute; small enough that a 2,000-token prompt is four pieces.
 const DEFAULT_PIECE_TOKENS: u32 = 512;
 
+/// Positions in a pass's FIRST piece; each after it is twice as long, up to a
+/// full one (#818). The next computer reads nothing until the first piece has
+/// been through the layers before it AND over the link, and whatever it reads
+/// from then on overlaps the rest: 470 positions of a 26B took 340 ms here and
+/// ~300 on the link before the card in Australia began (2026-12-29). Small
+/// ones only at the start: a full piece costs a computer one forward, not four.
+const FIRST_PIECE_TOKENS: u32 = 128;
+
 /// The smallest piece the setting may ask for — Medha's efficient floor is ~40
 /// positions with grouped-query attention; past it a piece is mostly overhead.
 const MIN_PIECE_TOKENS: u32 = 64;
 
-/// The fewest pieces worth the machinery: one piece is the old pass.
-const MIN_PIECES: u32 = 2;
+/// The longest piece another cut may have ([`cut_by`]). A worker that copies its
+/// weights reads up to 4,096 positions a forward where it has the room, but up
+/// to v0.3.368 a mixture model's experts went to the processor from 2,049 on
+/// (#821): a piece of 2,112 took 26 s where 1,984 took 2 (2026-12-30). And past
+/// 2,048 a copy less is little beside the reading; llama.cpp's guide for experts
+/// in the machine's memory reads as many at once, and names a card where 4,096
+/// halved the speed.
+const LONGEST_PIECE_TOKENS: u32 = 2048;
 
-/// The most pieces a pass is cut into: a longer prompt gets longer pieces, so
-/// the round trips a pass pays stay bounded.
+/// The most FULL pieces a pass is cut into: a longer prompt gets longer
+/// pieces, so the round trips a pass pays stay bounded.
 const MAX_PIECES: u32 = 16;
 
-/// Pieces of one pass out to a peer at once. Two keep it busy — the next is
-/// queued behind the one running (`forward_streams`) — without queueing
-/// hidden states there that a failure would leave behind. Only once the peer
-/// has ANSWERED a piece: the first may load the model, and a piece queued
-/// behind a load could wait longer than the peer holds it (`PIECE_TURN_WAIT`).
-const PEER_WINDOW: usize = 2;
+/// Full pieces' worth of positions of one pass out to a peer at once
+/// ([`goes_beside`]). A piece is out for its crossing, the peer's compute and a
+/// round trip, and the slowest of the two stages stands still unless that many
+/// of its turns are out (Little's law; TCP's window against the
+/// bandwidth-delay product, RFC 7323 § 1.1). Two were enough only where one
+/// stage is far slower than the other: at 40 Mbit/s and 140 ms a piece crossed
+/// in 290 ms and took 250-330 there, and of a pass of 2 s the next computer
+/// stood idle for 0.4 (`split_rig.sh`, Qwen3 8B, 2026-12-29).
+///
+/// From the start only to a peer that had its layers loaded
+/// ([`PipelineExecutor::had_its_layers`]): one that may load the model first is
+/// sent one piece until it has answered it. A/B `SWARMLLM_PROMPT_WINDOW=2`.
+const WINDOW_PIECES: u32 = 3;
+
+/// Pieces that may be out at once however long they are: a very long prompt's
+/// are ([`MAX_PIECES`]), and more of those would only wait at the peer, whose
+/// compute outlasts the round trip many times over.
+const ALWAYS_OUT: usize = 2;
 
 /// Why a prompt pass in pieces did not finish, and whether the caller may read
 /// it whole now.
@@ -104,37 +131,202 @@ pub(super) fn switched_on() -> bool {
     })
 }
 
-/// Positions in a piece: `SWARMLLM_PROMPT_CHUNK_TOKENS`, never below
-/// [`MIN_PIECE_TOKENS`]. Read once.
-fn piece_tokens() -> u32 {
-    static TOKENS: OnceLock<u32> = OnceLock::new();
-    *TOKENS.get_or_init(|| {
-        std::env::var("SWARMLLM_PROMPT_CHUNK_TOKENS")
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or(DEFAULT_PIECE_TOKENS)
-            .max(MIN_PIECE_TOKENS)
-    })
+/// A/B `SWARMLLM_PROMPT_HEAD_START=0` (read once): equal pieces, and one to a
+/// peer until it has answered one, as before #818.
+fn head_start_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_PROMPT_HEAD_START").map_or(true, |v| v != "0"))
+}
+
+/// How a pass is cut: its first piece and a full one, in positions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PieceSizes {
+    first: u32,
+    full: u32,
+}
+
+impl PieceSizes {
+    fn new(first: u32, full: u32) -> Self {
+        let full = full.max(MIN_PIECE_TOKENS);
+        Self {
+            first: first.clamp(MIN_PIECE_TOKENS, full),
+            full,
+        }
+    }
+
+    /// A full piece is `SWARMLLM_PROMPT_CHUNK_TOKENS`, never below
+    /// [`MIN_PIECE_TOKENS`]. Read once.
+    fn here() -> Self {
+        static SIZES: OnceLock<PieceSizes> = OnceLock::new();
+        *SIZES.get_or_init(|| {
+            let full = std::env::var("SWARMLLM_PROMPT_CHUNK_TOKENS")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(DEFAULT_PIECE_TOKENS);
+            Self::new(
+                if head_start_on() {
+                    FIRST_PIECE_TOKENS
+                } else {
+                    full
+                },
+                full,
+            )
+        })
+    }
+
+    /// Two pieces: one is the old pass.
+    fn shortest_pass(self) -> u32 {
+        self.first
+            .saturating_add(self.first.saturating_mul(2).min(self.full))
+    }
 }
 
 /// The pieces of a pass over `start..end`, as `(from, to)` position ranges —
-/// empty when the pass is shorter than [`MIN_PIECES`] pieces of `piece_tokens`.
-/// At most [`MAX_PIECES`]: a longer pass gets longer pieces.
-pub(super) fn pieces(start: u32, end: u32, piece_tokens: u32) -> Vec<(u32, u32)> {
+/// empty when the pass is shorter than two of them. They grow from the first to
+/// a full one, and no more than [`MAX_PIECES`] are full: a longer pass gets
+/// longer pieces. Where they grow, an end too short to be a piece joins the one
+/// before it: a forward of a few positions costs every computer nearly a piece's.
+pub(super) fn pieces(start: u32, end: u32, sizes: PieceSizes) -> Vec<(u32, u32)> {
     let positions = end.saturating_sub(start);
-    let piece = piece_tokens.max(MIN_PIECE_TOKENS);
-    if positions < MIN_PIECES.saturating_mul(piece) {
+    if positions < sizes.shortest_pass() {
         return Vec::new();
     }
-    let size = piece.max(positions.div_ceil(MAX_PIECES));
+    let full = sizes.full.max(positions.div_ceil(MAX_PIECES));
+    let grows = sizes.first < sizes.full;
+    let mut size = if grows { sizes.first } else { full };
     let mut out = Vec::new();
     let mut at = start;
     while at < end {
-        let to = at.saturating_add(size).min(end);
+        let mut to = at.saturating_add(size).min(end);
+        if grows && end - to < MIN_PIECE_TOKENS {
+            to = end;
+        }
         out.push((at, to));
         at = to;
+        size = size.saturating_mul(2).min(full);
     }
     out
+}
+
+/// Time a position takes a stage of a pass nobody has timed: a link of ~50
+/// Mbit/s with 3 KB of hidden state a position, or a card's few layers.
+const UNTIMED_MS_A_POSITION: f32 = 0.5;
+
+/// Bytes a card takes from the machine's memory in a millisecond: a PCIe 4.0
+/// card in a full slot. Slower ones take longer, so a computer never timed is
+/// cut too short rather than too long.
+const COPIED_BYTES_A_MS: f32 = 24.0e6;
+
+/// How much sooner another cut must finish a pass to be taken over the usual
+/// one: the times it is read from move by about this much.
+const WORTH_ANOTHER_CUT: f32 = 0.9;
+
+/// One stage of a pass: the computer (or link) that does it, and what a piece of
+/// so many positions takes there.
+struct Stage<'a> {
+    done_by: usize,
+    ms: Box<dyn Fn(u32) -> f32 + 'a>,
+}
+
+/// When the last piece leaves the last stage, every stage working on one piece
+/// at a time and in order: the pass's wait, but for the round trips no cut
+/// changes.
+fn finishes_after_ms(cuts: &[(u32, u32)], stages: &[Stage<'_>]) -> f32 {
+    let workers = stages.iter().map(|s| s.done_by + 1).max().unwrap_or(0);
+    let mut free_at = vec![0f32; workers];
+    let mut done = 0f32;
+    for &(from, to) in cuts {
+        let mut at = 0f32;
+        for stage in stages {
+            at = at.max(free_at[stage.done_by]) + (stage.ms)(to - from);
+            free_at[stage.done_by] = at;
+        }
+        done = at;
+    }
+    done
+}
+
+/// The cut of a pass over `start..end` by what its pieces take each computer
+/// (#820): the usual one (`usual`) unless fewer, longer pieces, or none, finish
+/// it a tenth sooner.
+///
+/// A computer that keeps layers in the machine's memory copies their weights to
+/// its card once a piece, so short pieces cost it the copy over and over; one
+/// that holds its layers on the card, or has none, gains from every overlap.
+/// Which it is, its own times say (`daemon::state::piece_times`). No piece is
+/// longer than [`LONGEST_PIECE_TOKENS`].
+///
+/// Prior art: the segment size of a pipelined broadcast, the square root of the
+/// message times the cost a segment over the cost a byte (Open MPI's tuned
+/// collectives); here the stages differ, so the few candidates are played
+/// through instead.
+fn cut_by(start: u32, end: u32, usual: Vec<(u32, u32)>, stages: &[Stage<'_>]) -> Vec<(u32, u32)> {
+    let most = LONGEST_PIECE_TOKENS;
+    let positions = end.saturating_sub(start);
+    let whole = vec![(start, end)];
+    let one_piece = |cut: &[(u32, u32)]| cut.len() < 2;
+    let usual_ms = finishes_after_ms(if one_piece(&usual) { &whole } else { &usual }, stages);
+    let best = [1u32, 2, 3, 4, 6, 8, positions.div_ceil(most)]
+        .into_iter()
+        .filter_map(|n| {
+            let size = positions.div_ceil(n).next_multiple_of(MIN_PIECE_TOKENS);
+            let mut cut = Vec::new();
+            let mut at = start;
+            while at < end {
+                let to = at.saturating_add(size).min(end);
+                cut.push((at, to));
+                at = to;
+            }
+            (size <= most && (n == 1 || size > DEFAULT_PIECE_TOKENS))
+                .then(|| (finishes_after_ms(&cut, stages), cut))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0));
+    match best {
+        Some((ms, cut)) if ms <= WORTH_ANOTHER_CUT * usual_ms => {
+            tracing::info!(
+                pieces = cut.len(),
+                expected_ms = ms as u64,
+                usual_pieces = usual.len(),
+                usual_ms = usual_ms as u64,
+                "DIAG: a prompt pass cut by what its pieces take each computer"
+            );
+            if one_piece(&cut) {
+                Vec::new()
+            } else {
+                cut
+            }
+        }
+        _ => usual,
+    }
+}
+
+/// A/B `SWARMLLM_PIECES_BY_TIME=0` (read once): every pass cut the usual way.
+fn cut_by_time() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_PIECES_BY_TIME").map_or(true, |v| v != "0"))
+}
+
+/// The positions of one pass that may be out to a peer at once
+/// ([`WINDOW_PIECES`] of `sizes`' full pieces). The switch is read once.
+fn window_positions(sizes: PieceSizes) -> u64 {
+    static PIECES: OnceLock<u32> = OnceLock::new();
+    let pieces = *PIECES.get_or_init(|| {
+        std::env::var("SWARMLLM_PROMPT_WINDOW")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(WINDOW_PIECES)
+    });
+    u64::from(pieces) * u64::from(sizes.full)
+}
+
+/// May the piece `next` go to a peer that `out` are still with? Two always may
+/// be; more only while all of them together are no more than `window`
+/// positions. Positions, as TCP's window counts bytes and not segments: the
+/// short pieces a pass begins with fill it in greater number, and what waits at
+/// the peer stays bounded.
+fn goes_beside(out: &[(u32, u32)], next: (u32, u32), window: u64) -> bool {
+    let positions = |p: &(u32, u32)| u64::from(p.1.saturating_sub(p.0));
+    out.len() < ALWAYS_OUT || out.iter().map(positions).sum::<u64>() + positions(&next) <= window
 }
 
 /// `cuts` with the final piece holding `save_at`, the position a kept pass of
@@ -272,8 +464,106 @@ impl PipelineExecutor {
     /// Should a pass computing `positions` positions be read in pieces?
     /// `whole_pass_relays` as for [`Self::plan_reads_in_pieces`].
     pub(super) fn reads_in_pieces(&self, positions: u32, whole_pass_relays: bool) -> bool {
-        self.plan_reads_in_pieces(whole_pass_relays)
-            && !pieces(0, positions, piece_tokens()).is_empty()
+        self.plan_reads_in_pieces(whole_pass_relays) && !self.cut_pass(0, positions).is_empty()
+    }
+
+    /// The pieces of a pass over `start..end` on this plan ([`cut_by`]); empty
+    /// for one read whole. The usual ones ([`pieces`]) until a computer of it
+    /// has been timed at two lengths, or says it keeps weights beside its card.
+    fn cut_pass(&self, start: u32, end: u32) -> Vec<(u32, u32)> {
+        let usual = pieces(start, end, PieceSizes::here());
+        let segments = &self.assignment.segments;
+        if !cut_by_time() || end.saturating_sub(start) < PieceSizes::here().shortest_pass() {
+            return usual;
+        }
+        let times: Vec<_> = segments
+            .iter()
+            .map(|s| {
+                self.shared_state
+                    .piece_times(&s.node_id, &s.shard_id.model_id, s.layer_range)
+            })
+            .collect();
+        let here = self.shared_state.identity.node_id();
+        // A peer that says it keeps part of what it loaded beside its card is
+        // known to copy it before anything there was timed: the first long
+        // question is the one a person waits for longest.
+        let copies_ms: Vec<f32> = segments
+            .iter()
+            .map(|s| {
+                let peer = self.shared_state.peer_registry.get(&s.node_id);
+                peer.and_then(|p| {
+                    let loaded = &p.capability.as_ref()?.resident_layers;
+                    let copy = loaded
+                        .iter()
+                        .find(|r| r.model_id == s.shard_id.model_id.0)?;
+                    Some(copy.clone())
+                })
+                .map_or(0.0, |copy| {
+                    let bytes = crate::inference::scheduler::bytes_a_prompt_copies(
+                        &self.shared_state,
+                        &copy,
+                        &s.shard_id.model_id,
+                        s.layer_range,
+                    );
+                    bytes as f32 / COPIED_BYTES_A_MS
+                })
+            })
+            .collect();
+        if times.iter().all(Option::is_none) && copies_ms.iter().all(|&ms| ms == 0.0) {
+            return usual;
+        }
+        let untimed = |n: u32| UNTIMED_MS_A_POSITION * n as f32;
+        // Every piece comes back here between two segments: a link in to a
+        // peer, and one out of it, each busy with one piece at a time.
+        let link = |number: usize| Stage {
+            done_by: segments.len() + number,
+            ms: Box::new(untimed),
+        };
+        let mut stages: Vec<Stage<'_>> = Vec::new();
+        for (i, segment) in segments.iter().enumerate() {
+            let peer = segment.node_id != *here;
+            if peer && i > 0 {
+                stages.push(link(2 * i));
+            }
+            let (times, copy_ms) = (&times[i], copies_ms[i]);
+            stages.push(Stage {
+                // This node may hold two segments: one computer, one at a time.
+                done_by: segments
+                    .iter()
+                    .position(|s| s.node_id == segment.node_id)
+                    .unwrap_or(i),
+                ms: Box::new(move |n| {
+                    times
+                        .as_ref()
+                        .and_then(|t| t.ms_for(n))
+                        .unwrap_or_else(|| copy_ms + untimed(n))
+                }),
+            });
+            if peer && i + 1 < segments.len() {
+                stages.push(link(2 * i + 1));
+            }
+        }
+        cut_by(start, end, usual, &stages)
+    }
+
+    /// A piece's time for the next pass's cut (#820). Not the first of a pass:
+    /// it wakes a card that stood idle, 0.3 s whatever its length.
+    fn note_piece_for_the_cut(
+        &self,
+        segment: &PipelineSegment,
+        k: usize,
+        cut: (u32, u32),
+        ms: f32,
+    ) {
+        if k > 0 {
+            self.shared_state.note_piece_time(
+                &segment.node_id,
+                &segment.shard_id.model_id,
+                segment.layer_range,
+                cut.1.saturating_sub(cut.0),
+                ms,
+            );
+        }
     }
 
     /// The prompt's token ids, tokenized as a first segment would tokenize the
@@ -313,7 +603,7 @@ impl PipelineExecutor {
         if pieces(
             0,
             u32::try_from(prompt_bytes.len()).unwrap_or(u32::MAX),
-            piece_tokens(),
+            PieceSizes::here(),
         )
         .is_empty()
         {
@@ -363,7 +653,7 @@ impl PipelineExecutor {
                 )
             })
             .and_then(|at| u32::try_from(at).ok());
-        let cuts = pieces_keeping_the_save(pieces(start, end, piece_tokens()), save_at);
+        let cuts = pieces_keeping_the_save(self.cut_pass(start, end), save_at);
         if cuts.is_empty() {
             return Err(before_sending(SwarmError::Internal(
                 "a prompt too short for pieces was sent to be read in pieces".into(),
@@ -375,6 +665,7 @@ impl PipelineExecutor {
         tracing::info!(
             %request_id,
             pieces = cuts.len(),
+            first_piece = cuts[0].1 - cuts[0].0,
             prompt_tokens = end,
             from = start,
             segments = segments.len(),
@@ -632,6 +923,9 @@ impl PipelineExecutor {
                 },
                 result.activations.len(),
             );
+            if had_its_layers {
+                self.note_piece_for_the_cut(segment, k, (from, to), piece.ms as f32);
+            }
             self.note_prompt_timed(segment, piece, had_its_layers);
             if final_piece {
                 self.note_prompt_blocks_stored(idx, 0, &result);
@@ -653,7 +947,7 @@ impl PipelineExecutor {
     }
 
     /// A peer's segment: its pieces as a numbered stream, at most
-    /// [`PEER_WINDOW`] out, the answers taken in order. On a failure no new
+    /// [`WINDOW_PIECES`] out, the answers taken in order. On a failure no new
     /// piece is sent and the ones out are waited for before returning.
     #[allow(clippy::too_many_arguments)]
     async fn drive_peer(
@@ -692,6 +986,7 @@ impl PipelineExecutor {
         // of the pass.
         let mut pass = PassTimed::default();
         let had_its_layers = self.had_its_layers(&segment.node_id);
+        let window = window_positions(PieceSizes::here());
         let mut sent = 0usize;
         let mut answered = 0usize;
         let mut input_open = true;
@@ -701,14 +996,30 @@ impl PipelineExecutor {
             if answered == cuts.len() || (error.is_some() && out.is_empty()) {
                 break;
             }
-            // One piece until the peer has answered one: the first may load
-            // the model, and nothing should wait in its queue behind that.
-            let window = if answered == 0 { 1 } else { PEER_WINDOW };
-            let may_send = error.is_none()
+            // One piece until the peer has answered one, unless it had its
+            // layers: the first may load the model, and nothing should wait in
+            // its queue behind that. Waiting where nothing loads left the peer
+            // idle for a round trip and a piece's crossing, 0.4-0.55 s of a
+            // question to Australia (#818).
+            let has_room = if answered == 0 && !(had_its_layers && head_start_on()) {
+                out.is_empty()
+            } else {
+                cuts.get(sent)
+                    .is_some_and(|&next| goes_beside(&cuts[answered..sent], next, window))
+            };
+            let wants_to_send = error.is_none()
                 && input_open
                 && sent < cuts.len()
-                && out.len() < window
+                && has_room
                 && !failed.load(Ordering::Acquire);
+            // The peers' room answer is waited for beside the pieces out, never
+            // in front of them (`PeersRoomAnswer::holds_back`).
+            let waits_for_the_room = wants_to_send
+                && !out.is_empty()
+                && cuts
+                    .get(sent)
+                    .is_some_and(|next| self.peers_room.holds_back(next.1 - cuts[0].0));
+            let may_send = wants_to_send && !waits_for_the_room;
             if !may_send && out.is_empty() {
                 // Nothing out and nothing more to send: the input stopped, or
                 // another segment failed.
@@ -755,6 +1066,11 @@ impl PipelineExecutor {
                                     result.activations.len(),
                                 );
                             }
+                            // The peer's worker's own time, as it reports it.
+                            if let Some(how) = result.how_served.filter(|h| h.load_us == 0) {
+                                let ms = how.worker_us as f32 / 1000.0;
+                                self.note_piece_for_the_cut(segment, k, cuts[k], ms);
+                            }
                             let final_piece = k + 1 == cuts.len();
                             if final_piece {
                                 self.note_prompt_blocks_stored(idx, 0, &result);
@@ -779,6 +1095,7 @@ impl PipelineExecutor {
                         }
                     }
                 }
+                _ = self.peers_room.answered(), if waits_for_the_room => {}
                 next = input.recv(), if may_send => {
                     match next {
                         None => input_open = false,
@@ -847,9 +1164,12 @@ impl PipelineExecutor {
         queued_bytes: usize,
     ) -> Result<PieceWait<'a>, SwarmError> {
         use swarmllm_types::node::features::{FORWARD_GENERATED_IDS, FORWARD_SAMPLING};
-        // No piece reaches a peer before the peers' answer to the pass's room
-        // question, asked beside this node's first piece (#649).
-        self.peers_room.before_a_send().await?;
+        // No piece past the first positions reaches a peer before the peers'
+        // answer to the pass's room question, asked beside this node's first
+        // piece (#649, #819).
+        self.peers_room
+            .before_a_send(Some(cuts[k].1 - cuts[0].0))
+            .await?;
         // Narrowed for this peer on a blocking thread (#647's security
         // review); a first segment's piece is token ids and goes as it is.
         let activations = crate::network::pipeline_stream::rows_as_read_by_off_thread(
@@ -1106,6 +1426,7 @@ mod tests {
     /// never more than the cap.
     #[test]
     fn pieces_cover_the_pass_and_no_more() {
+        let pieces = |start, end, full| super::pieces(start, end, PieceSizes::new(full, full));
         assert!(pieces(0, 1000, 512).is_empty(), "under two pieces: whole");
         let p = pieces(0, 2274, 512);
         assert_eq!(p.first().unwrap().0, 0);
@@ -1129,12 +1450,131 @@ mod tests {
         );
     }
 
+    /// The first pieces are short, so the next computer begins sooner (#818):
+    /// each is twice the one before, up to a full one; they still cover the
+    /// pass exactly, and an end too short to be a piece joins the one before.
+    #[test]
+    fn a_pass_begins_with_short_pieces_and_grows_to_full_ones() {
+        let sizes = PieceSizes::new(128, 512);
+        let lengths = |start, end| {
+            let cut = pieces(start, end, sizes);
+            assert!(cut.windows(2).all(|w| w[0].1 == w[1].0));
+            assert!(cut.is_empty() || (cut[0].0 == start && cut[cut.len() - 1].1 == end));
+            cut.iter().map(|p| p.1 - p.0).collect::<Vec<_>>()
+        };
+        assert_eq!(lengths(0, 383), Vec::<u32>::new(), "under two pieces");
+        assert_eq!(lengths(0, 384), [128, 256]);
+        assert_eq!(lengths(0, 1100), [128, 256, 512, 204]);
+        assert_eq!(
+            lengths(64, 64 + 3282),
+            [128, 256, 512, 512, 512, 512, 512, 338]
+        );
+        assert_eq!(
+            lengths(0, 128 + 256 + 512 + 20),
+            [128, 256, 532],
+            "20 positions are no forward of their own"
+        );
+        let long = lengths(0, 100_000);
+        assert_eq!(long[..4], [128, 256, 512, 1024]);
+        assert_eq!(long.iter().max(), Some(&6250), "a sixteenth of the pass");
+        assert!(long.len() <= MAX_PIECES as usize + 6, "{long:?}");
+        // A setting below the first piece is the size of every piece.
+        assert_eq!(PieceSizes::new(128, 100), PieceSizes::new(100, 100));
+    }
+
+    /// A computer that copies weights to its card once a piece is given fewer,
+    /// longer ones; one that holds its layers keeps the usual cut (#820).
+    #[test]
+    fn a_pass_is_cut_by_what_its_pieces_take_each_computer() {
+        let usual = || pieces(0, 3282, PieceSizes::new(128, 512));
+        let line = |fixed: f32, a_position: f32| move |n: u32| fixed + a_position * n as f32;
+        let stages = |far: (f32, f32)| {
+            [line(0.0, 0.12), line(0.0, 0.5), line(far.0, far.1)]
+                .into_iter()
+                .enumerate()
+                .map(|(done_by, ms)| Stage {
+                    done_by,
+                    ms: Box::new(ms) as Box<dyn Fn(u32) -> f32>,
+                })
+                .collect::<Vec<_>>()
+        };
+        // Gemma 4 26B in Australia: ~500 ms a piece, 0.5 a position.
+        let copies = stages((500.0, 0.5));
+        let cut = cut_by(0, 3282, usual(), &copies);
+        assert_eq!(cut, [(0, 1664), (1664, 3282)]);
+        let (now, before) = (
+            finishes_after_ms(&cut, &copies),
+            finishes_after_ms(&usual(), &copies),
+        );
+        assert!(now < 0.7 * before, "{now} {before}");
+        // A short pass there is read whole, from the shortest one cut on.
+        for positions in [384, 400, 700, 1023] {
+            let short = pieces(0, positions, PieceSizes::new(128, 512));
+            assert!(!short.is_empty());
+            assert!(
+                cut_by(0, positions, short, &copies).is_empty(),
+                "{positions}"
+            );
+        }
+        // A longer one in no piece past the longest a worker reads at once.
+        let long = cut_by(
+            0,
+            20_000,
+            pieces(0, 20_000, PieceSizes::new(128, 512)),
+            &copies,
+        );
+        assert!(
+            long.len() == 10 && long.iter().all(|p| p.1 - p.0 <= 2048),
+            "{long:?}"
+        );
+        // On its card, and a processor: every overlap counts.
+        for far in [(10.0, 0.5), (20.0, 10.0)] {
+            assert_eq!(cut_by(0, 3282, usual(), &stages(far)), usual());
+        }
+        // Two segments of one computer take turns.
+        let turns = [
+            Stage {
+                done_by: 0,
+                ms: Box::new(|_| 10.0),
+            },
+            Stage {
+                done_by: 0,
+                ms: Box::new(|_| 10.0),
+            },
+        ];
+        assert_eq!(finishes_after_ms(&[(0, 1), (1, 2)], &turns), 40.0);
+    }
+
+    /// Two pieces are out to a peer at once whatever their length; more go
+    /// while all of them are no longer than the window's full ones.
+    #[test]
+    fn short_pieces_fill_the_window_full_ones_do() {
+        let sizes = PieceSizes::new(128, 512);
+        let window = window_positions(sizes);
+        assert_eq!(window, 1536);
+        let out_at_once = |cut: &[(u32, u32)], answered: usize| {
+            let mut sent = answered;
+            while sent < cut.len() && goes_beside(&cut[answered..sent], cut[sent], window) {
+                sent += 1;
+            }
+            sent - answered
+        };
+        let cut = pieces(0, 3282, sizes);
+        assert_eq!(out_at_once(&cut, 0), 4, "128 + 256 + 512 + 512");
+        assert_eq!(out_at_once(&cut, 1), 3, "256 + 512 + 512");
+        assert_eq!(out_at_once(&cut, 3), 3, "three full ones");
+        let long = pieces(0, 32_768, sizes);
+        assert_eq!(long[8].1 - long[8].0, 2048);
+        assert_eq!(out_at_once(&long, 8), 2, "long ones wait at the peer");
+    }
+
     /// A kept pass of a model with recurrent layers saves inside its final
     /// piece (#10): a last piece starting at or past the save point joins the
     /// one before, so the final piece holds it; otherwise the cut is left as
     /// it was, and a pass that saves nothing keeps every piece.
     #[test]
     fn the_final_piece_of_a_recurrent_kept_pass_holds_its_save_point() {
+        let pieces = |start, end, full| super::pieces(start, end, PieceSizes::new(full, full));
         let block = 64;
         let at = |end: u32| {
             crate::inference::split::PrefixCache::split_save_position(end as usize, block)
