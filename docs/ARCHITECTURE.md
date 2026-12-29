@@ -2753,7 +2753,8 @@ without needing the full multi-GB GGUF file:
 ```
 
 `ShardReader` in `split/shard_reader.rs` constructs a virtual GGUF from header + shard files,
-allowing candle to parse the full tensor index while only loading assigned layers.
+allowing candle to parse the full tensor index while only loading assigned layers. A large read is
+shared among up to four threads while the disk is not what it waits for (#823).
 
 ### Weight-tied models and the output head
 

@@ -1269,14 +1269,16 @@ fn load_experts_into_a_bank<R: std::io::Read + std::io::Seek>(
     let mut read = Vec::with_capacity(stacks.len());
     for stack in &stacks {
         let at = ct.tensor_data_offset + stack.offset;
-        let pinned = |len: usize| match placement.bank_pinning() {
-            Some(pinning) => pinning.pin(len),
-            None => PinnedHost::new(card, len),
-        };
-        let held = PinnedStack::read(stack.dtype, stack.dims, stack.bands, pinned, |bytes| {
+        let mut fill = |bytes: &mut [u8]| {
             reader.seek(std::io::SeekFrom::Start(at))?;
             reader.read_exact(bytes)?;
             Ok(())
+        };
+        let held = PinnedStack::read(stack.dtype, stack.dims, stack.bands, |len| match placement
+            .bank_pinning()
+        {
+            Some(pinning) => pinning.filled(len, &mut fill),
+            None => PinnedHost::filled(card, len, &mut fill).map(|(block, _)| block),
         })
         .map_err(|e| SwarmError::Internal(format!("{}: {e}", stack.name)))?;
         read.push(held);

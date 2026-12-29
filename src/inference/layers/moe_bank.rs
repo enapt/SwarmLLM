@@ -64,14 +64,32 @@ pub(crate) fn prompts_stack_from_the_bank() -> bool {
     *ON.get_or_init(|| std::env::var("SWARMLLM_BANK_PROMPT_STACK").as_deref() != Ok("0"))
 }
 
-/// System memory the card reads in place: `cuMemHostAlloc` with
-/// `CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP`, freed on drop.
+/// System memory the card reads in place, filled by the loader.
+///
+/// Two ways to it (#824). The driver's own (`cuMemHostAlloc` with
+/// `CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP`), which it clears on
+/// one thread before the loader writes over it; or ordinary memory, first
+/// touched by the threads that read the file into it and REGISTERED with the
+/// driver once it is full (`cuMemHostRegister`): one pass over the memory
+/// instead of two, and the registering itself takes 50 ms a GB. Under WSL2 the
+/// first made 1.2-1.5 GB a second and the second 2.8, filled by four threads; the
+/// card copies out of either as fast (5.8-6.0 GB/s).
+///
+/// On Linux only (`registers_its_own`): Windows' driver makes its own at
+/// 6.6-13.7 GB/s, and ordinary memory several threads had touched was copied
+/// to the card at 2.3-2.9 GB/s there, against 6.2.
+///
+/// Prior art: llama.cpp registers host buffers it has already filled
+/// (`ggml_backend_cuda_register_host_buffer`).
 #[derive(Debug)]
 pub(crate) struct PinnedHost {
     ptr: *mut u8,
     len: usize,
     /// The address a kernel reads it at (`cuMemHostGetDevicePointer`).
     device_address: u64,
+    /// The ordinary memory it is, where it was registered; `None`: the driver's.
+    #[cfg_attr(not(feature = "candle-cuda"), allow(dead_code))]
+    ours: Option<memmap2::MmapMut>,
     /// The card it was pinned for: its context is bound and its stream drained
     /// before the free ([`Drop`]).
     #[cfg_attr(not(feature = "candle-cuda"), allow(dead_code))]
@@ -84,11 +102,122 @@ pub(crate) struct PinnedHost {
 unsafe impl Send for PinnedHost {}
 unsafe impl Sync for PinnedHost {}
 
+/// Set once ordinary memory could not be made or registered: the driver's own
+/// from then on.
+#[cfg(feature = "candle-cuda")]
+static REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Does this process fill ordinary memory and register it ([`PinnedHost`])?
+/// `SWARMLLM_BANK_MEMORY=driver` is the A/B: the driver's own, as before.
+#[cfg(feature = "candle-cuda")]
+fn registers_its_own() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(target_os = "linux")
+        && *ASKED.get_or_init(|| std::env::var("SWARMLLM_BANK_MEMORY").as_deref() != Ok("driver"))
+        && !REFUSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 impl PinnedHost {
-    /// `len` bytes of pinned memory mapped for `card`.
+    /// `len` bytes of memory `card` reads in place, written by `fill` — and how
+    /// long the memory took beside the fill: the driver's share of it.
     #[cfg(feature = "candle-cuda")]
-    pub(crate) fn new(card: &Device, len: usize) -> Result<Self> {
-        use candle_core::cuda_backend::cudarc::driver::{result, sys};
+    pub(crate) fn filled(
+        card: &Device,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<(Self, std::time::Duration)> {
+        if registers_its_own() {
+            match memmap2::MmapMut::map_anon(len.max(1)) {
+                Ok(map) => return Self::filled_here(card, len, map, fill),
+                Err(e) => refused("made", &e),
+            }
+        }
+        let began = std::time::Instant::now();
+        let mut block = Self::from_the_driver(card, len)?;
+        let took = began.elapsed();
+        fill(block.bytes_mut())?;
+        Ok((block, took))
+    }
+
+    /// [`Self::filled`] in ordinary memory `map`, registered once full. Where
+    /// the driver will not take it, the bytes go into memory of its own.
+    #[cfg(feature = "candle-cuda")]
+    fn filled_here(
+        card: &Device,
+        len: usize,
+        mut map: memmap2::MmapMut,
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<(Self, std::time::Duration)> {
+        crate::inference::large_pages::before_filling(len);
+        #[cfg(target_os = "linux")]
+        {
+            let _ = map.advise(memmap2::Advice::HugePage); // advice: small ones do too
+        }
+        fill(&mut map[..len])?;
+        let began = std::time::Instant::now();
+        let block = match Self::registered(card, len, map) {
+            Ok(block) => block,
+            Err((map, e)) => {
+                refused("registered", &e);
+                let mut block = Self::from_the_driver(card, len)?;
+                block.bytes_mut().copy_from_slice(&map[..len]);
+                block
+            }
+        };
+        Ok((block, began.elapsed()))
+    }
+
+    #[cfg(not(feature = "candle-cuda"))]
+    pub(crate) fn filled(
+        _card: &Device,
+        _len: usize,
+        _fill: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<(Self, std::time::Duration)> {
+        candle_core::bail!("pinned host memory needs a card build")
+    }
+
+    /// `map` as memory `card` reads in place; `map` back, and why, where the
+    /// driver refuses it.
+    #[cfg(feature = "candle-cuda")]
+    fn registered(
+        card: &Device,
+        len: usize,
+        mut map: memmap2::MmapMut,
+    ) -> std::result::Result<Self, (memmap2::MmapMut, candle_core::Error)> {
+        use candle_core::cuda_backend::cudarc::driver::sys;
+        use candle_core::cuda_backend::WrapErr;
+        let ptr = map.as_mut_ptr();
+        let register = || -> Result<u64> {
+            let dev = card.as_cuda_device()?;
+            dev.cuda_stream().context().bind_to_thread().w()?;
+            let flags = sys::CU_MEMHOSTREGISTER_PORTABLE | sys::CU_MEMHOSTREGISTER_DEVICEMAP;
+            // SAFETY: `ptr` is the start of a live mapping of `map.len()` bytes,
+            // unregistered before it is unmapped ([`Drop`]).
+            unsafe { sys::cuMemHostRegister_v2(ptr as *mut _, map.len(), flags) }
+                .result()
+                .w()?;
+            // SAFETY: registered with DEVICEMAP just above.
+            unsafe { mapped_address(ptr) }.inspect_err(|_| {
+                // SAFETY: registered above, and nothing reads it yet.
+                let _ = unsafe { sys::cuMemHostUnregister(ptr as *mut _) };
+            })
+        };
+        match register() {
+            Ok(device_address) => Ok(Self {
+                ptr,
+                len,
+                device_address,
+                ours: Some(map),
+                card: card.clone(),
+            }),
+            Err(e) => Err((map, e)),
+        }
+    }
+
+    /// `len` bytes of the driver's own pinned memory mapped for `card`.
+    #[cfg(feature = "candle-cuda")]
+    fn from_the_driver(card: &Device, len: usize) -> Result<Self> {
+        use candle_core::cuda_backend::cudarc::driver::result;
         use candle_core::cuda_backend::WrapErr;
         let dev = card.as_cuda_device()?;
         dev.cuda_stream().context().bind_to_thread().w()?;
@@ -97,31 +226,23 @@ impl PinnedHost {
         // SAFETY: a fresh allocation of `len` bytes; nothing reads it before
         // the loader has filled it.
         let ptr = unsafe { result::malloc_host(len.max(1), PORTABLE | DEVICEMAP) }.w()? as *mut u8;
-        let mut device_address: sys::CUdeviceptr = 0;
         // SAFETY: `ptr` came from `cuMemHostAlloc` with DEVICEMAP just above.
-        let mapped = unsafe {
-            sys::cuMemHostGetDevicePointer_v2(&mut device_address, ptr as *mut _, 0).result()
-        };
-        if let Err(e) = mapped {
+        let device_address = unsafe { mapped_address(ptr) }.inspect_err(|_| {
             // SAFETY: `ptr` came from `malloc_host` and is not used again.
             let _ = unsafe { result::free_host(ptr as *mut _) };
-            return Err(e).w();
-        }
+        })?;
         Ok(Self {
             ptr,
             len,
             device_address,
+            ours: None,
             card: card.clone(),
         })
     }
 
-    #[cfg(not(feature = "candle-cuda"))]
-    pub(crate) fn new(_card: &Device, _len: usize) -> Result<Self> {
-        candle_core::bail!("pinned host memory needs a card build")
-    }
-
     /// Bytes `0..len` as a slice to fill (the loader reads the file into it).
-    pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
+    #[cfg(feature = "candle-cuda")]
+    fn bytes_mut(&mut self) -> &mut [u8] {
         // SAFETY: the allocation is `len` bytes and `&mut self` is unique.
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
     }
@@ -131,10 +252,39 @@ impl PinnedHost {
     }
 }
 
+/// Ordinary memory could not be `what` for the card: said once, and the driver's
+/// own is used from here on.
+#[cfg(feature = "candle-cuda")]
+fn refused(what: &str, e: &dyn std::fmt::Display) {
+    if !REFUSED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            error = %e,
+            "expert bank: ordinary memory could not be {what} for the card — using the driver's own, which takes longer to load"
+        );
+    }
+}
+
+/// The address a kernel reads the pinned memory at `ptr` at.
+///
+/// # Safety
+/// `ptr` is the start of memory the driver allocated or registered with
+/// `DEVICEMAP`, and a context of its card is bound to this thread.
+#[cfg(feature = "candle-cuda")]
+unsafe fn mapped_address(ptr: *mut u8) -> Result<u64> {
+    use candle_core::cuda_backend::cudarc::driver::sys;
+    use candle_core::cuda_backend::WrapErr;
+    let mut address: sys::CUdeviceptr = 0;
+    // SAFETY: the caller's.
+    unsafe { sys::cuMemHostGetDevicePointer_v2(&mut address, ptr as *mut _, 0) }
+        .result()
+        .w()?;
+    Ok(address)
+}
+
 impl Drop for PinnedHost {
     /// Freed on whichever thread drops the model — an unload's or a superseding
     /// range's, not the loader's — so the card's context is bound first, or
-    /// `cuMemFreeHost` fails on a thread without one and the memory stays
+    /// the driver's free fails on a thread without one and the memory stays
     /// pinned while the daemon releases its charge (release review of #366
     /// (5), 2026-12-11); and the card's stream is drained first, so a kernel
     /// still queued from a forward that failed mid-way never reads freed
@@ -142,7 +292,7 @@ impl Drop for PinnedHost {
     fn drop(&mut self) {
         #[cfg(feature = "candle-cuda")]
         {
-            use candle_core::cuda_backend::cudarc::driver::result;
+            use candle_core::cuda_backend::cudarc::driver::{result, sys};
             if let Ok(dev) = self.card.as_cuda_device() {
                 let stream = dev.cuda_stream();
                 if let Err(e) = stream.context().bind_to_thread() {
@@ -152,9 +302,18 @@ impl Drop for PinnedHost {
                     tracing::error!(error = %e, "expert bank: the card's stream could not be drained before its pinned memory is freed");
                 }
             }
-            // SAFETY: `ptr` came from `malloc_host`; every view holds an `Arc`
-            // to this value, so none is left.
-            if let Err(e) = unsafe { result::free_host(self.ptr as *mut _) } {
+            let ours = self.ours.take();
+            let freed = if ours.is_some() {
+                // SAFETY: registered at this address in `registered`; every view
+                // holds an `Arc` to this value, so none is left.
+                unsafe { sys::cuMemHostUnregister(self.ptr as *mut _) }.result()
+            } else {
+                // SAFETY: `ptr` came from `malloc_host`; as above, no view is left.
+                unsafe { result::free_host(self.ptr as *mut _) }
+            };
+            if let Err(e) = freed {
+                // Memory the driver still counts as the card's is never unmapped.
+                std::mem::forget(ours);
                 tracing::error!(
                     mb = self.len >> 20,
                     error = %e,
@@ -185,13 +344,15 @@ impl HostBytes for PinnedHost {
 /// against 14.7-15.2 pinning each block where its read reached it — the reads
 /// and uploads slowed by what the pinning no longer held up — and one load,
 /// its 10 GB pinned before the reads on a machine with 14.7 GB free, took
-/// 41.7 s. The next attempt at the load's pinning starts from that.
+/// 41.7 s. Memory filled first and pinned after (#824) is what ended it.
 #[derive(Debug)]
 pub(crate) struct BankPinning {
     card: Device,
     stacks: std::sync::atomic::AtomicU64,
     bytes: std::sync::atomic::AtomicU64,
-    ms: std::sync::atomic::AtomicU64,
+    /// Of `bytes`, those in ordinary memory registered with the card.
+    registered: std::sync::atomic::AtomicU64,
+    us: std::sync::atomic::AtomicU64,
 }
 
 impl BankPinning {
@@ -200,20 +361,26 @@ impl BankPinning {
             card: card.clone(),
             stacks: std::sync::atomic::AtomicU64::new(0),
             bytes: std::sync::atomic::AtomicU64::new(0),
-            ms: std::sync::atomic::AtomicU64::new(0),
+            registered: std::sync::atomic::AtomicU64::new(0),
+            us: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
-    /// `len` bytes pinned for the load's card, timed.
-    pub(crate) fn pin(&self, len: usize) -> Result<PinnedHost> {
+    /// [`PinnedHost::filled`] for the load's card, the memory's own time counted.
+    pub(crate) fn filled(
+        &self,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<PinnedHost> {
         use std::sync::atomic::Ordering::Relaxed;
-        let began = std::time::Instant::now();
-        let block = PinnedHost::new(&self.card, len);
-        self.ms
-            .fetch_add(began.elapsed().as_millis() as u64, Relaxed);
+        let (block, took) = PinnedHost::filled(&self.card, len, fill)?;
+        self.us.fetch_add(took.as_micros() as u64, Relaxed);
         self.stacks.fetch_add(1, Relaxed);
         self.bytes.fetch_add(len as u64, Relaxed);
-        block
+        if block.ours.is_some() {
+            self.registered.fetch_add(len as u64, Relaxed);
+        }
+        Ok(block)
     }
 }
 
@@ -223,7 +390,8 @@ impl Drop for BankPinning {
         tracing::info!(
             stacks = self.stacks.load(Relaxed),
             mb = self.bytes.load(Relaxed) >> 20,
-            pinning_ms = self.ms.load(Relaxed),
+            registered_mb = self.registered.load(Relaxed) >> 20,
+            pinning_ms = self.us.load(Relaxed) / 1000,
             "DIAG: expert banks' pinned memory (#366 (5))"
         );
     }
@@ -656,14 +824,13 @@ pub(crate) struct PinnedStack {
 
 impl PinnedStack {
     /// The `n` experts of `rows × cols` `dtype` (in `bands` equal row bands
-    /// each) whose bytes `fill` writes into the pinned block `pinned` hands
-    /// out for the stack's size — the loader reads the file straight into it.
+    /// each) in the block `filled` makes for the stack's size
+    /// ([`PinnedHost::filled`]: the loader reads the file straight into it).
     pub(crate) fn read(
         dtype: GgmlDType,
         (n, rows, cols): (usize, usize, usize),
         bands: usize,
-        pinned: impl FnOnce(usize) -> Result<PinnedHost>,
-        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+        filled: impl FnOnce(usize) -> Result<PinnedHost>,
     ) -> Result<Self> {
         let per_expert = rows * cols / dtype.block_size() * dtype.type_size();
         let Some(total) = per_expert.checked_mul(n) else {
@@ -672,11 +839,10 @@ impl PinnedStack {
         if bands == 0 || rows % bands != 0 {
             candle_core::bail!("{rows} rows do not split into {bands} bands")
         }
-        let mut owner = pinned(total)?;
+        let owner = filled(total)?;
         if owner.len != total {
             candle_core::bail!("a pinned block of {} bytes for {total}", owner.len)
         }
-        fill(owner.bytes_mut())?;
         let owner = std::sync::Arc::new(owner);
         let band = per_expert / bands;
         let band_rows = rows / bands;
@@ -733,6 +899,42 @@ mod tests {
             // SAFETY: as above.
             unsafe { (*self.0.get()).len() }
         }
+    }
+
+    /// Both ways to memory the card reads in place give the card the bytes the
+    /// loader wrote, and let go of it: the same memory is had again after.
+    #[cfg(feature = "candle-cuda")]
+    #[test]
+    fn the_card_reads_filled_memory_in_place_whichever_way_it_was_made() {
+        use candle_core::cuda_backend::cudarc::driver::result;
+        let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+        let Ok(card) = Device::new_cuda(0) else {
+            return;
+        };
+        let len = (3 << 20) + 4099;
+        let wrote: Vec<u8> = (0..len).map(|i| (i * 31 + i / 4096) as u8).collect();
+        let fill = |to: &mut [u8]| {
+            to.copy_from_slice(&wrote);
+            Ok(())
+        };
+        for round in 0..3 {
+            let map = memmap2::MmapMut::map_anon(len).unwrap();
+            let (ours, _) = PinnedHost::filled_here(&card, len, map, fill).unwrap();
+            // Windows' driver may refuse; on Linux ours is what the loader uses.
+            assert!(ours.ours.is_some() || !cfg!(target_os = "linux"), "refused");
+            let mut drivers = PinnedHost::from_the_driver(&card, len).unwrap();
+            fill(drivers.bytes_mut()).unwrap();
+            for block in [ours, drivers] {
+                assert_eq!(block.len, len);
+                let mut read = vec![0u8; len];
+                // SAFETY: the address maps `len` bytes for this card.
+                unsafe { result::memcpy_dtoh_sync(&mut read, block.device_address()) }.unwrap();
+                assert!(read == wrote, "round {round}");
+            }
+        }
+        // A fill that fails leaves nothing behind and says why.
+        let failed = PinnedHost::filled(&card, len, |_| candle_core::bail!("the file ended"));
+        assert!(failed.unwrap_err().to_string().contains("the file ended"));
     }
 
     /// A processor expert that VIEWS a shared block multiplies exactly as the

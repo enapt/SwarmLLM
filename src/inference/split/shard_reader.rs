@@ -64,8 +64,11 @@ pub struct ShardReader {
     total_size: u64,
     /// Current seek position in the virtual file.
     position: u64,
-    /// Currently open shard file handle (cached to avoid repeated opens).
-    current_shard: Option<(usize, std::fs::File)>,
+    /// The open shard file (cached to avoid repeated opens): a handle for each
+    /// thread that has read it at once, the first always there.
+    current_shard: Option<(usize, Vec<std::fs::File>)>,
+    /// Whether the next large read is shared among threads.
+    sharing: Sharing,
     /// Time spent in the shard files' `read` calls, and the bytes they gave:
     /// what a load spends reading, page faults on the buffer read into
     /// included, beside what it spends placing the weights (#424 step 3).
@@ -97,6 +100,109 @@ pub fn resolve_sidecars(
             })
         })
         .collect()
+}
+
+/// The least one thread reads of a part's piece: under it a thread costs more to
+/// start than it reads.
+const A_SHARE: usize = 4 << 20;
+
+/// The most threads one read is shared among: past four the memory, not the
+/// thread, is what is waited for.
+const MOST_SHARES: usize = 4;
+
+/// Bytes a second under which the disk is what a read waits for, and it is read
+/// by one thread, in order: a hard disk gives a tenth of this, a SATA solid
+/// state one three quarters.
+const PAST_THE_DISK: f64 = 0.7e9;
+
+/// The threads a large read may be shared among here: no more than this process
+/// computes with, which its owner may have limited. `SWARMLLM_READ_THREADS=1`
+/// is the A/B: one, as before.
+fn most_shares() -> usize {
+    static HERE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *HERE.get_or_init(|| {
+        std::env::var("SWARMLLM_READ_THREADS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .filter(|n| (1..=64).contains(n))
+            .unwrap_or_else(|| rayon::current_num_threads().min(MOST_SHARES))
+    })
+}
+
+/// How a load's large reads go (#823). A part the computer has in its memory
+/// already, or on a fast disk, is read as fast as ONE processor core copies it,
+/// 1.5-2.5 GB a second into fresh memory: two thirds of a loaded model's wait. So
+/// a large read is shared among a few threads while the last one was that fast.
+///
+/// Prior art: Run:ai Model Streamer (vLLM's `--load-format runai_streamer`) and
+/// SGLang's multithread load read a file's pieces with several threads.
+#[derive(Debug)]
+struct Sharing {
+    most: usize,
+    /// Bytes a second of the last large read; none yet, and the first is one
+    /// thread's.
+    last: Option<f64>,
+    /// Bytes read by several threads.
+    shared: u64,
+}
+
+impl Sharing {
+    fn new(most: usize) -> Self {
+        Self {
+            most,
+            last: None,
+            shared: 0,
+        }
+    }
+
+    /// The threads a read of `len` bytes is shared among.
+    fn shares(&self, len: usize) -> usize {
+        if self.last.is_some_and(|rate| rate >= PAST_THE_DISK) {
+            (len / A_SHARE).clamp(1, self.most)
+        } else {
+            1
+        }
+    }
+
+    /// `len` bytes read by `shares` threads took `took`.
+    fn note(&mut self, len: usize, shares: usize, took: std::time::Duration) {
+        if len < A_SHARE {
+            return;
+        }
+        self.last = Some(len as f64 / took.as_secs_f64().max(1e-9));
+        if shares > 1 {
+            self.shared += len as u64;
+        }
+    }
+}
+
+/// `buf` filled from byte `at` on by as many threads as there are `files`, each
+/// its own handle of the one part: a handle has one position, and the system
+/// reads ahead by it.
+fn read_shared(files: &mut [std::fs::File], buf: &mut [u8], at: u64) -> std::io::Result<()> {
+    let share = buf.len().div_ceil(files.len()).max(1);
+    let read = |file: &mut std::fs::File, piece: &mut [u8], from: u64| {
+        file.seek(SeekFrom::Start(from))?;
+        file.read_exact(piece)
+    };
+    let mut pieces = files
+        .iter_mut()
+        .zip(buf.chunks_mut(share))
+        .enumerate()
+        .map(|(i, (file, piece))| (file, piece, at + (i * share) as u64));
+    let first = pieces.next();
+    std::thread::scope(|s| {
+        let others: Vec<_> = pieces
+            .map(|(file, piece, from)| s.spawn(move || read(file, piece, from)))
+            .collect();
+        let mine = first.map_or(Ok(()), |(file, piece, from)| read(file, piece, from));
+        others.into_iter().fold(mine, |so_far, other| {
+            let other = other
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("a thread reading a part panicked")));
+            so_far.and(other)
+        })
+    })
 }
 
 impl ShardReader {
@@ -216,6 +322,7 @@ impl ShardReader {
             total_size: total_gguf_size,
             position: 0,
             current_shard: None,
+            sharing: Sharing::new(most_shares()),
             read_time: std::time::Duration::ZERO,
             read_bytes: 0,
         })
@@ -224,6 +331,11 @@ impl ShardReader {
     /// The time spent reading the shard files so far, and the bytes read.
     pub(crate) fn read_so_far(&self) -> (std::time::Duration, u64) {
         (self.read_time, self.read_bytes)
+    }
+
+    /// Of the bytes read so far, those several threads read ([`Sharing`]).
+    pub(crate) fn read_by_several(&self) -> u64 {
+        self.sharing.shared
     }
 
     /// The file, and the byte in it, where the `size` bytes at virtual position `pos` lie whole.
@@ -300,12 +412,11 @@ impl IoRead for ShardReader {
             if need_open {
                 let file = std::fs::File::open(&self.shards[shard_idx].path)
                     .map_err(std::io::Error::other)?;
-                self.current_shard = Some((shard_idx, file));
+                self.current_shard = Some((shard_idx, vec![file]));
             }
 
             let shard_file_len = self.shards[shard_idx].file_len;
-            let (_, ref mut file) = self.current_shard.as_mut().expect("shard opened above");
-            file.seek(SeekFrom::Start(offset_in_shard))?;
+            let (_, ref mut files) = self.current_shard.as_mut().expect("shard opened above");
             let available_in_shard = shard_file_len.saturating_sub(offset_in_shard) as usize;
             // Cap read to tensor boundary — never bleed into adjacent tensor data
             let available = available_in_shard.min(remaining_in_tensor as usize);
@@ -322,8 +433,20 @@ impl IoRead for ShardReader {
                 return Ok(0);
             }
             let started = std::time::Instant::now();
-            let n = file.read(&mut buf[..to_read])?;
-            self.read_time += started.elapsed();
+            let shares = self.sharing.shares(to_read);
+            let n = if shares > 1 {
+                while files.len() < shares {
+                    files.push(std::fs::File::open(&self.shards[shard_idx].path)?);
+                }
+                read_shared(&mut files[..shares], &mut buf[..to_read], offset_in_shard)?;
+                to_read
+            } else {
+                files[0].seek(SeekFrom::Start(offset_in_shard))?;
+                files[0].read(&mut buf[..to_read])?
+            };
+            let took = started.elapsed();
+            self.sharing.note(n, shares, took);
+            self.read_time += took;
             self.read_bytes += n as u64;
             self.position += n as u64;
             Ok(n)
@@ -393,6 +516,112 @@ mod tests {
     use super::*;
     use crate::inference::split::{GgufTensorMeta, TIED_OUTPUT_FILENAME};
     use std::io::Read;
+
+    /// A read shared among threads gives the bytes one thread's does, from any
+    /// place in the part and of any length; a part shorter than its record says
+    /// is an error, never bytes nobody read.
+    #[test]
+    fn a_read_shared_among_threads_gives_the_same_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("part");
+        let bytes: Vec<u8> = (0..100_003u32).map(|i| (i * 7 + i / 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        for threads in [1usize, 2, 3, 4, 7] {
+            for (at, len) in [
+                (0usize, 100_003usize),
+                (1, 99_999),
+                (50_000, 4),
+                (99_990, 13),
+                (0, 3),
+            ] {
+                let mut files: Vec<_> = (0..threads)
+                    .map(|_| std::fs::File::open(&path).unwrap())
+                    .collect();
+                let mut got = vec![0u8; len];
+                read_shared(&mut files, &mut got, at as u64).unwrap();
+                assert!(
+                    got == bytes[at..at + len],
+                    "{threads} threads, {len} from {at}"
+                );
+                let past = read_shared(&mut files, &mut [0u8; 100], 99_950).unwrap_err();
+                assert_eq!(past.kind(), std::io::ErrorKind::UnexpectedEof);
+            }
+        }
+    }
+
+    /// Only a large read, and only once one came faster than a disk gives it.
+    #[test]
+    fn a_read_is_shared_only_while_the_disk_is_not_what_it_waits_for() {
+        use std::time::Duration;
+        let mut s = Sharing::new(4);
+        let big = 64 << 20;
+        assert_eq!(s.shares(big), 1, "nothing is known of the disk yet");
+        s.note(big, 1, Duration::from_millis(40)); // 1.7 GB/s
+        assert_eq!(s.shares(big), 4);
+        assert_eq!(s.shares(2 * A_SHARE), 2);
+        assert_eq!(s.shares(A_SHARE + 1), 1);
+        assert_eq!(s.shared, 0);
+        s.note(big, 4, Duration::from_millis(15));
+        assert_eq!(s.shared, big as u64);
+        // A small read says nothing of the disk: what it took is mostly the call.
+        s.note(4096, 1, Duration::from_millis(1));
+        assert_eq!(s.shares(big), 4);
+        // A solid state disk on SATA: one thread, in order.
+        s.note(big, 4, Duration::from_millis(125)); // 0.54 GB/s
+        assert_eq!(s.shares(big), 1);
+        // The switch, or a processor with one thread to give.
+        let mut one = Sharing::new(1);
+        one.note(big, 1, Duration::from_millis(10));
+        assert_eq!(one.shares(big), 1);
+    }
+
+    /// Through the reader itself: the second large tensor of a part is read by
+    /// several threads and is the file's, and the one after it is where it was.
+    #[test]
+    fn a_large_tensor_is_read_by_several_threads_once_the_first_came_fast() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shard_000.bin");
+        let (big, small) = (3 * A_SHARE + 17, 1000usize);
+        let bytes: Vec<u8> = (0..2 * big + small)
+            .map(|i| (i / 3 + i / 997) as u8)
+            .collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let entry = |name: &str, at: usize, size: usize| crate::types::ShardTensorEntry {
+            name: name.into(),
+            shard_offset: at as u64,
+            size: size as u64,
+            gguf_offset: HEADER_LEN + at as u64,
+        };
+        let entries = vec![
+            entry("a", 0, big),
+            entry("b", big, big),
+            entry("c", 2 * big, small),
+        ];
+        let mut reader = ShardReader::new(
+            vec![0u8; HEADER_LEN as usize],
+            vec![(0, path)],
+            &[entries],
+            HEADER_LEN + bytes.len() as u64,
+            HEADER_LEN,
+            Vec::new(),
+        )
+        .unwrap();
+        reader.sharing = Sharing::new(3);
+        let read = |reader: &mut ShardReader, at: usize, len: usize| {
+            let mut got = vec![0u8; len];
+            reader
+                .seek(SeekFrom::Start(HEADER_LEN + at as u64))
+                .unwrap();
+            reader.read_exact(&mut got).unwrap();
+            assert!(got == bytes[at..at + len], "{len} bytes from {at}");
+        };
+        read(&mut reader, 0, big);
+        reader.sharing.last = Some(2.0e9); // whatever this machine's disk is
+        read(&mut reader, big, big);
+        assert_eq!(reader.read_by_several(), big as u64);
+        read(&mut reader, 2 * big, small);
+        assert_eq!(reader.read_so_far().1, bytes.len() as u64);
+    }
 
     const HEADER_LEN: u64 = 64;
     const EMBD_SIZE: u64 = 32;

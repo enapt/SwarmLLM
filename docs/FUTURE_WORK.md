@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #823**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #826**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -2162,6 +2162,21 @@ failure to bind is no error), behind a look at everything that judges an address
 
 ### Speed on one computer
 
+#### #825 — The card could read a mixture's experts out of the model's files in place, and a load would copy nothing
+`P3` · perf-local, memory · **OPEN** (measured, not built) — 2026-12-30 · related: #824, #366 (5)
+
+**Now:** A 30B mixture beside a card still loads in 6.4-9.6 s here, 5-7 of them reading 10 GB the page cache already holds, and then
+the machine holds them twice. Under WSL2 the driver takes a file's own cached pages (`mmap` shared and read-only,
+`cuMemHostRegister` with `READ_ONLY`): 3.9 GB of parts in 0.30-0.38 s, bytes right (`~/swarmllm-gate/n1230/pin/filemap.c`). But the card
+then copied out of them at 2.3-3.4 GB/s against 5.8-6.0 from memory of our own: the cache's pages lie scattered. At 38-55
+experts a word that is ~8 ms on a word of 22.
+
+**Next:** start in place and move each layer's stack to memory of our own between replies (its addresses are one table on the
+card, `ExpertBank::host`), so the first word comes ~5 s sooner and a later one is as fast as now. First: is the copy as slow on native
+Linux, and does its driver take file pages at all (a tester's 12 GB card)? Refused → today's way.
+
+**Keep:** without `READ_ONLY` the driver refuses (`OUT_OF_MEMORY`); a private writable mapping is copied page by page (2.1 s).
+
 #### #629 — A sampled reply checks one guess a place, where a check of several costs the same
 `P4` · perf-local, model-independent · **OPEN, demoted 2026-12-19 (premise checked)** — 2026-12-19 · related: #628 (coupled noise), #134 (draft trees)
 
@@ -2484,8 +2499,7 @@ per round.
   `SWARMLLM_EXPERT_SLOTS=n`, `SWARMLLM_BANK_PROMPT_STACK=0`, `SWARMLLM_COUNT_KERNELS=1`,
   `SWARMLLM_KV_WRITE_PAIR=apart`, `SWARMLLM_KV_HEADS_FIRST=apart`.
 - Residuals: the prior lives in the worker's memory (every restart starts cold; keeping it needs its own decision); a
-  range served for the swarm banks only where the contribution level's RAM keeps every expert; the load pins ~10 GB
-  (8.5-9 s on WSL2).
+  range served for the swarm banks only where the contribution level's RAM keeps every expert.
 
 #### #367 — Card pool fragmentation ends a native card's worker with out-of-memory (the long prompt's snapshot-copy cost is mostly fixed)
 `P1` · perf-local · **NARROWED** — 2026-10-31, raised to P1 2026-11-04 · history: `docs/FUTURE_WORK_ARCHIVE.md` § "Entry bodies to 2026-12-21" #367; evidence: `docs/invariants/inference.md` § "One prefix-cache snapshot is sized by bytes", `docs/invariants/memory.md` § "A buffer that outlives its forward has a pool of its own", § "A forward's buffer refused twice borrows the long-lived pool's idle space"
@@ -6532,6 +6546,7 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 **Closed 2026-12-28** (#795, #801)
 
 - #815 — A computer that restarts over and over says nothing about why — a run's end is told since v0.3.368 (`last_run`), CLOSED on a read 2026-12-30: that rented machine now runs 1.4-2.2 hours at a time and each run was stopped when asked, no `last_run` → `docs/invariants/state-and-config.md` § "A run says how it ended"
+- #824, #823 — A mixture model kept beside a graphics card took 19 s to load where most of it was the driver clearing memory and one thread reading — FIXED 2026-12-30: 6.4-9.6 s, its first word after a load 22.6 → 10.5-14.8 s (`moe_bank::PinnedHost::filled`, `shard_reader::Sharing`) → `docs/invariants/inference.md` § "The experts' memory is filled first and handed to the card after"
 - #663 — The 30B mixture on card and processor wrote 21-41 words a second from one run to the next, and its first word took 1.6 s or 28 — FIXED 2026-12-30: the kernel stopped the worker to make large memory pages out of a full page cache (`large_pages::before_a_forward`) → `docs/invariants/memory.md` § "Large memory pages are taken while free"
 - #822 — One prompt chunk the graphics card had no room for made a model that works partly on the processor read every later question at half speed until it was loaded again — FIXED 2026-12-30 (`layers::prompt_card_hold`: ten minutes, longer each time, never for good) → `docs/invariants/inference.md` § "A split's prompt chunk is as large as the card has room for"
 - #821 — A long question to a mixture model beside a graphics card was read by the processor: 52 s for 3,855 tokens that take 5-10 — FIXED 2026-12-30 (since v0.3.353: over 2,048 tokens in one forward at eight picks a token, the first call of the experts' kernel was handed the whole forward's list and refused it) → `docs/invariants/inference.md` § "The first call of a chunk cut in several hands over the whole chunk's picks"

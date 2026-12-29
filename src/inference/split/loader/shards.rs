@@ -410,6 +410,8 @@ impl SplitModel {
             load_ms = started.elapsed().as_millis() as u64,
             read_ms = reading.as_millis() as u64,
             read_mb = read_bytes / (1024 * 1024),
+            // Of those, read by several threads at once (#823).
+            by_several_mb = reader.read_by_several() >> 20,
             // This process's so far: what it filled where large pages lay free,
             // and where they did not (`inference::large_pages`).
             large_pages_mb = large >> 20,

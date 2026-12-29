@@ -2586,7 +2586,8 @@ in steady decode means too few slots; `prompt_from_slots` zero means the prompt
 path never read the bank. `/v1/status`'s `workers[]` carries `expert_slots` and
 `expert_bank` (those totals since the model loaded), the models list
 `expert_slots`. The load's pinning: `DIAG: expert banks' pinned memory`
-(`stacks`, `mb`, `pinning_ms`; 8.5-9 s of the 30B's 15 s banked load under WSL2). Why fewer layers keep one than the range has:
+(`stacks`, `mb`, `registered_mb`: of those, ordinary memory filled first and then handed to the driver, #824, Linux only, A/B
+`SWARMLLM_BANK_MEMORY=driver`; `pinning_ms`: the driver's share of the time). Why fewer layers keep one than the range has:
 `DIAG: the machine cannot keep every routed expert of the range` (debug: `machine_keeps_experts_of`, `every_expert_mb`, whose memory was
 asked; those layers' experts go whole on the card, #461), `An expert bank was not made` (warn: the layer's shape, or the pinned
 allocation failed). A/B in one binary: `SWARMLLM_EXPERT_BANK=0` (or `whole`: every layer's experts or none) on the daemon
@@ -2823,7 +2824,6 @@ as before). To see a machine waiting for large pages: `compact_stall` and `compa
 after a load (22,700 and 22,600 in one 8B load here), and `sys` in `/usr/bin/time -v`. ⚠ The same load reads 2-3x apart
 on one machine by how full its page cache is: put both arms under `MIMALLOC_ALLOW_THP=0`, or run them in turn.
 
-## Attention-kernel A/B — `SWARMLLM_FORCE_STANDARD_ATTN=1`
 **A reply that is slow as a whole** (its first word seconds late, the card idle): read the worker thread's user and system time apart
 (`/proc/<pid>/task/*/stat`). Mostly system time with `compact_stall` counting up is the kernel making large pages (`docs/invariants/memory.md`
 § "Large memory pages are taken while free"); `DIAG: few large memory pages are free` says the worker has gone over to small ones.
@@ -2831,6 +2831,7 @@ on one machine by how full its page cache is: put both arms under `MIMALLOC_ALLO
 `by_several_mb` on the load line: of `read_mb`, what several threads read at once (#823; A/B `SWARMLLM_READ_THREADS=1`). 0 with a large `read_mb`: the
 last large read came slower than 0.7 GB/s, so the disk is what was waited for.
 
+## Attention-kernel A/B — `SWARMLLM_FORCE_STANDARD_ATTN=1`
 
 Forces every attention call in the process onto `standard_attention`, so the
 whole daemon runs without the fused kernel and nothing else changes. Pair a run

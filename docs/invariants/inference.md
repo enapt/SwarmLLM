@@ -5163,7 +5163,7 @@ takes 16.2 s against 9.4 — the same 5 s of shard reads, then the pinning of
 ~10 GB (8.5-9 s, `DIAG: expert banks' pinned memory`). Pinning on a thread of
 its own ahead of the reads was built and dropped: 15.6 s against 14.7-15.2,
 the reads slowing by what the pinning stopped holding up, one load 41.7 s
-(`moe_bank::BankPinning`). A second run (both banked arms at 58 slots): decode 31.5-37.8
+(`moe_bank::BankPinning`). **Since 2026-12-30 (#823, #824) that load takes 6.4-9.6 s**: the next section. A second run (both banked arms at 58 slots): decode 31.5-37.8
 against 25.8-27.3 — the same replies as the first run's 40-51, the card's clocks
 differing — and two requests at once answer as each alone.
 
@@ -5179,6 +5179,38 @@ slots; with a prompt card a 9-token forward matches the stacked layer and a
 `a_mixture_of_experts_model_placed_by_use_fills_the_cards_room_with_expert_slots`
 (the slots fill the room to within one; more room more slots; the threshold,
 red with it removed; forced slots; a layer with no shape refuses).
+
+### The experts' memory is filled first and handed to the card after (2026-12-30, FUTURE_WORK #823, #824)
+
+`moe_bank::PinnedHost::filled` is the one way to it. On Linux: an ordinary anonymous mapping, written by the threads that read the part
+(`ShardReader`), then registered with the driver (`cuMemHostRegister`, `PORTABLE | DEVICEMAP`). The driver's own `cuMemHostAlloc` clears
+the memory on one thread before the read writes over it, two passes where one does. Where registering is refused, the bytes move into
+memory of the driver's own, said once (`REFUSED`). `Drop` unregisters before it unmaps, and never unmaps what the driver would not let go.
+
+**And a large read is shared among up to four threads** (`shard_reader::Sharing`): 4 MB a thread at least, each with a handle of its own (the
+kernel reads ahead by handle), no more than the process computes with, and only while the last large read came at 0.7 GB/s or more: slower,
+the disk is what is waited for, and a hard disk wants one reader in order. A piece that ends early is an error, never bytes nobody read.
+
+**Measured** (RTX 3070 laptop, 16 GB of WSL2, Qwen3-30B-A3B Q2_K, 10.0 GB in 144 stacks, one binary, in turn; `~/swarmllm-gate/n1230/loads.sh`):
+
+| | load | first word after it (1,780 tokens) |
+|---|---|---|
+| both (new) | 9.6 / 6.4 s | 14.8 / 10.5 s |
+| neither (as before) | 18.8 / 18.9 s | 22.5 / 22.8 s |
+| the shared read alone | 15.1 s | 19.0 s |
+| the memory alone | 11.4 s | 15.3 s |
+
+Decode and later first words are the same in all four. A 14B split between card and processor: 5.8 / 2.8 s against 6.6 / 4.4. A model whole
+on the card or whole on the processor: level (7B 1.36-1.38 against 1.38-1.39 s, 3B 0.79-0.83 against 0.77-0.89; read from the disk 3.38-3.43
+against 3.24-3.50): there the bus, the packing or the disk is what is waited for.
+
+**Not on Windows.** Its driver makes its own at 6.6-13.7 GB/s, and ordinary memory four threads had touched, made at 32, was then copied to
+the card at 2.3-2.9 GB/s against 6.2 (`n1230/pin/win.txt`): the experts cross that bus on every word. Under WSL2 both kinds are copied at 5.8-6.0.
+
+A/B: `SWARMLLM_BANK_MEMORY=driver`, `SWARMLLM_READ_THREADS=1`. Tests: `the_card_reads_filled_memory_in_place_whichever_way_it_was_made` (card),
+`a_read_shared_among_threads_gives_the_same_bytes`, `a_read_is_shared_only_while_the_disk_is_not_what_it_waits_for`,
+`a_large_tensor_is_read_by_several_threads_once_the_first_came_fast`. Prior art: llama.cpp registers buffers it has already filled
+(`ggml_backend_cuda_register_host_buffer`); Run:ai Model Streamer (vLLM's `--load-format runai_streamer`) and SGLang read with several threads.
 
 ### Llama 4 routes like llama.cpp hardcodes it, and normalises Q/K after RoPE (2026-09-25)
 
