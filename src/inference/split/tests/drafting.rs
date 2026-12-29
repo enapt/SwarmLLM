@@ -1969,7 +1969,6 @@ fn a_word_the_other_model_writes_in_two_goes_on_wherever_it_is_guessed() {
         tokenizer_model: "gpt2".into(),
         ..Default::default()
     };
-    let mut model = whole_model();
     let prompt: Vec<u32> = vec![3, 17, 99, 250, 7, 41, 12, 5];
     let kv = KvCacheStore::new(std::time::Duration::from_secs(60));
     let chain = |model: &mut SplitModel, key: &str, keep: usize, ids: &[u32], gamma: usize| {
@@ -1978,8 +1977,16 @@ fn a_word_the_other_model_writes_in_two_goes_on_wherever_it_is_guessed() {
             .unwrap()
     };
     // The other's words are this model's but for its first guess, which it
-    // writes as `begin` + `end`.
-    let guess = chain(&mut model, "own", 0, &prompt, 1)[0];
+    // writes as `begin` + `end`. A guess the prompt holds too would change what
+    // the prompt says in the other's words: one random model in 250 failed on
+    // it (2026-12-29, 47 of 12,000, every one with such a guess).
+    let (mut model, guess) = (0..)
+        .find_map(|i| {
+            let mut model = whole_model();
+            let guess = chain(&mut model, &format!("own{i}"), 0, &prompt, 1)[0];
+            (!prompt.contains(&guess)).then_some((model, guess))
+        })
+        .unwrap();
     let word = |w: usize| format!("w{w:03}");
     let own: Vec<String> = (0..VOCAB).map(word).collect();
     let mut theirs = own.clone();
