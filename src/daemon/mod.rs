@@ -96,6 +96,13 @@ impl Daemon {
             auto_manage = self.config.auto_manage.enabled,
             "SwarmLLM daemon starting with resolved config"
         );
+        let switches = crate::config::switches::of_this_run();
+        if !switches.is_empty() {
+            tracing::info!(
+                switches = %switches.join(" "),
+                "DIAG: this run was started with switches in its environment, so a rule may be off"
+            );
+        }
         tracing::debug!(
             port = self.config.node.listen_port,
             data_dir = %self.config.node.data_dir.display(),

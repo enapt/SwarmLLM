@@ -16,6 +16,11 @@
 
 All diagnostic log lines are prefixed with `DIAG:` for easy filtering.
 
+**First, was a rule switched off?** Under "daemon starting with resolved config",
+`DIAG: this run was started with switches in its environment` names every `SWARMLLM_*` variable that is no setting;
+so does `switches:` in the diagnostics report. No line, no switch (from the release after v0.3.367 on). A log holds
+many runs: find the start of the one that did it.
+
 ## Start here: one line per request
 
 Before tracing anything through the 26 lifecycle points below, read the

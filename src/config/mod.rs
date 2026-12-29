@@ -466,6 +466,9 @@ pub use ops::*;
 /// "Start with this computer": an entry in the owner's system, not a setting of the file.
 pub mod start_at_login;
 
+/// The `SWARMLLM_*` variables of a run that hold no setting.
+pub(crate) mod switches;
+
 /// Node + resource + identity config: NodeConfig, ResourceConfig,
 /// ResourceSchedule, IdentityConfig + resolve_data_dir helper.
 mod node;

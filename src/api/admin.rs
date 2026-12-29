@@ -946,6 +946,10 @@ pub async fn diagnostics(
     }
 
     let _ = writeln!(out, "anchor_mode: {}", ss.config.node.anchor_mode);
+    let switches = crate::config::switches::of_this_run();
+    if !switches.is_empty() {
+        let _ = writeln!(out, "switches: {}", switches.join(" "));
+    }
     // In-flight request bookkeeping, side by side because the interesting case
     // is when they disagree with an idle node.
     //
