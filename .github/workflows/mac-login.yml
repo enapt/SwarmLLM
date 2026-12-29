@@ -1,0 +1,17 @@
+name: Mac start at sign-in
+# FUTURE_WORK #797: does a Mac start SwarmLLM from the entry its own switch writes.
+on:
+  push:
+    branches: [bench/mac-login]
+permissions:
+  contents: read
+jobs:
+  read:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build
+        run: cargo build --no-default-features --features dev,claude-subscription
+      - name: Switch it on, sign in, stop, move, switch it off
+        run: bash bench/start_at_login.sh
