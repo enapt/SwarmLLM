@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #816**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #817**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -5076,11 +5076,23 @@ probably reaches the fast cores (not measured).
 card, has 2,546 MB free afterwards and says 980 MB are left for conversations: room for about 3,584 tokens. A question of 4,257 is short by 159 MB. The
 same on v0.3.367 (09:42Z) and v0.3.368 (11:48Z), so no release began it; between 07:06 and 07:16Z the same part answered questions of 4,246-4,573
 tokens. How it was placed then is not known. Loaded at 09:50Z with 10,355 MB free it took 11 layers and kept 943 MB.
-**Two faults:** (a) the placement leaves less than one ordinary conversation, though a layer fewer on the card would free more than the 159 MB
-it lacks; (b) before the model is loaded the room question is answered "yes" (`refused=0`), the pass is sent, and the refusal comes 5 s later:
-the person waits 10 s for an error. Every later question is refused at once, and the plan has nobody else to ask.
-**Next:** read what the placement reserves for a segment (`kv_budget`, the loader's card plan) against what `model_worker`'s refusal counts:
-they should be one figure. Then the answer before the load must be the answer after it.
+**Why (read and calculated 2026-12-29, nothing changed yet):** the placement does leave room for a whole conversation; the helper that guesses at the end
+of the split then takes it. All 26 layers keep their caches on the card (12 of them only their experts in the machine's memory), and the five
+full-attention layers keep the wide f32 + mirror cache (head size 512, past `decode_attn::CUDA_MAX_D`), so 5,120 positions cost 1,140 MB: the 1,139 the
+refusal counted. Off the model's header the placement left about 1,560 MB (1,490 at the 09:50Z load), more than the 1,330 it plans for 8,192 positions.
+`SplitModel::attach_shared_kv_head` then adds Gemma's helper (440 MB) if "one conversation" still fits beside it, and prices that conversation at 742 MB:
+`kv_growth.bytes_for(planned_seq_len())` leaves out the width of a prompt's forward (4,096 here), which the placement (`card_kv_bytes_of_split`) and
+admission (`widened_to(forward_width)`) both charge a sliding-window layer.
+**Not explained:** 110-140 MB more are gone in both loads than the helper's file weighs, and how the part was placed between 07:06 and 07:16Z, when the
+same helper guessed and 4,246-4,573 tokens were answered (a placement is rounded to a layer's experts, 454 MB, so its spare room varies by as much).
+**Three changes:**
+1. One price for "one conversation beside a guesser", with the model's own `widest_prompt_forward()` in it, asked by every place that attaches one:
+   `shared_kv_head`, `end_drafter`, `mtp`, `sibling_drafter`, `block_drafter` (about ten calls of `bytes_for(planned_seq_len())`).
+2. The placement leaves the end's helper its room (`LayerBytes::drafter` is 0 for a part of a model), at most a layer's experts more in the machine's
+   memory. Without it, change 1 alone would take the helper from this very card and slow its splits: measure both together.
+3. `ModelProcessPool::weigh_peer_prompt` answers "fits" where no worker runs, having weighed the load and never the conversation (`peer_load_refusal`):
+   weigh the prompt over the placement that load would make. The prompt's length is a peer's word, so a security review goes with it.
+**Prior art:** llama.cpp's server adds what an image reader takes to `fit_params_target` before it places layers (noted at `slots_beside_a_drafter`).
 **Read it with:** `card_layers`, `card_free_at_load_mb` and `gpu_vram_available_mb` in `/api/admin/peers`, `peer_said` in `node.log`.
 
 #### #810 — A model held here as two runs with a gap between them never moves onto the card
