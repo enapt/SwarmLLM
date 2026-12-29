@@ -5,6 +5,8 @@ on:
     branches: [bench/mac-login]
 permissions:
   contents: read
+env:
+  RUSTFLAGS: "" # as macos.yml: a rented Mac's own processor lacks what `ring` asks of target-cpu=native
 jobs:
   read:
     runs-on: macos-15
