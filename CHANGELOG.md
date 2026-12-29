@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.3.369-alpha] — 2026-12-30
+
+**Linux and WSL: a reply no longer waits for the system to tidy its memory.** (#663)
+- On a computer whose spare memory is full of files it has read, which is most of them after a while, Linux stopped SwarmLLM again and again to put large pieces of memory together. Qwen3 30B-A3B on an 8 GB laptop card took anything from 1.7 to 28 seconds for the first word of the same length of question. It is 1.7 to 2.0 seconds every time now, 24 replies out of 24.
+
+**Mixture models that do not fit the graphics card load in half the time or less.** (#823, #824)
+- The same model loads in 6 to 10 seconds instead of 19, and its first reply after a load begins after 10 to 15 seconds instead of 23. On Linux and WSL; on Windows the part that took so long was fast already.
+- A model shared between the card and the processor loads up to a third faster (Qwen2.5 14B: 2.8 to 5.8 seconds, before 4.4 to 6.6).
+
+**A long question to a mixture model beside a graphics card is read by the card again.** (#821)
+- Since v0.3.353 a question of more than about 2,000 tokens went to the processor: 52 seconds for 3,855 tokens that take 9.
+
+**A long question to a model shared between computers gets its first word sooner.** (#818, #819, #820)
+- Its first pieces leave before the other computers have answered that they have room, they are shorter, and more of them are under way at once. Between Thailand and Australia (Gemma 4 26B, about 3,000 tokens) the first word comes after 5.1 seconds instead of 6.0.
+- A computer that keeps part of a model beside its graphics card no longer copies that part again for every short piece. Two test computers sharing Qwen3 30B-A3B read 3,855 tokens in 6.7 seconds instead of 10.8.
+
+**Fixed.**
+- A 12 GB card that runs most of a shared Gemma model keeps room for a long question. It accepted one of 4,257 tokens and then refused it, because a small helper model had taken the room. (#816)
+- A computer at its storage limit fetched back, minutes later, a model part it had just given up, over and over. (#817)
+- When the graphics card was full for a moment, a model that works partly on the processor read every later question at half speed until it was loaded again. It now tries the card again after ten minutes. (#822)
+
 ## [0.3.368-alpha] — 2026-12-29
 
 **Your computer can rejoin by itself after a restart.** (#797)

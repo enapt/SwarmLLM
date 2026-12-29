@@ -40,16 +40,17 @@ residual).
 
 ## ▶ PRIORITIES — read this first
 
-**Ranked 2026-12-25, read again at the v0.3.368 cut (2026-12-29).** ONE list, rewritten in place when the order changes; the text it replaces goes
+**Ranked 2026-12-25, read again at the v0.3.369 cut (2026-12-30).** ONE list, rewritten in place when the order changes; the text it replaces goes
 to the archive's § "PRIORITIES as they stood". The order follows the user's standing directions: fast splits of the
 models between (~14B, 27-35B, 70B) at 20-30 tok/s are THE aim, cards first, the load spread thin, new users first,
 and a model-independent speed lever every night that reaches processors and the Mac.
 
 **0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** An open
 entry closes on a confirming read; a closed one is reopened only if the read contradicts it.
-- **Owed from v0.3.367**: an idle node's traffic a day after everybody updated (#804-#806), #809 (a split's part back on the card),
-  #808 (`near_sat_out`).
-- **Owed from v0.3.368, first**: #642 (3), a real part upload's loss (28-31% before; none went out by 2026-12-29 18:00Z).
+- **Owed from v0.3.369, first**: a long question to Gemma 4 26B between here and Australia (#816, #819, #820), a mixture beside a card on somebody's Linux
+  (#663's line in the log, #824's `registered_mb`), one on Windows (`by_several_mb`).
+- **Owed from v0.3.367**: #809 (a split's part back on the card), #808 (`near_sat_out`).
+- **Owed from v0.3.368**: #642 (3), a real part upload's loss (28-31% before; none seen yet).
 - **Owed from v0.3.366**: a Mac or another ARM computer timed (#459, #424), #790's "saved prompts given back" in a log.
 - **Owed from v0.3.365**: #794 (what a Mac offers), #792 (its line on a slow peer), #791 (do requests
   gather on the upload that runs?).
@@ -70,15 +71,15 @@ entry closes on a confirming read; a closed one is reopened only if the read con
 **0b. Now:** **#790** — several chats at once on one card: everybody's guesses are checked in ONE pass (mostly 5-30% more).
 Left: a 9B at 1, 2, 4 and 8 chats on a 12 GB card.
 
-**1. Split speed of the models between** (the aim). What v0.3.358 to v0.3.360 built for it waits on the checks above. To build next:
-1. **#762** — a line that LOSES packets was read as one that is full: built 2026-12-26, a losing line writes at a clean one's speed on the rig. Left: a real
-   line that loses 5% or more (two sittings of 2026-12-27 had under 1%).
-2. **#772** (→ #428, #437, #436) — a block drafter where a split ends: built 2026-12-26, gpt-oss-20b over two computers 140 ms apart from 6.0 / 5.4 to 10.5 / 9.5 tok/s on the rig. In v0.3.363. Left: the real links, the
+**1. Split speed of the models between** (the aim). To build next:
+1. **#762** — a line that LOSES packets was read as one that is full: built, a losing line writes at a clean one's speed on the rig. Left: a real
+   line that loses 5% or more.
+2. **#772** (→ #428, #437, #436) — a block drafter where a split ends: built, gpt-oss-20b over two computers 140 ms apart from 6.0 / 5.4 to 10.5 / 9.5 tok/s on the rig. Left: the real links, the
    near layers' share (~7% more words), more models. Apart from it, the 30B's flow test: prose ≥ 15 or code ≥ 25 tok/s in some arm, else drop it.
-3. **#745** — Gemma 4's own helper at a split's last segment: 1.5-2.4x on the rig, 1.3-1.9x where that computer has no card; its file is fetched there
-   since 2026-12-26. Left: the real link, the 26B.
-4. **#461**'s other half — a mixture model's experts on the processor beside a card (Australia ran 22 of 24 layers of the 26B that way): built
-   2026-12-24, prose +50% here; left: see it there, and size a banked model's guess rounds by its slots (copied replies lost 20%).
+3. **#745** — Gemma 4's own helper at a split's last segment: 1.5-2.4x on the rig, 1.3-1.9x where that computer has no card; its file is fetched there.
+   Left: the real link, the 26B.
+4. **#461**'s other half — a mixture model's experts on the processor beside a card (Australia ran 22 of 24 layers of the 26B that way): built,
+   prose +50% here; left: see it there, and size a banked model's guess rounds by its slots (copied replies lost 20%).
 5. **#669** — two of the most-run models between (Gemma 4 26B, gpt-oss-20b) are refused or run at 2-3 tok/s while the
    largest card's disk keeps ~40 GB of models nobody asks for: read it on the fleet.
 6. **#637** — holdings fragment across far machines: the cluster count stays open.
@@ -92,7 +93,8 @@ split room plan, #609 processor attention at depth, #606's ARM residual, #10, #3
 storage room), #638 (its residual: a card takes a quiet model's run back), #633.
 
 **4. First hour:** #517 (a new computer's first parts come from one peer), #711's residual (the
-model picker), #422 (a picture reader reaches a second computer only by hand), #578 (the dashboard's logs).
+model picker), #422 (a picture reader reaches a second computer only by hand), #827 (a switch of
+models right after a reply can be refused), #578 (the dashboard's logs).
 
 **5. Reliability:** #367 (card pool fragmentation: the field read on a native-Linux RTX 3060 first), #617's residual,
 #440 (C) (macOS thermal state), #434.
@@ -1809,14 +1811,11 @@ carries no parts (2j, v0.3.299: ~9x less capability bytes), demand gossip sent o
 (2m, 0.3.301), and a manifest taken whole from a peer is no longer re-broadcast as ours (2n, verified live
 2026-11-20). The README states "up to about 15 MB an hour each way" (11-19 reading).
 
-**Read 2026-12-28 on v0.3.366 (3.3 h up, 7 peers, part serving left out): 32 MB/h in, 17 out**, over the README's
-figure. 11.8 MB/h of the in is reachability tests (#804, fixed on main: it ends as peers take the release); 5.6 in and 6
-out is Kademlia (~2 at rest), ten times November's, 8.2 KB an answer, most of it dead addresses (#805, fixed on main); gossip ~9.7 in, of
-which bursts of 33 whole manifests of 51 KB and ~2,600 `ShardDownloadProgress` an hour while other computers fetch models
-(#806, fixed on main: packed, and mentioned less often).
+**Read 2026-12-29 on v0.3.367 and .368 (18 h of 5-minute samples, `~/swarmllm-gate/n1229d/traffic.py`, inference and parts left out): 5-8 MB/h each
+way**, 32 in and 17 out on v0.3.366 (#804, #805, #806 were the difference). Of the last 2.5 h: gossip 3.8 in and 4.7 out, Kademlia 1.3 in and
+3.1 out, direct 0.9 in and 1.7 out. The README says 5 to 10.
 
-**Next:** Read the same rows a day after the release carrying #804, #805 and #806 (~7 MB/h each way is what their arithmetic says),
-and refresh the README figure in that release's bump or the next.
+**Next:** nothing pressing; the largest single row is gossip out, 4.7 MB/h for six connections.
 
 **Keep:**
 - Left: disk copies of manifests stay stale (a restart after the day's window gossips the disk copy once); a take

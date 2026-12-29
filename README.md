@@ -240,27 +240,24 @@ For the technically curious — the details are in the
 
 ## How fast is it?
 
-<!-- speeds:begin, reviewed for 0.3.368-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
+<!-- speeds:begin, reviewed for 0.3.369-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
 Speed is in **tokens a second**: a token is a word or part of one, and most
 people read about 5 a second. The figures are from the project's test laptop,
 with an 8 GB NVIDIA RTX 3070 graphics card and an 8-core AMD Ryzen 7 5800H
 processor, on its own or teamed up with volunteers' computers.
 
 <!-- release-check:begin -->
-<!-- from the v0.3.367 release check, timed on the downloaded release -->
+<!-- from the v0.3.368 release check, timed on the downloaded release -->
 **On one computer.** Each model reads a 1,800-token document and writes 128
 tokens about it.
 
 | Model | Runs on | Writing (tokens a second) | Reading (tokens a second) |
 |---|---|---|---|
-| Qwen2.5 Coder 7B | the graphics card | 92–94 | 2,190–2,230 |
-| Qwen2.5 14B | card and processor (too big for the card) | 16.0–16.6 | 740–830 |
-| Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 40–42 | 1,070–1,100 |
-| Llama 3.2 3B | the processor only | 21.1–27.8 | 150 |
+| Qwen2.5 Coder 7B | the graphics card | 95 | 2,050–2,270 |
+| Qwen2.5 14B | card and processor (too big for the card) | 14.5–15.1 | 730–740 |
+| Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 34–40 | 1,040–1,070 |
+| Llama 3.2 3B | the processor only | 20.9–21.2 | 150 |
 <!-- release-check:end -->
-
-The 3B's higher writing figure comes from one of its four replies; the other
-three were written at 20 to 21.
 
 **With a helper.** For many popular models SwarmLLM also fetches a small helper
 by itself. It guesses the next few words, and the model checks them all at once
@@ -596,7 +593,7 @@ SwarmLLM is built by a human developer working with Claude Code, an AI
 programming assistant: the human sets the direction, tests and reviews, and
 Claude writes the code. We say so openly so you can judge the project on its
 merits. Every change is checked by thousands of automated tests
-(6139 lib tests + 80 integration tests) before it ships, and regular
+(6158 lib tests + 81 integration tests) before it ships, and regular
 automated audits are logged in the repository. Scrutiny and contributions are
 welcome.
 
