@@ -413,6 +413,8 @@ broadcast, so the withdrawal reverses itself when the condition clears. Guard:
 9.  Build Arc<SharedState> (includes ModelRegistry loaded from DB)
 10. Scan local shards → register in model_registry (with disk existence verification).
     Claims manifest publisher as our node_id + recomputes BLAKE3 hash (allows gossiping copied shards).
+    Then `begin_run` reads how the last run ended; one that ended unasked within 120 s has this start look
+    for an update before it goes on (`UpdateChecker::look_before_the_start`, at most once in ten minutes, #815).
 11. Create mpsc channels (network, router, rebalance, acquisition, pool)
 12. Spawn all tasks (12 tasks: NetworkManager, InferenceRouter, MessageDispatcher,
     HealthMonitor, ShardRebalancer, CreditLedger, AcquisitionManager, ApiServer,

@@ -1,5 +1,15 @@
 # Troubleshooting
 
+## SwarmLLM closes by itself right after it starts
+
+Start it once more. Unless you turned automatic updates off, a start that follows such a run
+looks for a newer version before it does anything else, and if there is one, installs and
+starts that. It looks at most once in ten minutes.
+
+If it still closes, [download the newest version](https://github.com/enapt/SwarmLLM/releases/latest)
+and put it in the place of the old one. Your models, settings and conversations are kept in the
+data directory named below, not beside the program.
+
 ## Start here: why was that request slow, or where did it fail?
 
 SwarmLLM logs to the window it runs in and to `logs/swarmllm.log` in the data directory — `~/.local/share/swarmllm/` on Linux, `~/Library/Application Support/swarmllm/` on macOS, `%APPDATA%\swarmllm\` on Windows (it starts over

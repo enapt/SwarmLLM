@@ -361,6 +361,23 @@ impl Daemon {
         startup::restore_persistent_state(&shared_state, &self.config, &self.db).await;
         shared_state.begin_run();
 
+        // Not where this PROCESS was started with `--no-update-check`; see below.
+        let updates = (!self.config.updates.off_for_this_process).then(|| {
+            crate::update::UpdateChecker::new(
+                self.config.updates.clone(),
+                crate::update::SWARMLLM_GITHUB_REPO.to_string(),
+                shared_state.events.update_state.clone(),
+                shared_state.events.dashboard_tx.clone(),
+            )
+            // Needed to drain in-flight work before restarting into an update.
+            .with_shared_state(shared_state.clone())
+        });
+        if let Some(checker) = &updates {
+            if shared_state.looks_for_an_update_first() {
+                checker.look_before_the_start(&shutdown_rx).await;
+            }
+        }
+
         // ── Channel Architecture ──
         //
         // network_tx      → NetworkManager (outbound commands: broadcast, send tensor)
@@ -562,28 +579,17 @@ impl Daemon {
         // existed to act on it (#281's shape). The skip once avoided a
         // supervisor warning about a task that returned when off; the loop no
         // longer returns.
-        if self.config.updates.off_for_this_process {
-            tracing::info!(
-                "Update checking is off for this run (--no-update-check) — start \
-                 without it to turn updates back on"
-            );
-        } else {
-            let update_config = self.config.updates.clone();
-            let update_state = shared_state.events.update_state.clone();
-            let dash_tx = shared_state.events.dashboard_tx.clone();
+        if let Some(checker) = updates {
             let update_shutdown = shutdown_rx.clone();
-            let checker = crate::update::UpdateChecker::new(
-                update_config,
-                crate::update::SWARMLLM_GITHUB_REPO.to_string(),
-                update_state,
-                dash_tx,
-            )
-            // Needed to drain in-flight work before restarting into an update.
-            .with_shared_state(shared_state.clone());
             subsystems.spawn(async move {
                 checker.run(update_shutdown).await;
                 ("UpdateChecker", SubsystemCriticality::NonCritical, Ok(()))
             });
+        } else {
+            tracing::info!(
+                "Update checking is off for this run (--no-update-check) — start \
+                 without it to turn updates back on"
+            );
         }
 
         // Spawn API server (pass router_cmd_tx + acquisition_tx + network_tx so API can submit requests)

@@ -1103,8 +1103,8 @@ over each time. Its kernel, a failing subsystem, a watchdog and a rebooting mach
 the first one fitted a change of ours; the rest did not, and nothing could be proven without a log nobody here can open.
 
 **What a change must keep:**
-- *Nothing acts on it.* A kill by hand and a power cut look like a crash (Chromium's clean-exit flag has the same trap),
-  so it is shown, and nothing is refused, switched off or priced by it.
+- *Nothing is refused, switched off or priced by it.* A kill by hand and a power cut look like a crash (Chromium's clean-exit flag has the
+  same trap). It is shown, and one thing acts on it, which costs a second where it was wrong: the early look below.
 - *The exit status says it too*: `supervisor::run` returns what failed and `Daemon::run` ends in an error, so the process exits with 1. Our
   systemd units say `Restart=on-failure`; until 2026-12-29 a node whose API could not bind its port, or whose network task ended, exited
   with 0 and stayed down.
@@ -1117,13 +1117,20 @@ the first one fitted a change of ours; the rest did not, and nothing could be pr
 - *It does not grow with a loop*: 200 ends at most, a day long. *A long run writes seldom*: after a tenth of its age, hourly at
   most, ~250 writes in ten days.
 - *A word, never a text*: a peer's is held to 40 letters (`keep_last_run_bounded`).
-- *An update that never comes*: a run shorter than 30 s never looks for one. Looking at once would ask GitHub 360 times an hour
-  in a ten-second loop (60 are allowed an address), so it needs a spacing of its own kept across restarts. Not built.
+- *A program that dies as it starts can still be replaced* (`looks_for_an_update_first`, `UpdateChecker::look_before_the_start`). A look comes
+  30 s into a run and then has to fetch the file, so a release that died sooner would have kept every computer that updates by itself on it
+  until its owner downloaded another by hand. After a run that ended unasked within 120 s, the next start looks BEFORE anything else runs,
+  and where there is a newer version, fetches it, checks its signature as ever and starts that. At most once in ten minutes, a time kept
+  across restarts: GitHub answers an address 60 times an hour, and a ten-second loop starts 360 times. Only where updates install by themselves.
+  Never back to the version before, which stays on the disk: it may not read what the newer one wrote.
+  Measured 2026-12-29 (`earlylook.sh`, the real release from GitHub): a build calling itself 0.3.366, killed a second after it was up, was
+  0.3.367 and up 14 s after its next start; with nothing newer the look costs 1 s; the start after that did not look.
 
-Prior art: Chromium keeps a clean-exit flag and a streak of crashes; Firefox's `DriverCrashGuard` writes a mark, flushed, before a
+Prior art: expo-updates looks for a newer version after a crash at launch, before anything else, and goes back to an older one only last,
+with the warning that this is unsafe once data has moved on; WLED counts its crashes before it reads its settings; Chromium keeps a clean-exit flag and a streak of crashes; Firefox's `DriverCrashGuard` writes a mark, flushed, before a
 risky step and takes a leftover for a crash; systemd names an end by `Result` (`exit-code`, `signal`, `oom-kill`, `watchdog`) and counts
 `NRestarts`, for whoever is at the machine. Tests: `daemon::state::last_run::tests`,
-`how_the_daemon_ends_is_written_for_the_next_run`, `how_the_last_run_ended_is_kept_as_a_word_only`.
+`how_the_daemon_ends_is_written_for_the_next_run`, `the_look_before_a_start_is_made_only_where_updates_install_themselves`, `how_the_last_run_ended_is_kept_as_a_word_only`.
 
 ## Starting with the computer is an entry in the owner's system, made on their word (2026-12-29, FUTURE_WORK #797)
 

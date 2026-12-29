@@ -35,6 +35,14 @@ const MOST_KEPT: usize = 200;
 /// has lasted the less often: "how long did it last" is wanted to about a tenth.
 const SAY_ALIVE_EVERY: std::ops::RangeInclusive<i64> = 30..=3600;
 
+/// A run that ended unasked within this many seconds may never have updated itself: its
+/// look for an update comes half a minute in, and then it has to fetch one.
+const TOO_SHORT_TO_UPDATE: u64 = 120;
+
+/// A start looks before anything else at most this often, in seconds: GitHub answers
+/// one internet address 60 times an hour, and a loop of ten seconds starts 360 times.
+const LOOKS_FIRST_EVERY: i64 = 600;
+
 /// Written on purpose, and no fault: a stop that was asked for, and an update.
 pub(crate) const STOPPED: &str = "stopped";
 pub(crate) const UPDATED: &str = "updated";
@@ -53,6 +61,8 @@ struct Run {
     ended: String,
     /// When the runs before it ended that nobody had asked to, newest last.
     unasked: Vec<i64>,
+    /// When a start last looked for an update before anything else.
+    looked_first_at: i64,
 }
 
 impl Run {
@@ -68,6 +78,7 @@ impl Run {
             return (run, None);
         };
         run.unasked = before.unasked;
+        run.looked_first_at = before.looked_first_at;
         let ended = match before.ended.as_str() {
             "" if same_boot(&before.boot, boot) => "killed",
             "" => "machine_restarted",
@@ -137,6 +148,22 @@ impl RunRecord {
         }
     }
 
+    /// Whether this start looks for an update before anything else, which it then notes.
+    fn looks_first(&self, db: &Database, now: i64) -> bool {
+        let mut looks = false;
+        if let Some((run, Some(last))) = self.0.lock().as_mut() {
+            looks = last.ended != STOPPED
+                && last.ended != UPDATED
+                && last.lived_s < TOO_SHORT_TO_UPDATE
+                && (now - run.looked_first_at).abs() >= LOOKS_FIRST_EVERY;
+            if looks {
+                run.looked_first_at = now;
+                write(db, run);
+            }
+        }
+        looks
+    }
+
     /// The last run, where a run that nobody had asked to stop ended within a day.
     fn told(&self, now: i64) -> Option<LastRun> {
         let held = self.0.lock();
@@ -172,6 +199,14 @@ impl super::SharedState {
              killed = the system or somebody ended the program, machine_restarted = the whole \
              computer went)"
         );
+    }
+
+    /// Is this start to look for an update before anything else? The last run ended
+    /// unasked before it could have updated itself, so this one may too, and a release
+    /// that dies as it starts would never be replaced. Asked once a start.
+    pub(crate) fn looks_for_an_update_first(&self) -> bool {
+        let now = chrono::Utc::now().timestamp();
+        self.metrics.run_record.looks_first(&self.db, now)
     }
 
     /// How this run ends, written before anything else is stopped: what stops it may
@@ -281,6 +316,37 @@ mod tests {
         });
         let told = RunRecord::default().begin(&db, BOOT, now + 60).unwrap();
         assert_eq!((told.ended.as_str(), told.unasked_a_day), (STOPPED, 200));
+    }
+
+    /// After a run too short to have updated itself the next start looks first, also
+    /// where the whole machine went; in a loop of ten seconds that is six looks an hour.
+    #[test]
+    fn a_program_that_dies_as_it_starts_looks_for_an_update_first() {
+        let looks = |boot: &str, lived: i64, ends: Option<&str>| {
+            let (_dir, db) = db();
+            run(&db, boot, 1_000_000, lived, ends);
+            let record = RunRecord::default();
+            record.begin(&db, BOOT, 1_000_300);
+            record.looks_first(&db, 1_000_300)
+        };
+        assert!(looks(BOOT, 4, None));
+        assert!(looks("another", 4, None));
+        assert!(looks(BOOT, 4, Some("failed:ApiServer")));
+        assert!(!looks(BOOT, 130, None), "it had its own look");
+        assert!(!looks(BOOT, 4, Some(STOPPED)));
+        assert!(!looks(BOOT, 4, Some(UPDATED)));
+
+        let (_dir, db) = db();
+        let record = RunRecord::default();
+        record.begin(&db, BOOT, 1_000_000);
+        assert!(!record.looks_first(&db, 1_000_000), "the first run ever");
+        let asked = (1..=360).filter(|i| {
+            let at = 1_000_000 + i * 10;
+            let record = RunRecord::default();
+            record.begin(&db, BOOT, at);
+            record.looks_first(&db, at)
+        });
+        assert_eq!(asked.count(), 6);
     }
 
     /// A long run says it lives less and less often, and never less than hourly.

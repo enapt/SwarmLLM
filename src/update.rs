@@ -2123,6 +2123,62 @@ impl UpdateChecker {
         self.state.write().await.restart_required = Some(pending);
     }
 
+    /// Download an update; `info.downloaded` says whether it can be installed.
+    async fn fetch(&self, info: &mut UpdateInfo) -> Result<(), SwarmError> {
+        let path = self.download_update(info).await?;
+        // Only mark `downloaded = true` if the staging file is alongside the
+        // running binary — that path is on the same filesystem so the atomic
+        // rename in apply_update will succeed. The EPERM-fallback to temp_dir
+        // typically lives on a different filesystem; apply will fail with
+        // EXDEV. The dashboard "ready to apply" banner would otherwise mislead
+        // the operator.
+        info.downloaded = path == self.preferred_tmp_path();
+        if info.downloaded {
+            tracing::info!("Update downloaded and ready to apply");
+        } else {
+            tracing::warn!(
+                path = %path.display(),
+                "Update staged in temp dir — apply via package manager required"
+            );
+        }
+        Ok(())
+    }
+
+    /// The look of a start whose last run ended by itself before it could have updated
+    /// (`SharedState::looks_for_an_update_first`): made before anything else runs, for
+    /// whatever ended that run may end this one too. Only where updates install by
+    /// themselves. Never back to the version before: it may not read what this one wrote.
+    ///
+    /// Prior art: expo-updates' error recovery looks for a newer version after a crash
+    /// at launch and starts that; WLED counts its crashes before it reads its settings.
+    pub async fn look_before_the_start(&self, shutdown: &watch::Receiver<bool>) {
+        use crate::config::UpdateMode;
+        let mode = self.live_update_config().effective_mode();
+        if mode != UpdateMode::Install || crate::http::offline_now() {
+            return;
+        }
+        tracing::info!(
+            "The last run ended by itself soon after its start — looking for a newer version \
+             before this one goes on"
+        );
+        let looked = async {
+            let Some(mut info) = self.check_for_update().await? else {
+                tracing::info!("No newer version yet — starting as usual");
+                return Ok(());
+            };
+            if should_stage_download(mode, &info, DownloadAsked::No) {
+                self.fetch(&mut info).await?;
+            }
+            if info.downloaded {
+                self.install_and_restart(&info, shutdown).await;
+            }
+            Ok::<_, SwarmError>(())
+        };
+        if let Err(e) = looked.await {
+            tracing::warn!(error = %e, "Could not look for a newer version — starting as usual");
+        }
+    }
+
     /// Background update loop — checks periodically and stores results in shared state.
     pub async fn run(&self, mut shutdown_rx: watch::Receiver<bool>) {
         use crate::config::UpdateMode;
@@ -2246,32 +2302,9 @@ impl UpdateChecker {
                         );
                     }
                     if should_download {
-                        match self.download_update(&info).await {
-                            Ok(path) => {
-                                // Only mark `downloaded = true` if the staging
-                                // file is alongside the running binary — that
-                                // path is on the same filesystem so the atomic
-                                // rename in apply_update will succeed. The
-                                // EPERM-fallback to temp_dir typically lives
-                                // on a different filesystem; apply will fail
-                                // with EXDEV. The dashboard "ready to apply"
-                                // banner would otherwise mislead the operator.
-                                let preferred = self.target.file.with_extension("update.tmp");
-                                let appliable = path == preferred;
-                                info.downloaded = appliable;
-                                if appliable {
-                                    tracing::info!("Update downloaded and ready to apply");
-                                } else {
-                                    tracing::warn!(
-                                        path = %path.display(),
-                                        "Update staged in temp dir — apply via package manager required"
-                                    );
-                                }
-                            }
-                            Err(e) => {
-                                tracing::warn!(error = %e, "Failed to auto-download update");
-                                failed = Some(e);
-                            }
+                        if let Err(e) = self.fetch(&mut info).await {
+                            tracing::warn!(error = %e, "Failed to auto-download update");
+                            failed = Some(e);
                         }
                     }
 
@@ -4649,6 +4682,26 @@ mod no_answer_tests {
         let mut checker = UpdateChecker::for_test(PathBuf::from("/nonexistent/swarmllm"));
         checker.github_at = Some(at.to_string());
         checker
+    }
+
+    /// The look before a start is for those whose updates install by themselves, and
+    /// one that brings nothing lets the start go on.
+    #[tokio::test]
+    async fn the_look_before_a_start_is_made_only_where_updates_install_themselves() {
+        use crate::config::UpdateMode;
+        let (_stop, shutdown) = watch::channel(false);
+        for (mode, looks) in [
+            (UpdateMode::Off, false),
+            (UpdateMode::Notify, false),
+            (UpdateMode::Download, false),
+            (UpdateMode::Install, true),
+        ] {
+            let (at, asked) = stand_in(refused_with_a_page).await;
+            let mut checker = checker_at(&at);
+            checker.config.mode = Some(mode);
+            checker.look_before_the_start(&shutdown).await;
+            assert_eq!(!asked.lock().unwrap().is_empty(), looks, "{mode:?}");
+        }
     }
 
     #[tokio::test]
