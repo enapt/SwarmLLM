@@ -6503,7 +6503,8 @@ refused attempts have passed) and no public address by any route, the router
 answered and would not map — the node says which ports and the way out (another
 port with `-p`, or stop the other node and restart this one; 0.6 has stopped
 asking by then). And at a clean shutdown with a mapping held, the P2P listeners
-are removed and the swarm runs for `UPNP_RELEASE_WAIT` so libp2p-upnp's
+are removed and the swarm runs until the router has answered for each (`Behaviour::has_mappings`, vendored
+patch 4; at most `UPNP_RELEASE_WAIT`, which until 2026-12-29 every such stop lasted) so libp2p-upnp's
 `RemoveMapping` reaches the router. Tests: `upnp_watch::tests::*`; guard
 `upnp_is_the_release_that_backs_off` with its planted twin (re-enabling the
 facade feature puts 0.5.0 back in `cargo tree` — checked). Picking another

@@ -10,6 +10,7 @@ paths:
   - "src/daemon/mod.rs"
   - "src/daemon/startup.rs"
   - "src/daemon/supervisor.rs"
+  - "src/daemon/stop_signals.rs"
   - "src/daemon/background.rs"
   - "src/daemon/helpers.rs"
   - "src/daemon/manifest.rs"
@@ -89,7 +90,7 @@ Root and other sub-structs:
 - `state.standalone_tokenizers` (read `standalone_tokenizer(&model_id)`), `pending_activation_chunks` (`try_assemble_chunked_forward`, `sweep_stale_chunk_assemblies`), `listen_multiaddrs` (written only by `refresh_listen_multiaddrs()`), `relay_proven_features` (`record_relay_proven_features`; a relay send gate consults `relay_feature_proven(peer, bit)` before gossiped features).
 - `state.credits.foreign_pool_catalog` — written by the `PoolModelAvailability` handler, read via `pool::scope::cross_pool_extras`.
 - `state.credits.pool_device_left_at` — written only by `pool::types::note_connection_lost` (in `forget_connected_node`, pool devices only), cleared only by `note_connection_back` (Identify); read only by `member_is_online`. → `docs/invariants/network.md` § "A pool member's liveness is derived, never stored"
-- `config.api.dashboard_trust_lan` — read via `cfg()`; `api::dashboard_trust::classify` hands out the API key, never `addr.ip().is_loopback()`; same-origin checks use `ws_origin_allowed`.
+- `config.api.dashboard_trust_lan` — read via `cfg()`, by `classify` (`architecture.md`); same-origin checks use `ws_origin_allowed`.
 
 Metrics (`state.metrics.*`) and events (`state.events.*`):
 - `peer_outliers` — fed only by `record_peer_delivery`, reset by `note_peer_completed_request`. → `docs/invariants/scheduling.md` § "A peer that fails a model on every request"
@@ -112,7 +113,7 @@ Metrics (`state.metrics.*`) and events (`state.events.*`):
 - `swarm_capacity` — refresh via `refresh_swarm_capacity(state)`. `prefetch_orchestrator` — `PrefetchHandle`. `lifetime_served` — read `served_lifetime`, written `persist_served_lifetime`; not a balance.
 - `peer_exchange` — written by `note_request_served_for_a_peer` and `note_peer_completed_request`; display only, nothing serves or refuses by it. → `docs/invariants/state-and-config.md` § "A computer's give and take is counted first-hand"
 - `work_for_others` (#748) — what the owner sees of work done for peers. Written by `peer_work_begins` and by `record_peer_serve`, whose `PeerServe` REQUIRES the job: a new serving path cannot be counted and stay invisible. Read through `SharedState::work_for_others`; display only; never a prompt, a reply or an address. → `docs/invariants/state-and-config.md` § "Work done for others is shown to the owner"
-- `run_record` (#815) — how this run ends and how the last one did; written only by `begin_run`, `note_run_lives`, `note_run_ends` (before the drain, and before an exec), `note_run_goes_on`; read via `last_run`. Display only. → `docs/invariants/state-and-config.md` § "A run says how it ended"
+- `run_record` (#815) — how this run ends and how the last one did; written only by `begin_run`, `note_run_lives`, `note_run_ends` (before the drain, and before an exec), `note_run_goes_on`; read via `last_run`. Display only. System stops: `daemon::stop_signals`. → `docs/invariants/state-and-config.md` § "A run says how it ended"
 - `plain_readers_until` (#806) — until when one that reads no packed message may be about (from the start on); written only by `note_what_it_reads`, read only by `all_peers_read_packed`.
 - Traffic meters: `bandwidth` (`totals()` answers `None`, never `0`; `refresh()` only from the health tick); `gossip` (`GossipMeter`; `libp2p-gossipsub` is a direct dep for `metrics`; guard `the_gossip_counters_come_from_the_same_crate_libp2p_uses`); `gossip_by_kind`, `direct_by_kind` (written only by `SwarmCodec`), `by_protocol` (guard `every_transport_the_node_builds_is_metered_by_protocol`), `kad_inbound`; `inference` is counted in the CODEC only. `sent` counts attempts, so never assert `sum(parts) <= whole` (#674).
 - `last_dispatch_at_ms` + `last_dispatch_kind` — written by `note_dispatch` before the `match`; guards `the_dispatcher_liveness_marker_is_written_before_the_match_and_watched_elsewhere`, `both_inference_outages_withdraw_through_one_predicate`.
@@ -133,7 +134,7 @@ Metrics (`state.metrics.*`) and events (`state.events.*`):
 
 ## Starting with the computer is an entry in the owner's system, made on their word (#797)
 
-**`config::start_at_login`** alone writes it, asked by `update_config` from THIS computer (never `save_and_apply_config_update`, a pool owner's way in). It starts and ends nothing, and never makes one again that is gone.
+**`config::start_at_login`** alone writes it, asked by `update_config` from THIS computer (never `save_and_apply_config_update`, a pool owner's way in). It starts and ends nothing, and never remakes one that is gone.
 
 → `docs/invariants/state-and-config.md` § the same
 

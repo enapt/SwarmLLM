@@ -1802,12 +1802,24 @@ impl NetworkManager {
         for listener in std::mem::take(&mut self.p2p_listeners) {
             self.swarm.remove_listener(listener);
         }
-        let deadline = tokio::time::Instant::now() + upnp_watch::UPNP_RELEASE_WAIT;
-        while tokio::time::timeout_at(deadline, self.swarm.select_next_some())
-            .await
-            .is_ok()
-        {}
-        tracing::info!("UPnP: asked the router to release this node's port mappings");
+        let asked = tokio::time::Instant::now();
+        let holds = |swarm: &Swarm<SwarmBehaviour>| {
+            let upnp = swarm.behaviour().upnp.as_ref();
+            upnp.is_some_and(|upnp| upnp.has_mappings())
+        };
+        while holds(&self.swarm) && asked.elapsed() < upnp_watch::UPNP_RELEASE_WAIT {
+            // The router's answer is no event: look again every few milliseconds.
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(20),
+                self.swarm.select_next_some(),
+            )
+            .await;
+        }
+        tracing::info!(
+            waited_ms = asked.elapsed().as_millis() as u64,
+            unanswered = holds(&self.swarm),
+            "UPnP: asked the router to release this node's port mappings"
+        );
     }
 
     /// Close every connection this node holds, wait at most

@@ -1103,11 +1103,16 @@ over each time. Its kernel, a failing subsystem, a watchdog and a rebooting mach
 the first one fitted a change of ours; the rest did not, and nothing could be proven without a log nobody here can open.
 
 **What a change must keep:**
-- *Nothing acts on it.* A kill by hand, a power cut and a closed window on Windows look like a crash (Chromium's clean-exit
-  flag has the same trap), so it is shown, and nothing is refused, switched off or priced by it.
+- *Nothing acts on it.* A kill by hand and a power cut look like a crash (Chromium's clean-exit flag has the same trap),
+  so it is shown, and nothing is refused, switched off or priced by it.
 - *The exit status says it too*: `supervisor::run` returns what failed and `Daemon::run` ends in an error, so the process exits with 1. Our
   systemd units say `Restart=on-failure`; until 2026-12-29 a node whose API could not bind its port, or whose network task ended, exited
   with 0 and stayed down.
+- *What a system calls a stop is a stop* (`daemon::stop_signals`, the one listener). On Windows that is Ctrl+C, a closed window
+  (`CTRL_CLOSE_EVENT`) and the end of the session, which a console program that has loaded `user32.dll` (ours has, through `shell32`) is told
+  only through a window: it keeps one that is never shown, top level, since a message-only window gets no broadcast. Until 2026-12-29 the
+  documented way to stop SwarmLLM on Windows, closing its window, ended it within 234 ms: no peer was told, and the next start told the swarm
+  `killed`. Windows ends the program 5 s after either, so a stop of that kind drains for 3 s, not 10.
 - *A restart that failed is not an end*: `note_run_goes_on`. Test `a_restart_that_failed_is_not_how_the_run_ended`.
 - *It does not grow with a loop*: 200 ends at most, a day long. *A long run writes seldom*: after a tenth of its age, hourly at
   most, ~250 writes in ten days.

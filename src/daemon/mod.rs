@@ -28,6 +28,7 @@ pub mod metered;
 pub mod shard_loader;
 mod startup;
 pub mod state;
+mod stop_signals;
 mod supervisor;
 
 // Re-export public types so callers use crate::daemon::SharedState etc.
@@ -787,18 +788,19 @@ impl Daemon {
 
         let failed = supervisor::run(subsystems, shutdown_rx, shared_state.clone()).await;
 
-        // Drain the background JoinSet so panics surface and tasks get a
-        // brief window to run their own cleanup paths before exit.
-        background::drain(background_tasks).await;
-
         // The last tick's worth of serving, which the monitor's next write would
-        // have carried (#226). Every task that serves has stopped by now.
+        // have carried (#226). Every task that serves has stopped by now, and
+        // no chore below may cost it: Windows ends a closed window's program after 5 s.
         shared_state.persist_served_lifetime();
         shared_state.persist_peer_exchange();
         shared_state.persist_work_for_others(true);
         shared_state.persist_measured_here();
 
         // redb writes are durable on commit — no flush needed
+
+        // Drain the background JoinSet so panics surface and tasks get a
+        // brief window to run their own cleanup paths before exit.
+        background::drain(background_tasks).await;
 
         // Shut down Claude Code sessions (kill subprocesses, clean temp dirs)
         #[cfg(feature = "claude-subscription")]

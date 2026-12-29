@@ -1,5 +1,7 @@
 ## 0.6.0 + SwarmLLM patches (not upstream)
 
+- `Behaviour::has_mappings` (2026-12-29): a removal emits no event, so a node that stops could
+  only wait a fixed time for the router; it now stops when the last one is answered.
 - igd-next 0.18 instead of 0.16 (2026-10-23): 0.16 could not reach a router that lists an
   absolute control URL.
 - The EXTERNAL port is chosen (2026-10-24, `src/choice.rs`): the router's table is read

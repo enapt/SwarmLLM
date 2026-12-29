@@ -360,6 +360,15 @@ pub struct Behaviour {
     own_ips: crate::tokio::OwnIps,
 }
 
+impl Behaviour {
+    /// SwarmLLM patch: is there a port the router maps for this node, was asked to map or
+    /// has yet to take back? A removal emits no event, and whoever stops once its
+    /// listeners are closed has to know when the router has answered.
+    pub fn has_mappings(&self) -> bool {
+        !self.mappings.is_empty()
+    }
+}
+
 impl Default for Behaviour {
     fn default() -> Self {
         let own_ips = crate::tokio::OwnIps::default();
@@ -1089,6 +1098,36 @@ mod tests {
         let quic = mapping("/ip4/192.168.1.52/udp/8800/quic-v1");
         let placed = place(vec![on("/ip4/192.168.1.52/tcp/8810"), quic], Some(lan));
         assert_eq!(placed.len(), 2);
+    }
+
+    #[test]
+    fn a_stopping_node_can_tell_when_the_router_has_let_go() {
+        let mut rig = Rig::new(Some("192.168.1.52"));
+        assert!(!rig.behaviour.has_mappings());
+        let (tcp, quic) = (ListenerId::next(), ListenerId::next());
+        const LAN_QUIC: &str = "/ip4/192.168.1.52/udp/8800/quic-v1";
+        rig.listen(tcp, LAN_TCP);
+        rig.listen(quic, LAN_QUIC);
+        let asked = rig.asked();
+        assert_eq!(asked.len(), 2);
+        for (_, mapping) in asked {
+            rig.reply(GatewayEvent::Mapped {
+                mapping,
+                external_port: 8810,
+            });
+        }
+        rig.run();
+        rig.unlisten(tcp, LAN_TCP);
+        rig.unlisten(quic, LAN_QUIC);
+        rig.run();
+        let asked = rig.asked();
+        assert_eq!(asked.len(), 2);
+        for (_, mapping) in asked {
+            assert!(rig.behaviour.has_mappings(), "the router has not answered yet");
+            rig.reply(GatewayEvent::Removed(mapping));
+            rig.run();
+        }
+        assert!(!rig.behaviour.has_mappings());
     }
 
     /// A behaviour whose gateway is two channels the test holds: what it asks

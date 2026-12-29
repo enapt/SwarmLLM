@@ -297,7 +297,7 @@ libc = "0.2"
 # so the replacement held the port it then could not bind (#769). The version
 # already in the tree via tokio/mio; only the features are ours.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Performance", "Win32_System_Power", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_System_Power", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 [features]
 default = ["swarmllm-frontend/embedded"]
@@ -500,7 +500,7 @@ libp2p-quic = { path = "vendor/libp2p-quic" }
 # patch unused with only a warning:
 # `quic_runs_on_the_vendored_quinn_proto_that_keeps_a_lossy_stream` fails instead.
 quinn-proto = { path = "vendor/quinn-proto" }
-# libp2p-upnp 0.6.0 with three changes. (1) igd-next 0.18 instead of 0.16: 0.16
+# libp2p-upnp 0.6.0 with four changes. (1) igd-next 0.18 instead of 0.16: 0.16
 # builds a router's control URL as `http://{address}{control_url}`, which breaks
 # on a router that lists the URL absolute (`http://192.168.1.1:5555/ctrl?11`):
 # with UPnP on at the router the node still logged "no IGD gateway found"
@@ -513,7 +513,8 @@ quinn-proto = { path = "vendor/quinn-proto" }
 # silently handed 8810/8800 to whichever of two nodes asked last (2026-10-24).
 # Only the address facing the router is mapped. (3) No "mapping should exist"
 # panic (libp2p #6377, an interface flap): replies are checked against the
-# listener's current address. All listed in its CHANGELOG. Tests: the crate's
+# listener's current address. (4) `has_mappings`: a stop ends when the router has
+# answered, not after a fixed wait. All listed in its CHANGELOG. Tests: the crate's
 # own (CI: vendored.yml).
 libp2p-upnp = { path = "vendor/libp2p-upnp" }
 # rayon-core 1.13.0 with ONE change: an idle worker spins 200 µs before it

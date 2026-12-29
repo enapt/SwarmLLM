@@ -163,7 +163,7 @@ impl super::SharedState {
         let Some(last) = self.metrics.run_record.begin(&self.db, &this_boot(), now) else {
             return;
         };
-        // No warning: closing its window on Windows, or a kill by hand, reads so too.
+        // No warning: a kill by hand reads so too.
         tracing::info!(
             ended = %last.ended,
             lived_s = last.lived_s,

@@ -19,8 +19,11 @@ use std::time::{Duration, Instant};
 /// have been refused.
 pub(super) const UPNP_QUIET_AFTER: Duration = Duration::from_secs(180);
 
-/// How long a stopping node keeps its network running to hand its port
-/// mappings back. Each removal first reads the router's table up to its own row
+/// The longest a stopping node keeps its network running to hand its port
+/// mappings back: it stops as soon as the router has answered for each
+/// (`libp2p_upnp::Behaviour::has_mappings`). Until 2026-12-29 every stop of a
+/// node with a mapping lasted this long. Each removal first reads the router's
+/// table up to its own row
 /// (vendor/libp2p-upnp never deletes a row another computer holds now) — one
 /// local request a row (~3 ms on the 2026-10-24 router; a slow router's answers
 /// take far longer). At 1.5 s one run left the second of two removals undone,

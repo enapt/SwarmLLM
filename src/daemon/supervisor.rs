@@ -3,7 +3,7 @@
 //! The supervisor watches every spawned subsystem via a `JoinSet`. On task
 //! exit, it decides whether to shut the daemon down (critical subsystem or
 //! non-critical exceeding max restarts) or continue degraded. It also
-//! listens for Ctrl+C / SIGTERM / API-triggered shutdown and then drains
+//! listens for a stop ([`super::stop_signals`], the API) and then drains
 //! the JoinSet with a timeout.
 
 use std::sync::Arc;
@@ -14,6 +14,7 @@ use tokio::task::JoinSet;
 use super::helpers::{SubsystemCriticality, MAX_NONCRITICAL_FAILURES};
 use super::state::last_run::{PANICKED, STOPPED};
 use super::state::SharedState;
+use super::stop_signals::{Stop, StopSignals};
 
 /// Run the supervisor loop until a shutdown condition is hit, then drain
 /// the JoinSet. Consumes the JoinSet. Returns what failed, where it was not asked to
@@ -29,35 +30,15 @@ pub(super) async fn run(
     // today each subsystem launches exactly once at startup.
     let mut failure_counts: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
 
-    // Register SIGTERM handler ONCE before the loop to avoid re-registering
-    // on each iteration. Windows has no SIGTERM — the select branch below
-    // pends forever on that platform and Ctrl+C / API shutdown take over.
-    #[cfg(unix)]
-    let mut sigterm_stream: Option<tokio::signal::unix::Signal> =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    // Once, before the loop: what arrives between two turns of it is kept.
+    let mut signals = StopSignals::listen();
+    let mut drain_for = Stop::asked_by("").drain_for;
 
     let ended = loop {
         tokio::select! {
-            // Handle Ctrl+C
-            _ = tokio::signal::ctrl_c() => {
-                tracing::info!("Shutdown signal received (Ctrl+C)");
-                break STOPPED.to_string();
-            }
-            // SIGTERM on Unix; pends forever on Windows (no SIGTERM there).
-            _ = async {
-                #[cfg(unix)]
-                {
-                    match sigterm_stream.as_mut() {
-                        Some(s) => { let _ = s.recv().await; }
-                        None => { std::future::pending::<()>().await; }
-                    }
-                }
-                #[cfg(not(unix))]
-                {
-                    std::future::pending::<()>().await;
-                }
-            } => {
-                tracing::info!("Shutdown signal received (SIGTERM)");
+            stop = signals.asked() => {
+                tracing::info!("Shutdown signal received ({})", stop.by);
+                drain_for = stop.drain_for;
                 break STOPPED.to_string();
             }
             // Handle API-triggered shutdown (watch channel)
@@ -148,12 +129,11 @@ pub(super) async fn run(
 
     // Drain the JoinSet with a timeout so subsystems can run their cleanup
     // (e.g., save peer cache, close connections, flush data).
-    const SHUTDOWN_TIMEOUT_SECS: u64 = 10;
     tracing::info!(
-        timeout_secs = SHUTDOWN_TIMEOUT_SECS,
+        timeout_secs = drain_for.as_secs(),
         "Waiting for subsystems to shut down"
     );
-    let drain_deadline = tokio::time::sleep(std::time::Duration::from_secs(SHUTDOWN_TIMEOUT_SECS));
+    let drain_deadline = tokio::time::sleep(drain_for);
     tokio::pin!(drain_deadline);
     loop {
         tokio::select! {

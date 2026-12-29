@@ -69,12 +69,13 @@ Manager  Router  Ledger  Monitor  Server ancer    tion Mgr   Dispatch   Manager 
 11. Create mpsc channels
 12. Spawn all 12 tasks
 13. Open browser if configured
-14. `tokio::select!` on Ctrl+C or task exit
+14. `tokio::select!` on a request to stop or a task's end
 15. Graceful shutdown: save peer cache, flush database
 
 ## Graceful Shutdown
 
-Shutdown is triggered by `Ctrl+C` (SIGINT/SIGTERM) or any task exiting:
+Shutdown is triggered by `Ctrl+C`, SIGTERM, the dashboard's **Stop**, on Windows also by closing the
+window, signing out or shutting the computer down, or by any critical task exiting:
 - A `watch` channel signals all subsystems
 - Peer cache is saved to redb
 - Database is flushed
