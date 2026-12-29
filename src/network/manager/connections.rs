@@ -1140,6 +1140,11 @@ impl NetworkManager {
         dialed
     }
 
+    /// Is a re-dial of this peer queued?
+    fn redial_waits(&self, peer_id: &libp2p::PeerId) -> bool {
+        self.pending_redial.iter().any(|(pid, _, _)| pid == peer_id)
+    }
+
     /// Enqueue a re-dial unless this peer already has one queued or the
     /// queue is at `MAX_PENDING_REDIAL`. Shared by both the active-pipeline
     /// and the unregistered-peer reconnect paths so the dedup+cap
@@ -1160,11 +1165,7 @@ impl NetworkManager {
         if self.cut_off.contains_key(&peer_id) {
             return;
         }
-        let already_queued = self
-            .pending_redial
-            .iter()
-            .any(|(pid, _, _)| *pid == peer_id);
-        if !already_queued && self.pending_redial.len() < MAX_PENDING_REDIAL {
+        if !self.redial_waits(&peer_id) && self.pending_redial.len() < MAX_PENDING_REDIAL {
             let scheduled = std::time::Instant::now() + std::time::Duration::from_millis(delay_ms);
             // Remember the addresses so a dial FAILURE can retry with the same
             // set; the entry is also what marks this peer as one we have been
@@ -1319,6 +1320,13 @@ impl NetworkManager {
         // waiters exist on the first failure or not at all, and later
         // attempts find nothing left to fail.
         self.fail_forwards_awaiting_departed_peer(&peer_id);
+        // The next re-dial is still waiting, so this was somebody else's dial: a
+        // cached address, a lookup, a circuit. It spends nothing. Until 2026-12-29
+        // it did, a third of the attempts in two months of one node's log, and the
+        // fifth came a median of 75 s after the first, not the 185 s of the schedule.
+        if self.redial_waits(&peer_id) {
+            return;
+        }
         let Some((addrs, attempts)) = self.redial_attempts.get_mut(&peer_id) else {
             return;
         };
@@ -1343,15 +1351,9 @@ impl NetworkManager {
             addr_count = addrs.len(),
             "Dial failed — retrying re-dial after backoff"
         );
-        // Bypass `try_enqueue_redial`: it would re-create the attempts entry we
-        // are counting down, and the dedup check has already been satisfied by
-        // this peer's entry being drained before the dial was made.
-        if self.pending_redial.len() < MAX_PENDING_REDIAL
-            && !self
-                .pending_redial
-                .iter()
-                .any(|(pid, _, _)| *pid == peer_id)
-        {
+        // Not `try_enqueue_redial`: it would re-create the attempts entry we are
+        // counting down.
+        if self.pending_redial.len() < MAX_PENDING_REDIAL {
             let scheduled = std::time::Instant::now() + std::time::Duration::from_millis(delay_ms);
             self.pending_redial.push((peer_id, addrs, scheduled));
         }

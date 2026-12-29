@@ -5039,8 +5039,7 @@ ended. A node now records how each run ends and tells the swarm for a day after 
 down; it exits with 1 now. → `docs/invariants/state-and-config.md` § "A run says how it ended".
 **Next:** (1) read `last_run` of that computer once it runs a release with this: `killed`, `machine_restarted` or `failed:<subsystem>` each lead elsewhere. (2) A run shorter than 30 s never looks for an
 update, so a release that dies at its start cannot be healed by the next one: look at once after such runs, spaced across restarts (GitHub allows 60 looks an hour). (3) A window closed on Windows ends the
-program without its drain and reads as `killed`: `tokio::signal::windows::ctrl_close` and its siblings, tested on Windows. (4) Any failed dial spends one of a lost peer's five
-re-dials: all five went within 6 s of a restart (`connections::schedule_redial_retry`).
+program without its drain and reads as `killed`: `tokio::signal::windows::ctrl_close` and its siblings, tested on Windows.
 
 #### #803 — A computer whose look for an update fails stays behind for hours, and nobody can see why
 `P2` · updates · **built 2026-12-28**, residual: why the reported machine's requests fail after a start · from a field report (v0.3.365); related: #793

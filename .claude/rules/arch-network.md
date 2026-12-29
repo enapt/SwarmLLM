@@ -389,7 +389,7 @@ Resend what someone waits on: a pool join via `pool::manager::JoinResend`, answe
 - `pipeline::{pack_verify_tokens_to_le_bytes, build_spec_verify_forward, build_kv_truncate_forward, register_pending_layer_result}`: forward builders.
 - `storage::Database::with_write_table`: write wrapper.
 - `ShardResponse::{empty, busy}`, `LayerResult::error`: refusals.
-- `network/manager/connections::try_enqueue_redial`: redial dedup and cap.
+- `network/manager/connections::try_enqueue_redial`: redial dedup and cap. A failed dial spends one of a lost peer's five only where none waits (`schedule_redial_retry`). → § "Only its own re-dial spends one of a lost peer's five"
 - `model::auto_manage::spawn_check_and_load`: landed, reload, refresh.
 - `pool::invite::{encode_invite_code, decode_invite_code, addresses_for_invite}`: `swarmpool://` v2 codec.
 

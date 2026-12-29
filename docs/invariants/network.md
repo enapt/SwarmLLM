@@ -4093,6 +4093,20 @@ From the rules file (moved 2026-11-29):
 
 `PipelineExecutor::verify_may_chain` decides whether a run of remote segments gets ONE forward (every hop advertising `features::CHAINED_VERIFY`); a chained check resends on nothing (`ResendOnRefusal::Never`). **A chained run that fails is re-run UNCHAINED there** and sets the REQUIRED `chain_failed` — every caller passes `&mut self.chaining_disabled` (#318). A middle hop refuses what it cannot hand on BEFORE its worker (`layer_forward::onward_refusal`) and dials an unmet next hop (`NetworkCommand::DialPeer` via `dial_checked`, addresses through `filter_dialable`). **The sender names that target, so the dial is rationed** (`dial_next_hop`): `state.next_hop_dial_budget` (4/min per sender, 16 in all), none on a metered hold, a target the DHT did not know not looked up for 60 s (`NextHopMisses`). `SWARMLLM_CHAIN_VERIFY=0` is the control arm.
 
+## Only its own re-dial spends one of a lost peer's five (2026-12-29, FUTURE_WORK #815)
+
+A peer whose connection was lost is dialled again after 2-5 s and then 5, 15, 45, 120 and 300 s after each failure, eight minutes that
+outlast a restart. Every dial that fails names its peer, though, and a lost one is dialled by others too: its cached address at each
+discovery tick, a lookup, a circuit through a relay. Each of those failures spent an attempt while the peer's own re-dial still waited.
+Two months of one node's log (`node.log`, 2026-10-31 to 12-29): 1,451 of 4,513 attempts went that way, and all five were gone 622 times,
+a median of 75 s after the first (by design 185), 206 times in under a minute, once in 0.2 s. After that the peer came back only by a
+discovery tick or by dialling us.
+
+**What a change must keep:** a failure while a re-dial of that peer is queued counts nothing (`redial_waits`); the forwards that waited for the
+peer are still failed at the FIRST failure (`fail_forwards_awaiting_departed_peer` comes before the check); five attempts stay the cap,
+so nothing dials more often than the schedule says. Test: `only_its_own_re_dial_spends_one_of_a_lost_computers_five`, played through the
+event a failed dial raises.
+
 ## A connection the swarm denied is forgotten (2026-10-02)
 
 **Found** by the delegated split (FUTURE_WORK #143): its reply streams back one

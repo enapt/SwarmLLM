@@ -459,6 +459,7 @@ impl NetworkManager {
 
 #[cfg(test)]
 mod proven_wrong_tests {
+    use super::super::MAX_REDIAL_ATTEMPTS;
     use super::*;
     use libp2p::swarm::{ConnectionId, DialError, SwarmEvent};
     use std::sync::Arc;
@@ -571,6 +572,35 @@ mod proven_wrong_tests {
                 && !kept.iter().any(|a| a.starts_with("/ip4/9.9.9.93/")),
             "the oldest goes: {kept:?}"
         );
+    }
+
+    /// A lost computer's five re-dials are spread over eight minutes, whatever else
+    /// dials it meanwhile and fails: cached addresses, lookups, circuits.
+    #[tokio::test]
+    async fn only_its_own_re_dial_spends_one_of_a_lost_computers_five() {
+        let mut manager = manager();
+        let peer = PeerId::random();
+        let fails = || SwarmEvent::OutgoingConnectionError {
+            connection_id: ConnectionId::new_unchecked(7),
+            peer_id: Some(peer),
+            error: DialError::Aborted,
+        };
+        let spent = |m: &NetworkManager| m.redial_attempts.get(&peer).map(|(_, n)| *n);
+        manager.try_enqueue_redial(peer, vec![], 2_000);
+        for spent_by_now in 0..MAX_REDIAL_ATTEMPTS {
+            for _ in 0..10 {
+                manager.handle_swarm_event(fails()).await;
+            }
+            assert_eq!(spent(&manager), Some(spent_by_now));
+            assert_eq!(manager.pending_redial.len(), 1);
+            // Its turn comes: the tick takes it out, dials, and that dial fails.
+            manager.pending_redial.clear();
+            manager.handle_swarm_event(fails()).await;
+        }
+        assert_eq!(spent(&manager), Some(MAX_REDIAL_ATTEMPTS));
+        manager.pending_redial.clear();
+        manager.handle_swarm_event(fails()).await;
+        assert_eq!(spent(&manager), None, "given up after the fifth");
     }
 
     /// #766: a model's parts are looked up only where the answer could be used:
