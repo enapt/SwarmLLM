@@ -1356,22 +1356,50 @@ impl SplitModel {
     /// forward ([`Self::widest_prompt_forward`]) — here, so no caller can
     /// charge a window narrower than the caches are allocated.
     pub(crate) fn kv_budget(&self, home: KvHome) -> (Option<u64>, KvGrowth) {
-        let (budget, growth) = if home == self.kv_home() {
-            (self.kv_budget_bytes, self.kv_growth)
+        let budget = if home == self.kv_home() {
+            self.kv_budget_bytes
         } else if home == KvHome::Host {
-            (self.host_kv_budget_bytes, self.host_kv_growth)
+            self.host_kv_budget_bytes
         } else {
-            (None, KvGrowth::default())
+            None
         };
         // Less what a guess head's copy on the card holds NOW: lent room, here
         // again the moment it is given back (#481 (3c)).
         let lent = self.guess_copy_lent_in(home);
-        let budget = budget.map(|b| b.saturating_sub(lent));
-        if growth.has_window() {
-            (budget, growth.widened_to(self.widest_prompt_forward()))
+        (budget.map(|b| b.saturating_sub(lent)), self.growth_in(home))
+    }
+
+    /// What a conversation's caches cost as they grow in `home`, a sliding
+    /// window's at their window and this segment's widest prompt forward
+    /// ([`Self::widest_prompt_forward`]) — nothing for a memory this model
+    /// keeps no cache in.
+    pub(super) fn growth_in(&self, home: KvHome) -> KvGrowth {
+        let growth = if home == self.kv_home() {
+            self.kv_growth
+        } else if home == KvHome::Host {
+            self.host_kv_growth
         } else {
-            (budget, growth)
+            KvGrowth::default()
+        };
+        if growth.has_window() {
+            growth.widened_to(self.widest_prompt_forward())
+        } else {
+            growth
         }
+    }
+
+    /// What one conversation of the context memory is planned for
+    /// ([`Self::planned_seq_len`]) takes in `home` — the ONE figure a guesser
+    /// must leave beside it (`block_drafter::fits_beside_one_conversation`),
+    /// the placement's (`process_pool::card_kv_bytes_of_split`) and admission's
+    /// too (guard `one_conversation_beside_a_guesser_has_one_price`).
+    ///
+    /// Priced without the prompt forward's width, Gemma 4 26B's helper took the
+    /// room of a 12 GB card's conversation: 742 MB weighed for 8,192 positions
+    /// that cost 1,330, and a question of 4,257 was refused where the placement
+    /// had left room for it (#816, 2026-12-29).
+    pub(super) fn one_conversation_in(&self, home: KvHome) -> u64 {
+        self.growth_in(home).bytes_for(self.planned_seq_len())
     }
 
     /// The most positions one prompt forward of this segment reads: the chunk

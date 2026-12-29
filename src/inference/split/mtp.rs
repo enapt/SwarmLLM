@@ -931,7 +931,7 @@ impl SplitModel {
             return;
         };
         let (budget, _) = self.kv_budget_now(self.kv_home(), live, cached);
-        let one_conversation = self.kv_growth.bytes_for(self.planned_seq_len());
+        let one_conversation = self.one_conversation_in(self.kv_home());
         // An unknown budget admits everything a conversation asks; a copy only
         // spends room that is known.
         let fits = budget.is_some()

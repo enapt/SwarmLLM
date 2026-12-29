@@ -586,18 +586,6 @@ impl SplitModel {
         }
     }
 
-    /// What a conversation's cache costs a position in `home`, unwidened: the
-    /// figure a sibling's keep is priced by.
-    fn growth_in(&self, home: KvHome) -> super::kv_budget::KvGrowth {
-        if home == self.kv_home() {
-            self.kv_growth
-        } else if home == KvHome::Host {
-            self.host_kv_growth
-        } else {
-            super::kv_budget::KvGrowth::default()
-        }
-    }
-
     /// Does every layer of this model run on `device`?
     pub(super) fn runs_whole_on(&self, device: &candle_core::Device) -> bool {
         self.device.same_device(device) && self.layer_devices.iter().all(|d| d.same_device(device))
@@ -721,7 +709,7 @@ impl SplitModel {
                 super::block_drafter::fits_beside_one_conversation(
                     self.budget_without_the_sibling(),
                     s.takes,
-                    self.growth_in(s.home).bytes_for(self.planned_seq_len()),
+                    self.one_conversation_in(s.home),
                 )
             })
     }
@@ -849,15 +837,18 @@ impl SplitModel {
             return SiblingAttach::NotThisModel;
         }
         let home = self.sibling_home();
-        let takes =
-            weight_bytes.saturating_add(drafter.kv_growth.bytes_for(SIBLING_MOST_POSITIONS));
+        let takes = weight_bytes.saturating_add(
+            drafter
+                .growth_in(drafter.kv_home())
+                .bytes_for(SIBLING_MOST_POSITIONS),
+        );
         let fits = beside.fits(takes);
         tracing::info!(
             drafter = %model_id,
             mb = takes >> 20,
             budget_mb = ?beside.budget.map(|b| b >> 20),
             keeps_mb = beside.keeps >> 20,
-            one_conversation_mb = self.growth_in(home).bytes_for(self.planned_seq_len()) >> 20,
+            one_conversation_mb = self.one_conversation_in(home) >> 20,
             home = ?home,
             attached = fits,
             "sibling drafter (#541)"

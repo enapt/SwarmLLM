@@ -9213,6 +9213,38 @@ shutdown save of KV sessions reads `privacy_mode` live (`cfg()`; it read the boo
 this machine's real one), `a_withdrawn_tier_is_no_tier`, `a_worker_joining_after_privacy_mode_is_told_to_keep_prompts_off_disk`. Prior art: llama.cpp's server writes a slot's cache to disk only with
 `--slot-save-path`; a browser's private mode keeps no history on disk.
 
+## A guesser leaves a conversation the room admission will ask for (2026-12-30, FUTURE_WORK #816)
+
+**Seen.** Gemma 4 26B, layers 0-3 on one computer and 4-29 on a 12 GB card in Australia: a question of 4,257 tokens was accepted and then refused, 159 MB
+short, on v0.3.367 and v0.3.368 alike. The placement had left the conversation its room, 1,330 MB for the 8,192 positions it plans for. The guesser that sits
+where a split ends (Gemma's helper, 440 MB) then took it: beside a guesser one conversation must still fit (`block_drafter::fits_beside_one_conversation`),
+and that conversation was priced at 742 MB.
+
+**Why.** A sliding-window layer's cache holds the window AND the widest forward that writes into it (`KvGrowth::widened_to`). The placement
+(`process_pool::card_kv_bytes_of_split`) and admission charge both. Ten places that attach a guesser read the bare growth field, without the forward's width.
+Only a windowed family (Gemma 2, 3, 4) whose prompt forward is wider than a cache quantum is affected: a part of a split, or a model shared between card and processor.
+
+**The rule.** `SplitModel::one_conversation_in(home)` is the one price; the bare fields are not multiplied out where a guesser is weighed (guard
+`one_conversation_beside_a_guesser_has_one_price`, which refuses its own planted forms). Test: `a_guesser_leaves_a_conversation_the_room_admission_will_ask_for`.
+
+**And the placement leaves the guesser its own room.** With the price alone, that card would have lost the helper, which makes a split 1.5 to 2.4 times as
+fast (#745). So `LayerBytes::drafter` now names the helper beside a PART of a model too (`split::helper_charged_in`, `helper_reads_a_run`), and `card_split`
+takes it off the room where a step then takes at most a quarter longer, a processor layer priced as six on the card (`layers_moved_for_a_guesser`). Never a
+card's first layer: a processor's turn on every forward costs more than the guesses bring. Never beside a first segment's tail, whose helper sits in the machine's memory.
+A/B `SWARMLLM_PLACED_BESIDE_GUESSER=0`. Test: `a_guesser_beside_a_split_keeps_its_room_for_one_layer_more_in_ram`, red with the switch off.
+
+**Shown on a rig** (2026-12-29, `~/swarmllm-gate/n1230/room.sh`: Gemma 4 12B, layers 0-8 on a processor, 9-47 on an 8 GB card held to a limit, the helper
+beside them, then a question of 4,204 tokens and 60 tokens of answer). Limit 6,500 MB: v0.3.368 put 29 layers and the helper on the card, had 838 MB left for
+conversations and refused the question, 271 MB short; with both changes 24 layers and the helper are there, 1,579 MB are left, and the question is
+answered at 9.4 tokens a second. At 5,800 and 5,000 MB both versions answer.
+
+**The first bound was a count of layers, and lost the helper there.** "A quarter as many again" is one layer of a mixture's 454 MB, but the helper takes three
+of this model's: with 9 layers on the processor it was left out, and the reply was written at 5.2 tokens a second. What three layers more on the processor cost
+was measured one limit down: 9.0 tokens a second with 13 there, 7.8 with 16, 15%, which is what the price above says (14%).
+
+**Prior art:** llama.cpp adds a draft model to every measurement its fitting makes, at the main model's context, and fits without it only where it cannot be
+measured (`common/fit.h`, `common_fit_extra_model`).
+
 ## Large memory pages are taken while free, never waited for (2026-12-28)
 
 `inference::large_pages::before_filling`, told of every weight about to be read into the processor's memory

@@ -135,6 +135,14 @@ into the next call. **`split::spelled::SpelledWords`** is the one match; a raw b
 
 → `docs/invariants/memory.md` § "A split's peers are asked about room before the pass too" (**The small model that guesses is loaded with it**)
 
+## A guesser leaves a conversation the room admission will ask for, and a placement leaves the guesser its own (#816)
+
+**`SplitModel::one_conversation_in(home)`** is the one price of the conversation that must fit beside a guesser: a sliding-window cache holds the widest prompt
+forward too. Never multiply `kv_growth` out at an attach. **`process_pool::card_split`** keeps the helper's room beside a PART of a model
+(`helper_charged_in`), while a step takes at most a quarter longer (`layers_moved_for_a_guesser`). Guard `one_conversation_beside_a_guesser_has_one_price`; A/B `SWARMLLM_PLACED_BESIDE_GUESSER=0`.
+
+→ `docs/invariants/memory.md` § "A guesser leaves a conversation the room admission will ask for"
+
 ## A computer without a card takes the helper that reads least, and grows a few rows at a time (#756)
 
 On a processor the reply waits for every guess: **`largest_that_can_draft`** takes the least `DrafterSize::reads` of those in system memory, the download pass fetches by the same rule (`place_unweighed`, `HeldDrafter::beaten_by`), and the tree flows from there only to peers all on cards (**`dsd_tree::flows_from_a_processor`**), at **`dsd_flow::flow_size`**'s 3 rows × 1 level under 16; a recurrent target's too (#758), 1 row, by **`dsd_flow::flows_from_this_processor`**, its pace against the loop's measured per run. A/B `SWARMLLM_PROCESSOR_GUESSING=0`.

@@ -114,7 +114,8 @@ pub(crate) use self::rope::check_rope_freqs;
 pub(crate) use self::row_tree::RowTree;
 pub use self::shard_reader::{resolve_sidecars, SidecarTensor};
 pub(crate) use self::shared_kv_head::{
-    gemma_helper_on, ReplyRows, HELPER_READS_LAYERS, SHARED_KV_HEAD_FILE,
+    gemma_helper_on, helper_charged_in, helper_reads_a_run, ReplyRows, HELPER_READS_LAYERS,
+    SHARED_KV_HEAD_FILE,
 };
 #[cfg(test)]
 pub(crate) use self::sibling_drafter::SIBLING_LEAVES_CONTEXT_OVER;

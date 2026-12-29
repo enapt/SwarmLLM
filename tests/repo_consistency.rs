@@ -15465,6 +15465,45 @@ fn the_cards_free_memory_is_read_after_a_synchronize() {
     );
 }
 
+/// #816: what a guesser must leave a conversation has ONE price,
+/// `SplitModel::one_conversation_in`. The bare growth field leaves out the
+/// prompt forward's width, which the placement and admission both charge: ten
+/// places asked it, and Gemma 4 26B's helper took a long question's room.
+#[test]
+fn one_conversation_beside_a_guesser_has_one_price() {
+    let bare = |src: &str| {
+        let flat: String = src.split_whitespace().collect();
+        flat.contains("kv_growth.bytes_for(")
+    };
+    // The form it exists to catch, as rustfmt wraps a deeper one.
+    assert!(bare(
+        "let one = self\n    .kv_growth\n    .bytes_for(planned);"
+    ));
+    assert!(bare(
+        "(b, self.host_kv_growth.bytes_for(self.planned_seq_len()))"
+    ));
+    let dir = repo_root().join("src/inference/split");
+    let mut asked = 0;
+    for name in [
+        "block_drafter.rs",
+        "end_drafter.rs",
+        "mtp.rs",
+        "shared_kv_head.rs",
+        "sibling_drafter.rs",
+    ] {
+        let src = std::fs::read_to_string(dir.join(name)).expect("read a guesser's file");
+        let flat: String = src.split_whitespace().collect();
+        assert!(
+            !bare(&src),
+            "{name} prices a conversation off the bare growth: ask \
+             `SplitModel::one_conversation_in` (or `growth_in`), which charges a sliding \
+             window's caches the widest prompt forward too (#816)"
+        );
+        asked += flat.matches("one_conversation_in(").count();
+    }
+    assert!(asked >= 8, "the guessers' room checks moved: {asked} left");
+}
+
 /// The guard above, against the forms it exists to catch — planted.
 #[test]
 fn the_free_memory_sync_guard_catches_an_unsynchronized_read() {

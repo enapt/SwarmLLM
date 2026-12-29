@@ -16,7 +16,7 @@ use candle_core::quantized::gguf_file::Content;
 use candle_core::{DType, Device, IndexOp, Tensor, D};
 use candle_nn::Module;
 
-use super::kv_cache::{KvCacheEntry, LayerKv};
+use super::kv_cache::{KvCacheEntry, KvHome, LayerKv};
 use super::model::SplitModel;
 use super::mtp::{coupled_pick, GuessPick};
 use super::token_embedding::TokenEmbedding;
@@ -519,6 +519,27 @@ pub(crate) fn gemma_helper_on() -> bool {
     std::env::var("SWARMLLM_GEMMA_HELPER").map_or(true, |v| v != "0")
 }
 
+/// What the helper held in `dir` is charged beside the layers it reads: the figure [`SplitModel::attach_shared_kv_head`] weighs and a placement
+/// leaves room for (`process_pool::LayerBytes::drafter`). `None` where none is held, or it is switched off.
+pub(crate) fn helper_charged_in(dir: &Path) -> Option<u64> {
+    if !gemma_helper_on() {
+        return None;
+    }
+    std::fs::metadata(dir.join(SHARED_KV_HEAD_FILE))
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .map(|m| m.len())
+}
+
+/// Would a load of layers `run` of the model `ct` describes carry the helper, off the header: a Gemma 4 that keeps every layer's cache
+/// (`SplitModel::a_run_the_helper_reads`, `attach_shared_kv_head`)?
+pub(crate) fn helper_reads_a_run(ct: &Content, run: (usize, usize), block_count: usize) -> bool {
+    super::gguf_arch_str(ct) == "gemma4"
+        && run.1 >= block_count
+        && run.0 + HELPER_READS_LAYERS as usize <= run.1
+        && !ct.tensor_infos.contains_key(super::PER_LAYER_TOKEN_TABLE)
+}
+
 impl SplitModel {
     /// May a run of layers from `start` to this one's end carry the helper: the model's last two layers, whose caches it reads, its final
     /// norm and its output head?
@@ -534,13 +555,12 @@ impl SplitModel {
     pub(crate) fn attach_shared_kv_head(&mut self, dir: &Path) {
         self.shared_kv_head = None;
         // An E2B or E4B shares its caches among its own layers: the last two hold none.
-        if !gemma_helper_on()
-            || self.arch != super::ModelArch::Gemma4
-            || self.per_layer_inputs.is_some()
-            || !dir.join(SHARED_KV_HEAD_FILE).is_file()
-        {
+        if self.arch != super::ModelArch::Gemma4 || self.per_layer_inputs.is_some() {
             return;
         }
+        let Some(takes) = helper_charged_in(dir) else {
+            return;
+        };
         let table = match self.word_rows() {
             Some(table) if self.a_run_the_helper_reads(self.layer_start) => table,
             _ => {
@@ -550,7 +570,6 @@ impl SplitModel {
                 return;
             }
         };
-        let takes = std::fs::metadata(dir.join(SHARED_KV_HEAD_FILE)).map_or(u64::MAX, |m| m.len());
         // Beside the caches it reads, and paid from that memory's budget: a card split whose LAST layers the processor runs keeps both in
         // system memory, whose budget must be known (`block_drafter`'s rule).
         let device = self
@@ -560,20 +579,19 @@ impl SplitModel {
             .unwrap_or_else(|| self.device.clone());
         let beside_a_card =
             !device.is_cuda() && self.layer_devices.iter().any(|device| device.is_cuda());
-        let planned = self.planned_seq_len();
-        let (budget, one_conversation) = if beside_a_card {
-            (
-                self.host_kv_budget_bytes,
-                self.host_kv_growth.bytes_for(planned),
-            )
+        let (budget, home) = if beside_a_card {
+            (self.host_kv_budget_bytes, KvHome::Host)
         } else {
-            (self.kv_budget_bytes, self.kv_growth.bytes_for(planned))
+            (self.kv_budget_bytes, self.kv_home())
         };
+        let one_conversation = self.one_conversation_in(home);
         if (beside_a_card && budget.is_none())
             || !super::block_drafter::fits_beside_one_conversation(budget, takes, one_conversation)
         {
             tracing::info!(
                 mb = takes >> 20,
+                budget_mb = ?budget.map(|b| b >> 20),
+                one_conversation_mb = one_conversation >> 20,
                 beside_a_card,
                 "Gemma 4 helper not attached: no room beside one conversation"
             );
@@ -591,8 +609,11 @@ impl SplitModel {
                 if let Some(budget) = pays.as_mut() {
                     *budget = budget.saturating_sub(head.bytes);
                 }
+                let budget_left = *pays;
                 tracing::info!(
                     mb = head.bytes >> 20,
+                    budget_left_mb = ?budget_left.map(|b| b >> 20),
+                    one_conversation_mb = one_conversation >> 20,
                     layers = head.blocks.len(),
                     on_card = device.is_cuda(),
                     from_layer = self.layer_start,

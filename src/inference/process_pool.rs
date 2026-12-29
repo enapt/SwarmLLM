@@ -5593,10 +5593,13 @@ pub(crate) struct LayerBytes {
     /// machine could keep all of (`split_geometry`): the layers that may keep
     /// a bank. Every layer until that is asked.
     pub machine_keeps_experts_of: usize,
-    /// What the block drafter held beside a WHOLE model takes on its device
-    /// (`split::block_drafter_charged_beside_a_first_segment`, the figure its
-    /// worker weighs); 0 for a part of a model, and where there is none —
-    /// what [`expert_banks_for_card`] leaves beside the slots.
+    /// What the guesser the worker will attach beside these layers takes on
+    /// their device, the figure it weighs there: Gemma 4's helper beside the
+    /// layers it reads (`split::helper_charged_in`), of a part as of the whole
+    /// model, or the block drafter beside a WHOLE model placed by use
+    /// (`split::block_drafter_charged_beside_a_first_segment`). 0 where there
+    /// is none. What [`expert_banks_for_card`] leaves beside the slots, and
+    /// [`card_split`] beside the layers.
     pub drafter: u64,
     /// Where a split puts its processor run (`hybrid::run_place`, the
     /// loader's own reading of the header): a far segment's first layers
@@ -5623,6 +5626,9 @@ struct RangeGeometry {
     inputs: crate::model::auto_manage::vram::VramFootprintInputs,
     layers: LayerBytes,
     whole: bool,
+    /// Gemma 4's helper reads this range's last layers
+    /// (`split::helper_reads_a_run`): where its file is held, it sits here.
+    a_helper_reads: bool,
 }
 
 /// The answers read off ONE parse of a model's header, for as long as the
@@ -5865,6 +5871,11 @@ fn geometry_off_the_header(
             ),
         },
         whole: is_first && is_last,
+        a_helper_reads: crate::inference::split::helper_reads_a_run(
+            ct,
+            (first_layer, segment_end),
+            tensor_meta.block_count,
+        ),
     })
 }
 
@@ -6278,7 +6289,8 @@ fn expert_banks_for_card(
 ///
 /// Prior art: llama.cpp's server adds what an image reader takes to each
 /// device's `fit_params_target` before it places the model's layers and
-/// experts (`server-context.cpp`); a draft model there is on its own.
+/// experts (`server-context.cpp`), and its fitting adds a draft model to every
+/// measurement it makes (`common/fit.h`, `common_fit_extra_model`).
 /// A/B `SWARMLLM_SLOTS_BESIDE_DRAFTER=0`.
 fn slots_beside_a_drafter(alone: usize, beside: usize, fewest: usize) -> usize {
     if beside >= fewest
@@ -6289,6 +6301,50 @@ fn slots_beside_a_drafter(alone: usize, beside: usize, fewest: usize) -> usize {
     } else {
         alone
     }
+}
+
+/// Card layers a decode step reads in the time it reads one from the machine's
+/// memory, for [`layers_moved_for_a_guesser`]: ~55 GB/s of desktop memory
+/// against ~350 of a mid-range card.
+const CARD_LAYERS_A_PROCESSOR_LAYER: usize = 6;
+
+/// How many of a split's `total` layers work on the processor (or keep their
+/// experts in the machine's memory) where the guesser beside them is left its
+/// room (#816): `beside` it, where a step then takes at most a quarter longer
+/// than with the `alone` the card needs without it; else `alone`.
+///
+/// Placed without it, the layers filled the card to within one of them and the
+/// guesser took what was left, the room of a long question: Gemma 4 26B's last
+/// 26 layers on a 12 GB card kept 980 MB of the 1,330 a planned conversation
+/// takes, beside a 440 MB helper. The helper makes a split 1.5 to 2.4 times as
+/// fast (#745), so a quarter is well spent. Bounded by the COUNT of layers (a
+/// quarter as many again), a model of small layers lost it: 443 MB are three
+/// of Gemma 4 12B's, and with 9 of 39 on the processor and no helper it wrote
+/// 5.2 tokens a second; three layers fewer on a smaller card cost 15% (9.0 to
+/// 7.8), as this price says (2026-12-29, `~/swarmllm-gate/n1230/room.sh`). A
+/// round's trips over the link are left out, so it errs towards `alone`.
+///
+/// A card that holds every layer moves none for it: the first layer on the
+/// processor is a new wait on every forward, as
+/// [`card_layers_beside_the_flows_room`] says of a flow's room.
+///
+/// Prior art: llama.cpp's fitting adds a draft model to every measurement it
+/// makes, at the main model's context, and fits without it only where it
+/// cannot be measured (`common/fit.h`, `common_fit_extra_model`).
+/// A/B `SWARMLLM_PLACED_BESIDE_GUESSER=0`.
+fn layers_moved_for_a_guesser(alone: usize, beside: Option<usize>, total: usize) -> usize {
+    let step = |on_processor: usize| {
+        total.saturating_sub(on_processor) + CARD_LAYERS_A_PROCESSOR_LAYER * on_processor
+    };
+    match beside {
+        Some(beside) if alone > 0 && 4 * step(beside) <= 5 * step(alone) => beside,
+        _ => alone,
+    }
+}
+
+/// Is a guesser beside a split's layers left its room ([`layers_moved_for_a_guesser`])?
+fn placed_beside_a_guesser() -> bool {
+    std::env::var("SWARMLLM_PLACED_BESIDE_GUESSER").as_deref() != Ok("0")
 }
 
 /// How a segment too large for `card` is placed: every layer on the card
@@ -6312,15 +6368,30 @@ fn card_split(
             return Some(split);
         }
     }
-    if let Some(in_ram) = experts_in_ram_for_card(inputs, &layers.experts, card) {
+    // The guesser that will sit on the card beside these layers. One beside a
+    // first segment's tail sits with it in the machine's memory.
+    let guesser = (layers.drafter > 0 && placed_beside_a_guesser())
+        .then(|| card.beside_a_guesser(layers.drafter));
+    let experts = |card| experts_in_ram_for_card(inputs, &layers.experts, card);
+    if let Some(alone) = experts(card) {
         return Some(CardSplit::ExpertsInRam {
-            in_ram,
+            in_ram: layers_moved_for_a_guesser(alone, guesser.and_then(experts), total),
             total,
             bank: None,
         });
     }
-    split_for_card(inputs, &layers.weights, card, layers.run_place)
-        .map(|(on_card, total)| CardSplit::Layers { on_card, total })
+    let on_card = |card| {
+        split_for_card(inputs, &layers.weights, card, layers.run_place).map(|(on_card, _)| on_card)
+    };
+    let alone = total.saturating_sub(on_card(card)?);
+    let beside = guesser
+        .filter(|_| layers.run_place != crate::inference::split::hybrid::RunPlace::Tail)
+        .and_then(on_card)
+        .map(|n| total.saturating_sub(n));
+    Some(CardSplit::Layers {
+        on_card: total.saturating_sub(layers_moved_for_a_guesser(alone, beside, total)),
+        total,
+    })
 }
 
 /// Whether a spawn's placement is a WHOLE card placement, to be weighed again
@@ -8497,11 +8568,16 @@ impl ModelProcessPool {
             inputs,
             mut layers,
             whole,
+            a_helper_reads,
         } = self.geometry_of(model_id, &cached, asked)?;
+        // Asked each time: a guesser arrives and leaves beside an unchanged
+        // header. Gemma 4's helper first, as the worker attaches them.
+        if a_helper_reads {
+            layers.drafter = crate::inference::split::helper_charged_in(&model_dir).unwrap_or(0);
+        }
         // Read only where slots would else fill the card (#788): a whole
-        // model's drafter reads its own head, so it borrows none. Asked each
-        // time: a drafter arrives and leaves beside an unchanged header.
-        if whole && layers.banks.iter().any(Option::is_some) {
+        // model's drafter reads its own head, so it borrows none.
+        if layers.drafter == 0 && whole && layers.banks.iter().any(Option::is_some) {
             layers.drafter = crate::inference::split::block_drafter_charged_beside_a_first_segment(
                 &model_dir, 0,
             )
@@ -30281,6 +30357,84 @@ mod admission_tests {
             embedding_gatherable: true,
             // `qwen3moe` loads as the Qwen2 family.
             splits_across_devices: arch_supports_hybrid(&ModelArch::from_gguf_arch("qwen3moe")),
+        }
+    }
+
+    /// #816: the guesser that will sit beside a split's layers keeps its room
+    /// where one layer more in the machine's memory gives it, whatever the
+    /// card had left over, and the planned conversation keeps its own; where
+    /// it would cost more than that, or the card holds every layer, or it sits
+    /// in the machine's memory itself, the layers stay as they were.
+    #[test]
+    fn a_guesser_beside_a_split_keeps_its_room_for_one_layer_more_in_ram() {
+        use crate::inference::split::hybrid::{split_room_bytes, RunPlace};
+        let moe = thirty_b_a3b();
+        let place = |experts: Vec<u64>, run_place, drafter: u64, room: u64| {
+            let layers = LayerBytes {
+                weights: alike(&moe),
+                machine_keeps_experts_of: 48,
+                drafter,
+                banks: vec![None; experts.len()],
+                experts,
+                run_place,
+            };
+            match card_split(&moe, &layers, SplitCard::room(room)) {
+                Some(CardSplit::ExpertsInRam { in_ram, .. }) => in_ram,
+                Some(CardSplit::Layers { on_card, total }) => total - on_card,
+                None => panic!("no split in {room}"),
+            }
+        };
+        let (helper, layer) = (190 * MIB, 216 * MIB);
+        let kv = card_kv_bytes_of_split(&moe);
+        let mut moved = 0;
+        for step in 0..12 {
+            let room = 4_000 * MIB + step * 40 * MIB;
+            let usable = split_room_bytes(SplitCard::room(room));
+            // Every layer on the card, the fewest layers' experts in RAM.
+            let of_experts = |drafter| place(vec![208 * MIB; 48], RunPlace::Start, drafter, room);
+            let (alone, beside) = (of_experts(0), of_experts(helper));
+            let on_card = moe.card_weight_bytes() - beside as u64 * 208 * MIB;
+            assert!(on_card + kv + helper <= usable, "no room beside {beside}");
+            assert!((alone..=alone + 1).contains(&beside), "{alone} {beside}");
+            moved += beside - alone;
+            // Whole layers on the processor.
+            let of_layers = |place_of, drafter| place(vec![0; 48], place_of, drafter, room);
+            let (alone, beside) = (
+                of_layers(RunPlace::Start, 0),
+                of_layers(RunPlace::Start, helper),
+            );
+            assert!((alone..=alone + 1).contains(&beside), "{alone} {beside}");
+            let on_card = moe.card_weight_bytes() - beside as u64 * layer;
+            assert!(on_card + helper <= usable, "no room beside {beside}");
+            // A first segment's tail: its last layers, and the helper with
+            // them, are in the machine's memory.
+            assert_eq!(
+                of_layers(RunPlace::Tail, helper),
+                of_layers(RunPlace::Tail, 0)
+            );
+        }
+        assert!(
+            (1..12).contains(&moved),
+            "some rooms had it to spare: {moved}"
+        );
+        // While a step takes at most a quarter longer, and never a card's
+        // first: Gemma 4 12B's 39 layers with 9 on the processor give the
+        // helper the three it takes.
+        for (alone, beside, total, placed) in [
+            (9, Some(12), 39, 12),
+            (9, Some(13), 39, 13),
+            (9, Some(14), 39, 9),
+            (12, Some(13), 26, 13),
+            (1, Some(3), 39, 3),
+            (1, Some(4), 39, 1),
+            (0, Some(1), 39, 0),
+            (3, None, 39, 3),
+        ] {
+            assert_eq!(
+                layers_moved_for_a_guesser(alone, beside, total),
+                placed,
+                "{alone} -> {beside:?} of {total}"
+            );
         }
     }
 

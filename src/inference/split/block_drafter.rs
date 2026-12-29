@@ -73,7 +73,7 @@ use candle_core::quantized::gguf_file;
 use candle_core::{DType, Device, Tensor};
 use candle_nn::Module;
 
-use super::kv_cache::{KvStorage, LayerKv};
+use super::kv_cache::{KvHome, KvStorage, LayerKv};
 use super::model::SplitModel;
 use super::QMatMul;
 use crate::error::SwarmError;
@@ -2406,14 +2406,15 @@ impl SplitModel {
         in_system_memory: bool,
         beside: Option<super::sibling_drafter::SiblingBeside>,
     ) -> bool {
-        let planned = self.planned_seq_len();
-        let (budget, growth) = if in_system_memory {
-            (&mut self.host_kv_budget_bytes, &self.host_kv_growth)
+        let (budget, one_conversation) = if in_system_memory {
+            let one_conversation = self.one_conversation_in(KvHome::Host);
+            (&mut self.host_kv_budget_bytes, one_conversation)
         } else {
-            (&mut self.kv_budget_bytes, &self.kv_growth)
+            let one_conversation = self.one_conversation_in(self.kv_home());
+            (&mut self.kv_budget_bytes, one_conversation)
         };
         let whole = (!in_system_memory || budget.is_some())
-            && fits_beside_one_conversation(*budget, takes, growth.bytes_for(planned));
+            && fits_beside_one_conversation(*budget, takes, one_conversation);
         let lends = !whole && beside.is_some_and(|b| b.fits(takes));
         if whole || lends {
             if let Some(b) = budget.as_mut() {
@@ -2571,7 +2572,7 @@ impl SplitModel {
             } else {
                 self.drafter_head_bytes
             });
-            let one_conversation = self.kv_growth.bytes_for(self.planned_seq_len());
+            let one_conversation = self.one_conversation_in(self.kv_home());
             home = drafter_home(
                 takes,
                 (self.kv_budget_bytes, one_conversation),
@@ -2639,12 +2640,12 @@ impl SplitModel {
         // processor-side one (`host_kv_budget_bytes`), which must be known.
         let in_system_memory = home == DrafterHome::SystemMemory;
         let fits = self.takes_the_room(takes, in_system_memory, beside);
-        let (budget, growth) = if in_system_memory {
-            (self.host_kv_budget_bytes, self.host_kv_growth)
+        let (budget, home) = if in_system_memory {
+            (self.host_kv_budget_bytes, KvHome::Host)
         } else {
-            (self.kv_budget_bytes, self.kv_growth)
+            (self.kv_budget_bytes, self.kv_home())
         };
-        let one_conversation = growth.bytes_for(self.planned_seq_len());
+        let one_conversation = self.one_conversation_in(home);
         tracing::info!(
             mb = takes >> 20,
             head_mb = self.drafter_head_bytes >> 20,
@@ -2691,7 +2692,7 @@ impl SplitModel {
             .then(|| {
                 (
                     self.host_kv_budget_bytes,
-                    self.host_kv_growth.bytes_for(self.planned_seq_len()),
+                    self.one_conversation_in(KvHome::Host),
                 )
             })
     }
@@ -2741,7 +2742,7 @@ impl SplitModel {
         };
         let hot_bytes = hot.as_ref().map_or(0, |(_, bytes)| *bytes);
         let takes = self.drafter_head_bytes.saturating_add(hot_bytes);
-        let one_conversation = self.kv_growth.bytes_for(self.planned_seq_len());
+        let one_conversation = self.one_conversation_in(self.kv_home());
         // Read into the machine's memory beside its block (#485), it is
         // weighed there: against the processor-held layers' budget and one
         // conversation of theirs where the segment has them; a segment wholly
@@ -2752,7 +2753,7 @@ impl SplitModel {
             fits_beside_one_conversation(
                 self.host_kv_budget_bytes,
                 takes,
-                self.host_kv_growth.bytes_for(self.planned_seq_len()),
+                self.one_conversation_in(KvHome::Host),
             )
         } else {
             fits_beside_one_conversation(self.kv_budget_bytes, takes, one_conversation)
@@ -2796,6 +2797,34 @@ impl SplitModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #816: a guesser leaves a conversation priced as admission prices it, a
+    /// sliding window's caches at the window AND the widest prompt forward. One
+    /// that fits only beside the narrow price took the room a placement had
+    /// left for a long question.
+    #[test]
+    fn a_guesser_leaves_a_conversation_the_room_admission_will_ask_for() {
+        use crate::inference::split::kv_budget::KvGrowth;
+        use crate::inference::split::tests::gemma2::windowed_model_with_budget;
+        // A quantum under this fixture's prompt chunk: the forward's width is
+        // what the window's caches hold beside it.
+        let growth = KvGrowth::with_window(1_000, 5_000, 256, 16);
+        let build = |budget| windowed_model_with_budget(4_096, &[Some(256), None], growth, budget);
+        let model = build(0);
+        let planned = model.planned_seq_len();
+        let home = model.kv_home();
+        let admitted = model.kv_budget(home).1.bytes_for(planned);
+        assert!(
+            growth.bytes_for(planned) < admitted,
+            "fixture: the width must cost something"
+        );
+        assert_eq!(model.one_conversation_in(home), admitted);
+        let takes = 1_000_000;
+        assert!(!build(takes + admitted - 1).a_placeholder_drafter_beside(takes));
+        let mut fits = build(takes + admitted);
+        assert!(fits.a_placeholder_drafter_beside(takes));
+        assert_eq!(fits.kv_budget(home).0, Some(admitted));
+    }
 
     /// A Gemma 4 drafter states the √hidden its block is embedded at and
     /// its target's cap (Anbeeld's `gemma4-12B-it-DFlash-Q8_0.gguf`,

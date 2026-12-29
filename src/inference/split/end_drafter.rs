@@ -299,7 +299,7 @@ impl SplitModel {
             return Ok(BlockDrafterState::NotHeld);
         };
         let takes = super::block_drafter::charged_in(path).ok_or("its header does not read")?;
-        let one_conversation = self.kv_growth.bytes_for(self.planned_seq_len());
+        let one_conversation = self.one_conversation_in(self.kv_home());
         if !super::block_drafter::fits_beside_one_conversation(
             self.kv_budget_bytes,
             takes,

@@ -81,6 +81,9 @@ pub(crate) struct SplitCard {
     /// (`KvCharge::LongPrompt`, #454): its forward's buffers come off the
     /// load's line too ([`split_room_bytes`]).
     pub(crate) sized_to_one_prompt: bool,
+    /// What a guesser beside the layers takes of the card
+    /// ([`SplitCard::beside_a_guesser`]); 0 where none is left room.
+    pub(crate) a_guesser_takes: u64,
 }
 
 impl SplitCard {
@@ -91,6 +94,7 @@ impl SplitCard {
             room_bytes,
             load_reads_free_bytes: None,
             sized_to_one_prompt: false,
+            a_guesser_takes: 0,
         }
     }
 
@@ -100,6 +104,16 @@ impl SplitCard {
             room_bytes,
             load_reads_free_bytes: Some(free_bytes),
             sized_to_one_prompt: false,
+            a_guesser_takes: 0,
+        }
+    }
+
+    /// The same card with `takes` bytes of it left to the guesser that will
+    /// sit beside the layers (`process_pool::card_split`).
+    pub(crate) fn beside_a_guesser(self, takes: u64) -> Self {
+        Self {
+            a_guesser_takes: takes,
+            ..self
         }
     }
 
@@ -166,6 +180,7 @@ pub(crate) fn split_room_bytes(card: SplitCard) -> u64 {
     card.room_bytes
         .saturating_sub(FORWARD_BUFFER_RESERVE_BYTES)
         .min(line)
+        .saturating_sub(card.a_guesser_takes)
 }
 
 /// Where the share of a whole model's layers that starts its processor-held
