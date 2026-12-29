@@ -1212,6 +1212,19 @@
           <!-- Status banner -->
           <div id="status-banner"></div>
 
+          <!-- Asked once of an owner whose setup is older than the question
+               (`setup.askAboutStart`); the wizard asks everybody else. -->
+          <div class="panel start-ask hidden" id="start-ask">
+            <label class="setup-toggle-label">
+              <input type="checkbox" id="start-ask-yes">
+              <span class="setup-toggle-content">
+                <span class="setup-toggle-title" data-i18n="settings.start_with_computer">Start with this computer</span>
+                <span class="setup-toggle-desc" data-i18n="settings.start_with_computer_desc">SwarmLLM starts by itself when you sign in to this computer, without opening this page. Without it, SwarmLLM stays off after a restart until you open it again.</span>
+              </span>
+            </label>
+            <button type="button" class="btn btn-ghost btn-sm" id="start-ask-dismiss" data-i18n="actions.dismiss">Dismiss</button>
+          </div>
+
           <!-- Network status panel — single source of truth for "what state
                is this node in?". Replaces the R110 capacity banner + the
                older mode-indicator strip. Six named states: connecting /

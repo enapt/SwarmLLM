@@ -48,7 +48,8 @@ and a model-independent speed lever every night that reaches processors and the 
 **0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** An open
 entry closes on a confirming read; a closed one is reopened only if the read contradicts it.
 - **Owed from v0.3.367, first**: an idle node's traffic a day after everybody updated (#804-#806), #809 (a split's part back on the card),
-  #808 (`near_sat_out`), #803 (`met` in a log of a computer GitHub refuses).
+  #808 (`near_sat_out`).
+- **Owed from main**: #642 (3), a real part upload's loss (28-31% before; `network::quic_loss`).
 - **Owed from v0.3.366**: a Mac or another ARM computer timed (#459, #424), #790's "saved prompts given back" in a log.
 - **Owed from v0.3.365**: #794 (what a Mac offers), #792 (its line on a slow peer), #791 (do requests
   gather on the upload that runs?).
@@ -5556,15 +5557,15 @@ Its disk: revisit (4); the rest: its loader. Also (3c) on a native NVMe machine.
 
 ### Packaging, release and operations
 
-#### #797 — A Mac can refuse "Start with this computer" silently, and owners from before it are not told of it
+#### #797 — A Mac can refuse "Start with this computer" silently
 `P3` · macOS, Windows / first hour · **NARROWED 2026-12-29** ("Start with this computer" is built: `config::start_at_login`) — 2026-12-28 · from a macOS source audit
 
 **Now:** a switch in the first-run welcome and in Settings on Windows, macOS and a Linux desktop, off until the owner turns it on; the rule, its traps and its prior art are in
 `docs/invariants/state-and-config.md` § "Starting with the computer is an entry in the owner's system, made on their word".
-**Left:** (1) an owner who finished the welcome before it had the switch hears of it only in Settings: a line after a restart that #815's record shows. (2) On a Mac a program that launchd starts
+An owner whose setup is older is asked once on the Dashboard. **Left:** (1) On a Mac a program that launchd starts
 asks for Local Network access (macOS 15+), one started in Terminal does not (Apple TN3179): refused, it finds no computer at home and says nothing, so the dashboard has to.
-(3) A Mac's Login Items switch cannot be read: Settings shows "on" for one its owner switched off there. (4) A program kept in Downloads or Documents may meet the Mac's folder
-question at sign-in, with nobody to answer it. (5) Of a shell's variables only `SWARMLLM_NODE_DATA_DIR` is carried.
+(2) A Mac's Login Items switch cannot be read: Settings shows "on" for one its owner switched off there. (3) A program kept in Downloads or Documents may meet the Mac's folder
+question at sign-in, with nobody to answer it. (4) Of a shell's variables only `SWARMLLM_NODE_DATA_DIR` is carried.
 **Keep:** launchd's default limit on open files is 256 (`raise_the_open_file_limit`), and without `ProcessType` it throttles the program (measured 2026-12-28 on GitHub's
 macOS 15.8.3 runner, `bench/mac-gpu/login.sh`). The entry this node writes was loaded by launchd there on 2026-12-29 (`launchctl bootstrap`, not a real sign-out and back
 in): it starts from a folder with spaces and `&` in its name, opens no page, stays stopped when stopped, follows a moved program and is removed cleanly.

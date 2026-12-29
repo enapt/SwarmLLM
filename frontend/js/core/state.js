@@ -68,6 +68,8 @@ window.App = {
   MANUAL_KEY_KEY: 'swarmllm_manual_api_key',
   SETUP_SKIPPED_KEY: 'swarmllm_setup_skipped',
   SETUP_CHIP_DISMISSED_KEY: 'swarmllm_setup_chip_dismissed',
+  // The owner has been asked whether SwarmLLM starts with this computer.
+  START_ASKED_KEY: 'swarmllm_start_asked',
   WELCOME_SEEN_KEY: 'swarmllm_welcome_seen',
   // Show the per-computer breakdown while a reply is being worked on. Off by
   // default: the plain status line answers "is it working and how long", and

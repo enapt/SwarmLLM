@@ -44,7 +44,7 @@
       // First-run gate: only auto-show if neither completed nor skipped.
       var done = localStorage.getItem(App.SETUP_DONE_KEY) === 'true';
       App.setup._renderFinishChip();
-      if (done) return;
+      if (done) { App.setup.askAboutStart(); return; }
 
       // Before the skip below: "Finish setup" opens this same dialog later, and
       // it had no cloud services to choose and an invite button that did nothing.
@@ -161,6 +161,45 @@
       } catch (e) {
         // Not asked here, then: Settings has the same switch.
       }
+    },
+
+    // The same question for an owner whose setup is older than it, once, on
+    // the Dashboard: their computer has stayed off the swarm after every
+    // restart, and nothing told them it need not (#797). Any answer ends it,
+    // and so does a finished wizard or a saved Settings form (`markDone`).
+    askAboutStart: async function() {
+      if (localStorage.getItem(App.START_ASKED_KEY) === 'true') return;
+      try {
+        var resp = await App.authFetch('/api/admin/config');
+        if (!resp.ok || (await resp.json()).start_with_computer !== false) return;
+        document.getElementById('start-ask').classList.remove('hidden');
+      } catch (e) {
+        // Asked at the next visit, then.
+      }
+    },
+
+    startAnswered: function() {
+      localStorage.setItem(App.START_ASKED_KEY, 'true');
+      document.getElementById('start-ask').classList.add('hidden');
+    },
+
+    startFromCard: async function(box) {
+      box.disabled = true;
+      var saved = await U.apiAction(
+        '/api/admin/config',
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ start_with_computer: true }),
+        },
+        function() {
+          App.setup.startAnswered();
+          App.notifications.showToast(I18n.t('settings.saved'), 'success');
+        },
+        { fallback: I18n.t('settings.save_failed') }
+      );
+      box.disabled = false;
+      if (!saved) box.checked = false;
     },
 
     detectHardware: async function() {
@@ -555,6 +594,7 @@
       localStorage.setItem(App.SETUP_DONE_KEY, 'true');
       localStorage.removeItem(App.SETUP_SKIPPED_KEY);
       localStorage.removeItem(App.SETUP_CHIP_DISMISSED_KEY);
+      App.setup.startAnswered();
       App.setup._renderFinishChip();
     },
 

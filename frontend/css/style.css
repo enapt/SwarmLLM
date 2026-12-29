@@ -3693,6 +3693,7 @@ textarea:focus:not(:focus-visible) {
 }
 
 /* Auto-download toggle row */
+.start-ask { display: flex; gap: 12px; align-items: flex-start; justify-content: space-between; }
 .setup-toggle-row { padding-top: 12px; border-top: 1px solid var(--border); }
 .setup-toggle-label { display: flex; gap: 12px; cursor: pointer; align-items: flex-start; }
 .setup-toggle-label input[type="checkbox"] { width: 18px; height: 18px; flex-shrink: 0; margin-top: 2px; cursor: pointer; }

@@ -1168,6 +1168,10 @@ what the computer gives, and Apple's guidelines allow no start at login without 
 refuses the entry does not keep a first-time user from finishing; a language change halfway (`redraw`) does not ask the node again, which would
 undo the tick.
 
+An owner whose setup is older than the question gets it once, on the Dashboard (`setup.askAboutStart`): only where this browser finished a setup, the
+node says it is OFF, and nothing was answered yet (`START_ASKED_KEY`). A tick, a dismissal, a finished welcome or a saved Settings form
+(`markDone`) answers it for good. A refused tick unticks itself and leaves the card.
+
 **Seen working** (2026-12-29), nowhere by a real sign-out and back in: on Windows 11 the entry's own command line, started in System32 as the shell
 starts it; on Linux the autostart file, launched by GLib; on a Mac launchd loading the entry (GitHub's runner: started, no page, the open-files
 limit raised, not restarted after a stop, removed).

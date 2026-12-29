@@ -81,6 +81,9 @@
       e.stopPropagation();
       App.setup.dismissChip();
     });
+    // "Start with this computer", asked of an owner set up before it existed
+    on('start-ask-yes', 'change', function() { if (this.checked) App.setup.startFromCard(this); });
+    on('start-ask-dismiss', 'click', function() { App.setup.startAnswered(); });
     // Wizard step indicators
     document.querySelectorAll('.wizard-step[data-step]').forEach(function(stepBtn) {
       stepBtn.addEventListener('click', function() {
