@@ -70,6 +70,12 @@ struct Cli {
     /// Not needed for normal use — the node auto-detects all local shards.
     #[arg(long, global = true, hide = true)]
     shards: Option<String>,
+
+    /// The system started this run when its owner signed in; the value is the folder to
+    /// run in, where that is not the program's (`config::start_at_login`, which writes it).
+    #[arg(long, global = true, hide = true, value_name = "FOLDER", num_args = 0..=1,
+          require_equals = true, default_missing_value = "")]
+    at_login: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -368,6 +374,11 @@ fn main() -> anyhow::Result<()> {
     // Before anything is logged: its output is read by the daemon.
     if let Some(Commands::PictureReader { reader }) = &cli.command {
         return Ok(swarmllm::inference::vision_card::run_the_reader(reader)?);
+    }
+
+    // Before any path is read: one given may be relative.
+    if let Some(folder) = &cli.at_login {
+        swarmllm::config::start_at_login::begins_in(std::path::Path::new(folder));
     }
 
     // SEC: Load .env into process environment BEFORE the Tokio runtime spawns
@@ -782,5 +793,23 @@ mod tests {
     fn gpu_layers_takes_minus_one_for_auto() {
         let cli = Cli::try_parse_from(["swarmllm", "run", "--gpu-layers", "-1"]).expect("parses");
         assert_eq!(cli.gpu_layers, Some(-1));
+    }
+
+    /// The command `config::start_at_login` writes is one this program takes, and the
+    /// flag never swallows the word after it.
+    #[test]
+    fn a_start_at_sign_in_is_an_ordinary_run() {
+        for (flag, folder) in [("--at-login", ""), ("--at-login=/srv/a b", "/srv/a b")] {
+            let cli = Cli::try_parse_from(["swarmllm", flag, "run", "-p", "8900"]).expect("parses");
+            assert_eq!(cli.at_login.as_deref(), Some(folder));
+            assert_eq!(cli.port, Some(8900));
+            assert!(matches!(cli.command, Some(Commands::Run { .. })));
+            // A double-click names no command at all.
+            let cli = Cli::try_parse_from(["swarmllm", flag]).expect("parses");
+            assert!(cli.command.is_none());
+        }
+        let ordinary = Cli::try_parse_from(["swarmllm", "run"]).expect("parses");
+        assert_eq!(ordinary.at_login, None);
+        assert_eq!(swarmllm::config::start_at_login::FLAG, "--at-login");
     }
 }

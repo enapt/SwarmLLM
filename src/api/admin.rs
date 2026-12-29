@@ -2100,7 +2100,10 @@ pub(crate) fn device_settings_of(
 /// Reads the persisted config from disk so this always reflects the latest saved
 /// values (including those applied by `PUT /api/admin/config`). Falls back to the
 /// in-memory startup config if the file cannot be read.
-pub async fn get_config(State(state): State<AppState>) -> Json<serde_json::Value> {
+pub async fn get_config(
+    origin: crate::api::origin::RequestOrigin,
+    State(state): State<AppState>,
+) -> Json<serde_json::Value> {
     let config_path = state.config.node.data_dir.join("config.toml");
     // Hot-path: dashboard polls this. Read off the async runtime so the
     // sync read doesn't block a Tokio worker (R98). update_config at line
@@ -2195,6 +2198,15 @@ pub async fn get_config(State(state): State<AppState>) -> Json<serde_json::Value
         "models_disk_total_mb": crate::model::auto_manage::models_disk(&config.node.data_dir)
             .map_or(0, |d| d.total_bytes / (1024 * 1024)),
         "max_disk_mb_ceiling": MAX_DISK_MB,
+        // An entry in this computer's own system, not a setting of the file. `null`:
+        // nothing to switch here, or asked from another computer, which may not.
+        "start_with_computer": origin
+            .is_this_machine()
+            .then(|| {
+                let anchor = state.shared_state.cfg().node.anchor_mode;
+                crate::config::start_at_login::is_on(anchor)
+            })
+            .flatten(),
     });
     if let (Some(all), serde_json::Value::Object(device)) = (
         result.as_object_mut(),
@@ -2424,10 +2436,22 @@ fn ours_of_the_machine(node_mb: u64, workers_mb: u64, total_mb: u64) -> u64 {
 }
 
 pub async fn update_config(
+    origin: crate::api::origin::RequestOrigin,
     State(state): State<AppState>,
     JsonBody(raw): JsonBody<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let body = parse_config_update(raw, &state.shared_state.cfg()).map_err(ApiError)?;
+    // Here and not in `save_and_apply_config_update`: a pool's owner changes another
+    // computer's settings through that, and what a computer starts is its own to say.
+    if let Some(on) = body.start_with_computer {
+        if !origin.is_this_machine() {
+            return Err(ApiError(crate::error::SwarmError::LocalOnly(
+                "Choosing whether SwarmLLM starts with the computer".into(),
+            )));
+        }
+        let anchor = state.shared_state.cfg().node.anchor_mode;
+        crate::config::start_at_login::set(on, anchor).map_err(ApiError)?;
+    }
     save_and_apply_config_update(&state.shared_state, &body)
         .await
         .map_err(ApiError)?;
@@ -2961,6 +2985,10 @@ pub struct ConfigUpdate {
     /// told the user to raise it "in Settings" (field report 2026-12-11).
     /// A worker already running keeps the length it started with.
     pub max_seq_len_override: Option<u32>,
+    /// Does the owner's system start SwarmLLM when they sign in
+    /// (`config::start_at_login`)? From this computer only, and kept in the system,
+    /// not in config.toml.
+    pub start_with_computer: Option<bool>,
 }
 
 /// POST /api/admin/shutdown — Gracefully shut down the node.

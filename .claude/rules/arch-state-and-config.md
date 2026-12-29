@@ -127,9 +127,15 @@ Metrics (`state.metrics.*`) and events (`state.events.*`):
 
 ## A platform predicate answers "what kernel is this", not "where am I running"
 
-**`config::network::wsl_network_adaptation(is_wsl2, in_container, mirrored)` is the one decision** about WSL2 network overrides (`None` / `Mirrored` / `NatSafeDefaults`). `is_wsl2()` is true inside a Docker container on Windows (#640), so keep `running_in_container()` strict and ask what else inherits a signal before a platform predicate chooses settings.
+**`config::network::wsl_network_adaptation(is_wsl2, in_container, mirrored)` is the one decision** about WSL2 network overrides (`None` / `Mirrored` / `NatSafeDefaults`). `is_wsl2()` is true inside a Docker container on Windows (#640): keep `running_in_container()` strict.
 
 → `docs/invariants/state-and-config.md` § "A platform predicate answers "what kernel is this", not "where am I running""
+
+## Starting with the computer is an entry in the owner's system, made on their word (#797)
+
+**`config::start_at_login`** alone writes it, asked by `update_config` from THIS computer (never `save_and_apply_config_update`, a pool owner's way in). It starts and ends nothing, and never makes one again that is gone.
+
+→ `docs/invariants/state-and-config.md` § the same
 
 ## Config defaults must stay live
 
@@ -153,7 +159,7 @@ The daemon must write **only values that differ from the compiled default**.
 
 ## A node asked to stop does not restart into its update (2026-10-14, #271)
 
-**`update_restart::restart_into(state, exe, &drained)`** is the only way to restart into an update (`exec_into` is private) and refuses once `SharedState::shutdown` has been asked; `install_and_restart` also asks before installing and after the drain. Guards `a_node_asked_to_stop_is_not_restarted_into_its_update`, `a_node_asked_to_stop_does_not_install_and_restart_into_its_update`. A restart that fails leaves the process whole: `become_the`, never `CommandExt::exec` (#807, `clippy.toml`). It closes every connection first (`state.events.close_before_restart`, `CloseBeforeRestart`, asked only by `restart_into`, answered only by the network manager's `close_every_connection`). The drain counts work IN FLIGHT (`active_inference_load`, `models_with_inflight_requests`), never `serving_models`. It stops ADMISSION first: `peer_work_hold_now` answers `PeerWorkHold::Updating` until the `Drained` drops; `restart_into` requires it. Tests `a_restart_closes_every_connection_before_it_execs`, `a_stop_asked_while_connections_close_is_not_a_restart`, `a_model_served_earlier_does_not_hold_an_update`, `a_peers_reply_between_two_forwards_holds_an_update`, `an_update_takes_no_new_work_from_other_computers_while_it_drains`. → `docs/invariants/state-and-config.md` § "The drain stops new work for other computers first"
+**`update_restart::restart_into(state, exe, &drained)`** is the only way to restart into an update (`exec_into` is private) and refuses once `SharedState::shutdown` has been asked; `install_and_restart` also asks before installing and after the drain. Guards `a_node_asked_to_stop_is_not_restarted_into_its_update`, `a_node_asked_to_stop_does_not_install_and_restart_into_its_update`. A restart that fails leaves the process whole: `become_the`, never `CommandExt::exec` (#807, `clippy.toml`). It closes every connection first (`state.events.close_before_restart`, `CloseBeforeRestart`, asked only by `restart_into`, answered only by the network manager's `close_every_connection`). The drain counts work IN FLIGHT (`active_inference_load`, `models_with_inflight_requests`), never `serving_models`. It stops ADMISSION first: `peer_work_hold_now` answers `PeerWorkHold::Updating` until the `Drained` drops; `restart_into` requires it. Tests `a_restart_closes_every_connection_before_it_execs`, `a_stop_asked_while_connections_close_is_not_a_restart`, `a_model_served_earlier_does_not_hold_an_update`, `a_peers_reply_between_two_forwards_holds_an_update`, `an_update_takes_no_new_work_from_other_computers_while_it_drains`.
 
 → `docs/invariants/state-and-config.md` § "A node asked to stop does not restart into its update"
 

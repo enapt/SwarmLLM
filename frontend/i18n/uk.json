@@ -1338,6 +1338,8 @@
   "settings.show_welcome_title": "Відкрити вітальний тур знову",
   "settings.slider_bandwidth_auto": "Автоматично",
   "settings.slider_off": "Вимкнено",
+  "settings.start_with_computer": "Запускати разом із цим комп'ютером",
+  "settings.start_with_computer_desc": "SwarmLLM запускається сам, коли ви входите в систему на цьому комп'ютері, і не відкриває цю сторінку. Інакше після перезавантаження SwarmLLM залишається вимкненим, доки ви знову його не відкриєте.",
   "settings.storage_breakdown_hint": "Автокерування може використовувати не більше зазначеного вище ліміту — частки вашого дискового ліміту, що зростає з рівнем участі. Загальний обсяг змінюється повзунком нижче.",
   "settings.storage_legend_budget": "Місце для автокерування",
   "settings.storage_legend_free": "Вільно",

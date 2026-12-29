@@ -301,7 +301,15 @@ recognise and never quiet:
   dashboard address on start and opens the dashboard in a browser by default.
   The Linux package does not enable its service on install, the Windows
   installer script adds no autostart entry, and no code renames or hides the
-  process. (That installer script uses Inno Setup, which accepts its standard
+  process. Only the owner makes it start with the computer, with a switch in
+  Settings and in the first-run welcome that works from that computer alone and
+  is off until they turn it on. The entry is called SwarmLLM where the system lists such programs: Task
+  Manager's **Startup apps** (the registry value `SwarmLLM` under
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`), a Mac's **Login
+  Items** (`~/Library/LaunchAgents/io.github.enapt.swarmllm.plist`), or
+  `~/.config/autostart/swarmllm.desktop`. It names the program and
+  `--at-login`; on Windows the window then opens in the task bar, not hidden.
+  (That installer script uses Inno Setup, which accepts its standard
   `/SILENT` flags; it is not part of current releases.)
 - **A recognisable network footprint**, for defenders:
 

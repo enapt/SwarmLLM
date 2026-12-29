@@ -1338,6 +1338,8 @@
   "settings.show_welcome_title": "Mở lại hướng dẫn chào mừng",
   "settings.slider_bandwidth_auto": "Tự động",
   "settings.slider_off": "Tắt",
+  "settings.start_with_computer": "Khởi động cùng máy tính này",
+  "settings.start_with_computer_desc": "SwarmLLM tự khởi động khi bạn đăng nhập vào máy tính này và không mở trang này. Nếu tắt, sau khi khởi động lại máy, SwarmLLM sẽ không chạy cho đến khi bạn mở lại.",
   "settings.storage_breakdown_hint": "Tự quản lý có thể dùng tối đa đến giới hạn ở trên — một phần trong giới hạn đĩa của bạn, tăng theo mức đóng góp. Dùng thanh trượt bên dưới để thay đổi tổng dung lượng.",
   "settings.storage_legend_budget": "Dung lượng còn lại cho tự quản lý",
   "settings.storage_legend_free": "Trống",

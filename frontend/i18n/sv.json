@@ -1338,6 +1338,8 @@
   "settings.show_welcome_title": "Öppna välkomstrundturen igen",
   "settings.slider_bandwidth_auto": "Automatiskt",
   "settings.slider_off": "Av",
+  "settings.start_with_computer": "Starta med den här datorn",
+  "settings.start_with_computer_desc": "SwarmLLM startar av sig självt när du loggar in på den här datorn, utan att öppna den här sidan. Annars förblir SwarmLLM avstängt efter en omstart tills du öppnar det igen.",
   "settings.storage_breakdown_hint": "Autohantering får använda upp till gränsen ovan – en andel av din diskgräns som växer med din bidragsnivå. Ändra totalen med reglaget nedan.",
   "settings.storage_legend_budget": "Utrymme för autohantering",
   "settings.storage_legend_free": "Ledigt",

@@ -1338,6 +1338,8 @@
   "settings.show_welcome_title": "Welkomstrondleiding opnieuw openen",
   "settings.slider_bandwidth_auto": "Automatisch",
   "settings.slider_off": "Uit",
+  "settings.start_with_computer": "Starten met deze computer",
+  "settings.start_with_computer_desc": "SwarmLLM start vanzelf wanneer je je aanmeldt op deze computer, zonder deze pagina te openen. Anders blijft SwarmLLM na een herstart uit totdat je het weer opent.",
   "settings.storage_breakdown_hint": "Automatisch beheer mag tot de limiet hierboven gebruiken: een deel van je schijflimiet dat meegroeit met je bijdrageniveau. Gebruik de schuifregelaar hieronder om het totaal te wijzigen.",
   "settings.storage_legend_budget": "Ruimte voor automatisch beheer",
   "settings.storage_legend_free": "Vrij",

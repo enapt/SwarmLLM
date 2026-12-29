@@ -1338,6 +1338,8 @@
   "settings.show_welcome_title": "เปิดทัวร์ต้อนรับอีกครั้ง",
   "settings.slider_bandwidth_auto": "อัตโนมัติ",
   "settings.slider_off": "ปิด",
+  "settings.start_with_computer": "เริ่มพร้อมกับคอมพิวเตอร์เครื่องนี้",
+  "settings.start_with_computer_desc": "SwarmLLM จะเริ่มทำงานเองเมื่อคุณลงชื่อเข้าใช้คอมพิวเตอร์เครื่องนี้ โดยไม่เปิดหน้านี้ หากปิดไว้ หลังรีสตาร์ทเครื่อง SwarmLLM จะไม่ทำงานจนกว่าคุณจะเปิดอีกครั้ง",
   "settings.storage_breakdown_hint": "การจัดการอัตโนมัติใช้พื้นที่ได้ไม่เกินขีดจำกัดด้านบน ซึ่งเป็นส่วนหนึ่งของขีดจำกัดดิสก์ที่เพิ่มขึ้นตามระดับการมีส่วนร่วมของคุณ ปรับยอดรวมได้ด้วยแถบเลื่อนด้านล่าง",
   "settings.storage_legend_budget": "พื้นที่สำหรับการจัดการอัตโนมัติ",
   "settings.storage_legend_free": "ว่าง",

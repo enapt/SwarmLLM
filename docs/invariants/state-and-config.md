@@ -1120,6 +1120,45 @@ risky step and takes a leftover for a crash; systemd names an end by `Result` (`
 `NRestarts`, for whoever is at the machine. Tests: `daemon::state::last_run::tests`,
 `how_the_daemon_ends_is_written_for_the_next_run`, `how_the_last_run_ended_is_kept_as_a_word_only`.
 
+## Starting with the computer is an entry in the owner's system, made on their word (2026-12-29, FUTURE_WORK #797)
+
+**Rule.** `config::start_at_login` is the only writer of the entry by which a system starts SwarmLLM when its owner signs in: a
+LaunchAgent on a Mac, the registry's `Run` value on Windows, an autostart file on a Linux desktop. Off until the owner turns it on in
+Settings.
+
+Until then a computer left the swarm at every restart until somebody opened the program again; only a Linux package had a service.
+
+**What a change must keep**
+- *Only the computer itself switches it.* `api::admin::update_config` does, after `is_this_machine`, as for installing an update; never
+  `save_and_apply_config_update`, through which a pool's owner changes ANOTHER computer's settings (`DeviceSettingsChange` refuses the
+  key too). Tests `starting_with_the_computer_is_not_switched_from_another_one`, `only_the_listed_settings_can_be_changed_from_another_computer`.
+- *Turning it on starts nothing, off ends nothing.* `launchctl bootstrap` would start a second node beside the running one, `bootout`
+  would end the node being asked. The file alone is read at the next sign-in. `RunAtLoad`, never `KeepAlive`: it would undo a stop.
+- *Only a change of the switch touches the entry* (`is_a_change`). The page sends only what changed, but `PUT` takes a whole form from anyone:
+  "off" said again must not delete an entry its owner had only switched off in Task Manager, nor "on" write a working one again for however
+  this run began.
+- *What a line cannot say is refused* (`is_plain_text`): a name that is not text would be written as another one, a line break ends the line.
+- *Never made again.* An entry that is gone was removed by its owner (Ollama guards against the same). A start only FOLLOWS one: where it
+  names a program that no longer exists and is otherwise word for word what this node would write, it is made to name this one.
+- *"The file is there" is not "it will start".* Task Manager keeps its own switch beside the entry (`StartupApproved\Run`: the first
+  byte is odd where it is off), a Linux desktop writes `Hidden=true` into it. A Mac's Login Items switch is not read: no plain program can.
+- *It starts the node that was running*: the same arguments, the folder in `--at-login=<folder>` where that is not the program's own
+  (the `Run` key starts a program in a folder of Windows' choosing), and a data folder that only `SWARMLLM_NODE_DATA_DIR` named, or the
+  next sign-in would begin another node. Other variables of a shell are NOT carried.
+- *Windows starts nothing past 260 characters* and says nothing: refused when it is turned on (`fits_the_run_key`).
+- *No page is opened and nothing is hidden*: `started_at_login` counts as "nobody started it" (`dashboard_on_start`), and a second
+  start ends quietly. On Windows the window opens in the task bar: the security page promises that the program never hides.
+- *No `schtasks`, no PowerShell*: virus scanners report a program that makes itself start through them; an entry written in-process
+  passed (`Behavior:Win32/Persistence.A!ml`, two projects' reports).
+
+**Asked once, unticked, in the first-run welcome** (`setup.offerToStart`), and in Settings. Not a hint and not a reminder: the welcome already asks
+what the computer gives, and Apple's guidelines allow no start at login without consent. It goes in a request of its own, so that a system that
+refuses the entry does not keep a first-time user from finishing; a language change halfway (`redraw`) does not ask the node again, which would
+undo the tick.
+
+**Not offered** (`is_offered`) to an anchor, in a container, under WSL, for a Linux package (its service does it) or without a desktop;
+an entry that is there can always be switched off.
+
 ## Single-source-of-truth helpers — SharedState, live config and credits
 
 Each names the ONE place a decision is made. A second implementation of any of

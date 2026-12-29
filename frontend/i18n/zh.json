@@ -1338,6 +1338,8 @@
   "settings.show_welcome_title": "重新打开欢迎导览",
   "settings.slider_bandwidth_auto": "自动",
   "settings.slider_off": "关闭",
+  "settings.start_with_computer": "随这台电脑启动",
+  "settings.start_with_computer_desc": "当您登录这台电脑时，SwarmLLM 会自动启动，且不会打开此页面。否则，电脑重启后 SwarmLLM 会一直处于关闭状态，直到您再次打开它。",
   "settings.storage_breakdown_hint": "自动管理最多可使用上方显示的上限，即磁盘上限中的一部分，随贡献级别提高而增加。用下方滑块调整总量。",
   "settings.storage_legend_budget": "自动管理可用空间",
   "settings.storage_legend_free": "可用",

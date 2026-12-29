@@ -1338,6 +1338,8 @@
   "settings.show_welcome_title": "Re-open the welcome tour",
   "settings.slider_bandwidth_auto": "Automatic",
   "settings.slider_off": "Off",
+  "settings.start_with_computer": "Start with this computer",
+  "settings.start_with_computer_desc": "SwarmLLM starts by itself when you sign in to this computer, without opening this page. Without it, SwarmLLM stays off after a restart until you open it again.",
   "settings.storage_breakdown_hint": "Auto-manage may use up to the limit above — a share of your disk limit that grows with your contribution level. Use the slider below to change the total.",
   "settings.storage_legend_budget": "Room for auto-manage",
   "settings.storage_legend_free": "Free",

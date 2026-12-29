@@ -78,6 +78,35 @@ async fn health_names_the_data_dir_only_to_this_machine() {
     );
 }
 
+/// What a computer starts at sign-in is its owner's to say, there (#797): a request
+/// that came from elsewhere is neither told nor obeyed. Asked to turn it OFF, which is
+/// harmless on the machine running this test should the refusal ever break.
+#[tokio::test]
+async fn starting_with_the_computer_is_not_switched_from_another_one() {
+    let (base, key) = spawn_test_server().await;
+    let client = auth_client(&key);
+    let elsewhere = ("X-Forwarded-For", "198.51.100.4");
+    let url = format!("{base}/api/admin/config");
+    let told = client
+        .get(&url)
+        .header(elsewhere.0, elsewhere.1)
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert!(told["start_with_computer"].is_null(), "{told}");
+    let refused = client
+        .put(&url)
+        .header(elsewhere.0, elsewhere.1)
+        .json(&serde_json::json!({ "start_with_computer": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 403);
+}
+
 #[tokio::test]
 async fn status_endpoint_returns_json() {
     let (base, key) = spawn_test_server().await;

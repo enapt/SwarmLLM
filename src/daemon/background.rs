@@ -1014,8 +1014,8 @@ enum DashboardOnStart {
 /// automatic update and every restart opened one more tab beside the tabs
 /// already reconnecting, and a machine restarted by scripts collected 25 of
 /// them, 8.5 GB of browser memory.
-fn dashboard_on_start(restarted_by_update: bool, dashboard_was_open: bool) -> DashboardOnStart {
-    if restarted_by_update {
+fn dashboard_on_start(nobody_started_it: bool, dashboard_was_open: bool) -> DashboardOnStart {
+    if nobody_started_it {
         DashboardOnStart::Leave
     } else if dashboard_was_open {
         DashboardOnStart::OpenUnlessOneReconnects
@@ -1078,7 +1078,7 @@ pub fn open_the_running_nodes_dashboard(config: &Config) -> Result<String, Strin
 }
 
 /// Show the dashboard when the user launches the node (`ui.open_browser_on_start`)
-/// — but not when an update restarted it, and not beside a dashboard that is
+/// — but not when an update or a sign-in started it, and not beside a dashboard that is
 /// already open and reconnecting ([`dashboard_on_start`]). Then keep noting
 /// whether one is connected, which is how the next start knows.
 pub(super) fn spawn_browser_open(
@@ -1093,7 +1093,10 @@ pub(super) fn spawn_browser_open(
     let target = dashboard_page(config);
     let hint = config.node.data_dir.join(DASHBOARD_OPEN_HINT);
     let was_open = hint.exists();
-    let on_start = dashboard_on_start(crate::update_restart::restarted_by_update(), was_open);
+    // An update, or the system at a sign-in: nobody waits for a page.
+    let nobody_started_it = crate::update_restart::restarted_by_update()
+        || crate::config::start_at_login::started_at_login();
+    let on_start = dashboard_on_start(nobody_started_it, was_open);
     tasks.spawn(async move {
         let connected = || {
             shared_state
@@ -1105,7 +1108,8 @@ pub(super) fn spawn_browser_open(
         let open = match on_start {
             DashboardOnStart::Leave => {
                 tracing::info!(
-                    "Restarted by an update — not opening a dashboard; an open one reconnects by itself"
+                    "Started by an update or at sign-in — not opening a dashboard; an open one \
+                     reconnects by itself"
                 );
                 false
             }

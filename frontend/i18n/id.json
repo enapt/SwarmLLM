@@ -1338,6 +1338,8 @@
   "settings.show_welcome_title": "Buka kembali tur selamat datang",
   "settings.slider_bandwidth_auto": "Otomatis",
   "settings.slider_off": "Nonaktif",
+  "settings.start_with_computer": "Mulai bersama komputer ini",
+  "settings.start_with_computer_desc": "SwarmLLM mulai sendiri saat Anda masuk ke komputer ini, tanpa membuka halaman ini. Jika tidak, setelah komputer dimulai ulang SwarmLLM tetap mati sampai Anda membukanya lagi.",
   "settings.storage_breakdown_hint": "Pengelolaan otomatis dapat memakai hingga batas di atas — sebagian dari batas disk Anda yang bertambah sesuai tingkat kontribusi. Gunakan penggeser di bawah untuk mengubah totalnya.",
   "settings.storage_legend_budget": "Ruang untuk pengelolaan otomatis",
   "settings.storage_legend_free": "Tersedia",

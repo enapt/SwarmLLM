@@ -1054,7 +1054,7 @@ impl SelfUpdateBlocker {
 /// path — `/usr/local/bin` is equally a manual install — because the advice
 /// that follows is wrong for the other case, which is the whole reason this
 /// distinction exists.
-fn looks_like_packaged_install() -> bool {
+pub(crate) fn looks_like_packaged_install() -> bool {
     std::path::Path::new("/usr/lib/systemd/system/swarmllm.service").exists()
 }
 

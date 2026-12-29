@@ -160,6 +160,25 @@ cd ~/swarmllm
 > runs on the processor and its log says which library it could not find.
 > Restart it after installing them to use the card.
 
+### Start with your computer
+
+After a restart SwarmLLM stays off until you open it again. To have it start by
+itself when you sign in, tick **Start with this computer** in the welcome that
+the first start shows, or turn it on later in **Settings**, on the computer
+itself. It starts the same way you
+started it that day, without opening the dashboard. If you move the program
+later, start it once from its new place.
+
+- **Windows**: its window opens in the task bar. Task Manager lists it under
+  **Startup apps**, where you can switch it off as well.
+- **macOS**: there is no window; the dashboard is at `http://localhost:8800`, and
+  its **Stop** button switches SwarmLLM off until you next sign in. A Mac tells
+  you once that a background item was added, and may ask whether SwarmLLM may
+  find devices on your network: allow it, or it cannot see your other computers
+  at home.
+- **Linux**: on a desktop. The packages below start with the system instead, as a
+  service, and show no switch.
+
 ### Linux packages (.deb / .rpm)
 
 Debian / Ubuntu:

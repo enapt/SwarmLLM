@@ -135,7 +135,10 @@ Read or update daemon configuration. Both need the API key.
 bandwidth, concurrency, auto-manage, update mode, relaying, LAN trust, the longest
 conversation — `max_seq_len_override` in tokens, `0` automatic, held to
 512-1,048,576, used by the next model that loads; `GET` also gives
-`max_seq_len_default`, what automatic is — …). A key
+`max_seq_len_default`, what automatic is — …). `start_with_computer` (true or false)
+is whether your system starts SwarmLLM when you sign in; it is an entry in the
+system, not in `config.toml`, can be changed only from the computer itself (403
+otherwise), and reads `null` where there is nothing to switch. A key
 it does not apply is refused with a 400 naming it; for a `config.toml` setting
 such as `network.enable_upnp` or `network.external_addresses`, the message says
 which section of `config.toml` to put it in.

@@ -1338,6 +1338,8 @@
   "settings.show_welcome_title": "Karşılama turunu tekrar aç",
   "settings.slider_bandwidth_auto": "Otomatik",
   "settings.slider_off": "Kapalı",
+  "settings.start_with_computer": "Bu bilgisayarla birlikte başlat",
+  "settings.start_with_computer_desc": "Bu bilgisayarda oturum açtığınızda SwarmLLM kendiliğinden başlar ve bu sayfayı açmaz. Aksi hâlde yeniden başlatmadan sonra SwarmLLM, siz yeniden açana kadar kapalı kalır.",
   "settings.storage_breakdown_hint": "Otomatik yönetim en fazla yukarıda gösterilen sınıra kadar kullanabilir; bu, katkı düzeyinizle birlikte büyüyen disk sınırınızın bir payıdır. Toplamı değiştirmek için aşağıdaki kaydırıcıyı kullanın.",
   "settings.storage_legend_budget": "Otomatik yönetim için alan",
   "settings.storage_legend_free": "Boş",

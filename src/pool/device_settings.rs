@@ -469,6 +469,7 @@ mod tests {
         for refused in [
             r#"{"dashboard_trust_lan": true}"#,
             r#"{"relay_forwarding_auto": false}"#,
+            r#"{"start_with_computer": true}"#,
             r#"{"max_gpu_vram_mb": 1}"#,
             r#"{"no_such_setting": 1}"#,
             r#"{"contribution": "everything"}"#,

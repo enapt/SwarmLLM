@@ -1338,6 +1338,8 @@
   "settings.show_welcome_title": "إعادة فتح جولة الترحيب",
   "settings.slider_bandwidth_auto": "تلقائي",
   "settings.slider_off": "إيقاف",
+  "settings.start_with_computer": "البدء مع هذا الحاسوب",
+  "settings.start_with_computer_desc": "يبدأ SwarmLLM تلقائيًا عند تسجيل الدخول إلى هذا الحاسوب، دون فتح هذه الصفحة. وإلا فسيبقى SwarmLLM متوقفًا بعد إعادة التشغيل حتى تفتحه من جديد.",
   "settings.storage_breakdown_hint": "يمكن للإدارة التلقائية استخدام ما يصل إلى الحد المبيّن أعلاه، وهو جزء من حد القرص لديك يزداد مع مستوى مساهمتك. استخدم شريط التمرير أدناه لتغيير الإجمالي.",
   "settings.storage_legend_budget": "المساحة المتاحة للإدارة التلقائية",
   "settings.storage_legend_free": "متاح",

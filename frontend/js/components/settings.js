@@ -446,6 +446,7 @@
     // here and another way there.
     _readForm: function() {
       var val = function(id) { var el = document.getElementById(id); return el ? el.value : undefined; };
+      var startGroup = document.getElementById('settings-start-with-computer-group');
       return {
         contribution: val('settings-contribution'),
         contribution_auto: val('settings-contribution-mode') === 'auto',
@@ -458,6 +459,9 @@
         relay_forwarding_auto: !!(document.getElementById('settings-relay-auto') || {}).checked,
         relay_forwarding: !!(document.getElementById('settings-relay-always') || {}).checked,
         update_mode: val('settings-update-mode') || undefined,
+        // Shown only where there is something to switch, and sent only then.
+        start_with_computer: startGroup && !startGroup.classList.contains('hidden')
+          ? document.getElementById('settings-start-with-computer').checked : undefined,
         max_seq_len_override: parseInt(val('settings-context-length'), 10),
       };
     },
@@ -599,6 +603,11 @@
         if (relayAlwaysEl) relayAlwaysEl.checked = data.relay_forwarding === true;
         var relayActiveEl = document.getElementById('settings-relay-active');
         if (relayActiveEl) relayActiveEl.hidden = !data.relaying_for_others;
+        var startGroup = document.getElementById('settings-start-with-computer-group');
+        if (startGroup) {
+          startGroup.classList.toggle('hidden', typeof data.start_with_computer !== 'boolean');
+          document.getElementById('settings-start-with-computer').checked = data.start_with_computer === true;
+        }
         var updModeEl = document.getElementById('settings-update-mode');
         if (updModeEl && data.update_mode) updModeEl.value = data.update_mode;
         var autoManage = data.auto_manage_shards ? 'on' : 'off';

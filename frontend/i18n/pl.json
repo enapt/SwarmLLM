@@ -1338,6 +1338,8 @@
   "settings.show_welcome_title": "Otwórz przewodnik powitalny ponownie",
   "settings.slider_bandwidth_auto": "Automatycznie",
   "settings.slider_off": "Wyłączona",
+  "settings.start_with_computer": "Uruchamiaj z tym komputerem",
+  "settings.start_with_computer_desc": "SwarmLLM uruchamia się sam, gdy logujesz się na tym komputerze, i nie otwiera tej strony. W przeciwnym razie po ponownym uruchomieniu SwarmLLM pozostaje wyłączony, dopóki nie otworzysz go ponownie.",
   "settings.storage_breakdown_hint": "Auto-zarządzanie może wykorzystać najwyżej limit pokazany powyżej — część Twojego limitu dysku, która rośnie wraz z poziomem udziału. Suwakiem poniżej zmienisz całkowity rozmiar.",
   "settings.storage_legend_budget": "Miejsce dla auto-zarządzania",
   "settings.storage_legend_free": "Wolne",

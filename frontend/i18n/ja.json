@@ -1338,6 +1338,8 @@
   "settings.show_welcome_title": "ようこそツアーを再表示",
   "settings.slider_bandwidth_auto": "自動",
   "settings.slider_off": "オフ",
+  "settings.start_with_computer": "このコンピューターと一緒に起動する",
+  "settings.start_with_computer_desc": "このコンピューターにサインインすると、SwarmLLM が自動的に起動します。このページは開きません。オフの場合、再起動後は SwarmLLM をもう一度開くまで停止したままです。",
   "settings.storage_breakdown_hint": "自動管理は上に表示された上限まで使用できます。これはディスク上限の一部で、貢献レベルに応じて増えます。合計は下のスライダーで変更できます。",
   "settings.storage_legend_budget": "自動管理の余地",
   "settings.storage_legend_free": "空き",

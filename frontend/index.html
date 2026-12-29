@@ -146,6 +146,18 @@
           </label>
         </div>
 
+        <!-- Unticked on purpose: what a computer starts is its owner's word. Shown
+             only where there is something to switch (`setup.offerToStart`). -->
+        <div class="form-group mt-2 setup-toggle-row hidden" id="setup-start-row">
+          <label class="setup-toggle-label">
+            <input type="checkbox" id="setup-start-with-computer">
+            <span class="setup-toggle-content">
+              <span class="setup-toggle-title" data-i18n="settings.start_with_computer">Start with this computer</span>
+              <span class="setup-toggle-desc" data-i18n="settings.start_with_computer_desc">SwarmLLM starts by itself when you sign in to this computer, without opening this page. Without it, SwarmLLM stays off after a restart until you open it again.</span>
+            </span>
+          </label>
+        </div>
+
         <!-- Nickname (last because it's optional and identity-related) -->
         <div class="form-group mt-2">
           <label class="field-label" for="setup-nickname"><span data-i18n="settings.nickname_label">Nickname</span> <span class="text-muted font-normal" data-i18n="setup.nickname_optional">(optional)</span></label>
@@ -237,6 +249,10 @@
             <span class="setup-summary-label" data-i18n="setup.summary_auto_download">Auto-Download</span>
             <span class="setup-summary-value" id="summary-auto-manage">---</span>
           </button>
+          <button type="button" id="summary-start-row" class="setup-summary-row hidden" data-jump-step="1">
+            <span class="setup-summary-label" data-i18n="settings.start_with_computer">Start with this computer</span>
+            <span class="setup-summary-value" id="summary-start">---</span>
+          </button>
           <!-- R115: concrete preview — "you'll host ~N model parts (~X GB)".
                Updates live as the user toggles the contribution slider. -->
           <div class="setup-summary-row setup-summary-preview" aria-hidden="true">
@@ -303,6 +319,16 @@
           <span data-i18n="settings.trust_lan">Allow access from my local network</span>
         </div>
         <span class="text-muted field-hint" data-i18n="settings.trust_lan_desc">Let devices on your local network open this dashboard without pasting a key. Turn this on if you reach SwarmLLM through a Tailscale subnet router or a container, where requests arrive from your router's address rather than your own.</span>
+      </div>
+      <div class="form-group hidden" id="settings-start-with-computer-group">
+        <div class="flex-center gap-1">
+          <label class="toggle-switch" style="margin-right:4px">
+            <input type="checkbox" id="settings-start-with-computer">
+            <span class="toggle-slider"></span>
+          </label>
+          <span data-i18n="settings.start_with_computer">Start with this computer</span>
+        </div>
+        <span class="text-muted field-hint" data-i18n="settings.start_with_computer_desc">SwarmLLM starts by itself when you sign in to this computer, without opening this page. Without it, SwarmLLM stays off after a restart until you open it again.</span>
       </div>
       <div class="form-group">
         <label for="settings-update-mode" data-i18n="settings.update_mode">Software updates</label>

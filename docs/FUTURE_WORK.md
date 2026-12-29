@@ -5554,23 +5554,17 @@ Its disk: revisit (4); the rest: its loader. Also (3c) on a native NVMe machine.
 
 ### Packaging, release and operations
 
-#### #797 — On a Mac the node is a Terminal window: it stops when that is closed and does not come back after a restart
-`P2` · macOS / first hour · **OPEN** — 2026-12-28 · from a macOS source audit
+#### #797 — A Mac can refuse "Start with this computer" silently, and owners from before it are not told of it
+`P3` · macOS, Windows / first hour · **NARROWED 2026-12-29** ("Start with this computer" is built: `config::start_at_login`) — 2026-12-28 · from a macOS source audit
 
-**Now:** nothing starts SwarmLLM at login on a Mac; Linux has `packaging/swarmllm.service`.
-**Tried 2026-12-28 on GitHub's macOS 15.8.3 runner** (`bench/mac-gpu/login.sh`, branch `bench/mac-gpu`): `launchctl bootstrap
-gui/<uid>` starts a linker-signed, otherwise unsigned program; it gets 256 open files whatever `ProcessType` says (10,240 from a shell,
-no hard limit), the default quality of service, and user-initiated (0x15 against 0x11) with `ProcessType` `Interactive`.
-**Prior art** (looked up 2026-12-29): `auto-launch` and Tauri's plugin over it, Ollama, Syncthing. One entry per user, written by the program itself: a LaunchAgent plist, `HKCU\...\Run`,
-`~/.config/autostart/*.desktop` (`$APPIMAGE` for an AppImage). Their traps: an unquoted path with a space; an entry the owner had deleted made again (Ollama guards against it); "the file is there" read as "it
-will start", while Task Manager (`StartupApproved\Run`) and Login Items switch it off apart from the file; a spawned `schtasks` or PowerShell, which virus scanners report where an entry written in-process passed.
-**Next:** a "Start with this computer" switch on all three, off until the owner turns it on, writing the entry and starting nothing: `launchctl bootstrap` beside a node in Terminal starts a second one, and
-`bootout` from the dashboard ends the one that is asked. `RunAtLoad` without `KeepAlive`, which would undo a stop. Started that way it opens no browser tab. A program that has moved rewrites its own entry at its
-next start, and only an entry that is there. A packaged Linux install names its service instead. The security page says "adds no autostart entry": it then says who can add one.
-**Keep:** (1) a program launchd starts asks for Local Network access (macOS 15+), one started in Terminal does not
-(Apple TN3179): refused, it finds no computer at home and says nothing, so the dashboard has to; (2) without
-`ProcessType` launchd throttles it; (3) the update's hand-over starts the new program itself, and launchd's
-`KeepAlive` must not start a second; (4) launchd's default limit on open files is 256 (`raise_the_open_file_limit`).
+**Now:** a switch in the first-run welcome and in Settings on Windows, macOS and a Linux desktop, off until the owner turns it on; the rule, its traps and its prior art are in
+`docs/invariants/state-and-config.md` § "Starting with the computer is an entry in the owner's system, made on their word".
+**Left:** (1) an owner who finished the welcome before it had the switch hears of it only in Settings: a line after a restart that #815's record shows. (2) On a Mac a program that launchd starts
+asks for Local Network access (macOS 15+), one started in Terminal does not (Apple TN3179): refused, it finds no computer at home and says nothing, so the dashboard has to.
+(3) A Mac's Login Items switch cannot be read: Settings shows "on" for one its owner switched off there. (4) A program kept in Downloads or Documents may meet the Mac's folder
+question at sign-in, with nobody to answer it. (5) Of a shell's variables only `SWARMLLM_NODE_DATA_DIR` is carried.
+**Keep:** launchd's default limit on open files is 256 (`raise_the_open_file_limit`), and without `ProcessType` it throttles the program (measured 2026-12-28 on GitHub's
+macOS 15.8.3 runner, `bench/mac-gpu/login.sh`).
 
 #### #798 — The Homebrew formula in `packaging/` is a v0.1.0 template, and an update would fight a real one
 `P3` · packaging · **OPEN** — 2026-12-28 · from a macOS source audit

@@ -119,6 +119,7 @@ pub async fn run_daemon(args: DaemonArgs) -> anyhow::Result<()> {
         }
         Err(swarmllm::storage::db::OpenFailure::Other(failed)) => return Err(failed.into()),
     };
+    swarmllm::config::start_at_login::follow_a_moved_program();
 
     let decision = resolve_shard_range(
         cli_shard_range,
@@ -184,6 +185,10 @@ async fn second_start(
         || !super::node_running_on(&config.node.data_dir, port).await
     {
         return Err(open_failed.into());
+    }
+    if swarmllm::config::start_at_login::started_at_login() {
+        tracing::info!("SwarmLLM runs already: nothing to start at this sign-in");
+        return Ok(());
     }
     let dashboard = format!("http://localhost:{port}/admin");
     if !config.ui.open_browser_on_start {

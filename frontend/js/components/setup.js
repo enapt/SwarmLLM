@@ -71,6 +71,7 @@
       if (localStorage.getItem(App.SETUP_SKIPPED_KEY) === 'true') return;
       document.getElementById('setup-modal').classList.remove('hidden');
       App.setup.detectHardware();
+      App.setup.offerToStart();
     },
 
     // What the contribution control says beyond its active button: which
@@ -142,6 +143,24 @@
       if (status) { status.textContent = ''; status.className = 'setup-provider-status'; }
       var keyInput = document.getElementById('setup-provider-key');
       if (keyInput) { keyInput.value = ''; keyInput.focus(); }
+    },
+
+    // "Start with this computer", asked where there is something to switch: the
+    // node answers null elsewhere, and to a page opened from another computer.
+    // What it is now, or null while it is not asked.
+    _startsNow: null,
+
+    offerToStart: async function() {
+      try {
+        var resp = await App.authFetch('/api/admin/config');
+        var now = resp.ok ? (await resp.json()).start_with_computer : null;
+        if (typeof now !== 'boolean') return;
+        App.setup._startsNow = now;
+        document.getElementById('setup-start-with-computer').checked = now;
+        document.getElementById('setup-start-row').classList.remove('hidden');
+      } catch (e) {
+        // Not asked here, then: Settings has the same switch.
+      }
     },
 
     detectHardware: async function() {
@@ -400,6 +419,10 @@
       var autoManage = document.getElementById('setup-auto-manage').checked;
       document.getElementById('summary-auto-manage').textContent = autoManage ? I18n.t('setup.summary_enabled') : I18n.t('setup.summary_disabled');
 
+      document.getElementById('summary-start-row').classList.toggle('hidden', App.setup._startsNow === null);
+      document.getElementById('summary-start').textContent = document.getElementById('setup-start-with-computer').checked
+        ? I18n.t('setup.summary_enabled') : I18n.t('setup.summary_disabled');
+
       var inviteRow = document.getElementById('summary-invite-row');
       if (App.setup._joinedPeer) { inviteRow.classList.remove('hidden'); document.getElementById('summary-invite').textContent = I18n.t('connection.connected'); }
       else { inviteRow.classList.add('hidden'); }
@@ -477,6 +500,21 @@
           { fallback: I18n.t('identity.nickname_failed') }
         );
       }
+      // A request of its own: a system that will not take the entry (Windows, a
+      // path too long) says why, and the rest of the setup is saved all the same.
+      var starts = document.getElementById('setup-start-with-computer').checked;
+      if (App.setup._startsNow !== null && starts !== App.setup._startsNow) {
+        await U.apiAction(
+          '/api/admin/config',
+          {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ start_with_computer: starts }),
+          },
+          function() { App.setup._startsNow = starts; },
+          { fallback: I18n.t('setup.failed_save'), display: 'toast' }
+        );
+      }
       // Opt-in test model. Fire-and-forget after setup is marked done, and
       // fair-share rather than the whole model — a first-run user should not
       // be committed to a full download by a checkbox.
@@ -550,6 +588,7 @@
       App.setup.updateUI();
       document.getElementById('setup-modal').classList.remove('hidden');
       App.setup.detectHardware();
+      App.setup.offerToStart();
       App.setup._renderFinishChip();
     },
 

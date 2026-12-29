@@ -1338,6 +1338,8 @@
   "settings.show_welcome_title": "Willkommens-Tour erneut öffnen",
   "settings.slider_bandwidth_auto": "Automatisch",
   "settings.slider_off": "Aus",
+  "settings.start_with_computer": "Mit diesem Computer starten",
+  "settings.start_with_computer_desc": "SwarmLLM startet von selbst, wenn Sie sich an diesem Computer anmelden, ohne diese Seite zu öffnen. Sonst bleibt SwarmLLM nach einem Neustart aus, bis Sie es wieder öffnen.",
   "settings.storage_breakdown_hint": "Die Auto-Verwaltung darf bis zur oben angezeigten Grenze belegen – einen Anteil Ihres Speicherlimits, der mit Ihrem Beitragsniveau wächst. Mit dem Regler unten ändern Sie die Gesamtgröße.",
   "settings.storage_legend_budget": "Spielraum für die Auto-Verwaltung",
   "settings.storage_legend_free": "Frei",

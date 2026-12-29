@@ -1338,6 +1338,8 @@
   "settings.show_welcome_title": "Otevřít uvítací prohlídku znovu",
   "settings.slider_bandwidth_auto": "Automaticky",
   "settings.slider_off": "Vypnuto",
+  "settings.start_with_computer": "Spouštět s tímto počítačem",
+  "settings.start_with_computer_desc": "SwarmLLM se spustí sám, když se přihlásíte k tomuto počítači, a neotevře tuto stránku. Jinak zůstane SwarmLLM po restartu vypnutý, dokud ho znovu neotevřete.",
   "settings.storage_breakdown_hint": "Automatická správa smí využít nejvýše limit uvedený výše – část vašeho limitu disku, která roste s úrovní příspěvku. Celkovou velikost změníte posuvníkem níže.",
   "settings.storage_legend_budget": "Prostor pro automatickou správu",
   "settings.storage_legend_free": "Volné",
