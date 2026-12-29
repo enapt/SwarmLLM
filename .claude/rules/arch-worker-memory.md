@@ -112,7 +112,7 @@ Idle starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHandle:
 
 ## Large memory pages are taken while free, never waited for
 
-**`large_pages::before_filling`** before a weight or saved prompt fills fresh memory: the kernel stalls to make what it lacks. A/B `SWARMLLM_LARGE_PAGES=always`.
+**`large_pages::before_filling`** before a weight or saved prompt, `before_a_forward` by `pace::Step::begin`: the kernel stalls. A/B `SWARMLLM_LARGE_PAGES=always`.
 
 → `docs/invariants/memory.md` § "Large memory pages are taken while free"
 

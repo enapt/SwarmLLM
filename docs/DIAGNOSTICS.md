@@ -2824,6 +2824,13 @@ after a load (22,700 and 22,600 in one 8B load here), and `sys` in `/usr/bin/tim
 on one machine by how full its page cache is: put both arms under `MIMALLOC_ALLOW_THP=0`, or run them in turn.
 
 ## Attention-kernel A/B — `SWARMLLM_FORCE_STANDARD_ATTN=1`
+**A reply that is slow as a whole** (its first word seconds late, the card idle): read the worker thread's user and system time apart
+(`/proc/<pid>/task/*/stat`). Mostly system time with `compact_stall` counting up is the kernel making large pages (`docs/invariants/memory.md`
+§ "Large memory pages are taken while free"); `DIAG: few large memory pages are free` says the worker has gone over to small ones.
+
+`by_several_mb` on the load line: of `read_mb`, what several threads read at once (#823; A/B `SWARMLLM_READ_THREADS=1`). 0 with a large `read_mb`: the
+last large read came slower than 0.7 GB/s, so the disk is what was waited for.
+
 
 Forces every attention call in the process onto `standard_attention`, so the
 whole daemon runs without the fused kernel and nothing else changes. Pair a run

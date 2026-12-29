@@ -16,12 +16,20 @@
 //! they are the faster to fill (569 MB in 255 ms against 409-461). Replies and
 //! prompts read weights on either as fast.
 //!
+//! A reply asks too, before its forwards ([`before_a_forward`]): a prompt's rows
+//! and a card's answer are fresh memory as well. A 30B whose question of 1,780
+//! tokens is read in 1.7 s took 4 to 20 s of it for some questions while
+//! something else read many files (WSL2, 16 GB, 120 MB free, 3.7 GB of cached
+//! files): the worker's thread stood 95% in the kernel, making large pages.
+//!
 //! Prior art: Redis turns them off for its process at the start
 //! (`disable-thp`, the same `prctl`), as mimalloc does when told to
 //! (`MIMALLOC_ALLOW_THP=0`); the kernel's `defrag` = `defer` is this rule for
 //! the whole machine, and only its administrator's to set. None asks first.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// Bytes filled so far with large pages allowed, and without.
 static FILLED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -36,6 +44,44 @@ pub(crate) fn before_filling(bytes: usize) {
     if let Some(allowed) = kernel::allow_while_free(bytes) {
         FILLED[usize::from(!allowed)].fetch_add(bytes, Ordering::Relaxed);
     }
+}
+
+/// The fresh memory one forward may touch here: a prompt piece's rows, a card's
+/// answer on its way out, a cache that grows.
+const A_FORWARD_FILLS: u64 = 256 << 20;
+
+/// How long one look at the free list stands for the forwards after it. A look
+/// takes 30 µs, and a small model writes a word in 2 ms.
+const A_LOOK_STANDS: Duration = Duration::from_millis(100);
+
+/// When a forward last looked.
+static LOOKED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// A forward is about to run: [`before_filling`]'s question for the memory it
+/// may touch anew, asked again once the last answer is [`A_LOOK_STANDS`] old.
+/// Asked by `pace::Step::begin`, which every forward passes.
+pub(crate) fn before_a_forward() {
+    let mut looked = LOOKED.lock().unwrap_or_else(|p| p.into_inner());
+    if looked.is_some_and(|at| at.elapsed() < A_LOOK_STANDS) {
+        return;
+    }
+    let first_without = {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        kernel::allow_while_free(A_FORWARD_FILLS) == Some(false)
+            && !SAID.swap(true, Ordering::Relaxed)
+    };
+    *looked = Some(Instant::now());
+    if first_without {
+        tracing::info!(
+            "DIAG: few large memory pages are free — replies use small ones until there are more"
+        );
+    }
+}
+
+/// When a forward last looked, for the test that every one does.
+#[cfg(test)]
+pub(crate) fn last_look() -> Option<Instant> {
+    *LOOKED.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// The bytes [`before_filling`] allowed large pages, and those it did not.
@@ -82,7 +128,8 @@ fn free_in_blocks_of(buddyinfo: &str, order: usize, page: u64) -> Option<u64> {
 
 #[cfg(target_os = "linux")]
 mod kernel {
-    use std::sync::{Mutex, OnceLock};
+    use super::Mutex;
+    use std::sync::OnceLock;
 
     /// Whether this process's large pages stand allowed: held while the switch
     /// is set, so what it says is what the kernel was told.

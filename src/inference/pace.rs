@@ -322,6 +322,9 @@ impl Step {
             d.set(depth + 1);
             depth == 0
         });
+        if outermost {
+            crate::inference::large_pages::before_a_forward();
+        }
         let processor_at_start = (outermost && card == CardStep::Judged)
             .then(thread_processor_time)
             .flatten();
@@ -425,6 +428,22 @@ mod tests {
         while t.elapsed() < d {
             std::hint::spin_loop();
         }
+    }
+
+    /// Every forward begins a step, so the choice is made where none can miss it.
+    #[test]
+    fn a_step_asks_whether_large_memory_pages_are_free() {
+        use crate::inference::large_pages::last_look;
+        let began = Instant::now();
+        // Longer than a look stands, so that one of these steps has to look.
+        while began.elapsed() < Duration::from_millis(400) {
+            drop(Step::begin(CardStep::NotJudged));
+            if last_look().is_some_and(|at| at > began) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("no step looked at the free large pages");
     }
 
     #[test]

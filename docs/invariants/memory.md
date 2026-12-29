@@ -8356,8 +8356,8 @@ v0.3.367 there; Gemma 4 26B with 4 of its 30 layers here, 29-37 tokens, 24 words
 `SWARMLLM_SHORT_PROMPT_AHEAD=0`, `~/swarmllm-gate/n1229/s812/ab.sh`): off, every first send waited, 8-160 ms, mean 67; on,
 none did. First word by question 1.10 s mean off, 0.99 on, sooner in 13 of 16. Half the replies of BOTH arms took 1.2-1.9 s:
 the trial replies of the guessers here (#814). Since 2026-12-30 the first ≤ 256 positions of a LONGER prompt go ahead too, to
-the same peers (#819): a pass in pieces sends one while the question is out, the rest after the answer
-(`goes_ahead_of_the_answer`). Prior art: TLS 1.3 early data (RFC 8446 § 4.2.10: rejected early data is no error
+the same peers (#819), where the plan has only one: a pass in pieces sends one while the question is out, the rest after the answer
+(`goes_ahead_of_the_answer`, `one_peer`). Prior art: TLS 1.3 early data (RFC 8446 § 4.2.10: rejected early data is no error
 of the connection, the handshake's verdict decides); curl sends no `Expect: 100-continue` for a small body.
 
 `SwarmMessage::PromptAdmissionAsk` / `PromptAdmissionAnswer`, gated at the SENDER on `features::PROMPT_ADMISSION` (bit 25). The coordinator's wait is keyed `(ask_id, NodeId)` — a fresh id per QUESTION (`pending_prompt_admissions`) — and dispatch resolves only the AUTHENTICATED sender's key (`resolve_connected_peer_id_bytes`). The asked node drops a malformed ask (`ask_is_well_formed`), answers a metered hold with `Refused`, rations weighing (`AskBudget`: 12/min per peer, 60/min in all) and weighs under a FRESH correlation id (`weigh_peer_prompt`): anything keyed or held by a request id is a peer's lever on a live request; the question may NAME it only to leave its own caches out (`IpcAdmitPrompt::weighs_for`, #448). A refusal is ONE class (`ServiceUnavailable`), told the caller in OUR words (`PeerRefusal::in_our_words`, #483 (b) E) — the peer's own (`peer_words`) only to the log; a missing answer is "go ahead". `Refused::counted` (`#[serde(default)]`) says what `layers_that_fit` counts; a NEW `LayersCounted` variant needs a feature bit. Worker side: `arch-worker-memory.md`.
@@ -9277,12 +9277,41 @@ a decoded token 52.6-56.2 ms with 1.3-1.9 GB of its 2.4 on large pages, 51.8-61.
 53.7-56.2 against 51.8-54.9), prompts level. Where large pages ARE free they fill faster (569 MB in 255 ms), which is
 why the free list is asked rather than the pages switched off for good.
 
+**A reply asks too (2026-12-30, FUTURE_WORK #663).** A model on a graphics card fills no weight in this computer's memory, so nothing had
+asked, and large pages stood allowed: what a forward does touch here (a prompt's rows, what the driver writes back) was fresh memory
+the kernel first had to make large pages for. Qwen3 30B-A3B on the 8 GB laptop card and the processor, one question of 1,780 tokens
+after another, 16 GB WSL2 with 120-150 MB free and 3.7 GB of cached files, something else searching through many files beside it; the
+same binary in turn, twelve replies a run (`~/swarmllm-gate/n1230/swing/u1`-`u5`), the seconds to the first word:
+
+| large pages | first word | words a second |
+|---|---|---|
+| allowed (as before) | 1.6-8.3 s | 31-48 |
+| off | 1.6-2.1 s | 32-47 |
+| allowed | 1.9-19.2 s | 19-51 |
+| off | 1.6-2.1 s | 37-54 |
+| allowed | 14.8-28.0 s, every one | - (the run was stopped after 7) |
+
+And with the fix, one build in turn (`w1`-`w4`, the experts in the driver's memory as in those releases): asked before every forward 1.7-2.0 s in 24 of 24 replies,
+never asked (`SWARMLLM_LARGE_PAGES=always`) 3.7-16.5 s and 1.8-20.3 s in twelve each. With the experts' memory filled first (#824) the same machine stalled far
+less even unasked (1.6-2.6 s both ways): which state the memory is in decides, and nothing says beforehand.
+
+In a slow one the worker's thread stood 90-96% in the kernel, the card idle at 210 MHz, `compact_stall` and `allocstall_movable` counting up
+in `/proc/vmstat`. It needs no search beside it, only a page cache that is full: sixteen replies with nothing beside them had first words of
+1.6 to 19.7 s, and one was written at 7 words a second. It is what made this model read 21-41 words a second from one release check to
+the next, and it is not this model's alone: any forward of a worker touches such memory.
+
+So `pace::Step::begin`, which every forward passes, asks `large_pages::before_a_forward` for 256 MB, a look standing for 100 ms (it takes
+30 µs). The kernel is told only when the answer changes: the call takes the lock every page fault of the process waits for. Test:
+`a_step_asks_whether_large_memory_pages_are_free`. `DIAG: few large memory pages are free` is logged once a worker.
+
 **What a change must keep:** a process whose owner switched them off already (`MIMALLOC_ALLOW_THP=0`) is left alone; the
-switch is the whole process's, so nothing is assumed of a thread that fills memory without asking (a conversation's
-cache: it takes what the last answer left); on several memory nodes the one with the least decides.
+switch is the whole process's, so nothing is assumed of a thread that fills memory without asking; on several memory nodes the one with the
+least decides. The daemon itself is left as it was: it holds no weights, and its workers would inherit the switch.
 
 **Prior art:** Redis turns them off for its process (`disable-thp`, the same `prctl`); mimalloc has the switch
-(`allow_thp`); the kernel's `defrag` = `defer` is this rule for a whole machine (`admin-guide/mm/transhuge`).
+(`allow_thp`); the kernel's `defrag` = `defer` is this rule for a whole machine (`admin-guide/mm/transhuge`), and what Go's guide,
+MongoDB 8 and TCMalloc ask an administrator to set; Go took its own `MADV_COLLAPSE` out again for these stalls (golang/go#63334).
+None asks the free list first.
 
 ## Moved from arch-worker-memory.md (trim of 2026-11-17)
 

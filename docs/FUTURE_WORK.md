@@ -2162,19 +2162,6 @@ failure to bind is no error), behind a look at everything that judges an address
 
 ### Speed on one computer
 
-#### #663 — The 30B mixture-of-experts on card and processor decodes 22-35 tok/s from run to run on one idle machine
-`P3` · perf-local · **OPEN** (measure first) — 2026-12-22 · related: gotchas #1024 (decode width luck), #1042 (warm-up slope), #1086
-
-**Seen at v0.3.357's cut.** Qwen3 30B-A3B (2-bit), too big for the 8 GB card, in the release check's placement. The
-idle re-time of the published v0.3.356 (card 754 MiB, 0 %) read 35.25 and 25.18 in its two arms, then 32.98, 34.51 and
-21.55 in three more; the v0.3.357 gate read the candidate at 22.6-29.7 against the previous release's 33.1-35.7
-(0.76x); its 6-rep re-run, every arm at `decode_threads=4`, read 1.01x, with the PREVIOUS binary's last arm at
-23.8-32.5. One gate arm's width was 2 (calibration luck, #1024); the others were not: a slow phase of whole replies past
-the warm-up (#1042), on either binary. Unknown: heat (the processor near 95 °C, #1086), expert weights paged in from
-the page cache, or where a load put the experts. Next: one arm × 12 replies with the safety kit's telemetry (processor
-temperature, clocks) and `-v` per-reply timings, then a slow reply's card vs processor time per layer. It sets the
-README's MoE row (25-35 at v0.3.357) and every gate's MoE verdict.
-
 #### #629 — A sampled reply checks one guess a place, where a check of several costs the same
 `P4` · perf-local, model-independent · **OPEN, demoted 2026-12-19 (premise checked)** — 2026-12-19 · related: #628 (coupled noise), #134 (draft trees)
 
@@ -6545,6 +6532,7 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 **Closed 2026-12-28** (#795, #801)
 
 - #815 — A computer that restarts over and over says nothing about why — a run's end is told since v0.3.368 (`last_run`), CLOSED on a read 2026-12-30: that rented machine now runs 1.4-2.2 hours at a time and each run was stopped when asked, no `last_run` → `docs/invariants/state-and-config.md` § "A run says how it ended"
+- #663 — The 30B mixture on card and processor wrote 21-41 words a second from one run to the next, and its first word took 1.6 s or 28 — FIXED 2026-12-30: the kernel stopped the worker to make large memory pages out of a full page cache (`large_pages::before_a_forward`) → `docs/invariants/memory.md` § "Large memory pages are taken while free"
 - #822 — One prompt chunk the graphics card had no room for made a model that works partly on the processor read every later question at half speed until it was loaded again — FIXED 2026-12-30 (`layers::prompt_card_hold`: ten minutes, longer each time, never for good) → `docs/invariants/inference.md` § "A split's prompt chunk is as large as the card has room for"
 - #821 — A long question to a mixture model beside a graphics card was read by the processor: 52 s for 3,855 tokens that take 5-10 — FIXED 2026-12-30 (since v0.3.353: over 2,048 tokens in one forward at eight picks a token, the first call of the experts' kernel was handed the whole forward's list and refused it) → `docs/invariants/inference.md` § "The first call of a chunk cut in several hands over the whole chunk's picks"
 - #820 — A computer that keeps part of its layers beside its card copied them again for every short piece of a prompt — FIXED 2026-12-30: a pass is cut by what its pieces take each computer (`prompt_chunks::cut_by`, `daemon::state::piece_times`) → `docs/invariants/network.md` § "A split reads its prompt in pieces". Read it on the real line after the release (Gemma 4 26B in Australia).
