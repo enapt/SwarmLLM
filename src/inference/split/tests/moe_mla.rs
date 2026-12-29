@@ -1140,6 +1140,9 @@ fn the_experts_mmq_groups_its_pairs_by_expert_and_no_pick_reads_past_them() {
         vec![1, 0, 2, 2, 0, 1],
         "each pair reads its token's row"
     );
+    // The first call of a longer chunk hands over the whole chunk's picks: its
+    // own six are grouped as they were, the rest left alone (#821).
+    assert_eq!(group(&[3, 1, 0, 3, 1, 2, 2, 0]), (src1, dst, bounds));
     let (src1, dst, bounds) = group(&[3, 1, 0, 9, 1, 2]);
     assert_eq!(
         bounds,

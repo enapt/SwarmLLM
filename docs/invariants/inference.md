@@ -11338,6 +11338,29 @@ and 72-76 in `test-split` with capture, 40 without, against llama.cpp's 80.3. Ca
 the 4B as it lifted the 0.8B; which change since 10-11 did it is not established. The step is
 not card-bound: 13-14 ms, 1,540 launches.
 
+## The first call of a chunk cut in several hands over the whole chunk's picks (2026-12-30, #821)
+
+**The rule.** A kernel's operand is checked for AT LEAST the length it reads, never for exactly that. `layers::own_storage` copies a view that starts part-way
+into a buffer, and keeps one that starts at its beginning: the first piece of a chunk is such a view, and its storage is the whole chunk's. The kernels are
+told how much to read (`swarm_mmq_expert_ids` looks at `n_pairs` picks).
+
+**Seen.** `MoeFfn::stacked_products` runs a prompt's experts in calls of `MMQ_PAIRS_PER_CALL`, 2,048 tokens at eight picks. `ExpertPairs::new` asked for exactly
+that many picks, so the first call of any forward of more was refused, "16896 picks for 2048 tokens of 8", and the processor ran the layer's experts, for
+every such layer. `ExpertPairs::quantize`, one function down, already took a longer buffer. From v0.3.353 (2026-12-19) to v0.3.368, for a mixture model that keeps
+experts in the machine's memory beside a card with room for a forward over 2,048 tokens (`PromptReader::CardCopyingWeights` reads up to 4,096); gpt-oss picks
+four, so its calls take 4,096 tokens and never met it.
+
+**Measured** on the released v0.3.368 (Qwen3 30B-A3B Q2_K in two parts on an 8 GB card, `~/swarmllm-gate/n1230/head.sh`, prompts read whole): 2,023 tokens and an
+answer of 12 in 4.6 s, 3,855 tokens in **52.0 s**. It was found because #820 first cut a prompt in pieces of 2,112: the pass took 49.8 s where the same arm
+took 6.8 s in pieces of 1,408. With the check put right the same 3,855 tokens read whole take 8.0-8.8 s, and 6.5-6.9 s cut in two (#820); no fallback in six runs.
+
+It happened once a load: after a fallback `prompt_room_tokens` answers 0 (`layers::prompt_card_fell_back`), and every later prompt of that worker is read 512
+tokens a forward. So one question took ten times as long, and all after it copied the experts more often than they had to (4,116 tokens there: 15.1 s).
+
+Why nothing showed it: the fallback is right by design (a card out of memory) and warns once per process. The gate's mixture prompt is ~1,800 tokens.
+Test: `the_experts_mmq_groups_its_pairs_by_expert_and_no_pick_reads_past_them` (a longer list groups its own picks as before; card only).
+**Prior art:** none needed; the sibling's own check.
+
 ## A mixture-of-experts layer stacked on the card is captured too (2026-10-14, FUTURE_WORK #138 (2))
 
 **What refused it.** `decode_graph_ineligibility` let no MoE layer into a capture ("unchecked").

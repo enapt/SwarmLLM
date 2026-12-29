@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #821**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #822**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -6549,6 +6549,7 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 
 **Closed 2026-12-28** (#795, #801)
 
+- #821 — A long question to a mixture model beside a graphics card was read by the processor: 52 s for 3,855 tokens that take 5-10 — FIXED 2026-12-30 (since v0.3.353: over 2,048 tokens in one forward at eight picks a token, the first call of the experts' kernel was handed the whole forward's list and refused it) → `docs/invariants/inference.md` § "The first call of a chunk cut in several hands over the whole chunk's picks"
 - #820 — A computer that keeps part of its layers beside its card copied them again for every short piece of a prompt — FIXED 2026-12-30: a pass is cut by what its pieces take each computer (`prompt_chunks::cut_by`, `daemon::state::piece_times`) → `docs/invariants/network.md` § "A split reads its prompt in pieces". Read it on the real line after the release (Gemma 4 26B in Australia).
 - #819 — A split's prompt waited a whole round trip for its peers' word on their room before its first piece left — FIXED 2026-12-30: the first 256 positions go ahead of it, and three full pieces are out at once → the same section
 - #818 — A long question to a split left the far computer idle for half a second: its first piece was answered before the second was sent, and that first piece was a full one — FIXED 2026-12-30: short pieces first, and several at once to a computer that has its layers loaded; 11-24% off a short answer to 500-4,100 tokens over 140 ms → `docs/invariants/network.md` § "A split reads its prompt in pieces". Read it on the real line after the release.

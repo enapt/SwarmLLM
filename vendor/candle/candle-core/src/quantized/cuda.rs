@@ -1527,8 +1527,10 @@ impl ExpertPairs {
     /// The pairs of `tokens` tokens' `topk` picks over `n_experts` experts,
     /// as the router made them: `ids[r]` is pair r's expert, pair r token r /
     /// topk's pick r % topk. Grouped by expert on the card
-    /// (`swarm_mmq_expert_ids`), each expert's pairs in pair order. `None`:
-    /// no room for the ids.
+    /// (`swarm_mmq_expert_ids`), each expert's pairs in pair order. `ids` may be
+    /// the start of a longer list, as `quantize`'s input may: the first call of
+    /// a chunk cut in several hands over the whole chunk's (#821). `None`: no
+    /// room for the ids.
     pub fn new(
         dev: &CudaDevice,
         ids: &CudaSlice<u32>,
@@ -1538,7 +1540,7 @@ impl ExpertPairs {
     ) -> Result<Option<Self>> {
         use cudarc::driver::DevicePtr;
         let n_pairs = tokens * topk;
-        if ids.len() != n_pairs || n_pairs == 0 {
+        if ids.len() < n_pairs || n_pairs == 0 {
             crate::bail!(
                 "ExpertPairs: {} picks for {tokens} tokens of {topk}",
                 ids.len()
@@ -1560,7 +1562,7 @@ impl ExpertPairs {
         let code = {
             let (i_ptr, _i) = ids.device_ptr(&stream);
             let (o_ptr, _o) = grouped.device_ptr(&stream);
-            // SAFETY: `ids` holds `n_pairs` entries and `grouped` the length
+            // SAFETY: `ids` holds at least `n_pairs` entries and `grouped` the length
             // `swarm_mmq_expert_ids_len` gave, both on `stream`.
             unsafe {
                 candle_kernels::ffi::swarm_mmq_expert_ids(
