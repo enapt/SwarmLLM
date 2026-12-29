@@ -1089,6 +1089,37 @@ From the rules file (moved 2026-11-29):
 **`update_restart::restart_into(state, exe, &drained)`** is the only way to restart into an update (`exec_into` is private) and refuses once `SharedState::shutdown` has been asked: a stop that lands while an update downloads, drains or installs — inside the supervisor's 10 s grace too — must not become a restart. Both restart paths (the automatic install, the dashboard's Apply & Restart) go through it; `install_and_restart` also asks before installing and after the drain. Guards `a_node_asked_to_stop_is_not_restarted_into_its_update`, `a_node_asked_to_stop_does_not_install_and_restart_into_its_update`. **It closes every connection before the exec** (2026-11-05, #407): `state.events.close_before_restart` (`CloseBeforeRestart`) is asked ONLY by `restart_into` and answered ONLY by the network manager's loop (`close_every_connection`), at most `CLOSE_BEFORE_RESTART_WAIT`; the stop is asked again after it. Tests `a_restart_closes_every_connection_before_it_execs`, `a_stop_asked_while_connections_close_is_not_a_restart`. **The drain before it counts work IN FLIGHT** (`SharedState::active_inference_load` beside `active_pipelines`), never `serving_models`, whose entries are permanent (prune's `last_served_at`): every update of a node that had served a peer waited the whole 600 s (field report 2026-11-08); test `a_model_served_earlier_does_not_hold_an_update`. **And a reply held between two forwards** (`ModelProcessPool::models_with_inflight_requests` → `WorkerHandle::in_use`): a peer's split reply has nothing in flight here between its words, and the in-flight count alone restarted mid-reply; test `a_peers_reply_between_two_forwards_holds_an_update`. **And it stops ADMISSION first** (2026-11-12, #444): from its start `peer_work_hold_now` answers `PeerWorkHold::Updating` — a peer's new request refused out loud, running work served, the capability withdrawn and broadcast at once (`UpdateDrain::started`) — until the drain's `Drained` drops; `restart_into` REQUIRES it, so no restart skips the drain or lets new work in before the exec, and a restart that never comes gives the work back. Test `an_update_takes_no_new_work_from_other_computers_while_it_drains`. → `docs/invariants/state-and-config.md` § "The drain stops new work for other computers first"
 
 
+## A run says how it ended, and the next one tells the swarm (2026-12-29, FUTURE_WORK #815)
+
+**Rule.** `daemon::state::last_run` keeps one record in redb: that this run began, that it still goes, how it ends. An end
+is written the moment it is known: by the supervisor BEFORE it drains (whoever stops a program may not wait for the drain), and
+by `restart_into` before the exec, which nothing survives. The next run reads it. Nothing written means nobody asked:
+`killed`, or `machine_restarted` where the computer has started again since (Linux's boot id, elsewhere the start time).
+For a day after an unasked end it goes out as `NodeCapability::last_run`, and is in `/api/admin/peers`,
+`examples/fleet_report.py` and the diagnostics report.
+
+**What it replaces.** On 2026-12-29 two of our nodes lost and regained one computer 62 times in 55 minutes, its uptime starting
+over each time. Its kernel, a failing subsystem, a watchdog and a rebooting machine all looked alike from here. The time of
+the first one fitted a change of ours; the rest did not, and nothing could be proven without a log nobody here can open.
+
+**What a change must keep:**
+- *Nothing acts on it.* A kill by hand, a power cut and a closed window on Windows look like a crash (Chromium's clean-exit
+  flag has the same trap), so it is shown, and nothing is refused, switched off or priced by it.
+- *The exit status says it too*: `supervisor::run` returns what failed and `Daemon::run` ends in an error, so the process exits with 1. Our
+  systemd units say `Restart=on-failure`; until 2026-12-29 a node whose API could not bind its port, or whose network task ended, exited
+  with 0 and stayed down.
+- *A restart that failed is not an end*: `note_run_goes_on`. Test `a_restart_that_failed_is_not_how_the_run_ended`.
+- *It does not grow with a loop*: 200 ends at most, a day long. *A long run writes seldom*: after a tenth of its age, hourly at
+  most, ~250 writes in ten days.
+- *A word, never a text*: a peer's is held to 40 letters (`keep_last_run_bounded`).
+- *An update that never comes*: a run shorter than 30 s never looks for one. Looking at once would ask GitHub 360 times an hour
+  in a ten-second loop (60 are allowed an address), so it needs a spacing of its own kept across restarts. Not built.
+
+Prior art: Chromium keeps a clean-exit flag and a streak of crashes; Firefox's `DriverCrashGuard` writes a mark, flushed, before a
+risky step and takes a leftover for a crash; systemd names an end by `Result` (`exit-code`, `signal`, `oom-kill`, `watchdog`) and counts
+`NRestarts`, for whoever is at the machine. Tests: `daemon::state::last_run::tests`,
+`how_the_daemon_ends_is_written_for_the_next_run`, `how_the_last_run_ended_is_kept_as_a_word_only`.
+
 ## Single-source-of-truth helpers — SharedState, live config and credits
 
 Each names the ONE place a decision is made. A second implementation of any of

@@ -32,8 +32,12 @@ never a version. Also, for each peer:
   an older build).
 - `host_asked` — on a virtual machine whose host took back idle memory: how its
   last ask for that memory went (`held_mb` by the host then, `wanted_mb`,
-  `returned_mb`, `took_s`, `pressed` past what was free, `ended`); `null`
-  elsewhere.
+  `returned_mb`, `took_s`, `ended`); `null` elsewhere.
+- `last_run` — for a day after its SwarmLLM ended without being asked to: how the
+  last run `ended` (`killed` by the system or by hand, `machine_restarted`,
+  `failed:` and the part of the program that failed, `panicked`; `stopped` or
+  `updated` where only an earlier one ended so), `lived_s`, and how many ended so in
+  a day (`unasked_a_day`); `null` otherwise.
 - `context_ceiling_tokens` — the longest conversation it serves.
 - `links` — its live connections: direct or `relayed_via` a relay, who dialled,
   for how many `seconds`.

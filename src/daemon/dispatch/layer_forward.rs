@@ -2367,6 +2367,7 @@ mod tests {
             auto_manage: None,
             updates_itself: None,
             update_trouble: None,
+            last_run: None,
             storage: None,
             models_served: None,
             resident_layers: Vec::new(),

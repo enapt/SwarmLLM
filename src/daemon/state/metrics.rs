@@ -167,6 +167,10 @@ pub struct MetricsProviders {
     /// restart (FUTURE_WORK #226). Read through `SharedState::served_lifetime`,
     /// written through `persist_served_lifetime` — `daemon::state::lifetime`.
     pub lifetime_served: super::lifetime::LifetimeLedger,
+    /// That this run began, how it ends, and how the last one did (#815). Written
+    /// only by `SharedState::{begin_run, note_run_lives, note_run_ends,
+    /// note_run_goes_on}`, read through `last_run` — `daemon::state::last_run`.
+    pub run_record: super::last_run::RunRecord,
     /// What each computer and this one did for each other, in whole requests,
     /// kept across restarts — the peer list's give and take. Written ONLY by
     /// `SharedState::note_request_served_for_a_peer` (ran for them) and

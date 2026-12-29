@@ -944,6 +944,25 @@ pub struct HostAsked {
     pub ended: String,
 }
 
+/// How a computer's last run of this program ended, where one ended within a day
+/// that nobody had asked to (#815). A field a later build leaves out reads as its
+/// default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LastRun {
+    /// `killed` (nothing was written: the system or somebody ended the program),
+    /// `machine_restarted` (the same, and the computer has started again since),
+    /// `failed:` and the subsystem's name, `panicked`; or `stopped` / `updated`
+    /// where that was the last one, and an earlier one ended unasked. Text, so that
+    /// a later build's new word does not cost an older one the whole capability.
+    pub ended: String,
+    /// How long it lasted, seconds: as of the last time it said so, up to a tenth
+    /// or a health tick (30 s) less than it did.
+    pub lived_s: u64,
+    /// Runs that ended unasked in the last 24 hours, 200 at the most.
+    pub unasked_a_day: u32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeCapability {
     pub node_id: NodeId,
@@ -1222,6 +1241,13 @@ pub struct NodeCapability {
     /// this struct travels inside every message's enum.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_trouble: Option<Box<UpdateTrouble>>,
+
+    /// How its last run ended, for a day after one ended unasked. For DISPLAY only:
+    /// a computer that left and came back 62 times in an hour could not be told from
+    /// one with a bad line, nor a program that was killed from one that failed.
+    /// Absent otherwise, and from an older build. Boxed like the field above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run: Option<Box<LastRun>>,
 
     /// This computer's storage for parts: its limit, what it holds, and what of
     /// that it would give back for a part of a model people ask for more
@@ -1791,6 +1817,17 @@ impl NodeCapability {
             let of_a_word = |b: u8| b.is_ascii_lowercase() || b == b'_';
             if trouble.met.len() > 32 || !trouble.met.bytes().all(of_a_word) {
                 trouble.met.clear();
+            }
+        }
+    }
+
+    /// A peer's [`Self::last_run`] as a reader keeps it: a word of ours, or a later
+    /// build's, with at most a subsystem's name behind it.
+    pub fn keep_last_run_bounded(&mut self) {
+        if let Some(last) = self.last_run.as_mut() {
+            let of_a_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b':';
+            if last.ended.len() > 40 || !last.ended.bytes().all(of_a_word) {
+                last.ended.clear();
             }
         }
     }
@@ -2557,6 +2594,35 @@ mod version_compat_tests {
         assert_eq!(kept_as(both), (3, both.to_string()));
         assert_eq!(kept_as("<b>hello</b>"), (3, String::new()));
         assert_eq!(kept_as(&"x".repeat(5_000)), (3, String::new()));
+    }
+
+    /// How a computer's last run ended crosses in a word (#815); a text of a peer's
+    /// own choosing does not, and a computer with nothing to say sends nothing.
+    #[test]
+    fn how_the_last_run_ended_is_kept_as_a_word_only() {
+        let mut cap: NodeCapability = serde_json::from_value(base_fields()).unwrap();
+        assert_eq!(cap.last_run, None);
+        assert!(serde_json::to_value(&cap)
+            .unwrap()
+            .get("last_run")
+            .is_none());
+        let mut kept_as = |ended: &str| {
+            cap.last_run = Some(Box::new(LastRun {
+                ended: ended.into(),
+                lived_s: 97,
+                unasked_a_day: 62,
+            }));
+            let sent = serde_json::to_value(&cap).unwrap();
+            let mut heard: NodeCapability = serde_json::from_value(sent).unwrap();
+            heard.keep_last_run_bounded();
+            let kept = heard.last_run.unwrap();
+            assert_eq!((kept.lived_s, kept.unasked_a_day), (97, 62));
+            kept.ended
+        };
+        assert_eq!(kept_as("killed"), "killed");
+        assert_eq!(kept_as("failed:NetworkManager"), "failed:NetworkManager");
+        assert_eq!(kept_as("<b>hello</b>"), "");
+        assert_eq!(kept_as(&"x".repeat(5_000)), "");
     }
 
     /// A node that predates `ram_model_budget_mb` states no budget, and a

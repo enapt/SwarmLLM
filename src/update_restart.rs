@@ -454,7 +454,11 @@ pub async fn restart_into(
     // figures at a stop here: write them now, or the asks of the last ten
     // minutes are lost to every update (#491).
     crate::model::auto_manage::demand_kept::keep_now(state);
-    NotRestarted::Failed(exec_into(exe))
+    // Nothing after the exec can write it.
+    state.note_run_ends(crate::daemon::state::last_run::UPDATED);
+    let failed = exec_into(exe);
+    state.note_run_goes_on();
+    NotRestarted::Failed(failed)
 }
 
 fn stop_asked(state: &SharedState) -> bool {
@@ -1050,6 +1054,22 @@ mod tests {
             matches!(outcome, NotRestarted::StopAsked),
             "a node asked to stop tried to restart into its update: {outcome:?}"
         );
+    }
+
+    /// A restart that failed leaves the run going: how it ends is still to come, and
+    /// is not "updated" (#815).
+    #[tokio::test]
+    async fn a_restart_that_failed_is_not_how_the_run_ended() {
+        let (dir, state) = restart_test_state();
+        state.begin_run();
+        let drained = drain(&state).await;
+        let missing = dir.path().join("no-such-swarmllm");
+        let outcome = restart_into(&state, &missing, &drained).await;
+        assert!(matches!(outcome, NotRestarted::Failed(_)), "{outcome:?}");
+        // The next start, after this one was killed.
+        state.begin_run();
+        let last = state.last_run().expect("it ended unasked");
+        assert_eq!(last.ended, "killed");
     }
 
     fn restart_test_state() -> (tempfile::TempDir, Arc<SharedState>) {

@@ -28,6 +28,7 @@ pub(crate) mod forward_streams;
 pub(crate) mod fresh_slice_asks;
 mod hf;
 pub(crate) mod hop_reports;
+pub(crate) mod last_run;
 pub(crate) mod lifetime;
 mod load_rate;
 pub(crate) mod manifest_sync;
@@ -1722,6 +1723,7 @@ impl SharedState {
                 segment_bytes_out: AtomicU64::new(0),
                 tokens_served: AtomicU64::new(0),
                 lifetime_served: lifetime::LifetimeLedger::load(&db),
+                run_record: last_run::RunRecord::default(),
                 peer_exchange: peer_exchange::PeerExchange::load(&db),
                 work_for_others: work_for_others::WorkForOthers::load(&db),
                 channel_metrics: ChannelMetricsSet::new(),

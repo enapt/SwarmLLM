@@ -54,7 +54,7 @@ pub use network::{
     BUILD_TAG_UNKNOWN, MAX_REQUESTER_GUESSES, MAX_SHARDS_PER_ANNOUNCE,
 };
 pub use node::{
-    features, ContributionLevel, CpuInfo, ExpertBanks, GivesWay, GpuInfo, HostAsked,
+    features, ContributionLevel, CpuInfo, ExpertBanks, GivesWay, GpuInfo, HostAsked, LastRun,
     LatencyObservation, ModelServed, NodeCapability, NodeStats, OnProcessorBecause, PartMove,
     PartMoveKind, PartsNotListed, PeerExchangeResponse, PeerInfo, PlannedRun, ResidentLayerRange,
     ResidentModelLayers, RttMinimum, StorageKept, StorageLimitKind, StorageRoom, UpdateTrouble,

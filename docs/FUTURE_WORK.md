@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #815**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #816**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -2149,7 +2149,8 @@ identify-push, which is how they reach the DHT; libp2p relay v2 reservations las
 
 **Now:** the node listens on `/ip4` for TCP and QUIC; IPv6 is dialled but never answered. Many home and mobile lines
 that share one IPv4 address have a public IPv6 one each: two such computers use the relay where IPv6 would be direct.
-**Next:** count, over the fleet, the computers without a direct IPv4 path; then listen on `/ip6/::` beside it (a
+**Counted 2026-12-29:** none of 7: every computer is reached directly over IPv4 from here.
+**Next:** wait for the first that is not; then listen on `/ip6/::` beside it (a
 failure to bind is no error), behind a look at everything that judges an address (`pool` LAN membership,
 `dashboard_trust`, `relay.rs`, private mode): each has to know a home IPv6 address from a public one first.
 
@@ -5029,6 +5030,18 @@ now waits for the machine's too on a Mac, on the same helper (`await_memory_back
 **Next:** the same pair on that Mac: the log line "a stopped model's memory was waited for" with how long it took, and no refusal.
 **Keep:** a busy model is never let go; the wait only follows an unload. Off: `SWARMLLM_MACHINE_MEMORY_BACK=0`; `=1` turns it on elsewhere.
 
+#### #815 — A computer that restarts over and over says nothing about why
+`P2` · diagnosis / reliability · **built 2026-12-29**, residual below · measured from this node, v0.3.367; related: #793, #803
+
+**Now:** a rented virtual machine (8 GB) left and came back 62 times in 55 minutes, seen alike by two of our nodes, its uptime starting over each time: runs of 8-40 s and of
+130-150 s, gaps of ~10 s. After an hour and a half and a gap of 52 s it came back with 5 GB in its host's balloon and stayed. Not the ask of its host (#793): none was made in any run that
+ended. A node now records how each run ends and tells the swarm for a day after one ended unasked (`last_run` in `/api/admin/peers`, the fleet report, the diagnostics report). Found beside it: a node whose network or API failed exited with 0, which `Restart=on-failure` (our units) reads as a stop, and stayed
+down; it exits with 1 now. → `docs/invariants/state-and-config.md` § "A run says how it ended".
+**Next:** (1) read `last_run` of that computer once it runs a release with this: `killed`, `machine_restarted` or `failed:<subsystem>` each lead elsewhere. (2) A run shorter than 30 s never looks for an
+update, so a release that dies at its start cannot be healed by the next one: look at once after such runs, spaced across restarts (GitHub allows 60 looks an hour). (3) A window closed on Windows ends the
+program without its drain and reads as `killed`: `tokio::signal::windows::ctrl_close` and its siblings, tested on Windows. (4) Any failed dial spends one of a lost peer's five
+re-dials: all five went within 6 s of a restart (`connections::schedule_redial_retry`).
+
 #### #803 — A computer whose look for an update fails stays behind for hours, and nobody can see why
 `P2` · updates · **built 2026-12-28**, residual: why the reported machine's requests fail after a start · from a field report (v0.3.365); related: #793
 
@@ -5054,14 +5067,11 @@ probably reaches the fast cores (not measured).
 #### #814 — A split's first word waits for 1 MB of numbers whenever the guessers beside its first part have their turn
 `P3` · splits / latency · **OPEN** — 2026-12-29 · found measuring #812; related: #808, #786, #745
 
-**Now:** the guessers here read the far end's rows, and those of the prompt's end cross in ONE message with the first token:
-Gemma 4 26B, Thailand to Australia, 986 KB, 0.95-1.5 s of link where 0.2 is the line's own. #808 has them sit out 2, 4, 8,
-16 replies where the far end guessed better; the replies between are their trials, and each still starts 0.7-0.8 s late. With
-replies of 24 words after a fresh start that was 16 of 40: such a reply may end before it says who was better (`TELLS_FROM`),
-so the wait before the next trial need not double (not checked which).
-**Next:** (1) the first token alone and the rows behind it (a message of their own, gated on a feature bit), so a trial costs its
-bandwidth and not the first word; (2) no trial for a reply whose `max_tokens` cannot give a verdict. Rows as f16 or a
-narrower layer set would shrink it as well.
+**Now:** the guessers here read the far end's rows, and those of the prompt's end cross in ONE message with the first token: Gemma 4 26B, Thailand to Australia, 986 KB, 0.95-1.5 s of
+link where 0.2 is the line's own. #808 has them sit out 2, 4, 8, 16 replies where the far end guessed better; the replies between are their trials, and each still starts 0.7-0.8 s
+late. Of 40 replies of 24 words 16 were trials (measured), since one that ended before a verdict left the wait at two; built 2026-12-29: it doubles then too, which over one route is 4 of 40 where it was 13 (`whose_round::a_trial_told_nothing`).
+**Next:** the first token alone and the rows behind it (a message of their own, gated on a feature bit), so a trial costs its bandwidth and not the first word: worth 0.7 s in one reply of 17 now. Rows as
+f16 or a narrower layer set would shrink it as well.
 **Keep:** which end guesses better is only learnt from a trial; a mixture placed whole (#787) has no such split.
 
 #### #810 — A model held here as two runs with a gap between them never moves onto the card
@@ -5551,8 +5561,12 @@ Its disk: revisit (4); the rest: its loader. Also (3c) on a native NVMe machine.
 **Tried 2026-12-28 on GitHub's macOS 15.8.3 runner** (`bench/mac-gpu/login.sh`, branch `bench/mac-gpu`): `launchctl bootstrap
 gui/<uid>` starts a linker-signed, otherwise unsigned program; it gets 256 open files whatever `ProcessType` says (10,240 from a shell,
 no hard limit), the default quality of service, and user-initiated (0x15 against 0x11) with `ProcessType` `Interactive`.
-**Next:** a "Start with this computer" switch that writes `~/Library/LaunchAgents/<label>.plist` and runs `launchctl
-bootstrap gui/<uid>`.
+**Prior art** (looked up 2026-12-29): `auto-launch` and Tauri's plugin over it, Ollama, Syncthing. One entry per user, written by the program itself: a LaunchAgent plist, `HKCU\...\Run`,
+`~/.config/autostart/*.desktop` (`$APPIMAGE` for an AppImage). Their traps: an unquoted path with a space; an entry the owner had deleted made again (Ollama guards against it); "the file is there" read as "it
+will start", while Task Manager (`StartupApproved\Run`) and Login Items switch it off apart from the file; a spawned `schtasks` or PowerShell, which virus scanners report where an entry written in-process passed.
+**Next:** a "Start with this computer" switch on all three, off until the owner turns it on, writing the entry and starting nothing: `launchctl bootstrap` beside a node in Terminal starts a second one, and
+`bootout` from the dashboard ends the one that is asked. `RunAtLoad` without `KeepAlive`, which would undo a stop. Started that way it opens no browser tab. A program that has moved rewrites its own entry at its
+next start, and only an entry that is there. A packaged Linux install names its service instead. The security page says "adds no autostart entry": it then says who can add one.
 **Keep:** (1) a program launchd starts asks for Local Network access (macOS 15+), one started in Terminal does not
 (Apple TN3179): refused, it finds no computer at home and says nothing, so the dashboard has to; (2) without
 `ProcessType` launchd throttles it; (3) the update's hand-over starts the new program itself, and launchd's

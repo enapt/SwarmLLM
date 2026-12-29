@@ -1207,6 +1207,8 @@ impl HealthMonitor {
                     // written only when it changed, so an idle node writes
                     // nothing, and a crash loses at most one tick of it.
                     self.shared_state.persist_served_lifetime();
+                    // That this run still goes, for the next one to say how long (#815).
+                    self.shared_state.note_run_lives();
                     // …and what each computer and this one did for each
                     // other (the peer list's give and take), the same way.
                     self.shared_state.persist_peer_exchange();
@@ -1765,6 +1767,8 @@ impl HealthMonitor {
                 .try_read()
                 .ok()
                 .and_then(|update| update.trouble.clone().map(Box::new)),
+            // And how its last run ended, where one ended unasked today (#815).
+            last_run: self.shared_state.last_run().map(Box::new),
             // Its storage limit, what it holds and what it would give back
             // (#400): what a peer hands it a part to fetch by. Not said when
             // the reading failed — a peer then reads the free disk, as before.
@@ -3708,6 +3712,7 @@ pub(crate) mod tests {
             auto_manage: None,
             updates_itself: None,
             update_trouble: None,
+            last_run: None,
             storage: None,
             models_served: None,
             resident_layers: Vec::new(),

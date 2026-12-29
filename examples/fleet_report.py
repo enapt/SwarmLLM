@@ -119,6 +119,13 @@ def peer_lines(peer, now, every):
     lines = [head]
     if peer.get("inference_held_because"):
         lines.append(f"  takes no work: {peer['inference_held_because']}")
+    # A run that ended with nobody asking, within the last day.
+    last = peer.get("last_run")
+    if last:
+        lines.append(
+            f"  ITS PROGRAM ENDED UNASKED {last['unasked_a_day']} time(s) in a day;"
+            f" the last run: {last['ended'] or '?'} after {last['lived_s']} s"
+        )
     if peer.get("releases_behind"):
         lines.append(f"  {peer['releases_behind']} release(s) behind")
     if storage:

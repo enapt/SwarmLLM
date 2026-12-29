@@ -72,6 +72,8 @@ pub(crate) fn capability_as_kept(
     cap.keep_host_asked_bounded();
     // And what its looks for an update meet.
     cap.keep_update_trouble_bounded();
+    // And how it says its last run ended.
+    cap.keep_last_run_bounded();
     // Its round-trip minima too (#540): finite, in range, none about itself.
     cap.keep_rtt_minima_bounded();
     cap.issued_at_ms = crate::daemon::state::swarm_use::issued_at_as_kept(
@@ -441,6 +443,12 @@ pub fn serialize_peer_to_json(
                 .capability
                 .as_ref()
                 .and_then(|c| c.update_trouble.clone())),
+        );
+        // How its last run ended, for a day after one ended unasked
+        // (`NodeCapability::last_run`); `null` otherwise.
+        o.insert(
+            "last_run".into(),
+            serde_json::json!(peer.capability.as_ref().and_then(|c| c.last_run.clone())),
         );
     }
     if include_addresses {
@@ -928,6 +936,13 @@ pub async fn diagnostics(
             )
         );
         let _ = writeln!(out, "requests: {}", stats.requests_made);
+    }
+    if let Some(last) = ss.last_run() {
+        let _ = writeln!(
+            out,
+            "last run: {} after {} s; {} ended unasked in the last day",
+            last.ended, last.lived_s, last.unasked_a_day
+        );
     }
 
     let _ = writeln!(out, "anchor_mode: {}", ss.config.node.anchor_mode);

@@ -14759,7 +14759,8 @@ keeps 2.69 of 5.95 guesses a block (`FUTURE_WORK_ARCHIVE.md`, #428 stage 1).
 
 So what a reply showed is kept, by the model, its machines in order and the kind of reply (`whose_round::Shown`). Where the far end won, the guessers here sit out the next 2 replies, then 4, 8 and 16 between the
 trials they lose (`the_guessers_here_sit_out`): no row is asked, and a split of three computers or more hands its checks straight on (`verify_may_chain` holds them back while rows are asked). Where they won they
-start with the rounds, and the far end's trial comes after 16. The far end's lapses an hour after the last reply over the run; theirs an
+start with the rounds, and the far end's trial comes after 16. A trial that ends before a verdict doubles the wait like one they lost (2026-12-29, #814): it stayed at two, so
+of 40 replies of 24 words 16 were such trials (measured; 13 by the rule over one route), each with its first word 0.7-0.8 s later and nothing learnt; 4 of 40 now. The far end's lapses an hour after the last reply over the run; theirs an
 hour after it was JUDGED, or replies too short to judge again would keep the far end out for good (review 2026-12-29).
 
 Before the first verdict, a model with a guesser made for its END (`block_drafter::a_guesser_is_made_for_the_end`: Gemma's helper, a drafter of `AT_THE_END`) is taken to be guessed better there. Whether that computer

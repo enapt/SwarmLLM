@@ -33,7 +33,7 @@ fn may_sit_out() -> bool {
     *ON.get_or_init(|| std::env::var("SWARMLLM_NEAR_SITS_OUT").as_deref() != Ok("0"))
 }
 
-/// Replies written without the guessers here before they are tried again: doubled by each trial they lose.
+/// Replies written without the guessers here before they are tried again: doubled by each trial they do not win.
 const OUT_FIRST: u32 = 2;
 const OUT_LONGEST: u32 = 16;
 /// How long what a run showed stands while no reply is written over it.
@@ -241,8 +241,9 @@ impl Drop for WhoseRound {
     }
 }
 
-/// The guessers here took part again and the reply ended before a verdict: they sit out as many as before it. Else every short reply after
-/// it would wait for their rows, and a short one is where the first word is most of the wait.
+/// The guessers here took part again and the reply ended before a verdict: they sit out twice as many as before it, as after a trial they
+/// lost. A short reply is where the first word is most of the wait, and one that waits for their rows has it 0.7-0.8 s later (Gemma 4 26B,
+/// Thailand to Australia): of 40 replies too short to judge 13 were such trials, for nothing, while the wait stayed at two (#814).
 ///
 /// Where they were the faster ones nothing is written: it lapses [`SHOWN_FOR`] after it was judged. Kept fresh by replies too short to judge
 /// it again (a verdict comes some 20 rounds into one), it stood for as long as those came, and the far end never began (review 2026-12-29).
@@ -251,6 +252,7 @@ fn a_trial_told_nothing(run: &Run, now: std::time::Instant) {
     if let Some(shown) = shown_by(&kept, run, now).filter(|s| s.faster == Side::Far) {
         let shown = Shown {
             without: 0,
+            until: (shown.until * 2).min(OUT_LONGEST),
             at: now,
             ..shown
         };
@@ -478,6 +480,25 @@ mod tests {
             crate::daemon::state::split_rounds::ReplyKind::Prose,
         );
         assert_eq!(sat_out(&prose, false), 0);
+    }
+
+    /// Replies that all end before a verdict: each trial of the guessers here costs its first word and tells nothing, so they come seldom.
+    #[test]
+    fn short_replies_are_not_all_spent_on_trials_that_tell_nothing() {
+        let run = run("all-short");
+        let now = std::time::Instant::now();
+        let mut trials = 0;
+        for _ in 0..40 {
+            if !the_guessers_here_sit_out(&run, true, now) {
+                over(&run, TURN, 3, 5);
+                trials += 1;
+            }
+        }
+        assert_eq!(trials, 4, "of 40 replies");
+        // The first long one among them still judges.
+        assert!(sat_out(&run, true) <= OUT_LONGEST);
+        over(&run, 22, 5, 3);
+        assert_eq!(sat_out(&run, true), 0);
     }
 
     #[test]

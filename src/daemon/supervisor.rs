@@ -12,15 +12,18 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 use super::helpers::{SubsystemCriticality, MAX_NONCRITICAL_FAILURES};
+use super::state::last_run::{PANICKED, STOPPED};
 use super::state::SharedState;
 
 /// Run the supervisor loop until a shutdown condition is hit, then drain
-/// the JoinSet. Consumes the JoinSet.
+/// the JoinSet. Consumes the JoinSet. Returns what failed, where it was not asked to
+/// stop.
+#[must_use]
 pub(super) async fn run(
     mut subsystems: JoinSet<(&'static str, SubsystemCriticality, Result<(), String>)>,
     mut shutdown_rx: watch::Receiver<bool>,
     shared_state: Arc<SharedState>,
-) {
+) -> Option<String> {
     // Track failure count per subsystem name. Counter only meaningfully
     // grows above 1 in a future world that re-spawns failed subsystems —
     // today each subsystem launches exactly once at startup.
@@ -33,12 +36,12 @@ pub(super) async fn run(
     let mut sigterm_stream: Option<tokio::signal::unix::Signal> =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
 
-    loop {
+    let ended = loop {
         tokio::select! {
             // Handle Ctrl+C
             _ = tokio::signal::ctrl_c() => {
                 tracing::info!("Shutdown signal received (Ctrl+C)");
-                break;
+                break STOPPED.to_string();
             }
             // SIGTERM on Unix; pends forever on Windows (no SIGTERM there).
             _ = async {
@@ -55,13 +58,13 @@ pub(super) async fn run(
                 }
             } => {
                 tracing::info!("Shutdown signal received (SIGTERM)");
-                break;
+                break STOPPED.to_string();
             }
             // Handle API-triggered shutdown (watch channel)
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     tracing::info!("Shutdown requested via API — draining subsystems");
-                    break;
+                    break STOPPED.to_string();
                 }
             }
             // Handle subsystem task exits
@@ -69,7 +72,7 @@ pub(super) async fn run(
                 match result {
                     None => {
                         tracing::error!(subsystem_count = subsystems.len(), "all subsystem tasks have exited unexpectedly");
-                        break;
+                        break "failed:all".to_string();
                     }
                     Some(Ok((name, criticality, task_result))) => {
                         if *shutdown_rx.borrow() {
@@ -101,7 +104,7 @@ pub(super) async fn run(
                                 subsystem = name,
                                 "Critical subsystem failed — triggering graceful shutdown"
                             );
-                            break;
+                            break format!("failed:{name}");
                         } else if *count >= MAX_NONCRITICAL_FAILURES {
                             tracing::error!(
                                 subsystem = name,
@@ -109,7 +112,7 @@ pub(super) async fn run(
                                 max_failures = MAX_NONCRITICAL_FAILURES,
                                 "Non-critical subsystem exceeded max failure count — triggering shutdown"
                             );
-                            break;
+                            break format!("failed:{name}");
                         } else {
                             tracing::warn!(
                                 subsystem = name,
@@ -125,7 +128,7 @@ pub(super) async fn run(
                                 error = %join_error,
                                 "Subsystem task panicked — triggering shutdown"
                             );
-                            break;
+                            break PANICKED.to_string();
                         } else {
                             tracing::warn!(
                                 error = %join_error,
@@ -136,7 +139,9 @@ pub(super) async fn run(
                 }
             }
         }
-    }
+    };
+    // Before the drain below: whoever stops this program may not wait for it.
+    shared_state.note_run_ends(&ended);
 
     // Signal graceful shutdown to all subsystems
     shared_state.shutdown();
@@ -172,6 +177,7 @@ pub(super) async fn run(
             }
         }
     }
+    (ended != STOPPED).then_some(ended)
 }
 
 #[cfg(test)]
@@ -189,6 +195,69 @@ mod tests {
         let result = set.join_next().await.unwrap();
         assert!(result.is_err());
         assert!(result.unwrap_err().is_panic());
+    }
+
+    /// **What it is for**: the next run can say why this one ended — a stop that was
+    /// asked for, or the subsystem that failed (#815).
+    #[tokio::test]
+    async fn how_the_daemon_ends_is_written_for_the_next_run() {
+        type Subsystem = (&'static str, SubsystemCriticality, Result<(), String>);
+        async fn next_run_reads(mut set: JoinSet<Subsystem>, stop: bool) -> Option<String> {
+            let dir = tempfile::tempdir().unwrap();
+            let db = crate::storage::db::Database::open(dir.path()).unwrap();
+            let state = || {
+                let mut config = crate::config::Config::default();
+                config.node.data_dir = dir.path().to_path_buf();
+                let executor = Arc::new(tokio::sync::Mutex::new(
+                    crate::inference::executor::ModelExecutor::new(),
+                ));
+                let id = crate::identity::Identity::generate();
+                SharedState::new(config, id, db.clone(), executor, None).0
+            };
+            let first = state();
+            first.begin_run();
+            assert_eq!(first.last_run(), None);
+            let shutdown_rx = first.shutdown_rx();
+            if stop {
+                set.spawn(async {
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                    ("ApiServer", SubsystemCriticality::Critical, Ok(()))
+                });
+                let asked = first.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    asked.shutdown();
+                });
+            }
+            let failed =
+                tokio::time::timeout(Duration::from_secs(12), run(set, shutdown_rx, first))
+                    .await
+                    .expect("the supervisor ends");
+            assert_eq!(failed.is_none(), stop, "{failed:?}");
+            let second = state();
+            second.begin_run();
+            second.last_run().map(|last| last.ended)
+        }
+
+        let mut set: JoinSet<Subsystem> = JoinSet::new();
+        set.spawn(async {
+            let failed = Err("port in use".to_string());
+            ("ApiServer", SubsystemCriticality::Critical, failed)
+        });
+        let told = next_run_reads(set, false).await;
+        assert_eq!(told.as_deref(), Some("failed:ApiServer"));
+
+        let mut set: JoinSet<Subsystem> = JoinSet::new();
+        set.spawn(async { panic!("simulated subsystem panic") });
+        assert_eq!(next_run_reads(set, false).await.as_deref(), Some(PANICKED));
+
+        let mut set: JoinSet<Subsystem> = JoinSet::new();
+        set.spawn(async { ("Quick", SubsystemCriticality::NonCritical, Ok(())) });
+        assert_eq!(
+            next_run_reads(set, true).await,
+            None,
+            "it was asked to stop"
+        );
     }
 
     #[tokio::test]

@@ -358,6 +358,7 @@ impl Daemon {
         }
 
         startup::restore_persistent_state(&shared_state, &self.config, &self.db).await;
+        shared_state.begin_run();
 
         // ── Channel Architecture ──
         //
@@ -401,7 +402,8 @@ impl Daemon {
             shutdown_rx.clone(),
             Some(acquisition_tx.clone()),
             dht_query_rx,
-        )?;
+        )
+        .inspect_err(|_| shared_state.note_run_ends("failed:NetworkManager"))?;
 
         subsystems.spawn(async move {
             let result = network_manager.run().await.map_err(|e| e.to_string());
@@ -783,7 +785,7 @@ impl Daemon {
             shutdown_rx.clone(),
         );
 
-        supervisor::run(subsystems, shutdown_rx, shared_state.clone()).await;
+        let failed = supervisor::run(subsystems, shutdown_rx, shared_state.clone()).await;
 
         // Drain the background JoinSet so panics surface and tasks get a
         // brief window to run their own cleanup paths before exit.
@@ -808,6 +810,15 @@ impl Daemon {
 
         tracing::info!("Daemon shutdown complete");
 
-        Ok(())
+        // The exit status is all a service manager has to tell a failure from a stop: our
+        // units say `Restart=on-failure`, and until 2026-12-29 a node whose network or
+        // API failed exited with 0 and stayed down.
+        match failed {
+            Some(what) => anyhow::bail!(
+                "SwarmLLM stopped because a part of it failed ({}); the log says why",
+                what.trim_start_matches("failed:")
+            ),
+            None => Ok(()),
+        }
     }
 }
