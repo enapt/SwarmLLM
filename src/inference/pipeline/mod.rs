@@ -4171,6 +4171,7 @@ mod tests {
                 request_id,
                 model.clone(),
                 vec![(tail.clone(), vec![(16, 32)])],
+                1,
                 1100,
                 None,
             );
@@ -4722,6 +4723,7 @@ mod tests {
             request_id,
             model,
             vec![(a.clone(), vec![(0, 32)])],
+            1,
             33,
             None,
         );

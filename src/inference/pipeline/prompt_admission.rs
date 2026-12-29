@@ -55,6 +55,11 @@ pub(super) fn peers_to_ask(
     asks
 }
 
+/// How many peers a plan has, asked or not ([`PeersRoomAnswer::ask`]).
+pub(super) fn count_peers(segments: &[PipelineSegment], local: &NodeId) -> usize {
+    each_peer_with_its_ranges(segments, local).len()
+}
+
 /// Every peer the plan names, in plan order, each with every range it runs.
 /// A whole hand-off is one peer with the whole model's range — the range its
 /// `RemoteGenerateRequest` names, so a warm-up loads what the hand-off finds.
@@ -574,6 +579,9 @@ pub(crate) struct PeersRoomAnswer {
     /// The first positions of the pass do not wait for it
     /// ([`goes_ahead_of_the_answer`]).
     goes_ahead: bool,
+    /// The plan has one peer: no other holds anything of this request by the
+    /// time a refusal comes ([`Self::holds_back`]).
+    one_peer: bool,
 }
 
 /// The most positions of a prompt pass sent before the peers' room answer
@@ -610,7 +618,8 @@ fn goes_ahead_of_the_answer(
 impl PeersRoomAnswer {
     /// Ask `asks` in a task of its own, noting each refusal for the re-plan
     /// (`SharedState::note_peer_prompt_refusal`) as the answers arrive. The
-    /// answer is the first refusal in our words, or `None`.
+    /// answer is the first refusal in our words, or `None`. `peers_in_the_plan`
+    /// counts those not asked as well ([`count_peers`]).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn ask(
         shared_state: Arc<SharedState>,
@@ -618,11 +627,13 @@ impl PeersRoomAnswer {
         request_id: uuid::Uuid,
         model_id: ModelId,
         asks: Vec<(NodeId, Vec<(u32, u32)>)>,
+        peers_in_the_plan: usize,
         prompt_tokens: u32,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Self {
         use futures::FutureExt;
         let goes_ahead = goes_ahead_of_the_answer(&shared_state, &model_id, &asks);
+        let one_peer = peers_in_the_plan < 2;
         let task = tokio::spawn(async move {
             let refusals = ask_peers(
                 &shared_state,
@@ -662,6 +673,7 @@ impl PeersRoomAnswer {
             answer: Some(async move { task.await.ok().flatten() }.boxed().shared()),
             prompt_tokens,
             goes_ahead,
+            one_peer,
         }
     }
 
@@ -694,8 +706,18 @@ impl PeersRoomAnswer {
     /// answer now? Asked by a driver with pieces out, which waits for it beside
     /// their answers: awaited inside [`Self::before_a_send`], an answer that
     /// came meanwhile was stamped when the wait ended, and priced its peer by it.
+    ///
+    /// The first pieces of a LONGER prompt go ahead only where the plan has one
+    /// peer. A piece has its peer reserve the whole prompt's cache, kept until
+    /// the request ends; where another peer then refuses, the re-plan gives the
+    /// first one other layers, and it counts its own abandoned cache as room
+    /// taken. The peers of the PLAN, not those asked: the one that opens the
+    /// pass is sent the first piece and asked nothing ([`peers_to_ask`]).
     pub(super) fn holds_back(&self, positions: u32) -> bool {
-        self.is_out() && !(self.goes_ahead && positions <= GOES_AHEAD_UP_TO_TOKENS)
+        let short = self.prompt_tokens <= GOES_AHEAD_UP_TO_TOKENS;
+        let ahead =
+            self.goes_ahead && positions <= GOES_AHEAD_UP_TO_TOKENS && (self.one_peer || short);
+        self.is_out() && !ahead
     }
 
     /// Wait for the answer, whatever the prompt's length.
@@ -964,6 +986,57 @@ mod tests {
             "a whole hand-off"
         );
         assert!(each_peer_with_its_ranges(&[segment(9, (0, 32))], &local).is_empty());
+        // The one that opens the pass is not asked, and counts all the same.
+        assert_eq!(count_peers(&peer_first, &local), 2);
+        assert_eq!(peers_to_ask(&peer_first, &local).len(), 1);
+    }
+
+    /// What a first piece had its peer reserve stays there until the request
+    /// ends, in the way of a re-plan after ANOTHER peer's refusal: a long
+    /// prompt's goes ahead only where the plan has nobody else.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_prompts_first_piece_waits_where_the_plan_has_several_peers() {
+        use crate::inference::pipeline::tests::{make_test_state, peer_advertising};
+        use swarmllm_types::node::features::PROMPT_ADMISSION;
+        let state = make_test_state();
+        let model = ModelId("held-there".into());
+        let peers = [NodeId([0x0b; 32]), NodeId([0x0c; 32])];
+        for peer in &peers {
+            state
+                .peer_registry
+                .insert(peer.clone(), peer_advertising(peer, PROMPT_ADMISSION));
+            state.peer_id_map.insert(peer.clone(), vec![peer.0[0]]);
+            state.connected_node_ids.insert(peer.clone());
+            state.note_peer_model_resident(peer, &model);
+            state.note_peer_ran(peer, &model, vec![(10, 20)]);
+        }
+        let (tx, _rx) = mpsc::channel::<NetworkCommand>(16);
+        for (asked, planned, tokens, waits) in [
+            (1, 1, 4_000, false),
+            (2, 2, 4_000, true),
+            // The other opens the pass: not asked, and sent the first piece.
+            (1, 2, 4_000, true),
+            (2, 2, 33, false),
+        ] {
+            let room = PeersRoomAnswer::ask(
+                state.clone(),
+                tx.clone(),
+                uuid::Uuid::new_v4(),
+                model.clone(),
+                peers[..asked]
+                    .iter()
+                    .map(|p| (p.clone(), vec![(10, 20)]))
+                    .collect(),
+                planned,
+                tokens,
+                None,
+            );
+            assert_eq!(
+                room.holds_back(tokens.min(128)),
+                waits,
+                "{asked} of {planned} asked, {tokens} tokens"
+            );
+        }
     }
 
     /// A short prompt's rows (#812) and a longer one's first (#819) go to a peer
@@ -1005,6 +1078,7 @@ mod tests {
                 uuid::Uuid::new_v4(),
                 model.clone(),
                 vec![(b.clone(), vec![range])],
+                1,
                 tokens,
                 None,
             );

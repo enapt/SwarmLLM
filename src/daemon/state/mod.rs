@@ -3227,7 +3227,7 @@ impl SharedState {
         node_id: &crate::types::NodeId,
         model_id: &crate::types::ModelId,
         layers: (u32, u32),
-    ) -> Option<piece_times::PieceTimes> {
+    ) -> Option<piece_times::RunTimes> {
         self.peer_model_speed(node_id, model_id, |s| {
             s.pieces.telling(layers, std::time::Instant::now())
         })

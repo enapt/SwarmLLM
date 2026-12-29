@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #826**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #827**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -2161,6 +2161,17 @@ failure to bind is no error), behind a look at everything that judges an address
 `dashboard_trust`, `relay.rs`, private mode): each has to know a home IPv6 address from a public one first.
 
 ### Speed on one computer
+
+#### #826 — A re-plan within one request finds a peer's room taken by the part it was first given
+`P3` · network, memory · **OPEN** (read in the code, not seen happen) — 2026-12-30 · related: #819, #649
+
+A peer's caches are kept by request AND layers. When a plan fails after one peer ran its part (another refused, or went silent), the
+re-plan keeps the request's id and may give the first peer other layers; its worker then clears and discounts only a cache of the same
+layers, the abandoned one counts as live, and nobody tells it before the request ends (`router::distributed_exec`). It may refuse for room it
+holds itself. #819 keeps out of it (a long prompt's first piece goes ahead only where the plan has one peer).
+
+**Next:** in the worker, before a request's first position is admitted, drop that request's caches whose layers overlap the new range.
+Reproduce first: three nodes, the third refusing by a budget, the second short of room for two copies.
 
 #### #825 — The card could read a mixture's experts out of the model's files in place, and a load would copy nothing
 `P3` · perf-local, memory · **OPEN** (measured, not built) — 2026-12-30 · related: #824, #366 (5)

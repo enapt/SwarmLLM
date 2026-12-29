@@ -7836,6 +7836,10 @@ peer's compute and a round trip; with two out, a link and a computer of about th
 every turn (`WINDOW_PIECES`, Little's law). And a peer is asked whether it has room for the whole prompt before the pass
 (#649): a whole round trip in which nothing left. The first 256 positions of ANY prompt now go ahead of the answer to a peer
 that had its layers loaded (`GOES_AHEAD_UP_TO_TOKENS`; a prompt that short did since #812); a refusal ends the pass as before.
+A longer prompt's only where the plan has ONE peer (`PeersRoomAnswer::one_peer`; the one that opens the pass is sent the first
+piece and asked nothing, so those asked are not the count): a first piece has its peer reserve the whole prompt's cache
+and keep it until the request ends, so where another peer then refused, the re-plan would find the first one's room taken by its own
+abandoned part (found by the review before v0.3.369, not seen happen). Test `a_long_prompts_first_piece_waits_where_the_plan_has_several_peers`.
 A driver with pieces out waits for the answer BESIDE their answers (`PeersRoomAnswer::holds_back`): awaited in front of them,
 the first piece's answer was stamped when the wait ended and priced its peer by it.
 
@@ -7855,9 +7859,13 @@ up to 4,096 positions a forward for this very reason (`PromptReader::CardCopying
 away from it, and #818's short first ones would have cost it one copy more.
 
 - **What is known**: each answer carries the worker's own time (`HowServed::worker_us`; this node times its own pieces).
-  `daemon::state::piece_times::PieceTimes` keeps the mean for each length, an octave apart, for the layers it was asked for,
-  for 30 minutes. Not a pass's first piece (it wakes a card that stood idle) and none that loaded layers. It says something
-  once two lengths differ by half: after one question cut the usual way.
+  `daemon::state::piece_times::PieceTimes` keeps the last four times of each length, an octave apart, for 30 minutes, and the
+  FASTEST answers for it: that clock runs while a piece waits behind another chat at that computer, and a wait only ever adds. The mean it
+  kept first could be made to say short pieces were the dear ones by one such wait, and then prompts were read whole for 30 minutes, a pass read
+  whole timing no piece. Times in which a longer piece took under 0.9 of a shorter one's say nothing. Kept apart by run of layers, four
+  runs: a chain that starts and finishes here holds two, which one record wiped in turn. (Both found by the review before v0.3.369.) Not
+  a pass's first piece (it wakes a card that stood idle) and none that loaded layers. It says something once two lengths differ by
+  half: after one question cut the usual way.
 - **What is done with it**: `prompt_chunks::cut_by` plays the usual cut and 1, 2, 3, 4, 6 and 8 equal pieces through the
   plan's computers and links (`finishes_after_ms`: one piece at a time each, in order) and takes another cut only where it
   finishes a tenth sooner. A computer with its layers on its card, or with no card, keeps the usual cut.

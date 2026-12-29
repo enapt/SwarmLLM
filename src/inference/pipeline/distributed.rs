@@ -970,6 +970,7 @@ impl PipelineExecutor {
                 request_id,
                 model_id.clone(),
                 peers,
+                super::prompt_admission::count_peers(segments, &local),
                 prompt_tokens,
                 self.request.cancel.clone(),
             );
