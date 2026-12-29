@@ -49,7 +49,7 @@ and a model-independent speed lever every night that reaches processors and the 
 entry closes on a confirming read; a closed one is reopened only if the read contradicts it.
 - **Owed from v0.3.367**: an idle node's traffic a day after everybody updated (#804-#806), #809 (a split's part back on the card),
   #808 (`near_sat_out`).
-- **Owed from v0.3.368, first**: #642 (3), a real part upload's loss (28-31% before); #814 (`behind_ms` on a real link).
+- **Owed from v0.3.368, first**: #642 (3), a real part upload's loss (28-31% before; none went out by 2026-12-29 18:00Z).
 - **Owed from v0.3.366**: a Mac or another ARM computer timed (#459, #424), #790's "saved prompts given back" in a log.
 - **Owed from v0.3.365**: #794 (what a Mac offers), #792 (its line on a slow peer), #791 (do requests
   gather on the upload that runs?).
@@ -5036,15 +5036,6 @@ now waits for the machine's too on a Mac, on the same helper (`await_memory_back
 **Next:** the same pair on that Mac: the log line "a stopped model's memory was waited for" with how long it took, and no refusal.
 **Keep:** a busy model is never let go; the wait only follows an unload. Off: `SWARMLLM_MACHINE_MEMORY_BACK=0`; `=1` turns it on elsewhere.
 
-#### #815 — A computer that restarts over and over says nothing about why
-`P2` · diagnosis / reliability · **built 2026-12-29**, residual below · measured from this node, v0.3.367; related: #793, #803
-
-**Now:** a rented virtual machine (8 GB) left and came back 62 times in 55 minutes, seen alike by two of our nodes, its uptime starting over each time: runs of 8-40 s and of
-130-150 s, gaps of ~10 s. After an hour and a half and a gap of 52 s it came back with 5 GB in its host's balloon and stayed. Not the ask of its host (#793): none was made in any run that
-ended. A node now records how each run ends and tells the swarm for a day after one ended unasked (`last_run` in `/api/admin/peers`, the fleet report, the diagnostics report). Found beside it: a node whose network or API failed exited with 0, which `Restart=on-failure` (our units) reads as a stop, and stayed
-down; it exits with 1 now. → `docs/invariants/state-and-config.md` § "A run says how it ended".
-**Next:** read `last_run` of that computer once it runs a release with this: `killed`, `machine_restarted` or `failed:<subsystem>` each lead elsewhere.
-
 #### #803 — A computer whose look for an update fails stays behind for hours, and nobody can see why
 `P2` · updates · **built 2026-12-28**, residual: why the reported machine's requests fail after a start · from a field report (v0.3.365); related: #793
 
@@ -5064,6 +5055,10 @@ computer shows the same word. Then how long after a release each computer has it
 contribution's full width, on fast and slow cores alike, and no thread names a macOS quality of service. An M4 (4 fast,
 6 slow cores, v0.3.365, reached over the swarm) read 6,798 tokens of Llama 3.2 3B in ~84 s, ~80 tokens a second;
 writing, 31-37. llama.cpp's default on a Mac is the fast cores only (`hw.perflevel0.physicalcpu`).
+**Tried and dropped (2026-12-30):** one 64-row tile a rayon leaf in place of the 3-8 rayon makes, so that a slow core holds a product up by one tile
+(ggml-cpu's shared counter, llama.cpp #16833). `prefill_bench`, Llama 3.2 3B, 8 threads, 4 of the 8 cores slowed by another program: 107.0 against 107.2
+tokens a second, and level on even cores, beside three busy programs and on 4 threads. Those 107 are ~95% of what the slowed cores could give, so stealing
+already spreads the work; what is left is the choice of width below. The patch: `~/swarmllm-gate/n1230/fine/leaf_tiles.patch`.
 **Next:** `prefill_bench` at widths 4 / 6 / 8 / 10 on a real M-series chip; GitHub's Mac runners are virtual machines
 that may not show the two kinds (`sysctl hw.nperflevels`). Build only if a narrower prompt wins there.
 **Keep:** work stealing already gives a slow core less; the default quality of service of a program started in Terminal
@@ -6549,6 +6544,7 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 
 **Closed 2026-12-28** (#795, #801)
 
+- #815 — A computer that restarts over and over says nothing about why — a run's end is told since v0.3.368 (`last_run`), CLOSED on a read 2026-12-30: that rented machine now runs 1.4-2.2 hours at a time and each run was stopped when asked, no `last_run` → `docs/invariants/state-and-config.md` § "A run says how it ended"
 - #821 — A long question to a mixture model beside a graphics card was read by the processor: 52 s for 3,855 tokens that take 5-10 — FIXED 2026-12-30 (since v0.3.353: over 2,048 tokens in one forward at eight picks a token, the first call of the experts' kernel was handed the whole forward's list and refused it) → `docs/invariants/inference.md` § "The first call of a chunk cut in several hands over the whole chunk's picks"
 - #820 — A computer that keeps part of its layers beside its card copied them again for every short piece of a prompt — FIXED 2026-12-30: a pass is cut by what its pieces take each computer (`prompt_chunks::cut_by`, `daemon::state::piece_times`) → `docs/invariants/network.md` § "A split reads its prompt in pieces". Read it on the real line after the release (Gemma 4 26B in Australia).
 - #819 — A split's prompt waited a whole round trip for its peers' word on their room before its first piece left — FIXED 2026-12-30: the first 256 positions go ahead of it, and three full pieces are out at once → the same section
