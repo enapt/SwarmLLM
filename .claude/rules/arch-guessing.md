@@ -10,6 +10,7 @@ paths:
   - "src/inference/split/end_drafter.rs"
   - "src/inference/pipeline/far_source.rs"
   - "src/inference/pipeline/whose_round.rs"
+  - "src/inference/pipeline/rows_behind.rs"
   - "src/inference/split/spelled.rs"
   - "src/inference/pipeline/engine_drafter.rs"
   - "src/inference/pipeline/dsd_tree.rs"
@@ -74,6 +75,16 @@ near ones sit out whole replies, because their rows cross with the first word (9
 (`the_far_end_guessed_alone`). A/B `SWARMLLM_NEAR_SITS_OUT=0`.
 
 → `docs/invariants/inference.md` § "Where both ends of a split guess"
+
+## The prompt's rows go behind the first word (#814)
+
+**`pipeline::rows_behind`**: an asker names `BlockRowsWanted::BEHIND` among the layers, the segment answers with the word at once and sends the rows in a
+second `LayerResult`, for which the asker keeps a waiter of its own (`WaiterKey::rows_of`: that computer, that step, dropped with the ask). Until they are here
+the guessers beside the first segment are asked NOTHING (a gap stops them for the reply) and no round is timed for anybody (it
+shares the line with the rows: timed, it chose the wrong guesser). A new prompt pass to a peer goes through `let_rows_come_behind`, which asks and waits in one place. An older segment
+sends them along; no feature bit. A/B `SWARMLLM_ROWS_BEHIND=0` on the asker.
+
+→ `docs/invariants/inference.md` § "The rows a guesser reads of the prompt go behind the first word"
 
 ## Every reply teaches its own guesser (#751)
 

@@ -1,3 +1,4 @@
+use crate::inference::pipeline::rows_behind;
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
@@ -346,6 +347,7 @@ pub(super) async fn handle_layer_forward(
         .flow_walk
         .filter(|_| draft_tree_from_onward.is_some());
     let sequence_num = forward.sequence_num;
+    let guessers_rows_asked = forward.block_rows_wanted.clone();
     // A check whose rows ARRIVED narrowed (#652): its coordinator narrows this
     // reply's checks, so this node's answer and onward hop go narrowed too —
     // the choice travels the chain with no wire bit of its own.
@@ -994,7 +996,16 @@ pub(super) async fn handle_layer_forward(
             }
         };
     }
+    // The rows a guesser reads of the prompt go behind the first word, where
+    // the asker takes them so (#814).
+    let rows = rows_behind::taken_apart(&mut result, guessers_rows_asked.as_ref());
     send_result_timed(&network_tx, &reply, result).await;
+    if let Some(rows) = rows {
+        tokio::spawn(async move {
+            tokio::time::sleep(rows_behind::AFTER_THE_ANSWER).await;
+            send_result_timed(&network_tx, &reply, rows).await;
+        });
+    }
 }
 
 /// Hand a result to the network manager — the ONE place this handler does it,

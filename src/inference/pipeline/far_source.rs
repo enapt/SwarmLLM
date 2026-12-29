@@ -156,6 +156,16 @@ pub(crate) struct FarAsk {
 }
 
 impl FarAsk {
+    #[cfg(test)]
+    pub(super) fn for_test(count: u8) -> Self {
+        Self {
+            count,
+            per_step: 1,
+            one: false,
+            got: Default::default(),
+        }
+    }
+
     /// `wanted` with the ask for guesses among its layers.
     pub(super) fn beside(&self, wanted: Option<BlockRowsWanted>) -> Option<BlockRowsWanted> {
         let mut wanted = wanted.unwrap_or(BlockRowsWanted {
@@ -205,6 +215,9 @@ pub(super) fn note_answer(
     runs: (u32, u32),
     most_rows: u32,
 ) {
+    if let Some(ask) = rows {
+        ask.behind.answered(result);
+    }
     let Some(sent) = result.block_rows.as_ref() else {
         return;
     };
@@ -218,6 +231,10 @@ pub(super) fn note_answer(
     } else {
         sent
     };
+    // Its rows follow in a message of their own (`rows_behind`).
+    if sent.layers == [BlockRowsWanted::BEHIND] {
+        return;
+    }
     if let Some(ask) = rows {
         ask.keep(sent, runs, most_rows);
     }

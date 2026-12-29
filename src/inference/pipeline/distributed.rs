@@ -1629,7 +1629,7 @@ impl PipelineExecutor {
                     flow_walk: None,
                     fresh_slice: false,
                 };
-                let forward = rebuild_forward();
+                let mut forward = rebuild_forward();
 
                 let target_peer_bytes = self
                     .shared_state
@@ -1645,6 +1645,7 @@ impl PipelineExecutor {
                         "Pipeline overloaded — too many pending layer results".into(),
                     ));
                 }
+                self.let_rows_come_behind(&mut forward, &segment.node_id);
                 let (tx, rx) = tokio::sync::oneshot::channel();
                 self.shared_state.pending_layer_results.insert(
                     crate::daemon::state::WaiterKey::request(request_id),

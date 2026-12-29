@@ -49,7 +49,7 @@ and a model-independent speed lever every night that reaches processors and the 
 entry closes on a confirming read; a closed one is reopened only if the read contradicts it.
 - **Owed from v0.3.367, first**: an idle node's traffic a day after everybody updated (#804-#806), #809 (a split's part back on the card),
   #808 (`near_sat_out`).
-- **Owed from main**: #642 (3), a real part upload's loss (28-31% before; `network::quic_loss`).
+- **Owed from main**: #642 (3), a real part upload's loss (28-31% before; `network::quic_loss`); #814 (`behind_ms` on a real link).
 - **Owed from v0.3.366**: a Mac or another ARM computer timed (#459, #424), #790's "saved prompts given back" in a log.
 - **Owed from v0.3.365**: #794 (what a Mac offers), #792 (its line on a slow peer), #791 (do requests
   gather on the upload that runs?).
@@ -5067,16 +5067,6 @@ that may not show the two kinds (`sysctl hw.nperflevels`). Build only if a narro
 **Keep:** work stealing already gives a slow core less; the default quality of service of a program started in Terminal
 probably reaches the fast cores (not measured).
 
-#### #814 — A split's first word waits for 1 MB of numbers whenever the guessers beside its first part have their turn
-`P3` · splits / latency · **OPEN** — 2026-12-29 · found measuring #812; related: #808, #786, #745
-
-**Now:** the guessers here read the far end's rows, and those of the prompt's end cross in ONE message with the first token: Gemma 4 26B, Thailand to Australia, 986 KB, 0.95-1.5 s of
-link where 0.2 is the line's own. #808 has them sit out 2, 4, 8, 16 replies where the far end guessed better; the replies between are their trials, and each still starts 0.7-0.8 s
-late. Of 40 replies of 24 words 16 were trials (measured), since one that ended before a verdict left the wait at two; built 2026-12-29: it doubles then too, which over one route is 4 of 40 where it was 13 (`whose_round::a_trial_told_nothing`).
-**Next:** the first token alone and the rows behind it (a message of their own, gated on a feature bit), so a trial costs its bandwidth and not the first word: worth 0.7 s in one reply of 17 now. Rows as
-f16 or a narrower layer set would shrink it as well.
-**Keep:** which end guesses better is only learnt from a trial; a mixture placed whole (#787) has no such split.
-
 #### #810 — A model held here as two runs with a gap between them never moves onto the card
 `P3` · worker memory / splits · **OPEN** — 2026-12-29 · found reading #809; related: #461, #571, #809
 
@@ -6544,6 +6534,7 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 
 **Closed 2026-12-28** (#795, #801)
 
+- #814 — A split's first word waited for up to 2 MB of numbers whenever the guessers beside its first part had their turn — FIXED 2026-12-29 (`pipeline::rows_behind`: the word goes alone, the rows in a message behind it) → `docs/invariants/inference.md` § "The rows a guesser reads of the prompt go behind the first word"
 - #787 — A mixture of experts one computer held whole and wrote at 57-68 tokens a second was broken up, and crossed an ocean at 3-11 — FIXED 2026-12-29 (`card_ranges::takes_a_mixture_whole`, in v0.3.367; read on it the same day: Gemma 4 26B whole in Australia, 56-69 tok/s from here) → `docs/invariants/memory.md` § "A card's run of layers is taken whole or not at all"
 - #812 — A shared reply's first word waited for the far computer's word that it has room, also for a short question to a computer that had just run the model — FIXED 2026-12-29 (`PeersRoomAnswer::goes_ahead`)
 - #813 — Every plan worked out what each range of a model weighs from the header's whole tensor table, dozens of times, ~30 ms before each shared reply — FIXED 2026-12-29 (`KeptGeometry`: the answer is kept beside the header's parse) → `docs/invariants/inference.md` § "A header read for its geometry is parsed once while its file stands".

@@ -127,6 +127,26 @@ pub(crate) fn sent_with(rows: Option<BlockRows>, guesses: &FarGuesses) -> BlockR
     rows
 }
 
+/// Where the guesses begin in the bytes of an answer that ends with them, and the three numbers after them: the position they follow, what
+/// making them took in microseconds, how many they are.
+fn end_of(data: &[u8]) -> Result<(usize, [u32; 3]), String> {
+    let (before, tail) = data
+        .split_last_chunk::<TAIL_BYTES>()
+        .ok_or("no count of guesses")?;
+    let number = |i: usize| u32::from_le_bytes([tail[i], tail[i + 1], tail[i + 2], tail[i + 3]]);
+    let numbers = [number(0), number(4), number(8)];
+    let at = before
+        .len()
+        .checked_sub((numbers[2] as usize).saturating_mul(GUESS_BYTES))
+        .ok_or("fewer guesses than it counts")?;
+    Ok((at, numbers))
+}
+
+/// How many bytes of an answer that ends with guesses come before them: a block drafter's rows, where it carries any.
+pub(crate) fn where_they_begin(data: &[u8]) -> Result<usize, String> {
+    end_of(data).map(|(at, _)| at)
+}
+
 /// The rows and the guesses of an answer [`sent_with`] made. Every number is the peer's word: no more guesses than `most` are read, each
 /// follows one before it, and a rating that is no log-probability, or above the one it follows, is refused.
 pub(crate) fn read_from(
@@ -136,21 +156,13 @@ pub(crate) fn read_from(
     let Some((&BlockRowsWanted::GUESSES, layers)) = rows.layers.split_last() else {
         return Err("no guesses".into());
     };
-    let (before, tail) = rows
-        .data
-        .split_last_chunk::<TAIL_BYTES>()
-        .ok_or("no count of guesses")?;
-    let number = |i: usize| u32::from_le_bytes([tail[i], tail[i + 1], tail[i + 2], tail[i + 3]]);
-    let (after, us, count) = (number(0), number(4), number(8) as usize);
-    if count > most {
+    let (at, [after, us, count]) = end_of(&rows.data)?;
+    if count as usize > most {
         return Err(format!("{count} guesses, {most} asked"));
     }
-    let at = before
-        .len()
-        .checked_sub(count * GUESS_BYTES)
-        .ok_or("fewer guesses than it counts")?;
+    let guesses = &rows.data[at..rows.data.len() - TAIL_BYTES];
     let mut grown = GrownTree::default();
-    for (i, g) in before[at..].as_chunks::<GUESS_BYTES>().0.iter().enumerate() {
+    for (i, g) in guesses.as_chunks::<GUESS_BYTES>().0.iter().enumerate() {
         let token = u32::from_le_bytes([g[0], g[1], g[2], g[3]]);
         let parent = u16::from_le_bytes([g[4], g[5]]).checked_sub(1);
         let logp = f32::from_le_bytes([g[6], g[7], g[8], g[9]]);
@@ -167,13 +179,13 @@ pub(crate) fn read_from(
         grown.path_logp.push(logp.min(above));
     }
     let rows_came = !layers.is_empty();
-    let rows = rows_came.then(|| BlockRows {
+    let before = rows_came.then(|| BlockRows {
         layers: layers.to_vec(),
         from: rows.from,
-        data: before[..at].to_vec(),
+        data: rows.data[..at].to_vec(),
     });
     Ok((
-        rows,
+        before,
         FarGuesses {
             after,
             grown,
@@ -181,7 +193,7 @@ pub(crate) fn read_from(
             who: if rows_came {
                 Who::default()
             } else {
-                Who::read(&before[..at])
+                Who::read(&rows.data[..at])
             },
         },
     ))

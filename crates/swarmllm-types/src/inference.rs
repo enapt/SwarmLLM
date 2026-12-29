@@ -858,6 +858,14 @@ impl BlockRowsWanted {
     /// sends the rows as it always has, with no feature bit asked of it.
     pub const READS_PACKED: u32 = u32::MAX;
 
+    /// Named among [`Self::layers`], it is no layer: the asker takes the rows
+    /// of a prompt pass in a message of their own, behind the answer they
+    /// would hold up (`pipeline::rows_behind`, FUTURE_WORK #814). An answer
+    /// that names it brings none and says they follow; the message that names
+    /// it last brings them. An older segment sends them along, as for
+    /// [`Self::READS_PACKED`]: no feature bit is asked of it.
+    pub const BEHIND: u32 = u32::MAX - 1;
+
     /// What marks a layer number as an ask for guesses ([`Self::guesses`]);
     /// alone, what an answer names its guesses by ([`BlockRows::layers`]).
     pub const GUESSES: u32 = 0xFFFF_0000;
@@ -1588,6 +1596,14 @@ impl LayerResult {
             served_us: None,
             how_served: None,
         }
+    }
+
+    /// Is this no answer but the rows that follow one
+    /// ([`BlockRowsWanted::BEHIND`])?
+    pub fn is_rows_behind(&self) -> bool {
+        self.block_rows.as_ref().is_some_and(|r| {
+            r.layers.last() == Some(&BlockRowsWanted::BEHIND) && !r.data.is_empty()
+        })
     }
 
     /// Mark this result as the answer to the forward at `index_pos` over

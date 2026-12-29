@@ -867,7 +867,7 @@ impl PipelineExecutor {
         let (from, to) = cuts[k];
         let final_piece = k + 1 == cuts.len();
         let state = &self.shared_state;
-        let forward = LayerForward {
+        let mut forward = LayerForward {
             request_id,
             sequence_num: 0,
             index_pos: from,
@@ -937,6 +937,7 @@ impl PipelineExecutor {
                 "Pipeline overloaded — too many pending layer results".into(),
             ));
         }
+        self.let_rows_come_behind(&mut forward, &segment.node_id);
         let key = WaiterKey::streamed(request_id, seq);
         let (tx, rx) = tokio::sync::oneshot::channel();
         state.pending_layer_results.insert(

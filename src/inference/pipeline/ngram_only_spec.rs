@@ -1028,9 +1028,17 @@ impl PipelineExecutor {
             if block.is_none() || self.far_guesses.is_none() {
                 whose = None;
             }
-            let near_first = whose
-                .as_mut()
-                .is_some_and(|w| w.begins() == super::whose_round::Side::Near);
+            // The guessers here have no turn before the prompt's rows are here, and a round that shares the line with those rows is timed for
+            // nobody (#814): it took 600 ms where the next took 300, and as the price of a plain step and the far end's pace that chose the
+            // wrong guesser for the rest of the reply.
+            let rows_coming = self
+                .block_rows
+                .as_ref()
+                .is_some_and(super::block_draft::BlockRowsAsk::the_prompts_rows_are_coming);
+            let near_first = !rows_coming
+                && whose
+                    .as_mut()
+                    .is_some_and(|w| w.begins() == super::whose_round::Side::Near);
             let remaining = max_tokens - generated.len() as u32;
             // Priced by whichever line weighs the copies below: the guessers'
             // beside the first segment, else this loop's own.
@@ -1050,7 +1058,7 @@ impl PipelineExecutor {
             // What the last answer brought from the far end, for this round. A
             // last segment that shows it makes none is asked no more.
             if let (Some(f), Some(ask)) = (far.as_mut(), self.far_guesses.as_mut()) {
-                let next_is_near = whose.as_ref().is_some_and(|w| w.stays_near());
+                let next_is_near = !rows_coming && whose.as_ref().is_some_and(|w| w.stays_near());
                 let price = check_cost.fit_for_rows();
                 if !f.take_in(ask, current_pos, vocab, near_first, next_is_near, price) {
                     self.far_guesses = None;
@@ -1187,7 +1195,7 @@ impl PipelineExecutor {
             // asked for: a tree is judged as the chain it was grown on.
             let mut block_tree: Option<crate::inference::draft_tree::GrownTree> = None;
             let mut trunk = 0u32;
-            let drafts = match block.as_mut() {
+            let drafts = match block.as_mut().filter(|_| !rows_coming) {
                 Some(b) => {
                     b.the_far_end_has_it(far_has_it);
                     let ask = if drafts.is_empty()
@@ -1381,14 +1389,16 @@ impl PipelineExecutor {
                         return Err(e);
                     }
                 };
-                let step_ms = checked_at.elapsed().as_secs_f64() * 1000.0;
-                if let Some(b) = block.as_mut() {
-                    b.record_step(step_ms);
+                if !rows_coming {
+                    let step_ms = checked_at.elapsed().as_secs_f64() * 1000.0;
+                    if let Some(b) = block.as_mut() {
+                        b.record_step(step_ms);
+                    }
+                    // Every split's checks are timed: copies are priced by them
+                    // with no guesser too (#646).
+                    plain_step_ms.record(step_ms);
+                    check_cost.record(1, step_ms);
                 }
-                // Every split's checks are timed: copies are priced by them
-                // with no guesser too (#646).
-                plain_step_ms.record(step_ms);
-                check_cost.record(1, step_ms);
                 guess_gamma = choose_guess_gamma(&guess_acceptance, &check_cost, guess_gamma, cfg);
                 if let Some(g) = far_run.as_mut() {
                     g.choose_gamma(&check_cost, cfg);
@@ -1658,11 +1668,13 @@ impl PipelineExecutor {
                 }
                 None => {}
             }
-            if let Some(b) = block.as_mut() {
-                b.record_check(verify_tokens.len() as u32, check_ms);
+            if !rows_coming {
+                if let Some(b) = block.as_mut() {
+                    b.record_check(verify_tokens.len() as u32, check_ms);
+                }
+                check_cost.record(verify_tokens.len() as u32, check_ms);
             }
-            check_cost.record(verify_tokens.len() as u32, check_ms);
-            if let Some(w) = whose.as_mut() {
+            if let Some(w) = whose.as_mut().filter(|_| !rows_coming) {
                 use super::whose_round::Side;
                 let took = match (from_block || from_head, from_far) {
                     (true, _) => Some(Side::Near),

@@ -2331,46 +2331,8 @@ mod segment_budget_tests {
     // ── A forward the peer could not open (FUTURE_WORK #92) ──────────────────
 
     use crate::crypto::session::{KeyAdoption, SessionManager, SESSION_CONFIRM_MARKER};
-    use crate::types::{ForwardRefusal, LayerForward, NetworkCommand, TensorFormat};
-
-    fn a_forward(request_id: uuid::Uuid) -> LayerForward {
-        LayerForward {
-            request_id,
-            sequence_num: 7,
-            index_pos: 41,
-            activations: vec![4, 2, 4, 2],
-            format: TensorFormat::FP32,
-            model_id: ModelId("m".into()),
-            layer_range: (0, 8),
-            tp_meta: None,
-            vision_embeddings: None,
-            chain: Vec::new(),
-            sender_peer_bytes: None,
-            requester_node_id: None,
-            pre_embedded: false,
-            generated_ids: Vec::new(),
-            adapter_id: None,
-            draft_tokens: Vec::new(),
-            spec_logits_requested: false,
-            spec_walk_at_tail: false,
-            rows_may_skip: false,
-            coupling_seed: None,
-            stream_seq: None,
-            truncate_kv_to: None,
-            prompt_cache: None,
-            chunk_meta: None,
-            sampling: None,
-            prompt_span: None,
-            image_spans: Vec::new(),
-            draft_parents: Vec::new(),
-            draft_tree_from: None,
-            stream_lookahead: None,
-            block_rows_wanted: None,
-            stream_branch: None,
-            flow_walk: None,
-            fresh_slice: false,
-        }
-    }
+    use crate::inference::pipeline::tests::a_forward;
+    use crate::types::{ForwardRefusal, LayerForward, NetworkCommand};
 
     fn refused(request_id: uuid::Uuid) -> LayerResult {
         as_if_from_the_peer(

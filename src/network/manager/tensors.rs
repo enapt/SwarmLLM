@@ -613,11 +613,17 @@ impl NetworkManager {
         // handler task registered a oneshot in `pending_stream_result_routes`.
         // Delivering there writes the result frame back on the same stream —
         // no request_response traffic needed.
-        if let Some((_, tx)) = self
-            .shared_state
-            .pending_stream_result_routes
-            .remove(&result.request_id)
-        {
+        //
+        // Never for the rows that follow an answer (`rows_behind`, #814): the
+        // route is one forward's, and by now it may be the next one's.
+        let route = (!result.is_rows_behind())
+            .then(|| {
+                self.shared_state
+                    .pending_stream_result_routes
+                    .remove(&result.request_id)
+            })
+            .flatten();
+        if let Some((_, tx)) = route {
             let request_id = result.request_id;
             let tokens = result.token_ids.len();
             if tx.send(result).is_err() {

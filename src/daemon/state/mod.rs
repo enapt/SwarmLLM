@@ -527,6 +527,9 @@ pub struct PendingLayerResult {
 pub struct WaiterKey {
     pub request_id: uuid::Uuid,
     pub stream_seq: Option<u32>,
+    /// The wait on the rows that follow the answer of the segment over these
+    /// layers (`pipeline::rows_behind`, #814), beside the wait on the answer.
+    pub rows_of: Option<(u32, u32)>,
 }
 
 impl WaiterKey {
@@ -535,6 +538,16 @@ impl WaiterKey {
         Self {
             request_id,
             stream_seq: None,
+            rows_of: None,
+        }
+    }
+
+    /// Beside the wait on the answer of the segment over `layers`: the one on
+    /// the rows that follow it.
+    pub fn for_the_rows_of(self, layers: (u32, u32)) -> Self {
+        Self {
+            rows_of: Some(layers),
+            ..self
         }
     }
 
@@ -543,6 +556,7 @@ impl WaiterKey {
         Self {
             request_id,
             stream_seq: Some(seq),
+            rows_of: None,
         }
     }
 
@@ -551,6 +565,7 @@ impl WaiterKey {
         Self {
             request_id: forward.request_id,
             stream_seq: forward.stream_seq,
+            rows_of: None,
         }
     }
 
@@ -559,6 +574,10 @@ impl WaiterKey {
         Self {
             request_id: result.request_id,
             stream_seq: result.answers_step.and_then(|s| s.stream_seq),
+            rows_of: result
+                .answers_step
+                .filter(|_| result.is_rows_behind())
+                .map(|s| s.layer_range),
         }
     }
 }
@@ -2636,6 +2655,7 @@ impl SharedState {
             .filter(|e| {
                 e.key().request_id == request_id
                     && e.key().stream_seq.is_some()
+                    && e.key().rows_of.is_none()
                     && e.value().accepts(sender, None)
             })
             .map(|e| *e.key())
@@ -2669,7 +2689,13 @@ impl SharedState {
             .iter()
             // A synthetic failure names no step: it is about the NODE, which
             // is gone, whatever step the waiter was on.
-            .filter(|e| e.value().awaiting.is_some() && e.value().accepts(Some(node), None))
+            // The wait on rows that follow an answer fails nothing: the reply
+            // goes on without them.
+            .filter(|e| {
+                e.key().rows_of.is_none()
+                    && e.value().awaiting.is_some()
+                    && e.value().accepts(Some(node), None)
+            })
             .map(|e| {
                 // A streamed waiter is found by its number, so the failure
                 // names the step that waiter is on.

@@ -35,6 +35,7 @@ pub(crate) mod prompt_admission;
 mod prompt_chunks;
 pub(crate) mod remote_generate;
 mod requester_guesses;
+pub(crate) mod rows_behind;
 mod speculative;
 mod split_prompt_cache;
 mod whose_round;
@@ -2815,6 +2816,46 @@ mod tests {
     use crate::types::*;
     use std::sync::Arc;
     use tokio::sync::Mutex;
+
+    /// A step of a reply, as a coordinator sends it.
+    pub(super) fn a_forward(request_id: uuid::Uuid) -> crate::types::LayerForward {
+        crate::types::LayerForward {
+            request_id,
+            sequence_num: 7,
+            index_pos: 41,
+            activations: vec![4, 2, 4, 2],
+            format: crate::types::TensorFormat::FP32,
+            model_id: crate::types::ModelId("m".into()),
+            layer_range: (0, 8),
+            tp_meta: None,
+            vision_embeddings: None,
+            chain: Vec::new(),
+            sender_peer_bytes: None,
+            requester_node_id: None,
+            pre_embedded: false,
+            generated_ids: Vec::new(),
+            adapter_id: None,
+            draft_tokens: Vec::new(),
+            spec_logits_requested: false,
+            spec_walk_at_tail: false,
+            rows_may_skip: false,
+            coupling_seed: None,
+            stream_seq: None,
+            truncate_kv_to: None,
+            prompt_cache: None,
+            chunk_meta: None,
+            sampling: None,
+            prompt_span: None,
+            image_spans: Vec::new(),
+            draft_parents: Vec::new(),
+            draft_tree_from: None,
+            stream_lookahead: None,
+            block_rows_wanted: None,
+            stream_branch: None,
+            flow_walk: None,
+            fresh_slice: false,
+        }
+    }
 
     pub(super) fn make_test_state() -> Arc<SharedState> {
         let config = Config::default();

@@ -70,17 +70,38 @@ pub(crate) struct BlockRowsAsk {
     /// A row's width per layer: the model's hidden size.
     hidden: usize,
     got: std::sync::Mutex<Vec<BlockRows>>,
+    /// Those of the prompt that follow the first word (#814).
+    pub(super) behind: super::rows_behind::RowsBehind,
 }
 
 impl BlockRowsAsk {
-    fn new(layers: Vec<u32>, hidden: usize) -> Self {
+    pub(super) fn new(layers: Vec<u32>, hidden: usize) -> Self {
         Self {
             layers,
             block_only: Vec::new(),
             model: crate::types::ModelId(String::new()),
             hidden,
             got: Default::default(),
+            behind: Default::default(),
         }
+    }
+
+    /// Does an ask for `layers` name one a guesser here reads?
+    pub(super) fn reads_any_of(&self, layers: &[u32]) -> bool {
+        layers.iter().any(|l| self.layers.contains(l))
+    }
+
+    /// Between two rounds: take in the prompt's rows that have come behind the
+    /// first word, and say whether others are still on their way. Until they
+    /// are here the guessers sit the round out: asked to guess, they would find
+    /// the gap and stop for the reply. What the rounds' own checks answer is
+    /// kept meanwhile and read after them, in the order of its positions.
+    pub(super) fn the_prompts_rows_are_coming(&self) -> bool {
+        let (came, follow) = self.behind.come();
+        for c in came {
+            self.keep(&c.rows, c.runs, c.most_rows);
+        }
+        follow
     }
 
     /// The same ask for a reply of `model`, where `block_only` of its layers
@@ -203,7 +224,7 @@ impl BlockRowsAsk {
         }
     }
 
-    fn take(&self) -> Vec<BlockRows> {
+    pub(super) fn take(&self) -> Vec<BlockRows> {
         self.got
             .lock()
             .map(|mut got| std::mem::take(&mut *got))

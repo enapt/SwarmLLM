@@ -14775,6 +14775,35 @@ What a change must keep: a reply too short for a verdict shows nothing (`judged`
 
 Prior art: BanditSpec (arXiv 2505.15141) starts each request from nothing; the half-open retry of a circuit breaker (Nygard; `dsd_flow::flow_retried_after`) is the doubling. A/B `SWARMLLM_NEAR_SITS_OUT=0`.
 
+### The rows a guesser reads of the prompt go behind the first word (2026-12-29, FUTURE_WORK #814)
+
+A guesser beside a split's first segment starts from the last 64 rows of every layer it reads, and those cross from the far end. They went in ONE message with the first token, so every reply such a guesser took part in
+began that much later. On the live node (Gemma 4 26B, Thailand to Australia, 222 prompt passes) the pass spent 1,143-1,772 ms on the link with rows (0.36-2.2 MB) and 197-209 ms without; Qwen3.8 27B 690 against 273.
+What a reply showed (#808) makes that rarer, one reply in 3 to 17, and never for the model whose guessers HERE win: those read the rows in every reply.
+
+Now the answer is the token alone and the rows follow in a second `LayerResult` (`pipeline::rows_behind`). The ask is one marker, `BlockRowsWanted::BEHIND`, among the layers asked for: a segment that does not know it runs no
+such layer and sends the rows along as before, so there is no feature bit and no refusal. The second message is matched by a waiter of its own (`WaiterKey::rows_of`: the request, the step, the computer asked), made before
+the forward leaves, dropped with the ask. It goes 10 ms after the answer, or a relay or TCP could hand it over first; under 64 KB the rows stay with the answer; 30 s after it nobody waits.
+
+Until the rows are here the guessers here are asked nothing (`BlockRowsAsk`: a draft from a prompt with a gap stops them for the reply) and the far end's guesses, or plain steps, write.
+**No such round is timed for anybody.** It shares the line with a megabyte: the first form recorded it, a plain step read 590-600 ms where it is 260-330, `WhoseRound` took the far end for slow, and one of three
+replies was written 13-21% slower than before (8.2-8.6 s to 9.3-10.0). BBR marks a sample taken while the sender had nothing to send for the same reason: a sample of something else is no sample.
+
+Measured (Qwen3.5 4B, layers 0-14 here and 15-31 there as two nodes on this machine, 140 ms and 20 Mbit/s apart, `SWARMLLM_NEAR_SITS_OUT=0`, off → on, ms):
+
+| | the first word | the whole reply |
+|---|---|---|
+| three prompts of 92-103 tokens, 1.3-1.6 MB of rows, QUIC (two runs an arm) | 4,681-4,980 → 3,820-4,099; 2,020-2,080 → 1,553-1,598; 1,938-1,962 → 1,445-1,467 | 39.3 s → 38.9 s, the three summed |
+| three prompts of 92-103 tokens, 1.3-1.6 MB of rows, TCP (two runs an arm) | 5,815-7,181 → 3,728-4,088; 2,237-2,311 → 1,667-1,711; 2,082-2,166 → 1,538-1,616 | 41.3 s → 38.1 s, the three summed |
+| sixteen other prompts of 25-41 tokens, 0.5-0.8 MB, 64 words, QUIC (one run an arm) | 742-947 → 569-713, sooner in each of the 16 | 128.2 s → 127.7 s, summed |
+
+So over QUIC it buys the first word, not the reply: the rows cross all the same, while a round or two is written without them. Over TCP the reply gains too. ⚠ Three prompts repeated are three samples: each follows a nearly fixed path of guesses, and one of them was
+written 13-21% slower in every "on" run; the sixteen showed it was that prompt.
+
+What a change must keep: the rows are never taken for the answer to a later forward (their step is the prompt pass's and their waiter is marked), and a lost second message costs guesses, never the reply.
+
+Prior art: SmartGen (arXiv 2607.28150) and NetKV (arXiv 2606.03910) order what a hand-off sends by what the first token needs; neither has a guesser that reads hidden states across a link. A/B `SWARMLLM_ROWS_BEHIND=0` on the asker.
+
 ## Every reply teaches its own guesser (2026-12-24, FUTURE_WORK #751)
 
 Before it, a model with no small sibling, guess head or helper guessed only what it could copy from the conversation. The guesser is a kernel ridge
