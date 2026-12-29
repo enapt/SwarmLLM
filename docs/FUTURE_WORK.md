@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #827**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #828**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -2161,6 +2161,23 @@ failure to bind is no error), behind a look at everything that judges an address
 `dashboard_trust`, `relay.rs`, private mode): each has to know a home IPv6 address from a public one first.
 
 ### Speed on one computer
+
+#### #827 — Switching models within five seconds of a reply can be refused, where the same question works a moment later
+`P2` · memory, first hour · **OPEN** (reproduced, not built) — 2026-12-30 · related: #553, #575, #355
+
+**Now:** The card is taken from an idle model only 5 s after its last reply (`VRAM_MAKE_ROOM_MIN_IDLE_SECS_DEFAULT`). Inside those seconds
+the new model is weighed beside the old one, and where the processor's memory has no room for the rest either, the question ends in a
+503. The floor was chosen where the alternative is a slower answer; here the alternative is none. Windows 11, 8 GB card, ~6 GB of memory
+free: Mistral 7B answered, Qwen2.5 14B asked 15 ms later got `LocalMemoryUnavailable` ("needs about 8128 MB … allows 4130"), asked again it
+took the 7B's 5,017 MB and answered. The same on v0.3.368 and on the build after it (`~/swarmllm-gate/n1230/win/{gpu,gpuold}.out`). In a
+node's first 30 s the refusal also waits out #575's window (12-26 s), though no peer could help. The waiver of #553 is a peer's only: the
+owner's own switch keeps the floor.
+
+**Next:** in `get_or_spawn_once`, before `LocalMemoryUnavailable` is returned: if a worker that is not busy is kept from the reclaim by the
+floor alone, take its memory and weigh the card once more, as `free_ram_for_admission` already does ("the alternative is failing the
+request outright"). Never from a busy worker, never for a guest. The planner's view (`idle_vram_reclaimable_mb`) must agree, or a peer is
+asked for layers this computer would then run. Test: two models, one idle for 0 s, no processor room → loads; with processor room → today's
+placement.
 
 #### #826 — A re-plan within one request finds a peer's room taken by the part it was first given
 `P3` · network, memory · **OPEN** (read in the code, not seen happen) — 2026-12-30 · related: #819, #649
