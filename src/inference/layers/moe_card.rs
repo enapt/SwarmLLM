@@ -304,6 +304,27 @@ pub(crate) fn mmq_may_take(weights: [ExpertWeights<'_>; 3], device: &candle_core
         })
 }
 
+/// Would [`mmq_may_take`] say yes to a stack of experts of these formats on
+/// `device` — asked by the loader, before any stack is made?
+#[cfg(feature = "candle-cuda")]
+pub(crate) fn mmq_may_take_stacks_of(
+    formats: [candle_core::quantized::GgmlDType; 3],
+    device: &candle_core::Device,
+) -> bool {
+    use candle_core::quantized::cuda::ExpertPairs;
+    device.as_cuda_device().is_ok_and(|dev| {
+        prompt_kernel_asked().is_none() && formats.iter().all(|&f| ExpertPairs::takes(dev, f))
+    })
+}
+
+#[cfg(not(feature = "candle-cuda"))]
+pub(crate) fn mmq_may_take_stacks_of(
+    _formats: [candle_core::quantized::GgmlDType; 3],
+    _device: &candle_core::Device,
+) -> bool {
+    false
+}
+
 #[cfg(not(feature = "candle-cuda"))]
 pub(crate) fn mmq_may_take(
     _weights: [ExpertWeights<'_>; 3],

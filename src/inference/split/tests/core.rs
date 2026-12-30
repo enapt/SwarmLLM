@@ -2394,6 +2394,7 @@ fn a_prompt_forward_is_predicted_from_the_last_one_measured() {
         index_pos: 0,
         took_bytes: 900 << 20,
         masked: true,
+        picks_at_once: 0,
     };
     let per = PromptTokenBytes {
         activations: PromptActivationBytes {
@@ -2452,6 +2453,7 @@ fn a_reserved_prompts_first_chunk_is_sized_beside_its_whole_reservation() {
         index_pos: 0,
         took_bytes: 219 << 20,
         masked: true,
+        picks_at_once: 0,
     };
     let per = PromptTokenBytes {
         activations: PromptActivationBytes {
@@ -2548,6 +2550,7 @@ fn a_reserved_requests_first_chunk_on_a_card_is_sized_beside_its_reservation() {
         index_pos: 0,
         took_bytes: 64 << 10,
         masked: true,
+        picks_at_once: 0,
     });
     let room = |reader: PromptReader| match reader {
         PromptReader::CardCopyingWeights { room_tokens } => room_tokens,
@@ -2583,7 +2586,7 @@ fn a_reserved_requests_first_chunk_on_a_card_is_sized_beside_its_reservation() {
         per_token: 1 << 10,
         per_block_token: 0,
         block_tokens: 0,
-        even_pieces: false,
+        most_picks_at_once: 0,
     };
     let began = model.begin_prompt_measure(&store, "unreserved", 0, 64, 0);
     assert!(began.is_some(), "a forward of 64 positions is measured");
@@ -2594,6 +2597,35 @@ fn a_reserved_requests_first_chunk_on_a_card_is_sized_beside_its_reservation() {
     let began = model.begin_prompt_measure(&store, "unreserved", 0, 64, 0);
     model.end_prompt_measure(began, &store, "unreserved", 64, 0);
     assert_ne!(took(&model), Some(64 << 10), "a whole one replaces it");
+
+    // A mixture's picks: the forward says how many tokens' its layers may hold
+    // before they run, and takes the word back however it ends (#829). What it
+    // records is what they held: a piece the wide kernel refused ran in smaller
+    // ones, and more taken off the next forward's price left it short.
+    model.prompt_room.activations = PromptActivationBytes {
+        per_token: 1 << 10,
+        per_block_token: 1 << 10,
+        block_tokens: 16,
+        most_picks_at_once: 2_048,
+    };
+    use crate::inference::layers::{note_picks_held, picks_allowed_at_once};
+    let began = model.begin_prompt_measure(&store, "unreserved", 0, 64, 0);
+    assert_eq!(
+        picks_allowed_at_once(),
+        64,
+        "the card has room for them all"
+    );
+    note_picks_held(32);
+    note_picks_held(20);
+    model.end_prompt_measure(began, &store, "unreserved", 64, 0);
+    assert_eq!(picks_allowed_at_once(), 0);
+    assert_eq!(model.prompt_room.last.map(|l| l.picks_at_once), Some(32));
+    drop(model.begin_prompt_measure(&store, "unreserved", 0, 64, 0));
+    assert_eq!(
+        picks_allowed_at_once(),
+        0,
+        "a forward that failed on the way"
+    );
 }
 
 /// **A model placed by use sizes its first prompt forward too** (#829): all it
@@ -2621,7 +2653,7 @@ fn a_first_prompt_forward_is_sized_by_its_expert_stack_alone() {
             per_token: 48 << 10,
             per_block_token: 112 << 10,
             block_tokens: 1024,
-            even_pieces: true,
+            most_picks_at_once: 2048,
         },
         kept: 0,
         history: 0,
@@ -2645,6 +2677,7 @@ fn a_first_prompt_forward_is_sized_by_its_expert_stack_alone() {
         index_pos: 0,
         took_bytes: 269 << 20,
         masked: false,
+        picks_at_once: 0,
     };
     let after = PromptRoom {
         last: Some(measured),
@@ -2669,12 +2702,12 @@ fn a_prompt_forward_is_predicted_from_what_the_last_one_held() {
         [0, 1, 1_024, 513, 1_024, 684]
     );
     let (own, picks) = (48u64 << 10, 114u64 << 10);
-    let per = |even_pieces: bool| PromptTokenBytes {
+    let per = |most_picks_at_once: usize| PromptTokenBytes {
         activations: PromptActivationBytes {
             per_token: own,
             per_block_token: picks,
             block_tokens: 1_024,
-            even_pieces,
+            most_picks_at_once,
         },
         kept: 0,
         history: 0,
@@ -2685,17 +2718,18 @@ fn a_prompt_forward_is_predicted_from_what_the_last_one_held() {
         index_pos: 0,
         took_bytes: 400 << 20,
         masked: false,
+        picks_at_once: 0,
     };
     let narrow = (400 << 20) + 1_023 * own;
     assert_eq!(
-        last(1_025).predicted_bytes(per(true), 2_048, 0),
+        last(1_025).predicted_bytes(per(2_048), 2_048, 0),
         narrow + 511 * picks
     );
     // A dense feed-forward's blocks are whole ones and a rest: a block was held.
-    assert_eq!(last(1_025).predicted_bytes(per(false), 2_048, 0), narrow);
+    assert_eq!(last(1_025).predicted_bytes(per(0), 2_048, 0), narrow);
     // Within a block both are the tokens' own.
     assert_eq!(
-        last(512).predicted_bytes(per(true), 1_024, 0),
+        last(512).predicted_bytes(per(2_048), 1_024, 0),
         (400 << 20) + 512 * (own + picks)
     );
 
@@ -2707,6 +2741,76 @@ fn a_prompt_forward_is_predicted_from_what_the_last_one_held() {
     assert!(!masked(700, 2_048), "the text after the picture");
     assert!(!masked(0, 100), "the text before it");
     assert!(a_forward_makes_a_mask(true, &[], 0, 512));
+}
+
+/// **A forward holds as many tokens' picks at once as the card has room for**
+/// (#829): every piece launches the experts' kernels again, and a block of 1,024
+/// tokens read 1,800 of a 30B's 7% slower with a gigabyte free. Never more than
+/// the kernel takes: a forward priced for picks it did not hold leaves the next
+/// one's price short by them.
+#[test]
+fn a_prompt_forward_holds_the_picks_its_room_takes() {
+    use crate::inference::layers::PromptActivationBytes;
+    use crate::inference::split::model::{picks_that_fit, MeasuredPrompt, PromptTokenBytes};
+    let (own, picks, stack) = (48u64 << 10, 112u64 << 10, 208u64 << 20);
+    let per = PromptTokenBytes {
+        activations: PromptActivationBytes {
+            per_token: own,
+            per_block_token: picks,
+            block_tokens: 1_024,
+            most_picks_at_once: 2_048,
+        },
+        kept: 0,
+        history: 0,
+        mask: false,
+    };
+    let last = MeasuredPrompt {
+        tokens: 0,
+        index_pos: 0,
+        took_bytes: stack,
+        masked: false,
+        picks_at_once: 0,
+    };
+    let takes = |tokens: u64, held: u64| stack + tokens * own + held * picks;
+    let held = |tokens: usize, budget: u64| picks_that_fit(last, per, tokens, 0, budget);
+    assert_eq!(held(1_800, takes(1_800, 1_800)), 1_800, "all of them");
+    assert_eq!(
+        held(1_800, takes(1_800, 1_800) - 1),
+        1_024,
+        "no room for them"
+    );
+    assert_eq!(held(4_096, u64::MAX), 2_048, "the kernel takes no more");
+    assert_eq!(held(4_096, takes(4_096, 2_048) - 1), 1_366, "three pieces");
+    assert_eq!(
+        held(4_096, takes(4_096, 1_366) - 1),
+        1_024,
+        "four, as sized"
+    );
+    let older_kernel = PromptTokenBytes {
+        activations: PromptActivationBytes {
+            most_picks_at_once: 512,
+            ..per.activations
+        },
+        ..per
+    };
+    assert_eq!(
+        picks_that_fit(last, older_kernel, 1_800, 0, u64::MAX),
+        1_024
+    );
+
+    // What a forward held is taken off the next one's price, and no more.
+    let whole = MeasuredPrompt {
+        tokens: 1_800,
+        took_bytes: takes(1_800, 1_800),
+        picks_at_once: 1_800,
+        ..last
+    };
+    assert_eq!(whole.predicted_bytes(per, 4_096, 0), takes(4_096, 1_024));
+    let wide = PromptTokenBytes {
+        activations: per.activations.holding(2_048),
+        ..per
+    };
+    assert_eq!(whole.predicted_bytes(wide, 4_096, 0), takes(4_096, 2_048));
 }
 
 /// #209 step 2: a copied feed-forward's blocks share one copy of its weights,
@@ -2722,7 +2826,7 @@ fn a_copied_feed_forwards_wide_rows_are_priced_only_up_to_its_block() {
         per_token: 200 << 10,
         per_block_token: 300 << 10,
         block_tokens: 512,
-        even_pieces: false,
+        most_picks_at_once: 0,
     };
     assert_eq!(act.within_a_block(), 500 << 10);
     assert_eq!(act.of(256), 256 * (500 << 10));
@@ -2739,6 +2843,7 @@ fn a_copied_feed_forwards_wide_rows_are_priced_only_up_to_its_block() {
         index_pos: 0,
         took_bytes: 266 << 20,
         masked: true,
+        picks_at_once: 0,
     };
     assert_eq!(
         last.predicted_bytes(per, 2048, 0),
@@ -2759,6 +2864,7 @@ fn a_copied_feed_forwards_wide_rows_are_priced_only_up_to_its_block() {
     let unmasked = PromptTokenBytes { mask: false, ..per };
     let text = MeasuredPrompt {
         masked: false,
+        picks_at_once: 0,
         ..last
     };
     assert_eq!(

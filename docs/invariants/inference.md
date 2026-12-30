@@ -4940,6 +4940,15 @@ read 7,479 tokens in 15 forwards of 512, ~0.9 s each, 14.4-14.7 s. Four things h
   block's 1,024 they left 58 MB out of the next forward's price. The price follows
   (`layers::rows_beside_a_stack`, `picks_rows_bytes`): the projections' rows are gone before the experts are copied. A/B
   `SWARMLLM_COPIED_EXPERTS_BLOCK=whole|<tokens>`.
+  **The block is the least a forward holds, not the most**: with room for more it holds the widest even piece the kernel takes, 2,048
+  tokens at eight picks (`SplitModel::picks_a_forward_holds`, `model::picks_that_fit`), and its pool is primed for that. Every piece
+  launches the kernels again. The first v0.3.370 build cut always, and its release check read 1,780 tokens at 0.91x of .369's speed in
+  four pairs of four; taken apart (12-30, 17:38, two runs an arm in a mirrored order, median first word): .369 1.515 s, cut 1.625, in
+  one piece 1.515, with the slots given back 1.60, and 459-479 MB held against 374-387 with 1,379 MB allowed. The width is still sized
+  by the block, so a long question's forwards stay as wide. With the change (18:14-18:23, mirrored): 1,800 tokens 1.49 s against .369's
+  1.48, and against the first .370 build 4,077 tokens 3.22 s for 3.53, 4,177 3.25 for 3.49, 7,479 6.20 for 6.65. What is taken off the NEXT forward's price is what this one really held
+  (`layers::note_picks_held`, off the pieces that ran): a piece MMQ refuses runs 512 tokens at a time, and one recorded as allowed
+  would leave the price over 100 MB short, the side a card that spills silently cannot take.
 - *A causal mask was charged where flash attention makes none*: 232 MB for 4,096 tokens after 3,000 (`PromptTokenBytes::mask`, off
   `SplitModel::mask_is_read`). One is taken off a measured take only where that forward made one (`model::a_forward_makes_a_mask`): a
   picture's request makes none for its other chunks, and the next forward was priced 64-232 MB short.
@@ -4957,6 +4966,9 @@ read 7,479 tokens in 15 forwards of 512, ~0.9 s each, 14.4-14.7 s. Four things h
   (`prefill_pacer::WIDE_PROMPT_TOKENS`) its room beside a full conversation, a tenth of the slots at most, nothing where the load's
   line leaves enough already (a 12 GB card). What the worker holds beyond its weights and cache is
   `hybrid::WORKER_TAKES_BESIDE_ITS_MODEL_BYTES`, 625 MB as read there. A/B `SWARMLLM_SLOTS_BESIDE_PROMPT=0`.
+  Weighed again with the pieces above (18:23-18:29, 55 slots a layer against 60, mirrored, six questions an arm): replies of 74-116
+  tokens at 54.4 tok/s against 54.3, questions of 3,601-7,317 tokens 3-5% sooner with the room left. In replies of 48 tokens the
+  fewer slots wrote up to 8% slower, 0.07 s.
 
 And a worker's FIRST question is sized before a forward was measured, where all it copies is stacks of banked experts
 (`PromptRoom::known`): the stack's bytes are known, so it no longer spends one copy on 512 tokens. A split that copies weights through

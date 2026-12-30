@@ -1914,9 +1914,11 @@ pub(crate) struct PromptActivationBytes {
     pub(crate) per_block_token: u64,
     /// That feed-forward's token block; 0 where none is cut small.
     pub(crate) block_tokens: usize,
-    /// Are those rows a mixture's picks, read in even pieces ([`even_piece`])?
-    /// A chunk past the block then held fewer of them than a block's.
-    pub(crate) even_pieces: bool,
+    /// Where those rows are a mixture's picks, read in even pieces
+    /// ([`even_piece`]: a chunk past the block then held fewer of them than a
+    /// block's): the most tokens whose picks the experts' kernel takes at once
+    /// ([`MoeFfn::most_picks_at_once`]). 0: they are none.
+    pub(crate) most_picks_at_once: usize,
 }
 
 /// The widest of the even pieces a chunk of `tokens` is read in, none past
@@ -1939,11 +1941,23 @@ impl PromptActivationBytes {
     /// went in. Taken for a whole block's, 1,025 tokens measured left 511
     /// tokens' picks out of the next forward's price, 58 MB of a 30B mixture's.
     pub(crate) fn held_by(&self, tokens: usize) -> u64 {
-        if !self.even_pieces || self.block_tokens == 0 {
+        if self.most_picks_at_once == 0 || self.block_tokens == 0 {
             return self.of(tokens);
         }
         self.per_token * tokens as u64
             + self.per_block_token * even_piece(tokens, self.block_tokens) as u64
+    }
+
+    /// These, for a forward holding the picks of `tokens` at once
+    /// ([`hold_picks_of`]); as they are for 0, and where no picks are held.
+    pub(crate) fn holding(self, tokens: usize) -> Self {
+        if tokens == 0 || self.most_picks_at_once == 0 {
+            return self;
+        }
+        Self {
+            block_tokens: tokens,
+            ..self
+        }
     }
 
     /// What one token costs while the chunk is within a block: every
@@ -1986,7 +2000,11 @@ pub(crate) fn prompt_bytes_per_token(layers: &mut [LayerVariant]) -> PromptActiv
                     (_, None) => elems += router,
                     (Some(tokens), Some(_)) => {
                         picks_rows = moe.bytes_a_tokens_picks_hold();
-                        most.even_pieces = true;
+                        let at_once = moe.most_picks_at_once();
+                        most.most_picks_at_once = match most.most_picks_at_once {
+                            0 => at_once,
+                            others => others.min(at_once),
+                        };
                         block = tokens;
                         let hidden = router - moe.experts.len();
                         let own =
@@ -2352,6 +2370,10 @@ fn copied_ffn_blocks_small() -> bool {
         && *ON.get_or_init(|| std::env::var("SWARMLLM_COPIED_FFN_BLOCK").as_deref() != Ok("budget"))
 }
 
+/// The most (token, pick) pairs [`MoeFfn::stacked_chunk`] takes: candle's
+/// arg-sort holds a row in 48 KB of shared memory.
+const STACKED_IDS_PER_CALL: usize = 4096;
+
 /// The most tokens whose picked experts' rows a prompt chunk holds on the card
 /// at once, where the layer's experts were copied there for it (#829): the
 /// blocks share the one stack, so a chunk grows by its tokens' own rows alone
@@ -2382,6 +2404,46 @@ pub(crate) fn copied_experts_block() -> Option<usize> {
 
 /// [`copied_experts_block`]'s default: 8,192 pairs at top-8.
 const COPIED_EXPERTS_BLOCK_TOKENS: usize = 1024;
+
+/// May a prompt forward hold more tokens' picks at once than [`copied_experts_block`],
+/// where the card has the room (`SplitModel::picks_a_forward_holds`)? Not where
+/// the A/B asked for a block of its own.
+pub(crate) fn picks_follow_the_room() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SWARMLLM_COPIED_EXPERTS_BLOCK").is_none())
+}
+
+thread_local! {
+    /// How many tokens' picks the prompt forward running on this thread holds at
+    /// once, where that is more than the block's; else 0 ([`hold_picks_of`]).
+    static PICKS_AT_ONCE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The most tokens whose picks it really held so far ([`note_picks_held`]).
+    static PICKS_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The forward about to run on this thread may hold the picks' rows of `tokens`
+/// at once: its pool was primed for them (`SplitModel::begin_prompt_measure`,
+/// whose measure takes the word back as it ends or is dropped).
+pub(crate) fn hold_picks_of(tokens: usize) {
+    PICKS_AT_ONCE.set(tokens);
+    PICKS_HELD.set(0);
+}
+
+/// What [`hold_picks_of`] last said on this thread.
+pub(crate) fn picks_allowed_at_once() -> usize {
+    PICKS_AT_ONCE.get()
+}
+
+/// A copied layer's experts were computed for `tokens` tokens at once: a piece
+/// the wide kernel refuses goes to one that takes fewer, whatever was allowed.
+pub(crate) fn note_picks_held(tokens: usize) {
+    PICKS_HELD.set(PICKS_HELD.get().max(tokens));
+}
+
+/// The most [`note_picks_held`] was told since [`hold_picks_of`].
+pub(crate) fn picks_held() -> usize {
+    PICKS_HELD.get()
+}
 
 /// Logged once per process, at the first processor-held feed-forward a prompt
 /// chunk of 512 tokens or more reads on the card: whether its blocks share one
@@ -3225,6 +3287,27 @@ impl MoeFfn {
         picks_rows_bytes(self.n_experts_used, hidden, mid, downs)
     }
 
+    /// The most tokens whose picks one call of the kernel reading this layer's
+    /// copied experts takes ([`Self::stacked_products`]). A forward priced for
+    /// more than it held leaves the next one's price short by them.
+    fn most_picks_at_once(&self) -> usize {
+        let format = |w: &QMatMul| w.quantized_weight().map(|q| q.dtype());
+        let formats = self
+            .experts
+            .first()
+            .and_then(|e| Some([format(&e.gate)?, format(&e.up)?, format(&e.down)?]));
+        let mmq = match (&self.prompt_card, formats) {
+            (Some(card), Some(f)) => moe_card::mmq_may_take_stacks_of(f, card),
+            _ => false,
+        };
+        let pairs = if mmq {
+            moe_card::MMQ_PAIRS_PER_CALL
+        } else {
+            STACKED_IDS_PER_CALL
+        };
+        (pairs / self.n_experts_used.max(1)).max(1)
+    }
+
     /// A processor-held layer's routed experts for a prompt, run on `card`:
     /// routed on the processor as ever, each projection's CHOSEN experts copied
     /// to a stack on the card ([`QTensor::stack_some`] — llama.cpp copies only
@@ -3320,10 +3403,11 @@ impl MoeFfn {
             Some(arriving) => ExpertSource::Arriving(arriving),
             None => ExpertSource::Stack(&stacked),
         };
-        let block = copied_experts_block().unwrap_or(num_tokens);
-        let routed = self.stacked_products(&x, source, k, block, |_, start, len| {
+        let block = copied_experts_block().map_or(num_tokens, |b| b.max(picks_allowed_at_once()));
+        let (routed, widest) = self.stacked_products(&x, source, k, block, |_, start, len| {
             Ok((ids.narrow(0, start, len)?, weights.narrow(0, start, len)?))
         })?;
+        note_picks_held(widest);
         routed.to_device(x_flat.device())
     }
 
@@ -3746,7 +3830,7 @@ impl MoeFfn {
     ) -> CandleResult<Tensor> {
         let k = self.n_experts_used.clamp(1, self.gate.dim(0)?);
         let all = x_flat.dim(0)?;
-        self.stacked_products(x_flat, source, k, all, |x, start, len| {
+        let (rows, _) = self.stacked_products(x_flat, source, k, all, |x, start, len| {
             let scores = match router_flat {
                 Some(r) => self
                     .router_scores(&r.narrow(0, start, len)?.to_dtype(candle_core::DType::F32)?)?,
@@ -3768,7 +3852,8 @@ impl MoeFfn {
                 None => weights,
             };
             Ok((ids, weights))
-        })
+        })?;
+        Ok(rows)
     }
 
     /// [`Self::experts_on_the_card`]'s products, for whichever routing `pick`
@@ -3776,7 +3861,8 @@ impl MoeFfn {
     /// `(ids [len, k] u32, weights [len, k] f32)` on `x`'s device — routed on
     /// the card for a card layer, the processor's routing copied over for a
     /// processor layer's prompt ([`Self::processor_experts_on_the_card`]).
-    /// `block`: the most tokens whose picks' rows are held at once.
+    /// `block`: the most tokens whose picks' rows are held at once. Answers the
+    /// rows and how many tokens' the widest piece held.
     fn stacked_products(
         &self,
         x_flat: &Tensor,
@@ -3784,9 +3870,7 @@ impl MoeFfn {
         k: usize,
         block: usize,
         pick: impl Fn(&Tensor, usize, usize) -> CandleResult<(Tensor, Tensor)>,
-    ) -> CandleResult<Tensor> {
-        // candle's arg-sort holds a row in 48 KB of shared memory.
-        const STACKED_IDS_PER_CALL: usize = 4096;
+    ) -> CandleResult<(Tensor, usize)> {
         let num_tokens = x_flat.dim(0)?;
         let chunk = (STACKED_IDS_PER_CALL / k).clamp(1, block.max(1));
         // More than a graph's rows go to llama.cpp's MMQ ([`expert_kernel`];
@@ -3801,7 +3885,7 @@ impl MoeFfn {
             );
         let mmq_chunk = (moe_card::MMQ_PAIRS_PER_CALL / k).clamp(1, block.max(1));
         let mut parts = Vec::with_capacity(num_tokens.div_ceil(chunk));
-        let mut start = 0;
+        let (mut start, mut widest) = (0, 0);
         while start < num_tokens {
             let rest = num_tokens - start;
             if expert_kernel(rest, mmq) == ExpertKernel::Mmq {
@@ -3812,19 +3896,21 @@ impl MoeFfn {
                 {
                     parts.push(part);
                     start += len;
+                    widest = widest.max(len);
                     continue;
                 }
             }
             let len = chunk.min(rest);
             parts.push(self.stacked_chunk(x_flat, source, k, &pick, start, len)?);
             start += len;
+            widest = widest.max(len);
         }
         let routed = if parts.len() == 1 {
             parts.swap_remove(0)
         } else {
             Tensor::cat(&parts, 0)?
         };
-        routed.to_dtype(x_flat.dtype())
+        Ok((routed.to_dtype(x_flat.dtype())?, widest))
     }
 
     /// Tokens `start..start + len` of a prompt through llama.cpp's MMQ, the
@@ -12367,6 +12453,7 @@ mod card_quantized_products {
                     Ok((ids.narrow(0, at, len)?, weights.narrow(0, at, len)?))
                 })
                 .unwrap()
+                .0
                 .to_vec2::<f32>()
                 .unwrap();
             let products = candle_core::quantized::cuda::expert_mmq_products() - before;
@@ -12392,6 +12479,37 @@ mod card_quantized_products {
             "blocked off whole by {} of the largest",
             worst / scale
         );
+
+        // The processor-held layer's own prompt: blocks, and one piece where the
+        // forward said the card has the room (#829: 1,800 tokens of a 30B read
+        // in two pieces took 7% longer to the first word).
+        let on_host = x.to_device(&Device::Cpu).unwrap();
+        let mut batches = vec![Vec::new(); n_experts];
+        for t in 0..tokens {
+            batches[t % n_experts].push((t, 0.5f32));
+            batches[(t * 5 + 3) % n_experts].push((t, 0.5f32));
+        }
+        let products = |held: usize| {
+            super::hold_picks_of(held);
+            let before = candle_core::quantized::cuda::expert_mmq_products();
+            moe.processor_experts_on_the_card(&card, &on_host, &batches)
+                .unwrap();
+            let held = super::picks_held();
+            super::hold_picks_of(0);
+            let products = candle_core::quantized::cuda::expert_mmq_products() - before;
+            (products, held)
+        };
+        assert_eq!(
+            products(0),
+            (6, 515),
+            "a block of 1,024 tokens where nothing was said"
+        );
+        assert_eq!(
+            products(tokens),
+            (3, tokens),
+            "one piece where the room was there"
+        );
+        assert_eq!(products(64), (6, 515), "never fewer than a block's");
     }
 
     /// A product that finds no card memory for MMQ's buffers goes to the older

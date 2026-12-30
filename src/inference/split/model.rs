@@ -319,6 +319,7 @@ impl PromptRoom {
                 index_pos: 0,
                 took_bytes: self.stack_bytes,
                 masked: false,
+                picks_at_once: 0,
             })
         })
     }
@@ -378,19 +379,33 @@ pub(crate) struct MeasuredPrompt {
     /// only then: a picture's prompt makes one where the text before it made
     /// none.
     pub(crate) masked: bool,
+    /// How many tokens' picks it really held at once (`layers::picks_held`),
+    /// whatever it was allowed; 0 where it copied no mixture's experts.
+    pub(crate) picks_at_once: usize,
 }
 
 /// What [`SplitModel::begin_prompt_measure`] hands
 /// [`SplitModel::end_prompt_measure`]: the pool's use as the forward began,
-/// the request's cache on the card then and the copy ring.
-#[derive(Debug, Clone, Copy)]
+/// the request's cache on the card then and the copy ring. Dropped, it takes back
+/// what the forward was allowed to hold (`layers::hold_picks_of`), so one that
+/// failed on the way leaves nothing to the next on this thread.
+#[derive(Debug)]
 pub(super) struct PromptMeasure {
     in_use: u64,
     cache_bytes: u64,
     ring: u64,
     /// `prompt_card_hold::prompt_card_fallbacks` as it began.
     fallbacks: usize,
+    /// How many tokens' picks it may hold at once
+    /// ([`SplitModel::picks_a_forward_holds`]).
+    may_hold: usize,
     at: std::time::Instant,
+}
+
+impl Drop for PromptMeasure {
+    fn drop(&mut self) {
+        crate::inference::layers::hold_picks_of(0);
+    }
 }
 
 /// What each further prompt token costs a forward on the card.
@@ -431,7 +446,11 @@ impl MeasuredPrompt {
             false => 0,
         };
         let took = i128::from(self.took_bytes) + i128::from(per.activations.of(tokens))
-            - i128::from(per.activations.held_by(self.tokens))
+            - i128::from(
+                per.activations
+                    .holding(self.picks_at_once)
+                    .held_by(self.tokens),
+            )
             + tokens as i128 * i128::from(per.kept)
             + ((index_pos + tokens) as i128 - (self.index_pos + self.tokens) as i128)
                 * i128::from(per.history)
@@ -498,6 +517,32 @@ pub(crate) fn tokens_that_fit(
         }
     }
     fit
+}
+
+/// How many tokens' picks a prompt forward of `tokens` from `index_pos` holds at
+/// once within `budget` bytes of the card: the widest even piece that fits and
+/// the experts' kernel takes (`per.activations.most_picks_at_once`), else a
+/// block's (`block_tokens`), which the forward's width was sized by. The ONE
+/// rule of [`SplitModel::picks_a_forward_holds`].
+pub(crate) fn picks_that_fit(
+    last: MeasuredPrompt,
+    per: PromptTokenBytes,
+    tokens: usize,
+    index_pos: usize,
+    budget: u64,
+) -> usize {
+    let block = per.activations.block_tokens;
+    let most = per.activations.most_picks_at_once;
+    (tokens.div_ceil(most.max(1))..tokens.div_ceil(block.max(1)))
+        .map(|pieces| tokens.div_ceil(pieces))
+        .find(|&piece| {
+            let per = PromptTokenBytes {
+                activations: per.activations.holding(piece),
+                ..per
+            };
+            last.predicted_bytes(per, tokens, index_pos) <= budget
+        })
+        .unwrap_or(block)
 }
 
 /// `SWARMLLM_PROMPT_CHUNK_ROOM=0` reads a split's prompt 512 tokens a forward,
@@ -1017,15 +1062,64 @@ impl SplitModel {
             claiming,
             KvHome::Card,
         );
-        self.prime_pool_for_prompt(card, seq_len, index_pos, cache_adds);
+        let may_hold = self.picks_a_forward_holds(card, seq_len, index_pos, cache_adds);
+        self.prime_pool_for_prompt(card, seq_len, index_pos, cache_adds, may_hold);
         crate::inference::cuda_pool::take_peak_use(card)?;
+        crate::inference::layers::hold_picks_of(may_hold);
         Some(PromptMeasure {
             in_use: crate::inference::cuda_pool::usage(card)?.used,
             cache_bytes: store.allocated_bytes_of(cache_key, KvHome::Card),
             ring: crate::inference::cuda_pool::copy_ring_bytes(card),
             fallbacks: prompt_card_hold::prompt_card_fallbacks(),
+            may_hold,
             at: std::time::Instant::now(),
         })
+    }
+
+    /// How many tokens' picks a prompt forward of `seq_len` holds at once
+    /// ([`picks_that_fit`]), by the room its width was sized by
+    /// ([`Self::prompt_room_tokens`]) and the `cache_adds` bytes its caches take
+    /// of it. Every piece launches the experts' kernels again: in two, 1,800
+    /// tokens of Qwen3-30B-A3B took 1.63 s to the first word for 1.52 (#829). 0
+    /// where no layer reads picks in pieces.
+    ///
+    /// Prior art: vLLM's block is one fixed number
+    /// (`VLLM_FUSED_MOE_CHUNK_SIZE`), llama.cpp's is `-ub`.
+    fn picks_a_forward_holds(
+        &self,
+        card: &Device,
+        seq_len: usize,
+        index_pos: usize,
+        cache_adds: u64,
+    ) -> usize {
+        use crate::inference::cuda_pool::{copy_ring_bytes, reusable_in, PoolKind};
+        use crate::inference::split::kv_budget as budgets;
+        let per = PromptTokenBytes {
+            kept: 0,
+            ..self.prompt_bytes_per_token_on_card()
+        };
+        if per.activations.most_picks_at_once == 0 {
+            return 0;
+        }
+        let block = per.activations.block_tokens;
+        if seq_len <= block || !crate::inference::layers::picks_follow_the_room() {
+            return block;
+        }
+        let (Some(last), Some((room, total))) = (
+            self.prompt_room.known(),
+            budgets::device_free_and_total_bytes(card),
+        ) else {
+            return block;
+        };
+        // As the width was sized: what the caches' pool holds idle serves
+        // neither the caches that do not fit it nor the forward's scratch.
+        let idle = reusable_in(card, PoolKind::Cache);
+        let stranded = if cache_adds > idle { idle } else { 0 };
+        let ring = self.prompt_room.copy_ring_to_make(copy_ring_bytes(card));
+        let budget = budgets::a_prompt_forward_may_take(room.saturating_sub(stranded), total)
+            .saturating_sub(budgets::known_bytes_of_a_prompt_forward(ring))
+            .saturating_sub(budgets::known_bytes_of_a_prompt_forward(cache_adds));
+        picks_that_fit(last, per, seq_len, index_pos, budget)
     }
 
     /// Grow the card's pool once, before the forward copies anything, by what
@@ -1053,16 +1147,20 @@ impl SplitModel {
         seq_len: usize,
         index_pos: usize,
         cache_adds: u64,
+        may_hold: usize,
     ) {
         let baseline = self.prompt_room.last.unwrap_or(MeasuredPrompt {
             tokens: 0,
             index_pos,
             took_bytes: self.prompt_room.stack_bytes,
             masked: false,
+            picks_at_once: 0,
         });
+        let per = self.prompt_bytes_per_token_on_card();
         let per = PromptTokenBytes {
             kept: 0,
-            ..self.prompt_bytes_per_token_on_card()
+            activations: per.activations.holding(may_hold),
+            ..per
         };
         // The copy ring comes out of the forward pool too: primed for where an
         // idle trim gave it back, so its making grows nothing mid-forward.
@@ -1180,6 +1278,7 @@ impl SplitModel {
         let Some(began) = began else {
             return;
         };
+        let picks_at_once = crate::inference::layers::picks_held();
         if prompt_card_hold::prompt_card_fallbacks() != began.fallbacks {
             return;
         }
@@ -1201,9 +1300,11 @@ impl SplitModel {
         let ring = crate::inference::cuda_pool::copy_ring_bytes(card);
         let took_bytes = forward_take(peak, began.in_use, cache_added, began.ring, ring);
         let predicted = self.prompt_room.last.map(|last| {
+            let per = self.prompt_bytes_per_token_on_card();
             let per = PromptTokenBytes {
                 kept: 0,
-                ..self.prompt_bytes_per_token_on_card()
+                activations: per.activations.holding(began.may_hold),
+                ..per
             };
             last.predicted_bytes(per, seq_len, index_pos) >> 20
         });
@@ -1212,6 +1313,7 @@ impl SplitModel {
             index_pos,
             took_mb = took_bytes >> 20,
             predicted_mb = ?predicted,
+            picks_at_once,
             ms = began.at.elapsed().as_millis() as u64,
             "DIAG: a prompt forward beside the card, measured"
         );
@@ -1229,6 +1331,7 @@ impl SplitModel {
                 index_pos,
                 seq_len,
             ),
+            picks_at_once,
         });
     }
 
