@@ -753,8 +753,19 @@ impl SplitModel {
             sum.read_in_place += c.read_in_place;
             sum.prompt_from_slots += c.prompt_from_slots;
             sum.prompt_from_host += c.prompt_from_host;
+            sum.asked += c.asked;
+            sum.late += c.late;
         }
         Some((banks.len(), slots, sum))
+    }
+
+    /// What the processor's answers for its banks took since the load:
+    /// milliseconds, picks, launches of the copies beside the steps.
+    pub(crate) fn expert_answers_took(&self) -> Option<(f64, u64, u64)> {
+        self.layers.iter().find_map(|l| match l.ffn() {
+            super::FfnVariant::MoE(m) => m.bank.as_ref()?.answers_took(),
+            super::FfnVariant::Dense(_) => None,
+        })
     }
 
     /// Is this segment's processor work ONLY the routed experts of layers held
@@ -812,6 +823,14 @@ impl SplitModel {
     /// step's misses cross the bus.
     pub(crate) fn runs_entirely_on_card(&self) -> bool {
         !self.device.is_cpu() && self.cpu_layer_count() == 0 && !self.keeps_expert_banks()
+    }
+
+    /// Does every layer of this segment write a word on the graphics card? As
+    /// [`Self::runs_entirely_on_card`], but a layer with an expert bank does: its
+    /// step is one graph on the card, whatever a prompt or a missing expert costs.
+    /// What a guesser that must be worth more than a card's step is priced by.
+    pub(crate) fn decodes_on_the_card(&self) -> bool {
+        !self.device.is_cpu() && self.cpu_layer_count() == 0
     }
 
     /// Does a layer of this segment keep an expert bank (#366 (5))?

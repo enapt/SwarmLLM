@@ -613,6 +613,23 @@ fn down_sum_fused() -> bool {
     })
 }
 
+/// Does [`down_and_sum`] make a decode step's down product of `down` weights
+/// (`[experts, n, k]`) for `topk` picks a token? What a bank asks before it
+/// leaves picks out of the step (`ExpertBank::may_be_answered`): the launches
+/// apart have no way to pass one by.
+#[cfg(feature = "candle-cuda")]
+pub(crate) fn down_sums_for_a_step(
+    down: GgmlDType,
+    dims: (usize, usize, usize),
+    topk: usize,
+) -> bool {
+    down_sum_fused()
+        && route_kernels()
+        && (1..=SUM_MOST_PICKS).contains(&topk)
+        && kernel_type(down).is_some()
+        && dims.2 % 8 == 0
+}
+
 /// A decode step's down product and each token's sum over its `topk` picks
 /// in ONE launch (vendored `moe_gguf.cu`, `moe_gemm_gguf_sum_kernel`):
 /// `[tokens, n]` f32, row t = the sum over j of `weights[t·topk + j]` ×
@@ -624,6 +641,9 @@ fn down_sum_fused() -> bool {
 /// — more than [`SUM_MOST_PICKS`] picks, a type the kernels do not read,
 /// [`route_kernels`] off (candle sums) or `SWARMLLM_MOE_DOWN_SUM=apart` —
 /// and the caller makes the two.
+///
+/// `into`: added to that sum of the same tokens instead of making one — the
+/// picks a late answer leaves to the card (`moe_bank::ExpertBank::answer`).
 #[cfg(feature = "candle-cuda")]
 pub(crate) fn down_and_sum(
     act: &Tensor,
@@ -632,6 +652,7 @@ pub(crate) fn down_and_sum(
     expert_ids: &Tensor,
     tokens: usize,
     topk: usize,
+    into: Option<&Tensor>,
 ) -> Result<Option<Tensor>> {
     use candle_core::cuda_backend::cudarc::driver::DevicePtr;
     use candle_core::cuda_backend::kernels::ffi;
@@ -676,7 +697,11 @@ pub(crate) fn down_and_sum(
     };
     let dev = act.device().as_cuda_device()?;
     // Every (token, output column) is assigned — no zero-fill.
-    let output = unsafe { dev.alloc::<f32>(tokens * size_n) }?;
+    let output = match into {
+        None => Some(unsafe { dev.alloc::<f32>(tokens * size_n) }?),
+        Some(sum) if sum.dims() == [tokens, size_n] && sum.dtype() == DType::F32 => None,
+        Some(sum) => candle_core::bail!("{:?} is not a step's sum", sum.shape()),
+    };
     {
         // A contiguous card tensor's first element, or `None`.
         macro_rules! first {
@@ -700,7 +725,11 @@ pub(crate) fn down_and_sum(
         ) else {
             return Ok(None);
         };
-        let output_at = output.device_ptr(output.stream()).0;
+        let output_at = match (&output, into) {
+            (Some(o), _) => o.device_ptr(o.stream()).0,
+            (None, Some(sum)) => super::moe_bank::card_address(sum)?,
+            (None, None) => return Ok(None),
+        };
         let stream = dev.cuda_stream().cu_stream() as i64;
         // SAFETY: `act` is `tokens * topk * size_k` contiguous f32 from
         // `act_at`, `weights` and `expert_ids` `tokens * topk` each, `output`
@@ -721,10 +750,14 @@ pub(crate) fn down_and_sum(
                 size_n as i32,
                 size_k as i32,
                 gguf_dtype,
+                i32::from(into.is_some()),
                 stream,
             );
         }
     }
+    let Some(output) = output else {
+        return Ok(into.cloned());
+    };
     let output = candle_core::CudaStorage::wrap_cuda_slice(output, dev.clone());
     Ok(Some(Tensor::from_storage(
         Storage::Cuda(output),
@@ -742,6 +775,7 @@ pub(crate) fn down_and_sum(
     _expert_ids: &Tensor,
     _tokens: usize,
     _topk: usize,
+    _into: Option<&Tensor>,
 ) -> Result<Option<Tensor>> {
     Ok(None)
 }

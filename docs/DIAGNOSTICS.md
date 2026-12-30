@@ -2585,7 +2585,11 @@ copied in, read over the bus because every slot held a pick of that step),
 `found_pct`, and `prompt_from_slots` / `prompt_from_host` (a wider forward's
 stack: experts taken card to card, and over the bus). `read_in_place` above zero
 in steady decode means too few slots; `prompt_from_slots` zero means the prompt
-path never read the bank. `/v1/status`'s `workers[]` carries `expert_slots` and
+path never read the bank. `asked` counts the picks the processor multiplied (`copied` are then copies made beside
+the steps), `late` the layers it was too late for (read in place), `answers_since_load` the milliseconds its answers
+took, the picks and the launches of the copies. `DIAG: a bank's step timed both ways` says which way was quicker here
+and is kept; `DIAG: the processor kept answering a bank late` that the asking rests. A/B `SWARMLLM_BANK_ANSWERS=0`
+(every copy inside the step), `SWARMLLM_BANK_ANSWER_THREADS=n`, `SWARMLLM_BANK_FILL_BLOCKS=n`. `/v1/status`'s `workers[]` carries `expert_slots` and
 `expert_bank` (those totals since the model loaded), the models list
 `expert_slots`. The load's pinning: `DIAG: expert banks' pinned memory`
 (`stacks`, `mb`, `registered_mb`: of those, ordinary memory filled first and then handed to the driver, #824, Linux only, A/B

@@ -808,7 +808,7 @@ impl QTensor {
 /// with one activation row (`ggml_compute_forward_mul_mat_id`, `chunk_size =
 /// 64` when `nr1 == 1`) and `k_quants::matmul`'s `COL_BLOCK`. Fixed, so no
 /// result depends on the thread count.
-const MATMUL_COLS_PER_TASK: usize = 64;
+pub const MATMUL_COLS_PER_TASK: usize = 64;
 
 /// SwarmLLM patch: many products against processor weights in ONE parallel
 /// region over 64-row chunks of every job's weight.
@@ -860,6 +860,32 @@ pub fn matmul_many(jobs: Vec<MatMulJob<'_>>) -> Result<()> {
     tasks
         .into_par_iter()
         .try_for_each(|(w, lhs, k, rows, first, out)| w.matmul_rows(k, lhs, rows, first, out))
+}
+
+/// SwarmLLM patch: one task of [`matmul_many`] on the calling thread — the
+/// `dst.len()` outputs from weight row `first` on, of `weight` times row
+/// `lhs_row` of `lhs` — for a caller that spreads the tasks itself. `first` is a
+/// multiple of [`MATMUL_COLS_PER_TASK`], as every task's is.
+pub fn matmul_task(
+    weight: &QTensor,
+    lhs: &QuantizedRows,
+    lhs_row: usize,
+    first: usize,
+    dst: &mut [f32],
+) -> Result<()> {
+    let QStorage::Cpu(w) = &weight.storage else {
+        crate::bail!("matmul_task: processor weights only")
+    };
+    let (n, k) = weight.shape.dims2()?;
+    if lhs_row >= lhs.rows
+        || !lhs.fits(weight)
+        || !first.is_multiple_of(MATMUL_COLS_PER_TASK)
+        || dst.len() > MATMUL_COLS_PER_TASK
+        || first + dst.len() > n
+    {
+        crate::bail!("matmul_task: outputs {first}+{} of a {n} x {k} weight", dst.len())
+    }
+    w.matmul_rows(k, lhs.blocks.as_any(), lhs_row..lhs_row + 1, first, dst)
 }
 
 impl std::fmt::Debug for QTensor {

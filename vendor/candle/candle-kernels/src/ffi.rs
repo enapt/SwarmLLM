@@ -114,6 +114,7 @@ extern "C" {
         size_n: i32,
         size_k: i32,
         gguf_dtype: i32,
+        add: i32,
         stream: i64,
     );
     pub fn moe_topk_rows(
@@ -151,10 +152,71 @@ extern "C" {
         host: *const u64,
         slot_base: *const u64,
         bytes: *const u64,
+        coming: *const u32,
         fetch: *mut i32,
         nfetch: *mut i32,
         counts: *mut u64,
         fill_blocks: i32,
+        stream: i64,
+    );
+
+    // SwarmLLM patch: the same step with its missing experts asked of the
+    // processor and their copies made beside it (`moe_bank.cu`).
+    pub fn moe_bank_queue_bytes() -> u64;
+    pub fn moe_bank_ask_step(
+        ids: *const i32,
+        weights: *const f32,
+        rows: *const f32,
+        tokens: i32,
+        topk: i32,
+        hidden: i32,
+        bank: i32,
+        n_experts: i32,
+        n_slots: i32,
+        slot_expert: *mut i32,
+        expert_slot: *mut i32,
+        stamp: *mut u32,
+        clock: *mut u32,
+        where_: *mut u64,
+        host: *const u64,
+        slot_base: *const u64,
+        bytes: *const u64,
+        coming: *mut u32,
+        queue: *mut c_void,
+        card_ids: *mut i32,
+        late_ids: *mut i32,
+        n_asked: *mut i32,
+        counts: *mut u64,
+        asked: *mut c_void,
+        most_ids: i32,
+        number: *mut u32,
+        queued: *mut u32,
+        stream: i64,
+    );
+    pub fn moe_bank_answer_step(
+        sums: *mut f32,
+        tokens: i32,
+        topk: i32,
+        hidden: i32,
+        clock: *const u32,
+        n_asked: *const i32,
+        ids: *const i32,
+        card_ids: *const i32,
+        late_ids: *mut i32,
+        queue: *mut c_void,
+        counts: *mut u64,
+        answered: *const u32,
+        answer_rows: *const f32,
+        lates: *mut u32,
+        patience: i64,
+        patience_each: i64,
+        hold: i32,
+        stream: i64,
+    );
+    pub fn moe_bank_fill_beside(
+        queue: *mut c_void,
+        banks: *const c_void,
+        blocks: i32,
         stream: i64,
     );
 

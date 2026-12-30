@@ -4463,6 +4463,22 @@ impl SplitModel {
             );
         }
 
+        // The processor answers for the experts a bank misses, their copies made
+        // beside the step (#366 (5), `bank_answers`): seated once every layer
+        // is as it will stay.
+        if crate::inference::layers::bank_answers::asked_for() {
+            let banked: Vec<_> = layers
+                .iter()
+                .filter_map(|l| match l.ffn() {
+                    super::FfnVariant::MoE(m) => m.bank.clone().map(|b| (b, (*m).clone())),
+                    super::FfnVariant::Dense(_) => None,
+                })
+                .collect();
+            if let Err(e) = crate::inference::layers::bank_answers::seat_the_banks(banked) {
+                tracing::warn!(error = %e, "expert bank: the processor will not answer for its missing experts — they are copied inside the step");
+            }
+        }
+
         let has_biases = layers
             .first()
             .is_some_and(|l| matches!(l, LayerVariant::Dense(lw) if lw.attention_bq.is_some()));
@@ -4837,6 +4853,121 @@ mod expert_stack_tests {
             assert!(
                 gap < 1e-4,
                 "{tokens} tokens: {gap} off the processor layer's answer"
+            );
+        }
+    }
+
+    /// The processor answers for the experts a bank misses (`bank_answers`):
+    /// the step's rows are the stacked layer's, to rounding, while experts are
+    /// missing, while their copies arrive beside the steps, and once they are
+    /// read from their slots; and where nobody answers, the card gives up
+    /// waiting and reads them itself, to the same rows.
+    #[cfg(feature = "candle-cuda")]
+    #[test]
+    fn a_banks_missing_experts_are_answered_by_the_processor_or_read_in_place() {
+        use crate::inference::layers::bank_answers::seat_the_banks;
+        let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+        let card = super::load_device(false);
+        if !card.is_cuda() {
+            return;
+        }
+        let (n, hidden, inter, dev) = (8, 64, 32, Device::Cpu);
+        let wave = |count: usize, seed: f32, size: f32| -> Vec<f32> {
+            (0..count).map(|i| (i as f32 * seed).sin() * size).collect()
+        };
+        let q8 = |shape: (usize, usize, usize), seed: f32| {
+            let v = wave(shape.0 * shape.1 * shape.2, seed, 0.5);
+            QTensor::quantize(&Tensor::from_vec(v, shape, &dev).unwrap(), GgmlDType::Q8_0).unwrap()
+        };
+        let router = Tensor::from_vec(wave(n * hidden, 0.37, 1.0), (n, hidden), &dev).unwrap();
+        let router = QTensor::quantize(&router, GgmlDType::F32).unwrap();
+        let (gate, up, down) = (
+            q8((n, inter, hidden), 0.013),
+            q8((n, inter, hidden), 0.029),
+            q8((n, hidden, inter), 0.041),
+        );
+        let (ct, mut reader) = written(&[
+            ("blk.0.ffn_gate_inp.weight", &router),
+            ("blk.0.ffn_gate_exps.weight", &gate),
+            ("blk.0.ffn_up_exps.weight", &up),
+            ("blk.0.ffn_down_exps.weight", &down),
+        ]);
+        for activation in [Activation::SiLU, Activation::Gelu] {
+            let mut load = |placement| {
+                load_moe_ffn(
+                    &ct,
+                    &mut reader,
+                    "blk.0",
+                    &placement,
+                    0,
+                    2,
+                    MoeRoutingConfig::default(),
+                    activation,
+                )
+                .unwrap()
+            };
+            let stacked = load(placed_on(card.clone(), 0));
+            let banked = load(placed_on(card.clone(), 1).with_expert_slots(3));
+            let bank = banked.bank.clone().expect("no bank was made");
+            assert_eq!(
+                seat_the_banks(vec![(bank.clone(), banked.clone())]).unwrap(),
+                1
+            );
+            let compare = |from: usize, steps: usize| {
+                for t in from..from + steps {
+                    let tokens = [1, 1, 2, 1, 8][t % 5];
+                    let x = wave(tokens * hidden + 97 * t, 0.11, 1.0)[97 * t..].to_vec();
+                    let x = Tensor::from_vec(x, (1, tokens, hidden), &card).unwrap();
+                    let rows = |m: &crate::inference::layers::MoeFfn| -> Vec<f32> {
+                        let y = m.forward(&x).unwrap().flatten_all().unwrap();
+                        y.to_vec1().unwrap()
+                    };
+                    let (got, want) = (rows(&banked), rows(&stacked));
+                    let gap = got
+                        .iter()
+                        .zip(&want)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0, f32::max);
+                    let size = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+                    assert!(
+                        gap <= size * 0.02,
+                        "{activation:?}, step {t} ({tokens} tokens): {gap} off rows of {size}"
+                    );
+                    // Room for the copies to arrive between some of the steps.
+                    if t % 3 == 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                }
+                bank.counts().unwrap()
+            };
+            let c = compare(0, 60);
+            assert!(c.asked > 0, "the processor was asked nothing: {c:?}");
+            assert_eq!(c.late, 0, "{c:?}");
+            assert_eq!(c.read_in_place, 0, "{c:?}");
+            assert!(c.copied > 3, "nothing was copied beside the steps: {c:?}");
+            assert!(c.found > 0, "no copy was ever read from its slot: {c:?}");
+            // A model of such layers writes its words on the card: a reply
+            // teaches no guesser there (#751).
+            let mut model = super::super::tests::drafting::whole_model();
+            for layer in &mut model.layers {
+                let super::LayerVariant::Dense(w) = layer else {
+                    panic!("fixture: dense layers")
+                };
+                w.ffn = super::super::FfnVariant::MoE(banked.clone());
+            }
+            model.device = card.clone();
+            model.layer_devices.clear();
+            assert!(!model.runs_entirely_on_card() && model.decodes_on_the_card());
+            assert_eq!(model.a_reply_teaches_from(), None);
+            // Nobody answers any more: late, held for the asks after, then
+            // copied inside the step while the asking rests.
+            bank.stop_the_answers_for_test();
+            let after = compare(60, 200);
+            assert!(after.late > 0, "{after:?}");
+            assert!(after.read_in_place > 0, "{after:?}");
+            assert!(
+                after.asked - c.asked < 200,
+                "the asking never rested: {after:?}"
             );
         }
     }

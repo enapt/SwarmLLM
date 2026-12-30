@@ -1443,7 +1443,7 @@ fn a_cards_fused_down_and_sum_is_the_two_launches_bit_for_bit() {
                     let want = moe_card::sum_over_picks(&products, None, tokens, topk)
                         .unwrap()
                         .expect("16 picks or fewer are summed by the kernel");
-                    let got = moe_card::down_and_sum(&act, weights, &w, &ids, tokens, topk)
+                    let got = moe_card::down_and_sum(&act, weights, &w, &ids, tokens, topk, None)
                         .unwrap()
                         .expect("a decode step's down and sum are one launch");
                     assert_eq!(got.dims(), &[tokens, n]);
@@ -1461,7 +1461,7 @@ fn a_cards_fused_down_and_sum_is_the_two_launches_bit_for_bit() {
     let w = Tensor::zeros(17, DType::F32, &card).unwrap();
     let ids = Tensor::zeros(17, DType::U32, &card).unwrap();
     assert!(
-        moe_card::down_and_sum(&act, ExpertWeights::Stack(&down), &w, &ids, 1, 17)
+        moe_card::down_and_sum(&act, ExpertWeights::Stack(&down), &w, &ids, 1, 17, None)
             .unwrap()
             .is_none()
     );

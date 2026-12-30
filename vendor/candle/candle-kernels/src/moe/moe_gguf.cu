@@ -290,7 +290,8 @@ __global__ void moe_gemm_gguf_sum_kernel(
     int num_experts,
     int topk,
     int size_n, int size_k,
-    int k_padded
+    int k_padded,
+    bool add                                            // to what `all_outputs` holds
 ) {
     constexpr int MOST_PICKS = 16;
     __shared__ float picked[MOST_PICKS];
@@ -333,7 +334,8 @@ __global__ void moe_gemm_gguf_sum_kernel(
         for (int i = 0; i < MOST_PICKS / 2; i++)
             if (i < h) s[i] += s[i + h];
     }
-    all_outputs[(size_t)t * size_n + row] = s[0];
+    float& out = all_outputs[(size_t)t * size_n + row];
+    out = add ? out + s[0] : s[0];
 }
 
 }
@@ -560,11 +562,12 @@ extern "C" void moe_gemm_gguf_silu_where(
     vllm_rs::moe_gemm_gguf_sum_kernel<qk, qi, block_q_t, vdr, vec_dot_q_cuda> \
         <<<grid_dim, block_dim, 0, stream>>>(\
         weights, expert_where, y_q8_1, expert_ids, topk_weights, outputs,\
-        num_experts, topk, size_n, size_k, kx_padded)
+        num_experts, topk, size_n, size_k, kx_padded, add != 0)
 
 // SwarmLLM patch: `outputs` [tokens, size_n] = each token's sum over its
 // `topk` picks of weight * (down . act) (`moe_gemm_gguf_sum_kernel`): `inputs`
 // [tokens * topk, size_k], pair r's own row. topk <= 16 (the caller checks).
+// `add`: added to what `outputs` holds.
 extern "C" void moe_gemm_gguf_sum_where(
     const float* inputs,
     const void* weights,
@@ -578,6 +581,7 @@ extern "C" void moe_gemm_gguf_sum_where(
     int size_n,
     int size_k,
     int quant_type,
+    int add,
     cudaStream_t stream
 ) {
     if (tokens <= 0 || topk <= 0 || topk > 16) return;

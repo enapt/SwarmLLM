@@ -12803,6 +12803,8 @@ fn expert_bank_report(
         read_in_place: 0,
         prompt_from_slots: 0,
         prompt_from_host: 0,
+        asked: 0,
+        late: 0,
     });
     let (banks, slots, totals) = model.expert_bank_counts()?;
     let reply = {
@@ -12819,6 +12821,9 @@ fn expert_bank_report(
         found = reply.found,
         copied = reply.copied,
         read_in_place = reply.read_in_place,
+        asked = reply.asked,
+        late = reply.late,
+        answers_since_load = ?model.expert_answers_took(),
         found_pct = reply.found_pct().map(|p| format!("{p:.1}")),
         prompt_from_slots = reply.prompt_from_slots,
         prompt_from_host = reply.prompt_from_host,
@@ -25904,7 +25909,10 @@ mod up_front_admission_tests {
         reserve_beside_live(&kv, &pc);
         assert_eq!(kv.occupancy().external_in(KvHome::Host), other);
         put_back(found, &kv, &pc);
-        assert_eq!(kv.occupancy().external_in(KvHome::Host), other + conversation);
+        assert_eq!(
+            kv.occupancy().external_in(KvHome::Host),
+            other + conversation
+        );
         let found = pc.find("m", "turn-2", &next);
         assert_eq!(found.tokens(), said.len());
         assert!(admit("turn-2"));

@@ -5261,6 +5261,65 @@ slots; with a prompt card a 9-token forward matches the stacked layer and a
 (the slots fill the room to within one; more room more slots; the threshold,
 red with it removed; forced slots; a layer with no shape refuses).
 
+### A missing expert is multiplied by the processor, and copied beside the step (2026-12-31, FUTURE_WORK #366 (5))
+
+**What it replaced.** An expert no slot held was copied into one INSIDE the step: 0.27 ms on a laptop's 6 GB/s link, 35-42 of
+them a word of Qwen3-30B-A3B on an 8 GB card, 10-11 of its ~24 ms.
+
+**What it is.** The experts lie in the machine's memory anyway, and one is 1.6 MB to multiply by: ~0.05 ms for four threads.
+`moe_bank_ask` (in place of `moe_bank_decide`) writes the missing picks, their weights and the step's rows to mapped host
+memory under a number; the step goes on with the picks the card holds; a thread that watches the numbers (`bank_answers`)
+multiplies the others and writes one summed row a token back; `moe_bank_answer` adds it. Every missing expert is still given
+a slot, its copy QUEUED: a small kernel on a card stream of its own takes the queue piece by piece beside the steps
+(`moe_bank_fill_queued`), and a slot is read once none of its pieces is still to come (`coming[s] == 0`).
+
+**No wait depends on the other side running.** The card waits 3 ms and 0.4 ms a pick (`PATIENCE_US`), then the picks are read in place
+over the bus by a second pass of the products, whose ids are -1 (launches that return at once) in every other step; the next
+16 layers do not ask. Twelve late layers, one forgiven every 8 steps, rest the asking for 256 steps, doubling to 16,384 (`Lateness`). The second stream
+may run whenever the driver lets it: until a copy has arrived its expert is a miss like any other.
+
+**Which way is quicker is measured on the model's own steps** (`Pace`): after 64 steps, eight blocks of ten alternate between
+the two ways, the shorter mean step is kept for 4,096 and asked again (`DIAG: a bank's step timed both ways`). A desktop's
+bus is four times a laptop's and may win. The mean, not the median: the word that misses many experts is the one waited for.
+
+**The threads must not sleep between two layers.** The first version spread each product over a rayon pool: 0.09-0.10 ms an expert, half of it
+waking the pool up, and woke the wrong thread for it (`ThreadPool::install` runs on a worker, not on the caller): level with
+the old way. `answer_team::Team` is four threads that watch a counter while replies are written and sleep 60 ms after the
+last step; never more than the owner offers (`cpu_pools::decode_threads`).
+
+**Few threads for the copies.** They cross the link the answers cross, behind every read already queued. 42 copies a step beside
+48 answered layers (`~/swarmllm-gate/n1231/mail/beside.cu`): 2 blocks copy at 5.8 GB/s and leave the step at 6.77 ms against
+6.78, 8 at 6.9 GB/s make it 9.1, 32 (the fill inside a step) 13.0.
+
+**Not asked:** a layer whose experts carry biases (gpt-oss), more picks than the one-launch sum takes, a build of F16 products; a
+forward of more than 8 tokens (it leaves the bank alone, as before). **Off on Windows** until a release's graphics build has run
+it there (`SWARMLLM_BANK_ANSWERS=1`): its driver hands work to the card in batches, and nobody has seen what that does to a
+kernel that waits. `=0` is the old way.
+
+**Prior art.** Ostinato (arXiv 2611.11533) and unslothai/llama.cpp #677 answer a miss the same way: a kernel that publishes, a host
+thread, a kernel that waits; both copy inside the step, and #677 leaves the choice between bus and processor to a flag. The
+numbers are written as NCCL's proxies are: data, `__threadfence_system`, number.
+
+**Measured** (RTX 3070 Laptop 8 GB, Ryzen 7 5800H, WSL2; Qwen3-30B-A3B Q2_K, 48 layers of 55 slots for 128 experts, 200 greedy words a question, three questions an arm after a warm-up and
+12 s of idle, tokens a second; `~/swarmllm-gate/n1231/ask/arms.sh`, 12-31):
+
+| | question 1 | 2 | 3 | mean |
+|---|---|---|---|---|
+| asked | 78.5 | 80.6 | 82.8 | **80.6** |
+| asked (four answers late while the model warmed up, so the asking rested for 256 words) | 68.7 | 71.7 | 81.7 | 74.0 |
+| copied inside the step | 68.9 | 64.3 | 66.2 | 66.5 |
+| both with guessing off: asked / copied | 82.6 / 64.3 | 81.4 / 68.8 | 81.5 / clock jump | 81.8 / 66.5 |
+
+A step timed both ways by the model's own trial: 10.4-10.9 ms asked, 13.7-15.7 copied. An asked expert took the processor 0.065 ms. The late answers of the warm-up made the rest rule stricter than
+the loss it guards against: a late layer costs ~6 ms once, the asking saves 3-5 ms EVERY step. It rests now at 12 late layers, one forgiven every 8 steps.
+
+
+**What a change must keep.** `a_banks_missing_experts_are_answered_by_the_processor_or_read_in_place` (card: the stacked layer's rows
+while experts are missing, arriving and held, and with nobody answering), `an_answer_is_the_layers_own_product` (bit
+for bit, one word or several), `a_task_that_panics_fails_its_job_alone`, `every_task_runs_once_however_many_help`, `every_banks_mail_has_lines_of_its_own`,
+`asking_rests_where_the_answers_keep_coming_late`, `the_quicker_way_is_kept_and_asked_for_again`. The banks' drop ends both
+threads and drains the second stream BEFORE a slot is freed (`BankAnswers::shut`).
+
 ### The experts' memory is filled first and handed to the card after (2026-12-30, FUTURE_WORK #823, #824)
 
 `moe_bank::PinnedHost::filled` is the one way to it. On Linux: an ordinary anonymous mapping, written by the threads that read the part
@@ -14981,6 +15040,10 @@ family with a final norm and an output head.
 - **Measured** (Llama 3.2 3B on the card, four prompts, greedy, 200-word replies, words a check including the model's own): 31 guesses grown 8 at a time 2.45, 63
   grown 16 at a time 2.92; 1,024, 2,048 and 4,096 pairs 2.92 / 2.87 / 2.92 at 25 / 45 / 50 ms a check (growing and learning), so 1,024; the ridge flat from 0.0001 to 0.01.
 - **A model whole on a card learns nothing** (`SWARMLLM_LEARNED_ON_CARD=1` to measure): its check there costs too little to save, and the learner made replies 5-24% slower.
+  **A mixture with expert banks writes on the card too** (`SplitModel::decodes_on_the_card`, not `runs_entirely_on_card`, which a prompt's reader and the card's stopwatch ask;
+  2026-12-31). From v0.3.360 it was taken for a cut model and taught: 18-31% of the guesses were kept, a check of two words cost 16.9 ms beside a plain step of 11, and the lessons,
+  queued on the card behind a round, were timed as part of the next plain step (16-22 ms), so the guesses looked worth it: Qwen3-30B-A3B Q2_K wrote 60 words a second with it and
+  78-82 without (old way of filling the banks: 58 and 66).
   `SplitModel::a_reply_teaches_from` says so to all three who ask: what keeps the rows, what makes the guesses, and what every captured step
   copies out (`layers_every_captured_step_keeps`), which at first copied the last layer's rows on every card decode for nobody.
 - **Nor does one whose final norm and output head run on the processor** (`reply_learner::pays_on`, 2026-12-25; `SWARMLLM_LEARNED_ON_PROCESSOR=1` to measure). The first cut

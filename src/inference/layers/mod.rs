@@ -4011,8 +4011,20 @@ impl MoeFfn {
         let ids = own_storage(ids)?.flatten_all()?;
         // A bank first gives every pick a slot (or leaves it where it
         // lies), on the card's stream ahead of the products that read it; a
-        // crossing stack is sent whole before them.
+        // crossing stack is sent whole before them. Where the processor answers
+        // for the experts a bank misses, the step does not wait for a copy
+        // ([`bank_answers`]).
         if let ExpertSource::Bank(bank) = source {
+            #[cfg(feature = "candle-cuda")]
+            if biases.is_none()
+                && moe_card::route_kernels()
+                && expert_kernel(len, false) != ExpertKernel::F16
+            {
+                let weights = own_storage(weights.flatten_all()?)?;
+                if let Some(step) = bank.ask(&ids, &weights, &x, len, k)? {
+                    return self.answered_chunk(bank, source, &x, &weights, &step, len, k);
+                }
+            }
             bank.place(&ids)?;
         }
         for p in 0..3 {
@@ -4071,9 +4083,15 @@ impl MoeFfn {
         // launch where the pairs carry no bias and are in their own
         // order (`moe_card::down_and_sum`, the two launches' bits).
         let summed = match (biases, &token_ids) {
-            (None, None) if !prompt => {
-                moe_card::down_and_sum(&act, source.weights(2), &weights, &expert_ids, len, k)?
-            }
+            (None, None) if !prompt => moe_card::down_and_sum(
+                &act,
+                source.weights(2),
+                &weights,
+                &expert_ids,
+                len,
+                k,
+                None,
+            )?,
             _ => None,
         };
         Ok(match summed {
@@ -4094,6 +4112,47 @@ impl MoeFfn {
                 }
             }
         })
+    }
+
+    /// [`Self::stacked_chunk`] of a bank whose missing experts the processor
+    /// was asked for (`step`): the card's own picks summed, the processor's rows
+    /// added, then the picks of an answer that came late — none, nearly always:
+    /// those two launches then find every pick passed by.
+    #[cfg(feature = "candle-cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn answered_chunk(
+        &self,
+        bank: &moe_bank::ExpertBank,
+        source: ExpertSource<'_>,
+        x: &Tensor,
+        weights: &Tensor,
+        step: &moe_bank::AskedStep,
+        len: usize,
+        k: usize,
+    ) -> CandleResult<Tensor> {
+        let products = |ids: &Tensor, into: Option<&Tensor>| -> CandleResult<Tensor> {
+            let fused = match self.activation {
+                Activation::SiLU => {
+                    moe_card::gate_up_silu(x, source.weights(0), source.weights(1), ids, k)?
+                }
+                _ => None,
+            };
+            let act = match fused {
+                Some(act) => act,
+                None => {
+                    let gemm = |p| {
+                        moe_card::moe_gemm_gguf(x, source.weights(p), &None, None, ids, k, false)
+                    };
+                    own_storage(gated(self.activation, &gemm(0)?, &gemm(1)?)?)?
+                }
+            };
+            moe_card::down_and_sum(&act, source.weights(2), weights, ids, len, k, into)?.ok_or_else(
+                || candle_core::Error::Msg("a bank asked for a layer it cannot sum".into()),
+            )
+        };
+        let sum = products(&step.card_ids, None)?;
+        bank.answer(step, &sum)?;
+        products(&step.late_ids, Some(&sum))
     }
 
     /// The routed experts one at a time, each over all of its tokens at once.
@@ -9229,6 +9288,10 @@ fn fills_the_stack<'a>(
     Ok(())
 }
 
+#[cfg_attr(not(feature = "candle-cuda"), allow(dead_code))] // run by the card build only
+mod answer_team;
+#[cfg_attr(not(feature = "candle-cuda"), allow(dead_code))] // run by the card build only
+pub(crate) mod bank_answers;
 mod key_index;
 pub(crate) mod moe_bank;
 pub(crate) mod moe_card;

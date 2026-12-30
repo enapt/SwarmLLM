@@ -260,9 +260,9 @@ Every surface writes **`vision::MEDIA_MARKER`**; **`vision::splice_image_rows`**
 
 ## A mixture-of-experts layer keeps its experts QUANTIZED
 
-**`split::loader::load_moe_ffn`** is the one MoE loader; **`moe_card::kernel_type`** the types the card kernels read (guard `every_type_the_card_moe_kernels_are_handed_is_launched`). A feed-forward runs via **`FfnVariant::forward`**, never a `match`; a selection bias is REQUIRED. Too big for the card, placed BY USE: **`split::bank_shape`** says if a layer keeps a bank, for pool (`split_geometry`, `ExpertsKeptBy` REQUIRED) and loader; A/B `SWARMLLM_EXPERT_BANK=0`; the slots leave a block drafter and a wide prompt forward room (`slots_beside_a_drafter`, `slots_beside_a_prompt`); its memory is `PinnedHost::filled`. A card picks, weighs, gates and sums in vendored kernels, the same bits (`moe_card::top_k_ids` … `sum_over_picks`; A/B `…_MOE_ROUTE_KERNELS=0`).
+**`split::loader::load_moe_ffn`** is the one MoE loader; **`moe_card::kernel_type`** the types the card kernels read. A feed-forward runs via **`FfnVariant::forward`**, never a `match`; a selection bias is REQUIRED. Too big for the card, placed BY USE: **`split::bank_shape`** says if a layer keeps a bank, for pool (`split_geometry`, `ExpertsKeptBy` REQUIRED) and loader; A/B `SWARMLLM_EXPERT_BANK=0`; the slots leave room (`slots_beside_a_drafter`, `slots_beside_a_prompt`); its memory is `PinnedHost::filled`. A miss: **`bank_answers`** (the processor multiplies it, copied BESIDE the step; every wait bounded; A/B `SWARMLLM_BANK_ANSWERS=0`). Vendored kernels pick, weigh, gate and sum, the same bits (`moe_card::top_k_ids` … `sum_over_picks`; A/B `…_MOE_ROUTE_KERNELS=0`).
 
-→ `docs/invariants/inference.md` § "A mixture-of-experts layer keeps its experts…", § "Placed by use: expert banks", the Gemma 4 26B-A4B, GLM-4.5, gpt-oss sections
+→ `docs/invariants/inference.md` § "A mixture-of-experts layer keeps its experts…", § "Placed by use: expert banks", the Gemma 4, GLM-4.5, gpt-oss sections
 
 ## A card/processor split multiplies a prompt on the card (#138)
 

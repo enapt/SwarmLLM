@@ -1012,7 +1012,7 @@ impl SplitModel {
     /// card and the processor learns on the card, wherever its last layer is.
     pub(crate) fn a_reply_teaches_from(&self) -> Option<usize> {
         use crate::inference::reply_learner::{learned_guesses_on, pays_on};
-        let whole_card = self.is_first() && self.runs_entirely_on_card();
+        let whole_card = self.is_first() && self.decodes_on_the_card();
         self.final_layer()
             .filter(|_| learned_guesses_on() && pays_on(!self.device.is_cpu(), whole_card))
     }

@@ -511,7 +511,8 @@ pub(crate) fn before_the_cards_own() -> bool {
 }
 
 /// Does a model that runs whole on a graphics card learn a guesser too? Its plain step costs less than learning from a check does
-/// (Llama 3.2 3B: 7 ms against 25), so no by default; `SWARMLLM_LEARNED_ON_CARD=1` for a measurement.
+/// (Llama 3.2 3B: 7 ms against 25), so no by default; `SWARMLLM_LEARNED_ON_CARD=1` for a measurement. A mixture with expert banks is such
+/// a model: until 2026-12-31 it was taken for a cut one, and Qwen3-30B-A3B wrote 60 words a second for 80.
 fn beside_a_whole_card() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SWARMLLM_LEARNED_ON_CARD").as_deref() == Ok("1"))
@@ -527,7 +528,7 @@ fn on_a_processor() -> bool {
 }
 
 /// Does what a reply teaches its guesser save more than it costs? `on_a_card`: where the model's final norm and output head run, which is where
-/// it learns; `whole_there`: the whole model runs on that card.
+/// it learns; `whole_there`: the whole model writes its words on that card (`SplitModel::decodes_on_the_card`).
 pub(crate) fn pays_on(on_a_card: bool, whole_there: bool) -> bool {
     if on_a_card {
         !whole_there || beside_a_whole_card()

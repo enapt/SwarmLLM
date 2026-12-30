@@ -216,7 +216,7 @@ impl PinnedHost {
 
     /// `len` bytes of the driver's own pinned memory mapped for `card`.
     #[cfg(feature = "candle-cuda")]
-    fn from_the_driver(card: &Device, len: usize) -> Result<Self> {
+    pub(super) fn from_the_driver(card: &Device, len: usize) -> Result<Self> {
         use candle_core::cuda_backend::cudarc::driver::result;
         use candle_core::cuda_backend::WrapErr;
         let dev = card.as_cuda_device()?;
@@ -242,13 +242,20 @@ impl PinnedHost {
 
     /// Bytes `0..len` as a slice to fill (the loader reads the file into it).
     #[cfg(feature = "candle-cuda")]
-    fn bytes_mut(&mut self) -> &mut [u8] {
+    pub(super) fn bytes_mut(&mut self) -> &mut [u8] {
         // SAFETY: the allocation is `len` bytes and `&mut self` is unique.
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
     }
 
     pub(crate) fn device_address(&self) -> u64 {
         self.device_address
+    }
+
+    /// Where this process sees it: for the words and rows both sides write
+    /// ([`super::bank_answers`]).
+    #[cfg(feature = "candle-cuda")]
+    pub(super) fn host(&self) -> *mut u8 {
+        self.ptr
     }
 }
 
@@ -433,8 +440,54 @@ pub(crate) struct ExpertBank {
     /// The totals `moe_bank.cu` keeps ([`BankCounts`]), five `i64`s.
     counts: Tensor,
     device: Device,
+    /// Where the processor answers for this bank's missing experts, once the
+    /// model is loaded ([`super::bank_answers`]); empty: they are copied inside
+    /// the step.
+    #[cfg(feature = "candle-cuda")]
+    seat: std::sync::OnceLock<super::bank_answers::Seat>,
+    /// This step's picks the card multiplies, and those a late answer leaves
+    /// to it ([`Self::ask`]); -1 elsewhere.
+    #[cfg(feature = "candle-cuda")]
+    card_ids: Tensor,
+    #[cfg(feature = "candle-cuda")]
+    late_ids: Tensor,
     /// Keeps the pinned host blocks alive as long as the bank reads them.
     _hosts: Vec<std::sync::Arc<dyn HostBytes>>,
+}
+
+/// The copies beside the steps write into every bank of the model: they are
+/// stopped before the first of them frees its slots.
+#[cfg(feature = "candle-cuda")]
+impl Drop for ExpertBank {
+    fn drop(&mut self) {
+        if let Some(seat) = self.seat.get() {
+            seat.answers.shut();
+        }
+    }
+}
+
+/// What the copies beside the steps need of a bank, and its picks and width.
+#[cfg(feature = "candle-cuda")]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct BankForFills {
+    pub(super) host: u64,
+    pub(super) slot_base: u64,
+    pub(super) bytes: u64,
+    pub(super) coming: u64,
+    pub(super) n_experts: usize,
+    pub(super) most_ids: usize,
+    pub(super) hidden: usize,
+}
+
+/// A step's picks told apart by [`ExpertBank::ask`]: the card's own, and the
+/// ones it takes after a late answer.
+#[cfg(feature = "candle-cuda")]
+pub(crate) struct AskedStep {
+    pub(crate) card_ids: Tensor,
+    pub(crate) late_ids: Tensor,
+    ids_at: u64,
+    tokens: usize,
+    topk: usize,
 }
 
 /// The card addresses of the bank's buffers (fixed for its life).
@@ -452,6 +505,10 @@ struct BankAddresses {
     fetch: u64,
     nfetch: u64,
     counts: u64,
+    coming: u64,
+    card_ids: u64,
+    late_ids: u64,
+    n_asked: u64,
 }
 
 /// What a bank did since it was made: picks it found in a slot, experts it
@@ -465,6 +522,9 @@ pub(crate) struct BankCounts {
     pub(crate) read_in_place: u64,
     pub(crate) prompt_from_slots: u64,
     pub(crate) prompt_from_host: u64,
+    /// Picks the processor was asked to answer, and layers it was late for.
+    pub(crate) asked: u64,
+    pub(crate) late: u64,
 }
 
 impl BankCounts {
@@ -482,13 +542,21 @@ impl BankCounts {
                 .prompt_from_slots
                 .saturating_sub(earlier.prompt_from_slots),
             prompt_from_host: self.prompt_from_host - earlier.prompt_from_host,
+            asked: self.asked.saturating_sub(earlier.asked),
+            late: self.late.saturating_sub(earlier.late),
         }
     }
 
     /// Of a step's picks, the share a slot held, in percent (`None` before
     /// any).
     pub(crate) fn found_pct(self) -> Option<f64> {
-        let picks = self.found + self.copied + self.read_in_place;
+        // An asked pick is copied beside the step too: counted once, as asked.
+        let missed = if self.asked > 0 {
+            self.asked + self.read_in_place
+        } else {
+            self.copied + self.read_in_place
+        };
+        let picks = self.found + missed;
         (picks > 0).then_some(100.0 * self.found as f64 / picks as f64)
     }
 }
@@ -550,7 +618,11 @@ impl ExpertBank {
         let bytes_t = on_card_i64(bytes.iter().map(|&b| b as i64).collect())?;
         let fetch = on_card_u32(vec![0; 2 * most_ids])?;
         let nfetch = on_card_u32(vec![0; 1])?;
-        let counts = on_card_i64(vec![0; 5])?;
+        let counts = on_card_i64(vec![0; 7])?;
+        let coming = on_card_u32(vec![0; n_slots])?;
+        let card_ids = on_card_u32(vec![empty; most_ids])?;
+        let late_ids = on_card_u32(vec![empty; most_ids])?;
+        let n_asked = on_card_u32(vec![0; 1])?;
         let raw = BankAddresses {
             slot_expert: card_address(&slot_expert)?,
             expert_slot: card_address(&expert_slot)?,
@@ -563,6 +635,10 @@ impl ExpertBank {
             fetch: card_address(&fetch)?,
             nfetch: card_address(&nfetch)?,
             counts: card_address(&counts)?,
+            coming: card_address(&coming)?,
+            card_ids: card_address(&card_ids)?,
+            late_ids: card_address(&late_ids)?,
+            n_asked: card_address(&n_asked)?,
         };
         let mut held = slots;
         held.extend([
@@ -576,6 +652,8 @@ impl ExpertBank {
             bytes_t,
             fetch,
             nfetch,
+            coming,
+            n_asked,
         ]);
         Ok(Self {
             n_experts,
@@ -586,6 +664,9 @@ impl ExpertBank {
             most_ids,
             counts,
             device: card.clone(),
+            seat: std::sync::OnceLock::new(),
+            card_ids,
+            late_ids,
             _hosts: hosts,
         })
     }
@@ -631,10 +712,190 @@ impl ExpertBank {
                 r.host as *const u64,
                 r.slot_base as *const u64,
                 r.bytes as *const u64,
+                r.coming as *const u32,
                 r.fetch as *mut i32,
                 r.nfetch as *mut i32,
                 r.counts as *mut u64,
                 FILL_BLOCKS,
+                stream,
+            );
+        }
+        Ok(())
+    }
+
+    /// The card this bank's slots are on.
+    #[cfg(feature = "candle-cuda")]
+    pub(super) fn card(&self) -> &Device {
+        &self.device
+    }
+
+    /// May the processor answer for `ffn`'s missing experts? Where a step's
+    /// products are the two launches that pass a pick by (`moe_card`), and its
+    /// experts carry no bias of their own to add after them.
+    #[cfg(feature = "candle-cuda")]
+    pub(super) fn may_be_answered(&self, ffn: &super::MoeFfn) -> bool {
+        let (down, dims) = self.projection(2);
+        let hidden = self.projections[0].1 .1;
+        ffn.expert_biases.is_none()
+            && !ffn.routing.weight_before_ffn
+            && ffn.experts.len() == self.n_experts
+            && dims.1 == hidden
+            && super::moe_card::down_sums_for_a_step(down, dims, ffn.n_experts_used)
+    }
+
+    #[cfg(feature = "candle-cuda")]
+    pub(super) fn for_fills(&self) -> BankForFills {
+        BankForFills {
+            host: self.raw.host,
+            slot_base: self.raw.slot_base,
+            bytes: self.raw.bytes,
+            coming: self.raw.coming,
+            n_experts: self.n_experts,
+            most_ids: self.most_ids,
+            hidden: self.projections[0].1 .1,
+        }
+    }
+
+    #[cfg(feature = "candle-cuda")]
+    pub(super) fn take_seat(&self, seat: super::bank_answers::Seat) {
+        let _ = self.seat.set(seat);
+    }
+
+    #[cfg(all(test, feature = "candle-cuda"))]
+    pub(crate) fn stop_the_answers_for_test(&self) {
+        if let Some(seat) = self.seat.get() {
+            seat.answers.shut();
+        }
+    }
+
+    /// Milliseconds the processor's answers took since the load, the picks they
+    /// were for and the launches of the copies, for the whole model.
+    pub(crate) fn answers_took(&self) -> Option<(f64, u64, u64)> {
+        #[cfg(feature = "candle-cuda")]
+        {
+            self.seat.get().map(|s| s.answers.took())
+        }
+        #[cfg(not(feature = "candle-cuda"))]
+        {
+            None
+        }
+    }
+
+    /// [`Self::place`] without a copy in the step's way: the picks a slot holds
+    /// are the card's, the missing ones are asked of the processor with their
+    /// `weights` and the step's `rows` (`[tokens, hidden]` f32), their copies
+    /// queued beside the step. `None`: nobody answers for this bank now, and the
+    /// caller places them.
+    #[cfg(feature = "candle-cuda")]
+    pub(crate) fn ask(
+        &self,
+        ids: &Tensor,
+        weights: &Tensor,
+        rows: &Tensor,
+        tokens: usize,
+        topk: usize,
+    ) -> Result<Option<AskedStep>> {
+        use candle_core::cuda_backend::kernels::ffi;
+        let Some(seat) = self.seat.get() else {
+            return Ok(None);
+        };
+        let n_ids = ids.elem_count();
+        let hidden = rows.dim(1)?;
+        if !seat.answers.begins(seat.index, tokens)
+            || n_ids != tokens * topk
+            || n_ids > seat.most_ids
+            || tokens > BANK_MOST_TOKENS
+            || weights.elem_count() != n_ids
+            || rows.elem_count() != tokens * hidden
+            || hidden != self.projections[0].1 .1
+        {
+            return Ok(None);
+        }
+        let ids_at = card_address(ids)?;
+        let stream = self.device.as_cuda_device()?.cuda_stream().cu_stream() as i64;
+        let r = self.raw;
+        // SAFETY: as `place`; `weights` and `rows` are contiguous f32 of the
+        // sizes just checked, alive for the call, and the seat's addresses are
+        // this bank's part of the answers' mapped block, laid out for
+        // `most_ids` picks and `BANK_MOST_TOKENS` rows of `hidden`.
+        unsafe {
+            ffi::moe_bank_ask_step(
+                ids_at as *const i32,
+                card_address(weights)? as *const f32,
+                card_address(rows)? as *const f32,
+                tokens as i32,
+                topk as i32,
+                hidden as i32,
+                seat.index as i32,
+                self.n_experts as i32,
+                self.n_slots as i32,
+                r.slot_expert as *mut i32,
+                r.expert_slot as *mut i32,
+                r.stamp as *mut u32,
+                r.clock as *mut u32,
+                r.where_ as *mut u64,
+                r.host as *const u64,
+                r.slot_base as *const u64,
+                r.bytes as *const u64,
+                r.coming as *mut u32,
+                seat.queue as *mut _,
+                r.card_ids as *mut i32,
+                r.late_ids as *mut i32,
+                r.n_asked as *mut i32,
+                r.counts as *mut u64,
+                seat.asked as *mut _,
+                seat.most_ids as i32,
+                seat.number as *mut u32,
+                seat.queued as *mut u32,
+                stream,
+            );
+        }
+        Ok(Some(AskedStep {
+            card_ids: self.card_ids.narrow(0, 0, n_ids)?,
+            late_ids: self.late_ids.narrow(0, 0, n_ids)?,
+            ids_at,
+            tokens,
+            topk,
+        }))
+    }
+
+    /// The processor's rows for `step` added to `sums` (`[tokens, hidden]` f32,
+    /// the card's own picks summed), waited for on the card for a bounded time.
+    /// Where they came late `step.late_ids` names the picks still to be added.
+    #[cfg(feature = "candle-cuda")]
+    pub(crate) fn answer(&self, step: &AskedStep, sums: &Tensor) -> Result<()> {
+        use candle_core::cuda_backend::kernels::ffi;
+        let Some(seat) = self.seat.get() else {
+            candle_core::bail!("an answer to a bank that asked nobody")
+        };
+        let hidden = sums.dim(1)?;
+        if sums.elem_count() != step.tokens * hidden || hidden != self.projections[0].1 .1 {
+            candle_core::bail!("the answer's rows are not the step's")
+        }
+        let (patience, each, hold) = seat.answers.patience();
+        let stream = self.device.as_cuda_device()?.cuda_stream().cu_stream() as i64;
+        let r = self.raw;
+        // SAFETY: as `ask`, whose picks' buffer the caller still holds; `sums`
+        // is `tokens * hidden` contiguous f32 no other operation reads yet.
+        unsafe {
+            ffi::moe_bank_answer_step(
+                card_address(sums)? as *mut f32,
+                step.tokens as i32,
+                step.topk as i32,
+                hidden as i32,
+                r.clock as *const u32,
+                r.n_asked as *const i32,
+                step.ids_at as *const i32,
+                r.card_ids as *const i32,
+                r.late_ids as *mut i32,
+                seat.queue as *mut _,
+                r.counts as *mut u64,
+                seat.answered as *const u32,
+                seat.rows as *const f32,
+                seat.lates as *mut u32,
+                patience,
+                each,
+                hold,
                 stream,
             );
         }
@@ -775,13 +1036,15 @@ impl ExpertBank {
             read_in_place: counts[2] as u64,
             prompt_from_slots: counts[3] as u64,
             prompt_from_host: counts[4] as u64,
+            asked: counts[5] as u64,
+            late: counts[6] as u64,
         })
     }
 }
 
 /// The card address of a contiguous tensor's first element.
 #[cfg(feature = "candle-cuda")]
-fn card_address(t: &Tensor) -> Result<u64> {
+pub(super) fn card_address(t: &Tensor) -> Result<u64> {
     use candle_core::cuda_backend::cudarc::driver::DevicePtr;
     use candle_core::Storage;
     let (storage, layout) = t.storage_and_layout();
@@ -803,6 +1066,10 @@ fn card_address(t: &Tensor) -> Result<u64> {
         }
         candle_core::DType::I64 => {
             let s = c.as_cuda_slice::<i64>()?;
+            s.device_ptr(s.stream()).0
+        }
+        candle_core::DType::F32 => {
+            let s = c.as_cuda_slice::<f32>()?;
             s.device_ptr(s.stream()).0
         }
         other => candle_core::bail!("an expert bank holds no {other:?} buffer"),

@@ -2497,10 +2497,13 @@ measured planner, ATLAS) guard against a timing that sustained load does not rep
 `CardGuesses`), 1.35-1.73x (Qwen2.5-14B, 23-24 of 48 on a 3070 Laptop); the stand-in for the skipped run with a prior
 and carry (`RunStandIn`, `StandInPrior`, 1.13-1.20x at the default placement, 1.14-1.43x at 15 of 48); across
 computers (10-29, 1.96x code / 1.50x prose on the Australia link); a MoE by use, BUILT 12-11 (expert bank, pool places
-by use): Qwen3-30B-A3B Q2_K decode 31.5-37.8 vs 25.8-27.3 tok/s. Launch cuts are done: a dense card step is bound by
+by use): Qwen3-30B-A3B Q2_K decode 31.5-37.8 vs 25.8-27.3 tok/s; 12-31 a missing expert is multiplied by the processor and
+copied beside the step (66.5 to 80.6 tok/s, `bank_answers`). Launch cuts are done: a dense card step is bound by
 the weight read (7B: 13.6 ms of kernels, ~82% of bandwidth).
 
-**Next:** (5)(C)(a): price a banked placement from its hit rate once a peer's banked decode is measured (planner now
+**Next:** (5)(f): the processor's answers on Windows (off there: never run on its driver; `SWARMLLM_BANK_ANSWERS=1` on a
+release's graphics build, then on by default), for experts with biases (gpt-oss), and fewer slots where a miss is cheap (a replay at 32 slots of
+128: 76 misses a word against 36 at 50). (5)(C)(a): price a banked placement from its hit rate once a peer's banked decode is measured (planner now
 prices it as the by-layer share, ~1.3x slow). Item 2: measure a split card share at P0 vs P3 before building a
 keep-awake kernel (a split that cannot guess runs the card at 435 MHz, 6.6 vs 15.4 tok/s). Item 3: capture the split's
 guess forward as a graph. Across computers: (a) a tree of the head's guesses, (c) choose stand-in vs drafter by kept
@@ -2511,7 +2514,7 @@ per round.
   card (kept in ~3-15% of rounds); a second guess chain (item 6: +0.2 tokens for ~60-120 ms) until a check's
   per-position cost falls; mixed banked/whole layers (not built); pinning on a side thread (no gain).
 - A/B: `SWARMLLM_CARD_GUESS_PRIOR=0`, `SWARMLLM_FAR_RUN_GUESSES=0`, `SWARMLLM_EXPERT_BANK=0`,
-  `SWARMLLM_EXPERT_SLOTS=n`, `SWARMLLM_BANK_PROMPT_STACK=0`, `SWARMLLM_COUNT_KERNELS=1`,
+  `SWARMLLM_EXPERT_SLOTS=n`, `SWARMLLM_BANK_PROMPT_STACK=0`, `SWARMLLM_BANK_ANSWERS=0`, `SWARMLLM_COUNT_KERNELS=1`,
   `SWARMLLM_KV_WRITE_PAIR=apart`, `SWARMLLM_KV_HEADS_FIRST=apart`.
 - Residuals: the prior lives in the worker's memory (every restart starts cold; keeping it needs its own decision); a
   range served for the swarm banks only where the contribution level's RAM keeps every expert.
