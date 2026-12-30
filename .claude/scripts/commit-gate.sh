@@ -35,10 +35,8 @@ CMD=$(printf '%s' "$INPUT" | python3 -c \
 # Only `git commit`, never `--dry-run`. Matched anywhere in the command text, so
 # a command that merely MENTIONS it in a string is checked too — harmless, it
 # only runs the guard (and denies only if the guard fails).
-case "$CMD" in
-    *"git commit"*) ;;
-    *) exit 0 ;;
-esac
+# `git -C <folder> commit` too: the plain words let it past until 2026-12-30.
+printf '%s' "$CMD" | grep -qE '\bgit\b(\s+-[cC]\s+\S+)*\s+commit\b' || exit 0
 case "$CMD" in
     *--dry-run*) exit 0 ;;   # writes nothing. An --amend CAN add a changed file, so it is checked.
 esac

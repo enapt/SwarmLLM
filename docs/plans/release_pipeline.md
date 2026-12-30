@@ -127,3 +127,19 @@ whether that helped, count those refusals again after three weeks.
 
 Procedures that are needed on some days only (this one) belong in a skill, which loads when it is used; `CLAUDE.md` and the
 rules load every time.
+
+## The gate runs before the build as well (2026-12-30)
+
+v0.3.370 was built for every platform, and only then did the gate find a mixture model reading a 1,800-token question 9% slower. The fix
+took an hour; the second build, gate and signature took the evening of the person whose computer it is. Three things were missing, and
+each is now a refusal and not a sentence:
+
+- **The gate's questions are asked of a local build first.** `release.py precheck` builds the commit for the card and runs the same
+  `release_gate.sh` against the published release. `release.py run` starts no build without one that passed on this code (a version
+  bump changes no code, `only_the_version`), and does it first where none is there. ~35 minutes, beside other work, in place of ~3 hours.
+- **A loss in both orders is a REVIEW.** The speed step asked for a reader only under 0.85x; 0.91x twice read `PASS`. It asks now where
+  both orders are under 0.93x. On 14 past checks that names v0.3.370's first cut and one other.
+- **The computer belongs to its owner.** Gate, precheck, rigs and builds ask one switch (`pc_in_use.sh`), turned by a hook from the
+  owner's own words; `release.py` says `waiting` and goes on by itself when the computer has been left alone.
+
+Prior art: a merge queue (bors, GitHub's) tests the exact tree before it lands; Windows Update keeps off a person's active hours.

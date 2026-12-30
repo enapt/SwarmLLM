@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """One command that takes a release from its bump commit to published, and can be stopped anywhere.
 
+    python3 -I examples/release.py precheck          # the gate on a local build of HEAD, as soon as its code stands
     python3 -I examples/release.py status            # where the release stands (reads only)
     python3 -I examples/release.py run               # do every step that is due, wait for the rest
     python3 -I examples/release.py run --publish     # ... and publish once everything passed
@@ -24,6 +25,13 @@ Nothing is remembered that can be read. Every pass asks GitHub and the disk what
 `plan` turns those facts into steps, and only then is anything done. `plan` and `judge` are pure
 functions, so the rules are tested without a network. The one file it keeps, `<gate dir>/<tag>/ship.json`,
 holds what no other place records: which build the gate was started on, and that a REVIEW was read.
+
+WHAT THE GATE WILL ASK IS ASKED HERE FIRST (2026-12-30)
+v0.3.370's gate found a mixture model reading 9% slower, after 80 minutes of building for every platform; the fix
+cost a second build and a second gate, in the evening of the person whose computer it is. So the same gate runs on a
+local build BEFORE the release is built (`precheck`), and `run` builds nothing without one that passed on this code:
+where none is there it does it first. Prior art: a merge queue (bors, GitHub's) tests the exact tree before it lands.
+The gate and the precheck wait while their owner uses the computer (`busy`).
 
 WHAT IT NEVER DOES
 It never signs (the key and its password are the maintainer's), never publishes without `--publish`,
@@ -54,6 +62,8 @@ ROOT = Path(__file__).resolve().parent.parent
 GATE_ROOT = Path(os.environ.get("SWARMLLM_GATE_DIR", "~/swarmllm-gate")).expanduser()
 # The machine's own half: which node to stop, which boxes to deploy to. Not in this repository.
 KIT = Path(os.environ.get("SWARMLLM_GATE_KIT", "~/swarmllm-gate-common")).expanduser()
+# One folder a precheck: `record.json` (its commit), `exit`, and the gate's own `out/`.
+PRECHECKS = GATE_ROOT / "precheck"
 
 PRODUCT = ["src", "crates", "vendor", "frontend", "kernels", "build.rs", "Cargo.toml", "Cargo.lock"]
 # What the macOS tests can see. A green run on another commit counts when none of this differs.
@@ -168,6 +178,24 @@ def run_step(name, run, action_if_none, waiting):
     return step(name, FAILED, f"{v}: {d}")
 
 
+def precheck_step(p, clean, busy):
+    """The gate on a local build of this code: what must have passed before anything is built on GitHub."""
+    name = "checked here"
+    if p["status"] == "running":
+        return step(name, RUNNING, p["detail"])
+    if p["status"] == "ended":
+        if p["fails"]:
+            return step(name, FAILED, "; ".join(p["fails"]) + ". Fix it, or `release.py precheck --again` if the "
+                        "machine stopped it")
+        if p["reviews"] and not p["reviewed"]:
+            return step(name, HUMAN, 'read, then `release.py precheck --reviewed "<why it is fine>"`: '
+                        + "; ".join(p["reviews"]))
+        return step(name, DONE, f"read: {p['reviewed']}" if p["reviews"] else "PASS")
+    if clean and not busy:
+        return step(name, TODO, "the gate has not seen this code yet", ("precheck",))
+    return step(name, WAITING, busy or "everything above first")
+
+
 def plan(f):
     """The steps of the release described by the facts `f`, in order. Pure: no clock, disk or network."""
     rel, sha = f["release"], f["sha"]
@@ -202,7 +230,12 @@ def plan(f):
         steps.append(step("carries everything", DONE, f"{f['version']} on {sha[:9]}"))
     clean = steps[0]["state"] == DONE
 
-    build = run_step("build", f["build"], ("build",) if clean else None, "the release files are not being built yet")
+    checked = True
+    if not f["build"]:
+        steps.append(precheck_step(f["precheck"], clean, f["busy"]))
+        checked = steps[-1]["state"] == DONE
+    build = run_step("build", f["build"], ("build",) if clean and checked else None,
+                     "the release files are not being built yet")
     assets = rel["assets"] if rel else {}
     # Whoever can write to the draft can swap a file AND its `.sha256`; the build's own record they cannot.
     swapped = sorted(n for n, d in assets.items() if not n.endswith(".minisig") and f["built"].get(n) != d)
@@ -322,6 +355,26 @@ def changed(a, b, *paths):
     return p.stdout.split() if p.returncode == 0 else ["(unknown commit)"]
 
 
+def other_code(a, b):
+    """The product files that differ between two commits, our own version number aside: a bump changes no code."""
+    files = changed(a, b, *PRODUCT)
+    ours = [x for x in files if x in ("Cargo.toml", "Cargo.lock")]
+    if ours:
+        lines = sh(["git", "diff", "-U0", a, b, "--", *ours]).splitlines()
+        if only_the_version(lines):
+            files = [x for x in files if x not in ours]
+    return files
+
+
+def only_the_version(diff):
+    """Does this diff of Cargo.toml and Cargo.lock change nothing but one version number for one other?"""
+    edits = [x for x in diff if x[:1] in "+-" and not x.startswith(("+++", "---"))]
+    was = {x[1:] for x in edits if x[0] == "-"}
+    now = {x[1:] for x in edits if x[0] == "+"}
+    version = lambda x: re.fullmatch(r'version = "\d+\.\d+\.\d+-[a-z]+"', x)
+    return len(was) == len(now) == 1 and all(map(version, was | now))
+
+
 def ci_for(sha):
     """CI of this commit. After a documents-only push its run compiled nothing, and says so little: then the
     newest run that did compile, on a commit that differs from this one in documents only, must be green too."""
@@ -415,6 +468,55 @@ def gate_facts(tag, sha):
     else:
         g["status"], g["detail"] = "running", f"since {time.strftime('%H:%MZ', time.gmtime(n['gate_started']))}"
     return g
+
+
+def precheck_facts(sha):
+    """The newest precheck of the code `sha` holds, whichever commit it ran on."""
+    none = {"status": None, "detail": "", "fails": [], "reviews": [], "reviewed": None, "dir": None}
+    records = sorted(PRECHECKS.glob("*/record.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for path in records:
+        d = path.parent
+        try:
+            rec = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        if other_code(rec["commit"], sha):
+            continue
+        out = {**none, "dir": d, "reviewed": rec.get("reviewed")}
+        if (d / "exit").exists():
+            code = int(((d / "exit").read_text().split() or ["1"])[0])
+            try:
+                lines = (d / "out" / "summary.txt").read_text().splitlines()
+            except OSError:
+                lines = []
+            fails, reviews = read_summary(lines)
+            if code != 0 and not fails:
+                fails = [f"exit {code}"]
+            if fails:
+                fails.append(f"log: {d}/log.txt")
+            # The Windows programs are looked at by the gate, from the draft: there are none yet.
+            return {**out, "status": "ended", "fails": fails, "reviews": [x for x in reviews if not x.startswith("windows:")]}
+        if rec.get("boot") == boot_id() and time.time() - rec["started"] < 9000:
+            return {**out, "status": "running", "detail": f"since {time.strftime('%H:%MZ', time.gmtime(rec['started']))}"}
+    return none
+
+
+def start_precheck(sha):
+    d = PRECHECKS / sha[:9]
+    if d.exists():
+        d.rename(PRECHECKS / f"{sha[:9]}-{int(time.time())}")
+    d.mkdir(parents=True)
+    (d / "record.json").write_text(json.dumps({"commit": sha, "started": int(time.time()), "boot": boot_id()}))
+    detached(f'timeout -k 300 8700 "{KIT}/release.sh" precheck "{d}" > "{d}/log.txt" 2>&1; '
+             f'echo "$? $(date -u +%T)" > "{d}/exit.new"; mv "{d}/exit.new" "{d}/exit"')
+    return d
+
+
+def detached(line):
+    """A run of this machine's own scripts that outlives this one."""
+    subprocess.Popen(["bash", "-c", line], start_new_session=True, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=Path.home(),
+                     env={**os.environ, "SWARMLLM_SRC": str(ROOT)})
 
 
 def signed_for(signature, asset, version):
@@ -516,8 +618,14 @@ def busy():
     """What the gate would share this computer with: a rig shares it with NOTHING (gotcha #708).
 
     The live node (port 8800) is no obstacle, the gate stops and restores it. A build, or a node on
-    another port, is somebody's work, and the gate would stop that too.
+    another port, is somebody's work, and the gate would stop that too. So is the person at the keyboard, who
+    asked for their computer: the machine's own `pc_in_use.sh` says so, in a line, and nothing where it is free.
     """
+    asks = KIT / "pc_in_use.sh"
+    if asks.exists():
+        said = subprocess.run([str(asks)], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+        if said.stdout.strip() or said.returncode != 0:
+            return said.stdout.strip() or "pc_in_use.sh did not answer"
     for line in sh(["ps", "-eo", "comm=,args="]).splitlines():
         comm, args = (line.split(None, 1) + [""])[:2]
         if comm in ("rustc", "cargo", "nvcc", "cicc"):
@@ -569,6 +677,7 @@ def gather(tag=None):
         gate=gate_facts(tag, sha),
         signed=signing_facts(tag, version, rel, sha),
         busy=busy(),
+        precheck=precheck_facts(sha),
     )
     return f
 
@@ -626,9 +735,9 @@ def do(action, f):
         write_note(tag, gate_sha=f["sha"], gate_started=int(time.time()), gate_boot=boot_id())
         line = (f'timeout -k 300 7200 "{KIT}/release.sh" {tag} > "{GATE_ROOT}/{tag}.out" 2>&1; '
                 f'echo "$? $(date -u +%T)" > "{ended}.new"; mv "{ended}.new" "{ended}"')
-        subprocess.Popen(["bash", "-c", line], start_new_session=True, stdin=subprocess.DEVNULL,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=Path.home(),
-                         env={**os.environ, "SWARMLLM_SRC": str(ROOT)})
+        detached(line)
+    elif kind == "precheck":
+        start_precheck(f["sha"])
     elif kind == "publish":
         tag, sha = f["tag"], f["sha"]
         # The tag is made here, by name, on the tested commit: `target_commitish` is ignored when a tag exists,
@@ -753,6 +862,33 @@ def cmd_built(a):
         print(f"{h}  {name}")
 
 
+def cmd_precheck(a):
+    """Start the gate on HEAD's code, wait for it, and say what it said. Exit 0 passed, 20 somebody must read it, 1 not."""
+    sha = sh(["git", "rev-parse", "HEAD"]).strip()
+    p = precheck_facts(sha)
+    if a.reviewed:
+        if p["status"] != "ended" or p["fails"] or not p["reviews"]:
+            sys.exit("the precheck of this code asks for no review")
+        path = p["dir"] / "record.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "reviewed": a.reviewed}))
+        p = precheck_facts(sha)
+    elif p["status"] is None or (a.again and p["status"] == "ended"):
+        dirty = sh(["git", "status", "--short", "--untracked-files=no", "--", *PRODUCT]).splitlines()
+        if dirty:
+            sys.exit(f"commit first, it checks a commit: {', '.join(x[3:] for x in dirty[:4])}")
+        why = busy()
+        if why:
+            sys.exit(f"not now: {why}")
+        say(f"the gate on a local build of {sha[:9]}: {start_precheck(sha)}")
+        p = precheck_facts(sha)
+    while p["status"] == "running":
+        time.sleep(15)
+        p = precheck_facts(sha)
+    s = precheck_step(p, True, "")
+    show([s])
+    sys.exit({DONE: 0, HUMAN: 20}.get(s["state"], 1))
+
+
 def cmd_reviewed(a):
     f = gather(a.tag)
     if not f.get("gate", {}).get("reviews"):
@@ -815,6 +951,7 @@ def _facts(**over):
     f = {
         "tag": "v" + V, "version": V, "sha": SHA, "tag_sha": None, "deployed": False, "ours": False, "foreign": "", "behind": False, "drift": [], "dirty": [],
         "notes": True, "build": green, "ci": green, "macos": green, "busy": "",
+        "precheck": {"status": "ended", "detail": "", "fails": [], "reviews": [], "reviewed": None, "dir": None},
         "release": {"id": 9, "draft": True, "target": SHA, "assets": {n: "h" for n in gate_files(V)}},
         "built": {n: "h" for n in gate_files(V)},
         "gate": {"for_sha": SHA, "status": "ended", "detail": "", "exit": 0, "fails": [], "reviews": [],
@@ -926,6 +1063,32 @@ class Rules(unittest.TestCase):
         self.assertIsNone(self.state("build", build=None, drift=["src/a.rs"])["action"])
         self.assertEqual(self.state("build", build=None)["action"], ("build",))
 
+    def test_nothing_is_built_before_the_gate_has_passed_here(self):
+        """v0.3.370 was built twice for a slowdown the gate finds in 26 minutes on a local build."""
+        ended = _facts()["precheck"]
+        slow = ["speed: REVIEW — slower than the last release: moe prompt 0.91x"]
+        for p, state in (({**ended, "status": None}, TODO), ({**ended, "status": "running"}, RUNNING),
+                         ({**ended, "fails": ["split: FAIL"]}, FAILED), ({**ended, "reviews": slow}, HUMAN)):
+            with self.subTest(state):
+                self.assertEqual(self.state("checked here", build=None, precheck=p)["state"], state)
+                self.assertIsNone(self.state("build", build=None, precheck=p)["action"])
+        read = {**ended, "reviews": slow, "reviewed": "the slot"}
+        self.assertEqual(self.state("build", build=None, precheck=read)["action"], ("build",))
+        never = {**ended, "status": None}
+        self.assertEqual(self.state("checked here", build=None, precheck=never)["action"], ("precheck",))
+        for held in ({"busy": "the user has the computer"}, {"drift": ["src/a.rs"]}):
+            self.assertIsNone(self.state("checked here", build=None, precheck=never, **held)["action"])
+        # A build that is there already is not stopped for it.
+        self.assertNotIn("checked here", [s["name"] for s in plan(_facts(precheck=never))])
+
+    def test_a_bump_is_the_code_that_was_checked_and_a_new_library_is_not(self):
+        head = ["--- a/Cargo.toml", "+++ b/Cargo.toml", "@@ -3 +3 @@"]
+        bump = ['-version = "0.3.370-alpha"', '+version = "0.3.371-alpha"']
+        self.assertTrue(only_the_version(head + bump + ["--- a/Cargo.lock", "+++ b/Cargo.lock"] + bump))
+        self.assertFalse(only_the_version(head + bump + ['-libp2p = "0.56"', '+libp2p = "0.57"']))
+        self.assertFalse(only_the_version(head + bump + ['-version = "1.0.1"', '+version = "1.0.2"']))
+        self.assertFalse(only_the_version(head))
+
     def test_a_gate_step_without_a_verdict_did_not_pass(self):
         good = [f"{s}: PASS" for s in GATE_STEPS]
         self.assertEqual(read_summary(good), ([], []))
@@ -1023,6 +1186,8 @@ class Loop(unittest.TestCase):
             release=_facts()["release"] if ran > 1000 else None)
 
     def do(self, action, f):
+        if action[0] == "precheck":
+            raise AssertionError("the pretended release was checked already")
         if action[0] in self.trouble:
             self.trouble.discard(action[0])
             raise RuntimeError("HTTP 502")
@@ -1083,7 +1248,8 @@ class Loop(unittest.TestCase):
 def main():
     p = argparse.ArgumentParser(description="Take a release from its bump commit to published.")
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name, fn in (("status", cmd_status), ("run", cmd_run), ("reviewed", cmd_reviewed), ("regate", cmd_regate), ("built", cmd_built),
+    for name, fn in (("status", cmd_status), ("run", cmd_run), ("precheck", cmd_precheck),
+                     ("reviewed", cmd_reviewed), ("regate", cmd_regate), ("built", cmd_built),
                      ("rerun-starved", cmd_rerun_starved), ("self-test", None)):
         q = sub.add_parser(name)
         q.set_defaults(fn=fn)
@@ -1095,6 +1261,9 @@ def main():
             q.add_argument("--publish", action="store_true")
             q.add_argument("--deploy", action="store_true")
             q.add_argument("--minutes", type=int, default=240)
+        if name == "precheck":
+            q.add_argument("--again", action="store_true", help="once more, the machine having stopped the last one")
+            q.add_argument("--reviewed", metavar="WHY", help="its REVIEW was read, and why it is fine")
         if name in ("reviewed", "regate"):
             q.add_argument("why")
     a = p.parse_args()

@@ -124,8 +124,8 @@ behind it (`completeness.md`).
   10-30, 11-07, 11-09: an early cut left six hours of speed-ups behind). Finish all tasks, cut from the LAST fix, land
   NO product code between cut and publish (`release-window-gate.sh` refuses it; a fix that must ship re-cuts). Never
   name an unreleased version ("on main, not in a release yet").
-- **A release is made with the `release` skill and `examples/release.py`** (bump → `run` → signature → `run --publish
-  --deploy`; `status` says where one stands). The files are built from the bump commit, gated and signed as a DRAFT, and
+- **A release is made with the `release` skill and `examples/release.py`** (`precheck` the moment the code stands, never at
+  the hour the release leaves → bump → `run` → signature → `run --publish --deploy`; `status` says where one stands). The files are built from the bump commit, gated and signed as a DRAFT, and
   the tag is made last: **never push a tag, never un-draft by hand, never write a per-night release script** →
   `docs/plans/release_pipeline.md`.
 - **Releases are SIGNED** by the user. A BUILD gate is not a BEHAVIOUR gate (#683): `examples/release_gate.sh` runs on

@@ -29,9 +29,40 @@ CMD=$(printf '%s' "$INPUT" | python3 -c \
   "import sys,json; print((json.load(sys.stdin).get('tool_input') or {}).get('command',''))" \
   2>/dev/null || echo "")
 
-case "$CMD" in *"git commit"*) ;; *) exit 0 ;; esac
+# `git -C <folder> commit` too: the plain words "git commit" let it past until 2026-12-30.
+printf '%s' "$CMD" | grep -qE '\bgit\b(\s+-[cC]\s+\S+)*\s+commit\b' || exit 0
 case "$CMD" in *--dry-run*|*SWARMLLM_RECUT=1*) exit 0 ;; esac
 cd "$PROJECT_DIR" 2>/dev/null || exit 0
+
+# A commit in ANOTHER repository (the memory folder, the gate kit) is none of this release's: the last folder the
+# command goes to before its commit, `cd <folder>` or `git -C <folder>`. One that cannot be read, or a worktree of this
+# repository, counts as this one (2026-12-30: a memory note was refused for the product files lying uncommitted here).
+WHERE=$(printf '%s' "$CMD" | python3 -I -c '
+import os, re, sys
+cmd = sys.stdin.read()
+dirs = set()
+for m in re.finditer(r"\bgit\b((?:\s+-C\s+\S+)?)(?:\s+-c\s+\S+)*\s+commit\b", cmd):
+    c = re.findall(r"(?:^|[;&|(\n])\s*cd\s+([^\s;&|)]+)", cmd[:m.start()])
+    d = m.group(1).split()[-1] if m.group(1).strip() else (c[-1] if c else "")
+    dirs.add(os.path.expandvars(os.path.expanduser(d.strip("\"\x27"))))
+print(dirs.pop() if len(dirs) == 1 else "")
+' 2>/dev/null)
+if [ -n "$WHERE" ] && THERE=$(git -C "$WHERE" rev-parse --path-format=absolute --git-common-dir 2>/dev/null) \
+    && [ "$THERE" != "$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" ]; then
+    exit 0
+fi
+[ -n "$WHERE" ] && cd "$WHERE" 2>/dev/null   # a worktree's own files are the ones it commits
+
+# Product code landing outside a cut: what the release's gate will ask is asked now, not at the hour the release leaves.
+ask_now() {
+    python3 - <<'PY'
+import json
+msg = ("This lands product code. As soon as the code of this piece of work stands, and not at the hour the user named "
+       "for the release: `python3 -I examples/release.py precheck` in the background (the release's own gate on a local "
+       "build, ~35 min; it refuses while the user has the computer). `release.py run` builds nothing without it.")
+print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": msg}}))
+PY
+}
 
 if [ -n "${RWG_TEST_CHANGED:-}" ]; then
     CHANGED=$(printf '%s\n' $RWG_TEST_CHANGED)
@@ -55,14 +86,14 @@ else
         true) STATE=draft ;;
         *"not found"*)
             # No draft and no tag: the bump is being prepared, a fix now is cut into it.
-            [ "$TAGGED" = 0 ] && exit 0
+            [ "$TAGGED" = 0 ] && { ask_now; exit 0; }
             STATE=missing ;;
         *) STATE=unknown ;;
     esac
 fi
 
 case "$STATE" in
-    published) exit 0 ;;
+    published) ask_now; exit 0 ;;
     unknown)
         python3 - "$TAG" <<'PY'
 import json, sys

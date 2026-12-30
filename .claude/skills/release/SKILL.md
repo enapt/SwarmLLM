@@ -20,6 +20,11 @@ everything from GitHub and the disk. Never rebuild the state by hand, and never 
 - The whole card test suite on final `main` (CI has no card), `cargo audit` with CI's ignore list, the test counts, and a
   review of the product diff since the last tag (`feature-dev:code-reviewer`, sonnet): commands in `memory/release_gate.md`.
 
+- **The gate has passed on a local build of this code: `python3 -I examples/release.py precheck`** (in the background, ~35 min: it
+  builds HEAD for the card, runs the same gate against the published release and waits for its verdict; exit 0 passed, 20 read it
+  and answer with `--reviewed "<why>"`). Start it as soon as the code stands, not at the hour the user named: that hour is when the
+  release leaves. `run` builds nothing without it and does it first where it is missing. A bump after it counts as the same code.
+
 ## 2. The bump commit
 
 Subject **`release: v<version>`** (Cache warm skips it by that prefix). It carries `Cargo.toml` + `Cargo.lock`
@@ -42,6 +47,10 @@ asks GitHub again for jobs that never got a machine, and stops with one of:
 | 1 | something failed; the last lines say what | find the cause. A failed CI job is a real failure: GitHub's own were already repeated. A gate the MACHINE stopped (heat, a harness fault, never a driver reset) runs again with `release.py regate "<why>"` |
 | 3 | time ran out | start it again |
 | 10 | everything passed, not published | read the gate's speed lines, then step 4 |
+
+**The computer is the user's.** The gate and the precheck wait while they use it (`waiting gate  the user has the computer`): it goes on
+by itself 45 minutes after their last key, or at once when they say it is free (`~/swarmllm-gate-common/pc_in_use.sh free`). Never
+turn the switch for them. The signature needs no free computer: ask for it as soon as the files are up.
 
 While it runs, no product code lands on `main` (`release-window-gate.sh` refuses it) and nothing else uses the machine once
 the gate is up. Research, designs and documents are fine; documents wait while a push runs.

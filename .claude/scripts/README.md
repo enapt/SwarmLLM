@@ -59,6 +59,14 @@ ship re-cuts the release: tell the user, put `SWARMLLM_RECUT=1` in the commit
 command, delete the draft, run the tool again. It reads the release with `gh` and says
 so when it cannot. Probe: `RWG_TEST_STATE=draft RWG_TEST_CHANGED=src/main.rs`.
 
+Since 2026-12-30 it leaves a commit in another repository alone (`cd <folder> && git commit`, `git -C <folder> commit`),
+sees `git -C` commits at all, and reminds at every product commit outside a cut to run `examples/release.py precheck`.
+
+`pc-reserved.sh` (UserPromptSubmit, 2026-12-30) hears the user say they need their computer ("i want to be using my pc", "i have
+to use chrome") and turns the machine's own switch, `~/swarmllm-gate-common/pc_in_use.sh`, which `safety_start`, `release.py` and
+the cargo wrapper ask before they start: no gate, rig or timing begins, a build runs on one core behind everything. It frees itself after
+45 minutes without a key and with a quiet card, after 12 hours, or when they say so. Probe: `--probe`.
+
 `running-script-gate.sh` (2026-11-21) refuses an IN-PLACE rewrite (Edit/Write, `>`,
 `tee`, `cp` onto, python `open(…,'w')`) of a file a running shell is executing, in or
 out of the repo: bash reads a script by offset as it runs (gotchas #551, #813, #1153 —

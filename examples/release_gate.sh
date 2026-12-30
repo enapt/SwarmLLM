@@ -127,8 +127,8 @@ grep -q '^failover: PASS' "$OUT/failover.log" && verdict failover PASS || verdic
 settle
 
 # Every sample printed, each prompt unique (#257): candidate against the previous release per
-# placement. Below 85% of the previous is REVIEW (re-run that placement before blaming the
-# build: a dip in both arms is the machine).
+# placement. Below 85% of the previous, or below 93% in both orders, is REVIEW (re-run that
+# placement before blaming the build: a dip in both arms is the machine).
 #
 # A/B/B/A per placement (gotcha #975): previous, candidate, candidate, previous. Until .258 the
 # previous build always ran first, and the first arm of a pair won by ~4.5% on a processor-bound
@@ -187,7 +187,7 @@ cpu|llama-3.2-3b-instruct-q4-k-m|[inference]\ngpu_layers = 0'}
   python3 - "$OUT/speed.jsonl" <<'PY' | tee "$OUT/speed.verdict"
 import json, math, statistics, sys
 rows = [json.loads(l) for l in open(sys.argv[1])]
-worst = "PASS"
+worst, slower = "PASS", []
 def get(name, build, k, pos=None):
     out = []
     for r in rows:
@@ -211,12 +211,18 @@ for name in dict.fromkeys(r["label"].split("/")[0] for r in rows):
         else:
             ratio = statistics.median(c) / statistics.median(p)
             how = "grouped, not A/B/B/A"
-        if ratio < 0.85 and worst == "PASS": worst = "REVIEW"
+        # Slower in BOTH orders is no accident of the order: v0.3.370's mixture read 0.91x twice, and a line at 0.85
+        # alone called it a PASS (2026-12-30).
+        twice = bool(p1 and c2 and c3 and p4) and max(ab, ba) < 0.93
+        if ratio < 0.85 or twice:
+            slower.append(f"{name} {k[:-4]} {ratio:.2f}x")
+            if worst == "PASS": worst = "REVIEW"
         line.append(f"{k} prev {p} cand {c} ({ratio:.2f}x; {how})")
     print(f"  {name}: " + " | ".join(line))
-print(f"speed {worst}")
+print(f"speed {worst} {', '.join(slower)}".rstrip())
 PY
-  verdict speed "$(tail -1 "$OUT/speed.verdict" | cut -d' ' -f2)" "every sample in $OUT/speed.verdict"
+  slow=$(tail -1 "$OUT/speed.verdict" | cut -d' ' -f3-)
+  verdict speed "$(tail -1 "$OUT/speed.verdict" | cut -d' ' -f2)" "${slow:+slower than the last release: $slow; }every sample in $OUT/speed.verdict"
 fi
 
 # Diff-scoped: a rig that covers one subsystem, when the release touched it. The heal pass
