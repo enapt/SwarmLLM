@@ -484,6 +484,19 @@ single-tenant; the floor stays for a node several peers share. A/B `SWARMLLM_FLO
 `a_peer_that_switches_models_takes_its_own_last_models_card` (red with the waiver kept, and red with the size rule
 off), `only_a_worker_used_by_the_asker_alone_waives_the_floor`.
 
+**Before the owner's request is refused, the floor falls** (#827, 2026-12-30). The floor weighs a slower answer
+against a reload; where the machine's memory has no room for the rest of the model either, the other answer is none.
+Windows 11, 8 GB card, ~6 GB of memory free: Qwen2.5 14B asked 15 ms after Mistral 7B's reply was placed 4 of 48
+layers on the card beside the idle 7B, needed 7,518 MB of memory, had 4,130, and ended in a 503 — 12 to 26 s later,
+since #575's start-up wait ran first; asked again it took the 7B's 5,017 MB and answered. v0.3.368 does the same
+(`~/swarmllm-gate/n1230/win/{gpu,gpuold}.out`). `ModelProcessPool::free_vram_before_refusing` is asked where
+`get_or_spawn_once` would return `LocalMemoryUnavailable`, frees the card and sends the spawn round again. What it
+must keep: the OWNER's request only (a peer asks its next holder; it never takes a model used here seconds ago);
+never a busy worker, never a drafter a split must keep; and nothing is unloaded unless the model then loads — whole,
+or split with a processor share the machine has the memory for. Prior art as above: Ollama and llama-swap have no
+floor at all. A/B `SWARMLLM_FLOOR_BEFORE_REFUSING=keep`; test
+`the_owners_switch_takes_an_idle_card_before_it_is_refused`.
+
 ### A split takes idle models' card memory too (2026-10-26, #355)
 
 "Plan before destroying" was written when a model that did not fit went to the

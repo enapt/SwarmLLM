@@ -93,8 +93,7 @@ split room plan, #609 processor attention at depth, #606's ARM residual, #10, #3
 storage room), #638 (its residual: a card takes a quiet model's run back), #633.
 
 **4. First hour:** #517 (a new computer's first parts come from one peer), #711's residual (the
-model picker), #422 (a picture reader reaches a second computer only by hand), #827 (a switch of
-models right after a reply can be refused), #578 (the dashboard's logs).
+model picker), #422 (a picture reader reaches a second computer only by hand), #578 (the dashboard's logs).
 
 **5. Reliability:** #367 (card pool fragmentation: the field read on a native-Linux RTX 3060 first), #617's residual,
 #440 (C) (macOS thermal state), #434.
@@ -2160,23 +2159,6 @@ failure to bind is no error), behind a look at everything that judges an address
 `dashboard_trust`, `relay.rs`, private mode): each has to know a home IPv6 address from a public one first.
 
 ### Speed on one computer
-
-#### #827 — Switching models within five seconds of a reply can be refused, where the same question works a moment later
-`P2` · memory, first hour · **OPEN** (reproduced, not built) — 2026-12-30 · related: #553, #575, #355
-
-**Now:** The card is taken from an idle model only 5 s after its last reply (`VRAM_MAKE_ROOM_MIN_IDLE_SECS_DEFAULT`). Inside those seconds
-the new model is weighed beside the old one, and where the processor's memory has no room for the rest either, the question ends in a
-503. The floor was chosen where the alternative is a slower answer; here the alternative is none. Windows 11, 8 GB card, ~6 GB of memory
-free: Mistral 7B answered, Qwen2.5 14B asked 15 ms later got `LocalMemoryUnavailable` ("needs about 8128 MB … allows 4130"), asked again it
-took the 7B's 5,017 MB and answered. The same on v0.3.368 and on the build after it (`~/swarmllm-gate/n1230/win/{gpu,gpuold}.out`). In a
-node's first 30 s the refusal also waits out #575's window (12-26 s), though no peer could help. The waiver of #553 is a peer's only: the
-owner's own switch keeps the floor.
-
-**Next:** in `get_or_spawn_once`, before `LocalMemoryUnavailable` is returned: if a worker that is not busy is kept from the reclaim by the
-floor alone, take its memory and weigh the card once more, as `free_ram_for_admission` already does ("the alternative is failing the
-request outright"). Never from a busy worker, never for a guest. The planner's view (`idle_vram_reclaimable_mb`) must agree, or a peer is
-asked for layers this computer would then run. Test: two models, one idle for 0 s, no processor room → loads; with processor room → today's
-placement.
 
 #### #826 — A re-plan within one request finds a peer's room taken by the part it was first given
 `P3` · network, memory · **OPEN** (read in the code, not seen happen) — 2026-12-30 · related: #819, #649
@@ -6572,6 +6554,7 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 
 **Closed 2026-12-28** (#795, #801)
 
+- #827 — Switching models within five seconds of a reply could be refused on a computer short of memory, where the same question worked a moment later — FIXED 2026-12-30 (`ModelProcessPool::free_vram_before_refusing`: the owner's question takes the idle model's card before it is refused) → `docs/invariants/memory.md` § "`ModelProcessPool::free_vram_for_admission` + `plan_vram_reclaim`"
 - #815 — A computer that restarts over and over says nothing about why — a run's end is told since v0.3.368 (`last_run`), CLOSED on a read 2026-12-30: that rented machine now runs 1.4-2.2 hours at a time and each run was stopped when asked, no `last_run` → `docs/invariants/state-and-config.md` § "A run says how it ended"
 - #824, #823 — A mixture model kept beside a graphics card took 19 s to load where most of it was the driver clearing memory and one thread reading — FIXED 2026-12-30: 6.4-9.6 s, its first word after a load 22.6 → 10.5-14.8 s (`moe_bank::PinnedHost::filled`, `shard_reader::Sharing`) → `docs/invariants/inference.md` § "The experts' memory is filled first and handed to the card after"
 - #663 — The 30B mixture on card and processor wrote 21-41 words a second from one run to the next, and its first word took 1.6 s or 28 — FIXED 2026-12-30: the kernel stopped the worker to make large memory pages out of a full page cache (`large_pages::before_a_forward`) → `docs/invariants/memory.md` § "Large memory pages are taken while free"

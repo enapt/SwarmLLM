@@ -287,7 +287,7 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 - `DaemonMsg::ReleaseRequestKv` (a finished request's cache); `ModelProcessPool::reply_channel_closed`; `inference::worker_ipc::worker_error_is_fatal`; `api::process_memory::resident_bytes`.
 - `daemon::shard_loader::force_cpu_for`; `daemon::gpu_support::MIN_COMPUTE_CAP` + `local_gpu_is_supported`.
 - `model::auto_manage::vram::ADMISSION_KV_CONTEXT`; `ModelProcessPool::footprint_inputs` reads WEIGHTS from the model's header, never this node's shards (#803); `kv_budget::KvLayout` → `KvGrowth` / `KvPrice` is the ONE price of a conversation's caches; memory is planned for `planned_context_length_with`, not the ceiling (#608).
-- `ModelProcessPool::free_vram_for_admission` + `plan_vram_reclaim` (never from a drafter); `should_return_to_gpu` + `worker_should_return_to_gpu` asked in `get_or_spawn`, not on a timer. A/B `SWARMLLM_RECLAIM_HEADROOM=whole`.
+- `ModelProcessPool::free_vram_for_admission` + `plan_vram_reclaim` (never from a drafter); `free_vram_before_refusing` (owner, #827); `should_return_to_gpu` + `worker_should_return_to_gpu` asked in `get_or_spawn`, not on a timer.
 - Graphics memory has ONE owner, `ModelProcessPool`: a worker's growth: `WorkerHandle::holds_gpu_memory`.
 - An admitted prompt is RECORDED (`forget_request_bookkeeping`); `kv_budget::admit_prompt` + `PrefixCache::release` make ONE decision per prompt (`SWARMLLM_KV_RESERVE=0`).
 - `process_pool::worker_socket_path`; a new spawn path calls `process_pool::end_with_this_daemon` (#153; on Unix: `model_worker::end_without_a_node`) and `logging::forward_worker_output`.

@@ -9817,6 +9817,107 @@ impl ModelProcessPool {
         reclaimed
     }
 
+    /// The last thing tried before the OWNER's request is refused for memory
+    /// (#827): the card of a model that is idle but answered inside the idle
+    /// floor ([`vram_make_room_min_idle_secs`]). The floor weighs a slower
+    /// answer against a reload; here the other answer is none, the ground
+    /// [`Self::free_ram_for_admission`] already stands on. Every other rule of
+    /// the reclaim holds: never a busy worker, never a drafter a split must
+    /// keep ([`split_reclaim_eligible`]), and nothing is unloaded unless the
+    /// model then loads — whole on the card, or split with a processor share
+    /// the machine has the memory for.
+    ///
+    /// Not a peer's request: another computer never takes the card from a
+    /// model somebody here used seconds ago, it asks the next holder.
+    ///
+    /// Seen on Windows 11 with an 8 GB card and 6 GB of memory free
+    /// (2026-12-30): a 14B asked 15 ms after a 7B's reply was refused, and
+    /// answered when asked again. Prior art: Ollama (`server/sched.go`,
+    /// `findRunnerToUnload`) and llama-swap unload an idle model at once, with
+    /// no floor. A/B `SWARMLLM_FLOOR_BEFORE_REFUSING=keep`.
+    ///
+    /// Returns the megabytes reclaimed.
+    async fn free_vram_before_refusing(
+        &self,
+        model_id: &ModelId,
+        segment: (u32, u32),
+        estimated: u64,
+        kv: KvCharge,
+        requester: Requester,
+    ) -> u64 {
+        if requester != Requester::Owner
+            || std::env::var("SWARMLLM_FLOOR_BEFORE_REFUSING").as_deref() == Ok("keep")
+        {
+            return 0;
+        }
+        let budget = self
+            .vram_budget_mb
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if budget == 0 || estimated == 0 {
+            return 0;
+        }
+        // Past the floor, in the order they went idle.
+        let mut candidates = self.vram_reclaim_candidates(model_id, requester);
+        for c in &mut candidates {
+            c.idle_secs = c.idle_secs.saturating_add(vram_make_room_min_idle_secs());
+        }
+        let mut plan = plan_vram_reclaim(
+            budget,
+            self.vram_committed_mb(),
+            estimated,
+            candidates.clone(),
+        );
+        if plan.is_empty() {
+            plan = plan_vram_reclaim_for_split(
+                candidates,
+                self.split_for(model_id, &[segment]),
+                |extra_mb| {
+                    self.spawn_split_on_card(model_id, segment, estimated, extra_mb, requester)
+                },
+            );
+        }
+        let freed = plan
+            .iter()
+            .fold(0u64, |sum, (_, mb)| sum.saturating_add(*mb));
+        if freed == 0 {
+            return 0;
+        }
+        let split = self.partial_gpu_layers(
+            model_id,
+            Some(segment),
+            estimated,
+            budget.saturating_add(freed),
+            requester,
+        );
+        let rest_mb = self
+            .machine_charge(model_id, segment, false, split, kv)
+            .mb();
+        if matches!(
+            self.ram_verdict(rest_mb, requester),
+            Verdict::Refused { .. }
+        ) {
+            tracing::debug!(
+                model = %model_id,
+                would_free_mb = freed,
+                rest_mb,
+                "DIAG: an idle model's graphics memory would not let this one load either — \
+                 leaving it where it is"
+            );
+            return 0;
+        }
+        for (victim, charge) in plan {
+            tracing::info!(
+                model = %victim,
+                reclaimed_mb = charge,
+                for_model = %model_id,
+                "Freeing graphics memory from a model that answered moments ago: the one asked \
+                 for would be refused otherwise (#827)"
+            );
+            self.unload_model(&victim).await;
+        }
+        freed
+    }
+
     /// How many of `segment`'s layers a spawn's card/processor split puts on
     /// the card with `extra_mb` more card memory than stands free — the
     /// spawn's question to [`Self::free_vram_for_split`] (#355). Every layer
@@ -15799,6 +15900,7 @@ impl ModelProcessPool {
             card_split,
             tenancy.kv_charge(),
         );
+        let estimated_vram_mb = estimated;
         if machine.share.is_some() || machine.mb() > 0 {
             let ram_share = machine.share;
             let estimated = machine.mb();
@@ -15813,6 +15915,21 @@ impl ModelProcessPool {
             }
             if !admitted {
                 self.release_vram_charge(model_id, charged_vram_mb);
+                // Another round places it on the card this frees (#827).
+                if !guest
+                    && self
+                        .free_vram_before_refusing(
+                            model_id,
+                            segment,
+                            estimated_vram_mb,
+                            tenancy.kv_charge(),
+                            requester,
+                        )
+                        .await
+                        > 0
+                {
+                    return Ok(None);
+                }
                 // A guest's refusal only means a reply goes unguessed.
                 if let Some(tx) = self.activity_tx.get().filter(|_| !guest) {
                     let _ = tx.send(
@@ -21039,6 +21156,59 @@ mod tests {
             !p.workers.contains_key(&x),
             "A's last model gave its card back"
         );
+    }
+
+    /// **The owner's switch of models is not refused for a card that an idle
+    /// model holds** (#827): inside the floor the admission leaves the last
+    /// model alone, and the last step before a refusal takes its card — for
+    /// the owner only, never mid-reply, and never for a model that would not
+    /// load even then. Windows 11, 8 GB card: a 14B asked 15 ms after a 7B's
+    /// reply ended in a 503 and answered when asked again.
+    #[tokio::test]
+    async fn the_owners_switch_takes_an_idle_card_before_it_is_refused() {
+        let p = ModelProcessPool::new(std::path::PathBuf::from("/tmp/swarmllm-827-switch"));
+        p.set_gpu_layers(-1);
+        p.set_vram_budget_mb(6_000);
+        let last = ModelId("answered-just-now".into());
+        let wanted = ModelId("asked-next".into());
+        let too_big = ModelId("too-big-for-both".into());
+        p.test_footprint_inputs
+            .insert(wanted.clone(), inputs_weighing(3_500, 32));
+        p.test_footprint_inputs
+            .insert(too_big.clone(), inputs_weighing(40_000, 32));
+        let h = admit_and_insert_gpu_worker(&p, &last, 3_138, std::time::Duration::from_secs(3600))
+            .await;
+        drop(h.register_response(Uuid::new_v4(), dummy_tx(), false, Requester::Owner));
+        assert!(h.idle_secs() < vram_make_room_min_idle_secs());
+        let all = (0, 32);
+        let ask = |model: ModelId, mb: u64, who: Requester| {
+            let p = &p;
+            async move {
+                p.free_vram_before_refusing(&model, all, mb, KvCharge::Typical, who)
+                    .await
+            }
+        };
+
+        // The floor holds where the other answer is only slower.
+        assert_eq!(
+            p.free_vram_for_admission(&wanted, 4_000, Requester::Owner)
+                .await,
+            0
+        );
+        // Another computer's request takes nothing used here a moment ago.
+        assert_eq!(ask(wanted.clone(), 4_000, Requester::Swarm(None)).await, 0);
+        // Mid-reply, nobody takes it.
+        let busy = Uuid::new_v4();
+        h.note_conversation(busy, HoldStamp::OpensAPass);
+        assert_eq!(ask(wanted.clone(), 4_000, Requester::Owner).await, 0);
+        h.forget_conversation(busy, EndedHow::Released);
+        // Refused with that card too: nothing is unloaded for it.
+        p.set_ram_budget_mb(1_000);
+        assert_eq!(ask(too_big, 41_000, Requester::Owner).await, 0);
+        assert!(p.workers.contains_key(&last), "still loaded");
+
+        assert_eq!(ask(wanted, 4_000, Requester::Owner).await, 3_138);
+        assert!(!p.workers.contains_key(&last), "gave its card to the next");
     }
 
     /// A dense model of `weight_mb` of weights over `layers` layers, as its
