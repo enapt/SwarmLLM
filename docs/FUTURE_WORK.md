@@ -47,8 +47,8 @@ and a model-independent speed lever every night that reaches processors and the 
 
 **0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** An open
 entry closes on a confirming read; a closed one is reopened only if the read contradicts it.
-- **Owed from v0.3.369, first**: a long question to Gemma 4 26B between here and Australia (#816, #819, #820), a mixture beside a card on somebody's Linux
-  (#663's line in the log, #824's `registered_mb`), one on Windows (`by_several_mb`).
+- **Owed from v0.3.369, first**: what holds ~6.5 GB of the 12 GB card in Australia (#816); #827 on a Windows computer short of memory; a mixture
+  beside a card on somebody's Linux (#663's line in the log, #824's `registered_mb`).
 - **Owed from v0.3.367**: #809 (a split's part back on the card), #808 (`near_sat_out`).
 - **Owed from v0.3.368**: #642 (3), a real part upload's loss (28-31% before; none seen yet).
 - **Owed from v0.3.366**: a Mac or another ARM computer timed (#459, #424), #790's "saved prompts given back" in a log.
@@ -5084,8 +5084,13 @@ ask for".
 **Left:** `ModelProcessPool::weigh_peer_prompt` answers "fits" where no worker runs, having weighed the load and never the conversation
 (`peer_load_refusal`): weigh the prompt over the placement that load would make. The prompt's length is a peer's word, so a security review goes with it.
 **Not explained:** 110-140 MB more are gone after that card's load than the helper's file weighs.
-**Read it on the real line after the release:** Gemma 4 26B, layers 4-29 on the 12 GB card in Australia, questions of 4,250 and 5,600 tokens
-(`card_layers`, `card_free_at_load_mb`, `gpu_vram_available_mb` in `/api/admin/peers`; `peer_said` in `node.log`).
+**Read on the real line, v0.3.369 at both ends (2026-12-30, 03:49Z):** Gemma 4 26B, layers 4-29 on the 12 GB card in Australia, four questions of ~4,450
+tokens, a size it refused on v0.3.367 and v0.3.368: all accepted and answered, the helper attached. First word 40.5 s (the load in it), then 15.0, 14.6 and 14.6 s.
+**That is slow, and why is open.** The card had 5,446 MB free when the model loaded, where it had 12,038 to 12,040 on v0.3.368 (10,355 once), so every layer's
+experts stayed in the machine's memory (`card_layers` 0, 11 to 14 before) and a piece of 512 positions took 1.3 s there instead of 0.6. About 1 s of it does not
+depend on the piece's length. What holds the other ~6.5 GB is not known: a program of its owner's, or something of ours left from the update. Next: does it
+come back by itself (`gpu_vram_available_mb` in `/api/admin/peers`, over hours), and does an update on Linux with a model loaded on the card leave a
+model process behind? Not read yet: a question of 5,600 tokens.
 
 #### #810 — A model held here as two runs with a gap between them never moves onto the card
 `P3` · worker memory / splits · **OPEN** — 2026-12-29 · found reading #809; related: #461, #571, #809

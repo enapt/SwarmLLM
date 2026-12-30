@@ -3233,6 +3233,35 @@ sys.exit(0 if ok else 1)' "$1" "$IB" "$IC" "$ID" "$IE"
     for _ in $(seq 1 60); do plan_is "$1" 2>/dev/null && { plan_is "$1"; return 0; }; sleep 3; done
     echo "failover: the plan never became '$1':"; plan_is "$1"; return 1
   }
+  # What B, C and D say of their own speed. Each times this machine's memory
+  # once, as it starts: one that started while the machine was busy says less.
+  stated_speeds() {
+    curl -s -m 10 -H "Authorization: Bearer $KA" localhost:8900/api/admin/peers | python3 -c 'import sys,json
+try: d=json.load(sys.stdin)
+except Exception: sys.exit(1)
+d=d.get("peers",d) if isinstance(d,dict) else d
+said={p["node_id"][:16]: p.get("est_tokens_per_sec") or 0 for p in d}
+print(*("%.2f" % said.get(n,0) for n in sys.argv[1:4]))' "$IB" "$IC" "$ID"
+  }
+  # The rig is about B's failure, so B must be the one planned for: slower on
+  # its own word than C or D, the plan is rightly A→C→D and there is nothing to
+  # kill (v0.3.369's gate; B 2.89, C 4.67, D 3.54 with the memory loaded while B
+  # started, and at 4.06 to 4.22 the second request left B). B times itself again.
+  if [ "$MODE" = failover ]; then
+    for again in 1 2 3; do
+      said=$(stated_speeds); echo "failover: speeds stated (7B tok/s) B C D: ${said:-unknown}"
+      echo "$said" | awk '{exit !($1 >= $2 && $1 >= $3 && $1 > 0)}' && break
+      [ "$again" = 3 ] && break
+      echo "failover: B timed itself slower than a stand-in — starting B again"
+      kill "$PB"; for _ in $(seq 1 60); do kill -0 "$PB" 2>/dev/null || break; sleep 0.5; done
+      PB=$(SWARMLLM_TEST_TENSOR_DELAY_MS="${DELAY_B:-0}" start "$BASE/B" 8920 "$BIN_B" "${GPU_B:-}" "")
+      up "$BASE/B" 8920 || exit 1
+      for _ in $(seq 1 40); do
+        [ "$(peers)" -eq "$PEERS_EXPECTED" ] && [ "$(stated_speeds | cut -d' ' -f1)" != "${said%% *}" ] && break
+        sleep 1.5
+      done
+    done
+  fi
   wait_plan healthy || exit 1
   echo "failover: plan is A→B with C+D covering B's range between them"
 fi
