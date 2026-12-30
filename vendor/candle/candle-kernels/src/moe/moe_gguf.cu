@@ -228,6 +228,9 @@ __global__ void moe_gemm_gguf_silu_kernel(
     const void * __restrict__ all_inputs,               // [M / topk, K] quantized
     const int32_t* __restrict__ expert_ids,             // [M]
     float * __restrict__ all_outputs,                   // [M, N]
+    const float * __restrict__ gate_bias,               // [num_experts, N], or null
+    const float * __restrict__ up_bias,                 // [num_experts, N], or null
+    float oai_limit,                                    // 0: SiLU, else gpt-oss's SwiGLU clamped there
     int num_experts,
     int topk,
     int size_m, int size_n, int size_k,
@@ -264,10 +267,22 @@ __global__ void moe_gemm_gguf_silu_kernel(
         acc_g += vec_dot_q_cuda(&g_row[kbx], &y_ptr[kby], kqs);
         acc_u += vec_dot_q_cuda(&u_row[kbx], &y_ptr[kby], kqs);
     }
-    const float g = warp_reduce_sum(acc_g) * scale;
-    const float u = warp_reduce_sum(acc_u) * scale;
+    float g = warp_reduce_sum(acc_g) * scale;
+    float u = warp_reduce_sum(acc_u) * scale;
     if (laneId == 0) {
-        all_outputs[(size_t)m_idx * size_n + row] = (g / (1.0f + expf(-g))) * u;
+        const size_t b = (size_t)expert * size_n + row;
+        if (gate_bias) g += gate_bias[b];
+        if (up_bias) u += up_bias[b];
+        float& out = all_outputs[(size_t)m_idx * size_n + row];
+        if (oai_limit == 0.0f) {
+            out = (g / (1.0f + expf(-g))) * u;
+        } else {
+            // `swiglu_oai_mul_f32` (kernels/fused_decode.cu), alpha 1.702.
+            const float x = fminf(g, oai_limit);
+            const float y = fmaxf(fminf(u, oai_limit), -oai_limit);
+            const float out_glu = x / (1.0f + expf(-x * 1.702f));
+            out = out_glu * (1.0f + y);
+        }
     }
 }
 
@@ -287,6 +302,7 @@ __global__ void moe_gemm_gguf_sum_kernel(
     const int32_t* __restrict__ expert_ids,             // [tokens * topk]
     const float* __restrict__ topk_weights,             // [tokens * topk]
     float * __restrict__ all_outputs,                   // [tokens, N]
+    const float * __restrict__ bias,                    // [num_experts, N], or null: before the weight
     int num_experts,
     int topk,
     int size_n, int size_k,
@@ -319,7 +335,9 @@ __global__ void moe_gemm_gguf_sum_kernel(
             const int kqs = vdr * (laneId % (qi / vdr));
             acc += vec_dot_q_cuda(&w_row[kbx], &y_ptr[kby], kqs);
         }
-        v = __fmul_rn(warp_reduce_sum(acc), topk_weights[m_idx]);
+        float sum = warp_reduce_sum(acc);
+        if (bias) sum += bias[(size_t)expert * size_n + row];
+        v = __fmul_rn(sum, topk_weights[m_idx]);
     }
     if (laneId == 0) picked[j] = v;
     __syncthreads();
@@ -504,12 +522,17 @@ extern "C" void moe_gemm_gguf_where(
     vllm_rs::moe_gemm_gguf_silu_kernel<qk, qi, block_q_t, vdr, vec_dot_q_cuda> \
         <<<grid_dim, block_dim, 0, stream>>>(\
         gate_weights, gate_where, up_weights, up_where, y_q8_1, expert_ids, outputs,\
+        gate_bias, up_bias, oai_limit,\
         num_experts, topk, size_m, size_n, size_k, kx_padded)
 
 // SwarmLLM patch: `outputs` [size_m, size_n] = silu(gate) * up of each pair's
 // expert (`moe_gemm_gguf_silu_kernel`): x [size_m / topk, size_k] quantized
 // ONCE for both. Gate and up share one type and shape (the caller checks);
-// each is a stack or, with its `where`, an expert bank (#366 (5)).
+// each is a stack or, with its `where`, an expert bank (#366 (5)). For gpt-oss
+// (#390) `gate_bias` and `up_bias` are each expert's own, added before the
+// activation, and `oai_limit` its SwiGLU's; null, null and 0 otherwise. Prior
+// art: llama.cpp's mmvq takes the same into its launch (`fusion.x_bias`,
+// `fusion.gate_bias`, `GGML_GLU_OP_SWIGLU_OAI`).
 extern "C" void moe_gemm_gguf_silu_where(
     const float* inputs,
     const void* gate_weights,
@@ -518,6 +541,9 @@ extern "C" void moe_gemm_gguf_silu_where(
     const unsigned long long* up_where,
     const int32_t* expert_ids,
     float* outputs,
+    const float* gate_bias,
+    const float* up_bias,
+    float oai_limit,
     int num_experts,
     int topk,
     int size_m,
@@ -561,13 +587,14 @@ extern "C" void moe_gemm_gguf_silu_where(
 #define LAUNCH_MOE_GGUF_SUM(qk, qi, block_q_t, vdr, vec_dot_q_cuda) \
     vllm_rs::moe_gemm_gguf_sum_kernel<qk, qi, block_q_t, vdr, vec_dot_q_cuda> \
         <<<grid_dim, block_dim, 0, stream>>>(\
-        weights, expert_where, y_q8_1, expert_ids, topk_weights, outputs,\
+        weights, expert_where, y_q8_1, expert_ids, topk_weights, outputs, bias,\
         num_experts, topk, size_n, size_k, kx_padded, add != 0)
 
 // SwarmLLM patch: `outputs` [tokens, size_n] = each token's sum over its
 // `topk` picks of weight * (down . act) (`moe_gemm_gguf_sum_kernel`): `inputs`
 // [tokens * topk, size_k], pair r's own row. topk <= 16 (the caller checks).
-// `add`: added to what `outputs` holds.
+// `add`: added to what `outputs` holds. `bias`: each expert's own on its down
+// outputs, added before the weight (gpt-oss), or null.
 extern "C" void moe_gemm_gguf_sum_where(
     const float* inputs,
     const void* weights,
@@ -575,6 +602,7 @@ extern "C" void moe_gemm_gguf_sum_where(
     const int32_t* expert_ids,
     const float* topk_weights,
     float* outputs,
+    const float* bias,
     int num_experts,
     int topk,
     int tokens,

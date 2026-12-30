@@ -2501,8 +2501,8 @@ by use): Qwen3-30B-A3B Q2_K decode 31.5-37.8 vs 25.8-27.3 tok/s; 12-31 a missing
 copied beside the step (66.5 to 80.6 tok/s, `bank_answers`). Launch cuts are done: a dense card step is bound by
 the weight read (7B: 13.6 ms of kernels, ~82% of bandwidth).
 
-**Next:** (5)(f): the processor's answers for experts with biases (gpt-oss; on Windows since 12-31: 64.7 to 80.5), and fewer slots where a miss is cheap (a replay at 32 slots of
-128: 76 misses a word against 36 at 50). (5)(C)(a): price a banked placement from its hit rate once a peer's banked decode is measured (planner now
+**Next:** (5)(f): gpt-oss in banks shipped 12-31 (25.7 to 56.4 tok/s); left: which misses EARN a copy (now any, while fewer than 64 MB
+wait) and fewer slots where a miss is cheap (a replay at 32 slots of 128: 76 misses a word against 36 at 50). (5)(C)(a): price a banked placement from its hit rate once a peer's banked decode is measured (planner now
 prices it as the by-layer share, ~1.3x slow). Item 2: measure a split card share at P0 vs P3 before building a
 keep-awake kernel (a split that cannot guess runs the card at 435 MHz, 6.6 vs 15.4 tok/s). Item 3: capture the split's
 guess forward as a graph. Across computers: (a) a tree of the head's guesses, (c) choose stand-in vs drafter by kept

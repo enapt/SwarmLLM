@@ -730,17 +730,30 @@ impl ExpertBank {
     }
 
     /// May the processor answer for `ffn`'s missing experts? Where a step's
-    /// products are the two launches that pass a pick by (`moe_card`), and its
-    /// experts carry no bias of their own to add after them.
+    /// products are the two launches that pass a pick by (`moe_card`): biases of
+    /// the experts' own (gpt-oss) are added inside them, so they lie on the card
+    /// and gate and up are of one type, as that launch takes them.
     #[cfg(feature = "candle-cuda")]
     pub(super) fn may_be_answered(&self, ffn: &super::MoeFfn) -> bool {
         let (down, dims) = self.projection(2);
         let hidden = self.projections[0].1 .1;
-        ffn.expert_biases.is_none()
-            && !ffn.routing.weight_before_ffn
+        ffn.expert_biases.as_ref().is_none_or(|b| {
+            b.on(&self.device).is_some()
+                && self.projections[0] == self.projections[1]
+                && super::moe_card::gate_up_fused()
+                && ffn.activation != super::Activation::Gelu
+        }) && !ffn.routing.weight_before_ffn
             && ffn.experts.len() == self.n_experts
             && dims.1 == hidden
             && super::moe_card::down_sums_for_a_step(down, dims, ffn.n_experts_used)
+    }
+
+    /// What one slot's copy moves: an expert's gate, up and down.
+    #[cfg(feature = "candle-cuda")]
+    pub(super) fn slot_bytes(&self) -> usize {
+        (self.projections.iter())
+            .map(|&(t, (rows, cols))| rows * cols / t.block_size() * t.type_size())
+            .sum()
     }
 
     #[cfg(feature = "candle-cuda")]
@@ -847,6 +860,7 @@ impl ExpertBank {
                 seat.most_ids as i32,
                 seat.number as *mut u32,
                 seat.queued as *mut u32,
+                seat.most_queued,
                 stream,
             );
         }

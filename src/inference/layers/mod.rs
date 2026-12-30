@@ -1474,6 +1474,25 @@ pub(crate) struct ExpertBiases {
 }
 
 impl ExpertBiases {
+    /// [`ExpertRows::with_a_card_copy`], all three.
+    pub(crate) fn with_card_copies(self, card: &Device) -> CandleResult<Self> {
+        Ok(Self {
+            gate: self.gate.with_a_card_copy(card)?,
+            up: self.up.with_a_card_copy(card)?,
+            down: self.down.with_a_card_copy(card)?,
+        })
+    }
+
+    /// Gate's, up's and down's rows on `device`, where they lie there already:
+    /// what the card's one-launch products read them from (`moe_card`).
+    pub(crate) fn on(&self, device: &Device) -> Option<[&Tensor; 3]> {
+        Some([
+            self.gate.on(device)?,
+            self.up.on(device)?,
+            self.down.on(device)?,
+        ])
+    }
+
     /// Expert `e`'s gate, up and down rows on the experts' device, for
     /// [`expert_ffn`].
     fn rows_of(&self, e: usize) -> CandleResult<[Tensor; 3]> {
@@ -1488,12 +1507,14 @@ impl ExpertBiases {
 /// One projection's bias for every expert: expert `e`'s row at
 /// `host[e * width..(e + 1) * width]` for the processor's one-region path
 /// ([`MoeFfn::experts_in_one_region`]), and `device` `[n_experts, width]` on
-/// the experts' device for the others.
+/// the experts' device for the others. `beside_the_bank`: the same on the card
+/// whose bank those experts are read through ([`Self::with_a_card_copy`]).
 #[derive(Debug, Clone)]
 pub(crate) struct ExpertRows {
     pub(crate) host: Vec<f32>,
     pub(crate) width: usize,
     pub(crate) device: Tensor,
+    beside_the_bank: Option<Tensor>,
 }
 
 impl ExpertRows {
@@ -1507,7 +1528,23 @@ impl ExpertRows {
             device: Tensor::from_vec(host.clone(), (n_experts, width), device)?,
             host,
             width,
+            beside_the_bank: None,
         })
+    }
+
+    /// With a copy on `card`, for a layer whose experts lie in the machine's
+    /// memory and are read through a bank there (#366 (5)): inside a captured
+    /// step nothing may cross for them.
+    fn with_a_card_copy(mut self, card: &Device) -> CandleResult<Self> {
+        self.beside_the_bank = Some(self.device.to_device(card)?);
+        Ok(self)
+    }
+
+    /// The rows on `device`, where they lie there already.
+    fn on(&self, device: &Device) -> Option<&Tensor> {
+        std::iter::once(&self.device)
+            .chain(&self.beside_the_bank)
+            .find(|t| t.device().same_device(device))
     }
 
     /// Expert `e`'s row on the host.
@@ -1530,15 +1567,26 @@ fn add_column_bias(block: &mut [f32], m: usize, bias: &[f32]) {
     }
 }
 
-/// Each pair's bias row — `rows`' row `ids[r]` at row r, on `ids`' device —
-/// for [`MoeFfn::stacked_products`]. A processor layer's prompt read on the
+/// Each pair's bias row — at row r that of the expert pick `ids[r]` of `source`
+/// names, on `ids`' device — for [`MoeFfn::stacked_products`]. A processor layer's prompt read on the
 /// card holds its biases in RAM: they cross for the call ([`ExpertRows`] is
 /// a few hundred KB), never inside a capture, which reads card layers only.
-fn expert_bias_rows(rows: &ExpertRows, ids: &Tensor) -> CandleResult<Tensor> {
-    if rows.device.device().same_device(ids.device()) {
-        rows.device.index_select(ids, 0)
-    } else {
-        rows.device.to_device(ids.device())?.index_select(ids, 0)
+fn expert_bias_rows(
+    rows: &ExpertRows,
+    source: ExpertSource<'_>,
+    ids: &Tensor,
+) -> CandleResult<Tensor> {
+    let named;
+    let experts = match source {
+        ExpertSource::Picked(_, experts) => {
+            named = experts.index_select(ids, 0)?;
+            &named
+        }
+        _ => ids,
+    };
+    match rows.on(ids.device()) {
+        Some(rows) => rows.index_select(experts, 0),
+        None => (rows.device.to_device(ids.device())?).index_select(experts, 0),
     }
 }
 
@@ -1628,10 +1676,13 @@ impl StackedExperts {
 /// Where a card computes a layer's routed experts from: the file's stacks on
 /// the card, a processor-held layer's picks still crossing to it
 /// ([`ArrivingExperts`]), or an expert bank — every expert at the address its
-/// `where` table names (#366 (5)).
+/// `where` table names (#366 (5)). `Picked`: a stack of a prompt's picked
+/// experts alone, its picks numbered by ENTRY, and the expert each entry holds
+/// (`[entries]` u32 on the card).
 #[derive(Debug, Clone, Copy)]
 enum ExpertSource<'a> {
     Stack(&'a StackedExperts),
+    Picked(&'a StackedExperts, &'a Tensor),
     Arriving(&'a ArrivingExperts<'a>),
     Bank(&'a moe_bank::ExpertBank),
 }
@@ -1641,7 +1692,9 @@ impl ExpertSource<'_> {
     /// Its bytes may still be crossing: [`Self::ready`] before a product.
     fn weights(&self, p: usize) -> moe_card::ExpertWeights<'_> {
         match *self {
-            Self::Stack(s) => moe_card::ExpertWeights::Stack([&s.gate, &s.up, &s.down][p]),
+            Self::Stack(s) | Self::Picked(s, _) => {
+                moe_card::ExpertWeights::Stack([&s.gate, &s.up, &s.down][p])
+            }
             Self::Arriving(a) => {
                 let s = &a.stacked;
                 moe_card::ExpertWeights::Stack([&s.gate, &s.up, &s.down][p])
@@ -1663,8 +1716,14 @@ impl ExpertSource<'_> {
     fn ready(&self, p: usize) -> CandleResult<()> {
         match *self {
             Self::Arriving(a) => a.ready(p),
-            Self::Stack(_) | Self::Bank(_) => Ok(()),
+            Self::Stack(_) | Self::Picked(..) | Self::Bank(_) => Ok(()),
         }
+    }
+
+    /// Are this source's picks the experts' own numbers? What a table of one
+    /// row an expert is read by; else [`expert_bias_rows`] finds the expert.
+    fn picks_name_experts(&self) -> bool {
+        !matches!(self, Self::Picked(..))
     }
 }
 
@@ -3399,9 +3458,17 @@ impl MoeFfn {
         let x = x_flat.to_device(card)?;
         let ids = Tensor::from_vec(ids, (num_tokens, k), card)?;
         let weights = Tensor::from_vec(weights, (num_tokens, k), card)?;
-        let source = match &arriving {
-            Some(arriving) => ExpertSource::Arriving(arriving),
-            None => ExpertSource::Stack(&stacked),
+        let entries = match bank {
+            Some(_) => {
+                let experts: Vec<u32> = used.iter().map(|&e| e as u32).collect();
+                Some(Tensor::from_vec(experts, used.len(), card)?)
+            }
+            None => None,
+        };
+        let source = match (&arriving, &entries) {
+            (Some(arriving), _) => ExpertSource::Arriving(arriving),
+            (None, Some(experts)) => ExpertSource::Picked(&stacked, experts),
+            (None, None) => ExpertSource::Stack(&stacked),
         };
         let block = copied_experts_block().map_or(num_tokens, |b| b.max(picks_allowed_at_once()));
         let (routed, widest) = self.stacked_products(&x, source, k, block, |_, start, len| {
@@ -3950,7 +4017,7 @@ impl MoeFfn {
         // `build_moe_ffn` adds it (`ggml_add_id`) — gate and up before the
         // activation, down before the routing weight.
         let with_bias = |out: Tensor, rows: Option<&ExpertRows>| match rows {
-            Some(rows) => out + expert_bias_rows(rows, &ids)?,
+            Some(rows) => out + expert_bias_rows(rows, source, &ids)?,
             None => Ok(out),
         };
         // A crossing stack sends each projection as its product is next.
@@ -4016,10 +4083,7 @@ impl MoeFfn {
         // ([`bank_answers`]).
         if let ExpertSource::Bank(bank) = source {
             #[cfg(feature = "candle-cuda")]
-            if biases.is_none()
-                && moe_card::route_kernels()
-                && expert_kernel(len, false) != ExpertKernel::F16
-            {
+            if moe_card::route_kernels() && expert_kernel(len, false) != ExpertKernel::F16 {
                 let weights = own_storage(weights.flatten_all()?)?;
                 if let Some(step) = bank.ask(&ids, &weights, &x, len, k)? {
                     return self.answered_chunk(bank, source, &x, &weights, &step, len, k);
@@ -4058,17 +4122,31 @@ impl MoeFfn {
         // `build_moe_ffn` adds it (`ggml_add_id`) — gate and up before the
         // activation, down before the routing weight.
         let with_bias = |out: Tensor, rows: Option<&ExpertRows>| match rows {
-            Some(rows) => out + expert_bias_rows(rows, &ids)?,
+            Some(rows) => out + expert_bias_rows(rows, source, &ids)?,
             None => Ok(out),
         };
-        // A decode step's SiLU gate and up are ONE launch where the
-        // pairs are in their own order and carry no bias
-        // (`moe_card::gate_up_silu`, the three launches' bits).
-        let fused = match (biases, self.activation, &token_ids) {
-            (None, Activation::SiLU, None) if !prompt => {
-                moe_card::gate_up_silu(&x, source.weights(0), source.weights(1), &expert_ids, k)?
-            }
+        // A decode step's gate and up are ONE launch, and its down product and
+        // sum over the picks another, where the pairs are in their own order
+        // and their biases, if any, lie on the card (`moe_card::gate_and_up`,
+        // `down_and_sum`, the launches' bits apart).
+        let one_launch = !prompt && token_ids.is_none();
+        let on_card = biases.map(|b| b.on(x.device()).filter(|_| source.picks_name_experts()));
+        let bias = |p: usize| on_card.map(|b| b.map(|rows| rows[p]));
+        let fused = match (bias(0), bias(1)) {
+            (None, None) if one_launch => Some(None),
+            (Some(Some(g)), Some(Some(u))) if one_launch => Some(Some((g, u))),
             _ => None,
+        };
+        let fused = match fused {
+            Some(biases) => moe_card::gate_and_up(
+                &x,
+                (source.weights(0), source.weights(1)),
+                &expert_ids,
+                k,
+                self.activation,
+                biases,
+            )?,
+            None => None,
         };
         let act = match fused {
             Some(act) => act,
@@ -4079,17 +4157,16 @@ impl MoeFfn {
             }
         };
         let weights = own_storage(weights.flatten_all()?)?;
-        // A decode step's down product and its sum over the picks are ONE
-        // launch where the pairs carry no bias and are in their own
-        // order (`moe_card::down_and_sum`, the two launches' bits).
-        let summed = match (biases, &token_ids) {
-            (None, None) if !prompt => moe_card::down_and_sum(
+        let summed = match bias(2) {
+            Some(None) => None,
+            down_bias if one_launch => moe_card::down_and_sum(
                 &act,
                 source.weights(2),
                 &weights,
                 &expert_ids,
                 len,
                 k,
+                down_bias.flatten(),
                 None,
             )?,
             _ => None,
@@ -4130,15 +4207,22 @@ impl MoeFfn {
         len: usize,
         k: usize,
     ) -> CandleResult<Tensor> {
+        // On the card, or the bank would not have asked (`may_be_answered`).
+        let biases = self.expert_biases.as_ref().and_then(|b| b.on(x.device()));
         let products = |ids: &Tensor, into: Option<&Tensor>| -> CandleResult<Tensor> {
-            let fused = match self.activation {
-                Activation::SiLU => {
-                    moe_card::gate_up_silu(x, source.weights(0), source.weights(1), ids, k)?
-                }
-                _ => None,
-            };
+            let fused = moe_card::gate_and_up(
+                x,
+                (source.weights(0), source.weights(1)),
+                ids,
+                k,
+                self.activation,
+                biases.map(|b| (b[0], b[1])),
+            )?;
             let act = match fused {
                 Some(act) => act,
+                None if biases.is_some() => {
+                    candle_core::bail!("a bank asked for a layer whose biases it cannot add")
+                }
                 None => {
                     let gemm = |p| {
                         moe_card::moe_gemm_gguf(x, source.weights(p), &None, None, ids, k, false)
@@ -4146,9 +4230,18 @@ impl MoeFfn {
                     own_storage(gated(self.activation, &gemm(0)?, &gemm(1)?)?)?
                 }
             };
-            moe_card::down_and_sum(&act, source.weights(2), weights, ids, len, k, into)?.ok_or_else(
-                || candle_core::Error::Msg("a bank asked for a layer it cannot sum".into()),
-            )
+            let down_bias = biases.map(|b| b[2]);
+            moe_card::down_and_sum(
+                &act,
+                source.weights(2),
+                weights,
+                ids,
+                len,
+                k,
+                down_bias,
+                into,
+            )?
+            .ok_or_else(|| candle_core::Error::Msg("a bank asked for a layer it cannot sum".into()))
         };
         let sum = products(&step.card_ids, None)?;
         bank.answer(step, &sum)?;

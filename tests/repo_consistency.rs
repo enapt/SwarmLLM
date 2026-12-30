@@ -1357,7 +1357,7 @@ fn card_moe_ids_unlaunched(rust: &str, one_row_cu: &str, prompt_cu: &str) -> Vec
         ("prompt kernel block size", sized),
     ];
     // The fused gate/up/SiLU and down+sum launchers take every type the
-    // one-row kernel does (`moe_card::gate_up_silu`, `down_and_sum` hand them
+    // one-row kernel does (`moe_card::gate_and_up`, `down_and_sum` hand them
     // the same ids); checked where the file has them, so the self-test's
     // planted sources need not.
     let fused = fn_body(one_row_cu, "extern \"C\" void moe_gemm_gguf_silu_where(")

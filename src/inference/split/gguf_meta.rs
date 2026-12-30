@@ -1147,8 +1147,7 @@ impl BankShape {
 }
 
 /// Layer `layer`'s [`BankShape`], or `None` where its routed experts cannot
-/// live in a bank: none in the file, a bias beside them (gpt-oss; the bank's
-/// products add none), or a stack the card's expert kernel cannot read
+/// live in a bank: none in the file, or a stack the card's expert kernel cannot read
 /// (`StackedExperts::fit` — a type `moe_card::kernel_type` lacks, a width not
 /// a multiple of 8, Llama 4's weight applied to the expert's input). The ONE
 /// answer the pool places a bank by and the loader makes one by.
@@ -1173,30 +1172,17 @@ pub(crate) fn bank_shape(ct: &gguf_file::Content, layer: usize) -> Option<BankSh
     if experts == 0 || gate.1 != experts || up.1 != experts {
         return None;
     }
-    let biased = [
-        "ffn_gate_exps",
-        "ffn_up_exps",
-        "ffn_gate_up_exps",
-        "ffn_down_exps",
-    ]
-    .iter()
-    .any(|t| {
-        ct.tensor_infos
-            .contains_key(&format!("blk.{layer}.{t}.bias"))
-    });
     let arch = gguf_arch_str(ct);
     let routing = crate::inference::layers::MoeRoutingConfig {
         weight_before_ffn: arch == "llama4",
         ..Default::default()
     };
-    if biased
-        || !crate::inference::layers::StackedExperts::fit(
-            true,
-            [gate.0, up.0, down.0],
-            [gate.3, down.3],
-            routing,
-        )
-    {
+    if !crate::inference::layers::StackedExperts::fit(
+        true,
+        [gate.0, up.0, down.0],
+        [gate.3, down.3],
+        routing,
+    ) {
         return None;
     }
     let bytes = |(t, _, rows, cols): (candle_core::quantized::GgmlDType, usize, usize, usize)| {

@@ -90,6 +90,9 @@ extern "C" {
         up_where: *const u64,
         expert_ids: *const i32,
         output: *mut f32,
+        gate_bias: *const f32,
+        up_bias: *const f32,
+        oai_limit: f32,
         num_experts: i32,
         topk: i32,
         size_m: i32,
@@ -108,6 +111,7 @@ extern "C" {
         expert_ids: *const i32,
         topk_weights: *const f32,
         output: *mut f32,
+        bias: *const f32,
         num_experts: i32,
         topk: i32,
         tokens: i32,
@@ -191,6 +195,7 @@ extern "C" {
         most_ids: i32,
         number: *mut u32,
         queued: *mut u32,
+        most_queued: i32,
         stream: i64,
     );
     pub fn moe_bank_answer_step(

@@ -45,14 +45,21 @@ fn number_from(name: &str, or: usize) -> usize {
 }
 
 /// How long the card waits for a layer's rows before it reads the experts
-/// itself, and how much longer for each pick asked. An answer takes 0.1 ms a
-/// pick; one that is not there by now is on a processor busy elsewhere, and
-/// reading what it was asked for in place costs about as long as the wait did.
-/// Far below the display driver's 2 s.
+/// itself; [`patience_each_us`] longer for each pick asked. One that is not
+/// there by then is on a processor busy elsewhere, and reading what it was
+/// asked for in place costs about as long as the wait did.
 #[cfg(feature = "candle-cuda")]
 const PATIENCE_US: u64 = 3000;
-#[cfg(feature = "candle-cuda")]
-const PATIENCE_EACH_US: u64 = 400;
+
+/// How much longer the card waits for each pick asked of experts of `bytes`: an
+/// answer reads them from memory once, 0.065 ms for 1.6 MB and 0.56 ms for
+/// gpt-oss's 13 MB on a laptop, so the wait goes by their size, at 4 GB/s. A
+/// fixed 0.4 ms called the larger ones late while they were on their way, and
+/// the asking rested. Capped: a layer's 64 picks stay below the display driver's 2 s.
+#[cfg(any(test, feature = "candle-cuda"))]
+fn patience_each_us(bytes: usize) -> u64 {
+    (bytes as u64 / 4000).clamp(400, 10_000)
+}
 
 /// Asks a late layer lets go by unasked, their experts read in place: a
 /// processor taken for a moment is not waited for at each of the next layers.
@@ -63,6 +70,14 @@ const HOLD_LAYERS: usize = 16;
 /// (`moe_bank.cu`).
 #[cfg(feature = "candle-cuda")]
 const FILL_BLOCKS_BESIDE: usize = 2;
+
+/// Megabytes of copies that may wait to cross beside the steps, all banks
+/// together. A slot is given up when its copy is QUEUED, so a queue longer than
+/// a step or two empties the slots of experts in use for ones that come after
+/// they were wanted: a missing expert is then multiplied by the processor and
+/// earns no copy. `SWARMLLM_BANK_BACKLOG_MB`.
+#[cfg(feature = "candle-cuda")]
+const BACKLOG_MB: usize = 64;
 
 /// Threads an answer spreads over, the watching one among them: a
 /// product streams its weights from memory, and four cores take all a desktop
@@ -90,7 +105,6 @@ fn answer_picks(
     const ROWS: usize = MATMUL_COLS_PER_TASK;
     let tokens = x.len() / hidden.max(1);
     if ffn.routing.weight_before_ffn
-        || ffn.expert_biases.is_some()
         || x.len() != tokens * hidden
         || out.len() != x.len()
         || picks.iter().any(|&(_, t, _)| t >= tokens)
@@ -126,6 +140,25 @@ fn answer_picks(
         return Ok(());
     };
     let width = first[0].shape().dims2()?.0;
+    // Each picked expert's own biases on its gate, up and down (gpt-oss).
+    let biases = experts
+        .iter()
+        .map(|(_, theirs)| {
+            let e = picks[theirs.start].0;
+            ffn.expert_biases.as_ref().map_or(Ok(None), |b| {
+                let rows = [b.gate.row(e)?, b.up.row(e)?, b.down.row(e)?];
+                if [rows[0].len(), rows[1].len(), rows[2].len()] != [width, width, hidden] {
+                    candle_core::bail!("expert biases of the wrong width for this layer");
+                }
+                Ok(Some(rows))
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let biased = |y: &mut [f32], x: usize, p: usize, at: usize| {
+        if let Some(rows) = biases[x] {
+            y.iter_mut().zip(&rows[p][at..]).for_each(|(v, b)| *v += b);
+        }
+    };
     // The rows as gate and up read them, once a type.
     let mut read: Vec<QuantizedRows> = Vec::new();
     let mut reads = Vec::with_capacity(experts.len());
@@ -169,6 +202,8 @@ fn answer_picks(
                 let (mut g, mut u) = ([0f32; ROWS], [0f32; ROWS]);
                 checked(matmul_task(gate, &read[reads[x][0]], t, at, &mut g[..len]));
                 checked(matmul_task(up, &read[reads[x][1]], t, at, &mut u[..len]));
+                biased(&mut g[..len], x, 0, at);
+                biased(&mut u[..len], x, 1, at);
                 // SAFETY: pick `p`'s outputs `at..at + len`, this task's alone.
                 let a = unsafe { acts.span(p * width + at, len) };
                 use crate::inference::fast_math::{
@@ -196,9 +231,10 @@ fn answer_picks(
         // SAFETY (both): every token's outputs `at..at + len`, this task's alone.
         (0..tokens).for_each(|t| unsafe { sums.span(t * hidden + at, len) }.fill(0.0));
         let mut y = [0f32; ROWS];
-        for (([_, _, down], theirs), a) in experts.iter().zip(&acts) {
+        for (x, (([_, _, down], theirs), a)) in experts.iter().zip(&acts).enumerate() {
             for (row, &(_, t, w)) in picks[theirs.clone()].iter().enumerate() {
                 checked(matmul_task(down, a, row, at, &mut y[..len]));
+                biased(&mut y[..len], x, 2, at);
                 let sum = unsafe { sums.span(t * hidden + at, len) };
                 sum.iter_mut().zip(&y).for_each(|(s, v)| *s += v * w);
             }
@@ -699,10 +735,16 @@ mod card {
         pub(crate) lates: u64,
         pub(crate) queued: u64,
         pub(crate) queue: u64,
+        pub(crate) most_queued: i32,
     }
 
     impl BankAnswers {
-        fn new(card: &Device, layers: Vec<(MoeFfn, BankForFills)>) -> Result<Arc<Self>> {
+        /// `a_copy`: the bytes of the largest expert its banks hold.
+        fn new(
+            card: &Device,
+            layers: Vec<(MoeFfn, BankForFills)>,
+            a_copy: usize,
+        ) -> Result<Arc<Self>> {
             let (mail, bytes) = lay_out(
                 &layers
                     .iter()
@@ -767,7 +809,7 @@ mod card {
                 pace: Mutex::new(Pace::new()),
                 asking: AtomicBool::new(true),
                 patience: ticks(PATIENCE_US),
-                patience_each: ticks(PATIENCE_EACH_US),
+                patience_each: ticks(patience_each_us(a_copy)),
             };
             let named = |name: &str| std::thread::Builder::new().name(name.into());
             let answering = named("bank-answers")
@@ -880,8 +922,8 @@ mod card {
     }
 
     /// Gives every bank of a model a seat at one set of answers; how many got
-    /// one. A layer whose products the two-launch step does not make (biases,
-    /// more picks than its sum takes) keeps copying inside the step.
+    /// one. A layer whose products the two-launch step does not make (more
+    /// picks than its sum takes) keeps copying inside the step.
     pub(crate) fn seat_the_banks(moes: Vec<(Arc<ExpertBank>, MoeFfn)>) -> Result<usize> {
         let mut moes: Vec<_> = moes
             .into_iter()
@@ -892,6 +934,7 @@ mod card {
         };
         let card = first.card().clone();
         moes.retain(|(bank, _)| bank.on(&card));
+        let a_copy = moes.iter().map(|(b, _)| b.slot_bytes()).max().unwrap_or(1);
         let answers = BankAnswers::new(
             &card,
             moes.iter()
@@ -901,8 +944,11 @@ mod card {
                     (ffn, bank.for_fills())
                 })
                 .collect(),
+            a_copy,
         )?;
         let base = answers.shared.memory.device_address();
+        let backlog = number_from("SWARMLLM_BANK_BACKLOG_MB", BACKLOG_MB) << 20;
+        let most_queued = (backlog / a_copy.max(1)).clamp(1, 1 << 20) as i32;
         for (index, (bank, _)) in moes.iter().enumerate() {
             let mail = answers.shared.mail[index];
             bank.take_seat(Seat {
@@ -916,6 +962,7 @@ mod card {
                 lates: base,
                 queued: base + QUEUED as u64,
                 queue: answers.shared.queue_at,
+                most_queued,
             });
         }
         Ok(moes.len())
@@ -977,8 +1024,20 @@ mod tests {
                 expert_biases: None,
                 beside: None,
             };
-            for activation in [Activation::SiLU, Activation::Gelu] {
+            let rows = |width: usize, seed: f32| {
+                let v: Vec<f32> = wave(n * width, seed).iter().map(|v| v * 5.0).collect();
+                super::super::ExpertRows::new(v, n, &Device::Cpu).unwrap()
+            };
+            for activation in [Activation::SiLU, Activation::Gelu, Activation::SwigluOai] {
                 ffn.activation = activation;
+                // gpt-oss: each expert's own biases beside its three weights.
+                ffn.expert_biases = (activation == Activation::SwigluOai).then(|| {
+                    Box::new(super::super::ExpertBiases {
+                        gate: rows(width, 0.31),
+                        up: rows(width, 0.37),
+                        down: rows(hidden, 0.41),
+                    })
+                });
                 for (tokens, picks) in [
                     (1, vec![(4, 0, 0.7f32)]),
                     (1, vec![(0, 0, 0.2), (3, 0, 0.5), (5, 0, 0.3)]),
@@ -1001,6 +1060,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The card waits by what an answer has to read: gpt-oss's experts are
+    /// eight times Qwen3 30B-A3B's, and no size outwaits the display driver.
+    #[test]
+    fn the_wait_for_an_answer_goes_by_the_size_of_the_experts() {
+        assert_eq!(patience_each_us(1_600_000), 400);
+        assert_eq!(patience_each_us(13_200_000), 3300);
+        assert!(64 * patience_each_us(usize::MAX) < 1_000_000);
     }
 
     /// No bank's words share a line with another's, and nothing overlaps.

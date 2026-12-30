@@ -463,8 +463,8 @@ fn load_moe_ffn<R: std::io::Read + std::io::Seek>(
     let slots = placement.expert_slots_for(layer_idx);
     let banked = if slots > 0 && device.is_cuda() && experts_device.is_cpu() {
         // The pool placed a bank by the same answer (`split::bank_shape`):
-        // no bias beside the experts, a stack the card's kernel reads.
-        if super::bank_shape(ct, layer_idx).is_none() || expert_biases.is_some() {
+        // a stack the card's kernel reads.
+        if super::bank_shape(ct, layer_idx).is_none() {
             note_no_bank(
                 prefix,
                 "the card's expert kernel cannot read this layer's experts",
@@ -484,6 +484,13 @@ fn load_moe_ffn<R: std::io::Read + std::io::Seek>(
         }
     } else {
         None
+    };
+    // A bank's products read them on the card (`ExpertBiases::with_card_copies`).
+    let expert_biases = match expert_biases {
+        Some(b) if banked.is_some() => Some(Box::new(
+            b.with_card_copies(device).map_err(SwarmError::internal)?,
+        )),
+        b => b,
     };
     let (experts, stacked, bank) = if let Some((experts, bank)) = banked {
         (experts, None, Some(std::sync::Arc::new(bank)))
@@ -4886,13 +4893,30 @@ mod expert_stack_tests {
             q8((n, inter, hidden), 0.029),
             q8((n, hidden, inter), 0.041),
         );
-        let (ct, mut reader) = written(&[
+        let bias = |width: usize, seed: f32| {
+            let v = Tensor::from_vec(wave(n * width, seed, 2.0), (n, width), &dev).unwrap();
+            QTensor::quantize(&v, GgmlDType::F32).unwrap()
+        };
+        let (gate_b, up_b, down_b) = (bias(inter, 0.31), bias(inter, 0.37), bias(hidden, 0.41));
+        let weights = [
             ("blk.0.ffn_gate_inp.weight", &router),
             ("blk.0.ffn_gate_exps.weight", &gate),
             ("blk.0.ffn_up_exps.weight", &up),
             ("blk.0.ffn_down_exps.weight", &down),
-        ]);
-        for activation in [Activation::SiLU, Activation::Gelu] {
+        ];
+        // gpt-oss's: each expert's own biases beside its three weights.
+        let biases = [
+            ("blk.0.ffn_gate_exps.bias", &gate_b),
+            ("blk.0.ffn_up_exps.bias", &up_b),
+            ("blk.0.ffn_down_exps.bias", &down_b),
+        ];
+        for activation in [Activation::SiLU, Activation::Gelu, Activation::SwigluOai] {
+            let biased = activation == Activation::SwigluOai;
+            let (ct, mut reader) = if biased {
+                written(&[&weights[..], &biases[..]].concat())
+            } else {
+                written(&weights)
+            };
             let mut load = |placement| {
                 load_moe_ffn(
                     &ct,
@@ -4909,6 +4933,7 @@ mod expert_stack_tests {
             let stacked = load(placed_on(card.clone(), 0));
             let banked = load(placed_on(card.clone(), 1).with_expert_slots(3));
             let bank = banked.bank.clone().expect("no bank was made");
+            assert_eq!(banked.expert_biases.is_some(), biased);
             assert_eq!(
                 seat_the_banks(vec![(bank.clone(), banked.clone())]).unwrap(),
                 1
@@ -4977,7 +5002,8 @@ mod expert_stack_tests {
     /// card — the same router, the same kernel, the same bytes, read from a
     /// slot or in place — over a run of steps that fill the bank, evict from
     /// it, and (eight tokens' picks against three slots) read some experts in
-    /// place. A separate gate and up, and Gemma 4's fused gate|up stack. A
+    /// place. A separate gate and up, Gemma 4's fused gate|up stack, and
+    /// gpt-oss's experts with biases of their own. A
     /// longer forward leaves the bank alone and goes the processor's way; a
     /// prompt takes its stack from the bank, the bytes a host copy makes.
     #[cfg(feature = "candle-cuda")]
@@ -5018,6 +5044,16 @@ mod expert_stack_tests {
             let u = up.dequantize(&dev).unwrap();
             QTensor::quantize(&Tensor::cat(&[&g, &u], 1).unwrap(), GgmlDType::Q8_0).unwrap()
         };
+        let bias = |width: usize, seed: f32| {
+            let v: Vec<f32> = (0..n * width)
+                .map(|i| (i as f32 * seed).sin() * 2.0)
+                .collect();
+            QTensor::quantize(
+                &Tensor::from_vec(v, (n, width), &dev).unwrap(),
+                GgmlDType::F32,
+            )
+            .unwrap()
+        };
         let files = [
             written(&[
                 ("blk.0.ffn_gate_inp.weight", &router),
@@ -5030,8 +5066,19 @@ mod expert_stack_tests {
                 ("blk.0.ffn_gate_up_exps.weight", &fused),
                 ("blk.0.ffn_down_exps.weight", &down),
             ]),
+            // gpt-oss's: each expert's own biases beside its three weights.
+            written(&[
+                ("blk.0.ffn_gate_inp.weight", &router),
+                ("blk.0.ffn_gate_exps.weight", &gate),
+                ("blk.0.ffn_up_exps.weight", &up),
+                ("blk.0.ffn_down_exps.weight", &down),
+                ("blk.0.ffn_gate_exps.bias", &bias(inter, 0.31)),
+                ("blk.0.ffn_up_exps.bias", &bias(inter, 0.37)),
+                ("blk.0.ffn_down_exps.bias", &bias(hidden, 0.41)),
+            ]),
         ];
         for (file, (ct, mut reader)) in files.into_iter().enumerate() {
+            let activation = [Activation::SiLU, Activation::SiLU, Activation::SwigluOai][file];
             let mut load = |placement| {
                 load_moe_ffn(
                     &ct,
@@ -5041,7 +5088,7 @@ mod expert_stack_tests {
                     0,
                     2,
                     MoeRoutingConfig::default(),
-                    Activation::SiLU,
+                    activation,
                 )
                 .unwrap()
             };
@@ -5190,6 +5237,24 @@ mod expert_stack_tests {
                     .unwrap(),
                 "file {file}: a prompt read from the bank answered otherwise"
             );
+            // Few experts picked: the stack holds them alone and its picks are
+            // numbered by entry, but an expert's own biases are the expert's.
+            // Without a bank nine tokens are the processor's, so those are held
+            // against the layer stacked whole.
+            for t in [3, 11, 20] {
+                for (tokens, other) in [(9, &stacked), (prompt.dim(1).unwrap(), &hosted)] {
+                    let x = step(t, 1).repeat((1, tokens, 1)).unwrap();
+                    let x = x.contiguous().unwrap();
+                    let got = host(prompted.forward(&x).unwrap());
+                    let want = host(other.forward(&x).unwrap());
+                    let gap = (got - want).unwrap().abs().unwrap().max(0).unwrap();
+                    let gap = gap.to_scalar::<f32>().unwrap();
+                    assert!(
+                        gap < 1e-4,
+                        "file {file}: {tokens} tokens of the same picks are {gap} off"
+                    );
+                }
+            }
             let after = bank.counts().unwrap();
             assert_eq!(
                 (after.found, after.copied, after.read_in_place),

@@ -243,7 +243,7 @@ __global__ void moe_bank_ask(
     volatile uint32_t* coming, Queue* queue, int32_t* __restrict__ card_ids,
     int32_t* __restrict__ late_ids, int32_t* n_asked, unsigned long long* counts,
     Asked* asked, int32_t* asked_ids, float* asked_weights, float* asked_rows,
-    volatile uint32_t* number, volatile uint32_t* queued) {
+    volatile uint32_t* number, volatile uint32_t* queued, uint32_t most_queued) {
     const int lane = threadIdx.x;
     const int n_ids = tokens * topk;
     __shared__ int missing;
@@ -277,7 +277,9 @@ __global__ void moe_bank_ask(
             if (e < 0 || e >= n_experts || card_ids[i] >= 0) continue;
             n_missing++;
             if (expert_slot[e] >= 0) continue;          // its copy is under way
-            if (tail - taken >= RING - 8) continue;     // no room to queue one
+            // A copy that would wait behind too many takes a slot from an expert
+            // in use for one that does not come in time: this miss earns none.
+            if (tail - taken >= most_queued) continue;
             uint32_t best = 0xffffffffu;
             int best_slot = -1;
             for (int s = lane; s < n_slots; s += WARP) {
@@ -522,7 +524,8 @@ extern "C" unsigned long long moe_bank_queue_bytes() { return sizeof(swarm_bank:
 // products (`moe_bank_ask`), on the step's `stream`. `asked` is the bank's block
 // of mapped memory, its ids, weights and rows laid out behind the header for
 // `most_ids` picks; `number` the word the processor watches, `queued` the one the
-// host's launches of the copies follow (the queue's tail).
+// host's launches of the copies follow (the queue's tail). `most_queued`: copies
+// that may wait at once, all of a model's banks together.
 extern "C" void moe_bank_ask_step(
     const int32_t* ids, const float* weights, const float* rows, int tokens, int topk, int hidden,
     int bank, int n_experts, int n_slots, int32_t* slot_expert, int32_t* expert_slot,
@@ -530,7 +533,7 @@ extern "C" void moe_bank_ask_step(
     const unsigned long long* slot_base, const unsigned long long* bytes, uint32_t* coming,
     void* queue, int32_t* card_ids, int32_t* late_ids, int32_t* n_asked,
     unsigned long long* counts, void* asked, int most_ids, uint32_t* number, uint32_t* queued,
-    cudaStream_t stream) {
+    int most_queued, cudaStream_t stream) {
     int32_t* asked_ids = (int32_t*)((swarm_bank::Asked*)asked + 1);
     float* asked_weights = (float*)(asked_ids + most_ids);
     float* asked_rows = asked_weights + most_ids;
@@ -538,7 +541,8 @@ extern "C" void moe_bank_ask_step(
         ids, weights, rows, tokens, topk, hidden, bank, n_experts, n_slots, slot_expert,
         expert_slot, stamp, clock, where, host, slot_base, bytes, coming,
         (swarm_bank::Queue*)queue, card_ids, late_ids, n_asked, counts,
-        (swarm_bank::Asked*)asked, asked_ids, asked_weights, asked_rows, number, queued);
+        (swarm_bank::Asked*)asked, asked_ids, asked_weights, asked_rows, number, queued,
+        most_queued < 1 ? 1u : min((uint32_t)most_queued, swarm_bank::RING - 8));
 }
 
 // ... and after them: the processor's rows added to `sums` [tokens, hidden].

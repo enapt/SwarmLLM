@@ -4153,7 +4153,7 @@ read 68.2, left out) — inside the box's resolution, which the count is not. A/
 **A decode step's gate, up and SiLU are one launch (2026-12-12).** Each `moe_gemm_gguf_where` call
 quantized x to q8_1 (with a `cudaMallocAsync` and a free around it) and ran its product; the gate
 and the up each did, on the same x, and `silu_mul_f32` followed. `moe_gemm_gguf_silu_where`
-(`moe_card::gate_up_silu`, asked first by `stacked_products` for a SiLU layer with no expert bias whose
+(`moe_card::gate_and_up`, asked first by `stacked_products` for a SiLU layer with no expert bias whose
 pairs are in their own order, never a prompt) quantizes once and gives each warp its gate row AND its
 up row, each summed as the one-row kernel sums one — the same blocks on the same lanes in the same
 order, the same butterfly and `* 1.0f` — then writes `silu_mul_f32`'s expression, so the bits are the
@@ -5278,6 +5278,37 @@ over the bus by a second pass of the products, whose ids are -1 (launches that r
 16 layers do not ask. Twelve late layers, one forgiven every 8 steps, rest the asking for 256 steps, doubling to 16,384 (`Lateness`). The second stream
 may run whenever the driver lets it: until a copy has arrived its expert is a miss like any other.
 
+**The wait for an answer goes by what it reads** (`patience_each_us`, 4 GB/s, 0.4-10 ms a pick; 12-31 with gpt-oss). A fixed 0.4 ms a pick
+was six times the 0.065 ms of a 1.6 MB expert and less than the 0.56 ms of a 13 MB one: its answers were called late on their way, and
+the asking rested in two of three replies (30.9 / 27.7 / 47.2 tok/s; 56.5 / 56.4 / 56.3 since, one limit on the copies apart).
+
+**The copies waiting are bounded** (`BACKLOG_MB` = 64, all banks together; A/B `SWARMLLM_BANK_BACKLOG_MB`). A slot is given up when its
+copy is QUEUED. A word of gpt-oss-20b misses ~17 experts, 220 MB, and the link carries ~90 MB while it is written: with no bound the
+queue held most of the slots, 34% of the picks were found in one instead of 84%, and it wrote 20.6 tok/s, slower than placed by layer. A miss
+past the bound is multiplied by the processor and earns no copy. The 30B mixture, whose copies
+mostly keep up, writes the same with the bound: 82.9 tok/s against 79.7 without.
+
+**gpt-oss too** (2026-12-31). `bank_shape` refused it: each expert has biases of its own (§ "gpt-oss: a router bias that weighs"), and
+the one-launch products added none. Its first layers' experts were the processor's altogether. Now
+`moe_card::gate_and_up` and `down_and_sum` take the biases and the clamped SwiGLU into their launches, as llama.cpp's mmvq does
+(`fusion.x_bias`, `fusion.gate_bias`, `GGML_GLU_OP_SWIGLU_OAI`), the same bits as the launches apart; the card
+keeps them beside the slots (`ExpertBiases::with_card_copies`, 1.1 MB a layer, inside what it was charged: only the `.weight` stacks
+are taken off it); `answer_picks` adds them on the processor. ⚠ A prompt's stack from the bank holds the PICKED experts alone and
+numbers its picks by entry: `expert_bias_rows` REQUIRES the source, whose `Picked` says which expert an entry holds. Found by the
+review of the first version, whose own test picked every expert, where entry and expert are the same number.
+
+gpt-oss-20b Q4_K_M, the same laptop, 24 banks of 13 slots for 32 experts, 200 greedy words a question (`~/swarmllm-gate/n1231/round_{k,l}.sh`):
+
+| | question 1 | 2 | 3 | mean |
+|---|---|---|---|---|
+| in banks, asked | 56.5 | 56.4 | 56.3 | **56.4** |
+| in banks, copied inside the step | 34.7 | 25.3 | 30.3 | 30.1 |
+| by layer, as before | 26.3 | 25.7 | 25.2 | 25.7 |
+
+A step by the model's own trial: 13.2 ms asked, 25.1 copied. Long questions start as soon as before (first
+word of 3,605 tokens 9.3 s both ways, 3,237 in 7.2 against 8.5, 555 in 1.9 against 1.5); one of 80 tokens starts 0.4 s later (1.0-1.2 s against
+0.65-0.83: every layer's picked experts cross for it, not fourteen layers').
+
 **Which way is quicker is measured on the model's own steps** (`Pace`): after 64 steps, eight blocks of ten alternate between
 the two ways, the shorter mean step is kept for 4,096 and asked again (`DIAG: a bank's step timed both ways`). A desktop's
 bus is four times a laptop's and may win. The mean, not the median: the word that misses many experts is the one waited for.
@@ -5291,7 +5322,7 @@ last step; never more than the owner offers (`cpu_pools::decode_threads`).
 48 answered layers (`~/swarmllm-gate/n1231/mail/beside.cu`): 2 blocks copy at 5.8 GB/s and leave the step at 6.77 ms against
 6.78, 8 at 6.9 GB/s make it 9.1, 32 (the fill inside a step) 13.0.
 
-**Not asked:** a layer whose experts carry biases (gpt-oss), more picks than the one-launch sum takes, a build of F16 products; a
+**Not asked:** more picks than the one-launch sum takes, a build of F16 products, biases that are not on the card; a
 forward of more than 8 tokens (it leaves the bank alone, as before). A/B `SWARMLLM_BANK_ANSWERS=0`, the old way.
 
 **On Windows too** (2026-12-31, the release workflow's graphics build of `958a065f6` run natively, Windows 11, the same card,
@@ -5319,8 +5350,9 @@ the loss it guards against: a late layer costs ~6 ms once, the asking saves 3-5 
 
 
 **What a change must keep.** `a_banks_missing_experts_are_answered_by_the_processor_or_read_in_place` (card: the stacked layer's rows
-while experts are missing, arriving and held, and with nobody answering), `an_answer_is_the_layers_own_product` (bit
-for bit, one word or several), `a_task_that_panics_fails_its_job_alone`, `every_task_runs_once_however_many_help`, `every_banks_mail_has_lines_of_its_own`,
+while experts are missing, arriving and held, and with nobody answering; gpt-oss's biases too), `an_answer_is_the_layers_own_product` (bit
+for bit, one word or several), `the_wait_for_an_answer_goes_by_the_size_of_the_experts`, `a_card_layer_with_an_expert_bank_answers_as_the_layer_stacked_on_the_card`
+(a biased layer, and prompts that pick few experts), `a_task_that_panics_fails_its_job_alone`, `every_task_runs_once_however_many_help`, `every_banks_mail_has_lines_of_its_own`,
 `asking_rests_where_the_answers_keep_coming_late`, `the_quicker_way_is_kept_and_asked_for_again`. The banks' drop ends both
 threads and drains the second stream BEFORE a slot is freed (`BankAnswers::shut`).
 

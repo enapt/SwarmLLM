@@ -16,6 +16,7 @@
 //! processor (FUTURE_WORK #292). [`kernel_type`] is the one list of what the
 //! kernels read; `StackedExperts::fit` asks it.
 
+use super::Activation;
 use candle_core::quantized::{GgmlDType, QTensor};
 use candle_core::{Result, Tensor};
 
@@ -463,10 +464,10 @@ impl MmqPairs {
 
 /// `SWARMLLM_MOE_GATE_UP=apart` gives a decode step's gate and up products
 /// back their own launches and the SiLU its own (`moe_gemm_gguf` twice, then
-/// `fast_math::silu_mul`) — the A/B for [`gate_up_silu`] inside one binary.
+/// `fast_math::silu_mul`) — the A/B for [`gate_and_up`] inside one binary.
 /// Read once.
 #[cfg(feature = "candle-cuda")]
-fn gate_up_fused() -> bool {
+pub(crate) fn gate_up_fused() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("SWARMLLM_MOE_GATE_UP").as_deref() != Ok("apart")
@@ -483,15 +484,21 @@ fn gate_up_fused() -> bool {
 /// once, as each of the two did; each warp sums both rows as the one-row
 /// kernel sums one; the product is `silu_mul_f32`'s expression).
 /// `[input rows · topk, n]` f32. `None` where it does not apply — gate and up
-/// of different types or shapes, a type the kernels do not read, or
+/// of different types or shapes, a type the kernels do not read, an activation
+/// they do not write (GELU), biases that are not on the card, or
 /// `SWARMLLM_MOE_GATE_UP=apart` — and the caller makes the three.
+///
+/// `activation`: SiLU, or gpt-oss's clamped SwiGLU, `fast_math::swiglu_oai_mul`'s
+/// expression. `biases`: each expert's own on its gate and up outputs
+/// (`[experts, n]` f32), added before the activation — five launches more, apart.
 #[cfg(feature = "candle-cuda")]
-pub(crate) fn gate_up_silu(
+pub(crate) fn gate_and_up(
     input: &Tensor,
-    gate: ExpertWeights<'_>,
-    up: ExpertWeights<'_>,
+    (gate, up): (ExpertWeights<'_>, ExpertWeights<'_>),
     expert_ids: &Tensor,
     topk: usize,
+    activation: Activation,
+    biases: Option<(&Tensor, &Tensor)>,
 ) -> Result<Option<Tensor>> {
     use candle_core::cuda_backend::cudarc::driver::DevicePtr;
     use candle_core::cuda_backend::kernels::ffi;
@@ -523,6 +530,21 @@ pub(crate) fn gate_up_silu(
     if expert_ids.elem_count() != size_m || expert_ids.dtype() != DType::U32 {
         return Ok(None);
     }
+    let oai_limit = match activation {
+        Activation::SiLU => 0.0,
+        Activation::SwigluOai => crate::inference::fast_math::SWIGLU_OAI_LIMIT,
+        Activation::Gelu => return Ok(None),
+    };
+    let (gate_bias, up_bias) = match biases {
+        None => (0, 0),
+        Some((g, u)) => {
+            let at = |t| bias_address(t, (num_experts, size_n), input);
+            let (Some(g), Some(u)) = (at(g)?, at(u)?) else {
+                return Ok(None);
+            };
+            (g, u)
+        }
+    };
     let pointers = |w: ExpertWeights<'_>| -> Result<(*const c_void, *const u64)> {
         Ok(match w {
             ExpertWeights::Stack(t) => (t.device_ptr()? as *const c_void, std::ptr::null()),
@@ -559,7 +581,8 @@ pub(crate) fn gate_up_silu(
         // `expert_ids` `size_m` u32 from `ids_at`, `output` holds
         // `size_m * size_n`; gate and up are the layer's weights of one type
         // and shape — a stack alive on the card, or a bank's `where` table
-        // naming every expert — all read on the device's one stream.
+        // naming every expert — and the biases, where there are, `num_experts *
+        // size_n` f32 each (`bias_address`), all read on the device's one stream.
         unsafe {
             ffi::moe_gemm_gguf_silu_where(
                 input_at as *const f32,
@@ -569,6 +592,9 @@ pub(crate) fn gate_up_silu(
                 up_where,
                 ids_at as *const i32,
                 output_at as *mut f32,
+                gate_bias as *const f32,
+                up_bias as *const f32,
+                oai_limit,
                 num_experts as i32,
                 topk as i32,
                 size_m as i32,
@@ -589,14 +615,29 @@ pub(crate) fn gate_up_silu(
 }
 
 #[cfg(not(feature = "candle-cuda"))]
-pub(crate) fn gate_up_silu(
+pub(crate) fn gate_and_up(
     _input: &Tensor,
-    _gate: ExpertWeights<'_>,
-    _up: ExpertWeights<'_>,
+    _gate_up: (ExpertWeights<'_>, ExpertWeights<'_>),
     _expert_ids: &Tensor,
     _topk: usize,
+    _activation: Activation,
+    _biases: Option<(&Tensor, &Tensor)>,
 ) -> Result<Option<Tensor>> {
     Ok(None)
+}
+
+/// Where a product's kernel reads each expert's bias (`[experts, n]`, `dims`):
+/// `None` unless `bias` is that, contiguous f32, on `beside`'s card.
+#[cfg(feature = "candle-cuda")]
+fn bias_address(bias: &Tensor, dims: (usize, usize), beside: &Tensor) -> Result<Option<u64>> {
+    if bias.dims() != [dims.0, dims.1]
+        || bias.dtype() != candle_core::DType::F32
+        || !bias.is_contiguous()
+        || !bias.device().same_device(beside.device())
+    {
+        return Ok(None);
+    }
+    super::moe_bank::card_address(bias).map(Some)
 }
 
 /// `SWARMLLM_MOE_DOWN_SUM=apart` gives a decode step's down product back its
@@ -642,9 +683,13 @@ pub(crate) fn down_sums_for_a_step(
 /// [`route_kernels`] off (candle sums) or `SWARMLLM_MOE_DOWN_SUM=apart` —
 /// and the caller makes the two.
 ///
+/// `bias`: each expert's own on its down outputs (`[experts, n]` f32, gpt-oss),
+/// added before the weight; `None` where it is not on the card.
+///
 /// `into`: added to that sum of the same tokens instead of making one — the
 /// picks a late answer leaves to the card (`moe_bank::ExpertBank::answer`).
 #[cfg(feature = "candle-cuda")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn down_and_sum(
     act: &Tensor,
     down: ExpertWeights<'_>,
@@ -652,6 +697,7 @@ pub(crate) fn down_and_sum(
     expert_ids: &Tensor,
     tokens: usize,
     topk: usize,
+    bias: Option<&Tensor>,
     into: Option<&Tensor>,
 ) -> Result<Option<Tensor>> {
     use candle_core::cuda_backend::cudarc::driver::DevicePtr;
@@ -691,6 +737,13 @@ pub(crate) fn down_and_sum(
     {
         return Ok(None);
     }
+    let bias_at = match bias {
+        None => 0,
+        Some(b) => match bias_address(b, (num_experts, size_n), act)? {
+            Some(at) => at,
+            None => return Ok(None),
+        },
+    };
     let (weight_ptr, where_ptr) = match down {
         ExpertWeights::Stack(t) => (t.device_ptr()? as *const c_void, std::ptr::null()),
         ExpertWeights::At { where_address, .. } => (std::ptr::null(), where_address as *const u64),
@@ -734,7 +787,8 @@ pub(crate) fn down_and_sum(
         // SAFETY: `act` is `tokens * topk * size_k` contiguous f32 from
         // `act_at`, `weights` and `expert_ids` `tokens * topk` each, `output`
         // holds `tokens * size_n`; the down weights are a stack alive on the
-        // card or a bank's `where` table naming every expert; topk <= 16, as
+        // card or a bank's `where` table naming every expert, the bias, where
+        // there is one, `num_experts * size_n` f32; topk <= 16, as
         // the kernel's shared slots; all on the device's one stream.
         unsafe {
             ffi::moe_gemm_gguf_sum_where(
@@ -744,6 +798,7 @@ pub(crate) fn down_and_sum(
                 ids_at as *const i32,
                 weights_at as *const f32,
                 output_at as *mut f32,
+                bias_at as *const f32,
                 num_experts as i32,
                 topk as i32,
                 tokens as i32,
@@ -768,6 +823,7 @@ pub(crate) fn down_and_sum(
 }
 
 #[cfg(not(feature = "candle-cuda"))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn down_and_sum(
     _act: &Tensor,
     _down: ExpertWeights<'_>,
@@ -775,6 +831,7 @@ pub(crate) fn down_and_sum(
     _expert_ids: &Tensor,
     _tokens: usize,
     _topk: usize,
+    _bias: Option<&Tensor>,
     _into: Option<&Tensor>,
 ) -> Result<Option<Tensor>> {
     Ok(None)

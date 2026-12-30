@@ -1223,12 +1223,15 @@ fn a_cards_pick_weights_are_candles_softmax_bit_for_bit() {
 }
 
 /// On a card a decode step's gate and up products and their SiLU are ONE
-/// launch (`moe_card::gate_up_silu`): the bits of two one-row `moe_gemm_gguf`
+/// launch (`moe_card::gate_and_up`): the bits of two one-row `moe_gemm_gguf`
 /// products and `fast_math::silu_mul` after them — for every type the card
 /// kernels read that the processor quantizes, read from a stack and through
 /// `where` tables (an expert bank's addressing), one token and three, four
-/// picks each. Gate and up of different types are left to the three. Red
-/// under `SWARMLLM_MOE_GATE_UP=apart` (the fused launch is asserted to run).
+/// picks each. So is gpt-oss's: each expert's own biases added before its
+/// clamped SwiGLU (`expert_bias_rows`, `fast_math::swiglu_oai_mul`). Gate and
+/// up of different types, a GELU, and biases that are not on the card are left
+/// to the launches apart. Red under `SWARMLLM_MOE_GATE_UP=apart` (the fused
+/// launch is asserted to run).
 #[cfg(feature = "candle-cuda")]
 #[test]
 fn a_cards_fused_gate_up_silu_is_the_three_launches_bit_for_bit() {
@@ -1274,6 +1277,14 @@ fn a_cards_fused_gate_up_silu_is_the_three_launches_bit_for_bit() {
             .map(f32::to_bits)
             .collect()
     };
+    // Each expert's biases, as large as the products they join.
+    let bias = |seed: f32| {
+        let b: Vec<f32> = (0..n_experts * n)
+            .map(|i| (i as f32 * 0.23 + seed).sin() * 3.0)
+            .collect();
+        Tensor::from_vec(b, (n_experts, n), &card).unwrap()
+    };
+    let (gate_bias, up_bias) = (bias(0.4), bias(2.1));
     for dtype in [
         GgmlDType::Q8_0,
         GgmlDType::Q4K,
@@ -1287,6 +1298,7 @@ fn a_cards_fused_gate_up_silu_is_the_three_launches_bit_for_bit() {
         GgmlDType::Q5_1,
         GgmlDType::Iq4Nl,
         GgmlDType::Iq4Xs,
+        GgmlDType::Mxfp4,
     ] {
         let (gate, up) = (stack(dtype, 0.0), stack(dtype, 1.3));
         let (gate_table, up_table) = (table(&gate, dtype), table(&up, dtype));
@@ -1314,31 +1326,50 @@ fn a_cards_fused_gate_up_silu_is_the_three_launches_bit_for_bit() {
             ] {
                 let one =
                     |w| moe_card::moe_gemm_gguf(&x, w, &None, None, &ids, topk, false).unwrap();
-                let want = crate::inference::fast_math::silu_mul(&one(g_w), &one(u_w)).unwrap();
-                let got = moe_card::gate_up_silu(&x, g_w, u_w, &ids, topk)
-                    .unwrap()
-                    .expect("a gate and up of one type and shape are one launch");
-                assert_eq!(got.dims(), &[tokens * topk, n]);
-                assert_eq!(
-                    bits(&got),
-                    bits(&want),
-                    "{dtype:?}, {tokens} tokens, {read}"
-                );
+                let (g, u) = (one(g_w), one(u_w));
+                let with =
+                    |out: &Tensor, b: &Tensor| (out + b.index_select(&ids, 0).unwrap()).unwrap();
+                use crate::inference::fast_math::{silu_mul, swiglu_oai_mul};
+                for (activation, biases, want) in [
+                    (Activation::SiLU, None, silu_mul(&g, &u)),
+                    (Activation::SwigluOai, None, swiglu_oai_mul(&g, &u)),
+                    (
+                        Activation::SwigluOai,
+                        Some((&gate_bias, &up_bias)),
+                        swiglu_oai_mul(&with(&g, &gate_bias), &with(&u, &up_bias)),
+                    ),
+                ] {
+                    let got = moe_card::gate_and_up(&x, (g_w, u_w), &ids, topk, activation, biases)
+                        .unwrap()
+                        .expect("a gate and up of one type and shape are one launch");
+                    assert_eq!(got.dims(), &[tokens * topk, n]);
+                    assert_eq!(
+                        bits(&got),
+                        bits(&want.unwrap()),
+                        "{dtype:?}, {tokens} tokens, {read}, {activation:?}, biased: {}",
+                        biases.is_some()
+                    );
+                }
             }
         }
     }
     let (gate, up) = (stack(GgmlDType::Q4K, 0.0), stack(GgmlDType::Q6K, 1.3));
     let x = Tensor::zeros((1, k_in), DType::F32, &card).unwrap();
     let ids = Tensor::zeros(topk, DType::U32, &card).unwrap();
-    assert!(moe_card::gate_up_silu(
-        &x,
-        ExpertWeights::Stack(&gate),
-        ExpertWeights::Stack(&up),
-        &ids,
-        topk
-    )
-    .unwrap()
-    .is_none());
+    let apart = |up: &QTensor, activation, biases| {
+        let weights = (ExpertWeights::Stack(&gate), ExpertWeights::Stack(up));
+        moe_card::gate_and_up(&x, weights, &ids, topk, activation, biases)
+            .unwrap()
+            .is_none()
+    };
+    assert!(apart(&up, Activation::SiLU, None));
+    assert!(apart(&gate, Activation::Gelu, None));
+    let in_ram = gate_bias.to_device(&Device::Cpu).unwrap();
+    assert!(apart(
+        &gate,
+        Activation::SwigluOai,
+        Some((&in_ram, &up_bias))
+    ));
 }
 
 /// On a card a decode step's down product and each token's sum over its
@@ -1347,8 +1378,9 @@ fn a_cards_fused_gate_up_silu_is_the_three_launches_bit_for_bit() {
 /// every type the card kernels read that the processor quantizes, from a
 /// stack and through a `where` table (an expert bank's addressing), one token
 /// and three, 1 to 16 picks (odd counts pad the sum's tree). More than 16
-/// picks are left to the two. Red under `SWARMLLM_MOE_DOWN_SUM=apart` (the
-/// fused launch is asserted to run).
+/// picks are left to the two. With each expert's own bias (gpt-oss), the bits of
+/// the unweighted product, its bias rows, the weights and the sum. Red under
+/// `SWARMLLM_MOE_DOWN_SUM=apart` (the fused launch is asserted to run).
 #[cfg(feature = "candle-cuda")]
 #[test]
 fn a_cards_fused_down_and_sum_is_the_two_launches_bit_for_bit() {
@@ -1378,6 +1410,10 @@ fn a_cards_fused_down_and_sum_is_the_two_launches_bit_for_bit() {
             .map(f32::to_bits)
             .collect()
     };
+    let bias: Vec<f32> = (0..n_experts * n)
+        .map(|i| (i as f32 * 0.31).sin() * 3.0)
+        .collect();
+    let bias = Tensor::from_vec(bias, (n_experts, n), &card).unwrap();
     for dtype in [
         GgmlDType::Q8_0,
         GgmlDType::Q4K,
@@ -1391,6 +1427,7 @@ fn a_cards_fused_down_and_sum_is_the_two_launches_bit_for_bit() {
         GgmlDType::Q5_1,
         GgmlDType::Iq4Nl,
         GgmlDType::Iq4Xs,
+        GgmlDType::Mxfp4,
     ] {
         let down = stack(dtype);
         // Expert e at its place in the stack, as a bank's `where` row names it.
@@ -1443,14 +1480,31 @@ fn a_cards_fused_down_and_sum_is_the_two_launches_bit_for_bit() {
                     let want = moe_card::sum_over_picks(&products, None, tokens, topk)
                         .unwrap()
                         .expect("16 picks or fewer are summed by the kernel");
-                    let got = moe_card::down_and_sum(&act, weights, &w, &ids, tokens, topk, None)
-                        .unwrap()
-                        .expect("a decode step's down and sum are one launch");
+                    let sum = |bias| {
+                        moe_card::down_and_sum(&act, weights, &w, &ids, tokens, topk, bias, None)
+                            .unwrap()
+                            .expect("a decode step's down and sum are one launch")
+                    };
+                    let got = sum(None);
                     assert_eq!(got.dims(), &[tokens, n]);
                     assert_eq!(
                         bits(&got),
                         bits(&want),
                         "{dtype:?}, {tokens} tokens, {topk} picks, {read}"
+                    );
+                    let plain = moe_card::moe_gemm_gguf(&act, weights, &None, None, &ids, 1, false)
+                        .unwrap();
+                    let biased = (plain + bias.index_select(&ids, 0).unwrap())
+                        .unwrap()
+                        .broadcast_mul(&w.reshape((pairs, 1)).unwrap())
+                        .unwrap();
+                    let want = moe_card::sum_over_picks(&biased, None, tokens, topk)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        bits(&sum(Some(&bias))),
+                        bits(&want),
+                        "{dtype:?}, {tokens} tokens, {topk} picks, {read}, biased"
                     );
                 }
             }
@@ -1460,11 +1514,18 @@ fn a_cards_fused_down_and_sum_is_the_two_launches_bit_for_bit() {
     let act = Tensor::zeros((17, k_in), DType::F32, &card).unwrap();
     let w = Tensor::zeros(17, DType::F32, &card).unwrap();
     let ids = Tensor::zeros(17, DType::U32, &card).unwrap();
-    assert!(
-        moe_card::down_and_sum(&act, ExpertWeights::Stack(&down), &w, &ids, 1, 17, None)
-            .unwrap()
-            .is_none()
-    );
+    assert!(moe_card::down_and_sum(
+        &act,
+        ExpertWeights::Stack(&down),
+        &w,
+        &ids,
+        1,
+        17,
+        None,
+        None
+    )
+    .unwrap()
+    .is_none());
 }
 
 /// On a card a token's picks are added one thread an output
