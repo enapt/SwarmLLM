@@ -7769,6 +7769,26 @@ From the rules file (moved 2026-11-29):
 **`prefix_cache::SnapshotHome::for_device`** is the one answer to where a snapshot is kept: host RAM for a card reached through WSL2 (`cuda_pool::card_is_reached_through_wsl`), beside the live cache elsewhere. `model_worker::snapshot_room` is REQUIRED by both inserts; host RAM is bounded by `kv_budget::host_snapshot_budget`; a card's copy that does not fit whole goes to host RAM (`room_off_the_card_if_more`, #321); the card's budget and `release` see only `BesideLive`. Judge a change by `pool_reserved_mb` rises, not tok/s on a fresh boot (gotcha #834). A/B `SWARMLLM_PREFIX_CACHE_HOME=card|host`.
 
 
+**No home holds a whole copy: the conversation stays in its own buffers (2026-12-30, #830).** A 20-30B mixture placed by use fills both
+memories of a 16 GB computer with an 8 GB card: the card is planned for one conversation, the experts sit in pinned memory. Every save
+was cut or dropped (`available_mb=3987 budget_mb=0`), so every turn read the whole conversation again. A copy is only needed where the
+live cache goes on; a finished request's does not. `snapshot_room` now answers `SnapshotHome::InPlace` for `ReplyAhead::DoneAndFreed`:
+the entry is the live buffers themselves (views, no copy), and `save_prompt_opening` clears the request.
+- **Its bytes are the BUFFERS'** (`pair_bytes`), not what is read of them: a cache is born at its reservation.
+- **The next turn takes it out** (`PrefixCache::hand_over`, after admission, where it shares at least half) and writes it into a new cache layer
+  by layer, each old layer freed as its new one is made. A restore never appends into the old buffers, so nothing shares one that is written.
+- **Stop during that read gives it back** as far as it was read (`give_back_the_conversation`): the entry had left the cache.
+- **A long prompt of another conversation takes its room** (`let_go_of_those_in_place`, past one narrow forward, 512 tokens): the width a
+  prompt is read at follows the room (#829), and #257's rule stands. llama.cpp's server gives up a slot the same way.
+- **Every reader cuts it as a view** (`narrow_snapshot_as`): the disk's write, another computer's block. A second copy is what had no room.
+- Never where a cache slides or a layer is recurrent (written in place, cannot be cut back); never packed, never a later save's base.
+- **Measured** (12-30 15:06-15:11, 30B-A3B Q2_K, 1,200 MB of the machine held by another program, three turns, with / without / without /
+  with): the second and third turn's first word 0.25-0.31 s for 3.3-3.4 at ~4,150 tokens, 0.29-0.30 for 6.5-6.8 at ~7,800; every save
+  that found `budget_mb=0` was kept in place (6 of 6, twice). With memory for a copy the same conversation began its replies alike.
+  A copy cut short counts as none: 6,973 of 7,778 positions copied cost the next turn 1.3 s.
+Prior art: llama.cpp's server leaves a conversation in its slot and copies it to `--cache-ram` when another prompt takes the slot; SGLang and vLLM
+keep finished prompts where they are until room is asked for. A/B `SWARMLLM_SAVED_PROMPT_IN_PLACE=0`.
+
 ## A save copies only what the entry it replaces lacks (2026-11-29, FUTURE_WORK #367 (e))
 
 **Why.** A growing conversation's every turn saved its whole prompt again: the turns before

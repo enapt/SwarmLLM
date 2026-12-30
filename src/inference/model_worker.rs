@@ -5372,6 +5372,24 @@ fn take_back_a_saved_prompt(
     matched: Option<Arc<crate::inference::split::KvSnapshot>>,
     prompt_tokens: usize,
 ) -> usize {
+    if let Some(snap) = &matched {
+        prefix_cache.hand_over(model.kv_model_key(), snap);
+    }
+    // A forward's worth beside another conversation is read as it is; a longer
+    // prompt is read wide only where the card has room (#829), and one kept in
+    // its own buffers there is what a copy had no room beside (#830).
+    let unread = prompt_tokens.saturating_sub(matched.as_ref().map_or(0, |s| s.token_count));
+    if unread > crate::inference::prefill_pacer::CARD_CHUNK_TOKENS {
+        let bytes = prefix_cache.let_go_of_those_in_place(KvHome::Card);
+        if bytes > 0 {
+            tracing::info!(
+                unread,
+                mb = bytes / (1024 * 1024),
+                "DIAG: a conversation kept in its own buffers let go for a long prompt (#830)"
+            );
+        }
+    }
+    reserve_beside_live(kv_store, prefix_cache);
     let held = matched.map_or(0, |snap| {
         prefix_cache
             .hydrate_request_from_snapshot(
@@ -5384,6 +5402,69 @@ fn take_back_a_saved_prompt(
             .unwrap_or(0)
     });
     reconcile_hydrated_prefix(kv_store, model.kv_model_key(), req_id, held, prompt_tokens)
+}
+
+/// A request that ends before its prompt was read to the end gives back the
+/// conversation it went on from, where it was the only copy: one kept in its own
+/// buffers leaves the cache with its next turn (`PrefixCache::hand_over`, #830),
+/// and Stop during that turn's read would have it read from its first word
+/// again. Saved as far as it was read; the first `taken_over` positions of
+/// `prompt` are the conversation's. Frees the request's caches either way.
+/// Returns the blocks to announce.
+#[allow(clippy::too_many_arguments)]
+fn give_back_the_conversation(
+    model: &SplitModel,
+    kv_store: &KvCacheStore,
+    prefix_cache: &PrefixCache,
+    model_id: &crate::types::ModelId,
+    model_key: &str,
+    req_id: &str,
+    prompt: &[u32],
+    taken_over: usize,
+    keep: KeepAsked,
+) -> Vec<crate::types::PrefixBlockEntry> {
+    let read = kv_store
+        .request_positions(model_key, req_id)
+        .min(prompt.len());
+    let only_copy = (1..=read).contains(&taken_over)
+        && !model.carries_recurrent_state()
+        && !prefix_cache.holds(model_key, &prompt[..taken_over]);
+    let blocks = if only_copy {
+        save_prompt_opening(
+            model,
+            kv_store,
+            prefix_cache,
+            model_id,
+            model_key,
+            req_id,
+            &prompt[..read],
+            keep,
+            ReplyAhead::DoneAndFreed,
+            Saved::End,
+        )
+    } else {
+        Vec::new()
+    };
+    kv_store.clear_request(model_key, req_id);
+    blocks
+}
+
+/// Tells the daemon the blocks a save left to announce, if any.
+async fn announce_blocks(
+    writer: &mut IpcWriter,
+    model_id: &crate::types::ModelId,
+    blocks: Vec<crate::types::PrefixBlockEntry>,
+) {
+    if blocks.is_empty() {
+        return;
+    }
+    let model_id = model_id.clone();
+    let _ = send_worker(
+        writer,
+        &WorkerMsg::PrefixManifestUpdate { model_id, blocks },
+        &[],
+    )
+    .await;
 }
 
 /// Clamp a hydrated prefix to leave one token for the forward, and truncate the
@@ -12653,6 +12734,10 @@ const REPLY_RESERVE_POSITIONS: usize = crate::inference::layers::KV_CACHE_GROWTH
 enum ReplyAhead {
     ToDecode,
     Done,
+    /// Done, and [`save_prompt_opening`] frees this request's caches after the
+    /// save: where no home holds a whole copy, they are kept as they are
+    /// (`SnapshotHome::InPlace`, #830), and nothing may write in them again.
+    DoneAndFreed,
 }
 
 impl ReplyAhead {
@@ -12660,7 +12745,7 @@ impl ReplyAhead {
     fn reserve_positions(self) -> usize {
         match self {
             Self::ToDecode => REPLY_RESERVE_POSITIONS,
-            Self::Done => 0,
+            Self::Done | Self::DoneAndFreed => 0,
         }
     }
 }
@@ -13297,6 +13382,46 @@ fn snapshot_room(
     reply: ReplyAhead,
     let_go: LetGo,
 ) -> SnapshotRoom {
+    let copied = room_for_a_copy(model, kv_store, prefix_cache, prompt_tokens, reply, let_go);
+    if copied.max_positions >= prompt_tokens
+        || reply != ReplyAhead::DoneAndFreed
+        || !may_be_kept_in_place(model)
+    {
+        return copied;
+    }
+    tracing::info!(
+        prompt_tokens,
+        a_copy_holds = copied.max_positions,
+        "DIAG: a finished conversation kept in its own buffers — no room for a whole copy (#830)"
+    );
+    SnapshotRoom {
+        home: SnapshotHome::InPlace,
+        memory: model.kv_home(),
+        max_positions: usize::MAX,
+        evict_bytes: 0,
+    }
+}
+
+/// May a finished request's caches of `model` be kept as they are
+/// (`SnapshotHome::InPlace`)? Not where a cache slides or a layer carries a
+/// recurrent state: both are written in place and cannot be cut back.
+/// `SWARMLLM_SAVED_PROMPT_IN_PLACE=0`: never, the A/B.
+fn may_be_kept_in_place(model: &SplitModel) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on =
+        *ON.get_or_init(|| std::env::var("SWARMLLM_SAVED_PROMPT_IN_PLACE").as_deref() != Ok("0"));
+    on && !model.any_cache_slides() && !model.carries_recurrent_state()
+}
+
+/// [`snapshot_room`]'s room for a COPY, in the home that holds more of it.
+fn room_for_a_copy(
+    model: &SplitModel,
+    kv_store: &KvCacheStore,
+    prefix_cache: &PrefixCache,
+    prompt_tokens: usize,
+    reply: ReplyAhead,
+    let_go: LetGo,
+) -> SnapshotRoom {
     let home = SnapshotHome::for_device(model.device());
     if home == SnapshotHome::HostRam {
         return host_ram_room(model, prefix_cache, prompt_tokens, let_go.host_ram);
@@ -13397,6 +13522,9 @@ fn save_prompt_opening(
         if kv_store.serves_the_owner(req_id) {
             disk.note_owner_save(&model_id.0, model_key, tokens);
         }
+    }
+    if reply == ReplyAhead::DoneAndFreed {
+        kv_store.clear_request(model_key, req_id);
     }
     manifest
 }
@@ -16227,7 +16355,18 @@ async fn handle_generate(
                 prompt_tokens = prompt_ids.len(),
                 "model-worker: prompt pass abandoned — request cancelled by daemon"
             );
-            kv_store.clear_request(model.kv_model_key(), &req_id_str);
+            let blocks = give_back_the_conversation(
+                model,
+                kv_store,
+                prefix_cache,
+                &model_id,
+                &model_key_string,
+                &req_id_str,
+                &prompt_ids,
+                index_pos_start,
+                keep,
+            );
+            announce_blocks(writer, &model_id, blocks).await;
             send_worker(
                 writer,
                 &WorkerMsg::GenerateDone {
@@ -16246,7 +16385,23 @@ async fn handle_generate(
             .map_err(|e| SwarmError::Internal(format!("send GenerateDone: {e}")))?;
             return Ok(ReplyEnd::Done);
         }
-        Err(e) => return Err(e),
+        Err(e) => {
+            if prompt_outlives(Some(e.to_string().as_str())) {
+                let blocks = give_back_the_conversation(
+                    model,
+                    kv_store,
+                    prefix_cache,
+                    &model_id,
+                    &model_key_string,
+                    &req_id_str,
+                    &prompt_ids,
+                    index_pos_start,
+                    keep,
+                );
+                announce_blocks(writer, &model_id, blocks).await;
+            }
+            return Err(e);
+        }
     };
 
     // After prefill the KV cache holds exactly `prompt_tokens` positions.
@@ -16719,20 +16874,10 @@ async fn handle_generate(
             &req_id_str,
             &opening,
             keep,
-            ReplyAhead::Done,
+            ReplyAhead::DoneAndFreed,
             Saved::End,
         );
-        if !blocks.is_empty() {
-            let _ = send_worker(
-                writer,
-                &WorkerMsg::PrefixManifestUpdate {
-                    model_id: model_id.clone(),
-                    blocks,
-                },
-                &[],
-            )
-            .await;
-        }
+        announce_blocks(writer, &model_id, blocks).await;
     }
 
     replied?;
@@ -18259,7 +18404,18 @@ async fn try_register_generate_slot(
     // to sequential handling.
     let lr = (layer_start, layer_end);
     if !slot_table.can_admit(lr) {
-        kv_store.clear_request(model.kv_model_key(), &req_id_str);
+        let blocks = give_back_the_conversation(
+            model,
+            kv_store,
+            prefix_cache,
+            &model_id,
+            &model_key_string,
+            &req_id_str,
+            &prompt_ids,
+            prefix_len,
+            KeepAsked::kept_if(gen.keep_here),
+        );
+        announce_blocks(writer, &model_id, blocks).await;
         return Err(SlotAdmitError::FallThrough(Box::new(gen)));
     }
 
@@ -19636,9 +19792,25 @@ async fn save_slot_prompt_when_done(
     model: Option<&SplitModel>,
     slot: &Slot,
 ) {
-    let Some(model) = model.filter(|_| slot.save_when_done) else {
+    let Some(model) = model else {
         return;
     };
+    if !slot.save_when_done {
+        // Stopped while its prompt was read, or saved where the read ended.
+        let blocks = give_back_the_conversation(
+            model,
+            kv_store,
+            prefix_cache,
+            &slot.model_id,
+            &slot.model_key,
+            &slot.req_id_str,
+            &slot.prompt_ids[..slot.prompt_tokens],
+            slot.prompt_read_from,
+            KeepAsked::kept_if(slot.keep_here),
+        );
+        announce_blocks(writer, &slot.model_id, blocks).await;
+        return;
+    }
     // A slot that finished keeps its reply after the prompt
     // ([`opening_after_the_reply`]); an abandoned one too — its positions are
     // the tokens it sampled — and one that failed keeps the prompt.
@@ -19657,20 +19829,10 @@ async fn save_slot_prompt_when_done(
         &slot.req_id_str,
         &opening,
         KeepAsked::kept_if(slot.keep_here),
-        ReplyAhead::Done,
+        ReplyAhead::DoneAndFreed,
         Saved::End,
     );
-    if !blocks.is_empty() {
-        let _ = send_worker(
-            writer,
-            &WorkerMsg::PrefixManifestUpdate {
-                model_id: slot.model_id.clone(),
-                blocks,
-            },
-            &[],
-        )
-        .await;
-    }
+    announce_blocks(writer, &slot.model_id, blocks).await;
 }
 
 /// How a slot's reply was guessed, for its last frame. Another computer's is
@@ -24866,6 +25028,17 @@ mod up_front_admission_tests {
         pc.bytes_in(SnapshotHome::BesideLive)
     }
 
+    /// `positions` of a request's prompt read into two layers' caches of `m`.
+    fn read_so_far(kv: &KvCacheStore, request: &str, positions: usize) {
+        let mut entry = kv.get_or_create("m", request, 2);
+        for slot in entry.layers.iter_mut() {
+            let k = Tensor::zeros((1usize, 1, positions, 4), DType::F32, &Device::Cpu).unwrap();
+            let mut layer = LayerKv::with_capacity(2, 64, 256);
+            layer.append(&k, &k).unwrap();
+            *slot = Some(layer);
+        }
+    }
+
     /// **Up front, a prompt that fits only once saved prompts go evicts none
     /// of them** (field report 2026-10-19): the eviction took the opening the
     /// pass was about to resume from — not looked up yet, so the least
@@ -25563,6 +25736,84 @@ mod up_front_admission_tests {
             (prompt, false, false),
             "no saved prompt left to go: the copy's room, or a shorter save"
         );
+    }
+
+    /// **Where no home holds a whole copy of a finished conversation, it is
+    /// kept as it is** (#830) — only by a caller about to free its caches, and
+    /// only where a copy would have been cut.
+    #[test]
+    fn a_finished_conversation_is_kept_as_it_is_only_where_no_whole_copy_fits() {
+        use crate::inference::split::tests::guess_head_copy::first_segment_that_guesses;
+        let (per_position, prompt) = (1000, 100);
+        let needed = KvGrowth::flat(per_position).bytes_for(prompt);
+        let room = |card: u64, reply: ReplyAhead| {
+            let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+            let pc = PrefixCache::new(true, 8, 0, 4, 8192, 0);
+            let mut model = first_segment_that_guesses(per_position, 0);
+            model.a_card_of(card);
+            let room = snapshot_room(&model, &kv, &pc, prompt, reply, LetGo::default());
+            (room.home, room.max_positions >= prompt)
+        };
+        let short = needed / 2;
+        assert_eq!(
+            room(short, ReplyAhead::DoneAndFreed),
+            (SnapshotHome::InPlace, true)
+        );
+        for reply in [ReplyAhead::Done, ReplyAhead::ToDecode] {
+            assert_eq!(room(short, reply), (SnapshotHome::BesideLive, false));
+        }
+        assert_eq!(
+            room(2 * needed, ReplyAhead::DoneAndFreed),
+            (SnapshotHome::BesideLive, true),
+            "a copy that fits is a copy"
+        );
+    }
+
+    /// **Stop during a turn's read does not lose the conversation it went on
+    /// from** (#830): one kept in its own buffers left the cache with that turn,
+    /// which gives it back as far as it was read. Where a copy stayed in the
+    /// cache, or the prompt was read from its first word, nothing is saved.
+    #[test]
+    fn a_turn_stopped_while_it_is_read_gives_the_conversation_back() {
+        use crate::inference::split::tests::guess_head_copy::first_segment_that_guesses;
+        let model_id = crate::types::ModelId("m".to_string());
+        let mut model = first_segment_that_guesses(1000, 0);
+        model.keeps_its_caches_as("m");
+        model.a_card_of(1);
+        let prompt: Vec<u32> = (0..64).collect();
+        let stopped = |taken_over: usize, a_copy_stays: bool| {
+            let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+            let pc = PrefixCache::new(true, 8, 0, 4, 8192, 0);
+            read_so_far(&kv, "turn", 40);
+            if a_copy_stays {
+                read_so_far(&kv, "before", 32);
+                let anywhere = SnapshotRoom {
+                    home: SnapshotHome::BesideLive,
+                    memory: KvHome::Host,
+                    max_positions: usize::MAX,
+                    evict_bytes: 0,
+                };
+                let (asked, runs) = (KeepAsked::Unasked, Segmenting::Delta);
+                pc.insert_from_kv("m", "before", &kv, &prompt[..32], anywhere, asked, runs);
+            }
+            give_back_the_conversation(
+                &model,
+                &kv,
+                &pc,
+                &model_id,
+                "m",
+                "turn",
+                &prompt,
+                taken_over,
+                KeepAsked::Unasked,
+            );
+            assert_eq!(kv.request_positions("m", "turn"), 0, "its caches are freed");
+            pc.lookup("m", &prompt).map_or(0, |s| s.token_count)
+        };
+        assert_eq!(stopped(32, false), 40, "as far as it was read");
+        assert_eq!(stopped(32, true), 32, "control: the copy it read stayed");
+        assert_eq!(stopped(0, false), 0, "control: it went on from nothing");
+        assert_eq!(stopped(41, false), 0, "never more than is held");
     }
 
     /// Past what is always kept, a save takes only what the machine can spare:

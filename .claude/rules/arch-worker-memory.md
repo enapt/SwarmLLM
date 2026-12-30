@@ -34,7 +34,7 @@ What is taken before an `.await` returns by a guard on DROP; `cancel::unless_can
 
 ## A budget is charged by whatever owns the resource
 
-**`SharedState::committed_memory_mb`** is what is committed (asked of the pool); never sum `split_models` (guard). A spawn's bytes charge their device; `ModelProcessPool::machine_charge` is the ONE machine figure. A spawn's split (and a whole placement) is refit to what its worker READS, its leave in the live budget (`refit_split_to_the_load`, #562; A/B `SWARMLLM_SPLIT_READS_CARD=0`, `…_WHOLE_READS_CARD=0`).
+**`SharedState::committed_memory_mb`** is what is committed; never sum `split_models` (guard). `ModelProcessPool::machine_charge` is the ONE machine figure. A spawn's split (and a whole placement) is refit to what its worker READS, its leave in the live budget (`refit_split_to_the_load`, #562; A/B `SWARMLLM_SPLIT_READS_CARD=0`, `…_WHOLE_READS_CARD=0`), less what the worker takes later (#831; A/B `…_SPLIT_LEAVES_WORKER_ROOM=0`).
 
 → `docs/invariants/memory.md` § "A budget is charged by whatever owns the resource"
 
@@ -52,13 +52,13 @@ The worker's IPC writer is the main loop's; **`IpcWriter::second_handle`** exist
 
 ## A subprocess you are waiting for can die instead, and the graphics stack can go mid-run
 
-A wait on a subprocess handles its death. **`daemon::gpu_support::gpu_runtime_has_failed`** says if the graphics stack stopped. Guard: `both_inference_outages_withdraw_through_one_predicate`.
+**`daemon::gpu_support::gpu_runtime_has_failed`** says if the graphics stack stopped. Guard: `both_inference_outages_withdraw_through_one_predicate`.
 
 → `docs/invariants/memory.md` § "A worker that dies is not a worker that is slow, and the graphics stack can go mid-run"
 
 ## A reply between two forwards is not idle
 
-Idle starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHandle::in_use`** answers. Guard: `whether_a_worker_is_in_use_is_decided_in_one_place`. A new forward path states its `HoldStamp` (`note_conversation`) and answers a late step of a request `EndedHow::Over` itself (#694). Leaving the map stamps `handed_out_ms`.
+Idle starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHandle::in_use`** answers. A new forward path states its `HoldStamp` (`note_conversation`) and answers a late step of a request `EndedHow::Over` itself (#694).
 
 → `docs/invariants/memory.md` § "A reply between two forwards is in use, and a lost conversation is refused"
 
@@ -214,13 +214,13 @@ Prune's soft-unload narrows only the largest idle model, only when our CHARGED m
 
 ## Machine memory is read in one place, under the cgroup's limit
 
-**`daemon::machine_memory::machine_memory()`**. Guard: `machine_memory_is_read_in_one_place`. A VM's host's part (`daemon::balloon`, #793) is offered as far as it came back, asked for only out of free memory; a charge judges `RamBudget::standing()`, after `fetch_from_the_host`. A Mac: page counts (`mac_memory`, #794); what compressing gives is the OWNER's (`judging`).
+**`daemon::machine_memory::machine_memory()`**. A VM's host's part (`daemon::balloon`, #793) is offered as far as it came back, asked for only out of free memory; a charge judges `RamBudget::standing()`, after `fetch_from_the_host`. A Mac: page counts (`mac_memory`, #794); what compressing gives is the OWNER's (`judging`).
 
 → `docs/invariants/memory.md` § "Machine memory is read in one place…", § "Memory a virtual machine's host holds", § "A Mac's programs are not free memory"
 
 ## A card's pool keeps what the worker frees until it is idle
 
-**`split::loader::load_device` is the one place a worker picks the card** (guard `every_split_model_reaches_the_card_through_load_device`; A/B `SWARMLLM_CUDA_POOL_KEEP=0`); any "free for this process" figure adds `cuda_pool::reusable_bytes`. Allocate via vendored `CudaDevice::ask_again_after_a_refusal`, never cudarc's; refused twice, a forward's buffer borrows the long-lived pool's idle space (`borrow_idle_long_lived`; A/B `…_CUDA_BORROW_IDLE=0`). A refused step is put back (`executor::put_back_where_the_step_began`), rerun once (A/B `…_FORWARD_RERUN=0`).
+**`split::loader::load_device` is the one place a worker picks the card** (A/B `SWARMLLM_CUDA_POOL_KEEP=0`); any "free for this process" figure adds `cuda_pool::reusable_bytes`. Allocate via vendored `CudaDevice::ask_again_after_a_refusal`, never cudarc's; refused twice, a forward's buffer borrows the long-lived pool's idle space (`borrow_idle_long_lived`; A/B `…_CUDA_BORROW_IDLE=0`). A refused step is put back (`executor::put_back_where_the_step_began`), rerun once (A/B `…_FORWARD_RERUN=0`).
 
 A buffer outliving its forward (weights, caches, saves) comes from vendored `long_lived::allocating_long_lived` (a second pool). Packing (idle; between turns, `model_worker::pack_between_turns`) runs past `cuda_pool::worth_packing`, yields to a request, brings back only `Entry::parked` (#367 (d); A/B `SWARMLLM_CUDA_CACHE_POOL=0`, `…_COMPACT=0|always`, `…_PACK_GAP=0`).
 
@@ -234,7 +234,7 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 
 ## Under WSL2 a card's saved prompts live in host RAM
 
-**`prefix_cache::SnapshotHome::for_device`** alone answers where a snapshot is kept; `model_worker::snapshot_room` is REQUIRED by both inserts; the card's budget and `release` see only `BesideLive`. A/B `SWARMLLM_PREFIX_CACHE_HOME=card|host`.
+**`prefix_cache::SnapshotHome::for_device`** alone answers where a snapshot is kept; `model_worker::snapshot_room` is REQUIRED by both inserts; the card's budget and `release` see only `BesideLive`. A/B `SWARMLLM_PREFIX_CACHE_HOME=card|host`. No whole copy fits: a finished request's cache stays as it is (`InPlace`, #830; `ReplyAhead::DoneAndFreed` only; `hand_over` takes it, `give_back_the_conversation` returns it; A/B `SWARMLLM_SAVED_PROMPT_IN_PLACE=0`).
 
 → `docs/invariants/memory.md` § "Under WSL2 a card's saved prompts live in host RAM"
 

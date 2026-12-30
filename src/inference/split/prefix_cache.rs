@@ -407,10 +407,13 @@ fn moved_snapshot(
             t.to_device(dev)
         }
     };
+    // What a cut moves is its own positions, never the buffer it reads a part of
+    // (which is what [`pair_bytes`] counts).
+    let own = |t: &Tensor| (t.elem_count() * t.dtype().size_in_bytes()) as u64;
     let mut move_pair = |i: usize, pair: &Option<(Tensor, Tensor)>| -> candle_core::Result<_> {
         Ok(match (pair, to.get(i).and_then(Option::as_ref)) {
             (Some((a, b)), Some(dev)) => {
-                *bytes += pair_bytes(a, b) as u64;
+                *bytes += own(a) + own(b);
                 Some((moved(a, dev)?, moved(b, dev)?))
             }
             (other, _) => other.clone(),
@@ -775,12 +778,18 @@ impl KvSnapshot {
 /// the buffer's own length is compared. A type or device this cannot read
 /// answers `true`: a needless copy, never a whole buffer moved.
 fn reads_part_of_its_buffer(t: &Tensor) -> bool {
-    use candle_core::{DType, Storage};
     if !t.is_contiguous() || t.layout().start_offset() != 0 {
         return true;
     }
+    buffer_elements(t).is_none_or(|n| n != t.elem_count())
+}
+
+/// Elements of the buffer `t` sits on; `None` for a type or device this cannot
+/// read.
+fn buffer_elements(t: &Tensor) -> Option<usize> {
+    use candle_core::{DType, Storage};
     let (storage, _) = t.storage_and_layout();
-    let held = match (&*storage, t.dtype()) {
+    match (&*storage, t.dtype()) {
         (Storage::Cpu(c), DType::F16) => c.as_slice::<half::f16>().map(<[_]>::len),
         (Storage::Cpu(c), DType::BF16) => c.as_slice::<half::bf16>().map(<[_]>::len),
         (Storage::Cpu(c), DType::F32) => c.as_slice::<f32>().map(<[_]>::len),
@@ -792,15 +801,24 @@ fn reads_part_of_its_buffer(t: &Tensor) -> bool {
         (Storage::Cuda(c), DType::BF16) => c.as_cuda_slice::<half::bf16>().map(|s| s.len()),
         #[cfg(feature = "candle-cuda")]
         (Storage::Cuda(c), DType::F32) => c.as_cuda_slice::<f32>().map(|s| s.len()),
-        _ => return true,
-    };
-    held.map_or(true, |n| n != t.elem_count())
+        _ => return None,
+    }
+    .ok()
 }
 
-/// Bytes of one layer's pair of tensors (K and V, or a recurrent layer's two
-/// states).
+/// Do `a` and `b` read one buffer?
+fn share_a_buffer(a: &Tensor, b: &Tensor) -> bool {
+    a.same_storage(b)
+}
+
+/// Bytes one layer's pair of tensors (K and V, or a recurrent layer's two
+/// states) holds in memory: its buffers', which a conversation kept as it is
+/// ([`SnapshotHome::InPlace`]) reads a part of.
 fn pair_bytes(a: &Tensor, b: &Tensor) -> usize {
-    a.elem_count() * a.dtype().size_in_bytes() + b.elem_count() * b.dtype().size_in_bytes()
+    let bytes = |t: &Tensor| {
+        buffer_elements(t).unwrap_or_else(|| t.elem_count()) * t.dtype().size_in_bytes()
+    };
+    bytes(a) + bytes(b)
 }
 
 /// Where a prefix-cache snapshot's copy is kept (#257).
@@ -832,6 +850,16 @@ pub enum SnapshotHome {
     /// nothing for it; the machine's memory bounds it instead
     /// (`kv_budget::host_snapshot_budget`).
     HostRam,
+    /// Not copied: the finished request's own buffers, where neither home has
+    /// room for a whole copy (#830, `model_worker::snapshot_room`). Charged as
+    /// [`Self::BesideLive`] is, which the snapshot it makes answers as
+    /// ([`KvSnapshot::home`]). A 16 GB computer holding a 30B mixture beside an
+    /// 8 GB card had room for no copy, on the card or off it, so every turn of a
+    /// conversation read all of it again. llama.cpp's server leaves a
+    /// conversation in its slot and copies it off only when another takes the
+    /// slot; SGLang and vLLM keep a finished prompt on the card until its room
+    /// is asked for.
+    InPlace,
 }
 
 impl SnapshotHome {
@@ -909,7 +937,7 @@ impl SnapshotRoom {
     /// one measure its eviction and its plan are both made in.
     fn measure(&self) -> Measure {
         match self.home {
-            SnapshotHome::BesideLive => Measure::BesideLiveOn(self.memory),
+            SnapshotHome::BesideLive | SnapshotHome::InPlace => Measure::BesideLiveOn(self.memory),
             SnapshotHome::HostRam => Measure::In(SnapshotHome::HostRam),
         }
     }
@@ -917,7 +945,7 @@ impl SnapshotRoom {
     /// What a save lets go of in the memory this room was planned in.
     fn let_go_counted(&self, let_go: LetGo) -> u64 {
         match self.home {
-            SnapshotHome::BesideLive => let_go.beside_live_on(self.memory),
+            SnapshotHome::BesideLive | SnapshotHome::InPlace => let_go.beside_live_on(self.memory),
             SnapshotHome::HostRam => let_go.host_ram,
         }
     }
@@ -1124,6 +1152,10 @@ struct Entry {
     /// sharing it resumes there, so no one conversation's later save replaces
     /// it ([`Entry::extended_by_a_recurrent_save`]).
     opening: bool,
+    /// The buffers a finished request left ([`SnapshotHome::InPlace`]): never
+    /// parked, and handed to the conversation's next turn
+    /// ([`PrefixCache::hand_over`]).
+    in_place: bool,
 }
 
 impl Entry {
@@ -1149,6 +1181,7 @@ impl Entry {
             kept_here: self.kept_here,
             parked: self.parked,
             opening: self.opening,
+            in_place: false,
         })
     }
 
@@ -1428,7 +1461,7 @@ impl PrefixCache {
         if covered == entry.snapshot.token_count {
             return Some((entry.snapshot.clone(), covered));
         }
-        narrow_snapshot(&entry.snapshot, covered)
+        narrow_snapshot_as(&entry.snapshot, covered, entry.in_place)
             .ok()
             .map(|s| (Arc::new(s), covered))
     }
@@ -1542,7 +1575,7 @@ impl PrefixCache {
         }
         let (winner, usable) = best?;
         winner.last_hit.store(self.next_tick(), Ordering::Relaxed);
-        let full = winner.snapshot.clone();
+        let (full, in_place) = (winner.snapshot.clone(), winner.in_place);
         drop(inner);
         // Narrow OUTSIDE the lock — it copies up to `usable` tokens of KV and
         // must not stall concurrent lookups/inserts. Whole-entry hits skip
@@ -1550,7 +1583,7 @@ impl PrefixCache {
         let snapshot = if usable == full.token_count {
             full
         } else {
-            match narrow_snapshot(&full, usable) {
+            match narrow_snapshot_as(&full, usable, in_place) {
                 Ok(s) => Arc::new(s),
                 Err(e) => {
                     tracing::warn!(
@@ -1571,6 +1604,66 @@ impl PrefixCache {
             "DIAG: prefix-cache HIT"
         );
         Some(snapshot)
+    }
+
+    /// The conversation `hit` came from, kept in its own buffers
+    /// ([`SnapshotHome::InPlace`]), leaves the cache with the turn that goes on
+    /// from it: `hit` is then all that holds them, and the restore frees each
+    /// layer as it writes the next ([`Self::hydrate_request_from_snapshot`]). A
+    /// prompt sharing less than half of it (a title asked for on the side, over
+    /// the same instructions) copies its part and leaves the rest, where it is
+    /// short enough to be read beside it ([`Self::let_go_of_those_in_place`]). Asked once
+    /// the prompt is admitted: a refused one leaves the conversation as it was.
+    pub(crate) fn hand_over(&self, model_key: &str, hit: &KvSnapshot) {
+        let reads = |s: &KvSnapshot| s.pairs().next().map(|(k, _)| k.clone());
+        let Some(k) = reads(hit) else {
+            return;
+        };
+        let gone = {
+            let Ok(mut inner) = self.inner.write() else {
+                return;
+            };
+            let Some(bucket) = inner.per_model.get_mut(model_key) else {
+                return;
+            };
+            let at = bucket.iter().position(|e| {
+                e.in_place
+                    && 2 * hit.token_count >= e.snapshot.token_count
+                    && reads(&e.snapshot).is_some_and(|held| share_a_buffer(&held, &k))
+            });
+            at.map(|at| bucket.remove(at))
+        };
+        drop(gone);
+    }
+
+    /// Lets go of every conversation kept in its own buffers in `memory`
+    /// ([`SnapshotHome::InPlace`]), whichever model's: a long prompt is about to
+    /// be read there, and what they hold is the room its forwards are sized by.
+    /// llama.cpp's server gives a slot up the same way, to the prompt that takes
+    /// it (`get_available_slot`). The bytes let go.
+    pub(crate) fn let_go_of_those_in_place(&self, memory: KvHome) -> usize {
+        let gone: Vec<Entry> = {
+            let Ok(mut inner) = self.inner.write() else {
+                return 0;
+            };
+            let in_it = |e: &Entry| e.in_place && e.snapshot.bytes_on(memory) > 0;
+            let mut gone = Vec::new();
+            for bucket in inner.per_model.values_mut() {
+                let (go, stay) = std::mem::take(bucket).into_iter().partition(in_it);
+                *bucket = stay;
+                gone.extend::<Vec<Entry>>(go);
+            }
+            gone
+        };
+        let bytes = gone.iter().map(|e| e.snapshot.bytes_on(memory)).sum();
+        note_long_prompts_let_go(None, "a long prompt needs the room", &gone);
+        bytes
+    }
+
+    /// Does an entry already hold `tokens`, all of them?
+    pub(crate) fn holds(&self, model_key: &str, tokens: &[u32]) -> bool {
+        self.covered_by_tokens(model_key, tokens, tokens.len())
+            .is_some()
     }
 
     /// Where a prompt pass saves its opening — the ONE answer for both
@@ -1952,12 +2045,17 @@ impl PrefixCache {
             .enumerate()
             .max_by_key(|(_, e)| e.snapshot.token_count)
             .map(|(i, _)| i)
-            .filter(|_| segmenting == Segmenting::Delta && opening.is_none());
+            .filter(|_| segmenting == Segmenting::Delta && opening.is_none())
+            // Kept as it is, the cache already holds every position.
+            .filter(|_| room.home != SnapshotHome::InPlace);
         let mut refused = None;
         let base = longest.and_then(|i| {
             let candidate = &replaced[i];
             let verdict = if candidate.tokens.len() != candidate.snapshot.token_count {
                 Err("its tokens and its positions disagree")
+            } else if candidate.in_place {
+                // Its runs are whole buffers, freed by letting it go (#830).
+                Err("it is kept in its own buffers")
             } else {
                 base_extends(
                     &candidate.snapshot,
@@ -2100,6 +2198,7 @@ impl PrefixCache {
             kept_here,
             parked: false,
             opening: saved == Saved::Opening,
+            in_place: room.home == SnapshotHome::InPlace,
         });
         self.evict_over_caps(model_key, bucket);
 
@@ -2633,7 +2732,8 @@ impl PrefixCache {
             let mut swaps = Vec::new();
             for (at, entry) in bucket.iter().enumerate() {
                 let s = &entry.snapshot;
-                if s.home() != SnapshotHome::BesideLive {
+                // One kept as it is found no room in host memory as it was saved.
+                if s.home() != SnapshotHome::BesideLive || entry.in_place {
                     continue;
                 }
                 // Each layer's card, where that layer is held on one.
@@ -3146,6 +3246,7 @@ impl PrefixCache {
             kept_here: false,
             parked: false,
             opening: false,
+            in_place: room.home == SnapshotHome::InPlace,
         });
         self.evict_over_caps(model_key, bucket);
         // Held only if the eviction kept it.
@@ -3211,7 +3312,10 @@ impl PrefixCache {
                 // Narrow the stored snapshot to the target boundary if the
                 // entry itself is longer — each entry holds a snapshot at
                 // `entry.tokens.len()` tokens but we want `target_tokens`.
-                let narrowed = narrow_snapshot(&entry.snapshot, target_tokens).ok()?;
+                // One kept in its own buffers is cut as a view: the serializer
+                // compacts a layer at a time (#830).
+                let narrowed =
+                    narrow_snapshot_as(&entry.snapshot, target_tokens, entry.in_place).ok()?;
                 let bytes = serialize_snapshot_with_block_size(
                     &narrowed,
                     &entry.tokens[..target_tokens],
@@ -3295,7 +3399,8 @@ impl PrefixCache {
         snapshot: Arc<KvSnapshot>,
         layouts: &[Option<CacheLayout>],
     ) -> Result<usize, SwarmError> {
-        let snapshot: &KvSnapshot = &snapshot;
+        let mut snapshot = snapshot;
+        let (home, bytes) = (snapshot.home(), snapshot.bytes());
         let num_layers = snapshot.layer_count();
         let key = KvCacheStore::cache_key(model_key, request_id);
         let mut entry = kv_store.get_or_create_keyed(&key, num_layers);
@@ -3403,6 +3508,16 @@ impl PrefixCache {
                 })?;
             }
             *kv_slot = Some(kv);
+            // Held by nothing else, a layer goes as soon as it is written: a
+            // conversation kept in its own buffers has room beside it for one
+            // more layer, not for all of them (#830).
+            if let Some(runs) = Arc::get_mut(&mut snapshot).map(|s| &mut s.segments) {
+                for run in runs.iter_mut().filter_map(Arc::get_mut) {
+                    if let Some(layer) = run.layers.get_mut(i) {
+                        *layer = None;
+                    }
+                }
+            }
         }
         // Each recurrent layer gets a COPY on its own device: a card's steps
         // write into the pair they read two steps later (`SsmState`), and the
@@ -3443,12 +3558,12 @@ impl PrefixCache {
         }
         entry.last_accessed = Instant::now();
         let copy_ms = started.elapsed().as_millis() as u64;
-        if snapshot.home() == SnapshotHome::HostRam {
+        if home == SnapshotHome::HostRam {
             tracing::info!(
                 model_key,
                 request_id,
                 positions = snapshot.token_count,
-                mb = snapshot.bytes() / (1024 * 1024),
+                mb = bytes / (1024 * 1024),
                 copy_ms,
                 "DIAG: prefix-cache restored a snapshot from host RAM to the card"
             );
@@ -3459,7 +3574,7 @@ impl PrefixCache {
                 model_key,
                 request_id,
                 positions = snapshot.token_count,
-                mb = snapshot.bytes() / (1024 * 1024),
+                mb = bytes / (1024 * 1024),
                 copy_ms,
                 "DIAG: prefix-cache restored a stored prompt beside the live cache"
             );
@@ -3869,6 +3984,17 @@ pub(super) fn narrow_snapshot(
     snap: &KvSnapshot,
     target_tokens: usize,
 ) -> Result<KvSnapshot, SwarmError> {
+    narrow_snapshot_as(snap, target_tokens, false)
+}
+
+/// [`narrow_snapshot`], every layer left a view where `views`: a conversation
+/// kept in its own buffers ([`SnapshotHome::InPlace`]) has no room beside it
+/// for a copy.
+pub(super) fn narrow_snapshot_as(
+    snap: &KvSnapshot,
+    target_tokens: usize,
+    views: bool,
+) -> Result<KvSnapshot, SwarmError> {
     if target_tokens > snap.token_count {
         return Err(SwarmError::Internal(format!(
             "narrow_snapshot: target {} > current {}",
@@ -3932,7 +4058,7 @@ pub(super) fn narrow_snapshot(
             // `LayerKv::append` compacts it there (#257). Every other reader
             // of a narrowed snapshot (`serialize_snapshot_*`,
             // `snapshot_is_finite`) makes its own contiguous copy.
-            let stays_a_view = snap.restore_to.get(i).is_some_and(Option::is_some);
+            let stays_a_view = views || snap.restore_to.get(i).is_some_and(Option::is_some);
             // A slid layer's copy starts past 0; `serves_from` kept the
             // target past it.
             let held = target_tokens - run_starts_at.unwrap_or_else(|| snap.layer_held_from(i));
@@ -4018,11 +4144,16 @@ fn serves_from(layers: &[Option<LayerKv>]) -> usize {
 /// long-lived buffers' own pool (#367 (d), `cuda_pool::give_caches_their_own_pool`)
 /// — never between a forward's temporaries; one on its way to host RAM is a
 /// temporary itself.
+///
+/// One kept [`SnapshotHome::InPlace`] is `t` itself, its view of the live
+/// buffer: the request is over, so nothing writes there again.
 fn snapshot_copy(t: &Tensor, home: SnapshotHome) -> candle_core::Result<Tensor> {
-    if home == SnapshotHome::BesideLive {
-        candle_core::long_lived::allocating_long_lived(|| t.force_contiguous())
-    } else {
-        t.force_contiguous()
+    match home {
+        SnapshotHome::BesideLive => {
+            candle_core::long_lived::allocating_long_lived(|| t.force_contiguous())
+        }
+        SnapshotHome::HostRam => t.force_contiguous(),
+        SnapshotHome::InPlace => Ok(t.clone()),
     }
 }
 
@@ -4621,6 +4752,178 @@ mod tests {
             kv.append(&k, &v).unwrap();
             *slot = Some(kv);
         }
+    }
+
+    /// A fake conversation of `n` positions whose layer `i` holds `i * 1000 +
+    /// position` in every key of its two heads, in buffers `buffer` positions
+    /// long. Two: a cut of one head's rows is contiguous, and copied by nobody.
+    fn a_conversation(kv: &KvCacheStore, request: &str, n: usize, buffer: usize) {
+        let mut entry = kv.get_or_create("m", request, 2);
+        for (i, slot) in entry.layers.iter_mut().enumerate() {
+            let k = Tensor::from_vec(rows_of(i, n), (1usize, 2, n, 2), &Device::Cpu).unwrap();
+            let mut layer = LayerKv::with_capacity(2, buffer, 256);
+            layer.append(&k, &k).unwrap();
+            *slot = Some(layer);
+        }
+    }
+
+    /// Layer `i`'s keys at `n` positions, head after head ([`a_conversation`]).
+    fn rows_of(i: usize, n: usize) -> Vec<f32> {
+        let head = || (0..n).flat_map(|p| [(i * 1000 + p) as f32; 2]);
+        head().chain(head()).collect()
+    }
+
+    fn keys_of(kv: &KvCacheStore, request: &str, layer: usize) -> Tensor {
+        let entry = kv.get_or_create("m", request, 2);
+        let k = entry.layers[layer].as_ref().unwrap().k().unwrap();
+        k.unwrap()
+    }
+
+    const AS_IT_IS: SnapshotRoom = SnapshotRoom {
+        home: SnapshotHome::InPlace,
+        memory: KvHome::Host,
+        max_positions: usize::MAX,
+        evict_bytes: 0,
+    };
+
+    /// **A finished conversation no copy of which fits is kept in its own
+    /// buffers, and its next turn goes on from them** (#830): nothing is
+    /// copied by the save, the memory charged for it is the buffers' and not
+    /// what is read of them, a longer prompt takes it out of the cache whole,
+    /// and the restored cache holds what the reply left. Before, a 16 GB
+    /// computer beside a 30B mixture kept nothing and read every turn again.
+    #[test]
+    fn a_conversation_with_no_room_for_a_copy_goes_on_in_its_own_buffers() {
+        let pc = PrefixCache::new(true, 8, 0, 4, 8192, 0);
+        let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+        a_conversation(&kv, "turn-1", 12, 64);
+        let live = keys_of(&kv, "turn-1", 0);
+        let live_bytes = kv.occupancy().allocated_bytes;
+        let said: Vec<u32> = (1..=12).collect();
+        let save = |room: SnapshotRoom, request: &str, tokens: &[u32]| {
+            let kept = KeepAsked::Unasked;
+            pc.insert_from_kv("m", request, &kv, tokens, room, kept, Segmenting::Delta)
+        };
+        save(AS_IT_IS, "turn-1", &said);
+        kv.clear_request("m", "turn-1");
+        assert_eq!(pc.entry_count("m"), 1);
+        assert_eq!(pc.bytes_on(KvHome::Host) as u64, live_bytes, "its buffers");
+
+        // The next turn: a template that wrote the last word back differently.
+        let next: Vec<u32> = (1..=11).chain(50..70).collect();
+        let hit = pc.lookup("m", &next).expect("the conversation is kept");
+        assert_eq!(hit.token_count, 11);
+        let (k, _) = hit.segments[0].layers[0].as_ref().unwrap();
+        assert!(share_a_buffer(k, &live), "a view, not a copy");
+        drop(live);
+        pc.hand_over("m", &hit);
+        assert_eq!((pc.entry_count("m"), pc.bytes_on(KvHome::Host)), (0, 0));
+        assert_eq!(Arc::strong_count(&hit), 1, "nothing else holds it");
+        let read = pc
+            .hydrate_request_from_snapshot(&kv, "m", "turn-2", hit, &[])
+            .unwrap();
+        assert_eq!(read, 11);
+        for layer in 0..2 {
+            let got = keys_of(&kv, "turn-2", layer);
+            let got = got.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            assert_eq!(got, rows_of(layer, 11), "layer {layer}");
+        }
+        // Saved again as it is, it replaces nothing and is one entry.
+        save(AS_IT_IS, "turn-2", &next[..11]);
+        assert_eq!(pc.entry_count("m"), 1);
+    }
+
+    /// A prompt that shares only the opening of a conversation kept in its own
+    /// buffers (a title asked for on the side) reads its part and leaves the
+    /// conversation to its next turn; memory asked for lets it go like any
+    /// other, whole; and the idle packing never moves it, host memory being
+    /// what had no room (#830).
+    #[test]
+    fn a_conversation_kept_as_it_is_stays_for_its_own_next_turn() {
+        let pc = PrefixCache::new(true, 8, 0, 4, 8192, 0);
+        let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+        a_conversation(&kv, "turn-1", 40, 64);
+        let live_bytes = kv.occupancy().allocated_bytes as usize;
+        let said: Vec<u32> = (1..=40).collect();
+        let kept = KeepAsked::Unasked;
+        pc.insert_from_kv("m", "turn-1", &kv, &said, AS_IT_IS, kept, Segmenting::Delta);
+        kv.clear_request("m", "turn-1");
+        let title: Vec<u32> = (1..=10).chain(90..99).collect();
+        let hit = pc.lookup("m", &title).expect("the opening is shared");
+        pc.hand_over("m", &hit);
+        assert_eq!(
+            pc.entry_count("m"),
+            1,
+            "a quarter of it is not its next turn"
+        );
+        assert_eq!(
+            pc.hydrate_request_from_snapshot(&kv, "m", "title", hit, &[])
+                .unwrap(),
+            10
+        );
+        let moved = pc.park_copies_where(|_| true, &Device::Cpu, &|| true);
+        assert_eq!(moved.unwrap(), 0, "never parked");
+        assert_eq!(pc.release(1, KvHome::Host), live_bytes, "let go whole");
+        assert_eq!(pc.entry_count("m"), 0);
+        // A copy, kept where there is room for one, is handed to nobody.
+        a_conversation(&kv, "turn-3", 40, 64);
+        pc.insert_from_kv("m", "turn-3", &kv, &said, ANYWHERE, kept, Segmenting::Delta);
+        let next: Vec<u32> = (1..=50).collect();
+        let hit = pc.lookup("m", &next).unwrap();
+        pc.hand_over("m", &hit);
+        assert_eq!(pc.entry_count("m"), 1);
+    }
+
+    /// Every reader that cuts a conversation kept in its own buffers reads it
+    /// where it is: the cut has no room beside it for a second one (#830).
+    #[test]
+    fn a_conversation_kept_as_it_is_is_cut_without_a_copy() {
+        let pc = PrefixCache::new(true, 8, 4, 4, 8192, 0);
+        let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+        a_conversation(&kv, "turn-1", 12, 64);
+        let live = keys_of(&kv, "turn-1", 0);
+        let said: Vec<u32> = (1..=12).collect();
+        let kept = KeepAsked::Unasked;
+        pc.insert_from_kv("m", "turn-1", &kv, &said, AS_IT_IS, kept, Segmenting::Delta);
+        kv.clear_request("m", "turn-1");
+        let (cut, covered) = pc.snapshot_of_tokens("m", &said[..9]).unwrap();
+        assert_eq!((covered, cut.token_count), (9, 9));
+        let (k, _) = cut.segments[0].layers[0].as_ref().unwrap();
+        assert!(share_a_buffer(k, &live), "a view, not a copy");
+        // What another computer is sent is the same bytes either way.
+        let copied = PrefixCache::new(true, 8, 4, 4, 8192, 0);
+        a_conversation(&kv, "turn-1", 12, 64);
+        copied.insert_from_kv("m", "turn-1", &kv, &said, ANYWHERE, kept, Segmenting::Delta);
+        let block = copied.enumerate_manifest("m")[1].block_hash;
+        let sent = copied.export_snapshot_bytes("m", &block);
+        assert!(sent.is_some());
+        assert_eq!(pc.export_snapshot_bytes("m", &block), sent);
+    }
+
+    /// A long prompt of another conversation takes the room one kept in its own
+    /// buffers holds in that memory, and leaves the copies (#830).
+    #[test]
+    fn a_long_prompt_takes_the_room_of_a_conversation_kept_as_it_is() {
+        let pc = PrefixCache::new(true, 8, 0, 4, 8192, 0);
+        let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+        let kept = KeepAsked::Unasked;
+        let (one, two): (Vec<u32>, Vec<u32>) = ((1..=12).collect(), (101..=112).collect());
+        a_conversation(&kv, "one", 12, 64);
+        let held = kv.occupancy().allocated_bytes as usize;
+        pc.insert_from_kv("m", "one", &kv, &one, AS_IT_IS, kept, Segmenting::Delta);
+        kv.clear_request("m", "one");
+        a_conversation(&kv, "two", 12, 64);
+        pc.insert_from_kv("n", "two", &kv, &two, ANYWHERE, kept, Segmenting::Delta);
+        a_conversation(&kv, "two", 12, 64);
+        assert!(pc.holds("m", &one) && !pc.holds("m", &two));
+        assert_eq!(
+            pc.let_go_of_those_in_place(KvHome::Card),
+            0,
+            "none is there"
+        );
+        assert!(pc.holds("m", &one));
+        assert_eq!(pc.let_go_of_those_in_place(KvHome::Host), held);
+        assert!(!pc.holds("m", &one));
     }
 
     /// Cached prompts are the one thing eviction can recover for a request
@@ -8536,6 +8839,7 @@ mod tests {
             kept_here: false,
             parked: false,
             opening: false,
+            in_place: false,
         };
         let pc = PrefixCache::new(true, 8, 4, 2, 8192, 0);
         pc.inner.write().unwrap().per_model.insert(
@@ -8711,6 +9015,7 @@ mod tests {
                 kept_here: false,
                 parked: false,
                 opening: false,
+                in_place: false,
             }],
         );
         let bytes = 2 * 8 * 512 * 128 * 2;

@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #829**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #834**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -2159,6 +2159,23 @@ failure to bind is no error), behind a look at everything that judges an address
 `dashboard_trust`, `relay.rs`, private mode): each has to know a home IPv6 address from a public one first.
 
 ### Speed on one computer
+
+#### #833 — A small graphics card's split is placed without the room its worker takes later
+`P3` · memory · **OPEN** (by arithmetic, not measured) — 2026-12-30 · related: #365, #831
+
+**Now:** #831 leaves that room (~900 MB) when a spawn's split is sized to what its load read of the card. The plan before it is sized to the pool's room,
+which stands in for the reading, and `refit_split_to_the_load` never takes a layer off. With under ~5 GB free the first plan may hold more layers than the
+reading leaves beside the worker's share: a long question there can still be refused although it was planned for.
+**Next:** let the refit move layers to the processor for this, its machine memory admitted (`admit_to_cpu`, as `fit_whole_placement_to_the_load` does).
+**Keep:** no admission may refuse what is already spawned. Needs a 4 GB card, or this one with `max_gpu_vram_mb` and other programs' memory held.
+
+#### #832 — A split's part of a finished conversation is not kept in place where no copy fits
+`P3` · memory, perf-split · **OPEN** — 2026-12-30 · related: #10, #321, #830
+
+**Now:** #830 keeps a finished conversation's own cache where no home holds a whole copy, for a model that runs whole on one computer. A part of a split
+copies its save (`finish_chain_insert`) while the reply is still being written, so it cannot hand its cache over; where no copy fits, the next turn reads
+from its first word on every computer.
+**Next:** the same at the release of the request (`DaemonMsg::ReleaseRequestKv`), keyed by its block chain.
 
 #### #826 — A re-plan within one request finds a peer's room taken by the part it was first given
 `P3` · network, memory · **OPEN** (read in the code, not seen happen) — 2026-12-30 · related: #819, #649
@@ -6560,6 +6577,9 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 
 **Closed 2026-12-28** (#795, #801)
 
+- #831 — A model kept partly on the graphics card could refuse a long question although it had planned for one that long — FIXED 2026-12-30 (`hybrid::short_of_the_planned_conversation`: what the worker takes once it is placed is left free) → `docs/invariants/memory.md` § "A split's processor share is charged to the machine"
+- #830 — Every turn of a long chat with a 20-30B mixture was read again from its first word on a computer short of memory — FIXED 2026-12-30 (`SnapshotHome::InPlace`: the finished cache is kept as it is where no copy fits) → `docs/invariants/memory.md` § "Under WSL2 a card's saved prompts live in host RAM"; a split's part: #832
+- #829 — A model kept partly on the graphics card read a long question 512 tokens at a time, copying its weights to the card for each — FIXED 2026-12-30 (up to 4,096 at a time where the card has the room; what a forward takes is counted exactly) → `docs/invariants/inference.md` § "A mixture-of-experts layer keeps its experts quantized"; the slower first words after it: #832
 - #828 — A computer that dropped out while it read a long prompt in pieces ended the request with an error, where a stand-in was ready — FIXED 2026-12-30 (`PiecesFailed::lost`; since #171 for prompts from 1,024 tokens; found by the release check, no release carried it for shorter ones)
 - #827 — Switching models within five seconds of a reply could be refused on a computer short of memory, where the same question worked a moment later — FIXED 2026-12-30 (`ModelProcessPool::free_vram_before_refusing`: the owner's question takes the idle model's card before it is refused) → `docs/invariants/memory.md` § "`ModelProcessPool::free_vram_for_admission` + `plan_vram_reclaim`"
 - #815 — A computer that restarts over and over says nothing about why — a run's end is told since v0.3.368 (`last_run`), CLOSED on a read 2026-12-30: that rented machine now runs 1.4-2.2 hours at a time and each run was stopped when asked, no `last_run` → `docs/invariants/state-and-config.md` § "A run says how it ended"

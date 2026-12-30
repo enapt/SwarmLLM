@@ -42,7 +42,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use candle_core::{DType, Device, Tensor};
 
-use super::prefix_cache::{narrow_snapshot, KvSnapshot, SnapshotSegment};
+use super::prefix_cache::{narrow_snapshot, narrow_snapshot_as, KvSnapshot, SnapshotSegment};
 
 /// How long a conversation pauses before its saved prompt is written: longer
 /// than an agent's tool call between two turns usually takes, well inside the
@@ -307,7 +307,9 @@ impl DiskTier {
             if fits < self.min_tokens {
                 return Wrote::Skipped("not even its opening fits");
             }
-            let cut = narrow_snapshot(&snap, fits).ok();
+            // A view: `write_tensor` compacts one layer at a time, and the
+            // machine may have no room for the whole of it twice (#830).
+            let cut = narrow_snapshot_as(&snap, fits, true).ok();
             let Some((cut, sizes)) = cut.and_then(|c| sized(&c).map(|s| (c, s))) else {
                 return Wrote::Skipped("it could not be cut to what the disk keeps");
             };
