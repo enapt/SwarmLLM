@@ -3168,6 +3168,9 @@ the same sitting. It agreed with a reply streamed through a node within 3% on Qw
 (FUTURE_WORK #228 (7)). Not `SWARMLLM_PROFILE`'s totals: a forward on a card returns before
 the card has finished, so they undercount.
 
+`--check-rows N` writes a reply and then reads it again N words at a time, as a check of guesses does, with every score
+and with the best word alone (whole / best / best / whole): what a check costs, and whether any word differs.
+
 Every reference family whole on the RTX 3070 Laptop, 2026-10-19 (live node stopped, Windows up
 ~37 h; ours two runs, llama.cpp `4b1a27f` the MEDIAN of its samples — its `avg_ts` can carry one
 outlier sample; tokens a second). Rows marked † were re-measured after FUTURE_WORK #307 and #295 (a)/(b):

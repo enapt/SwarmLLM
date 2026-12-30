@@ -13243,8 +13243,22 @@ answer: 1 for the argmax, `top_k` for a sampled draw, `None` (the whole row) wit
 scratchpad budget, or no `top_k`. `SplitModel::reading_the_best(best, forward)` holds it for one forward, and
 `SplitModel::logits_from`, where every score is made, reads it, adds the words the file suppresses (any of them may stand
 among the best), and asks for the whole row where a scale would turn the order round. A caller that reads more than the
-draw does (a table of followers, a check another computer walks) names none. More than two rows at once are read whole:
-the whole product reads the head once for all of them.
+draw does (a table of followers, a check another computer walks) names none.
+
+**Several rows at once** (2026-12-31: a check of guesses, replies written together) share ONE first reading, up to four
+(`MOST_ROWS`); each row is then judged alone, and one that cannot be told apart is read whole without the others. Past
+four the whole product, which also reads the head once for all its rows, is as quick. `test-split --check-rows N`, a
+Ryzen 7 5800H, arms whole / two / two / whole in one process, ms a check, no word different in any arm
+(`~/swarmllm-gate/n1231/checks.sh`):
+
+| rows | Llama 3.2 3B whole | in two goes | Gemma 2 2B whole | in two goes |
+|---|---|---|---|---|
+| 2 | 49.7, 49.2 | **45.6, 46.3** | 42.9, 43.3 | **37.3, 37.0** |
+| 4 | 49.5, 50.4 | **46.5, 47.5** | 46.9, 50.8 | 49.2, 47.1 |
+| 8 | 64.8, 67.1 | 64.4, 63.8 | 64.5, 65.4 | 64.6, 65.6 |
+| 16 | 117.8, 114.5 | 114.6, 110.8 | 118.8, 118.4 | 127.3, 127.6 |
+
+At four rows Gemma's two arms do not agree with each other; its quickest check was 42.0-43.4 against 45.5-47.5.
 
 **Read** `SWARMLLM_HEAD_LAYOUT=one` for the head laid out for products and read whole, `=file` for a tied table as before.
 `repack::readings()` counts what fired; a reply logs it ("a reply's output head read in two").
@@ -13259,6 +13273,7 @@ release build, the ids the same in every arm; `~/swarmllm-gate/n1229/headreal.ou
 | Qwen2.5 Coder 7B | 116.2, 115.3 | 115.8, 115.4 | **110.2, 109.6** | 11.5 → 5.2 | 52 of 152,064 |
 
 **What a change must keep.** `the_likeliest_words_are_the_whole_heads` (the best, bit for bit, every other word below),
+`a_row_is_told_the_same_among_others_as_alone`,
 `words_too_close_to_tell_apart_are_read_whole` (and the passing over), `a_head_gives_back_the_files_bytes` (a looked-up row,
 a served part), `a_draw_reads_no_more_than_its_best`, `a_forward_read_for_its_best_words_scores_them_as_the_whole_one`.
 Measure on REAL text: a benchmark that feeds one token for ever is the case the first reading cannot answer. A card reads

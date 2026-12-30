@@ -9,6 +9,7 @@ pub async fn test_split_inference(
     prompt_chunk: usize,
     gpu_layers: Option<i32>,
     cpu_moe_layers: usize,
+    check_rows: usize,
 ) -> anyhow::Result<()> {
     use swarmllm::inference::split::{sample_token, SplitModel};
 
@@ -233,5 +234,58 @@ pub async fn test_split_inference(
     println!("Total generated: {} tokens", generated.len());
     println!("Token IDs: {:?}", generated);
 
+    if check_rows > 0 && generated.len() > check_rows {
+        read_again_as_checks(&mut model, &kv_store, &input, &generated, check_rows)?;
+    }
+    Ok(())
+}
+
+/// The reply read again as checks of guesses `rows` words wide, all of them right: whole output head,
+/// best alone, best alone, whole (one process, so the machine's heat falls on both alike).
+fn read_again_as_checks(
+    model: &mut swarmllm::inference::split::SplitModel,
+    kv_store: &swarmllm::inference::split::KvCacheStore,
+    prompt: &candle_core::Tensor,
+    reply: &[u32],
+    rows: usize,
+) -> anyhow::Result<()> {
+    use swarmllm::inference::split::sample_token;
+    for (pass, best) in [None, Some(1), Some(1), None].into_iter().enumerate() {
+        let request = format!("test-checks-{pass}");
+        let prompt_len = prompt.dim(1)?;
+        let run = |model: &mut swarmllm::inference::split::SplitModel, input: &_, at| {
+            tokio::task::block_in_place(|| {
+                model.reading_the_best(best, |model| {
+                    model.forward_verify_all_positions(input, at, kv_store, &request)
+                })
+            })
+            .map_err(|e| anyhow::anyhow!("{e}"))
+        };
+        run(model, prompt, 0)?;
+        let mut took = Vec::new();
+        let mut others = 0;
+        // Whole checks only: a last, narrower one would be timed as another shape.
+        for (i, words) in reply[..reply.len() - 1].chunks_exact(rows).enumerate() {
+            let ids: Vec<i64> = words.iter().map(|&w| w as i64).collect();
+            let input = candle_core::Tensor::from_vec(ids, &[1, rows], &candle_core::Device::Cpu)?;
+            let started = std::time::Instant::now();
+            let scores = run(model, &input, prompt_len + i * rows)?;
+            for r in 0..rows {
+                let pick = sample_token(&scores.narrow(1, r, 1)?.squeeze(1)?, 0.0, 1.0)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                others += usize::from(pick != reply[i * rows + r + 1]);
+            }
+            took.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        took.sort_by(f64::total_cmp);
+        println!(
+            "Checks of {rows}, {}: {:.1} ms each (the quickest {:.1}, {} of them), {others} words other than the reply's",
+            if best.is_some() { "best word alone" } else { "every score" },
+            took[took.len() / 2],
+            took[0],
+            took.len()
+        );
+        kv_store.clear_request(model.kv_model_key(), &request);
+    }
     Ok(())
 }

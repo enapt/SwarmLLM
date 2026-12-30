@@ -196,6 +196,11 @@ enum Commands {
         /// (llama.cpp's `--n-cpu-moe`); 0 keeps them with their layer
         #[arg(long, default_value = "0")]
         cpu_moe_layers: usize,
+        /// Read the finished reply again as checks of guesses this many words
+        /// wide, every score of the output head against the best alone, and
+        /// say what a check takes and whether the words are the same; 0 does not
+        #[arg(long, default_value = "0")]
+        check_rows: usize,
         // `--gpu-layers` is the GLOBAL option above, not one of this
         // command's own: a same-named arg of another type panics clap on
         // access (the `model` comment above; `the_split_test_reads_the_global_gpu_layers`).
@@ -652,6 +657,7 @@ async fn async_main(mut cli: Cli) -> anyhow::Result<()> {
             prompt,
             prompt_chunk,
             cpu_moe_layers,
+            check_rows,
         } => {
             cli::split_test::test_split_inference(
                 cli.model.clone().map(PathBuf::from),
@@ -660,6 +666,7 @@ async fn async_main(mut cli: Cli) -> anyhow::Result<()> {
                 prompt_chunk,
                 cli.gpu_layers,
                 cpu_moe_layers,
+                check_rows,
             )
             .await
         }

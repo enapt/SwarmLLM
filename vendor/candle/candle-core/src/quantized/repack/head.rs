@@ -55,9 +55,11 @@ const SURE: f32 = 8.0;
 const HEAVY: usize = 32;
 const LEARNED_FROM: usize = 8;
 
-/// Activation rows of one product answered this way. Each has a first reading of its own (0.4 of the head),
-/// where the whole product reads the head once for all of them.
-const MOST_ROWS: usize = 2;
+/// Activation rows of one product answered this way. They share ONE first reading ([`HeadInTwo::first_scores`]), as the
+/// whole product reads the head once for all of them: a check of guesses, or several replies written at once. Past four
+/// the whole product's shared reading is as quick (`test-split --check-rows`, a Ryzen 7 5800H: a check of 2 words 7-14%
+/// quicker this way, of 4 up to 6%, of 8 level, of 16 up to 8% slower on Gemma 2 2B).
+const MOST_ROWS: usize = 4;
 
 /// After a row whose first reading told too little apart, this many rows at most are read whole before the
 /// next is tried: 1, 2, 4 ... while none succeeds. A text whose every word is as likely as the next (one
@@ -76,6 +78,19 @@ struct Judged {
     step: Vec<f32>,
     /// Each row's norm of what is left out elsewhere (the mean row taken off), over the square root of the width.
     left_out: Vec<f32>,
+}
+
+/// What one activation row asks of the first reading.
+struct Asked {
+    /// The mean row's part of what is left out: the same for every word.
+    same: f32,
+    /// How far a word's first score may stand from its exact one, over the word's own norm.
+    line: f32,
+    /// The activation in the heavy columns, in steps of `unit`.
+    heavy: [i16; HEAVY],
+    unit: f32,
+    /// What rounding both sides of the heavy columns' sum may add, at most, in a word's steps.
+    rounded: f32,
 }
 
 /// The first activation rows' energy a column.
@@ -252,8 +267,8 @@ impl HeadInTwo {
         Some(self.judged.get_or_init(|| judged))
     }
 
-    /// Is the next row tried, or passed over after rows that told too little apart ([`MOST_PASSED_OVER`])?
-    /// Forwards on one head run one at a time; two at once would at worst try a row more.
+    /// Is the next product tried, or passed over after some that told too little apart ([`MOST_PASSED_OVER`])?
+    /// Forwards on one head run one at a time; two at once would at worst try one more.
     fn worth_a_first_reading(&self) -> bool {
         let left = self.pass_over.load(Ordering::Relaxed);
         self.pass_over.store(left.saturating_sub(1), Ordering::Relaxed);
@@ -308,11 +323,8 @@ impl HeadInTwo {
         self.top[b].d[k].to_f32() * self.top[b].scales[8 * ib + 4 * half + k] as f32 * off_by((h << 4) | l)
     }
 
-    /// Activation row `y`'s `best` likeliest words, told in `out` by their exact scores; every other word
-    /// is told a score below them (or its own). `false`: too many words might be among them, `out` is not
-    /// filled and the whole head is to be read.
-    fn likeliest_of(&self, y: &[BlockQ8K], judged: &Judged, best: usize, out: &mut [f32]) -> bool {
-        let kb = self.kb;
+    /// What activation row `y` asks of the first reading.
+    fn asked(&self, y: &[BlockQ8K], judged: &Judged) -> Asked {
         // The activation's own sums per 16 are its blocks' (`bsums`), as every k-quant kernel reads them.
         let of_mean: f32 = y
             .iter()
@@ -336,17 +348,37 @@ impl HeadInTwo {
         let unit = most / 32767.0;
         // Both sides of the heavy columns' sum are rounded: at most this much of a word's step.
         let rounded = heavy_size / 2.0 + HEAVY as f32 * 127.0 * unit / 2.0;
+        Asked { same, line, heavy, unit, rounded }
+    }
 
+    /// Every word's first score for each row of `ys`, `[rows of ys, words]` into `out`. A group's top bits are read
+    /// from memory once and stay in the core's own cache for every row, so the rows share the reading.
+    fn first_scores(&self, ys: &[BlockQ8K], asked: &[Asked], judged: &Judged, out: &mut [f32]) {
+        let (kb, n) = (self.kb, self.rows);
+        assert!(ys.len() == asked.len() * kb && out.len() == asked.len() * n);
+        let out = Out(out.as_mut_ptr());
         // Tasks of one activation row, as `Repacked::matmul_t` cuts them.
-        out.par_chunks_mut(4).enumerate().with_min_len(32).with_max_len(128).for_each(|(g, four)| {
-            let mut z = [0f32; 4];
-            from_the_top(&self.top[g * kb..(g + 1) * kb], y, &mut z);
-            for k in 0..4 {
-                let sum: i32 = judged.heavy[g][k].iter().zip(&heavy).map(|(&e, &v)| e as i32 * v as i32).sum();
-                four[k] = z[k] - same - judged.step[4 * g + k] * unit * sum as f32;
+        (0..self.groups()).into_par_iter().with_min_len(32).with_max_len(128).for_each(|g| {
+            let out = out;
+            let top = &self.top[g * kb..(g + 1) * kb];
+            for (r, (y, a)) in ys.chunks_exact(kb).zip(asked).enumerate() {
+                let mut z = [0f32; 4];
+                from_the_top(top, y, &mut z);
+                for k in 0..4 {
+                    let sum: i32 = judged.heavy[g][k].iter().zip(&a.heavy).map(|(&e, &v)| e as i32 * v as i32).sum();
+                    let score = z[k] - a.same - judged.step[4 * g + k] * a.unit * sum as f32;
+                    // SAFETY: r < the rows of `ys` and 4 g + k < n, so inside `out`; group `g` is this task's alone.
+                    unsafe { *out.0.add(r * n + 4 * g + k) = score }
+                }
             }
         });
+    }
 
+    /// Activation row `y`'s `best` likeliest words, told in `out` by their exact scores; every other word
+    /// is told a score below them (or its own). `out` holds its first scores ([`Self::first_scores`]).
+    /// `false`: too many words might be among them, and the whole head is to be read.
+    fn likeliest_of(&self, y: &[BlockQ8K], asked: &Asked, judged: &Judged, best: usize, out: &mut [f32]) -> bool {
+        let &Asked { line, rounded, .. } = asked;
         let first = highest(out, best);
         let mut done = vec![false; self.groups()];
         let mut groups: Vec<usize> = first.iter().map(|&w| w as usize / 4).collect();
@@ -634,16 +666,28 @@ impl QuantizedType for HeadInTwo {
             self.whole(&ys, m, dst);
             return Ok(());
         };
-        for (y, out) in ys.chunks(self.kb).zip(dst.chunks_mut(n)) {
-            let found = self.worth_a_first_reading() && {
-                let found = self.likeliest_of(y, judged, best, out);
-                self.learn_from(found);
-                found
-            };
-            READ[if found { 0 } else { 2 }].fetch_add(1, Ordering::Relaxed);
-            if !found {
-                self.whole(y, 1, out);
+        if !self.worth_a_first_reading() {
+            READ[2].fetch_add(m as u64, Ordering::Relaxed);
+            self.whole(&ys, m, dst);
+            return Ok(());
+        }
+        let asked: Vec<Asked> = ys.chunks_exact(self.kb).map(|y| self.asked(y, judged)).collect();
+        self.first_scores(&ys, &asked, judged, dst);
+        let mut unsure = Vec::new();
+        for (r, ((y, a), out)) in ys.chunks_exact(self.kb).zip(&asked).zip(dst.chunks_exact_mut(n)).enumerate() {
+            if !self.likeliest_of(y, a, judged, best, out) {
+                unsure.push(r);
             }
+        }
+        // One lesson a product: a row read whole after the first reading costs more than the first reading saved.
+        self.learn_from(unsure.is_empty());
+        READ[0].fetch_add((m - unsure.len()) as u64, Ordering::Relaxed);
+        READ[2].fetch_add(unsure.len() as u64, Ordering::Relaxed);
+        match unsure[..] {
+            [] => {}
+            [r] => self.whole(&ys[r * self.kb..(r + 1) * self.kb], 1, &mut dst[r * n..(r + 1) * n]),
+            // One reading of the head for all of them, the told ones' best the same bits.
+            _ => self.whole(&ys, m, dst),
         }
         Ok(())
     }
@@ -924,7 +968,7 @@ mod tests {
         assert!(judged.columns.contains(&7) && judged.columns.contains(&(k - 3)), "{:?}", judged.columns);
         let mut few = 0;
         for (i, best) in [1usize, 1, 5, 40, 40].into_iter().enumerate() {
-            let m = 1 + i % MOST_ROWS;
+            let m = [1, 2, 3, 9, MOST_ROWS][i];
             let lhs = activations(&plain, kb, m, 50 + i as u64);
             let want = whole(&head, m, k, rows, &lhs);
             let mut got = vec![0f32; m * rows];
@@ -945,6 +989,31 @@ mod tests {
             }
         }
         assert!(few > 0, "no row was answered from its first reading");
+    }
+
+    /// Rows of one product share a reading and nothing else: each is told what it is told alone, and one that cannot be
+    /// told apart is read whole without the others.
+    #[test]
+    fn a_row_is_told_the_same_among_others_as_alone() {
+        let (rows, kb) = (4096, 1);
+        let (plain, head, _) = heads(rows, kb, 19);
+        let learn = activations(&plain, kb, LEARNED_FROM, 2);
+        head.likeliest((LEARNED_FROM, QK_K, rows), &learn, 1, &mut vec![0f32; LEARNED_FROM * rows]).unwrap();
+        let mut lhs = activations(&plain, kb, MOST_ROWS, 8);
+        let mut r = numbers(4);
+        lhs[2 * QK_K..3 * QK_K].iter_mut().for_each(|v| *v = r() * 0.01);
+        let mut together = vec![0f32; MOST_ROWS * rows];
+        let before = readings();
+        head.likeliest((MOST_ROWS, QK_K, rows), &lhs, 40, &mut together).unwrap();
+        let after = readings();
+        assert!(after[0] >= before[0] + MOST_ROWS as u64 - 1 && after[2] > before[2], "{before:?} {after:?}");
+        for (i, (y, got)) in lhs.chunks(QK_K).zip(together.chunks(rows)).enumerate() {
+            let mut alone = vec![0f32; rows];
+            head.pass_over.store(0, Ordering::Relaxed);
+            head.likeliest((1, QK_K, rows), y, 40, &mut alone).unwrap();
+            assert!(got.iter().zip(&alone).all(|(a, b)| a.to_bits() == b.to_bits()), "row {i}");
+        }
+        assert_eq!(together[2 * rows..3 * rows], whole(&head, 1, QK_K, rows, &lhs[2 * QK_K..3 * QK_K]));
     }
 
     /// An activation of the heavy columns alone leaves nothing for the norms to judge: what is left is the
