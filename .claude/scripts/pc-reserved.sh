@@ -26,7 +26,7 @@ if t.startswith(("[system", "<task-notification", "<system", "<local-command", "
 pc = r"(?:my|the|this) (?:pc|computer|laptop|machine|desktop)\b"
 apps = r"(?:chrome|browser|firefox|edge|photoshop|blender|unity|steam|(?:a|my|some|the) (?:video )?games?|games?)\b"
 free = [rf"\b(?:done|finished) (?:with|on|using) {pc}", rf"\byou (?:can|may) (?:use|have|take) (?:{pc}|it now)",
-        rf"{pc} is (?:free|yours|all yours)", r"\bgood ?night\b", r"\b(?:going|off|heading) to (?:bed|sleep)\b",
+        rf"{pc} is (?:free|yours|all yours)", r"\bgood ?night\b", r"\bsee (?:you|ya|u) (?:in the morning|tomorrow)\b", r"\bi(?:\x27| a)?m done (?:for (?:tonight|today|the (?:day|night))|now)\b", r"^i(?:\x27| a)?m done\b[.!]*$", r"\b(?:going|off|heading) to (?:bed|sleep)\b",
         r"\bi(?:\x27| a)?m (?:off|leaving|heading out|going out)\b"]
 want = [r"\bi(?:\x27| a)?m (?:still |just )?gaming\b", rf"\b(?:use|using|need|needs|want|on) {pc}", rf"\bi(?:\x27ll| will)? ?(?:have to|need to|want to|wanna|gotta|got to|am going to|\x27m going to|\x27m gonna|\x27m) (?:be )?(?:use|using|play|playing|open|work on|work in|edit in) (?:on )?{apps}",
         rf"{pc} (?:is|feels|got|\x27s) (?:so |really |very |too )?(?:slow|laggy|lagging|unusable)"]
@@ -50,9 +50,12 @@ reserve|i'm gonna play a game
 reserve|im still gaming
 free|ok im done with my pc
 free|you can use the pc now
+free|im done, see you in the morning
+free|im done
 free|good night, ship it when it's ready
 nothing|hows it going
 nothing|i was gaming
+nothing|i'm done reading your summary, what about the split speed?
 nothing|great work
 nothing|ensure we get some stuff that gives us the gains buddy. review around 4pm for release if appropriate
 nothing|does it work on a computer without a card? open the browser tab in the test
