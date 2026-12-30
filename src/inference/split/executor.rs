@@ -1503,7 +1503,7 @@ impl SplitModel {
     /// attention layers call the same `run_attention`, and its DeltaNet layers
     /// read no mask at all — leaving them out kept every Qwen 3.5 check of
     /// several positions off the graph, at 2-3× a captured step.
-    fn mask_is_read(&self) -> bool {
+    pub(super) fn mask_is_read(&self) -> bool {
         #[cfg(feature = "flash-attn")]
         {
             let flash_takes_it = self.device.is_cuda()

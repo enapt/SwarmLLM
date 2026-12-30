@@ -691,6 +691,78 @@ pub(crate) fn device_free_margin_bytes(total_bytes: u64) -> u64 {
     (total_bytes / 100 * DEVICE_FREE_MARGIN_PCT).max(DEVICE_FREE_MARGIN_MIN_BYTES)
 }
 
+/// What a prompt forward that copies weights to the card may take of `room_bytes`
+/// free there: three quarters of what other programs are not left
+/// ([`a_prompt_forward_leaves`]). The pool is primed with one block a third
+/// larger than the forward's predicted take
+/// ([`block_of_a_prompt_forward`]), its idle pieces handed back first where both
+/// do not fit (`cuda_pool::hand_back_pieces`). A quarter, the pool's own
+/// fragments took: gpt-oss-20b's 3,860 tokens, predicted 5% short, grew the pool
+/// past its block and left an 8 GB card 0 MB (2026-12-30).
+///
+/// Not the room less the whole margin ([`device_free_margin_bytes`]), which is
+/// kept FOR a forward's activations: they were counted twice, and beside a full
+/// conversation an 8 GB card read 7,479 tokens in 15 forwards, each copying a
+/// 30B mixture's experts again (#829). The pool hands back what it grew by as
+/// the forward ends (`cuda_pool::hold_driver_margin`). Under WSL2 a forward past
+/// the card does not fail, it spills: 5.9 s for one of 2.6.
+/// `SWARMLLM_PROMPT_FORWARD_LEAVES=margin`: the margin, as before, the A/B.
+pub(crate) fn a_prompt_forward_may_take(room_bytes: u64, total_bytes: u64) -> u64 {
+    let room = room_bytes.saturating_sub(a_prompt_forward_leaves(total_bytes));
+    if prompt_forwards_leave_the_margin() {
+        room
+    } else {
+        room / 4 * 3
+    }
+}
+
+/// The block a pool is primed with for a forward predicted to take `bytes`: a
+/// third over, for the pool's fragments and a prediction that falls short.
+pub(crate) fn block_of_a_prompt_forward(bytes: u64) -> u64 {
+    bytes.saturating_add(bytes / 3)
+}
+
+/// What `bytes` of KNOWN size a forward adds — its caches' new buffers, the copy
+/// ring — count of [`a_prompt_forward_may_take`]: themselves, without the
+/// third a predicted take is given.
+pub(crate) fn known_bytes_of_a_prompt_forward(bytes: u64) -> u64 {
+    if prompt_forwards_leave_the_margin() {
+        bytes
+    } else {
+        bytes.div_ceil(4).saturating_mul(3)
+    }
+}
+
+/// The room a prompt forward of `takes` bytes needs free: the least that
+/// [`a_prompt_forward_may_take`] gives it, to a few bytes.
+pub(crate) fn room_for_a_prompt_forward(takes: u64, total_bytes: u64) -> u64 {
+    let holds = if prompt_forwards_leave_the_margin() {
+        takes
+    } else {
+        takes.div_ceil(3).saturating_mul(4)
+    };
+    holds.saturating_add(a_prompt_forward_leaves(total_bytes))
+}
+
+/// What of the card a prompt forward leaves free, its pool's block included.
+pub(crate) fn a_prompt_forward_leaves(total_bytes: u64) -> u64 {
+    if prompt_forwards_leave_the_margin() {
+        device_free_margin_bytes(total_bytes)
+    } else {
+        LEFT_TO_OTHER_PROGRAMS_BYTES
+    }
+}
+
+/// What a prompt forward leaves the desktop and other programs of the card for
+/// the few seconds it runs.
+const LEFT_TO_OTHER_PROGRAMS_BYTES: u64 = 128 << 20;
+
+fn prompt_forwards_leave_the_margin() -> bool {
+    static MARGIN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MARGIN
+        .get_or_init(|| std::env::var("SWARMLLM_PROMPT_FORWARD_LEAVES").as_deref() == Ok("margin"))
+}
+
 /// The KV budget as the card can honour it NOW.
 ///
 /// **The load-time budget is a prediction; the card is the fact.**
@@ -1878,6 +1950,36 @@ mod tests {
             24 * gib / 100 * DEVICE_FREE_MARGIN_PCT
         );
         assert!(device_free_margin_bytes(24 * gib) > DEVICE_FREE_MARGIN_MIN_BYTES);
+    }
+
+    /// A prompt forward that copies weights may take the room but its block's
+    /// third and what other programs are left (#829) — more than the margin
+    /// left it on an 8 GB card, and what a placement sets aside for one is the
+    /// room that gives it.
+    #[test]
+    fn a_prompt_forward_leaves_its_block_and_other_programs_their_share() {
+        let mb = 1u64 << 20;
+        let card = 8_192 * mb;
+        let may = |room: u64| a_prompt_forward_may_take(room * mb, card);
+        assert_eq!(may(128), 0);
+        assert_eq!(may(50), 0);
+        // Its block and what others are left are the room, no more.
+        let block = block_of_a_prompt_forward(may(1_057));
+        assert!(block + a_prompt_forward_leaves(card) <= 1_057 * mb);
+        // The forward that left nothing: predicted 5% short, its pool a quarter
+        // over what it took.
+        assert!(block >= may(1_057) / 100 * 105 / 4 * 5);
+        let by_the_margin = |room: u64| room * mb - device_free_margin_bytes(card);
+        assert!(may(740) > by_the_margin(740));
+        // A new cache is charged its bytes: 1,000 MB hold a take of 204 beside
+        // one of 600, where a third on both would leave it 54.
+        let beside = known_bytes_of_a_prompt_forward(600 * mb);
+        assert_eq!((may(1_000) - beside) / mb, (1_000 - 128 - 600) * 3 / 4);
+        for takes in [1, 399 * mb, 741 * mb + 3] {
+            let room = room_for_a_prompt_forward(takes, card);
+            assert!(a_prompt_forward_may_take(room, card) >= takes);
+            assert!(a_prompt_forward_may_take(room - 16, card) < takes);
+        }
     }
 
     /// Gemma 3's shape: five layers in six keep a 1,024-position window. Past

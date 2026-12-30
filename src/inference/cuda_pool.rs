@@ -536,6 +536,82 @@ pub(crate) fn prime(device: &Device, kind: PoolKind, bytes: u64) -> Option<Durat
     None
 }
 
+/// Before `kind`'s pool is primed with a block of `bytes`: where the driver has
+/// not that much and `leave` beside it, hand back everything the pool holds idle
+/// and answer the block it now has room for. `None` where the block fits as it
+/// is, or the pool could not be trimmed: [`prime`] as ever.
+///
+/// Idle memory is room to every budget here ([`reusable_bytes`]) but lies in
+/// pieces around what stayed, and a block that finds none large enough is new
+/// memory: a prompt forward beside a full card held 84-281 MB past its own take,
+/// whatever its width, and left a 14B's 8 GB card 0-60 MB free where 200 were
+/// promised (2026-12-30, #829). PyTorch's `cudaMallocAsync` allocator trims its
+/// pool to nothing and asks again when the driver refuses; under WSL2 it never
+/// refuses, it spills, so the pieces go before the forward. The caller has just
+/// synchronized. `SWARMLLM_PROMPT_POOL_PIECES=keep`, the A/B.
+pub(crate) fn hand_back_pieces(
+    device: &Device,
+    kind: PoolKind,
+    bytes: u64,
+    leave: u64,
+) -> Option<u64> {
+    if !pieces_go_back() {
+        return None;
+    }
+    #[cfg(feature = "candle-cuda")]
+    if let Device::Cuda(dev) = device {
+        return match cuda::hand_back_pieces(dev, kind, bytes.saturating_add(leave)) {
+            Ok(free) => free.map(|free| bytes.min(free.saturating_sub(leave))),
+            Err(e) => {
+                tracing::debug!(error = %e, pool = ?kind, "card pool: its pieces could not go back");
+                None
+            }
+        };
+    }
+    let _ = (device, kind, bytes, leave);
+    None
+}
+
+fn pieces_go_back() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_PROMPT_POOL_PIECES").as_deref() != Ok("keep"))
+        && keep_enabled()
+}
+
+/// What the cache pool holds idle past the `keep_idle` bytes this forward's
+/// caches take goes back to the driver, as far as it is short of the `needs`
+/// bytes a prompt forward asks of it. That memory is room to every budget
+/// ([`reusable_bytes`]), but a forward's scratch comes from the other pool, and
+/// `hold_driver_margin` gives back no more than the margin's worth: a wide
+/// forward was promised the rest and grew past the card for it (#829). Prior
+/// art: PyTorch's `cudaMallocAsync` allocator trims its one pool to 0 and asks
+/// again when the driver refuses (`CUDAMallocAsyncAllocator.cpp`); here two
+/// pools share the card, so the other one gives too. Returns the MB released,
+/// `None` where nothing was due.
+pub(crate) fn cache_pool_lends(device: &Device, keep_idle: u64, needs: u64) -> Option<u64> {
+    if !pieces_go_back() {
+        return None;
+    }
+    #[cfg(feature = "candle-cuda")]
+    if let Device::Cuda(dev) = device {
+        let before = pools(device)?.cache?;
+        let free = cuda::driver_free(dev).ok()?;
+        let keep = cache_pool_keeps(before, keep_idle, free, needs)?;
+        let (after, _) = cuda::trim_keeping(dev, PoolKind::Cache, keep).ok()??;
+        return Some(before.reserved.saturating_sub(after.reserved) >> 20).filter(|mb| *mb > 0);
+    }
+    let _ = (device, keep_idle, needs);
+    None
+}
+
+/// [`cache_pool_lends`], apart from the driver: the bytes the pool may keep.
+#[cfg(any(feature = "candle-cuda", test))]
+fn cache_pool_keeps(pool: PoolUsage, keep_idle: u64, driver_free: u64, needs: u64) -> Option<u64> {
+    let keep = bytes_to_keep_for_margin(pool, driver_free, needs)?
+        .max(pool.used.saturating_add(keep_idle));
+    (keep < pool.reserved).then_some(keep)
+}
+
 /// Hand what every pool holds unused back to the driver, after synchronizing
 /// so buffers freed on the stream count as unused. Returns the figures before
 /// and after, or `None` where there is nothing to trim or it could not be read.
@@ -1241,6 +1317,23 @@ mod cuda {
         Ok(Some((read(pool)?, free as u64)))
     }
 
+    pub(super) fn driver_free(dev: &candle_core::CudaDevice) -> Result<u64, DriverError> {
+        Ok(dev.cuda_stream().context().mem_get_info()?.0 as u64)
+    }
+
+    /// The driver's free memory once `kind`'s pool holds nothing idle, where it
+    /// had not `needs` free; `None` where it had, or there is no such pool.
+    pub(super) fn hand_back_pieces(
+        dev: &candle_core::CudaDevice,
+        kind: PoolKind,
+        needs: u64,
+    ) -> Result<Option<u64>, DriverError> {
+        if driver_free(dev)? >= needs {
+            return Ok(None);
+        }
+        Ok(trim_keeping(dev, kind, 0)?.map(|(_, free)| free))
+    }
+
     /// See [`super::cache_stuck_past`].
     pub(super) fn cache_stuck_past(
         dev: &candle_core::CudaDevice,
@@ -1443,6 +1536,28 @@ mod tests {
             cache: None,
         };
         assert_eq!(hold_driver_margin(&Device::Cpu, one, 0, 409 * MB), None);
+    }
+
+    /// A prompt forward is lent what the cache pool holds idle, as far as the
+    /// driver is short of the forward's block, and never what this forward's own
+    /// caches are about to take there (#829). By the margin alone, 291 MB of a
+    /// finished conversation's 600 stayed where no forward could take them.
+    #[test]
+    fn the_cache_pool_lends_a_prompt_forward_its_idle_memory_but_its_own_caches() {
+        const MB: u64 = 1 << 20;
+        let pool = PoolUsage {
+            reserved: 1_500 * MB,
+            used: 900 * MB,
+        };
+        let keeps = |own: u64, free: u64, needs: u64| {
+            cache_pool_keeps(pool, own * MB, free * MB, needs * MB).map(|b| b / MB)
+        };
+        assert_eq!(keeps(0, 409, 700), Some(1_209), "the shortfall, no more");
+        assert_eq!(keeps(0, 100, 1_100), Some(900), "all that is idle");
+        assert_eq!(keeps(450, 100, 1_100), Some(1_350), "less the caches' own");
+        assert_eq!(keeps(600, 100, 1_100), None, "nothing past their own");
+        assert_eq!(keeps(0, 700, 700), None, "the driver has it");
+        assert_eq!(cache_pool_lends(&Device::Cpu, 0, 700 * MB), None);
     }
 
     /// The vendored candle's scope (#367 (d)): a card buffer allocated inside

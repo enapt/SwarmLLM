@@ -1086,9 +1086,27 @@ pub(crate) struct BankShape {
     pub slot_bytes: u64,
     pub experts: usize,
     pub picks: usize,
+    /// The model's width and an expert's own.
+    pub hidden: usize,
+    pub mid: usize,
+    /// A dense feed-forward runs beside the experts (`layers::DenseBeside`).
+    pub dense_beside: bool,
 }
 
 impl BankShape {
+    /// Card bytes a prompt forward of `tokens` takes for this layer: the stack
+    /// of its experts, every token's own rows and a block's picks' (#829) — what
+    /// `SplitModel::prompt_reader` predicts of it before one is measured.
+    pub fn prompt_forward_bytes(&self, tokens: usize) -> u64 {
+        use crate::inference::layers::{
+            copied_experts_block, experts_own_row_elems, picks_rows_bytes,
+        };
+        let own = 4 * experts_own_row_elems(self.experts, self.hidden, self.dense_beside) * tokens;
+        let block = tokens.min(copied_experts_block().unwrap_or(tokens));
+        let picks = picks_rows_bytes(self.picks, self.hidden, self.mid, 1) * block;
+        self.slot_bytes * self.experts as u64 + (own + picks) as u64
+    }
+
     /// The fewest slots worth a bank: an eighth of the layer's experts and
     /// two tokens' picks. Fewer, and the experts it misses cost more to copy
     /// over the bus than the processor takes to compute them. On
@@ -1193,6 +1211,9 @@ pub(crate) fn bank_shape(ct: &gguf_file::Content, layer: usize) -> Option<BankSh
         slot_bytes: bytes(gate) + bytes(up) + bytes(down),
         experts,
         picks: picks.clamp(1, experts),
+        hidden: down.2,
+        mid: down.3,
+        dense_beside: info("ffn_down").is_some(),
     })
 }
 

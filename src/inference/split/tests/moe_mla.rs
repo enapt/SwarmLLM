@@ -1881,6 +1881,35 @@ fn a_prompts_processor_experts_go_to_the_card_only_where_it_can_take_them() {
     };
     assert!(given(&layers[0]) && !given(&layers[1]));
 
+    // #829: the copied experts' picks are read a block of tokens at a time, so
+    // past the block a prompt token costs the layer the experts' own rows, and
+    // its projections' only where those outgrow the stack (they do in this
+    // small layer). Red under `SWARMLLM_COPIED_EXPERTS_BLOCK=whole`.
+    let slope = crate::inference::layers::prompt_bytes_per_token(layers);
+    let attention = 4 * (hidden + hidden);
+    let own = crate::inference::layers::experts_own_row_elems(n_experts, hidden, false);
+    assert_eq!(own, n_experts + 6 * hidden);
+    assert_eq!(slope.per_token as usize, 4 * (attention + own));
+    // Qwen3-30B-A3B's: 208 MiB of experts a layer beside ~17,280 elements of
+    // its projections' rows, gone before the experts are copied.
+    let own = crate::inference::layers::experts_own_row_elems(128, 2048, false);
+    let charged = crate::inference::layers::rows_beside_a_stack(17_280, own, 208 << 20);
+    assert_eq!(charged, own);
+    // Gemma 4 26B-A4B's dense branch leaves three rows more while they run.
+    let beside = crate::inference::layers::experts_own_row_elems(128, 2816, true);
+    assert_eq!(beside, 128 + 9 * 2816);
+    assert_eq!(
+        slope.per_block_token as usize,
+        plain.bytes_a_tokens_picks_hold()
+    );
+    assert!(slope.block_tokens > 0 && slope.per_block_token > slope.per_token);
+    // Two picks: the input as Q8_1 beside gate's and up's rows and the two the
+    // activation makes of them.
+    assert_eq!(
+        plain.bytes_a_tokens_picks_hold(),
+        2 * (hidden + hidden / 8 + 4 * 4 * intermediate)
+    );
+
     // The chunk ceiling's question: a split reads 512 tokens a forward only
     // when EVERY processor layer sends its prompt's experts to the card.
     model.layer_devices = vec![device.clone(); 2];

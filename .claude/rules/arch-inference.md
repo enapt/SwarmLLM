@@ -80,7 +80,7 @@ A head is read in two goes for a caller that names its best: `SplitModel::readin
 
 ## Several rows on a card go to llama.cpp's int8 tensor-core MMQ (#325)
 
-`dequantize_matmul` sends ≥ 9 rows to llama.cpp's MMQ where `swarm_mmq_available()` (`mmq_few_rows_line(dtype)`: fewer); so do experts (`layers::expert_kernel`, #771; `moe_card::MmqPairs`; A/B `…_MOE_CARD_PROMPT=wmma`). Keep it in `namespace swarm_ggml` (guard `the_vendored_mmq_keeps_its_own_namespace`); nothing may reach llama.cpp's `CUDA_CHECK` / `GGML_ASSERT`. A/B `…_QMATMUL_MMQ=dp4a`; `mmq_mma_products()` / `expert_mmq_products()` prove it. Operand checks: at least, never exactly (#821). Few rows of large k-quants go to `mul_mat_via_rows_tc` (`rows_tc_takes`). MMQ's library keeps its 8.6 machine code (`MMQ_ALSO_FOR_CONSUMER_AMPERE`); no 12.x.
+`dequantize_matmul` sends ≥ 9 rows to llama.cpp's MMQ where `swarm_mmq_available()` (`mmq_few_rows_line(dtype)`: fewer); so do experts (`layers::expert_kernel`, #771; `moe_card::MmqPairs`; A/B `…_MOE_CARD_PROMPT=wmma`). Keep it in `namespace swarm_ggml` (guard `the_vendored_mmq_keeps_its_own_namespace`); nothing may reach llama.cpp's `CUDA_CHECK` / `GGML_ASSERT`. A/B `…_QMATMUL_MMQ=dp4a`; `mmq_mma_products()` / `expert_mmq_products()` prove it. Operand checks: at least, never exactly (#821). Few rows of large k-quants: `mul_mat_via_rows_tc` (`rows_tc_takes`). MMQ's library keeps its 8.6 machine code (`MMQ_ALSO_FOR_CONSUMER_AMPERE`); no 12.x.
 
 → `docs/invariants/inference.md` § "A card multiplies several rows with llama.cpp's int8 tensor-core MMQ"
 
@@ -152,7 +152,7 @@ On ARM `gemm` multiplies one row and several differently: make every matmul it r
 
 ## Local speculative decoding — `inference::model_worker::ngram_spec_eligible`
 
-The one answer to "may this request be speculated?" (admission AND the loop); a solo request guesses via `diverts_to_guess`; check rows read once: `CheckRows`. A request queued behind a guessing reply moves it into the batch at a round's end (`ReplyEnd::JoinedTheBatch`); there replies guess in turns or all are drafted for and checked in one pass, as measured (`guessing_turns`). Several requests' rows are ONE stack, end to end (`layers::RequestInStack`).
+The one answer to "may this request be speculated?" (admission AND the loop); a solo request guesses via `diverts_to_guess`; check rows read once: `CheckRows`. A request queued behind a guessing reply moves it into the batch (`ReplyEnd::JoinedTheBatch`), where replies guess in turns or in one pass, as measured (`guessing_turns`). Several requests' rows are ONE stack, end to end (`layers::RequestInStack`).
 
 → `docs/invariants/inference.md` § "A guessing reply joins the batch", § "Replies that share a worker guess in turns", § "Several requests' rows go through a layer as ONE stack"
 
@@ -186,7 +186,7 @@ Shard-0 tensors a later-layer node needs are ONE list, **`GgufTensorMeta::sideca
 
 ## A whole model guesses where the n-gram has nothing: its own head, a block drafter, a sibling (#425, #428, #541)
 
-Each takes committed positions only; a failure stops it, never the reply; a head or drafter loads only where a whole conversation fits (or lends) and replaces a card split's guesses (`has_a_trained_guesser`). Gemma 4's helper (`split::shared_kv_head`) takes no block drafter. `split::mtp` (`block_to_load`; `…_MTP=0`); `split::block_drafter` (`…_BLOCK_DRAFTER=0`); a sibling, chosen ONLY by `engine_drafter::beside_a_whole_model` (`…_SIBLING_DRAFTER=0`), sits at `SplitModel::sibling_seat`, charged in `sibling_home`, and lends room, as a whole model's drafter does: `sibling_beside` answers for it; a refusing path calls `give_back_the_lent_room` first.
+Each takes committed positions only; a failure stops it, never the reply; a head or drafter loads only where a whole conversation fits (or lends) and replaces a card split's guesses (`has_a_trained_guesser`). Gemma 4's helper (`split::shared_kv_head`) takes no block drafter. `split::mtp` (`block_to_load`; `…_MTP=0`); `split::block_drafter` (`…_BLOCK_DRAFTER=0`); a sibling, chosen ONLY by `engine_drafter::beside_a_whole_model` (`…_SIBLING_DRAFTER=0`), sits at `SplitModel::sibling_seat`, charged in `sibling_home`, and lends room (`sibling_beside`); a refusing path calls `give_back_the_lent_room` first.
 
 → `docs/invariants/inference.md` § "A file's own guess head", § "A block drafter", § "A whole model guesses with a small sibling"
 
@@ -260,15 +260,15 @@ Every surface writes **`vision::MEDIA_MARKER`**; **`vision::splice_image_rows`**
 
 ## A mixture-of-experts layer keeps its experts QUANTIZED
 
-**`split::loader::load_moe_ffn`** is the one MoE loader; **`moe_card::kernel_type`** the types the card kernels read (guard `every_type_the_card_moe_kernels_are_handed_is_launched`). A feed-forward runs via **`FfnVariant::forward`**, never a `match`; a selection bias is a REQUIRED router argument. Too big for the card it is placed BY USE: **`split::bank_shape`** says if a layer keeps a bank, for pool (`split_geometry`, `ExpertsKeptBy` REQUIRED) and loader; A/B `SWARMLLM_EXPERT_BANK=0`; a block drafter's room is left beside the slots (`slots_beside_a_drafter`); its memory is `PinnedHost::filled`. A card picks, weighs, gates and sums in vendored kernels, the same bits (`moe_card::top_k_ids` … `sum_over_picks`; A/B `…_MOE_ROUTE_KERNELS=0`).
+**`split::loader::load_moe_ffn`** is the one MoE loader; **`moe_card::kernel_type`** the types the card kernels read (guard `every_type_the_card_moe_kernels_are_handed_is_launched`). A feed-forward runs via **`FfnVariant::forward`**, never a `match`; a selection bias is REQUIRED. Too big for the card, placed BY USE: **`split::bank_shape`** says if a layer keeps a bank, for pool (`split_geometry`, `ExpertsKeptBy` REQUIRED) and loader; A/B `SWARMLLM_EXPERT_BANK=0`; the slots leave a block drafter and a wide prompt forward room (`slots_beside_a_drafter`, `slots_beside_a_prompt`); its memory is `PinnedHost::filled`. A card picks, weighs, gates and sums in vendored kernels, the same bits (`moe_card::top_k_ids` … `sum_over_picks`; A/B `…_MOE_ROUTE_KERNELS=0`).
 
 → `docs/invariants/inference.md` § "A mixture-of-experts layer keeps its experts…", § "Placed by use: expert banks", the Gemma 4 26B-A4B, GLM-4.5, gpt-oss sections
 
 ## A card/processor split multiplies a prompt on the card (#138)
 
-A forward of ≥ `PROMPT_ON_CARD_MIN_TOKENS` copies each processor-held weight to the card ONCE for the call, its token blocks too (`Mlp::copied_for_blocks`), cut at **`Mlp::copied_block_tokens`** (forward AND slope); **`layers::QMatMul::forward` / `forward_shared`** are the ONE choke point. `to_device` on a view copies the whole storage: `force_contiguous()` first. A/B `…_PROMPT_CARD_PROJECTIONS=0`, `…_FFN_BLOCK_COPIES=each`, `…_COPIED_FFN_BLOCK=budget`, `…_EXPERT_COPY_BESIDE=0`.
+A forward of ≥ `PROMPT_ON_CARD_MIN_TOKENS` copies each processor-held weight to the card ONCE, its token blocks too (`Mlp::copied_for_blocks`), cut at **`Mlp::copied_block_tokens`** (forward AND slope); **`layers::QMatMul::forward` / `forward_shared`** are the ONE choke point. `to_device` on a view copies the whole storage: `force_contiguous()` first. A mixture's picks: blocks on one stack (`copied_experts_block`, price `rows_beside_a_stack`, #829). A/B `…_PROMPT_CARD_PROJECTIONS=0`, `…_FFN_BLOCK_COPIES=each`, `…_COPIED_FFN_BLOCK=budget`, `…_EXPERT_COPY_BESIDE=0`.
 
-→ `docs/invariants/inference.md` § "A split's processor-held experts read a prompt on the card" and its two siblings (projections, layers)
+→ `docs/invariants/inference.md` § "A split's processor-held experts read a prompt on the card" and its siblings, § "A split's prompt chunk…"
 
 ## A card/processor split is placed in EVERY per-layer loop, and offered only where the loader makes it
 

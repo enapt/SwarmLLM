@@ -2393,6 +2393,7 @@ fn a_prompt_forward_is_predicted_from_the_last_one_measured() {
         tokens: 512,
         index_pos: 0,
         took_bytes: 900 << 20,
+        masked: true,
     };
     let per = PromptTokenBytes {
         activations: PromptActivationBytes {
@@ -2401,6 +2402,7 @@ fn a_prompt_forward_is_predicted_from_the_last_one_measured() {
         },
         kept: 80 << 10,
         history: 24 << 10,
+        mask: true,
     };
     let mask = |t: u64, at: u64| 8 * t * (at + t);
     let kept = |t: u64| t * (80 << 10);
@@ -2449,6 +2451,7 @@ fn a_reserved_prompts_first_chunk_is_sized_beside_its_whole_reservation() {
         tokens: 79,
         index_pos: 0,
         took_bytes: 219 << 20,
+        masked: true,
     };
     let per = PromptTokenBytes {
         activations: PromptActivationBytes {
@@ -2457,6 +2460,7 @@ fn a_reserved_prompts_first_chunk_is_sized_beside_its_whole_reservation() {
         },
         kept: 96 << 10,
         history: 0,
+        mask: true,
     };
     let budget = 1_169u64 << 20;
     // What each token keeps, the way a chunk was sized before.
@@ -2543,6 +2547,7 @@ fn a_reserved_requests_first_chunk_on_a_card_is_sized_beside_its_reservation() {
         tokens: 64,
         index_pos: 0,
         took_bytes: 64 << 10,
+        masked: true,
     });
     let room = |reader: PromptReader| match reader {
         PromptReader::CardCopyingWeights { room_tokens } => room_tokens,
@@ -2578,6 +2583,7 @@ fn a_reserved_requests_first_chunk_on_a_card_is_sized_beside_its_reservation() {
         per_token: 1 << 10,
         per_block_token: 0,
         block_tokens: 0,
+        even_pieces: false,
     };
     let began = model.begin_prompt_measure(&store, "unreserved", 0, 64, 0);
     assert!(began.is_some(), "a forward of 64 positions is measured");
@@ -2588,6 +2594,119 @@ fn a_reserved_requests_first_chunk_on_a_card_is_sized_beside_its_reservation() {
     let began = model.begin_prompt_measure(&store, "unreserved", 0, 64, 0);
     model.end_prompt_measure(began, &store, "unreserved", 64, 0);
     assert_ne!(took(&model), Some(64 << 10), "a whole one replaces it");
+}
+
+/// **A model placed by use sizes its first prompt forward too** (#829): all it
+/// copies is a stack of experts whose size is known, so the forward is
+/// predicted from the stack alone. Read at the floor of 512 tokens, a worker's
+/// first question copied every expert once more than it had to, ~1.4 s of a
+/// 30B's 6.3. A split that copies weights through the ring, or turns them to
+/// halves, still measures one first; a measured forward always wins.
+#[test]
+fn a_first_prompt_forward_is_sized_by_its_expert_stack_alone() {
+    use crate::inference::layers::PromptActivationBytes;
+    use crate::inference::split::model::{
+        tokens_that_fit, MeasuredPrompt, PromptRoom, PromptTokenBytes,
+    };
+    let stack = 208u64 << 20;
+    let room = PromptRoom {
+        stack_bytes: stack,
+        stack_alone: true,
+        ..Default::default()
+    };
+    let known = room.known().expect("a stack alone is known");
+    assert_eq!((known.tokens, known.took_bytes), (0, stack));
+    let per = PromptTokenBytes {
+        activations: PromptActivationBytes {
+            per_token: 48 << 10,
+            per_block_token: 112 << 10,
+            block_tokens: 1024,
+            even_pieces: true,
+        },
+        kept: 0,
+        history: 0,
+        mask: false,
+    };
+    assert_eq!(
+        known.predicted_bytes(per, 2048, 0),
+        stack + 2048 * (48 << 10) + 1024 * (112 << 10)
+    );
+    // 416 MiB hold exactly those 2,048 tokens; the floor alone was read before.
+    let fit = |budget: u64| tokens_that_fit(known, per, 0, budget, 512..4097, None);
+    assert_eq!(fit(416 << 20), 2048);
+    assert_eq!(fit(200 << 20), 0, "not even the stack fits");
+    let copies_more = PromptRoom {
+        stack_alone: false,
+        ..room
+    };
+    assert!(copies_more.known().is_none());
+    let measured = MeasuredPrompt {
+        tokens: 512,
+        index_pos: 0,
+        took_bytes: 269 << 20,
+        masked: false,
+    };
+    let after = PromptRoom {
+        last: Some(measured),
+        ..room
+    };
+    assert_eq!(after.known().map(|k| k.took_bytes), Some(269 << 20));
+}
+
+/// **A forward is predicted from what the last one HELD** (#829's review): a
+/// mixture's picks go in even pieces, so 1,025 tokens held 513 tokens' of them
+/// and not a block's 1,024 — a next forward of 2,048 holds 511 more, 58 MB on
+/// Qwen3-30B-A3B. And a mask is taken off only a take that held one: a picture's
+/// request makes none for the chunks beside the picture.
+#[test]
+fn a_prompt_forward_is_predicted_from_what_the_last_one_held() {
+    use crate::inference::layers::{even_piece, PromptActivationBytes};
+    use crate::inference::split::model::{
+        a_forward_makes_a_mask, MeasuredPrompt, PromptTokenBytes,
+    };
+    assert_eq!(
+        [0, 1, 1_024, 1_025, 2_048, 2_050].map(|t| even_piece(t, 1_024)),
+        [0, 1, 1_024, 513, 1_024, 684]
+    );
+    let (own, picks) = (48u64 << 10, 114u64 << 10);
+    let per = |even_pieces: bool| PromptTokenBytes {
+        activations: PromptActivationBytes {
+            per_token: own,
+            per_block_token: picks,
+            block_tokens: 1_024,
+            even_pieces,
+        },
+        kept: 0,
+        history: 0,
+        mask: false,
+    };
+    let last = |tokens: usize| MeasuredPrompt {
+        tokens,
+        index_pos: 0,
+        took_bytes: 400 << 20,
+        masked: false,
+    };
+    let narrow = (400 << 20) + 1_023 * own;
+    assert_eq!(
+        last(1_025).predicted_bytes(per(true), 2_048, 0),
+        narrow + 511 * picks
+    );
+    // A dense feed-forward's blocks are whole ones and a rest: a block was held.
+    assert_eq!(last(1_025).predicted_bytes(per(false), 2_048, 0), narrow);
+    // Within a block both are the tokens' own.
+    assert_eq!(
+        last(512).predicted_bytes(per(true), 1_024, 0),
+        (400 << 20) + 512 * (own + picks)
+    );
+
+    let picture = 100..700;
+    let masked = |at: usize, tokens: usize| {
+        a_forward_makes_a_mask(false, std::slice::from_ref(&picture), at, tokens)
+    };
+    assert!(masked(0, 1_024) && masked(699, 10));
+    assert!(!masked(700, 2_048), "the text after the picture");
+    assert!(!masked(0, 100), "the text before it");
+    assert!(a_forward_makes_a_mask(true, &[], 0, 512));
 }
 
 /// #209 step 2: a copied feed-forward's blocks share one copy of its weights,
@@ -2603,6 +2722,7 @@ fn a_copied_feed_forwards_wide_rows_are_priced_only_up_to_its_block() {
         per_token: 200 << 10,
         per_block_token: 300 << 10,
         block_tokens: 512,
+        even_pieces: false,
     };
     assert_eq!(act.within_a_block(), 500 << 10);
     assert_eq!(act.of(256), 256 * (500 << 10));
@@ -2611,12 +2731,14 @@ fn a_copied_feed_forwards_wide_rows_are_priced_only_up_to_its_block() {
         activations: act,
         kept: 0,
         history: 0,
+        mask: true,
     };
     let mask = |t: u64, at: u64| 8 * t * (at + t);
     let last = MeasuredPrompt {
         tokens: 512,
         index_pos: 0,
         took_bytes: 266 << 20,
+        masked: true,
     };
     assert_eq!(
         last.predicted_bytes(per, 2048, 0),
@@ -2631,6 +2753,24 @@ fn a_copied_feed_forwards_wide_rows_are_priced_only_up_to_its_block() {
         short.predicted_bytes(per, 2048, 0),
         (266 << 20) + 256 * (500 << 10) + 1536 * (200 << 10) + mask(2048, 0) - mask(256, 0),
         "the rest of the block at the full figure, then the narrow rows"
+    );
+    // Flash attention reads no causal mask, so none is made and none is charged
+    // (#829): 4,096 tokens after 3,000 were charged 232 MB for one.
+    let unmasked = PromptTokenBytes { mask: false, ..per };
+    let text = MeasuredPrompt {
+        masked: false,
+        ..last
+    };
+    assert_eq!(
+        text.predicted_bytes(unmasked, 2048, 3000),
+        (266 << 20) + 1536 * (200 << 10),
+        "no mask is made, none is charged"
+    );
+    // A picture's prompt makes one, and the text read before it had none to
+    // take off.
+    assert_eq!(
+        text.predicted_bytes(per, 2048, 0),
+        (266 << 20) + 1536 * (200 << 10) + mask(2048, 0)
     );
     // Without a block (the A/B, or no copied feed-forward) it is the line it was.
     let flat = PromptActivationBytes {

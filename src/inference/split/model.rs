@@ -293,6 +293,9 @@ pub(crate) struct PromptRoom {
     /// `layers::prompt_stack_bytes`: what the forward's expert stacks hold —
     /// what a first forward is predicted to take before its tokens.
     pub(crate) stack_bytes: u64,
+    /// `layers::prompts_copy_banked_experts_alone`: the stack and the tokens'
+    /// rows are all a forward takes, so the first one is sized by them.
+    pub(crate) stack_alone: bool,
     /// The last prompt forward measured on the card.
     pub(crate) last: Option<MeasuredPrompt>,
     /// The card's copy ring as a measured forward last saw it
@@ -304,6 +307,22 @@ pub(crate) struct PromptRoom {
 }
 
 impl PromptRoom {
+    /// The forward the next one is predicted from: the last one measured, or
+    /// before any the stack without a token where that is all of it. A worker's
+    /// first question read its first 512 tokens in a forward of their own and
+    /// copied every expert for them, ~1.4 s of a 30B's 6.3 (#829). `None`: not
+    /// known yet, the floor.
+    pub(crate) fn known(&self) -> Option<MeasuredPrompt> {
+        self.last.or_else(|| {
+            (self.stack_alone && self.stack_bytes > 0).then_some(MeasuredPrompt {
+                tokens: 0,
+                index_pos: 0,
+                took_bytes: self.stack_bytes,
+                masked: false,
+            })
+        })
+    }
+
     /// The copy ring a prompt forward will make on top of its predicted take,
     /// the card holding `ring_now` of it: the ring last seen where an idle
     /// trim gave it back, else nothing. One persistent buffer, priced once
@@ -355,6 +374,10 @@ pub(crate) struct MeasuredPrompt {
     /// none of it, and nothing is taken off. The copy ring a forward makes is
     /// left out too ([`forward_take`]).
     pub(crate) took_bytes: u64,
+    /// Did it make a causal mask (`PromptTokenBytes::mask`)? Its take holds one
+    /// only then: a picture's prompt makes one where the text before it made
+    /// none.
+    pub(crate) masked: bool,
 }
 
 /// What [`SplitModel::begin_prompt_measure`] hands
@@ -367,6 +390,7 @@ pub(super) struct PromptMeasure {
     ring: u64,
     /// `prompt_card_hold::prompt_card_fallbacks` as it began.
     fallbacks: usize,
+    at: std::time::Instant,
 }
 
 /// What each further prompt token costs a forward on the card.
@@ -380,6 +404,10 @@ pub(crate) struct PromptTokenBytes {
     /// already held — the prompt's history, charged per position, not per
     /// token of the chunk.
     pub(crate) history: u64,
+    /// Does the forward make a causal mask (`SplitModel::mask_is_read`)? Where
+    /// flash attention answers every layer none is made, and one charged all
+    /// the same took 232 MB of the room of 4,096 tokens after 3,000 (#829).
+    pub(crate) mask: bool,
 }
 
 impl MeasuredPrompt {
@@ -398,14 +426,17 @@ impl MeasuredPrompt {
         tokens: usize,
         index_pos: usize,
     ) -> u64 {
-        let mask = |t: usize, at: usize| 8 * t as i128 * (at + t) as i128;
+        let mask = |made: bool, t: usize, at: usize| match made {
+            true => 8 * t as i128 * (at + t) as i128,
+            false => 0,
+        };
         let took = i128::from(self.took_bytes) + i128::from(per.activations.of(tokens))
-            - i128::from(per.activations.of(self.tokens))
+            - i128::from(per.activations.held_by(self.tokens))
             + tokens as i128 * i128::from(per.kept)
             + ((index_pos + tokens) as i128 - (self.index_pos + self.tokens) as i128)
                 * i128::from(per.history)
-            + mask(tokens, index_pos)
-            - mask(self.tokens, self.index_pos);
+            + mask(per.mask, tokens, index_pos)
+            - mask(self.masked, self.tokens, self.index_pos);
         took.clamp(0, i128::from(u64::MAX)) as u64
     }
 }
@@ -418,6 +449,22 @@ fn chunk_priced_by_what_it_keeps() -> bool {
     *KEPT.get_or_init(|| {
         std::env::var("SWARMLLM_PROMPT_CHUNK_CACHE").is_ok_and(|v| v.trim() == "kept")
     })
+}
+
+/// Did a forward of `seq_len` positions from `index_pos` make a causal mask:
+/// where a layer reads one, or for a picture in THIS forward (the executor's own
+/// question). A request with a picture makes none for its other chunks, and one
+/// taken off a take that never held it priced the next forward 64-232 MB short.
+pub(crate) fn a_forward_makes_a_mask(
+    a_layer_reads_it: bool,
+    pictures: &[std::ops::Range<usize>],
+    index_pos: usize,
+    seq_len: usize,
+) -> bool {
+    a_layer_reads_it
+        || pictures
+            .iter()
+            .any(|p| p.start < index_pos + seq_len && index_pos < p.end)
 }
 
 /// The most tokens in `tokens` (the floor its start, the end excluded) a
@@ -454,10 +501,15 @@ pub(crate) fn tokens_that_fit(
 }
 
 /// `SWARMLLM_PROMPT_CHUNK_ROOM=0` reads a split's prompt 512 tokens a forward,
-/// as before #138 (1e) — the A/B of [`SplitModel::prompt_reader`]. Read once.
-fn prompt_chunks_sized_by_room() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SWARMLLM_PROMPT_CHUNK_ROOM").as_deref() != Ok("0"))
+/// as before #138 (1e) — the A/B of [`SplitModel::prompt_reader`]; any other
+/// number that many tokens a forward whatever the room, to time a width.
+/// `None`, the default: by the card's room. Read once.
+fn prompt_chunk_asked() -> Option<usize> {
+    static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let asked = std::env::var("SWARMLLM_PROMPT_CHUNK_ROOM").ok()?;
+        asked.trim().parse().ok()
+    })
 }
 
 /// Logged once per process: the first prompt chunk a split sized from the
@@ -824,9 +876,10 @@ impl SplitModel {
     /// `CARD_CHUNK_TOKENS`, as before this was measured.
     ///
     /// The card's room is what it has free beside what is in use now, after a
-    /// synchronize (`kv_budget::device_free_and_total_bytes`), less the margin
-    /// every budget on the card keeps; a forward of `t` tokens is predicted
-    /// from the last one measured ([`MeasuredPrompt::predicted_bytes`]). Every
+    /// synchronize (`kv_budget::device_free_and_total_bytes`), as much of it
+    /// as a forward may take (`kv_budget::a_prompt_forward_may_take`); a forward of
+    /// `t` tokens is predicted from the last one measured
+    /// ([`MeasuredPrompt::predicted_bytes`], [`PromptRoom::known`]). Every
     /// forward of a chunk measures again, so a prediction that was wrong is
     /// corrected at the next chunk. `SWARMLLM_PROMPT_CHUNK_ROOM=0` = 512 a
     /// forward, the A/B. `cache_for`, where given, is the cache a forward of
@@ -838,14 +891,16 @@ impl SplitModel {
         cache_for: Option<&dyn Fn(usize) -> u64>,
     ) -> usize {
         use crate::inference::prefill_pacer::{CARD_CHUNK_TOKENS, COPIED_CHUNK_MAX_TOKENS};
-        let Some(last) = self.prompt_room.last else {
+        let Some(last) = self.prompt_room.known() else {
             return 0;
         };
         let Some(card) = self.card() else {
             return 0;
         };
-        if !prompt_chunks_sized_by_room()
-            || prompt_card_hold::prompt_card_fell_back_lately()
+        if let Some(asked) = prompt_chunk_asked() {
+            return asked;
+        }
+        if prompt_card_hold::prompt_card_fell_back_lately()
             || crate::inference::attn_kernel::is_force_standard_attn()
         {
             return 0;
@@ -853,7 +908,20 @@ impl SplitModel {
         let Some((room, total)) = super::kv_budget::device_free_and_total_bytes(card) else {
             return 0;
         };
-        let budget = room.saturating_sub(super::kv_budget::device_free_margin_bytes(total));
+        // New buffers the caches' pool holds no room for are primed as a block
+        // of their own, and what lies idle there serves neither them nor the
+        // forward's scratch, which comes from the other pool.
+        use crate::inference::cuda_pool::{reusable_in, PoolKind};
+        let idle = reusable_in(card, PoolKind::Cache);
+        let stranded = cache_for.map_or(0, |cache| {
+            if cache(CARD_CHUNK_TOKENS) > idle {
+                idle
+            } else {
+                0
+            }
+        });
+        let budget =
+            super::kv_budget::a_prompt_forward_may_take(room.saturating_sub(stranded), total);
         let per_token = match cache_for {
             None => self.prompt_bytes_per_token_on_card(),
             Some(_) => PromptTokenBytes {
@@ -864,18 +932,26 @@ impl SplitModel {
         let ring = self
             .prompt_room
             .copy_ring_to_make(crate::inference::cuda_pool::copy_ring_bytes(card));
+        let known = super::kv_budget::known_bytes_of_a_prompt_forward;
+        let cache = cache_for.map(|cache| move |t: usize| known(cache(t)));
         let fit = tokens_that_fit(
             last,
             per_token,
             index_pos,
-            budget.saturating_sub(ring),
+            budget.saturating_sub(known(ring)),
             CARD_CHUNK_TOKENS..COPIED_CHUNK_MAX_TOKENS + 1,
-            cache_for,
+            cache.as_ref().map(|c| c as &dyn Fn(usize) -> u64),
         );
         if fit > 0 {
             note_prompt_chunk_sized(fit, room, budget, last.took_bytes, per_token, ring);
         }
         fit
+    }
+
+    /// Does a prompt forward make a causal mask now — where flash attention does
+    /// not answer every layer, and for a picture's two-way attention?
+    fn prompts_make_a_mask(&self) -> bool {
+        self.mask_is_read() || !self.image_spans.is_empty()
     }
 
     /// The card bytes a prompt forward's every further token costs this
@@ -905,6 +981,7 @@ impl SplitModel {
             } else {
                 0
             },
+            mask: self.prompts_make_a_mask(),
         }
     }
 
@@ -947,6 +1024,7 @@ impl SplitModel {
             cache_bytes: store.allocated_bytes_of(cache_key, KvHome::Card),
             ring: crate::inference::cuda_pool::copy_ring_bytes(card),
             fallbacks: prompt_card_hold::prompt_card_fallbacks(),
+            at: std::time::Instant::now(),
         })
     }
 
@@ -957,9 +1035,9 @@ impl SplitModel {
     /// caches newly allocate on the card — all a reserved request's positions
     /// at its first chunk, which a per-token figure for the chunk missed by
     /// 8.6 s of growth at its first allocation on Gemma 4's 26B — a quarter
-    /// over for the pool's fragments, and never past the card's room less the
-    /// margin every budget on it keeps. A prediction short of the truth leaves
-    /// the rest to grow as before.
+    /// over for the pool's fragments, and never past the card's room less what a
+    /// forward leaves (`kv_budget::a_prompt_forward_leaves`). A prediction
+    /// short of the truth leaves the rest to grow as before.
     ///
     /// A pool whose free memory already covers it is left alone: asked for as
     /// ONE block, that memory is in pieces around what the last forward kept,
@@ -980,6 +1058,7 @@ impl SplitModel {
             tokens: 0,
             index_pos,
             took_bytes: self.prompt_room.stack_bytes,
+            masked: false,
         });
         let per = PromptTokenBytes {
             kept: 0,
@@ -987,18 +1066,21 @@ impl SplitModel {
         };
         // The copy ring comes out of the forward pool too: primed for where an
         // idle trim gave it back, so its making grows nothing mid-forward.
-        let scratch = baseline
-            .predicted_bytes(per, seq_len, index_pos)
-            .saturating_add(
-                self.prompt_room
-                    .copy_ring_to_make(crate::inference::cuda_pool::copy_ring_bytes(card)),
-            );
+        let predicted = baseline.predicted_bytes(per, seq_len, index_pos);
+        let scratch = super::kv_budget::block_of_a_prompt_forward(predicted).saturating_add(
+            self.prompt_room
+                .copy_ring_to_make(crate::inference::cuda_pool::copy_ring_bytes(card)),
+        );
         // Each pool is primed for what lands in it: the caches' new buffers
         // come from a pool of their own where the card has one (#367 (d),
         // `cuda_pool::give_caches_their_own_pool`).
         use crate::inference::cuda_pool::{self, PoolKind};
-        let wants = if cuda_pool::caches_have_their_own_pool(card) {
-            [(PoolKind::Forward, scratch), (PoolKind::Cache, cache_adds)]
+        let two_pools = cuda_pool::caches_have_their_own_pool(card);
+        // Known to the byte, but for the driver's 2 MB pages.
+        let caches = cache_adds + cache_adds / 32;
+        let wants = if two_pools {
+            // The caches first: their bytes are known, the forward's predicted.
+            [(PoolKind::Cache, caches), (PoolKind::Forward, scratch)]
         } else {
             [
                 (PoolKind::Forward, scratch.saturating_add(cache_adds)),
@@ -1008,16 +1090,46 @@ impl SplitModel {
         let Some((room, total)) = super::kv_budget::device_free_and_total_bytes(card) else {
             return;
         };
-        let mut budget = room.saturating_sub(super::kv_budget::device_free_margin_bytes(total));
+        let leave = super::kv_budget::a_prompt_forward_leaves(total);
+        let mut budget = room.saturating_sub(leave);
         for (kind, want) in wants {
             if want == 0 {
                 continue;
             }
-            let bytes = (want + want / 4).min(budget);
+            let bytes = want.min(budget);
             // Both pools' memory goes to the forward, so each is charged the
             // room whether it grows or already holds its share.
             budget -= bytes;
             let pool_free = cuda_pool::reusable_in(card, kind);
+            // The room counts what the cache pool holds idle, and no forward's
+            // scratch is ever taken there: it goes back first.
+            if two_pools && kind == PoolKind::Forward {
+                let needs = bytes.saturating_add(leave).saturating_sub(pool_free);
+                if let Some(mb) = cuda_pool::cache_pool_lends(card, caches, needs) {
+                    tracing::debug!(
+                        mb,
+                        seq_len,
+                        index_pos,
+                        "card pool: the caches' idle memory handed back for a prompt forward"
+                    );
+                }
+            }
+            // No room for a whole block beside the pieces the pool holds: they
+            // go back first, or the forward grows the pool past the card.
+            if let Some(block) = cuda_pool::hand_back_pieces(card, kind, bytes, leave) {
+                let took = cuda_pool::prime(card, kind, block);
+                tracing::debug!(
+                    mb = block >> 20,
+                    wanted_mb = bytes >> 20,
+                    pieces_mb = pool_free >> 20,
+                    pool = ?kind,
+                    took_ms = took.map(|t| t.as_millis() as u64),
+                    seq_len,
+                    index_pos,
+                    "card pool primed for a prompt forward, its idle pieces handed back first"
+                );
+                continue;
+            }
             if pool_free >= bytes {
                 tracing::debug!(
                     mb = bytes >> 20,
@@ -1088,6 +1200,21 @@ impl SplitModel {
         };
         let ring = crate::inference::cuda_pool::copy_ring_bytes(card);
         let took_bytes = forward_take(peak, began.in_use, cache_added, began.ring, ring);
+        let predicted = self.prompt_room.last.map(|last| {
+            let per = PromptTokenBytes {
+                kept: 0,
+                ..self.prompt_bytes_per_token_on_card()
+            };
+            last.predicted_bytes(per, seq_len, index_pos) >> 20
+        });
+        tracing::debug!(
+            seq_len,
+            index_pos,
+            took_mb = took_bytes >> 20,
+            predicted_mb = ?predicted,
+            ms = began.at.elapsed().as_millis() as u64,
+            "DIAG: a prompt forward beside the card, measured"
+        );
         if ring > began.ring {
             note_copy_ring_left_out(seq_len, ring - began.ring, took_bytes);
         }
@@ -1096,6 +1223,12 @@ impl SplitModel {
             tokens: seq_len,
             index_pos,
             took_bytes,
+            masked: a_forward_makes_a_mask(
+                self.mask_is_read(),
+                &self.image_spans,
+                index_pos,
+                seq_len,
+            ),
         });
     }
 

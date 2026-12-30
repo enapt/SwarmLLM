@@ -1914,12 +1914,36 @@ pub(crate) struct PromptActivationBytes {
     pub(crate) per_block_token: u64,
     /// That feed-forward's token block; 0 where none is cut small.
     pub(crate) block_tokens: usize,
+    /// Are those rows a mixture's picks, read in even pieces ([`even_piece`])?
+    /// A chunk past the block then held fewer of them than a block's.
+    pub(crate) even_pieces: bool,
+}
+
+/// The widest of the even pieces a chunk of `tokens` is read in, none past
+/// `most`: 1,025 tokens in blocks of 1,024 are 513 and 512, not 1,024 and 1.
+pub(crate) fn even_piece(tokens: usize, most: usize) -> usize {
+    match tokens.div_ceil(most.max(1)) {
+        0 => 0,
+        pieces => tokens.div_ceil(pieces),
+    }
 }
 
 impl PromptActivationBytes {
     /// The bytes a chunk of `tokens` costs.
     pub(crate) fn of(&self, tokens: usize) -> u64 {
         self.per_token * tokens as u64 + self.per_block_token * tokens.min(self.block_tokens) as u64
+    }
+
+    /// The bytes a chunk of `tokens` that was READ held at its most, for a
+    /// forward predicted from it: [`Self::of`], but for the pieces its picks
+    /// went in. Taken for a whole block's, 1,025 tokens measured left 511
+    /// tokens' picks out of the next forward's price, 58 MB of a 30B mixture's.
+    pub(crate) fn held_by(&self, tokens: usize) -> u64 {
+        if !self.even_pieces || self.block_tokens == 0 {
+            return self.of(tokens);
+        }
+        self.per_token * tokens as u64
+            + self.per_block_token * even_piece(tokens, self.block_tokens) as u64
     }
 
     /// What one token costs while the chunk is within a block: every
@@ -1937,8 +1961,9 @@ impl PromptActivationBytes {
 /// [`PromptActivationBytes`] of the processor-held layers that read their
 /// prompt on the card ([`LayerVariant::reads_its_prompt_on_a_card`]): each
 /// projection's input and output rows at f32, a mixture-of-experts layer's
-/// chosen experts once per slot (`n_experts_used`) and its router; a copied
-/// dense feed-forward's wide rows only up to its block
+/// router, its input and its answer; its picks' rows only up to the block they
+/// are read in ([`copied_experts_block`], [`MoeFfn::bytes_a_tokens_picks_hold`],
+/// #829), and a copied dense feed-forward's wide rows up to its own
 /// ([`Mlp::copied_block`]). Each figure is the largest any layer has.
 /// Measured against the 14B's card pool (`~/swarmllm-138c/ab1e.sh`): 0.36 MB
 /// a token here against 0.22-0.28 the pool grew by (its KV aside) — the
@@ -1953,13 +1978,27 @@ pub(crate) fn prompt_bytes_per_token(layers: &mut [LayerVariant]) -> PromptActiv
         }
         let mut elems: usize = layer.projections_mut().iter().map(|p| p.row_elems()).sum();
         let (mut blocked, mut block) = (0usize, 0usize);
+        let mut picks_rows = 0usize;
         match layer.ffn_mut() {
             FfnVariant::MoE(moe) => {
-                if let Some(e) = moe.experts.first() {
-                    elems += moe.n_experts_used
-                        * (e.gate.row_elems() + e.up.row_elems() + e.down.row_elems());
+                let router: usize = moe.gate.dims().iter().take(2).sum();
+                match (copied_experts_block(), moe.experts.first()) {
+                    (_, None) => elems += router,
+                    (Some(tokens), Some(_)) => {
+                        picks_rows = moe.bytes_a_tokens_picks_hold();
+                        most.even_pieces = true;
+                        block = tokens;
+                        let hidden = router - moe.experts.len();
+                        let own =
+                            experts_own_row_elems(moe.experts.len(), hidden, moe.beside.is_some());
+                        elems = rows_beside_a_stack(elems, own, moe.prompt_stack_bytes());
+                    }
+                    (None, Some(e)) => {
+                        elems += router
+                            + moe.n_experts_used
+                                * (e.gate.row_elems() + e.up.row_elems() + e.down.row_elems());
+                    }
                 }
-                elems += moe.gate.dims().iter().take(2).sum::<usize>();
             }
             FfnVariant::Dense(mlp) => {
                 if let (Some(b), Ok(hidden)) = (mlp.copied_block(), mlp.ffn_down.out_features()) {
@@ -1970,7 +2009,7 @@ pub(crate) fn prompt_bytes_per_token(layers: &mut [LayerVariant]) -> PromptActiv
             }
         }
         most.per_token = most.per_token.max(4 * elems.saturating_sub(blocked) as u64);
-        most.per_block_token = most.per_block_token.max(4 * blocked as u64);
+        most.per_block_token = most.per_block_token.max((4 * blocked + picks_rows) as u64);
         most.block_tokens = most.block_tokens.max(block);
     }
     most
@@ -1981,24 +2020,77 @@ pub(crate) fn prompt_bytes_per_token(layers: &mut [LayerVariant]) -> PromptActiv
 /// (`MoeFfn::processor_experts_on_the_card`) — or 0 when none does. What a forward takes before its first token's activations, so the
 /// pool can be primed for it before anything is measured (`cuda_pool::prime`).
 pub(crate) fn prompt_stack_bytes(layers: &[LayerVariant]) -> u64 {
-    let stack = |moe: &MoeFfn| -> usize {
-        let Some(e) = moe.experts.first() else {
-            return 0;
-        };
-        let bytes = |w: &QMatMul| {
-            w.quantized_weight()
-                .map_or(0, |q| q.storage_size_in_bytes())
-        };
-        moe.experts.len() * (bytes(&e.gate) + bytes(&e.up) + bytes(&e.down))
-    };
     layers
         .iter()
         .filter_map(|l| match l.ffn() {
-            FfnVariant::MoE(moe) if moe.prompt_card.is_some() => Some(stack(moe)),
+            FfnVariant::MoE(moe) if moe.prompt_card.is_some() => Some(moe.prompt_stack_bytes()),
             _ => None,
         })
         .max()
         .unwrap_or(0) as u64
+}
+
+/// Do these layers copy nothing for a prompt but stacks of banked experts, card
+/// to card and out of pinned memory? A forward's take is then known before one
+/// was measured ([`prompt_stack_bytes`] and its rows): no copy ring, no weight
+/// turned to halves (#829).
+pub(crate) fn prompts_copy_banked_experts_alone(layers: &mut [LayerVariant]) -> bool {
+    let mut any = false;
+    for layer in layers.iter_mut() {
+        if !layer.reads_its_prompt_on_a_card() {
+            continue;
+        }
+        any = true;
+        let banked = matches!(layer.ffn(), FfnVariant::MoE(moe) if moe.bank.is_some());
+        if !banked
+            || layer
+                .projections_mut()
+                .iter()
+                .any(|p| p.prompt_card.is_some())
+        {
+            return false;
+        }
+    }
+    any && moe_bank::prompts_stack_from_the_bank()
+}
+
+/// f32 rows a token of a prompt holds beside its layer's copied experts,
+/// whatever block its picks are read in: the residual, the layer's normed
+/// input, the router's own row and scores, the blocks' answers and their join.
+/// Measured on Qwen3-30B-A3B at 512, 2,048 and 4,096 tokens a forward: 43-48 KB
+/// a token, 49 by this (2026-12-30). A layer with a dense branch `beside` its
+/// experts ([`DenseBeside`], Gemma 4) holds three rows more while they run: that
+/// branch's answer, and a norm of the residual each for the experts and the
+/// router, where another layer's both read the one it has ([`FfnVariant::forward`]).
+pub(crate) fn experts_own_row_elems(experts: usize, hidden: usize, beside: bool) -> usize {
+    experts + if beside { 9 } else { 6 } * hidden
+}
+
+/// f32 row elements a token is charged beside a layer's stack of experts of
+/// `stack` bytes: the projections' rows are gone before the experts are copied,
+/// so only the experts' `own` count, unless the widest chunk's `projections`
+/// hold more than the stack and those together.
+pub(crate) fn rows_beside_a_stack(projections: usize, own: usize, stack: usize) -> usize {
+    let widest = 4 * crate::inference::prefill_pacer::COPIED_CHUNK_MAX_TOKENS;
+    if projections * widest <= stack + own * widest {
+        own
+    } else {
+        projections + own
+    }
+}
+
+/// The most card bytes ONE token's `picks` hold while a prompt's products run
+/// on a stack ([`MoeFfn::experts_through_mmq`]): its input quantized once a
+/// pick, beside either gate's and up's outputs and what the activation (or a
+/// bias) makes of them, or the activation, its quantized rows and `downs` times
+/// down's outputs (with a bias, its rows and their sum too). 114 KB on
+/// Qwen3-30B-A3B, as measured between blocks of 512 and 1,024.
+pub(crate) fn picks_rows_bytes(picks: usize, hidden: usize, mid: usize, downs: usize) -> usize {
+    // Q8_1: a byte an element and 4 for each 32 of them.
+    let q8 = |elems: usize| elems + elems / 8;
+    let gate_up = 4 * 4 * mid;
+    let down = 4 * mid + q8(mid) + 4 * downs * hidden;
+    picks * (q8(hidden) + gate_up.max(down))
 }
 
 /// `SWARMLLM_PROMPT_CARD_LAYERS=0` keeps a processor layer's prompt work to its
@@ -2259,6 +2351,37 @@ fn copied_ffn_blocks_small() -> bool {
     ffn_blocks_share_one_copy()
         && *ON.get_or_init(|| std::env::var("SWARMLLM_COPIED_FFN_BLOCK").as_deref() != Ok("budget"))
 }
+
+/// The most tokens whose picked experts' rows a prompt chunk holds on the card
+/// at once, where the layer's experts were copied there for it (#829): the
+/// blocks share the one stack, so a chunk grows by its tokens' own rows alone
+/// and one copy of the weights serves four times the tokens in the same room.
+/// Held for a whole call of 2,048 tokens, they cut a full card's chunks to 512:
+/// a question of 7,479 tokens copied Qwen3-30B-A3B's experts 15 times.
+/// `None`, `SWARMLLM_COPIED_EXPERTS_BLOCK=whole`: blocked by the kernel's own
+/// limit only and priced row by row, as before; a number sets the tokens.
+/// Prior art: vLLM's `FusedMoEModularKernel` sizes its workspaces by a block of
+/// tokens (`VLLM_FUSED_MOE_CHUNK_SIZE`) and only its answer by all of them;
+/// FlexGen's block schedule loads a layer once for several batches. llama.cpp
+/// ties both to `-ub`.
+pub(crate) fn copied_experts_block() -> Option<usize> {
+    static BLOCK: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *BLOCK.get_or_init(
+        || match std::env::var("SWARMLLM_COPIED_EXPERTS_BLOCK").as_deref() {
+            Ok("whole") => None,
+            asked => Some(
+                asked
+                    .ok()
+                    .and_then(|n| n.trim().parse().ok())
+                    .filter(|&n| n > 0)
+                    .unwrap_or(COPIED_EXPERTS_BLOCK_TOKENS),
+            ),
+        },
+    )
+}
+
+/// [`copied_experts_block`]'s default: 8,192 pairs at top-8.
+const COPIED_EXPERTS_BLOCK_TOKENS: usize = 1024;
 
 /// Logged once per process, at the first processor-held feed-forward a prompt
 /// chunk of 512 tokens or more reads on the card: whether its blocks share one
@@ -3077,6 +3200,31 @@ impl MoeFfn {
         }
     }
 
+    /// Card bytes a prompt's stack of this layer's experts holds, a slot for
+    /// every one of them.
+    fn prompt_stack_bytes(&self) -> usize {
+        let Some(e) = self.experts.first() else {
+            return 0;
+        };
+        let bytes = |w: &QMatMul| {
+            w.quantized_weight()
+                .map_or(0, |q| q.storage_size_in_bytes())
+        };
+        self.experts.len() * (bytes(&e.gate) + bytes(&e.up) + bytes(&e.down))
+    }
+
+    /// [`picks_rows_bytes`] of this layer.
+    pub(crate) fn bytes_a_tokens_picks_hold(&self) -> usize {
+        let Some(e) = self.experts.first() else {
+            return 0;
+        };
+        let (Ok(hidden), Ok(mid)) = (e.down.out_features(), e.up.out_features()) else {
+            return 0;
+        };
+        let downs = if self.expert_biases.is_some() { 3 } else { 1 };
+        picks_rows_bytes(self.n_experts_used, hidden, mid, downs)
+    }
+
     /// A processor-held layer's routed experts for a prompt, run on `card`:
     /// routed on the processor as ever, each projection's CHOSEN experts copied
     /// to a stack on the card ([`QTensor::stack_some`] — llama.cpp copies only
@@ -3172,7 +3320,8 @@ impl MoeFfn {
             Some(arriving) => ExpertSource::Arriving(arriving),
             None => ExpertSource::Stack(&stacked),
         };
-        let routed = self.stacked_products(&x, source, k, |_, start, len| {
+        let block = copied_experts_block().unwrap_or(num_tokens);
+        let routed = self.stacked_products(&x, source, k, block, |_, start, len| {
             Ok((ids.narrow(0, start, len)?, weights.narrow(0, start, len)?))
         })?;
         routed.to_device(x_flat.device())
@@ -3596,7 +3745,8 @@ impl MoeFfn {
         source: ExpertSource<'_>,
     ) -> CandleResult<Tensor> {
         let k = self.n_experts_used.clamp(1, self.gate.dim(0)?);
-        self.stacked_products(x_flat, source, k, |x, start, len| {
+        let all = x_flat.dim(0)?;
+        self.stacked_products(x_flat, source, k, all, |x, start, len| {
             let scores = match router_flat {
                 Some(r) => self
                     .router_scores(&r.narrow(0, start, len)?.to_dtype(candle_core::DType::F32)?)?,
@@ -3626,17 +3776,19 @@ impl MoeFfn {
     /// `(ids [len, k] u32, weights [len, k] f32)` on `x`'s device — routed on
     /// the card for a card layer, the processor's routing copied over for a
     /// processor layer's prompt ([`Self::processor_experts_on_the_card`]).
+    /// `block`: the most tokens whose picks' rows are held at once.
     fn stacked_products(
         &self,
         x_flat: &Tensor,
         source: ExpertSource<'_>,
         k: usize,
+        block: usize,
         pick: impl Fn(&Tensor, usize, usize) -> CandleResult<(Tensor, Tensor)>,
     ) -> CandleResult<Tensor> {
         // candle's arg-sort holds a row in 48 KB of shared memory.
         const STACKED_IDS_PER_CALL: usize = 4096;
         let num_tokens = x_flat.dim(0)?;
-        let chunk = (STACKED_IDS_PER_CALL / k).max(1);
+        let chunk = (STACKED_IDS_PER_CALL / k).clamp(1, block.max(1));
         // More than a graph's rows go to llama.cpp's MMQ ([`expert_kernel`];
         // ~3x the forward of candle's f16 kernel on a 30B-A3B prompt), which
         // needs no sort and so takes up to `MMQ_PAIRS_PER_CALL` pairs at once —
@@ -3647,13 +3799,14 @@ impl MoeFfn {
                 [source.weights(0), source.weights(1), source.weights(2)],
                 x_flat.device(),
             );
-        let mmq_chunk = (moe_card::MMQ_PAIRS_PER_CALL / k).max(1);
+        let mmq_chunk = (moe_card::MMQ_PAIRS_PER_CALL / k).clamp(1, block.max(1));
         let mut parts = Vec::with_capacity(num_tokens.div_ceil(chunk));
         let mut start = 0;
         while start < num_tokens {
             let rest = num_tokens - start;
             if expert_kernel(rest, mmq) == ExpertKernel::Mmq {
-                let len = mmq_chunk.min(rest);
+                // Even pieces: a few rows left over would go to the older kernels.
+                let len = even_piece(rest, mmq_chunk);
                 if let Some(part) =
                     self.experts_through_mmq(x_flat, source, k, &pick, start, len)?
                 {
@@ -12130,6 +12283,112 @@ mod card_quantized_products {
             .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
         assert!(
             worst / scale < 1e-2,
+            "blocked off whole by {} of the largest",
+            worst / scale
+        );
+    }
+
+    /// A prompt chunk's picked experts are multiplied in even blocks of tokens
+    /// on the one stack its weights were copied to (#829), so the chunk grows
+    /// without its picks' rows growing with it. The blocks answer as the whole
+    /// chunk does (rows are independent), and no short piece is left over for
+    /// the older kernels: every product of both runs is MMQ's.
+    #[test]
+    fn a_prompts_picked_experts_are_read_in_even_blocks_on_one_stack() {
+        use super::{Activation, ExpertFfn, ExpertSource, MoeFfn, QMatMul as Projection};
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+        let Ok(card) = Device::new_cuda(0) else {
+            eprintln!("SKIPPED: no card");
+            return;
+        };
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let (hidden, inter, n_experts, k) = (256usize, 512usize, 8usize, 2usize);
+        let tokens = 1_030usize;
+        let mut held = |out: usize, inp: usize| {
+            let w =
+                Tensor::from_vec(values(&mut seed, out * inp), (out, inp), &Device::Cpu).unwrap();
+            Projection::from_qtensor(QTensor::quantize(&w, GgmlDType::Q4K).unwrap()).unwrap()
+        };
+        let experts: Vec<ExpertFfn> = (0..n_experts)
+            .map(|_| ExpertFfn {
+                gate: held(inter, hidden),
+                up: held(inter, hidden),
+                down: held(hidden, inter),
+            })
+            .collect();
+        let stack = |w: fn(&ExpertFfn) -> &Projection| {
+            let parts: Vec<(usize, &QTensor)> = experts
+                .iter()
+                .enumerate()
+                .map(|(e, x)| (e, w(x).quantized_weight().unwrap().as_ref()))
+                .collect();
+            std::sync::Arc::new(QTensor::stack_some(&card, n_experts, &parts).unwrap())
+        };
+        let stacked = super::StackedExperts {
+            gate: stack(|e| &e.gate),
+            up: stack(|e| &e.up),
+            down: stack(|e| &e.down),
+        };
+        let moe = MoeFfn {
+            gate: Tensor::zeros((n_experts, hidden), candle_core::DType::F32, &Device::Cpu)
+                .unwrap(),
+            experts,
+            stacked: None,
+            prompt_card: None,
+            bank: None,
+            shared_gate: None,
+            shared_down: None,
+            shared_up: None,
+            shared_gate_inp: None,
+            n_experts_used: k,
+            routing: Default::default(),
+            activation: Activation::SiLU,
+            expert_scales: None,
+            selection_bias: None,
+            router_bias: None,
+            expert_biases: None,
+            beside: None,
+        };
+        let x =
+            Tensor::from_vec(values(&mut seed, tokens * hidden), (tokens, hidden), &card).unwrap();
+        let ids: Vec<u32> = (0..tokens)
+            .flat_map(|t| [(t % n_experts) as u32, ((t * 5 + 3) % n_experts) as u32])
+            .collect();
+        let ids = Tensor::from_vec(ids, (tokens, k), &card).unwrap();
+        let weights = Tensor::full(0.5f32, (tokens, k), &card)
+            .unwrap()
+            .contiguous()
+            .unwrap();
+        let read = |block: usize| {
+            let before = candle_core::quantized::cuda::expert_mmq_products();
+            let out = moe
+                .stacked_products(&x, ExpertSource::Stack(&stacked), k, block, |_, at, len| {
+                    Ok((ids.narrow(0, at, len)?, weights.narrow(0, at, len)?))
+                })
+                .unwrap()
+                .to_vec2::<f32>()
+                .unwrap();
+            let products = candle_core::quantized::cuda::expert_mmq_products() - before;
+            (out, products)
+        };
+        let (whole, one) = read(tokens);
+        if one == 0 {
+            eprintln!("SKIPPED: this card's products are not MMQ's");
+            return;
+        }
+        assert_eq!(one, 3, "a chunk within the block is read whole");
+        // 1,024 and a piece of 6 before the pieces were made even.
+        let (blocked, two) = read(1_024);
+        assert_eq!(two, 6, "two even blocks, three products each, all MMQ's");
+        let scale = whole.iter().flatten().fold(0f32, |m, v| m.max(v.abs()));
+        let worst = whole
+            .iter()
+            .flatten()
+            .zip(blocked.iter().flatten())
+            .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(
+            worst / scale < 1e-3,
             "blocked off whole by {} of the largest",
             worst / scale
         );

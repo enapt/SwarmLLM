@@ -4416,6 +4416,19 @@ Programming Guide, § "Stream-Ordered Memory Allocator") — a 595 MB prime with
 11.2 s. Short of it, the pool grows by the whole figure where the card has that much outside the
 pool, else by the shortfall. A/B `SWARMLLM_PROMPT_POOL_PRIME=0`.
 
+**Where the driver has not the block free, the pool's idle pieces go back first (2026-12-30, #829).** "Else by the shortfall"
+counted the pieces as if the forward could use them; it found few large enough and grew the pool past what was promised, by 84-281 MB
+over its own take whatever its width (14B, gpt-oss-20b, Qwen3-30B-A3B on 8 GB), down to 0-60 MB free on the card. Now
+`cuda_pool::hand_back_pieces` trims the pool to nothing idle and the block is taken in one piece, less what is left to other
+programs. Lowest free memory at the widest forwards: gpt-oss-20b 61 → 119 MB, Qwen3-30B-A3B 63 → 137. It costs 3-7 ms a forward
+(35 of them at 89 h of uptime, the state in which the pool's growth had stalled). PyTorch's `cudaMallocAsync` allocator trims its pool to 0
+and asks again when the driver refuses; WSL2 never refuses. The caches' new buffers are primed first and at their own size: they
+are known to the byte, and a quarter more of them (180 MB beside a 720 MB conversation) came out of the forward's tokens
+(`kv_budget::known_bytes_of_a_prompt_forward`). A/B `SWARMLLM_PROMPT_POOL_PIECES=keep`.
+**The cache pool gives too** (`cuda_pool::cache_pool_lends`): what it holds idle is room to every budget, but a forward's scratch comes
+from the other pool, and `hold_driver_margin` returns no more of it than the margin's worth (409 MB on 8 GB). A forward wider than
+that was promised the rest. It gives the shortfall, never what this forward's own caches are about to take.
+
 **The take a forward is measured at leaves out the cache it added** (`end_prompt_measure` reads the
 request's card cache before and after), and the prediction prices the cache for every token the
 forward reads. Before, a reserved request's first chunk counted its whole reservation, and every
@@ -4827,8 +4840,8 @@ for every prompt pass (`prefill_pacer::prompt_chunk_ceiling`; the forward's own
 chunk loop sizes EACH chunk as it starts, the batched table its solo prompt):
 `CardCopyingWeights { room_tokens }`, clamped to 512-4096. The room is the
 card's free memory beside what is in use after a synchronize
-(`kv_budget::device_free_and_total_bytes`) less the margin every card budget
-keeps; the forward it must hold is PREDICTED from the last one MEASURED
+(`kv_budget::device_free_and_total_bytes`), as much of it as a forward may
+take (`kv_budget::a_prompt_forward_may_take`, #829); the forward it must hold is PREDICTED from the last one MEASURED
 (`MeasuredPrompt::predicted_bytes`): every prompt forward of such a split
 records what the pool took beyond what stayed (`begin_prompt_measure`
 synchronizes and restarts `USED_MEM_HIGH`, `end_prompt_measure` reads it before
@@ -4915,6 +4928,62 @@ now asserts the loader's per-token figure (`4 × Σ(in + out)` over a layer's
 projections) and that a split with nothing measured reads 512.
 `chats_sharing_the_card_keep_the_pacers_choice` passes a reader that panics if
 asked: while chats share the tick, the room is never read.
+
+**A mixture's chunk is wide beside a full conversation too (2026-12-30, #829).** Every prompt forward copies each layer's
+picked experts to the card again, about as many bytes for 512 tokens as for 4,096. Qwen3-30B-A3B Q2_K placed by use on the 8 GB card
+read 7,479 tokens in 15 forwards of 512, ~0.9 s each, 14.4-14.7 s. Four things held the chunk at the floor:
+
+- *The picks' rows were held for the whole chunk.* The products run over (token, pick) pairs, eight a token, 114 KB of rows a token.
+  They are read in blocks of 1,024 tokens on the ONE stack (`layers::copied_experts_block`), in even pieces, so no short tail goes to
+  the older kernels; past the block a token costs the experts' own rows, 49 KB (43-48 measured). What a MEASURED forward held is
+  counted by its pieces (`PromptActivationBytes::held_by`, `layers::even_piece`): 1,025 tokens held 513 tokens' picks, and taken for a
+  block's 1,024 they left 58 MB out of the next forward's price. The price follows
+  (`layers::rows_beside_a_stack`, `picks_rows_bytes`): the projections' rows are gone before the experts are copied. A/B
+  `SWARMLLM_COPIED_EXPERTS_BLOCK=whole|<tokens>`.
+- *A causal mask was charged where flash attention makes none*: 232 MB for 4,096 tokens after 3,000 (`PromptTokenBytes::mask`, off
+  `SplitModel::mask_is_read`). One is taken off a measured take only where that forward made one (`model::a_forward_makes_a_mask`): a
+  picture's request makes none for its other chunks, and the next forward was priced 64-232 MB short.
+- *The margin was counted twice.* `device_free_margin_bytes` (409 MB on 8 GB) is kept FOR a forward's activations, and the
+  forward was charged to what was left after it. A copying forward now leaves other programs 128 MB and takes three quarters of the
+  rest, its block being a third larger than its predicted take (`kv_budget::a_prompt_forward_may_take`,
+  `block_of_a_prompt_forward`; a placement asks the inverse, `room_for_a_prompt_forward`). A quarter was too little: the pool's own
+  fragments take that much, and gpt-oss-20b's 3,860 tokens were predicted at 964 MB and took 1,014, with 40 MB idle in the caches'
+  pool counted as room (`SplitModel::prompt_room_tokens` leaves it out now). The pool ended at 7,040 MB of the 7,033 there were
+  (12-30, 14:13). That holds because the pool's idle pieces go back first (§ "A prompt forward that copies
+  weights to the card grows the card's pool once"). A/B `SWARMLLM_PROMPT_FORWARD_LEAVES=margin`.
+  ⚠ **It cannot leave nothing**: 2,048 tokens forced where they took all that was free (`driver_free_mb=0`) spilled, 5.9 s a
+  forward for 2.6, the question 23.7 s for 14.4 (gotcha #826).
+- *The slots filled the card to within one.* `process_pool::slots_beside_a_prompt` leaves a forward of 2,048 tokens
+  (`prefill_pacer::WIDE_PROMPT_TOKENS`) its room beside a full conversation, a tenth of the slots at most, nothing where the load's
+  line leaves enough already (a 12 GB card). What the worker holds beyond its weights and cache is
+  `hybrid::WORKER_TAKES_BESIDE_ITS_MODEL_BYTES`, 625 MB as read there. A/B `SWARMLLM_SLOTS_BESIDE_PROMPT=0`.
+
+And a worker's FIRST question is sized before a forward was measured, where all it copies is stacks of banked experts
+(`PromptRoom::known`): the stack's bytes are known, so it no longer spends one copy on 512 tokens. A split that copies weights through
+the ring still measures one first.
+
+**Measured** (8 GB card, v0.3.369 against the change, first word; 30B rows also taken in turns old, new, new, old on a card settled at 627 MB
+of other programs, 14:15: 6.63 / 6.69 s against 3.50 / 3.48, and 12.27 / 12.33 against 6.01 / 6.00; the table is 14:55-15:02, one run an arm):
+
+| Model | Prompt | Before | After | Forwards after |
+|---|---|---|---|---|
+| Qwen3-30B-A3B Q2_K, by use | 4,077 | 5.96 s | 3.43 s | 4,077 |
+| | 7,479 | 12.01 s | 6.46 s | 512, 4,096, 2,871 |
+| Qwen2.5-14B Q4_K_M, 27 -> 26 layers on the card (#831) | 4,098 | 6.11 s | 5.79 s | 1,692, 2,236, 170 |
+| | 7,500 | 17.21 s | 13.89 s | 512, then 911-1,140 |
+| gpt-oss-20b Q4_K_M, experts in RAM | 3,975 | 8.10 s | 8.19 s | 1,548, 1,449, 914 |
+| | 7,301 | 19.75 s | 18.92 s | 1,302, then 864-965 |
+
+**gpt-oss gains nothing where the card is free enough**: before, its forwards were 556-1,054 wide already, and a wider one takes longer in
+proportion. On a card with less free it read 512 at a time, and the same change gave 10.3 for 11.45 s and 22.1 for 28.0 (12-30, morning
+against 14:12). Writing over 200 tokens: the 30B 36.1 / 58.2 tok/s for 37.0 / 50.3, the 14B 11.6 / 10.2 for 11.7 / 10.6 (one layer more on
+the processor), gpt-oss 28.1 / 26.4 for 29.6 / 27.5 (one run each). Least the driver had free: 30B 127 MB (75 before), gpt-oss 117
+(245 before), the 14B 0 once, where its caches were made, and 85-149 after (before: 53 or less through the whole question, 0 three times).
+
+**Prior art:** vLLM's `FusedMoEModularKernel` sizes its workspaces by a block of tokens and only its answer by all of them; FlexGen's
+block schedule loads a layer once for several batches; llama.cpp's fitting counts the compute buffers it measured, which follow `-ub`,
+before it places layers and experts (`common/fit.cpp`). KTransformers' double buffer, a stack filled while the last is read, corrupted
+weights where a slot was overwritten early (its issue #2226): not taken.
 
 ### A card-held layer can keep its experts in RAM (2026-10-13, #138 (3) stage A)
 

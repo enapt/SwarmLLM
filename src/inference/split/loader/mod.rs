@@ -4440,6 +4440,7 @@ impl SplitModel {
         // What each prompt token costs those layers on the card sizes their
         // chunks (#138 (1e), `SplitModel::prompt_reader`); 0 when none copies.
         let (mut prompt_activations, mut prompt_stack_bytes) = (Default::default(), 0);
+        let mut stack_alone = false;
         if let Some(card) = placement.card_beside_the_processor(layers.len()) {
             let given = crate::inference::layers::let_processor_layers_read_prompts_on(
                 &mut layers,
@@ -4449,6 +4450,7 @@ impl SplitModel {
             );
             prompt_activations = crate::inference::layers::prompt_bytes_per_token(&mut layers);
             prompt_stack_bytes = crate::inference::layers::prompt_stack_bytes(&layers);
+            stack_alone = crate::inference::layers::prompts_copy_banked_experts_alone(&mut layers);
             tracing::info!(
                 projection_layers = given.projection_layers,
                 expert_layers = given.expert_layers,
@@ -4537,6 +4539,7 @@ impl SplitModel {
             prompt_room: super::model::PromptRoom {
                 activations: prompt_activations,
                 stack_bytes: prompt_stack_bytes,
+                stack_alone,
                 last: None,
                 copy_ring: 0,
             },

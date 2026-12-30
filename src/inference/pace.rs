@@ -490,9 +490,13 @@ mod tests {
     #[test]
     fn a_stopwatch_leaves_out_the_pauses() {
         // `CardPace` times a tick with it: a paused tick is not a stalled card.
+        // Judged by the pause this step really took: on a busy computer "30 ms"
+        // of work can last 52 and owe as much again (2026-12-30: 51.9 ms worked
+        // of 103.9, the stopwatch right and a fixed 50 ms limit wrong).
         let _lock = pace_lock();
         set_pause_permille(HOT_PAUSE_PERMILLE);
         DEBT_NANOS.with(|d| d.set(0));
+        let paused_before = paused_total();
         let watch = Stopwatch::start();
         let step = Step::begin(CardStep::NotJudged);
         busy_for(Duration::from_millis(30));
@@ -500,10 +504,11 @@ mod tests {
         set_pause_permille(0);
         let worked = watch.worked();
         let elapsed = watch.started.elapsed();
-        assert!(elapsed >= Duration::from_millis(58), "{elapsed:?}");
+        let paused = paused_total().saturating_sub(paused_before);
+        assert!(paused >= Duration::from_millis(29), "paused {paused:?}");
         assert!(
-            worked >= Duration::from_millis(29) && worked < Duration::from_millis(50),
-            "worked {worked:?} of {elapsed:?}"
+            worked >= Duration::from_millis(29) && worked + paused <= elapsed,
+            "worked {worked:?} and paused {paused:?} of {elapsed:?}"
         );
     }
 

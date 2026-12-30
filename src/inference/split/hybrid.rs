@@ -183,6 +183,26 @@ pub(crate) fn split_room_bytes(card: SplitCard) -> u64 {
         .saturating_sub(card.a_guesser_takes)
 }
 
+/// What a split's worker takes of the card beyond the weights and the cache it
+/// was placed by: its CUDA context, the kernels' code, the captured steps and
+/// the pool's fragments. Read on this node's 8 GB card, Qwen3-30B-A3B placed by
+/// use (#829, 2026-12-30): the load read 7,462 MB free, the placement took
+/// 6,307, and beside a full conversation 500-553 MB were left.
+pub(crate) const WORKER_TAKES_BESIDE_ITS_MODEL_BYTES: u64 = 640 * 1024 * 1024;
+
+/// Bytes `card` is short of for a prompt forward that `takes` so many beside a
+/// full conversation: what [`split_room_bytes`] leaves of the memory the load
+/// reads, less what the worker takes and the room such a forward needs
+/// (`kv_budget::room_for_a_prompt_forward`). 0 where the line already leaves
+/// enough, as a 12 GB card's does.
+pub(crate) fn short_of_a_prompt_forward(card: SplitCard, takes: u64) -> u64 {
+    let load_reads = card.load_reads_free_bytes.unwrap_or(card.room_bytes);
+    let left = load_reads.saturating_sub(split_room_bytes(card));
+    super::kv_budget::room_for_a_prompt_forward(takes, load_reads)
+        .saturating_add(WORKER_TAKES_BESIDE_ITS_MODEL_BYTES)
+        .saturating_sub(left)
+}
+
 /// Where the share of a whole model's layers that starts its processor-held
 /// run sits: a tenth of the way in. Across five families (2026-10-28,
 /// `examples/skip_agreement_probe.rs`, 44-45% of the layers skipped) the best

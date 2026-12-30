@@ -62,6 +62,12 @@ pub const CARD_CHUNK_TOKENS: usize = 512;
 /// and the card's room is the limit long before it on the cards we measure.
 pub const COPIED_CHUNK_MAX_TOKENS: usize = 4096;
 
+/// The prompt forward a mixture placed by use is left room for beside a full
+/// conversation (`process_pool::expert_banks_for_card`, #829): each forward
+/// copies every layer's picked experts, as much for 512 tokens as for these.
+/// KTransformers copies whole layers for a prompt from about this length on.
+pub const WIDE_PROMPT_TOKENS: usize = 2048;
+
 /// What reads a prompt's heavy work on a model — `SplitModel::prompt_reader`'s
 /// answer, and what [`prompt_chunk_ceiling`] sizes a forward by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

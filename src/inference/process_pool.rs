@@ -6236,7 +6236,9 @@ fn expert_banks_for_card(
         return None;
     }
     let (mut slot_bytes, mut experts, mut fewest) = (0u64, usize::MAX, 0usize);
-    let mut routed = 0u64;
+    let (mut routed, mut wide_prompt) = (0u64, 0u64);
+    let prompt_tokens = crate::inference::prefill_pacer::WIDE_PROMPT_TOKENS
+        .min(inputs.planned_context.min(inputs.effective_context) as usize);
     for (&bytes, shape) in layers.experts.iter().zip(&layers.banks).take(in_ram) {
         if bytes == 0 {
             continue;
@@ -6246,6 +6248,7 @@ fn expert_banks_for_card(
         slot_bytes = slot_bytes.saturating_add(shape.slot_bytes);
         experts = experts.min(shape.experts);
         fewest = fewest.max(shape.fewest_slots());
+        wide_prompt = wide_prompt.max(shape.prompt_forward_bytes(prompt_tokens));
     }
     // The machine keeps no layer's experts: nothing to bank.
     if routed == 0 {
@@ -6263,17 +6266,52 @@ fn expert_banks_for_card(
     };
     let slots = match forced {
         Some(n) => n.min(experts),
-        None => slots_beside_a_drafter(
-            slots_in(room),
-            slots_in(room.saturating_sub(layers.drafter)),
-            fewest,
-        ),
+        None => {
+            let short =
+                crate::inference::split::hybrid::short_of_a_prompt_forward(card, wide_prompt);
+            let alone = slots_in(room);
+            let beside_a_prompt =
+                slots_beside_a_prompt(alone, slots_in(room.saturating_sub(short)), fewest);
+            let given = (alone - beside_a_prompt) as u64 * slot_bytes;
+            slots_beside_a_drafter(
+                beside_a_prompt,
+                slots_in(room.saturating_sub(given).saturating_sub(layers.drafter)),
+                fewest,
+            )
+        }
     };
     (slots > 0 && (forced.is_some() || slots >= fewest)).then_some(CardSplit::ExpertsInRam {
         in_ram,
         total,
         bank: Some(ExpertBankPlan { slots, experts }),
     })
+}
+
+/// The slots a layer keeps where a prompt forward of
+/// [`WIDE_PROMPT_TOKENS`](crate::inference::prefill_pacer::WIDE_PROMPT_TOKENS)
+/// is left its room beside a full conversation (#829): `beside` it, but never
+/// more than a tenth of the `alone` the card holds without it, nor below a bank.
+///
+/// Every prompt forward copies each layer's picked experts to the card again,
+/// as many bytes for 512 tokens as for 2,048. Slots fill the card to within
+/// one, so an 8 GB card beside a full conversation read a 30B mixture's 7,479
+/// tokens in six forwards, 9.3 s to the first word, against 7.0 s in two with
+/// the room left (2026-12-30). It wrote as fast either way: a bank's share of
+/// the picks is concave in its slots
+/// ([`BankShape::share_served`](crate::inference::split::BankShape::share_served)).
+///
+/// Prior art: llama.cpp's fitting counts the compute buffers it measures, which
+/// follow its prompt batch, before it places layers and experts
+/// (`common/fit.cpp`, `fit_params_target`).
+/// A/B `SWARMLLM_SLOTS_BESIDE_PROMPT=0`.
+fn slots_beside_a_prompt(alone: usize, beside: usize, fewest: usize) -> usize {
+    if std::env::var("SWARMLLM_SLOTS_BESIDE_PROMPT").as_deref() == Ok("0") {
+        return alone;
+    }
+    beside
+        .max(alone - alone / 10)
+        .max(fewest.min(alone))
+        .min(alone)
 }
 
 /// The slots a layer keeps where the model's block drafter is held too
@@ -30628,6 +30666,9 @@ mod admission_tests {
             slot_bytes: 208 * MIB / 128,
             experts: 128,
             picks: 8,
+            hidden: 2048,
+            mid: 768,
+            dense_beside: false,
         };
         let layers = |banks: Vec<Option<BankShape>>| LayerBytes {
             weights: alike(&moe),
@@ -30656,7 +30697,8 @@ mod admission_tests {
         assert!((shape.fewest_slots()..128).contains(&slots), "{slots}");
         // The most the room a load is given holds (`hybrid::split_room_bytes`,
         // the same terms as experts in RAM): everything of the segment but
-        // its routed experts, then the slots — one more would not fit.
+        // its routed experts, then the slots — one more would not fit — less
+        // the few a wide prompt forward takes the room of (#829).
         let usable =
             |room: u64| crate::inference::split::hybrid::split_room_bytes(SplitCard::room(room));
         let kept = moe.card_weight_bytes() + card_kv_bytes_of_split(&moe) - 48 * 208 * MIB;
@@ -30665,8 +30707,14 @@ mod admission_tests {
             Some(CardSplit::ExpertsInRam { bank: Some(b), .. }) => Some(b.slots),
             _ => None,
         };
-        let held = slots as u64 * one_more;
-        assert!(kept + held <= usable(room) && usable(room) < kept + held + one_more);
+        let alone = ((usable(room) - kept) / one_more) as usize;
+        let short = crate::inference::split::hybrid::short_of_a_prompt_forward(
+            SplitCard::room(room),
+            shape.prompt_forward_bytes(2048),
+        );
+        let beside_a_prompt = ((usable(room) - kept - short) / one_more) as usize;
+        assert!(short > 0 && beside_a_prompt < alone);
+        assert_eq!(slots, beside_a_prompt.max(alone - alone / 10));
         assert!(slots_in(room + 2 * one_more).is_some_and(|more| more > slots));
         // Priced as the layers the slots' bytes would hold whole.
         assert_eq!(
@@ -30809,6 +30857,53 @@ mod admission_tests {
         );
     }
 
+    /// **A mixture placed by use leaves a wide prompt forward its room** (#829):
+    /// every forward copies each layer's picked experts again, so 512 tokens a
+    /// forward beside a full conversation read a 30B's long question in 15
+    /// copies where three do. An 8 GB card gives up two or three of 62 slots, a
+    /// 12 GB card none (its line leaves enough), and no card more than a tenth.
+    #[test]
+    fn a_mixture_placed_by_use_leaves_a_wide_prompt_forward_its_room() {
+        use crate::inference::split::hybrid::short_of_a_prompt_forward;
+        let shape = thirty_b_a3b_banks()[0].unwrap();
+        // As measured on an RTX 3070 (2026-12-30): 406 MB for 2,291 tokens in a
+        // forward, 478 for 4,096. Never under what it took, at most 10% over.
+        for (tokens, took_mb) in [(2_291, 406), (4_096, 478)] {
+            let said = shape.prompt_forward_bytes(tokens) >> 20;
+            assert!(
+                (took_mb..=took_mb * 11 / 10).contains(&said),
+                "{tokens} tokens: {said} MB said, {took_mb} taken"
+            );
+        }
+        let takes = shape.prompt_forward_bytes(2048);
+        let short = |free_mb: u64| {
+            let card = SplitCard::read_by_the_load(free_mb * MIB, free_mb * MIB);
+            short_of_a_prompt_forward(card, takes)
+        };
+        let one_more = 48 * shape.slot_bytes;
+        assert!(
+            (one_more..=3 * one_more).contains(&short(7_462)),
+            "{} MB",
+            short(7_462) >> 20
+        );
+        assert_eq!(short(11_400), 0);
+        assert!(short(5_400) > short(7_462));
+        for (alone, beside, fewest, kept) in [
+            (62, 60, 16, 60),
+            (62, 62, 16, 62),
+            (30, 20, 16, 27),
+            (17, 10, 16, 16),
+            (12, 4, 16, 12),
+            (0, 0, 16, 0),
+        ] {
+            assert_eq!(
+                slots_beside_a_prompt(alone, beside, fewest),
+                kept,
+                "{alone} alone, {beside} beside a prompt"
+            );
+        }
+    }
+
     /// The 30B fixture's bank shape: 128 experts of 208 MiB a layer, 8
     /// picked a token.
     fn thirty_b_a3b_banks() -> Vec<Option<crate::inference::split::BankShape>> {
@@ -30817,6 +30912,9 @@ mod admission_tests {
                 slot_bytes: 208 * MIB / 128,
                 experts: 128,
                 picks: 8,
+                hidden: 2048,
+                mid: 768,
+                dense_beside: false,
             });
             48
         ]
@@ -30952,8 +31050,11 @@ mod admission_tests {
         let taken = |in_ram: usize, slots: usize| {
             (48 - in_ram) as u64 * 208 * MIB + (in_ram * slots) as u64 * slot
         };
-        let full = taken(48, all_slots);
-        assert!(taken(40, slots) <= full + 48 * slot && full < taken(40, slots + 1));
+        // To one slot, and the tenth of them at most each leaves a wide prompt
+        // forward (`slots_beside_a_prompt`, #829).
+        let before_the_prompts = |slots: usize| slots * 10 / 9 + 1;
+        assert!(taken(40, slots) <= taken(48, before_the_prompts(all_slots)));
+        assert!(taken(48, all_slots) < taken(40, before_the_prompts(slots)));
         // Told to the worker, and priced, as what it is.
         let split = placed(40).unwrap();
         assert_eq!(split.placement().cpu_expert_layers, Some(40));
