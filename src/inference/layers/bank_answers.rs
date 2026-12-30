@@ -29,16 +29,10 @@ use std::sync::Arc;
 
 /// Does the processor answer for the experts a bank misses?
 /// `SWARMLLM_BANK_ANSWERS=0` is the A/B: every one copied inside the step.
-///
-/// Not on Windows unless `=1` asks: its driver hands the card work in batches,
-/// and no build of ours has run a waiting kernel there yet (FUTURE_WORK #366 (5)).
+/// On Windows as on Linux (2026-12-31: 1 answer in 70,000 came late there).
 pub(crate) fn asked_for() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("SWARMLLM_BANK_ANSWERS").as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => !cfg!(windows),
-    })
+    *ON.get_or_init(|| std::env::var("SWARMLLM_BANK_ANSWERS").as_deref() != Ok("0"))
 }
 
 /// A number from the environment, or `or`.

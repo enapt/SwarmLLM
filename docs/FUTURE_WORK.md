@@ -2501,8 +2501,7 @@ by use): Qwen3-30B-A3B Q2_K decode 31.5-37.8 vs 25.8-27.3 tok/s; 12-31 a missing
 copied beside the step (66.5 to 80.6 tok/s, `bank_answers`). Launch cuts are done: a dense card step is bound by
 the weight read (7B: 13.6 ms of kernels, ~82% of bandwidth).
 
-**Next:** (5)(f): the processor's answers on Windows (off there: never run on its driver; `SWARMLLM_BANK_ANSWERS=1` on a
-release's graphics build, then on by default), for experts with biases (gpt-oss), and fewer slots where a miss is cheap (a replay at 32 slots of
+**Next:** (5)(f): the processor's answers for experts with biases (gpt-oss; on Windows since 12-31: 64.7 to 80.5), and fewer slots where a miss is cheap (a replay at 32 slots of
 128: 76 misses a word against 36 at 50). (5)(C)(a): price a banked placement from its hit rate once a peer's banked decode is measured (planner now
 prices it as the by-layer share, ~1.3x slow). Item 2: measure a split card share at P0 vs P3 before building a
 keep-awake kernel (a split that cannot guess runs the card at 435 MHz, 6.6 vs 15.4 tok/s). Item 3: capture the split's
@@ -4282,7 +4281,9 @@ to the memory left beside the layers.
 cold 93% of it, so the prompt's words are not sent.
 
 **Where:** `split::learned` (the regression), `reply_learner` (one a reply), `far_guesses` + `pipeline::far_source` (the wire and the asking side,
-#745's), `MtpGuesses` (one computer). Only where the final norm runs on a card (#763). Switches: `SWARMLLM_LEARNED_PAIRS=0`, `SWARMLLM_FAR_GUESSES=0`, `SWARMLLM_LEARNED_FIRST=0`.
+#745's), `MtpGuesses` (one computer). Only where the final norm runs on a card (#763). A model that runs whole on one computer
+learns none since 2026-12-31 (it never paid there: `reply_learner::pays_on`); left: `MtpGuesses`' half of it (`MtpGuesses::lesson`) runs for `SWARMLLM_LEARNED_WHOLE=1` alone and goes
+unless a placement is found where it pays. Switches: `SWARMLLM_LEARNED_PAIRS=0`, `SWARMLLM_FAR_GUESSES=0`.
 
 #### #745 — Gemma 4's own helper model reads the big model's memory: no cost on a long prompt, and it belongs at a split's far end
 `P1` · perf-split, perf-local · **OPEN** — 2026-12-24 · history: #115 (5), #428
@@ -4320,7 +4321,9 @@ whole 12B 1.35 / 1.6 / 1.45x. An asker with a small model of its own measures th
 **Next:** (2b) the same on the real link once Australia runs the release that fetches it (12B, 26B).
 (3) the same file for a computer that runs only the last layers. The 26B's experts on a
 processor make its checks dear: measure the 12B and a 26B wholly on cards first.
-(4) from #749: a DFlash drafter kept in system memory beside a card/processor split, against the card's own guesses (read 2026-12-28 on v0.3.366, one run an arm, Qwen3 14B on the 8 GB card and the processor, `n1228/bench366/q14.out`: no gain, 7.1-9.2 tok/s with it, 7.9-9.1 without, and the first word on a long text 6.5-8.9 s against 3.1-3.9: repeat, then leave it out there).
+(4) from #749: a DFlash drafter in system memory beside a card/processor split is left out where the card guesses for itself since 2026-12-31 (Qwen3 14B 8.9 words a second with it, 12.9 without). Left: its file (0.4-1.85 GB) is still fetched on a computer
+where the model never runs whole on the card; and a reply that starts as a batch slot (two chats at once) on a cut model has the card's guesses without the stand-in
+(`begin_guessing` hands none over), which are kept far less often.
 
 #### #294 — Gemma 4's E2B and E4B run only whole on one computer
 `P3` · model-support · **OPEN** — 2026-10-17 · history: #115 (3c)

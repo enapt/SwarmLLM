@@ -59,7 +59,8 @@ choice, never the guesser's.
 | Guesser | Where it is used | What it needs |
 |---|---|---|
 | **The conversation itself** | Any model, on one computer or split | Nothing: it reuses runs of words already in the prompt or the reply |
-| **What this reply has shown so far** | Any model split across computers, or shared between a graphics card and the processor | Nothing: it is learned while the reply is written |
+| **What this reply has shown so far** | Any model split across computers, where the last one has a graphics card | Nothing: it is learned while the reply is written |
+| **The graphics card on its own** | Most models that share their layers between a graphics card and the processor of one computer | Nothing |
 | **A small model beside it** | A model split across computers, and one run whole | A small model of the same family, else a small general one, fetched automatically |
 | **The model's own guess head** | Qwen 3.5 and 3.6 models whose file carries one | 120-900 MB more memory on the device it sits on |
 | **The block drafter** | Llama 3.1 8B, Qwen3 14B, Qwen 3.5, 3.6 and 3.8, Qwen4 35B-A3B and Gemma 4, on the computer that runs the first layers or the whole model | A separate 0.2-2 GB file per model, fetched automatically |
@@ -95,9 +96,19 @@ beforehand: every reply starts new, and what it learned is dropped when the
 reply ends. Wrong guesses teach it as well as right ones, so it improves over
 the first few hundred words.
 
-In a split it runs on the computer that finishes each word, so its guesses
+It runs on the computer that finishes each word, so its guesses
 travel back together with the answer and cost no extra trip. That computer needs a
 graphics card: on a processor the learning takes longer than the words it saves.
+A model that runs whole on one computer does without it, for the same reason.
+
+### The graphics card on its own
+
+When a model is too big for the graphics card, the processor runs some of its
+layers, and those take most of each word's time. The card guesses the next few
+words with its own layers alone, leaving out the processor's and putting an
+estimate of their work in their place. The whole model then checks the guesses
+at once. Qwen2.5 14B on a laptop with an 8 GB card writes about 16 tokens a
+second this way, and 10 without.
 
 ### A small model beside it
 

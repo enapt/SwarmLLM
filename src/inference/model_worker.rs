@@ -10398,11 +10398,10 @@ fn card_stand_in_for(
     if !speculating || local_guess_gamma_fixed() || !card_guesses_on() || !card_stand_in_on() {
         return None;
     }
-    // What the reply teaches guesses in a tenth of the time the card's layers
-    // take, and both would keep their own rows (#751) — where the card has room
-    // left for it. The model's own guess head goes first either way.
-    if crate::inference::reply_learner::before_the_cards_own()
-        && guess_head_layer(model).is_some()
+    // A guesser that reads the last layer's rows, where one sits: both would
+    // keep rows of their own. What a reply teaches (#751) is none by default
+    // on a whole model (`reply_learner::pays_on`).
+    if guess_head_layer(model).is_some()
         && (model.mtp_capture_layer().is_some()
             || crate::inference::reply_learner::ReplyLearner::fits(
                 model,
@@ -25020,6 +25019,28 @@ mod forward_width_tests {
             !admitted(prompt),
             "control: charged the whole forward, the same prompt does not"
         );
+    }
+}
+
+/// Who guesses for a whole model cut between a card and the processor, where the conversation has nothing to copy.
+#[cfg(test)]
+mod cut_model_guesser_tests {
+    use super::*;
+
+    /// Its card, by its own layers. From v0.3.360 what the reply teaches (#751) took its place because it costs a tenth of that, and kept a
+    /// third as many words: Qwen2.5-14B wrote 10 words a second for 16 (2026-12-31). Fails with `SWARMLLM_LEARNED_WHOLE=1`.
+    #[test]
+    fn a_cut_models_card_guesses_and_its_reply_teaches_nobody() {
+        let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+        let Ok(card) = candle_core::Device::new_cuda(0) else {
+            eprintln!("SKIPPED: no card");
+            return;
+        };
+        let model = crate::inference::split::tests::a_cut_model_whose_card_guesses(&card);
+        let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+        assert!(model.final_layer().is_some(), "a reply could teach one");
+        assert_eq!(guess_head_layer(&model), None);
+        assert!(card_stand_in_for(&model, &kv, true).is_some());
     }
 }
 

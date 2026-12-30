@@ -1016,8 +1016,8 @@ then whether its block drafter was attached and, if not, why. `no drafter file t
 fetched none (it holds the model's two ends, `block_drafter::fetch_for_models_held_end_to_end`,
 from the pinned table only). `no room beside one conversation`: its drafter's weights and cache
 would not fit beside one full-context conversation on its device — nor, beside a card/processor
-split, in the machine's memory (#451: such a split reads `attached (in system memory: no room on its
-card)` where the machine's budget holds it; `SWARMLLM_BLOCK_DRAFTER_IN_RAM=0` turns that off). `its own guess head writes faster there`: a whole model on a processor with a guess head. Then the rounds
+split, in the machine's memory, or the card guesses for itself there and the drafter is not offered that memory (#451, #749: such a split reads `attached (in system memory: no room on its
+card)` where the machine's budget holds it and the card makes no guesses of its own, so a Qwen 3.5; `SWARMLLM_BLOCK_DRAFTER_IN_RAM=0` turns that off, `=1` allows it beside any). `its own guess head writes faster there`: a whole model on a processor with a guess head. Then the rounds
 that checked guesses, the tokens they wrote (`a round` near 1.0 is plain decoding) and each
 guesser's share — `block`, `head` (the file's own guess head), `card` (a card/processor split
 guessing on its card). `not told (an older computer)`: the peer runs a release before this field.

@@ -825,14 +825,6 @@ impl SplitModel {
         !self.device.is_cpu() && self.cpu_layer_count() == 0 && !self.keeps_expert_banks()
     }
 
-    /// Does every layer of this segment write a word on the graphics card? As
-    /// [`Self::runs_entirely_on_card`], but a layer with an expert bank does: its
-    /// step is one graph on the card, whatever a prompt or a missing expert costs.
-    /// What a guesser that must be worth more than a card's step is priced by.
-    pub(crate) fn decodes_on_the_card(&self) -> bool {
-        !self.device.is_cpu() && self.cpu_layer_count() == 0
-    }
-
     /// Does a layer of this segment keep an expert bank (#366 (5))?
     fn keeps_expert_banks(&self) -> bool {
         self.layers

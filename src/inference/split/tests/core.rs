@@ -2499,19 +2499,33 @@ fn a_trained_guesser_beside_a_card_and_processor_split_replaces_the_cards_own() 
         eprintln!("SKIPPED: no card");
         return;
     };
-    let mut model = make_test_split_model_with_window(3, 128, 1024);
-    // A card guesses for itself only over a WHOLE model: its table and head.
-    let table = Tensor::zeros((32, 128), candle_core::DType::F32, &Device::Cpu).unwrap();
-    model.tok_embeddings = Some(super::super::token_embedding::TokenEmbedding::Dense(
-        candle_nn::Embedding::new(table, 128),
-    ));
-    model.output = Some(make_qmatmul(128, 32, &Device::Cpu));
-    model.device = card.clone();
-    model.layer_devices = vec![card.clone(), Device::Cpu, card];
+    let mut model = super::a_cut_model_whose_card_guesses(&card);
     assert_eq!(model.card_guess_skips(), Some(vec![false, true, false]));
     model.mtp = Some(super::views::placeholder_guess_head(model.hidden_dim));
     assert!(model.has_a_trained_guesser());
     assert_eq!(model.card_guess_skips(), None);
+}
+
+/// A block drafter the card has no room for goes to the machine's memory only
+/// where the card cannot guess for itself. Beside one that can it took the
+/// card's place at three times the time a round: Qwen3-14B wrote 8.9 words a
+/// second for 12.9 (2026-12-31).
+#[test]
+fn a_drafter_goes_to_system_memory_only_where_the_card_guesses_nothing() {
+    let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+    let Ok(card) = Device::new_cuda(0) else {
+        eprintln!("SKIPPED: no card");
+        return;
+    };
+    let mut model = super::a_cut_model_whose_card_guesses(&card);
+    model.host_kv_growth = crate::inference::split::kv_budget::KvGrowth::flat(1024);
+    assert!(model.card_guess_skips().is_some());
+    assert_eq!(model.drafter_may_sit_in_system_memory(), None);
+    // The processor's layers last: a card's guess would be its first layers
+    // and the head, which are kept 0-14% of the time, so it makes none.
+    model.layer_devices = vec![card.clone(), card, Device::Cpu];
+    assert_eq!(model.card_guess_skips(), None);
+    assert!(model.drafter_may_sit_in_system_memory().is_some());
 }
 
 /// **`SplitModel::prompt_reader_for` itself, on a card** (7a2ded719): the

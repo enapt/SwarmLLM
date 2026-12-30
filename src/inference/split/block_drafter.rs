@@ -206,6 +206,14 @@ fn block_drafter_in_system_memory_on() -> bool {
     *ON.get_or_init(|| std::env::var("SWARMLLM_BLOCK_DRAFTER_IN_RAM").as_deref() != Ok("0"))
 }
 
+/// `SWARMLLM_BLOCK_DRAFTER_IN_RAM=1`: system memory holds the drafter of a cut
+/// model whose card guesses for itself too, as before 2026-12-31
+/// ([`SplitModel::drafter_may_sit_in_system_memory`]), for A/B inside one binary.
+fn block_drafter_in_system_memory_anyway() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_BLOCK_DRAFTER_IN_RAM").as_deref() == Ok("1"))
+}
+
 /// `SWARMLLM_BLOCK_DRAFTER=processor`: attach the drafter beside a whole
 /// model on the processor even where its own guess head guesses
 /// ([`SplitModel::head_guesses_better_here`]), for A/B inside one binary.
@@ -2682,19 +2690,23 @@ impl SplitModel {
     /// Not a split's first segment, even where the head it borrows sits in
     /// system memory (#485): offered there, the Qwen3.8-27B split ran slower
     /// on every prompt (2026-12-19, `docs/invariants/inference.md` § "In
-    /// system memory beside a card with no room for it").
-    fn drafter_may_sit_in_system_memory(&self) -> Option<(Option<u64>, u64)> {
+    /// system memory beside a card with no room for it"). Nor where the card
+    /// guesses for itself ([`Self::card_guess_skips`]), which a drafter takes
+    /// the place of: a draft took 53 ms there and slowed the plain step by a
+    /// fifth, so Qwen3-14B wrote 8.9 words a second for 12.9 (2026-12-31).
+    pub(super) fn drafter_may_sit_in_system_memory(&self) -> Option<(Option<u64>, u64)> {
         (block_drafter_in_system_memory_on()
             && self.device.is_cuda()
             && self.output.is_some()
             && self.drafter_head.is_none()
-            && self.host_kv_growth.per_position() > 0)
-            .then(|| {
-                (
-                    self.host_kv_budget_bytes,
-                    self.one_conversation_in(KvHome::Host),
-                )
-            })
+            && self.host_kv_growth.per_position() > 0
+            && (self.card_guess_skips().is_none() || block_drafter_in_system_memory_anyway()))
+        .then(|| {
+            (
+                self.host_kv_budget_bytes,
+                self.one_conversation_in(KvHome::Host),
+            )
+        })
     }
 
     /// The output head a split's first segment read for its drafter, given

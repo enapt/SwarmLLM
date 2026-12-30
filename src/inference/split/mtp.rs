@@ -1008,13 +1008,12 @@ impl SplitModel {
     /// The layer whose rows a reply can teach a guesser of its own with
     /// (#751): the last, where one sits and learning pays on the device the
     /// final norm and the output head run on
-    /// ([`crate::inference::reply_learner::pays_on`]). A model cut between a
-    /// card and the processor learns on the card, wherever its last layer is.
+    /// ([`crate::inference::reply_learner::pays_on`]): a split's last segment
+    /// on a card, never a model that runs whole on this computer.
     pub(crate) fn a_reply_teaches_from(&self) -> Option<usize> {
         use crate::inference::reply_learner::{learned_guesses_on, pays_on};
-        let whole_card = self.is_first() && self.decodes_on_the_card();
         self.final_layer()
-            .filter(|_| learned_guesses_on() && pays_on(!self.device.is_cpu(), whole_card))
+            .filter(|_| learned_guesses_on() && pays_on(!self.device.is_cpu(), self.is_first()))
     }
 
     /// Whether this range ends the model with its scores in the machine's memory, where a reply's own table of followers is filled from them

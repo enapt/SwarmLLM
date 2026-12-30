@@ -503,19 +503,14 @@ fn pairs_wanted() -> usize {
     })
 }
 
-/// Where a model is split between a card and the processor: does the reply's own guesser guess, or the card's layers? For A/B inside one
-/// binary, `SWARMLLM_LEARNED_FIRST=0`: the card's.
-pub(crate) fn before_the_cards_own() -> bool {
+/// Does a model that runs whole on this computer, its final norm on a graphics card, learn a guesser too? No: it never paid in a measurement.
+/// Whole on the card its plain step costs less than learning from a check does (Llama 3.2 3B: 7 ms against 25), expert banks included
+/// (Qwen3-30B-A3B wrote 60 words a second for 80). Cut between the card and the processor, from v0.3.360 to 2026-12-31 the lessons took the
+/// place of the card's own guesses: Qwen2.5-14B wrote 10 words a second for 16, no more than with no guesses, and gpt-oss-20b with experts in
+/// the machine's memory 23 for 25. `SWARMLLM_LEARNED_WHOLE=1` for a measurement.
+fn beside_a_whole_model() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SWARMLLM_LEARNED_FIRST").as_deref() != Ok("0"))
-}
-
-/// Does a model that runs whole on a graphics card learn a guesser too? Its plain step costs less than learning from a check does
-/// (Llama 3.2 3B: 7 ms against 25), so no by default; `SWARMLLM_LEARNED_ON_CARD=1` for a measurement. A mixture with expert banks is such
-/// a model: until 2026-12-31 it was taken for a cut one, and Qwen3-30B-A3B wrote 60 words a second for 80.
-fn beside_a_whole_card() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("SWARMLLM_LEARNED_ON_CARD").as_deref() == Ok("1"))
+    *ON.get_or_init(|| std::env::var("SWARMLLM_LEARNED_WHOLE").as_deref() == Ok("1"))
 }
 
 /// Does a reply learn a guesser where the final norm and the output head run on the processor? Learning from a check and growing the next tree
@@ -528,10 +523,11 @@ fn on_a_processor() -> bool {
 }
 
 /// Does what a reply teaches its guesser save more than it costs? `on_a_card`: where the model's final norm and output head run, which is where
-/// it learns; `whole_there`: the whole model writes its words on that card (`SplitModel::decodes_on_the_card`).
-pub(crate) fn pays_on(on_a_card: bool, whole_there: bool) -> bool {
+/// it learns; `whole_here`: the whole model runs on this computer, on the card alone or cut between it and the processor. What pays is the END
+/// of a split: its guesses cross with the answer and save a trip.
+pub(crate) fn pays_on(on_a_card: bool, whole_here: bool) -> bool {
     if on_a_card {
-        !whole_there || beside_a_whole_card()
+        !whole_here || beside_a_whole_model()
     } else {
         on_a_processor()
     }
@@ -597,8 +593,8 @@ mod tests {
     #[test]
     fn a_reply_teaches_no_guesser_on_a_processor() {
         assert!(!pays_on(false, false));
-        assert!(pays_on(true, false), "the end of a split, or a model cut");
-        assert!(!pays_on(true, true), "a model whole on a card");
+        assert!(pays_on(true, false), "the end of a split");
+        assert!(!pays_on(true, true), "a model whole on this computer");
         let model = crate::inference::split::tests::drafting::whole_model();
         assert!(model.final_layer().is_some());
         assert_eq!(model.a_reply_teaches_from(), None);

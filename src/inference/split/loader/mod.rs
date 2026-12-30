@@ -4957,7 +4957,7 @@ mod expert_stack_tests {
             }
             model.device = card.clone();
             model.layer_devices.clear();
-            assert!(!model.runs_entirely_on_card() && model.decodes_on_the_card());
+            assert!(!model.runs_entirely_on_card());
             assert_eq!(model.a_reply_teaches_from(), None);
             // Nobody answers any more: late, held for the asks after, then
             // copied inside the step while the asking rests.

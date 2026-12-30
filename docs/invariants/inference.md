@@ -5292,9 +5292,13 @@ last step; never more than the owner offers (`cpu_pools::decode_threads`).
 6.78, 8 at 6.9 GB/s make it 9.1, 32 (the fill inside a step) 13.0.
 
 **Not asked:** a layer whose experts carry biases (gpt-oss), more picks than the one-launch sum takes, a build of F16 products; a
-forward of more than 8 tokens (it leaves the bank alone, as before). **Off on Windows** until a release's graphics build has run
-it there (`SWARMLLM_BANK_ANSWERS=1`): its driver hands work to the card in batches, and nobody has seen what that does to a
-kernel that waits. `=0` is the old way.
+forward of more than 8 tokens (it leaves the bank alone, as before). A/B `SWARMLLM_BANK_ANSWERS=0`, the old way.
+
+**On Windows too** (2026-12-31, the release workflow's graphics build of `958a065f6` run natively, Windows 11, the same card,
+the rig in `~/swarmllm-gate/n1231/win`, 160 words, three questions). Its driver hands work to the card in batches, so it was off
+there until a build had run a waiting kernel: 1 answer in 45,663 late, then 0 in 24,833; asked 11.9 and 12.2 ms a step
+against 13.0 and 17.6 copied, by `Pace`'s own timing; 80.5 and 77.9 tok/s against 64.7 and 64.7 (48 banks), 66.8 against 52.0 (41 and 39). The
+first arms of a sitting on Windows measure its free memory: WSL gave its own back meanwhile, and the slots a layer went 0, 27, 39, 43.
 
 **Prior art.** Ostinato (arXiv 2611.11533) and unslothai/llama.cpp #677 answer a miss the same way: a kernel that publishes, a host
 thread, a kernel that waits; both copy inside the step, and #677 leaves the choice between bus and processor to a flag. The
@@ -13950,6 +13954,13 @@ decode picks `" salt"` (`ref_generate`), so llama.cpp parts from itself there (g
 card's check width moves a row; a near tie is not a fault). The first run of this measurement found the
 drafter never reached system memory (§ "Weighed whole — its cache too").
 
+**Only where the card cannot guess for itself (2026-12-31, #749).** `drafter_may_sit_in_system_memory` answers `None` where `SplitModel::card_guess_skips` names layers: a
+drafter attached there takes the card's own guesses' place (`has_a_trained_guesser`). Qwen3-14B Q4_K_M, 21 of 40 layers on the 8 GB card, three questions, 200 words, greedy,
+one binary: with the drafter in system memory 8.9 and 8.8 words a second (a draft 53-82 ms, 1.4-1.9 words a check, the plain step 121-137 ms); the card's own 12.9 and 12.9
+(14-20 ms a guess, 1.5-1.9 words, the plain step 101); neither, the reply's lessons, 10.1. The Qwen3.5 above keeps recurrent state, so its card guesses nothing and the drafter
+still pays. The read of 12-28 that found no gain compared it with the lessons, which had the card's place by then (§ "Every reply teaches its own guesser"). A drafter the card
+has room for is as before. A/B `SWARMLLM_BLOCK_DRAFTER_IN_RAM=1`. Card test: `a_drafter_goes_to_system_memory_only_where_the_card_guesses_nothing`.
+
 **Not beside a split's first segment — built, measured slower, dropped (2026-12-19).** The Qwen3.8-27B
 split TH `[0,21)` → AU `[21,62)` → TH `[62,64)` (#635) refused its 2.27 GB drafter for card room while
 its guess head's borrowed output head sat in system memory (#485), so the drafter was offered system
@@ -15039,18 +15050,25 @@ family with a final norm and an output head.
 - **The inverse** of the kernel is kept in `f64` by block updates (`SlotInverse`): in `f32` it loses its positive definiteness after some thousand updates.
 - **Measured** (Llama 3.2 3B on the card, four prompts, greedy, 200-word replies, words a check including the model's own): 31 guesses grown 8 at a time 2.45, 63
   grown 16 at a time 2.92; 1,024, 2,048 and 4,096 pairs 2.92 / 2.87 / 2.92 at 25 / 45 / 50 ms a check (growing and learning), so 1,024; the ridge flat from 0.0001 to 0.01.
-- **A model whole on a card learns nothing** (`SWARMLLM_LEARNED_ON_CARD=1` to measure): its check there costs too little to save, and the learner made replies 5-24% slower.
-  **A mixture with expert banks writes on the card too** (`SplitModel::decodes_on_the_card`, not `runs_entirely_on_card`, which a prompt's reader and the card's stopwatch ask;
-  2026-12-31). From v0.3.360 it was taken for a cut model and taught: 18-31% of the guesses were kept, a check of two words cost 16.9 ms beside a plain step of 11, and the lessons,
-  queued on the card behind a round, were timed as part of the next plain step (16-22 ms), so the guesses looked worth it: Qwen3-30B-A3B Q2_K wrote 60 words a second with it and
-  78-82 without (old way of filling the banks: 58 and 66).
-  `SplitModel::a_reply_teaches_from` says so to all three who ask: what keeps the rows, what makes the guesses, and what every captured step
+- **A model that runs whole on one computer learns nothing** (`reply_learner::pays_on`, `SplitModel::is_first`, 2026-12-31; `SWARMLLM_LEARNED_WHOLE=1` to measure). Three
+  measurements, one a kind; the gain is an END of a split's, whose guesses save a trip.
+  *Whole on a card*: a check there costs too little to save, and the learner made replies 5-24% slower.
+  *A mixture with expert banks*: from v0.3.360 it was taken for a cut model and taught: 18-31% of the guesses were kept, a check of two words cost 16.9 ms beside a plain step
+  of 11, and the lessons, queued on the card behind a round, were timed as part of the next plain step (16-22 ms), so the guesses looked worth it: Qwen3-30B-A3B Q2_K wrote 60
+  words a second with it and 78-82 without (old way of filling the banks: 58 and 66).
+  *Cut between a card and the processor*: the card guesses for itself there (`CardGuesses`, `RunStandIn`), 15 ms a guess against a lesson's 5-7, so from v0.3.360 the lessons
+  took its place: on their price, never timed on a cut model. What a guess is worth is what is KEPT of it. Qwen2.5-14B Q4_K_M, default placement on an 8 GB card, three
+  questions, 200 words, greedy, one binary: the lessons 10.0 words a second (1.2-1.3 a check, 13-20% of the guesses kept, a check of two 121-130 ms beside a step of 112), the
+  card's own 16.1 (2.5 a check, 62-67% kept, a check of two 106 ms beside a step of 99), v0.3.369 10.4. Where the card makes none of its own (gpt-oss-20b, the experts of 14 of
+  24 layers in the machine's memory; a check of two 66 ms beside a step of 39) 22.7 and 23.7 with the lessons, 25.1 without.
+  **What a change must keep:** time a guesser on each KIND of placement, against what guesses there today. Card test:
+  `a_cut_models_card_guesses_and_its_reply_teaches_nobody`.
+  `SplitModel::a_reply_teaches_from` is the one answer for all three who ask: what keeps the rows, what makes the guesses, and what every captured step
   copies out (`layers_every_captured_step_keeps`), which at first copied the last layer's rows on every card decode for nobody.
 - **Nor does one whose final norm and output head run on the processor** (`reply_learner::pays_on`, 2026-12-25; `SWARMLLM_LEARNED_ON_PROCESSOR=1` to measure). The first cut
   of v0.3.360 taught there too, unmeasured. Its release check caught it (`split_rig.sh failover`, three processor nodes, Llama 3.2 3B, the last 25 of 28 layers): 142 ms of
   learning and guessing on top of a 67 ms step, 120 words in 15.4 s instead of 7.6 (the same binary, `SWARMLLM_LEARNED_PAIRS=0`). The rounds fell only from 92 to 63, so by
-  arithmetic a 130 ms link would not pay for it either (63 x 347 ms, 92 x 197). A model whole on the processor wrote 5-13% slower with it than v0.3.359 (six questions, twice). A model
-  cut between a card and the processor learns on the card (`mtp_hidden_from` moves the rows there), so it keeps its gain. A cheaper guesser for a processor: FUTURE_WORK #763.
+  arithmetic a 130 ms link would not pay for it either (63 x 347 ms, 92 x 197). A model whole on the processor wrote 5-13% slower with it than v0.3.359 (six questions, twice). A cheaper guesser for a processor: FUTURE_WORK #763.
 - **It starts cold.** A tail never receives the prompt's words, and without them it keeps 93% of the gain (2.29 of 2.45): they are not worth sending.
 - **It learns BEFORE it guesses.** Taking in the newest check after the answer is sent, to save its time, keeps 2.06 instead of 2.45.
 - **Learning in batches** (`MOST_WAITING`): one row costs nearly what fifty do, because the update touches the whole inverse; so pairs wait until a guess is asked or 48 have gathered.

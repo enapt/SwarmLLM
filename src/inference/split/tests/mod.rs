@@ -63,6 +63,21 @@ pub(crate) fn a_split_end(drafter_reads: Option<Vec<usize>>) -> super::SplitMode
     end
 }
 
+/// A whole model of three layers, the middle one on the processor: `card` can guess for itself by skipping that one.
+pub(crate) fn a_cut_model_whose_card_guesses(card: &candle_core::Device) -> super::SplitModel {
+    let cpu = candle_core::Device::Cpu;
+    let mut model = common::make_test_split_model_with_window(3, 128, 1024);
+    // A card guesses for itself only over a WHOLE model: its table and head.
+    let table = candle_core::Tensor::zeros((32, 128), candle_core::DType::F32, &cpu).unwrap();
+    model.tok_embeddings = Some(super::token_embedding::TokenEmbedding::Dense(
+        candle_nn::Embedding::new(table, 128),
+    ));
+    model.output = Some(common::make_qmatmul(128, 32, &cpu));
+    model.device = card.clone();
+    model.layer_devices = vec![card.clone(), cpu, card.clone()];
+    model
+}
+
 /// Make layer `layer` (an index into the model's own layers) attend layer
 /// `from`'s cache, as Gemma 4 E2B/E4B's shared layers do — a model that runs
 /// only whole (`view_of` refuses it).
