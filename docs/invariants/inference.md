@@ -5305,7 +5305,8 @@ gpt-oss-20b Q4_K_M, the same laptop, 24 banks of 13 slots for 32 experts, 200 gr
 | in banks, copied inside the step | 34.7 | 25.3 | 30.3 | 30.1 |
 | by layer, as before | 26.3 | 25.7 | 25.2 | 25.7 |
 
-A step by the model's own trial: 13.2 ms asked, 25.1 copied. Long questions start as soon as before (first
+A step by the model's own trial: 13.2 ms asked, 25.1 copied. Judged by llama.cpp on the same file, the reply's word is its first choice
+582 times in 599 in banks, 578 in 599 copied, 572 in 596 by layer, the largest gap 0.28 / 0.50 / 0.89. Long questions start as soon as before (first
 word of 3,605 tokens 9.3 s both ways, 3,237 in 7.2 against 8.5, 555 in 1.9 against 1.5); one of 80 tokens starts 0.4 s later (1.0-1.2 s against
 0.65-0.83: every layer's picked experts cross for it, not fourteen layers').
 

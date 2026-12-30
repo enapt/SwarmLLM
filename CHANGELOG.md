@@ -1,6 +1,16 @@
 # Changelog
 
-## [0.3.370-alpha] — 2026-12-30
+## [0.3.370-alpha] — 2026-12-31
+
+**Mixture models too big for the graphics card write faster.** (#366)
+- Such a model keeps the experts it used lately on the card and copied in every other one while the word waited. The processor now multiplies those where they already lie, in ordinary memory, and the copy is made beside the word for the next time. Qwen3 30B-A3B (2-bit) on an 8 GB laptop card writes 81 tokens a second instead of 67.
+- gpt-oss-20b could not be shared out this way until now: more than half of its layers left their experts to the processor altogether. It writes 56 tokens a second instead of 23 on the same laptop. A very short question to it starts about 0.4 seconds later; long ones start as fast or faster.
+- SwarmLLM times both ways on your computer and keeps the quicker one. On Windows, run natively, Qwen3 30B-A3B went from 65 to 81.
+- Mixture models also stopped learning a guesser of their own from every reply: that is meant for models whose words cost more than the lessons do. It had slowed them since v0.3.360. Qwen3 30B-A3B writes 67 tokens a second without it and 58 with it, so the two together take it from 58 to 81.
+
+**Models that share their layers between the graphics card and the processor write up to 1.6 times as fast.** (#751)
+- On such a model the card can guess the next words by itself, without the layers the processor holds, and the whole model then checks several at once. Since v0.3.360 a second guesser, taught by the reply as it is written, went before it: each of its guesses is cheaper, but far fewer of them were right. The card's own go first again. Qwen2.5 14B on an 8 GB laptop card writes 16 words a second instead of 10. The words of a reply are the same.
+- The same for Qwen3 14B, which has a trained helper. With no room for it on the card the helper sat in ordinary memory and took the place of the card's own guesses, at three times the time. It is left out there now: 13 words a second instead of 9.
 
 **A long question to a model that is too big for the graphics card gets its first word sooner.** (#829)
 - Such a model keeps some of its layers or experts in ordinary memory and copies them to the card for every piece of a question. It now reads up to 4,096 tokens in one piece instead of 512, so it copies them far less often.
@@ -12,6 +22,7 @@
 - This is for a model that runs whole on one computer. A long question from another chat may still take its place.
 
 **Fixed.**
+- When one computer of a shared model drops out and the reply is planned again, another one no longer refuses its new part for room that the first attempt still held there. (#826)
 - A model that shares its layers between the card and the processor could accept a chat of 8,192 tokens and then refuse a question of 7,500. It keeps a layer more on the processor for that, and Qwen2.5 14B writes 1 to 4% slower. (#831)
 
 ## [0.3.369-alpha] — 2026-12-30

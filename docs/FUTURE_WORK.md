@@ -40,14 +40,14 @@ residual).
 
 ## ▶ PRIORITIES — read this first
 
-**Ranked 2026-12-25, read again at the v0.3.370 cut (2026-12-30).** ONE list, rewritten in place when the order changes; the text it replaces goes
+**Ranked 2026-12-25, read again at the v0.3.370 cut (2026-12-31).** ONE list, rewritten in place when the order changes; the text it replaces goes
 to the archive's § "PRIORITIES as they stood". The order follows the user's standing directions: fast splits of the
 models between (~14B, 27-35B, 70B) at 20-30 tok/s are THE aim, cards first, the load spread thin, new users first,
 and a model-independent speed lever every night that reaches processors and the Mac.
 
 **0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** An open
 entry closes on a confirming read; a closed one is reopened only if the read contradicts it.
-- **Owed from v0.3.370, first**: on somebody else's computer, a long question beside a card (#829, its forwards' sizes) and a chat's next turn (#830).
+- **Owed from v0.3.370, first**: on somebody else's computer, a mixture beside a card (#366 (5): `a bank's step timed both ways`), a long question beside one (#829) and a chat's next turn (#830).
 - **Owed from v0.3.369**: the long question to Australia once that card is free (#816); #827 on a Windows computer short of memory; a mixture
   beside a card on Linux (#663's log line, #824's `registered_mb`).
 - **Owed from v0.3.367/.368**: #809 (a split's part back on the card), #808 (`near_sat_out`), #642 (3) (a part upload's loss).
@@ -72,8 +72,7 @@ entry closes on a confirming read; a closed one is reopened only if the read con
 Left: a 9B at 1, 2, 4 and 8 chats on a 12 GB card.
 
 **1. Split speed of the models between** (the aim). To build next:
-1. **#762** — a line that LOSES packets was read as one that is full: built, a losing line writes at a clean one's speed on the rig. Left: a real
-   line that loses 5% or more.
+1. **#762** — a line that LOSES packets was read as full: built, as fast as a clean one on the rig. Left: a real one that loses 5% or more.
 2. **#772** (→ #428, #437, #436) — a block drafter where a split ends: built, gpt-oss-20b over two computers 140 ms apart from 6.0 / 5.4 to 10.5 / 9.5 tok/s on the rig. Left: the real links, the
    near layers' share (~7% more words), more models. Apart from it, the 30B's flow test: prose ≥ 15 or code ≥ 25 tok/s in some arm, else drop it.
 3. **#745** — Gemma 4's own helper at a split's last segment: 1.5-2.4x on the rig, 1.3-1.9x where that computer has no card; its file is fetched there.
@@ -2501,7 +2500,7 @@ by use): Qwen3-30B-A3B Q2_K decode 31.5-37.8 vs 25.8-27.3 tok/s; 12-31 a missing
 copied beside the step (66.5 to 80.6 tok/s, `bank_answers`). Launch cuts are done: a dense card step is bound by
 the weight read (7B: 13.6 ms of kernels, ~82% of bandwidth).
 
-**Next:** (5)(f): gpt-oss in banks shipped 12-31 (25.7 to 56.4 tok/s); left: which misses EARN a copy (now any, while fewer than 64 MB
+**Next:** (5)(g): a prompt leaves its last experts in the slots (a reply's first ten words take 33-53 ms each, then 16). (5)(f): gpt-oss in banks shipped 12-31 (25.7 to 56.4 tok/s); left: which misses EARN a copy (now any, while fewer than 64 MB
 wait) and fewer slots where a miss is cheap (a replay at 32 slots of 128: 76 misses a word against 36 at 50). (5)(C)(a): price a banked placement from its hit rate once a peer's banked decode is measured (planner now
 prices it as the by-layer share, ~1.3x slow). Item 2: measure a split card share at P0 vs P3 before building a
 keep-awake kernel (a split that cannot guess runs the card at 435 MHz, 6.6 vs 15.4 tok/s). Item 3: capture the split's
