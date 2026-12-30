@@ -5345,6 +5345,17 @@ fn reserve_beside_live(kv_store: &KvCacheStore, prefix_cache: &PrefixCache) {
     }
 }
 
+/// The request `found` was looked up for is refused: what it found is the
+/// cache's again, and counted there.
+fn put_back(
+    found: crate::inference::split::FoundPrompt<'_>,
+    kv_store: &KvCacheStore,
+    prefix_cache: &PrefixCache,
+) {
+    drop(found);
+    reserve_beside_live(kv_store, prefix_cache);
+}
+
 /// Item 8 Phase 2b: runtime timeout (in milliseconds) for the cross-node
 /// prefix-KV probe. Picked to be short relative to prefill latency —
 /// missing the window means the local prefill runs, which is no worse
@@ -5390,15 +5401,16 @@ fn take_back_a_saved_prompt(
     }
     reserve_beside_live(kv_store, prefix_cache);
     let held = matched.map_or(0, |snap| {
+        let key = model.kv_model_key();
         prefix_cache
-            .hydrate_request_from_snapshot(
-                kv_store,
-                model.kv_model_key(),
-                req_id,
-                snap,
-                &model.cache_layouts(),
-            )
-            .unwrap_or(0)
+            .hydrate_request_from_snapshot(kv_store, key, req_id, snap, &model.cache_layouts())
+            .unwrap_or_else(|e| {
+                // The layers written before it failed hold positions this
+                // request will read again from the first.
+                tracing::warn!(error = %e, "a saved prompt could not be taken back — the prompt is read in full");
+                kv_store.clear_request_caches(key, req_id);
+                0
+            })
     });
     reconcile_hydrated_prefix(kv_store, model.kv_model_key(), req_id, held, prompt_tokens)
 }
@@ -16144,6 +16156,7 @@ async fn handle_generate(
         prompt_ids.len(),
         reply_positions,
     ) {
+        put_back(found, kv_store, prefix_cache);
         let positions = prompt_ids.len().saturating_add(reply_positions);
         tell_the_room_a_prompt_wanted(writer, request_id, &refused, positions).await;
         return Err(refused.error);
@@ -16938,7 +16951,7 @@ fn begin_a_drafters_reply(
     // after it, as every prompt is.
     let looked_for = if keeps { prompt } else { &[] };
     let found = prefix_cache.find(model.kv_model_key(), req, looked_for);
-    ensure_room_for_prompt(
+    if let Err(refused) = ensure_room_for_prompt(
         model,
         kv_store,
         prefix_cache,
@@ -16946,7 +16959,10 @@ fn begin_a_drafters_reply(
         prompt.len(),
         reply_positions,
         0,
-    )?;
+    ) {
+        put_back(found, kv_store, prefix_cache);
+        return Err(refused);
+    }
     let held = take_back_a_saved_prompt(model, kv_store, prefix_cache, req, found, prompt.len());
     let save_at = PrefixCache::save_point(prompt.len(), model.carries_recurrent_state());
     if !keeps || !model.carries_recurrent_state() || save_at <= held {
@@ -18352,6 +18368,7 @@ async fn try_register_generate_slot(
         }
     };
     if let Err(refused) = room {
+        put_back(found, kv_store, prefix_cache);
         admission_done(card_pace);
         let positions = prompt_ids.len().saturating_add(reply_positions);
         tell_the_room_a_prompt_wanted(writer, request_id, &refused, positions).await;
@@ -25882,6 +25899,12 @@ mod up_front_admission_tests {
         let mut admit = |request: &str| {
             admit_this_prompt(&mut model, &kv, &pc, request, next.len(), 0, 0).is_ok()
         };
+        // Refused, it is the cache's again and counted there.
+        let found = pc.find("m", "turn-2", &next);
+        reserve_beside_live(&kv, &pc);
+        assert_eq!(kv.occupancy().external_in(KvHome::Host), other);
+        put_back(found, &kv, &pc);
+        assert_eq!(kv.occupancy().external_in(KvHome::Host), other + conversation);
         let found = pc.find("m", "turn-2", &next);
         assert_eq!(found.tokens(), said.len());
         assert!(admit("turn-2"));

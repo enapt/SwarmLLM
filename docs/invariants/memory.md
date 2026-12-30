@@ -7782,6 +7782,8 @@ the entry is the live buffers themselves (views, no copy), and `save_prompt_open
   2026-12-30 it left after: counted beside the turn's own claim, it cost another chat its saved prompt for room that was coming back; and on a
   model shared by a card and the processor the card's pass could let go of this very entry, whose processor half was then neither cached nor
   free, and a turn that fits was refused. `handed_to` answers the same for a copy let go of between the two passes, or cut for its reader.
+  A refused turn puts it back AND counts it (`put_back`, all three admissions); one whose layers came back only in part clears its caches and
+  reads the prompt from the first word (12-31).
 - **"Keep on this computer" goes with the request** (`KvCacheStore::kept_here`, set by `FoundPrompt::take`, read by the insert itself): a
   replaced entry passes its mark to the one that replaces it (#251 (2b)), but one handed over is replaced by nobody, and with
   `share_prefix_cache_with_peers` on its blocks were announced after the next turn. A restore that fails clears the caches, not the request.
