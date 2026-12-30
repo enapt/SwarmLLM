@@ -47,7 +47,7 @@ and a model-independent speed lever every night that reaches processors and the 
 
 **0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** An open
 entry closes on a confirming read; a closed one is reopened only if the read contradicts it.
-- **Owed from v0.3.369, first**: what holds ~6.5 GB of the 12 GB card in Australia (#816); #827 on a Windows computer short of memory; a mixture
+- **Owed from v0.3.369, first**: the same long question to Australia once that card is free again (#816); #827 on a Windows computer short of memory; a mixture
   beside a card on somebody's Linux (#663's line in the log, #824's `registered_mb`).
 - **Owed from v0.3.367**: #809 (a split's part back on the card), #808 (`near_sat_out`).
 - **Owed from v0.3.368**: #642 (3), a real part upload's loss (28-31% before; none seen yet).
@@ -5088,9 +5088,10 @@ ask for".
 tokens, a size it refused on v0.3.367 and v0.3.368: all accepted and answered, the helper attached. First word 40.5 s (the load in it), then 15.0, 14.6 and 14.6 s.
 **That is slow, and why is open.** The card had 5,446 MB free when the model loaded, where it had 12,038 to 12,040 on v0.3.368 (10,355 once), so every layer's
 experts stayed in the machine's memory (`card_layers` 0, 11 to 14 before) and a piece of 512 positions took 1.3 s there instead of 0.6. About 1 s of it does not
-depend on the piece's length. What holds the other ~6.5 GB is not known: a program of its owner's, or something of ours left from the update. Next: does it
-come back by itself (`gpu_vram_available_mb` in `/api/admin/peers`, over hours), and does an update on Linux with a model loaded on the card leave a
-model process behind? Not read yet: a question of 5,600 tokens.
+depend on the piece's length. The other ~6.5 GB stay taken with no model of ours loaded there (5,567 MB free at 03:56Z), and an update is not what took them:
+v0.3.368 on Linux, a model on its card, updated itself to v0.3.369 and the card was back at 587 MiB as it restarted (2,840 before). Most likely a program of
+that computer's owner. Next: time it again when `gpu_vram_available_mb` there is back near 12,000.
+Not read yet: a question of 5,600 tokens.
 
 #### #810 — A model held here as two runs with a gap between them never moves onto the card
 `P3` · worker memory / splits · **OPEN** — 2026-12-29 · found reading #809; related: #461, #571, #809
