@@ -2315,7 +2315,8 @@ impl KvCacheStore {
 
     /// Bytes in `home` that a prompt pass of `request_id` over the ranges
     /// keyed `model_keys` gives back before it writes (#448): the caches its
-    /// first piece clears ([`a_prompt_pass_clears`]) and what is still owed
+    /// first piece clears ([`a_prompt_pass_clears`], and what an earlier plan
+    /// left over other layers, [`left_by_an_earlier_plan`]) and what is still owed
     /// on the request's own admission claim, which the new admission
     /// replaces (`record_prompt_admission`). A re-plan keeps the request id,
     /// so an earlier attempt's caches are still here when the next is
@@ -2339,10 +2340,10 @@ impl KvCacheStore {
             // The claim is drawn down by everything the request wrote, as
             // `outstanding_admission_bytes` draws it.
             written = written.saturating_add(bytes);
-            if model_keys
-                .iter()
-                .any(|mk| a_prompt_pass_clears(e.key(), mk, request_id))
-            {
+            if model_keys.iter().any(|mk| {
+                a_prompt_pass_clears(e.key(), mk, request_id)
+                    || left_by_an_earlier_plan(e.key(), mk, request_id)
+            }) {
                 cleared = cleared.saturating_add(bytes);
             }
         }
@@ -3079,6 +3080,29 @@ impl KvCacheStore {
             .retain(|k, _| !a_prompt_pass_clears(k, model_key, request_id));
     }
 
+    /// A prompt pass of `request_id` begins over the range keyed `model_key`:
+    /// what an earlier plan of the same request left here over some of those
+    /// layers goes (#826). Only here: a request that ends or fails on one range
+    /// says nothing of another, and names it to [`Self::clear_request`].
+    pub(crate) fn drop_what_an_earlier_plan_left(&self, model_key: &str, request_id: &str) {
+        let mut freed = 0u64;
+        self.caches.retain(|key, entry| {
+            let left = left_by_an_earlier_plan(key, model_key, request_id);
+            if left {
+                freed = freed.saturating_add(entry.occupancy().allocated_bytes);
+            }
+            !left
+        });
+        if freed > 0 {
+            tracing::info!(
+                request_id,
+                now = model_key,
+                freed_mb = freed >> 20,
+                "an earlier plan of this request ran other layers here; its cache is let go"
+            );
+        }
+    }
+
     /// Clean up all expired cache entries. Returns the number of entries removed.
     pub fn cleanup_expired(&self) -> usize {
         let ttl = self.ttl;
@@ -3302,6 +3326,36 @@ fn a_prompt_pass_clears(key: &str, model_key: &str, request_id: &str) -> bool {
     key.strip_suffix(request_id)
         .is_some_and(|head| head.ends_with('\0'))
         && key.contains(model_key)
+}
+
+/// The layers a model key names, and of how many: `start-end-total`
+/// (`SplitModel::kv_model_key`), after a tensor-parallel share's `tp{rank}-`.
+fn layers_a_key_names(model_key: &str) -> Option<(u32, u32, u32)> {
+    let mut from_the_end = model_key.rsplit('-').map(str::parse::<u32>);
+    let total = from_the_end.next()?.ok()?;
+    let end = from_the_end.next()?.ok()?;
+    let start = from_the_end.next()?.ok()?;
+    (start < end).then_some((start, end, total))
+}
+
+/// Is the entry under `key` what an EARLIER plan of `request_id` left here: the
+/// same request over a range that shares layers with the one keyed `model_key`
+/// and is not it? A plan gives each layer to one computer, so two ranges of one
+/// plan never share any, and a computer that starts and finishes a chain keeps
+/// both. A re-plan keeps the request's id and may give this computer other
+/// layers: the first plan's cache was weighed as another conversation's, and
+/// the pass could be refused for room the request held itself (#826).
+fn left_by_an_earlier_plan(key: &str, model_key: &str, request_id: &str) -> bool {
+    let Some((held, of)) = key.split_once('\0') else {
+        return false;
+    };
+    if of != request_id || held.contains(model_key) {
+        return false;
+    }
+    match (layers_a_key_names(held), layers_a_key_names(model_key)) {
+        (Some((s, e, total)), Some((start, end, of))) => total == of && s < end && start < e,
+        _ => false,
+    }
 }
 
 /// Has the conversation under `key` ended: silent for `idle`, and not `keep`'s
@@ -4390,6 +4444,55 @@ mod tests {
             (store.kept_here("running"), store.kept_here("gone")),
             (true, false)
         );
+    }
+
+    /// **A re-plan that gives this computer other layers does not find its room
+    /// taken by the part it was first given** (#826), and a computer that starts
+    /// and finishes a chain keeps both of its runs.
+    #[test]
+    fn a_new_plans_pass_takes_the_room_of_the_same_requests_earlier_plan() {
+        let held_over = |ranges: &[(&str, &str)]| {
+            let store = KvCacheStore::new(std::time::Duration::from_secs(600));
+            for (range, request) in ranges {
+                let mut entry = store.get_or_create(range, request, 1);
+                let k = Tensor::zeros((1usize, 2, 64, 4), DType::F32, &Device::Cpu).unwrap();
+                let mut kv = new_kv_cache(4096, KvStorage::F32Mirrored, 0, None);
+                kv.append(&k, &k.clone()).unwrap();
+                entry.layers[0] = Some(kv);
+            }
+            store
+        };
+        let store = held_over(&[("10-20-32", "r"), ("10-20-32", "other"), ("28-32-32", "r")]);
+        let each = store.occupancy().allocated_in(KvHome::Host) / 3;
+        assert!(each > 0);
+        for (now, frees) in [
+            ("5-15-32", 1),
+            ("20-28-32", 0),
+            ("10-20-40", 0),
+            ("0-32-32", 2),
+        ] {
+            assert_eq!(
+                store.bytes_a_prompt_pass_replaces(KvHome::Host, "r", &[now]),
+                frees * each,
+                "a pass over {now}"
+            );
+        }
+        store.drop_what_an_earlier_plan_left("5-15-32", "r");
+        assert!(
+            !store.request_holds_state("10-20-32", "r"),
+            "the first plan's part"
+        );
+        assert!(
+            store.request_holds_state("28-32-32", "r"),
+            "the chain's other end here"
+        );
+        assert!(
+            store.request_holds_state("10-20-32", "other"),
+            "another request's"
+        );
+        // A tensor-parallel share is named after its rank.
+        assert_eq!(layers_a_key_names("tp1-10-20-32"), Some((10, 20, 32)));
+        assert_eq!(layers_a_key_names("m"), None);
     }
 
     /// An empty store reports nothing rather than dividing by zero.

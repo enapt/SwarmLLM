@@ -3714,6 +3714,7 @@ async fn handle_forward(
     let admitted_up_front =
         fwd.sequence_num == 0 && kv_store.admitted_up_front(&req_id_str, fwd.layer_range);
     if fwd.sequence_num == 0 && first_piece {
+        kv_store.drop_what_an_earlier_plan_left(&model_key, &req_id_str);
         if admitted_up_front {
             kv_store.clear_request_caches(&model_key, &req_id_str);
         } else {

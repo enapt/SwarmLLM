@@ -2177,17 +2177,6 @@ copies its save (`finish_chain_insert`) while the reply is still being written, 
 from its first word on every computer.
 **Next:** the same at the release of the request (`DaemonMsg::ReleaseRequestKv`), keyed by its block chain.
 
-#### #826 — A re-plan within one request finds a peer's room taken by the part it was first given
-`P3` · network, memory · **OPEN** (read in the code, not seen happen) — 2026-12-30 · related: #819, #649
-
-A peer's caches are kept by request AND layers. When a plan fails after one peer ran its part (another refused, or went silent), the
-re-plan keeps the request's id and may give the first peer other layers; its worker then clears and discounts only a cache of the same
-layers, the abandoned one counts as live, and nobody tells it before the request ends (`router::distributed_exec`). It may refuse for room it
-holds itself. #819 keeps out of it (a long prompt's first piece goes ahead only where the plan has one peer).
-
-**Next:** in the worker, before a request's first position is admitted, drop that request's caches whose layers overlap the new range.
-Reproduce first: three nodes, the third refusing by a budget, the second short of room for two copies.
-
 #### #825 — The card could read a mixture's experts out of the model's files in place, and a load would copy nothing
 `P3` · perf-local, memory · **OPEN** (measured, not built) — 2026-12-30 · related: #824, #366 (5)
 
@@ -6578,6 +6567,7 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 **Closed 2026-12-28** (#795, #801)
 
 - #831 — A model kept partly on the graphics card could refuse a long question although it had planned for one that long — FIXED 2026-12-30 (`hybrid::short_of_the_planned_conversation`: what the worker takes once it is placed is left free) → `docs/invariants/memory.md` § "A split's processor share is charged to the machine"
+- #826 — A re-plan within one request found a peer's room taken by the part it was first given, and could be refused for room it held itself — FIXED 2026-12-31 (a prompt pass drops what the same request left over other layers it shares, and the peer's own question counts it: `kv_cache::left_by_an_earlier_plan`)
 - #830 — Every turn of a long chat with a 20-30B mixture was read again from its first word on a computer short of memory — FIXED 2026-12-30 (`SnapshotHome::InPlace`: the finished cache is kept as it is where no copy fits) → `docs/invariants/memory.md` § "Under WSL2 a card's saved prompts live in host RAM"; a split's part: #832
 - #829 — A model kept partly on the graphics card read a long question 512 tokens at a time, copying its weights to the card for each — FIXED 2026-12-30 (up to 4,096 at a time where the card has the room; what a forward takes is counted exactly) → `docs/invariants/inference.md` § "A mixture-of-experts layer keeps its experts quantized"; the slower first words after it: #832
 - #828 — A computer that dropped out while it read a long prompt in pieces ended the request with an error, where a stand-in was ready — FIXED 2026-12-30 (`PiecesFailed::lost`; since #171 for prompts from 1,024 tokens; found by the release check, no release carried it for shorter ones)
