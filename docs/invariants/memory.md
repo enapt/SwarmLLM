@@ -7775,8 +7775,20 @@ was cut or dropped (`available_mb=3987 budget_mb=0`), so every turn read the who
 live cache goes on; a finished request's does not. `snapshot_room` now answers `SnapshotHome::InPlace` for `ReplyAhead::DoneAndFreed`:
 the entry is the live buffers themselves (views, no copy), and `save_prompt_opening` clears the request.
 - **Its bytes are the BUFFERS'** (`pair_bytes`), not what is read of them: a cache is born at its reservation.
-- **The next turn takes it out** (`PrefixCache::hand_over`, after admission, where it shares at least half) and writes it into a new cache layer
+- **The next turn takes it out** (`PrefixCache::find`, where it shares at least half) and writes it into a new cache layer
   by layer, each old layer freed as its new one is made. A restore never appends into the old buffers, so nothing shares one that is written.
+- **It leaves the cache BEFORE that turn's room is weighed** (`FoundPrompt`, a guard: a refusal puts it back). Its memory is the room the turn is
+  restored into, so admission counts it as ours (`handed_to`, beside free memory) and never as another's saved prompt. Until the review of
+  2026-12-30 it left after: counted beside the turn's own claim, it cost another chat its saved prompt for room that was coming back; and on a
+  model shared by a card and the processor the card's pass could let go of this very entry, whose processor half was then neither cached nor
+  free, and a turn that fits was refused. `handed_to` answers the same for a copy let go of between the two passes, or cut for its reader.
+- **"Keep on this computer" goes with the request** (`KvCacheStore::kept_here`, set by `FoundPrompt::take`, read by the insert itself): a
+  replaced entry passes its mark to the one that replaces it (#251 (2b)), but one handed over is replaced by nobody, and with
+  `share_prefix_cache_with_peers` on its blocks were announced after the next turn. A restore that fails clears the caches, not the request.
+  The third way out was the disk (#605): a prompt read back by a new worker had lost its mark, so the file carries it (`Header::kept_here`; one
+  that does not say counts as kept) and `restore_saved_prompt` marks the request.
+- **On a processor a copy that fits only once ANOTHER conversation goes is no copy** (`snapshot_room`, `evict_bytes > 0`): the finished cache is
+  already held, and two chats taking turns each read theirs again. Not on a card: there a long prompt takes the room of one kept so.
 - **Stop during that read gives it back** as far as it was read (`give_back_the_conversation`): the entry had left the cache.
 - **A long prompt of another conversation takes its room** (`let_go_of_those_in_place`, past one narrow forward, 512 tokens): the width a
   prompt is read at follows the room (#829), and #257's rule stands. llama.cpp's server gives up a slot the same way.

@@ -5369,16 +5369,14 @@ fn take_back_a_saved_prompt(
     kv_store: &Arc<KvCacheStore>,
     prefix_cache: &PrefixCache,
     req_id: &str,
-    matched: Option<Arc<crate::inference::split::KvSnapshot>>,
+    found: crate::inference::split::FoundPrompt<'_>,
     prompt_tokens: usize,
 ) -> usize {
-    if let Some(snap) = &matched {
-        prefix_cache.hand_over(model.kv_model_key(), snap);
-    }
     // A forward's worth beside another conversation is read as it is; a longer
     // prompt is read wide only where the card has room (#829), and one kept in
     // its own buffers there is what a copy had no room beside (#830).
-    let unread = prompt_tokens.saturating_sub(matched.as_ref().map_or(0, |s| s.token_count));
+    let unread = prompt_tokens.saturating_sub(found.tokens());
+    let matched = found.take(kv_store);
     if unread > crate::inference::prefill_pacer::CARD_CHUNK_TOKENS {
         let bytes = prefix_cache.let_go_of_those_in_place(KvHome::Card);
         if bytes > 0 {
@@ -5406,7 +5404,7 @@ fn take_back_a_saved_prompt(
 
 /// A request that ends before its prompt was read to the end gives back the
 /// conversation it went on from, where it was the only copy: one kept in its own
-/// buffers leaves the cache with its next turn (`PrefixCache::hand_over`, #830),
+/// buffers leaves the cache with its next turn (`PrefixCache::find`, #830),
 /// and Stop during that turn's read would have it read from its first word
 /// again. Saved as far as it was read; the first `taken_over` positions of
 /// `prompt` are the conversation's. Frees the request's caches either way.
@@ -5509,7 +5507,7 @@ fn reconcile_hydrated_prefix(
                 "prefix hydrate: could not truncate KV to the clamped length — \
                  discarding the hydrated cache and prefilling the whole prompt"
             );
-            kv_store.clear_request(model_key, req_id_str);
+            kv_store.clear_request_caches(model_key, req_id_str);
             return 0;
         }
         tracing::debug!(
@@ -5671,11 +5669,14 @@ fn restore_saved_prompt(
     }
     let started = std::time::Instant::now();
     let devices = model.cache_devices();
-    let Some((snap, bytes)) =
+    let Some((snap, bytes, kept_here)) =
         tokio::task::block_in_place(|| disk.restore(&model_id.0, model_key, prompt_ids, &devices))
     else {
         return 0;
     };
+    if kept_here {
+        kv_store.mark_kept_here(req_id_str);
+    }
     let read_ms = started.elapsed().as_millis() as u64;
     let seeded = tokio::task::block_in_place(|| {
         prefix_cache.hydrate_request_from_snapshot(
@@ -5707,7 +5708,7 @@ fn restore_saved_prompt(
         }
         Err(e) => {
             tracing::warn!(error = %e, "saved prompts: restore failed — the prompt is read in full");
-            kv_store.clear_request(model.kv_model_key(), req_id_str);
+            kv_store.clear_request_caches(model.kv_model_key(), req_id_str);
             0
         }
     }
@@ -13383,7 +13384,12 @@ fn snapshot_room(
     let_go: LetGo,
 ) -> SnapshotRoom {
     let copied = room_for_a_copy(model, kv_store, prefix_cache, prompt_tokens, reply, let_go);
-    if copied.max_positions >= prompt_tokens
+    // On the processor a copy that fits only once another conversation goes is
+    // no better than none: the cache it copies is already held, and two chats
+    // taking turns each read theirs again. Not on a card, where a long prompt
+    // takes the room of one kept in its own buffers.
+    let lets_another_go = copied.evict_bytes > 0 && model.kv_home() == KvHome::Host;
+    if copied.max_positions >= prompt_tokens && !lets_another_go
         || reply != ReplyAhead::DoneAndFreed
         || !may_be_kept_in_place(model)
     {
@@ -13392,6 +13398,7 @@ fn snapshot_room(
     tracing::info!(
         prompt_tokens,
         a_copy_holds = copied.max_positions,
+        lets_go_mb = copied.evict_bytes / (1024 * 1024),
         "DIAG: a finished conversation kept in its own buffers — no room for a whole copy (#830)"
     );
     SnapshotRoom {
@@ -14430,6 +14437,9 @@ fn admit_prompt_in(
     // evicted for room the card never got — every saved prompt let go, and
     // the prompt refused by the growth guard 8 ms later (2026-11-15).
     let cached = prefix_cache.bytes_on(home) as u64;
+    // What this prompt goes on from and no saved prompt holds comes back as its
+    // caches are written: memory of ours that is neither cached nor free.
+    let handed = prefix_cache.handed_to(request_id, home) as u64;
     // Anything live past what this pass replaces belongs to another request
     // — one still decoding, or one whose cache outlived its reply. The
     // store's figure was seen to wander by ~1 GB across identical sequential
@@ -14454,7 +14464,7 @@ fn admit_prompt_in(
     let mut load_time_budget: Option<u64> = None;
     let mut growth = unloaded;
     for &(model, used) in ranges {
-        let (now, model_growth) = model.kv_budget_now(home, live, cached);
+        let (now, model_growth) = model.kv_budget_now(home, live, cached.saturating_add(handed));
         // A range of which the prompt uses part pays for that part.
         let width = model.layer_end.saturating_sub(model.layer_start).max(1) as u64;
         growth = growth.plus(model_growth.share(u64::from(used).min(width), width));
@@ -16119,7 +16129,7 @@ async fn handle_generate(
     // is longer), hydrate the request's KV with the snapshot and only
     // forward the suffix. Try local first (free); on miss, probe cross-node
     // (Item 8 Phase 2b).
-    let matched = prefix_cache.lookup(&model_key_string, &prompt_ids);
+    let found = prefix_cache.find(&model_key_string, &req_id_str, &prompt_ids);
     let reply_positions = reply_reserve_positions(
         gen.sampling.max_tokens,
         draft_margin_positions(ngram_cfg, swift_cfg),
@@ -16137,7 +16147,7 @@ async fn handle_generate(
         tell_the_room_a_prompt_wanted(writer, request_id, &refused, positions).await;
         return Err(refused.error);
     }
-    // The match takes the snapshot: it is let go once copied (#367).
+    // What was found is let go as it is copied (#367).
     // Clamp to keep at least one token for the forward pass, and make the KV
     // cache AGREE with the clamp — see `reconcile_hydrated_prefix`.
     let mut prefix_len = take_back_a_saved_prompt(
@@ -16145,7 +16155,7 @@ async fn handle_generate(
         kv_store,
         prefix_cache,
         &req_id_str,
-        matched,
+        found,
         prompt_tokens,
     );
     if prefix_len == 0 {
@@ -16925,9 +16935,8 @@ fn begin_a_drafters_reply(
 ) -> Result<usize, SwarmError> {
     // Looked up before admission, which may let saved prompts go; taken back
     // after it, as every prompt is.
-    let matched = keeps
-        .then(|| prefix_cache.lookup(model.kv_model_key(), prompt))
-        .flatten();
+    let looked_for = if keeps { prompt } else { &[] };
+    let found = prefix_cache.find(model.kv_model_key(), req, looked_for);
     ensure_room_for_prompt(
         model,
         kv_store,
@@ -16937,7 +16946,7 @@ fn begin_a_drafters_reply(
         reply_positions,
         0,
     )?;
-    let held = take_back_a_saved_prompt(model, kv_store, prefix_cache, req, matched, prompt.len());
+    let held = take_back_a_saved_prompt(model, kv_store, prefix_cache, req, found, prompt.len());
     let save_at = PrefixCache::save_point(prompt.len(), model.carries_recurrent_state());
     if !keeps || !model.carries_recurrent_state() || save_at <= held {
         return Ok(held);
@@ -18310,7 +18319,7 @@ async fn try_register_generate_slot(
 
     // Prefix-cache lookup + per-request KV hydration if we hit. Cheap clone of
     // K/V tensors — no compute.
-    let matched = prefix_cache.lookup(&model_key_string, &prompt_ids);
+    let found = prefix_cache.find(&model_key_string, &req_id_str, &prompt_ids);
     // The device-bound part of admission: the budget's synchronize and
     // free-memory read, then hydration's allocations and copies. Healthy it is
     // well under 0.1 s; on 2026-09-28 it took 2-60 s, and every running slot
@@ -18347,7 +18356,7 @@ async fn try_register_generate_slot(
         tell_the_room_a_prompt_wanted(writer, request_id, &refused, positions).await;
         return Err(SlotAdmitError::Fatal(refused.error));
     }
-    // The match takes the snapshot: it is let go once copied (#367).
+    // What was found is let go as it is copied (#367).
     // Always leave at least one prompt token for the first chunk's forward —
     // we need that forward to produce logits for the first sample — and make
     // the KV cache agree with that count. See `reconcile_hydrated_prefix`.
@@ -18356,7 +18365,7 @@ async fn try_register_generate_slot(
         kv_store,
         prefix_cache,
         &req_id_str,
-        matched,
+        found,
         prompt_tokens,
     );
     admission_done(card_pace);
@@ -25767,6 +25776,120 @@ mod up_front_admission_tests {
             (SnapshotHome::BesideLive, true),
             "a copy that fits is a copy"
         );
+    }
+
+    /// **A conversation to be kept on this computer stays so when its next turn
+    /// reads it back from the disk** (#251 (2b)): what that turn saves is told
+    /// to nobody. The control: one nobody asked to keep.
+    #[test]
+    fn a_turn_restored_from_disk_keeps_its_conversation_here() {
+        use crate::inference::split::saved_prompts::DiskTier;
+        use crate::inference::split::tests::guess_head_copy::first_segment_that_guesses;
+        let dir = tempfile::tempdir().unwrap();
+        let id = crate::types::ModelId("m".into());
+        let parts = crate::model::shard::model_dir(dir.path(), &id.0);
+        std::fs::create_dir_all(&parts).unwrap();
+        std::fs::write(parts.join(crate::model::shard::HEADER_FILENAME), b"h").unwrap();
+        let mut model = first_segment_that_guesses(1000, 0);
+        model.keeps_its_caches_as("m");
+        let room = SnapshotRoom {
+            home: SnapshotHome::BesideLive,
+            memory: KvHome::Host,
+            max_positions: usize::MAX,
+            evict_bytes: 0,
+        };
+        let told_of_the_next_turn = |asked: KeepAsked, from: u32| {
+            let kv = Arc::new(KvCacheStore::new(std::time::Duration::from_secs(600)));
+            let pc = PrefixCache::new(true, 8, 4, 4, 8192, 0);
+            pc.attach_disk_tier(DiskTier::new(dir.path(), 1 << 30, 4));
+            let disk = pc.disk_tier().unwrap();
+            let next: Vec<u32> = (from..from + 60).collect();
+            let runs = Segmenting::Delta;
+            read_so_far(&kv, "turn-1", 40);
+            pc.insert_from_kv("m", "turn-1", &kv, &next[..40], room, asked, runs);
+            kv.clear_request("m", "turn-1");
+            disk.note_owner_save(&id.0, "m", &next[..40]);
+            disk.write_pending(&|key, tokens| pc.snapshot_of_tokens(key, tokens), &|| true);
+            pc.release(usize::MAX, KvHome::Host);
+
+            kv.mark_owner_request("turn-2");
+            let read =
+                restore_saved_prompt(&model, &kv, &pc, &id, "m", "turn-2", &next, next.len());
+            assert_eq!(read, 40, "read back from the disk");
+            let unasked = KeepAsked::Unasked;
+            pc.insert_from_kv("m", "turn-2", &kv, &next[..40], room, unasked, runs)
+                .len()
+        };
+        assert!(told_of_the_next_turn(KeepAsked::Unasked, 1000) > 0);
+        assert_eq!(told_of_the_next_turn(KeepAsked::OnThisComputer, 5000), 0);
+    }
+
+    /// Two chats taking turns on a processor with room for one saved copy: the
+    /// second to finish stays in its own buffers, and the first is still held
+    /// for its next turn. Before, its copy let the first go (review of #830).
+    #[test]
+    fn a_second_chat_stays_in_its_buffers_rather_than_let_the_first_go() {
+        use crate::inference::split::tests::guess_head_copy::first_segment_that_guesses;
+        let (per_position, prompt) = (1000, 100);
+        let needed = KvGrowth::flat(per_position).bytes_for(prompt);
+        let room = |spare: u64, reply: ReplyAhead| {
+            let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+            let pc = PrefixCache::new(true, 8, 0, 4, 8192, 0);
+            let saved = saved_prompt(&kv, &pc, 128) as u64;
+            let mut model = first_segment_that_guesses(per_position, 0);
+            model.a_card_of(saved + spare);
+            let room = snapshot_room(&model, &kv, &pc, prompt, reply, LetGo::default());
+            (room.home, room.evict_bytes > 0)
+        };
+        let (done, freed) = (ReplyAhead::Done, ReplyAhead::DoneAndFreed);
+        assert_eq!(room(needed / 2, freed), (SnapshotHome::InPlace, false));
+        let copied = SnapshotHome::BesideLive;
+        assert_eq!(room(needed / 2, done), (copied, true), "its cache goes on");
+        assert_eq!(room(2 * needed, freed), (copied, false), "room for both");
+    }
+
+    /// **A conversation's next turn is admitted into the room the conversation
+    /// itself gives back** (review of #830): with memory for the turn but not
+    /// for both, it is admitted, and another chat's saved prompt stays.
+    #[test]
+    fn a_next_turn_is_admitted_into_the_room_of_its_own_conversation() {
+        use crate::inference::split::tests::guess_head_copy::first_segment_that_guesses;
+        let per_position = 1000;
+        let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+        let pc = PrefixCache::new(true, 8, 0, 4, 8192, 0);
+        let said: Vec<u32> = (1000..1040).collect();
+        read_so_far(&kv, "turn-1", said.len());
+        let as_it_is = SnapshotRoom {
+            home: SnapshotHome::InPlace,
+            memory: KvHome::Host,
+            max_positions: usize::MAX,
+            evict_bytes: 0,
+        };
+        let (asked, runs) = (KeepAsked::Unasked, Segmenting::Delta);
+        pc.insert_from_kv("m", "turn-1", &kv, &said, as_it_is, asked, runs);
+        kv.clear_request("m", "turn-1");
+        let conversation = pc.bytes_on(KvHome::Host) as u64;
+        let other = saved_prompt(&kv, &pc, 128) as u64 - conversation;
+        // The other chat was used least recently: first to go.
+        let next: Vec<u32> = (1000..1060).collect();
+        let positions = crate::inference::layers::kv_cache_reservation(next.len());
+        let claim = KvGrowth::flat(per_position).bytes_for(positions);
+        assert!(conversation > 0);
+        let mut model = first_segment_that_guesses(per_position, 0);
+        model.keeps_its_caches_as("m");
+        model.a_card_of(other + claim);
+        let mut admit = |request: &str| {
+            admit_this_prompt(&mut model, &kv, &pc, request, next.len(), 0, 0).is_ok()
+        };
+        let found = pc.find("m", "turn-2", &next);
+        assert_eq!(found.tokens(), said.len());
+        assert!(admit("turn-2"));
+        assert_eq!(pc.bytes_on(KvHome::Host) as u64, other, "the other stays");
+        kv.clear_request("m", "turn-2");
+        drop(found);
+        // The control: a prompt of nobody's conversation has no such room.
+        assert!(admit("another"));
+        assert!((pc.bytes_on(KvHome::Host) as u64) < other + conversation);
     }
 
     /// **Stop during a turn's read does not lose the conversation it went on

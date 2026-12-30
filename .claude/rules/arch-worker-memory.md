@@ -234,7 +234,7 @@ A buffer outliving its forward (weights, caches, saves) comes from vendored `lon
 
 ## Under WSL2 a card's saved prompts live in host RAM
 
-**`prefix_cache::SnapshotHome::for_device`** alone answers where a snapshot is kept; `model_worker::snapshot_room` is REQUIRED by both inserts; the card's budget and `release` see only `BesideLive`. A/B `SWARMLLM_PREFIX_CACHE_HOME=card|host`. No whole copy fits: a finished request's cache stays as it is (`InPlace`, #830; `ReplyAhead::DoneAndFreed` only; `hand_over` takes it, `give_back_the_conversation` returns it; A/B `SWARMLLM_SAVED_PROMPT_IN_PLACE=0`).
+**`prefix_cache::SnapshotHome::for_device`** alone answers where a snapshot is kept; `model_worker::snapshot_room` is REQUIRED by both inserts; the card's budget and `release` see only `BesideLive`. A/B `SWARMLLM_PREFIX_CACHE_HOME=card|host`. No whole copy fits: a finished request's cache stays as it is (`InPlace`, #830; `ReplyAhead::DoneAndFreed` only). A prompt to be read asks `PrefixCache::find`, never `lookup`. A/B `SWARMLLM_SAVED_PROMPT_IN_PLACE=0`.
 
 → `docs/invariants/memory.md` § "Under WSL2 a card's saved prompts live in host RAM"
 

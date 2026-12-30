@@ -99,6 +99,15 @@ struct Header {
     max_seq_len: usize,
     tokens: Vec<u32>,
     layers: Vec<Option<LayerShapes>>,
+    /// Its caller asked to keep it on this computer (#251 (2b)): so is what the
+    /// request restored from it saves. A file that does not say was written
+    /// before 2026-12-31, and counts as kept.
+    #[serde(default = "not_said_is_kept")]
+    kept_here: bool,
+}
+
+fn not_said_is_kept() -> bool {
+    true
 }
 
 #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
@@ -109,8 +118,9 @@ struct LayerShapes {
 }
 
 /// The prompt cache's copy of a save (`PrefixCache::snapshot_of_tokens`):
-/// the snapshot and how many of the save's tokens it covers.
-pub(crate) type SnapshotOf<'a> = &'a dyn Fn(&str, &[u32]) -> Option<(Arc<KvSnapshot>, usize)>;
+/// the snapshot, how many of the save's tokens it covers, and whether it is to
+/// be kept on this computer.
+pub(crate) type SnapshotOf<'a> = &'a dyn Fn(&str, &[u32]) -> Option<(Arc<KvSnapshot>, usize, bool)>;
 
 struct Pending {
     model_id: String,
@@ -275,7 +285,7 @@ impl DiskTier {
         let Some(upload) = self.upload_of(&p.model_id) else {
             return Wrote::Skipped("the model has no header file here");
         };
-        let Some((snap, covered)) = snapshot_of(&p.model_key, &p.tokens) else {
+        let Some((snap, covered, kept_here)) = snapshot_of(&p.model_key, &p.tokens) else {
             return Wrote::Skipped("the prompt cache no longer holds it");
         };
         // The format holds every position from 0 and attention layers only,
@@ -328,7 +338,8 @@ impl DiskTier {
             return Wrote::Skipped("too little free disk");
         }
         let path = dir.join(format!("{}.{SUFFIX}", tokens_name(tokens)));
-        if read_header(&path).is_ok_and(|(h, _)| h.tokens == tokens) {
+        if read_header(&path).is_ok_and(|(h, _)| h.tokens == tokens && (h.kept_here || !kept_here))
+        {
             touch(&path);
             return Wrote::Skipped("already written");
         }
@@ -340,6 +351,7 @@ impl DiskTier {
             max_seq_len: snap.max_seq_len,
             tokens: tokens.to_vec(),
             layers,
+            kept_here,
         };
         let started = Instant::now();
         match write_file(&path, &header, &snap, still_idle) {
@@ -366,15 +378,15 @@ impl DiskTier {
     /// layers each go back to `layer_devices[i]` at the restore
     /// (`KvSnapshot::restore_to`), narrowed to the shared opening (at most
     /// `prompt.len() - 1`, so the forward has a token to read), with the
-    /// file's size. `None` for a miss, and for a file that fails a check —
-    /// which is then deleted.
+    /// file's size and whether it is to be kept on this computer. `None` for a
+    /// miss, and for a file that fails a check — which is then deleted.
     pub(crate) fn restore(
         &self,
         model_id: &str,
         model_key: &str,
         prompt: &[u32],
         layer_devices: &[Device],
-    ) -> Option<(Arc<KvSnapshot>, u64)> {
+    ) -> Option<(Arc<KvSnapshot>, u64, bool)> {
         let usable = prompt.len().checked_sub(1)?;
         if usable < self.min_tokens {
             return None;
@@ -406,12 +418,12 @@ impl DiskTier {
             } else {
                 snap
             };
-            Ok((snap, bytes))
+            Ok((snap, bytes, h.kept_here))
         });
         match read {
-            Ok((snap, bytes)) => {
+            Ok((snap, bytes, kept_here)) => {
                 touch(&path);
-                Some((Arc::new(snap), bytes))
+                Some((Arc::new(snap), bytes, kept_here))
             }
             Err(why) => {
                 tracing::warn!(
@@ -923,9 +935,9 @@ mod tests {
         }
     }
 
-    fn of(snap: KvSnapshot) -> impl Fn(&str, &[u32]) -> Option<(Arc<KvSnapshot>, usize)> {
+    fn of(snap: KvSnapshot) -> impl Fn(&str, &[u32]) -> Option<(Arc<KvSnapshot>, usize, bool)> {
         let snap = Arc::new(snap);
-        move |_: &str, t: &[u32]| Some((snap.clone(), t.len()))
+        move |_: &str, t: &[u32]| Some((snap.clone(), t.len(), false))
     }
 
     fn files(dir: &Path) -> Vec<PathBuf> {
@@ -978,7 +990,7 @@ mod tests {
         // The next turn repeats the first 8 tokens, then differs.
         let mut prompt: Vec<u32> = tokens[..8].to_vec();
         prompt.extend([1, 2, 3]);
-        let (snap, _) = tier.restore(MODEL, KEY, &prompt, &TWO).expect("a hit");
+        let (snap, ..) = tier.restore(MODEL, KEY, &prompt, &TWO).expect("a hit");
         assert_eq!(snap.token_count, 8);
         let want = snapshot(10, 0.5);
         for i in 0..2 {
@@ -988,6 +1000,31 @@ mod tests {
             assert_eq!(values(&k), values(&wk.narrow(2, 0, 8).unwrap()));
             assert_eq!(values(&v), values(&wv.narrow(2, 0, 8).unwrap()));
         }
+    }
+
+    /// "Keep on this computer" outlives the worker with the prompt it was said
+    /// of; and a file written before the mark was kept there counts as kept.
+    #[test]
+    fn a_saved_prompt_comes_back_with_its_keep() {
+        let (dir, tier) = tier_with_header(b"h");
+        let tokens: Vec<u32> = (0..10).collect();
+        let snap = Arc::new(snapshot(10, 0.0));
+        let kept_on_disk = |asked: bool| {
+            tier.note_owner_save(MODEL, KEY, &tokens);
+            let of_it = |_: &str, t: &[u32]| Some((snap.clone(), t.len(), asked));
+            tier.write_pending(&of_it, &|| true);
+            tier.restore(MODEL, KEY, &tokens, &TWO).expect("a hit").2
+        };
+        assert!(!kept_on_disk(false), "nobody asked");
+        assert!(kept_on_disk(true), "asked since: the file says so now");
+        assert!(kept_on_disk(false), "and is not written over by less");
+        let (header, _) = read_header(&files(dir.path())[0]).unwrap();
+        let mut said = serde_json::to_value(&header).unwrap();
+        said["kept_here"] = false.into();
+        let read = |v: &serde_json::Value| serde_json::from_value::<Header>(v.clone()).unwrap();
+        assert!(!read(&said).kept_here);
+        said.as_object_mut().unwrap().remove("kept_here");
+        assert!(read(&said).kept_here, "a file that does not say");
     }
 
     /// The 8-bit cache's rows (#606) are kept byte for byte: what a
@@ -1009,7 +1046,7 @@ mod tests {
         snap.segments = SnapshotSegment::whole(vec![Some((rows(0.0), rows(1.0))), None], 10);
         tier.note_owner_save(MODEL, KEY, &tokens);
         tier.write_pending(&of(snap), &|| true);
-        let (back, _) = tier.restore(MODEL, KEY, &tokens, &TWO).expect("a hit");
+        let (back, ..) = tier.restore(MODEL, KEY, &tokens, &TWO).expect("a hit");
         let (k, v) = back.joined_layer(0).unwrap().unwrap();
         let bytes = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<u8>().unwrap();
         assert_eq!(k.dtype(), DType::U8);
@@ -1023,7 +1060,7 @@ mod tests {
         let tokens: Vec<u32> = (0..10).collect();
         tier.note_owner_save(MODEL, KEY, &tokens);
         tier.write_pending(&of(snapshot(10, 0.0)), &|| true);
-        let (snap, _) = tier.restore(MODEL, KEY, &tokens, &TWO).expect("a hit");
+        let (snap, ..) = tier.restore(MODEL, KEY, &tokens, &TWO).expect("a hit");
         assert_eq!(snap.token_count, 9, "the forward keeps a token to read");
     }
 
@@ -1139,7 +1176,7 @@ mod tests {
         let written = files(dir.path());
         assert_eq!(written.len(), 1);
         assert_eq!(read_header(&written[0]).unwrap().0.tokens, long[..10]);
-        let (back, _) = tier.restore(MODEL, KEY, &long, &TWO).unwrap();
+        let (back, ..) = tier.restore(MODEL, KEY, &long, &TWO).unwrap();
         assert_eq!(back.token_count, 10);
         let at = std::fs::metadata(&written[0]).unwrap().len();
         let longer: Vec<u32> = (0..20).collect();
@@ -1231,6 +1268,7 @@ mod tests {
             max_seq_len: 8,
             tokens: vec![1, 2, 3],
             layers: Vec::new(),
+            kept_here: false,
         };
         let snap = snapshot_from(&header, vec![Some((k, v))], &[Device::Cpu]).unwrap();
         assert_eq!(snap.restore_to.len(), 1);

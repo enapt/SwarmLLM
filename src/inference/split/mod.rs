@@ -104,6 +104,7 @@ pub(crate) use self::mtp::{
     MTP_PROMPT_ROWS,
 };
 pub(crate) use self::per_layer::PerLayerInputs;
+pub(crate) use self::prefix_cache::FoundPrompt;
 pub use self::prefix_cache::{
     compute_block_hashes, deserialize_snapshot, deserialize_snapshot_full,
     serialize_snapshot_with_block_size, snapshot_is_finite, verify_token_hash_chain, KvSnapshot,

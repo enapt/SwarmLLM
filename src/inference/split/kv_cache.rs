@@ -1481,6 +1481,11 @@ pub struct KvCacheStore {
     /// (`cpu_pools::in_phase_pool`). Released with the rest of a request's
     /// bookkeeping, and swept like it.
     owner_requests: dashmap::DashMap<String, std::time::Instant>,
+    /// Requests going on from a conversation its caller asked to keep on this
+    /// computer (#251 (2b)) that left the prefix cache with them
+    /// (`prefix_cache::FoundPrompt::take`): what they save is kept here too.
+    /// Released like `owner_requests`; swept once the request has no cache.
+    kept_here: dashmap::DashMap<String, std::time::Instant>,
     /// Layer ranges a request's prompt was admitted for UP FRONT, all at once
     /// (`DaemonMsg::AdmitPrompt`, FUTURE_WORK #263): `request_id -> (ranges,
     /// when)`. A forward's own admission stands aside for a range in here
@@ -2094,6 +2099,7 @@ impl KvCacheStore {
             admitted_claims: dashmap::DashMap::new(),
             reserved_positions: dashmap::DashMap::new(),
             owner_requests: dashmap::DashMap::new(),
+            kept_here: dashmap::DashMap::new(),
             ranges_admitted: dashmap::DashMap::new(),
             awaiting_first_step: dashmap::DashMap::new(),
             prompt_pass_hold: PROMPT_PASS_HOLD,
@@ -2381,6 +2387,17 @@ impl KvCacheStore {
         } else {
             self.owner_requests.remove(request_id);
         }
+    }
+
+    /// What `request_id` goes on from was asked to be kept on this computer.
+    pub(crate) fn mark_kept_here(&self, request_id: &str) {
+        self.kept_here
+            .insert(request_id.to_string(), std::time::Instant::now());
+    }
+
+    /// Whether what `request_id` saves stays on this computer whatever it asks.
+    pub(crate) fn kept_here(&self, request_id: &str) -> bool {
+        self.kept_here.contains_key(request_id)
     }
 
     /// Is `request_id` the owner's own request? `false` for anything not
@@ -3101,6 +3118,17 @@ impl KvCacheStore {
             held_past_ttl += usize::from(held);
             held
         });
+        // Read at the END of a reply, which may be longer than the TTL: it
+        // stays while its request has a cache, which every step touches.
+        if !self.kept_here.is_empty() {
+            let running: std::collections::HashSet<String> = self
+                .caches
+                .iter()
+                .map(|e| request_of_key(e.key()).to_string())
+                .collect();
+            self.kept_here
+                .retain(|request_id, at| kept(request_id, *at) || running.contains(request_id));
+        }
         let removed = before - self.caches.len();
         if held_past_ttl > 0 {
             tracing::debug!(
@@ -3139,6 +3167,7 @@ impl KvCacheStore {
         self.admitted_claims.remove(request_id);
         self.reserved_positions.remove(request_id);
         self.owner_requests.remove(request_id);
+        self.kept_here.remove(request_id);
         self.ranges_admitted.remove(request_id);
         self.awaiting_first_step.remove(request_id);
     }
@@ -4342,6 +4371,24 @@ mod tests {
         assert_eq!(
             store.bytes_a_prompt_pass_replaces(KvHome::Host, "nobody", &["m"]),
             0
+        );
+    }
+
+    /// The mark is read when a reply is saved, however long it ran: a sweep
+    /// leaves it to a request whose caches are in use, and takes one left alone.
+    #[test]
+    fn a_kept_mark_outlives_the_ttl_while_its_request_runs() {
+        let ttl = std::time::Duration::from_secs(60);
+        let store = KvCacheStore::new(ttl);
+        for request in ["running", "gone"] {
+            store.mark_kept_here(request);
+            *store.kept_here.get_mut(request).unwrap() -= 2 * ttl;
+        }
+        drop(store.get_or_create("m", "running", 1));
+        store.cleanup_expired();
+        assert_eq!(
+            (store.kept_here("running"), store.kept_here("gone")),
+            (true, false)
         );
     }
 

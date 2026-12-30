@@ -1154,7 +1154,7 @@ struct Entry {
     opening: bool,
     /// The buffers a finished request left ([`SnapshotHome::InPlace`]): never
     /// parked, and handed to the conversation's next turn
-    /// ([`PrefixCache::hand_over`]).
+    /// ([`PrefixCache::find`]).
     in_place: bool,
 }
 
@@ -1269,6 +1269,78 @@ impl Entry {
 struct Inner {
     /// Per-model entries keyed by `SplitModel::kv_model_key()`.
     per_model: HashMap<String, Vec<Entry>>,
+    /// What requests being admitted go on from ([`PrefixCache::find`]).
+    found: Vec<Found>,
+}
+
+/// Does a prompt sharing `shared` positions with `conversation` go on from it?
+/// Half of it or more: a title asked for on the side, over the same
+/// instructions, shares less.
+fn goes_on_from(conversation: &KvSnapshot, shared: usize) -> bool {
+    2 * shared >= conversation.token_count
+}
+
+/// A saved prompt between its lookup and the restore ([`FoundPrompt`]).
+struct Found {
+    /// Which [`FoundPrompt`] it is.
+    id: u64,
+    request: String,
+    model_key: String,
+    hit: Arc<KvSnapshot>,
+    /// Its conversation is to be kept on this computer, and this request goes
+    /// on from it ([`goes_on_from`]): read with the hit, since the entry may be let
+    /// go before the request saves its own.
+    kept_here: bool,
+    /// The conversation `hit` reads, where it was kept in its own buffers and
+    /// this request is its next turn: in no bucket, so nothing evicts it.
+    aside: Option<Entry>,
+}
+
+/// A saved prompt one request goes on from, held from its lookup through its
+/// admission: [`Self::take`] hands it over, and dropping this — the request was
+/// refused — leaves the cache as it was.
+///
+/// **A conversation kept in its own buffers ([`SnapshotHome::InPlace`]) leaves
+/// the cache here, before the room is weighed, not after.** Its memory is the
+/// room its next turn is restored into, layer by layer. Left in the cache, it
+/// was counted beside that turn's claim, and another chat's prompt went for
+/// room that was coming back; and a card/processor split's card pass could let
+/// go of this very entry, whose processor half was then neither cached nor
+/// free, and a turn that fits was refused (review of #830, 2026-12-30).
+pub(crate) struct FoundPrompt<'a> {
+    cache: &'a PrefixCache,
+    /// `None`: nothing was found.
+    id: Option<u64>,
+    tokens: usize,
+}
+
+impl FoundPrompt<'_> {
+    /// Positions of the prompt it holds, 0 where nothing was found.
+    pub(crate) fn tokens(&self) -> usize {
+        self.tokens
+    }
+
+    /// The saved prompt, now the request's: a conversation kept in its own
+    /// buffers is held by nothing else, and one its caller asked to keep on
+    /// this computer (#251 (2b)) marks the request that goes on from it, as an
+    /// entry marks the one that replaces it — an entry let go meanwhile marks
+    /// nothing.
+    pub(crate) fn take(self, kv_store: &KvCacheStore) -> Option<Arc<KvSnapshot>> {
+        let found = self.cache.no_longer_found(self.id?)?;
+        if found.kept_here {
+            kv_store.mark_kept_here(&found.request);
+        }
+        Some(found.hit)
+    }
+}
+
+impl Drop for FoundPrompt<'_> {
+    fn drop(&mut self) {
+        let found = self.id.and_then(|id| self.cache.no_longer_found(id));
+        if let Some((model_key, entry)) = found.and_then(|f| Some((f.model_key, f.aside?))) {
+            self.cache.put_back(&model_key, entry);
+        }
+    }
 }
 
 /// Flat, longest-prefix prefix KV-cache shared across requests on a worker.
@@ -1343,6 +1415,7 @@ impl PrefixCache {
         Self {
             inner: RwLock::new(Inner {
                 per_model: HashMap::new(),
+                found: Vec::new(),
             }),
             saving: std::sync::Mutex::new(()),
             clock: AtomicU64::new(0),
@@ -1439,13 +1512,14 @@ impl PrefixCache {
 
     /// The snapshot kept for `tokens` — from the token-keyed entry that starts
     /// with them, narrowed to them where it is longer — and how many of them
-    /// it covers (a snapshot keeps a long prompt's opening). For the disk
-    /// tier's write (FUTURE_WORK #605); `None` once no entry holds them.
+    /// it covers (a snapshot keeps a long prompt's opening), and whether it is
+    /// to be kept on this computer. For the disk tier's write (FUTURE_WORK
+    /// #605); `None` once no entry holds them.
     pub(crate) fn snapshot_of_tokens(
         &self,
         model_key: &str,
         tokens: &[u32],
-    ) -> Option<(Arc<KvSnapshot>, usize)> {
+    ) -> Option<(Arc<KvSnapshot>, usize, bool)> {
         let inner = self.inner.read().ok()?;
         let entry = inner
             .per_model
@@ -1459,11 +1533,11 @@ impl PrefixCache {
             return None;
         }
         if covered == entry.snapshot.token_count {
-            return Some((entry.snapshot.clone(), covered));
+            return Some((entry.snapshot.clone(), covered, entry.kept_here));
         }
         narrow_snapshot_as(&entry.snapshot, covered, entry.in_place)
             .ok()
-            .map(|s| (Arc::new(s), covered))
+            .map(|s| (Arc::new(s), covered, entry.kept_here))
     }
 
     /// Bump the logical clock and return the new tick. Used as the
@@ -1534,6 +1608,16 @@ impl PrefixCache {
     /// repeated prompt now hits at `len - 1` (one token left to forward)
     /// where it previously missed outright.
     pub fn lookup(&self, model_key: &str, input_tokens: &[u32]) -> Option<Arc<KvSnapshot>> {
+        self.lookup_kept(model_key, input_tokens).map(|(s, _)| s)
+    }
+
+    /// [`Self::lookup`], and whether what it found is to be kept on this
+    /// computer by a prompt that goes on from it ([`goes_on_from`]).
+    fn lookup_kept(
+        &self,
+        model_key: &str,
+        input_tokens: &[u32],
+    ) -> Option<(Arc<KvSnapshot>, bool)> {
         if !self.enabled || input_tokens.len() < self.min_tokens {
             return None;
         }
@@ -1576,6 +1660,7 @@ impl PrefixCache {
         let (winner, usable) = best?;
         winner.last_hit.store(self.next_tick(), Ordering::Relaxed);
         let (full, in_place) = (winner.snapshot.clone(), winner.in_place);
+        let kept_here = winner.kept_here && goes_on_from(&full, usable);
         drop(inner);
         // Narrow OUTSIDE the lock — it copies up to `usable` tokens of KV and
         // must not stall concurrent lookups/inserts. Whole-entry hits skip
@@ -1603,37 +1688,85 @@ impl PrefixCache {
             prompt_tokens = input_tokens.len(),
             "DIAG: prefix-cache HIT"
         );
-        Some(snapshot)
+        Some((snapshot, kept_here))
     }
 
-    /// The conversation `hit` came from, kept in its own buffers
-    /// ([`SnapshotHome::InPlace`]), leaves the cache with the turn that goes on
-    /// from it: `hit` is then all that holds them, and the restore frees each
-    /// layer as it writes the next ([`Self::hydrate_request_from_snapshot`]). A
-    /// prompt sharing less than half of it (a title asked for on the side, over
-    /// the same instructions) copies its part and leaves the rest, where it is
-    /// short enough to be read beside it ([`Self::let_go_of_those_in_place`]). Asked once
-    /// the prompt is admitted: a refused one leaves the conversation as it was.
-    pub(crate) fn hand_over(&self, model_key: &str, hit: &KvSnapshot) {
-        let reads = |s: &KvSnapshot| s.pairs().next().map(|(k, _)| k.clone());
-        let Some(k) = reads(hit) else {
-            return;
+    /// [`Self::lookup`] for `request`, about to be admitted — how every prompt
+    /// read here asks. A conversation kept in its own buffers
+    /// ([`SnapshotHome::InPlace`]) is set aside for the turn that goes on from
+    /// it: once taken, the hit is all that holds them, and the restore frees
+    /// each layer as it writes the next
+    /// ([`Self::hydrate_request_from_snapshot`]). A prompt sharing less than
+    /// half of it (a title asked for on the side, over the same instructions)
+    /// copies its part and leaves the rest, where it is short enough to be read
+    /// beside it ([`Self::let_go_of_those_in_place`]).
+    pub(crate) fn find(&self, model_key: &str, request: &str, tokens: &[u32]) -> FoundPrompt<'_> {
+        let mut found = FoundPrompt {
+            cache: self,
+            id: None,
+            tokens: 0,
         };
-        let gone = {
-            let Ok(mut inner) = self.inner.write() else {
-                return;
-            };
-            let Some(bucket) = inner.per_model.get_mut(model_key) else {
-                return;
-            };
+        let Some((hit, kept_here)) = self.lookup_kept(model_key, tokens) else {
+            return found;
+        };
+        let Ok(mut inner) = self.inner.write() else {
+            return found;
+        };
+        let first = |s: &KvSnapshot| s.pairs().next().map(|(k, _)| k.clone());
+        let read = first(&hit);
+        let aside = inner.per_model.get_mut(model_key).and_then(|bucket| {
             let at = bucket.iter().position(|e| {
                 e.in_place
-                    && 2 * hit.token_count >= e.snapshot.token_count
-                    && reads(&e.snapshot).is_some_and(|held| share_a_buffer(&held, &k))
-            });
-            at.map(|at| bucket.remove(at))
-        };
-        drop(gone);
+                    && goes_on_from(&e.snapshot, hit.token_count)
+                    && first(&e.snapshot)
+                        .zip(read.as_ref())
+                        .is_some_and(|(held, k)| share_a_buffer(&held, k))
+            })?;
+            Some(bucket.remove(at))
+        });
+        let id = self.next_tick();
+        (found.id, found.tokens) = (Some(id), hit.token_count);
+        inner.found.push(Found {
+            id,
+            request: request.to_string(),
+            model_key: model_key.to_string(),
+            hit,
+            kept_here,
+            aside,
+        });
+        found
+    }
+
+    fn no_longer_found(&self, id: u64) -> Option<Found> {
+        let mut inner = self.inner.write().ok()?;
+        let at = inner.found.iter().position(|f| f.id == id)?;
+        Some(inner.found.swap_remove(at))
+    }
+
+    /// Bytes of `memory` that come back as `request`'s caches are written from
+    /// what it goes on from ([`Self::find`]): those no saved prompt holds — a
+    /// conversation set aside for it, a copy cut for it, or one an admission in
+    /// another memory has let go meanwhile. They are neither cached nor free,
+    /// so the budget is told of them.
+    pub(crate) fn handed_to(&self, request: &str, memory: KvHome) -> usize {
+        let on = Measure::BesideLiveOn(memory);
+        self.inner.read().map_or(0, |inner| {
+            let found = inner.found.iter().filter(|f| f.request == request);
+            found
+                .map(|f| {
+                    let saved = inner.per_model.get(&f.model_key);
+                    let held = |k: &Tensor| {
+                        let mut saved = saved.into_iter().flatten();
+                        saved.any(|e| e.snapshot.pairs().any(|(h, _)| share_a_buffer(h, k)))
+                    };
+                    f.hit
+                        .pairs()
+                        .filter(|(k, _)| on.counts(&f.hit, k) && !held(k))
+                        .map(|(k, v)| pair_bytes(k, v))
+                        .sum::<usize>()
+                })
+                .sum()
+        })
     }
 
     /// Lets go of every conversation kept in its own buffers in `memory`
@@ -2183,7 +2316,10 @@ impl PrefixCache {
         let serves = snap.serves_from;
         // An entry this one replaces passes its keep on: the strictest
         // instruction wins, as it does for the request (`api::keep_here`).
+        // One it went on from in its own buffers left its mark on the request
+        // (`FoundPrompt::take`).
         let kept_here = keep == KeepAsked::OnThisComputer
+            || kv_store.kept_here(request_id)
             || room_made.replaced_kept_here
             || bucket
                 .iter()
@@ -4815,9 +4951,10 @@ mod tests {
         assert_eq!(hit.token_count, 11);
         let (k, _) = hit.segments[0].layers[0].as_ref().unwrap();
         assert!(share_a_buffer(k, &live), "a view, not a copy");
-        drop(live);
-        pc.hand_over("m", &hit);
+        drop((live, hit));
+        let found = pc.find("m", "turn-2", &next);
         assert_eq!((pc.entry_count("m"), pc.bytes_on(KvHome::Host)), (0, 0));
+        let hit = found.take(&kv).unwrap();
         assert_eq!(Arc::strong_count(&hit), 1, "nothing else holds it");
         let read = pc
             .hydrate_request_from_snapshot(&kv, "m", "turn-2", hit, &[])
@@ -4849,8 +4986,9 @@ mod tests {
         pc.insert_from_kv("m", "turn-1", &kv, &said, AS_IT_IS, kept, Segmenting::Delta);
         kv.clear_request("m", "turn-1");
         let title: Vec<u32> = (1..=10).chain(90..99).collect();
-        let hit = pc.lookup("m", &title).expect("the opening is shared");
-        pc.hand_over("m", &hit);
+        let found = pc.find("m", "title", &title);
+        assert_eq!(pc.handed_to("title", KvHome::Host), 0, "it stays");
+        let hit = found.take(&kv).expect("the opening is shared");
         assert_eq!(
             pc.entry_count("m"),
             1,
@@ -4869,9 +5007,50 @@ mod tests {
         a_conversation(&kv, "turn-3", 40, 64);
         pc.insert_from_kv("m", "turn-3", &kv, &said, ANYWHERE, kept, Segmenting::Delta);
         let next: Vec<u32> = (1..=50).collect();
-        let hit = pc.lookup("m", &next).unwrap();
-        pc.hand_over("m", &hit);
+        let found = pc.find("m", "turn-4", &next);
+        assert_eq!(pc.handed_to("turn-4", KvHome::Host), 0, "it stays");
+        assert!(found.take(&kv).is_some());
         assert_eq!(pc.entry_count("m"), 1);
+    }
+
+    /// While its next turn is admitted, a conversation kept in its own buffers
+    /// is room for that turn alone: no saved prompt that memory asked for could
+    /// let go of, its bytes named once; and a turn refused leaves it as it was.
+    /// So for a copy the admission of another memory let go of meanwhile.
+    #[test]
+    fn a_conversation_is_held_for_its_next_turn_while_that_is_admitted() {
+        let pc = PrefixCache::new(true, 8, 0, 4, 8192, 0);
+        let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+        let kept = KeepAsked::Unasked;
+        let (one, two): (Vec<u32>, Vec<u32>) = ((1..=12).collect(), (101..=112).collect());
+        a_conversation(&kv, "one", 12, 64);
+        let held = kv.occupancy().allocated_bytes as usize;
+        pc.insert_from_kv("m", "one", &kv, &one, AS_IT_IS, kept, Segmenting::Delta);
+        kv.clear_request("m", "one");
+        a_conversation(&kv, "two", 12, 64);
+        pc.insert_from_kv("m", "two", &kv, &two, ANYWHERE, kept, Segmenting::Delta);
+        let copy = pc.bytes_on(KvHome::Host) - held;
+
+        let next: Vec<u32> = (1..=20).collect();
+        let found = pc.find("m", "turn-2", &next);
+        assert_eq!(found.tokens(), 12);
+        assert_eq!(pc.bytes_on(KvHome::Host), copy, "no longer a saved prompt");
+        let handed = |request: &str| pc.handed_to(request, KvHome::Host);
+        assert_eq!((handed("turn-2"), handed("another")), (held, 0));
+        assert_eq!(pc.release(usize::MAX, KvHome::Host), copy, "the other's");
+        drop(found);
+        assert!(pc.holds("m", &one), "refused: it is there for the next ask");
+        assert_eq!((pc.bytes_on(KvHome::Host), handed("turn-2")), (held, 0));
+
+        a_conversation(&kv, "two", 12, 64);
+        pc.insert_from_kv("m", "two", &kv, &two, ANYWHERE, kept, Segmenting::Delta);
+        let after_two: Vec<u32> = (101..=120).collect();
+        let found = pc.find("m", "turn-3", &after_two);
+        assert_eq!(handed("turn-3"), 0, "a copy stays a saved prompt");
+        pc.release(usize::MAX, KvHome::Host);
+        assert_eq!(handed("turn-3"), copy, "let go, and held by its reader");
+        assert!(found.take(&kv).is_some());
+        assert_eq!((handed("turn-3"), pc.entry_count("m")), (0, 0));
     }
 
     /// Every reader that cuts a conversation kept in its own buffers reads it
@@ -4886,7 +5065,7 @@ mod tests {
         let kept = KeepAsked::Unasked;
         pc.insert_from_kv("m", "turn-1", &kv, &said, AS_IT_IS, kept, Segmenting::Delta);
         kv.clear_request("m", "turn-1");
-        let (cut, covered) = pc.snapshot_of_tokens("m", &said[..9]).unwrap();
+        let (cut, covered, _) = pc.snapshot_of_tokens("m", &said[..9]).unwrap();
         assert_eq!((covered, cut.token_count), (9, 9));
         let (k, _) = cut.segments[0].layers[0].as_ref().unwrap();
         assert!(share_a_buffer(k, &live), "a view, not a copy");
@@ -6644,6 +6823,44 @@ mod tests {
             announced.is_empty(),
             "the entry that replaced it lost its keep"
         );
+
+        // Nor is it lost where the next turn takes the conversation itself out
+        // of the cache (#830): saved at its end, or given back when stopped.
+        let as_it_is = PrefixCache::new(true, 8, 4, 4, 8192, 0);
+        let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+        let asked = [KeepAsked::OnThisComputer, KeepAsked::Unasked];
+        for (turn, keep) in asked.into_iter().enumerate() {
+            let (request, said) = (format!("turn-{turn}"), &longer[..12 + 4 * turn]);
+            let hit = as_it_is.find("m", &request, said).take(&kv);
+            assert_eq!(hit.is_some(), turn == 1);
+            make_fake_kv(&kv, "m", &request, 2, said.len());
+            let runs = Segmenting::Delta;
+            let told = as_it_is.insert_from_kv("m", &request, &kv, said, AS_IT_IS, keep, runs);
+            assert!(told.is_empty(), "turn {turn} is announced");
+            kv.clear_request("m", &request);
+            assert!(!kv.kept_here(&request), "the mark goes with the request");
+        }
+        assert!(as_it_is.enumerate_manifest("m").is_empty());
+
+        // Nor with a copy let go before the turn that goes on from it saves
+        // its own; a prompt that shares only its opening is nobody's turn.
+        let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+        let copied = PrefixCache::new(true, 8, 4, 4, 8192, 0);
+        let (asked, runs) = (KeepAsked::OnThisComputer, Segmenting::Delta);
+        make_fake_kv(&kv, "m", "first", 2, 12);
+        copied.insert_from_kv("m", "first", &kv, &longer[..12], ANYWHERE, asked, runs);
+        kv.clear_request("m", "first");
+        let title: Vec<u32> = longer[..5].iter().copied().chain(900..920).collect();
+        for (request, said, marked) in [("title", &title[..], false), ("next", &longer[..16], true)]
+        {
+            let found = copied.find("m", request, said);
+            if marked {
+                copied.release(usize::MAX, KvHome::Host);
+                assert_eq!(copied.entry_count("m"), 0);
+            }
+            assert!(found.take(&kv).is_some());
+            assert_eq!(kv.kept_here(request), marked, "{request}");
+        }
 
         // The control: an unasked request's cache is announced and exported.
         let open = PrefixCache::new(true, 8, 4, 4, 8192, 0);
