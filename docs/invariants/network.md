@@ -7784,7 +7784,8 @@ pieces already out are waited for. Only if every piece sent was ANSWERED by its 
 position, which starts each segment over and keeps its failover. A wait that timed out or was
 ended by this node's own machinery leaves that piece — or the next, queued behind it — possibly
 live at its peer, and a whole pass to the same worker would share the request's cache with it
-(gotcha #180): the error goes to the router, whose re-plan bars the silent peer. Found by the
+(gotcha #180): the error goes to the router, whose re-plan bars the silent peer (but see the lost
+peer, #828, at the end of this section). Found by the
 code review of #171 the same day, with a second: the serving node's turn wait (60 s, sized for
 a check's few positions) refused the next piece of a slow peer's pass. A piece now waits
 `forward_streams::PIECE_TURN_WAIT` (= `pipeline::SEGMENT_TIMEOUT_MAX_SECS`, 600 s), and a peer
@@ -7903,6 +7904,29 @@ chunk by a measured time model.
 From the rules file (moved 2026-11-29):
 
 `pipeline::prompt_chunks` runs a prompt pass of ≥ 2 pieces with one driver per segment, concurrently; a piece carries `LayerForward::prompt_span` (`0x0E`, AAD-bound, gated at the SENDER on `features::PROMPT_CHUNKS`). Never a PEER twice (this node's own segments take turns, `local_turn`); this node on EVERY boundary unless the pass keeps its prompt (#10). A failure reads the pass whole once, ONLY if every piece was answered and no peer refused up front (`PiecesFailed::may_read_whole`). One piece to a peer until it answers one; a piece waits `PIECE_TURN_WAIT` (600 s). Each piece is timed for its segment's prompt PRICE (`PassTimed::add`, `note_prompt_timed`). A/B `SWARMLLM_PROMPT_CHUNKS=0`; rig `split_rig.sh splitcache` with `CPUS_A/B`.
+
+**A peer lost between pieces hands over to its stand-in (2026-12-30, #828).** A computer that closed, slept or dropped off
+the network while it read a piece ended the request: "500 Peer departed: its connection closed and it could not be reached
+again". This node makes that result itself (`locally_constructed`), so it counted as unanswered and forbade reading the pass
+whole; the error went to the router, which re-plans a SILENT peer (`PeerUnresponsive`) and not this one (`Inference`). The
+same prompt read whole goes to a stand-in (`failover_segment`). So since #171, for a prompt of 1,024 tokens and more; #818
+begins pieces at 384, and v0.3.369's release check met it before the release did. Now such a peer is `PiecesFailed::lost`: the pass is read
+whole at once (`PipelineExecutor::after_the_pieces`, the one answer for both callers), its segment goes to a stand-in
+without the peer being asked, nor picked as anybody's stand-in, and no later try of the pass is cut in pieces for it. That is what keeps gotcha #180's rule: a
+peer that comes back may still be running a piece, and it meets nothing of the whole pass. With no stand-in for a lost part
+nothing is read again: the pass ends as `SegmentFailoverExhausted` at once, which the router re-plans with the peer barred, or
+with the link's own `OutboundFailure`, which it asks again as before (the review of the fix: barred, the only holder of a part was
+lost to the retry). A kept prompt that had resumed starts over, a stand-in holding none of its opening. A peer that says nothing while its
+link stands goes to the router as before.
+
+A dead WORKER at a peer is an answer: that computer starts another and is sent the prompt whole (10.4 s where the
+takeover by two others took 14.9). So `split_rig.sh failover` takes the whole computer away now (`FAILOVER_KILL=worker` for the old
+kill). Measured with it, Llama 3.2 3B, 563 tokens, the far computer killed as it began: v0.3.368 read the prompt whole and
+its stand-ins answered; the same version made to read in pieces (`SWARMLLM_PROMPT_CHUNK_TOKENS=256`) and the first build of v0.3.369 both answered 500.
+Fixed, two runs of two: the takeover logged, no retry, a reply equal to the control's, 20.0 and 20.8 s (20.7 s for v0.3.368 reading whole).
+Test `a_pass_that_loses_a_peer_between_pieces_is_finished_by_its_stand_in`. **Prior art:** Petals (arXiv 2312.08361) drops a
+failed server from consideration and sends its replacement every earlier input; Envoy's `previous_hosts` never retries on a
+host already tried. Neither has two attempts of one request meeting at a host that came back.
 
 ## A prompt pass's rows cross rotated to a peer that reads them (2026-12-20, #647)
 

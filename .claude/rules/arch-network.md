@@ -121,7 +121,7 @@ Streaming rr sends MUST set `SendDirectMessage.delivery_request_id` for the `RR_
 
 ## A split reads its prompt in pieces, every machine at once (#171)
 
-`pipeline::prompt_chunks`; trailer `0x0E` (AAD-bound) gated at the SENDER on `features::PROMPT_CHUNKS`. A/B `…_PROMPT_CHUNKS=0`. The first pieces are short, and go together to a peer that had its layers loaded, never past three full ones of positions (`PieceSizes`, `goes_beside`, #818; A/B `…_PROMPT_HEAD_START=0`, `…_PROMPT_WINDOW=2`), the first ahead of its room answer where the plan has ONE peer (#819). `cut_by` cuts a pass by the fastest its pieces lately took each computer, per run of layers (`PieceTimes`, #820; A/B `…_PIECES_BY_TIME=0`).
+`pipeline::prompt_chunks`; trailer `0x0E` (AAD-bound) gated at the SENDER on `features::PROMPT_CHUNKS`. A/B `…_PROMPT_CHUNKS=0`. The first pieces are short, and go together to a peer that had its layers loaded, never past three full ones of positions (`PieceSizes`, `goes_beside`, #818; A/B `…_PROMPT_HEAD_START=0`, `…_PROMPT_WINDOW=2`), the first ahead of its room answer where the plan has ONE peer (#819). `cut_by` cuts a pass by the fastest its pieces lately took each computer, per run of layers (`PieceTimes`, #820; A/B `…_PIECES_BY_TIME=0`). A peer LOST between pieces is not asked again, its stand-in is (`PiecesFailed::lost`, #828).
 
 → § "A split reads its prompt in pieces"
 

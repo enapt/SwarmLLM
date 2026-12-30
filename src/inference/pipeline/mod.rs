@@ -2337,6 +2337,9 @@ pub struct PipelineExecutor {
     /// beside this node's own first segment (#649): every send of the pass to
     /// a peer waits for it. Set by `admit_segments_up_front`; empty otherwise.
     pub(super) peers_room: prompt_admission::PeersRoomAnswer,
+    /// The peers this request's prompt pass lost while it was read in pieces
+    /// ([`prompt_chunks::PiecesFailed::lost`]): read whole, it is not sent to them.
+    pub(super) lost_in_pieces: Vec<crate::types::NodeId>,
 }
 
 impl PipelineExecutor {
@@ -2371,6 +2374,7 @@ impl PipelineExecutor {
             block_rows: None,
             far_guesses: None,
             peers_room: prompt_admission::PeersRoomAnswer::default(),
+            lost_in_pieces: Vec::new(),
         }
     }
 
@@ -3577,6 +3581,8 @@ mod tests {
     /// What a simulated peer answers a forward with.
     enum PeerReply {
         Error(&'static str),
+        /// This node's own network manager ends the wait: the peer is gone.
+        LinkLost,
         Activations(Vec<u8>),
         Token(u32),
     }
@@ -3615,6 +3621,9 @@ mod tests {
                         locally_constructed: false,
                         ..LayerResult::error(forward.request_id, m)
                     },
+                    PeerReply::LinkLost => {
+                        LayerResult::error(forward.request_id, "Peer not connected")
+                    }
                     PeerReply::Activations(a) => LayerResult {
                         activations: a,
                         finish_reason: None,
@@ -3859,6 +3868,10 @@ mod tests {
                         answers_step: answers,
                         ..LayerResult::error(forward.request_id, m)
                     },
+                    PeerReply::LinkLost => {
+                        LayerResult::error(forward.request_id, "Peer not connected")
+                            .answering_step(forward.step())
+                    }
                     PeerReply::Activations(a) => LayerResult {
                         activations: a,
                         finish_reason: None,
@@ -4054,6 +4067,141 @@ mod tests {
             "a piece may still be live at the tail: the pass must not be read whole beside it"
         );
         sent.iter().filter(|(n, _)| *n == tail).count()
+    }
+
+    /// A peer that goes away while it reads a piece ended the request with an
+    /// error, where the same prompt read whole went to its stand-in (found by
+    /// v0.3.369's release check). The pass is read whole at once, and the lost
+    /// peer's segment goes to the stand-in without the peer being asked again.
+    #[tokio::test]
+    async fn a_pass_that_loses_a_peer_between_pieces_is_finished_by_its_stand_in() {
+        let state = make_test_state();
+        let (tx, rx) = mpsc::channel::<NetworkCommand>(64);
+        let request = make_test_request(&state);
+        let request_id = request.id;
+        let (a, d, e) = (NodeId([0xA1; 32]), NodeId([0xD4; 32]), NodeId([0xE5; 32]));
+        let mut peers = std::collections::HashMap::new();
+        for (node, byte) in [(&a, 0xA1u8), (&d, 0xD4), (&e, 0xE5)] {
+            state.peer_id_map.insert(node.clone(), vec![byte]);
+            peers.insert(vec![byte], node.clone());
+        }
+        let assignment = PipelineAssignment {
+            request_id,
+            segments: vec![remote_segment(&a, (0, 16)), remote_segment(&d, (16, 32))],
+            standbys: vec![remote_segment(&e, (16, 32))],
+            tp_groups: vec![],
+            supports_speculative: false,
+        };
+        let mut executor = PipelineExecutor::new(state.clone(), tx, request, assignment);
+        let (head, gone) = (a.clone(), d.clone());
+        let peers_task = spawn_piece_peers(state.clone(), rx, peers, move |node, f| {
+            if *node == head {
+                PeerReply::Activations(vec![1, 2, 3, 4])
+            } else if *node != gone {
+                PeerReply::Token(7)
+            } else if f.index_pos == 0 {
+                PeerReply::Token(1)
+            } else {
+                PeerReply::LinkLost
+            }
+        });
+        let ids: Vec<u32> = (0..2600).collect();
+        let failed = executor
+            .prompt_pass_in_pieces(request_id, &ids, 0, &[])
+            .await
+            .expect_err("the tail went away");
+        assert_eq!(failed.lost, vec![d.clone()]);
+        executor
+            .after_the_pieces(request_id, failed)
+            .expect("nothing of the pass is live at a peer the whole pass goes to");
+        let result = executor
+            .forward_through_segments_checked(request_id, 0, 0, b"hello".to_vec(), None, false, &[])
+            .await
+            .expect("the stand-in takes the segment");
+        assert_eq!(result.token_ids, vec![7]);
+        assert_eq!(executor.assignment.segments[1].node_id, e);
+        drop(executor);
+        let sent = peers_task.await.unwrap();
+        let whole = sent
+            .iter()
+            .rposition(|(n, _)| *n == a)
+            .expect("the head read the prompt whole");
+        assert!(
+            sent[whole..].iter().all(|(n, _)| *n != d),
+            "the lost peer may still be running a piece: it is not asked again"
+        );
+        assert_eq!(state.pending_layer_results.len(), 0);
+    }
+
+    /// With nobody to take the lost part over, nothing is read again here: the
+    /// router plans without the peer — or asks again where only the link failed
+    /// under a forward, as it always did. A kept prompt that resumed starts over,
+    /// for a stand-in holds none of its opening.
+    #[tokio::test]
+    async fn a_lost_peer_without_a_stand_in_goes_to_the_router_at_once() {
+        const DEPARTED: &str = "Peer departed: its connection closed";
+        const LINK: &str = "OutboundFailure: connection reset";
+        for (words, stand_in, resume_at) in [
+            (DEPARTED, false, 0),
+            (LINK, false, 0),
+            (DEPARTED, true, 0),
+            (LINK, true, 0),
+            (DEPARTED, true, 256),
+            (DEPARTED, false, 256),
+        ] {
+            let state = make_test_state();
+            let (tx, _rx) = mpsc::channel::<NetworkCommand>(4);
+            let request = make_test_request(&state);
+            let request_id = request.id;
+            let (a, d, e) = (NodeId([0xA1; 32]), NodeId([0xD4; 32]), NodeId([0xE5; 32]));
+            let assignment = PipelineAssignment {
+                request_id,
+                segments: vec![remote_segment(&a, (0, 16)), remote_segment(&d, (16, 32))],
+                // One for the head's part is no help with the tail's.
+                standbys: vec![remote_segment(
+                    &e,
+                    if stand_in { (16, 32) } else { (0, 16) },
+                )],
+                tp_groups: vec![],
+                supports_speculative: false,
+            };
+            let mut executor = PipelineExecutor::new(state.clone(), tx, request, assignment);
+            executor.prompt_cache_hint = Some(crate::types::PromptCacheHint {
+                block_tokens: 128,
+                keys: vec![],
+                resume_at,
+                opening_blocks: 0,
+            });
+            let then = executor.after_the_pieces(
+                request_id,
+                prompt_chunks::PiecesFailed {
+                    error: SwarmError::Inference(words.into()),
+                    may_read_whole: true,
+                    lost: vec![d.clone()],
+                },
+            );
+            let case = format!("{words}, stand-in {stand_in}, resumed from {resume_at}");
+            match (stand_in, resume_at) {
+                (true, 0) => assert!(then.is_ok(), "{case}: {then:?}"),
+                (true, _) => assert!(
+                    matches!(then, Err(SwarmError::PromptCacheMiss(_))),
+                    "{case}: {then:?}"
+                ),
+                (false, _) if words == LINK => assert!(
+                    matches!(&then, Err(SwarmError::Inference(m)) if m == LINK),
+                    "{case}: {then:?}"
+                ),
+                (false, _) => assert!(
+                    matches!(then, Err(SwarmError::SegmentFailoverExhausted(_))),
+                    "{case}: {then:?}"
+                ),
+            }
+            assert_eq!(
+                state.holder_blacklisted_for_request(request_id, &d),
+                !stand_in && words == DEPARTED,
+                "{case}"
+            );
+        }
     }
 
     /// The peers' room question is asked BESIDE a prompt pass (#649): nothing
@@ -4490,7 +4638,7 @@ mod tests {
         );
         // And carrying the cause is what puts it back in front of the retry.
         assert!(
-            crate::inference::router::is_transient_remote_failure_for_test(&err),
+            crate::inference::router::is_transient_remote_failure(&err),
             "a lost connection is retryable, and the message is how the router sees it: {msg}"
         );
     }

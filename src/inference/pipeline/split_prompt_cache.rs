@@ -1037,19 +1037,17 @@ impl super::PipelineExecutor {
                     self.prompt_cache_hint = None;
                     return Ok(result);
                 }
-                Err(failed)
-                    if self.request.is_cancelled()
-                        || !failed.may_read_whole
-                        || is_cache_miss(&failed.error) =>
-                {
-                    self.prompt_cache_hint = None;
-                    return Err(failed.error);
-                }
-                Err(failed) => tracing::warn!(
-                    %request_id,
-                    error = %failed.error,
-                    "a prompt pass in pieces did not finish — reading it whole instead"
-                ),
+                Err(failed) => match self.after_the_pieces(request_id, failed) {
+                    Ok(error) => tracing::warn!(
+                        %request_id,
+                        %error,
+                        "a prompt pass in pieces did not finish — reading it whole instead"
+                    ),
+                    Err(error) => {
+                        self.prompt_cache_hint = None;
+                        return Err(error);
+                    }
+                },
             }
         }
         let (input, rows) = match brings {

@@ -892,14 +892,15 @@ impl PipelineExecutor {
                 Ok(result) => return Ok(result),
                 // A piece that may still be live at its peer must not meet the
                 // whole pass there: the router re-plans, the silent peer barred.
-                Err(failed) if self.request.is_cancelled() || !failed.may_read_whole => {
-                    return Err(failed.error)
+                // One whose link failed is not asked again: its stand-in is.
+                Err(failed) => {
+                    let error = self.after_the_pieces(request_id, failed)?;
+                    tracing::warn!(
+                        %request_id,
+                        %error,
+                        "a prompt pass in pieces did not finish — reading it whole instead"
+                    );
                 }
-                Err(failed) => tracing::warn!(
-                    %request_id,
-                    error = %failed.error,
-                    "a prompt pass in pieces did not finish — reading it whole instead"
-                ),
             }
         }
         self.forward_through_segments_checked(
@@ -1386,26 +1387,42 @@ impl PipelineExecutor {
                 // the peer ADVERTISES (`peer_served_context`) against the
                 // positions the input carries, so a peer that says nothing, or
                 // a first segment handed prompt text, is sent to as before.
-                if let Some((positions, limit)) = self.advertised_context_refusal(
-                    segment,
-                    sequence_num,
-                    index_pos,
-                    idx,
-                    pre_embedded,
-                    &activations,
-                ) {
-                    tracing::info!(
-                        request_id = %request_id,
-                        segment = idx,
-                        node = %segment.node_id,
-                        tokens = positions,
-                        peer_limit = limit,
-                        "DIAG: not sending the prompt to a peer that serves a shorter \
-                         conversation than this one — trying a standby"
-                    );
-                    self.shared_state
-                        .blacklist_holder_for_request(request_id, &segment.node_id);
-                    let refusal = crate::error::longer_than_served(positions, limit).to_string();
+                let not_sent =
+                    if sequence_num == 0 && self.lost_in_pieces.contains(&segment.node_id) {
+                        // Nor a prompt whose pieces this peer was lost under: one
+                        // may still be running there if it came back.
+                        tracing::info!(
+                            request_id = %request_id,
+                            segment = idx,
+                            node = %segment.node_id,
+                            "DIAG: not sending the prompt to a peer lost while it read it in \
+                             pieces — trying a standby"
+                        );
+                        Some("the connection to it was lost while it read the prompt".to_string())
+                    } else if let Some((positions, limit)) = self.advertised_context_refusal(
+                        segment,
+                        sequence_num,
+                        index_pos,
+                        idx,
+                        pre_embedded,
+                        &activations,
+                    ) {
+                        tracing::info!(
+                            request_id = %request_id,
+                            segment = idx,
+                            node = %segment.node_id,
+                            tokens = positions,
+                            peer_limit = limit,
+                            "DIAG: not sending the prompt to a peer that serves a shorter \
+                             conversation than this one — trying a standby"
+                        );
+                        self.shared_state
+                            .blacklist_holder_for_request(request_id, &segment.node_id);
+                        Some(crate::error::longer_than_served(positions, limit).to_string())
+                    } else {
+                        None
+                    };
+                if let Some(why) = not_sent {
                     let failover_result = self
                         .failover_segment(
                             idx,
@@ -1418,7 +1435,7 @@ impl PipelineExecutor {
                                 generated_ids,
                                 is_last,
                                 precomputed_vision: precomputed_vision.as_deref(),
-                                original_failure: &refusal,
+                                original_failure: &why,
                             },
                         )
                         .await?;
@@ -2566,6 +2583,12 @@ impl PipelineExecutor {
         let failed_segment = self.assignment.segments[failed_idx].clone();
         // Everyone this segment has been tried on for this request.
         let mut tried: Vec<crate::types::NodeId> = vec![failed_segment.node_id.clone()];
+        // Nor on a peer the pieces of this prompt were lost at.
+        for lost in &self.lost_in_pieces {
+            if !tried.contains(lost) {
+                tried.push(lost.clone());
+            }
+        }
         // The node abandoned on the previous round — the failed holder first,
         // then each standby that failed in turn.
         let mut abandoned = failed_segment.node_id.clone();

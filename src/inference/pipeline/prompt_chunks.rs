@@ -29,7 +29,11 @@
 //! (`PiecesFailed::may_read_whole`) may the caller run the prompt pass
 //! whole, from its first position, with its failover. A piece whose wait timed
 //! out may still be live at its peer, and a peer that refused the prompt up
-//! front would refuse it whole (#649); those errors go to the router.
+//! front would refuse it whole (#649); those errors go to the router. A peer
+//! whose LINK failed (`PiecesFailed::lost`) is not sent the whole pass: a
+//! stand-in takes its segment (#828). Prior art: Petals drops a failed server
+//! and sends its replacement every earlier input; Envoy's `previous_hosts`
+//! never retries on a host already tried.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -116,7 +120,41 @@ pub(super) struct PiecesFailed {
     /// peer that went silent (review of #171, 2026-10-10). Never where a peer
     /// refused the prompt up front (`PeersRoomAnswer::refused`, #649): the whole
     /// pass would meet the same refusal once this node's segment had run again.
+    ///
+    /// A peer whose LINK failed (`lost`) forbids nothing: the whole pass does
+    /// not go to it.
     pub(super) may_read_whole: bool,
+    /// The peers this pass lost: this node itself ended the wait on a piece
+    /// there, because the connection closed or the piece could not be sent. One
+    /// may still be running there if the peer comes back, so the whole pass hands
+    /// their segments to a stand-in without asking them
+    /// ([`PipelineExecutor::after_the_pieces`]).
+    pub(super) lost: Vec<NodeId>,
+}
+
+/// What a pass's pieces met at the peers they went to, over all its drivers.
+#[derive(Default)]
+struct Unanswered {
+    /// A wait timed out or was dropped: the piece may be live at its peer.
+    silent: AtomicBool,
+    /// See [`PiecesFailed::lost`].
+    lost: std::sync::Mutex<Vec<NodeId>>,
+}
+
+impl Unanswered {
+    /// Note a wait on `peer` that ended with no answer FROM it.
+    fn note(&self, peer: &NodeId, waited: &Result<LayerResult, SwarmError>) {
+        match waited {
+            Ok(result) if !result.locally_constructed => {}
+            Ok(_) => {
+                let mut lost = self.lost.lock().unwrap_or_else(|e| e.into_inner());
+                if !lost.contains(peer) {
+                    lost.push(peer.clone());
+                }
+            }
+            Err(_) => self.silent.store(true, Ordering::Release),
+        }
+    }
 }
 
 /// `SWARMLLM_PROMPT_CHUNKS=0` reads every prompt pass whole, as before — the
@@ -448,6 +486,12 @@ impl PipelineExecutor {
         use swarmllm_types::node::features::{PROMPT_CHUNKS, STREAMED_VERIFY, STREAM_AS_ONE_WORK};
         switched_on()
             && self.assignment.tp_groups.is_empty()
+            // Never to a peer an earlier try of this pass lost.
+            && !self
+                .assignment
+                .segments
+                .iter()
+                .any(|s| self.lost_in_pieces.contains(&s.node_id))
             && shape_reads_in_pieces(
                 &self.assignment.segments,
                 self.shared_state.identity.node_id(),
@@ -566,6 +610,63 @@ impl PipelineExecutor {
         }
     }
 
+    /// What follows a pass whose pieces ended as `failed` — the one answer for
+    /// every caller. `Ok`, with the cause: read the pass whole now; the peers
+    /// these pieces lost are remembered, and it does not ask them. `Err`: what
+    /// the router is told.
+    ///
+    /// Read whole only where a stand-in is there for every part lost: without
+    /// one the pass would run through the segments before it again, only to end
+    /// there. The router then plans without the lost peer, or as it always did
+    /// where the link merely failed under a forward (`OutboundFailure`), which
+    /// it asks again.
+    pub(super) fn after_the_pieces(
+        &mut self,
+        request_id: uuid::Uuid,
+        failed: PiecesFailed,
+    ) -> Result<SwarmError, SwarmError> {
+        self.lost_in_pieces.extend(failed.lost);
+        let error = failed.error;
+        if !failed.may_read_whole
+            || self.request.is_cancelled()
+            || super::split_prompt_cache::is_cache_miss(&error)
+        {
+            return Err(error);
+        }
+        let lost = &self.lost_in_pieces;
+        if lost.is_empty() {
+            return Ok(error);
+        }
+        let uncovered = self.assignment.segments.iter().position(|s| {
+            lost.contains(&s.node_id)
+                && crate::inference::scheduler::standby_cover_for(
+                    &self.assignment.standbys,
+                    s.layer_range,
+                    lost,
+                )
+                .is_none()
+        });
+        if let Some(idx) = uncovered {
+            if crate::inference::router::is_transient_remote_failure(&error) {
+                return Err(error);
+            }
+            for peer in lost {
+                self.shared_state
+                    .blacklist_holder_for_request(request_id, peer);
+            }
+            return Err(SwarmError::SegmentFailoverExhausted(
+                super::distributed::exhausted_message(idx, Some(&error.to_string())),
+            ));
+        }
+        // A stand-in holds nothing of a kept prompt's opening: from the start.
+        match self.prompt_cache_hint.as_ref().map(|hint| hint.resume_at) {
+            Some(at) if at > 0 => Err(SwarmError::PromptCacheMiss(format!(
+                "a computer was lost while the prompt resumed from position {at} ({error})"
+            ))),
+            _ => Ok(error),
+        }
+    }
+
     /// The prompt's token ids, tokenized as a first segment would tokenize the
     /// text it is sent (`SharedState::standalone_tokenizer`, the same header);
     /// `None` without a tokenizer here or for bytes that are not text.
@@ -631,6 +732,7 @@ impl PipelineExecutor {
         let before_sending = |error| PiecesFailed {
             error,
             may_read_whole: true,
+            lost: Vec::new(),
         };
         let end = u32::try_from(ids.len()).map_err(|_| {
             before_sending(SwarmError::Validation("a prompt past u32 positions".into()))
@@ -703,7 +805,7 @@ impl PipelineExecutor {
         }
 
         let failed = AtomicBool::new(false);
-        let unanswered = AtomicBool::new(false);
+        let unanswered = Unanswered::default();
         // This node's segments of the request take their turns (`drive_local`).
         let local_turn = tokio::sync::Mutex::new(());
         let mut drivers = Vec::with_capacity(segments.len());
@@ -753,7 +855,12 @@ impl PipelineExecutor {
             let error = self.peers_room.answered().await.err().unwrap_or(error);
             return Err(PiecesFailed {
                 error,
-                may_read_whole: !unanswered.load(Ordering::Acquire) && !self.peers_room.refused(),
+                may_read_whole: !unanswered.silent.load(Ordering::Acquire)
+                    && !self.peers_room.refused(),
+                lost: unanswered
+                    .lost
+                    .into_inner()
+                    .unwrap_or_else(|e| e.into_inner()),
             });
         }
         let result = answer.ok_or_else(|| {
@@ -810,7 +917,7 @@ impl PipelineExecutor {
         output: Option<mpsc::Sender<Vec<u8>>>,
         generated_ids: &[u32],
         failed: &AtomicBool,
-        unanswered: &AtomicBool,
+        unanswered: &Unanswered,
         local_turn: &tokio::sync::Mutex<()>,
     ) -> DriverResult {
         let outcome = if segment.node_id == *self.shared_state.identity.node_id() {
@@ -961,7 +1068,7 @@ impl PipelineExecutor {
         output: &Option<mpsc::Sender<Vec<u8>>>,
         generated_ids: &[u32],
         failed: &AtomicBool,
-        unanswered: &AtomicBool,
+        unanswered: &Unanswered,
     ) -> DriverResult {
         let peer = self
             .shared_state
@@ -1031,13 +1138,9 @@ impl PipelineExecutor {
                 Some((k, result, answered_at)) = out.next(), if !out.is_empty() => {
                     let sent_piece = out_sent.pop_front();
                     let previous_answer = last_answer.replace(answered_at);
-                    // An answer is a result that came FROM the peer. A wait that
-                    // timed out, was dropped, or was ended by this node's own
-                    // machinery (`locally_constructed`) leaves the piece
-                    // possibly live there.
-                    if !matches!(&result, Ok(r) if !r.locally_constructed) {
-                        unanswered.store(true, Ordering::Release);
-                    }
+                    // An answer is a result that came FROM the peer; anything
+                    // else leaves the piece possibly live there.
+                    unanswered.note(&segment.node_id, &result);
                     if error.is_some() {
                         continue;
                     }

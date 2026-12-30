@@ -100,6 +100,10 @@ def judge(run, jobs):
 
     `red` wins over everything, at once: a real failure is not hidden by jobs still running or starved.
     """
+    # The jobs are read a moment after the run. One of a later attempt: it was asked again in between, and the
+    # run's own "failure" is the old attempt's (v0.3.369's macOS, 2026-12-29 22:44:39Z).
+    if any(j.get("run_attempt", 0) > run["run_attempt"] for j in jobs):
+        return "running", "started again"
     ended = [j for j in jobs if j["conclusion"]]
     bad = [j for j in ended if j["conclusion"] not in ("success", "skipped", "neutral")]
     hungry = [j for j in bad if starved(j)]
@@ -862,6 +866,11 @@ class Rules(unittest.TestCase):
 
     def test_a_run_that_failed_without_a_failed_job_is_red(self):
         self.assertEqual(self.verdict(_run(conclusion="startup_failure")), "red")
+
+    def test_a_run_asked_again_between_the_two_reads_is_running(self):
+        again = {**_job("mac", None), "run_attempt": 2}
+        self.assertEqual(self.verdict(_run(conclusion="failure", attempt=1), again), "running")
+        self.assertEqual(self.verdict(_run(conclusion="failure", attempt=2), {**_failed("Test", "Run"), "run_attempt": 2}), "red")
 
     def test_a_mac_run_a_newer_push_replaced_is_asked_for_again(self):
         gone = {"verdict": "cancelled", "detail": "Lint and test", "id": 7, "attempt": 1}

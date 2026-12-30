@@ -40,9 +40,10 @@
 #          shard 0 and coordinates, B holds every other shard, C holds all of
 #          those but the last and D holds the last — so B's segment has no
 #          single standby and C+D is the only cover. Three greedy runs of one
-#          long prompt: B healthy; B's worker killed the moment it starts the
-#          PROMPT pass (the only pass a composite is offered on); B stopped, so
-#          the plan itself is A→C→D. PASS = the coordinator logged the
+#          long prompt: B healthy; the whole of B killed the moment it starts the
+#          PROMPT pass (the only pass a composite is offered on;
+#          FAILOVER_KILL=worker for its worker alone, which B replaces itself);
+#          B stopped, so the plan itself is A→C→D. PASS = the coordinator logged the
 #          composite takeover, the router did NOT retry, and every request
 #          answered. The first two are not optional: a failed takeover falls
 #          through to the router's retry, which re-plans and produces a correct
@@ -3310,8 +3311,17 @@ if [ "$MODE" = failover ] || [ "$MODE" = failover_mid ]; then
     sleep 0.02
   done
   WORKERS=$(pgrep -P "$PB")
-  echo "failover: killing B's worker ${WORKERS:-<none>} at the start of its prompt pass"
-  [ -n "$WORKERS" ] && kill -9 $WORKERS
+  # `failover` takes the whole COMPUTER away: a prompt read in pieces survives a
+  # dead worker at the same computer, which starts another and reads the prompt
+  # whole, and no takeover follows (v0.3.369's gate read that as a failure, and
+  # missed that a computer gone mid-prompt ended the request, #828).
+  if [ "${FAILOVER_KILL:-$([ "$MODE" = failover ] && echo node || echo worker)}" = node ]; then
+    echo "failover: killing B whole (node $PB, worker ${WORKERS:-<none>}) at the start of its prompt pass"
+    kill -9 "$PB" $WORKERS
+  else
+    echo "failover: killing B's worker ${WORKERS:-<none>} at the start of its prompt pass"
+    [ -n "$WORKERS" ] && kill -9 $WORKERS
+  fi
   wait $ASK
   taken=$(( $(grep -c 'segment taken over by several nodes' "$BASE/A/node.log") - taken0 ))
   # A takeover that fails is rescued by the router's retry on a fresh plan —

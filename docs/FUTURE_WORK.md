@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #828**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #829**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -6554,6 +6554,7 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 
 **Closed 2026-12-28** (#795, #801)
 
+- #828 — A computer that dropped out while it read a long prompt in pieces ended the request with an error, where a stand-in was ready — FIXED 2026-12-30 (`PiecesFailed::lost`; since #171 for prompts from 1,024 tokens; found by the release check, no release carried it for shorter ones)
 - #827 — Switching models within five seconds of a reply could be refused on a computer short of memory, where the same question worked a moment later — FIXED 2026-12-30 (`ModelProcessPool::free_vram_before_refusing`: the owner's question takes the idle model's card before it is refused) → `docs/invariants/memory.md` § "`ModelProcessPool::free_vram_for_admission` + `plan_vram_reclaim`"
 - #815 — A computer that restarts over and over says nothing about why — a run's end is told since v0.3.368 (`last_run`), CLOSED on a read 2026-12-30: that rented machine now runs 1.4-2.2 hours at a time and each run was stopped when asked, no `last_run` → `docs/invariants/state-and-config.md` § "A run says how it ended"
 - #824, #823 — A mixture model kept beside a graphics card took 19 s to load where most of it was the driver clearing memory and one thread reading — FIXED 2026-12-30: 6.4-9.6 s, its first word after a load 22.6 → 10.5-14.8 s (`moe_bank::PinnedHost::filled`, `shard_reader::Sharing`) → `docs/invariants/inference.md` § "The experts' memory is filled first and handed to the card after"

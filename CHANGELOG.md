@@ -20,6 +20,8 @@
 - A 12 GB card that runs most of a shared Gemma model keeps room for a long question. It accepted one of 4,257 tokens and then refused it, because a small helper model had taken the room. (#816)
 - A computer at its storage limit fetched back, minutes later, a model part it had just given up, over and over. (#817)
 - When the graphics card was full for a moment, a model that works partly on the processor read every later question at half speed until it was loaded again. It now tries the card again after ten minutes. (#822)
+- A computer that dropped out while it read a long question for a shared model ended the request with an error, even with another computer ready to take over its part. That one now takes over. (#828)
+- On a computer short of graphics memory, switching to another model within seconds of a reply could be refused, where the same question worked a moment later. (#827)
 
 ## [0.3.368-alpha] — 2026-12-29
 
