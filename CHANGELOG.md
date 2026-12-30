@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.370-alpha] — 2026-12-30
+
+**A long question to a model that is too big for the graphics card gets its first word sooner.** (#829)
+- Such a model keeps some of its layers or experts in ordinary memory and copies them to the card for every piece of a question. It now reads up to 4,096 tokens in one piece instead of 512, so it copies them far less often.
+- On an 8 GB laptop card, Qwen3 30B-A3B begins to answer 7,479 tokens after 6.0 seconds instead of 12.3, and 4,077 tokens after 3.5 instead of 6.7. Qwen2.5 14B begins after 13.9 seconds instead of 17.2 (7,500 tokens). gpt-oss-20b gains little where the card is nearly free, because it read in larger pieces already.
+- It needs free graphics memory for that. A card that other programs keep full reads in smaller pieces, as before.
+
+**The next message of a long chat no longer reads the whole chat again on a computer short of memory.** (#830)
+- SwarmLLM keeps a copy of each finished chat so that the next message goes on from there. Where no copy fitted, everything was read again from the first word. The finished chat now stays where it is. With Qwen3 30B-A3B, an 8 GB card and little memory to spare, the second message of a chat of 7,800 tokens begins after 0.3 seconds; read again it takes 6.5.
+- This is for a model that runs whole on one computer. A long question from another chat may still take its place.
+
+**Fixed.**
+- A model that shares its layers between the card and the processor could accept a chat of 8,192 tokens and then refuse a question of 7,500. It keeps a layer more on the processor for that, and Qwen2.5 14B writes 1 to 4% slower. (#831)
+
 ## [0.3.369-alpha] — 2026-12-30
 
 **Linux and WSL: a reply no longer waits for the system to tidy its memory.** (#663)

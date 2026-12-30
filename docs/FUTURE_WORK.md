@@ -40,17 +40,17 @@ residual).
 
 ## ▶ PRIORITIES — read this first
 
-**Ranked 2026-12-25, read again at the v0.3.369 cut (2026-12-30).** ONE list, rewritten in place when the order changes; the text it replaces goes
+**Ranked 2026-12-25, read again at the v0.3.370 cut (2026-12-30).** ONE list, rewritten in place when the order changes; the text it replaces goes
 to the archive's § "PRIORITIES as they stood". The order follows the user's standing directions: fast splits of the
 models between (~14B, 27-35B, 70B) at 20-30 tok/s are THE aim, cards first, the load spread thin, new users first,
 and a model-independent speed lever every night that reaches processors and the Mac.
 
 **0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** An open
 entry closes on a confirming read; a closed one is reopened only if the read contradicts it.
-- **Owed from v0.3.369, first**: the same long question to Australia once that card is free again (#816); #827 on a Windows computer short of memory; a mixture
-  beside a card on somebody's Linux (#663's line in the log, #824's `registered_mb`).
-- **Owed from v0.3.367**: #809 (a split's part back on the card), #808 (`near_sat_out`).
-- **Owed from v0.3.368**: #642 (3), a real part upload's loss (28-31% before; none seen yet).
+- **Owed from v0.3.370, first**: on somebody else's computer, a long question beside a card (#829, its forwards' sizes) and a chat's next turn (#830).
+- **Owed from v0.3.369**: the long question to Australia once that card is free (#816); #827 on a Windows computer short of memory; a mixture
+  beside a card on Linux (#663's log line, #824's `registered_mb`).
+- **Owed from v0.3.367/.368**: #809 (a split's part back on the card), #808 (`near_sat_out`), #642 (3) (a part upload's loss).
 - **Owed from v0.3.366**: a Mac or another ARM computer timed (#459, #424), #790's "saved prompts given back" in a log.
 - **Owed from v0.3.365**: #794 (what a Mac offers), #792 (its line on a slow peer), #791 (do requests
   gather on the upload that runs?).
