@@ -8700,6 +8700,19 @@ takes 14 layers (8,474 MiB with the tables, 448 MiB of cache, inside 85% of 10,8
 keeps a fixed 1 GiB of free memory per device for the same reason (`common/fit.cpp`,
 `--fit-target`). Test `a_card_split_leaves_the_card_what_its_load_keeps_back` (the file's own
 layer sizes; red with the old room: 17 layers, the load's budget 0 of the 544 MiB needed).
+**And what the worker takes once it is placed (2026-12-30, #831).** The load's line left Qwen2.5-14B Q4_K_M 28 of 48 layers on an 8 GB
+card and 925 MB for conversations. By its first long question the worker held its context, its captured steps, the pool's pieces
+(`hybrid::WORKER_TAKES_BESIDE_ITS_MODEL_BYTES`, 640 MB) and the 256 MB copy ring, the question's budget keeps the card's margin besides
+(`device_free_margin_bytes`), and 751 MB were left of the 896 planned for 8,192 tokens: 7,500 were refused for 88 MB.
+`hybrid::short_of_the_planned_conversation` counts it, on the terms of the flows' room (`card_layers_beside_both_rooms`: never a run's
+first processor layer, a quarter as many more at most; the flows' room alone where both cost too much). Only where a load read the card:
+the pool's room stands in for the reading, short by 494-670 MB. A 12 GB card's line leaves enough and gives up nothing.
+⚠ A refit only ever ADDS card layers, so on a card with under ~5 GB free, where the worker's share is more than that stand-in is short by,
+the first plan's layers stay (#833). A/B `SWARMLLM_SPLIT_LEAVES_WORKER_ROOM=0`; test
+`a_split_leaves_its_worker_room_beside_the_planned_conversation`. Prior art: llama.cpp's fitting counts the compute buffers it measured
+before it places a layer.
+Read 14:58, a load that read 7,413-7,449 MB free: 27 layers before, 26 with it; budget at the load 968 -> 1,165 MB; 7,500 tokens were
+taken by both (the refusal was at 28 layers, on a card with 7,537 MB free).
 ⚠ **Whole-card admission is not covered**: it weighs `estimate_gpu_footprint_mb` (weights, the
 cache at `ADMISSION_KV_CONTEXT`, 320 MB) against the budget, so a model whose weights fall between
 85% of free memory and the budget less that is admitted whole and refused at load — on a 24 GB card

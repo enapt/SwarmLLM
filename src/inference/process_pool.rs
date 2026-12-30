@@ -5528,19 +5528,37 @@ fn split_for_card(
     // (`hybrid::split_room_bytes`, field report v0.3.258).
     let room = crate::inference::split::hybrid::split_room_bytes(card).saturating_sub(up_front);
     let kv = card_kv_bytes_of_split(inputs);
-    let plan =
-        |kv| crate::inference::split::hybrid::plan_gpu_layers(room, layer_weights, kv, place);
-    let unreserved = plan(kv);
-    let n = if inputs.kv.flow_room == 0 {
-        unreserved
-    } else {
-        card_layers_beside_the_flows_room(
-            unreserved,
-            plan(kv.saturating_add(inputs.kv.flow_room)),
-            layers,
+    let short = crate::inference::split::hybrid::short_of_the_planned_conversation(card);
+    let n = card_layers_beside_both_rooms(layers, short, inputs.kv.flow_room, |short, flows| {
+        crate::inference::split::hybrid::plan_gpu_layers(
+            room.saturating_sub(short),
+            layer_weights,
+            kv.saturating_add(flows),
+            place,
         )
-    };
+    });
     (n > 0).then_some((n, layers))
+}
+
+/// Card layers of a split of `layers` that leave free what its worker takes once
+/// it is placed (`short`, #831) and its flows' room (`flows`, #530), `plan`
+/// giving the layers beside so much of each. Both where that is worth the layers
+/// it moves ([`card_layers_beside_the_flows_room`], which weighs each), else the
+/// flows' alone, else the worker's: asked for together or not at all, a
+/// recurrent part lost the flows' room it had. One that moves no layer is held
+/// by the plan without it, and the next is weighed.
+fn card_layers_beside_both_rooms(
+    layers: usize,
+    short: u64,
+    flows: u64,
+    plan: impl Fn(u64, u64) -> usize,
+) -> usize {
+    let unreserved = plan(0, 0);
+    [(short, flows), (0, flows), (short, 0)]
+        .into_iter()
+        .map(|(short, flows)| plan(short, flows))
+        .find(|&n| n < unreserved && card_layers_beside_the_flows_room(unreserved, n, layers) == n)
+        .unwrap_or(unreserved)
 }
 
 /// A part of a recurrent model that already runs layers on its processor
@@ -29379,6 +29397,77 @@ mod tests {
         );
     }
 
+    /// **A split keeps the conversation it was placed for** (#831), once its
+    /// worker has taken its own: Qwen2.5-14B Q4_K_M on an RTX 3070 (2026-12-30),
+    /// a load that read 7,380 MB free, a layer more by the line alone. A question of
+    /// 7,500 tokens then found 751 MB of the 896 planned and was refused.
+    #[test]
+    fn a_split_leaves_its_worker_room_beside_the_planned_conversation() {
+        use crate::inference::split::hybrid::{short_of_the_planned_conversation, RunPlace};
+        const MIB: u64 = 1024 * 1024;
+        let _layout = crate::inference::layers::cache_kept_as_without_flash();
+        let (ends, layer) = (1_080 * MIB, 155 * MIB);
+        let weights = vec![layer; 48];
+        let inputs = crate::model::auto_manage::vram::VramFootprintInputs {
+            quantized_weight_bytes: 48 * layer + ends,
+            head_bytes: ends,
+            segment_layers: 48,
+            // 32 MiB a layer at the 8,192 tokens planned, in full precision: what
+            // the 14B's take on the card at half.
+            kv: crate::inference::split::kv_budget::KvPrice::uniform(
+                48,
+                8,
+                64,
+                64,
+                crate::inference::layers::KvAttention::Standard,
+            ),
+            ..seventy_b_inputs()
+        };
+        let a_layers_cache = card_kv_bytes_of_split(&inputs) / 48;
+        assert_eq!(a_layers_cache, 32 * MIB, "fixture: the cache is priced");
+        // The pool's room for it, and what its load then read.
+        let (room, load_reads) = (6_710 * MIB, 7_380 * MIB);
+        let card = SplitCard::read_by_the_load(room, load_reads);
+        let placed = |card| {
+            split_for_card(&inputs, &weights, card, RunPlace::Tail)
+                .expect("it splits")
+                .0
+        };
+        let by_the_line = {
+            let room = crate::inference::split::hybrid::split_room_bytes(card) - ends;
+            (room / (layer + a_layers_cache)) as usize
+        };
+        let on_card = placed(card);
+        assert!(on_card < by_the_line, "{on_card} of {by_the_line}");
+        // What a question finds: the card less the weights, the worker's 896 MB
+        // as read there, and the margin every budget keeps.
+        let margin = crate::inference::split::kv_budget::device_free_margin_bytes(load_reads);
+        let at_a_question = |layers: usize| {
+            load_reads.saturating_sub(ends + layers as u64 * layer + 896 * MIB + margin)
+        };
+        assert!(at_a_question(on_card) >= on_card as u64 * a_layers_cache);
+        assert!(at_a_question(by_the_line) < by_the_line as u64 * a_layers_cache);
+        // One layer, not a run of them; and still more than the plan made before
+        // the load read the card, or the refit would keep that one.
+        assert!(by_the_line - on_card <= 2, "{on_card} of {by_the_line}");
+        assert!(on_card > placed(SplitCard::room(room)));
+
+        // A 12 GB card's line leaves it all already; a plan nobody's load read
+        // the card for is short of the reading by more than this.
+        let of = |free: u64| SplitCard::read_by_the_load(free * MIB, free * MIB);
+        assert_eq!(short_of_the_planned_conversation(of(11_900)), 0);
+        assert!(short_of_the_planned_conversation(of(5_400)) > 0);
+        assert_eq!(
+            short_of_the_planned_conversation(SplitCard::room(load_reads)),
+            0
+        );
+        // What a guesser takes is not room left over.
+        assert_eq!(
+            short_of_the_planned_conversation(card.beside_a_guesser(500 * MIB)),
+            short_of_the_planned_conversation(card)
+        );
+    }
+
     /// **A part of a recurrent model leaves its flows' room on the card**
     /// (#530): its price carries what the flows it serves hold on its
     /// recurrent layers (`KvPrice::flow_room`), so the plan puts fewer layers
@@ -29426,6 +29515,29 @@ mod tests {
             budget / MIB,
             needs / MIB
         );
+    }
+
+    /// The worker's room and the flows' are weighed together, then the flows'
+    /// alone (#831): a recurrent part with four layers on its processor may move
+    /// one more for its flows, and does not lose that for asking two.
+    #[test]
+    fn a_recurrent_part_keeps_its_flows_room_where_both_rooms_cost_too_much() {
+        // Each room asked for costs a layer of 36.
+        let beside = |layers: usize, short: u64, flows: u64| {
+            let plan = |s: u64, f: u64| 36 - usize::from(s > 0) - usize::from(f > 0);
+            card_layers_beside_both_rooms(layers, short, flows, plan)
+        };
+        assert_eq!(beside(48, 1, 1), 34, "12 on its processor: both");
+        assert_eq!(beside(40, 1, 1), 35, "4: one of them");
+        assert_eq!(beside(40, 1, 0), 35);
+        assert_eq!(beside(39, 1, 1), 36, "3: neither");
+        assert_eq!(beside(48, 0, 0), 36, "nothing asked for");
+        // The flows' is the one kept.
+        let plan = |s: u64, f: u64| 36 - usize::from(s > 0) - 2 * usize::from(f > 0);
+        assert_eq!(card_layers_beside_both_rooms(44, 1, 1, plan), 34);
+        // One that costs no layer by itself does not stand in for the other.
+        let plan = |s: u64, f: u64| 36 - usize::from(s > 0) - usize::from(s > 0 && f > 0);
+        assert_eq!(card_layers_beside_both_rooms(40, 1, 1, plan), 35);
     }
 
     /// #530: the flows' room is kept on the card only where the part already
@@ -32064,8 +32176,12 @@ mod admission_tests {
         let m = ModelId("seventy-b-planned-here".into());
         p.test_footprint_inputs
             .insert(m.clone(), super::tests::seventy_b_inputs());
-        let (first_range, last_range) = ((0, 60), (79, 80));
+        // Three layers: what the refit leaves for the worker's own (#831, ~900 MB)
+        // is room enough for one, plan noted or not.
+        let (first_range, last_range) = ((0, 60), (77, 80));
         let per_layer = p.segment_cost_curve(&m, true).expect("fixture: a curve").1;
+        let tail = p.range_growth_mb(&m, last_range, true, 0).expect("priced");
+        assert!(tail.abs_diff(3 * per_layer) <= 3, "{tail} of {per_layer}");
 
         for noted in [true, false] {
             if noted {
@@ -32076,7 +32192,7 @@ mod admission_tests {
                     .note(&m, &[first_range], std::time::Instant::now());
             }
             let beside = p.room_for_the_plans_other_ranges(&m, first_range);
-            assert_eq!(beside, if noted { per_layer } else { 0 });
+            assert_eq!(beside, if noted { tail } else { 0 });
             // As the spawn sizes it: the budget less the room, and the refit
             // handed the budget as read.
             let (mut h, _worker_end, _first, refit, charged) =
@@ -32098,7 +32214,7 @@ mod admission_tests {
             assert_eq!(
                 p.growth_would_be_admitted(&m, last_range, &h, Requester::Owner),
                 noted,
-                "{left} MB left for a {per_layer} MB layer, plan noted: {noted}"
+                "{left} MB left for {tail} MB of layers, plan noted: {noted}"
             );
             p.after_worker_gone_charge(&m, DepartedWorker::from(&h), WorkerGone::Stopped);
         }

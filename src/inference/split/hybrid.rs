@@ -190,6 +190,37 @@ pub(crate) fn split_room_bytes(card: SplitCard) -> u64 {
 /// 6,307, and beside a full conversation 500-553 MB were left.
 pub(crate) const WORKER_TAKES_BESIDE_ITS_MODEL_BYTES: u64 = 640 * 1024 * 1024;
 
+/// The ring a split's first long prompt makes to copy its processor-held weights
+/// through (`cuda_pool::copy_ring_bytes`, one persistent buffer).
+const COPY_RING_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Bytes the line a split is placed by ([`split_room_bytes`]) leaves short of
+/// the conversation it was placed for (#831): once the worker has taken its own
+/// and its copy ring, a question's budget keeps the card's margin besides
+/// (`kv_budget::device_free_margin_bytes`). Qwen2.5-14B on an 8 GB card, 28 of
+/// 48 layers: 896 MB of cache planned, 925 at the load, 751 at a question of
+/// 7,500 tokens, refused. A card whose line leaves enough gives up nothing
+/// (12 GB). 0 where no load read the card: the pool's room, which stands in for
+/// its reading, is short of it by more than this on a card with ~5 GB free or
+/// more; under that the first plan's layers may stand (the refit only adds).
+/// `SWARMLLM_SPLIT_LEAVES_WORKER_ROOM=0`, the A/B.
+///
+/// Prior art: llama.cpp's fitting counts the compute buffers it measured, and
+/// keeps 1 GiB, before it places a layer (`common/fit.cpp`).
+pub(crate) fn short_of_the_planned_conversation(card: SplitCard) -> u64 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON
+        .get_or_init(|| std::env::var("SWARMLLM_SPLIT_LEAVES_WORKER_ROOM").as_deref() != Ok("0"));
+    let Some(load_reads) = card.load_reads_free_bytes.filter(|_| on) else {
+        return 0;
+    };
+    // What a guesser takes is its own, no room left over.
+    let left = load_reads.saturating_sub(split_room_bytes(card.beside_a_guesser(0)));
+    super::kv_budget::device_free_margin_bytes(load_reads)
+        .saturating_add(WORKER_TAKES_BESIDE_ITS_MODEL_BYTES + COPY_RING_BYTES)
+        .saturating_sub(left)
+}
+
 /// Bytes `card` is short of for a prompt forward that `takes` so many beside a
 /// full conversation: what [`split_room_bytes`] leaves of the memory the load
 /// reads, less what the worker takes and the room such a forward needs
