@@ -1,0 +1,21 @@
+# A prompt chunk's attention on an Apple chip's graphics (docs/plans/apple_gpu.md, step 7): right, and how fast. On the bench branch only.
+name: Mac graphics attention
+on:
+  push:
+    branches: [bench/mac-attention]
+permissions:
+  contents: read
+jobs:
+  attention:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: sysctl -n machdep.cpu.brand_string hw.physicalcpu
+      - env:
+          RUSTFLAGS: ""
+        run: cd bench/mac-attention && cargo run --release
